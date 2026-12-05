@@ -73,6 +73,8 @@
  *     identity x * sigmoid(2z), so very negative finite inputs return a tiny value
  *     (or -0) where the primitives return exactly -0 (difference < 1e-30).
  *   - silu(+-Inf) takes the EW_UNARY silu limits (+Inf, 0); dsilu(+-Inf) is 1 / 0.
+ *     Finite gates below -87, where the AVX-512 sigmoid saturates, keep their tiny
+ *     nonzero silu and dsilu (as EW_UNARY silu does) in every build.
  *   - Intentional difference: causal SDPA with Sk < Sq gives query rows that see
  *     no key an all-zero output (and zero gradient); the portable t-causal-sdpa
  *     only accepts Sq == Sk, where every row sees at least one key.
@@ -136,19 +138,25 @@ static void rt_cfo_par_task(void *ctx, int tid, int nt) {
     if (i0 < i1) p->fn(p->a, tid, i0, i1);
 }
 
+/* Dispatches an explicit thread limit, which SDPA also uses to size scratch. */
+static void rt_cfo_par_run(RtPool *pool, RtCfoRangeFn fn, const RtCfoArgs *a, int64_t n,
+                           int64_t align, int nt) {
+    if (nt <= 1) {
+        fn(a, 0, 0, n);
+        return;
+    }
+    RtCfoPar p = { fn, a, n, align };
+    rt_pool_run(pool, nt, rt_cfo_par_task, &p);
+}
+
 /* Runs fn over [0, n) inline or on the host pool; tid always stays < RT_POOL_MAX_THREADS. */
 static void rt_cfo_par(RtState *st, RtCfoRangeFn fn, const RtCfoArgs *a, int64_t n,
                        int64_t align, bool parallel) {
     if (n <= 0) return;
     if (align < 1) align = 1;
     int64_t units = (n + align - 1) / align;
-    if (!parallel || units < 2) {
-        fn(a, 0, 0, n);
-        return;
-    }
-    RtCfoPar p = { fn, a, n, align };
-    int nt = units < RT_POOL_MAX_THREADS ? (int)units : RT_POOL_MAX_THREADS;
-    rt_pool_run(&st->pool, nt, rt_cfo_par_task, &p);
+    int nt = !parallel ? 1 : units < RT_POOL_MAX_THREADS ? (int)units : RT_POOL_MAX_THREADS;
+    rt_cfo_par_run(&st->pool, fn, a, n, align, nt);
 }
 
 /* -------------------------------------------------------------------------
@@ -440,6 +448,14 @@ static inline double rt_cfo_dsilu_d(double g) {
     if (isinf(g)) return g > 0.0 ? 1.0 : 0.0;
     double s = rt_cfo_sigmoid_d(g);
     return s * (1.0 + g * (1.0 - s));
+}
+
+/* Portable f32 SwiGLU element i for rt_cfo_swiglu_k's mode: silu or dsilu in f64, one rounding to
+ * f32, then the f32 products. The AVX-512 path reuses it for gates below -87 so both builds agree. */
+static inline float rt_cfo_swiglu1_f32(int mode, const float *g, const float *u, const float *d, int64_t i) {
+    if (mode == 0) return (float)rt_cfo_silu_d((double)g[i]) * u[i];
+    if (mode == 1) return (d[i] * u[i]) * (float)rt_cfo_dsilu_d((double)g[i]);
+    return d[i] * (float)rt_cfo_silu_d((double)g[i]);
 }
 
 static inline double rt_cfo_gelu_tanh_d(double x) {
@@ -815,14 +831,21 @@ static void rt_cfo_swiglu_k(const RtCfoArgs *a, int tid, int64_t i0, int64_t i1)
                 __m512 other = _mm512_maskz_loadu_ps(k, mode == 0 ? u + i : d + i);
                 r = mode == 0 ? _mm512_mul_ps(si, other) : _mm512_mul_ps(other, si);
             }
+            /* The vector sigmoid saturates to exactly 0 for gates below -87, but silu and dsilu are
+             * still tiny nonzero values there, which a large up or dout scales back into range (and
+             * an infinite one turns into -+Inf, not NaN). Like the EW_UNARY silu fallback, those rare
+             * lanes take the portable formula, so AVX-512 and -mno-avx512f builds agree exactly. */
+            if (__builtin_expect(gneg != 0, 0)) {
+                float lane[16];
+                _mm512_storeu_ps(lane, r);
+                for (int j = 0; j < 16; ++j)
+                    if ((gneg >> j) & 1u) lane[j] = rt_cfo_swiglu1_f32(mode, g, u, d, i + j);
+                r = _mm512_loadu_ps(lane);
+            }
             _mm512_mask_storeu_ps(o + i, k, r);
         }
 #else
-        for (int64_t i = i0; i < i1; ++i) {
-            if (mode == 0) o[i] = (float)rt_cfo_silu_d((double)g[i]) * u[i];
-            else if (mode == 1) o[i] = (d[i] * u[i]) * (float)rt_cfo_dsilu_d((double)g[i]);
-            else o[i] = d[i] * (float)rt_cfo_silu_d((double)g[i]);
-        }
+        for (int64_t i = i0; i < i1; ++i) o[i] = rt_cfo_swiglu1_f32(mode, g, u, d, i);
 #endif
     } else {
         const double *g = (const double *)a->x, *u = (const double *)a->w, *d = (const double *)a->y;
@@ -1720,6 +1743,13 @@ static bool rt_cfo_rope(RtCfoCtx *c, bool bwd) {
     return true;
 }
 
+/* Resolve the worker count before sizing per-worker scratch. Keep the pool lazy for serial work. */
+static int rt_cfo_sdpa_threads(RtPool *pool, int64_t rows, bool parallel) {
+    if (!parallel || rows < 2) return 1;
+    rt_pool_init(pool);
+    return rows < pool->nthreads ? (int)rows : pool->nthreads;
+}
+
 /* SDPA family: 0 fwd, 1 bwd dq, 2 bwd dk/dv. */
 static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
     static const int argc[3] = { 10, 12, 13 };
@@ -1761,8 +1791,12 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
     }
     /* From here BH, Sq, D >= 1 and every extent is bounded by an existing tensor's numel. */
     double work = (double)BH * (double)Sq * (double)Sk * (double)D;
-    int64_t out_rows = kind == 2 ? rk : rq;
-    bool par = out_rows >= 2 && work >= RT_CFO_SDPA_PAR_WORK;
+    RtPool *pool = &c->st->pool;
+    bool par = work >= RT_CFO_SDPA_PAR_WORK;
+    int q_threads = rt_cfo_sdpa_threads(pool, rq, par);
+    int kv_threads = kind == 2 ? rt_cfo_sdpa_threads(pool, rk, par) : 1;
+    /* The KV backward reuses scratch across its two passes, which can use different worker counts. */
+    int n_threads = q_threads > kv_threads ? q_threads : kv_threads;
     /* Per-thread score/accumulator scratch lives on the worker stack unless Sk or D is large. */
     void *heap = NULL;
     long double stack_stats[3 * 512];
@@ -1770,42 +1804,44 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
     if (Sk > RT_CFO_STACK_SK || D > RT_CFO_STACK_D) {
         /* Per thread: Sk probabilities (8-byte slots), then D accumulators of up to
          * sizeof(long double), each region rounded to 64 bytes. */
-        int64_t pb = 0, ab = 0, bytes = 0;
-        if (!rt_cfo_mul(c, Sk, 8, &pb) || __builtin_add_overflow(pb, 63, &pb) ||
-            !rt_cfo_mul(c, D, (int64_t)sizeof(long double), &ab) || __builtin_add_overflow(ab, 63, &ab))
+        int64_t pb = 0, ab = 0;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(Sk, 8, &pb) || __builtin_add_overflow(pb, 63, &pb) ||
+            __builtin_mul_overflow(D, sizeof(long double), &ab) || __builtin_add_overflow(ab, 63, &ab))
             return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA scratch size overflow");
         pb &= ~(int64_t)63;
         ab &= ~(int64_t)63;
-        if (__builtin_add_overflow(pb, ab, &a.spt) || !rt_cfo_mul(c, a.spt, (int64_t)RT_POOL_MAX_THREADS, &bytes))
+        if (__builtin_add_overflow(pb, ab, &a.spt) || __builtin_mul_overflow(a.spt, n_threads, &bytes))
             return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA scratch size overflow");
         a.acc_off = pb;
-        heap = aligned_alloc(64, (size_t)bytes);
+        heap = aligned_alloc(64, bytes);
         if (!heap) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA scratch");
         a.scratch = heap;
     }
     if (kind == 2) {
-        int64_t cnt = 0, bytes = 0;
-        if (!rt_cfo_mul(c, rq, 3, &cnt) || !rt_cfo_mul(c, cnt, (int64_t)sizeof(long double), &bytes)) {
+        int64_t cnt = 0;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(rq, 3, &cnt) || __builtin_mul_overflow(cnt, sizeof(long double), &bytes)) {
             free(heap);
-            return false;
+            return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
         }
         if (rq <= 512) stats = stack_stats;
-        else stats = (long double *)malloc((size_t)bytes);
+        else stats = (long double *)malloc(bytes);
         if (!stats) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
         a.stats = stats;
     }
     RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, kind == 2 ? nk : nq, true, &o)) {
+    if (!rt_cfo_alloc(c, dt, out_n, true, &o)) {
         free(heap);
         if (stats && stats != stack_stats) free(stats);
         return false;
     }
     a.out = o->host_ptr;
-    if (kind == 0) rt_cfo_par(c->st, rt_cfo_sdpa_fwd_k, &a, rq, 1, par);
-    else if (kind == 1) rt_cfo_par(c->st, rt_cfo_sdpa_bwd_q_k, &a, rq, 1, par);
+    if (kind == 0) rt_cfo_par_run(pool, rt_cfo_sdpa_fwd_k, &a, rq, 1, q_threads);
+    else if (kind == 1) rt_cfo_par_run(pool, rt_cfo_sdpa_bwd_q_k, &a, rq, 1, q_threads);
     else {
-        rt_cfo_par(c->st, rt_cfo_sdpa_stats_k, &a, rq, 1, rq >= 2 && work >= RT_CFO_SDPA_PAR_WORK);
-        rt_cfo_par(c->st, rt_cfo_sdpa_bwd_kv_k, &a, rk, 1, par);
+        rt_cfo_par_run(pool, rt_cfo_sdpa_stats_k, &a, rq, 1, q_threads);
+        rt_cfo_par_run(pool, rt_cfo_sdpa_bwd_kv_k, &a, rk, 1, kv_threads);
     }
     free(heap);
     if (stats && stats != stack_stats) free(stats);

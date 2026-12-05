@@ -4,12 +4,12 @@
 ;;; Pure Stage-0 compliant compiler module (xa-acr-dio-* prefix, zero non-tail
 ;;; direct self-recursion, no stock edits). Provides:
 ;;;   - Two isolated bounded dirty I/O worker pools (ALIEN_ACR_DIRTY_WORKERS base, default 2, 1..16 each):
-;;;     * Fast lane (cap 32, max 24 blocking SHM waits): read-file, write-file, append-file,
+;;;     * Fast lane (cap 32, max 24 blocking SHM waits): regular-file read-file, write-file, append-file,
 ;;;       bytes-write-file, sys-stat, sys-lstat, sys-mkdir, sys-rename, sys-unlink, sys-readlink,
-;;;       sys-getcwd, sys-readdir, and shm-ring-call (OP 20), never HOL-blocked by slow subprocesses
+;;;       sys-getcwd, sys-readdir, and shm-ring-call (OP 20), never HOL-blocked by slow subprocesses or FIFOs
 ;;;     * Slow lane (cap 64, max 56 blocking waits): epoll_wait_fd, read-line, sys-exec,
-;;;       proc-spawn, proc-write, proc-read-line, proc-wait
-;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular or zero-stat streams) and
+;;;       proc-spawn, proc-write, proc-read-line, proc-wait, and non-regular read-file streams (OP 21)
+;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular, zero-stat, or slow-lane stream) and
 ;;;     sys-readdir (<= 4 KiB packed names) write directly into caller-pinned stack scratch buffers,
 ;;;     escalating to mmap only when payloads exceed 4 KiB
 ;;;   - Linux epoll_create1 / epoll_ctl / epoll_wait / eventfd2 ASM syscall stubs
@@ -229,6 +229,7 @@
 ;;;   +16: op       (i64) 1=read 2=write 3=append 4=bytes_write 5=stat
 ;;;                       6=mkdir 7=rename 8=unlink 9=epoll_wait_fd ... 19=proc_wait
 ;;;                       20=shm-ring-call wait (arg0 = rt_shm_tab entry, arg1 = deadline ns)
+;;;                       21=read-file slow-lane stream (arg0 = open nonblocking fd, arg1 = scratch)
 ;;;   +24: arg0     (i64) cpath1 or fd
 ;;;   +32: arg1     (i64) cpath2 / data_buf / events_mask
 ;;;   +40: arg2     (i64) data_len / timeout_ms
@@ -347,6 +348,63 @@
                 (set! is_mmap 1))))
           (let ((rc i64 (sys read fd (+ buf off) (- cap off))))
             (if (== rc -4) (continue))
+            (if (< rc 0)
+              (progn
+                (if (!= is_mmap 0) (sys-void munmap buf cap))
+                (ret 0 0 0 1)))
+            (if (== rc 0) (break))
+            (set! off (+ off rc))))
+        (ret buf off (if (!= is_mmap 0) cap 0) 0)))
+
+    ;; Read a nonblocking non-regular stream fd (pipe, FIFO, char device) on a slow-lane worker.
+    ;; Waits via rt_acr_dio_wait_fd before the first read (so a writerless FIFO waits for a writer instead of
+    ;; returning silent "") and on every EAGAIN (-11), cancelling promptly on forced actor exit.
+    ;; Uses caller-pinned scratch up to 4096 bytes and escalates to a growing mmap buffer when larger.
+    ;; Returns (buf, len, cap, err_code) where cap == 0 when buf is the caller's scratch buffer.
+    (routine "rt_acr_dio_read_stream_slow" ((fd i64) (scratch i64) (job i64)) -> (i64 i64 i64 i64)
+      (attrs noguard)
+      (if (== (call "rt_acr_dio_wait_fd" fd 1 job) 0)
+        (ret 0 0 0 1))
+      (let ((cap i64 4096)
+            (buf i64 scratch)
+            (is_mmap i64 0)
+            (off i64 0))
+        (if (== buf 0)
+          (progn
+            (set! buf (sys mmap 0 cap 3 34 -1 0))
+            (if (or (<= buf 0) (u> buf -4096))
+              (ret 0 0 0 1))
+            (set! is_mmap 1)))
+        (while (== 1 1)
+          (if (!= (call "rt_acr_dio_cancelled" job) 0)
+            (progn
+              (if (!= is_mmap 0) (sys-void munmap buf cap))
+              (ret 0 0 0 1)))
+          (if (== off cap)
+            (let* ((ncap i64 (* cap 2)))
+              (if (u> ncap 268435456)
+                (progn
+                  (if (!= is_mmap 0) (sys-void munmap buf cap))
+                  (ret 0 0 0 1)))
+              (let ((nbuf i64 (sys mmap 0 ncap 3 34 -1 0)))
+                (if (or (<= nbuf 0) (u> nbuf -4096))
+                  (progn
+                    (if (!= is_mmap 0) (sys-void munmap buf cap))
+                    (ret 0 0 0 1)))
+                (call-void "rt_acr_dio_memcpy" nbuf buf off)
+                (if (!= is_mmap 0) (sys-void munmap buf cap))
+                (set! buf nbuf)
+                (set! cap ncap)
+                (set! is_mmap 1))))
+          (let ((rc i64 (sys read fd (+ buf off) (- cap off))))
+            (if (== rc -4) (continue))
+            (if (== rc -11)
+              (progn
+                (if (== (call "rt_acr_dio_wait_fd" fd 1 job) 0)
+                  (progn
+                    (if (!= is_mmap 0) (sys-void munmap buf cap))
+                    (ret 0 0 0 1)))
+                (continue)))
             (if (< rc 0)
               (progn
                 (if (!= is_mmap 0) (sys-void munmap buf cap))
@@ -1363,18 +1421,18 @@
                   (ret)))
               (if (!= (and mode 61440) 32768)
                 (progn
-                  (if (== sb 2)
+                  (if (or (== sb 2) (!= (call "rt_acr_dio_cancelled" job) 0))
                     (progn
                       (sys-void close fd)
                       (store i64 (i64->ptr job) 88 1)
                       (ret)))
-                  (let-mv ((b i64) (n i64) (c i64) (e i64)) (call "rt_acr_dio_read_stream" fd arg1)
-                    (sys-void close fd)
-                    (store i64 (i64->ptr job) 56 b)
-                    (store i64 (i64->ptr job) 64 n)
-                    (store i64 (i64->ptr job) 72 c)
-                    (store i64 (i64->ptr job) 88 e)
-                    (ret))))
+                  ;; Hand the already-open nonblocking fd off to slow-lane OP 21 so pipes/FIFOs
+                  ;; never block the fast lane, wait cleanly for late writers, and cancel on kill.
+                  (store i64 (i64->ptr job) 56 fd)
+                  (store i64 (i64->ptr job) 64 0)
+                  (store i64 (i64->ptr job) 72 0)
+                  (store i64 (i64->ptr job) 88 7)
+                  (ret)))
               (if (== fsize 0)
                 (progn
                   (if (== sb 2)
@@ -1649,10 +1707,22 @@
             (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
             (store i64 (i64->ptr job) 56 wst)
             (store i64 (i64->ptr job) 88 0)
+            (ret)))
+        ;; OP 21: read-file slow-lane stream handoff (non-regular fds opened O_NONBLOCK by OP 1).
+        ;; Waits via rt_acr_dio_wait_fd on the slow lane so pipes/FIFOs never block the fast lane,
+        ;; grow the slow pool when parked, and cancel cleanly on forced actor exit.
+        (if (== op 21)
+          (let-mv ((b i64) (n i64) (c i64) (e i64)) (call "rt_acr_dio_read_stream_slow" arg0 arg1 job)
+            (sys-void close arg0)
+            (store i64 (i64->ptr job) 56 b)
+            (store i64 (i64->ptr job) 64 n)
+            (store i64 (i64->ptr job) 72 c)
+            (store i64 (i64->ptr job) 88 e)
             (ret)))))
 
     ;; Return 1 if dirty-I/O op belongs to the fast lane (FS ops 1..8, 10..13, and SHM OP 20),
-    ;; or 0 for the slow lane (epoll_wait_fd OP 9, read-line OP 14, sys-exec/proc-* OPs 15..19).
+    ;; or 0 for the slow lane (epoll_wait_fd OP 9, read-line OP 14, sys-exec/proc-* OPs 15..19,
+    ;; and slow-lane stream read-file OP 21).
     (routine "rt_acr_dio_op_is_fast" ((op i64)) -> (i64)
       (attrs noguard)
       (ret (if (or (and (>= op 1) (<= op 8))
@@ -1724,12 +1794,11 @@
           (call-void "rt_spin_unlock" lk))))
 
     ;; Return 1 for job ops that may wait indefinitely on external readiness: OP 14 read-line, OP 18
-    ;; proc-read-line and OP 19 proc-wait (the jobs that proc-write / close typically unblock), and OP 20
-    ;; shm-ring-call waits on another process's ring server (up to the call's timeout).
+    ;; proc-read-line, OP 19 proc-wait, OP 20 shm-ring-call, and OP 21 slow-lane stream read-file.
     (routine "rt_acr_dio_job_blocking" ((job i64)) -> (i64)
       (attrs noguard)
       (let ((op i64 (load i64 (i64->ptr job) 16)))
-        (ret (if (or (== op 14) (or (== op 18) (or (== op 19) (== op 20)))) 1 0))))
+        (ret (if (or (== op 14) (or (== op 18) (or (== op 19) (or (== op 20) (== op 21))))) 1 0))))
 
     ;; Shared dirty I/O worker loop for lane 0 (slow lane, bcap=56/64) and lane 1 (fast lane, bcap=24/32).
     ;; Takes the oldest runnable job from the lane's FIFO futex queue, executes it and wakes the actor.
@@ -1934,6 +2003,24 @@
           (store i64 (i64->ptr job) 48 sb)
           (call-void "rt_acr_dio_submit_and_wait" act job)
           (call-void "rt_acr_dio_free_buf" pbuf pcap)
+          ;; Non-regular files (pipes, FIFOs, devices) hand their open fd off to slow-lane OP 21.
+          (if (== (load i64 (i64->ptr job) 88) 7)
+            (let ((sfd i64 (load i64 (i64->ptr job) 56)))
+              (if (!= (call "rt_acr_dio_cancelled" job) 0)
+                (progn
+                  (sys-void close sfd)
+                  (call-void "rt_w1s_io_err")
+                  (ret (nil))))
+              (store i64 (i64->ptr job) 16 21)
+              (store i64 (i64->ptr job) 24 sfd)
+              (store i64 (i64->ptr job) 32 rstack)
+              (store i64 (i64->ptr job) 40 0)
+              (store i64 (i64->ptr job) 48 sb)
+              (store i64 (i64->ptr job) 56 0)
+              (store i64 (i64->ptr job) 64 0)
+              (store i64 (i64->ptr job) 72 0)
+              (store i64 (i64->ptr job) 88 0)
+              (call-void "rt_acr_dio_submit_and_wait" act job)))
           ;; A failed job has already released its buffers and need not initialize result slots.
           (if (!= (load i64 (i64->ptr job) 88) 0)
             (progn (call-void "rt_w1s_io_err") (ret (nil))))
@@ -2596,6 +2683,7 @@
     (list "rt_acr_dio_detach_bytes" (list "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_dio_free_buf" (list "i64" "i64") nil)
     (list "rt_acr_dio_read_stream" (list "i64" "i64") (list "i64" "i64" "i64" "i64"))
+    (list "rt_acr_dio_read_stream_slow" (list "i64" "i64" "i64") (list "i64" "i64" "i64" "i64"))
     (list "rt_acr_dio_stat_at" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_dio_stat_fd" (list "i64" "i64") (list "i64"))
     (list "rt_acr_dio_stat_path" (list "i64" "i64") (list "i64"))

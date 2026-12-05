@@ -3105,10 +3105,11 @@ def xav_fx_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_
             else:
                 return (-1, 0)
 
-# Identify a 64-bit zero-equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`) or `(10 r 0)` (`cmpq r, 0`)
-# followed by `(5|6 "e"|"ne" tgt)`. On the ZF=1 successor edge (`z-blk`), `r` is provably 64-bit 0 (Alien tagged
-# fixnum 0), returning `(values z-blk (xav-bit r))` (still subject to `xav-fx-vk-mask` R2-03 filtering).
-def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int):
+# Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
+# or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
+# On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
+# hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, eq0):
     i0 = al_wrap((e - 1))
     if (i0 < al_wrap((s + 1))):
         return (-1, 0)
@@ -3117,7 +3118,12 @@ def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fal
         op0 = head(ins0)
         ins1 = al_at(imap, al_wrap((i0 - 1)))
         op1 = head(ins1)
-        r = (nth(1, ins1) if (al_num_eq(op1, 28) and numberp(nth(1, ins1)) and al_equal(nth(1, ins1), nth(2, ins1))) else (nth(1, ins1) if (al_num_eq(op1, 10) and numberp(nth(1, ins1)) and al_equal(nth(2, ins1), 0)) else -1))
+        r = (nth(1, ins1) if (al_num_eq(op1, 28) and numberp(nth(1, ins1)) and al_equal(nth(1, ins1), nth(2, ins1))) else (nth(1, ins1) if (al_num_eq(op1, 10) and
+            numberp(nth(1, ins1)) and
+            numberp(nth(2, ins1)) and
+            (not f64p(nth(2, ins1))) and
+            al_truthy(xav_i32_ok_p(nth(2, ins1))) and
+            al_num_eq((nth(2, ins1) & 7), 0)) else -1))
         if ((r < 0) or (r >= 16) or (not (al_num_eq(op0, 5) or al_num_eq(op0, 6)))):
             return (-1, 0)
         else:
@@ -3132,7 +3138,9 @@ def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fal
             if (z_blk < 0):
                 return (-1, 0)
             else:
-                return (z_blk, xav_bit(r))
+                vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, {}), 16)
+                v1 = al_map_get_or(vids, r, r)
+                return (z_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
 
 # Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
 # Escape quotes, backslashes, and newlines when serializing IR string operands.
@@ -7488,7 +7496,7 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInst
                             (
                                 lambda zb, zm:
                                     ((ib, im, zb, zm) if (ib >= 0) else (zb, zm, -1, 0))
-                            )(*(xav_zero_guard_edge(imap, s, e, l2b, al_wrap((b + 1)))))
+                            )(*(xav_zero_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (head(pre) if pairp(pre) else None))))
                     )(*(xav_impl_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (tail(pre) if pairp(pre) else None))))
                 )
         )(*(xav_fx_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (head(pre) if pairp(pre) else None))))
@@ -8480,7 +8488,10 @@ def xav_air_negative_tests():
         xav_amir_neg("air-mir-neg-fx-guard-alloc-imul-launder", "xfn_aneg142", 2, True, [0, "xfn_aneg142"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 12], [13, 0, 7], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg143", 2, True, [0, "xfn_aneg143"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [13, 0, 7], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -56, 0], [2, 1, 5, -56], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-zero-guard-polarity", "xfn_aneg144", 2, True, [0, "xfn_aneg144"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "e", 0], [141, 0], [28, 0, 0], [5, "e", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
-        xav_amir_neg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2, True, [0, "xfn_aneg145"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [28, 0, 0], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+        xav_amir_neg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2, True, [0, "xfn_aneg145"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [28, 0, 0], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146", 2, True, [0, "xfn_aneg146"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [10, 0, 7], [5, "ne", 9], [148, 1, 0, 0, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2, True, [0, "xfn_aneg147"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [10, 0, 64], [5, "e", 9], [148, 1, 0, 0, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2, True, [0, "xfn_aneg148"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [4, 0, 7], [28, 7, 7], [5, "ne", 9], [148, 1, 0, 7, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
     ]
 
 # Helper for AIR positive MIR cases: a one-function (xa-air-mir-dump "pos" ...) like xav-amir-neg that must verify.
@@ -8502,7 +8513,9 @@ def xav_air_mir_positive_tests():
             "air-mir-pos-empty-dump",
             [sym("xa-air-mir-dump"), "m4b", [sym("air-module"), sym("m")], [sym("air-module"), sym("m")], None]
         ),
-        xav_amir_pos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2, True, [0, "xfn_apos8"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "e", 0], [141, 0], [28, 0, 0], [5, "e", 1], [7, 9], [0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+        xav_amir_pos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2, True, [0, "xfn_apos8"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "e", 0], [141, 0], [28, 0, 0], [5, "e", 1], [7, 9], [0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-fixconst-guard", "xfn_apos9", 2, True, [0, "xfn_apos9"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [10, 0, 64], [5, "ne", 9], [148, 1, 0, 0, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2, True, [0, "xfn_apos10"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 2, 7], [1, 0, 2], [28, 2, 2], [5, "ne", 9], [148, 1, 0, 2, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
     ]
 
 # Verify every positive MIR fixture, failing on the first false rejection.
@@ -8971,6 +8984,18 @@ def xav_air_neg_expected() -> XaiStrPairList:
         cons(
             "air-mir-neg-zero-guard-rbp-copy",
             "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fixconst-guard-nontag0",
+            "xfn_aneg146@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fixconst-guard-polarity",
+            "xfn_aneg147@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-zero-guard-copy-clobbered",
+            "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"
         )
     ]
 

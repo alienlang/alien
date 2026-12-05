@@ -2771,10 +2771,18 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
                 true -> tcp_req_error('bad-request', "missing or invalid Host");
                 false -> Method = al_at(Rl, 1),
                 Version = al_at(Rl, 4),
-                Ka = should_keep_alive_p(Version, Headers),
                 Te = maps:get("transfer-encoding", Headers, nil),
+                HasTe = (not (Te =:= nil orelse Te =:= [])),
+                Ka = case (al_truthy(HasTe) andalso (Version =:= "HTTP/1.0")) of
+                    true -> nil;
+                    false -> should_keep_alive_p(Version, Headers)
+                end,
                 Cl = maps:get("content-length", Headers, nil),
-                Framed = ((not (Te =:= nil orelse Te =:= [])) orelse (not (Cl =:= nil orelse Cl =:= []))),
+                Framed = case HasTe of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (not (Cl =:= nil orelse Cl =:= []))
+                end,
                 Next = al_wrap((End + 4)),
                 Br = case al_truthy(Framed) of
                     true ->
@@ -3361,8 +3369,11 @@ tls_read_http_request(Conn, Buf, Cfg) ->
                     Path = al_at(Rl, 2),
                     Query = al_at(Rl, 3),
                     Version = al_at(Rl, 4),
-                    Ka = should_keep_alive_p(Version, Headers),
                     HasTe = maps:is_key("transfer-encoding", Headers),
+                    Ka = case (al_truthy(HasTe) andalso (Version =:= "HTTP/1.0")) of
+                        true -> nil;
+                        false -> should_keep_alive_p(Version, Headers)
+                    end,
                     Te = case al_truthy(HasTe) of
                         true -> maps:get("transfer-encoding", Headers, nil);
                         false -> ""
