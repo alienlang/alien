@@ -395,8 +395,8 @@
                "/usr/bin/gcc" (list "/usr/bin/gcc" "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wstrict-prototypes" "-c" cp "-o" (cat tmp "/fv2_gcc.o"))))
          (s8 (fv2-tool-check s7 "header + callback typedef use compiles with clang -std=c99 -Wall -Wextra -Werror -Wstrict-prototypes"
                "/usr/bin/clang" (list "/usr/bin/clang" "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wstrict-prototypes" "-c" cp "-o" (cat tmp "/fv2_clang.o"))))
-         (s9 (fv2-tool-check s8 "header + callback typedef use compiles with g++ -Wall -Wextra -Werror"
-               "/usr/bin/g++" (list "/usr/bin/g++" "-Wall" "-Wextra" "-Werror" "-c" xp "-o" (cat tmp "/fv2_gxx.o"))))
+         (s9 (fv2-tool-check s8 "header + callback typedef use compiles with g++ -std=c++17 -Wall -Wextra -Werror"
+               "/usr/bin/g++" (list "/usr/bin/g++" "-std=c++17" "-Wall" "-Wextra" "-Werror" "-c" xp "-o" (cat tmp "/fv2_gxx.o"))))
          (mm (xa-ffi-emit-modulemap "ExactMarkdown" "exact.h"))
          (s10 (fv2-ok s9 "module.modulemap shape"
                 (equal mm "module ExactMarkdown {\n  header \"exact.h\"\n  export *\n}\n") mm))
@@ -413,6 +413,32 @@
                 "/usr/bin/clang" (list "/usr/bin/clang" "-fmodules" (cat "-fmodules-cache-path=" tmp "/fv2_mcache")
                                        (cat "-I" mdir) "-fsyntax-only" (cat mdir "/use_mod.c")))))
     s13))
+
+;; Compile headers with colliding C names and make invalid modulemaps fail at generation time.
+(def fv2-test-header-identifiers (st tmp) (!io !fs !exec !try !dyn)
+  (let* ((ds (xa-ffi-collect-decls (parse-lisp
+               (cat "(extern-c c-apply \"c_apply\" ((f (c-fn ((int64_t i64) (and i64) (|_Bool| i64) (requires i64)) -> i64))) -> i64)\n"
+                    "(export-c \"cb_0_t\" foo ((uint32_t i64) (or i64) (char16_t i64) (export i64)) -> i64)"))))
+         (h (xa-ffi-emit-header-ext (cdr ds) (car ds) ""))
+         (hp (cat tmp "/fv2_identifiers.h"))
+         (_w (write-file hp h))
+         (s1 (fv2-ok st "callback typedef skips the occupied export name without renaming the export"
+               (and (fv2-has h "typedef int64_t (*cb_1_t)(") (fv2-has h "int64_t cb_0_t(")) h))
+         (s2 (fv2-tool-check s1 "keyword- and typedef-safe header compiles as C99" "/usr/bin/gcc"
+               (list "/usr/bin/gcc" "-std=c99" "-Wall" "-Wextra" "-Werror" "-x" "c" "-fsyntax-only" hp)))
+         (s3 (fv2-tool-check s2 "keyword- and typedef-safe header compiles as C++17" "/usr/bin/g++"
+               (list "/usr/bin/g++" "-std=c++17" "-Wall" "-Wextra" "-Werror" "-x" "c++" "-fsyntax-only" hp)))
+         (s4 (fv2-expect-err s3 "reject a reserved public C++ symbol rather than changing its spelling"
+               (lambda () (xa-ffi-emit-header (cdr (xa-ffi-collect-decls (parse-lisp "(export-c \"requires\" f () -> i64)"))) ""))
+               "reserved C/C++ export name"))
+         (s5 (fv2-expect-err s4 "reject modulemap directive keywords as module names"
+               (lambda () (xa-ffi-emit-modulemap "framework" "x.h")) "invalid modulemap module name"))
+         (s6 (fv2-expect-err s5 "reject a double quote in a modulemap header path"
+               (lambda () (xa-ffi-emit-modulemap "Valid" "x\"y.h")) "modulemap header path"))
+         (s7 (fv2-expect-err s6 "reject a backslash in a modulemap header path"
+               (lambda () (xa-ffi-emit-modulemap "Valid" "x\\y.h")) "modulemap header path")))
+    (fv2-expect-err s7 "reject control bytes in a modulemap header path"
+      (lambda () (xa-ffi-emit-modulemap "Valid" "x\ny.h")) "modulemap header path")))
 
 ;; Group 6: alien-fmt round-trips c-fn types and ffi-callback forms byte-for-byte (idempotent).
 (def fv2-test-fmt (st tmp) (!io !fs !exec)
@@ -583,7 +609,7 @@
          (s2 (fv2-test-parse s1))
          (s3 (fv2-test-target-arity (fv2-test-callback-flow (fv2-test-analysis s2))))
          (s4 (fv2-test-lowering s3))
-         (s5 (fv2-test-header s4 tmp))
+         (s5 (fv2-test-header-identifiers (fv2-test-header s4 tmp) tmp))
          (s6 (fv2-test-render (fv2-test-fmt s5 tmp) tmp))
          (s7 (fv2-test-live s6 tmp)))
     (print (cat "=== FFI v2: PASS=" (str (at s7 0)) " FAIL=" (str (at s7 1)) " SKIP=" (str (at s7 2)) " ==="))
