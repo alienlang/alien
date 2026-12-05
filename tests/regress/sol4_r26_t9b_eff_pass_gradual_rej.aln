@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: returning a `!e` callback publishes it as a first-class `!io` closure at the call site, so the module has
+;; escaping effectful closures and a pure function may not call a gradual `(fn (i64) i64)` without `!dyn`.
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def (pass !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)
+
+(def pure-call ((g (fn (i64) i64)) (x i64)) -> i64 (funcall g x))
+
+(def main () -> i64 !io (pure-call (pass io-fn) 1))

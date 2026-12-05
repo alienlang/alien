@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: an untyped identity function erases the effect argument as completely as `any`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def launder (r) r)
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def main () -> i64 !io (pure-call (launder (make-Router io-fn)) 1))

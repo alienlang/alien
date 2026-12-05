@@ -1,0 +1,1 @@
+COMPILE-ERROR: a call site instantiates this generic function's type parameters with effect-carrying types

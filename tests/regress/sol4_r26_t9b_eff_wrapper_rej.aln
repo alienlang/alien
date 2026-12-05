@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: an effect-polymorphic wrapper that republishes its callback's `!e` defers the escape to its callers, so
+;; a call that admits an `!io` callback through two such wrappers still marks the module as having escaping effectful
+;; closures and the untracked call in a pure function needs `!dyn`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pc ((x any) (y i64)) -> i64 (funcall (at x 1) y))
+
+(def (wrap !e) ((f (fn (i64) i64 !e))) -> (Router !e) !e (make-Router f))
+
+(def (wrap2 !e) ((f (fn (i64) i64 !e))) -> (Router !e) !e (wrap f))
+
+(def main () -> i64 !io (pc (wrap2 io-fn) 1))

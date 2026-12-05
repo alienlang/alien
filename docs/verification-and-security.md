@@ -356,6 +356,7 @@ Higher-order functions do not need `!dyn` to accept effectful callbacks safely:
 - **Concrete capability bounds**: `(fn (A ...) R !io)` or `(fn (A ...) R (!io !fs))` permits pure callbacks or callbacks whose effects are a subset of the declared capabilities, while requiring the caller to hold those capabilities.
 - **Effect polymorphism**: Declaring an effect variable `!e` in `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` propagates `f`'s exact capabilities to each call site statically. Pure callers instantiate `!e = ()` (passing `--caps none`), and effectful callers check `f`'s capabilities against their own declared caps and module `--caps` ceiling, including across separate `.xao` units via `XIF1`.
 - **Gradual interop**: 2-argument `(fn (A ...) R)` signatures keep gradual effect handling.
+- **Effect-parameterized declarations**: A callback read out of a precisely typed `(Router !io)` (see [Language Guide: Effect-Parameterized `struct`, `data` & `type`](language-guide.md#effect-parameterized-struct-data--type-e)) is charged by that effect argument, so it needs no `!dyn`. Since the argument is erased at runtime, a value of `any` or other gradual type is never accepted where such a type is expected, and storing an effectful callback into an `!e` position marks the module as having escaping effectful closures.
 
 ### Static & Cross-Module Enforcement
 

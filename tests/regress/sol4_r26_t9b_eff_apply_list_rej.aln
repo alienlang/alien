@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: `apply` feeds its trailing list to the callee unchecked, so a `(list any)` cannot reach a
+;; `(Router !pure)` parameter through it either.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def run ((xs (list any))) -> i64 (apply pure-call xs))
+
+(def main () -> i64 !io (run (list (make-Router io-fn) 1)))

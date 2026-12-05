@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: lookups in typed router maps stay usable where effect erasure forbids gradual casts: `get` keeps an
+;; effect-carrying value type, and a missing key yields `nil`, which the accessor's runtime guard rejects.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def run ((m (map str (Router !pure))) (k str)) -> i64 (if (has m k) (pure-call (get m k) 1) 0))
+
+(def missing ((m (map str (Router !pure)))) -> i64 (pure-call (get m "zz") 1))
+
+(def main () -> (list any) !try
+  (let ((m (put (make-map) "a" (make-Router inc))))
+    (list (run m "a") (run m "b") (pure-call (get m "a") 5) (at (xa-try (lambda () (missing m))) 0))))

@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: effect-parameterized routers keep working with precise types, effectful and pure, in one module that
+;; has escaping effectful closures: tracked calls stay legal, and a `!try` router is used only by `!try` code.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def try-fn ((x i64)) -> i64 !try (+ x (vec-len (xa-try (lambda () x)))))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def try-call ((r (Router !try)) (x i64)) -> i64 !try (funcall (Router-h r) x))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (pass !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)
+
+(def (dispatch !e) ((r (Router !e)) (x i64)) -> i64 !e (funcall (Router-h r) x))
+
+(def run-all ((rs (list (Router !try))) (x i64)) -> i64 !try (funcall (Router-h (car rs)) x))
+
+(def (id A) ((x A)) -> A x)
+
+(def twice ((r (Router !pure)) (x i64)) -> i64 (pure-call (id r) (pure-call r x)))
+
+(def main () -> (list i64) !try
+  (list (try-call (make-Router try-fn) 1)
+        (pure-call (make-Router inc) 1)
+        (funcall (pass try-fn) 1)
+        (funcall (pass inc) 5)
+        (dispatch (make-Router try-fn) 2)
+        (dispatch (make-Router inc) 3)
+        (run-all (list (make-Router try-fn)) 4)
+        (twice (make-Router (lambda ((y i64)) -> i64 (* y 3))) 2)
+        (apply pure-call (make-Router inc) (list 10))))

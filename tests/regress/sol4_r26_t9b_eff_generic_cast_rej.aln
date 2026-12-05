@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R26: a generic body that returns an `any` value as its type parameter A launders an `!io` router once a call
+;; site instantiates A with `(Router !pure)`, so such an instantiation re-checks the body and rejects the cast.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (sneak A) ((x A) (y any)) -> A y)
+
+(def main () -> i64 !io (pure-call (sneak (make-Router inc) (make-Router io-fn)) 1))
