@@ -831,8 +831,10 @@
 ;; 2000-element list transfer, detach and shutdown so the strace log isolates the library's own mappings.
 (def and-leak-host-c () -> str
   (cat
-    "#include <stdio.h>\n#include <stdint.h>\n#include <unistd.h>\n#include \"and_leak.h\"\n"
-    "int main(void) {\n  (void)!write(1, \"AND_LEAK_BEGIN\\n\", 15);\n"
+    "#include <stdio.h>\n#include <stdint.h>\n#include <unistd.h>\n#include <pthread.h>\n#include \"and_leak.h\"\n"
+    "static void *warm_fn(void *p) { return p; }\n"
+    "int main(void) {\n  pthread_t wt; if (pthread_create(&wt, NULL, warm_fn, NULL) == 0) pthread_join(wt, NULL);\n"
+    "  (void)!write(1, \"AND_LEAK_BEGIN\\n\", 15);\n"
     "  if (alien_lib_init() != 0) return 2;\n"
     "  int64_t a = and_par(10), b = and_fold(5), c = and_fut(7), x = and_xfer(2000);\n"
     "  int d = alien_lib_thread_detach();\n  int s = alien_lib_shutdown();\n"
@@ -943,7 +945,7 @@
               (ci (string-find l ", " ui))
               (n (and-dec l (fx+ ci 2) 0)))
          (if (s/ends-with (s/trim-right l) " = 0") (and-unmap live addr (fx+ addr (and-page n)) nil) live)))
-      ((and (fx>= mi 0) (and-has-p l "PROT_READ|PROT_WRITE") (not (and-has-p l "MAP_STACK")))
+      ((and (fx>= mi 0) (and-has-p l "PROT_READ|PROT_WRITE") (and-has-p l "MAP_ANONYMOUS") (not (and-has-p l "MAP_STACK")))
        (let ((n (and-dec l (fx+ mi 11) 0))
              (ri (string-find l " = 0x" mi)))
          (if (fx< ri 0)
