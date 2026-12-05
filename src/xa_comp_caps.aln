@@ -302,10 +302,41 @@
          (xa-fncap-bind-lam-params (cdr rawps) (xa-avl-put (str p) t bnd)))
         (t (xa-fncap-bind-lam-params (cdr rawps) bnd))))))
 
+;; True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
+;; `error` parameter shadowing the builtin `error`.
+(def xa-fncap-stub-params-ok-p (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) nil)
+    (t
+     (let ((p (car ps)))
+       (if (and (pairp p) (xa-proper-list-p p) (equal (xa-list-len p) 2)
+                (symbolp (car p))
+                (not (equal (string-downcase (str (car p))) "error"))
+                (not (equal (string-downcase (str (car p))) "&rest")))
+         (xa-fncap-stub-params-ok-p (cdr ps))
+         nil)))))
+
+;; True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
+;; contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
+;; declared effect annotation stays sound even under `--no-typecheck`.
+(def xa-fncap-pure-err-lam-p (val bnd funs)
+  (and (pairp val) (xa-proper-list-p val) (equal (xa-list-len val) 5)
+       (symbolp (car val)) (equal (string-downcase (str (car val))) "lambda")
+       (xa-fncap-stub-params-ok-p (nth 1 val))
+       (symbolp (nth 2 val)) (equal (str (nth 2 val)) "->")
+       (null (xa-sb-has-p "error" bnd))
+       (null (xa-sb-has-p "error" funs))
+       (let ((body (nth 4 val)))
+         (and (pairp body) (xa-proper-list-p body) (equal (xa-list-len body) 2)
+              (symbolp (car body)) (equal (str (car body)) "error")
+              (stringp (nth 1 body))))))
+
 ;; Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
-;; RHS, trusting it only for a literal lambda whose body the checker itself walks, never for an opaque value.
-(def xa-fncap-let-bnd-peff (b notc)
-  (if (or notc (null (pairp b)) (null (pairp (cdr b))))
+;; RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
+;; `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+(def xa-fncap-let-bnd-peff (b notc bnd funs)
+  (if (or (null (pairp b)) (null (pairp (cdr b))))
     nil
     (let ((rhs (nth 1 b)))
       (if (and (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "__xa_uniq")
@@ -313,7 +344,8 @@
                (pairp (nth 3 rhs)) (equal (car (nth 3 rhs)) 'quote) (pairp (cdr (nth 3 rhs))))
         (let ((pe (xa-fncap-rawt-fn-eff (nth 1 (nth 3 rhs))))
               (val (nth 2 rhs)))
-          (if (and (pairp val) (symbolp (car val)) (equal (string-downcase (str (car val))) "lambda"))
+          (if (and (pairp val) (symbolp (car val)) (equal (string-downcase (str (car val))) "lambda")
+                   (or (null notc) (and (not (eq funs 'no-funs)) (xa-fncap-pure-err-lam-p val bnd funs))))
             pe
             nil))
         nil))))
@@ -325,7 +357,7 @@
     (let ((b (car bnds)))
       (if (and (pairp b) (pairp (cdr b)))
         (let* ((nm (str (xa-mac-bnd-var b)))
-               (pe (xa-fncap-let-bnd-peff b notc)))
+               (pe (xa-fncap-let-bnd-peff b notc bnd 'no-funs)))
           (xa-fncap-bind-let-bnds (cdr bnds) (xa-fncap-put-bnd nm (if (null pe) t pe) bnd) notc))
         (xa-fncap-bind-let-bnds (cdr bnds) bnd notc)))))
 
@@ -338,7 +370,7 @@
         (xa-fncap-push-letstar-eff (cdr bnds) bnd stk notc)
         (let* ((s1 (cons (cons (nth 1 b) bnd) stk))
                (nm (str (xa-mac-bnd-var b)))
-               (pe (xa-fncap-let-bnd-peff b notc)))
+               (pe (xa-fncap-let-bnd-peff b notc bnd 'no-funs)))
           (xa-fncap-push-letstar-eff (cdr bnds) (xa-fncap-put-bnd nm (if (null pe) t pe) bnd) s1 notc))))))
 
 ;; Effect carried by a parameter whose EFFECT-POLYMORPHIC callbacks sit INSIDE a container
@@ -563,8 +595,8 @@
 ;; Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 ;; annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 ;; calling the name later stays an accounted dynamic call), else an opaque `t`.
-(def xa-fncap-let-bnd-val (b rhs bnd effctx)
-  (let ((pe (xa-fncap-let-bnd-peff b (xa-nth-safe 3 effctx))))
+(def xa-fncap-let-bnd-val (b rhs bnd funs effctx)
+  (let ((pe (xa-fncap-let-bnd-peff b (xa-nth-safe 3 effctx) bnd funs)))
     (cond
       ((not (null pe)) pe)
       ((xa-fncap-eff-tracked-ctx-p rhs bnd effctx) 'tracked-val)
@@ -1293,12 +1325,12 @@
 ;; Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 ;; the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 ;; scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-(def xa-fncap-scan-let-bnds (bnds allb body obnd nbnd st stk effctx)
+(def xa-fncap-scan-let-bnds (bnds allb body obnd nbnd funs st stk effctx)
   (if (null (pairp bnds))
     (list nbnd st stk)
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
-        (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd nbnd st stk effctx)
+        (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd nbnd funs st stk effctx)
         (let* ((v0 (car b))
                (rhs (nth 1 b))
                (nm (str (xa-mac-bnd-var b))))
@@ -1313,19 +1345,19 @@
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
-              (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd (xa-avl-put nm 'local-lam nbnd) st2 stk1 effctx))
+              (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd (xa-avl-put nm 'local-lam nbnd) funs st2 stk1 effctx))
             (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd
-              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs obnd effctx) nbnd)
-              st (cons (cons rhs (xa-fncap-noret obnd effctx)) stk) effctx)))))))
+              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs obnd funs effctx) nbnd)
+              funs st (cons (cons rhs (xa-fncap-noret obnd effctx)) stk) effctx)))))))
 
 ;; Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 ;; into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-(def xa-fncap-scan-letstar-bnds (bnds body cbnd st stk effctx)
+(def xa-fncap-scan-letstar-bnds (bnds body cbnd funs st stk effctx)
   (if (null (pairp bnds))
     (list cbnd st stk)
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
-        (xa-fncap-scan-letstar-bnds (cdr bnds) body cbnd st stk effctx)
+        (xa-fncap-scan-letstar-bnds (cdr bnds) body cbnd funs st stk effctx)
         (let* ((v0 (car b))
                (rhs (nth 1 b))
                (nm (str (xa-mac-bnd-var b)))
@@ -1341,10 +1373,10 @@
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
-              (xa-fncap-scan-letstar-bnds tail body (xa-avl-put nm 'local-lam cbnd) st2 stk1 effctx))
+              (xa-fncap-scan-letstar-bnds tail body (xa-avl-put nm 'local-lam cbnd) funs st2 stk1 effctx))
             (xa-fncap-scan-letstar-bnds tail body
-              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs cbnd effctx) cbnd)
-              st (cons (cons rhs (xa-fncap-noret cbnd effctx)) stk) effctx)))))))
+              (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs cbnd funs effctx) cbnd)
+              funs st (cons (cons rhs (xa-fncap-noret cbnd effctx)) stk) effctx)))))))
 
 ;; Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
 (def xa-fncap-values-comps (rawret)
@@ -1432,13 +1464,13 @@
                   (xa-fncap-scan-loop rem funs st effctx)
                   (let* ((bnds (car args))
                          (body (cdr args))
-                         (lr (xa-fncap-scan-let-bnds bnds bnds body bnd bnd st rem effctx)))
+                         (lr (xa-fncap-scan-let-bnds bnds bnds body bnd bnd funs st rem effctx)))
                     (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
                (let*
                 (if (or (null (pairp args)) (null (pairp (cdr args))))
                   (xa-fncap-scan-loop rem funs st effctx)
                   (let* ((body (cdr args))
-                         (lr (xa-fncap-scan-letstar-bnds (car args) body bnd st rem effctx)))
+                         (lr (xa-fncap-scan-letstar-bnds (car args) body bnd funs st rem effctx)))
                     (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
                ((mv-let bind)
                 (if (or (null (pairp args))
