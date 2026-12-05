@@ -365,6 +365,7 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
 | unaligned atomic | forbidden |
 
 - `l.add.ovf` is signed overflow (x86-64 `jo`, AArch64 `adds` + `b.vs`). AArch64 has no multiply overflow flag, so `l.mul.ovf` is `mul` + `smulh` + a compare with `asr #63`. Unsigned carry uses `l.add.c`/`l.sub.c` (AArch64's inverted borrow is the backend's job).
+- The generic `h.mul` fast path multiplies the tagged word by an untagged constant `c` only when its other operand passed a tag check in the same function. An operand trusted by a fact alone (a typed call result, a closed-world `def-` parameter) is untagged first and multiplied by the tagged constant, `(w >> 3) * 8c`: the same product and overflow flag for every fixnum, with the low 3 bits zero whatever `w` holds, so `alien-ir-verify` proves the result a fixnum (R1) without the interprocedural fact.
 - Division has three distinct layers:
   - `h.div` (generic) promotes `-2^60 / -1` (`2^60`, which exceeds a 61-bit fixnum) to BigInt;
   - `h.fx.div` is floored 61-bit fixnum division and wraps at 61 bits (`-2^60 / -1` wraps to `-2^60`);

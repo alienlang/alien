@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 902 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 903 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13895,13 +13895,32 @@ def xa_air_h2l_gen_cmp_info(op):
     else:
         return None
 
+# True when a generic `h.mul` fast path by fixnum constant `c` must untag its variable operand `w-op` first. The
+# tagged word times the untagged `c` is tag-correct only for a proven fixnum, and a fact-trusted operand (`trusted`:
+# no tag check was emitted, as for a typed call result or a closed-world `def-` parameter) carries no proof that
+# alien-ir-verify can see, so its product would be raw (R1) whenever it stays live across a GC call.
+def xa_air_h2l_mul_untag_p(w_op, c, trusted):
+    return (
+        (al_eq(head(w_op), sym("var")) and al_bool((not al_num_eq((c % 8), 0))))
+        if al_truthy(trusted)
+        else None
+    )
+
 # Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
-# path on signed overflow.
-def xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, oblk, sblk, src, st):
-    lr = ([wa_op, wb_op, st] if (not al_truthy(is_mul)) else ([[sym("imm-i"), tail(a_const)], wb_op, st] if (not (a_const is None)) else ([wa_op, [sym("imm-i"), tail(b_const)], st] if (not (b_const is None)) else (
+# path on signed overflow. A constant multiplier against a fact-trusted operand (xa-air-h2l-mul-untag-p) multiplies
+# `(w >> 3)` by the tagged constant `8c` like the variable-multiplier path: the same product and overflow flag for
+# every fixnum `w`, with the low 3 bits zero whatever `w` holds, so the result is a fixnum word by construction.
+def xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, trusted, oblk, sblk, src, st):
+    lr = ([wa_op, wb_op, st] if (not al_truthy(is_mul)) else ((
+        lambda sr:
+            [[sym("imm-i"), (tail(a_const) * 8)], [sym("var"), head(sr)], tail(sr)]
+    )(xa_air_h2l_emit_fresh("i64", "l.sar", [wb_op, [sym("imm-i"), 3]], st)) if ((not (a_const is None)) and al_truthy(xa_air_h2l_mul_untag_p(wb_op, tail(a_const), trusted))) else ([[sym("imm-i"), tail(a_const)], wb_op, st] if (not (a_const is None)) else ((
+        lambda sr:
+            [[sym("var"), head(sr)], [sym("imm-i"), (tail(b_const) * 8)], tail(sr)]
+    )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st)) if ((not (b_const is None)) and al_truthy(xa_air_h2l_mul_untag_p(wa_op, tail(b_const), trusted))) else ([wa_op, [sym("imm-i"), tail(b_const)], st] if (not (b_const is None)) else (
         lambda sr:
             [[sym("var"), head(sr)], wb_op, tail(sr)]
-    )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st)))))
+    )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st)))))))
     lhs = nth(0, lr)
     rhs = nth(1, lr)
     st1 = nth(2, lr)
@@ -13947,7 +13966,7 @@ def xa_air_h2l_emit_gen_arith(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_co
                 )(head(brf))
         )(xa_air_h2l_fresh_blk(tail(brj)))
     )
-    bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, oblk, sblk, src, st2)
+    bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, al_bool((ok_v is None)), oblk, sblk, src, st2)
     rw = head(bdr)
     st5 = tail(bdr)
     st6 = xa_air_h2l_open_blk(oblk, None, None, st5)

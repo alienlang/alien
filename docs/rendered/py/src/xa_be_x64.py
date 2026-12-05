@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 897 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 904 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -21772,24 +21772,25 @@ def xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, i, wl, seen:
             return xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), wl, seen, b1)
         elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
             tgt = nth(2, ins)
-            if al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
-                ti = lbl_pos.get(tgt)
-                if (ti is None):
-                    return None
-                else:
-                    return xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), cons(ti, wl), seen, b1)
+            ti = lbl_pos.get(tgt)
+            if (not (ti is None)):
+                return xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), cons(ti, wl), seen, b1)
+            elif al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
+                return None
+            elif ((al_eq(kind, sym("slot")) or al_eq(kind, sym("groot"))) and
+                (not al_equal(tgt, "rt_sb_stack_err"))):
+                return None
             elif al_truthy(xa_be_x64_sh_exit_ok_p(kind, dst, (13360 if al_equal(tgt, "rt_sb_stack_err") else 65535))):
                 return xa_be_x64_sh_dead_walk(iv, n, lbl_pos, kind, dst, call_arity_m, al_wrap((i + 1)), wl, seen, b1)
             else:
                 return None
         elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
             tgt = nth(1, ins)
-            if al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
-                ti = lbl_pos.get(tgt)
-                if (ti is None):
-                    return None
-                else:
-                    return xa_be_x64_sh_dead_p(iv, n, lbl_pos, kind, dst, call_arity_m, cons(ti, wl), seen, b1)
+            ti = lbl_pos.get(tgt)
+            if (not (ti is None)):
+                return xa_be_x64_sh_dead_p(iv, n, lbl_pos, kind, dst, call_arity_m, cons(ti, wl), seen, b1)
+            elif al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
+                return None
             elif al_truthy(xa_be_x64_sh_exit_ok_p(kind, dst, (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)))):
                 return xa_be_x64_sh_dead_p(iv, n, lbl_pos, kind, dst, call_arity_m, wl, seen, b1)
             else:
@@ -21983,6 +21984,173 @@ def xa_be_x64_sh_lbl_pos(iv, i, n, m: dict[Any, Any]) -> dict[Any, Any]:
             else m
         ))
 
+# Map every label defined in `iv` from index `i` onward (both local labels and non-local intra-function labels such as
+# switch `xjta_*` / `xjtd_*` blocks) so CFG walks never mistake an internal target for an external exit.
+# local
+# !unique: m: !map
+def xa_be_x64_sh_body_lbl_pos(iv, i, n, m: dict[Any, Any]) -> dict[Any, Any]:
+    if (i >= n):
+        return m
+    else:
+        ins = al_vec_ref(iv, i)
+        return xa_be_x64_sh_body_lbl_pos(iv, al_wrap((i + 1)), n, (map_put(m, nth(1, ins), i) if al_num_eq(head(ins), 0) else m))
+
+# True when `iv` from index `i` contains `(140 "e" _)` (`sete`), the idiom that can seed fixnum-flag implications.
+def xa_be_x64_sh_has_sete_p(iv, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy((
+        lambda ins:
+            (al_bool(al_num_eq(head(ins), 140)) and al_equal(nth(1, ins), "e"))
+    )(al_vec_ref(iv, i))):
+        return True
+    else:
+        return xa_be_x64_sh_has_sete_p(iv, al_wrap((i + 1)), n)
+
+# True when any move in `moves` stores a register into a frame slot (`mov [rbp + off], r`): alien-ir-verify carries
+# fixnum provenance ('fx) through every aligned rbp slot, counted GC root or raw area alike, and a reload restores
+# it, so such a store must stay below the fixnum-proving `test r, 7`.
+def xa_be_x64_sh_moves_reg_store_p(moves):
+    if (moves is None):
+        return None
+    elif al_truthy((
+        lambda ins:
+            (al_bool(al_num_eq(head(ins), 3)) and al_bool(al_num_eq(nth(1, ins), 5)))
+    )(head(moves))):
+        return True
+    else:
+        return xa_be_x64_sh_moves_reg_store_p(tail(moves))
+
+# True when any move in `moves` copies or stores a register (`mov-rr` / `mov-mr`): only those can read the witness
+# register an implied `test f, f` guard proves, since a slot load or an immediate never reads a register.
+def xa_be_x64_sh_moves_read_reg_p(moves):
+    if (moves is None):
+        return None
+    elif al_truthy((lambda op: (al_bool(al_num_eq(op, 1)) or al_bool(al_num_eq(op, 3))))(head(head(moves)))):
+        return True
+    else:
+        return xa_be_x64_sh_moves_read_reg_p(tail(moves))
+
+# True when the straight-line code from index `i` back toward the block start definitely writes register `r` (a
+# plain move, load, lea, cmov or ALU write) or calls out before reaching any `(141 f)` that could complete a `sete`
+# idiom for flag `f`: alien-ir-verify kills an implication `(f . w)` on every write of `f` or `w` and on every call,
+# so with `r` = `f`, or `r` = a would-be witness `w`, no implied proof through it reaches the following `test f, f`.
+# A label, a transfer or `(141 f)` ends the scan with nil (an implication may reach the test).
+def xa_be_x64_sh_reg_killed_p(iv, i, r, f):
+    if (i < 0):
+        return None
+    else:
+        ins = al_vec_ref(iv, i)
+        op = head(ins)
+        if (al_num_eq(op, 0) or
+            al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8) or
+            al_num_eq(op, 21) or
+            al_num_eq(op, 60)):
+            return None
+        elif al_num_eq(op, 141):
+            if al_num_eq(nth(1, ins), f):
+                return None
+            else:
+                return xa_be_x64_sh_reg_killed_p(iv, al_wrap((i - 1)), r, f)
+        elif (al_num_eq(op, 9) or al_num_eq(op, 59)):
+            return True
+        elif (al_num_eq(op, 76) and al_num_eq(nth(2, ins), r)):
+            return True
+        elif ((al_num_eq(op, 1) or
+                al_num_eq(op, 2) or
+                al_num_eq(op, 4) or
+                al_num_eq(op, 14) or
+                al_num_eq(op, 11) or
+                al_num_eq(op, 12) or
+                al_num_eq(op, 23) or
+                al_num_eq(op, 24) or
+                al_num_eq(op, 25) or
+                al_num_eq(op, 26) or
+                al_num_eq(op, 27) or
+                al_num_eq(op, 31) or
+                al_num_eq(op, 32) or
+                al_num_eq(op, 33) or
+                al_num_eq(op, 34) or
+                al_num_eq(op, 35) or
+                al_num_eq(op, 36) or
+                al_num_eq(op, 37)) and
+            al_num_eq(nth(1, ins), r)):
+            return True
+        else:
+            return xa_be_x64_sh_reg_killed_p(iv, al_wrap((i - 1)), r, f)
+
+# True when every register a `mov-rr` / `mov-mr` in `moves` reads is killed before the flag test at `fi`
+# (xa-be-x64-sh-reg-killed-p), so none of them can be the witness of an implied proof on flag `f`.
+def xa_be_x64_sh_srcs_killed_p(moves, iv, fi, f):
+    if (moves is None):
+        return True
+    elif al_truthy((
+        lambda ins:
+            (
+                lambda op:
+                    (
+                        (al_bool(al_num_eq(op, 1)) or al_bool(al_num_eq(op, 3))) and
+                        al_bool((not al_truthy(xa_be_x64_sh_reg_killed_p(iv, al_wrap((fi - 1)), (nth(2, ins) if al_num_eq(op, 1) else nth(3, ins)), f))))
+                    )
+            )(head(ins))
+    )(head(moves))):
+        return None
+    else:
+        return xa_be_x64_sh_srcs_killed_p(tail(moves), iv, fi, f)
+
+# True when inserting `moves` before flag setter `iv[fi]` would split a multi-instruction fixnum guard (`or + test 7`,
+# `mov-rm + test 7`, `and 7 + test/cmp 0`), move a register store above a fixnum-proving `test r, 7`, or move a
+# register copy/store above the `test f, f; jne` of a function holding the `sete` idiom when an implied fixnum proof
+# may reach it through a register the move reads: only the `ne` edge carries one (alien-ir-verify
+# xav-impl-guard-edge; `je` is never a hot arm of `test f, f`), and none survives an in-block write of `f` or of the
+# witness (xa-be-x64-sh-reg-killed-p).
+def xa_be_x64_sh_guard_hazard_p(iv, fi, moves, has_sete_p):
+    fs = al_vec_ref(iv, fi)
+    op = head(fs)
+    prev = (al_vec_ref(iv, al_wrap((fi - 1))) if (fi > 0) else None)
+    pop = (-1 if (prev is None) else head(prev))
+    if (al_num_eq(op, 13) and al_equal(nth(2, fs), 7)):
+        return (
+            True
+            if (al_num_eq(pop, 25) and al_num_eq(nth(1, prev), nth(1, fs)))
+            else (
+                True
+                if (al_num_eq(pop, 2) and al_num_eq(nth(1, prev), nth(1, fs)) and al_num_eq(nth(2, prev), 5))
+                else xa_be_x64_sh_moves_reg_store_p(moves)
+            )
+        )
+    elif ((al_num_eq(op, 28) and al_num_eq(nth(1, fs), nth(2, fs))) or
+        (al_num_eq(op, 10) and al_equal(nth(2, fs), 0))):
+        return (
+            True
+            if (al_num_eq(pop, 31) and al_num_eq(nth(1, prev), nth(1, fs)) and al_equal(nth(2, prev), 7))
+            else (
+                (
+                    (
+                        (
+                            (
+                                al_bool((not al_truthy(xa_be_x64_sh_reg_killed_p(iv, al_wrap((fi - 1)), nth(1, fs), nth(1, fs))))) and
+                                al_bool((not al_truthy(xa_be_x64_sh_srcs_killed_p(moves, iv, fi, nth(1, fs)))))
+                            )
+                            if al_truthy(xa_be_x64_sh_moves_read_reg_p(moves))
+                            else None
+                        )
+                        if al_equal(nth(1, al_vec_ref(iv, al_wrap((fi + 1)))), "ne")
+                        else None
+                    )
+                    if al_num_eq(op, 28)
+                    else None
+                )
+                if al_truthy(has_sete_p)
+                else None
+            )
+        )
+    else:
+        return None
+
 # Index of the first local label after the entry label (the end of the straight-line entry prefix), or `n`.
 def xa_be_x64_sh_first_lbl(iv, i, n):
     if (i >= n):
@@ -21994,9 +22162,9 @@ def xa_be_x64_sh_first_lbl(iv, i, n):
         return xa_be_x64_sh_first_lbl(iv, al_wrap((i + 1)), n)
 
 # Collect rewrites `(list flag-idx jcc-idx moves lt)` for every `cmp/test; (5 cc Ls)` past the entry prefix whose
-# stub moves leave the flag setter's inputs intact and are dead on the fall-through path. A candidate touching a
-# location an earlier accepted candidate touches is skipped, so the rewrites stay independent.
-def xa_be_x64_sh_collect(iv, i, n, lbl_pos, call_arity_m, safe_min, gc_lo, touched, acc):
+# stub moves leave the flag setter's inputs intact, preserve fixnum-guard R1 patterns, and are dead on fall-through.
+# A candidate touching a location an earlier accepted candidate touches is skipped, so rewrites stay independent.
+def xa_be_x64_sh_collect(iv, i, n, lbl_pos, call_arity_m, safe_min, gc_lo, has_sete_p, touched, acc):
     if (i >= n):
         return reverse(acc)
     else:
@@ -22012,13 +22180,14 @@ def xa_be_x64_sh_collect(iv, i, n, lbl_pos, call_arity_m, safe_min, gc_lo, touch
                 (not (lbl_pos.get(tail(sb)) is None)) and
                 al_num_eq((fm & xa_be_x64_sh_moves_wmask(head(sb), 0)), 0) and
                 al_truthy(xa_be_x64_sh_moves_safe_p(head(sb), safe_min)) and
+                (not al_truthy(xa_be_x64_sh_guard_hazard_p(iv, al_wrap((i - 1)), head(sb), has_sete_p))) and
                 (not al_truthy(xa_be_x64_sh_any_key_p(ks, touched))) and
                 al_truthy(xa_be_x64_sh_moves_dead_p(head(sb), iv, n, lbl_pos, al_wrap((i + 1)), call_arity_m, gc_lo))):
-                return xa_be_x64_sh_collect(iv, al_wrap((i + 1)), n, lbl_pos, call_arity_m, safe_min, gc_lo, xa_be_x64_sh_put_keys(ks, touched), cons([al_wrap((i - 1)), i, head(sb), tail(sb)], acc))
+                return xa_be_x64_sh_collect(iv, al_wrap((i + 1)), n, lbl_pos, call_arity_m, safe_min, gc_lo, has_sete_p, xa_be_x64_sh_put_keys(ks, touched), cons([al_wrap((i - 1)), i, head(sb), tail(sb)], acc))
             else:
-                return xa_be_x64_sh_collect(iv, al_wrap((i + 1)), n, lbl_pos, call_arity_m, safe_min, gc_lo, touched, acc)
+                return xa_be_x64_sh_collect(iv, al_wrap((i + 1)), n, lbl_pos, call_arity_m, safe_min, gc_lo, has_sete_p, touched, acc)
         else:
-            return xa_be_x64_sh_collect(iv, al_wrap((i + 1)), n, lbl_pos, call_arity_m, safe_min, gc_lo, touched, acc)
+            return xa_be_x64_sh_collect(iv, al_wrap((i + 1)), n, lbl_pos, call_arity_m, safe_min, gc_lo, has_sete_p, touched, acc)
 
 # Rebuild the IR inserting each candidate's moves before its flag setter (`ins-m`) and retargeting its branch (`tgt-m`).
 def xa_be_x64_sh_apply(iv, i, n, ins_m, tgt_m, acc):
@@ -22084,12 +22253,13 @@ def xa_be_x64_stub_hoist_run(ir, call_arity_m, safe_min):
     else:
         iv = xa_air_list_to_vec(ir)
         n = al_len(iv)
-        lbl_pos = xa_be_x64_sh_lbl_pos(iv, 0, n, {})
+        body0 = xa_be_x64_gs_skip_lbls(iv, 0, n)
+        lbl_pos = xa_be_x64_sh_body_lbl_pos(iv, body0, n, {})
         start = xa_be_x64_sh_first_lbl(iv, 1, n)
         cands = (
             None
             if (start >= n)
-            else xa_be_x64_sh_collect(iv, al_wrap((start + 1)), n, lbl_pos, call_arity_m, safe_min, xa_be_x64_sh_gc_lo(iv, n), {}, None)
+            else xa_be_x64_sh_collect(iv, al_wrap((start + 1)), n, lbl_pos, call_arity_m, safe_min, xa_be_x64_sh_gc_lo(iv, n), xa_be_x64_sh_has_sete_p(iv, body0, n), {}, None)
         )
         if (cands is None):
             return ir
@@ -22314,7 +22484,7 @@ def xa_be_x64_steady_prescan(xs, prev, stubs, jccs, flags):
             return xa_be_x64_steady_prescan(tail(xs), ins, stubs, jccs, flags)
 
 # True when `ins` lets the frame address escape: an rbp-based `lea` (base or SIB index), a register copy of rbp other
-# than the teardown `mov rsp, rbp`, or rbp stored to memory.
+# than the teardown `mov rsp, rbp`, or rbp stored to memory or thread context.
 def xa_be_x64_sh_rbp_escape_p(ins):
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, 14):
@@ -22323,8 +22493,10 @@ def xa_be_x64_sh_rbp_escape_p(ins):
         return (al_bool(al_num_eq(nth(2, ins), 5)) or al_bool(al_num_eq(nth(3, ins), 5)))
     elif al_equal(__xar_case_k, 1):
         return (al_bool(al_num_eq(nth(2, ins), 5)) and al_bool((not al_num_eq(nth(1, ins), 4))))
-    elif al_equal(__xar_case_k, 3):
+    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(3, ins), 5))
+    elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79):
+        return al_bool(al_num_eq(nth(2, ins), 5))
     else:
         return None
 
@@ -22383,15 +22555,17 @@ def xa_be_x64_gs_grow_p(ins):
             al_bool(al_num_eq(nth(1, ins), 4)) and
             al_bool((not (numberp(nth(2, ins)) and (nth(2, ins) >= 0))))
         )
+    elif al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73):
+        return al_bool(al_num_eq(nth(3, ins), 4))
     elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(2, ins), 4))
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 177):
         return al_bool(al_num_eq(nth(1, ins), 4))
     else:
         return None
 
 # Worklist walk over instruction indices reachable from the entry without crossing a frame push `(18 5)`: true when
-# none of them grows the stack and every transfer is understood (local labels, external error/tail exits, returns).
+# none of them grows the stack and every transfer is understood (body labels, external error/tail exits, returns).
 # local
 # !unique: seen: !map
 def xa_be_x64_gs_reach_ok_p(iv, n, lbl_pos, wl, seen: dict[Any, Any], budget):
@@ -22423,22 +22597,20 @@ def xa_be_x64_gs_reach_walk(iv, n, lbl_pos, i, wl, seen: dict[Any, Any], budget)
             return None
         elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
             tgt = nth(2, ins)
-            if al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
-                ti = lbl_pos.get(tgt)
-                if (ti is None):
-                    return None
-                else:
-                    return xa_be_x64_gs_reach_walk(iv, n, lbl_pos, al_wrap((i + 1)), cons(ti, wl), seen, b1)
+            ti = lbl_pos.get(tgt)
+            if (not (ti is None)):
+                return xa_be_x64_gs_reach_walk(iv, n, lbl_pos, al_wrap((i + 1)), cons(ti, wl), seen, b1)
+            elif al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
+                return None
             else:
                 return xa_be_x64_gs_reach_walk(iv, n, lbl_pos, al_wrap((i + 1)), wl, seen, b1)
         elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
             tgt = nth(1, ins)
-            if al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
-                ti = lbl_pos.get(tgt)
-                if (ti is None):
-                    return None
-                else:
-                    return xa_be_x64_gs_reach_ok_p(iv, n, lbl_pos, cons(ti, wl), seen, b1)
+            ti = lbl_pos.get(tgt)
+            if (not (ti is None)):
+                return xa_be_x64_gs_reach_ok_p(iv, n, lbl_pos, cons(ti, wl), seen, b1)
+            elif al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
+                return None
             else:
                 return xa_be_x64_gs_reach_ok_p(iv, n, lbl_pos, wl, seen, b1)
         elif (al_num_eq(op, 21) or (al_num_eq(op, 75) and al_truthy(xa_be_x64_sh_pause_exit_p(iv, i)))):
@@ -22495,12 +22667,11 @@ def xa_be_x64_gs_flags_walk(iv, n, lbl_pos, i, wl, seen: dict[Any, Any], budget)
             return None
         elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
             tgt = nth(1, ins)
-            if al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
-                ti = lbl_pos.get(tgt)
-                if (ti is None):
-                    return None
-                else:
-                    return xa_be_x64_gs_flags_dead_p(iv, n, lbl_pos, cons(ti, wl), seen, b1)
+            ti = lbl_pos.get(tgt)
+            if (not (ti is None)):
+                return xa_be_x64_gs_flags_dead_p(iv, n, lbl_pos, cons(ti, wl), seen, b1)
+            elif al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
+                return None
             else:
                 return xa_be_x64_gs_flags_dead_p(iv, n, lbl_pos, wl, seen, b1)
         elif (al_num_eq(op, 21) or (al_num_eq(op, 75) and al_truthy(xa_be_x64_sh_pause_exit_p(iv, i)))):
@@ -22720,7 +22891,7 @@ def xa_be_x64_guard_sink_cfg(ir):
             if ((not pairp(ps)) or (xa_list_len(ps) > 64)):
                 return ir
             else:
-                lbl_pos = xa_be_x64_sh_lbl_pos(iv, 0, n, {})
+                lbl_pos = xa_be_x64_sh_body_lbl_pos(iv, al_wrap((g0 + 3)), n, {})
                 if (al_truthy(xa_be_x64_gs_reach_ok_p(iv, n, lbl_pos, [al_wrap((g0 + 3))], {}, 4096)) and
                     al_truthy(xa_be_x64_gs_clobber_ok_p(ps, iv, n, lbl_pos))):
                     return xa_be_x64_gs_rebuild(iv, 0, n, g0, None)
@@ -25143,7 +25314,23 @@ def xa_be_x64_steady_selftest(cmod0):
     grow_ok = (
         (
             (
-                al_bool((not al_truthy(xa_be_x64_gs_grow_p([11, 4, 8]))))
+                (
+                    (
+                        (
+                            (
+                                al_bool((not al_truthy(xa_be_x64_gs_grow_p([11, 4, 8]))))
+                                if al_truthy(xa_be_x64_sh_rbp_escape_p([71, 70056, 5]))
+                                else None
+                            )
+                            if al_truthy(xa_be_x64_gs_grow_p([177, 4]))
+                            else None
+                        )
+                        if al_truthy(xa_be_x64_gs_grow_p([73, 5, -16, 4]))
+                        else None
+                    )
+                    if al_truthy(xa_be_x64_gs_grow_p([72, 5, -16, 4]))
+                    else None
+                )
                 if al_truthy(xa_be_x64_gs_grow_p([14, 4, 4, -64]))
                 else None
             )
@@ -25151,6 +25338,411 @@ def xa_be_x64_steady_selftest(cmod0):
             else None
         )
         if al_truthy(xa_be_x64_gs_grow_p([11, 4, -8]))
+        else None
+    )
+    nl_slot_in = [
+        [0, "xfn_nl_slot"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 48],
+        [3, 5, -40, 7],
+        [0, ".L1"],
+        [10, 6, 0],
+        [5, "ne", ".Ls"],
+        [10, 2, 10],
+        [5, "ae", "xjtd_0"],
+        [3, 5, -40, 1],
+        [15, 11, "xjtbl_0"],
+        [44, 11, 11, 2],
+        [60, 11],
+        [0, ".Ls"],
+        [3, 5, -40, 8],
+        [7, ".Lt"],
+        [0, "xjtd_0"],
+        [2, 0, 5, -40],
+        [1, 4, 5],
+        [19, 5],
+        [21],
+        [0, ".Lt"],
+        [2, 0, 5, -40],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    nl_slot_ok = al_equal(xa_be_x64_stub_hoist(nl_slot_in, None, None, -1000000000), nl_slot_in)
+    nl_r11_in = [
+        [0, "xfn_nl_r11"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 16],
+        [0, ".L1"],
+        [10, 6, 0],
+        [5, "ne", ".Ls"],
+        [7, "xjtd_0"],
+        [0, ".Ls"],
+        [4, 11, 999],
+        [7, ".Lt"],
+        [0, "xjtd_0"],
+        [1, 0, 11],
+        [1, 4, 5],
+        [19, 5],
+        [21],
+        [0, ".Lt"],
+        [1, 0, 11],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    nl_r11_ok = al_equal(xa_be_x64_stub_hoist(nl_r11_in, None, None, -1000000000), nl_r11_in)
+    nl_gs_call_in = [
+        [0, "xfn_nl_gsc"],
+        [70, 11, 504],
+        [22, 4, 11],
+        [5, "be", "rt_sb_stack_err"],
+        [10, 2, 10],
+        [5, "ae", "xjtd_0"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 16],
+        [9, "rt_b_cons"],
+        [1, 4, 5],
+        [19, 5],
+        [21],
+        [0, "xjtd_0"],
+        [9, "rt_b_cons"],
+        [21]
+    ]
+    nl_gs_call_ok = al_equal(xa_be_x64_guard_sink(nl_gs_call_in, cmod0), nl_gs_call_in)
+    nl_gs_fl_in = [
+        [0, "xfn_nl_gsf"],
+        [70, 11, 504],
+        [22, 4, 11],
+        [5, "be", "rt_sb_stack_err"],
+        [10, 7, 0],
+        [5, "e", ".Lret"],
+        [10, 6, 5],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [7, "xjtd_0"],
+        [0, "xjtd_0"],
+        [76, "g", 0, 7],
+        [1, 4, 5],
+        [19, 5],
+        [21],
+        [0, ".Lret"],
+        [4, 0, 0],
+        [21]
+    ]
+    nl_gs_fl_ok = al_equal(xa_be_x64_guard_sink(nl_gs_fl_in, cmod0), nl_gs_fl_in)
+    fx_groot_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [4, 11, 3],
+            [37, 0, 11],
+            [13, 0, 7],
+            [5, "e", ".Ls"],
+            [142, 5, -24, 7],
+            [9, "rt_b_cons"],
+            [7, ".Lt"],
+            [0, ".Ls"],
+            [3, 5, -24, 0],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [9, "rt_b_cons"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_or_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [25, 0, 6],
+            [13, 0, 7],
+            [5, "e", ".Ls"],
+            [4, 8, 7],
+            [9, "rt_b_cons"],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [4, 8, 16],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [3, 5, -24, 6],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_and_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [31, 0, 7],
+            [28, 0, 0],
+            [5, "ne", ".Ls"],
+            [4, 8, 7],
+            [9, "rt_b_cons"],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [4, 8, 16],
+            [7, ".Lend"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_rld_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [3, 5, -56, 7],
+            [2, 1, 5, -56],
+            [13, 1, 7],
+            [5, "e", ".Ls"],
+            [4, 8, 7],
+            [9, "rt_b_cons"],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [4, 8, 16],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [2, 0, 5, -56],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_impl_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [1, 1, 0],
+            [31, 1, 7],
+            [140, "e", 2],
+            [141, 2],
+            [28, 2, 2],
+            [5, "ne", ".Ls"],
+            [4, 3, 7],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [1, 3, 0],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_impl2_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 6, 7],
+            [4, 11, 3],
+            [37, 6, 11],
+            [1, 1, 6],
+            [31, 1, 7],
+            [140, "e", 2],
+            [141, 2],
+            [7, ".L2"],
+            [0, ".L2"],
+            [28, 2, 2],
+            [5, "ne", ".Ls"],
+            [4, 8, 7],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [1, 8, 6],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [3, 5, -24, 8],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_rawslot_in = [
+        [0, "xfn_p"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 4],
+        [20, 7],
+        [20, 7],
+        [20, 7],
+        [20, 7],
+        [12, 4, 16],
+        [0, ".L1"],
+        [1, 0, 7],
+        [4, 11, 3],
+        [37, 0, 11],
+        [13, 0, 7],
+        [5, "e", ".Ls"],
+        [3, 5, -56, 6],
+        [9, "rt_b_cons"],
+        [7, ".Lend"],
+        [0, ".Ls"],
+        [3, 5, -56, 0],
+        [7, ".Lt"],
+        [0, ".Lt"],
+        [4, 2, 8],
+        [2, 1, 5, -56],
+        [3, 5, -40, 1],
+        [9, "rt_b_cons"],
+        [0, ".Lend"],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    fx_guard_ok = (
+        al_equal(xa_be_x64_stub_hoist(fx_groot_in, None, None, -1000000000), fx_groot_in) and
+        (
+            al_equal(xa_be_x64_stub_hoist(fx_or_in, None, None, -1000000000), fx_or_in) and
+            (
+                al_equal(xa_be_x64_stub_hoist(fx_and_in, None, None, -1000000000), fx_and_in) and
+                (
+                    al_equal(xa_be_x64_stub_hoist(fx_rld_in, None, None, -1000000000), fx_rld_in) and
+                    (
+                        al_equal(xa_be_x64_stub_hoist(fx_impl_in, None, None, -1000000000), fx_impl_in) and
+                        (
+                            al_equal(xa_be_x64_stub_hoist(fx_impl2_in, None, None, -1000000000), fx_impl2_in) and
+                            al_equal(xa_be_x64_stub_hoist(fx_rawslot_in, None, None, -1000000000), fx_rawslot_in)
+                        )
+                    )
+                )
+            )
+        )
+    )
+    fx_sete_g_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [1, 1, 0],
+            [31, 1, 7],
+            [140, "e", 2],
+            [141, 2],
+            [28, 2, 2],
+            [5, "g", ".Ls"],
+            [4, 3, 7],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [1, 3, 0],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_sete_ld_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [1, 1, 0],
+            [31, 1, 7],
+            [140, "e", 2],
+            [141, 2],
+            [28, 2, 2],
+            [5, "ne", ".Ls"],
+            [4, 3, 7],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [2, 3, 5, -24],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_sete_cmov_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [1, 1, 0],
+            [31, 1, 7],
+            [140, "e", 2],
+            [141, 2],
+            [7, ".L2"],
+            [0, ".L2"],
+            [76, "ne", 2, 6],
+            [28, 2, 2],
+            [5, "ne", ".Ls"],
+            [4, 3, 7],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [1, 3, 0],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_sete_wk_in = xa_append_fast(
+        gc_pro,
+        [
+            [0, ".L1"],
+            [1, 0, 7],
+            [1, 1, 0],
+            [31, 1, 7],
+            [140, "e", 2],
+            [141, 2],
+            [7, ".L2"],
+            [0, ".L2"],
+            [2, 0, 5, -24],
+            [28, 2, 2],
+            [5, "ne", ".Ls"],
+            [4, 3, 7],
+            [7, ".Lend"],
+            [0, ".Ls"],
+            [1, 3, 0],
+            [7, ".Lt"],
+            [0, ".Lt"],
+            [9, "rt_b_cons"],
+            [0, ".Lend"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    )
+    fx_sete_ok = (
+        (
+            (
+                xa_be_x64_ir_has_exact_op_p(xa_be_x64_stub_hoist(fx_sete_wk_in, None, None, -1000000000), [5, "ne", ".Lt"])
+                if al_truthy(xa_be_x64_ir_has_exact_op_p(xa_be_x64_stub_hoist(fx_sete_cmov_in, None, None, -1000000000), [5, "ne", ".Lt"]))
+                else None
+            )
+            if al_truthy(xa_be_x64_ir_has_exact_op_p(xa_be_x64_stub_hoist(fx_sete_ld_in, None, None, -1000000000), [5, "ne", ".Lt"]))
+            else None
+        )
+        if al_truthy(xa_be_x64_ir_has_exact_op_p(xa_be_x64_stub_hoist(fx_sete_g_in, None, None, -1000000000), [5, "g", ".Lt"]))
         else None
     )
     xt_in = [[0, "xfn_xt"], [28, 7, 7], [5, "e", ".Ltail"], [4, 0, 7], [21], [0, ".Ltail"], [7, "rt_b_map_get"]]
@@ -25206,6 +25798,18 @@ def xa_be_x64_steady_selftest(cmod0):
         return sym("slot-touch-sib-rbp")
     elif (not al_truthy(grow_ok)):
         return sym("guard-sink-rsp-write")
+    elif (not al_truthy(nl_slot_ok)):
+        return sym("stub-hoist-nonlocal-slot")
+    elif (not al_truthy(nl_r11_ok)):
+        return sym("stub-hoist-nonlocal-r11")
+    elif (not al_truthy(nl_gs_call_ok)):
+        return sym("guard-sink-nonlocal-call")
+    elif (not al_truthy(nl_gs_fl_ok)):
+        return sym("guard-sink-nonlocal-flags")
+    elif (not al_truthy(fx_guard_ok)):
+        return sym("stub-hoist-fx-guard-r1")
+    elif (not al_truthy(fx_sete_ok)):
+        return sym("stub-hoist-sete-narrow")
     elif (not al_truthy(xt_ok)):
         return sym("fix-ext-jcc-stripped-frame")
     else:
