@@ -6136,9 +6136,9 @@ pub fn xa_fe_scan_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flag
         let f2 = xa_fe_flag_set(f1, 1, (if ((f1 & 1) == 0) { xa_nvl_has_vec(args) } else { None }));
         xa_fe_scan_loop(rem, f2)
     } else if (al_truthy(&(istop)) && (hn == "trait")) {
-        let _dok = xa_chk_decl_loop(xa_chk_push_list(args, None));
         let f1 = xa_fe_flag_set(flags, 4, true);
-        xa_fe_scan_loop(rem, f1)
+        let f2 = xa_fe_flag_set(f1, 1, (if ((f1 & 1) == 0) { xa_nvl_has_vec(args) } else { None }));
+        xa_fe_scan_loop(xa_chk_trait_args(args, rem), f2)
     } else if (al_truthy(&(istop)) && (hn == "impl")) {
         if pairp(args) {
             let _dok = xa_chk_decl_loop(vec![head(args)]);
