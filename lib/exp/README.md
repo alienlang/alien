@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (18 top-level modules: 12 data, protocol, confinement, testing, text and codec modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (19 top-level modules: 13 data, protocol, confinement, testing, text, codec and cryptography modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -138,6 +138,25 @@ Zero-dependency RFC 1951 DEFLATE, RFC 1950 zlib and RFC 1952 gzip codec:
 - **gzip framing**: magic `1f 8b`, CM = 8, reserved FLG bits clear, FEXTRA/FNAME/FCOMMENT skipped, FHCRC verified, CRC-32 and ISIZE checked per member. Concatenated members are decoded and joined (RFC 1952 section 2.2) under one shared cap; empty input, trailing garbage and zero padding are rejected.
 - **Encoders**: `deflate-compress`, `zlib-compress` and `gzip-compress` (level 6), plus `-level` variants (0 stores, 1..3 greedy, 4..9 lazy matching with zlib's good/lazy/nice/chain table; a negative level means 6, above 9 means 9). A hash-chain LZ77 matcher over the 32 KiB window feeds blocks that are emitted as the smallest of stored, fixed and dynamic Huffman (length-limited codes, run-length coded headers); ratios are on par with zlib at the same level (Alien source 3.7x, JSON 3.7x, English prose 2.8x, repetitive data over 900x). `gzip-compress-opts` adds FNAME, FCOMMENT, FEXTRA, MTIME and FHCRC (`GzipOpts`). Inputs up to 64 MiB minus 6 KiB always fit the output string.
 - **Tests**: `./tests/run_exp_pkg_test.aln deflate` runs `tests/exp_deflate_test.aln` (-O1, -O2, GC64K and AArch64), the ratio checks on real files and the bomb timing check `tests/exp_deflate_bomb_time.aln`.
+
+### `exp.crypto` (`lib/exp/crypto.aln`)
+Pure, zero-dependency RFC-verified cryptography suite (imports only `result`):
+- **Capabilities**: Pure, `--caps none --strict-types` compatible. Every fallible operation returns `(res/Result str str)` instead of raising.
+- **Constant-Time & Codecs (RFC 4648)**:
+  - `ct-eq`: constant-time equality over equal-length byte strings without short-circuiting on mismatch.
+  - `hex-encode`, `hex-decode`: lowercase encoding and strict even-length decoding (rejecting whitespace and non-hex characters).
+  - `base64-encode`, `base64-decode`, `base64url-encode`, `base64url-decode`, `base64url-nopad-encode`, `base64url-nopad-decode`: strict alphabet enforcement (`+/` vs `-_`), canonical `=` padding validation, and zero trailing-bit checks.
+- **Hashes, MAC & KDFs (FIPS 180-4, RFC 2104 / 4231 / 5869 / 2898 / 6070)**:
+  - `sha256`, `sha256-hex`, `sha512`, `sha512-hex`: streaming zero-copy block hashing; SHA-512 uses exact split 32+32-bit unsigned 64-bit arithmetic with zero 61-bit fixnum truncation.
+  - `hmac-sha256`, `hmac-sha256-hex`, `hmac-sha512`, `hmac-sha512-hex`: handles keys shorter and longer than block size (64 / 128 bytes).
+  - `hkdf-extract`, `hkdf-expand`, `hkdf-sha256`: RFC 5869 Extract/Expand over SHA-256; `hkdf-expand` and `hkdf-sha256` take `(prk info length)` and `(salt ikm info length)`, rejecting `length < 0` or `length > 255 * 32` with `(res/Err ...)`.
+  - `pbkdf2-hmac-sha256`: RFC 2898 / RFC 6070 key derivation over `(password salt iterations dklen)` with precomputed HMAC midstates, rejecting `iterations <= 0` or `dklen <= 0`.
+- **AEAD (RFC 8439)**:
+  - `chacha20-block`, `chacha20-xor`, `poly1305-mac`, `chacha20-poly1305-seal`, `chacha20-poly1305-open`: validates 32-byte keys, 12-byte nonces, and 32-bit block counter bounds; `chacha20-poly1305-open` verifies the 16-byte tag in constant time before decrypting and rejects any 1-bit flip in AAD, ciphertext, or tag.
+- **Public-Key (RFC 7748 / RFC 8032)**:
+  - `x25519`, `x25519-base`: Curve25519 Montgomery ladder in 15-limb radix-2^17 `GF(2^255 - 19)` arithmetic with exact scalar clamping, bit-255 masking of `u`, non-canonical `u` reduction, and constant-time rejection of all-zero low-order shared secrets via `(res/Err "crypto: low-order point")`.
+  - `ed25519-public-key`, `ed25519-sign`, `ed25519-verify`: deterministic Ed25519 signing with masked fixed-window base-point multiplication, and strict verification enforcing canonical `S < L`, canonical `R`/`A` decoding, and small-order point rejection.
+- **Tests**: `tests/exp_crypto_test.aln` runs all official FIPS 180-4, RFC 4231, RFC 5869, RFC 6070, RFC 8439, RFC 7748 (including the 1,000-iteration test and low-order points), and RFC 8032 (vectors 1..5 plus malleability and torsion checks) in `./tests/run_exp_pkg_test.aln crypto` across `-O1`, `-O2`, GC64K, and AArch64 `-O2` (`qemu-aarch64`).
 
 ## Scripting Extensions (`SCRIPTING.md`)
 
