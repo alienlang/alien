@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1144 fns, 0 structs | 79 effectful]
+// [Alien pure view (go) | 1145 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -896,6 +896,12 @@ func xalBuiltinArityProblem(hd any, args any) any {
 			return xalArityErrorText(alStr(hd), rng, n)
 		}
 	}
+}
+
+// Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+// local
+func xalUnmodeledBytesP(op AlSym) bool {
+	return (alEq(op, alSym("bytes-find-non-ascii")) || alEq(op, alSym("u8-vec-copy-str")))
 }
 
 // Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
@@ -1859,6 +1865,8 @@ func xalCheckExprPureLoop(stk any, ctx any, allowed any, effects any, vmap any, 
 				}
 			} else if ((!(effects == nil)) && alHas(effects, hd)) {
 				return alCons(nil, alCat("purity violation in ", ctx, ": pure code cannot call effectful function ", alStr(hd), " (", alGet(effects, hd), ")"))
+			} else if (alTruthy(xalUnmodeledBytesP(hd)) && (!(alHas(bnd, hd)))) {
+				return alCons(nil, alCat("No Lean model for native byte primitive ", alStr(hd), " in ", ctx))
 			} else if (alEq(hd, alSym("ffi-callback")) && (!(alHas(bnd, hd)))) {
 				return alCons(nil, alCat("purity violation in ", ctx, ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi"))
 			} else if (alTruthy(xalProperListP(alTail(expr))) &&
@@ -5098,7 +5106,9 @@ func xalModeledNameConflict(names any) any {
 		return nil
 	} else {
 		name := alHead(names)
-		if (alTruthy(xalPureBuiltinP(name)) || alTruthy(xalPureSpecialP(name))) {
+		if (alTruthy(xalPureBuiltinP(name)) ||
+			alTruthy(xalPureSpecialP(name)) ||
+			alTruthy(xalUnmodeledBytesP(name))) {
 			return name
 		} else {
 			return xalModeledNameConflict(alTail(names))

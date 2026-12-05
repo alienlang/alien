@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1216 fns, 0 structs | 148 effectful]
+# [Alien pure view (python) | 1218 fns, 0 structs | 148 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -18427,6 +18427,16 @@ def xae_b_bytes_find_byte(args, genv):
     else:
         return xae_raise("Index out of bounds")
 
+# Mirror the runtime's checked start offset and end-of-string sentinel.
+def xae_b_bytes_find_non_ascii(args, genv):
+    xae_arity2(args, "bytes-find-non-ascii")
+    s = xae_expect_str(head(args), "bytes-find-non-ascii")
+    i = xae_expect_cidx(head(tail(args)), "bytes-find-non-ascii")
+    if ((i < 0) or (i > al_len(s))):
+        return xae_raise("Index out of bounds")
+    else:
+        return bytes_find_non_ascii(s, i)
+
 # Dispatch bounded scans after checking offsets with native fixnum semantics.
 def xae_b_bounded_scan(args, name, mode):
     if al_eq(mode, sym("find")):
@@ -18824,6 +18834,17 @@ xae_def_b_ref(xae_b_u8_vec_ref, "u8-vec-ref", u8vec, cidx, u8_vec_len, u8_vec_re
 
 xae_def_b_set(xae_b_u8_vec_set, "u8-vec-set", u8vec, u8, u8_vec_len, u8_vec_set)
 
+# Copy string bytes with the same bounds and persistent semantics as compiled code.
+def xae_b_u8_vec_copy_str(args, genv):
+    xae_arity3(args, "u8-vec-copy-str")
+    v = xae_expect_u8vec(head(args), "u8-vec-copy-str")
+    s = xae_expect_str(nth(2, args), "u8-vec-copy-str")
+    i = xae_expect_cidx(head(tail(args)), "u8-vec-copy-str")
+    if ((i < 0) or (i > (al_len(v) - al_len(s)))):
+        return xae_raise("Index out of bounds")
+    else:
+        return u8_vec_copy_str(v, i, s)
+
 # Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 def xae_b_u8_vec_find(args, genv):
     xae_arity3(args, "u8-vec-find")
@@ -19187,6 +19208,8 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
         return xae_b_bytes_scan_atom(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-find-byte")):
         return xae_b_bytes_find_byte(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-find-non-ascii")):
+        return xae_b_bytes_find_non_ascii(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-find-byte-in")):
         return xae_b_bounded_scan(arg_vals, "bytes-find-byte-in", sym("find"))
     elif al_equal(__xar_case_k, sym("bytes-find-json-special")):
@@ -19319,6 +19342,8 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
         return xae_b_u8_vec_ref(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-set")):
         return xae_b_u8_vec_set(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u8-vec-copy-str")):
+        return xae_b_u8_vec_copy_str(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-find")):
         return xae_b_u8_vec_find(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-sum")):
@@ -19886,6 +19911,7 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("bytes-skip-ws"),
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
+        sym("bytes-find-non-ascii"),
         sym("bytes-i64-at"),
         sym("bytes-find-byte-in"),
         sym("bytes-find-json-special"),
@@ -19952,6 +19978,7 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("u8-vec-len"),
         sym("u8-vec-ref"),
         sym("u8-vec-set"),
+        sym("u8-vec-copy-str"),
         sym("u8-vec-find"),
         sym("u8-vec-sum"),
         sym("f64"),
