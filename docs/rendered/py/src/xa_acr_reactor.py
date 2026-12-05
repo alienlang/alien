@@ -12280,7 +12280,16 @@ def xa_acr_reactor_tcp_routines():
                                         [
                                             sym("if"),
                                             [sym("=="), sym("rc"), 0],
-                                            [sym("progn"), [sym("set!"), sym("eof"), 1], [sym("continue")]]
+                                            [
+                                                sym("if"),
+                                                [
+                                                    sym("or"),
+                                                    [sym("=="), [sym("call"), "rt_acr_tcp_fd_live_p", sym("sh")], 0],
+                                                    [sym("=="), [sym("call"), "rt_acr_tcp_fd_live_p", sym("th")], 0]
+                                                ],
+                                                [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]],
+                                                [sym("progn"), [sym("set!"), sym("eof"), 1], [sym("continue")]]
+                                            ]
                                         ],
                                         [sym("if"), [sym("<"), sym("rc"), 0], [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]],
                                         [sym("set!"), sym("inpipe"), sym("rc")]
