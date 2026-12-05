@@ -2337,6 +2337,8 @@ func xaAirRtAppleSysPalName(sname any) any {
 		return "rt_pal_munmap"
 	} else if alEqual(sname, "mprotect") {
 		return "rt_pal_mprotect"
+	} else if alEqual(sname, "madvise") {
+		return "rt_pal_madvise"
 	} else if alEqual(sname, "close") {
 		return "rt_pal_close"
 	} else if alEqual(sname, "read") {

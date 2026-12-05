@@ -2704,7 +2704,7 @@ function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
   }
 }
 
-/** Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1. */
+/** Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1. */
 /** @caps (!io !fs !exec !actors !try) */
 function xrtRunExamplesWork(st, cfg, work, jobs) {
   const repo = cfg.get("repo");
@@ -2715,6 +2715,16 @@ function xrtRunExamplesWork(st, cfg, work, jobs) {
   const exJobs = [
     xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null),
     xrtCmdJob("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], envS, wd, null),
+    xrtCmdJob("example: traits_demo.aln", "", [
+      "build/alien",
+      "--strict-types",
+      "--caps",
+      "none",
+      "--file",
+      "examples/traits_demo.aln",
+      "--run",
+      "main"
+    ], envS, wd, null),
     xrtCmdJob("example: multicore_actors.aln", "", ["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], envS, wd, null),
     xrtMkJob(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, needCd, scriptPath, work]),
     xrtMkJob(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, needCd, scriptPath, work])

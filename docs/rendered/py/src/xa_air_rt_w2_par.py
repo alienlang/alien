@@ -11599,6 +11599,11 @@ def xa_air_rt_w2p_pool_routines():
                         ],
                         [sym("if"), [sym("or"), [sym("<="), sym("ns"), 0], [sym("u>"), sym("ns"), -4096]], [sym("ret"), 0]],
                         [
+                            sym("if"),
+                            [sym("=="), sym("mfl"), 16418],
+                            [sym("call-void"), "rt_w1s_thp_hint", sym("ns"), sym("ssz"), 0]
+                        ],
+                        [
                             sym("let"),
                             [[sym("os"), sym("i64"), 0], [sym("oe"), sym("i64"), 0]],
                             [
@@ -13672,6 +13677,11 @@ def xa_air_rt_w2p_pool_routines():
                                             ],
                                             [sym("call-void"), "rt_w2p_pool_init_abort", 0, sym("plk")]
                                         ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("=="), sym("mfl"), 16418],
+                                        [sym("call-void"), "rt_w1s_thp_hint", sym("ns"), sym("wsz"), 0]
                                     ],
                                     [
                                         sym("let"),
