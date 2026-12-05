@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 270 fns, 24 structs | 46 effectful]
+// [Alien pure view (go) | 292 fns, 25 structs | 46 effectful]
 // effects: spawn=5
 package acr_quic
 
@@ -149,7 +149,7 @@ func alUnquote(x any) any { return x }
 
 // module acr_quic
 
-// export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
+// export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
 
 // import acr_net
 
@@ -1628,6 +1628,27 @@ type CkNode struct {
 
 func (CkNode) isChunkTree() {}
 
+// In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
+// their height, packet count and latest send time (SnTip is the empty tree).
+type SentTree interface {
+	isSentTree()
+}
+
+type SnTip struct{}
+
+func (SnTip) isSentTree() {}
+
+type SnNode struct {
+	L SentTree
+	P QSent
+	R SentTree
+	H int64
+	N int64
+	Tmax int64
+}
+
+func (SnNode) isSentTree() {}
+
 // One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
 // stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
 type QSpace struct {
@@ -1637,7 +1658,7 @@ type QSpace struct {
 	RxFloor int64
 	AckPending bool
 	LargestAcked int64
-	Sent map[int64]QSent
+	Sent SentTree
 	Pending []QFrame
 	CryptoTx int64
 	CryptoRx ChunkTree
@@ -1647,7 +1668,7 @@ type QSpace struct {
 	Rx QKeys
 }
 
-func makeQspace(nextPn int64, largestRx int64, rxRanges []struct{ Head int64; Tail int64 }, rxFloor int64, ackPending bool, largestAcked int64, sent map[int64]QSent, pending []QFrame, cryptoTx int64, cryptoRx ChunkTree, cryptoRxOff int64, cryptoBuf string, tx QKeys, rx QKeys) QSpace {
+func makeQspace(nextPn int64, largestRx int64, rxRanges []struct{ Head int64; Tail int64 }, rxFloor int64, ackPending bool, largestAcked int64, sent SentTree, pending []QFrame, cryptoTx int64, cryptoRx ChunkTree, cryptoRxOff int64, cryptoBuf string, tx QKeys, rx QKeys) QSpace {
 	return QSpace{NextPn: nextPn, LargestRx: largestRx, RxRanges: rxRanges, RxFloor: rxFloor, AckPending: ackPending, LargestAcked: largestAcked, Sent: sent, Pending: pending, CryptoTx: cryptoTx, CryptoRx: cryptoRx, CryptoRxOff: cryptoRxOff, CryptoBuf: cryptoBuf, Tx: tx, Rx: rx}
 }
 
@@ -1819,7 +1840,7 @@ func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid s
 // Fresh packet number space with the given keys.
 // local
 func newSpace(tx QKeys, rx QKeys) QSpace {
-	return makeQspace(0, -1, nil, 0, nil, -1, map[any]any{}, nil, 0, CkTip{}, 0, "", tx, rx)
+	return makeQspace(0, -1, nil, 0, nil, -1, SnTip{}, nil, 0, CkTip{}, 0, "", tx, rx)
 }
 
 // Fresh stream with the given send and receive limits.
@@ -2019,11 +2040,11 @@ func installKeys(c QConn, i int64, tx QKeys, rx QKeys) QConn {
 
 // Sum the in-flight bytes of sent packets.
 // local
-func sentBytes(ks []int64, sent map[int64]QSent, acc int64) int64 {
-	if (ks == nil) {
+func sentBytes(ps []QSent, acc int64) int64 {
+	if (ps == nil) {
 		return acc
 	} else {
-		return sentBytes(alTail(ks), sent, alWrap((acc + qsentSize(alGet(sent, alHead(ks))))))
+		return sentBytes(alTail(ps), alWrap((acc + qsentSize(alHead(ps)))))
 	}
 }
 
@@ -2033,14 +2054,14 @@ func discardSpace(c QConn, i int64) QConn {
 	sp := cspace(c, i)
 	sent := qspaceSent(sp)
 	cc := qconnCc(c)
-	freed := sentBytes(mapKeys(sent), sent, 0)
+	freed := sentBytes(snAll(sent, nil), 0)
 	return qconnWithCc(
 		cset(
 			c,
 			i,
 			qspaceWithAckPending(
 				qspaceWithPending(
-					qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), map[any]any{}),
+					qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), SnTip{}),
 					nil,
 				),
 				nil,
@@ -2923,6 +2944,259 @@ func onCrypto(c QConn, i int64, off int64, d string) QConn {
 	}
 }
 
+// Height of a sent-packet tree (0 when empty).
+// local
+func snHeight(st SentTree) int64 {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		h := __xar_v.H
+		_ = h
+		return h
+	}
+	return 0
+}
+
+// Number of in-flight packets in a sent-packet tree, cached in every node.
+// local
+func snCount(st SentTree) int64 {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		n := __xar_v.N
+		_ = n
+		return n
+	}
+	return 0
+}
+
+// Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
+// local
+func snTmax(st SentTree) int64 {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		tm := __xar_v.Tmax
+		_ = tm
+		return tm
+	}
+	return -1
+}
+
+// Node over two subtrees with its cached height, packet count and latest send time.
+// local
+func snNode(l SentTree, p QSent, r SentTree) SentTree {
+	return SnNode{L: l, P: p, R: r, H: alWrap((1 + imax(snHeight(l), snHeight(r)))), N: alWrap((1 + alWrap((snCount(l) + snCount(r))))), Tmax: imax(qsentTime(p), imax(snTmax(l), snTmax(r)))}
+}
+
+// Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+// local
+func snBalance(l SentTree, p QSent, r SentTree) SentTree {
+	hl := snHeight(l)
+	hr := snHeight(r)
+	if (hl > alWrap((hr + 1))) {
+		__xar_m := l
+		if __xar_v, ok := __xar_m.(SnNode); ok {
+			ll := __xar_v.L
+			_ = ll
+			lp := __xar_v.P
+			_ = lp
+			lr := __xar_v.R
+			_ = lr
+			if (snHeight(ll) >= snHeight(lr)) {
+				return snNode(ll, lp, snNode(lr, p, r))
+			} else {
+				__xar_m_2 := lr
+				if __xar_v_2, ok := __xar_m_2.(SnNode); ok {
+					ml := __xar_v_2.L
+					_ = ml
+					mp := __xar_v_2.P
+					_ = mp
+					mr := __xar_v_2.R
+					_ = mr
+					return snNode(snNode(ll, lp, ml), mp, snNode(mr, p, r))
+				}
+				return snNode(l, p, r)
+			}
+		}
+		return snNode(l, p, r)
+	} else if (hr > alWrap((hl + 1))) {
+		__xar_m := r
+		if __xar_v, ok := __xar_m.(SnNode); ok {
+			rl := __xar_v.L
+			_ = rl
+			rp := __xar_v.P
+			_ = rp
+			rr := __xar_v.R
+			_ = rr
+			if (snHeight(rr) >= snHeight(rl)) {
+				return snNode(snNode(l, p, rl), rp, rr)
+			} else {
+				__xar_m_2 := rl
+				if __xar_v_2, ok := __xar_m_2.(SnNode); ok {
+					ml := __xar_v_2.L
+					_ = ml
+					mp := __xar_v_2.P
+					_ = mp
+					mr := __xar_v_2.R
+					_ = mr
+					return snNode(snNode(l, p, ml), mp, snNode(mr, rp, rr))
+				}
+				return snNode(l, p, r)
+			}
+		}
+		return snNode(l, p, r)
+	} else {
+		return snNode(l, p, r)
+	}
+}
+
+// Insert packet p (replacing an entry with the same packet number).
+// local
+func snPut(st SentTree, p QSent) SentTree {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		l := __xar_v.L
+		_ = l
+		q := __xar_v.P
+		_ = q
+		r := __xar_v.R
+		_ = r
+		if (qsentPn(p) < qsentPn(q)) {
+			return snBalance(snPut(l, p), q, r)
+		} else if (qsentPn(p) > qsentPn(q)) {
+			return snBalance(l, q, snPut(r, p))
+		} else {
+			return snNode(l, p, r)
+		}
+	}
+	return snNode(SnTip{}, p, SnTip{})
+}
+
+// In-flight packet pn, or nil.
+// local
+func snGet(st SentTree, pn int64) *QSent {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		l := __xar_v.L
+		_ = l
+		q := __xar_v.P
+		_ = q
+		r := __xar_v.R
+		_ = r
+		if (pn < qsentPn(q)) {
+			return snGet(l, pn)
+		} else if (pn > qsentPn(q)) {
+			return snGet(r, pn)
+		} else {
+			return q
+		}
+	}
+	return nil
+}
+
+// Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
+// local
+func snMin(st SentTree) *QSent {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		l := __xar_v.L
+		_ = l
+		q := __xar_v.P
+		_ = q
+		if (snCount(l) == 0) {
+			return q
+		} else {
+			return snMin(l)
+		}
+	}
+	return nil
+}
+
+// Tree without its lowest numbered packet.
+// local
+func snDropMin(st SentTree) SentTree {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		l := __xar_v.L
+		_ = l
+		q := __xar_v.P
+		_ = q
+		r := __xar_v.R
+		_ = r
+		if (snCount(l) == 0) {
+			return r
+		} else {
+			return snBalance(snDropMin(l), q, r)
+		}
+	}
+	return st
+}
+
+// Tree without packet pn (unchanged when pn is not in flight).
+// local
+func snDel(st SentTree, pn int64) SentTree {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		l := __xar_v.L
+		_ = l
+		q := __xar_v.P
+		_ = q
+		r := __xar_v.R
+		_ = r
+		if (pn < qsentPn(q)) {
+			return snBalance(snDel(l, pn), q, r)
+		} else if (pn > qsentPn(q)) {
+			return snBalance(l, q, snDel(r, pn))
+		} else {
+			m := snMin(r)
+			if (m == nil) {
+				return l
+			} else {
+				return snBalance(l, m, snDropMin(r))
+			}
+		}
+	}
+	return st
+}
+
+// Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
+// packets returned.
+// local
+func snRangeDesc(st SentTree, lo int64, hi int64, acc []QSent) []QSent {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		l := __xar_v.L
+		_ = l
+		q := __xar_v.P
+		_ = q
+		r := __xar_v.R
+		_ = r
+		k := qsentPn(q)
+		acc1 := func() any { if (k > lo) { return snRangeDesc(l, lo, hi, acc) }; return acc }()
+		acc2 := func() any { if ((k >= lo) && (k <= hi)) { return alCons(q, acc1) }; return acc1 }()
+		if (k < hi) {
+			return snRangeDesc(r, lo, hi, acc2)
+		} else {
+			return acc2
+		}
+	}
+	return acc
+}
+
+// Every in-flight packet in descending packet number order, prepended to acc.
+// local
+func snAll(st SentTree, acc []QSent) []QSent {
+	__xar_m := st
+	if __xar_v, ok := __xar_m.(SnNode); ok {
+		l := __xar_v.L
+		_ = l
+		q := __xar_v.P
+		_ = q
+		r := __xar_v.R
+		_ = r
+		return snAll(r, alCons(q, snAll(l, acc)))
+	}
+	return acc
+}
+
 // Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
 // local
 func lossDelay(c QConn) int64 {
@@ -3045,68 +3319,125 @@ func requeue(c QConn, i int64, p QSent) QConn {
 	)
 }
 
-// Process each newly acknowledged packet number of space i.
+// Process each newly acknowledged packet of space i, in descending packet number order.
 // local
-func ackEach(c QConn, i int64, pns []int64) QConn {
-	if (pns == nil) {
+func ackEach(c QConn, i int64, ps []QSent) QConn {
+	if (ps == nil) {
 		return c
 	} else {
 		sp := cspace(c, i)
-		p := alGet(qspaceSent(sp), alHead(pns))
-		c1 := cset(c, i, qspaceWithSent(sp, alDel(qspaceSent(sp), alHead(pns))))
-		return ackEach(qconnWithCc(c1, ccOnAck(qconnCc(c1), p)), i, alTail(pns))
+		p := alHead(ps)
+		c1 := cset(c, i, qspaceWithSent(sp, snDel(qspaceSent(sp), qsentPn(p))))
+		return ackEach(qconnWithCc(c1, ccOnAck(qconnCc(c1), p)), i, alTail(ps))
 	}
 }
 
-// Sent packet numbers covered by the ACK ranges.
+// True when every range of rs is non-empty and lies strictly below the range before it, as in every
+// decoded ACK frame, so no packet number falls in two ranges.
 // local
-func ackedPns(ks []int64, rs []struct{ Head int64; Tail int64 }, acc []int64) []int64 {
-	if (ks == nil) {
+func rangesDescending(rs []struct{ Head int64; Tail int64 }) bool {
+	if (rs == nil) {
+		return true
+	} else {
+		return rangesDescLoop(alTail(rs), alHead(rs))
+	}
+}
+
+// ranges-descending step: prev is the range before rs.
+// local
+func rangesDescLoop(rs []struct{ Head int64; Tail int64 }, prev struct{ Head int64; Tail int64 }) bool {
+	if (alTail(prev) > alHead(prev)) {
+		return nil
+	} else if (rs == nil) {
+		return true
+	} else if (alHead(alHead(rs)) >= alTail(prev)) {
+		return nil
+	} else {
+		return rangesDescLoop(alTail(rs), alHead(rs))
+	}
+}
+
+// In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+// local
+func ackedScan(ps []QSent, rs []struct{ Head int64; Tail int64 }, acc []QSent) []QSent {
+	if (ps == nil) {
 		return acc
 	} else {
-		return ackedPns(
-			alTail(ks),
+		return ackedScan(
+			alTail(ps),
 			rs,
-			func() any { if alTruthy(inRanges(rs, alHead(ks))) { return alCons(alHead(ks), acc) }; return acc }(),
+			func() any { if alTruthy(inRanges(rs, qsentPn(alHead(ps)))) { return alCons(alHead(ps), acc) }; return acc }(),
 		)
 	}
 }
 
-// Packets older than the largest acknowledged that cross the packet or time threshold.
+// In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
 // local
-func lostPns(ks []int64, sent map[int64]QSent, la int64, cutoff int64, acc []int64) []int64 {
-	if (ks == nil) {
+func ackedRangesLoop(sent SentTree, rs []struct{ Head int64; Tail int64 }, acc []QSent) []QSent {
+	if (rs == nil) {
 		return acc
 	} else {
-		pn := alHead(ks)
-		lost := ((pn < la) && ((alWrap((la - pn)) >= 3) || (qsentTime(alGet(sent, pn)) <= cutoff)))
-		return lostPns(
-			alTail(ks),
+		return ackedRangesLoop(
 			sent,
+			alTail(rs),
+			snRangeDesc(sent, alTail(alHead(rs)), alHead(alHead(rs)), acc),
+		)
+	}
+}
+
+// In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
+// and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
+// over every packet in flight; any other range list (built only by local callers) is scanned in full.
+// local
+func ackedPackets(sent SentTree, rs []struct{ Head int64; Tail int64 }) []QSent {
+	if alTruthy(rangesDescending(rs)) {
+		return ackedRangesLoop(sent, reverse(rs), nil)
+	} else {
+		return ackedScan(reverse(snAll(sent, nil)), rs, nil)
+	}
+}
+
+// Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
+// the same order.
+// local
+func lostPackets(ps []QSent, la int64, cutoff int64, acc []QSent) []QSent {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return lostPackets(
+			alTail(ps),
 			la,
 			cutoff,
-			func() any { if alTruthy(lost) { return alCons(pn, acc) }; return acc }(),
+			func() any { if ((alWrap((la - qsentPn(p))) >= 3) || (qsentTime(p) <= cutoff)) { return alCons(p, acc) }; return acc }(),
 		)
 	}
 }
 
 // Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
 // local
-func declareLost(c QConn, i int64, pns []int64, latest int64, now int64) QConn {
-	if (pns == nil) {
+func declareLost(c QConn, i int64, ps []QSent, latest int64, now int64) QConn {
+	if (ps == nil) {
 		return qconnWithCc(c, ccOnLoss(qconnCc(c), latest, now))
 	} else {
 		sp := cspace(c, i)
-		p := alGet(qspaceSent(sp), alHead(pns))
-		c1 := cset(c, i, qspaceWithSent(sp, alDel(qspaceSent(sp), alHead(pns))))
+		p := alHead(ps)
+		c1 := cset(c, i, qspaceWithSent(sp, snDel(qspaceSent(sp), qsentPn(p))))
 		cc := qconnCc(c1)
 		cnt := qconnCnt(c1)
 		c2 := qconnWithCnt(
 			qconnWithCc(c1, qcongWithBif(cc, imax(0, alWrap((qcongBif(cc) - qsentSize(p)))))),
 			qcntWithLost(cnt, alWrap((qcntLost(cnt) + 1))),
 		)
-		return declareLost(requeue(c2, i, p), i, alTail(pns), imax(latest, qsentTime(p)), now)
+		return declareLost(requeue(c2, i, p), i, alTail(ps), imax(latest, qsentTime(p)), now)
 	}
+}
+
+// In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
+// candidates for loss and time-threshold deadlines.
+// local
+func belowLargestAcked(sp QSpace) []QSent {
+	return snRangeDesc(qspaceSent(sp), -1, alWrap((qspaceLargestAcked(sp) - 1)), nil)
 }
 
 // Run packet- and time-threshold loss detection on space i.
@@ -3117,7 +3448,7 @@ func detectLoss(c QConn, i int64, now int64) QConn {
 	if (la < 0) {
 		return c
 	} else {
-		lost := lostPns(mapKeys(qspaceSent(sp)), qspaceSent(sp), la, alWrap((now - lossDelay(c))), nil)
+		lost := lostPackets(belowLargestAcked(sp), la, alWrap((now - lossDelay(c))), nil)
 		if (lost == nil) {
 			return c
 		} else {
@@ -3145,12 +3476,13 @@ func onAckNe(c QConn, i int64, rs []struct{ Head int64; Tail int64 }, now int64)
 		return fail(c, 10, "ACK of unsent packet")
 	} else {
 		sent := qspaceSent(sp)
-		acked := ackedPns(mapKeys(sent), rs, nil)
+		acked := ackedPackets(sent, rs)
 		if (acked == nil) {
 			return c
 		} else {
 			c1 := ackEach(c, i, acked)
-			c2 := func() any { if alHas(sent, largest) { return rttUpdate(c1, alWrap((now - qsentTime(alGet(sent, largest))))) }; return c1 }()
+			lp := snGet(sent, largest)
+			c2 := func() any { if (lp == nil) { return c1 }; return rttUpdate(c1, alWrap((now - qsentTime(lp)))) }()
 			sp2 := cspace(c2, i)
 			c3 := cset(c2, i, qspaceWithLargestAcked(sp2, imax(largest, qspaceLargestAcked(sp2))))
 			c4 := qconnWithCc(c3, qcongWithPtoCount(qconnCc(c3), 0))
@@ -3159,40 +3491,32 @@ func onAckNe(c QConn, i int64, rs []struct{ Head int64; Tail int64 }, now int64)
 	}
 }
 
-// Earliest time-threshold loss deadline for space i, or -1.
+// Earliest non-negative deadline of ps (send time plus delay), else best.
 // local
-func lossDeadline(c QConn, i int64, ks []int64, best int64) int64 {
-	if (ks == nil) {
+func lossDeadlineLoop(ps []QSent, delay int64, best int64) int64 {
+	if (ps == nil) {
 		return best
 	} else {
-		sp := cspace(c, i)
-		p := alGet(qspaceSent(sp), alHead(ks))
-		dl := alWrap((qsentTime(p) + lossDelay(c)))
-		cand := func() any { if (alHead(ks) < qspaceLargestAcked(sp)) { return dl }; return -1 }()
-		return lossDeadline(
-			c,
-			i,
-			alTail(ks),
-			func() any { if ((cand >= 0) && ((best < 0) || (cand < best))) { return cand }; return best }(),
+		dl := alWrap((qsentTime(alHead(ps)) + delay))
+		return lossDeadlineLoop(
+			alTail(ps),
+			delay,
+			func() any { if ((dl >= 0) && ((best < 0) || (dl < best))) { return dl }; return best }(),
 		)
 	}
 }
 
-// Latest send time among in-flight packets of a space, or -1.
+// Earliest time-threshold loss deadline for space i, or -1.
 // local
-func lastSentTime(ks []int64, sent map[int64]QSent, best int64) int64 {
-	if (ks == nil) {
-		return best
-	} else {
-		return lastSentTime(alTail(ks), sent, imax(best, qsentTime(alGet(sent, alHead(ks)))))
-	}
+func lossDeadline(c QConn, i int64) int64 {
+	return lossDeadlineLoop(belowLargestAcked(cspace(c, i)), lossDelay(c), -1)
 }
 
 // PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
 // local
 func ptoDeadline(c QConn, i int64) int64 {
 	sp := cspace(c, i)
-	ls := lastSentTime(mapKeys(qspaceSent(sp)), qspaceSent(sp), -1)
+	ls := snTmax(qspaceSent(sp))
 	if ((ls < 0) || (!alTruthy(keysOk(qspaceTx(sp))))) {
 		return -1
 	} else {
@@ -3224,12 +3548,11 @@ func ptoAny(c QConn) int64 {
 // local
 func probeSpace(c QConn, i int64) QConn {
 	sp := cspace(c, i)
-	ks := mapKeys(qspaceSent(sp))
-	if ((ks == nil) || (!alTruthy(keysOk(qspaceTx(sp))))) {
+	p := snMin(qspaceSent(sp))
+	if ((p == nil) || (!alTruthy(keysOk(qspaceTx(sp))))) {
 		return c
 	} else {
-		p := alGet(qspaceSent(sp), alHead(ks))
-		c1 := cset(c, i, qspaceWithSent(sp, alDel(qspaceSent(sp), alHead(ks))))
+		c1 := cset(c, i, qspaceWithSent(sp, snDropMin(qspaceSent(sp))))
 		cc := qconnCc(c1)
 		return requeue(qconnWithCc(c1, qcongWithBif(cc, imax(0, alWrap((qcongBif(cc) - qsentSize(p)))))), i, p)
 	}
@@ -4092,6 +4415,124 @@ func quicDebugDgrams(cfg QuicConfig, client bool, i int64, ds []string) [][]int6
 	)
 }
 
+// Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
+// time 10 + pn and carries MAX_DATA pn.
+// local
+func debugSent(pn int64, hi int64, step int64, st SentTree) SentTree {
+	if (pn >= hi) {
+		return st
+	} else {
+		return debugSent(
+			alWrap((pn + step)),
+			hi,
+			step,
+			snPut(
+				st,
+				makeQsent(
+					pn,
+					alWrap((10 + pn)),
+					alWrap((1000 + alWrap((50 * alMod(pn, 5))))),
+					[]any{FMaxData{Limit: pn}},
+				),
+			),
+		)
+	}
+}
+
+// Sum of the packet numbers of ps.
+// local
+func pnSum(ps []QSent, acc int64) int64 {
+	if (ps == nil) {
+		return acc
+	} else {
+		return pnSum(alTail(ps), alWrap((acc + qsentPn(alHead(ps)))))
+	}
+}
+
+// Order-sensitive digest of queued MAX_DATA frames: the sum of (position + 1) * limit.
+// local
+func pendingDigest(fs []QFrame, i int64, acc int64) int64 {
+	if (fs == nil) {
+		return acc
+	} else {
+		return pendingDigest(
+			alTail(fs),
+			alWrap((i + 1)),
+			func() any {
+				__xar_m := alHead(fs)
+				if __xar_v, ok := __xar_m.(FMaxData); ok {
+					v := __xar_v.Limit
+					_ = v
+					return alWrap((acc + alWrap((alWrap((i + 1)) * v))))
+				}
+				return acc
+			}(),
+		)
+	}
+}
+
+// Run k PTO expiries.
+// local
+func debugPtos(c QConn, k int64) QConn {
+	if (k <= 0) {
+		return c
+	} else {
+		return debugPtos(onPto(c), alWrap((k - 1)))
+	}
+}
+
+// Test hook: an established connection with application keys whose application space has packets 0,
+// step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
+// the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
+// bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
+// of that space, pn-sum being the sum of the packet numbers still in flight.
+func quicDebugAcks(cfg QuicConfig, n int64, step int64, fs []QFrame, now int64, ptos int64) []int64 {
+	k := quicDeriveKeys(sha256("acr_quic debug acks"))
+	c0 := installKeys(
+		qconnWithState(
+			newConn(
+				nil,
+				-1,
+				"",
+				0,
+				"peerscid",
+				"ourscid1",
+				"origdcid",
+				cfg,
+				sha256("acr_quic debug"),
+				0,
+				nil,
+			),
+			1,
+		),
+		2,
+		k,
+		k,
+	)
+	sp := cspace(c0, 2)
+	sent := debugSent(0, n, imax(step, 1), SnTip{})
+	c1 := qconnWithCc(
+		cset(c0, 2, qspaceWithNextPn(qspaceWithSent(sp, sent), n)),
+		qcongWithBif(qconnCc(c0), sentBytes(snAll(sent, nil), 0)),
+	)
+	c := debugPtos(framesLoop(c1, 2, fs, now), ptos)
+	sp2 := cspace(c, 2)
+	left := snAll(qspaceSent(sp2), nil)
+	return []any{
+		qconnErrCode(c),
+		alLen(left),
+		qcongBif(qconnCc(c)),
+		qspaceLargestAcked(sp2),
+		qcongCwnd(qconnCc(c)),
+		qcntLost(qconnCnt(c)),
+		alLen(qspacePending(sp2)),
+		pnSum(left, 0),
+		lossDeadline(c, 2),
+		ptoDeadline(c, 2),
+		pendingDigest(qspacePending(sp2), 0, 0),
+	}
+}
+
 // ACK frame for the received ranges of a space.
 // local
 func makeAck(sp QSpace) QFrame {
@@ -4232,7 +4673,7 @@ func sendPacket(c QConn, i int64, fs []QFrame, now int64) QConn {
 	_s := func() any { if alTruthy(drop) { return nil }; return acr_net.acrUdpSendToOpt(qconnFd(c), qconnIp(c), qconnPort(c), pkt, 0) }()
 	cc := qconnCc(c)
 	sp2 := qspaceWithNextPn(
-		func() any { if alTruthy(elic) { return qspaceWithSent(sp, alPut(qspaceSent(sp), pn, makeQsent(pn, now, alLen(pkt), fs))) }; return sp }(),
+		func() any { if alTruthy(elic) { return qspaceWithSent(sp, snPut(qspaceSent(sp), makeQsent(pn, now, alLen(pkt), fs))) }; return sp }(),
 		alWrap((pn + 1)),
 	)
 	cc2 := func() any {
@@ -4522,7 +4963,7 @@ func service(c QConn, now int64) QConn {
 func allAcked(c QConn) bool {
 	return ((qconnSendq(c) == nil) &&
 		(qspacePending(qconnSp2(c)) == nil) &&
-		(alLen(mapKeys(qspaceSent(qconnSp2(c)))) == 0))
+		(snCount(qspaceSent(qconnSp2(c))) == 0))
 }
 
 // Number of open streams.
@@ -4626,16 +5067,7 @@ func nextDeadline(c QConn) int64 {
 				func() any { if (alTruthy(qconnClient(c)) || (!(qconnState(c) == 0))) { return -1 }; return alWrap((qconnBorn(c) + hsTimeoutNs(c))) }(),
 				dlMin(
 					alWrap((qconnLastRx(c) + alWrap((quicconfigIdleMs(qconnCfg(c)) * 1000000)))),
-					dlMin(
-						ptoAny(c),
-						dlMin(
-							lossDeadline(c, 0, mapKeys(qspaceSent(qconnSp0(c))), -1),
-							dlMin(
-								lossDeadline(c, 1, mapKeys(qspaceSent(qconnSp1(c))), -1),
-								lossDeadline(c, 2, mapKeys(qspaceSent(qconnSp2(c))), -1),
-							),
-						),
-					),
+					dlMin(ptoAny(c), dlMin(lossDeadline(c, 0), dlMin(lossDeadline(c, 1), lossDeadline(c, 2)))),
 				),
 			),
 		)

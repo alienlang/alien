@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 270 fns, 24 structs | 46 effectful]
+// [Alien pure view (ts) | 292 fns, 25 structs | 46 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -68,7 +68,7 @@ import * as tls from "./acr_tls";
 import * as sup from "./acr_supervisor";
 
 export namespace acr_quic {
-  // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
+  // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
 
   /** Encode the low 8 bits of v as one byte. */
   // local
@@ -1234,6 +1234,14 @@ export namespace acr_quic {
   export function CkNode(l: ChunkTree, k: bigint, v: string, r: ChunkTree, h: bigint, n: bigint): ChunkTree { return { tag: "CkNode", l, k, v, r, h, n }; }
 
   /**
+   * In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
+   * their height, packet count and latest send time (SnTip is the empty tree).
+   */
+  export type SentTree = { tag: "SnTip" } | { tag: "SnNode"; l: SentTree; p: QSent; r: SentTree; h: bigint; n: bigint; tmax: bigint };
+  export function SnTip(): SentTree { return { tag: "SnTip" }; }
+  export function SnNode(l: SentTree, p: QSent, r: SentTree, h: bigint, n: bigint, tmax: bigint): SentTree { return { tag: "SnNode", l, p, r, h, n, tmax }; }
+
+  /**
    * One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
    * stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
    */
@@ -1244,7 +1252,7 @@ export namespace acr_quic {
     readonly rxFloor: bigint;
     readonly ackPending: boolean;
     readonly largestAcked: bigint;
-    readonly sent: ReadonlyMap<bigint, QSent>;
+    readonly sent: SentTree;
     readonly pending: readonly QFrame[];
     readonly cryptoTx: bigint;
     readonly cryptoRx: ChunkTree;
@@ -1398,7 +1406,7 @@ export namespace acr_quic {
   /** Fresh packet number space with the given keys. */
   // local
   function newSpace(tx: QKeys, rx: QKeys): QSpace {
-    return makeQspace(0n, -1n, null, 0n, null, -1n, new Map(), null, 0n, CkTip(), 0n, "", tx, rx);
+    return makeQspace(0n, -1n, null, 0n, null, -1n, SnTip(), null, 0n, CkTip(), 0n, "", tx, rx);
   }
 
   /** Fresh stream with the given send and receive limits. */
@@ -1628,11 +1636,11 @@ export namespace acr_quic {
 
   /** Sum the in-flight bytes of sent packets. */
   // local
-  function sentBytes(ks: readonly bigint[], sent: ReadonlyMap<bigint, QSent>, acc: bigint): bigint {
-    if ((ks === null)) {
+  function sentBytes(ps: readonly QSent[], acc: bigint): bigint {
+    if ((ps === null)) {
       return acc;
     } else {
-      return sentBytes(tail(ks), sent, al_wrap((acc + qsentSize(sent.get(head(ks))))));
+      return sentBytes(tail(ps), al_wrap((acc + qsentSize(head(ps)))));
     }
   }
 
@@ -1642,13 +1650,10 @@ export namespace acr_quic {
     const sp = cspace(c, i);
     const sent = qspaceSent(sp);
     const cc = qconnCc(c);
-    const freed = sentBytes(mapKeys(sent), sent, 0n);
+    const freed = sentBytes(snAll(sent, null), 0n);
     return qconnWithCc(
       cset(c, i, qspaceWithAckPending(
-        qspaceWithPending(
-          qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), new Map()),
-          null
-        ),
+        qspaceWithPending(qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), SnTip()), null),
         null
       )),
       qcongWithBif(cc, imax(0n, al_wrap((qcongBif(cc) - freed))))
@@ -2533,6 +2538,233 @@ export namespace acr_quic {
     }
   }
 
+  /** Height of a sent-packet tree (0 when empty). */
+  // local
+  function snHeight(st: SentTree): bigint {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const h = __xar_m.h;
+      return h;
+    }
+    return 0n;
+  }
+
+  /** Number of in-flight packets in a sent-packet tree, cached in every node. */
+  // local
+  function snCount(st: SentTree): bigint {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const n = __xar_m.n;
+      return n;
+    }
+    return 0n;
+  }
+
+  /** Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value. */
+  // local
+  function snTmax(st: SentTree): bigint {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const tm = __xar_m.tmax;
+      return tm;
+    }
+    return -1n;
+  }
+
+  /** Node over two subtrees with its cached height, packet count and latest send time. */
+  // local
+  function snNode(l: SentTree, p: QSent, r: SentTree): SentTree {
+    return SnNode(
+      l,
+      p,
+      r,
+      al_wrap((1n + imax(snHeight(l), snHeight(r)))),
+      al_wrap((1n + al_wrap((snCount(l) + snCount(r))))),
+      imax(qsentTime(p), imax(snTmax(l), snTmax(r)))
+    );
+  }
+
+  /** Node over subtrees whose heights differ by at most 2, rotated back into AVL balance. */
+  // local
+  function snBalance(l: SentTree, p: QSent, r: SentTree): SentTree {
+    const hl = snHeight(l);
+    const hr = snHeight(r);
+    if ((hl > al_wrap((hr + 1n)))) {
+      const __xar_m = l;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+        const ll = __xar_m.l;
+        const lp = __xar_m.p;
+        const lr = __xar_m.r;
+        if ((snHeight(ll) >= snHeight(lr))) {
+          return snNode(ll, lp, snNode(lr, p, r));
+        } else {
+          const __xar_m_2 = lr;
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "SnNode")) {
+            const ml = __xar_m_2.l;
+            const mp = __xar_m_2.p;
+            const mr = __xar_m_2.r;
+            return snNode(snNode(ll, lp, ml), mp, snNode(mr, p, r));
+          }
+          return snNode(l, p, r);
+        }
+      }
+      return snNode(l, p, r);
+    } else if ((hr > al_wrap((hl + 1n)))) {
+      const __xar_m = r;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+        const rl = __xar_m.l;
+        const rp = __xar_m.p;
+        const rr = __xar_m.r;
+        if ((snHeight(rr) >= snHeight(rl))) {
+          return snNode(snNode(l, p, rl), rp, rr);
+        } else {
+          const __xar_m_2 = rl;
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "SnNode")) {
+            const ml = __xar_m_2.l;
+            const mp = __xar_m_2.p;
+            const mr = __xar_m_2.r;
+            return snNode(snNode(l, p, ml), mp, snNode(mr, rp, rr));
+          }
+          return snNode(l, p, r);
+        }
+      }
+      return snNode(l, p, r);
+    } else {
+      return snNode(l, p, r);
+    }
+  }
+
+  /** Insert packet p (replacing an entry with the same packet number). */
+  // local
+  function snPut(st: SentTree, p: QSent): SentTree {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const l = __xar_m.l;
+      const q = __xar_m.p;
+      const r = __xar_m.r;
+      if ((qsentPn(p) < qsentPn(q))) {
+        return snBalance(snPut(l, p), q, r);
+      } else if ((qsentPn(p) > qsentPn(q))) {
+        return snBalance(l, q, snPut(r, p));
+      } else {
+        return snNode(l, p, r);
+      }
+    }
+    return snNode(SnTip(), p, SnTip());
+  }
+
+  /** In-flight packet pn, or nil. */
+  // local
+  function snGet(st: SentTree, pn: bigint): QSent | null {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const l = __xar_m.l;
+      const q = __xar_m.p;
+      const r = __xar_m.r;
+      if ((pn < qsentPn(q))) {
+        return snGet(l, pn);
+      } else if ((pn > qsentPn(q))) {
+        return snGet(r, pn);
+      } else {
+        return q;
+      }
+    }
+    return null;
+  }
+
+  /** Oldest (lowest numbered) in-flight packet, or nil when the tree is empty. */
+  // local
+  function snMin(st: SentTree): QSent | null {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const l = __xar_m.l;
+      const q = __xar_m.p;
+      if ((snCount(l) === 0n)) {
+        return q;
+      } else {
+        return snMin(l);
+      }
+    }
+    return null;
+  }
+
+  /** Tree without its lowest numbered packet. */
+  // local
+  function snDropMin(st: SentTree): SentTree {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const l = __xar_m.l;
+      const q = __xar_m.p;
+      const r = __xar_m.r;
+      if ((snCount(l) === 0n)) {
+        return r;
+      } else {
+        return snBalance(snDropMin(l), q, r);
+      }
+    }
+    return st;
+  }
+
+  /** Tree without packet pn (unchanged when pn is not in flight). */
+  // local
+  function snDel(st: SentTree, pn: bigint): SentTree {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const l = __xar_m.l;
+      const q = __xar_m.p;
+      const r = __xar_m.r;
+      if ((pn < qsentPn(q))) {
+        return snBalance(snDel(l, pn), q, r);
+      } else if ((pn > qsentPn(q))) {
+        return snBalance(l, q, snDel(r, pn));
+      } else {
+        const m = snMin(r);
+        if ((m === null)) {
+          return l;
+        } else {
+          return snBalance(l, m, snDropMin(r));
+        }
+      }
+    }
+    return st;
+  }
+
+  /**
+   * Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
+   * packets returned.
+   */
+  // local
+  function snRangeDesc(st: SentTree, lo: bigint, hi: bigint, acc: readonly QSent[]): readonly QSent[] {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const l = __xar_m.l;
+      const q = __xar_m.p;
+      const r = __xar_m.r;
+      const k = qsentPn(q);
+      const acc1 = ((k > lo) ? snRangeDesc(l, lo, hi, acc) : acc);
+      const acc2 = (((k >= lo) && (k <= hi)) ? cons(q, acc1) : acc1);
+      if ((k < hi)) {
+        return snRangeDesc(r, lo, hi, acc2);
+      } else {
+        return acc2;
+      }
+    }
+    return acc;
+  }
+
+  /** Every in-flight packet in descending packet number order, prepended to acc. */
+  // local
+  function snAll(st: SentTree, acc: readonly QSent[]): readonly QSent[] {
+    const __xar_m = st;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
+      const l = __xar_m.l;
+      const q = __xar_m.p;
+      const r = __xar_m.r;
+      return snAll(r, cons(q, snAll(l, acc)));
+    }
+    return acc;
+  }
+
   /** Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms. */
   // local
   function lossDelay(c: QConn): bigint {
@@ -2657,61 +2889,120 @@ export namespace acr_quic {
     );
   }
 
-  /** Process each newly acknowledged packet number of space i. */
+  /** Process each newly acknowledged packet of space i, in descending packet number order. */
   // local
-  function ackEach(c: QConn, i: bigint, pns: readonly bigint[]): QConn {
-    if ((pns === null)) {
+  function ackEach(c: QConn, i: bigint, ps: readonly QSent[]): QConn {
+    if ((ps === null)) {
       return c;
     } else {
       const sp = cspace(c, i);
-      const p = qspaceSent(sp).get(head(pns));
-      const c1 = cset(c, i, qspaceWithSent(sp, mapDel(qspaceSent(sp), head(pns))));
-      return ackEach(qconnWithCc(c1, ccOnAck(qconnCc(c1), p)), i, tail(pns));
+      const p = head(ps);
+      const c1 = cset(c, i, qspaceWithSent(sp, snDel(qspaceSent(sp), qsentPn(p))));
+      return ackEach(qconnWithCc(c1, ccOnAck(qconnCc(c1), p)), i, tail(ps));
     }
   }
 
-  /** Sent packet numbers covered by the ACK ranges. */
+  /**
+   * True when every range of rs is non-empty and lies strictly below the range before it, as in every
+   * decoded ACK frame, so no packet number falls in two ranges.
+   */
   // local
-  function ackedPns(ks: readonly bigint[], rs: readonly [bigint, bigint][], acc: readonly bigint[]): readonly bigint[] {
-    if ((ks === null)) {
-      return acc;
+  function rangesDescending(rs: readonly [bigint, bigint][]): boolean {
+    if ((rs === null)) {
+      return true;
     } else {
-      return ackedPns(tail(ks), rs, (al_truthy(inRanges(rs, head(ks))) ? cons(head(ks), acc) : acc));
+      return rangesDescLoop(tail(rs), head(rs));
     }
   }
 
-  /** Packets older than the largest acknowledged that cross the packet or time threshold. */
+  /** ranges-descending step: prev is the range before rs. */
   // local
-  function lostPns(ks: readonly bigint[], sent: ReadonlyMap<bigint, QSent>, la: bigint, cutoff: bigint, acc: readonly bigint[]): readonly bigint[] {
-    if ((ks === null)) {
+  function rangesDescLoop(rs: readonly [bigint, bigint][], prev: [bigint, bigint]): boolean {
+    if ((tail(prev) > head(prev))) {
+      return null;
+    } else if ((rs === null)) {
+      return true;
+    } else if ((head(head(rs)) >= tail(prev))) {
+      return null;
+    } else {
+      return rangesDescLoop(tail(rs), head(rs));
+    }
+  }
+
+  /** In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order). */
+  // local
+  function ackedScan(ps: readonly QSent[], rs: readonly [bigint, bigint][], acc: readonly QSent[]): readonly QSent[] {
+    if ((ps === null)) {
       return acc;
     } else {
-      const pn = head(ks);
-      const lost = (
-        al_bool((pn < la)) &&
-        (al_bool((al_wrap((la - pn)) >= 3n)) || al_bool((qsentTime(sent.get(pn)) <= cutoff)))
-      );
-      return lostPns(tail(ks), sent, la, cutoff, (al_truthy(lost) ? cons(pn, acc) : acc));
+      return ackedScan(tail(ps), rs, (al_truthy(inRanges(rs, qsentPn(head(ps)))) ? cons(head(ps), acc) : acc));
+    }
+  }
+
+  /** In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order. */
+  // local
+  function ackedRangesLoop(sent: SentTree, rs: readonly [bigint, bigint][], acc: readonly QSent[]): readonly QSent[] {
+    if ((rs === null)) {
+      return acc;
+    } else {
+      return ackedRangesLoop(sent, tail(rs), snRangeDesc(sent, tail(head(rs)), head(head(rs)), acc));
+    }
+  }
+
+  /**
+   * In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
+   * and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
+   * over every packet in flight; any other range list (built only by local callers) is scanned in full.
+   */
+  // local
+  function ackedPackets(sent: SentTree, rs: readonly [bigint, bigint][]): readonly QSent[] {
+    if (al_truthy(rangesDescending(rs))) {
+      return ackedRangesLoop(sent, reverse(rs), null);
+    } else {
+      return ackedScan(reverse(snAll(sent, null)), rs, null);
+    }
+  }
+
+  /**
+   * Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
+   * the same order.
+   */
+  // local
+  function lostPackets(ps: readonly QSent[], la: bigint, cutoff: bigint, acc: readonly QSent[]): readonly QSent[] {
+    if ((ps === null)) {
+      return reverse(acc);
+    } else {
+      const p = head(ps);
+      return lostPackets(tail(ps), la, cutoff, (((al_wrap((la - qsentPn(p))) >= 3n) || (qsentTime(p) <= cutoff)) ? cons(p, acc) : acc));
     }
   }
 
   /** Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion. */
   // local
-  function declareLost(c: QConn, i: bigint, pns: readonly bigint[], latest: bigint, now: bigint): QConn {
-    if ((pns === null)) {
+  function declareLost(c: QConn, i: bigint, ps: readonly QSent[], latest: bigint, now: bigint): QConn {
+    if ((ps === null)) {
       return qconnWithCc(c, ccOnLoss(qconnCc(c), latest, now));
     } else {
       const sp = cspace(c, i);
-      const p = qspaceSent(sp).get(head(pns));
-      const c1 = cset(c, i, qspaceWithSent(sp, mapDel(qspaceSent(sp), head(pns))));
+      const p = head(ps);
+      const c1 = cset(c, i, qspaceWithSent(sp, snDel(qspaceSent(sp), qsentPn(p))));
       const cc = qconnCc(c1);
       const cnt = qconnCnt(c1);
       const c2 = qconnWithCnt(
         qconnWithCc(c1, qcongWithBif(cc, imax(0n, al_wrap((qcongBif(cc) - qsentSize(p)))))),
         qcntWithLost(cnt, al_wrap((qcntLost(cnt) + 1n)))
       );
-      return declareLost(requeue(c2, i, p), i, tail(pns), imax(latest, qsentTime(p)), now);
+      return declareLost(requeue(c2, i, p), i, tail(ps), imax(latest, qsentTime(p)), now);
     }
+  }
+
+  /**
+   * In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
+   * candidates for loss and time-threshold deadlines.
+   */
+  // local
+  function belowLargestAcked(sp: QSpace): readonly QSent[] {
+    return snRangeDesc(qspaceSent(sp), -1n, al_wrap((qspaceLargestAcked(sp) - 1n)), null);
   }
 
   /** Run packet- and time-threshold loss detection on space i. */
@@ -2722,7 +3013,7 @@ export namespace acr_quic {
     if ((la < 0n)) {
       return c;
     } else {
-      const lost = lostPns(mapKeys(qspaceSent(sp)), qspaceSent(sp), la, al_wrap((now - lossDelay(c))), null);
+      const lost = lostPackets(belowLargestAcked(sp), la, al_wrap((now - lossDelay(c))), null);
       if ((lost === null)) {
         return c;
       } else {
@@ -2750,12 +3041,13 @@ export namespace acr_quic {
       return fail(c, 10n, "ACK of unsent packet");
     } else {
       const sent = qspaceSent(sp);
-      const acked = ackedPns(mapKeys(sent), rs, null);
+      const acked = ackedPackets(sent, rs);
       if ((acked === null)) {
         return c;
       } else {
         const c1 = ackEach(c, i, acked);
-        const c2 = (sent.has(largest) ? rttUpdate(c1, al_wrap((now - qsentTime(sent.get(largest))))) : c1);
+        const lp = snGet(sent, largest);
+        const c2 = ((lp === null) ? c1 : rttUpdate(c1, al_wrap((now - qsentTime(lp)))));
         const sp2 = cspace(c2, i);
         const c3 = cset(c2, i, qspaceWithLargestAcked(sp2, imax(largest, qspaceLargestAcked(sp2))));
         const c4 = qconnWithCc(c3, qcongWithPtoCount(qconnCc(c3), 0n));
@@ -2764,35 +3056,28 @@ export namespace acr_quic {
     }
   }
 
-  /** Earliest time-threshold loss deadline for space i, or -1. */
+  /** Earliest non-negative deadline of ps (send time plus delay), else best. */
   // local
-  function lossDeadline(c: QConn, i: bigint, ks: readonly bigint[], best: bigint): bigint {
-    if ((ks === null)) {
+  function lossDeadlineLoop(ps: readonly QSent[], delay: bigint, best: bigint): bigint {
+    if ((ps === null)) {
       return best;
     } else {
-      const sp = cspace(c, i);
-      const p = qspaceSent(sp).get(head(ks));
-      const dl = al_wrap((qsentTime(p) + lossDelay(c)));
-      const cand = ((head(ks) < qspaceLargestAcked(sp)) ? dl : -1n);
-      return lossDeadline(c, i, tail(ks), (((cand >= 0n) && ((best < 0n) || (cand < best))) ? cand : best));
+      const dl = al_wrap((qsentTime(head(ps)) + delay));
+      return lossDeadlineLoop(tail(ps), delay, (((dl >= 0n) && ((best < 0n) || (dl < best))) ? dl : best));
     }
   }
 
-  /** Latest send time among in-flight packets of a space, or -1. */
+  /** Earliest time-threshold loss deadline for space i, or -1. */
   // local
-  function lastSentTime(ks: readonly bigint[], sent: ReadonlyMap<bigint, QSent>, best: bigint): bigint {
-    if ((ks === null)) {
-      return best;
-    } else {
-      return lastSentTime(tail(ks), sent, imax(best, qsentTime(sent.get(head(ks)))));
-    }
+  function lossDeadline(c: QConn, i: bigint): bigint {
+    return lossDeadlineLoop(belowLargestAcked(cspace(c, i)), lossDelay(c), -1n);
   }
 
   /** PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight. */
   // local
   function ptoDeadline(c: QConn, i: bigint): bigint {
     const sp = cspace(c, i);
-    const ls = lastSentTime(mapKeys(qspaceSent(sp)), qspaceSent(sp), -1n);
+    const ls = snTmax(qspaceSent(sp));
     if (((ls < 0n) || (!al_truthy(keysOk(qspaceTx(sp)))))) {
       return -1n;
     } else {
@@ -2824,12 +3109,11 @@ export namespace acr_quic {
   // local
   function probeSpace(c: QConn, i: bigint): QConn {
     const sp = cspace(c, i);
-    const ks = mapKeys(qspaceSent(sp));
-    if (((ks === null) || (!al_truthy(keysOk(qspaceTx(sp)))))) {
+    const p = snMin(qspaceSent(sp));
+    if (((p === null) || (!al_truthy(keysOk(qspaceTx(sp)))))) {
       return c;
     } else {
-      const p = qspaceSent(sp).get(head(ks));
-      const c1 = cset(c, i, qspaceWithSent(sp, mapDel(qspaceSent(sp), head(ks))));
+      const c1 = cset(c, i, qspaceWithSent(sp, snDropMin(qspaceSent(sp))));
       const cc = qconnCc(c1);
       return requeue(qconnWithCc(c1, qcongWithBif(cc, imax(0n, al_wrap((qcongBif(cc) - qsentSize(p)))))), i, p);
     }
@@ -3615,6 +3899,98 @@ export namespace acr_quic {
     return debugDgramsLoop(newConn(client, -1n, "", 0n, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0n, null), i, ds, null);
   }
 
+  /**
+   * Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
+   * time 10 + pn and carries MAX_DATA pn.
+   */
+  // local
+  function debugSent(pn: bigint, hi: bigint, step: bigint, st: SentTree): SentTree {
+    if ((pn >= hi)) {
+      return st;
+    } else {
+      return debugSent(al_wrap((pn + step)), hi, step, snPut(st, makeQsent(
+        pn,
+        al_wrap((10n + pn)),
+        al_wrap((1000n + al_wrap((50n * al_mod(pn, 5n))))),
+        [FMaxData(pn)]
+      )));
+    }
+  }
+
+  /** Sum of the packet numbers of ps. */
+  // local
+  function pnSum(ps: readonly QSent[], acc: bigint): bigint {
+    if ((ps === null)) {
+      return acc;
+    } else {
+      return pnSum(tail(ps), al_wrap((acc + qsentPn(head(ps)))));
+    }
+  }
+
+  /** Order-sensitive digest of queued MAX_DATA frames: the sum of (position + 1) * limit. */
+  // local
+  function pendingDigest(fs: readonly QFrame[], i: bigint, acc: bigint): bigint {
+    if ((fs === null)) {
+      return acc;
+    } else {
+      return pendingDigest(tail(fs), al_wrap((i + 1n)), (() => {
+        const __xar_m = head(fs);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FMaxData")) {
+          const v = __xar_m.limit;
+          return al_wrap((acc + al_wrap((al_wrap((i + 1n)) * v))));
+        }
+        return acc;
+      })());
+    }
+  }
+
+  /** Run k PTO expiries. */
+  // local
+  function debugPtos(c: QConn, k: bigint): QConn {
+    if ((k <= 0n)) {
+      return c;
+    } else {
+      return debugPtos(onPto(c), al_wrap((k - 1n)));
+    }
+  }
+
+  /**
+   * Test hook: an established connection with application keys whose application space has packets 0,
+   * step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
+   * the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
+   * bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
+   * of that space, pn-sum being the sum of the packet numbers still in flight.
+   */
+  export function quicDebugAcks(cfg: QuicConfig, n: bigint, step: bigint, fs: readonly QFrame[], now: bigint, ptos: bigint): readonly bigint[] {
+    const k = quicDeriveKeys(sha256("acr_quic debug acks"));
+    const c0 = installKeys(qconnWithState(
+      newConn(null, -1n, "", 0n, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0n, null),
+      1n
+    ), 2n, k, k);
+    const sp = cspace(c0, 2n);
+    const sent = debugSent(0n, n, imax(step, 1n), SnTip());
+    const c1 = qconnWithCc(
+      cset(c0, 2n, qspaceWithNextPn(qspaceWithSent(sp, sent), n)),
+      qcongWithBif(qconnCc(c0), sentBytes(snAll(sent, null), 0n))
+    );
+    const c = debugPtos(framesLoop(c1, 2n, fs, now), ptos);
+    const sp2 = cspace(c, 2n);
+    const left = snAll(qspaceSent(sp2), null);
+    return [
+      qconnErrCode(c),
+      al_len(left),
+      qcongBif(qconnCc(c)),
+      qspaceLargestAcked(sp2),
+      qcongCwnd(qconnCc(c)),
+      qcntLost(qconnCnt(c)),
+      al_len(qspacePending(sp2)),
+      pnSum(left, 0n),
+      lossDeadline(c, 2n),
+      ptoDeadline(c, 2n),
+      pendingDigest(qspacePending(sp2), 0n, 0n)
+    ];
+  }
+
   /** ACK frame for the received ranges of a space. */
   // local
   function makeAck(sp: QSpace): QFrame {
@@ -3744,7 +4120,7 @@ export namespace acr_quic {
     const sp2 = qspaceWithNextPn(
       (
         al_truthy(elic)
-          ? qspaceWithSent(sp, mapPut(qspaceSent(sp), pn, makeQsent(pn, now, al_len(pkt), fs)))
+          ? qspaceWithSent(sp, snPut(qspaceSent(sp), makeQsent(pn, now, al_len(pkt), fs)))
           : sp
       ),
       al_wrap((pn + 1n))
@@ -4025,7 +4401,7 @@ export namespace acr_quic {
       al_bool((qconnSendq(c) === null)) &&
       (
         al_bool((qspacePending(qconnSp2(c)) === null)) &&
-        al_bool((al_len(mapKeys(qspaceSent(qconnSp2(c)))) === 0n))
+        al_bool((snCount(qspaceSent(qconnSp2(c))) === 0n))
       )
     );
   }
@@ -4132,7 +4508,7 @@ export namespace acr_quic {
         (al_truthy(qconnClient(c)) || (!(qconnState(c) === 0n)))
           ? -1n
           : al_wrap((qconnBorn(c) + hsTimeoutNs(c)))
-      ), dlMin(al_wrap((qconnLastRx(c) + al_wrap((quicconfigIdleMs(qconnCfg(c)) * 1000000n)))), dlMin(ptoAny(c), dlMin(lossDeadline(c, 0n, mapKeys(qspaceSent(qconnSp0(c))), -1n), dlMin(lossDeadline(c, 1n, mapKeys(qspaceSent(qconnSp1(c))), -1n), lossDeadline(c, 2n, mapKeys(qspaceSent(qconnSp2(c))), -1n)))))));
+      ), dlMin(al_wrap((qconnLastRx(c) + al_wrap((quicconfigIdleMs(qconnCfg(c)) * 1000000n)))), dlMin(ptoAny(c), dlMin(lossDeadline(c, 0n), dlMin(lossDeadline(c, 1n), lossDeadline(c, 2n)))))));
     }
   }
 
