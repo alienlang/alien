@@ -11281,11 +11281,14 @@
          (sl (xa-mod-last-slash low 0 -1)))
     (if (< sl 0) nil (sub low 0 sl))))
 
-;; Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module.
+;; Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
+;; reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
+;; trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
 (def xa-mod-priv-fail (low privmap ownmod)
   (let ((hit (xa-avl-get low privmap)))
     (if (null hit)
-      t
+      (let ((tr (xa-tr-helper-trait low)))
+        (if (or (null tr) (< (string-find tr "/" 0) 0)) t (xa-mod-priv-fail tr privmap ownmod)))
       (let ((pmod (cdr hit)))
         (if (or (null ownmod) (not (equal pmod ownmod)))
           (let* ((sl (xa-mod-last-slash low 0 -1))

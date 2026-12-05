@@ -17986,11 +17986,18 @@ func xaModPrivOfFn(fnm any) any {
 	}
 }
 
-// Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module.
+// Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
+// reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
+// trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
 func xaModPrivFail(low any, privmap any, ownmod any) any {
 	hit := xaAvlGet(low, privmap)
 	if (hit == nil) {
-		return true
+		tr := xaTrHelperTrait(low)
+		if ((tr == nil) || (stringFind(tr, "/", 0) < 0)) {
+			return true
+		} else {
+			return xaModPrivFail(tr, privmap, ownmod)
+		}
 	} else {
 		pmod := alTail(hit)
 		if ((ownmod == nil) || (!(alEqual(pmod, ownmod)))) {
