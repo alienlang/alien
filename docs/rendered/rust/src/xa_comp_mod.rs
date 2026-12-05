@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1094 fns, 0 structs | 124 effectful]
+// [Alien pure view (rust) | 1101 fns, 0 structs | 125 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9911,15 +9911,24 @@ pub fn xa_umac_run_pass_h(forms: Val, start_id: Val, pass_num: Val, allow_pre: V
 }
 
 /// Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
-/// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+/// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds. When
+/// `mpm-allowed` is non-nil (Tier-1 private-module expansion), any Wave >= 1 macro input introducing a new
+/// unqualified non-gensym symbol absent from the original source fails closed so dynamic multi-wave synthesis cannot
+/// bypass caller ambient-shadow checks.
 // !caps: (!try !jit)
-pub fn xa_umac_run_pass_try_core(forms: Val, start_id: Val, pass_num: Val, hset: Val, left: Val, seen_all: Val, imp_unqual: Val) -> Val {
+pub fn xa_umac_run_pass_try_mpm(forms: Val, start_id: Val, pass_num: Val, hset: Val, left: Val, seen_all: Val, imp_unqual: Val, mpm_allowed: Val) -> Val {
     let htry = xa_try(
         (|| {
             let seen2 = xa_tr_macro_names(forms, seen_all);
             let _tmc = xa_tr_chk_macro_set(forms, None, seen2);
             let _tic = xa_tr_chk_unqual_imports(forms, None, imp_unqual);
-            cons(xa_umac_has_defmacro_p(forms), seen2)
+            let hasm = xa_umac_has_defmacro_p(forms);
+            let _symc = if (al_truthy(hasm) && (pass_num > 0) && (!mpm_allowed.is_none())) {
+                xa_mpm_chk_wave_syms_loop(vec![forms], mpm_allowed)
+            } else {
+                true
+            };
+            cons(hasm, seen2)
         })
     );
     if (!(al_at(htry, 0) == sym("ok"))) {
@@ -9964,12 +9973,19 @@ pub fn xa_umac_run_pass_try_core(forms: Val, start_id: Val, pass_num: Val, hset:
                     } else {
                         let nforms = al_at(stry, 1);
                         let nid = nth(1, bo);
-                        xa_umac_run_pass_try_core(nforms, nid, (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual)
+                        xa_umac_run_pass_try_mpm(nforms, nid, (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual, mpm_allowed)
                     }
                 }
             }
         }
     }
+}
+
+/// Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+/// imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+// !caps: (!try !jit)
+pub fn xa_umac_run_pass_try_core(forms: Val, start_id: Val, pass_num: Val, hset: Val, left: Val, seen_all: Val, imp_unqual: Val) -> Val {
+    xa_umac_run_pass_try_mpm(forms, start_id, pass_num, hset, left, seen_all, imp_unqual, None)
 }
 
 /// Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
@@ -10168,10 +10184,11 @@ pub fn xa_fmt_f64_has_dot_exp_p(s: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Format an `f64` value as valid readable Alien source (`(f64 "nan")`, `1e999`, `-1e999`, or decimal with `.0`).
+/// Format an `f64` value as valid readable Alien source (`1e999`, `-1e999`, or decimal with `.0`), failing closed on
+/// `NaN` because Alien's reader has no `NaN` literal (emitting `(f64 "nan")` corrupts quoted data and invites capture).
 pub fn xa_fmt_src_f64(x: Val) -> Val {
     if (!(x == x)) {
-        "(f64 \"nan\")"
+        panic!("{}", "Cannot serialize f64 NaN as Alien source (no NaN reader literal)");
     } else {
         let s = f64_to_str(x);
         if (s == "inf") {
@@ -10200,6 +10217,43 @@ pub fn xa_fmt_src_is_veclit_p(v: Val) -> Val {
     }
 }
 
+/// Recognize a proper 2-element `(unquote x)`, `(unquote-splicing x)`, or `(quasiquote x)` form for quasiquote depth tracking.
+pub fn xa_fmt_src_is_qq_form_p(v: Val) -> Val {
+    if (pairp(v) && symbolp(head(v)) && pairp(tail(v)) && tail(tail(v)).is_none()) {
+        let hn = string_downcase(head(v).to_string());
+        ((hn == "unquote") || ((hn == "unquote-splicing") || (hn == "quasiquote")))
+    } else {
+        None
+    }
+}
+
+/// Return the element printer mode for vectors (`mode` inside `case` keys or quasiquote templates, else `4`).
+pub fn xa_fmt_src_vec_mode(mode: Val) -> Val {
+    if ((mode == 6) || (mode >= 10)) {
+        mode
+    } else {
+        4
+    }
+}
+
+/// Push reversed list elements onto the worklist using `(m0 m1 m2)` for indices `0`, `1`, and `>= 2`.
+pub fn xa_fmt_src_push_rev_modes(relems: Val, idx: Val, m0: Val, m1: Val, m2: Val, stk: Val) -> Val {
+    if relems.is_none() {
+        stk
+    } else {
+        let itm = head(relems);
+        let nxt = tail(relems);
+        let em = (if (idx == 0) { m0 } else { (if (idx == 1) { m1 } else { m2 }) });
+        let s1 = cons(cons(1, cons(em, itm)), stk);
+        if nxt.is_none() {
+            s1
+        } else {
+            let s2 = cons(cons(0, " "), s1);
+            xa_fmt_src_push_rev_modes(nxt, (idx - 1), m0, m1, m2, s2)
+        }
+    }
+}
+
 /// Push reversed list elements separated by spaces onto the iterative S-expression source-printer worklist.
 pub fn xa_fmt_src_push_rev_elems(relems: Val, mode: Val, stk: Val) -> Val {
     if relems.is_none() {
@@ -10217,14 +10271,14 @@ pub fn xa_fmt_src_push_rev_elems(relems: Val, mode: Val, stk: Val) -> Val {
     }
 }
 
-/// Push vector elements separated by spaces onto the iterative source-printer worklist in quoted-datum mode.
-pub fn xa_fmt_src_push_vec_elems(v: Val, i: Val, stk: Val) -> Val {
+/// Push vector elements separated by spaces onto the iterative source-printer worklist using `vmode`.
+pub fn xa_fmt_src_push_vec_elems(v: Val, i: Val, vmode: Val, stk: Val) -> Val {
     if (i < 0) {
         stk
     } else {
-        let s1 = cons(cons(1, cons(4, al_vec_ref(v, i))), stk);
+        let s1 = cons(cons(1, cons(vmode, al_vec_ref(v, i))), stk);
         let s2 = (if (i > 0) { cons(cons(0, " "), s1) } else { s1 });
-        xa_fmt_src_push_vec_elems(v, (i - 1), s2)
+        xa_fmt_src_push_vec_elems(v, (i - 1), vmode, s2)
     }
 }
 
@@ -10238,18 +10292,53 @@ pub fn xa_fmt_src_pair_tail(tail_2: Val, mode: Val, stk: Val) -> Val {
     }
 }
 
-/// Collect a list spine in reverse order paired with its terminating tail, stopping before embedded `__xa_vec_lit` forms.
-pub fn xa_fmt_src_collect_list(cur: Val, acc: Val) -> Val {
+/// Collect a list spine in reverse order with element count and terminating tail, stopping before embedded
+/// `__xa_vec_lit` forms (and before dotted `unquote`/`unquote-splicing`/`quasiquote` tails inside quasiquote).
+pub fn xa_fmt_src_collect_list(cur: Val, mode: Val, acc: Val, cnt: Val) -> Val {
     if pairp(cur).is_none() {
-        cons(acc, cur)
+        vec![acc, cur, cnt]
     } else if al_truthy(xa_fmt_src_is_veclit_p(cur)) {
-        cons(acc, cur)
+        vec![acc, cur, cnt]
+    } else if ((mode >= 10) && (cnt > 0) && al_truthy(xa_fmt_src_is_qq_form_p(cur))) {
+        vec![acc, cur, cnt]
     } else {
-        xa_fmt_src_collect_list(tail(cur), cons(head(cur), acc))
+        xa_fmt_src_collect_list(tail(cur), mode, cons(head(cur), acc), (cnt + 1))
     }
 }
 
-/// Render a pair form as `#(...)`, `'datum` (or unquoted f64 in code mode), or a proper/dotted parenthesized list.
+/// Compute `(m0 m1 m2)` child modes for a list pair, mirroring `xa-nvl-modes` / `xa-nvl-visit-qq-pair` so
+/// code-position `(quote <f64>)` unquotes only in true code mode (never inside quotes, quasiquotes, or `case` keys).
+pub fn xa_fmt_src_list_modes(mode: Val, item: Val) -> Val {
+    let hd = head(item);
+    let tl = tail(item);
+    let hn = (if symbolp(hd) { string_downcase(hd.to_string()) } else { "" });
+    if (mode >= 10) {
+        if (((hn == "unquote") || (hn == "unquote-splicing")) && pairp(tl) && tail(tl).is_none()) {
+            let nk = (if (mode == 10) { 1 } else { (mode - 1) });
+            vec![1, nk, nk]
+        } else if ((hn == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
+            vec![1, (mode + 1), (mode + 1)]
+        } else {
+            vec![mode, mode, mode]
+        }
+    } else if (mode == 4) {
+        vec![4, 4, 4]
+    } else if (mode == 6) {
+        vec![6, 6, 6]
+    } else if (mode == 5) {
+        vec![6, 1, 1]
+    } else if (hn == "quote") {
+        vec![1, 4, 4]
+    } else if (hn == "quasiquote") {
+        vec![1, 10, 10]
+    } else if (hn == "case") {
+        vec![1, 1, 5]
+    } else {
+        vec![1, 1, 1]
+    }
+}
+
+/// Render a pair form as `#(...)`, `'datum` (unquoting f64 only in true code mode), or a proper/dotted list.
 pub fn xa_fmt_src_pair(item: Val, mode: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
     if al_truthy(xa_fmt_src_is_veclit_p(item)) {
         let elems = tail(item);
@@ -10257,7 +10346,7 @@ pub fn xa_fmt_src_pair(item: Val, mode: Val, stk: Val, out: Val, lp: Val, rp: Va
             xa_fmt_src_loop(stk, cons("#()", out), lp, rp)
         } else {
             let s1 = cons(cons(0, rp), stk);
-            let s2 = xa_fmt_src_push_rev_elems(reverse(elems), 4, s1);
+            let s2 = xa_fmt_src_push_rev_elems(reverse(elems), xa_fmt_src_vec_mode(mode), s1);
             xa_fmt_src_loop(s2, cons(concat("#", lp), out), lp, rp)
         }
     } else if al_truthy(xa_std_is_quote_form(item)) {
@@ -10268,12 +10357,17 @@ pub fn xa_fmt_src_pair(item: Val, mode: Val, stk: Val, out: Val, lp: Val, rp: Va
             xa_fmt_src_loop(cons(cons(1, cons(4, qval)), stk), cons("'", out), lp, rp)
         }
     } else {
-        let col = xa_fmt_src_collect_list(item, None);
-        let relems = head(col);
-        let tail_2 = tail(col);
+        let col = xa_fmt_src_collect_list(item, mode, None, 0);
+        let relems = nth(0, col);
+        let tail_2 = nth(1, col);
+        let cnt = nth(2, col);
+        let ms = xa_fmt_src_list_modes(mode, item);
+        let m0 = nth(0, ms);
+        let m1 = nth(1, ms);
+        let m2 = nth(2, ms);
         let s1 = cons(cons(0, rp), stk);
-        let s2 = xa_fmt_src_pair_tail(tail_2, mode, s1);
-        let s3 = xa_fmt_src_push_rev_elems(relems, mode, s2);
+        let s2 = xa_fmt_src_pair_tail(tail_2, m2, s1);
+        let s3 = xa_fmt_src_push_rev_modes(relems, (cnt - 1), m0, m1, m2, s2);
         xa_fmt_src_loop(s3, cons(lp, out), lp, rp)
     }
 }
@@ -10308,7 +10402,7 @@ pub fn xa_fmt_src_loop(stk: Val, out: Val, lp: Val, rp: Val) -> Val {
                     xa_fmt_src_loop(rem, cons("#()", out), lp, rp)
                 } else {
                     let s1 = cons(cons(0, rp), rem);
-                    let s2 = xa_fmt_src_push_vec_elems(item, (n - 1), s1);
+                    let s2 = xa_fmt_src_push_vec_elems(item, (n - 1), xa_fmt_src_vec_mode(mode), s1);
                     xa_fmt_src_loop(s2, cons(concat("#", lp), out), lp, rp)
                 }
             } else if pairp(item) {
@@ -12025,7 +12119,12 @@ pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val
 pub fn xa_xao_expand_unit_xme(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
     let res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str);
     let hdr = concat(";; xao-xme-meta: ", concat(xa_std_format_sexp(vec![nth(1, res), nth(2, res)]), "\n"));
-    concat(hdr, xa_std_format_program(nth(0, res)))
+    let body = if (nth(0, res)).is_none() {
+        ""
+    } else {
+        xa_fmt_src_prog_loop(nth(0, res), None, xa_std_lparen(), xa_std_rparen())
+    };
+    concat(hdr, body)
 }
 
 /// Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
@@ -21822,11 +21921,66 @@ pub fn xa_mpm_flat_post(out0: Val, hset: Val) -> Val {
     xa_umac_prune_dead_helpers(out1, hset)
 }
 
+/// Collect every lowercased symbol name appearing anywhere in `stk` into an AVL set.
+pub fn xa_mpm_sym_set_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            xa_mpm_sym_set_loop(rem, xa_avl_put(string_downcase(x.to_string()), true, acc))
+        } else if pairp(x) {
+            xa_mpm_sym_set_loop(cons(head(x), cons(tail(x), rem)), acc)
+        } else if vecp(x) {
+            xa_mpm_sym_set_loop(xa_umac_push_vec(x, 0, x.len(), rem), acc)
+        } else {
+            xa_mpm_sym_set_loop(rem, acc)
+        }
+    }
+}
+
+/// Verify every symbol in a Wave >= 1 form list already appeared in `allowed`, is a gensym, is module-qualified, or
+/// names an unshadowable syntax keyword; reject dynamically synthesized unqualified symbols before Wave >= 1 runs.
+pub fn xa_mpm_chk_wave_syms_loop(stk: Val, allowed: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            let low = string_downcase(x.to_string());
+            if ((!(xa_avl_get(low, allowed)).is_none()) ||
+                (!xa_mpm_mg_span(low).is_none()) ||
+                (string_find(low, "/", 0) >= 0) ||
+                (low == "__xa_vec_lit") ||
+                (low == "__xa_mod_top") ||
+                (low == "progn") ||
+                (low == "quote") ||
+                (low == "quasiquote") ||
+                (low == "unquote") ||
+                (low == "unquote-splicing")) {
+                xa_mpm_chk_wave_syms_loop(rem, allowed)
+            } else {
+                panic!("{}", concat("multi-wave macro synthesized new symbol ", low));
+            }
+        } else if pairp(x) {
+            xa_mpm_chk_wave_syms_loop(cons(head(x), cons(tail(x), rem)), allowed)
+        } else if vecp(x) {
+            xa_mpm_chk_wave_syms_loop(xa_umac_push_vec(x, 0, x.len(), rem), allowed)
+        } else {
+            xa_mpm_chk_wave_syms_loop(rem, allowed)
+        }
+    }
+}
+
 /// Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
-/// `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+/// `xa-umac-run-pass-try-mpm` guards only the host-side steps and rejects multi-wave dynamic symbol synthesis);
+/// returns `(forms . hset)` or rejects.
 // !caps: (!try !jit)
 pub fn xa_mpm_run_waves(what: Val, forms: Val, start_id: Val) -> Val {
-    let res = xa_umac_run_pass_try_h(forms, start_id, 0, None, xa_umac_total_fuel());
+    let allowed = xa_mpm_sym_set_loop(vec![forms], None);
+    let res = xa_umac_run_pass_try_mpm(forms, start_id, 0, None, xa_umac_total_fuel(), None, None, allowed);
     if al_truthy(head(res)) {
         tail(res)
     } else {
@@ -22030,7 +22184,11 @@ pub fn xa_expand_module_private_macros_source(forms0: Val) -> Val {
             let exps = xa_mpm_export_set(hdrs, None);
             let _k = xa_mpm_chk_exports_kept(xa_avl_keys_stk(vec![exps], None), xa_mpm_def_names(body, None), xa_mpm_def_names(ebody, None));
             let out = cons(sym("module"), cons(mname, xa_append_fast(hdrs, ebody)));
-            let txt = xa_fmt_src_prog_loop(vec![out], None, xa_std_lparen(), xa_std_rparen());
+            let txt = xa_mpm_unwrap("format", xa_try(
+                (|| {
+                    xa_fmt_src_prog_loop(vec![out], None, xa_std_lparen(), xa_std_rparen())
+                })
+            ));
             let back = xa_mpm_unwrap("re-read", xa_try(
                 (|| {
                     xa_norm_vec_lits(xa_std_parse_lisp(txt))

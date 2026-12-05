@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 607 fns, 0 structs | 243 effectful]
+// [Alien pure view (js) | 659 fns, 0 structs | 246 effectful]
 // effects: sys-exec=66, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,6 +46,11 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -4666,7 +4671,12 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
             const out = nth(1n, ex);
             const err = nth(2n, ex);
             xacRmTempDir(tmpDir);
-            if ((!(rc === 0n))) {
+            if (((!(rc === 0n)) &&
+              al_truthy(opts.get("xao-nan-fallback")) &&
+              (manOpt === null) &&
+              (stringFind((out + err), "Cannot serialize f64 NaN as Alien source", 0n) >= 0n))) {
+              return -2n;
+            } else if ((!(rc === 0n))) {
               return xacEmitBuildFail(opts, out, err, rc, "xao linker failed", t0);
             } else if ((!al_truthy(xacRegularFileP(binPath)))) {
               if (al_truthy(opts.get("json"))) {
@@ -5576,23 +5586,40 @@ function xacDoCompileWith(opts, compiler, selfDir, t0) {
       })() : (al_truthy(opts.get("xao-cache")) ? cons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao") : (al_truthy(xacA64TargetP(opts)) ? cons(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64") : ((al_truthy(xacFastEligibleP(opts)) && al_truthy(xacTryBuildFast(opts, compiler, fastStaged))) ? cons(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon") : cons(xacBuildElf(opts, compiler, staged, t0, emitOk), "x86-64")))));
       const brc = head(res);
       const usedBackend = tail(res);
-      const runPath = (al_truthy(destination) ? destination : (al_equal(usedBackend, "daemon") ? fastStaged : staged));
-      const rc = (
-        (brc === 0n)
-          ? xacRunBuilt(opts, runPath, al_bool((destination === null)), usedBackend, t0)
-          : brc
-      );
-      if ((!(tmpDir === null))) {
-        xacRmTempDir(tmpDir);
-      } else if (((!(stagedFile === null)) && (!(brc === 0n)))) {
-        const _ = xaTry(
-          (() => {
-            return sysUnlink(stagedFile);
-          })
+      if ((brc === -2n)) {
+        const xfiles = opts.get("xao-files");
+        const fbFile = (pairp(xfiles) ? head(xfiles) : opts.get("file"));
+        const fbOpts = mapPut(mapDel(mapDel(mapDel(mapDel(opts, "xao-cache"), "auto-xao"), "xao-files"), "xao-nan-fallback"), "file", fbFile);
+        if ((!(tmpDir === null))) {
+          xacRmTempDir(tmpDir);
+        } else if ((!(stagedFile === null))) {
+          const _ = xaTry(
+            (() => {
+              return sysUnlink(stagedFile);
+            })
+          );
+          null;
+        }
+        return xacDoCompileWith(fbOpts, compiler, selfDir, t0);
+      } else {
+        const runPath = (al_truthy(destination) ? destination : (al_equal(usedBackend, "daemon") ? fastStaged : staged));
+        const rc = (
+          (brc === 0n)
+            ? xacRunBuilt(opts, runPath, al_bool((destination === null)), usedBackend, t0)
+            : brc
         );
-        null;
+        if ((!(tmpDir === null))) {
+          xacRmTempDir(tmpDir);
+        } else if (((!(stagedFile === null)) && (!(brc === 0n)))) {
+          const _ = xaTry(
+            (() => {
+              return sysUnlink(stagedFile);
+            })
+          );
+          null;
+        }
+        return rc;
       }
-      return rc;
     })());
   }
 }
@@ -6062,10 +6089,10 @@ function xacDoCompileFileEx(opts, fileP, compiler, selfDir, t0, libOk) {
       if (al_eq(head(dres), sym("err"))) {
         return xacErrOpts(effOpts, "compile", tail(dres), 1n, t0);
       } else if (al_eq(head(dres), sym("direct"))) {
-        return xacDoCompileWith(mapPut(effOpts, "xao-files", [fileP]), compiler, selfDir, t0);
+        return xacDoCompileWith(mapPut(mapPut(effOpts, "xao-files", [fileP]), "xao-nan-fallback", true), compiler, selfDir, t0);
       } else {
         const bsrc = xacConcatPairContentsLoop(tail(dres), null);
-        return xacLetOkWith(e(xacErrOpts(effOpts, "compile", e, 1n, t0)), (cached(xacEnsureBundleCached(xaoDir, bsrc)))(), xacDoCompileWith(mapPut(effOpts, "xao-files", [cached]), compiler, selfDir, t0));
+        return xacLetOkWith(e(xacErrOpts(effOpts, "compile", e, 1n, t0)), (cached(xacEnsureBundleCached(xaoDir, bsrc)))(), xacDoCompileWith(mapPut(mapPut(mapPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", [cached]), "xao-nan-fallback", true), compiler, selfDir, t0));
       }
     }
   } else {
@@ -7402,53 +7429,140 @@ function xacMacroDigest(src) {
   return xacMacroHexLoop(sha256(src), 0n, null);
 }
 
-/**
- * Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
- * GNU dd byte-offset flags on Linux; macOS (BSD dd has no iflag=skip_bytes) reads the span with tail -c | head -c.
- */
+/** Test whether `s` is exactly 64 lowercase hexadecimal digits (`0-9a-f`). */
 // local
-/** @param {string} path @param {bigint} offset @caps (!fs-ro !exec !try) @returns {unknown} */
-function xacMacroCompilerSpan(path, offset) {
-  const r = (
+/** @param {string} s @param {bigint} i @returns {boolean} */
+function xacMacroHex64Loop(s, i) {
+  if ((i === 64n)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    if ((((c >= 48n) && (c <= 57n)) || ((c >= 97n) && (c <= 102n)))) {
+      return xacMacroHex64Loop(s, al_wrap((i + 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode. */
+// local
+/** @param {string} path @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacMacroCompilerStatFp(path) {
+  const ex = (
     al_truthy(xacHostIsMacosP())
-      ? sysExec(
-        [
-          "/bin/sh",
-          "-c",
-          "PATH=/usr/bin:/bin; tail -c \"+$2\" -- \"$1\" | head -c 4096",
-          "_",
-          path,
-          al_str(al_wrap((offset + 1n)))
-        ],
-        ""
-      )
-      : sysExec(
-        [
-          "dd",
-          ("if=" + path),
-          "bs=4096",
-          "iflag=skip_bytes,fullblock",
-          ("skip=" + al_str(offset)),
-          "count=1",
-          "status=none"
-        ],
-        ""
-      )
+      ? sysExec(["/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", path], "")
+      : sysExec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", path], "")
   );
-  if (((head(r) === 0n) && (al_len(nth(1n, r)) === 4096n))) {
-    return nth(1n, r);
+  const fp = xacTrim(nth(1n, ex));
+  if (((head(ex) === 0n) && (al_len(fp) > 0n))) {
+    return fp;
   } else {
     return null;
   }
 }
 
-/** Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries. */
+/** Read a verified private 64-hex cached compiler SHA-256 sidecar, or nil on miss/corruption. */
 // local
-/** @param {string} path @param {bigint} size @caps (!fs-ro !exec !try) @returns {unknown} */
-function xacMacroCompilerDigest(path, size) {
+/** @param {string} cf @caps (!fs-ro !try) @returns {unknown} */
+function xacMacroReadCompSha(cf) {
+  const st = xacTryLstat(cf);
+  if ((al_truthy(st) && (nth(2n, st) === 33152n) && (head(st) === 64n))) {
+    const r = xaTry(
+      (() => {
+        return readFile(cf);
+      })
+    );
+    if ((al_eq(al_at(r, 0n), sym("ok")) &&
+      stringp(al_at(r, 1n)) &&
+      (al_len(al_at(r, 1n)) === 64n) &&
+      al_truthy(xacMacroHex64Loop(al_at(r, 1n), 0n)))) {
+      return al_at(r, 1n);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Collect `comp_<64hex>.sha256` sidecar filenames in the macro cache dir for bounded pruning. */
+// local
+/** @param {XacStrList} names @param {XacStrList} acc @returns {XacStrList} */
+function xacMacroCompFiles(names, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const name = head(names);
+    const ok = (
+      (al_len(name) === 76n)
+        ? (
+          al_truthy(xacStartsWithP(name, "comp_"))
+            ? (
+              al_truthy(xacStrEndsWithP(name, ".sha256"))
+                ? xacMacroHex64Loop(al_sub(name, 5n, 69n), 0n)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xacMacroCompFiles(tail(names), (al_truthy(ok) ? cons(name, acc) : acc));
+  }
+}
+
+/** Unlink excess `comp_*.sha256` sidecars beyond the small per-directory cap, never removing `keep`. */
+// local
+/** @param {string} dir @param {XacStrList} files @param {string} keep @param {bigint} excess @caps !fs @returns {unknown} */
+function xacMacroPruneCompLoop(dir, files, keep, excess) {
+  if (((files === null) || (excess <= 0n))) {
+    return null;
+  } else {
+    const p = xacPathJoin(dir, head(files));
+    const rm = (al_equal(p, keep) ? 0n : (al_truthy(sysUnlink(p)) ? 1n : 0n));
+    return xacMacroPruneCompLoop(dir, tail(files), keep, al_wrap((excess - rm)));
+  }
+}
+
+/** Atomically publish a cached compiler SHA-256 sidecar (mode 0600) and cap total `comp_*.sha256` files at 16. */
+// local
+/** @param {string} dir @param {string} cf @param {string} digest @caps (!fs !try) @returns {unknown} */
+function xacMacroPublishCompSha(dir, cf, digest) {
+  const id = xacReadProcUuid();
+  if (al_truthy(id)) {
+    const tmp = xacPathJoin(dir, (".tmp." + id + ".sha256"));
+    const _ = xaTry(
+      (() => {
+        if ((al_truthy(bytesWriteFile(digest, tmp, 384n)) && al_truthy(sysRename(tmp, cf)))) {
+          const cfs = xacMacroCompFiles(sysReaddir(dir), null);
+          const n = al_len(cfs);
+          if ((n > 16n)) {
+            return xacMacroPruneCompLoop(dir, cfs, cf, al_wrap((n - 16n)));
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      })
+    );
+    sysUnlink(tmp);
+    return null;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
+ * binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
+ */
+// local
+/** @param {string} dir @param {string} path @param {bigint} size @caps (!fs !exec !try) @returns {unknown} */
+function xacMacroCompilerDigest(dir, path, size) {
   const r = xaTry(
     (() => {
-      if ((size <= 65536n)) {
+      if ((size <= 262144n)) {
         const body = readFile(path);
         if ((al_len(body) === size)) {
           return xacMacroDigest(body);
@@ -7456,13 +7570,26 @@ function xacMacroCompilerDigest(path, size) {
           return null;
         }
       } else {
-        const head_2 = xacMacroCompilerSpan(path, 0n);
-        const mid = (al_truthy(head_2) ? xacMacroCompilerSpan(path, al_wrap(((size >> 1n) - 2048n))) : null);
-        const tail_2 = (al_truthy(mid) ? xacMacroCompilerSpan(path, al_wrap((size - 4096n))) : null);
-        if (al_truthy(tail_2)) {
-          return xacMacroDigest(bytesConcat([head_2, mid, tail_2]));
-        } else {
+        const sfp = xacMacroCompilerStatFp(path);
+        if ((sfp === null)) {
           return null;
+        } else if ((size > 67108864n)) {
+          return ("stat:" + sfp);
+        } else {
+          const cf = xacPathJoin(dir, ("comp_" + xacMacroDigest(("comp-sha-v1\n" + path + "\n" + sfp)) + ".sha256"));
+          const hit = xacMacroReadCompSha(cf);
+          if (stringp(hit)) {
+            return hit;
+          } else {
+            const body = readFile(path);
+            if (((al_len(body) === size) && al_equal(sfp, xacMacroCompilerStatFp(path)))) {
+              const h = xacMacroDigest(body);
+              xacMacroPublishCompSha(dir, cf, h);
+              return h;
+            } else {
+              return null;
+            }
+          }
         }
       }
     })
@@ -7474,14 +7601,14 @@ function xacMacroCompilerDigest(path, size) {
   }
 }
 
-/** Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching. */
+/** Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching. */
 // local
-/** @param {XacOpts} opts @param {string} compiler @caps (!fs-ro !exec !try) @returns {unknown} */
+/** @param {XacOpts} opts @param {string} compiler @caps (!fs !exec !try) @returns {unknown} */
 function xacMacroContext(opts, compiler) {
   const dir = xacMacroCacheDir(opts);
   const path = (al_truthy(dir) ? xacRealpath(compiler) : null);
   const st = (al_truthy(path) ? xacTryStat(path) : null);
-  const digest = (al_truthy(xacStatRegularP(st)) ? xacMacroCompilerDigest(path, head(st)) : null);
+  const digest = (al_truthy(xacStatRegularP(st)) ? xacMacroCompilerDigest(dir, path, head(st)) : null);
   if ((al_truthy(digest) && al_equal(st, xacTryStat(path)))) {
     return cons(dir, formatSexp([path, st, digest]));
   } else {
@@ -7489,11 +7616,11 @@ function xacMacroContext(opts, compiler) {
   }
 }
 
-/** Invalidate old module decisions without evicting compatible whole-program expansions. */
+/** Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct. */
 // local
 /** @param {unknown} ctx @param {string} kind @param {string} src @returns {string} */
 function xacMacroKey(ctx, kind, src) {
-  return xacMacroDigest(((al_equal(kind, "prog") ? "alien-macro-cache-v2\n" : "alien-macro-cache-v3\n") + kind + "\n" + tail(ctx) + "\n" + src));
+  return xacMacroDigest(((al_equal(kind, "prog") ? "alien-macro-cache-v4\n" : "alien-macro-cache-v5\n") + kind + "\n" + tail(ctx) + "\n" + src));
 }
 
 /** Give an entry's payload and sidecar the same basename. */
@@ -7748,6 +7875,40 @@ function xacCleanupMac(mpair) {
   return xacCleanupSourceStage(mpair);
 }
 
+/** Check whether any top-level form in `forms` is a surviving `(defmacro ...)`. */
+// local
+/** @param {unknown} forms @returns {boolean} */
+function xacFormsHaveDefmacroP(forms) {
+  if ((!pairp(forms))) {
+    return null;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "defmacro"))) {
+      return true;
+    } else {
+      return xacFormsHaveDefmacroP(tail(forms));
+    }
+  }
+}
+
+/** Detect surviving top-level `defmacro` forms in an expanded payload so compile/JIT never runs a spurious second pass. */
+// local
+/** @param {string} txt @returns {boolean} */
+function xacExpandedHasDefmacroP(txt) {
+  return (
+    al_truthy(xacMayHaveDefmacroP(txt))
+      ? (() => {
+        const r = xacParseLisp(txt);
+        if (al_truthy(head(r))) {
+          return xacFormsHaveDefmacroP(tail(r));
+        } else {
+          return true;
+        }
+      })()
+      : null
+  );
+}
+
 /** For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it. */
 // local
 /** @param {XacOpts} opts @param {unknown} runner @param {string} srcPath @param {string} src @param {unknown} bundle @param {boolean} required @caps (!fs !exec !try) @returns {XacTagged<unknown>} */
@@ -7756,7 +7917,11 @@ function xacExpandMacroInput(opts, runner, srcPath, src, bundle, required) {
   if ((al_truthy(ctx) || al_truthy(required))) {
     const r = xacMacroProgram(runner, ctx, srcPath, src);
     if ((nth(0n, r) === 0n)) {
-      return xacLetOkWith(e((al_truthy(required) ? cons(sym("err"), e) : cons(sym("direct"), srcPath))), (stage(xacStageSource(nth(1n, r))))(), cons(sym("expanded"), stage));
+      if (((!al_truthy(required)) && al_truthy(xacExpandedHasDefmacroP(nth(1n, r))))) {
+        return cons(sym("direct"), srcPath);
+      } else {
+        return xacLetOkWith(e((al_truthy(required) ? cons(sym("err"), e) : cons(sym("direct"), srcPath))), (stage(xacStageSource(nth(1n, r))))(), cons(sym("expanded"), stage));
+      }
     } else if (al_truthy(required)) {
       return cons(sym("err"), xacPickErrMsg(nth(1n, r), nth(2n, r), "macro expansion failed"));
     } else {
@@ -9042,44 +9207,1206 @@ function xacMacroPairsP(pairs) {
   );
 }
 
-/**
- * Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
- * Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
- */
+/** Extract the lowercased declared name from a bare symbol or generic `(name ...)` header, or nil if invalid. */
 // local
-/** @param {readonly unknown[]} pending @param {ReadonlyMap<string, unknown>} cleanDeps @param {XacStrSet} seen @param {readonly XacStrPair[]} acc @returns {XacResult<readonly XacStrPair[]>} */
-function xacMacroDepsLoop(pending, cleanDeps, seen, acc) {
-  if ((pending === null)) {
-    return cons(true, reverse(acc));
+/** @param {unknown} hdr @returns {unknown} */
+function xacMacroHdrName(hdr) {
+  const s = (pairp(hdr) ? head(hdr) : hdr);
+  if ((symbolp(s) && (!(s === null)))) {
+    return stringDowncase(al_str(s));
   } else {
-    const item = head(pending);
-    const rest = tail(pending);
-    if (pairp(item)) {
-      return xacMacroDepsLoop(rest, cleanDeps, seen, cons(item, acc));
-    } else if (seen.has(item)) {
-      return xacMacroDepsLoop(rest, cleanDeps, seen, acc);
-    } else if (cleanDeps.has(item)) {
-      const dep = cleanDeps.get(item);
-      return xacMacroDepsLoop(append(al_at(dep, 1n), cons(al_at(dep, 0n), rest)), cleanDeps, mapPut(seen, item, true), acc);
+    return null;
+  }
+}
+
+/** Record a lowercased ambient top-level name unless it is missing or collides with reserved `__mg_` gensyms. */
+// local
+/** @param {unknown} nm @param {XacStrSet} names @returns {unknown} */
+function xacMacroAddName(nm, names) {
+  if ((stringp(nm) && (al_len(nm) > 0n) && (!(al_truthy(xacStartsWithP(nm, "__mg_")))))) {
+    return mapPut(names, nm, true);
+  } else {
+    return null;
+  }
+}
+
+/** Record conservative `<struct>-<sym>` and `<struct>-with-<sym>` names for every symbol in a struct's field specs. */
+// local
+/** @param {string} sname @param {readonly unknown[]} stk @param {XacStrSet} names @returns {unknown} */
+function xacMacroAddStructFields(sname, stk, names) {
+  if ((stk === null)) {
+    return names;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xacMacroAddStructFields(sname, rem, names);
+    } else if (symbolp(x)) {
+      const fn = stringDowncase(al_str(x));
+      const a = xacMacroAddName((sname + "-" + fn), names);
+      const b = (al_truthy(a) ? xacMacroAddName((sname + "-with-" + fn), a) : null);
+      if (al_truthy(b)) {
+        return xacMacroAddStructFields(sname, rem, b);
+      } else {
+        return null;
+      }
+    } else if (pairp(x)) {
+      return xacMacroAddStructFields(sname, cons(head(x), cons(tail(x), rem)), names);
     } else {
-      return cons(null, null);
+      return xacMacroAddStructFields(sname, rem, names);
     }
   }
 }
 
-/** Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module. */
+/** Record `<variant>-<field>` accessor names for a top-level `data` variant's field list. */
 // local
-/** @param {unknown} part @param {ReadonlyMap<string, unknown>} cleanDeps @returns {unknown} */
-function xacMacroModuleInput(part, cleanDeps) {
+/** @param {string} vname @param {unknown} fields @param {XacStrSet} names @returns {unknown} */
+function xacMacroAddDataFields(vname, fields, names) {
+  if ((fields === null)) {
+    return names;
+  } else if ((!pairp(fields))) {
+    return null;
+  } else {
+    const fl = head(fields);
+    const fs = (pairp(fl) ? head(fl) : fl);
+    const n1 = (
+      (symbolp(fs) && (!(fs === null)))
+        ? xacMacroAddName((vname + "-" + stringDowncase(al_str(fs))), names)
+        : names
+    );
+    if (al_truthy(n1)) {
+      return xacMacroAddDataFields(vname, tail(fields), n1);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Record constructor, predicate, field-accessor, and nullary variant names for every variant of a top-level `data` form. */
+// local
+/** @param {unknown} vars @param {XacStrSet} names @param {XacStrSet} nulls @returns {unknown} */
+function xacMacroAddDataVarsEx(vars, names, nulls) {
+  if ((vars === null)) {
+    return cons(names, nulls);
+  } else if ((!pairp(vars))) {
+    return null;
+  } else {
+    const v = head(vars);
+    const vs = (pairp(v) ? head(v) : v);
+    const vn = ((symbolp(vs) && (!(vs === null))) ? stringDowncase(al_str(vs)) : null);
+    const n1 = (al_truthy(vn) ? xacMacroAddName(vn, names) : null);
+    const n2 = (al_truthy(n1) ? xacMacroAddName((vn + "-p"), n1) : null);
+    const n3 = ((al_truthy(n2) && pairp(v)) ? xacMacroAddDataFields(vn, tail(v), n2) : n2);
+    const isNullary = (symbolp(v) || (pairp(v) && al_bool((tail(v) === null))));
+    const nu1 = ((al_truthy(n3) && al_truthy(isNullary) && al_truthy(vn)) ? mapPut(nulls, vn, true) : nulls);
+    if (al_truthy(n3)) {
+      return xacMacroAddDataVarsEx(tail(vars), n3, nu1);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Record method names declared by a top-level `trait` form. */
+// local
+/** @param {unknown} ms @param {XacStrSet} names @returns {unknown} */
+function xacMacroAddTraitMethods(ms, names) {
+  if ((ms === null)) {
+    return names;
+  } else if ((!pairp(ms))) {
+    return null;
+  } else {
+    const m = head(ms);
+    const mn = (
+      (pairp(m) && symbolp(head(m)) && (!(head(m) === null)))
+        ? stringDowncase(al_str(head(m)))
+        : null
+    );
+    const n1 = (al_truthy(mn) ? xacMacroAddName(mn, names) : null);
+    if (al_truthy(n1)) {
+      return xacMacroAddTraitMethods(tail(ms), n1);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Collect top-level `(vec all-names type-names nullary-variants)` outside `(module ...)` blocks; return nil on
+ * top-level `defmacro`, `progn`, bare expressions, or malformed forms.
+ */
+// local
+/** @param {unknown} forms @param {XacStrSet} names @param {XacStrSet} typs @param {XacStrSet} nulls @returns {unknown} */
+function xacMacroAmbientForms(forms, names, typs, nulls) {
+  if ((forms === null)) {
+    return [names, typs, nulls];
+  } else if ((!pairp(forms))) {
+    return null;
+  } else {
+    const f = head(forms);
+    if (((!pairp(f)) || (!symbolp(head(f))) || (head(f) === null) || (xacProperListLenLoop(f, 0n) < 2n))) {
+      return null;
+    } else {
+      const hn = stringDowncase(al_str(head(f)));
+      const st = ((al_equal(hn, "module") ||
+        al_equal(hn, "import") ||
+        al_equal(hn, "export") ||
+        al_equal(hn, "impl") ||
+        al_equal(hn, "export-c")) ? [names, typs, nulls] : ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local") ||
+        al_equal(hn, "defvar") ||
+        al_equal(hn, "extern-c")) ? (() => {
+        const n1 = xacMacroAddName(xacMacroHdrName(head(tail(f))), names);
+        if (al_truthy(n1)) {
+          return [n1, typs, nulls];
+        } else {
+          return null;
+        }
+      })() : (al_equal(hn, "type") ? (() => {
+        const tn = xacMacroHdrName(head(tail(f)));
+        const n1 = (al_truthy(tn) ? xacMacroAddName(tn, names) : null);
+        if (al_truthy(n1)) {
+          return [n1, mapPut(typs, tn, true), nulls];
+        } else {
+          return null;
+        }
+      })() : ((al_equal(hn, "struct") || al_equal(hn, "defstruct")) ? (() => {
+        const sn = xacMacroHdrName(head(tail(f)));
+        const a = (al_truthy(sn) ? xacMacroAddName(sn, names) : null);
+        const b = (al_truthy(a) ? xacMacroAddName(("make-" + sn), a) : null);
+        const c = (al_truthy(b) ? xacMacroAddName((sn + "-p"), b) : null);
+        const d = (al_truthy(c) ? xacMacroAddStructFields(sn, tail(tail(f)), c) : null);
+        if (al_truthy(d)) {
+          return [d, mapPut(typs, sn, true), nulls];
+        } else {
+          return null;
+        }
+      })() : (al_equal(hn, "data") ? (() => {
+        const dn = xacMacroHdrName(head(tail(f)));
+        const a = (al_truthy(dn) ? xacMacroAddName(dn, names) : null);
+        const b = (al_truthy(a) ? xacMacroAddName((dn + "-p"), a) : null);
+        const pr = (al_truthy(b) ? xacMacroAddDataVarsEx(tail(tail(f)), b, nulls) : null);
+        if (al_truthy(pr)) {
+          return [head(pr), mapPut(typs, dn, true), tail(pr)];
+        } else {
+          return null;
+        }
+      })() : (al_equal(hn, "trait") ? (() => {
+        const tn = xacMacroHdrName(head(tail(f)));
+        const a = (al_truthy(tn) ? xacMacroAddName(tn, names) : null);
+        const b = (al_truthy(a) ? xacMacroAddTraitMethods(tail(tail(f)), a) : null);
+        if (al_truthy(b)) {
+          return [b, typs, nulls];
+        } else {
+          return null;
+        }
+      })() : null))))));
+      if (al_truthy(st)) {
+        return xacMacroAmbientForms(tail(forms), al_at(st, 0n), al_at(st, 1n), al_at(st, 2n));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/**
+ * Scan all non-single-module bundle parts (entry file and multi-form files) for ambient top-level names;
+ * return `(vec amb-all amb-types amb-nullaries)` or nil if any part is unparseable or holds a top-level macro/progn/expr.
+ */
+// local
+/** @param {readonly unknown[]} parts @param {XacStrSet} names @param {XacStrSet} typs @param {XacStrSet} nulls @returns {unknown} */
+function xacMacroAmbientScope(parts, names, typs, nulls) {
+  if ((parts === null)) {
+    return [names, typs, nulls];
+  } else {
+    const part = head(parts);
+    if (al_truthy(al_at(part, 3n))) {
+      return xacMacroAmbientScope(tail(parts), names, typs, nulls);
+    } else {
+      const r = xacParseLisp(tail(al_at(part, 0n)));
+      if (al_truthy(head(r))) {
+        const st = xacMacroAmbientForms(tail(r), names, typs, nulls);
+        if (al_truthy(st)) {
+          return xacMacroAmbientScope(tail(parts), al_at(st, 0n), al_at(st, 1n), al_at(st, 2n));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Push vector elements onto an iterative AST worklist. */
+// local
+/** @param {unknown} v @param {bigint} i @param {bigint} n @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacroPushVec(v, i, n, stk) {
+  if ((i >= n)) {
+    return stk;
+  } else {
+    return xacMacroPushVec(v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), stk));
+  }
+}
+
+/** Collect all lowercased symbol names appearing anywhere in an AST worklist. */
+// local
+/** @param {readonly unknown[]} stk @param {XacStrList} out @returns {XacStrList} */
+function xacMacAllSyms(stk, out) {
+  if ((stk === null)) {
+    return out;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      return xacMacAllSyms(rem, cons(stringDowncase(al_str(x)), out));
+    } else if (pairp(x)) {
+      return xacMacAllSyms(cons(head(x), cons(tail(x), rem)), out);
+    } else if (vecp(x)) {
+      return xacMacAllSyms(xacMacroPushVec(x, 0n, al_len(x), rem), out);
+    } else {
+      return xacMacAllSyms(rem, out);
+    }
+  }
+}
+
+/** Add one parameter or binder name (ignoring `&rest`) into a lexical-shadowing set. */
+// local
+/** @param {unknown} p @param {XacStrSet} lex @returns {XacStrSet} */
+function xacMacBindOne(p, lex) {
+  const s = (pairp(p) ? head(p) : p);
+  if ((symbolp(s) && (!(s === null)))) {
+    const sn = stringDowncase(al_str(s));
+    if (al_equal(sn, "&rest")) {
+      return lex;
+    } else {
+      return mapPut(lex, sn, true);
+    }
+  } else {
+    return lex;
+  }
+}
+
+/** Add all parameter names from a proper or dotted parameter list into a lexical-shadowing set. */
+// local
+/** @param {unknown} ps @param {XacStrSet} lex @returns {XacStrSet} */
+function xacMacBindPs(ps, lex) {
+  if ((ps === null)) {
+    return lex;
+  } else if (pairp(ps)) {
+    return xacMacBindPs(tail(ps), xacMacBindOne(head(ps), lex));
+  } else {
+    return xacMacBindOne(ps, lex);
+  }
+}
+
+/** Push proper or dotted list elements paired with lexical set `lex` onto the eval-symbol worklist. */
+// local
+/** @param {unknown} xs @param {XacStrSet} lex @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacPushLex(xs, lex, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if (pairp(xs)) {
+    return xacMacPushLex(tail(xs), lex, cons(cons(head(xs), lex), stk));
+  } else {
+    return cons(cons(xs, lex), stk);
+  }
+}
+
+/** Push all elements (including dotted tail) onto a plain AST worklist. */
+// local
+/** @param {unknown} xs @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacPushAny(xs, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if (pairp(xs)) {
+    return xacMacPushAny(tail(xs), cons(head(xs), stk));
+  } else {
+    return cons(xs, stk);
+  }
+}
+
+/** Push vector elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack. */
+// local
+/** @param {unknown} v @param {bigint} i @param {bigint} n @param {bigint} d @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacPushQqVec(v, i, n, d, stk) {
+  if ((i >= n)) {
+    return stk;
+  } else {
+    return xacMacPushQqVec(v, al_wrap((i + 1n)), n, d, cons(cons(al_vec_ref(v, i), d), stk));
+  }
+}
+
+/** Push list elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack. */
+// local
+/** @param {unknown} xs @param {bigint} d @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacPushQqList(xs, d, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if (pairp(xs)) {
+    return xacMacPushQqList(tail(xs), d, cons(cons(head(xs), d), stk));
+  } else {
+    return cons(cons(xs, d), stk);
+  }
+}
+
+/** Walk a quasiquote template (including `#(...)` vectors) and enqueue only depth-0 `unquote`/`unquote-splicing` expressions. */
+// local
+/** @param {readonly unknown[]} stk @param {XacStrSet} lex @param {readonly unknown[]} out @returns {readonly unknown[]} */
+function xacMacPushQqUnq(stk, lex, out) {
+  if ((stk === null)) {
+    return out;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const e = head(it);
+    const d = tail(it);
+    if (vecp(e)) {
+      return xacMacPushQqUnq(xacMacPushQqVec(e, 0n, al_len(e), d, rem), lex, out);
+    } else if ((!pairp(e))) {
+      return xacMacPushQqUnq(rem, lex, out);
+    } else {
+      const hd = head(e);
+      const tl = tail(e);
+      if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
+        return xacMacPushQqUnq(xacMacPushQqList(tl, d, rem), lex, out);
+      } else if ((symbolp(hd) &&
+        (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+          al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
+        pairp(tl) &&
+        (tail(tl) === null))) {
+        if ((d === 0n)) {
+          return xacMacPushQqUnq(rem, lex, cons(cons(head(tl), lex), out));
+        } else {
+          return xacMacPushQqUnq(cons(cons(head(tl), al_wrap((d - 1n))), rem), lex, out);
+        }
+      } else if ((symbolp(hd) &&
+        al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
+        pairp(tl) &&
+        (tail(tl) === null))) {
+        return xacMacPushQqUnq(cons(cons(head(tl), al_wrap((d + 1n))), rem), lex, out);
+      } else {
+        return xacMacPushQqUnq(cons(cons(hd, d), cons(cons(tl, d), rem)), lex, out);
+      }
+    }
+  }
+}
+
+/** Collect pattern-bound variable names (excluding `_`) from a `match`/`recv-match` pattern. */
+// local
+/** @param {readonly unknown[]} stk @param {XacStrSet} lex @returns {XacStrSet} */
+function xacMacPatLex(stk, lex) {
+  if ((stk === null)) {
+    return lex;
+  } else {
+    const p = head(stk);
+    const rem = tail(stk);
+    if (((p === null) || al_eq(p, true) || numberp(p) || f64p(p) || stringp(p))) {
+      return xacMacPatLex(rem, lex);
+    } else if (symbolp(p)) {
+      const sn = stringDowncase(al_str(p));
+      if (al_equal(sn, "_")) {
+        return xacMacPatLex(rem, lex);
+      } else {
+        return xacMacPatLex(rem, mapPut(lex, sn, true));
+      }
+    } else if (pairp(p)) {
+      if ((symbolp(head(p)) &&
+        (al_equal(stringDowncase(al_str(head(p))), "quote") ||
+          al_equal(stringDowncase(al_str(head(p))), "__xa_vec_lit")))) {
+        return xacMacPatLex(rem, lex);
+      } else {
+        return xacMacPatLex(xacMacPushAny(tail(p), rem), lex);
+      }
+    } else {
+      return xacMacPatLex(rem, lex);
+    }
+  }
+}
+
+/** Shadowing set of one `match` clause pattern (bare top-level `else` binds nothing). */
+// local
+/** @param {unknown} pat @param {XacStrSet} lex @returns {XacStrSet} */
+function xacMacClausePatLex(pat, lex) {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(al_str(pat)), "else"))) {
+    return lex;
+  } else {
+    return xacMacPatLex([pat], lex);
+  }
+}
+
+/** Enqueue constructor heads appearing inside `match` patterns so top-level/module ADTs are tracked. */
+// local
+/** @param {readonly unknown[]} pstk @param {XacStrSet} lex @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacPushPatCtors(pstk, lex, stk) {
+  if ((pstk === null)) {
+    return stk;
+  } else {
+    const p = head(pstk);
+    const rem = tail(pstk);
+    if ((!pairp(p))) {
+      return xacMacPushPatCtors(rem, lex, stk);
+    } else {
+      const hd = head(p);
+      if ((!symbolp(hd))) {
+        return xacMacPushPatCtors(rem, lex, stk);
+      } else {
+        const hn = stringDowncase(al_str(hd));
+        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xacMacPushPatCtors(rem, lex, stk);
+        } else if ((al_equal(hn, "or") ||
+          al_equal(hn, "cons") ||
+          al_equal(hn, "list") ||
+          al_equal(hn, "vec") ||
+          al_equal(hn, "and") ||
+          al_equal(hn, "as"))) {
+          return xacMacPushPatCtors(xacMacPushAny(tail(p), rem), lex, stk);
+        } else {
+          return xacMacPushPatCtors(xacMacPushAny(tail(p), rem), lex, cons(cons(hd, lex), stk));
+        }
+      }
+    }
+  }
+}
+
+/** Enqueue `let`/`let*`/`par-let` binding RHSs and typed-binder type annotations, returning `(vec stk blex out)`. */
+// local
+/** @param {unknown} bnds @param {XacStrSet} lex @param {XacStrSet} blex @param {boolean} isSt @param {readonly unknown[]} stk @param {XacStrList} out @returns {unknown} */
+function xacMacScanLetBnds(bnds, lex, blex, isSt, stk, out) {
+  if ((!pairp(bnds))) {
+    return [stk, blex, out];
+  } else {
+    const b = head(bnds);
+    if ((pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))) {
+      const lhs = head(b);
+      const s1 = cons(cons(head(tail(b)), (al_truthy(isSt) ? blex : lex)), stk);
+      const nb = xacMacBindOne(lhs, blex);
+      const out1 = ((pairp(lhs) && pairp(tail(lhs))) ? xacMacAllSyms([tail(lhs)], out) : out);
+      return xacMacScanLetBnds(tail(bnds), lex, nb, isSt, s1, out1);
+    } else {
+      const nb = xacMacBindOne((pairp(b) ? head(b) : b), blex);
+      return xacMacScanLetBnds(tail(bnds), lex, nb, isSt, stk, out);
+    }
+  }
+}
+
+/** Enqueue parameter type annotations and refinement predicates of a `def*` or `lambda` parameter list. */
+// local
+/** @param {unknown} ps @param {XacStrSet} lex @param {readonly unknown[]} stk @param {XacStrList} out @returns {[readonly unknown[], XacStrList]} */
+function xacMacScanParamMeta(ps, lex, stk, out) {
+  if ((!pairp(ps))) {
+    return cons(stk, out);
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && pairp(tail(p)))) {
+      const out1 = xacMacAllSyms([head(tail(p))], out);
+      const stk1 = (pairp(tail(tail(p))) ? cons(cons(nth(2n, p), lex), stk) : stk);
+      return xacMacScanParamMeta(tail(ps), lex, stk1, out1);
+    } else {
+      return xacMacScanParamMeta(tail(ps), lex, stk, out);
+    }
+  }
+}
+
+/** Enqueue `case` clause bodies (skipping datum keys) for free-symbol scanning. */
+// local
+/** @param {unknown} cls @param {XacStrSet} lex @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacScanCaseCls(cls, lex, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    if (pairp(cl)) {
+      return xacMacScanCaseCls(tail(cls), lex, xacMacPushLex(tail(cl), lex, stk));
+    } else {
+      return xacMacScanCaseCls(tail(cls), lex, stk);
+    }
+  }
+}
+
+/** Enqueue `match`/`recv-match` pattern constructors, `:after` timeouts, and arm bodies with pattern vars shadowed. */
+// local
+/** @param {unknown} cls @param {boolean} isrecv @param {XacStrSet} lex @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacMacScanMatchCls(cls, isrecv, lex, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    if ((!pairp(cl))) {
+      return xacMacScanMatchCls(tail(cls), isrecv, lex, stk);
+    } else {
+      const pat = head(cl);
+      const crem = tail(cl);
+      if ((al_truthy(isrecv) &&
+        pairp(pat) &&
+        symbolp(head(pat)) &&
+        al_equal(stringDowncase(al_str(head(pat))), ":after") &&
+        pairp(tail(pat)))) {
+        return xacMacScanMatchCls(tail(cls), isrecv, lex, cons(cons(head(tail(pat)), lex), xacMacPushLex(crem, lex, stk)));
+      } else {
+        const nlex = xacMacClausePatLex(pat, lex);
+        const stk1 = xacMacPushPatCtors([pat], lex, xacMacPushLex(crem, nlex, stk));
+        return xacMacScanMatchCls(tail(cls), isrecv, lex, stk1);
+      }
+    }
+  }
+}
+
+/** Collect free symbols referenced in evaluated positions (respecting quotes, quasiquotes, `let`, `lambda`, `match`, `case`). */
+// local
+/** @param {readonly unknown[]} stk @param {XacStrList} out @returns {XacStrList} */
+function xacMacScanEvalSyms(stk, out) {
+  if ((stk === null)) {
+    return out;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const e = head(it);
+    const lex = tail(it);
+    if (symbolp(e)) {
+      const sn = stringDowncase(al_str(e));
+      if (lex.has(sn)) {
+        return xacMacScanEvalSyms(rem, out);
+      } else {
+        return xacMacScanEvalSyms(rem, cons(sn, out));
+      }
+    } else if ((!pairp(e))) {
+      return xacMacScanEvalSyms(rem, out);
+    } else if ((!symbolp(head(e)))) {
+      return xacMacScanEvalSyms(xacMacPushLex(e, lex, rem), out);
+    } else {
+      const hd = head(e);
+      const args = tail(e);
+      const hn = stringDowncase(al_str(head(e)));
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+        return xacMacScanEvalSyms(rem, out);
+      } else if ((al_equal(hn, "quasiquote") && pairp(args) && (tail(args) === null))) {
+        return xacMacScanEvalSyms(xacMacPushQqUnq([cons(head(args), 0n)], lex, rem), out);
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(args))) {
+        const pr = xacMacScanLetBnds(head(args), lex, lex, al_equal(hn, "let*"), rem, out);
+        return xacMacScanEvalSyms(xacMacPushLex(tail(args), al_at(pr, 1n), al_at(pr, 0n)), al_at(pr, 2n));
+      } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) && pairp(args) && pairp(tail(args)))) {
+        const nlex = xacMacBindPs(head(args), lex);
+        return xacMacScanEvalSyms(cons(cons(head(tail(args)), lex), xacMacPushLex(tail(tail(args)), nlex, rem)), out);
+      } else if ((al_equal(hn, "lambda") && pairp(args))) {
+        const nlex = xacMacBindPs(head(args), lex);
+        const pm = xacMacScanParamMeta(head(args), nlex, rem, out);
+        const aft0 = tail(args);
+        const hasRet = (pairp(aft0) ? (al_truthy(xacArrowSymP(head(aft0))) ? pairp(tail(aft0)) : null) : null);
+        const out1 = (al_truthy(hasRet) ? xacMacAllSyms([head(tail(aft0))], tail(pm)) : tail(pm));
+        const stk1 = (
+          (al_truthy(hasRet) && pairp(head(tail(aft0))) && pairp(tail(head(tail(aft0)))))
+            ? cons(cons(head(tail(head(tail(aft0)))), mapPut(nlex, "result", true)), head(pm))
+            : head(pm)
+        );
+        const aft1 = (al_truthy(hasRet) ? tail(tail(aft0)) : aft0);
+        const body = xacSkipCapSpec(aft1);
+        return xacMacScanEvalSyms(xacMacPushLex(body, nlex, stk1), out1);
+      } else if ((al_equal(hn, "case") && pairp(args))) {
+        return xacMacScanEvalSyms(cons(cons(head(args), lex), xacMacScanCaseCls(tail(args), lex, rem)), out);
+      } else if ((al_equal(hn, "match") && pairp(args))) {
+        return xacMacScanEvalSyms(cons(cons(head(args), lex), xacMacScanMatchCls(tail(args), null, lex, rem)), out);
+      } else if (al_equal(hn, "recv-match")) {
+        return xacMacScanEvalSyms(xacMacScanMatchCls(args, true, lex, rem), out);
+      } else {
+        return xacMacScanEvalSyms(cons(cons(hd, lex), xacMacPushLex(args, lex, rem)), out);
+      }
+    }
+  }
+}
+
+/** Add lowercased symbols from an `(export ...)` or `:only (...)` list into an `xac-StrSet`. */
+// local
+/** @param {unknown} xs @param {XacStrSet} acc @returns {XacStrSet} */
+function xacMacAddSymList(xs, acc) {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    const s = head(xs);
+    return xacMacAddSymList(tail(xs), ((symbolp(s) && (!(s === null))) ? mapPut(acc, stringDowncase(al_str(s)), true) : acc));
+  }
+}
+
+/** Collect all names defined inside one module body (used for local def sets and `(export *)` resolution). */
+// local
+/** @param {unknown} body @param {XacStrSet} defs @param {XacStrSet} typs @returns {[XacStrSet, XacStrSet]} */
+function xacMacModDefSet(body, defs, typs) {
+  if ((!pairp(body))) {
+    return cons(defs, typs);
+  } else {
+    const f = head(body);
+    if (((!pairp(f)) || (!symbolp(head(f))) || (!pairp(tail(f))))) {
+      return xacMacModDefSet(tail(body), defs, typs);
+    } else {
+      const hn = stringDowncase(al_str(head(f)));
+      if ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local") ||
+        al_equal(hn, "defmacro"))) {
+        const nm = xacMacroHdrName(head(tail(f)));
+        return xacMacModDefSet(tail(body), (al_truthy(nm) ? mapPut(defs, nm, true) : defs), typs);
+      } else if (al_equal(hn, "type")) {
+        const tn = xacMacroHdrName(head(tail(f)));
+        return xacMacModDefSet(tail(body), (al_truthy(tn) ? mapPut(defs, tn, true) : defs), (al_truthy(tn) ? mapPut(typs, tn, true) : typs));
+      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
+        const sn = xacMacroHdrName(head(tail(f)));
+        const d1 = (
+          al_truthy(sn)
+            ? mapPut(mapPut(mapPut(defs, sn, true), ("make-" + sn), true), (sn + "-p"), true)
+            : defs
+        );
+        const d2 = (al_truthy(sn) ? al_or(xacMacroAddStructFields(sn, tail(tail(f)), d1), () => d1) : d1);
+        return xacMacModDefSet(tail(body), d2, (al_truthy(sn) ? mapPut(typs, sn, true) : typs));
+      } else if (al_equal(hn, "data")) {
+        const dn = xacMacroHdrName(head(tail(f)));
+        const d1 = (al_truthy(dn) ? mapPut(mapPut(defs, dn, true), (dn + "-p"), true) : defs);
+        const pr = (al_truthy(dn) ? xacMacroAddDataVarsEx(tail(tail(f)), d1, new Map()) : null);
+        const d2 = (al_truthy(pr) ? head(pr) : d1);
+        return xacMacModDefSet(tail(body), d2, (al_truthy(dn) ? mapPut(typs, dn, true) : typs));
+      } else if (al_equal(hn, "trait")) {
+        const tn = xacMacroHdrName(head(tail(f)));
+        const d1 = (al_truthy(tn) ? mapPut(defs, tn, true) : defs);
+        const d2 = (al_truthy(tn) ? al_or(xacMacroAddTraitMethods(tail(tail(f)), d1), () => d1) : d1);
+        return xacMacModDefSet(tail(body), d2, typs);
+      } else {
+        return xacMacModDefSet(tail(body), defs, typs);
+      }
+    }
+  }
+}
+
+/** Collect exported names of a dependency `(module dname ...)` form into an `xac-StrSet`. */
+// local
+/** @param {unknown} body @param {XacStrSet} allDefs @param {XacStrSet} exps @returns {XacStrSet} */
+function xacMacModExports(body, allDefs, exps) {
+  if ((!pairp(body))) {
+    return exps;
+  } else {
+    const f = head(body);
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "export"))) {
+      const syms = tail(f);
+      if ((pairp(syms) && symbolp(head(syms)) && al_equal(al_str(head(syms)), "*"))) {
+        return allDefs;
+      } else {
+        return xacMacModExports(tail(body), allDefs, xacMacAddSymList(syms, exps));
+      }
+    } else {
+      return xacMacModExports(tail(body), allDefs, exps);
+    }
+  }
+}
+
+/** Check whether an `(import mod ...)` clause is unqualified (no `:as`), returning `(cons t only-list-or-nil)` or `nil`. */
+// local
+/** @param {unknown} opts @param {unknown} only @returns {unknown} */
+function xacMacUnqualImpOpts(opts, only) {
+  if ((opts === null)) {
+    return cons(true, only);
+  } else if ((!pairp(opts))) {
+    return null;
+  } else if ((!symbolp(head(opts)))) {
+    return null;
+  } else {
+    const k = stringDowncase(al_str(head(opts)));
+    if (al_equal(k, ":as")) {
+      return null;
+    } else if ((al_equal(k, ":only") && pairp(tail(opts)))) {
+      return xacMacUnqualImpOpts(tail(tail(opts)), head(tail(opts)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Put every key from `src` into `dst`. */
+// local
+/** @param {XacStrList} ks @param {XacStrSet} dst @returns {XacStrSet} */
+function xacMacUnionSet(ks, dst) {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    return xacMacUnionSet(tail(ks), mapPut(dst, head(ks), true));
+  }
+}
+
+/** Index struct generated accessors/updaters into `vmap` pointing to the defining `struct` form. */
+// local
+/** @param {string} sname @param {readonly unknown[]} stk @param {unknown} f @param {ReadonlyMap<string, unknown>} vmap @returns {ReadonlyMap<string, unknown>} */
+function xacMacPutStructVmap(sname, stk, f, vmap) {
+  if ((stk === null)) {
+    return vmap;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xacMacPutStructVmap(sname, rem, f, vmap);
+    } else if (symbolp(x)) {
+      const fn = stringDowncase(al_str(x));
+      return xacMacPutStructVmap(sname, rem, f, mapPut(mapPut(vmap, (sname + "-" + fn), f), (sname + "-with-" + fn), f));
+    } else if (pairp(x)) {
+      return xacMacPutStructVmap(sname, cons(head(x), cons(tail(x), rem)), f, vmap);
+    } else {
+      return xacMacPutStructVmap(sname, rem, f, vmap);
+    }
+  }
+}
+
+/** Index data variant constructors/predicates into `vmap` pointing to the defining `data` form. */
+// local
+/** @param {unknown} vars @param {unknown} f @param {ReadonlyMap<string, unknown>} vmap @returns {ReadonlyMap<string, unknown>} */
+function xacMacPutDataVmap(vars, f, vmap) {
+  if ((!pairp(vars))) {
+    return vmap;
+  } else {
+    const v = head(vars);
+    const vs = (pairp(v) ? head(v) : v);
+    const v1 = (
+      (symbolp(vs) && (!(vs === null)))
+        ? (() => {
+          const vn = stringDowncase(al_str(vs));
+          return mapPut(mapPut(vmap, vn, f), (vn + "-p"), f);
+        })()
+        : vmap
+    );
+    return xacMacPutDataVmap(tail(vars), f, v1);
+  }
+}
+
+/** Index target module macros, local+imported defs, pure helper value map, and type map in one body pass. */
+// local
+/** @param {unknown} body @param {ReadonlyMap<string, XacStrSet>} depExps @param {readonly unknown[]} macs @param {XacStrSet} mset @param {XacStrSet} defs @param {ReadonlyMap<string, unknown>} vmap @param {ReadonlyMap<string, unknown>} tmap @returns {unknown} */
+function xacMacIndexTarget(body, depExps, macs, mset, defs, vmap, tmap) {
+  if ((!pairp(body))) {
+    return [reverse(macs), mset, defs, vmap, tmap];
+  } else {
+    const f = head(body);
+    if (((!pairp(f)) || (!symbolp(head(f))) || (!pairp(tail(f))))) {
+      return xacMacIndexTarget(tail(body), depExps, macs, mset, defs, vmap, tmap);
+    } else {
+      const hn = stringDowncase(al_str(head(f)));
+      if (al_equal(hn, "defmacro")) {
+        const mn = xacMacroHdrName(head(tail(f)));
+        return xacMacIndexTarget(tail(body), depExps, cons(f, macs), (al_truthy(mn) ? mapPut(mset, mn, true) : mset), (al_truthy(mn) ? mapPut(defs, mn, true) : defs), vmap, tmap);
+      } else if (al_equal(hn, "import")) {
+        const dn = (symbolp(head(tail(f))) ? stringDowncase(al_str(head(tail(f)))) : null);
+        const uo = (al_truthy(dn) ? xacMacUnqualImpOpts(tail(tail(f)), null) : null);
+        const defs1 = ((uo === null) ? defs : ((!(tail(uo) === null)) ? xacMacAddSymList(tail(uo), defs) : ((al_truthy(dn) && depExps.has(dn)) ? xacMacUnionSet(mapKeys(depExps.get(dn)), defs) : defs)));
+        return xacMacIndexTarget(tail(body), depExps, macs, mset, defs1, vmap, tmap);
+      } else if ((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local"))) {
+        const nm = xacMacroHdrName(head(tail(f)));
+        return xacMacIndexTarget(tail(body), depExps, macs, mset, (al_truthy(nm) ? mapPut(defs, nm, true) : defs), ((al_truthy(nm) && (xacProperListLenLoop(f, 0n) >= 4n)) ? mapPut(vmap, nm, f) : vmap), tmap);
+      } else if (al_equal(hn, "type")) {
+        const tn = xacMacroHdrName(head(tail(f)));
+        return xacMacIndexTarget(tail(body), depExps, macs, mset, (al_truthy(tn) ? mapPut(defs, tn, true) : defs), vmap, (al_truthy(tn) ? mapPut(tmap, tn, f) : tmap));
+      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
+        const sn = xacMacroHdrName(head(tail(f)));
+        const d1 = (
+          al_truthy(sn)
+            ? mapPut(mapPut(mapPut(defs, sn, true), ("make-" + sn), true), (sn + "-p"), true)
+            : defs
+        );
+        const d2 = (al_truthy(sn) ? al_or(xacMacroAddStructFields(sn, tail(tail(f)), d1), () => d1) : d1);
+        const v1 = (
+          al_truthy(sn)
+            ? xacMacPutStructVmap(sn, tail(tail(f)), f, mapPut(mapPut(vmap, ("make-" + sn), f), (sn + "-p"), f))
+            : vmap
+        );
+        return xacMacIndexTarget(tail(body), depExps, macs, mset, d2, v1, (al_truthy(sn) ? mapPut(tmap, sn, f) : tmap));
+      } else if (al_equal(hn, "data")) {
+        const dn = xacMacroHdrName(head(tail(f)));
+        const d1 = (al_truthy(dn) ? mapPut(mapPut(defs, dn, true), (dn + "-p"), true) : defs);
+        const pr = (al_truthy(dn) ? xacMacroAddDataVarsEx(tail(tail(f)), d1, new Map()) : null);
+        const d2 = (al_truthy(pr) ? head(pr) : d1);
+        const v1 = (al_truthy(dn) ? xacMacPutDataVmap(tail(tail(f)), f, mapPut(vmap, (dn + "-p"), f)) : vmap);
+        return xacMacIndexTarget(tail(body), depExps, macs, mset, d2, v1, (al_truthy(dn) ? mapPut(tmap, dn, f) : tmap));
+      } else if (al_equal(hn, "trait")) {
+        const tn = xacMacroHdrName(head(tail(f)));
+        const d1 = (al_truthy(tn) ? mapPut(defs, tn, true) : defs);
+        const d2 = (al_truthy(tn) ? al_or(xacMacroAddTraitMethods(tail(tail(f)), d1), () => d1) : d1);
+        return xacMacIndexTarget(tail(body), depExps, macs, mset, d2, vmap, tmap);
+      } else {
+        return xacMacIndexTarget(tail(body), depExps, macs, mset, defs, vmap, tmap);
+      }
+    }
+  }
+}
+
+/** Collect symbols from `all-s` that appear in `vmap` (ADT constructors) or `tmap` (local types). */
+// local
+/** @param {XacStrList} allS @param {ReadonlyMap<string, unknown>} vmap @param {ReadonlyMap<string, unknown>} tmap @param {XacStrList} acc @returns {XacStrList} */
+function xacMacFilterLocalRefs(allS, vmap, tmap, acc) {
+  if ((allS === null)) {
+    return acc;
+  } else {
+    const nm = head(allS);
+    if ((tmap.has(nm) ||
+      (vmap.has(nm) &&
+        al_truthy((() => {
+          const hf = vmap.get(nm);
+          return (pairp(hf) && (symbolp(head(hf)) && al_equal(stringDowncase(al_str(head(hf))), "data")));
+        })())))) {
+      return xacMacFilterLocalRefs(tail(allS), vmap, tmap, cons(nm, acc));
+    } else {
+      return xacMacFilterLocalRefs(tail(allS), vmap, tmap, acc);
+    }
+  }
+}
+
+/** Test whether any symbol in `xs` is present in `sset`. */
+// local
+/** @param {XacStrList} xs @param {XacStrSet} sset @returns {boolean} */
+function xacMacAnyInSetP(xs, sset) {
+  if ((xs === null)) {
+    return null;
+  } else if (sset.has(head(xs))) {
+    return true;
+  } else {
+    return xacMacAnyInSetP(tail(xs), sset);
+  }
+}
+
+/** Check whether any `defmacro` in `macs` is multi-wave (evaluates another module macro or mentions `defmacro`). */
+// local
+/** @param {readonly unknown[]} macs @param {XacStrSet} mset @returns {boolean} */
+function xacMacAnyMultiWaveP(macs, mset) {
+  if ((macs === null)) {
+    return null;
+  } else {
+    const mf = head(macs);
+    if ((xacProperListLenLoop(mf, 0n) < 4n)) {
+      return true;
+    } else {
+      const ps = nth(2n, mf);
+      const body = tail(tail(tail(mf)));
+      const mlex = xacMacBindPs(ps, new Map());
+      const esyms = xacMacScanEvalSyms(xacMacPushLex(body, mlex, null), null);
+      const allS = xacMacAllSyms([body], null);
+      if ((al_truthy(xacMacAnyInSetP(esyms, mset)) || al_truthy(xacStrListContainsP(allS, "defmacro")))) {
+        return true;
+      } else {
+        return xacMacAnyMultiWaveP(tail(macs), mset);
+      }
+    }
+  }
+}
+
+/**
+ * Extract all compile-time referenced symbols (evaluated body, param/return types & refinements) of a module helper form.
+ * When `multi-wave` is true, include all symbols in the helper body so quoted Wave-2 code cannot bypass conflict checks.
+ */
+// local
+/** @param {unknown} hf @param {ReadonlyMap<string, unknown>} vmap @param {ReadonlyMap<string, unknown>} tmap @param {boolean} multiWave @returns {XacStrList} */
+function xacMacHelperSyms(hf, vmap, tmap, multiWave) {
+  const hhd = stringDowncase(al_str(head(hf)));
+  if ((al_equal(hhd, "struct") ||
+    al_equal(hhd, "defstruct") ||
+    al_equal(hhd, "data") ||
+    al_equal(hhd, "type"))) {
+    return xacMacAllSyms([tail(tail(hf))], null);
+  } else if (((al_equal(hhd, "def") ||
+      al_equal(hhd, "defun") ||
+      al_equal(hhd, "def-") ||
+      al_equal(hhd, "defun-local")) &&
+    (xacProperListLenLoop(hf, 0n) >= 4n))) {
+    const ps = nth(2n, hf);
+    const hlex = xacMacBindPs(ps, new Map());
+    const pm = xacMacScanParamMeta(ps, hlex, null, null);
+    const rest0 = tail(tail(tail(hf)));
+    const hasRet = (pairp(rest0) ? (al_truthy(xacArrowSymP(head(rest0))) ? pairp(tail(rest0)) : null) : null);
+    const out1 = (al_truthy(hasRet) ? xacMacAllSyms([head(tail(rest0))], tail(pm)) : tail(pm));
+    const stk1 = (
+      (al_truthy(hasRet) && pairp(head(tail(rest0))) && pairp(tail(head(tail(rest0)))))
+        ? cons(cons(head(tail(head(tail(rest0)))), mapPut(hlex, "result", true)), head(pm))
+        : head(pm)
+    );
+    const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
+    const hbody = xacSkipCapSpec(rest1);
+    const es = xacMacScanEvalSyms(xacMacPushLex(hbody, hlex, stk1), out1);
+    const allB = xacMacAllSyms([hbody], null);
+    if (al_truthy(multiWave)) {
+      return append(allB, es);
+    } else {
+      return xacMacFilterLocalRefs(allB, vmap, tmap, es);
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Collect initial compile-time symbol roots from all `defmacro` bodies in `macs`. */
+// local
+/** @param {readonly unknown[]} macs @param {ReadonlyMap<string, unknown>} vmap @param {ReadonlyMap<string, unknown>} tmap @param {boolean} multiWave @param {XacStrList} acc @returns {XacStrList} */
+function xacMacMacroRoots(macs, vmap, tmap, multiWave, acc) {
+  if ((macs === null)) {
+    return acc;
+  } else {
+    const mf = head(macs);
+    if ((xacProperListLenLoop(mf, 0n) < 4n)) {
+      return xacMacMacroRoots(tail(macs), vmap, tmap, multiWave, xacMacAllSyms([mf], acc));
+    } else {
+      const ps = nth(2n, mf);
+      const body = tail(tail(tail(mf)));
+      const mlex = xacMacBindPs(ps, new Map());
+      const esyms = xacMacScanEvalSyms(xacMacPushLex(body, mlex, null), null);
+      const allS = xacMacAllSyms([body], null);
+      const acc1 = (
+        al_truthy(multiWave)
+          ? append(allS, acc)
+          : xacMacFilterLocalRefs(allS, vmap, tmap, append(esyms, acc))
+      );
+      return xacMacMacroRoots(tail(macs), vmap, tmap, multiWave, acc1);
+    }
+  }
+}
+
+/**
+ * Follow reachable module-internal macro helpers and return true iff any genuinely free compile-time symbol hits
+ * `amb-all`; if a reachable helper calls another module macro (indirect multi-wave), restart conservatively.
+ */
+// local
+/** @param {XacStrList} todo @param {readonly unknown[]} macs @param {XacStrSet} mset @param {XacStrSet} mDefs @param {ReadonlyMap<string, unknown>} vmap @param {ReadonlyMap<string, unknown>} tmap @param {XacStrSet} ambAll @param {boolean} multiWave @param {XacStrSet} seen @returns {boolean} */
+function xacMacReachConflictLoop(todo, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, seen) {
+  if ((todo === null)) {
+    return null;
+  } else {
+    const nm = head(todo);
+    const rem = tail(todo);
+    if (((stringFind(nm, "/", 0n) >= 0n) || seen.has(nm))) {
+      return xacMacReachConflictLoop(rem, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, seen);
+    } else if (((!al_truthy(multiWave)) && mset.has(nm))) {
+      return xacMacReachConflictLoop(xacMacMacroRoots(macs, vmap, tmap, true, null), macs, mset, mDefs, vmap, tmap, ambAll, true, new Map());
+    } else if ((!mDefs.has(nm))) {
+      if (ambAll.has(nm)) {
+        return true;
+      } else {
+        return xacMacReachConflictLoop(rem, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, mapPut(seen, nm, true));
+      }
+    } else {
+      const s1 = mapPut(seen, nm, true);
+      const t1 = (vmap.has(nm) ? append(xacMacHelperSyms(vmap.get(nm), vmap, tmap, multiWave), rem) : rem);
+      const t2 = (tmap.has(nm) ? append(xacMacHelperSyms(tmap.get(nm), vmap, tmap, multiWave), t1) : t1);
+      return xacMacReachConflictLoop(t2, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, s1);
+    }
+  }
+}
+
+/** Check whether any `(struct ...)`/`(defstruct ...)` field spec in `body` references an ambient type not defined locally. */
+// local
+/** @param {unknown} body @param {XacStrSet} localTyps @param {XacStrSet} ambTyps @returns {boolean} */
+function xacMacStructTypeConflictP(body, localTyps, ambTyps) {
+  if ((!pairp(body))) {
+    return null;
+  } else {
+    const f = head(body);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_truthy((() => {
+        const hn = stringDowncase(al_str(head(f)));
+        return (al_equal(hn, "struct") || al_equal(hn, "defstruct"));
+      })()) &&
+      pairp(tail(f)))) {
+      const syms = xacMacAllSyms([tail(tail(f))], null);
+      if (al_truthy(xacMacAnyOutsideP(syms, localTyps, ambTyps))) {
+        return true;
+      } else {
+        return xacMacStructTypeConflictP(tail(body), localTyps, ambTyps);
+      }
+    } else {
+      return xacMacStructTypeConflictP(tail(body), localTyps, ambTyps);
+    }
+  }
+}
+
+/** Return true iff any symbol in `syms` is in `target` and NOT in `local`. */
+// local
+/** @param {XacStrList} syms @param {XacStrSet} local @param {XacStrSet} target @returns {boolean} */
+function xacMacAnyOutsideP(syms, local, target) {
+  if ((syms === null)) {
+    return null;
+  } else {
+    const s = head(syms);
+    if ((target.has(s) && (!local.has(s)))) {
+      return true;
+    } else {
+      return xacMacAnyOutsideP(tail(syms), local, target);
+    }
+  }
+}
+
+/** Check whether any `match`/`recv-match` pattern in `stk` mentions an ambient nullary ADT variant not defined in `m-defs`. */
+// local
+/** @param {readonly unknown[]} stk @param {XacStrSet} mDefs @param {XacStrSet} ambNulls @returns {boolean} */
+function xacMacMatchNullaryConflictP(stk, mDefs, ambNulls) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((!pairp(x))) {
+      return xacMacMatchNullaryConflictP(rem, mDefs, ambNulls);
+    } else {
+      const hd = head(x);
+      if ((symbolp(hd) &&
+        al_truthy((() => {
+          const hn = stringDowncase(al_str(hd));
+          return (al_equal(hn, "match") || al_equal(hn, "recv-match"));
+        })()))) {
+        const cls = (
+          al_equal(stringDowncase(al_str(hd)), "match")
+            ? (pairp(tail(x)) ? tail(tail(x)) : null)
+            : tail(x)
+        );
+        if (al_truthy(xacMacMatchClsNullaryP(cls, mDefs, ambNulls))) {
+          return true;
+        } else {
+          return xacMacMatchNullaryConflictP(xacMacPushAny(tail(x), rem), mDefs, ambNulls);
+        }
+      } else {
+        return xacMacMatchNullaryConflictP(cons(hd, cons(tail(x), rem)), mDefs, ambNulls);
+      }
+    }
+  }
+}
+
+/** Check clause heads of one `match`/`recv-match` against `amb-nulls` (ignoring local defs). */
+// local
+/** @param {unknown} cls @param {XacStrSet} mDefs @param {XacStrSet} ambNulls @returns {boolean} */
+function xacMacMatchClsNullaryP(cls, mDefs, ambNulls) {
+  if ((!pairp(cls))) {
+    return null;
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && al_truthy(xacMacAnyOutsideP(xacMacAllSyms([head(cl)], null), mDefs, ambNulls)))) {
+      return true;
+    } else {
+      return xacMacMatchClsNullaryP(tail(cls), mDefs, ambNulls);
+    }
+  }
+}
+
+/** Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`. */
+// local
+/** @param {unknown} forms @param {XacStrSet} ambTyps @param {ReadonlyMap<string, XacStrSet>} depExps @returns {unknown} */
+function xacMacScanInputMods(forms, ambTyps, depExps) {
+  if ((!pairp(forms))) {
+    return null;
+  } else {
+    const m = head(forms);
+    const rest = tail(forms);
+    if (((!pairp(m)) ||
+      (!symbolp(head(m))) ||
+      (!(al_equal(stringDowncase(al_str(head(m))), "module"))) ||
+      (!pairp(tail(m))) ||
+      (!symbolp(head(tail(m)))))) {
+      return null;
+    } else {
+      const body = tail(tail(m));
+      const dt = xacMacModDefSet(body, new Map(), new Map());
+      if (((al_len(ambTyps) > 0n) && al_truthy(xacMacStructTypeConflictP(body, tail(dt), ambTyps)))) {
+        return null;
+      } else if ((rest === null)) {
+        return cons(m, depExps);
+      } else {
+        const dname = stringDowncase(al_str(head(tail(m))));
+        const exps = xacMacModExports(body, head(dt), new Map());
+        return xacMacScanInputMods(rest, ambTyps, mapPut(depExps, dname, exps));
+      }
+    }
+  }
+}
+
+/**
+ * Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
+ * can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
+ */
+// local
+/** @param {string} input @param {unknown} amb @returns {boolean} */
+function xacMacroInputConflictsP(input, amb) {
+  const ambAll = al_at(amb, 0n);
+  const ambTyps = al_at(amb, 1n);
+  const ambNulls = al_at(amb, 2n);
+  if ((al_len(ambAll) === 0n)) {
+    return null;
+  } else {
+    const r = xacParseLisp(input);
+    if ((!al_truthy(head(r)))) {
+      return true;
+    } else {
+      const scanned = xacMacScanInputMods(tail(r), ambTyps, new Map());
+      if ((scanned === null)) {
+        return true;
+      } else {
+        const target = head(scanned);
+        const depExps = tail(scanned);
+        const body = tail(tail(target));
+        const idx = xacMacIndexTarget(body, depExps, null, new Map(), new Map(), new Map(), new Map());
+        const macs = al_at(idx, 0n);
+        const mset = al_at(idx, 1n);
+        const mDefs = al_at(idx, 2n);
+        const vmap = al_at(idx, 3n);
+        const tmap = al_at(idx, 4n);
+        return al_or(
+          ((al_len(ambNulls) > 0n) ? xacMacMatchNullaryConflictP(body, mDefs, ambNulls) : null),
+          () => (() => {
+            const mw = xacMacAnyMultiWaveP(macs, mset);
+            const roots = xacMacMacroRoots(macs, vmap, tmap, mw, null);
+            return xacMacReachConflictLoop(roots, macs, mset, mDefs, vmap, tmap, ambAll, mw, new Map());
+          })()
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+ * Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
+ */
+// local
+/** @param {readonly unknown[]} pending @param {ReadonlyMap<string, unknown>} cleanDeps @param {XacStrSet} conflictDeps @param {XacStrSet} seen @param {readonly XacStrPair[]} acc @returns {XacTagged<unknown>} */
+function xacMacroDepsLoop(pending, cleanDeps, conflictDeps, seen, acc) {
+  if ((pending === null)) {
+    return cons(sym("ok"), reverse(acc));
+  } else {
+    const item = head(pending);
+    const rest = tail(pending);
+    if (pairp(item)) {
+      return xacMacroDepsLoop(rest, cleanDeps, conflictDeps, seen, cons(item, acc));
+    } else if (seen.has(item)) {
+      return xacMacroDepsLoop(rest, cleanDeps, conflictDeps, seen, acc);
+    } else if (conflictDeps.has(item)) {
+      return cons(sym("conflict"), null);
+    } else if (cleanDeps.has(item)) {
+      const dep = cleanDeps.get(item);
+      return xacMacroDepsLoop(append(al_at(dep, 1n), cons(al_at(dep, 0n), rest)), cleanDeps, conflictDeps, mapPut(seen, item, true), acc);
+    } else {
+      return cons(sym("miss"), null);
+    }
+  }
+}
+
+/** Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached. */
+// local
+/** @param {unknown} part @param {ReadonlyMap<string, unknown>} cleanDeps @param {XacStrSet} conflictDeps @returns {unknown} */
+function xacMacroModuleInput(part, cleanDeps, conflictDeps) {
   if (al_truthy(al_at(part, 3n))) {
     const imports = al_at(part, 2n);
     const pair = al_at(part, 0n);
     if ((imports === null)) {
       return tail(pair);
     } else {
-      const deps = xacMacroDepsLoop(imports, cleanDeps, new Map(), null);
-      if (al_truthy(head(deps))) {
+      const deps = xacMacroDepsLoop(imports, cleanDeps, conflictDeps, new Map(), null);
+      if (al_eq(head(deps), sym("ok"))) {
         return xacConcatPairContentsLoop(append(tail(deps), [pair]), null);
+      } else if (al_eq(head(deps), sym("conflict"))) {
+        return sym("conflict");
       } else {
         return null;
       }
@@ -9159,30 +10486,42 @@ function xacMacroModule(runner, ctx, src, input, name) {
   }
 }
 
-/** Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions. */
+/**
+ * Preserve bundle order and index preceding macro-free modules, bypassing Tier 1 without publishing `skip_` when
+ * caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
+ */
 // local
-/** @param {unknown} runner @param {unknown} ctx @param {readonly unknown[]} parts @param {ReadonlyMap<string, unknown>} cleanDeps @param {readonly XacStrPair[]} acc @caps (!fs !exec !try) @returns {readonly XacStrPair[]} */
-function xacMacroModulesLoop(runner, ctx, parts, cleanDeps, acc) {
+/** @param {unknown} runner @param {unknown} ctx @param {readonly unknown[]} parts @param {unknown} amb @param {ReadonlyMap<string, unknown>} cleanDeps @param {XacStrSet} conflictDeps @param {readonly XacStrPair[]} acc @caps (!fs !exec !try) @returns {readonly XacStrPair[]} */
+function xacMacroModulesLoop(runner, ctx, parts, amb, cleanDeps, conflictDeps, acc) {
   const part = head(parts);
   const item = al_at(part, 0n);
   if ((tail(parts) === null)) {
     return reverse(cons(item, acc));
   } else {
     const src = tail(item);
-    const next = (
-      al_truthy(xacMayHaveDefmacroP(src))
-        ? cons(
-          head(item),
-          xacMacroModule(runner, ctx, src, xacMacroModuleInput(part, cleanDeps), al_at(part, 1n))
+    const hasMac = xacMayHaveDefmacroP(src);
+    const input = (al_truthy(hasMac) ? xacMacroModuleInput(part, cleanDeps, conflictDeps) : null);
+    const conflict = (
+      al_truthy(hasMac)
+        ? (
+          al_eq(input, sym("conflict"))
+            ? true
+            : (stringp(input) ? xacMacroInputConflictsP(input, amb) : null)
         )
-        : item
+        : null
+    );
+    const next = ((!al_truthy(hasMac)) ? item : (al_truthy(conflict) ? item : cons(head(item), xacMacroModule(runner, ctx, src, input, al_at(part, 1n)))));
+    const cdeps = (
+      (al_truthy(conflict) && stringp(al_at(part, 1n)))
+        ? mapPut(conflictDeps, al_at(part, 1n), true)
+        : conflictDeps
     );
     const clean = (
       (al_truthy(al_at(part, 3n)) && (xacMayHaveDefmacroP(tail(next)) === null))
         ? mapPut(cleanDeps, al_at(part, 1n), [next, al_at(part, 2n)])
         : cleanDeps
     );
-    return xacMacroModulesLoop(runner, ctx, tail(parts), clean, cons(next, acc));
+    return xacMacroModulesLoop(runner, ctx, tail(parts), amb, clean, cdeps, cons(next, acc));
   }
 }
 
@@ -9215,7 +10554,12 @@ function xacPrepareBundledFileEx(opts, entryPath, libOk, selfDir, runner) {
         : null
     );
     const ctx = (al_truthy(macRunner) ? xacMacroContext(opts, tail(macRunner)) : null);
-    const parts = (al_truthy(ctx) ? xacMacroModulesLoop(macRunner, ctx, resolved, new Map(), null) : pairs);
+    const amb = (al_truthy(ctx) ? xacMacroAmbientScope(resolved, new Map(), new Map(), new Map()) : null);
+    const parts = (
+      al_truthy(amb)
+        ? xacMacroModulesLoop(macRunner, ctx, resolved, amb, new Map(), new Map(), null)
+        : pairs
+    );
     const src = xacConcatPairContentsLoop(parts, null);
     return xacLetOkWith(e(cons(sym("err"), e)), stage(xacStageSource(src))(), cons(sym("bundled"), cons([stage, ctx, macRunner], tail(stage))));
   }

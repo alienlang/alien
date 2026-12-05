@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 607 fns, 0 structs | 243 effectful]
+% [Alien pure view (erlang) | 659 fns, 0 structs | 246 effectful]
 % effects: sys-exec=66, io=3
 -module(alien_mod).
 -export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_host_is_macos_p/0, xac_apple_os_symlink_target/1, xac_sh_portable_fns/0, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/3, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_identity_matches_p/2, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_daemon_entry/0, xac_launch_daemon/5, xac_daemon_socket_id/1, xac_reap_stale_daemon_sock/2, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_host_darwin_p/0, xac_host_macos_arm64_p/0, xac_host_darwin_opts/1, xac_host_darwin_result/1, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_clauses/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_p/1, xac_prune_candidate_p/1, xac_prune_split_loop/3, xac_prune_split_body/3, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/4, xac_prune_forms_loop/4, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_rt_qos_entry/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
@@ -4841,26 +4841,32 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                     Out = al_nth(1, Ex),
                                     Err = al_nth(2, Ex),
                                     xac_rm_temp_dir('tmp-dir'),
-                                    case (not (Rc =:= 0)) of
-                                        true -> xac_emit_build_fail(Opts, Out, Err, Rc, "xao linker failed", T0);
-                                        false -> case (not al_truthy(xac_regular_file_p(BinPath))) of
-                                            true -> case al_truthy(maps:get("json", Opts, nil)) of
-                                                true ->
-                                                    xac_emit_json_err(
-                                                        "compile",
-                                                        xac_pick_err_msg(Out, Err, ("xao linker produced no output: " ++ BinPath)),
-                                                        1,
-                                                        T0
-                                                    );
-                                                false ->
-                                                    xac_forward_io(Out, Err),
-                                                    xac_err(("xao linker produced no output: " ++ BinPath))
-                                            end;
-                                            false -> case al_truthy(EmitOk) of
-                                                true -> xac_emit_build_ok(Opts, BinPath, "xao", Err, T0);
-                                                false -> nil
-                                            end,
-                                            0
+                                    case ((not (Rc =:= 0)) andalso
+                                        al_truthy(maps:get("xao-nan-fallback", Opts, nil)) andalso
+                                        (ManOpt =:= nil orelse ManOpt =:= []) andalso
+                                        (string_find((Out ++ Err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) of
+                                        true -> -2;
+                                        false -> case (not (Rc =:= 0)) of
+                                            true -> xac_emit_build_fail(Opts, Out, Err, Rc, "xao linker failed", T0);
+                                            false -> case (not al_truthy(xac_regular_file_p(BinPath))) of
+                                                true -> case al_truthy(maps:get("json", Opts, nil)) of
+                                                    true ->
+                                                        xac_emit_json_err(
+                                                            "compile",
+                                                            xac_pick_err_msg(Out, Err, ("xao linker produced no output: " ++ BinPath)),
+                                                            1,
+                                                            T0
+                                                        );
+                                                    false ->
+                                                        xac_forward_io(Out, Err),
+                                                        xac_err(("xao linker produced no output: " ++ BinPath))
+                                                end;
+                                                false -> case al_truthy(EmitOk) of
+                                                    true -> xac_emit_build_ok(Opts, BinPath, "xao", Err, T0);
+                                                    false -> nil
+                                                end,
+                                                0
+                                            end
                                         end
                                     end
                                 end]
@@ -5938,29 +5944,50 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                     end,
                     Brc = al_car(Res),
                     UsedBackend = al_cdr(Res),
-                    RunPath = case Destination of
-                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                        _ ->
-                            case (UsedBackend =:= "daemon") of
-                                true -> FastStaged;
-                                false -> Staged
-                            end
-                    end,
-                    Rc = case (Brc =:= 0) of
-                        true -> xac_run_built(Opts, RunPath, (Destination =:= nil orelse Destination =:= []), UsedBackend, T0);
-                        false -> Brc
-                    end,
-                    case (not (TmpDir =:= nil orelse TmpDir =:= [])) of
-                        true -> xac_rm_temp_dir(TmpDir);
+                    case (Brc =:= -2) of
+                        true ->
+                            Xfiles = maps:get("xao-files", Opts, nil),
+                            FbFile = case (is_list(Xfiles) andalso Xfiles =/= []) of
+                                true -> al_car(Xfiles);
+                                false -> maps:get("file", Opts, nil)
+                            end,
+                            FbOpts = al_put(maps:remove("xao-nan-fallback", maps:remove("xao-files", maps:remove("auto-xao", maps:remove("xao-cache", Opts)))), "file", FbFile),
+                            case (not (TmpDir =:= nil orelse TmpDir =:= [])) of
+                                true -> xac_rm_temp_dir(TmpDir);
+                                false ->
+                                    case (not (StagedFile =:= nil orelse StagedFile =:= [])) of
+                                        true ->
+                                            _ = al_try(fun() -> sys_unlink(StagedFile) end),
+                                            nil;
+                                        false -> nil
+                                    end
+                            end,
+                            xac_do_compile_with(FbOpts, Compiler, SelfDir, T0);
                         false ->
-                            case ((not (StagedFile =:= nil orelse StagedFile =:= [])) andalso (not (Brc =:= 0))) of
-                                true ->
-                                    _ = al_try(fun() -> sys_unlink(StagedFile) end),
-                                    nil;
-                                false -> nil
-                            end
-                    end,
-                    Rc
+                            RunPath = case Destination of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (UsedBackend =:= "daemon") of
+                                        true -> FastStaged;
+                                        false -> Staged
+                                    end
+                            end,
+                            Rc = case (Brc =:= 0) of
+                                true -> xac_run_built(Opts, RunPath, (Destination =:= nil orelse Destination =:= []), UsedBackend, T0);
+                                false -> Brc
+                            end,
+                            case (not (TmpDir =:= nil orelse TmpDir =:= [])) of
+                                true -> xac_rm_temp_dir(TmpDir);
+                                false ->
+                                    case ((not (StagedFile =:= nil orelse StagedFile =:= [])) andalso (not (Brc =:= 0))) of
+                                        true ->
+                                            _ = al_try(fun() -> sys_unlink(StagedFile) end),
+                                            nil;
+                                        false -> nil
+                                    end
+                            end,
+                            Rc
+                    end
                 end]
             )
     end.
@@ -6583,12 +6610,22 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                     case (al_car(Dres) =:= err) of
                         true -> xac_err_opts(EffOpts, "compile", al_cdr(Dres), 1, T0);
                         false -> case (al_car(Dres) =:= direct) of
-                            true -> xac_do_compile_with(al_put(EffOpts, "xao-files", [FileP]), Compiler, SelfDir, T0);
+                            true -> xac_do_compile_with(
+                                al_put(al_put(EffOpts, "xao-files", [FileP]), "xao-nan-fallback", true),
+                                Compiler,
+                                SelfDir,
+                                T0
+                            );
                             false -> Bsrc = xac_concat_pair_contents_loop(al_cdr(Dres), nil),
                             xac_let_ok_with(
                                 e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
                                 (cached(xac_ensure_bundle_cached(XaoDir, Bsrc)))(),
-                                [xac_do_compile_with(al_put(EffOpts, "xao-files", [cached]), Compiler, SelfDir, T0)]
+                                [xac_do_compile_with(
+                                    al_put(al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "xao-files", [cached]), "xao-nan-fallback", true),
+                                    Compiler,
+                                    SelfDir,
+                                    T0
+                                )]
                             )
                         end
                     end
@@ -8073,50 +8110,134 @@ xac_macro_hex_loop(Raw, I, Acc) ->
 xac_macro_digest(Src) ->
     xac_macro_hex_loop(sha256(Src), 0, nil).
 
-%% Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
-%% GNU dd byte-offset flags on Linux; macOS (BSD dd has no iflag=skip_bytes) reads the span with tail -c | head -c.
+%% Test whether `s` is exactly 64 lowercase hexadecimal digits (`0-9a-f`).
+% local
+% -spec xac_macro_hex64_loop(string(), integer()) -> boolean().
+xac_macro_hex64_loop(S, I) ->
+    case (I =:= 64) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case (((C >= 48) andalso (C =< 57)) orelse ((C >= 97) andalso (C =< 102))) of
+                true -> xac_macro_hex64_loop(S, al_wrap((I + 1)));
+                false -> nil
+            end
+    end.
+
+%% Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
 % local
 % !caps: (!fs-ro !exec !try)
-% -spec xac_macro_compiler_span(string(), integer()) -> any().
-xac_macro_compiler_span(Path, Offset) ->
-    R = case al_truthy(xac_host_is_macos_p()) of
-        true ->
-            sys_exec(
-                [
-                    "/bin/sh",
-                    "-c",
-                    "PATH=/usr/bin:/bin; tail -c \"+$2\" -- \"$1\" | head -c 4096",
-                    "_",
-                    Path,
-                    al_str(al_wrap((Offset + 1)))
-                ],
-                ""
-            );
-        false ->
-            sys_exec(
-                [
-                    "dd",
-                    ("if=" ++ Path),
-                    "bs=4096",
-                    "iflag=skip_bytes,fullblock",
-                    ("skip=" ++ al_str(Offset)),
-                    "count=1",
-                    "status=none"
-                ],
-                ""
-            )
+% -spec xac_macro_compiler_stat_fp(string()) -> any().
+xac_macro_compiler_stat_fp(Path) ->
+    Ex = case al_truthy(xac_host_is_macos_p()) of
+        true -> sys_exec(["/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", Path], "");
+        false -> sys_exec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", Path], "")
     end,
-    case ((al_car(R) =:= 0) andalso (al_len(al_nth(1, R)) =:= 4096)) of
-        true -> al_nth(1, R);
+    Fp = xac_trim(al_nth(1, Ex)),
+    case ((al_car(Ex) =:= 0) andalso (al_len(Fp) > 0)) of
+        true -> Fp;
         false -> nil
     end.
 
-%% Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries.
+%% Read a verified private 64-hex cached compiler SHA-256 sidecar, or nil on miss/corruption.
 % local
-% !caps: (!fs-ro !exec !try)
-% -spec xac_macro_compiler_digest(string(), integer()) -> any().
-xac_macro_compiler_digest(Path, Size) ->
-    R = al_try(fun() -> case (Size =< 65536) of
+% !caps: (!fs-ro !try)
+% -spec xac_macro_read_comp_sha(string()) -> any().
+xac_macro_read_comp_sha(Cf) ->
+    St = xac_try_lstat(Cf),
+    case (al_truthy(St) andalso (al_nth(2, St) =:= 33152) andalso (al_car(St) =:= 64)) of
+        true ->
+            R = al_try(fun() -> read_file(Cf) end),
+            case ((al_at(R, 0) =:= ok) andalso
+                is_list(al_at(R, 1)) andalso
+                (al_len(al_at(R, 1)) =:= 64) andalso
+                al_truthy(xac_macro_hex64_loop(al_at(R, 1), 0))) of
+                true -> al_at(R, 1);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Collect `comp_<64hex>.sha256` sidecar filenames in the macro cache dir for bounded pruning.
+% local
+% -spec xac_macro_comp_files(xac_strlist(), xac_strlist()) -> xac_strlist().
+xac_macro_comp_files(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Name = al_car(Names),
+            Ok = case (al_len(Name) =:= 76) of
+                true ->
+                    case al_truthy(xac_starts_with_p(Name, "comp_")) of
+                        true ->
+                            case al_truthy(xac_str_ends_with_p(Name, ".sha256")) of
+                                true ->
+                                    xac_macro_hex64_loop(al_sub(Name, 5, 69), 0);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xac_macro_comp_files(
+                al_cdr(Names),
+                case al_truthy(Ok) of
+                    true -> al_cons(Name, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Unlink excess `comp_*.sha256` sidecars beyond the small per-directory cap, never removing `keep`.
+% local
+% !caps: !fs
+% -spec xac_macro_prune_comp_loop(string(), xac_strlist(), string(), integer()) -> any().
+xac_macro_prune_comp_loop(Dir, Files, Keep, Excess) ->
+    case ((Files =:= nil orelse Files =:= []) orelse (Excess =< 0)) of
+        true -> nil;
+        false ->
+            P = xac_path_join(Dir, al_car(Files)),
+            Rm = case (P =:= Keep) of
+                true -> 0;
+                false -> case al_truthy(sys_unlink(P)) of
+                    true -> 1;
+                    false -> 0
+                end
+            end,
+            xac_macro_prune_comp_loop(Dir, al_cdr(Files), Keep, al_wrap((Excess - Rm)))
+    end.
+
+%% Atomically publish a cached compiler SHA-256 sidecar (mode 0600) and cap total `comp_*.sha256` files at 16.
+% local
+% !caps: (!fs !try)
+% -spec xac_macro_publish_comp_sha(string(), string(), string()) -> any().
+xac_macro_publish_comp_sha(Dir, Cf, Digest) ->
+    Id = xac_read_proc_uuid(),
+    case al_truthy(Id) of
+        true ->
+            Tmp = xac_path_join(Dir, (".tmp." ++ Id ++ ".sha256")),
+            _ = al_try(fun() -> case (al_truthy(bytes_write_file(Digest, Tmp, 384)) andalso al_truthy(sys_rename(Tmp, Cf))) of
+        true ->
+            Cfs = xac_macro_comp_files(sys_readdir(Dir), nil),
+            N = al_len(Cfs),
+            case (N > 16) of
+                true -> xac_macro_prune_comp_loop(Dir, Cfs, Cf, al_wrap((N - 16)));
+                false -> nil
+            end;
+        false -> nil
+    end end),
+            sys_unlink(Tmp),
+            nil;
+        false -> nil
+    end.
+
+%% Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
+%% binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_macro_compiler_digest(string(), string(), integer()) -> any().
+xac_macro_compiler_digest(Dir, Path, Size) ->
+    R = al_try(fun() -> case (Size =< 262144) of
         true ->
             Body = read_file(Path),
             case (al_len(Body) =:= Size) of
@@ -8124,18 +8245,29 @@ xac_macro_compiler_digest(Path, Size) ->
                 false -> nil
             end;
         false ->
-            Head = xac_macro_compiler_span(Path, 0),
-            Mid = case al_truthy(Head) of
-                true -> xac_macro_compiler_span(Path, al_wrap(((Size bsr 1) - 2048)));
-                false -> nil
-            end,
-            Tail = case al_truthy(Mid) of
-                true -> xac_macro_compiler_span(Path, al_wrap((Size - 4096)));
-                false -> nil
-            end,
-            case al_truthy(Tail) of
-                true -> xac_macro_digest(bytes_concat([Head, Mid, Tail]));
-                false -> nil
+            Sfp = xac_macro_compiler_stat_fp(Path),
+            case (Sfp =:= nil orelse Sfp =:= []) of
+                true -> nil;
+                false -> case (Size > 67108864) of
+                    true -> ("stat:" ++ Sfp);
+                    false -> Cf = xac_path_join(
+                        Dir,
+                        ("comp_" ++ xac_macro_digest(("comp-sha-v1\n" ++ Path ++ "\n" ++ Sfp)) ++ ".sha256")
+                    ),
+                    Hit = xac_macro_read_comp_sha(Cf),
+                    case is_list(Hit) of
+                        true -> Hit;
+                        false ->
+                            Body_1 = read_file(Path),
+                            case ((al_len(Body_1) =:= Size) andalso (Sfp =:= xac_macro_compiler_stat_fp(Path))) of
+                                true ->
+                                    H = xac_macro_digest(Body_1),
+                                    xac_macro_publish_comp_sha(Dir, Cf, H),
+                                    H;
+                                false -> nil
+                            end
+                    end
+                end
             end
     end end),
     case (al_at(R, 0) =:= ok) of
@@ -8143,9 +8275,9 @@ xac_macro_compiler_digest(Path, Size) ->
         false -> nil
     end.
 
-%% Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching.
+%% Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
 % local
-% !caps: (!fs-ro !exec !try)
+% !caps: (!fs !exec !try)
 % -spec xac_macro_context(xac_opts(), string()) -> any().
 xac_macro_context(Opts, Compiler) ->
     Dir = xac_macro_cache_dir(Opts),
@@ -8158,7 +8290,7 @@ xac_macro_context(Opts, Compiler) ->
         false -> nil
     end,
     Digest = case al_truthy(xac_stat_regular_p(St)) of
-        true -> xac_macro_compiler_digest(Path, al_car(St));
+        true -> xac_macro_compiler_digest(Dir, Path, al_car(St));
         false -> nil
     end,
     case (al_truthy(Digest) andalso (St =:= xac_try_stat(Path))) of
@@ -8166,14 +8298,14 @@ xac_macro_context(Opts, Compiler) ->
         false -> nil
     end.
 
-%% Invalidate old module decisions without evicting compatible whole-program expansions.
+%% Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 % local
 % -spec xac_macro_key(any(), string(), string()) -> string().
 xac_macro_key(Ctx, Kind, Src) ->
     xac_macro_digest(
         (case (Kind =:= "prog") of
-            true -> "alien-macro-cache-v2\n";
-            false -> "alien-macro-cache-v3\n"
+            true -> "alien-macro-cache-v4\n";
+            false -> "alien-macro-cache-v5\n"
         end ++ Kind ++ "\n" ++ al_cdr(Ctx) ++ "\n" ++ Src)
     ).
 
@@ -8437,6 +8569,38 @@ xac_macro_program(Runner, Ctx, Path, Src) ->
 xac_cleanup_mac(Mpair) ->
     xac_cleanup_source_stage(Mpair).
 
+%% Check whether any top-level form in `forms` is a surviving `(defmacro ...)`.
+% local
+% -spec xac_forms_have_defmacro_p(any()) -> boolean().
+xac_forms_have_defmacro_p(Forms) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "defmacro")) of
+                true -> true;
+                false -> xac_forms_have_defmacro_p(al_cdr(Forms))
+            end
+    end.
+
+%% Detect surviving top-level `defmacro` forms in an expanded payload so compile/JIT never runs a spurious second pass.
+% local
+% -spec xac_expanded_has_defmacro_p(string()) -> boolean().
+xac_expanded_has_defmacro_p(Txt) ->
+    case al_truthy(xac_may_have_defmacro_p(Txt)) of
+        true ->
+            begin
+                R = xac_parse_lisp(Txt),
+                case al_truthy(al_car(R)) of
+                    true -> xac_forms_have_defmacro_p(al_cdr(R));
+                    false -> true
+                end
+            end;
+        false -> nil
+    end.
+
 %% For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
 % local
 % !caps: (!fs !exec !try)
@@ -8450,16 +8614,20 @@ xac_expand_macro_input(Opts, Runner, SrcPath, Src, Bundle, Required) ->
         true ->
             R = xac_macro_program(Runner, Ctx, SrcPath, Src),
             case (al_nth(0, R) =:= 0) of
-                true -> xac_let_ok_with(
-                    e(
-                        case al_truthy(Required) of
-                            true -> al_cons(err, e);
-                            false -> al_cons(direct, SrcPath)
-                        end
-                    ),
-                    (stage(xac_stage_source(al_nth(1, R))))(),
-                    [al_cons(expanded, stage)]
-                );
+                true -> case ((not al_truthy(Required)) andalso al_truthy(xac_expanded_has_defmacro_p(al_nth(1, R)))) of
+                    true -> al_cons(direct, SrcPath);
+                    false ->
+                        xac_let_ok_with(
+                            e(
+                                case al_truthy(Required) of
+                                    true -> al_cons(err, e);
+                                    false -> al_cons(direct, SrcPath)
+                                end
+                            ),
+                            (stage(xac_stage_source(al_nth(1, R))))(),
+                            [al_cons(expanded, stage)]
+                        )
+                end;
                 false -> case al_truthy(Required) of
                     true -> al_cons(err, xac_pick_err_msg(al_nth(1, R), al_nth(2, R), "macro expansion failed"));
                     false -> al_cons(direct, SrcPath)
@@ -9821,38 +9989,1507 @@ xac_macro_pairs_p(Pairs) ->
         false -> nil
     end.
 
-%% Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
-%% Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
+%% Extract the lowercased declared name from a bare symbol or generic `(name ...)` header, or nil if invalid.
 % local
-% -spec xac_macro_deps_loop(list(any()), #{string() => any()}, xac_strset(), list(xac_strpair())) -> xac_result(list(xac_strpair())).
-xac_macro_deps_loop(Pending, CleanDeps, Seen, Acc) ->
-    case (Pending =:= nil orelse Pending =:= []) of
-        true -> al_cons(true, lists:reverse(Acc));
+% -spec xac_macro_hdr_name(any()) -> any().
+xac_macro_hdr_name(Hdr) ->
+    S = case (is_list(Hdr) andalso Hdr =/= []) of
+        true -> al_car(Hdr);
+        false -> Hdr
+    end,
+    case (is_atom(S) andalso (not (S =:= nil orelse S =:= []))) of
+        true -> string:lowercase(al_str(S));
+        false -> nil
+    end.
+
+%% Record a lowercased ambient top-level name unless it is missing or collides with reserved `__mg_` gensyms.
+% local
+% -spec xac_macro_add_name(any(), xac_strset()) -> any().
+xac_macro_add_name(Nm, Names) ->
+    case (is_list(Nm) andalso (al_len(Nm) > 0) andalso (not al_truthy(xac_starts_with_p(Nm, "__mg_")))) of
+        true -> al_put(Names, Nm, true);
+        false -> nil
+    end.
+
+%% Record conservative `<struct>-<sym>` and `<struct>-with-<sym>` names for every symbol in a struct's field specs.
+% local
+% -spec xac_macro_add_struct_fields(string(), list(any()), xac_strset()) -> any().
+xac_macro_add_struct_fields(Sname, Stk, Names) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Names;
         false ->
-            Item = al_car(Pending),
-            Rest = al_cdr(Pending),
-            case (is_list(Item) andalso Item =/= []) of
-                true -> xac_macro_deps_loop(Rest, CleanDeps, Seen, al_cons(Item, Acc));
-                false -> case maps:is_key(Item, Seen) of
-                    true -> xac_macro_deps_loop(Rest, CleanDeps, Seen, Acc);
-                    false -> case maps:is_key(Item, CleanDeps) of
-                        true -> Dep = maps:get(Item, CleanDeps, nil),
-                        xac_macro_deps_loop(
-                            (al_at(Dep, 1) ++ al_cons(al_at(Dep, 0), Rest)),
-                            CleanDeps,
-                            al_put(Seen, Item, true),
-                            Acc
-                        );
-                        false -> [nil]
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xac_macro_add_struct_fields(Sname, Rem, Names);
+                false -> case is_atom(X) of
+                    true -> Fn = string:lowercase(al_str(X)),
+                    A = xac_macro_add_name((Sname ++ "-" ++ Fn), Names),
+                    B = case al_truthy(A) of
+                        true -> xac_macro_add_name((Sname ++ "-with-" ++ Fn), A);
+                        false -> nil
+                    end,
+                    case al_truthy(B) of
+                        true -> xac_macro_add_struct_fields(Sname, Rem, B);
+                        false -> nil
+                    end;
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xac_macro_add_struct_fields(Sname, [al_car(X) | al_cons(al_cdr(X), Rem)], Names);
+                        false -> xac_macro_add_struct_fields(Sname, Rem, Names)
                     end
                 end
             end
     end.
 
-%% Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module.
+%% Record `<variant>-<field>` accessor names for a top-level `data` variant's field list.
 % local
-% -spec xac_macro_module_input(any(), #{string() => any()}) -> any().
-xac_macro_module_input(Part, CleanDeps) ->
+% -spec xac_macro_add_data_fields(string(), any(), xac_strset()) -> any().
+xac_macro_add_data_fields(Vname, Fields, Names) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> Names;
+        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
+            true -> nil;
+            false -> Fl = al_car(Fields),
+            Fs = case (is_list(Fl) andalso Fl =/= []) of
+                true -> al_car(Fl);
+                false -> Fl
+            end,
+            N1 = case (is_atom(Fs) andalso (not (Fs =:= nil orelse Fs =:= []))) of
+                true -> xac_macro_add_name((Vname ++ "-" ++ string:lowercase(al_str(Fs))), Names);
+                false -> Names
+            end,
+            case al_truthy(N1) of
+                true -> xac_macro_add_data_fields(Vname, al_cdr(Fields), N1);
+                false -> nil
+            end
+        end
+    end.
+
+%% Record constructor, predicate, field-accessor, and nullary variant names for every variant of a top-level `data` form.
+% local
+% -spec xac_macro_add_data_vars_ex(any(), xac_strset(), xac_strset()) -> any().
+xac_macro_add_data_vars_ex(Vars, Names, Nulls) ->
+    case (Vars =:= nil orelse Vars =:= []) of
+        true -> al_cons(Names, Nulls);
+        false -> case (not (is_list(Vars) andalso Vars =/= [])) of
+            true -> nil;
+            false -> V = al_car(Vars),
+            Vs = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            Vn = case (is_atom(Vs) andalso (not (Vs =:= nil orelse Vs =:= []))) of
+                true -> string:lowercase(al_str(Vs));
+                false -> nil
+            end,
+            N1 = case al_truthy(Vn) of
+                true -> xac_macro_add_name(Vn, Names);
+                false -> nil
+            end,
+            N2 = case al_truthy(N1) of
+                true -> xac_macro_add_name((Vn ++ "-p"), N1);
+                false -> nil
+            end,
+            N3 = case (al_truthy(N2) andalso (is_list(V) andalso V =/= [])) of
+                true -> xac_macro_add_data_fields(Vn, al_cdr(V), N2);
+                false -> N2
+            end,
+            IsNullary = (is_atom(V) orelse ((is_list(V) andalso V =/= []) andalso al_null(al_cdr(V)))),
+            Nu1 = case (al_truthy(N3) andalso al_truthy(IsNullary) andalso al_truthy(Vn)) of
+                true -> al_put(Nulls, Vn, true);
+                false -> Nulls
+            end,
+            case al_truthy(N3) of
+                true -> xac_macro_add_data_vars_ex(al_cdr(Vars), N3, Nu1);
+                false -> nil
+            end
+        end
+    end.
+
+%% Record method names declared by a top-level `trait` form.
+% local
+% -spec xac_macro_add_trait_methods(any(), xac_strset()) -> any().
+xac_macro_add_trait_methods(Ms, Names) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Names;
+        false -> case (not (is_list(Ms) andalso Ms =/= [])) of
+            true -> nil;
+            false -> M = al_car(Ms),
+            Mn = case ((is_list(M) andalso M =/= []) andalso is_atom(al_car(M)) andalso (not al_null(al_car(M)))) of
+                true -> string:lowercase(al_str(al_car(M)));
+                false -> nil
+            end,
+            N1 = case al_truthy(Mn) of
+                true -> xac_macro_add_name(Mn, Names);
+                false -> nil
+            end,
+            case al_truthy(N1) of
+                true -> xac_macro_add_trait_methods(al_cdr(Ms), N1);
+                false -> nil
+            end
+        end
+    end.
+
+%% Collect top-level `(vec all-names type-names nullary-variants)` outside `(module ...)` blocks; return nil on
+%% top-level `defmacro`, `progn`, bare expressions, or malformed forms.
+% local
+% -spec xac_macro_ambient_forms(any(), xac_strset(), xac_strset(), xac_strset()) -> any().
+xac_macro_ambient_forms(Forms, Names, Typs, Nulls) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> al_vec([Names, Typs, Nulls]);
+        false -> case (not (is_list(Forms) andalso Forms =/= [])) of
+            true -> nil;
+            false -> F = al_car(Forms),
+            case ((not (is_list(F) andalso F =/= [])) orelse
+                (not is_atom(al_car(F))) orelse
+                al_null(al_car(F)) orelse
+                (xac_proper_list_len_loop(F, 0) < 2)) of
+                true -> nil;
+                false ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    St = case ((Hn =:= "module") orelse
+                        (Hn =:= "import") orelse
+                        (Hn =:= "export") orelse
+                        (Hn =:= "impl") orelse
+                        (Hn =:= "export-c")) of
+                        true -> al_vec([Names, Typs, Nulls]);
+                        false -> case ((Hn =:= "def") orelse
+                            (Hn =:= "def-") orelse
+                            (Hn =:= "defun") orelse
+                            (Hn =:= "defun-local") orelse
+                            (Hn =:= "defvar") orelse
+                            (Hn =:= "extern-c")) of
+                            true -> N1 = xac_macro_add_name(xac_macro_hdr_name(al_car(al_cdr(F))), Names),
+                            case al_truthy(N1) of
+                                true -> al_vec([N1, Typs, Nulls]);
+                                false -> nil
+                            end;
+                            false -> case (Hn =:= "type") of
+                                true -> Tn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                N1_1 = case al_truthy(Tn) of
+                                    true -> xac_macro_add_name(Tn, Names);
+                                    false -> nil
+                                end,
+                                case al_truthy(N1_1) of
+                                    true -> al_vec([N1_1, al_put(Typs, Tn, true), Nulls]);
+                                    false -> nil
+                                end;
+                                false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+                                    true -> Sn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                    A = case al_truthy(Sn) of
+                                        true -> xac_macro_add_name(Sn, Names);
+                                        false -> nil
+                                    end,
+                                    B = case al_truthy(A) of
+                                        true -> xac_macro_add_name(("make-" ++ Sn), A);
+                                        false -> nil
+                                    end,
+                                    C = case al_truthy(B) of
+                                        true -> xac_macro_add_name((Sn ++ "-p"), B);
+                                        false -> nil
+                                    end,
+                                    D = case al_truthy(C) of
+                                        true -> xac_macro_add_struct_fields(Sn, al_cdr(al_cdr(F)), C);
+                                        false -> nil
+                                    end,
+                                    case al_truthy(D) of
+                                        true -> al_vec([D, al_put(Typs, Sn, true), Nulls]);
+                                        false -> nil
+                                    end;
+                                    false -> case (Hn =:= "data") of
+                                        true -> Dn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                        A_1 = case al_truthy(Dn) of
+                                            true -> xac_macro_add_name(Dn, Names);
+                                            false -> nil
+                                        end,
+                                        B_1 = case al_truthy(A_1) of
+                                            true -> xac_macro_add_name((Dn ++ "-p"), A_1);
+                                            false -> nil
+                                        end,
+                                        Pr = case al_truthy(B_1) of
+                                            true -> xac_macro_add_data_vars_ex(al_cdr(al_cdr(F)), B_1, Nulls);
+                                            false -> nil
+                                        end,
+                                        case al_truthy(Pr) of
+                                            true -> al_vec([al_car(Pr), al_put(Typs, Dn, true), al_cdr(Pr)]);
+                                            false -> nil
+                                        end;
+                                        false -> case (Hn =:= "trait") of
+                                            true -> Tn_1 = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                            A_2 = case al_truthy(Tn_1) of
+                                                true -> xac_macro_add_name(Tn_1, Names);
+                                                false -> nil
+                                            end,
+                                            B_2 = case al_truthy(A_2) of
+                                                true -> xac_macro_add_trait_methods(al_cdr(al_cdr(F)), A_2);
+                                                false -> nil
+                                            end,
+                                            case al_truthy(B_2) of
+                                                true -> al_vec([B_2, Typs, Nulls]);
+                                                false -> nil
+                                            end;
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end,
+                    case al_truthy(St) of
+                        true -> xac_macro_ambient_forms(al_cdr(Forms), al_at(St, 0), al_at(St, 1), al_at(St, 2));
+                        false -> nil
+                    end
+            end
+        end
+    end.
+
+%% Scan all non-single-module bundle parts (entry file and multi-form files) for ambient top-level names;
+%% return `(vec amb-all amb-types amb-nullaries)` or nil if any part is unparseable or holds a top-level macro/progn/expr.
+% local
+% -spec xac_macro_ambient_scope(list(any()), xac_strset(), xac_strset(), xac_strset()) -> any().
+xac_macro_ambient_scope(Parts, Names, Typs, Nulls) ->
+    case (Parts =:= nil orelse Parts =:= []) of
+        true -> al_vec([Names, Typs, Nulls]);
+        false ->
+            Part = al_car(Parts),
+            case al_truthy(al_at(Part, 3)) of
+                true -> xac_macro_ambient_scope(al_cdr(Parts), Names, Typs, Nulls);
+                false ->
+                    R = xac_parse_lisp(al_cdr(al_at(Part, 0))),
+                    case al_truthy(al_car(R)) of
+                        true ->
+                            St = xac_macro_ambient_forms(al_cdr(R), Names, Typs, Nulls),
+                            case al_truthy(St) of
+                                true -> xac_macro_ambient_scope(al_cdr(Parts), al_at(St, 0), al_at(St, 1), al_at(St, 2));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Push vector elements onto an iterative AST worklist.
+% local
+% -spec xac_macro_push_vec(any(), integer(), integer(), list(any())) -> list(any()).
+xac_macro_push_vec(V, I, N, Stk) ->
+    case (I >= N) of
+        true -> Stk;
+        false -> xac_macro_push_vec(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Stk))
+    end.
+
+%% Collect all lowercased symbol names appearing anywhere in an AST worklist.
+% local
+% -spec xac_mac_all_syms(list(any()), xac_strlist()) -> xac_strlist().
+xac_mac_all_syms(Stk, Out) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Out;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case is_atom(X) of
+                true -> xac_mac_all_syms(Rem, al_cons(string:lowercase(al_str(X)), Out));
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xac_mac_all_syms([al_car(X) | al_cons(al_cdr(X), Rem)], Out);
+                    false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                        true -> xac_mac_all_syms(xac_macro_push_vec(X, 0, al_len(X), Rem), Out);
+                        false -> xac_mac_all_syms(Rem, Out)
+                    end
+                end
+            end
+    end.
+
+%% Add one parameter or binder name (ignoring `&rest`) into a lexical-shadowing set.
+% local
+% -spec xac_mac_bind_one(any(), xac_strset()) -> xac_strset().
+xac_mac_bind_one(P, Lex) ->
+    S = case (is_list(P) andalso P =/= []) of
+        true -> al_car(P);
+        false -> P
+    end,
+    case (is_atom(S) andalso (not (S =:= nil orelse S =:= []))) of
+        true ->
+            Sn = string:lowercase(al_str(S)),
+            case (Sn =:= "&rest") of
+                true -> Lex;
+                false -> al_put(Lex, Sn, true)
+            end;
+        false -> Lex
+    end.
+
+%% Add all parameter names from a proper or dotted parameter list into a lexical-shadowing set.
+% local
+% -spec xac_mac_bind_ps(any(), xac_strset()) -> xac_strset().
+xac_mac_bind_ps(Ps, Lex) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Lex;
+        false -> case (is_list(Ps) andalso Ps =/= []) of
+            true -> xac_mac_bind_ps(al_cdr(Ps), xac_mac_bind_one(al_car(Ps), Lex));
+            false -> xac_mac_bind_one(Ps, Lex)
+        end
+    end.
+
+%% Push proper or dotted list elements paired with lexical set `lex` onto the eval-symbol worklist.
+% local
+% -spec xac_mac_push_lex(any(), xac_strset(), list(any())) -> list(any()).
+xac_mac_push_lex(Xs, Lex, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xac_mac_push_lex(al_cdr(Xs), Lex, al_cons(al_cons(al_car(Xs), Lex), Stk));
+            false -> al_cons(al_cons(Xs, Lex), Stk)
+        end
+    end.
+
+%% Push all elements (including dotted tail) onto a plain AST worklist.
+% local
+% -spec xac_mac_push_any(any(), list(any())) -> list(any()).
+xac_mac_push_any(Xs, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xac_mac_push_any(al_cdr(Xs), al_cons(al_car(Xs), Stk));
+            false -> al_cons(Xs, Stk)
+        end
+    end.
+
+%% Push vector elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack.
+% local
+% -spec xac_mac_push_qq_vec(any(), integer(), integer(), integer(), list(any())) -> list(any()).
+xac_mac_push_qq_vec(V, I, N, D, Stk) ->
+    case (I >= N) of
+        true -> Stk;
+        false -> xac_mac_push_qq_vec(V, al_wrap((I + 1)), N, D, al_cons(al_cons(al_at(V, I), D), Stk))
+    end.
+
+%% Push list elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack.
+% local
+% -spec xac_mac_push_qq_list(any(), integer(), list(any())) -> list(any()).
+xac_mac_push_qq_list(Xs, D, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xac_mac_push_qq_list(al_cdr(Xs), D, al_cons(al_cons(al_car(Xs), D), Stk));
+            false -> al_cons(al_cons(Xs, D), Stk)
+        end
+    end.
+
+%% Walk a quasiquote template (including `#(...)` vectors) and enqueue only depth-0 `unquote`/`unquote-splicing` expressions.
+% local
+% -spec xac_mac_push_qq_unq(list(any()), xac_strset(), list(any())) -> list(any()).
+xac_mac_push_qq_unq(Stk, Lex, Out) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Out;
+        false ->
+            It = al_car(Stk),
+            Rem = al_cdr(Stk),
+            E = al_car(It),
+            D = al_cdr(It),
+            case (is_tuple(E) andalso element(1, E) =:= al_vec) of
+                true -> xac_mac_push_qq_unq(xac_mac_push_qq_vec(E, 0, al_len(E), D, Rem), Lex, Out);
+                false -> case (not (is_list(E) andalso E =/= [])) of
+                    true -> xac_mac_push_qq_unq(Rem, Lex, Out);
+                    false -> Hd = al_car(E),
+                    Tl = al_cdr(E),
+                    case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "__xa_vec_lit")) of
+                        true -> xac_mac_push_qq_unq(xac_mac_push_qq_list(Tl, D, Rem), Lex, Out);
+                        false -> case (is_atom(Hd) andalso
+                            ((string:lowercase(al_str(Hd)) =:= "unquote") orelse
+                                (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso
+                            (is_list(Tl) andalso Tl =/= []) andalso
+                            al_null(al_cdr(Tl))) of
+                            true -> case (D =:= 0) of
+                                true -> xac_mac_push_qq_unq(Rem, Lex, al_cons(al_cons(al_car(Tl), Lex), Out));
+                                false -> xac_mac_push_qq_unq(al_cons(al_cons(al_car(Tl), al_wrap((D - 1))), Rem), Lex, Out)
+                            end;
+                            false -> case (is_atom(Hd) andalso
+                                (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
+                                (is_list(Tl) andalso Tl =/= []) andalso
+                                al_null(al_cdr(Tl))) of
+                                true -> xac_mac_push_qq_unq(al_cons(al_cons(al_car(Tl), al_wrap((D + 1))), Rem), Lex, Out);
+                                false -> xac_mac_push_qq_unq([al_cons(Hd, D) | al_cons(al_cons(Tl, D), Rem)], Lex, Out)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Collect pattern-bound variable names (excluding `_`) from a `match`/`recv-match` pattern.
+% local
+% -spec xac_mac_pat_lex(list(any()), xac_strset()) -> xac_strset().
+xac_mac_pat_lex(Stk, Lex) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Lex;
+        false ->
+            P = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case ((P =:= nil orelse P =:= []) orelse
+                (P =:= true) orelse
+                is_number(P) orelse
+                is_float(P) orelse
+                is_list(P)) of
+                true -> xac_mac_pat_lex(Rem, Lex);
+                false -> case is_atom(P) of
+                    true -> Sn = string:lowercase(al_str(P)),
+                    case (Sn =:= "_") of
+                        true -> xac_mac_pat_lex(Rem, Lex);
+                        false -> xac_mac_pat_lex(Rem, al_put(Lex, Sn, true))
+                    end;
+                    false -> case (is_list(P) andalso P =/= []) of
+                        true -> case (is_atom(al_car(P)) andalso
+                            ((string:lowercase(al_str(al_car(P))) =:= "quote") orelse
+                                (string:lowercase(al_str(al_car(P))) =:= "__xa_vec_lit"))) of
+                            true -> xac_mac_pat_lex(Rem, Lex);
+                            false -> xac_mac_pat_lex(xac_mac_push_any(al_cdr(P), Rem), Lex)
+                        end;
+                        false -> xac_mac_pat_lex(Rem, Lex)
+                    end
+                end
+            end
+    end.
+
+%% Shadowing set of one `match` clause pattern (bare top-level `else` binds nothing).
+% local
+% -spec xac_mac_clause_pat_lex(any(), xac_strset()) -> xac_strset().
+xac_mac_clause_pat_lex(Pat, Lex) ->
+    case (is_atom(Pat) andalso
+        (not (Pat =:= nil orelse Pat =:= [])) andalso
+        (string:lowercase(al_str(Pat)) =:= "else")) of
+        true -> Lex;
+        false -> xac_mac_pat_lex([Pat], Lex)
+    end.
+
+%% Enqueue constructor heads appearing inside `match` patterns so top-level/module ADTs are tracked.
+% local
+% -spec xac_mac_push_pat_ctors(list(any()), xac_strset(), list(any())) -> list(any()).
+xac_mac_push_pat_ctors(Pstk, Lex, Stk) ->
+    case (Pstk =:= nil orelse Pstk =:= []) of
+        true -> Stk;
+        false ->
+            P = al_car(Pstk),
+            Rem = al_cdr(Pstk),
+            case (not (is_list(P) andalso P =/= [])) of
+                true -> xac_mac_push_pat_ctors(Rem, Lex, Stk);
+                false ->
+                    Hd = al_car(P),
+                    case (not is_atom(Hd)) of
+                        true -> xac_mac_push_pat_ctors(Rem, Lex, Stk);
+                        false ->
+                            Hn = string:lowercase(al_str(Hd)),
+                            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                                true -> xac_mac_push_pat_ctors(Rem, Lex, Stk);
+                                false -> case ((Hn =:= "or") orelse
+                                    (Hn =:= "cons") orelse
+                                    (Hn =:= "list") orelse
+                                    (Hn =:= "vec") orelse
+                                    (Hn =:= "and") orelse
+                                    (Hn =:= "as")) of
+                                    true -> xac_mac_push_pat_ctors(xac_mac_push_any(al_cdr(P), Rem), Lex, Stk);
+                                    false -> xac_mac_push_pat_ctors(xac_mac_push_any(al_cdr(P), Rem), Lex, al_cons(al_cons(Hd, Lex), Stk))
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Enqueue `let`/`let*`/`par-let` binding RHSs and typed-binder type annotations, returning `(vec stk blex out)`.
+% local
+% -spec xac_mac_scan_let_bnds(any(), xac_strset(), xac_strset(), boolean(), list(any()), xac_strlist()) -> any().
+xac_mac_scan_let_bnds(Bnds, Lex, Blex, IsSt, Stk, Out) ->
+    case (not (is_list(Bnds) andalso Bnds =/= [])) of
+        true -> al_vec([Stk, Blex, Out]);
+        false ->
+            B = al_car(Bnds),
+            case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
+                true ->
+                    Lhs = al_car(B),
+                    S1 = al_cons(al_cons(al_car(al_cdr(B)), case al_truthy(IsSt) of
+    true -> Blex;
+    false -> Lex
+end), Stk),
+                    Nb = xac_mac_bind_one(Lhs, Blex),
+                    Out1 = case ((is_list(Lhs) andalso Lhs =/= []) andalso al_pairp(al_cdr(Lhs))) of
+                        true -> xac_mac_all_syms([al_cdr(Lhs)], Out);
+                        false -> Out
+                    end,
+                    xac_mac_scan_let_bnds(al_cdr(Bnds), Lex, Nb, IsSt, S1, Out1);
+                false ->
+                    Nb_1 = xac_mac_bind_one(
+                        case (is_list(B) andalso B =/= []) of
+                            true -> al_car(B);
+                            false -> B
+                        end,
+                        Blex
+                    ),
+                    xac_mac_scan_let_bnds(al_cdr(Bnds), Lex, Nb_1, IsSt, Stk, Out)
+            end
+    end.
+
+%% Enqueue parameter type annotations and refinement predicates of a `def*` or `lambda` parameter list.
+% local
+% -spec xac_mac_scan_param_meta(any(), xac_strset(), list(any()), xac_strlist()) -> {list(any()), xac_strlist()}.
+xac_mac_scan_param_meta(Ps, Lex, Stk, Out) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> al_cons(Stk, Out);
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                true ->
+                    Out1 = xac_mac_all_syms([al_car(al_cdr(P))], Out),
+                    Stk1 = case al_pairp(al_cdr(al_cdr(P))) of
+                        true -> al_cons(al_cons(al_nth(2, P), Lex), Stk);
+                        false -> Stk
+                    end,
+                    xac_mac_scan_param_meta(al_cdr(Ps), Lex, Stk1, Out1);
+                false -> xac_mac_scan_param_meta(al_cdr(Ps), Lex, Stk, Out)
+            end
+    end.
+
+%% Enqueue `case` clause bodies (skipping datum keys) for free-symbol scanning.
+% local
+% -spec xac_mac_scan_case_cls(any(), xac_strset(), list(any())) -> list(any()).
+xac_mac_scan_case_cls(Cls, Lex, Stk) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Stk;
+        false ->
+            Cl = al_car(Cls),
+            case (is_list(Cl) andalso Cl =/= []) of
+                true -> xac_mac_scan_case_cls(al_cdr(Cls), Lex, xac_mac_push_lex(al_cdr(Cl), Lex, Stk));
+                false -> xac_mac_scan_case_cls(al_cdr(Cls), Lex, Stk)
+            end
+    end.
+
+%% Enqueue `match`/`recv-match` pattern constructors, `:after` timeouts, and arm bodies with pattern vars shadowed.
+% local
+% -spec xac_mac_scan_match_cls(any(), boolean(), xac_strset(), list(any())) -> list(any()).
+xac_mac_scan_match_cls(Cls, Isrecv, Lex, Stk) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Stk;
+        false ->
+            Cl = al_car(Cls),
+            case (not (is_list(Cl) andalso Cl =/= [])) of
+                true -> xac_mac_scan_match_cls(al_cdr(Cls), Isrecv, Lex, Stk);
+                false ->
+                    Pat = al_car(Cl),
+                    Crem = al_cdr(Cl),
+                    case (al_truthy(Isrecv) andalso
+                        (is_list(Pat) andalso Pat =/= []) andalso
+                        is_atom(al_car(Pat)) andalso
+                        (string:lowercase(al_str(al_car(Pat))) =:= ":after") andalso
+                        al_pairp(al_cdr(Pat))) of
+                        true ->
+                            xac_mac_scan_match_cls(
+                                al_cdr(Cls),
+                                Isrecv,
+                                Lex,
+                                al_cons(al_cons(al_car(al_cdr(Pat)), Lex), xac_mac_push_lex(Crem, Lex, Stk))
+                            );
+                        false ->
+                            Nlex = xac_mac_clause_pat_lex(Pat, Lex),
+                            Stk1 = xac_mac_push_pat_ctors([Pat], Lex, xac_mac_push_lex(Crem, Nlex, Stk)),
+                            xac_mac_scan_match_cls(al_cdr(Cls), Isrecv, Lex, Stk1)
+                    end
+            end
+    end.
+
+%% Collect free symbols referenced in evaluated positions (respecting quotes, quasiquotes, `let`, `lambda`, `match`, `case`).
+% local
+% -spec xac_mac_scan_eval_syms(list(any()), xac_strlist()) -> xac_strlist().
+xac_mac_scan_eval_syms(Stk, Out) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Out;
+        false ->
+            It = al_car(Stk),
+            Rem = al_cdr(Stk),
+            E = al_car(It),
+            Lex = al_cdr(It),
+            case is_atom(E) of
+                true -> Sn = string:lowercase(al_str(E)),
+                case maps:is_key(Sn, Lex) of
+                    true -> xac_mac_scan_eval_syms(Rem, Out);
+                    false -> xac_mac_scan_eval_syms(Rem, al_cons(Sn, Out))
+                end;
+                false -> case (not (is_list(E) andalso E =/= [])) of
+                    true -> xac_mac_scan_eval_syms(Rem, Out);
+                    false -> case (not is_atom(al_car(E))) of
+                        true -> xac_mac_scan_eval_syms(xac_mac_push_lex(E, Lex, Rem), Out);
+                        false -> Hd = al_car(E),
+                        Args = al_cdr(E),
+                        Hn = string:lowercase(al_str(al_car(E))),
+                        case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                            true -> xac_mac_scan_eval_syms(Rem, Out);
+                            false -> case ((Hn =:= "quasiquote") andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_null(al_cdr(Args))) of
+                                true -> xac_mac_scan_eval_syms(xac_mac_push_qq_unq([al_cons(al_car(Args), 0)], Lex, Rem), Out);
+                                false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                    (is_list(Args) andalso Args =/= [])) of
+                                    true -> Pr = xac_mac_scan_let_bnds(al_car(Args), Lex, Lex, (Hn =:= "let*"), Rem, Out),
+                                    xac_mac_scan_eval_syms(xac_mac_push_lex(al_cdr(Args), al_at(Pr, 1), al_at(Pr, 0)), al_at(Pr, 2));
+                                    false -> case (((Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso
+                                        (is_list(Args) andalso Args =/= []) andalso
+                                        al_pairp(al_cdr(Args))) of
+                                        true -> Nlex = xac_mac_bind_ps(al_car(Args), Lex),
+                                        xac_mac_scan_eval_syms(
+                                            al_cons(al_cons(al_car(al_cdr(Args)), Lex), xac_mac_push_lex(al_cdr(al_cdr(Args)), Nlex, Rem)),
+                                            Out
+                                        );
+                                        false -> case ((Hn =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
+                                            true -> Nlex_1 = xac_mac_bind_ps(al_car(Args), Lex),
+                                            Pm = xac_mac_scan_param_meta(al_car(Args), Nlex_1, Rem, Out),
+                                            Aft0 = al_cdr(Args),
+                                            HasRet = case (is_list(Aft0) andalso Aft0 =/= []) of
+                                                true ->
+                                                    case al_truthy(xac_arrow_sym_p(al_car(Aft0))) of
+                                                        true ->
+                                                            al_pairp(al_cdr(Aft0));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end,
+                                            Out1 = case al_truthy(HasRet) of
+                                                true -> xac_mac_all_syms([al_car(al_cdr(Aft0))], al_cdr(Pm));
+                                                false -> al_cdr(Pm)
+                                            end,
+                                            Stk1 = case (al_truthy(HasRet) andalso
+                                                al_pairp(al_car(al_cdr(Aft0))) andalso
+                                                al_pairp(al_cdr(al_car(al_cdr(Aft0))))) of
+                                                true -> al_cons(al_cons(al_car(al_cdr(al_car(al_cdr(Aft0)))), al_put(Nlex_1, "result", true)), al_car(Pm));
+                                                false -> al_car(Pm)
+                                            end,
+                                            Aft1 = case al_truthy(HasRet) of
+                                                true -> al_cdr(al_cdr(Aft0));
+                                                false -> Aft0
+                                            end,
+                                            Body = xac_skip_cap_spec(Aft1),
+                                            xac_mac_scan_eval_syms(xac_mac_push_lex(Body, Nlex_1, Stk1), Out1);
+                                            false -> case ((Hn =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
+                                                true -> xac_mac_scan_eval_syms(
+                                                    al_cons(al_cons(al_car(Args), Lex), xac_mac_scan_case_cls(al_cdr(Args), Lex, Rem)),
+                                                    Out
+                                                );
+                                                false -> case ((Hn =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
+                                                    true -> xac_mac_scan_eval_syms(
+                                                        al_cons(al_cons(al_car(Args), Lex), xac_mac_scan_match_cls(al_cdr(Args), nil, Lex, Rem)),
+                                                        Out
+                                                    );
+                                                    false -> case (Hn =:= "recv-match") of
+                                                        true -> xac_mac_scan_eval_syms(xac_mac_scan_match_cls(Args, true, Lex, Rem), Out);
+                                                        false -> xac_mac_scan_eval_syms(al_cons(al_cons(Hd, Lex), xac_mac_push_lex(Args, Lex, Rem)), Out)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Add lowercased symbols from an `(export ...)` or `:only (...)` list into an `xac-StrSet`.
+% local
+% -spec xac_mac_add_sym_list(any(), xac_strset()) -> xac_strset().
+xac_mac_add_sym_list(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false ->
+            S = al_car(Xs),
+            xac_mac_add_sym_list(
+                al_cdr(Xs),
+                case (is_atom(S) andalso (not (S =:= nil orelse S =:= []))) of
+                    true -> al_put(Acc, string:lowercase(al_str(S)), true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect all names defined inside one module body (used for local def sets and `(export *)` resolution).
+% local
+% -spec xac_mac_mod_def_set(any(), xac_strset(), xac_strset()) -> {xac_strset(), xac_strset()}.
+xac_mac_mod_def_set(Body, Defs, Typs) ->
+    case (not (is_list(Body) andalso Body =/= [])) of
+        true -> al_cons(Defs, Typs);
+        false ->
+            F = al_car(Body),
+            case ((not (is_list(F) andalso F =/= [])) orelse
+                (not is_atom(al_car(F))) orelse
+                (not al_pairp(al_cdr(F)))) of
+                true -> xac_mac_mod_def_set(al_cdr(Body), Defs, Typs);
+                false ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case ((Hn =:= "def") orelse
+                        (Hn =:= "def-") orelse
+                        (Hn =:= "defun") orelse
+                        (Hn =:= "defun-local") orelse
+                        (Hn =:= "defmacro")) of
+                        true -> Nm = xac_macro_hdr_name(al_car(al_cdr(F))),
+                        xac_mac_mod_def_set(
+                            al_cdr(Body),
+                            case al_truthy(Nm) of
+                                true -> al_put(Defs, Nm, true);
+                                false -> Defs
+                            end,
+                            Typs
+                        );
+                        false -> case (Hn =:= "type") of
+                            true -> Tn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                            xac_mac_mod_def_set(
+                                al_cdr(Body),
+                                case al_truthy(Tn) of
+                                    true -> al_put(Defs, Tn, true);
+                                    false -> Defs
+                                end,
+                                case al_truthy(Tn) of
+                                    true -> al_put(Typs, Tn, true);
+                                    false -> Typs
+                                end
+                            );
+                            false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+                                true -> Sn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                D1 = case al_truthy(Sn) of
+                                    true -> al_put(al_put(al_put(Defs, Sn, true), ("make-" ++ Sn), true), (Sn ++ "-p"), true);
+                                    false -> Defs
+                                end,
+                                D2 = case al_truthy(Sn) of
+                                    true ->
+                                        case xac_macro_add_struct_fields(Sn, al_cdr(al_cdr(F)), D1) of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                D1
+                                        end;
+                                    false -> D1
+                                end,
+                                xac_mac_mod_def_set(
+                                    al_cdr(Body),
+                                    D2,
+                                    case al_truthy(Sn) of
+                                        true -> al_put(Typs, Sn, true);
+                                        false -> Typs
+                                    end
+                                );
+                                false -> case (Hn =:= "data") of
+                                    true -> Dn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                    D1_1 = case al_truthy(Dn) of
+                                        true -> al_put(al_put(Defs, Dn, true), (Dn ++ "-p"), true);
+                                        false -> Defs
+                                    end,
+                                    Pr = case al_truthy(Dn) of
+                                        true -> xac_macro_add_data_vars_ex(al_cdr(al_cdr(F)), D1_1, #{});
+                                        false -> nil
+                                    end,
+                                    D2_1 = case al_truthy(Pr) of
+                                        true -> al_car(Pr);
+                                        false -> D1_1
+                                    end,
+                                    xac_mac_mod_def_set(
+                                        al_cdr(Body),
+                                        D2_1,
+                                        case al_truthy(Dn) of
+                                            true -> al_put(Typs, Dn, true);
+                                            false -> Typs
+                                        end
+                                    );
+                                    false -> case (Hn =:= "trait") of
+                                        true -> Tn_1 = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                        D1_2 = case al_truthy(Tn_1) of
+                                            true -> al_put(Defs, Tn_1, true);
+                                            false -> Defs
+                                        end,
+                                        D2_2 = case al_truthy(Tn_1) of
+                                            true ->
+                                                case xac_macro_add_trait_methods(al_cdr(al_cdr(F)), D1_2) of
+                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                    _ ->
+                                                        D1_2
+                                                end;
+                                            false -> D1_2
+                                        end,
+                                        xac_mac_mod_def_set(al_cdr(Body), D2_2, Typs);
+                                        false -> xac_mac_mod_def_set(al_cdr(Body), Defs, Typs)
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Collect exported names of a dependency `(module dname ...)` form into an `xac-StrSet`.
+% local
+% -spec xac_mac_mod_exports(any(), xac_strset(), xac_strset()) -> xac_strset().
+xac_mac_mod_exports(Body, AllDefs, Exps) ->
+    case (not (is_list(Body) andalso Body =/= [])) of
+        true -> Exps;
+        false ->
+            F = al_car(Body),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "export")) of
+                true ->
+                    Syms = al_cdr(F),
+                    case ((is_list(Syms) andalso Syms =/= []) andalso
+                        is_atom(al_car(Syms)) andalso
+                        (al_str(al_car(Syms)) =:= "*")) of
+                        true -> AllDefs;
+                        false -> xac_mac_mod_exports(al_cdr(Body), AllDefs, xac_mac_add_sym_list(Syms, Exps))
+                    end;
+                false -> xac_mac_mod_exports(al_cdr(Body), AllDefs, Exps)
+            end
+    end.
+
+%% Check whether an `(import mod ...)` clause is unqualified (no `:as`), returning `(cons t only-list-or-nil)` or `nil`.
+% local
+% -spec xac_mac_unqual_imp_opts(any(), any()) -> any().
+xac_mac_unqual_imp_opts(Opts, Only) ->
+    case (Opts =:= nil orelse Opts =:= []) of
+        true -> al_cons(true, Only);
+        false -> case (not (is_list(Opts) andalso Opts =/= [])) of
+            true -> nil;
+            false -> case (not is_atom(al_car(Opts))) of
+                true -> nil;
+                false -> K = string:lowercase(al_str(al_car(Opts))),
+                case (K =:= ":as") of
+                    true -> nil;
+                    false -> case ((K =:= ":only") andalso al_pairp(al_cdr(Opts))) of
+                        true -> xac_mac_unqual_imp_opts(al_cdr(al_cdr(Opts)), al_car(al_cdr(Opts)));
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Put every key from `src` into `dst`.
+% local
+% -spec xac_mac_union_set(xac_strlist(), xac_strset()) -> xac_strset().
+xac_mac_union_set(Ks, Dst) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Dst;
+        false -> xac_mac_union_set(al_cdr(Ks), al_put(Dst, al_car(Ks), true))
+    end.
+
+%% Index struct generated accessors/updaters into `vmap` pointing to the defining `struct` form.
+% local
+% -spec xac_mac_put_struct_vmap(string(), list(any()), any(), #{string() => any()}) -> #{string() => any()}.
+xac_mac_put_struct_vmap(Sname, Stk, F, Vmap) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Vmap;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xac_mac_put_struct_vmap(Sname, Rem, F, Vmap);
+                false -> case is_atom(X) of
+                    true -> Fn = string:lowercase(al_str(X)),
+                    xac_mac_put_struct_vmap(
+                        Sname,
+                        Rem,
+                        F,
+                        al_put(al_put(Vmap, (Sname ++ "-" ++ Fn), F), (Sname ++ "-with-" ++ Fn), F)
+                    );
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xac_mac_put_struct_vmap(Sname, [al_car(X) | al_cons(al_cdr(X), Rem)], F, Vmap);
+                        false -> xac_mac_put_struct_vmap(Sname, Rem, F, Vmap)
+                    end
+                end
+            end
+    end.
+
+%% Index data variant constructors/predicates into `vmap` pointing to the defining `data` form.
+% local
+% -spec xac_mac_put_data_vmap(any(), any(), #{string() => any()}) -> #{string() => any()}.
+xac_mac_put_data_vmap(Vars, F, Vmap) ->
+    case (not (is_list(Vars) andalso Vars =/= [])) of
+        true -> Vmap;
+        false ->
+            V = al_car(Vars),
+            Vs = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            V1 = case (is_atom(Vs) andalso (not (Vs =:= nil orelse Vs =:= []))) of
+                true ->
+                    Vn = string:lowercase(al_str(Vs)),
+                    al_put(al_put(Vmap, Vn, F), (Vn ++ "-p"), F);
+                false -> Vmap
+            end,
+            xac_mac_put_data_vmap(al_cdr(Vars), F, V1)
+    end.
+
+%% Index target module macros, local+imported defs, pure helper value map, and type map in one body pass.
+% local
+% -spec xac_mac_index_target(any(), #{string() => xac_strset()}, list(any()), xac_strset(), xac_strset(), #{string() => any()}, #{string() => any()}) -> any().
+xac_mac_index_target(Body, DepExps, Macs, Mset, Defs, Vmap, Tmap) ->
+    case (not (is_list(Body) andalso Body =/= [])) of
+        true -> al_vec([lists:reverse(Macs), Mset, Defs, Vmap, Tmap]);
+        false ->
+            F = al_car(Body),
+            case ((not (is_list(F) andalso F =/= [])) orelse
+                (not is_atom(al_car(F))) orelse
+                (not al_pairp(al_cdr(F)))) of
+                true -> xac_mac_index_target(al_cdr(Body), DepExps, Macs, Mset, Defs, Vmap, Tmap);
+                false ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (Hn =:= "defmacro") of
+                        true -> Mn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                        xac_mac_index_target(
+                            al_cdr(Body),
+                            DepExps,
+                            al_cons(F, Macs),
+                            case al_truthy(Mn) of
+                                true -> al_put(Mset, Mn, true);
+                                false -> Mset
+                            end,
+                            case al_truthy(Mn) of
+                                true -> al_put(Defs, Mn, true);
+                                false -> Defs
+                            end,
+                            Vmap,
+                            Tmap
+                        );
+                        false -> case (Hn =:= "import") of
+                            true -> Dn = case is_atom(al_car(al_cdr(F))) of
+                                true -> string:lowercase(al_str(al_car(al_cdr(F))));
+                                false -> nil
+                            end,
+                            Uo = case al_truthy(Dn) of
+                                true -> xac_mac_unqual_imp_opts(al_cdr(al_cdr(F)), nil);
+                                false -> nil
+                            end,
+                            Defs1 = case (Uo =:= nil orelse Uo =:= []) of
+                                true -> Defs;
+                                false -> case (not al_null(al_cdr(Uo))) of
+                                    true -> xac_mac_add_sym_list(al_cdr(Uo), Defs);
+                                    false -> case (al_truthy(Dn) andalso maps:is_key(Dn, DepExps)) of
+                                        true -> xac_mac_union_set(maps:keys(maps:get(Dn, DepExps, nil)), Defs);
+                                        false -> Defs
+                                    end
+                                end
+                            end,
+                            xac_mac_index_target(al_cdr(Body), DepExps, Macs, Mset, Defs1, Vmap, Tmap);
+                            false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
+                                true -> Nm = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                xac_mac_index_target(
+                                    al_cdr(Body),
+                                    DepExps,
+                                    Macs,
+                                    Mset,
+                                    case al_truthy(Nm) of
+                                        true -> al_put(Defs, Nm, true);
+                                        false -> Defs
+                                    end,
+                                    case (al_truthy(Nm) andalso (xac_proper_list_len_loop(F, 0) >= 4)) of
+                                        true -> al_put(Vmap, Nm, F);
+                                        false -> Vmap
+                                    end,
+                                    Tmap
+                                );
+                                false -> case (Hn =:= "type") of
+                                    true -> Tn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                    xac_mac_index_target(
+                                        al_cdr(Body),
+                                        DepExps,
+                                        Macs,
+                                        Mset,
+                                        case al_truthy(Tn) of
+                                            true -> al_put(Defs, Tn, true);
+                                            false -> Defs
+                                        end,
+                                        Vmap,
+                                        case al_truthy(Tn) of
+                                            true -> al_put(Tmap, Tn, F);
+                                            false -> Tmap
+                                        end
+                                    );
+                                    false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+                                        true -> Sn = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                        D1 = case al_truthy(Sn) of
+                                            true -> al_put(al_put(al_put(Defs, Sn, true), ("make-" ++ Sn), true), (Sn ++ "-p"), true);
+                                            false -> Defs
+                                        end,
+                                        D2 = case al_truthy(Sn) of
+                                            true ->
+                                                case xac_macro_add_struct_fields(Sn, al_cdr(al_cdr(F)), D1) of
+                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                    _ ->
+                                                        D1
+                                                end;
+                                            false -> D1
+                                        end,
+                                        V1 = case al_truthy(Sn) of
+                                            true ->
+                                                xac_mac_put_struct_vmap(
+                                                    Sn,
+                                                    al_cdr(al_cdr(F)),
+                                                    F,
+                                                    al_put(al_put(Vmap, ("make-" ++ Sn), F), (Sn ++ "-p"), F)
+                                                );
+                                            false -> Vmap
+                                        end,
+                                        xac_mac_index_target(
+                                            al_cdr(Body),
+                                            DepExps,
+                                            Macs,
+                                            Mset,
+                                            D2,
+                                            V1,
+                                            case al_truthy(Sn) of
+                                                true -> al_put(Tmap, Sn, F);
+                                                false -> Tmap
+                                            end
+                                        );
+                                        false -> case (Hn =:= "data") of
+                                            true -> Dn_1 = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                            D1_1 = case al_truthy(Dn_1) of
+                                                true -> al_put(al_put(Defs, Dn_1, true), (Dn_1 ++ "-p"), true);
+                                                false -> Defs
+                                            end,
+                                            Pr = case al_truthy(Dn_1) of
+                                                true -> xac_macro_add_data_vars_ex(al_cdr(al_cdr(F)), D1_1, #{});
+                                                false -> nil
+                                            end,
+                                            D2_1 = case al_truthy(Pr) of
+                                                true -> al_car(Pr);
+                                                false -> D1_1
+                                            end,
+                                            V1_1 = case al_truthy(Dn_1) of
+                                                true -> xac_mac_put_data_vmap(al_cdr(al_cdr(F)), F, al_put(Vmap, (Dn_1 ++ "-p"), F));
+                                                false -> Vmap
+                                            end,
+                                            xac_mac_index_target(
+                                                al_cdr(Body),
+                                                DepExps,
+                                                Macs,
+                                                Mset,
+                                                D2_1,
+                                                V1_1,
+                                                case al_truthy(Dn_1) of
+                                                    true -> al_put(Tmap, Dn_1, F);
+                                                    false -> Tmap
+                                                end
+                                            );
+                                            false -> case (Hn =:= "trait") of
+                                                true -> Tn_1 = xac_macro_hdr_name(al_car(al_cdr(F))),
+                                                D1_2 = case al_truthy(Tn_1) of
+                                                    true -> al_put(Defs, Tn_1, true);
+                                                    false -> Defs
+                                                end,
+                                                D2_2 = case al_truthy(Tn_1) of
+                                                    true ->
+                                                        case xac_macro_add_trait_methods(al_cdr(al_cdr(F)), D1_2) of
+                                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                            _ ->
+                                                                D1_2
+                                                        end;
+                                                    false -> D1_2
+                                                end,
+                                                xac_mac_index_target(al_cdr(Body), DepExps, Macs, Mset, D2_2, Vmap, Tmap);
+                                                false -> xac_mac_index_target(al_cdr(Body), DepExps, Macs, Mset, Defs, Vmap, Tmap)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Collect symbols from `all-s` that appear in `vmap` (ADT constructors) or `tmap` (local types).
+% local
+% -spec xac_mac_filter_local_refs(xac_strlist(), #{string() => any()}, #{string() => any()}, xac_strlist()) -> xac_strlist().
+xac_mac_filter_local_refs(AllS, Vmap, Tmap, Acc) ->
+    case (AllS =:= nil orelse AllS =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_car(AllS),
+            case (maps:is_key(Nm, Tmap) orelse
+                (maps:is_key(Nm, Vmap) andalso
+                    al_truthy(begin
+                        Hf = maps:get(Nm, Vmap, nil),
+                        ((is_list(Hf) andalso Hf =/= []) andalso
+                            is_atom(al_car(Hf)) andalso
+                            (string:lowercase(al_str(al_car(Hf))) =:= "data"))
+                    end))) of
+                true -> xac_mac_filter_local_refs(al_cdr(AllS), Vmap, Tmap, al_cons(Nm, Acc));
+                false -> xac_mac_filter_local_refs(al_cdr(AllS), Vmap, Tmap, Acc)
+            end
+    end.
+
+%% Test whether any symbol in `xs` is present in `sset`.
+% local
+% -spec xac_mac_any_in_set_p(xac_strlist(), xac_strset()) -> boolean().
+xac_mac_any_in_set_p(Xs, Sset) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case maps:is_key(al_car(Xs), Sset) of
+            true -> true;
+            false -> xac_mac_any_in_set_p(al_cdr(Xs), Sset)
+        end
+    end.
+
+%% Check whether any `defmacro` in `macs` is multi-wave (evaluates another module macro or mentions `defmacro`).
+% local
+% -spec xac_mac_any_multi_wave_p(list(any()), xac_strset()) -> boolean().
+xac_mac_any_multi_wave_p(Macs, Mset) ->
+    case (Macs =:= nil orelse Macs =:= []) of
+        true -> nil;
+        false ->
+            Mf = al_car(Macs),
+            case (xac_proper_list_len_loop(Mf, 0) < 4) of
+                true -> true;
+                false ->
+                    Ps = al_nth(2, Mf),
+                    Body = al_cdr(al_cdr(al_cdr(Mf))),
+                    Mlex = xac_mac_bind_ps(Ps, #{}),
+                    Esyms = xac_mac_scan_eval_syms(xac_mac_push_lex(Body, Mlex, nil), nil),
+                    AllS = xac_mac_all_syms([Body], nil),
+                    case (al_truthy(xac_mac_any_in_set_p(Esyms, Mset)) orelse
+                        al_truthy(xac_str_list_contains_p(AllS, "defmacro"))) of
+                        true -> true;
+                        false -> xac_mac_any_multi_wave_p(al_cdr(Macs), Mset)
+                    end
+            end
+    end.
+
+%% Extract all compile-time referenced symbols (evaluated body, param/return types & refinements) of a module helper form.
+%% When `multi-wave` is true, include all symbols in the helper body so quoted Wave-2 code cannot bypass conflict checks.
+% local
+% -spec xac_mac_helper_syms(any(), #{string() => any()}, #{string() => any()}, boolean()) -> xac_strlist().
+xac_mac_helper_syms(Hf, Vmap, Tmap, MultiWave) ->
+    Hhd = string:lowercase(al_str(al_car(Hf))),
+    case ((Hhd =:= "struct") orelse
+        (Hhd =:= "defstruct") orelse
+        (Hhd =:= "data") orelse
+        (Hhd =:= "type")) of
+        true -> xac_mac_all_syms([al_cdr(al_cdr(Hf))], nil);
+        false -> case (((Hhd =:= "def") orelse
+                (Hhd =:= "defun") orelse
+                (Hhd =:= "def-") orelse
+                (Hhd =:= "defun-local")) andalso
+            (xac_proper_list_len_loop(Hf, 0) >= 4)) of
+            true -> Ps = al_nth(2, Hf),
+            Hlex = xac_mac_bind_ps(Ps, #{}),
+            Pm = xac_mac_scan_param_meta(Ps, Hlex, nil, nil),
+            Rest0 = al_cdr(al_cdr(al_cdr(Hf))),
+            HasRet = case (is_list(Rest0) andalso Rest0 =/= []) of
+                true ->
+                    case al_truthy(xac_arrow_sym_p(al_car(Rest0))) of
+                        true ->
+                            al_pairp(al_cdr(Rest0));
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Out1 = case al_truthy(HasRet) of
+                true -> xac_mac_all_syms([al_car(al_cdr(Rest0))], al_cdr(Pm));
+                false -> al_cdr(Pm)
+            end,
+            Stk1 = case (al_truthy(HasRet) andalso
+                al_pairp(al_car(al_cdr(Rest0))) andalso
+                al_pairp(al_cdr(al_car(al_cdr(Rest0))))) of
+                true -> al_cons(al_cons(al_car(al_cdr(al_car(al_cdr(Rest0)))), al_put(Hlex, "result", true)), al_car(Pm));
+                false -> al_car(Pm)
+            end,
+            Rest1 = case al_truthy(HasRet) of
+                true -> al_cdr(al_cdr(Rest0));
+                false -> Rest0
+            end,
+            Hbody = xac_skip_cap_spec(Rest1),
+            Es = xac_mac_scan_eval_syms(xac_mac_push_lex(Hbody, Hlex, Stk1), Out1),
+            AllB = xac_mac_all_syms([Hbody], nil),
+            case al_truthy(MultiWave) of
+                true -> (AllB ++ Es);
+                false -> xac_mac_filter_local_refs(AllB, Vmap, Tmap, Es)
+            end;
+            false -> nil
+        end
+    end.
+
+%% Collect initial compile-time symbol roots from all `defmacro` bodies in `macs`.
+% local
+% -spec xac_mac_macro_roots(list(any()), #{string() => any()}, #{string() => any()}, boolean(), xac_strlist()) -> xac_strlist().
+xac_mac_macro_roots(Macs, Vmap, Tmap, MultiWave, Acc) ->
+    case (Macs =:= nil orelse Macs =:= []) of
+        true -> Acc;
+        false ->
+            Mf = al_car(Macs),
+            case (xac_proper_list_len_loop(Mf, 0) < 4) of
+                true -> xac_mac_macro_roots(al_cdr(Macs), Vmap, Tmap, MultiWave, xac_mac_all_syms([Mf], Acc));
+                false ->
+                    Ps = al_nth(2, Mf),
+                    Body = al_cdr(al_cdr(al_cdr(Mf))),
+                    Mlex = xac_mac_bind_ps(Ps, #{}),
+                    Esyms = xac_mac_scan_eval_syms(xac_mac_push_lex(Body, Mlex, nil), nil),
+                    AllS = xac_mac_all_syms([Body], nil),
+                    Acc1 = case al_truthy(MultiWave) of
+                        true -> (AllS ++ Acc);
+                        false -> xac_mac_filter_local_refs(AllS, Vmap, Tmap, (Esyms ++ Acc))
+                    end,
+                    xac_mac_macro_roots(al_cdr(Macs), Vmap, Tmap, MultiWave, Acc1)
+            end
+    end.
+
+%% Follow reachable module-internal macro helpers and return true iff any genuinely free compile-time symbol hits
+%% `amb-all`; if a reachable helper calls another module macro (indirect multi-wave), restart conservatively.
+% local
+% -spec xac_mac_reach_conflict_loop(xac_strlist(), list(any()), xac_strset(), xac_strset(), #{string() => any()}, #{string() => any()}, xac_strset(), boolean(), xac_strset()) -> boolean().
+xac_mac_reach_conflict_loop(Todo, Macs, Mset, MDefs, Vmap, Tmap, AmbAll, MultiWave, Seen) ->
+    case (Todo =:= nil orelse Todo =:= []) of
+        true -> nil;
+        false ->
+            Nm = al_car(Todo),
+            Rem = al_cdr(Todo),
+            case ((string_find(Nm, "/", 0) >= 0) orelse maps:is_key(Nm, Seen)) of
+                true -> xac_mac_reach_conflict_loop(Rem, Macs, Mset, MDefs, Vmap, Tmap, AmbAll, MultiWave, Seen);
+                false -> case ((not al_truthy(MultiWave)) andalso maps:is_key(Nm, Mset)) of
+                    true -> xac_mac_reach_conflict_loop(
+                        xac_mac_macro_roots(Macs, Vmap, Tmap, true, nil),
+                        Macs,
+                        Mset,
+                        MDefs,
+                        Vmap,
+                        Tmap,
+                        AmbAll,
+                        true,
+                        #{}
+                    );
+                    false -> case (not maps:is_key(Nm, MDefs)) of
+                        true -> case maps:is_key(Nm, AmbAll) of
+                            true -> true;
+                            false ->
+                                xac_mac_reach_conflict_loop(
+                                    Rem,
+                                    Macs,
+                                    Mset,
+                                    MDefs,
+                                    Vmap,
+                                    Tmap,
+                                    AmbAll,
+                                    MultiWave,
+                                    al_put(Seen, Nm, true)
+                                )
+                        end;
+                        false -> S1 = al_put(Seen, Nm, true),
+                        T1 = case maps:is_key(Nm, Vmap) of
+                            true -> (xac_mac_helper_syms(maps:get(Nm, Vmap, nil), Vmap, Tmap, MultiWave) ++ Rem);
+                            false -> Rem
+                        end,
+                        T2 = case maps:is_key(Nm, Tmap) of
+                            true -> (xac_mac_helper_syms(maps:get(Nm, Tmap, nil), Vmap, Tmap, MultiWave) ++ T1);
+                            false -> T1
+                        end,
+                        xac_mac_reach_conflict_loop(T2, Macs, Mset, MDefs, Vmap, Tmap, AmbAll, MultiWave, S1)
+                    end
+                end
+            end
+    end.
+
+%% Check whether any `(struct ...)`/`(defstruct ...)` field spec in `body` references an ambient type not defined locally.
+% local
+% -spec xac_mac_struct_type_conflict_p(any(), xac_strset(), xac_strset()) -> boolean().
+xac_mac_struct_type_conflict_p(Body, LocalTyps, AmbTyps) ->
+    case (not (is_list(Body) andalso Body =/= [])) of
+        true -> nil;
+        false ->
+            F = al_car(Body),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_truthy(begin
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    ((Hn =:= "struct") orelse (Hn =:= "defstruct"))
+                end) andalso
+                al_pairp(al_cdr(F))) of
+                true ->
+                    Syms = xac_mac_all_syms([al_cdr(al_cdr(F))], nil),
+                    case al_truthy(xac_mac_any_outside_p(Syms, LocalTyps, AmbTyps)) of
+                        true -> true;
+                        false -> xac_mac_struct_type_conflict_p(al_cdr(Body), LocalTyps, AmbTyps)
+                    end;
+                false -> xac_mac_struct_type_conflict_p(al_cdr(Body), LocalTyps, AmbTyps)
+            end
+    end.
+
+%% Return true iff any symbol in `syms` is in `target` and NOT in `local`.
+% local
+% -spec xac_mac_any_outside_p(xac_strlist(), xac_strset(), xac_strset()) -> boolean().
+xac_mac_any_outside_p(Syms, Local, Target) ->
+    case (Syms =:= nil orelse Syms =:= []) of
+        true -> nil;
+        false ->
+            S = al_car(Syms),
+            case (maps:is_key(S, Target) andalso (not maps:is_key(S, Local))) of
+                true -> true;
+                false -> xac_mac_any_outside_p(al_cdr(Syms), Local, Target)
+            end
+    end.
+
+%% Check whether any `match`/`recv-match` pattern in `stk` mentions an ambient nullary ADT variant not defined in `m-defs`.
+% local
+% -spec xac_mac_match_nullary_conflict_p(list(any()), xac_strset(), xac_strset()) -> boolean().
+xac_mac_match_nullary_conflict_p(Stk, MDefs, AmbNulls) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (not (is_list(X) andalso X =/= [])) of
+                true -> xac_mac_match_nullary_conflict_p(Rem, MDefs, AmbNulls);
+                false ->
+                    Hd = al_car(X),
+                    case (is_atom(Hd) andalso
+                        al_truthy(begin
+                            Hn = string:lowercase(al_str(Hd)),
+                            ((Hn =:= "match") orelse (Hn =:= "recv-match"))
+                        end)) of
+                        true ->
+                            Cls = case (string:lowercase(al_str(Hd)) =:= "match") of
+                                true ->
+                                    case al_pairp(al_cdr(X)) of
+                                        true -> al_cdr(al_cdr(X));
+                                        false -> nil
+                                    end;
+                                false -> al_cdr(X)
+                            end,
+                            case al_truthy(xac_mac_match_cls_nullary_p(Cls, MDefs, AmbNulls)) of
+                                true -> true;
+                                false -> xac_mac_match_nullary_conflict_p(xac_mac_push_any(al_cdr(X), Rem), MDefs, AmbNulls)
+                            end;
+                        false -> xac_mac_match_nullary_conflict_p([Hd | al_cons(al_cdr(X), Rem)], MDefs, AmbNulls)
+                    end
+            end
+    end.
+
+%% Check clause heads of one `match`/`recv-match` against `amb-nulls` (ignoring local defs).
+% local
+% -spec xac_mac_match_cls_nullary_p(any(), xac_strset(), xac_strset()) -> boolean().
+xac_mac_match_cls_nullary_p(Cls, MDefs, AmbNulls) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> nil;
+        false ->
+            Cl = al_car(Cls),
+            case ((is_list(Cl) andalso Cl =/= []) andalso
+                al_truthy(xac_mac_any_outside_p(xac_mac_all_syms([al_car(Cl)], nil), MDefs, AmbNulls))) of
+                true -> true;
+                false -> xac_mac_match_cls_nullary_p(al_cdr(Cls), MDefs, AmbNulls)
+            end
+    end.
+
+%% Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`.
+% local
+% -spec xac_mac_scan_input_mods(any(), xac_strset(), #{string() => xac_strset()}) -> any().
+xac_mac_scan_input_mods(Forms, AmbTyps, DepExps) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false ->
+            M = al_car(Forms),
+            Rest = al_cdr(Forms),
+            case ((not (is_list(M) andalso M =/= [])) orelse
+                (not is_atom(al_car(M))) orelse
+                (not (string:lowercase(al_str(al_car(M))) =:= "module")) orelse
+                (not al_pairp(al_cdr(M))) orelse
+                (not is_atom(al_car(al_cdr(M))))) of
+                true -> nil;
+                false ->
+                    Body = al_cdr(al_cdr(M)),
+                    Dt = xac_mac_mod_def_set(Body, #{}, #{}),
+                    case ((al_len(AmbTyps) > 0) andalso
+                        al_truthy(xac_mac_struct_type_conflict_p(Body, al_cdr(Dt), AmbTyps))) of
+                        true -> nil;
+                        false -> case (Rest =:= nil orelse Rest =:= []) of
+                            true -> al_cons(M, DepExps);
+                            false -> Dname = string:lowercase(al_str(al_car(al_cdr(M)))),
+                            Exps = xac_mac_mod_exports(Body, al_car(Dt), #{}),
+                            xac_mac_scan_input_mods(Rest, AmbTyps, al_put(DepExps, Dname, Exps))
+                        end
+                    end
+            end
+    end.
+
+%% Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
+%% can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
+% local
+% -spec xac_macro_input_conflicts_p(string(), any()) -> boolean().
+xac_macro_input_conflicts_p(Input, Amb) ->
+    AmbAll = al_at(Amb, 0),
+    AmbTyps = al_at(Amb, 1),
+    AmbNulls = al_at(Amb, 2),
+    case (al_len(AmbAll) =:= 0) of
+        true -> nil;
+        false ->
+            R = xac_parse_lisp(Input),
+            case (not al_truthy(al_car(R))) of
+                true -> true;
+                false ->
+                    Scanned = xac_mac_scan_input_mods(al_cdr(R), AmbTyps, #{}),
+                    case (Scanned =:= nil orelse Scanned =:= []) of
+                        true -> true;
+                        false ->
+                            Target = al_car(Scanned),
+                            DepExps = al_cdr(Scanned),
+                            Body = al_cdr(al_cdr(Target)),
+                            Idx = xac_mac_index_target(Body, DepExps, nil, #{}, #{}, #{}, #{}),
+                            Macs = al_at(Idx, 0),
+                            Mset = al_at(Idx, 1),
+                            MDefs = al_at(Idx, 2),
+                            Vmap = al_at(Idx, 3),
+                            Tmap = al_at(Idx, 4),
+                            case case (al_len(AmbNulls) > 0) of
+                                true ->
+                                    xac_mac_match_nullary_conflict_p(Body, MDefs, AmbNulls);
+                                false -> nil
+                            end of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    begin
+                                        Mw = xac_mac_any_multi_wave_p(Macs, Mset),
+                                        Roots = xac_mac_macro_roots(Macs, Vmap, Tmap, Mw, nil),
+                                        xac_mac_reach_conflict_loop(Roots, Macs, Mset, MDefs, Vmap, Tmap, AmbAll, Mw, #{})
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+%% Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
+% local
+% -spec xac_macro_deps_loop(list(any()), #{string() => any()}, xac_strset(), xac_strset(), list(xac_strpair())) -> xac_tagged(any()).
+xac_macro_deps_loop(Pending, CleanDeps, ConflictDeps, Seen, Acc) ->
+    case (Pending =:= nil orelse Pending =:= []) of
+        true -> al_cons(ok, lists:reverse(Acc));
+        false ->
+            Item = al_car(Pending),
+            Rest = al_cdr(Pending),
+            case (is_list(Item) andalso Item =/= []) of
+                true -> xac_macro_deps_loop(Rest, CleanDeps, ConflictDeps, Seen, al_cons(Item, Acc));
+                false -> case maps:is_key(Item, Seen) of
+                    true -> xac_macro_deps_loop(Rest, CleanDeps, ConflictDeps, Seen, Acc);
+                    false -> case maps:is_key(Item, ConflictDeps) of
+                        true -> [conflict];
+                        false -> case maps:is_key(Item, CleanDeps) of
+                            true -> Dep = maps:get(Item, CleanDeps, nil),
+                            xac_macro_deps_loop(
+                                (al_at(Dep, 1) ++ al_cons(al_at(Dep, 0), Rest)),
+                                CleanDeps,
+                                ConflictDeps,
+                                al_put(Seen, Item, true),
+                                Acc
+                            );
+                            false -> [miss]
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
+% local
+% -spec xac_macro_module_input(any(), #{string() => any()}, xac_strset()) -> any().
+xac_macro_module_input(Part, CleanDeps, ConflictDeps) ->
     case al_truthy(al_at(Part, 3)) of
         true ->
             Imports = al_at(Part, 2),
@@ -9860,10 +11497,13 @@ xac_macro_module_input(Part, CleanDeps) ->
             case (Imports =:= nil orelse Imports =:= []) of
                 true -> al_cdr(Pair);
                 false ->
-                    Deps = xac_macro_deps_loop(Imports, CleanDeps, #{}, nil),
-                    case al_truthy(al_car(Deps)) of
+                    Deps = xac_macro_deps_loop(Imports, CleanDeps, ConflictDeps, #{}, nil),
+                    case (al_car(Deps) =:= ok) of
                         true -> xac_concat_pair_contents_loop((al_cdr(Deps) ++ [Pair]), nil);
-                        false -> nil
+                        false -> case (al_car(Deps) =:= conflict) of
+                            true -> conflict;
+                            false -> nil
+                        end
                     end
             end;
         false -> nil
@@ -9951,26 +11591,48 @@ xac_macro_module(Runner, Ctx, Src, Input, Name) ->
             end
     end.
 
-%% Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions.
+%% Preserve bundle order and index preceding macro-free modules, bypassing Tier 1 without publishing `skip_` when
+%% caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
 % local
 % !caps: (!fs !exec !try)
-% -spec xac_macro_modules_loop(any(), any(), list(any()), #{string() => any()}, list(xac_strpair())) -> list(xac_strpair()).
-xac_macro_modules_loop(Runner, Ctx, Parts, CleanDeps, Acc) ->
+% -spec xac_macro_modules_loop(any(), any(), list(any()), any(), #{string() => any()}, xac_strset(), list(xac_strpair())) -> list(xac_strpair()).
+xac_macro_modules_loop(Runner, Ctx, Parts, Amb, CleanDeps, ConflictDeps, Acc) ->
     Part = al_car(Parts),
     Item = al_at(Part, 0),
     case al_null(al_cdr(Parts)) of
         true -> lists:reverse(al_cons(Item, Acc));
         false ->
             Src = al_cdr(Item),
-            Next = case al_truthy(xac_may_have_defmacro_p(Src)) of
-                true -> al_cons(al_car(Item), xac_macro_module(Runner, Ctx, Src, xac_macro_module_input(Part, CleanDeps), al_at(Part, 1)));
-                false -> Item
+            HasMac = xac_may_have_defmacro_p(Src),
+            Input = case al_truthy(HasMac) of
+                true -> xac_macro_module_input(Part, CleanDeps, ConflictDeps);
+                false -> nil
+            end,
+            Conflict = case al_truthy(HasMac) of
+                true ->
+                    case (Input =:= conflict) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case is_list(Input) of true -> xac_macro_input_conflicts_p(Input, Amb); false -> nil end
+                    end;
+                false -> nil
+            end,
+            Next = case (not al_truthy(HasMac)) of
+                true -> Item;
+                false -> case al_truthy(Conflict) of
+                    true -> Item;
+                    false -> al_cons(al_car(Item), xac_macro_module(Runner, Ctx, Src, Input, al_at(Part, 1)))
+                end
+            end,
+            Cdeps = case (al_truthy(Conflict) andalso is_list(al_at(Part, 1))) of
+                true -> al_put(ConflictDeps, al_at(Part, 1), true);
+                false -> ConflictDeps
             end,
             Clean = case (al_truthy(al_at(Part, 3)) andalso al_null(xac_may_have_defmacro_p(al_cdr(Next)))) of
                 true -> al_put(CleanDeps, al_at(Part, 1), al_vec([Next, al_at(Part, 2)]));
                 false -> CleanDeps
             end,
-            xac_macro_modules_loop(Runner, Ctx, al_cdr(Parts), Clean, al_cons(Next, Acc))
+            xac_macro_modules_loop(Runner, Ctx, al_cdr(Parts), Amb, Clean, Cdeps, al_cons(Next, Acc))
     end.
 
 %% Materialize imports and carry one cache context through both expansion tiers.
@@ -10002,8 +11664,12 @@ xac_prepare_bundled_file_ex(Opts, EntryPath, LibOk, SelfDir, Runner) ->
                 true -> xac_macro_context(Opts, al_cdr(MacRunner));
                 false -> nil
             end,
-            Parts = case al_truthy(Ctx) of
-                true -> xac_macro_modules_loop(MacRunner, Ctx, Resolved, #{}, nil);
+            Amb = case al_truthy(Ctx) of
+                true -> xac_macro_ambient_scope(Resolved, #{}, #{}, #{});
+                false -> nil
+            end,
+            Parts = case al_truthy(Amb) of
+                true -> xac_macro_modules_loop(MacRunner, Ctx, Resolved, Amb, #{}, #{}, nil);
                 false -> Pairs
             end,
             Src = xac_concat_pair_contents_loop(Parts, nil),

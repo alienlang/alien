@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 607 fns, 0 structs | 243 effectful]
+# [Alien pure view (python) | 659 fns, 0 structs | 246 effectful]
 # effects: sys-exec=66, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -46,6 +46,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -4080,11 +4081,14 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                                                                                                 lambda out:
                                                                                                     (
                                                                                                         lambda err:
-                                                                                                            (xac_rm_temp_dir(tmp_dir), (xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0) if (not al_num_eq(rc, 0)) else ((
+                                                                                                            (xac_rm_temp_dir(tmp_dir), (-2 if ((not al_num_eq(rc, 0)) and
+                                                                                                                al_truthy(opts.get("xao-nan-fallback")) and
+                                                                                                                (man_opt is None) and
+                                                                                                                (string_find((out + err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) else (xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0) if (not al_num_eq(rc, 0)) else ((
                                                                                                                 xac_emit_json_err("compile", xac_pick_err_msg(out, err, ("xao linker produced no output: " + bin_path)), 1, t0)
                                                                                                                 if al_truthy(opts.get("json"))
                                                                                                                 else (xac_forward_io(out, err), xac_err(("xao linker produced no output: " + bin_path)))[-1]
-                                                                                                            ) if (not al_truthy(xac_regular_file_p(bin_path))) else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1])))[-1]
+                                                                                                            ) if (not al_truthy(xac_regular_file_p(bin_path))) else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1]))))[-1]
                                                                                                     )(nth(2, ex))
                                                                                             )(nth(1, ex))
                                                                                     )(nth(0, ex))
@@ -4891,28 +4895,49 @@ def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) ->
                                                                         (
                                                                             lambda used_backend:
                                                                                 (
-                                                                                    lambda run_path:
-                                                                                        (
-                                                                                            lambda rc:
-                                                                                                ((
-                                                                                                    xac_rm_temp_dir(tmp_dir)
-                                                                                                    if (not (tmp_dir is None))
-                                                                                                    else (
-                                                                                                        (lambda _: None)(xa_try((lambda : sys_unlink(staged_file))))
-                                                                                                        if ((not (staged_file is None)) and (not al_num_eq(brc, 0)))
-                                                                                                        else None
-                                                                                                    )
-                                                                                                ), rc)[-1]
-                                                                                        )((
-                                                                                                xac_run_built(opts, run_path, al_bool((destination is None)), used_backend, t0)
-                                                                                                if al_num_eq(brc, 0)
-                                                                                                else brc
-                                                                                            ))
-                                                                                )((
-                                                                                        destination
-                                                                                        if al_truthy(destination)
-                                                                                        else (fast_staged if al_equal(used_backend, "daemon") else staged)
-                                                                                    ))
+                                                                                    (
+                                                                                        lambda xfiles:
+                                                                                            (
+                                                                                                lambda fb_file:
+                                                                                                    (
+                                                                                                        lambda fb_opts:
+                                                                                                            ((
+                                                                                                                xac_rm_temp_dir(tmp_dir)
+                                                                                                                if (not (tmp_dir is None))
+                                                                                                                else (
+                                                                                                                    (lambda _: None)(xa_try((lambda : sys_unlink(staged_file))))
+                                                                                                                    if (not (staged_file is None))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                            ), xac_do_compile_with(fb_opts, compiler, self_dir, t0))[-1]
+                                                                                                    )(map_put(map_del(map_del(map_del(map_del(opts, "xao-cache"), "auto-xao"), "xao-files"), "xao-nan-fallback"), "file", fb_file))
+                                                                                            )((head(xfiles) if pairp(xfiles) else opts.get("file")))
+                                                                                    )(opts.get("xao-files"))
+                                                                                    if al_num_eq(brc, -2)
+                                                                                    else (
+                                                                                        lambda run_path:
+                                                                                            (
+                                                                                                lambda rc:
+                                                                                                    ((
+                                                                                                        xac_rm_temp_dir(tmp_dir)
+                                                                                                        if (not (tmp_dir is None))
+                                                                                                        else (
+                                                                                                            (lambda _: None)(xa_try((lambda : sys_unlink(staged_file))))
+                                                                                                            if ((not (staged_file is None)) and (not al_num_eq(brc, 0)))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                    ), rc)[-1]
+                                                                                            )((
+                                                                                                    xac_run_built(opts, run_path, al_bool((destination is None)), used_backend, t0)
+                                                                                                    if al_num_eq(brc, 0)
+                                                                                                    else brc
+                                                                                                ))
+                                                                                    )((
+                                                                                            destination
+                                                                                            if al_truthy(destination)
+                                                                                            else (fast_staged if al_equal(used_backend, "daemon") else staged)
+                                                                                        ))
+                                                                                )
                                                                         )(tail(res))
                                                                 )(head(res))
                                                         )(((
@@ -5398,10 +5423,10 @@ def xac_do_compile_file_ex(opts: XacOpts, file_p: str, compiler: str, self_dir: 
             if al_eq(head(dres), sym("err")):
                 return xac_err_opts(eff_opts, "compile", tail(dres), 1, t0)
             elif al_eq(head(dres), sym("direct")):
-                return xac_do_compile_with(map_put(eff_opts, "xao-files", [file_p]), compiler, self_dir, t0)
+                return xac_do_compile_with(map_put(map_put(eff_opts, "xao-files", [file_p]), "xao-nan-fallback", True), compiler, self_dir, t0)
             else:
                 bsrc = xac_concat_pair_contents_loop(tail(dres), None)
-                return xac_let_ok_with(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), (cached(xac_ensure_bundle_cached(xao_dir, bsrc)))(), xac_do_compile_with(map_put(eff_opts, "xao-files", [cached]), compiler, self_dir, t0))
+                return xac_let_ok_with(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), (cached(xac_ensure_bundle_cached(xao_dir, bsrc)))(), xac_do_compile_with(map_put(map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", [cached]), "xao-nan-fallback", True), compiler, self_dir, t0))
     else:
         return xac_let_tagged(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file_ex(eff_opts, file_p, lib_ok, self_dir, cons(None, compiler)), (
             lambda opts_w:
@@ -6509,63 +6534,141 @@ def xac_macro_hex_loop(raw: str, i: int, acc: XacStrList) -> str:
 def xac_macro_digest(src: str) -> str:
     return xac_macro_hex_loop(sha256(src), 0, None)
 
-# Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
-# GNU dd byte-offset flags on Linux; macOS (BSD dd has no iflag=skip_bytes) reads the span with tail -c | head -c.
+# Test whether `s` is exactly 64 lowercase hexadecimal digits (`0-9a-f`).
+# local
+def xac_macro_hex64_loop(s: str, i: int) -> bool:
+    if al_num_eq(i, 64):
+        return True
+    else:
+        c = al_at(s, i)
+        if (((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 102))):
+            return xac_macro_hex64_loop(s, al_wrap((i + 1)))
+        else:
+            return None
+
+# Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
 # local
 # !caps: (!fs-ro !exec !try)
-def xac_macro_compiler_span(path: str, offset: int) -> Any:
-    r = (
-        sys_exec(
-            [
-                "/bin/sh",
-                "-c",
-                "PATH=/usr/bin:/bin; tail -c \"+$2\" -- \"$1\" | head -c 4096",
-                "_",
-                path,
-                str(al_wrap((offset + 1)))
-            ],
-            ""
-        )
+def xac_macro_compiler_stat_fp(path: str) -> Any:
+    ex = (
+        sys_exec(["/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", path], "")
         if al_truthy(xac_host_is_macos_p())
-        else sys_exec(
-            [
-                "dd",
-                ("if=" + path),
-                "bs=4096",
-                "iflag=skip_bytes,fullblock",
-                ("skip=" + str(offset)),
-                "count=1",
-                "status=none"
-            ],
-            ""
-        )
+        else sys_exec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", path], "")
     )
-    if (al_num_eq(head(r), 0) and al_num_eq(al_len(nth(1, r)), 4096)):
-        return nth(1, r)
+    fp = xac_trim(nth(1, ex))
+    if (al_num_eq(head(ex), 0) and (al_len(fp) > 0)):
+        return fp
     else:
         return None
 
-# Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries.
+# Read a verified private 64-hex cached compiler SHA-256 sidecar, or nil on miss/corruption.
 # local
-# !caps: (!fs-ro !exec !try)
-def xac_macro_compiler_digest(path: str, size: int) -> Any:
+# !caps: (!fs-ro !try)
+def xac_macro_read_comp_sha(cf: str) -> Any:
+    st = xac_try_lstat(cf)
+    if (al_truthy(st) and al_num_eq(nth(2, st), 33152) and al_num_eq(head(st), 64)):
+        r = xa_try((lambda : read_file(cf)))
+        if (al_eq(al_at(r, 0), sym("ok")) and
+            stringp(al_at(r, 1)) and
+            al_num_eq(al_len(al_at(r, 1)), 64) and
+            al_truthy(xac_macro_hex64_loop(al_at(r, 1), 0))):
+            return al_at(r, 1)
+        else:
+            return None
+    else:
+        return None
+
+# Collect `comp_<64hex>.sha256` sidecar filenames in the macro cache dir for bounded pruning.
+# local
+def xac_macro_comp_files(names: XacStrList, acc: XacStrList) -> XacStrList:
+    if (names is None):
+        return acc
+    else:
+        name = head(names)
+        ok = (
+            (
+                (
+                    xac_macro_hex64_loop(al_sub(name, 5, 69), 0)
+                    if al_truthy(xac_str_ends_with_p(name, ".sha256"))
+                    else None
+                )
+                if al_truthy(xac_starts_with_p(name, "comp_"))
+                else None
+            )
+            if al_num_eq(al_len(name), 76)
+            else None
+        )
+        return xac_macro_comp_files(tail(names), (cons(name, acc) if al_truthy(ok) else acc))
+
+# Unlink excess `comp_*.sha256` sidecars beyond the small per-directory cap, never removing `keep`.
+# local
+# !caps: !fs
+def xac_macro_prune_comp_loop(dir: str, files: XacStrList, keep: str, excess: int) -> Any:
+    if ((files is None) or (excess <= 0)):
+        return None
+    else:
+        p = xac_path_join(dir, head(files))
+        rm = (0 if al_equal(p, keep) else (1 if al_truthy(sys_unlink(p)) else 0))
+        return xac_macro_prune_comp_loop(dir, tail(files), keep, al_wrap((excess - rm)))
+
+# Atomically publish a cached compiler SHA-256 sidecar (mode 0600) and cap total `comp_*.sha256` files at 16.
+# local
+# !caps: (!fs !try)
+def xac_macro_publish_comp_sha(dir: str, cf: str, digest: str) -> Any:
+    id = xac_read_proc_uuid()
+    if al_truthy(id):
+        tmp = xac_path_join(dir, (".tmp." + id + ".sha256"))
+        _ = xa_try(
+            (lambda : (
+                (
+                    lambda cfs:
+                        (
+                            lambda n:
+                                (xac_macro_prune_comp_loop(dir, cfs, cf, al_wrap((n - 16))) if (n > 16) else None)
+                        )(al_len(cfs))
+                )(xac_macro_comp_files(sys_readdir(dir), None))
+                if (al_truthy(bytes_write_file(digest, tmp, 384)) and al_truthy(sys_rename(tmp, cf)))
+                else None
+            ))
+        )
+        sys_unlink(tmp)
+        return None
+    else:
+        return None
+
+# Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
+# binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_compiler_digest(dir: str, path: str, size: int) -> Any:
     r = xa_try(
         (lambda : (
             (
                 lambda body:
                     (xac_macro_digest(body) if al_num_eq(al_len(body), size) else None)
             )(read_file(path))
-            if (size <= 65536)
+            if (size <= 262144)
             else (
-                lambda head_2:
-                    (
-                        lambda mid:
+                lambda sfp:
+                    (None if (sfp is None) else (("stat:" + sfp) if (size > 67108864) else (
+                        lambda cf:
                             (
-                                lambda tail_2:
-                                    (xac_macro_digest(bytes_concat([head_2, mid, tail_2])) if al_truthy(tail_2) else None)
-                            )((xac_macro_compiler_span(path, al_wrap((size - 4096))) if al_truthy(mid) else None))
-                    )((xac_macro_compiler_span(path, al_wrap(((size >> 1) - 2048))) if al_truthy(head_2) else None))
-            )(xac_macro_compiler_span(path, 0))
+                                lambda hit:
+                                    (
+                                        hit
+                                        if stringp(hit)
+                                        else (
+                                            lambda body:
+                                                (
+                                                    (lambda h: (xac_macro_publish_comp_sha(dir, cf, h), h)[-1])(xac_macro_digest(body))
+                                                    if (al_num_eq(al_len(body), size) and al_equal(sfp, xac_macro_compiler_stat_fp(path)))
+                                                    else None
+                                                )
+                                        )(read_file(path))
+                                    )
+                            )(xac_macro_read_comp_sha(cf))
+                    )(xac_path_join(dir, ("comp_" + xac_macro_digest(("comp-sha-v1\n" + path + "\n" + sfp)) + ".sha256")))))
+            )(xac_macro_compiler_stat_fp(path))
         ))
     )
     if al_eq(al_at(r, 0), sym("ok")):
@@ -6573,23 +6676,23 @@ def xac_macro_compiler_digest(path: str, size: int) -> Any:
     else:
         return None
 
-# Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching.
+# Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
 # local
-# !caps: (!fs-ro !exec !try)
+# !caps: (!fs !exec !try)
 def xac_macro_context(opts: XacOpts, compiler: str) -> Any:
     dir = xac_macro_cache_dir(opts)
     path = (xac_realpath(compiler) if al_truthy(dir) else None)
     st = (xac_try_stat(path) if al_truthy(path) else None)
-    digest = (xac_macro_compiler_digest(path, head(st)) if al_truthy(xac_stat_regular_p(st)) else None)
+    digest = (xac_macro_compiler_digest(dir, path, head(st)) if al_truthy(xac_stat_regular_p(st)) else None)
     if (al_truthy(digest) and al_equal(st, xac_try_stat(path))):
         return cons(dir, format_sexp([path, st, digest]))
     else:
         return None
 
-# Invalidate old module decisions without evicting compatible whole-program expansions.
+# Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 # local
 def xac_macro_key(ctx: Any, kind: str, src: str) -> str:
-    return xac_macro_digest((("alien-macro-cache-v2\n" if al_equal(kind, "prog") else "alien-macro-cache-v3\n") + kind + "\n" + tail(ctx) + "\n" + src))
+    return xac_macro_digest((("alien-macro-cache-v4\n" if al_equal(kind, "prog") else "alien-macro-cache-v5\n") + kind + "\n" + tail(ctx) + "\n" + src))
 
 # Give an entry's payload and sidecar the same basename.
 # local
@@ -6805,6 +6908,30 @@ def xac_macro_program(runner: Any, ctx: Any, path: str, src: str) -> Any:
 def xac_cleanup_mac(mpair: Any) -> Any:
     return xac_cleanup_source_stage(mpair)
 
+# Check whether any top-level form in `forms` is a surviving `(defmacro ...)`.
+# local
+def xac_forms_have_defmacro_p(forms: Any) -> bool:
+    if (not pairp(forms)):
+        return None
+    else:
+        f = head(forms)
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "defmacro")):
+            return True
+        else:
+            return xac_forms_have_defmacro_p(tail(forms))
+
+# Detect surviving top-level `defmacro` forms in an expanded payload so compile/JIT never runs a spurious second pass.
+# local
+def xac_expanded_has_defmacro_p(txt: str) -> bool:
+    return (
+        (
+            lambda r:
+                (xac_forms_have_defmacro_p(tail(r)) if al_truthy(head(r)) else True)
+        )(xac_parse_lisp(txt))
+        if al_truthy(xac_may_have_defmacro_p(txt))
+        else None
+    )
+
 # For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
 # local
 # !caps: (!fs !exec !try)
@@ -6813,7 +6940,10 @@ def xac_expand_macro_input(opts: XacOpts, runner: Any, src_path: str, src: str, 
     if (al_truthy(ctx) or al_truthy(required)):
         r = xac_macro_program(runner, ctx, src_path, src)
         if al_num_eq(nth(0, r), 0):
-            return xac_let_ok_with(e((cons(sym("err"), e) if al_truthy(required) else cons(sym("direct"), src_path))), (stage(xac_stage_source(nth(1, r))))(), cons(sym("expanded"), stage))
+            if ((not al_truthy(required)) and al_truthy(xac_expanded_has_defmacro_p(nth(1, r)))):
+                return cons(sym("direct"), src_path)
+            else:
+                return xac_let_ok_with(e((cons(sym("err"), e) if al_truthy(required) else cons(sym("direct"), src_path))), (stage(xac_stage_source(nth(1, r))))(), cons(sym("expanded"), stage))
         elif al_truthy(required):
             return cons(sym("err"), xac_pick_err_msg(nth(1, r), nth(2, r), "macro expansion failed"))
         else:
@@ -7915,37 +8045,1020 @@ def xac_macro_pairs_p(pairs: list[XacStrPair]) -> bool:
         else None
     )
 
-# Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
-# Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
+# Extract the lowercased declared name from a bare symbol or generic `(name ...)` header, or nil if invalid.
 # local
-def xac_macro_deps_loop(pending: list[Any], clean_deps: dict[str, Any], seen: XacStrSet, acc: list[XacStrPair]) -> XacResult[list[XacStrPair]]:
+def xac_macro_hdr_name(hdr: Any) -> Any:
+    s = (head(hdr) if pairp(hdr) else hdr)
+    if (symbolp(s) and (not (s is None))):
+        return string_downcase(str(s))
+    else:
+        return None
+
+# Record a lowercased ambient top-level name unless it is missing or collides with reserved `__mg_` gensyms.
+# local
+def xac_macro_add_name(nm: Any, names: XacStrSet) -> Any:
+    if (stringp(nm) and (al_len(nm) > 0) and (not al_truthy(xac_starts_with_p(nm, "__mg_")))):
+        return map_put(names, nm, True)
+    else:
+        return None
+
+# Record conservative `<struct>-<sym>` and `<struct>-with-<sym>` names for every symbol in a struct's field specs.
+# local
+def xac_macro_add_struct_fields(sname: str, stk: list[Any], names: XacStrSet) -> Any:
+    if (stk is None):
+        return names
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (x is None):
+            return xac_macro_add_struct_fields(sname, rem, names)
+        elif symbolp(x):
+            fn = string_downcase(str(x))
+            a = xac_macro_add_name((sname + "-" + fn), names)
+            b = (xac_macro_add_name((sname + "-with-" + fn), a) if al_truthy(a) else None)
+            if al_truthy(b):
+                return xac_macro_add_struct_fields(sname, rem, b)
+            else:
+                return None
+        elif pairp(x):
+            return xac_macro_add_struct_fields(sname, cons(head(x), cons(tail(x), rem)), names)
+        else:
+            return xac_macro_add_struct_fields(sname, rem, names)
+
+# Record `<variant>-<field>` accessor names for a top-level `data` variant's field list.
+# local
+def xac_macro_add_data_fields(vname: str, fields: Any, names: XacStrSet) -> Any:
+    if (fields is None):
+        return names
+    elif (not pairp(fields)):
+        return None
+    else:
+        fl = head(fields)
+        fs = (head(fl) if pairp(fl) else fl)
+        n1 = (
+            xac_macro_add_name((vname + "-" + string_downcase(str(fs))), names)
+            if (symbolp(fs) and (not (fs is None)))
+            else names
+        )
+        if al_truthy(n1):
+            return xac_macro_add_data_fields(vname, tail(fields), n1)
+        else:
+            return None
+
+# Record constructor, predicate, field-accessor, and nullary variant names for every variant of a top-level `data` form.
+# local
+def xac_macro_add_data_vars_ex(vars: Any, names: XacStrSet, nulls: XacStrSet) -> Any:
+    if (vars is None):
+        return cons(names, nulls)
+    elif (not pairp(vars)):
+        return None
+    else:
+        v = head(vars)
+        vs = (head(v) if pairp(v) else v)
+        vn = (string_downcase(str(vs)) if (symbolp(vs) and (not (vs is None))) else None)
+        n1 = (xac_macro_add_name(vn, names) if al_truthy(vn) else None)
+        n2 = (xac_macro_add_name((vn + "-p"), n1) if al_truthy(n1) else None)
+        n3 = (xac_macro_add_data_fields(vn, tail(v), n2) if (al_truthy(n2) and pairp(v)) else n2)
+        is_nullary = (symbolp(v) or (pairp(v) and al_bool((tail(v) is None))))
+        nu1 = (
+            map_put(nulls, vn, True)
+            if (al_truthy(n3) and al_truthy(is_nullary) and al_truthy(vn))
+            else nulls
+        )
+        if al_truthy(n3):
+            return xac_macro_add_data_vars_ex(tail(vars), n3, nu1)
+        else:
+            return None
+
+# Record method names declared by a top-level `trait` form.
+# local
+def xac_macro_add_trait_methods(ms: Any, names: XacStrSet) -> Any:
+    if (ms is None):
+        return names
+    elif (not pairp(ms)):
+        return None
+    else:
+        m = head(ms)
+        mn = (
+            string_downcase(str(head(m)))
+            if (pairp(m) and symbolp(head(m)) and (not (head(m) is None)))
+            else None
+        )
+        n1 = (xac_macro_add_name(mn, names) if al_truthy(mn) else None)
+        if al_truthy(n1):
+            return xac_macro_add_trait_methods(tail(ms), n1)
+        else:
+            return None
+
+# Collect top-level `(vec all-names type-names nullary-variants)` outside `(module ...)` blocks; return nil on
+# top-level `defmacro`, `progn`, bare expressions, or malformed forms.
+# local
+def xac_macro_ambient_forms(forms: Any, names: XacStrSet, typs: XacStrSet, nulls: XacStrSet) -> Any:
+    if (forms is None):
+        return [names, typs, nulls]
+    elif (not pairp(forms)):
+        return None
+    else:
+        f = head(forms)
+        if ((not pairp(f)) or
+            (not symbolp(head(f))) or
+            (head(f) is None) or
+            (xac_proper_list_len_loop(f, 0) < 2)):
+            return None
+        else:
+            hn = string_downcase(str(head(f)))
+            st = ([names, typs, nulls] if (al_equal(hn, "module") or
+                al_equal(hn, "import") or
+                al_equal(hn, "export") or
+                al_equal(hn, "impl") or
+                al_equal(hn, "export-c")) else ((
+                lambda n1:
+                    ([n1, typs, nulls] if al_truthy(n1) else None)
+            )(xac_macro_add_name(xac_macro_hdr_name(head(tail(f))), names)) if (al_equal(hn, "def") or
+                al_equal(hn, "def-") or
+                al_equal(hn, "defun") or
+                al_equal(hn, "defun-local") or
+                al_equal(hn, "defvar") or
+                al_equal(hn, "extern-c")) else ((
+                lambda tn:
+                    (
+                        lambda n1:
+                            ([n1, map_put(typs, tn, True), nulls] if al_truthy(n1) else None)
+                    )((xac_macro_add_name(tn, names) if al_truthy(tn) else None))
+            )(xac_macro_hdr_name(head(tail(f)))) if al_equal(hn, "type") else ((
+                lambda sn:
+                    (
+                        lambda a:
+                            (
+                                lambda b:
+                                    (
+                                        lambda c:
+                                            (
+                                                lambda d:
+                                                    ([d, map_put(typs, sn, True), nulls] if al_truthy(d) else None)
+                                            )((xac_macro_add_struct_fields(sn, tail(tail(f)), c) if al_truthy(c) else None))
+                                    )((xac_macro_add_name((sn + "-p"), b) if al_truthy(b) else None))
+                            )((xac_macro_add_name(("make-" + sn), a) if al_truthy(a) else None))
+                    )((xac_macro_add_name(sn, names) if al_truthy(sn) else None))
+            )(xac_macro_hdr_name(head(tail(f)))) if (al_equal(hn, "struct") or al_equal(hn, "defstruct")) else ((
+                lambda dn:
+                    (
+                        lambda a:
+                            (
+                                lambda b:
+                                    (
+                                        lambda pr:
+                                            ([head(pr), map_put(typs, dn, True), tail(pr)] if al_truthy(pr) else None)
+                                    )((xac_macro_add_data_vars_ex(tail(tail(f)), b, nulls) if al_truthy(b) else None))
+                            )((xac_macro_add_name((dn + "-p"), a) if al_truthy(a) else None))
+                    )((xac_macro_add_name(dn, names) if al_truthy(dn) else None))
+            )(xac_macro_hdr_name(head(tail(f)))) if al_equal(hn, "data") else ((
+                lambda tn:
+                    (
+                        lambda a:
+                            (
+                                lambda b:
+                                    ([b, typs, nulls] if al_truthy(b) else None)
+                            )((xac_macro_add_trait_methods(tail(tail(f)), a) if al_truthy(a) else None))
+                    )((xac_macro_add_name(tn, names) if al_truthy(tn) else None))
+            )(xac_macro_hdr_name(head(tail(f)))) if al_equal(hn, "trait") else None))))))
+            if al_truthy(st):
+                return xac_macro_ambient_forms(tail(forms), al_at(st, 0), al_at(st, 1), al_at(st, 2))
+            else:
+                return None
+
+# Scan all non-single-module bundle parts (entry file and multi-form files) for ambient top-level names;
+# return `(vec amb-all amb-types amb-nullaries)` or nil if any part is unparseable or holds a top-level macro/progn/expr.
+# local
+def xac_macro_ambient_scope(parts: list[Any], names: XacStrSet, typs: XacStrSet, nulls: XacStrSet) -> Any:
+    if (parts is None):
+        return [names, typs, nulls]
+    else:
+        part = head(parts)
+        if al_truthy(al_at(part, 3)):
+            return xac_macro_ambient_scope(tail(parts), names, typs, nulls)
+        else:
+            r = xac_parse_lisp(tail(al_at(part, 0)))
+            if al_truthy(head(r)):
+                st = xac_macro_ambient_forms(tail(r), names, typs, nulls)
+                if al_truthy(st):
+                    return xac_macro_ambient_scope(tail(parts), al_at(st, 0), al_at(st, 1), al_at(st, 2))
+                else:
+                    return None
+            else:
+                return None
+
+# Push vector elements onto an iterative AST worklist.
+# local
+def xac_macro_push_vec(v: Any, i: int, n: int, stk: list[Any]) -> list[Any]:
+    if (i >= n):
+        return stk
+    else:
+        return xac_macro_push_vec(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), stk))
+
+# Collect all lowercased symbol names appearing anywhere in an AST worklist.
+# local
+def xac_mac_all_syms(stk: list[Any], out: XacStrList) -> XacStrList:
+    if (stk is None):
+        return out
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            return xac_mac_all_syms(rem, cons(string_downcase(str(x)), out))
+        elif pairp(x):
+            return xac_mac_all_syms(cons(head(x), cons(tail(x), rem)), out)
+        elif vecp(x):
+            return xac_mac_all_syms(xac_macro_push_vec(x, 0, al_len(x), rem), out)
+        else:
+            return xac_mac_all_syms(rem, out)
+
+# Add one parameter or binder name (ignoring `&rest`) into a lexical-shadowing set.
+# local
+def xac_mac_bind_one(p: Any, lex: XacStrSet) -> XacStrSet:
+    s = (head(p) if pairp(p) else p)
+    if (symbolp(s) and (not (s is None))):
+        sn = string_downcase(str(s))
+        if al_equal(sn, "&rest"):
+            return lex
+        else:
+            return map_put(lex, sn, True)
+    else:
+        return lex
+
+# Add all parameter names from a proper or dotted parameter list into a lexical-shadowing set.
+# local
+def xac_mac_bind_ps(ps: Any, lex: XacStrSet) -> XacStrSet:
+    if (ps is None):
+        return lex
+    elif pairp(ps):
+        return xac_mac_bind_ps(tail(ps), xac_mac_bind_one(head(ps), lex))
+    else:
+        return xac_mac_bind_one(ps, lex)
+
+# Push proper or dotted list elements paired with lexical set `lex` onto the eval-symbol worklist.
+# local
+def xac_mac_push_lex(xs: Any, lex: XacStrSet, stk: list[Any]) -> list[Any]:
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xac_mac_push_lex(tail(xs), lex, cons(cons(head(xs), lex), stk))
+    else:
+        return cons(cons(xs, lex), stk)
+
+# Push all elements (including dotted tail) onto a plain AST worklist.
+# local
+def xac_mac_push_any(xs: Any, stk: list[Any]) -> list[Any]:
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xac_mac_push_any(tail(xs), cons(head(xs), stk))
+    else:
+        return cons(xs, stk)
+
+# Push vector elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack.
+# local
+def xac_mac_push_qq_vec(v: Any, i: int, n: int, d: int, stk: list[Any]) -> list[Any]:
+    if (i >= n):
+        return stk
+    else:
+        return xac_mac_push_qq_vec(v, al_wrap((i + 1)), n, d, cons(cons(al_vec_ref(v, i), d), stk))
+
+# Push list elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack.
+# local
+def xac_mac_push_qq_list(xs: Any, d: int, stk: list[Any]) -> list[Any]:
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xac_mac_push_qq_list(tail(xs), d, cons(cons(head(xs), d), stk))
+    else:
+        return cons(cons(xs, d), stk)
+
+# Walk a quasiquote template (including `#(...)` vectors) and enqueue only depth-0 `unquote`/`unquote-splicing` expressions.
+# local
+def xac_mac_push_qq_unq(stk: list[Any], lex: XacStrSet, out: list[Any]) -> list[Any]:
+    if (stk is None):
+        return out
+    else:
+        it = head(stk)
+        rem = tail(stk)
+        e = head(it)
+        d = tail(it)
+        if vecp(e):
+            return xac_mac_push_qq_unq(xac_mac_push_qq_vec(e, 0, al_len(e), d, rem), lex, out)
+        elif (not pairp(e)):
+            return xac_mac_push_qq_unq(rem, lex, out)
+        else:
+            hd = head(e)
+            tl = tail(e)
+            if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
+                return xac_mac_push_qq_unq(xac_mac_push_qq_list(tl, d, rem), lex, out)
+            elif (symbolp(hd) and
+                (al_equal(string_downcase(str(hd)), "unquote") or
+                    al_equal(string_downcase(str(hd)), "unquote-splicing")) and
+                pairp(tl) and
+                (tail(tl) is None)):
+                if al_num_eq(d, 0):
+                    return xac_mac_push_qq_unq(rem, lex, cons(cons(head(tl), lex), out))
+                else:
+                    return xac_mac_push_qq_unq(cons(cons(head(tl), al_wrap((d - 1))), rem), lex, out)
+            elif (symbolp(hd) and
+                al_equal(string_downcase(str(hd)), "quasiquote") and
+                pairp(tl) and
+                (tail(tl) is None)):
+                return xac_mac_push_qq_unq(cons(cons(head(tl), al_wrap((d + 1))), rem), lex, out)
+            else:
+                return xac_mac_push_qq_unq(cons(cons(hd, d), cons(cons(tl, d), rem)), lex, out)
+
+# Collect pattern-bound variable names (excluding `_`) from a `match`/`recv-match` pattern.
+# local
+def xac_mac_pat_lex(stk: list[Any], lex: XacStrSet) -> XacStrSet:
+    if (stk is None):
+        return lex
+    else:
+        p = head(stk)
+        rem = tail(stk)
+        if ((p is None) or al_eq(p, True) or numberp(p) or f64p(p) or stringp(p)):
+            return xac_mac_pat_lex(rem, lex)
+        elif symbolp(p):
+            sn = string_downcase(str(p))
+            if al_equal(sn, "_"):
+                return xac_mac_pat_lex(rem, lex)
+            else:
+                return xac_mac_pat_lex(rem, map_put(lex, sn, True))
+        elif pairp(p):
+            if (symbolp(head(p)) and
+                (al_equal(string_downcase(str(head(p))), "quote") or
+                    al_equal(string_downcase(str(head(p))), "__xa_vec_lit"))):
+                return xac_mac_pat_lex(rem, lex)
+            else:
+                return xac_mac_pat_lex(xac_mac_push_any(tail(p), rem), lex)
+        else:
+            return xac_mac_pat_lex(rem, lex)
+
+# Shadowing set of one `match` clause pattern (bare top-level `else` binds nothing).
+# local
+def xac_mac_clause_pat_lex(pat: Any, lex: XacStrSet) -> XacStrSet:
+    if (symbolp(pat) and (not (pat is None)) and al_equal(string_downcase(str(pat)), "else")):
+        return lex
+    else:
+        return xac_mac_pat_lex([pat], lex)
+
+# Enqueue constructor heads appearing inside `match` patterns so top-level/module ADTs are tracked.
+# local
+def xac_mac_push_pat_ctors(pstk: list[Any], lex: XacStrSet, stk: list[Any]) -> list[Any]:
+    if (pstk is None):
+        return stk
+    else:
+        p = head(pstk)
+        rem = tail(pstk)
+        if (not pairp(p)):
+            return xac_mac_push_pat_ctors(rem, lex, stk)
+        else:
+            hd = head(p)
+            if (not symbolp(hd)):
+                return xac_mac_push_pat_ctors(rem, lex, stk)
+            else:
+                hn = string_downcase(str(hd))
+                if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+                    return xac_mac_push_pat_ctors(rem, lex, stk)
+                elif (al_equal(hn, "or") or
+                    al_equal(hn, "cons") or
+                    al_equal(hn, "list") or
+                    al_equal(hn, "vec") or
+                    al_equal(hn, "and") or
+                    al_equal(hn, "as")):
+                    return xac_mac_push_pat_ctors(xac_mac_push_any(tail(p), rem), lex, stk)
+                else:
+                    return xac_mac_push_pat_ctors(xac_mac_push_any(tail(p), rem), lex, cons(cons(hd, lex), stk))
+
+# Enqueue `let`/`let*`/`par-let` binding RHSs and typed-binder type annotations, returning `(vec stk blex out)`.
+# local
+def xac_mac_scan_let_bnds(bnds: Any, lex: XacStrSet, blex: XacStrSet, is_st: bool, stk: list[Any], out: XacStrList) -> Any:
+    if (not pairp(bnds)):
+        return [stk, blex, out]
+    else:
+        b = head(bnds)
+        if (pairp(b) and pairp(tail(b)) and (tail(tail(b)) is None)):
+            lhs = head(b)
+            s1 = cons(cons(head(tail(b)), (blex if al_truthy(is_st) else lex)), stk)
+            nb = xac_mac_bind_one(lhs, blex)
+            out1 = (xac_mac_all_syms([tail(lhs)], out) if (pairp(lhs) and pairp(tail(lhs))) else out)
+            return xac_mac_scan_let_bnds(tail(bnds), lex, nb, is_st, s1, out1)
+        else:
+            nb = xac_mac_bind_one((head(b) if pairp(b) else b), blex)
+            return xac_mac_scan_let_bnds(tail(bnds), lex, nb, is_st, stk, out)
+
+# Enqueue parameter type annotations and refinement predicates of a `def*` or `lambda` parameter list.
+# local
+def xac_mac_scan_param_meta(ps: Any, lex: XacStrSet, stk: list[Any], out: XacStrList) -> tuple[list[Any], XacStrList]:
+    if (not pairp(ps)):
+        return cons(stk, out)
+    else:
+        p = head(ps)
+        if (pairp(p) and pairp(tail(p))):
+            out1 = xac_mac_all_syms([head(tail(p))], out)
+            stk1 = (cons(cons(nth(2, p), lex), stk) if pairp(tail(tail(p))) else stk)
+            return xac_mac_scan_param_meta(tail(ps), lex, stk1, out1)
+        else:
+            return xac_mac_scan_param_meta(tail(ps), lex, stk, out)
+
+# Enqueue `case` clause bodies (skipping datum keys) for free-symbol scanning.
+# local
+def xac_mac_scan_case_cls(cls: Any, lex: XacStrSet, stk: list[Any]) -> list[Any]:
+    if (not pairp(cls)):
+        return stk
+    else:
+        cl = head(cls)
+        if pairp(cl):
+            return xac_mac_scan_case_cls(tail(cls), lex, xac_mac_push_lex(tail(cl), lex, stk))
+        else:
+            return xac_mac_scan_case_cls(tail(cls), lex, stk)
+
+# Enqueue `match`/`recv-match` pattern constructors, `:after` timeouts, and arm bodies with pattern vars shadowed.
+# local
+def xac_mac_scan_match_cls(cls: Any, isrecv: bool, lex: XacStrSet, stk: list[Any]) -> list[Any]:
+    if (not pairp(cls)):
+        return stk
+    else:
+        cl = head(cls)
+        if (not pairp(cl)):
+            return xac_mac_scan_match_cls(tail(cls), isrecv, lex, stk)
+        else:
+            pat = head(cl)
+            crem = tail(cl)
+            if (al_truthy(isrecv) and
+                pairp(pat) and
+                symbolp(head(pat)) and
+                al_equal(string_downcase(str(head(pat))), ":after") and
+                pairp(tail(pat))):
+                return xac_mac_scan_match_cls(tail(cls), isrecv, lex, cons(cons(head(tail(pat)), lex), xac_mac_push_lex(crem, lex, stk)))
+            else:
+                nlex = xac_mac_clause_pat_lex(pat, lex)
+                stk1 = xac_mac_push_pat_ctors([pat], lex, xac_mac_push_lex(crem, nlex, stk))
+                return xac_mac_scan_match_cls(tail(cls), isrecv, lex, stk1)
+
+# Collect free symbols referenced in evaluated positions (respecting quotes, quasiquotes, `let`, `lambda`, `match`, `case`).
+# local
+def xac_mac_scan_eval_syms(stk: list[Any], out: XacStrList) -> XacStrList:
+    if (stk is None):
+        return out
+    else:
+        it = head(stk)
+        rem = tail(stk)
+        e = head(it)
+        lex = tail(it)
+        if symbolp(e):
+            sn = string_downcase(str(e))
+            if (sn in lex):
+                return xac_mac_scan_eval_syms(rem, out)
+            else:
+                return xac_mac_scan_eval_syms(rem, cons(sn, out))
+        elif (not pairp(e)):
+            return xac_mac_scan_eval_syms(rem, out)
+        elif (not symbolp(head(e))):
+            return xac_mac_scan_eval_syms(xac_mac_push_lex(e, lex, rem), out)
+        else:
+            hd = head(e)
+            args = tail(e)
+            hn = string_downcase(str(head(e)))
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+                return xac_mac_scan_eval_syms(rem, out)
+            elif (al_equal(hn, "quasiquote") and pairp(args) and (tail(args) is None)):
+                return xac_mac_scan_eval_syms(xac_mac_push_qq_unq([cons(head(args), 0)], lex, rem), out)
+            elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and pairp(args)):
+                pr = xac_mac_scan_let_bnds(head(args), lex, lex, al_equal(hn, "let*"), rem, out)
+                return xac_mac_scan_eval_syms(xac_mac_push_lex(tail(args), al_at(pr, 1), al_at(pr, 0)), al_at(pr, 2))
+            elif ((al_equal(hn, "mv-let") or al_equal(hn, "bind")) and pairp(args) and pairp(tail(args))):
+                nlex = xac_mac_bind_ps(head(args), lex)
+                return xac_mac_scan_eval_syms(cons(cons(head(tail(args)), lex), xac_mac_push_lex(tail(tail(args)), nlex, rem)), out)
+            elif (al_equal(hn, "lambda") and pairp(args)):
+                nlex = xac_mac_bind_ps(head(args), lex)
+                pm = xac_mac_scan_param_meta(head(args), nlex, rem, out)
+                aft0 = tail(args)
+                has_ret = (
+                    (pairp(tail(aft0)) if al_truthy(xac_arrow_sym_p(head(aft0))) else None)
+                    if pairp(aft0)
+                    else None
+                )
+                out1 = (xac_mac_all_syms([head(tail(aft0))], tail(pm)) if al_truthy(has_ret) else tail(pm))
+                stk1 = (
+                    cons(cons(head(tail(head(tail(aft0)))), map_put(nlex, "result", True)), head(pm))
+                    if (al_truthy(has_ret) and pairp(head(tail(aft0))) and pairp(tail(head(tail(aft0)))))
+                    else head(pm)
+                )
+                aft1 = (tail(tail(aft0)) if al_truthy(has_ret) else aft0)
+                body = xac_skip_cap_spec(aft1)
+                return xac_mac_scan_eval_syms(xac_mac_push_lex(body, nlex, stk1), out1)
+            elif (al_equal(hn, "case") and pairp(args)):
+                return xac_mac_scan_eval_syms(cons(cons(head(args), lex), xac_mac_scan_case_cls(tail(args), lex, rem)), out)
+            elif (al_equal(hn, "match") and pairp(args)):
+                return xac_mac_scan_eval_syms(cons(cons(head(args), lex), xac_mac_scan_match_cls(tail(args), None, lex, rem)), out)
+            elif al_equal(hn, "recv-match"):
+                return xac_mac_scan_eval_syms(xac_mac_scan_match_cls(args, True, lex, rem), out)
+            else:
+                return xac_mac_scan_eval_syms(cons(cons(hd, lex), xac_mac_push_lex(args, lex, rem)), out)
+
+# Add lowercased symbols from an `(export ...)` or `:only (...)` list into an `xac-StrSet`.
+# local
+def xac_mac_add_sym_list(xs: Any, acc: XacStrSet) -> XacStrSet:
+    if (not pairp(xs)):
+        return acc
+    else:
+        s = head(xs)
+        return xac_mac_add_sym_list(tail(xs), (map_put(acc, string_downcase(str(s)), True) if (symbolp(s) and (not (s is None))) else acc))
+
+# Collect all names defined inside one module body (used for local def sets and `(export *)` resolution).
+# local
+def xac_mac_mod_def_set(body: Any, defs: XacStrSet, typs: XacStrSet) -> tuple[XacStrSet, XacStrSet]:
+    if (not pairp(body)):
+        return cons(defs, typs)
+    else:
+        f = head(body)
+        if ((not pairp(f)) or (not symbolp(head(f))) or (not pairp(tail(f)))):
+            return xac_mac_mod_def_set(tail(body), defs, typs)
+        else:
+            hn = string_downcase(str(head(f)))
+            if (al_equal(hn, "def") or
+                al_equal(hn, "def-") or
+                al_equal(hn, "defun") or
+                al_equal(hn, "defun-local") or
+                al_equal(hn, "defmacro")):
+                nm = xac_macro_hdr_name(head(tail(f)))
+                return xac_mac_mod_def_set(tail(body), (map_put(defs, nm, True) if al_truthy(nm) else defs), typs)
+            elif al_equal(hn, "type"):
+                tn = xac_macro_hdr_name(head(tail(f)))
+                return xac_mac_mod_def_set(tail(body), (map_put(defs, tn, True) if al_truthy(tn) else defs), (map_put(typs, tn, True) if al_truthy(tn) else typs))
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
+                sn = xac_macro_hdr_name(head(tail(f)))
+                d1 = (
+                    map_put(map_put(map_put(defs, sn, True), ("make-" + sn), True), (sn + "-p"), True)
+                    if al_truthy(sn)
+                    else defs
+                )
+                d2 = (al_or(xac_macro_add_struct_fields(sn, tail(tail(f)), d1), lambda: d1) if al_truthy(sn) else d1)
+                return xac_mac_mod_def_set(tail(body), d2, (map_put(typs, sn, True) if al_truthy(sn) else typs))
+            elif al_equal(hn, "data"):
+                dn = xac_macro_hdr_name(head(tail(f)))
+                d1 = (map_put(map_put(defs, dn, True), (dn + "-p"), True) if al_truthy(dn) else defs)
+                pr = (xac_macro_add_data_vars_ex(tail(tail(f)), d1, {}) if al_truthy(dn) else None)
+                d2 = (head(pr) if al_truthy(pr) else d1)
+                return xac_mac_mod_def_set(tail(body), d2, (map_put(typs, dn, True) if al_truthy(dn) else typs))
+            elif al_equal(hn, "trait"):
+                tn = xac_macro_hdr_name(head(tail(f)))
+                d1 = (map_put(defs, tn, True) if al_truthy(tn) else defs)
+                d2 = (al_or(xac_macro_add_trait_methods(tail(tail(f)), d1), lambda: d1) if al_truthy(tn) else d1)
+                return xac_mac_mod_def_set(tail(body), d2, typs)
+            else:
+                return xac_mac_mod_def_set(tail(body), defs, typs)
+
+# Collect exported names of a dependency `(module dname ...)` form into an `xac-StrSet`.
+# local
+def xac_mac_mod_exports(body: Any, all_defs: XacStrSet, exps: XacStrSet) -> XacStrSet:
+    if (not pairp(body)):
+        return exps
+    else:
+        f = head(body)
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "export")):
+            syms = tail(f)
+            if (pairp(syms) and symbolp(head(syms)) and al_equal(str(head(syms)), "*")):
+                return all_defs
+            else:
+                return xac_mac_mod_exports(tail(body), all_defs, xac_mac_add_sym_list(syms, exps))
+        else:
+            return xac_mac_mod_exports(tail(body), all_defs, exps)
+
+# Check whether an `(import mod ...)` clause is unqualified (no `:as`), returning `(cons t only-list-or-nil)` or `nil`.
+# local
+def xac_mac_unqual_imp_opts(opts: Any, only: Any) -> Any:
+    if (opts is None):
+        return cons(True, only)
+    elif (not pairp(opts)):
+        return None
+    elif (not symbolp(head(opts))):
+        return None
+    else:
+        k = string_downcase(str(head(opts)))
+        if al_equal(k, ":as"):
+            return None
+        elif (al_equal(k, ":only") and pairp(tail(opts))):
+            return xac_mac_unqual_imp_opts(tail(tail(opts)), head(tail(opts)))
+        else:
+            return None
+
+# Put every key from `src` into `dst`.
+# local
+def xac_mac_union_set(ks: XacStrList, dst: XacStrSet) -> XacStrSet:
+    if (ks is None):
+        return dst
+    else:
+        return xac_mac_union_set(tail(ks), map_put(dst, head(ks), True))
+
+# Index struct generated accessors/updaters into `vmap` pointing to the defining `struct` form.
+# local
+def xac_mac_put_struct_vmap(sname: str, stk: list[Any], f: Any, vmap: dict[str, Any]) -> dict[str, Any]:
+    if (stk is None):
+        return vmap
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (x is None):
+            return xac_mac_put_struct_vmap(sname, rem, f, vmap)
+        elif symbolp(x):
+            fn = string_downcase(str(x))
+            return xac_mac_put_struct_vmap(sname, rem, f, map_put(map_put(vmap, (sname + "-" + fn), f), (sname + "-with-" + fn), f))
+        elif pairp(x):
+            return xac_mac_put_struct_vmap(sname, cons(head(x), cons(tail(x), rem)), f, vmap)
+        else:
+            return xac_mac_put_struct_vmap(sname, rem, f, vmap)
+
+# Index data variant constructors/predicates into `vmap` pointing to the defining `data` form.
+# local
+def xac_mac_put_data_vmap(vars: Any, f: Any, vmap: dict[str, Any]) -> dict[str, Any]:
+    if (not pairp(vars)):
+        return vmap
+    else:
+        v = head(vars)
+        vs = (head(v) if pairp(v) else v)
+        v1 = (
+            (lambda vn: map_put(map_put(vmap, vn, f), (vn + "-p"), f))(string_downcase(str(vs)))
+            if (symbolp(vs) and (not (vs is None)))
+            else vmap
+        )
+        return xac_mac_put_data_vmap(tail(vars), f, v1)
+
+# Index target module macros, local+imported defs, pure helper value map, and type map in one body pass.
+# local
+def xac_mac_index_target(body: Any, dep_exps: dict[str, XacStrSet], macs: list[Any], mset: XacStrSet, defs: XacStrSet, vmap: dict[str, Any], tmap: dict[str, Any]) -> Any:
+    if (not pairp(body)):
+        return [reverse(macs), mset, defs, vmap, tmap]
+    else:
+        f = head(body)
+        if ((not pairp(f)) or (not symbolp(head(f))) or (not pairp(tail(f)))):
+            return xac_mac_index_target(tail(body), dep_exps, macs, mset, defs, vmap, tmap)
+        else:
+            hn = string_downcase(str(head(f)))
+            if al_equal(hn, "defmacro"):
+                mn = xac_macro_hdr_name(head(tail(f)))
+                return xac_mac_index_target(tail(body), dep_exps, cons(f, macs), (map_put(mset, mn, True) if al_truthy(mn) else mset), (map_put(defs, mn, True) if al_truthy(mn) else defs), vmap, tmap)
+            elif al_equal(hn, "import"):
+                dn = (string_downcase(str(head(tail(f)))) if symbolp(head(tail(f))) else None)
+                uo = (xac_mac_unqual_imp_opts(tail(tail(f)), None) if al_truthy(dn) else None)
+                defs1 = (defs if (uo is None) else (xac_mac_add_sym_list(tail(uo), defs) if (not (tail(uo) is None)) else (xac_mac_union_set(map_keys(dep_exps.get(dn)), defs) if (al_truthy(dn) and (dn in dep_exps)) else defs)))
+                return xac_mac_index_target(tail(body), dep_exps, macs, mset, defs1, vmap, tmap)
+            elif (al_equal(hn, "def") or
+                al_equal(hn, "def-") or
+                al_equal(hn, "defun") or
+                al_equal(hn, "defun-local")):
+                nm = xac_macro_hdr_name(head(tail(f)))
+                return xac_mac_index_target(tail(body), dep_exps, macs, mset, (map_put(defs, nm, True) if al_truthy(nm) else defs), (map_put(vmap, nm, f) if (al_truthy(nm) and (xac_proper_list_len_loop(f, 0) >= 4)) else vmap), tmap)
+            elif al_equal(hn, "type"):
+                tn = xac_macro_hdr_name(head(tail(f)))
+                return xac_mac_index_target(tail(body), dep_exps, macs, mset, (map_put(defs, tn, True) if al_truthy(tn) else defs), vmap, (map_put(tmap, tn, f) if al_truthy(tn) else tmap))
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
+                sn = xac_macro_hdr_name(head(tail(f)))
+                d1 = (
+                    map_put(map_put(map_put(defs, sn, True), ("make-" + sn), True), (sn + "-p"), True)
+                    if al_truthy(sn)
+                    else defs
+                )
+                d2 = (al_or(xac_macro_add_struct_fields(sn, tail(tail(f)), d1), lambda: d1) if al_truthy(sn) else d1)
+                v1 = (
+                    xac_mac_put_struct_vmap(sn, tail(tail(f)), f, map_put(map_put(vmap, ("make-" + sn), f), (sn + "-p"), f))
+                    if al_truthy(sn)
+                    else vmap
+                )
+                return xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, v1, (map_put(tmap, sn, f) if al_truthy(sn) else tmap))
+            elif al_equal(hn, "data"):
+                dn = xac_macro_hdr_name(head(tail(f)))
+                d1 = (map_put(map_put(defs, dn, True), (dn + "-p"), True) if al_truthy(dn) else defs)
+                pr = (xac_macro_add_data_vars_ex(tail(tail(f)), d1, {}) if al_truthy(dn) else None)
+                d2 = (head(pr) if al_truthy(pr) else d1)
+                v1 = (
+                    xac_mac_put_data_vmap(tail(tail(f)), f, map_put(vmap, (dn + "-p"), f))
+                    if al_truthy(dn)
+                    else vmap
+                )
+                return xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, v1, (map_put(tmap, dn, f) if al_truthy(dn) else tmap))
+            elif al_equal(hn, "trait"):
+                tn = xac_macro_hdr_name(head(tail(f)))
+                d1 = (map_put(defs, tn, True) if al_truthy(tn) else defs)
+                d2 = (al_or(xac_macro_add_trait_methods(tail(tail(f)), d1), lambda: d1) if al_truthy(tn) else d1)
+                return xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, vmap, tmap)
+            else:
+                return xac_mac_index_target(tail(body), dep_exps, macs, mset, defs, vmap, tmap)
+
+# Collect symbols from `all-s` that appear in `vmap` (ADT constructors) or `tmap` (local types).
+# local
+def xac_mac_filter_local_refs(all_s: XacStrList, vmap: dict[str, Any], tmap: dict[str, Any], acc: XacStrList) -> XacStrList:
+    if (all_s is None):
+        return acc
+    else:
+        nm = head(all_s)
+        if ((nm in tmap) or
+            ((nm in vmap) and
+                al_truthy((
+                    lambda hf:
+                        (pairp(hf) and (symbolp(head(hf)) and al_equal(string_downcase(str(head(hf))), "data")))
+                )(vmap.get(nm))))):
+            return xac_mac_filter_local_refs(tail(all_s), vmap, tmap, cons(nm, acc))
+        else:
+            return xac_mac_filter_local_refs(tail(all_s), vmap, tmap, acc)
+
+# Test whether any symbol in `xs` is present in `sset`.
+# local
+def xac_mac_any_in_set_p(xs: XacStrList, sset: XacStrSet) -> bool:
+    if (xs is None):
+        return None
+    elif (head(xs) in sset):
+        return True
+    else:
+        return xac_mac_any_in_set_p(tail(xs), sset)
+
+# Check whether any `defmacro` in `macs` is multi-wave (evaluates another module macro or mentions `defmacro`).
+# local
+def xac_mac_any_multi_wave_p(macs: list[Any], mset: XacStrSet) -> bool:
+    if (macs is None):
+        return None
+    else:
+        mf = head(macs)
+        if (xac_proper_list_len_loop(mf, 0) < 4):
+            return True
+        else:
+            ps = nth(2, mf)
+            body = tail(tail(tail(mf)))
+            mlex = xac_mac_bind_ps(ps, {})
+            esyms = xac_mac_scan_eval_syms(xac_mac_push_lex(body, mlex, None), None)
+            all_s = xac_mac_all_syms([body], None)
+            if (al_truthy(xac_mac_any_in_set_p(esyms, mset)) or
+                al_truthy(xac_str_list_contains_p(all_s, "defmacro"))):
+                return True
+            else:
+                return xac_mac_any_multi_wave_p(tail(macs), mset)
+
+# Extract all compile-time referenced symbols (evaluated body, param/return types & refinements) of a module helper form.
+# When `multi-wave` is true, include all symbols in the helper body so quoted Wave-2 code cannot bypass conflict checks.
+# local
+def xac_mac_helper_syms(hf: Any, vmap: dict[str, Any], tmap: dict[str, Any], multi_wave: bool) -> XacStrList:
+    hhd = string_downcase(str(head(hf)))
+    if (al_equal(hhd, "struct") or
+        al_equal(hhd, "defstruct") or
+        al_equal(hhd, "data") or
+        al_equal(hhd, "type")):
+        return xac_mac_all_syms([tail(tail(hf))], None)
+    elif ((al_equal(hhd, "def") or
+            al_equal(hhd, "defun") or
+            al_equal(hhd, "def-") or
+            al_equal(hhd, "defun-local")) and
+        (xac_proper_list_len_loop(hf, 0) >= 4)):
+        ps = nth(2, hf)
+        hlex = xac_mac_bind_ps(ps, {})
+        pm = xac_mac_scan_param_meta(ps, hlex, None, None)
+        rest0 = tail(tail(tail(hf)))
+        has_ret = (
+            (pairp(tail(rest0)) if al_truthy(xac_arrow_sym_p(head(rest0))) else None)
+            if pairp(rest0)
+            else None
+        )
+        out1 = (xac_mac_all_syms([head(tail(rest0))], tail(pm)) if al_truthy(has_ret) else tail(pm))
+        stk1 = (
+            cons(cons(head(tail(head(tail(rest0)))), map_put(hlex, "result", True)), head(pm))
+            if (al_truthy(has_ret) and pairp(head(tail(rest0))) and pairp(tail(head(tail(rest0)))))
+            else head(pm)
+        )
+        rest1 = (tail(tail(rest0)) if al_truthy(has_ret) else rest0)
+        hbody = xac_skip_cap_spec(rest1)
+        es = xac_mac_scan_eval_syms(xac_mac_push_lex(hbody, hlex, stk1), out1)
+        all_b = xac_mac_all_syms([hbody], None)
+        if al_truthy(multi_wave):
+            return append(all_b, es)
+        else:
+            return xac_mac_filter_local_refs(all_b, vmap, tmap, es)
+    else:
+        return None
+
+# Collect initial compile-time symbol roots from all `defmacro` bodies in `macs`.
+# local
+def xac_mac_macro_roots(macs: list[Any], vmap: dict[str, Any], tmap: dict[str, Any], multi_wave: bool, acc: XacStrList) -> XacStrList:
+    if (macs is None):
+        return acc
+    else:
+        mf = head(macs)
+        if (xac_proper_list_len_loop(mf, 0) < 4):
+            return xac_mac_macro_roots(tail(macs), vmap, tmap, multi_wave, xac_mac_all_syms([mf], acc))
+        else:
+            ps = nth(2, mf)
+            body = tail(tail(tail(mf)))
+            mlex = xac_mac_bind_ps(ps, {})
+            esyms = xac_mac_scan_eval_syms(xac_mac_push_lex(body, mlex, None), None)
+            all_s = xac_mac_all_syms([body], None)
+            acc1 = (
+                append(all_s, acc)
+                if al_truthy(multi_wave)
+                else xac_mac_filter_local_refs(all_s, vmap, tmap, append(esyms, acc))
+            )
+            return xac_mac_macro_roots(tail(macs), vmap, tmap, multi_wave, acc1)
+
+# Follow reachable module-internal macro helpers and return true iff any genuinely free compile-time symbol hits
+# `amb-all`; if a reachable helper calls another module macro (indirect multi-wave), restart conservatively.
+# local
+def xac_mac_reach_conflict_loop(todo: XacStrList, macs: list[Any], mset: XacStrSet, m_defs: XacStrSet, vmap: dict[str, Any], tmap: dict[str, Any], amb_all: XacStrSet, multi_wave: bool, seen: XacStrSet) -> bool:
+    if (todo is None):
+        return None
+    else:
+        nm = head(todo)
+        rem = tail(todo)
+        if ((string_find(nm, "/", 0) >= 0) or (nm in seen)):
+            return xac_mac_reach_conflict_loop(rem, macs, mset, m_defs, vmap, tmap, amb_all, multi_wave, seen)
+        elif ((not al_truthy(multi_wave)) and (nm in mset)):
+            return xac_mac_reach_conflict_loop(xac_mac_macro_roots(macs, vmap, tmap, True, None), macs, mset, m_defs, vmap, tmap, amb_all, True, {})
+        elif (not (nm in m_defs)):
+            if (nm in amb_all):
+                return True
+            else:
+                return xac_mac_reach_conflict_loop(rem, macs, mset, m_defs, vmap, tmap, amb_all, multi_wave, map_put(seen, nm, True))
+        else:
+            s1 = map_put(seen, nm, True)
+            t1 = (
+                append(xac_mac_helper_syms(vmap.get(nm), vmap, tmap, multi_wave), rem)
+                if (nm in vmap)
+                else rem
+            )
+            t2 = (append(xac_mac_helper_syms(tmap.get(nm), vmap, tmap, multi_wave), t1) if (nm in tmap) else t1)
+            return xac_mac_reach_conflict_loop(t2, macs, mset, m_defs, vmap, tmap, amb_all, multi_wave, s1)
+
+# Check whether any `(struct ...)`/`(defstruct ...)` field spec in `body` references an ambient type not defined locally.
+# local
+def xac_mac_struct_type_conflict_p(body: Any, local_typs: XacStrSet, amb_typs: XacStrSet) -> bool:
+    if (not pairp(body)):
+        return None
+    else:
+        f = head(body)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_truthy((
+                lambda hn:
+                    (al_equal(hn, "struct") or al_equal(hn, "defstruct"))
+            )(string_downcase(str(head(f))))) and
+            pairp(tail(f))):
+            syms = xac_mac_all_syms([tail(tail(f))], None)
+            if al_truthy(xac_mac_any_outside_p(syms, local_typs, amb_typs)):
+                return True
+            else:
+                return xac_mac_struct_type_conflict_p(tail(body), local_typs, amb_typs)
+        else:
+            return xac_mac_struct_type_conflict_p(tail(body), local_typs, amb_typs)
+
+# Return true iff any symbol in `syms` is in `target` and NOT in `local`.
+# local
+def xac_mac_any_outside_p(syms: XacStrList, local: XacStrSet, target: XacStrSet) -> bool:
+    if (syms is None):
+        return None
+    else:
+        s = head(syms)
+        if ((s in target) and (not (s in local))):
+            return True
+        else:
+            return xac_mac_any_outside_p(tail(syms), local, target)
+
+# Check whether any `match`/`recv-match` pattern in `stk` mentions an ambient nullary ADT variant not defined in `m-defs`.
+# local
+def xac_mac_match_nullary_conflict_p(stk: list[Any], m_defs: XacStrSet, amb_nulls: XacStrSet) -> bool:
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (not pairp(x)):
+            return xac_mac_match_nullary_conflict_p(rem, m_defs, amb_nulls)
+        else:
+            hd = head(x)
+            if (symbolp(hd) and
+                al_truthy((lambda hn: (al_equal(hn, "match") or al_equal(hn, "recv-match")))(string_downcase(str(hd))))):
+                cls = (
+                    (tail(tail(x)) if pairp(tail(x)) else None)
+                    if al_equal(string_downcase(str(hd)), "match")
+                    else tail(x)
+                )
+                if al_truthy(xac_mac_match_cls_nullary_p(cls, m_defs, amb_nulls)):
+                    return True
+                else:
+                    return xac_mac_match_nullary_conflict_p(xac_mac_push_any(tail(x), rem), m_defs, amb_nulls)
+            else:
+                return xac_mac_match_nullary_conflict_p(cons(hd, cons(tail(x), rem)), m_defs, amb_nulls)
+
+# Check clause heads of one `match`/`recv-match` against `amb-nulls` (ignoring local defs).
+# local
+def xac_mac_match_cls_nullary_p(cls: Any, m_defs: XacStrSet, amb_nulls: XacStrSet) -> bool:
+    if (not pairp(cls)):
+        return None
+    else:
+        cl = head(cls)
+        if (pairp(cl) and
+            al_truthy(xac_mac_any_outside_p(xac_mac_all_syms([head(cl)], None), m_defs, amb_nulls))):
+            return True
+        else:
+            return xac_mac_match_cls_nullary_p(tail(cls), m_defs, amb_nulls)
+
+# Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`.
+# local
+def xac_mac_scan_input_mods(forms: Any, amb_typs: XacStrSet, dep_exps: dict[str, XacStrSet]) -> Any:
+    if (not pairp(forms)):
+        return None
+    else:
+        m = head(forms)
+        rest = tail(forms)
+        if ((not pairp(m)) or
+            (not symbolp(head(m))) or
+            (not al_equal(string_downcase(str(head(m))), "module")) or
+            (not pairp(tail(m))) or
+            (not symbolp(head(tail(m))))):
+            return None
+        else:
+            body = tail(tail(m))
+            dt = xac_mac_mod_def_set(body, {}, {})
+            if ((al_len(amb_typs) > 0) and al_truthy(xac_mac_struct_type_conflict_p(body, tail(dt), amb_typs))):
+                return None
+            elif (rest is None):
+                return cons(m, dep_exps)
+            else:
+                dname = string_downcase(str(head(tail(m))))
+                exps = xac_mac_mod_exports(body, head(dt), {})
+                return xac_mac_scan_input_mods(rest, amb_typs, map_put(dep_exps, dname, exps))
+
+# Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
+# can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
+# local
+def xac_macro_input_conflicts_p(input: str, amb: Any) -> bool:
+    amb_all = al_at(amb, 0)
+    amb_typs = al_at(amb, 1)
+    amb_nulls = al_at(amb, 2)
+    if al_num_eq(al_len(amb_all), 0):
+        return None
+    else:
+        r = xac_parse_lisp(input)
+        if (not al_truthy(head(r))):
+            return True
+        else:
+            scanned = xac_mac_scan_input_mods(tail(r), amb_typs, {})
+            if (scanned is None):
+                return True
+            else:
+                target = head(scanned)
+                dep_exps = tail(scanned)
+                body = tail(tail(target))
+                idx = xac_mac_index_target(body, dep_exps, None, {}, {}, {}, {})
+                macs = al_at(idx, 0)
+                mset = al_at(idx, 1)
+                m_defs = al_at(idx, 2)
+                vmap = al_at(idx, 3)
+                tmap = al_at(idx, 4)
+                return al_or(
+                    (xac_mac_match_nullary_conflict_p(body, m_defs, amb_nulls) if (al_len(amb_nulls) > 0) else None),
+                    lambda: (
+                        lambda mw:
+                            (
+                                lambda roots:
+                                    xac_mac_reach_conflict_loop(roots, macs, mset, m_defs, vmap, tmap, amb_all, mw, {})
+                            )(xac_mac_macro_roots(macs, vmap, tmap, mw, None))
+                    )(xac_mac_any_multi_wave_p(macs, mset))
+                )
+
+# Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+# Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
+# local
+def xac_macro_deps_loop(pending: list[Any], clean_deps: dict[str, Any], conflict_deps: XacStrSet, seen: XacStrSet, acc: list[XacStrPair]) -> XacTagged[Any]:
     if (pending is None):
-        return cons(True, reverse(acc))
+        return cons(sym("ok"), reverse(acc))
     else:
         item = head(pending)
         rest = tail(pending)
         if pairp(item):
-            return xac_macro_deps_loop(rest, clean_deps, seen, cons(item, acc))
+            return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, cons(item, acc))
         elif (item in seen):
-            return xac_macro_deps_loop(rest, clean_deps, seen, acc)
+            return xac_macro_deps_loop(rest, clean_deps, conflict_deps, seen, acc)
+        elif (item in conflict_deps):
+            return cons(sym("conflict"), None)
         elif (item in clean_deps):
             dep = clean_deps.get(item)
-            return xac_macro_deps_loop(append(al_at(dep, 1), cons(al_at(dep, 0), rest)), clean_deps, map_put(seen, item, True), acc)
+            return xac_macro_deps_loop(append(al_at(dep, 1), cons(al_at(dep, 0), rest)), clean_deps, conflict_deps, map_put(seen, item, True), acc)
         else:
-            return cons(None, None)
+            return cons(sym("miss"), None)
 
-# Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module.
+# Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
 # local
-def xac_macro_module_input(part: Any, clean_deps: dict[str, Any]) -> Any:
+def xac_macro_module_input(part: Any, clean_deps: dict[str, Any], conflict_deps: XacStrSet) -> Any:
     if al_truthy(al_at(part, 3)):
         imports = al_at(part, 2)
         pair = al_at(part, 0)
         if (imports is None):
             return tail(pair)
         else:
-            deps = xac_macro_deps_loop(imports, clean_deps, {}, None)
-            if al_truthy(head(deps)):
+            deps = xac_macro_deps_loop(imports, clean_deps, conflict_deps, {}, None)
+            if al_eq(head(deps), sym("ok")):
                 return xac_concat_pair_contents_loop(append(tail(deps), [pair]), None)
+            elif al_eq(head(deps), sym("conflict")):
+                return sym("conflict")
             else:
                 return None
     else:
@@ -8018,30 +9131,40 @@ def xac_macro_module(runner: Any, ctx: Any, src: str, input: Any, name: str) -> 
                     xac_macro_publish(ctx, skip, "skip")
                 return src
 
-# Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions.
+# Preserve bundle order and index preceding macro-free modules, bypassing Tier 1 without publishing `skip_` when
+# caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
 # local
 # !caps: (!fs !exec !try)
-def xac_macro_modules_loop(runner: Any, ctx: Any, parts: list[Any], clean_deps: dict[str, Any], acc: list[XacStrPair]) -> list[XacStrPair]:
+def xac_macro_modules_loop(runner: Any, ctx: Any, parts: list[Any], amb: Any, clean_deps: dict[str, Any], conflict_deps: XacStrSet, acc: list[XacStrPair]) -> list[XacStrPair]:
     part = head(parts)
     item = al_at(part, 0)
     if (tail(parts) is None):
         return reverse(cons(item, acc))
     else:
         src = tail(item)
-        next = (
-            cons(
-                head(item),
-                xac_macro_module(runner, ctx, src, xac_macro_module_input(part, clean_deps), al_at(part, 1))
+        has_mac = xac_may_have_defmacro_p(src)
+        input = (xac_macro_module_input(part, clean_deps, conflict_deps) if al_truthy(has_mac) else None)
+        conflict = (
+            (
+                True
+                if al_eq(input, sym("conflict"))
+                else (xac_macro_input_conflicts_p(input, amb) if stringp(input) else None)
             )
-            if al_truthy(xac_may_have_defmacro_p(src))
-            else item
+            if al_truthy(has_mac)
+            else None
+        )
+        next = (item if (not al_truthy(has_mac)) else (item if al_truthy(conflict) else cons(head(item), xac_macro_module(runner, ctx, src, input, al_at(part, 1)))))
+        cdeps = (
+            map_put(conflict_deps, al_at(part, 1), True)
+            if (al_truthy(conflict) and stringp(al_at(part, 1)))
+            else conflict_deps
         )
         clean = (
             map_put(clean_deps, al_at(part, 1), [next, al_at(part, 2)])
             if (al_truthy(al_at(part, 3)) and (xac_may_have_defmacro_p(tail(next)) is None))
             else clean_deps
         )
-        return xac_macro_modules_loop(runner, ctx, tail(parts), clean, cons(next, acc))
+        return xac_macro_modules_loop(runner, ctx, tail(parts), amb, clean, cdeps, cons(next, acc))
 
 # Materialize imports and carry one cache context through both expansion tiers.
 # local
@@ -8068,7 +9191,12 @@ def xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: str, lib_ok: bool, se
             else None
         )
         ctx = (xac_macro_context(opts, tail(mac_runner)) if al_truthy(mac_runner) else None)
-        parts = (xac_macro_modules_loop(mac_runner, ctx, resolved, {}, None) if al_truthy(ctx) else pairs)
+        amb = (xac_macro_ambient_scope(resolved, {}, {}, {}) if al_truthy(ctx) else None)
+        parts = (
+            xac_macro_modules_loop(mac_runner, ctx, resolved, amb, {}, {}, None)
+            if al_truthy(amb)
+            else pairs
+        )
         src = xac_concat_pair_contents_loop(parts, None)
         return xac_let_ok_with(e(cons(sym("err"), e)), stage(xac_stage_source(src))(), cons(sym("bundled"), cons([stage, ctx, mac_runner], tail(stage))))
 

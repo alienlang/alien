@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1094 fns, 0 structs | 124 effectful]
+# [Alien pure view (python) | 1101 fns, 0 structs | 125 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -8514,9 +8514,12 @@ def xa_umac_run_pass_h(forms, start_id, pass_num, allow_pre, hset, left):
     return xa_umac_run_pass_if(forms, start_id, pass_num, allow_pre, hset, left, None)
 
 # Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
-# imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+# imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds. When
+# `mpm-allowed` is non-nil (Tier-1 private-module expansion), any Wave >= 1 macro input introducing a new
+# unqualified non-gensym symbol absent from the original source fails closed so dynamic multi-wave synthesis cannot
+# bypass caller ambient-shadow checks.
 # !caps: (!try !jit)
-def xa_umac_run_pass_try_core(forms, start_id, pass_num, hset, left, seen_all, imp_unqual):
+def xa_umac_run_pass_try_mpm(forms, start_id, pass_num, hset, left, seen_all, imp_unqual, mpm_allowed):
     htry = xa_try(
         (lambda : (
             lambda seen2:
@@ -8524,7 +8527,17 @@ def xa_umac_run_pass_try_core(forms, start_id, pass_num, hset, left, seen_all, i
                     lambda _tmc:
                         (
                             lambda _tic:
-                                cons(xa_umac_has_defmacro_p(forms), seen2)
+                                (
+                                    lambda hasm:
+                                        (
+                                            lambda _symc:
+                                                cons(hasm, seen2)
+                                        )((
+                                                xa_mpm_chk_wave_syms_loop([forms], mpm_allowed)
+                                                if (al_truthy(hasm) and (pass_num > 0) and (not (mpm_allowed is None)))
+                                                else True
+                                            ))
+                                )(xa_umac_has_defmacro_p(forms))
                         )(xa_tr_chk_unqual_imports(forms, None, imp_unqual))
                 )(xa_tr_chk_macro_set(forms, None, seen2))
         )(xa_tr_macro_names(forms, seen_all)))
@@ -8567,7 +8580,13 @@ def xa_umac_run_pass_try_core(forms, start_id, pass_num, hset, left, seen_all, i
                     else:
                         nforms = al_at(stry, 1)
                         nid = nth(1, bo)
-                        return xa_umac_run_pass_try_core(nforms, nid, (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual)
+                        return xa_umac_run_pass_try_mpm(nforms, nid, (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual, mpm_allowed)
+
+# Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+# imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+# !caps: (!try !jit)
+def xa_umac_run_pass_try_core(forms, start_id, pass_num, hset, left, seen_all, imp_unqual):
+    return xa_umac_run_pass_try_mpm(forms, start_id, pass_num, hset, left, seen_all, imp_unqual, None)
 
 # Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
 # !caps: (!try !jit)
@@ -8729,10 +8748,11 @@ def xa_fmt_f64_has_dot_exp_p(s, i, n):
         else:
             return xa_fmt_f64_has_dot_exp_p(s, (i + 1), n)
 
-# Format an `f64` value as valid readable Alien source (`(f64 "nan")`, `1e999`, `-1e999`, or decimal with `.0`).
+# Format an `f64` value as valid readable Alien source (`1e999`, `-1e999`, or decimal with `.0`), failing closed on
+# `NaN` because Alien's reader has no `NaN` literal (emitting `(f64 "nan")` corrupts quoted data and invites capture).
 def xa_fmt_src_f64(x):
     if (not al_num_eq(x, x)):
-        return "(f64 \"nan\")"
+        raise RuntimeError("Cannot serialize f64 NaN as Alien source (no NaN reader literal)")
     else:
         s = f64_to_str(x)
         if al_equal(s, "inf"):
@@ -8756,6 +8776,36 @@ def xa_fmt_src_is_veclit_p(v):
             else None
         )
 
+# Recognize a proper 2-element `(unquote x)`, `(unquote-splicing x)`, or `(quasiquote x)` form for quasiquote depth tracking.
+def xa_fmt_src_is_qq_form_p(v):
+    if (pairp(v) and symbolp(head(v)) and pairp(tail(v)) and (tail(tail(v)) is None)):
+        hn = string_downcase(str(head(v)))
+        return (al_equal(hn, "unquote") or (al_equal(hn, "unquote-splicing") or al_equal(hn, "quasiquote")))
+    else:
+        return None
+
+# Return the element printer mode for vectors (`mode` inside `case` keys or quasiquote templates, else `4`).
+def xa_fmt_src_vec_mode(mode):
+    if (al_equal(mode, 6) or (mode >= 10)):
+        return mode
+    else:
+        return 4
+
+# Push reversed list elements onto the worklist using `(m0 m1 m2)` for indices `0`, `1`, and `>= 2`.
+def xa_fmt_src_push_rev_modes(relems, idx, m0, m1, m2, stk):
+    if (relems is None):
+        return stk
+    else:
+        itm = head(relems)
+        nxt = tail(relems)
+        em = (m0 if al_equal(idx, 0) else (m1 if al_equal(idx, 1) else m2))
+        s1 = cons(cons(1, cons(em, itm)), stk)
+        if (nxt is None):
+            return s1
+        else:
+            s2 = cons(cons(0, " "), s1)
+            return xa_fmt_src_push_rev_modes(nxt, (idx - 1), m0, m1, m2, s2)
+
 # Push reversed list elements separated by spaces onto the iterative S-expression source-printer worklist.
 def xa_fmt_src_push_rev_elems(relems, mode, stk):
     if (relems is None):
@@ -8770,14 +8820,14 @@ def xa_fmt_src_push_rev_elems(relems, mode, stk):
             s2 = cons(cons(0, " "), s1)
             return xa_fmt_src_push_rev_elems(nxt, mode, s2)
 
-# Push vector elements separated by spaces onto the iterative source-printer worklist in quoted-datum mode.
-def xa_fmt_src_push_vec_elems(v, i, stk):
+# Push vector elements separated by spaces onto the iterative source-printer worklist using `vmode`.
+def xa_fmt_src_push_vec_elems(v, i, vmode, stk):
     if (i < 0):
         return stk
     else:
-        s1 = cons(cons(1, cons(4, al_vec_ref(v, i))), stk)
+        s1 = cons(cons(1, cons(vmode, al_vec_ref(v, i))), stk)
         s2 = (cons(cons(0, " "), s1) if (i > 0) else s1)
-        return xa_fmt_src_push_vec_elems(v, (i - 1), s2)
+        return xa_fmt_src_push_vec_elems(v, (i - 1), vmode, s2)
 
 # Push an improper dotted-pair tail (` . <tail>`) onto the iterative source-printer worklist.
 def xa_fmt_src_pair_tail(tail_2, mode, stk):
@@ -8787,16 +8837,50 @@ def xa_fmt_src_pair_tail(tail_2, mode, stk):
         s1 = cons(cons(1, cons(mode, tail_2)), stk)
         return cons(cons(0, " . "), s1)
 
-# Collect a list spine in reverse order paired with its terminating tail, stopping before embedded `__xa_vec_lit` forms.
-def xa_fmt_src_collect_list(cur, acc):
+# Collect a list spine in reverse order with element count and terminating tail, stopping before embedded
+# `__xa_vec_lit` forms (and before dotted `unquote`/`unquote-splicing`/`quasiquote` tails inside quasiquote).
+def xa_fmt_src_collect_list(cur, mode, acc, cnt):
     if (pairp(cur) is None):
-        return cons(acc, cur)
+        return [acc, cur, cnt]
     elif al_truthy(xa_fmt_src_is_veclit_p(cur)):
-        return cons(acc, cur)
+        return [acc, cur, cnt]
+    elif ((mode >= 10) and (cnt > 0) and al_truthy(xa_fmt_src_is_qq_form_p(cur))):
+        return [acc, cur, cnt]
     else:
-        return xa_fmt_src_collect_list(tail(cur), cons(head(cur), acc))
+        return xa_fmt_src_collect_list(tail(cur), mode, cons(head(cur), acc), (cnt + 1))
 
-# Render a pair form as `#(...)`, `'datum` (or unquoted f64 in code mode), or a proper/dotted parenthesized list.
+# Compute `(m0 m1 m2)` child modes for a list pair, mirroring `xa-nvl-modes` / `xa-nvl-visit-qq-pair` so
+# code-position `(quote <f64>)` unquotes only in true code mode (never inside quotes, quasiquotes, or `case` keys).
+def xa_fmt_src_list_modes(mode, item):
+    hd = head(item)
+    tl = tail(item)
+    hn = (string_downcase(str(hd)) if symbolp(hd) else "")
+    if (mode >= 10):
+        if ((al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")) and
+            pairp(tl) and
+            (tail(tl) is None)):
+            nk = (1 if al_equal(mode, 10) else (mode - 1))
+            return [1, nk, nk]
+        elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
+            return [1, (mode + 1), (mode + 1)]
+        else:
+            return [mode, mode, mode]
+    elif al_equal(mode, 4):
+        return [4, 4, 4]
+    elif al_equal(mode, 6):
+        return [6, 6, 6]
+    elif al_equal(mode, 5):
+        return [6, 1, 1]
+    elif al_equal(hn, "quote"):
+        return [1, 4, 4]
+    elif al_equal(hn, "quasiquote"):
+        return [1, 10, 10]
+    elif al_equal(hn, "case"):
+        return [1, 1, 5]
+    else:
+        return [1, 1, 1]
+
+# Render a pair form as `#(...)`, `'datum` (unquoting f64 only in true code mode), or a proper/dotted list.
 def xa_fmt_src_pair(item, mode, stk, out, lp, rp):
     if al_truthy(xa_fmt_src_is_veclit_p(item)):
         elems = tail(item)
@@ -8804,7 +8888,7 @@ def xa_fmt_src_pair(item, mode, stk, out, lp, rp):
             return xa_fmt_src_loop(stk, cons("#()", out), lp, rp)
         else:
             s1 = cons(cons(0, rp), stk)
-            s2 = xa_fmt_src_push_rev_elems(reverse(elems), 4, s1)
+            s2 = xa_fmt_src_push_rev_elems(reverse(elems), xa_fmt_src_vec_mode(mode), s1)
             return xa_fmt_src_loop(s2, cons(("#" + lp), out), lp, rp)
     elif al_truthy(xa_std_is_quote_form(item)):
         qval = nth(1, item)
@@ -8813,12 +8897,17 @@ def xa_fmt_src_pair(item, mode, stk, out, lp, rp):
         else:
             return xa_fmt_src_loop(cons(cons(1, cons(4, qval)), stk), cons("'", out), lp, rp)
     else:
-        col = xa_fmt_src_collect_list(item, None)
-        relems = head(col)
-        tail_2 = tail(col)
+        col = xa_fmt_src_collect_list(item, mode, None, 0)
+        relems = nth(0, col)
+        tail_2 = nth(1, col)
+        cnt = nth(2, col)
+        ms = xa_fmt_src_list_modes(mode, item)
+        m0 = nth(0, ms)
+        m1 = nth(1, ms)
+        m2 = nth(2, ms)
         s1 = cons(cons(0, rp), stk)
-        s2 = xa_fmt_src_pair_tail(tail_2, mode, s1)
-        s3 = xa_fmt_src_push_rev_elems(relems, mode, s2)
+        s2 = xa_fmt_src_pair_tail(tail_2, m2, s1)
+        s3 = xa_fmt_src_push_rev_modes(relems, (cnt - 1), m0, m1, m2, s2)
         return xa_fmt_src_loop(s3, cons(lp, out), lp, rp)
 
 # Iterative stack-based S-expression printer turning expanded AST values back into valid Alien source text.
@@ -8851,7 +8940,7 @@ def xa_fmt_src_loop(stk, out, lp, rp):
                     return xa_fmt_src_loop(rem, cons("#()", out), lp, rp)
                 else:
                     s1 = cons(cons(0, rp), rem)
-                    s2 = xa_fmt_src_push_vec_elems(item, (n - 1), s1)
+                    s2 = xa_fmt_src_push_vec_elems(item, (n - 1), xa_fmt_src_vec_mode(mode), s1)
                     return xa_fmt_src_loop(s2, cons(("#" + lp), out), lp, rp)
             elif pairp(item):
                 return xa_fmt_src_pair(item, mode, rem, out, lp, rp)
@@ -10335,7 +10424,12 @@ def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
 def xa_xao_expand_unit_xme(unit_forms, prelude_items, unit_idx_str):
     res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str)
     hdr = (";; xao-xme-meta: " + (xa_std_format_sexp([nth(1, res), nth(2, res)]) + "\n"))
-    return (hdr + xa_std_format_program(nth(0, res)))
+    body = (
+        ""
+        if (nth(0, res) is None)
+        else xa_fmt_src_prog_loop(nth(0, res), None, xa_std_lparen(), xa_std_rparen())
+    )
+    return (hdr + body)
 
 # Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
 def xa_air_drv_join_errs(errs, acc):
@@ -19302,11 +19396,59 @@ def xa_mpm_flat_post(out0, hset):
     _ichk = xa_check_no_internal_ops_opts(out1, None)
     return xa_umac_prune_dead_helpers(out1, hset)
 
+# Collect every lowercased symbol name appearing anywhere in `stk` into an AVL set.
+def xa_mpm_sym_set_loop(stk, acc):
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            return xa_mpm_sym_set_loop(rem, xa_avl_put(string_downcase(str(x)), True, acc))
+        elif pairp(x):
+            return xa_mpm_sym_set_loop(cons(head(x), cons(tail(x), rem)), acc)
+        elif vecp(x):
+            return xa_mpm_sym_set_loop(xa_umac_push_vec(x, 0, al_len(x), rem), acc)
+        else:
+            return xa_mpm_sym_set_loop(rem, acc)
+
+# Verify every symbol in a Wave >= 1 form list already appeared in `allowed`, is a gensym, is module-qualified, or
+# names an unshadowable syntax keyword; reject dynamically synthesized unqualified symbols before Wave >= 1 runs.
+def xa_mpm_chk_wave_syms_loop(stk, allowed):
+    if (stk is None):
+        return True
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            low = string_downcase(str(x))
+            if ((not (xa_avl_get(low, allowed) is None)) or
+                (not (xa_mpm_mg_span(low) is None)) or
+                (string_find(low, "/", 0) >= 0) or
+                al_equal(low, "__xa_vec_lit") or
+                al_equal(low, "__xa_mod_top") or
+                al_equal(low, "progn") or
+                al_equal(low, "quote") or
+                al_equal(low, "quasiquote") or
+                al_equal(low, "unquote") or
+                al_equal(low, "unquote-splicing")):
+                return xa_mpm_chk_wave_syms_loop(rem, allowed)
+            else:
+                raise RuntimeError(("multi-wave macro synthesized new symbol " + low))
+        elif pairp(x):
+            return xa_mpm_chk_wave_syms_loop(cons(head(x), cons(tail(x), rem)), allowed)
+        elif vecp(x):
+            return xa_mpm_chk_wave_syms_loop(xa_umac_push_vec(x, 0, al_len(x), rem), allowed)
+        else:
+            return xa_mpm_chk_wave_syms_loop(rem, allowed)
+
 # Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
-# `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+# `xa-umac-run-pass-try-mpm` guards only the host-side steps and rejects multi-wave dynamic symbol synthesis);
+# returns `(forms . hset)` or rejects.
 # !caps: (!try !jit)
 def xa_mpm_run_waves(what, forms, start_id):
-    res = xa_umac_run_pass_try_h(forms, start_id, 0, None, xa_umac_total_fuel())
+    allowed = xa_mpm_sym_set_loop([forms], None)
+    res = xa_umac_run_pass_try_mpm(forms, start_id, 0, None, xa_umac_total_fuel(), None, None, allowed)
     if al_truthy(head(res)):
         return tail(res)
     else:
@@ -19465,7 +19607,7 @@ def xa_expand_module_private_macros_source(forms0):
             exps = xa_mpm_export_set(hdrs, None)
             _k = xa_mpm_chk_exports_kept(xa_avl_keys_stk([exps], None), xa_mpm_def_names(body, None), xa_mpm_def_names(ebody, None))
             out = cons(sym("module"), cons(mname, xa_append_fast(hdrs, ebody)))
-            txt = xa_fmt_src_prog_loop([out], None, xa_std_lparen(), xa_std_rparen())
+            txt = xa_mpm_unwrap("format", xa_try((lambda : xa_fmt_src_prog_loop([out], None, xa_std_lparen(), xa_std_rparen()))))
             back = xa_mpm_unwrap("re-read", xa_try((lambda : xa_norm_vec_lits(xa_std_parse_lisp(txt)))))
             _one = (
                 True
