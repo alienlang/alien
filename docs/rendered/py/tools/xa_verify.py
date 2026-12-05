@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1005 fns, 0 structs | 35 effectful]
+# [Alien pure view (python) | 1009 fns, 0 structs | 35 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16957,16 +16957,34 @@ def xan_t9c_modeled_type_p(ty):
         else None
     )
 
-# Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified.
+# Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+def xan_t9c_hex(v):
+    return al_sub("0123456789abcdef", v, al_wrap((v + 1)))
+
+# Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+# doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+def xan_t9c_zenc_loop(s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        return xan_t9c_zenc_loop(s, al_wrap((i + 1)), n, (acc + ("zz" if al_num_eq(c, 122) else (al_sub(s, i, al_wrap((i + 1))) if (((c >= 97) and (c <= 122)) or ((c >= 48) and (c <= 57))) else ("z" + xan_t9c_hex(al_div(c, 16)) + xan_t9c_hex((c % 16)))))))
+
+# Z-encoded component of a generated name.
+def xan_t9c_zenc(s):
+    return xan_t9c_zenc_loop(s, 0, al_len(s), "")
+
+# Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. It is
+# the compiler's own `__xat_impl_<trait>_<type>_<method>` name, so a verified model names the binary's function.
 def xan_t9c_impl_name(trlc, tylc, mlc):
-    return string_to_symbol(("__xat_impl_" + trlc + "_" + tylc + "_" + mlc))
+    return string_to_symbol(("__xat_impl_" + xan_t9c_zenc(trlc) + "_" + xan_t9c_zenc(tylc) + "_" + xan_t9c_zenc(mlc)))
 
 # Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter.
 def xan_t9c_inst_sfx(tys, acc):
     if (tys is None):
         return acc
     else:
-        return xan_t9c_inst_sfx(tail(tys), (acc + "_" + xan_t9c_lc(head(tys))))
+        return xan_t9c_inst_sfx(tail(tys), (acc + "_" + xan_t9c_zenc(xan_t9c_lc(head(tys)))))
 
 # Mangled name of one monomorphic instance of a constrained generic, for example max-of__xat_i64.
 def xan_t9c_inst_name(f, tys):
@@ -17301,6 +17319,8 @@ def xan_t9c_parse_mparams(ps, tvlc, seen, acc, ctx):
             return xan_err_cat("Every parameter must be a typed (name type) pair in ", ctx)
         elif (xan_t9c_lc(head(p)) in seen):
             return xan_err_cat("Duplicate parameter in ", ctx)
+        elif al_equal(xan_t9c_lc(head(p)), "result"):
+            return xan_err_cat("A trait method may not name a parameter result (result names the return value in contracts) in ", ctx)
         elif (not al_truthy(xan_t9c_mtype_ok_p(nth(1, p), tvlc))):
             return xan_err_cat("Unmodelled trait method parameter type in ", ctx)
         else:
@@ -17446,6 +17466,20 @@ def xan_t9c_split_impl_tail(tail_2, acc, ctx):
     else:
         return cons(True, cons(reverse(acc), tail_2))
 
+# Tests whether a parameter list binds the name `result`, which a contract reads as the return value.
+def xan_t9c_binds_result_p(ps):
+    if (not pairp(ps)):
+        return None
+    elif (pairp(head(ps)) and
+        symbolp(head(head(ps))) and
+        (not (head(head(ps)) is None)) and
+        al_equal(xan_t9c_lc(head(head(ps))), "result")):
+        return True
+    elif (symbolp(head(ps)) and (not (head(ps) is None)) and al_equal(xan_t9c_lc(head(ps)), "result")):
+        return True
+    else:
+        return xan_t9c_binds_result_p(tail(ps))
+
 # Validate one impl member against its trait method spec and return its lowered record.
 def xan_t9c_parse_impl_def(d, trec, trlc, tylc, tname):
     ctx = ("impl (" + (str(tname) + (" " + (tylc + ")"))))
@@ -17466,6 +17500,8 @@ def xan_t9c_parse_impl_def(d, trec, trlc, tylc, tname):
         tvlc = xan_t9c_lc(al_at(trec, 1))
         if (not al_truthy(xan_proper_list_p(ps))):
             return xan_err_cat("Malformed parameter list in ", mctx)
+        elif al_truthy(xan_t9c_binds_result_p(ps)):
+            return xan_err_cat("An impl method may not name a parameter result (result names the return value in contracts) in ", mctx)
         elif (not al_truthy(xan_t9c_params_match_p(ps, al_at(mrec, 1), tvlc, tylc))):
             return xan_err_cat("Impl method signature does not match its trait method in ", mctx)
         elif (not al_truthy(xan_arrow_sym_p(nth(3, d)))):

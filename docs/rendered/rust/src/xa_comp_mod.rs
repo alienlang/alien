@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1009 fns, 0 structs | 112 effectful]
+// [Alien pure view (rust) | 1007 fns, 0 structs | 112 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -5160,30 +5160,11 @@ pub fn xa_trm_impl_form_p(f: Val) -> Val {
     (pairp(f) && (symbolp(head(f)) && (string_downcase(head(f).to_string()) == "impl")))
 }
 
-/// Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`.
-pub fn xa_trm_sanitize_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        acc
-    } else {
-        let c = al_at(s, i);
-        let okp = (((c >= 97) && (c <= 122)) || (((c >= 48) && (c <= 57)) || (c == 95)));
-        xa_trm_sanitize_loop(s, al_wrap((i + 1)), n, concat(acc, if al_truthy(okp) {
-            (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            "_"
-        }))
-    }
-}
-
-/// Lowercase and sanitize one component of a lowered impl function name.
-pub fn xa_trm_sanitize(s0: Val) -> Val {
-    let s = string_downcase(s0);
-    xa_trm_sanitize_loop(s, 0, s.len(), "")
-}
-
-/// Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method.
+/// Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+/// gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+/// is the very symbol the unit defines and the `__xa_impl_meta` record names.
 pub fn xa_trm_impl_fn_name(trait_: Val, type_: Val, method: Val) -> Val {
-    concat("__xat_impl_", concat(xa_trm_sanitize(trait_), concat("_", concat(xa_trm_sanitize(type_), concat("_", xa_trm_sanitize(method))))))
+    xa_tr_impl_name(trait_, type_, method)
 }
 
 /// Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
@@ -9368,7 +9349,8 @@ pub fn xa_umac_chk_progn_defmacro_loop(stk: Val) -> Val {
 }
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-/// check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+/// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+/// builds.
 pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
     let _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash);
@@ -9378,6 +9360,7 @@ pub fn xa_umac_prep_opts(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
     let mforms = (if al_truthy(hasm) { xa_expand_modules_if(forms, ifm) } else { forms });
     let _pchk = (if al_truthy(hasm) { xa_mod_enforce_privs(mforms) } else { None });
     let _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None));
+    let _tmc = xa_tr_chk_macro_collide(mforms, ifm);
     let start_id = (xa_umac_max_mg_loop(vec![mforms], 0) + 1);
     vec![hasm, mforms, start_id]
 }

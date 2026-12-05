@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 715 fns, 0 structs | 198 effectful]
+# [Alien pure view (python) | 731 fns, 0 structs | 199 effectful]
 # effects: sys-exec=37, spawn=8, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3655,6 +3655,8 @@ def xal_dup_scan_forms(forms: list[Any], path: str, seen: dict[str, tuple[str, A
         pub_path = (tail(prev) if al_truthy(prev) else None)
         if (nm is None):
             return xal_dup_scan_forms(tail(forms), path, seen, strict)
+        elif (string_find(string_downcase(nm), "__xat_", 0) >= 0):
+            return ("Link error: forbidden internal compiler name " + string_downcase(nm) + " in " + path + ": the __xat_ prefix is reserved for trait lowering")
         elif (al_truthy(strict) and al_truthy(prev) and (not al_equal(head(prev), path))):
             return ("Duplicate definition of " + nm + " (in " + head(prev) + " and " + path + ")")
         elif (al_truthy(tail(d)) and al_truthy(pub_path) and (not al_equal(pub_path, path))):
@@ -3897,7 +3899,9 @@ def xal_dup_pool_loop(rem_jobs, pending, res_map, first_err):
             send(wpid, head(rem_jobs))
             return xal_dup_pool_loop(tail(rem_jobs), pending, nmap, nerr)
 
-# Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision.
+# Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision. A source
+# definition taking the `__xat_` namespace the trait lowering owns is refused outright: it would stand in for an
+# impl helper or specialization another unit links against.
 def xal_dup_merge_one(defs, path, seen, strict):
     if (defs is None):
         return seen
@@ -3906,7 +3910,9 @@ def xal_dup_merge_one(defs, path, seen, strict):
         nm = head(d)
         prev = seen.get(nm)
         pub_path = (tail(prev) if al_truthy(prev) else None)
-        if (al_truthy(strict) and al_truthy(prev) and (not al_equal(head(prev), path))):
+        if (string_find(string_downcase(nm), "__xat_", 0) >= 0):
+            return ("Link error: forbidden internal compiler name " + string_downcase(nm) + " in " + path + ": the __xat_ prefix is reserved for trait lowering")
+        elif (al_truthy(strict) and al_truthy(prev) and (not al_equal(head(prev), path))):
             return ("Duplicate definition of " + nm + " (in " + head(prev) + " and " + path + ")")
         elif (al_truthy(tail(d)) and al_truthy(pub_path) and (not al_equal(pub_path, path))):
             return ("Duplicate definition of " + nm + " (in " + pub_path + " and " + path + ")")
@@ -7364,8 +7370,31 @@ def xal_xif_trait_params_p(ps) -> bool:
     else:
         return None
 
+# Check the optional contract slot of a trait method: a non-empty proper list of `(requires e ...)` /
+# `(ensures e ...)` / `(decreases e ...)` clauses, mirroring the compiler's `xa-tr-valid-ctrs-p`.
+def xal_xif_trait_ctrs_p(cs) -> bool:
+    if (cs is None):
+        return True
+    elif pairp(cs):
+        c = head(cs)
+        if (pairp(c) and
+            al_truthy(xal_xif_proper_list_p(c)) and
+            symbolp(head(c)) and
+            (not (head(c) is None)) and
+            pairp(tail(c)) and
+            al_truthy((
+                lambda h:
+                    (al_equal(h, "requires") or (al_equal(h, "ensures") or al_equal(h, "decreases")))
+            )(string_downcase(str(head(c)))))):
+            return xal_xif_trait_ctrs_p(tail(cs))
+        else:
+            return None
+    else:
+        return None
+
 # Check the method list of a __xa_trait_meta record: each entry is
-# `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...))` with a declared return type.
+# `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)])` with a declared
+# return type; the fifth slot carries the method's contracts to impls in sibling units.
 def xal_xif_trait_methods_p(ms) -> bool:
     if (ms is None):
         return True
@@ -7373,7 +7402,10 @@ def xal_xif_trait_methods_p(ms) -> bool:
         m = head(ms)
         if (pairp(m) and
             al_truthy(xal_xif_proper_list_p(m)) and
-            al_num_eq(xal_list_len(m), 4) and
+            (al_num_eq(xal_list_len(m), 4) or
+                (al_num_eq(xal_list_len(m), 5) and
+                    pairp(nth(4, m)) and
+                    al_truthy(xal_xif_trait_ctrs_p(nth(4, m))))) and
             stringp(nth(0, m)) and
             (al_len(nth(0, m)) > 0) and
             al_truthy(xal_xif_trait_params_p(nth(1, m))) and
@@ -8743,6 +8775,173 @@ def xal_xif_dup_metas(ms: XalStrList, idx: int, paths: XalStrList, seen: XalIntM
                 )
             else:
                 return xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, key, idx))
+
+# `((method . trait) ...)` of every method the `__xa_trait_meta` records of one unit declare.
+def xal_xif_trait_methods_of(ms: XalStrList, acc: list[Any]) -> list[Any]:
+    if (ms is None):
+        return acc
+    else:
+        m = head(ms)
+        r = (try_parse_lisp(m) if al_truthy(string_eq_at(m, 0, "(__xa_trait_meta")) else None)
+        f = (
+            head(al_at(r, 1))
+            if ((not (r is None)) and al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1)))
+            else None
+        )
+        return xal_xif_trait_methods_of(tail(ms), (
+            xal_xif_trait_meth_names(nth(4, f), nth(1, f), acc)
+            if (pairp(f) and al_num_eq(xal_list_len(f), 5) and stringp(nth(1, f)))
+            else acc
+        ))
+
+# Pairs each method name of one trait record's method list with the trait name.
+def xal_xif_trait_meth_names(ms, tname: str, acc: list[Any]) -> list[Any]:
+    if (not pairp(ms)):
+        return acc
+    else:
+        return xal_xif_trait_meth_names(tail(ms), tname, (
+            cons(cons(head(head(ms)), tname), acc)
+            if (pairp(head(ms)) and stringp(head(head(ms))))
+            else acc
+        ))
+
+# Names of a unit's packed public top-level definitions (an XSG8 summary's u32-length-prefixed name and u32 arity
+# pairs), untyped functions included.
+def xal_top_ord_names(tbin: str, pos: int, n: int, acc: XalStrList) -> XalStrList:
+    if (pos >= n):
+        return acc
+    else:
+        nm, p1 = xal_read_str_at(tbin, pos)
+        return xal_top_ord_names(tbin, al_wrap((p1 + 4)), n, cons(nm, acc))
+
+# Records unit `idx` as an owner of every name in `names`.
+def xal_xif_add_owners(names: XalStrList, idx: int, owners: dict[str, XalIntList]) -> dict[str, XalIntList]:
+    if (names is None):
+        return owners
+    else:
+        return xal_xif_add_owners(tail(names), idx, map_put(owners, head(names), cons(idx, al_map_get_or(owners, head(names), None))))
+
+# Names of the XIF1 `S` signatures of one unit: its typed functions and the generated struct / ADT helpers
+# (`make-foo`, `foo-p`, `foo-x`, `foo-with-x`, constructors and accessors).
+def xal_xif_sig_names(sigs: XalVecList, acc: XalStrList) -> XalStrList:
+    if (sigs is None):
+        return acc
+    else:
+        return xal_xif_sig_names(tail(sigs), cons(al_at(head(sigs), 0), acc))
+
+# Owner map of every name some unit defines for its siblings: XIF1 `S` signatures and, from the XSG8 summaries,
+# every public top-level definition.
+def xal_xif_owner_map(i: int, n: int, imap: XalIdxVecMap, sums: XalVecList, owners: dict[str, XalIntList]):
+    if (i >= n):
+        return owners
+    else:
+        o1 = xal_xif_add_owners(xal_xif_sig_names(al_at(imap.get(i), 2), None), i, owners)
+        tbin = (al_at(head(sums), 4) if pairp(sums) else "")
+        o2 = (
+            o1
+            if al_num_eq(al_len(tbin), 0)
+            else xal_xif_add_owners(xal_top_ord_names(tbin, 0, al_len(tbin), None), i, o1)
+        )
+        return xal_xif_owner_map(al_wrap((i + 1)), n, imap, (tail(sums) if pairp(sums) else None), o2)
+
+# First owner of `nm` other than unit `self`, or -1.
+def xal_xif_other_owner(ixs: XalIntList, self: int) -> int:
+    if (ixs is None):
+        return -1
+    elif (not al_num_eq(head(ixs), self)):
+        return head(ixs)
+    else:
+        return xal_xif_other_owner(tail(ixs), self)
+
+# Checks the trait methods of unit `i` against every definition of the other units and every user macro (macros
+# expand across all units through the shared macro prelude, so a macro of any unit, this one included, would rewrite
+# the method's calls everywhere).
+def xal_xif_trait_collide_unit(ms: list[Any], i: int, owners: dict[str, XalIntList], mowners: dict[str, int], paths: XalStrList):
+    if (ms is None):
+        return None
+    else:
+        m = head(head(ms))
+        k = al_map_get_or(mowners, m, -1)
+        j = xal_xif_other_owner(al_map_get_or(owners, m, None), i)
+        if (k >= 0):
+            return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of macro " + m + " in " + nth(k, paths))
+        elif (j >= 0):
+            return ("Link error: trait method " + m + " of trait " + tail(head(ms)) + " (in " + nth(i, paths) + ") collides with the definition of " + m + " in " + nth(j, paths))
+        else:
+            return xal_xif_trait_collide_unit(tail(ms), i, owners, mowners, paths)
+
+# Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
+# unit defines (a struct or ADT helper, a typed or untyped public function) or like a user macro of any unit would
+# capture that unit's calls. Rejects every such pair across the whole manifest, independent of which interfaces
+# each unit pulls; `mowners` maps each top-level `defmacro` name to its unit.
+def xal_xif_trait_collide_check(imap: XalIdxVecMap, sums: XalVecList, n: int, paths: XalStrList, mowners: dict[str, int]):
+    owners = xal_xif_owner_map(0, n, imap, sums, {})
+    return xal_xif_trait_collide_loop(0, n, imap, owners, mowners, paths)
+
+# Walks every unit's trait records for `xal-xif-trait-collide-check`.
+def xal_xif_trait_collide_loop(i: int, n: int, imap: XalIdxVecMap, owners: dict[str, XalIntList], mowners: dict[str, int], paths: XalStrList):
+    if (i >= n):
+        return None
+    else:
+        e = xal_xif_trait_collide_unit(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None), i, owners, mowners, paths)
+        if al_truthy(e):
+            return e
+        else:
+            return xal_xif_trait_collide_loop(al_wrap((i + 1)), n, imap, owners, mowners, paths)
+
+# Tests whether any unit's interface declares a trait.
+def xal_xif_any_trait_p(i: int, n: int, imap: XalIdxVecMap) -> bool:
+    if (i >= n):
+        return None
+    elif (not (xal_xif_trait_methods_of(al_at(imap.get(i), 1), None) is None)):
+        return True
+    else:
+        return xal_xif_any_trait_p(al_wrap((i + 1)), n, imap)
+
+# Lowercase names of the top-level `defmacro` forms of parsed source forms.
+def xal_macro_names_loop(forms: list[Any], acc: XalStrList) -> XalStrList:
+    if (not pairp(forms)):
+        return acc
+    elif (pairp(head(forms)) and
+        symbolp(head(head(forms))) and
+        (not (head(head(forms)) is None)) and
+        al_equal(string_downcase(str(head(head(forms)))), "defmacro") and
+        pairp(tail(head(forms))) and
+        symbolp(head(tail(head(forms)))) and
+        (not (head(tail(head(forms))) is None))):
+        return xal_macro_names_loop(tail(forms), cons(string_downcase(str(head(tail(head(forms))))), acc))
+    else:
+        return xal_macro_names_loop(tail(forms), acc)
+
+# Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
+# that), after any `#!` line.
+def xal_src_macro_names(src: str) -> XalStrList:
+    if (string_find(src, "defmacro", 0) < 0):
+        return None
+    else:
+        n = al_len(src)
+        r = try_parse_lisp(al_sub(src, xal_skip_shebang(src, n), n))
+        if al_eq(al_at(r, 0), sym("ok")):
+            return xal_macro_names_loop(al_at(r, 1), None)
+        else:
+            return None
+
+# Records unit `i` as the owner of every name in `names`.
+def xal_put_owner(names: XalStrList, i: int, acc: dict[str, int]) -> dict[str, int]:
+    if (names is None):
+        return acc
+    else:
+        return xal_put_owner(tail(names), i, map_put(acc, head(names), i))
+
+# Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
+# when some unit declares a trait.
+# !caps: !fs-ro
+def xal_macro_owner_map(paths: XalStrList, i: int, acc: dict[str, int]):
+    if (paths is None):
+        return acc
+    else:
+        src = read_file(head(paths))
+        return xal_macro_owner_map(tail(paths), al_wrap((i + 1)), (xal_put_owner(xal_src_macro_names(src), i, acc) if stringp(src) else acc))
 
 # Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 def xal_xif_dup_check(i: int, n: int, imap: XalIdxVecMap, paths: XalStrList, seen: XalIntMap):
@@ -10854,7 +11053,14 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
                     if al_truthy(lerr):
                         return [None, None, 0, 0, lerr, None]
                     else:
-                        derr = xal_xif_dup_check(0, al_len(xif_xps), imap0, user_paths, {})
+                        derr = al_or(
+                            xal_xif_dup_check(0, al_len(xif_xps), imap0, user_paths, {}),
+                            lambda: (
+                                xal_xif_trait_collide_check(imap0, sums, al_len(xif_xps), user_paths, xal_macro_owner_map(user_paths, 0, {}))
+                                if al_truthy(xal_xif_any_trait_p(0, al_len(xif_xps), imap0))
+                                else None
+                            )
+                        )
                         if al_truthy(derr):
                             return [None, None, 0, 0, derr, None]
                         else:
@@ -11742,6 +11948,11 @@ def xal_run_self_test_t9c_types():
     meta_impl_old = "(__xa_impl_meta \"ord\" \"i64\" (\"cmp\"))"
     meta_trait_noret = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a)) nil nil)))"
     meta_impl_dotted = "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" . \"__xat_impl_ord_i64_cmp\")))"
+    meta_trait_ctr = "(__xa_trait_meta \"pos\" \"Pos\" \"a\" ((\"bump\" ((\"x\" a)) i64 nil ((ensures (>= result 50))))))"
+    meta_trait_ctr_bad = "(__xa_trait_meta \"pos\" \"Pos\" \"a\" ((\"bump\" ((\"x\" a)) i64 nil (bogus))))"
+    meta_trait_ptx = "(__xa_trait_meta \"evil\" \"Evil\" \"a\" ((\"pt-x\" ((\"v\" a)) i64 nil)))"
+    imap_hij = map_put(map_put({}, 0, [["evil", "pt-x"], [meta_trait_ptx], None]), 1, [["pt", "pt-x"], None, [["pt-x", 1, "(def pt-x ((v pt)) -> i64 nil)"]]])
+    imap_nohij = map_put(map_put({}, 0, [["evil", "pt-x"], [meta_trait_ptx], None]), 1, [["pt"], None, [["pt-y", 1, "(def pt-y ((v pt)) -> i64 nil)"]]])
     src_t9c = ("(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n" + "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n")
     src_t9c2 = ("(trait (Ord a) (cmp ((x a) (y a)) -> str))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"x\"))\n" + "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (len (cmp x y)) 0) x y))\n")
     sig_t9c = xal_scan_sigs(src_t9c)
@@ -11766,6 +11977,18 @@ def xal_run_self_test_t9c_types():
         return "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta"
     elif al_truthy(xal_xif_valid_stub_p("max-of", stub_bad)):
         return "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry"
+    elif (not al_truthy(xal_xif_valid_meta_p(meta_trait_ctr))):
+        return "Self-test failed: XIF1 rejected a T9C trait meta carrying method contracts"
+    elif al_truthy(xal_xif_valid_meta_p(meta_trait_ctr_bad)):
+        return "Self-test failed: XIF1 accepted a T9C trait meta with a malformed contract slot"
+    elif (xal_xif_trait_collide_check(imap_hij, None, 2, paths, {}) is None):
+        return "Self-test failed: linker accepted a trait method named like a sibling unit's struct accessor"
+    elif (not (xal_xif_trait_collide_check(imap_nohij, None, 2, paths, {}) is None)):
+        return "Self-test failed: linker rejected a trait method that collides with nothing"
+    elif (xal_xif_trait_collide_check(imap_nohij, None, 2, paths, map_put({}, "pt-x", 1)) is None):
+        return "Self-test failed: linker accepted a trait method named like a user macro"
+    elif (not al_equal(xal_src_macro_names("#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n"), ["twice"])):
+        return "Self-test failed: linker missed a top-level defmacro name"
     elif (not (al_num_eq(xal_list_len(al_at(rec, 2)), 1) and
         al_equal(al_at(head(al_at(rec, 2)), 0), "max-of") and
         al_equal(al_at(head(al_at(rec, 2)), 2), stub_con))):

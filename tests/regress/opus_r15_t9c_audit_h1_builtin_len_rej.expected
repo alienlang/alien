@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: method len of trait evil may not take the name of a builtin, special form or keyword
