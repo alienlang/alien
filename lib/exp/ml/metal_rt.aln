@@ -770,8 +770,10 @@
            (rows (length tokens))
            (d (llamacfg-dim c))
            (ids (ok! (mtl-upload-i32 sess (i32-vec-from-list tokens)) "upload token ids"))
-           (_e (ok! (mtl-embed! sess (llamamodel-embed md) ids (llamascratch-x scr) rows d (llamacfg-vocab c)) "embed"))
+           (er (mtl-embed! sess (llamamodel-embed md) ids (llamascratch-x scr) rows d (llamacfg-vocab c)))
+           ;; Free the ids before unwrapping the embed result so an out-of-range id cannot leak the handle.
            (_i (ok! (rt/rt-free sess ids) "free token ids"))
+           (_e (ok! er "embed"))
            (_l (layers! sess md (llamamodel-layers md) rows pos0))
            (_r (copy-row! sess (llamascratch-x scr) (llamascratch-last scr) (fx- rows 1) d 0))
            (_n (ok! (mtl-rmsnorm! sess (llamascratch-last scr) (llamamodel-final-norm md) (llamascratch-lastn scr) 1 d
