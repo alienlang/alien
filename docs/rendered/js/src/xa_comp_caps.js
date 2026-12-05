@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 312 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 314 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -678,11 +678,99 @@ function xaFncapBindLamParams(rawps, bnd) {
 }
 
 /**
- * Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
- * RHS, trusting it only for a literal lambda whose body the checker itself walks, never for an opaque value.
+ * True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
+ * `error` parameter shadowing the builtin `error`.
  */
-function xaFncapLetBndPeff(b, notc) {
-  if ((al_truthy(notc) || (pairp(b) === null) || (pairp(tail(b)) === null))) {
+function xaFncapStubParamsOkP(ps) {
+  if ((ps === null)) {
+    return true;
+  } else if ((pairp(ps) === null)) {
+    return null;
+  } else {
+    const p = head(ps);
+    if ((pairp(p) &&
+      al_truthy(xaProperListP(p)) &&
+      al_equal(xaListLen(p), 2n) &&
+      symbolp(head(p)) &&
+      (!(al_equal(stringDowncase(al_str(head(p))), "error"))) &&
+      (!(al_equal(stringDowncase(al_str(head(p))), "&rest"))))) {
+      return xaFncapStubParamsOkP(tail(ps));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
+ * contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
+ * declared effect annotation stays sound even under `--no-typecheck`.
+ */
+function xaFncapPureErrLamP(val, bnd, funs) {
+  return (
+    pairp(val)
+      ? (
+        al_truthy(xaProperListP(val))
+          ? (
+            al_equal(xaListLen(val), 5n)
+              ? (
+                symbolp(head(val))
+                  ? (
+                    al_equal(stringDowncase(al_str(head(val))), "lambda")
+                      ? (
+                        al_truthy(xaFncapStubParamsOkP(nth(1n, val)))
+                          ? (
+                            symbolp(nth(2n, val))
+                              ? (
+                                al_equal(al_str(nth(2n, val)), "->")
+                                  ? (
+                                    (xaSbHasP("error", bnd) === null)
+                                      ? (
+                                        (xaSbHasP("error", funs) === null)
+                                          ? (() => {
+                                            const body = nth(4n, val);
+                                            return (
+                                              pairp(body)
+                                                ? (
+                                                  al_truthy(xaProperListP(body))
+                                                    ? (
+                                                      al_equal(xaListLen(body), 2n) &&
+                                                      (symbolp(head(body)) && (al_equal(al_str(head(body)), "error") && stringp(nth(1n, body))))
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            );
+                                          })()
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
+ * RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
+ * `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+ */
+function xaFncapLetBndPeff(b, notc, bnd, funs) {
+  if (((pairp(b) === null) || (pairp(tail(b)) === null))) {
     return null;
   } else {
     const rhs = nth(1n, b);
@@ -697,7 +785,11 @@ function xaFncapLetBndPeff(b, notc) {
       pairp(tail(nth(3n, rhs))))) {
       const pe = xaFncapRawtFnEff(nth(1n, nth(3n, rhs)));
       const val = nth(2n, rhs);
-      if ((pairp(val) && symbolp(head(val)) && al_equal(stringDowncase(al_str(head(val))), "lambda"))) {
+      if ((pairp(val) &&
+        symbolp(head(val)) &&
+        al_equal(stringDowncase(al_str(head(val))), "lambda") &&
+        ((notc === null) ||
+          ((!(al_eq(funs, sym("no-funs")))) && al_truthy(xaFncapPureErrLamP(val, bnd, funs)))))) {
         return pe;
       } else {
         return null;
@@ -716,7 +808,7 @@ function xaFncapBindLetBnds(bnds, bnd, notc) {
     const b = head(bnds);
     if ((pairp(b) && pairp(tail(b)))) {
       const nm = al_str(xaMacBndVar(b));
-      const pe = xaFncapLetBndPeff(b, notc);
+      const pe = xaFncapLetBndPeff(b, notc, bnd, sym("no-funs"));
       return xaFncapBindLetBnds(tail(bnds), xaFncapPutBnd(nm, ((pe === null) ? true : pe), bnd), notc);
     } else {
       return xaFncapBindLetBnds(tail(bnds), bnd, notc);
@@ -735,7 +827,7 @@ function xaFncapPushLetstarEff(bnds, bnd, stk, notc) {
     } else {
       const s1 = cons(cons(nth(1n, b), bnd), stk);
       const nm = al_str(xaMacBndVar(b));
-      const pe = xaFncapLetBndPeff(b, notc);
+      const pe = xaFncapLetBndPeff(b, notc, bnd, sym("no-funs"));
       return xaFncapPushLetstarEff(tail(bnds), xaFncapPutBnd(nm, ((pe === null) ? true : pe), bnd), s1, notc);
     }
   }
@@ -1127,8 +1219,8 @@ function xaFncapEffTrackedCtxP(rhs, bnd, effctx) {
  * annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
  * calling the name later stays an accounted dynamic call), else an opaque `t`.
  */
-function xaFncapLetBndVal(b, rhs, bnd, effctx) {
-  const pe = xaFncapLetBndPeff(b, xaNthSafe(3n, effctx));
+function xaFncapLetBndVal(b, rhs, bnd, funs, effctx) {
+  const pe = xaFncapLetBndPeff(b, xaNthSafe(3n, effctx), bnd, funs);
   if ((!(pe === null))) {
     return pe;
   } else if (al_truthy(xaFncapEffTrackedCtxP(rhs, bnd, effctx))) {
@@ -2194,13 +2286,13 @@ function xaFncapVarDirectLoop(stk, nm) {
  * the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
  * scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
  */
-function xaFncapScanLetBnds(bnds, allb, body, obnd, nbnd, st, stk, effctx) {
+function xaFncapScanLetBnds(bnds, allb, body, obnd, nbnd, funs, st, stk, effctx) {
   if ((pairp(bnds) === null)) {
     return [nbnd, st, stk];
   } else {
     const b = head(bnds);
     if (((pairp(b) === null) || (pairp(tail(b)) === null))) {
-      return xaFncapScanLetBnds(tail(bnds), allb, body, obnd, nbnd, st, stk, effctx);
+      return xaFncapScanLetBnds(tail(bnds), allb, body, obnd, nbnd, funs, st, stk, effctx);
     } else {
       const v0 = head(b);
       const rhs = nth(1n, b);
@@ -2223,9 +2315,9 @@ function xaFncapScanLetBnds(bnds, allb, body, obnd, nbnd, st, stk, effctx) {
         const st1 = (al_truthy(xaUqPsHasUniqP(nth(0n, lh))) ? xaFncapStUniq(st) : st);
         const st2 = xaFncapStUniqBit(st1, ((al_truthy(xaPureTypedBinderP(nth(0n, lh))) || al_truthy(nth(2n, lh))) ? 10n : 8n));
         const stk1 = xaPushExprsWith(lbnd, stk, nth(4n, lh));
-        return xaFncapScanLetBnds(tail(bnds), allb, body, obnd, xaAvlPut(nm, sym("local-lam"), nbnd), st2, stk1, effctx);
+        return xaFncapScanLetBnds(tail(bnds), allb, body, obnd, xaAvlPut(nm, sym("local-lam"), nbnd), funs, st2, stk1, effctx);
       } else {
-        return xaFncapScanLetBnds(tail(bnds), allb, body, obnd, xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, obnd, effctx), nbnd), st, cons(cons(rhs, xaFncapNoret(obnd, effctx)), stk), effctx);
+        return xaFncapScanLetBnds(tail(bnds), allb, body, obnd, xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, obnd, funs, effctx), nbnd), funs, st, cons(cons(rhs, xaFncapNoret(obnd, effctx)), stk), effctx);
       }
     }
   }
@@ -2235,13 +2327,13 @@ function xaFncapScanLetBnds(bnds, allb, body, obnd, nbnd, st, stk, effctx) {
  * Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
  * into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
  */
-function xaFncapScanLetstarBnds(bnds, body, cbnd, st, stk, effctx) {
+function xaFncapScanLetstarBnds(bnds, body, cbnd, funs, st, stk, effctx) {
   if ((pairp(bnds) === null)) {
     return [cbnd, st, stk];
   } else {
     const b = head(bnds);
     if (((pairp(b) === null) || (pairp(tail(b)) === null))) {
-      return xaFncapScanLetstarBnds(tail(bnds), body, cbnd, st, stk, effctx);
+      return xaFncapScanLetstarBnds(tail(bnds), body, cbnd, funs, st, stk, effctx);
     } else {
       const v0 = head(b);
       const rhs = nth(1n, b);
@@ -2267,9 +2359,9 @@ function xaFncapScanLetstarBnds(bnds, body, cbnd, st, stk, effctx) {
         const st1 = (al_truthy(xaUqPsHasUniqP(nth(0n, lh))) ? xaFncapStUniq(st) : st);
         const st2 = xaFncapStUniqBit(st1, ((al_truthy(xaPureTypedBinderP(nth(0n, lh))) || al_truthy(nth(2n, lh))) ? 10n : 8n));
         const stk1 = xaPushExprsWith(lbnd, stk, nth(4n, lh));
-        return xaFncapScanLetstarBnds(tail_2, body, xaAvlPut(nm, sym("local-lam"), cbnd), st2, stk1, effctx);
+        return xaFncapScanLetstarBnds(tail_2, body, xaAvlPut(nm, sym("local-lam"), cbnd), funs, st2, stk1, effctx);
       } else {
-        return xaFncapScanLetstarBnds(tail_2, body, xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, cbnd, effctx), cbnd), st, cons(cons(rhs, xaFncapNoret(cbnd, effctx)), stk), effctx);
+        return xaFncapScanLetstarBnds(tail_2, body, xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, cbnd, funs, effctx), cbnd), funs, st, cons(cons(rhs, xaFncapNoret(cbnd, effctx)), stk), effctx);
       }
     }
   }
@@ -2386,7 +2478,7 @@ function xaFncapScanLoop(stk, funs, st, effctx) {
             } else {
               const bnds = head(args);
               const body = tail(args);
-              const lr = xaFncapScanLetBnds(bnds, bnds, body, bnd, bnd, st, rem, effctx);
+              const lr = xaFncapScanLetBnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx);
               return xaFncapScanLoop(xaPushExprsWith(nth(0n, lr), nth(2n, lr), body), funs, nth(1n, lr), effctx);
             }
           }
@@ -2396,7 +2488,7 @@ function xaFncapScanLoop(stk, funs, st, effctx) {
               return xaFncapScanLoop(rem, funs, st, effctx);
             } else {
               const body = tail(args);
-              const lr = xaFncapScanLetstarBnds(head(args), body, bnd, st, rem, effctx);
+              const lr = xaFncapScanLetstarBnds(head(args), body, bnd, funs, st, rem, effctx);
               return xaFncapScanLoop(xaPushExprsWith(nth(0n, lr), nth(2n, lr), body), funs, nth(1n, lr), effctx);
             }
           }

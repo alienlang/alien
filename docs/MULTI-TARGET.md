@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [AIR Spec](AIR.md) · [Compiler Internals](internals.md) · [Multi-Target Design](MULTI-TARGET-DESIGN.md)
 
-Alien emits standalone, static Linux ELF64 executables by default. It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly modules, without an external assembler. Use the target's linker or archiver to embed a native object in C, C++, Rust, or Swift. WebAssembly modules load directly in a compatible host.
+Alien emits standalone, static Linux ELF64 executables by default (on a [native macOS Apple Silicon host](#native-macos-apple-silicon-host-build), the default is an arm64 Mach-O executable linked by `clang`). It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly modules, without an external assembler. Use the target's linker or archiver to embed a native object in C, C++, Rust, or Swift. WebAssembly modules load directly in a compatible host.
 
 ## 1. Supported Targets & Default Static Invariant
 
@@ -10,9 +10,9 @@ Alien emits standalone, static Linux ELF64 executables by default. It also emits
 |---|---|---|---|---|
 | `x86-64-linux` *(default)* | `x86_64-linux`, `x86-64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
 | `aarch64-linux` | `arm64-linux`, `aarch64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
-| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` or host linking; rejects `--out-elf`, `--safe-jit`, `--acr` |
-| `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
-| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
+| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` or host linking, stock or kqueue `--acr`; on a macOS host `--bin` links via `clang`, elsewhere it rejects `--out-elf`; rejects `--safe-jit` |
+| `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec` |
+| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec` |
 | `aarch64-linux-android` | `arm64-android`, `android-arm64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
 | `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
 | `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `COFF64` | *(none)* | `.obj` for host linking with the Win64 ABI; no `--out-elf` |
@@ -207,8 +207,39 @@ swift test --package-path build/exact-swift
 
 **Apple platform invariants:**
 - **100% public `libSystem` ABI**: Every OS operation lowers through `src/xa_air_rt_pal.aln` to public `libSystem` C symbols (`_mmap`, `_pthread_*`, `_clock_gettime`, `_arc4random_buf`, `___error`, etc.). Zero raw `svc #0x80` syscalls and zero private SPIs (futex parking uses a 64-bucket `pthread_mutex_t`/`pthread_cond_t` table).
-- **Strict iOS fail-closed rules**: `aarch64-apple-ios` and `aarch64-apple-ios-sim` reject `!jit`, `!exec`, `--out-elf`, `--acr`, and non-`--lib` builds at compile time. macOS-only symbols (`_posix_spawn`, `_NSGetExecutablePath`, `MAP_JIT`, `_pthread_jit_write_protect_np`) are never emitted in iOS objects.
+- **Kqueue ACR on every Apple target**: `--acr` builds the green-actor runtime with the Darwin `kqueue` reactor for `aarch64-apple-darwin` executables and objects and for `aarch64-apple-ios` / `aarch64-apple-ios-sim` library objects (live-verified on macOS 26.6 and the iPhoneOS 27.3 SDK).
+- **Strict iOS fail-closed rules**: `aarch64-apple-ios` and `aarch64-apple-ios-sim` reject `!jit`, `!exec`, `--out-elf`, and non-`--lib` builds at compile time (an iOS `--acr` build is always a library object). macOS-only symbols (`_posix_spawn`, `_NSGetExecutablePath`, `MAP_JIT`, `_pthread_jit_write_protect_np`) are never emitted in iOS objects.
 - **ARM64 ABI discipline**: Register `x18` (Apple platform register) is strictly reserved and never allocated or clobbered.
+
+### Native macOS Apple Silicon Host Build
+
+On a Mac with Apple Silicon (`uname -sm` is `Darwin arm64`), the `Makefile` builds the whole toolchain as native arm64 Mach-O executables. Every stage compiles to a Mach-O object with `xa-compile-air-obj-cli --target aarch64-apple-darwin` and links it with Apple `clang -arch arm64 -mmacosx-version-min=$(MACOS_MINOS) ... -lpthread -lm`. Linux hosts keep the static ELF build unchanged.
+
+```bash
+# Cold bootstrap: Apple clang builds tools/bootstrap/stage0_vm.c, the C VM compiles the Stage-1 Mach-O object
+# (or link one cross-built on Linux: make bootstrap BOOTSTRAP_OBJ=stage1_macos.o), then make compiler and make tools run
+make bootstrap
+
+# Stage-1 -> Stage-2 -> Stage-3 self-host; the fixed point is exact Mach-O object identity (stage2.o == stage3.o)
+make compiler
+
+# All native tools (build/alien, alien-fmt, alien-run, alien-test, alien-eval, alien-link, ...) as arm64 executables
+make -j8 all
+
+# Without --target, build/alien targets aarch64-apple-darwin: --bin emits a temporary .o and links it with clang
+build/alien --file examples/hello_pure.aln --bin hello && ./hello
+build/alien --acr --lib-dir lib --file examples/tcp_actors.aln --bin tcp_actors   # kqueue ACR executable
+build/alien --target x86-64-linux --file app.aln --bin app_linux                    # explicit cross targets still work
+
+# Native host checks, then the Apple Phase 2B suite with --no-skip against the real SDK (SDKROOT from xcrun)
+make test-mt
+```
+
+- **`--call` on the Mach-O compiler**: the Linux `build/alien-compiler` dispatches `--call <fn>` in its ELF runtime. The macOS build appends [`tools/cli/xa_compiler_main.aln`](../tools/cli/xa_compiler_main.aln) to the compiler sources. It is the object's `xa-cli-main` entry and accepts the same `--call`, `--aln-file-arg`, `--aln-manifest`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--out`, `--out-elf` and `--raw` arguments for every compiler entry point the `Makefile`, `build/alien`, `alien-link`, and `alien-run` invoke.
+- **Linking**: `build/alien` uses `$CC` (when it names a vetted executable) or `cc`, and `SDKROOT` reaches `clang` through the environment. `--minos` sets both `LC_BUILD_VERSION.minos` and `-mmacosx-version-min` (default `14.0`). A build with no output flag links a temporary executable, which is run under `--run` or `--acr` and then deleted.
+- **Make variables**: `MACOS_MINOS` (default `14.0`), `DARWIN_CC` (default `$(CC)`), `DARWIN_LDFLAGS` (default `-lpthread -lm`), `DARWIN_COMPILER_OPT` (default `-O2`), and `DARWIN_TOOL_OPT` (default `-O1`). macOS builds always run uncached (`NO_CACHE=1`), because the build caches need GNU `stat`/`sha256sum`, and `make all` skips the rendered source views (`NO_RENDER=1`).
+- **BSD userland**: without `/proc`, `build/alien` and `build/alien-run` locate their sibling tools from an absolute `argv[0]` or a relative one containing `/` (`build/alien`). The symlink guards for output and cache paths accept only the two root-owned Apple OS links `/tmp -> private/tmp` and `/var -> private/var` and keep refusing every other symlink. The `alien`, `alien-run` and `alien-fmt` shell helpers pick GNU `stat -c` / `mv -T` / `chmod --reference` on Linux and BSD `stat -f` / `mv -h` / `shasum -a 256` on macOS. On Linux, `tests/multi_target/macos_host_test.aln` checks these paths in a `bwrap` sandbox with a macOS layout and the BSD tool stubs in `tests/multi_target/bsd_userland/`. XAO incremental builds (`--xao-cache`, `--auto-xao`, `alien-link`) still need GNU `realpath -m` and `stat -c`.
+- **Apple disassembly tools**: `phase2b_apple_test.aln` prefers Homebrew or distro `llvm-nm` / `llvm-objdump` / `llvm-readobj`. If they are missing on macOS, it uses the Xcode LLVM `nm` / `objdump` from `xcrun --find`, and counts `__data` relocations with `objdump -r` when `llvm-readobj` is absent.
 
 ## 5. Runnable Quickstart: Linux x86-64 C + Alien `.a` / `.so`
 

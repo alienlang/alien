@@ -5,7 +5,32 @@
 
 CC ?= cc
 COMPILER ?= build/alien-compiler
+# Host detection: Linux x86-64 is the default build; a macOS Apple Silicon host (Darwin + arm64) builds native arm64
+# Mach-O executables instead (the `ifdef DARWIN_HOST` recipes below; docs/MULTI-TARGET.md#native-macos-apple-silicon-host-build).
+HOST_OS := $(shell uname -s 2>/dev/null || echo unknown)
+HOST_ARCH := $(shell uname -m 2>/dev/null || echo unknown)
+ifeq ($(HOST_OS)-$(HOST_ARCH),Darwin-arm64)
+DARWIN_HOST := 1
+# The cold bootstrap writes build/alien-bootstrap; later builds self-host from build/alien-compiler.
+BOOTSTRAP_BIN ?= $(if $(wildcard build/alien-compiler),build/alien-compiler,build/alien-bootstrap)
+# The build/XAO/derived caches rely on GNU stat/realpath/sha256sum; macOS builds always run uncached.
+NO_CACHE ?= 1
+# Rendered source views are derived docs; refresh them on Linux (make render-src still works on demand).
+NO_RENDER ?= 1
+MACOS_MINOS ?= 14.0
+DARWIN_CC ?= $(CC)
+DARWIN_LDFLAGS ?= -lpthread -lm
+DARWIN_COMPILER_OPT ?= -O2
+DARWIN_TOOL_OPT ?= -O1
+DARWIN_LINK = "$(DARWIN_CC)" -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
+DARWIN_OBJ_CLI = --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos $(MACOS_MINOS)
+# tools/cli/xa_compiler_main.aln gives the object-built compiler the `--call <fn>` dispatcher of the Linux ELF runtime.
+COMPILER_MAIN := tools/cli/xa_compiler_main.aln
+TIMEOUT_120 := $(shell command -v timeout >/dev/null 2>&1 && echo 'timeout 120')
+else
 BOOTSTRAP_BIN ?= build/alien-compiler
+TIMEOUT_120 := timeout 120
+endif
 # GNU make splits prerequisite lists on spaces even when the recipe quotes the path.
 empty :=
 space := $(empty) $(empty)
@@ -197,6 +222,35 @@ build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
 	cp -p -- "$$stage/alien-compiler-fast" "$$tmp" && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$@"; \
 	tmp=""
 
+ifdef DARWIN_HOST
+# Native macOS Apple Silicon Stage-1 -> Stage-2 -> Stage-3: each stage compiles src/xa_compiler_all.aln plus the
+# `--call` dispatcher (COMPILER_MAIN) to an arm64 Mach-O object with xa-compile-air-obj-cli and links it with clang;
+# the fixed point is exact Mach-O object identity, stage2.o == stage3.o.
+build/alien-compiler: src/xa_compiler_all.aln $(COMPILER_MAIN) | build
+	@if [ ! -x "$(BOOTSTRAP_BIN)" ]; then \
+		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
+		exit 1; \
+	fi
+	@set -eu; stages=""; \
+	trap '[ -z "$$stages" ] || rm -rf -- "$$stages"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	stages=$$(mktemp -d build/.bootstrap.XXXXXX); \
+	printf '%s\n' "$<" "$(COMPILER_MAIN)" > "$$stages/compiler.manifest"; \
+	comp="$(BOOTSTRAP_BIN)"; \
+	for s in 1 2 3; do \
+		"$$comp" $(DARWIN_OBJ_CLI) $(DARWIN_COMPILER_OPT) --aln-manifest "$$stages/compiler.manifest" \
+			--out-obj "$$stages/stage$$s.o" > /dev/null; \
+		echo "[Stage-$$s] $$stages/stage$$s.o ($$(wc -c < "$$stages/stage$$s.o" | tr -d ' ') B, built by $$comp)"; \
+		if [ "$$s" != 3 ]; then \
+			$(DARWIN_LINK) "$$stages/stage$$s.o" -o "$$stages/stage$$s" $(DARWIN_LDFLAGS); \
+			comp="$$stages/stage$$s"; \
+		fi; \
+	done; \
+	cmp "$$stages/stage2.o" "$$stages/stage3.o"; \
+	if cmp -s "$$stages/stage1.o" "$$stages/stage2.o"; then s12="Stage-1 == Stage-2 == Stage-3"; else s12="Stage-2 == Stage-3"; fi; \
+	mv -f -- "$$stages/stage2" "$@"; \
+	echo "[OK] Native macOS arm64 fixed point verified ($$s12 Mach-O objects): build/alien-compiler ($$(wc -c < "$@" | tr -d ' ') B)"
+else
 build/alien-compiler: src/xa_compiler_all.aln | build
 	@if [ ! -x "$(BOOTSTRAP_BIN)" ]; then \
 		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
@@ -243,7 +297,22 @@ build/alien-compiler: src/xa_compiler_all.aln | build
 		mv -- "$$stages/stage2" "$@"; \
 		echo "[OK] Fixed point verified: build/alien-compiler ($$(stat -c%s build/alien-compiler) B, sha256=$$(sha256sum build/alien-compiler | cut -c1-16))"; \
 	fi
+endif
 
+ifdef DARWIN_HOST
+# Native macOS tool build: an arm64 Mach-O object from the live compiler, linked with clang. The ELF entry argument
+# picks only the eval variant: xa-compile-air-m4b-elf-eval maps to --eval-host (the host actor stash ops).
+define compile-native-tool
+set -eu; staging=""; \
+trap '[ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
+trap 'exit 1' HUP INT TERM; \
+staging=$$(mktemp -d build/.tool.XXXXXX); \
+"$(COMPILER)" $(DARWIN_OBJ_CLI) $(DARWIN_TOOL_OPT) $(if $(filter xa-compile-air-m4b-elf-eval,$(1)),--eval-host) \
+	--file "$<" --out-obj "$$staging/tool.o" > /dev/null; \
+$(DARWIN_LINK) "$$staging/tool.o" -o "$$staging/tool" $(DARWIN_LDFLAGS); \
+mv -f -- "$$staging/tool" "$@"
+endef
+else
 define compile-native-tool
 set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; hit=0; cache_ok=0; \
 tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; staging=""; uid=""; $(CACHE_SH); \
@@ -274,6 +343,7 @@ if [ "$$hit" = "0" ]; then \
 	mv -- "$$staging/tool" "$@"; \
 fi
 endef
+endif
 
 # Build all 14 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
 tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner
@@ -310,7 +380,7 @@ build/xa_render_all.aln: $(RENDER_MODULES) Makefile | build
 	trap 'rm -f -- "$$tmp"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	cat -- $(RENDER_MODULES) > "$$tmp"; \
-	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
@@ -376,7 +446,7 @@ src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
 		if [ "$$first" = 0 ]; then printf '\n'; fi; \
 		cat -- "$$module"; first=0; \
 	done > "$$tmp"; \
-	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
@@ -463,10 +533,19 @@ test: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner test
 
 # Opt-in multi-target smoke gate. Each script reports missing optional host tools as SKIP.
+ifdef DARWIN_HOST
+# On a macOS Apple Silicon host: the native host checks, then the Apple Phase 2B suite with --no-skip against the real
+# SDK (SDKROOT defaults to `xcrun --show-sdk-path`).
+test-mt: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/macos_host_test.aln --no-skip
+	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/phase2b_apple_test.aln --no-skip
+else
 test-mt: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/ffi_polish_test.aln
+endif
 
 # Run only the lib/exp suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of exp.path
@@ -570,12 +649,38 @@ examples: all
 
 # Cold first-time Stage-0 bootstrap on a fresh Linux x86-64 host. EXCEPTION to the kernel-only rule for the compiler: it needs a C11
 # compiler ($(CC)) + libm once to build tools/bootstrap/stage0_vm.c; after Stage-1 no gcc/as/ld/libc/Python is ever used.
+ifdef DARWIN_HOST
+# Cold bootstrap on macOS Apple Silicon: build/alien-bootstrap is a native arm64 Mach-O Stage-1 compiler, linked by
+# clang from BOOTSTRAP_OBJ (a Mach-O object cross-built elsewhere, e.g. on Linux with
+# `build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin -O2 --aln-manifest <m> --out-obj
+# stage1_macos.o`, where <m> lists src/xa_compiler_all.aln and tools/cli/xa_compiler_main.aln) or, without it, compiled
+# by the C Stage-0 VM (tools/bootstrap/stage0_vm.c built with Apple clang); `make compiler` then self-hosts it to the
+# Mach-O fixed point.
+BOOTSTRAP_OBJ ?=
+bootstrap: build src/xa_compiler_all.aln $(COMPILER_MAIN)
+	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
+	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
+	if [ -n "$(BOOTSTRAP_OBJ)" ]; then \
+		echo "[bootstrap] linking $(BOOTSTRAP_OBJ) into build/alien-bootstrap"; \
+		cp -- "$(BOOTSTRAP_OBJ)" "$$s0d/stage1.o"; \
+	else \
+		$(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
+		echo "[Stage-0] compiling src/xa_compiler_all.aln + $(COMPILER_MAIN) to an arm64 Mach-O object in the C VM..."; \
+		"$$s0d/stage0_vm" src/xa_compiler_all.aln "(xa-compile-air-obj-opts (xa-obj-read-forms-loop (list \"src/xa_compiler_all.aln\" \"$(COMPILER_MAIN)\") nil) \"aarch64-apple-darwin\" \"$$s0d/stage1.o\" nil \"\" nil nil \"$(MACOS_MINOS)\" nil \"all\" t $(if $(filter -O2,$(DARWIN_COMPILER_OPT)),t,nil) nil nil 4194304)" > /dev/null; \
+	fi; \
+	$(DARWIN_LINK) "$$s0d/stage1.o" -o build/alien-bootstrap $(DARWIN_LDFLAGS); \
+	echo "[OK] build/alien-bootstrap ($$(wc -c < build/alien-bootstrap | tr -d ' ') B)"; \
+	rm -f build/alien-compiler
+	$(MAKE) BOOTSTRAP_BIN=build/alien-bootstrap build/alien-compiler
+	$(MAKE) COMPILER=build/alien-compiler tools
+else
 bootstrap: build src/xa_compiler_all.aln
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
 	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
 	"$$s0d/stage0_vm" --bootstrap src/xa_compiler_all.aln build/alien-compiler
 	$(MAKE) COMPILER=build/alien-compiler tools
+endif
 
 # Check or install optional dev/test/verify/bench host dependencies (supports rootless ~/.local)
 check-deps:
