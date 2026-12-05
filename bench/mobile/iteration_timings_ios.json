@@ -1,19 +1,23 @@
 {
   "platform": "Apple Silicon M1 iOS Simulator (iPhone 17 Pro / iOS 26.2)",
+  "app": "AlienGram 10,000-Photo Feed (Scroll + Pinch-to-Zoom + Pan + Heart Burst + Hot Reload)",
   "alien": {
-    "rc": 0,
-    "compile_ambc_ms": 6.0,
-    "device_apply_ms": 2.67,
-    "poll_roundtrip_ms": 47.48,
-    "edit_to_patch_ms": 8.67,
-    "ambc_bytes": 1991,
+    "compile_ambc_ms": 7.0,
+    "device_apply_ms": 6.3,
+    "edit_to_patch_ms": 13.3,
+    "poll_roundtrip_ms": 59.43,
+    "scroll_p50_us": 2462.8,
+    "scroll_max_us": 4524.4,
+    "gesture_p50_us": 205.2,
+    "gesture_max_us": 709.2,
+    "ambc_bytes": 5067,
     "state_preserved": true
   },
   "swiftui": {
-    "swiftc_warm_ms": 487.3,
-    "simctl_install_ms": 468.7,
-    "cold_launch_ms": 1296.2,
-    "total_ms": 2252.2,
+    "swiftc_warm_ms": 662.9,
+    "simctl_install_ms": 497.8,
+    "cold_launch_ms": 1549.2,
+    "total_ms": 2709.9,
     "state_preserved": false
   }
 }
