@@ -2747,6 +2747,7 @@ pub fn xac_compiler_modules() -> XacStrList {
         "xa_acr_links.aln",
         "xa_acr_runtime.aln",
         "xa_acr_dirty_io.aln",
+        "xa_acr_dirty_io_pool.aln",
         "xa_acr_reactor.aln",
         "xa_acr_par.aln",
         "xa_acr_pass.aln",
