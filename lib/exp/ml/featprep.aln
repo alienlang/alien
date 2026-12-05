@@ -11,7 +11,8 @@
           feature-spec-valid-p hash-seed-valid-p dense-params-valid-p
           murmur3-x86-32 murmur3-x64-128-low xxhash64 hash-bytes-ref
           id-bytes hash-id-ref hash-bucket-ref hashed-cross-ref
-          dense-transform-ref fit-dense-params vocab-build-ref vocab-remap-ref list-slice-ref)
+          dense-transform-ref FitDenseResult fit-dense-params fit-dense-params-value
+          vocab-build-ref vocab-remap-ref list-slice-ref)
 
   (type U64 (pair i64 i64))
 
@@ -264,22 +265,30 @@
           (let ((b (if (f64= (at d 4) 2.0) (f64- (at d 6) (at d 5)) (at d 6))))
             (f64/ (f64- y (at d 5)) (num/f64-max-nan b (at d 7))))))))
 
-  ;; Dense fitting returns either fitted parameters or a validation diagnostic.
+  ;; Dense fitting returns either fitted parameters or a validation diagnostic. Gradual callers
+  ;; may take it as (pair sym any); strict code cannot destructure the union, so it uses
+  ;; fit-dense-params-value instead.
   (type FitDenseResult (or (pair sym str) (pair sym f64-vec)))
 
-  ;; Installs population z-score or min/max from DENSE_STATS. Fit on the
-  ;; pre-normalization domain (after fill/clip/log when those are enabled).
-  (def fit-dense-params ((params f64-vec) (stats f64-vec)) -> FitDenseResult
+  ;; Installs population z-score or min/max from DENSE_STATS, returning the fitted vector or the
+  ;; diagnostic string, which --strict-types callers narrow with stringp.
+  (def fit-dense-params-value ((params f64-vec) (stats f64-vec)) -> (or f64-vec str)
     (if (not (and (dense-params-valid-p params) (fx= (len stats) 5)
                   (num/f64-finite-p (at stats 0)) (f64> (at stats 0) 0.0)))
-      (cons 'err "dense fit: invalid parameters or empty finite sample")
+      "dense fit: invalid parameters or empty finite sample"
       (let* ((mode (at params 4))
              (out (cond
                     ((f64= mode 0.0) params)
                     ((f64= mode 1.0)
                      (put (put params 5 (at stats 1)) 6 (f64sqrt (f64/ (at stats 2) (at stats 0)))))
                     (t (put (put params 5 (at stats 3)) 6 (at stats 4))))))
-        (if (dense-params-valid-p out) (cons 'ok out) (cons 'err "dense fit: invalid moments")))))
+        (if (dense-params-valid-p out) out "dense fit: invalid moments"))))
+
+  ;; Tags fit-dense-params-value as (ok . params) or (err . diagnostic). Fit on the
+  ;; pre-normalization domain (after fill/clip/log when those are enabled).
+  (def fit-dense-params ((params f64-vec) (stats f64-vec)) -> FitDenseResult
+    (let ((v (fit-dense-params-value params stats)))
+      (if (stringp v) (cons 'err v) (cons 'ok v))))
 
   ;; Assigns indices in first qualifying occurrence order; duplicates keep their index.
   (def- vocab-loop ((ids (list i64)) (counts (list i64)) (threshold i64)
@@ -289,21 +298,29 @@
       (let* ((id (car ids))
              (ct (if (null counts) 1 (car counts)))
              (rest (if (null counts) nil (cdr counts))))
-        (if (or (fx< ct threshold) (has out id))
-          (vocab-loop (cdr ids) rest threshold out n)
-          (vocab-loop (cdr ids) rest threshold (put out id n) (fx+ n 1))))))
+        (cond
+          ((fx< ct 0) (error "vocab build: negative count"))
+          ((or (fx< ct threshold) (has out id))
+           (vocab-loop (cdr ids) rest threshold out n))
+          (t (vocab-loop (cdr ids) rest threshold (put out id n) (fx+ n 1)))))))
 
-  ;; Fits a small vocab with aligned counts, or unit frequency if counts is nil.
+  ;; Fits a small vocab with aligned counts, or unit frequency if counts is nil. A negative count
+  ;; or min-count fails closed, as in the daemon's VOCAB_BUILD.
   (def vocab-build-ref ((ids (list i64)) (counts (list i64)) (min-count i64)) -> (pair i64 (map i64 i64))
-    (if (or (null counts) (fx= (len ids) (len counts)))
-      (vocab-loop ids counts min-count (map) 0)
-      (error "vocab build: counts length must match IDs")))
+    (cond
+      ((fx< min-count 0) (error "vocab build: non-negative min-count required"))
+      ((or (null counts) (fx= (len ids) (len counts)))
+       (vocab-loop ids counts min-count (map) 0))
+      (t (error "vocab build: counts length must match IDs"))))
 
-  ;; Maps an ID to the fitted vocab or a reproducible OOV bucket following it.
+  ;; Maps an ID to the fitted vocab or a reproducible OOV bucket following it. A non-positive OOV
+  ;; count or an invalid seed fails even for an in-vocab ID, as in the daemon's VOCAB_REMAP.
   (def vocab-remap-ref ((vocab (pair i64 (map i64 i64))) (id i64) (num-oov i64) (seed U64)) -> i64
-    (if (has (cdr vocab) id)
-      (get (cdr vocab) id)
-      (fx+ (car vocab) (hash-bucket-ref (hash-id-ref 'xxh64 (num/u64-from-fixnum id) seed) num-oov))))
+    (cond
+      ((fx<= num-oov 0) (error "vocab remap: positive OOV bucket count required"))
+      ((not (hash-seed-valid-p 'xxh64 seed)) (error "vocab remap: invalid seed"))
+      ((has (cdr vocab) id) (get (cdr vocab) id))
+      (t (fx+ (car vocab) (hash-bucket-ref (hash-id-ref 'xxh64 (num/u64-from-fixnum id) seed) num-oov)))))
 
   ;; Collects a row window, optionally retaining only first occurrences.
   (def- slice-loop ((row (list i64)) (n i64) (unique bool) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
@@ -318,7 +335,10 @@
   (def- skip-row ((row (list i64)) (n i64)) -> (list i64)
     (if (fx<= n 0) row (skip-row (cdr row) (fx- n 1))))
 
-  ;; Slices a small row before deduplication, keeping original encounter order.
+  ;; Slices a small row before deduplication, keeping original encounter order. A negative limit
+  ;; fails closed, as in the daemon's LIST_SLICE.
   (def list-slice-ref ((row (list i64)) (n i64) (last bool) (unique bool)) -> (list i64)
-    (if (fx<= n 0) nil
-      (slice-loop (if last (skip-row row (fx- (len row) n)) row) n unique (map) nil))))
+    (cond
+      ((fx< n 0) (error "list slice: non-negative limit required"))
+      ((fx= n 0) nil)
+      (t (slice-loop (if last (skip-row row (fx- (len row) n)) row) n unique (map) nil)))))
