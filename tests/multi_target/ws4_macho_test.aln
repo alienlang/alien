@@ -274,6 +274,37 @@
     (xa-ws4-assert (eq (vec-ref r-ovl 0) 'err) "overlapping .data relocations must fail closed")
     t))
 
+;; Emit a tiny macOS bundle with the given .data bytes, .data relocations and local defs; return its byte vector.
+(def xa-ws4-dreloc-macho-vec (data drels locals)
+  (let ((b (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 '(192 3 95 214) data 0 nil drels locals nil nil)))
+    (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b) nil)))
+
+;; Check that the 8 .data bytes at section offset off read back as the little-endian u32 halves lo and hi.
+(def xa-ws4-data-u64-is (v off lo hi msg)
+  (let ((p (fx+ (xa-ws4-u32 v 232) off)))
+    (xa-ws4-assert (and (fx= (xa-ws4-u32 v p) lo) (fx= (xa-ws4-u32 v (fx+ p 4)) hi)) msg)))
+
+;; `.data` relocation encoding with empty and non-empty `drelocs` (R13 F1: the addend patch list must be a proper
+;; list). Stage-0 runnable (no xa-try or syscalls), so `stage0_vm` exercises the emitter's list handling directly.
+(def xa-ws4-test-drelocs ()
+  (let* ((locals (list (xa-obj-mk-sym "d0" 'data 0 8 'obj) (xa-obj-mk-sym "d1" 'data 8 8 'obj)))
+         (data (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 0 0 0 0 0 0 0 0))
+         (v0 (xa-ws4-dreloc-macho-vec data nil locals))
+         (v1 (xa-ws4-dreloc-macho-vec data
+               (list (xa-obj-mk-dreloc 16 'data "d0" 4) (xa-obj-mk-dreloc 0 'data "d1" 16)) locals))
+         (v2 (xa-ws4-dreloc-macho-vec data nil nil)))
+    (xa-ws4-assert (fx= (xa-ws4-u32 v0 244) 0) "empty drelocs must emit 0 __data relocations")
+    (xa-ws4-data-u64-is v0 0 67305985 134678021 "empty drelocs must keep __data bytes 0..7")
+    (xa-ws4-data-u64-is v0 8 202050057 269422093 "empty drelocs must keep __data bytes 8..15")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v2 244) 0) "empty drelocs without locals must emit 0 __data relocations")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 244) 2) "two drelocs must emit 2 __data relocations")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 (xa-ws4-u32 v1 240)) 16) "first __data reloc must be the highest r_address")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 (fx+ (xa-ws4-u32 v1 240) 8)) 0) "second __data reloc must be r_address 0")
+    (xa-ws4-data-u64-is v1 0 16 0 "dreloc at 0 must store its addend 16 (r_extern=1 symbol supplies the base)")
+    (xa-ws4-data-u64-is v1 8 202050057 269422093 "unrelocated __data bytes 8..15 must be preserved")
+    (xa-ws4-data-u64-is v1 16 4 0 "dreloc at 16 must store its addend 4")
+    "drelocs_ok"))
+
 ;; Test AArch64 call.ext & call.ext.raw lowering (Darwin variadic stack vs Linux regs, 0B alloc when argc==nfixed,
 ;; FP-segment push/pop, hp/hl flush, x19..x22 root clobber, zero x18, zero x28 on call.ext.raw).
 (def xa-ws4-test-call-ext-lowering ()
@@ -337,6 +368,7 @@
 ;; them into a per-run /tmp directory.
 (def xa-ws4-macho-test () (!fs !io !try)
   (let* ((_fc (xa-ws4-test-fail-closed))
+         (_dr (xa-ws4-test-drelocs))
          (ext-irs (xa-ws4-test-call-ext-lowering))
          (ir-open3 (nth 0 ext-irs))
          (ir-raw (nth 1 ext-irs))
