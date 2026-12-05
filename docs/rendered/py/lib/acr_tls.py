@@ -2,6 +2,7 @@
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Annotated
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -607,36 +608,33 @@ def acr_tls__zero_bytes(n: int) -> str:
         return (bytes_u64(0) + acr_tls__zero_bytes(al_wrap((n - 8))))
 
 # Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
-type AcrTls__Field = list[int]
+type AcrTls__Field = Annotated[list[int], 15]
 
 # Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
 # local
-# !unique: v: !i64-vec, -> !i64-vec
-def acr_tls__fp_carry(v: list[int], i: int, c: int) -> list[int]:
+def acr_tls__fp_carry(v: Annotated[list[int], 15], i: int, c: int) -> Annotated[list[int], 15]:
     if al_num_eq(i, 15):
         return map_put(v, 0, al_wrap((v[0] + al_wrap((c * 19)))))
     else:
         x = al_wrap((al_vec_ref(v, i) + c))
-        v_2: list[int] = map_put(v, i, (x & 131071))  # !unique
+        v_2: Annotated[list[int], 15] = map_put(v, i, (x & 131071))
         return acr_tls__fp_carry(v_2, al_wrap((i + 1)), (x >> 17))
 
 # Normalize a convolution without any secret-dependent carry termination.
 # local
-# !unique: v: !i64-vec
-def acr_tls__fp_normalize(v: list[int]) -> list[int]:
-    v_2: list[int] = acr_tls__fp_carry(v, 0, 0)  # !unique
-    v_3: list[int] = acr_tls__fp_carry(v_2, 0, 0)  # !unique
+def acr_tls__fp_normalize(v: Annotated[list[int], 15]) -> AcrTls__Field:
+    v_2: Annotated[list[int], 15] = acr_tls__fp_carry(v, 0, 0)
+    v_3: Annotated[list[int], 15] = acr_tls__fp_carry(v_2, 0, 0)
     return acr_tls__fp_carry(v_3, 0, 0)
 
 # Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
 # local
-# !unique: v: !i64-vec
-def acr_tls__fp_addsub(a: AcrTls__Field, b: AcrTls__Field, sign: int, v: list[int], i: int) -> AcrTls__Field:
+def acr_tls__fp_addsub(a: AcrTls__Field, b: AcrTls__Field, sign: int, v: Annotated[list[int], 15], i: int) -> AcrTls__Field:
     if al_num_eq(i, 15):
         return acr_tls__fp_normalize(v)
     else:
         x = al_wrap((al_vec_ref(a, i) + al_wrap((sign * al_vec_ref(b, i)))))
-        v_2: list[int] = map_put(v, i, x)  # !unique
+        v_2: Annotated[list[int], 15] = map_put(v, i, x)
         return acr_tls__fp_addsub(a, b, sign, v_2, al_wrap((i + 1)))
 
 # Add two field elements modulo p.
@@ -683,7 +681,7 @@ def acr_tls__fp_mul(a: AcrTls__Field, b: AcrTls__Field) -> AcrTls__Field:
     b12 = b[12]
     b13 = b[13]
     b14 = b[14]
-    v: list[int] = list([
+    v: Annotated[list[int], 15] = list([
         al_wrap((al_wrap((a0 * b0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))),
         al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))),
         al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))),
@@ -699,17 +697,16 @@ def acr_tls__fp_mul(a: AcrTls__Field, b: AcrTls__Field) -> AcrTls__Field:
         al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))),
         al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19 * al_wrap((a14 * b14)))))),
         al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0))))))))))
-    ])  # !unique
+    ])
     return acr_tls__fp_normalize(v)
 
 # Multiply by the public Montgomery coefficient without a full convolution.
 # local
-# !unique: v: !i64-vec
-def acr_tls__fp_scale_loop(a: AcrTls__Field, k: int, v: list[int], i: int) -> AcrTls__Field:
+def acr_tls__fp_scale_loop(a: AcrTls__Field, k: int, v: Annotated[list[int], 15], i: int) -> AcrTls__Field:
     if al_num_eq(i, 15):
         return acr_tls__fp_normalize(v)
     else:
-        v_2: list[int] = map_put(v, i, al_wrap((k * al_vec_ref(a, i))))  # !unique
+        v_2: Annotated[list[int], 15] = map_put(v, i, al_wrap((k * al_vec_ref(a, i))))
         return acr_tls__fp_scale_loop(a, k, v_2, al_wrap((i + 1)))
 
 # Build the public field constants smaller than one limb.
@@ -719,15 +716,14 @@ def acr_tls__fp_small(x: int) -> AcrTls__Field:
 
 # Load successive 17-bit little-endian digits, ignoring bit 255.
 # local
-# !unique: v: !i64-vec
-def acr_tls__fp_load(s: str, i: int, v: list[int]) -> AcrTls__Field:
+def acr_tls__fp_load(s: str, i: int, v: Annotated[list[int], 15]) -> AcrTls__Field:
     if al_num_eq(i, 15):
         return v
     else:
         bit = al_wrap((i * 17))
         off = (bit >> 3)
         x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1))) << 8)) | al_wrap((al_at(s, al_wrap((off + 2))) << 16))))
-        v_2: list[int] = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071))  # !unique
+        v_2: Annotated[list[int], 15] = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071))
         return acr_tls__fp_load(s, al_wrap((i + 1)), v_2)
 
 # Evaluate whether every limb above limb zero is all ones, without early exits.
@@ -767,14 +763,13 @@ def acr_tls__fp_eq(a: AcrTls__Field, b: AcrTls__Field) -> bool:
 
 # Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
 # local
-# !unique: v: !i64-vec
-def acr_tls__fp_select_loop(a: AcrTls__Field, b: AcrTls__Field, mask: int, v: list[int], i: int) -> AcrTls__Field:
+def acr_tls__fp_select_loop(a: AcrTls__Field, b: AcrTls__Field, mask: int, v: Annotated[list[int], 15], i: int) -> AcrTls__Field:
     if al_num_eq(i, 15):
         return v
     else:
         x = al_vec_ref(a, i)
         y = al_vec_ref(b, i)
-        v_2: list[int] = map_put(v, i, (x ^ (mask & (x ^ y))))  # !unique
+        v_2: Annotated[list[int], 15] = map_put(v, i, (x ^ (mask & (x ^ y))))
         return acr_tls__fp_select_loop(a, b, mask, v_2, al_wrap((i + 1)))
 
 # Keep the first coordinate for bit zero or the second for bit one.
@@ -801,7 +796,7 @@ def acr_tls__fp_square(a: AcrTls__Field) -> AcrTls__Field:
     a12 = a[12]
     a13 = a[13]
     a14 = a[14]
-    v: list[int] = list([
+    v: Annotated[list[int], 15] = list([
         al_wrap((al_wrap((a0 * a0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))),
         al_wrap((al_wrap((2 * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19 * al_wrap((a8 * a8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))),
         al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2 * al_wrap((a0 * a2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))),
@@ -817,7 +812,7 @@ def acr_tls__fp_square(a: AcrTls__Field) -> AcrTls__Field:
         al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38 * al_wrap((a13 * a14)))))))),
         al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19 * al_wrap((a14 * a14)))))),
         al_wrap((al_wrap((a7 * a7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
-    ])  # !unique
+    ])
     return acr_tls__fp_normalize(v)
 
 # Repeated squares over a fixed field exponent or addition-chain segment.
@@ -904,8 +899,7 @@ def acr_tls__x25519_base(k: str) -> str:
 
 # Update one ChaCha20 quarter-round in a uniquely owned, packed state.
 # local
-# !unique: s: !i64-vec, -> !i64-vec
-def acr_tls__qr_state(s: list[int], a: int, b: int, c: int, d: int) -> list[int]:
+def acr_tls__qr_state(s: Annotated[list[int], 16], a: int, b: int, c: int, d: int) -> Annotated[list[int], 16]:
     x = al_vec_ref(s, a)
     y = al_vec_ref(s, b)
     z = al_vec_ref(s, c)
@@ -922,8 +916,7 @@ def acr_tls__qr_state(s: list[int], a: int, b: int, c: int, d: int) -> list[int]
 
 # Pack constants, key, counter and nonce into the RFC 8439 layout.
 # local
-# !unique: -> !i64-vec
-def acr_tls__chacha20_init_state(key: str, counter: int, nonce: str) -> list[int]:
+def acr_tls__chacha20_init_state(key: str, counter: int, nonce: str) -> Annotated[list[int], 16]:
     return list([
         1634760805,
         857760878,
@@ -945,24 +938,23 @@ def acr_tls__chacha20_init_state(key: str, counter: int, nonce: str) -> list[int
 
 # Apply ten column/diagonal double rounds without allocating intermediate states.
 # local
-# !unique: s: !i64-vec, -> !i64-vec
-def acr_tls__chacha20_rounds(r: int, s: list[int]) -> list[int]:
+def acr_tls__chacha20_rounds(r: int, s: Annotated[list[int], 16]) -> Annotated[list[int], 16]:
     if al_num_eq(r, 10):
         return s
     else:
-        s_2: list[int] = acr_tls__qr_state(s, 0, 4, 8, 12)  # !unique
-        s_3: list[int] = acr_tls__qr_state(s_2, 1, 5, 9, 13)  # !unique
-        s_4: list[int] = acr_tls__qr_state(s_3, 2, 6, 10, 14)  # !unique
-        s_5: list[int] = acr_tls__qr_state(s_4, 3, 7, 11, 15)  # !unique
-        s_6: list[int] = acr_tls__qr_state(s_5, 0, 5, 10, 15)  # !unique
-        s_7: list[int] = acr_tls__qr_state(s_6, 1, 6, 11, 12)  # !unique
-        s_8: list[int] = acr_tls__qr_state(s_7, 2, 7, 8, 13)  # !unique
-        s_9: list[int] = acr_tls__qr_state(s_8, 3, 4, 9, 14)  # !unique
+        s_2: Annotated[list[int], 16] = acr_tls__qr_state(s, 0, 4, 8, 12)
+        s_3: Annotated[list[int], 16] = acr_tls__qr_state(s_2, 1, 5, 9, 13)
+        s_4: Annotated[list[int], 16] = acr_tls__qr_state(s_3, 2, 6, 10, 14)
+        s_5: Annotated[list[int], 16] = acr_tls__qr_state(s_4, 3, 7, 11, 15)
+        s_6: Annotated[list[int], 16] = acr_tls__qr_state(s_5, 0, 5, 10, 15)
+        s_7: Annotated[list[int], 16] = acr_tls__qr_state(s_6, 1, 6, 11, 12)
+        s_8: Annotated[list[int], 16] = acr_tls__qr_state(s_7, 2, 7, 8, 13)
+        s_9: Annotated[list[int], 16] = acr_tls__qr_state(s_8, 3, 4, 9, 14)
         return acr_tls__chacha20_rounds(al_wrap((r + 1)), s_9)
 
 # Add the initial state back into the mixed state and serialize little-endian.
 # local
-def acr_tls__chacha20_serialize(init: list[int], mixed: list[int], i: int, acc: list[str]) -> str:
+def acr_tls__chacha20_serialize(init: Annotated[list[int], 16], mixed: Annotated[list[int], 16], i: int, acc: list[str]) -> str:
     if al_num_eq(i, 16):
         return bytes_concat(reverse(acc))
     else:
@@ -1544,7 +1536,7 @@ def acr_tls__get_u64_be(s: str, i: int) -> AcrTls__Word64:
 
 # SHA-512 round constants.
 # local
-def acr_tls__sha512_k() -> list[AcrTls__Word64]:
+def acr_tls__sha512_k() -> Annotated[list[AcrTls__Word64], 80]:
     return [
         acr_tls__make_word64(1116352408, 3609767458),
         acr_tls__make_word64(1899447441, 602891725),
@@ -1630,7 +1622,7 @@ def acr_tls__sha512_k() -> list[AcrTls__Word64]:
 
 # SHA-512 initial hash values.
 # local
-def acr_tls__sha512_h0() -> list[AcrTls__Word64]:
+def acr_tls__sha512_h0() -> Annotated[list[AcrTls__Word64], 8]:
     return [
         acr_tls__make_word64(1779033703, 4089235720),
         acr_tls__make_word64(3144134277, 2227873595),
@@ -1657,7 +1649,7 @@ def acr_tls__sha512_pad(msg: str) -> str:
 
 # Fill the 80-word message schedule, with the first 16 words loaded from the block.
 # local
-def acr_tls__sha512_schedule(msg: str, off: int, i: int, w: list[AcrTls__Word64]) -> list[AcrTls__Word64]:
+def acr_tls__sha512_schedule(msg: str, off: int, i: int, w: Annotated[list[AcrTls__Word64], 80]) -> Annotated[list[AcrTls__Word64], 80]:
     if al_num_eq(i, 80):
         return w
     else:
@@ -1670,7 +1662,7 @@ def acr_tls__sha512_schedule(msg: str, off: int, i: int, w: list[AcrTls__Word64]
 
 # Compress 80 rounds, then add the chaining state modulo 2^64.
 # local
-def acr_tls__sha512_rounds(k: list[AcrTls__Word64], w: list[AcrTls__Word64], h: list[AcrTls__Word64], i: int, a: AcrTls__Word64, b: AcrTls__Word64, c: AcrTls__Word64, d: AcrTls__Word64, e: AcrTls__Word64, f: AcrTls__Word64, g: AcrTls__Word64, hh: AcrTls__Word64) -> list[AcrTls__Word64]:
+def acr_tls__sha512_rounds(k: Annotated[list[AcrTls__Word64], 80], w: Annotated[list[AcrTls__Word64], 80], h: Annotated[list[AcrTls__Word64], 8], i: int, a: AcrTls__Word64, b: AcrTls__Word64, c: AcrTls__Word64, d: AcrTls__Word64, e: AcrTls__Word64, f: AcrTls__Word64, g: AcrTls__Word64, hh: AcrTls__Word64) -> Annotated[list[AcrTls__Word64], 8]:
     if al_num_eq(i, 80):
         return [
             acr_tls__word64_add(al_at(h, 0), a),
@@ -1689,7 +1681,7 @@ def acr_tls__sha512_rounds(k: list[AcrTls__Word64], w: list[AcrTls__Word64], h: 
 
 # Walk SHA-512 blocks without copying a block or rebuilding round constants.
 # local
-def acr_tls__sha512_loop(msg: str, off: int, k: list[AcrTls__Word64], h: list[AcrTls__Word64]) -> str:
+def acr_tls__sha512_loop(msg: str, off: int, k: Annotated[list[AcrTls__Word64], 80], h: Annotated[list[AcrTls__Word64], 8]) -> str:
     if (off >= al_len(msg)):
         return (acr_tls__word64_be(al_at(h, 0)) + acr_tls__word64_be(al_at(h, 1)) + acr_tls__word64_be(al_at(h, 2)) + acr_tls__word64_be(al_at(h, 3)) + acr_tls__word64_be(al_at(h, 4)) + acr_tls__word64_be(al_at(h, 5)) + acr_tls__word64_be(al_at(h, 6)) + acr_tls__word64_be(al_at(h, 7)))
     else:
@@ -1957,45 +1949,42 @@ def acr_tls__ed_point_double(p: list[AcrTls__Field]) -> list[AcrTls__Field]:
 
 # Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
 # local
-# !unique: tbl: !i64-vec, -> !i64-vec
-def acr_tls__ed_table_store(tbl: list[int], pt: list[AcrTls__Field], base: int, i: int) -> list[int]:
+def acr_tls__ed_table_store(tbl: Annotated[list[int], 960], pt: list[AcrTls__Field], base: int, i: int) -> Annotated[list[int], 960]:
     if al_num_eq(i, 60):
         return tbl
     else:
-        tbl_2: list[int] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap((i // 15)), pt), (i % 15)))  # !unique
+        tbl_2: Annotated[list[int], 960] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap((i // 15)), pt), (i % 15)))
         return acr_tls__ed_table_store(tbl_2, pt, base, al_wrap((i + 1)))
 
 # Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
 # local
-# !unique: tbl: !i64-vec
-def acr_tls__ed_table_fill(tbl: list[int], p: list[AcrTls__Field], prev: list[AcrTls__Field], j: int) -> list[int]:
+def acr_tls__ed_table_fill(tbl: Annotated[list[int], 960], p: list[AcrTls__Field], prev: list[AcrTls__Field], j: int) -> Annotated[list[int], 960]:
     if al_num_eq(j, 16):
         return tbl
     else:
         cur = (acr_tls__ed_point_double(p) if al_num_eq(j, 2) else acr_tls__ed_point_add(prev, p))
-        tbl_2: list[int] = acr_tls__ed_table_store(tbl, cur, al_wrap((j * 60)), 0)  # !unique
+        tbl_2: Annotated[list[int], 960] = acr_tls__ed_table_store(tbl, cur, al_wrap((j * 60)), 0)
         return acr_tls__ed_table_fill(tbl_2, p, cur, al_wrap((j + 1)))
 
 # Precompute [0]P..[15]P as one 960-limb table for the radix-16 fixed-window multiplication.
 # local
-def acr_tls__ed_table(p: list[AcrTls__Field]) -> list[int]:
-    tbl: list[int] = acr_tls__ed_table_store(([0] * 960), acr_tls__ed_identity(), 0, 0)  # !unique
-    tbl_2: list[int] = acr_tls__ed_table_store(tbl, p, 60, 0)  # !unique
+def acr_tls__ed_table(p: list[AcrTls__Field]) -> Annotated[list[int], 960]:
+    tbl: Annotated[list[int], 960] = acr_tls__ed_table_store(([0] * 960), acr_tls__ed_identity(), 0, 0)
+    tbl_2: Annotated[list[int], 960] = acr_tls__ed_table_store(tbl, p, 60, 0)
     return acr_tls__ed_table_fill(tbl_2, p, p, 2)
 
 # Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
 # local
-# !unique: m: !i64-vec
-def acr_tls__ed_digit_masks(digit: int, m: list[int], j: int) -> list[int]:
+def acr_tls__ed_digit_masks(digit: int, m: Annotated[list[int], 16], j: int) -> Annotated[list[int], 16]:
     if al_num_eq(j, 16):
         return m
     else:
-        m_2: list[int] = map_put(m, j, al_wrap((0 - ((al_wrap(((j ^ digit) - 1)) >> 8) & 1))))  # !unique
+        m_2: Annotated[list[int], 16] = map_put(m, j, al_wrap((0 - ((al_wrap(((j ^ digit) - 1)) >> 8) & 1))))
         return acr_tls__ed_digit_masks(digit, m_2, al_wrap((j + 1)))
 
 # OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
 # local
-def acr_tls__ed_table_limb(tbl: list[int], masks: list[int], off: int, j: int, acc: int) -> int:
+def acr_tls__ed_table_limb(tbl: Annotated[list[int], 960], masks: Annotated[list[int], 16], off: int, j: int, acc: int) -> int:
     if al_num_eq(j, 16):
         return acc
     else:
@@ -2003,8 +1992,7 @@ def acr_tls__ed_table_limb(tbl: list[int], masks: list[int], off: int, j: int, a
 
 # Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
 # local
-# !unique: v: !i64-vec
-def acr_tls__ed_table_coord(tbl: list[int], masks: list[int] | None, digit: int, c: int, v: list[int], i: int) -> AcrTls__Field:
+def acr_tls__ed_table_coord(tbl: Annotated[list[int], 960], masks: Annotated[list[int], 16] | None, digit: int, c: int, v: Annotated[list[int], 15], i: int) -> AcrTls__Field:
     if al_num_eq(i, 15):
         return v
     else:
@@ -2014,12 +2002,12 @@ def acr_tls__ed_table_coord(tbl: list[int], masks: list[int] | None, digit: int,
             if (masks is None)
             else acr_tls__ed_table_limb(tbl, masks, off, 0, 0)
         )
-        v_2: list[int] = map_put(v, i, x)  # !unique
+        v_2: Annotated[list[int], 15] = map_put(v, i, x)
         return acr_tls__ed_table_coord(tbl, masks, digit, c, v_2, al_wrap((i + 1)))
 
 # Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
 # local
-def acr_tls__ed_table_entry(tbl: list[int], digit: int, secret: bool) -> list[AcrTls__Field]:
+def acr_tls__ed_table_entry(tbl: Annotated[list[int], 960], digit: int, secret: bool) -> list[AcrTls__Field]:
     masks = (acr_tls__ed_digit_masks(digit, ([0] * 16), 0) if al_truthy(secret) else None)
     return [
         acr_tls__ed_table_coord(tbl, masks, digit, 0, ([0] * 15), 0),
@@ -2030,7 +2018,7 @@ def acr_tls__ed_table_entry(tbl: list[int], digit: int, secret: bool) -> list[Ac
 
 # Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
 # local
-def acr_tls__ed_window_loop(scalar: str, tbl: list[int], secret: bool, w: int, acc: list[AcrTls__Field]) -> list[AcrTls__Field]:
+def acr_tls__ed_window_loop(scalar: str, tbl: Annotated[list[int], 960], secret: bool, w: int, acc: list[AcrTls__Field]) -> list[AcrTls__Field]:
     if (w < 0):
         return acc
     else:
@@ -2040,7 +2028,7 @@ def acr_tls__ed_window_loop(scalar: str, tbl: list[int], secret: bool, w: int, a
 
 # Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
 # local
-def acr_tls__ed_scalarmult(scalar: str, tbl: list[int], secret: bool) -> list[AcrTls__Field]:
+def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 960], secret: bool) -> list[AcrTls__Field]:
     return acr_tls__ed_window_loop(scalar, tbl, secret, 63, acr_tls__ed_identity())
 
 # The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
@@ -6089,7 +6077,7 @@ type AcrTls__TlsHttpsReaperMsg = str | list[str | int | Pid[AcrTls__HttpsWorkerM
 
 # Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 # local
-# !caps: (!io !fs-ro !actors !dyn)
+# !caps: (!io !fs-ro !actors !e)
 def acr_tls__https_conn_actor[R](fd: int, cert_der: str, priv_seed: str, handler: Callable[[dict[str, str]], dict[str, R]], reaper: Pid[AcrTls__TlsHttpsReaperMsg]) -> bool:
     acr_tls__acr_https_handle_conn(fd, cert_der, priv_seed, handler)
     me: Pid[AcrTls__HttpsWorkerMsg] = self()
@@ -6100,7 +6088,7 @@ def acr_tls__https_conn_actor[R](fd: int, cert_der: str, priv_seed: str, handler
 # killed (a stale handle close is a no-op), so handler failures never leak descriptors or hang clients.
 # After 'stop it exits once every worker has finished.
 # local
-# !caps: (!io !fs-ro !actors !dyn)
+# !caps: (!io !fs-ro !actors !e)
 def acr_tls__https_reaper[R](cert_der: str, priv_seed: str, handler: Callable[[dict[str, str]], dict[str, R]], active: dict[Pid[AcrTls__HttpsWorkerMsg], int], stopping: bool) -> bool:
     if (al_truthy(stopping) and al_num_eq(al_len(active), 0)):
         return True
@@ -6146,7 +6134,7 @@ def acr_tls__acr_https_accept_loop(lfd: int, reaper: Pid[AcrTls__TlsHttpsReaperM
 
 # Start HTTPS with a handler receiving :method, :path, :query and :body strings.
 # The returned listener handle supplies the bound port and supports stop.
-# !caps: (!io !fs-ro !actors !dyn)
+# !caps: (!io !fs-ro !actors !e)
 def acr_tls__acr_https_start[R](port: int, handler: Callable[[dict[str, str]], dict[str, R]], cert_der: str, priv_seed: str) -> dict[str, int]:
     lr = acr_tcp_listen(port)
     if (lr is None):
@@ -6288,7 +6276,7 @@ def acr_tls__acr_https_read_req_loop(conn: AcrTls__TLSConnection, deadline: int,
 
 # Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response.
 # local
-# !caps: (!io !fs-ro !actors !dyn)
+# !caps: (!io !fs-ro !actors !e)
 def acr_tls__acr_https_handle_conn[R](fd: int, cert_der: str, priv_seed: str, handler: Callable[[dict[str, str]], dict[str, R]]) -> bool:
     conn = acr_tls__tls_server_hs(fd, acr_tls__tls_server_cfg(cert_der, priv_seed), acr_tls__tls_deadline(10000))
     if (conn is None):
@@ -6308,7 +6296,7 @@ def acr_tls__acr_https_handle_conn[R](fd: int, cert_der: str, priv_seed: str, ha
 
 # Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
 # local
-# !caps: !dyn
+# !caps: !e
 def acr_tls__call_http_handler[R](handler: Callable[[dict[str, str]], dict[str, R]], data: str) -> dict[str, R]:
     nl = string_find(data, "\r\n", 0)
     line = ("" if (nl < 0) else al_sub(data, 0, nl))

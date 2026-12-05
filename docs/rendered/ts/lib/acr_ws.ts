@@ -296,10 +296,9 @@ export namespace acr_ws {
     return (msg + bytesByte(128n) + zeroBytes(zerosNeeded) + bytesU32Be(hiBits) + bytesU32Be(loBits));
   }
 
-  /** Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec. */
+  /** Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec. */
   // local
-  /** @unique w: !i64-vec */
-  function sha1Schedule(msg: string, off: bigint, tIdx: bigint, w: bigint[]): bigint[] {
+  function sha1Schedule(msg: string, off: bigint, tIdx: bigint, w: bigint[] /* len=80 */): bigint[] /* len=80 */ {
     if ((tIdx >= 80n)) {
       return w;
     } else {
@@ -308,14 +307,14 @@ export namespace acr_ws {
           ? u32BeAt(msg, al_wrap((off + al_wrap((tIdx * 4n)))))
           : u32Rotl(((al_vec_ref(w, al_wrap((tIdx - 3n))) ^ al_vec_ref(w, al_wrap((tIdx - 8n)))) ^ (al_vec_ref(w, al_wrap((tIdx - 14n))) ^ al_vec_ref(w, al_wrap((tIdx - 16n))))), 1n)
       );
-      const w1: bigint[] = i64VecSet(w, tIdx, word); // !unique
+      const w1: bigint[] /* len=80 */ = i64VecSet(w, tIdx, word);
       return sha1Schedule(msg, off, al_wrap((tIdx + 1n)), w1);
     }
   }
 
   /** Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4). */
   // local
-  function sha1Rounds(w: bigint[], tIdx: bigint, a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, h0: bigint, h1: bigint, h2: bigint, h3: bigint, h4: bigint): [bigint, bigint, bigint, bigint, bigint] {
+  function sha1Rounds(w: bigint[] /* len=80 */, tIdx: bigint, a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, h0: bigint, h1: bigint, h2: bigint, h3: bigint, h4: bigint): [bigint, bigint, bigint, bigint, bigint] {
     if ((tIdx >= 80n)) {
       return [u32Plus(h0, a), u32Plus(h1, b), u32Plus(h2, c), u32Plus(h3, d), u32Plus(h4, e)];
     } else {
