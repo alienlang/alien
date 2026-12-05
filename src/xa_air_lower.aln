@@ -13432,7 +13432,9 @@
          (cond
            ((and (equal cname "rt_b_numberp") (fx= (xa-list-len args) 2)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
-            (xa-air-h2l-emit-numberp (nth 1 args) dst st0))
+            (if (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)
+              (xa-air-h2l-emit-dst dst "val" "h.const" (list (list 'imm-t)) nil st0)
+              (xa-air-h2l-emit-numberp (nth 1 args) dst st0)))
            ((and (not (null dst)) (not (null (xa-air-h2l-vs-len-known dst st0)))
                  (or (xa-air-h2l-vs-tlen-rt-p cname) (equal cname "rt_b_len"))
                  (fx= (xa-list-len args) 2))
