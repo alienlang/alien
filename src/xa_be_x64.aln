@@ -387,7 +387,7 @@
            ((equal rt-name "rt_b_pfold") 4)
            (t -1)))
     (114 (cond
-           ((or (equal rt-name "rt_b_reverse") (equal rt-name "rt_b_read_file")
+           ((or (equal rt-name "rt_b_reverse") (equal rt-name "rt_b_read_file") (equal rt-name "rt_b_sys_random_bytes")
                 (equal rt-name "rt_b_recv_timeout") (equal rt-name "rt_b_recv_deadline")
                 (equal rt-name "rt_b_recv_mbox_raw") (equal rt-name "rt_b_recv_stash_put")) 1)
            ((or (equal rt-name "rt_b_read_line") (equal rt-name "rt_b_recv")

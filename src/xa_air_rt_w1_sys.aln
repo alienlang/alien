@@ -7469,11 +7469,32 @@
                   (ret (fix-word (shl code 3))))))))))
    ))
 
+;; Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.
+(def xa-air-rt-w1s-entropy-routines ()
+  '(
+    ;; Return up to 256 bytes. Retry short reads and EINTR, and fail closed on all other errors.
+    (routine "rt_b_sys_random_bytes" ((nv val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (let ((n i64 (call "rt_val_to_raw_i64" nv)))
+        (if (u> n 256)
+          (progn (call-void "rt_prim_oob") (ret (nil))))
+        (if (== n 0) (ret (data "rt_d_empty")))
+        (let ((buf i64 (ptr->i64 (alloca 256)))
+              (off i64 0))
+          (while (< off n)
+            (let ((got i64 (sys getrandom (+ buf off) (- n off) 0)))
+              (if (== got -4) (continue))
+              (if (<= got 0)
+                (progn (call-void "rt_w1s_io_err") (ret (nil))))
+              (set! off (+ off got))))
+          (ret (call "rt_w1s_str_from_buf" buf n)))))))
+
 ;; Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly.
 (def xa-air-rt-w1s-routines ()
   (append (xa-air-rt-w1s-hof-routines)
           (xa-air-rt-w1s-gc-arena-routines)
           (xa-air-rt-w1s-os-io-routines)
+          (xa-air-rt-w1s-entropy-routines)
           (xa-air-rt-w1s-unix-routines)
           (xa-air-rt-w1s-proc-routines)
           (xa-air-rt-w1s-lisp-io-routines)

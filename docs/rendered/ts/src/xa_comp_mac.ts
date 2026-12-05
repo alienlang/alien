@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 890 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1199,6 +1199,10 @@ export function xaBuiltinInfoF(name: unknown): unknown {
           return null;
         }
       }
+      case 100n:
+      {
+        return xaBuiltinInfoFd(name);
+      }
       case 105n:
       {
         if (al_equal(name, "fixnump")) {
@@ -1224,6 +1228,37 @@ export function xaBuiltinInfoF(name: unknown): unknown {
         return null;
       }
     }
+  }
+}
+
+/** Builtin table partition for `fd-*` file descriptor I/O builtins. */
+export function xaBuiltinInfoFd(name: unknown): unknown {
+  if (al_equal(name, "fd-open")) {
+    return [3n, "rt_b_fd_open", "rt_clo_fd_open"];
+  } else if (al_equal(name, "fd-close")) {
+    return [1n, "rt_b_fd_close", "rt_clo_fd_close"];
+  } else if (al_equal(name, "fd-size")) {
+    return [1n, "rt_b_fd_size", "rt_clo_fd_size"];
+  } else if (al_equal(name, "fd-pread")) {
+    return [3n, "rt_b_fd_pread", "rt_clo_fd_pread"];
+  } else if (al_equal(name, "fd-pwrite")) {
+    return [3n, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"];
+  } else if (al_equal(name, "fd-write-append")) {
+    return [2n, "rt_b_fd_write_append", "rt_clo_fd_write_append"];
+  } else if (al_equal(name, "fd-pread-u8")) {
+    return [3n, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"];
+  } else if (al_equal(name, "fd-pwrite-u8")) {
+    return [5n, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"];
+  } else if (al_equal(name, "fd-fdatasync")) {
+    return [1n, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"];
+  } else if (al_equal(name, "fd-ftruncate")) {
+    return [2n, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"];
+  } else if (al_equal(name, "fd-fsync-dir")) {
+    return [1n, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"];
+  } else if (al_equal(name, "fd-flock")) {
+    return [2n, "rt_b_fd_flock", "rt_clo_fd_flock"];
+  } else {
+    return null;
   }
 }
 
@@ -1396,6 +1431,8 @@ export function xaBuiltinInfoSy(name: unknown): unknown {
     return [0n, "rt_b_sys_argv", "rt_clo_sys_argv"];
   } else if (al_equal(name, "sys-stat")) {
     return [1n, "rt_b_sys_stat", "rt_clo_sys_stat"];
+  } else if (al_equal(name, "sys-random-bytes")) {
+    return [1n, "rt_b_sys_random_bytes", "rt_clo_sys_random_bytes"];
   } else if (al_equal(name, "sys-lstat")) {
     return [1n, "rt_b_sys_lstat", "rt_clo_sys_lstat"];
   } else if (al_equal(name, "sys-readlink")) {

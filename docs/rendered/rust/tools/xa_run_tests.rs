@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 86 effectful]
-// effects: spawn=1
+// [Alien pure view (rust) | 168 fns, 0 structs | 89 effectful]
+// effects: sys-exec=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1585,6 +1585,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_rt_w1_data_bytes.aln",
         "src/xa_air_rt_w1_data_poly.aln",
         "src/xa_air_rt_w1_sys.aln",
+        "src/xa_air_rt_w1_fd.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_par.aln",
         "src/xa_air_rt_x64_tmpl.aln",
@@ -2839,9 +2840,31 @@ pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, test_jobs: Val, lean_jobs: Val
     ]
 }
 
+/// Select native Mach-O tests only on the host for which the compiler and tools are built as Mach-O.
+// local
+// !caps: !exec
+fn xrt_darwin_arm64_p() -> bool {
+    let r = sys_exec(vec!["/usr/bin/uname", "-sm"], "");
+    ((head(r) == 0) && (head(tail(r)) == "Darwin arm64\n"))
+}
+
+/// Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+// local
+// !caps: (!io !fs !exec !try)
+fn xrt_darwin_test_body(st: XrtState, cfg: Val) -> XrtState {
+    let repo = cfg.get("repo");
+    let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
+    let envp = vec![cons("PATH", cfg.get("script-path"))];
+    xrt_run_serial_list(st, vec![
+        xrt_cmd_job("alien-test (native Mach-O phases)", "", vec!["build/alien-test"], envp, wd, None),
+        xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", vec![xrt_fmt_check_files(repo), envp, wd]),
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", vec!["--check"]), envp, wd, None)
+    ])
+}
+
 /// Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Val) -> Val {
+pub fn xrt_do_linux_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Val) -> Val {
     let test_config = sh::mktemp_dir("alien-tcfg");
     if test_config.is_none() {
         xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
@@ -2861,6 +2884,16 @@ pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Va
         } } else { (if (jobs >= 2) { xrt_run_wave(st1, 1, xrt_wave2_jobs(cfg, test_config, jobs, jobs, jobs, lean_log)) } else { xrt_run_serial_list(st1, xrt_wave2_jobs(cfg, test_config, 1, 1, 1, lean_log)) }) }) });
         sh::rm_rf(test_config);
         st2
+    }
+}
+
+/// Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Val) -> Val {
+    if al_truthy(&(xrt_darwin_arm64_p())) {
+        xrt_darwin_test_body(st, cfg)
+    } else {
+        xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log)
     }
 }
 

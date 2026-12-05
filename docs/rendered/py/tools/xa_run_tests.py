@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 86 effectful]
-# effects: spawn=1
+# [Alien pure view (python) | 168 fns, 0 structs | 89 effectful]
+# effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1423,6 +1423,7 @@ def xrt_compiler_modules():
         "src/xa_air_rt_w1_data_bytes.aln",
         "src/xa_air_rt_w1_data_poly.aln",
         "src/xa_air_rt_w1_sys.aln",
+        "src/xa_air_rt_w1_fd.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_par.aln",
         "src/xa_air_rt_x64_tmpl.aln",
@@ -2516,9 +2517,29 @@ def xrt_wave2_jobs(cfg, test_config, test_jobs, lean_jobs, fuzz_jobs, lean_log):
         xrt_cmd_job("alien-fuzz --self-test --ir-verify", "", ["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", fj_str], env_s, wd, None)
     ]
 
+# Select native Mach-O tests only on the host for which the compiler and tools are built as Mach-O.
+# local
+# !caps: !exec
+def xrt_darwin_arm64_p() -> bool:
+    r = sys_exec(["/usr/bin/uname", "-sm"], "")
+    return (al_bool(al_num_eq(head(r), 0)) and al_equal(head(tail(r)), "Darwin arm64\n"))
+
+# Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+# local
+# !caps: (!io !fs !exec !try)
+def xrt_darwin_test_body(st: XrtState, cfg) -> XrtState:
+    repo = cfg.get("repo")
+    wd = (repo if al_truthy(cfg.get("need-cd")) else None)
+    envp = [cons("PATH", cfg.get("script-path"))]
+    return xrt_run_serial_list(st, [
+        xrt_cmd_job("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, None),
+        xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [xrt_fmt_check_files(repo), envp, wd]),
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, None)
+    ])
+
 # Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 # !caps: (!io !fs !exec !actors !try)
-def xrt_do_test_body(st, cfg, jobs, lean_log, irv_log):
+def xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log):
     test_config = sh.mktemp_dir("alien-tcfg")
     if (test_config is None):
         return xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
@@ -2546,6 +2567,14 @@ def xrt_do_test_body(st, cfg, jobs, lean_log, irv_log):
         )(al_div(jobs, 2)) if (jobs >= 4) else (xrt_run_wave(st1, 1, xrt_wave2_jobs(cfg, test_config, jobs, jobs, jobs, lean_log)) if (jobs >= 2) else xrt_run_serial_list(st1, xrt_wave2_jobs(cfg, test_config, 1, 1, 1, lean_log)))))
         sh.rm_rf(test_config)
         return st2
+
+# Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_do_test_body(st, cfg, jobs, lean_log, irv_log):
+    if al_truthy(xrt_darwin_arm64_p()):
+        return xrt_darwin_test_body(st, cfg)
+    else:
+        return xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log)
 
 # Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 # !caps: (!io !fs !exec !actors !try)
