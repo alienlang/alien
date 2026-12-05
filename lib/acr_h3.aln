@@ -22,7 +22,7 @@
     qpack-encode-field-section qpack-decode-field-section
     h3-encode-frame h3-encode-frames h3-decode-frames h3-header-get h3-parse-request h3-parse-response
     h3-control-check h3-control-check-client h3-request-frame-check h3-uni-check
-    acr-h3-start acr-h3-port acr-h3-stop acr-h3-connect acr-h3-request acr-h3-goaway acr-h3-client-polling acr-h3-close)
+    acr-h3-start acr-h3-start-opts acr-h3-port acr-h3-stop acr-h3-connect acr-h3-request acr-h3-goaway acr-h3-client-polling acr-h3-close)
   (import acr_quic :as q)
 
   ;; ==========================================================================
@@ -330,15 +330,17 @@
   ;; An HTTP/3 response (headers exclude :status).
   (struct H3Response (status i64) (headers (list (pair str str))) (body str))
 
-  ;; Control protocol of HTTP/3 server and client helper actors.
+  ;; Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
+  ;; actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
   (data H3Ctl
     (H3Stop (reply (pid H3Ack)) (tag i64))
     (H3GoawaySeen (id i64))
     (H3Query (reply (pid H3Ack)) (tag i64))
     (H3Polling (reply (pid H3Ack)) (tag i64))
-    (H3Claim (reply (pid H3Ack)) (tag i64) (ty i64)))
+    (H3Claim (reply (pid H3Ack)) (tag i64) (ty i64))
+    (H3Charge (reply (pid H3Ack)) (tag i64) (n i64)))
 
-  ;; Replies to H3Stop, H3Query, H3Polling and H3Claim.
+  ;; Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused).
   (data H3Ack (H3Ok (tag i64) (v i64)))
 
   ;; Running HTTP/3 server handle.
@@ -817,39 +819,131 @@
   ;; 7. Server
   ;; ==========================================================================
 
-  ;; Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
-  ;; appear on a request stream closes the connection with its H3 error code.
+  ;; Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
+  (def- max-request-bytes () -> i64 16777216)
+
+  ;; Default request-body bytes one server connection may buffer across all of its unfinished request
+  ;; streams (16 MiB, the acr_h2 per-connection cap; acr-h3-start-opts sets another); without it a single peer
+  ;; could pin up to 100 streams x 16 MiB, since QUIC keeps granting credit while each stream's reader consumes.
+  (def- conn-body-budget () -> i64 16777216)
+
+  ;; Bytes each request stream buffers before charging the connection budget, and the reservation step
+  ;; after that, so requests up to 64 KiB never message the connection actor.
+  (def- body-quantum () -> i64 65536)
+
+  ;; Ask the connection actor to reserve n more buffered request bytes for this stream; nil when the
+  ;; connection budget is exhausted or the actor does not answer.
+  (def- reserve ((owner (pid H3Ctl)) (n i64)) -> bool (!io !actors)
+    (let ((tag (sys-time-ns)))
+      (send owner (H3Charge (self) tag n))
+      (recv-match
+        ((H3Ok tg v) :when (fx= tg tag) (fx= v 1))
+        ((:after 5000) nil))))
+
+  ;; Outcome of reading one request stream: the frames (nil on error, timeout, size limit or refusal),
+  ;; the bytes reserved from the connection budget (to release) and whether the budget refused it.
+  (struct H3Body (wire (? str)) (held i64) (refused bool))
+
+  ;; Server read-to-fin: past the free first quantum, buffered bytes are reserved from the connection
+  ;; budget one quantum at a time, and a refusal stops buffering at once.
+  (def- read-request ((c q/QuicConn) (sid i64) (owner (pid H3Ctl)) (acc (list str)) (total i64) (held i64)
+                      (deadline i64)) -> H3Body (!io !actors)
+    (let ((left (fx/ (fx- deadline (sys-time-ns)) 1000000)))
+      (if (fx<= left 0) (make-h3body nil held nil)
+        (let ((r (q/quic-stream-recv c sid (if (fx< left 5000) left 5000))))
+          (if (null r) (make-h3body nil held nil)
+            (let* ((n (fx+ total (len (car r))))
+                   (need (fx- n (fx+ (body-quantum) held)))
+                   (grant (if (fx<= need 0) 0
+                            (fx* (body-quantum) (fx/ (fx+ need (fx- (body-quantum) 1)) (body-quantum))))))
+              (cond
+                ((fx> n (max-request-bytes)) (make-h3body nil held nil))
+                ((and (fx> grant 0) (not (reserve owner grant))) (make-h3body nil held t))
+                ((cdr r) (make-h3body (bytes-concat (reverse (cons (car r) acc))) (fx+ held grant) nil))
+                (t (read-request c sid owner (cons (car r) acc) n (fx+ held grant) deadline)))))))))
+
+  ;; Discard the rest of a refused request stream until FIN, reset or the deadline: without
+  ;; STOP_SENDING the peer keeps sending, and only reading returns that flow-control credit.
+  (def- drain-until ((c q/QuicConn) (sid i64) (deadline i64)) -> sym (!io !actors)
+    (let ((left (fx/ (fx- deadline (sys-time-ns)) 1000000)))
+      (if (fx<= left 0) 'drained
+        (let ((r (q/quic-stream-recv c sid (if (fx< left 5000) left 5000))))
+          (if (or (null r) (cdr r)) 'drained (drain-until c sid deadline))))))
+
+  ;; Request stream actor: read within the connection budget, release the reservation, run the
+  ;; handler and write the response with FIN. A frame that may not appear on a request stream closes the
+  ;; connection with its H3 error code; a malformed or oversized request resets the stream with
+  ;; H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
   ;; The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
-  (def- (request-actor !e) ((c q/QuicConn) (sid i64) (handler (fn (H3Request) H3Response !e))) -> sym
-                           (!io !actors !e)
-    (let* ((wire (read-to-fin c sid nil 0 16777216 (fx+ (sys-time-ns) 30000000000)))
+  (def- (request-actor !e) ((c q/QuicConn) (sid i64) (owner (pid H3Ctl)) (handler (fn (H3Request) H3Response !e)))
+                           -> sym (!io !actors !e)
+    (let* ((deadline (fx+ (sys-time-ns) 30000000000))
+           (rd (read-request c sid owner nil 0 0 deadline))
+           (_rel (if (fx> (h3body-held rd) 0) (send owner (H3Charge (self) 0 (fx- 0 (h3body-held rd)))) nil))
+           (wire (h3body-wire rd))
            (code (if (null wire) 0 (request-frame-code wire 0 nil)))
            (req (if (or (null wire) (fx> code 0)) nil (h3-parse-request wire))))
       (cond
         ((fx> code 0) (progn (q/quic-close c code "frame not allowed on request stream") 'error))
         ((null req)
-         (progn (q/quic-stream-reset c sid 270) 'malformed))
+         (progn
+           (q/quic-stream-reset c sid (if (h3body-refused rd) 263 270))
+           (if (null wire) (drain-until c sid deadline) 'malformed)))
         (t
          (let ((resp (handler req)))
            (q/quic-stream-send c sid (response-wire resp (equal (h3request-method req) "HEAD")) t)
            'served)))))
 
+  ;; Per-connection request-body accounting: the byte cap, the bytes currently reserved and each request
+  ;; actor's share (released when its body is complete or the actor exits).
+  (struct H3Budget (cap i64) (held i64) (charged (map (pid H3Ack) i64)))
+
+  ;; Apply one H3Charge of n bytes from requester r (n <= 0 releases at most what r holds): returns
+  ;; (reply . budget), reply 1 when granted and 0 when the cap would be exceeded.
+  (def- budget-step ((b H3Budget) (r (pid H3Ack)) (n i64)) -> (pair i64 H3Budget)
+    (let* ((charged (h3budget-charged b))
+           (held (h3budget-held b))
+           (have (get-or charged r 0))
+           (d (cond
+                ((fx> n 0) (if (fx<= (fx+ held n) (h3budget-cap b)) n 0))
+                ((fx< have (fx- 0 n)) (fx- 0 have))
+                (t n)))
+           (left (fx+ have d)))
+      (cons (if (or (fx<= n 0) (fx> d 0)) 1 0)
+            (make-h3budget (h3budget-cap b) (fx+ held d)
+              (cond
+                ((fx> left 0) (put charged r left))
+                ((has charged r) (del charged r))
+                (t charged))))))
+
+  ;; Release whatever an exited request actor p still held.
+  (def- budget-drop ((b H3Budget) (p (pid H3Ack))) -> H3Budget
+    (let ((charged (h3budget-charged b)))
+      (if (has charged p)
+        (make-h3budget (h3budget-cap b) (fx- (h3budget-held b) (get charged p)) (del charged p))
+        b)))
+
   ;; Remove one entry from a request tracking map if present.
   (def- untrack ((active (map (pid H3Ctl) i64)) (p (pid H3Ctl))) -> (map (pid H3Ctl) i64)
     (if (has active p) (del active p) active))
 
-  ;; Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR.
-  (def- conn-drain ((c q/QuicConn) (active (map (pid H3Ctl) i64)) (deadline i64)) -> bool (!io !actors)
+  ;; Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR. Budget requests keep
+  ;; being answered so uploads already in flight can complete during the drain.
+  (def- conn-drain ((c q/QuicConn) (active (map (pid H3Ctl) i64)) (deadline i64) (bud H3Budget)) -> bool (!io !actors)
     (if (or (fx= (len (map-keys active)) 0) (fx>= (sys-time-ns) deadline))
       (q/quic-close c 256 "server shutdown")
       (recv-match
-        ((list 'down p _) (conn-drain c (untrack active p) deadline))
-        ((:after 50) (conn-drain c active deadline)))))
+        ((list 'down p _) (conn-drain c (untrack active p) deadline (budget-drop bud p)))
+        ((H3Charge reply rtag n)
+         (let ((r (budget-step bud reply n)))
+           (if (fx> n 0) (send reply (H3Ok rtag (car r))) nil)
+           (conn-drain c active deadline (cdr r))))
+        ((:after 50) (conn-drain c active deadline bud)))))
 
   ;; Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-  ;; registration (claimed types) and graceful GOAWAY shutdown.
+  ;; registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
   (def- (server-conn !e) ((c q/QuicConn) (handler (fn (H3Request) H3Response !e)) (ctl-sid i64) (tag i64)
-                          (active (map (pid H3Ctl) i64)) (max-bidi i64) (claimed (list i64))) -> sym
+                          (active (map (pid H3Ctl) i64)) (max-bidi i64) (claimed (list i64)) (bud H3Budget)) -> sym
                          (!io !actors !e)
     (recv-match
       ((q/QRInt tg sid) :when (fx= tg tag)
@@ -858,35 +952,39 @@
           (let* ((me (self))
                  (p (if (fx= (fxand sid 2) 2)
                       (spawn (lambda () (uni-stream c sid me "" nil)) nil)
-                      (spawn (lambda () (request-actor c sid handler)) nil)))
+                      (spawn (lambda () (request-actor c sid me handler)) nil)))
                  (ntag (sys-time-ns)))
             (monitor p)
             (q/quic-accept-stream-async c ntag 1000)
             (server-conn c handler ctl-sid ntag (if (fx= (fxand sid 2) 2) active (put active p sid))
-              (if (fx= (fxand sid 2) 2) max-bidi (if (fx> sid max-bidi) sid max-bidi)) claimed)))
+              (if (fx= (fxand sid 2) 2) max-bidi (if (fx> sid max-bidi) sid max-bidi)) claimed bud)))
          (t
           (if (not (conn-open c)) 'closed
             (let ((ntag (sys-time-ns)))
               (q/quic-accept-stream-async c ntag 1000)
-              (server-conn c handler ctl-sid ntag active max-bidi claimed))))))
+              (server-conn c handler ctl-sid ntag active max-bidi claimed bud))))))
       ((H3Claim reply rtag ty)
        (let ((code (h3-uni-check claimed ty)))
          (send reply (H3Ok rtag code))
-         (server-conn c handler ctl-sid tag active max-bidi (if (fx= code 0) (cons ty claimed) claimed))))
+         (server-conn c handler ctl-sid tag active max-bidi (if (fx= code 0) (cons ty claimed) claimed) bud)))
+      ((H3Charge reply rtag n)
+       (let ((r (budget-step bud reply n)))
+         (if (fx> n 0) (send reply (H3Ok rtag (car r))) nil)
+         (server-conn c handler ctl-sid tag active max-bidi claimed (cdr r))))
       ((list 'down p reason)
        (if (and (has active p) (not (eq reason 'normal))) (q/quic-stream-reset c (get active p) 258) nil)
-       (server-conn c handler ctl-sid tag (untrack active p) max-bidi claimed))
+       (server-conn c handler ctl-sid tag (untrack active p) max-bidi claimed (budget-drop bud p)))
       ((H3Stop reply rtag)
        (let ((goaway (if (fx< max-bidi 0) 0 (fx+ max-bidi 4))))
          (q/quic-stream-send c ctl-sid (h3-encode-frame (H3Goaway goaway)) nil)
-         (conn-drain c active (fx+ (sys-time-ns) 5000000000))
+         (conn-drain c active (fx+ (sys-time-ns) 5000000000) bud)
          (send reply (H3Ok rtag goaway))
          'stopped))
-      ((H3GoawaySeen _) (server-conn c handler ctl-sid tag active max-bidi claimed))
-      ((:after 60000) (server-conn c handler ctl-sid tag active max-bidi claimed))))
+      ((H3GoawaySeen _) (server-conn c handler ctl-sid tag active max-bidi claimed bud))
+      ((:after 60000) (server-conn c handler ctl-sid tag active max-bidi claimed bud))))
 
-  ;; Per-connection actor entry: open the control stream, then serve.
-  (def- (server-conn-start !e) ((c q/QuicConn) (handler (fn (H3Request) H3Response !e))) -> sym
+  ;; Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes.
+  (def- (server-conn-start !e) ((c q/QuicConn) (handler (fn (H3Request) H3Response !e)) (cap i64)) -> sym
                                (!io !actors !e)
     (let ((ctl (q/quic-open-stream c nil))
           (tag (sys-time-ns)))
@@ -894,7 +992,7 @@
         (progn
           (q/quic-stream-send c ctl (control-preface) nil)
           (q/quic-accept-stream-async c tag 1000)
-          (server-conn c handler ctl tag (map) -1 nil)))))
+          (server-conn c handler ctl tag (map) -1 nil (make-h3budget cap 0 (map)))))))
 
   ;; Ask every connection actor to shut down gracefully, all at once.
   (def- send-stops ((ps (list (pid H3Ctl))) (tag i64)) -> bool !actors
@@ -916,20 +1014,21 @@
   (def- remove-pid ((ps (list (pid H3Ctl))) (p (pid H3Ctl)) (acc (list (pid H3Ctl)))) -> (list (pid H3Ctl))
     (cond ((null ps) (reverse acc)) ((equal (car ps) p) (remove-pid (cdr ps) p acc)) (t (remove-pid (cdr ps) p (cons (car ps) acc)))))
 
-  ;; Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
+  ;; Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
+  ;; until stopped.
   (def- (acceptor !e) ((l q/QuicListener) (handler (fn (H3Request) H3Response !e)) (tag i64)
-                       (conns (list (pid H3Ctl)))) -> sym (!io !actors !e)
+                       (conns (list (pid H3Ctl))) (cap i64)) -> sym (!io !actors !e)
     (recv-match
       ((q/QRConn tg p) :when (fx= tg tag)
        (let ((ntag (sys-time-ns)))
          (q/quic-accept-async l ntag 1000)
          (if (pidp p)
            (let* ((qc (q/make-quicconn p nil))
-                  (cp (spawn (lambda () (server-conn-start qc handler)) nil)))
+                  (cp (spawn (lambda () (server-conn-start qc handler cap)) nil)))
              (monitor cp)
-             (acceptor l handler ntag (cons cp conns)))
-           (acceptor l handler ntag conns))))
-      ((list 'down p _) (acceptor l handler tag (remove-pid conns p nil)))
+             (acceptor l handler ntag (cons cp conns) cap))
+           (acceptor l handler ntag conns cap))))
+      ((list 'down p _) (acceptor l handler tag (remove-pid conns p nil) cap))
       ((H3Stop reply rtag)
        (let ((tag2 (sys-time-ns)))
          (send-stops conns tag2)
@@ -937,20 +1036,29 @@
        (q/quic-listener-close l)
        (send reply (H3Ok rtag (len conns)))
        'stopped)
-      ((:after 60000) (acceptor l handler tag conns))))
+      ((:after 60000) (acceptor l handler tag conns cap))))
 
-  ;; Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
-  (def (acr-h3-start !e) ((host str) (port i64) (cfg q/QuicConfig)
-                          (handler (fn (H3Request) H3Response !e))) -> (? H3Server)
+  ;; Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
+  ;; max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
+  ;; H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
+  (def (acr-h3-start-opts !e) ((host str) (port i64) (cfg q/QuicConfig)
+                               (handler (fn (H3Request) H3Response !e)) (max-buffered i64)) -> (? H3Server)
     (!io !actors !fs-ro !e)
-    (let ((l (q/quic-listen host port cfg)))
+    (let ((l (q/quic-listen host port cfg))
+          (cap (if (fx< max-buffered 0) 0 max-buffered)))
       (if (null l) nil
         (let ((p (spawn (lambda ()
                           (let ((tag (sys-time-ns)))
                             (q/quic-accept-async l tag 1000)
-                            (acceptor l handler tag nil)))
+                            (acceptor l handler tag nil cap)))
                         nil)))
           (make-h3server l p (q/quic-listener-port l))))))
+
+  ;; Start an HTTP/3 server with the default 16 MiB per-connection request-body budget.
+  (def (acr-h3-start !e) ((host str) (port i64) (cfg q/QuicConfig)
+                          (handler (fn (H3Request) H3Response !e))) -> (? H3Server)
+    (!io !actors !fs-ro !e)
+    (acr-h3-start-opts host port cfg handler (conn-body-budget)))
 
   ;; Bound UDP port of a server.
   (def acr-h3-port ((s H3Server)) -> i64 (h3server-port s))
