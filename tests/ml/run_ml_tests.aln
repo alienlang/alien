@@ -234,7 +234,8 @@
        "      \"M1B_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m1b pure probe failed\"))))\n"))
 
-;; Run the M1b suite: --caps none purity check on all 3 M1b modules plus m1b_ptx_test across all modes.
+;; Run the M1b suite: --caps none purity check on all 3 M1b modules plus m1b_ptx_test and the R16 ptx_interp
+;; regression suite across all modes.
 (def run-m1b (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m1b_pure_probe.aln"))
          (wr (sh/write-atomic probe-path (m1b-pure-probe-src) 384))
@@ -248,7 +249,10 @@
                  nil
                  "M1B_PURE_CAPS_NONE_OK"
                  tally))))
-    (run-modes repo-dir alien "m1b_ptx_test" "tests/ml/m1b_ptx_test.aln" nil "M1B_ALL_TESTS_PASSED" (ml-modes) t1)))
+    (->> t1
+      (run-modes repo-dir alien "m1b_ptx_test" "tests/ml/m1b_ptx_test.aln" nil "M1B_ALL_TESTS_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m12_ptx_interp_r16_test" "tests/ml/m12_ptx_interp_r16_test.aln"
+        nil "M12_PTX_INTERP_R16_ALL_PASSED" (ml-modes)))))
 
 ;; Build a pure --caps none probe source importing cpu_emit.
 (def m2a-pure-probe-src () -> str
