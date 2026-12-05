@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1003 fns, 0 structs | 111 effectful]
+// [Alien pure view (go) | 1004 fns, 0 structs | 111 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -21148,7 +21148,7 @@ func xaObjA64SaAnchorMain(mainIr any) any {
 }
 
 // Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
-func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any) any {
+func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	tcR15P := alAnd((!(tgtDesc == nil)), func() any { return xaTgtTcR15P(tgtDesc) })
 	win64P := alAnd((!(tgtDesc == nil)), func() any { return xaTgtWin64AbiP(tgtDesc) })
 	raTgt := xaAirRaTargetForX64Td(tgtDesc)
@@ -21184,7 +21184,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	saP := xaObjSaAnchorP(libP, exps, cbs)
 	saSlotsP := alAnd(saP, func() any { return alOr(tcR15P, func() any { return win64P }) })
 	cbEnterIr := func() any { if alTruthy(saP) { return xaObjX64StandaloneCbEnterIr(alOr(tcR15P, func() any { return win64P })) }; return nil }()
-	mainIr0 := func() any { if alTruthy(libP) { return nil }; return xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc) }()
+	mainIr0 := func() any { if alTruthy(libP) { return nil }; return xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) }()
 	entryIr := func() any {
 		if alTruthy(libP) {
 			return xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc)
@@ -21251,7 +21251,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 }
 
 // Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any) any {
+func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	appleP := xaTgtAppleP(tgtDesc)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
@@ -21285,9 +21285,9 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		if alTruthy(libP) {
 			return nil
 		} else if alTruthy(appleP) {
-			return xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc)
+			return xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes)
 		} else {
-			return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))
+			return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)
 		}
 	}()
 	entryIr := func() any {
@@ -21524,7 +21524,7 @@ func xaObjModmapName(libPfx any, hdrPath any) any {
 
 // End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
-func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
+func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
 	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
@@ -21566,9 +21566,23 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 	isa := xaTgtIsa(td)
 	objBytes := func() any {
 		if alEqual(isa, "x86-64") {
-			return xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td)
+			return xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes)
 		} else if alEqual(isa, "aarch64") {
-			return xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td)
+			return xaObjFinishA64(
+				cmod0p,
+				lmod,
+				topFn,
+				fnLblMap,
+				dataMap,
+				libP,
+				pfx,
+				minos,
+				sdk,
+				exps,
+				exts,
+				td,
+				nurseryBytes,
+			)
 		} else if alEqual(isa, "wasm32") {
 			return xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td)
 		} else {
@@ -21597,6 +21611,7 @@ func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx an
 		o2,
 		contracts,
 		tcMode,
+		4194304,
 	)
 }
 
@@ -21654,6 +21669,12 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(alTail(rest), alPut(opts, "target", alHead(rest)))
 		} else if alEqual(a, "--out-obj") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "out-obj", alHead(rest)))
+		} else if alEqual(a, "--gc-size") {
+			if (rest == nil) {
+				panic("xa-compile-air-obj-cli: missing --gc-size value")
+			} else {
+				return xaObjCliParse(alTail(rest), alPut(opts, "gc-size", alHead(rest)))
+			}
 		} else if alEqual(a, "--lib") {
 			return xaObjCliParse(rest, alPut(opts, "lib", true))
 		} else if alEqual(a, "--lib-prefix") {
@@ -21692,6 +21713,31 @@ func xaObjCliParse(av any, opts any) any {
 	}
 }
 
+// Validate the decimal size and apply the native startup minimum and page rounding.
+func xaObjMainNurseryBytes(raw any) any {
+	if (raw == nil) {
+		return 4194304
+	} else {
+		n := alLen(raw)
+		s := func() any { if (n <= 18) { return alCat(raw, ":") }; return ":" }()
+		v := xaParseUintUntil(s, 0, alLen(s), 58, 0, nil)
+		if ((v == nil) || (v > 4294967296) || (!(alEqual(stringFind(raw, ":", 0), -1)))) {
+			panic("--gc-size expects a decimal integer from 0 to 4294967296")
+		} else {
+			bounded := func() any {
+				if (v < 65536) {
+					return 65536
+				} else if (v > 1073741824) {
+					return 1073741824
+				} else {
+					return v
+				}
+			}()
+			return (alWrap((bounded + 4095)) & -4096)
+		}
+	}
+}
+
 // 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 // !caps: (!io !fs !try !jit)
 func xaCompileAirObjCli() any {
@@ -21724,6 +21770,7 @@ func xaCompileAirObjCli() any {
 	o2 := (!(alGet(opts, "o2") == nil))
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
+	nurseryBytes := xaObjMainNurseryBytes(alGet(opts, "gc-size"))
 	xaCompileAirObjOpts(
 		forms,
 		td,
@@ -21739,6 +21786,7 @@ func xaCompileAirObjCli() any {
 		o2,
 		contracts,
 		tcMode,
+		nurseryBytes,
 	)
 	return 0
 }

@@ -5585,15 +5585,16 @@ xa_be_wasm_gen_rt_init(Mc) ->
         _Th39 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), _Th38),
         _Th40 = xa_obj_wasm_i64_const(0, _Th39),
         _Th41 = xa_obj_wasm_i64_const(0, _Th40),
-        _Th42 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", Mc), _Th41),
-        _Th43 = xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", Mc), _Th42),
-        _Th44 = xa_obj_wasm_i32_const(2, _Th43),
-        _Th45 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th44),
-        _Th46 = xa_obj_wasm_catch_all(_Th45),
-        _Th47 = xa_obj_wasm_i32_const(-1, _Th46),
-        _Th48 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th47),
-        _Th49 = xa_obj_wasm_rethrow(0, _Th48),
-        xa_obj_wasm_end(_Th49)
+        _Th42 = xa_obj_wasm_i64_const(4194304, _Th41),
+        _Th43 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", Mc), _Th42),
+        _Th44 = xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", Mc), _Th43),
+        _Th45 = xa_obj_wasm_i32_const(2, _Th44),
+        _Th46 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th45),
+        _Th47 = xa_obj_wasm_catch_all(_Th46),
+        _Th48 = xa_obj_wasm_i32_const(-1, _Th47),
+        _Th49 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), _Th48),
+        _Th50 = xa_obj_wasm_rethrow(0, _Th49),
+        xa_obj_wasm_end(_Th50)
     end,
     ["__wasm_rt_init", nil, nil, nil, A].
 
@@ -5669,7 +5670,11 @@ xa_be_wasm_ffi_in(Ty, Mc, Acc) ->
                 false -> case ((S =:= "u32") orelse (S =:= "c-ptr")) of
                     true -> xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_u64_to_val", Mc), al_cons(173, Acc));
                     false -> case (S =:= "bool") of
-                        true -> xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_bool_to_val", Mc), al_cons(173, Acc));
+                        true -> _Th1 = Acc,
+                        _Th2 = xa_obj_wasm_i32_const(255, _Th1),
+                        _Th3 = al_cons(113, _Th2),
+                        _Th4 = al_cons(173, _Th3),
+                        xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_bool_to_val", Mc), _Th4);
                         false -> case (S =:= "f64") of
                             true -> xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_box_f64", Mc), Acc);
                             false -> case (S =:= "f32") of

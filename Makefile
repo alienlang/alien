@@ -138,7 +138,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 verify-acr bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-acr test-acr-a64 verify-acr bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -436,6 +436,12 @@ deps: build/alien-runner
 # deps preflight runs inside alien-runner after `all` (no `make -j` race between deps and all)
 test: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner test
+
+# Opt-in multi-target smoke gate. Each script reports missing optional host tools as SKIP.
+test-mt: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/ffi_polish_test.aln
 
 # Run only the lib/exp suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of exp.path

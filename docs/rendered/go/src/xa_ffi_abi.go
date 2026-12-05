@@ -2401,10 +2401,11 @@ func xaFfiParamTyOf(p any) any {
 		return p
 	} else if pairp(p) {
 		d := alTail(p)
-		if (pairp(d) && (alTail(d) == nil) && (xaFfiCFnTyP(d) == nil)) {
-			return alHead(d)
+		ty := func() any { if (pairp(d) && (alTail(d) == nil) && (xaFfiCFnTyP(d) == nil)) { return alHead(d) }; return d }()
+		if symbolp(ty) {
+			return alStr(ty)
 		} else {
-			return d
+			return ty
 		}
 	} else {
 		return alStr(p)

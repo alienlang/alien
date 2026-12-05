@@ -4867,7 +4867,8 @@ function xacObjCompileArgv(opts, compiler, objPath) {
   const r3 = xacPushOptKv(r3a, "--emit-modulemap", opts.get("emit-modulemap"));
   const r4 = xacPushOptKv(r3, "--minos", opts.get("minos"));
   const r5 = xacPushOptKv(r4, "--sdk-version", opts.get("sdk-version"));
-  const r6 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r5);
+  const r5a = xacPushOptKv(r5, "--gc-size", opts.get("gc-size"));
+  const r6 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r5a);
   const r7 = xacPushOptKv(r6, "--caps", opts.get("caps"));
   const r8 = (al_truthy(opts.get("no-typecheck")) ? cons("--no-typecheck", r7) : (al_truthy(opts.get("strict-types")) ? cons("--strict-types", r7) : r7));
   const r9 = cons((al_truthy(opts.get("no-shake")) ? "--no-shake" : "--shake"), r8);

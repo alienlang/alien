@@ -5562,15 +5562,16 @@ pub fn xa_be_wasm_gen_rt_init(mc: Val) -> Val {
         let __th_39 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_38);
         let __th_40 = xa_obj_wasm_i64_const(0, __th_39);
         let __th_41 = xa_obj_wasm_i64_const(0, __th_40);
-        let __th_42 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", mc), __th_41);
-        let __th_43 = xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", mc), __th_42);
-        let __th_44 = xa_obj_wasm_i32_const(2, __th_43);
-        let __th_45 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_44);
-        let __th_46 = xa_obj_wasm_catch_all(__th_45);
-        let __th_47 = xa_obj_wasm_i32_const(-1, __th_46);
-        let __th_48 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_47);
-        let __th_49 = xa_obj_wasm_rethrow(0, __th_48);
-        xa_obj_wasm_end(__th_49)
+        let __th_42 = xa_obj_wasm_i64_const(4194304, __th_41);
+        let __th_43 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", mc), __th_42);
+        let __th_44 = xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", mc), __th_43);
+        let __th_45 = xa_obj_wasm_i32_const(2, __th_44);
+        let __th_46 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_45);
+        let __th_47 = xa_obj_wasm_catch_all(__th_46);
+        let __th_48 = xa_obj_wasm_i32_const(-1, __th_47);
+        let __th_49 = xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_48);
+        let __th_50 = xa_obj_wasm_rethrow(0, __th_49);
+        xa_obj_wasm_end(__th_50)
     };
     vec!["__wasm_rt_init", None, None, None, a]
 }
@@ -5640,7 +5641,11 @@ pub fn xa_be_wasm_ffi_in(ty: Val, mc: Val, acc: Val) -> Val {
     } else if ((s == "u32") || (s == "c-ptr")) {
         xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_u64_to_val", mc), cons(173, acc))
     } else if (s == "bool") {
-        xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_bool_to_val", mc), cons(173, acc))
+        let __th_1 = acc;
+        let __th_2 = xa_obj_wasm_i32_const(255, __th_1);
+        let __th_3 = cons(113, __th_2);
+        let __th_4 = cons(173, __th_3);
+        xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_bool_to_val", mc), __th_4)
     } else if (s == "f64") {
         xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_box_f64", mc), acc)
     } else if (s == "f32") {
