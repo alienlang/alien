@@ -132,6 +132,11 @@
   (let ((info (assert-ok "rt-info" (rt/rt-info sess))))
     (s/parse-int-strict (get info "active_handles"))))
 
+;; Returns the total arena bytes reported by daemon INFO.
+(def- info-arena-bytes! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((info (assert-ok "rt-info" (rt/rt-info sess))))
+    (s/parse-int-strict (get info "arena_bytes"))))
+
 ;; Resolves daemon binary path (ALIEN_M11_RT_BIN override for ASan/portable gates).
 (def- resolve-daemon-bin! () -> str (!fs !fs-ro !exec)
   (let ((env-bin (sh/getenv "ALIEN_M11_RT_BIN")))
@@ -159,6 +164,7 @@
          (info1 (assert-ok "t1-info1" (rt/rt-plan-info sess pid)))
          (_ (assert-true "t1-arena-built" (fx= (popt/plan-info-int info1 "arena_builds") 1)))
          (_ (assert-true "t1-arena-bytes>0" (fx> (popt/plan-info-int info1 "arena_bytes") 0)))
+         (_ (assert-true "t1-info-arena-bytes>0" (fx> (info-arena-bytes! sess) 0)))
          (_ (assert-true "t1-run1-allocs==4" (fx= (popt/plan-info-int info1 "arena_last_host_allocs") 4)))
          ;; Run 2: steady-state uses arena (only 1 host alloc for the 1 output!)
          (o2 (assert-ok "t1-run2" (rt/rt-plan-run sess pid (list x1) nil)))
@@ -185,6 +191,23 @@
          (_ (assert-f32-bit-eq "t1-run5==run4" v5 v4))
          (_ (free-hs! sess (list x1 (car o1) (car o2) (car o3) (car o4) (car o5))))
          (_ (assert-ok "t1-plan-free" (rt/rt-plan-free sess pid)))
+         ;; F5 regression: daemon INFO arena_bytes returns to 0 after PLAN_FREE
+         (_ (assert-true "t1-info-arena-bytes==0" (fx= (info-arena-bytes! sess) 0)))
+         ;; F4 regression: alternating shapes self-disable arena after 4 consecutive mismatches
+         (tpid (assert-ok "t1-thrash-plan" (rt/rt-plan-create sess 1 (list 3) ops)))
+         (tx1 (upload-f32! sess (gen-f32-list 64 41 1.0)))
+         (tx2 (upload-f32! sess (gen-f32-list 96 43 1.0)))
+         (to1 (assert-ok "t1-th1" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (to2 (assert-ok "t1-th2" (rt/rt-plan-run sess tpid (list tx2) nil)))
+         (to3 (assert-ok "t1-th3" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (to4 (assert-ok "t1-th4" (rt/rt-plan-run sess tpid (list tx2) nil)))
+         (to5 (assert-ok "t1-th5" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (to6 (assert-ok "t1-th6" (rt/rt-plan-run sess tpid (list tx2) nil)))
+         (tinfo (assert-ok "t1-th-info" (rt/rt-plan-info sess tpid)))
+         (_ (assert-true "t1-thrash-capped" (fx<= (popt/plan-info-int tinfo "arena_builds") 4)))
+         (_ (assert-true "t1-thrash-freed" (fx= (popt/plan-info-int tinfo "arena_bytes") 0)))
+         (_ (free-hs! sess (list tx1 tx2 (car to1) (car to2) (car to3) (car to4) (car to5) (car to6))))
+         (_ (assert-ok "t1-thrash-free" (rt/rt-plan-free sess tpid)))
          ;; Zero-init safety inside arena: op 0 fills non-zero garbage, op 1 expires op 0,
          ;; op 2 runs SCATTER_ADD into reused arena offset -> must zero-init cleanly!
          (idx-t (ten/tensor-from-i64-list '(4) '(0 2 0 2)))
@@ -647,6 +670,49 @@
          (_ (check-layernorm-case! sess "t5_ln_2d_nobias" '(16 64) 64 nil 1e-5 802))
          (_ (check-layernorm-case! sess "t5_ln_multiblk_odd" '(135 73) 73 t 1e-5 803))
          (_ (check-layernorm-case! sess "t5_ln_3d" '(4 8 32) 32 t 1e-5 804))
+         ;; F2 regression: pure evaluator (ten/ml-eval-pure) supports t-layer-norm fwd + VJP
+         (px (ten/tensor-from-f32-list '(3 7) (gen-f32-list 21 820 1.5)))
+         (pw (ten/tensor-from-f32-list '(7) (gen-f32-list 7 821 1.0)))
+         (pb (ten/tensor-from-f32-list '(7) (gen-f32-list 7 822 0.5)))
+         (pwt (ten/tensor-from-f32-list '(3 7) (gen-f32-list 21 823 1.0)))
+         (py-fus (ten/ml-eval-pure (ops/t-layer-norm px pw pb 1e-5)))
+         (py-ref (ten/ml-eval-pure (ops/t-layernorm px pw pb 1e-5)))
+         (_ (assert-allclose "t5-pure-fwd-bias" (ten/tensor-to-list py-fus) (ten/tensor-to-list py-ref) 1e-6 1e-6))
+         (py-nb (ten/ml-eval-pure (ops/t-layer-norm px pw nil 1e-5)))
+         (py-nb-ref (ten/ml-eval-pure (ops/t-layernorm px pw nil 1e-5)))
+         (_ (assert-allclose "t5-pure-fwd-nobias" (ten/tensor-to-list py-nb) (ten/tensor-to-list py-nb-ref) 1e-6 1e-6))
+         (ppm (put (put (put (map) "x" px) "w" pw) "b" pb))
+         (pvg-fus (ag/value-and-grad
+                    (lambda (p)
+                      (let ((yn (ops/t-layer-norm (get p "x") (get p "w") (get p "b") 1e-5)))
+                        (ops/t-sum (ops/t-mul yn pwt) nil nil)))
+                    ppm))
+         (pvg-ref (ag/value-and-grad
+                    (lambda (p)
+                      (let ((yn (ops/t-layernorm (get p "x") (get p "w") (get p "b") 1e-5)))
+                        (ops/t-sum (ops/t-mul yn pwt) nil nil)))
+                    ppm))
+         (pg-fus (cdr pvg-fus))
+         (pg-ref (cdr pvg-ref))
+         (_ (assert-allclose "t5-pure-dx"
+                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-fus "x")))
+                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-ref "x")))
+                             1e-5 1e-6))
+         (_ (assert-allclose "t5-pure-dw"
+                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-fus "w")))
+                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-ref "w")))
+                             1e-5 1e-6))
+         (_ (assert-allclose "t5-pure-db"
+                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-fus "b")))
+                             (ten/tensor-to-list (ten/ml-eval-pure (get pg-ref "b")))
+                             1e-5 1e-6))
+         ;; F3 regression: constant row D=7 gives exact 0.0 (sum / D, not sum * (1/D))
+         (cx (upload-f32! sess '(2.0 2.0 2.0 2.0 2.0 2.0 2.0)))
+         (cw (upload-f32! sess '(1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (cy (assert-ok "t5-const-d7" (popt/rt-layernorm-fwd! sess cx cw 0 1 7 1e-5)))
+         (cyv (download-f32! sess cy 7))
+         (_ (assert-allclose "t5-const-d7-zero" cyv '(0.0 0.0 0.0 0.0 0.0 0.0 0.0) 1e-7 0.0))
+         (_ (free-hs! sess (list cx cw cy)))
          ;; Direct RPC fail-closed checks
          (xh (upload-f32! sess (gen-f32-list 32 810 1.0)))
          (wh (upload-f32! sess (gen-f32-list 8 811 1.0)))
