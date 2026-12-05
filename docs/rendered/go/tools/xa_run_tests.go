@@ -2598,6 +2598,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"lib/exp/regex.aln",
 		"lib/exp/deflate.aln",
 		"lib/exp/crypto.aln",
+		"lib/exp/wasm.aln",
 	}
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
@@ -2659,6 +2660,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_deflate_test.aln",
 		"tests/exp_deflate_bomb_time.aln",
 		"tests/exp_crypto_test.aln",
+		"tests/exp_wasm_test.aln",
+		"tests/exp_wasm_e2e_test.aln",
+		"tests/exp_wasm_scale_test.aln",
 	}
 	return append(
 		srcFs,
@@ -2925,6 +2929,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-crypto-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"crypto"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-wasm-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"wasm"}),
 			envS,
 			wd,
 			nil,
