@@ -40380,7 +40380,10 @@ function xaBeA64CompileJitFromCmod(cmod0, symalist, jitvbase) {
   return xaBeA64EmitJit(codeForms, udata, extTbl, jitvbase);
 }
 
-/** Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image. */
+/**
+ * Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
+ * The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).
+ */
 /** @caps (!jit !io !try) */
 function xaBeA64CompileJit(forms, symalist, jitvbase) {
   const uforms = xaExpandUserMacros(forms);
@@ -40393,14 +40396,17 @@ function xaBeA64CompileJit(forms, symalist, jitvbase) {
       ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod1 = xaRstlLowerCmod(xaScanTopLoop(mforms, mod0));
+  const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(mforms, mod0));
   const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null)), null);
   const mod1f = xaInferFixparams(mod1s);
   const mod1ty = xaInferTypesMod(mod1f);
   return xaBeA64CompileJitFromCmod(mod1ty, symalist, jitvbase);
 }
 
-/** Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image. */
+/**
+ * Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
+ * Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64).
+ */
 /** @caps !io */
 function xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const forms = xaNormVecLits(forms0);
@@ -40424,7 +40430,7 @@ function xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const cf = xaCflagsWithTc([null, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP());
   const mod0a = xaCmodNew();
   const mod0 = xaCmodUpd(mod0a, _pure, true, _o2, [null, null, null, cf]);
-  const mod1 = xaRstlLowerCmod(xaScanTopLoop(pforms, mod0));
+  const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
   const mod1s = xaShakeMod(mod1u, null);
   const mod1c = xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true));

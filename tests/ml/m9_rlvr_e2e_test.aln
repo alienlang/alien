@@ -22,6 +22,9 @@
 ;;;   8. Admission guards: infer-fork-rollouts! rejects unknown adapters, out-of-vocabulary or negative prompt IDs
 ;;;      and prompts over the context limit exactly like infer-submit-request!, and LoRA bind/publish rejects
 ;;;      rank <= 0 and a non-finite alpha.
+;;;   9. Base-weight bind rollback and demo formatting: infer-bind-weights! failing mid-loop (fp32 and q8_0, owned
+;;;      and borrowed handles) leaves active_handles unchanged, and the demo's format-f64-3 prints finite values
+;;;      at or above 2^61 instead of raising.
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_rlvr_e2e_test.aln --run main
@@ -735,7 +738,23 @@
            (r-bindn (mdl/infer-bind-lora! sess (lora/make-loraconfig -1 4.0 suffixes) adapter t))
            (r-bind-nan (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 (num/f64-nan) suffixes) adapter t))
            (r-bind-inf (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 (num/f64-inf) suffixes) adapter t))
-           (r-bind-neg (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 -1.0 suffixes) adapter t)))
+           (r-bind-neg (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 -1.0 suffixes) adapter t))
+           (r-pub-ovf (eng/infer-publish-lora! eng1 "rovf" (lora/make-loraconfig 1 1.0e40 suffixes) adapter t))
+           (r-bind-ovf (mdl/infer-bind-lora! sess (lora/make-loraconfig 1 1.0e40 suffixes) adapter t))
+           (r-pure-ovf (xa-try (lambda () (lora/lora-merge-into-base base-params adapter (lora/make-loraconfig 1 1.0e40 suffixes)))))
+           (r-bind-1d (mdl/infer-bind-lora! sess lora-cfg
+                        (put (put (map) "x.lora_A" (ten/tensor-zeros (list 4) 'f32))
+                             "x.lora_B" (ten/tensor-zeros (list 4 16) 'f32)) t))
+           (r-bind-rk (mdl/infer-bind-lora! sess lora-cfg
+                        (put (put (map) "x.lora_A" (ten/tensor-zeros (list 16 2) 'f32))
+                             "x.lora_B" (ten/tensor-zeros (list 2 16) 'f32)) t))
+           (r-bind-nanw (mdl/infer-bind-lora! sess lora-cfg
+                          (put (put (map) "x.lora_A" (ten/tensor-full (list 16 4) 'f32 (num/f64-nan)))
+                               "x.lora_B" (ten/tensor-zeros (list 4 16) 'f32)) t))
+           ;; Mid-loop failure after uploading x.lora_A must free the newly uploaded handle (Gate 5 checks 0 leaks).
+           (r-bind-rb (mdl/infer-bind-lora! sess lora-cfg
+                        (put (put (map) "x.lora_A" (ten/tensor-zeros (list 16 4) 'f32))
+                             "x.lora_B" (ten/make-tensor 999 0 'f32 (list 4 16) (list 16 1) 0 (list 'rt-handle 99999999) nil)) t)))
       (assert-ok "guards teardown" (eng/infer-engine-teardown! eng1))
       (assert-true "fork rejects an unknown adapter" (err-has-p r-unk "unknown adapter"))
       (assert-true "fork rejects an out-of-vocabulary prompt ID" (err-has-p r-oov "out of vocabulary"))
@@ -750,8 +769,73 @@
       (assert-true "bind rejects a NaN alpha" (err-has-p r-bind-nan "infer-bind-lora!: lora alpha must be finite"))
       (assert-true "bind rejects a +Inf alpha" (err-has-p r-bind-inf "infer-bind-lora!: lora alpha must be finite"))
       (assert-true "bind rejects a negative alpha" (err-has-p r-bind-neg "infer-bind-lora!: lora alpha must be finite"))
-      (print "  [OK] Gate 8: Fork admission (unknown adapter, OOV/negative IDs, context limit) + LoRA rank/alpha guards")
+      (assert-true "publish rejects f32-overflowing alpha/rank" (err-has-p r-pub-ovf "alpha must be finite"))
+      (assert-true "bind rejects f32-overflowing alpha/rank" (err-has-p r-bind-ovf "alpha must be finite"))
+      (assert-true "pure lora rejects f32-overflowing alpha/rank" (eq (at r-pure-ovf 0) 'err))
+      (assert-true "bind rejects 1D adapter tensor" (err-has-p r-bind-1d "expected positive 2D"))
+      (assert-true "bind rejects rank-mismatched 2D adapter" (err-has-p r-bind-rk "do not match lora rank"))
+      (assert-true "bind rejects NaN adapter weights" (err-has-p r-bind-nanw "non-finite"))
+      (assert-true "bind rolls back uploaded handles on mid-loop failure" (and (pairp r-bind-rb) (eq (car r-bind-rb) 'err)))
+      (print "  [OK] Gate 8: Fork admission (unknown adapter, OOV/negative IDs, context limit) + LoRA rank/alpha/shape/rollback guards")
       t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 9: Base-Weight Bind Rollback + Demo Formatting
+;; ---------------------------------------------------------------------------
+
+;; base-params with its last key (in bind order) replaced by a forged runtime tensor whose handle is stale, so
+;; infer-bind-weights! fails only after every other tensor was uploaded (and quantized under q8_0).
+(def- stale-last-params ((base-params (map str ten/Tensor))) -> (map str ten/Tensor)
+  (let* ((lastk (car (reverse (map-keys base-params))))
+         (shape (ten/tensor-shape (get base-params lastk)))
+         (strides (if (fx= (length shape) 2) (list (cadr shape) 1) (list 1))))
+    (put base-params lastk (ten/make-tensor 999 0 'f32 shape strides 0 (list 'rt-handle 99999999) nil))))
+
+;; Gate 9a: a failed infer-bind-weights! frees every handle it created (host uploads and quantized pairs).
+(def- test-bind-weights-rollback! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (make-rlvr-cfg))
+         (params (stale-last-params (init-base-params 42)))
+         (before (map-get-or (assert-ok "rt-info before" (rt/rt-info sess)) "active_handles" "?"))
+         (r-fp (mdl/infer-bind-weights! sess cfg params 'none t))
+         (a-fp (map-get-or (assert-ok "rt-info fp" (rt/rt-info sess)) "active_handles" "?"))
+         (r-q8 (mdl/infer-bind-weights! sess cfg params 'q8_0 t))
+         (a-q8 (map-get-or (assert-ok "rt-info q8" (rt/rt-info sess)) "active_handles" "?"))
+         (r-bor (mdl/infer-bind-weights! sess cfg params 'none nil))
+         (a-bor (map-get-or (assert-ok "rt-info borrowed" (rt/rt-info sess)) "active_handles" "?")))
+    (assert-true "fp32 bind fails on the stale tensor" (err-has-p r-fp "BAD_HANDLE"))
+    (assert-true "q8_0 bind fails on the stale tensor" (err-has-p r-q8 "BAD_HANDLE"))
+    (assert-true "borrowed bind fails on the stale tensor" (err-has-p r-bor "BAD_HANDLE"))
+    (assert-eq "fp32 bind rollback leaks no handle" before a-fp)
+    (assert-eq "q8_0 bind rollback leaks no handle" before a-q8)
+    (assert-eq "borrowed bind rollback leaks no handle" before a-bor)
+    (print "  [OK] Gate 9a: infer-bind-weights! mid-loop failure rolls back every created handle (fp32, q8_0, borrowed)")
+    t))
+
+;; Text of the top-level form of src that starts at marker (through the next blank line), or "".
+(def- form-text ((src str) (marker str)) -> str
+  (let ((i (string-find src marker 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find src "\n\n" i)))
+        (sub src i (if (fx< j 0) (len src) j))))))
+
+;; Gate 9b: runs the demo's own format-f64-3 (extracted verbatim) on huge, tiny and non-finite values.
+(def- test-demo-format! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((demo (read-file "examples/ml/rlvr_loop_demo.aln"))
+         (abs-src (form-text demo "(def- abs-f64 "))
+         (fmt-src (form-text demo ";; Formats f64 to 3 decimal places"))
+         (path (sh/path-join tmpdir "fmt3.aln"))
+         (_w (write-file path (cat "(import exp.ml.num :as num)\n" abs-src "\n\n" fmt-src "\n\n"
+                                   "(def main () -> str (string-join (list (format-f64-3 9.2e18) (format-f64-3 1.0e19)"
+                                   " (format-f64-3 -1.0e19) (format-f64-3 1.0e300) (format-f64-3 1.5) (format-f64-3 -2.25)"
+                                   " (format-f64-3 -0.0004) (format-f64-3 (num/f64-nan))) \"|\"))\n")))
+         (res (sh/exec-cmd (list "build/alien" "-O1" "--lib-dir" "lib" "--file" path "--run" "main") ""))
+         (out (cat (at res 1) (at res 2))))
+    (assert-true (cat "format-f64-3 forms found in the demo: " (str (len abs-src)) " " (str (len fmt-src)))
+                 (and (fx> (len abs-src) 0) (fx> (len fmt-src) 0)))
+    (assert-true (cat "format-f64-3 handles finite values >= 2^61: " out)
+                 (strx/contains out "9.2e+18|1.0e+19|-1.0e+19|1.0e+300|1.500|-2.250|0.000|nan"))
+    (print "  [OK] Gate 9b: demo format-f64-3 prints 9.2e18/1e19/1e300 and NaN without raising")
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 5: Strict Zero-Leak Runtime Handle Gate
@@ -814,7 +898,7 @@
         (if (fx= (at rc 0) 0) b-path
           (error (cat "gcc build failed: " (at rc 2))))))))
 
-;; Runs all 8 M9-E RLVR and inference acceptance gates.
+;; Runs all 9 M9-E RLVR and inference acceptance gates.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m9-rlvr-e2e"))
          (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
@@ -825,6 +909,7 @@
                 (test-degenerate-std-zero!)
                 (test-script-entry-points!)
                 (test-nonfinite-rewards!)
+                (test-demo-format! tmpdir)
                 (let* ((b-native (build-daemon! tmpdir))
                        (sess (assert-ok "start rt" (rt/rt-start b-native "cpu")))
                        (inner-res
@@ -834,6 +919,7 @@
                              (test-rlvr-loop! sess tmpdir)
                              (test-real-weight-footprint! sess)
                              (test-fork-admission-and-bind-guards! sess)
+                             (test-bind-weights-rollback! sess)
                              (test-handles-zero! sess)
                              0)))
                        (_st (rt/rt-stop sess)))
