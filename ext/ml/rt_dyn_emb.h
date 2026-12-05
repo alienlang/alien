@@ -750,7 +750,7 @@ static bool rt_op_dyn_emb_lookup(RtState *st, RtDynEmb *e,
             gctx.off0 = off0;
             gctx.mode = mode;
             gctx.pf_dist = rt_tbe_prefetch_distance((size_t)e->max_rows * (size_t)D * rt_dtype_size(e->dtype));
-            int nt = rt_tbe_choose_threads(st, nnz * D, B, 8192, 4);
+            int nt = rt_tbe_choose_threads(st, work_elems, B, 8192, 4);
             rt_pool_run(&st->pool, nt, rt_dyn_emb_gather_worker, &gctx);
             free(resolved);
             return true;
@@ -797,7 +797,10 @@ static bool rt_op_dyn_emb_bwd_adagrad(RtState *st, RtDynEmb *e,
                                       int64_t *out_active,
                                       char *errcode, char *errbuf, size_t errsz) {
     (void)st;
-    if (!e || !dout || dout->is_cuda || dout->dtype != DT_F32 ||
+    if (!dout) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale DYN_EMB dout handle");
+    }
+    if (!e || dout->is_cuda || dout->dtype != DT_F32 ||
         (mode != 0 && mode != 1) ||
         !isfinite(lr) || lr < 0.0 || lr > (double)FLT_MAX ||
         !isfinite(eps) || eps <= 0.0 || eps > (double)FLT_MAX ||
@@ -937,7 +940,11 @@ static bool rt_op_dyn_emb_import(RtState *st, RtDynEmb *e,
                                  int64_t *out_imported,
                                  char *errcode, char *errbuf, size_t errsz) {
     (void)st;
-    if (!e || !keys || !weights || keys->is_cuda || weights->is_cuda ||
+    if (!keys || !weights) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE",
+                         "stale DYN_EMB_IMPORT keys/weights handle");
+    }
+    if (!e || keys->is_cuda || weights->is_cuda ||
         !rt_tbe_is_idx_dtype(keys->dtype) || weights->dtype != e->dtype) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                          "DYN_EMB_IMPORT requires CPU i64/i32 keys and matching-dtype weights");

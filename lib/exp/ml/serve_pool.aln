@@ -120,24 +120,27 @@
   ;; Reserves capacity on the least-loaded healthy worker outside the control-RPC reservation set.
   (def pool-select-worker-except ((ps PoolState) (reserved (list i64))) -> (? (pair i64 PoolState))
     (let* ((ws (poolstate-workers ps))
-           (n (pvec-len ws))
-           (cur (poolstate-rr-cursor ps))
-           (wid (select-worker-loop ws reserved n cur 0 -1 0)))
-      (if (fx< wid 0)
+           (n (pvec-len ws)))
+      (if (fx<= n 0)
         nil
-        (let* ((slot (pvec-ref ws wid))
-               (slot2 (make-workerslot
-                        (workerslot-id slot)
-                        (workerslot-status slot)
-                        (fx+ (workerslot-inflight slot) 1)
-                        (workerslot-max-inflight slot)
-                        (workerslot-total-batches slot)
-                        (workerslot-restart-count slot)
-                        (workerslot-transport slot)
-                        (workerslot-version slot)))
-               (ps2 (make-poolstate (pvec-set ws wid slot2) (fxmod (fx+ wid 1) n)
-                                    (poolstate-max-inflight ps))))
-          (cons wid ps2)))))
+        (let* ((raw-cur (fxmod (poolstate-rr-cursor ps) n))
+               (cur (if (fx< raw-cur 0) (fx+ raw-cur n) raw-cur))
+               (wid (select-worker-loop ws reserved n cur 0 -1 0)))
+          (if (fx< wid 0)
+            nil
+            (let* ((slot (pvec-ref ws wid))
+                   (slot2 (make-workerslot
+                            (workerslot-id slot)
+                            (workerslot-status slot)
+                            (fx+ (workerslot-inflight slot) 1)
+                            (workerslot-max-inflight slot)
+                            (workerslot-total-batches slot)
+                            (workerslot-restart-count slot)
+                            (workerslot-transport slot)
+                            (workerslot-version slot)))
+                   (ps2 (make-poolstate (pvec-set ws wid slot2) (fxmod (fx+ wid 1) n)
+                                        (poolstate-max-inflight ps))))
+              (cons wid ps2)))))))
 
   ;; Reserves the least-loaded healthy worker when there is no control reservation to exclude.
   (def pool-select-worker ((ps PoolState)) -> (? (pair i64 PoolState))
@@ -290,12 +293,15 @@
     (if (null wids)
       ws
       (let* ((wid (car wids))
-             (s (pvec-ref ws wid))
-             (s2 (make-workerslot (workerslot-id s) (workerslot-status s)
-                                  (workerslot-inflight s) (workerslot-max-inflight s)
-                                  (workerslot-total-batches s) (workerslot-restart-count s)
-                                  (workerslot-transport s) new-ver)))
-        (update-worker-versions-loop (pvec-set ws wid s2) (cdr wids) new-ver))))
+             (n (pvec-len ws)))
+        (if (or (fx< wid 0) (fx>= wid n))
+          (update-worker-versions-loop ws (cdr wids) new-ver)
+          (let* ((s (pvec-ref ws wid))
+                 (s2 (make-workerslot (workerslot-id s) (workerslot-status s)
+                                      (workerslot-inflight s) (workerslot-max-inflight s)
+                                      (workerslot-total-batches s) (workerslot-restart-count s)
+                                      (workerslot-transport s) new-ver)))
+            (update-worker-versions-loop (pvec-set ws wid s2) (cdr wids) new-ver))))))
 
   ;; Updates active version only for workers that actually committed new-ver.
   (def pool-update-worker-versions ((ps PoolState) (wids (list i64)) (new-ver i64)) -> PoolState
@@ -348,14 +354,17 @@
                      (expected-ids (list i64))) -> ReloadTxn
     (make-reloadtxn txn-id 'staging bundle-dir target-ver expected-ids nil "" nil))
 
-  ;; Records a successful staging reply from worker wid.
+  ;; Records a successful staging reply from an expected worker while in the 'staging phase.
   (def reload-record-stage-ok ((tx ReloadTxn) (wid i64)) -> ReloadTxn
-    (let ((oks (if (mem-i64-p wid (reloadtxn-staged-ok tx))
-                 (reloadtxn-staged-ok tx)
-                 (cons wid (reloadtxn-staged-ok tx)))))
+    (if (or (not (eq (reloadtxn-phase tx) 'staging))
+            (fx> (len (reloadtxn-failed-msg tx)) 0)
+            (not (mem-i64-p wid (reloadtxn-expected-ids tx)))
+            (mem-i64-p wid (reloadtxn-staged-ok tx)))
+      tx
       (make-reloadtxn (reloadtxn-id tx) (reloadtxn-phase tx) (reloadtxn-bundle-dir tx)
                       (reloadtxn-target-version tx) (reloadtxn-expected-ids tx)
-                      oks (reloadtxn-failed-msg tx) (reloadtxn-committed-ok tx))))
+                      (cons wid (reloadtxn-staged-ok tx)) (reloadtxn-failed-msg tx)
+                      (reloadtxn-committed-ok tx))))
 
   ;; Records a staging failure message from any worker (first error wins).
   (def reload-record-stage-err ((tx ReloadTxn) (msg str)) -> ReloadTxn
@@ -366,37 +375,53 @@
                       (if (fx> (len cur) 0) cur msg)
                       (reloadtxn-committed-ok tx))))
 
-  ;; Returns t iff every expected worker has succeeded staging with zero errors.
+  ;; Returns t iff the transaction is in 'staging with non-empty expected workers, zero errors, and all staged.
   (def reload-stage-complete-p ((tx ReloadTxn)) -> bool
-    (and (fx= (len (reloadtxn-failed-msg tx)) 0)
-         (all-present-p (reloadtxn-expected-ids tx) (reloadtxn-staged-ok tx))))
+    (let ((exp (reloadtxn-expected-ids tx)))
+      (and (eq (reloadtxn-phase tx) 'staging)
+           (fx= (len (reloadtxn-failed-msg tx)) 0)
+           (not (null exp))
+           (all-present-p exp (reloadtxn-staged-ok tx)))))
 
   ;; Transitions a staged ReloadTxn into the 'draining phase (holding new requests until inflight == 0).
   (def reload-enter-draining ((tx ReloadTxn)) -> ReloadTxn
-    (make-reloadtxn (reloadtxn-id tx) 'draining (reloadtxn-bundle-dir tx)
-                    (reloadtxn-target-version tx) (reloadtxn-expected-ids tx)
-                    (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx)
-                    (reloadtxn-committed-ok tx)))
+    (if (not (reload-stage-complete-p tx))
+      tx
+      (make-reloadtxn (reloadtxn-id tx) 'draining (reloadtxn-bundle-dir tx)
+                      (reloadtxn-target-version tx) (reloadtxn-expected-ids tx)
+                      (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx)
+                      (reloadtxn-committed-ok tx))))
 
   ;; Transitions a drained ReloadTxn into the 'committing phase (atomic swap on all workers).
   (def reload-enter-committing ((tx ReloadTxn)) -> ReloadTxn
-    (make-reloadtxn (reloadtxn-id tx) 'committing (reloadtxn-bundle-dir tx)
-                    (reloadtxn-target-version tx) (reloadtxn-expected-ids tx)
-                    (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx)
-                    nil))
+    (let ((exp (reloadtxn-expected-ids tx)))
+      (if (or (not (eq (reloadtxn-phase tx) 'draining))
+              (fx> (len (reloadtxn-failed-msg tx)) 0)
+              (null exp))
+        tx
+        (make-reloadtxn (reloadtxn-id tx) 'committing (reloadtxn-bundle-dir tx)
+                        (reloadtxn-target-version tx) exp
+                        (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx)
+                        nil))))
 
-  ;; Records a commit acknowledgement from worker wid.
+  ;; Records a commit acknowledgement from an expected worker while in the 'committing phase.
   (def reload-record-commit-ok ((tx ReloadTxn) (wid i64)) -> ReloadTxn
-    (let ((cks (if (mem-i64-p wid (reloadtxn-committed-ok tx))
-                 (reloadtxn-committed-ok tx)
-                 (cons wid (reloadtxn-committed-ok tx)))))
+    (if (or (not (eq (reloadtxn-phase tx) 'committing))
+            (not (mem-i64-p wid (reloadtxn-expected-ids tx)))
+            (mem-i64-p wid (reloadtxn-committed-ok tx)))
+      tx
       (make-reloadtxn (reloadtxn-id tx) (reloadtxn-phase tx) (reloadtxn-bundle-dir tx)
                       (reloadtxn-target-version tx) (reloadtxn-expected-ids tx)
-                      (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx) cks)))
+                      (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx)
+                      (cons wid (reloadtxn-committed-ok tx)))))
 
-  ;; Returns t iff every expected worker has acknowledged atomic commit.
+  ;; Returns t iff the transaction is in 'committing with non-empty expected workers and all committed.
   (def reload-commit-complete-p ((tx ReloadTxn)) -> bool
-    (all-present-p (reloadtxn-expected-ids tx) (reloadtxn-committed-ok tx)))
+    (let ((exp (reloadtxn-expected-ids tx)))
+      (and (eq (reloadtxn-phase tx) 'committing)
+           (fx= (len (reloadtxn-failed-msg tx)) 0)
+           (not (null exp))
+           (all-present-p exp (reloadtxn-committed-ok tx)))))
 
   ;; Removes all occurrences of x from xs.
   (def- remove-i64-loop ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
@@ -409,13 +434,14 @@
   (def reload-expected-p ((tx ReloadTxn) (wid i64)) -> bool
     (mem-i64-p wid (reloadtxn-expected-ids tx)))
 
-  ;; Removes a failed/crashed worker from expected-ids during committing so surviving workers can finish.
+  ;; Removes a failed/crashed worker from expected-ids, staged-ok, and committed-ok so it is never treated as committed.
   (def reload-remove-expected ((tx ReloadTxn) (wid i64)) -> ReloadTxn
     (make-reloadtxn (reloadtxn-id tx) (reloadtxn-phase tx) (reloadtxn-bundle-dir tx)
                     (reloadtxn-target-version tx)
                     (remove-i64-loop wid (reloadtxn-expected-ids tx) nil)
-                    (reloadtxn-staged-ok tx) (reloadtxn-failed-msg tx)
-                    (reloadtxn-committed-ok tx)))
+                    (remove-i64-loop wid (reloadtxn-staged-ok tx) nil)
+                    (reloadtxn-failed-msg tx)
+                    (remove-i64-loop wid (reloadtxn-committed-ok tx) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure Open-Loop Poisson Arrival Math & Quantile Statistics (Load Generator)
@@ -430,17 +456,24 @@
            (u0 (f64/ (f64 (if (fx<= hi 0) 1 hi)) 1073741824.0)))
       (cons u0 s1)))
 
-  ;; Draws one Poisson-process exponential inter-arrival interval in nanoseconds for target-qps > 0.
-  ;; Returns (cons delay-ns next-seed).
+  ;; Draws one Poisson-process exponential inter-arrival interval in nanoseconds for finite target-qps > 0.
+  ;; Returns (cons delay-ns next-seed), clamping extreme intervals to 1e18 ns to prevent fixnum overflow.
   (def poisson-interarrival-ns ((seed i64) (target-qps f64)) -> (pair i64 i64)
-    (if (not (f64> target-qps 0.0))
+    (if (or (not (f64= (f64- target-qps target-qps) 0.0))
+            (not (f64> target-qps 0.0)))
       (cons 0 seed)
       (let* ((pr (prng-next seed))
              (u (car pr))
              (s1 (cdr pr))
              (neg-ln (f64- 0.0 (mp/log u)))
              (ns-f (f64/ (f64* neg-ln 1000000000.0) target-qps))
-             (ns-i (f64->int ns-f)))
+             (max-ns 1000000000000000000)
+             (ns-i (cond
+                     ((or (not (f64= (f64- ns-f ns-f) 0.0))
+                          (not (f64< ns-f 1.0e18)))
+                      max-ns)
+                     ((f64< ns-f 1.0) 1)
+                     (t (f64->int ns-f)))))
         (cons (if (fx< ns-i 1) 1 ns-i) s1))))
 
   ;; Prepends elements of xs onto acc in reversed order.
@@ -470,9 +503,12 @@
   (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
     (if (fx<= idx 0) (car xs) (nth-i64 (cdr xs) (fx- idx 1))))
 
-  ;; Nearest-rank index for permille (e.g. 500 = p50, 900 = p90, 990 = p99, 999 = p999).
+  ;; Nearest-rank index for permille (e.g. 500 = p50, 900 = p90, 990 = p99, 999 = p999), overflow-safe.
   (def- permille-idx ((n i64) (pm i64)) -> i64
-    (let ((raw (fx- (fx/ (fx+ (fx* n pm) 999) 1000) 1)))
+    (let* ((q (fx/ n 1000))
+           (r (fxmod n 1000))
+           (ceil-div (fx+ (fx* q pm) (fx/ (fx+ (fx* r pm) 999) 1000)))
+           (raw (fx- ceil-div 1)))
       (cond
         ((fx< raw 0) 0)
         ((fx>= raw n) (fx- n 1))
