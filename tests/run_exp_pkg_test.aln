@@ -3,14 +3,18 @@
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
-;;;         and the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
-;;;         exp.jsonl, exp.jsonrpc and exp.lsp case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
+;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
+;;;         exp.jsonl, exp.jsonrpc and exp.lsp case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
+;;;         and the exp.sse heap bound (tests/exp_sse_mem_test.aln: 8-21 MB of invalid UTF-8 and short data lines
+;;;         through parse-events, sse-feed-chunk and sse-feed-line, each case in its own process, PEAK_LIVE <= 96 MiB)
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none), their raising-path regressions, the round-24
 ;;;         exp.str/exp.bench typed-surface regressions, the exp.prof profiler/flamegraph suite (--strict-types),
 ;;;         the exp.lsp language-server suite (--strict-types --caps none; it also indexes bench/mini_alien.aln and
-;;;         lib/result.aln passed with --file-arg), and the exp.str hex/replace-all heap bound
-;;;         (tests/exp_str_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
+;;;         lib/result.aln passed with --file-arg), the exp.str hex/replace-all heap bound
+;;;         (tests/exp_str_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
+;;;         and the exp.prof JSON decoder heap bound (tests/exp_prof_mem_test.aln: 16 MB escape-heavy strings through
+;;;         json-decode and parse-profile-json, each case in its own process, PEAK_LIVE <= 96 MiB, -O1/-O2)
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
 ;;;   fastpaths  cross-library regressions (tests/exp_lib_fastpaths_test.aln), plus atomic writes with a 255-byte
 ;;;         basename and the exp.fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
@@ -207,7 +211,8 @@
   (list 'o1 'o2 'o1gc 'o2gc))
 
 ;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc in every mode, Lean 4 extraction of exp.path, and
-;; the escape-heavy JSON codec heap bound (each tests/exp_json_mem_test.aln case in its own process, PEAK_LIVE <= 96 MiB).
+;; the escape-heavy JSON codec and exp.sse heap bounds (each tests/exp_json_mem_test.aln and tests/exp_sse_mem_test.aln
+;; case in its own process, PEAK_LIVE <= 96 MiB).
 (def run-pkg (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "exp_pkg --caps none" "tests/exp_pkg_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
@@ -221,7 +226,9 @@
       nil
       nil)
     (run-peak-live-cases repo-dir alien tmp-dir "exp_json_mem" "tests/exp_json_mem_test.aln" (list "--caps" "none")
-      (json-mem-cases) "JSON_MEM_OK" 100663296 (list 'o1 'o2))))
+      (json-mem-cases) "JSON_MEM_OK" 100663296 (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_sse_mem" "tests/exp_sse_mem_test.aln" (list "--caps" "none")
+      (sse-mem-cases) "SSE_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Section fs: exp.fs_safe live suite and the round-18 exp.sh/exp.testkit regressions, in every mode.
 (def run-fs (repo-dir alien tally) (!io !exec)
@@ -251,7 +258,8 @@
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
 
-;; Section pure: exp.str/exp.sjson/exp.cli, exp.prof and stdlib regression tests, in every mode.
+;; Section pure: exp.str/exp.sjson/exp.cli, exp.prof and stdlib regression tests, in every mode, plus the exp.str and
+;; exp.prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB).
 (def run-pure (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
@@ -285,7 +293,9 @@
       "(import macros)\n(newtype (Box tuple) (list tuple))\n(def main () -> i64 0)\n"
       "newtype: invalid type parameter")
     (run-peak-live-cases repo-dir alien tmp-dir "exp_str_mem" "tests/exp_str_mem_test.aln" (list "--caps" "none")
-      (str-mem-cases) "STR_MEM_OK" 100663296 (list 'o1 'o2))))
+      (str-mem-cases) "STR_MEM_OK" 100663296 (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_prof_mem" "tests/exp_prof_mem_test.aln"
+      (list "--strict-types" "--caps" "none") (prof-mem-cases) "PROF_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Section lsp: live end-to-end sessions of tools/scripts/alien-lsp.aln over piped stdio, from -O1 and -O2 drivers.
 (def run-lsp (repo-dir alien tally) (!io !exec)
@@ -857,6 +867,14 @@
   (list "sjson-escapes" "sjson-unicode" "json-escapes" "json-unique-unicode" "jsonl-escapes" "jsonrpc-escapes"
         "lsp-escapes" "lsp-unicode" "lsp-reader-escapes" "sjson-encode" "sjson-encode-pretty" "sjson-json-escape"
         "json-quote-str" "json-stringify" "json-invalid-key" "lsp-json-quote" "lsp-json-encode" "jsonrpc-encode-result"))
+
+;; Case functions of tests/exp_prof_mem_test.aln: 16 MB escape-heavy JSON strings through the exp.prof decoder.
+(def prof-mem-cases ()
+  (list "json-escapes" "json-unicode" "json-surrogates" "profile-json"))
+
+;; Case functions of tests/exp_sse_mem_test.aln: 8-21 MB of invalid UTF-8 and short data lines through exp.sse.
+(def sse-mem-cases ()
+  (list "ff-events" "alt-events" "ff-chunk" "ff-line" "held-tail" "data-lines" "data-empty" "chunk-lines"))
 
 ;; Case functions of tests/exp_jsonpath_mem_test.aln: escape-heavy stringify, pointer, normalized-path, query-literal
 ;; and patch inputs of 5-16 MB through the exp.jsonpath string builders.
