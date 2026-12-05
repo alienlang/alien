@@ -374,7 +374,7 @@
     ((:after 5000) -1)))
 
 ;; Run pub-sub test.
-(def- run-phase-4-pub-sub () -> i64 (!io !actors)
+(def- run-phase-4-pub-sub () -> i64 (!io !actors !try)
   (let* (((me (pid PsCountReply)) (self))
          (ps (otp/pubsub-start))
          (s1 (spawn (lambda () (ps-subscriber-loop me 0)) nil))
@@ -765,7 +765,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Execute all 6 test phases and print PASS summary.
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
   (let* ((t0 (sys-time-ns))
          (p1 (run-phase-1-gen-server))
          (p2 (run-phase-2-dyn-sup))

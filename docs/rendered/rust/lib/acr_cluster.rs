@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 48 fns, 2 structs | 38 effectful]
+// [Alien pure view (rust) | 62 fns, 3 structs | 47 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -14,6 +14,8 @@ pub mod acr_cluster {
     use acr_net as net;
 
     use acr_tls as tls;
+
+    use acr_supervisor as sup;
 
     /// Opaque handles in registry snapshots are monitored, not sent service messages.
     pub type ServicePid = Pid<Symbol>;
@@ -906,35 +908,265 @@ pub mod acr_cluster {
         }
     }
 
-    /// Accept TLS 1.3 peer connections in a green actor loop and spawn a handler actor per tunnel.
-    /// Continues accepting after client handshake failures (e.g. bad pin) and exits cleanly on 'stop or closed lfd.
+    /// Bound on one accepted tunnel's TLS 1.3 server handshake, run in its own actor.
+    // local
+    fn tls_handshake_ms() -> i64 {
+        10000
+    }
+
+    /// End-to-end handshake deadline checked on each acceptor sweep, including stalled handshake writes.
+    // local
+    fn tls_handshake_deadline_ns() -> i64 {
+        15000000000
+    }
+
+    /// Maximum concurrent in-flight TLS handshakes per listener; further accepts are closed at once so a
+    /// burst of stalled peers cannot exhaust the shared socket table or actor budget.
+    // local
+    fn tls_max_handshakes() -> i64 {
+        64
+    }
+
+    /// Accept poll interval so handshake completions, deadlines, and 'stop are serviced while idle.
+    // local
+    fn tls_accept_poll_ms() -> i64 {
+        1000
+    }
+
+    /// One field of an accept-actor list message: a tag, a socket handle, a worker pid, or a 'down reason.
+    pub type TlsAccField = AlienVal<(Symbol, i64, Pid<Symbol>)>;
+
+    /// Accept-actor mailbox protocol: 'stop, a completed handshake's fd, or a runtime (down pid reason) notice.
+    pub type TlsAccMsg = AlienVal<(Symbol, i64, Vec<TlsAccField>)>;
+
+    /// Track in-flight handshakes by fd and start time; index all worker connections in both directions.
+    pub struct TlsAccState {
+        pub stop: bool,
+        pub hs: HashMap<i64, i64>,
+        pub conns: HashMap<i64, Pid<Symbol>>,
+        pub fds: HashMap<Pid<Symbol>, i64>,
+        pub next_sweep: i64,
+    }
+
+    pub fn make_tlsaccstate(stop: bool, hs: HashMap<i64, i64>, conns: HashMap<i64, Pid<Symbol>>, fds: HashMap<Pid<Symbol>, i64>, next_sweep: i64) -> TlsAccState {
+        TlsAccState { stop, hs, conns, fds, next_sweep }
+    }
+
+    /// Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
+    /// accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
     // local
     // !caps: (!io !fs-ro !actors !try !dyn)
-    fn tls_accept_loop(lfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String, fast_errs: i64) -> bool {
-        let stop_msg = recv_timeout(0);
-        if (pairp(stop_msg) && al_eq(tail(stop_msg), sym("stop"))) {
-            true
-        } else {
-            let t0 = sys_time_ns();
-            let conn = tls::acr_tls_accept(lfd, cert_der, priv_seed, 60000);
-            if (!conn.is_none()) {
-                spawn(
-                    (|| {
-                        tls_conn_loop(conn, handler, cons("", 0))
-                    }),
-                    None
-                );
-                tls_accept_loop(lfd, cert_der, priv_seed, handler, 0)
-            } else {
-                let stop2 = recv_timeout(0);
-                let elapsed = al_wrap((sys_time_ns() - t0));
-                if (pairp(stop2) && al_eq(tail(stop2), sym("stop"))) {
-                    true
-                } else if ((elapsed < 5000000) && (fast_errs >= 8)) {
+    fn tls_handshake_conn(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String, acceptor: Pid<TlsAccMsg>) -> bool {
+        xa_try(
+            (|| {
+                let conn = tls::acr_tls_accept_fd(fd, cert_der, priv_seed, tls_handshake_ms());
+                if conn.is_none() {
                     None
                 } else {
-                    tls_accept_loop(lfd, cert_der, priv_seed, handler, (if (elapsed < 5000000) { al_wrap((fast_errs + 1)) } else { 0 }))
+                    send(acceptor, fd);
+                    tls_conn_loop(conn, handler, cons("", 0))
                 }
+            })
+        );
+        net::acr_tcp_close(fd)
+    }
+
+    /// Forget a worker after its socket was closed, including any occupied handshake slot.
+    // local
+    fn tls_acc_remove(st: TlsAccState, fd: i64) -> TlsAccState {
+        let conns = tlsaccstate_conns(st);
+        make_tlsaccstate(
+            tlsaccstate_stop(st),
+            map_del(tlsaccstate_hs(st), fd),
+            map_del(conns, fd),
+            map_del(tlsaccstate_fds(st), conns.get(fd)),
+            tlsaccstate_next_sweep(st)
+        )
+    }
+
+    /// Apply a stop, handshake completion, or worker exit; close the fd even on an abnormal exit.
+    // local
+    // !caps: !io
+    fn tls_acc_apply(st: TlsAccState, msg: TlsAccMsg) -> TlsAccState {
+        let __xar_m = msg;
+        if (__xar_m == sym("stop")) {
+            tlsaccstate_with_stop(st, true)
+        } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+            let p = head(tail(__xar_m));
+            let fds = tlsaccstate_fds(st);
+            if (al_truthy(pidp(p)) && fds.contains_key(p)) {
+                let fd = fds.get(p);
+                net::acr_tcp_close(fd);
+                tls_acc_remove(st, fd)
+            } else {
+                st
+            }
+        } else {
+            if numberp(msg) {
+                tlsaccstate_with_hs(st, map_del(tlsaccstate_hs(st), msg))
+            } else {
+                st
+            }
+        }
+    }
+
+    /// Process messages until the mailbox empties or a stop arrives, including during accept backoff.
+    // local
+    // !caps: (!io !actors)
+    fn tls_acc_drain(st: TlsAccState, wait_ms: i64) -> TlsAccState {
+        if al_truthy(tlsaccstate_stop(st)) {
+            st
+        } else {
+            let m = recv_timeout(wait_ms);
+            if pairp(m) {
+                tls_acc_drain(tls_acc_apply(st, tail(m)), 0)
+            } else {
+                st
+            }
+        }
+    }
+
+    /// Cancel a worker and close its generation-checked socket to wake any pending I/O.
+    // local
+    // !caps: (!io !actors)
+    fn tls_close_worker(p: Pid<Symbol>, fd: i64) -> bool {
+        sup::exit_actor(p, sym("kill"));
+        net::acr_tcp_close(fd)
+    }
+
+    /// Drop closed sockets even if a down notice was lost; cancel handshakes past the cutoff.
+    // local
+    // !caps: (!io !actors)
+    fn tls_reap_conns(st: TlsAccState, ks: Vec<i64>, cutoff_ns: i64) -> TlsAccState {
+        if ks.is_none() {
+            st
+        } else {
+            let fd = head(ks);
+            let hs = tlsaccstate_hs(st);
+            let st1 = (if (net::acr_tcp_read_opt(fd, 0, 0)).is_none() { tls_acc_remove(st, fd) } else { (if (hs.contains_key(fd) && (hs.get(fd) <= cutoff_ns)) { {
+                tls_close_worker(tlsaccstate_conns(st).get(fd), fd);
+                tls_acc_remove(st, fd)
+            } } else { st }) });
+            tls_reap_conns(st1, tail(ks), cutoff_ns)
+        }
+    }
+
+    /// Sweep at most once per poll interval, even while accepts are continuously ready.
+    // local
+    // !caps: (!io !actors)
+    fn tls_reap_expired(st: TlsAccState) -> TlsAccState {
+        let now = sys_time_ns();
+        if (now < tlsaccstate_next_sweep(st)) {
+            st
+        } else {
+            tls_reap_conns(tlsaccstate_with_next_sweep(st, al_wrap((now + al_wrap((tls_accept_poll_ms() * 1000000))))), map_keys(tlsaccstate_conns(st)), al_wrap((now - tls_handshake_deadline_ns())))
+        }
+    }
+
+    /// Release all accepted sockets before the accept actor exits and notifies its stopper.
+    // local
+    // !caps: (!io !actors)
+    fn tls_acc_shutdown(conns: HashMap<i64, Pid<Symbol>>, ks: Vec<i64>) -> bool {
+        if ks.is_none() {
+            true
+        } else {
+            let fd = head(ks);
+            tls_close_worker(conns.get(fd), fd);
+            tls_acc_shutdown(conns, tail(ks))
+        }
+    }
+
+    /// Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
+    /// worker fails, otherwise start a gated, monitored handshake actor and record it.
+    // local
+    // !caps: (!io !fs-ro !actors !try !dyn)
+    fn tls_admit(st: TlsAccState, fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String) -> TlsAccState {
+        if (tlsaccstate_hs(st).len() >= tls_max_handshakes()) {
+            net::acr_tcp_close(fd);
+            st
+        } else {
+            let me: Pid<TlsAccMsg> = self_();
+            let sr = xa_try(
+                (|| {
+                    spawn(
+                        (|| {
+                            recv();
+                            tls_handshake_conn(fd, cert_der, priv_seed, handler, me)
+                        }),
+                        None
+                    )
+                })
+            );
+            if (!(vecp(sr) && al_eq(al_at(sr, 0), sym("ok")))) {
+                net::acr_tcp_close(fd);
+                st
+            } else {
+                let w: Pid<Symbol> = al_at(sr, 1);
+                let mr = xa_try(
+                    (|| {
+                        monitor(w);
+                        send(w, sym("go"));
+                        true
+                    })
+                );
+                if (!(vecp(mr) && al_eq(al_at(mr, 0), sym("ok")))) {
+                    sup::exit_actor(w, sym("kill"));
+                    net::acr_tcp_close(fd);
+                    st
+                } else {
+                    make_tlsaccstate(
+                        None,
+                        map_put(tlsaccstate_hs(st), fd, sys_time_ns()),
+                        map_put(tlsaccstate_conns(st), fd, w),
+                        map_put(tlsaccstate_fds(st), w, fd),
+                        tlsaccstate_next_sweep(st)
+                    )
+                }
+            }
+        }
+    }
+
+    /// Stop accepting first, then signal cancellation and close all admitted connections.
+    // local
+    // !caps: (!io !actors)
+    fn tls_stop_acceptor(lfd: i64, st: TlsAccState) -> bool {
+        net::acr_tcp_close(lfd);
+        let conns = tlsaccstate_conns(st);
+        tls_acc_shutdown(conns, map_keys(conns))
+    }
+
+    /// Accept TCP peer connections in a green actor loop and admit one handshake + handler actor per tunnel
+    /// (at most tls-max-handshakes handshaking at once). Continues after handshake failures and exits on
+    /// 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
+    /// after 8 fast errors, and a 'stop arriving during that backoff is never lost.
+    // local
+    // !caps: (!io !fs-ro !actors !try !dyn)
+    fn tls_accept_loop(lfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String, fast_errs: i64, st0: TlsAccState) -> bool {
+        let st = tls_acc_drain(st0, 0);
+        if al_truthy(tlsaccstate_stop(st)) {
+            tls_stop_acceptor(lfd, st)
+        } else {
+            let live = tls_reap_expired(st);
+            let t0 = sys_time_ns();
+            let fd = net::acr_tcp_accept_opt(lfd, tls_accept_poll_ms());
+            let st2 = tls_acc_drain(live, 0);
+            let elapsed = al_wrap((sys_time_ns() - t0));
+            if al_truthy(tlsaccstate_stop(st2)) {
+                if (!fd.is_none()) {
+                    net::acr_tcp_close(fd);
+                }
+                tls_stop_acceptor(lfd, st2)
+            } else if (net::acr_tcp_read_opt(lfd, 0, 0)).is_none() {
+                if (!fd.is_none()) {
+                    net::acr_tcp_close(fd);
+                }
+                tls_stop_acceptor(lfd, st2)
+            } else if (!fd.is_none()) {
+                tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, tls_admit(st2, fd, cert_der, priv_seed, handler))
+            } else if ((elapsed < 5000000) && (fast_errs >= 8)) {
+                tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, tls_acc_drain(st2, 20))
+            } else {
+                tls_accept_loop(lfd, cert_der, priv_seed, handler, (if (elapsed < 5000000) { al_wrap((fast_errs + 1)) } else { 0 }), st2)
             }
         }
     }
@@ -950,28 +1182,21 @@ pub mod acr_cluster {
             let lr = net::acr_tcp_listen(port);
             let lfd = head(lr);
             let actual_port = tail(lr);
-            let parent = self_();
-            let spid = spawn(
+            let sr = xa_try(
                 (|| {
-                    send(parent, vec![sym("tls-ready"), actual_port]);
-                    tls_accept_loop(lfd, cert_der, priv_seed, handler, 0)
-                }),
-                None
-            );
-            let __xar_msg = recv_timeout(5000); // recv-match
-            match __xar_msg {
-                None => {
-                    net::acr_tcp_close(lfd);
-                    panic!("{}", "cluster-tls-listen: startup timeout");
-                }
-                Some(__xar_m) => {
-                    if (is_pair(__xar_m) && (head(__xar_m) == sym("tls-ready")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) {
-                        let p = head(tail(__xar_m));
-                        make_clustertlslistener(lfd, p, cert_der, pub_, spid)
-                    } else {
+                    spawn(
+                        (|| {
+                            tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, make_tlsaccstate(None, HashMap::new(), HashMap::new(), HashMap::new(), 0))
+                        }),
                         None
-                    }
-                }
+                    )
+                })
+            );
+            if al_eq(al_at(sr, 0), sym("ok")) {
+                make_clustertlslistener(lfd, actual_port, cert_der, pub_, al_at(sr, 1))
+            } else {
+                net::acr_tcp_close(lfd);
+                panic!("{}", "cluster-tls-listen: could not spawn acceptor");
             }
         }
     }
@@ -981,11 +1206,33 @@ pub mod acr_cluster {
         clustertlslistener_port(listener)
     }
 
-    /// Stop a running ClusterTlsListener by signaling its accept actor and closing its listening socket.
-    // !caps: (!io !actors)
+    /// Stop the acceptor and close its sockets. Return nil if its exit is not confirmed within 5 s.
+    // !caps: (!io !actors !try)
     pub fn cluster_tls_stop(listener: ClusterTlsListener) -> bool {
-        send(clustertlslistener_srv_pid(listener), sym("stop"));
-        net::acr_tcp_close(clustertlslistener_lfd(listener))
+        let spid = clustertlslistener_srv_pid(listener);
+        monitor(spid);
+        xa_try(
+            (|| {
+                send(spid, sym("stop"))
+            })
+        );
+        net::acr_tcp_close(clustertlslistener_lfd(listener));
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|p, why| (p == spid))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    let p = head(tail(__xar_m));
+                    let why = head(tail(tail(__xar_m)));
+                    (!(al_eq(why, sym("error"))))
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// Open a TLS 1.3 encrypted inter-node tunnel pinned to the peer's 32-byte Ed25519 public key.

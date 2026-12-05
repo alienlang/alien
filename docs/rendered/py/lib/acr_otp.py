@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 14 structs | 43 effectful]
+# [Alien pure view (python) | 56 fns, 14 structs | 45 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -44,6 +44,9 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
@@ -1061,14 +1064,22 @@ def acr_otp__ps_subscribed_p[P](topics: dict[str, dict[P, bool]], ks: list[str],
     else:
         return acr_otp__ps_subscribed_p(topics, tail(ks), who)
 
-# Send a message to each subscriber pid for a topic.
+# Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+# (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
+def acr_otp__ps_try_send[Q](sub: Pid[AcrOtp__PubSubSubMsg[Q]], msg: AcrOtp__PubSubSubMsg[Q]) -> bool:
+    r = xa_try((lambda : (send(sub, msg), True)[-1]))
+    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
+
+# Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
+# local
+# !caps: (!actors !try)
 def acr_otp__ps_fanout[Q](ks: list[Pid[AcrOtp__PubSubSubMsg[Q]]], topic: str, payload: Q) -> bool:
     if (ks is None):
         return True
     else:
-        send(head(ks), AcrOtp__PsEvent(topic, payload))
+        acr_otp__ps_try_send(head(ks), AcrOtp__PsEvent(topic, payload))
         return acr_otp__ps_fanout(tail(ks), topic, payload)
 
 # Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
@@ -1084,10 +1095,27 @@ def acr_otp__ps_prune[Q](topics: dict[str, dict[Pid[AcrOtp__PubSubSubMsg[Q]], bo
     else:
         return monitored
 
-# Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps
-# each live subscriber to its remote monitor ref (0 for a local monitor) and is pruned on unsubscribe.
+# Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
+def acr_otp__ps_ack_stop(to: Pid[AcrOtp__PubSubReply], reply: AcrOtp__PubSubReply, retries: int) -> bool:
+    r = xa_try((lambda : send(to, reply)))
+    if al_eq(al_at(r, 0), sym("ok")):
+        return True
+    elif (retries <= 0):
+        return None
+    else:
+        __xar_msg = recv_timeout(10)  # recv-match
+        if __xar_msg is None:
+            return acr_otp__ps_ack_stop(to, reply, al_wrap((retries - 1)))
+        else:
+            return None
+
+# Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
+# the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
+# monitored stores remote refs, or 0 for local subscribers.
+# local
+# !caps: (!actors !try)
 def acr_otp__ps_loop[Q](topics: dict[str, dict[Pid[AcrOtp__PubSubSubMsg[Q]], bool]], monitored: dict[Pid[AcrOtp__PubSubSubMsg[Q]], int]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -1132,13 +1160,14 @@ def acr_otp__ps_loop[Q](topics: dict[str, dict[Pid[AcrOtp__PubSubSubMsg[Q]], boo
             else:
                 return acr_otp__ps_loop(topics, monitored)
         case AcrOtp__PsStop(ref, from_):
-            send(from_, AcrOtp__PubSubStopped(ref))
+            acr_otp__ps_ack_stop(from_, AcrOtp__PubSubStopped(ref), 50)
             return sym("stopped")
         case _:
             return acr_otp__ps_loop(topics, monitored)
 
-# Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction.
-# !caps: !actors
+# Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+# !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+# !caps: (!actors !try)
 def acr_otp__pubsub_start[Q]() -> Pid[AcrOtp__PubSubCmd[Q]]:
     return spawn((lambda : acr_otp__ps_loop({}, {})), None)
 
@@ -1157,7 +1186,7 @@ def acr_otp__pubsub_unsubscribe[Q](ps: Pid[AcrOtp__PubSubCmd[Q]], topic: str, su
 def acr_otp__pubsub_publish[Q](ps: Pid[AcrOtp__PubSubCmd[Q]], topic: str, msg: Q) -> bool:
     return send(ps, AcrOtp__PsPublish(topic, msg))
 
-# Cleanly stop the pub-sub actor.
+# Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
 # !caps: (!io !actors)
 def acr_otp__pubsub_stop[Q](ps: Pid[AcrOtp__PubSubCmd[Q]]) -> bool:
     me: Pid[AcrOtp__PubSubReply] = self()
