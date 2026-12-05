@@ -286,11 +286,11 @@
     (run-reject-check repo-dir alien tmp-dir "rej_str_sortints_f64.aln"
       "exp.str/sort-ints rejects (list f64)"
       "(import exp.str :as s)\n(def main () (s/sort-ints (list 1.5 2.5)))\n"
-      "expected (list i64), got (list f64)")
+      "expected (list int), got (list f64)")
     (run-reject-check repo-dir alien tmp-dir "rej_bench_medi64_f64.aln"
       "exp.bench/median-i64 rejects (list f64)"
       "(import exp.bench :as b)\n(def main () (b/median-i64 (list 1.5 2.5)))\n"
-      "expected (list i64), got (list f64)")
+      "expected (list int), got (list f64)")
     (run-reject-check repo-dir alien tmp-dir "rej_newtype_or.aln"
       "macros/newtype rejects Wave-T9A builtin name 'or'"
       "(import macros)\n(newtype or i64)\n(def main () -> i64 0)\n"
