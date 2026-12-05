@@ -350,7 +350,7 @@ func xaAcrLinksRoutines() any {
 										[]any{
 											alSym("tc"),
 											alSym("i64"),
-											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 32},
+											[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 32},
 										},
 									},
 									[]any{

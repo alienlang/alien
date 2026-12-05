@@ -172,7 +172,7 @@ xa_acr_par_helper_routines() ->
                                         ['set!', rb0, arb],
                                         [
                                             'if',
-                                            ['==', tc, 0],
+                                            ['==', stk, 0],
                                             [
                                                 progn,
                                                 ['call-void', "rt_acr_desc_release", act],
@@ -182,8 +182,30 @@ xa_acr_par_helper_routines() ->
                                         ]
                                     ]
                                 ],
-                                ['set!', ns0, ['+', tc, 123008]],
-                                ['set!', rb0, ['+', ns0, nur_bytes]],
+                                [
+                                    'if',
+                                    ['==', slab, 0],
+                                    [progn, ['set!', ns0, ['+', tc, 123008]], ['set!', rb0, ['+', ns0, nur_bytes]]],
+                                    [
+                                        'if',
+                                        ['!=', [call, "rt_acr_fn_needs_tc", fn_keep], 0],
+                                        [
+                                            progn,
+                                            ['set!', tc, [call, "rt_acr_tc_fresh"]],
+                                            [
+                                                'if',
+                                                ['==', tc, 0],
+                                                [
+                                                    progn,
+                                                    ['call-void', "rt_acr_free_actor_region", stk, 0, ns0, rb0, stk_bytes],
+                                                    ['call-void', "rt_acr_desc_release", act],
+                                                    [xadd, i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0, -1],
+                                                    [ret, 0]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
                                 [
                                     'let-mv',
                                     [[c_fn, val], [cap_b, i64], [cap_bump, i64], [cap_e, i64]],
@@ -193,10 +215,18 @@ xa_acr_par_helper_routines() ->
                                         ['<', cap_b, 0],
                                         [
                                             progn,
-                                            ['call-void', "rt_w2p_sbin_release_all_tc", tc, 1],
-                                            ['call-void', "rt_w1s_fut_weak_release_all", tc, 0],
-                                            ['call-void', "rt_w2p_fut_drain_dead", tc],
-                                            ['call-void', "rt_w1s_fut_weak_unmap_tab", tc],
+                                            [
+                                                'if',
+                                                ['!=', tc, 0],
+                                                [
+                                                    progn,
+                                                    ['call-void', "rt_w2p_sbin_release_all_tc", tc, 1],
+                                                    ['call-void', "rt_w1s_fut_weak_release_all", tc, 0],
+                                                    ['call-void', "rt_w2p_fut_drain_dead", tc],
+                                                    ['call-void', "rt_w1s_fut_weak_unmap_tab", tc],
+                                                    ['if', ['!=', slab, 0], ['call-void', "rt_acr_tc_put", tc]]
+                                                ]
+                                            ],
                                             ['call-void', "rt_acr_free_actor_region", stk, tc, ns0, rb0, stk_bytes],
                                             ['call-void', "rt_acr_desc_release", act],
                                             [xadd, i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0, -1],
@@ -330,14 +360,26 @@ xa_acr_par_helper_routines() ->
         ],
         [
             routine,
+            "rt_acr_par_owner_key",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[tc, i64, ['tc-load', base]], [act, i64, [load, i64, ['i64->ptr', ['+', tc, 122888]], 0]]],
+                [ret, ['if', ['==', act, 0], tc, ['or', [shl, [load, i64, ['i64->ptr', act], 0], 1], 1]]]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_par_can_cache",
             [[fobj, i64], [cell, i64]],
             '->',
             [i64],
             [attrs, noguard],
             [
-                'let',
-                [[tc, i64, ['tc-load', base]]],
+                progn,
                 ['if', ['!=', ['tc-load', 'arena-depth'], 0], [ret, 0]],
                 [
                     'if',
@@ -346,7 +388,7 @@ xa_acr_par_helper_routines() ->
                         ['!=', cell, 0],
                         [
                             'or',
-                            ['!=', [load, i64, ['i64->ptr', cell], 24], tc],
+                            ['!=', [load, i64, ['i64->ptr', cell], 24], [call, "rt_acr_par_owner_key"]],
                             ['!=', ['load-acq', i64, ['i64->ptr', ['+', cell, 64]], 0], 0]
                         ]
                     ],
@@ -522,12 +564,12 @@ xa_acr_par_abi_routines() ->
                     [[cell, i64, [call, "rt_w2p_msg_alloc", 0]]],
                     ['if', ['==', cell, 0], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
                     [
-                        'let',
-                        [[cp, ptr, ['i64->ptr', cell]]],
+                        'let*',
+                        [[owner, i64, [call, "rt_acr_par_owner_key"]], [cp, ptr, ['i64->ptr', cell]]],
                         [store, i64, cp, 0, 0],
                         [store, i64, cp, 8, 0],
                         [store, i64, cp, 16, 0],
-                        [store, i64, cp, 24, ['tc-load', base]],
+                        [store, i64, cp, 24, owner],
                         [store, i64, cp, 32, 0],
                         [store, i64, cp, 40, 0],
                         [store, i64, cp, 48, 0],
@@ -1519,6 +1561,7 @@ xa_acr_par_expected_sigs() ->
     [
         ["rt_acr_par_spawn_green", ["val"], ["i64"]],
         ["rt_acr_par_fut_worker", nil, ["val"]],
+        ["rt_acr_par_owner_key", nil, ["i64"]],
         ["rt_acr_par_can_cache", ["i64", "i64"], ["i64"]],
         ["rt_acr_par_cache_and_free", ["val", "val", "i64", "i64"], ["val"]],
         ["rt_acr_par_run_chunk_entry", nil, ["val"]],

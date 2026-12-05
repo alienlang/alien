@@ -212,7 +212,7 @@ xa_acr_links_routines() ->
                                 ['store-rel', i64, ['i64->ptr', target], 192, 2],
                                 [
                                     'let',
-                                    [[tc, i64, [load, i64, ['i64->ptr', target], 32]]],
+                                    [[tc, i64, ['load-acq', i64, ['i64->ptr', target], 32]]],
                                     [
                                         'if',
                                         ['!=', tc, 0],

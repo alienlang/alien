@@ -128,7 +128,8 @@
                 ;; in job.done. mbox_lock keeps that frame pinned while we read it (the dirty worker publishes
                 ;; under it too); SIGKILL to the direct child unblocks its pipe I/O, and the dirty worker abandons
                 ;; any pipe a surviving grandchild holds before reaping the child and handing the frame back.
-                (let ((tc i64 (load i64 (i64->ptr target) 32)))
+                ;; A detached receiver publishes an initialized replacement TC with store-rel, or remains null.
+                (let ((tc i64 (load-acq i64 (i64->ptr target) 32)))
                   (if (!= tc 0)
                     (let ((job i64 (load-acq i64 (i64->ptr (+ tc 122984)) 0)))
                       (if (!= job 0)
