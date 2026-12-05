@@ -1260,20 +1260,25 @@
 
   ;; Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
   ;; Handler framing fields are replaced; an informational status never keeps the connection alive.
+  ;; RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+  ;; connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
   (def (acr-http-stream-start a k u v) ((req-or-fd a) (status i64) (headers (? (map k u)))) -> (map sym v) (!io !actors)
     (let* ((rq (if (fx= 0 1) 'req req-or-fd))
            (is-req (mapp rq))
            (fd (if is-req (get rq ':fd) rq))
            (no-body (or (status-no-body-p status) (and is-req (equal (get rq ':method) "HEAD"))))
+           (raw (and is-req (not no-body) (equal (get rq ':version) "HTTP/1.0")))
            (ka (if (and is-req (has rq ':keep-alive) (not (status-interim-p status))) (get rq ':keep-alive) nil))
            (tmo (if (and is-req (has rq ':write-timeout-ms)) (get rq ':write-timeout-ms) 15000))
            (hdrs (if (mapp headers) headers (map)))
-           (ka-eff (and ka (not (headers-closes-conn-p hdrs))))
+           (ka-eff (and ka (not raw) (not (headers-closes-conn-p hdrs))))
            (status-line (format-status-line status))
-           (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil t t))
+           ;; A raw body is delimited by the close itself, so a handler Connection value cannot contradict it.
+           (hdrs-out (if raw (strip-framing-loop hdrs (map-keys hdrs)) hdrs))
+           (ft (format-headers-tracked hdrs-out (map-keys hdrs-out) (list status-line) nil nil nil nil t t))
            (h1 (at ft 0))
            (has-conn (at ft 2))
-           (h2 (if no-body h1 (cons "transfer-encoding: chunked\r\n" h1)))
+           (h2 (if (or no-body raw) h1 (cons "transfer-encoding: chunked\r\n" h1)))
            (h3 (if has-conn
                  h2
                  (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2)))
@@ -1301,12 +1306,14 @@
                      ((:after wait-ms)
                       (send wpid (TlsStreamCancel))
                       nil))))
-          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':tls-writer wpid)))
+          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':raw raw
+                     ':tls-writer wpid)))
         (let* ((nw (net/acr-tcp-write-opt fd wire tmo))
                (ok (and (not (null nw)) (fx= nw (len wire)))))
-          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body))))))
+          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':raw raw))))))
 
-  ;; Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+  ;; Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
+  ;; handle st (HTTP or HTTPS), returning t on success.
   (def (acr-http-stream-chunk v) ((st0 (map sym v)) (data str)) -> bool (!io !actors)
     (let ((st (if (fx= 0 1) 'stream st0)))
       (if (not (get st ':ok))
@@ -1315,7 +1322,7 @@
           (if (or (get st ':no-body) (fx= n 0))
             t
             (let ((tmo (get st ':timeout-ms))
-                  (frame (cat (int-to-hex n) "\r\n" data "\r\n")))
+                  (frame (if (get st ':raw) data (cat (int-to-hex n) "\r\n" data "\r\n"))))
               (if (has st ':tls-writer)
                 (let ((me (self))
                       (wpid (get st ':tls-writer))
@@ -1333,8 +1340,8 @@
                        (nw (net/acr-tcp-write-opt fd frame tmo)))
                   (and (not (null nw)) (fx= nw (len frame)))))))))))
 
-  ;; Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
-  ;; Returns a streamed completion marker map so handlers can return it directly.
+  ;; Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+  ;; body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
   (def (acr-http-stream-end u v) ((st0 (map sym u))) -> (map sym v) (!io !actors)
     (let ((st (if (fx= 0 1) 'stream st0)))
       (cond
@@ -1348,7 +1355,7 @@
                (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
              (let ((wait-ms (if (fx> tmo 0) tmo 15000)))
                (monitor wpid)
-               (send wpid (TlsStreamFinish me (if (get st ':no-body) "" "0\r\n\r\n")))
+               (send wpid (TlsStreamFinish me (if (or (get st ':no-body) (get st ':raw)) "" "0\r\n\r\n")))
                (recv-match
                  ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
                   (if (not (null final-conn))
@@ -1366,7 +1373,7 @@
                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))))
         ((not (get st ':ok))
          (hrec (map ':streamed t ':keep-alive nil ':ok nil)))
-        ((get st ':no-body)
+        ((or (get st ':no-body) (get st ':raw))
          (hrec (map ':streamed t ':keep-alive (get st ':keep-alive) ':ok t)))
         (t
          (let* ((fd (get st ':fd))
@@ -2316,7 +2323,10 @@
                      (cons nil nil)
                      (cons (hrec (map ':status status ':reason reason ':version version
                                       ':headers headers ':body (at br 1)))
+                           ;; RFC 9112 Section 6.1: an HTTP/1.0 message with Transfer-Encoding has faulty
+                           ;; framing, so its connection is closed after processing and never pooled.
                            (and (or has-te has-cl) (fx= (len (at br 2)) 0)
+                                (not (and has-te (equal version "HTTP/1.0")))
                                 (should-keep-alive-p version headers)))))))))))))
 
   ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.

@@ -217791,6 +217791,7 @@ zD U2 ^ !zD0 #AA
 
     ;; Detach excess global slots under acr_slab_lock. Keep two 32-slot batches warm by default,
     ;; including any singles left when native main splits a batch. Low caps keep no global reserve.
+    ;; Returns at most 32 slots (one batch, or up to 32 excess singles) so the caller's step stays bounded.
     (routine "rt_acr_slab_detach_excess" ((gb i64) (fp i64) (keep i64)) -> (i64)
       (attrs noguard)
       (let ((bp i64 gb)
@@ -217814,14 +217815,36 @@ zD U2 ^ !zD0 #AA
             (set! room (- room 1))))
         (let ((s i64 (load i64 (i64->ptr sp) 0)))
           (if (!= s 0)
-            (progn
-              (store i64 (i64->ptr sp) 0 0)
-              (store-rel i64 (i64->ptr (sym-addr "acr_slab_warm_count")) 0 keep)))
+            (let ((last i64 s)
+                  (k i64 1))
+              (while (and (< k 32) (!= (load i64 (i64->ptr last) 112) 0))
+                (set! last (load i64 (i64->ptr last) 112))
+                (set! k (+ k 1)))
+              (store i64 (i64->ptr sp) 0 (load i64 (i64->ptr last) 112))
+              (store i64 (i64->ptr last) 112 0)
+              (call-void "rt_acr_slab_warm_add_locked" (- 0 k))))
           (ret s))))
+
+    ;; Return 1 when idle slab reclamation must yield to the worker: w was claimed (its wake sequence w+32 moved off
+    ;; wseq_s), the deadline dl it would wake for (> 0) has passed, or its integrated epoll set epfd (>= 0) holds a
+    ;; ready event (ppoll POLLIN, which never consumes the event).
+    (routine "rt_acr_slab_reclaim_yield" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> (i64)
+      (attrs noguard)
+      (if (!= (load-acq i64 (i64->ptr w) 32) wseq_s) (ret 1))
+      (if (> dl 0)
+        (let ((now i64 (call "rt_w1s_now_ns")))
+          (if (or (< now 0) (>= now dl)) (ret 1))))
+      (if (>= epfd 0)
+        (if (> (call "rt_w1s_ppoll_fd" epfd 1 0) 0) (ret 1)))
+      (ret 0))
 
     ;; At idle, release excess slab pages outside the slab lock. Low caps also trim this worker's
     ;; magazine. Keep the global burst reserve warm unless the user explicitly requested a low cap.
-    (routine "rt_acr_slab_reclaim_idle" ((w i64) (wseq_s i64)) -> ()
+    ;; Works in steps of at most 32 slots or one 32-TC batch and stops at a step boundary once
+    ;; rt_acr_slab_reclaim_yield reports a claim, the worker's wake deadline dl (earliest timer or busy-peer poll,
+    ;; 0 = none) or a ready event on its epoll shard, so a mass exit never delays timers or I/O by the whole drain
+    ;; (20k slots took ~50 ms); the next idle entry resumes where this one stopped.
+    (routine "rt_acr_slab_reclaim_idle" ((w i64) (wseq_s i64) (dl i64)) -> ()
       (attrs noguard)
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0) (ret))
       (let* ((ssz i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
@@ -217833,12 +217856,18 @@ zD U2 ^ !zD0 #AA
              (lk i64 (sym-addr "acr_slab_lock"))
              (gb i64 (sym-addr "acr_slab_batches"))
              (fp i64 (sym-addr "acr_slab_free"))
-             (sp_buf i64 (ptr->i64 (alloca 256))))
+             (sp_buf i64 (ptr->i64 (alloca 256)))
+             (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+             (wid i64 (load i64 (i64->ptr w) 72))
+             (sh i64 (if (and (!= shs 0) (>= wid 0)
+                              (< wid (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+                       (+ shs (shl wid 7)) 0))
+             (epfd i64 (if (and (!= sh 0) (> (load-acq i64 (i64->ptr sh) 32) 0)) (load i64 (i64->ptr sh) 8) -1)))
         ;; 1. Under small ALIEN_ACR_POOL_CAP (<= 16, including 0), trim this worker's hot slab magazine to pcap.
         (if (<= pcap 16)
           (let ((mslot i64 (+ (load i64 (i64->ptr w) 48) 124064)))
             (while (and (> (load i64 (i64->ptr mslot) 8) pcap)
-                        (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+                        (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
               (let* ((b i64 (load i64 (i64->ptr mslot) 0))
                      (nxt i64 (load i64 (i64->ptr b) 112))
                      (s0 i64 (- (- b ssz) 2560)))
@@ -217850,7 +217879,7 @@ zD U2 ^ !zD0 #AA
                 (call-void "rt_spin_unlock" lk)))))
         ;; 2. Trim only excess global slots. Never inspect in-slot links outside the slab lock.
         (while (and (> (load-acq i64 (i64->ptr warm) 0) keep)
-                    (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+                    (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
           (let ((batch i64 0)
                 (cnt i64 0))
             (call-void "rt_spin_lock" lk)
@@ -217887,7 +217916,7 @@ zD U2 ^ !zD0 #AA
               (tgb i64 (sym-addr "acr_tcp_batches"))
               (keep_b i64 (if (<= pcap 16) 0 2)))
           (while (and (!= (load-acq i64 (i64->ptr tgb) 0) 0)
-                      (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+                      (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
             (let ((tb i64 0))
               (call-void "rt_spin_lock" tlk)
               (if (== (load-acq i64 (i64->ptr w) 32) wseq_s)
@@ -217910,7 +217939,7 @@ zD U2 ^ !zD0 #AA
               (let ((c i64 tb))
                 (while (!= c 0)
                   (let ((nx i64 (load i64 (i64->ptr (+ c 122944)) 0)))
-                    (call "rt_acr_madvise" c 122880 4)
+                    (call-void "rt_acr_tc_drop_cold_pages" c)
                     (set! c nx))))
               (store i64 (i64->ptr (+ tb 122992)) 0 1)
               (call-void "rt_spin_lock" tlk)
@@ -217966,6 +217995,19 @@ zD U2 ^ !zD0 #AA
           (call-void "rt_spin_unlock" lk)
           (ret cur))))
 
+    ;; Drop a pooled TC's cold physical pages [0..122880) with MADV_DONTNEED. A TC that holds a permanent-heap slab
+    ;; (cursor TC+69936 != 0) keeps the page [69632..73728) with that per-thread cursor and end (TC+69936/69944) and the
+    ;; intern-cache epochs (TC+73712/73720): zeroing the cursor made every reuse abandon the rest of its 32 KiB perm slab
+    ;; (20k symbol-interning actors at ALIEN_ACR_POOL_CAP=0: +82 MB RSS instead of +4 MB). Other TCs drop it too.
+    (routine "rt_acr_tc_drop_cold_pages" ((tc i64)) -> ()
+      (attrs noguard)
+      (if (== (load i64 (i64->ptr (+ tc 69936)) 0) 0)
+        (call "rt_acr_madvise" tc 122880 4)
+        (progn
+          (call "rt_acr_madvise" tc 69632 4)
+          (call "rt_acr_madvise" (+ tc 73728) 49152 4)))
+      (ret))
+
     ;; Return an off-stack TC after unlinking it from its descriptor; a new owner clears or restores its state.
     (routine "rt_acr_tc_put" ((tc i64)) -> ()
       (attrs noguard)
@@ -217984,8 +218026,8 @@ zD U2 ^ !zD0 #AA
           (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 -1))
         (store i64 (i64->ptr (+ tc 122992)) 0 0)
         (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0) 16)
-          ;; Under low ALIEN_ACR_POOL_CAP (<= 16), drop cold physical pages of retired pooled TCs [0..122880).
-          (call "rt_acr_madvise" tc 122880 4))
+          ;; Under low ALIEN_ACR_POOL_CAP (<= 16), drop cold physical pages of retired pooled TCs.
+          (call-void "rt_acr_tc_drop_cold_pages" tc))
         (if (!= mslot 0)
           (progn
             (call-void "rt_acr_mag_push" mslot tc 122944 122952 lk (sym-addr "acr_tcp_batches"))
@@ -219889,7 +219931,7 @@ zD U2 ^ !zD0 #AA
                             (set! cand 0)
                             (if (or (== min_dl 0) (< bd min_dl)) (set! min_dl bd))))
                         (if (and (== sim 0) (== seen 0) (== lg 0))
-                          (call-void "rt_acr_slab_reclaim_idle" w wseq_s))
+                          (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl))
                         (if (== smode 2)
                           (progn
                             (store i64 (i64->ptr oa_i) 0 0)
@@ -221686,9 +221728,11 @@ zD U2 ^ !zD0 #AA
       (list "rt_acr_free_actor_region" (list "i64" "i64" "i64" "i64" "i64") nil)
       (list "rt_acr_slab_warm_add_locked" (list "i64") nil)
       (list "rt_acr_slab_detach_excess" (list "i64" "i64" "i64") (list "i64"))
-      (list "rt_acr_slab_reclaim_idle" (list "i64" "i64") nil)
+      (list "rt_acr_slab_reclaim_yield" (list "i64" "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_slab_reclaim_idle" (list "i64" "i64" "i64") nil)
       (list "rt_acr_tc_get" nil (list "i64"))
       (list "rt_acr_tc_alloc" nil (list "i64"))
+      (list "rt_acr_tc_drop_cold_pages" (list "i64") nil)
       (list "rt_acr_tc_put" (list "i64") nil)
       (list "rt_acr_tc_fresh" nil (list "i64"))
       (list "rt_acr_fn_needs_tc" (list "val") (list "i64"))

@@ -100,7 +100,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3065). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3107). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -128,7 +128,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 | `ALIEN_ACR_HEAP_QUOTA_KB` | `1..1048576` | unset | Default per-actor heap quota in KiB for `qos-spawn-quoted` (requires rt-qos) |
 | `ALIEN_ACR_MBOX_WATERMARK` | `1..1048576` | `1024` | Default high watermark for bounded QoS mailboxes (requires rt-qos) |
 
-Global slab reclamation retains up to 64 warm spilled slots at slab pool caps above 16. At caps of 16 or below it retains none; idle reclaim discards the pages while keeping the slab addresses available for reuse.
+Global slab reclamation retains up to 64 warm spilled slots at slab pool caps above 16. At caps of 16 or below it retains none; idle reclaim discards the pages while keeping the slab addresses available for reuse. Spilled pooled TCs beyond two warm batches (all of them at caps of 16 or below) also drop their cold pages; a TC that holds a permanent-heap slab keeps the page with its slab cursor and intern-cache epochs, so its next owner keeps filling that slab. Idle reclaim works in steps of at most 32 slots or one TC batch and yields as soon as its worker is woken, its next timer or busy-peer poll is due, or its epoll shard has a ready event.
 
 On Linux x86-64 and AArch64, `ALIEN_ACR_IO_URING=1` tries a 256-entry ring per reactor shard. The backend uses raw syscalls, one-shot polls, batched submission/completion, and timed `GETEVENTS`. Owned TCP/UDP operations use the ring with their existing descriptor borrow, not a new descriptor per wait. Raw descriptor waits arm epoll synchronously; the ring polls the epoll descriptor for those events and eventfd wakeups. The ring requires `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`/`POLL_REMOVE`. If any ring cannot initialize, all shards start on epoll. A running ring that fails or loses completions migrates live waits to its shard's epoll backend, retaining their original deadlines. `acr-net-uring-probe` reports only setup support; `acr-net-uring-shards` counts active ring shards without initializing the reactor. Epoll remains the default.
 
