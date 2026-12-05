@@ -24145,7 +24145,11 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		if (alEqual(cname, "rt_b_numberp") &&
 			(xaListLen(args) == 2) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
-			return xaAirH2lEmitNumberp(nth(1, args), dst, st0)
+			if alTruthy(xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) {
+				return xaAirH2lEmitDst(dst, "val", "h.const", []any{[]any{alSym("imm-t")}}, nil, st0)
+			} else {
+				return xaAirH2lEmitNumberp(nth(1, args), dst, st0)
+			}
 		} else if ((!(dst == nil)) &&
 			(!(xaAirH2lVsLenKnown(dst, st0) == nil)) &&
 			(alTruthy(xaAirH2lVsTlenRtP(cname)) || alEqual(cname, "rt_b_len")) &&

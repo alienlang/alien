@@ -18770,7 +18770,11 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
         if ((cname == "rt_b_numberp") &&
             (xa_list_len(args) == 2) &&
             (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
-            xa_air_h2l_emit_numberp(nth(1, args), dst, st0)
+            if al_truthy(&(xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks))) {
+                xa_air_h2l_emit_dst(dst, "val", "h.const", vec![vec![sym("imm-t")]], None, st0)
+            } else {
+                xa_air_h2l_emit_numberp(nth(1, args), dst, st0)
+            }
         } else if ((!dst.is_none()) &&
             (!(xa_air_h2l_vs_len_known(dst, st0)).is_none()) &&
             (al_truthy(&(xa_air_h2l_vs_tlen_rt_p(cname))) || (cname == "rt_b_len")) &&
