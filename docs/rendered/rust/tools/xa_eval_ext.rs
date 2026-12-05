@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1286 fns, 0 structs | 150 effectful]
+// [Alien pure view (rust) | 1311 fns, 0 structs | 150 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4710,6 +4710,7 @@ pub fn xae_parse_tparams_loop(ps: Val, nstr: Val, seen: Val, acc: Val) -> Val {
                 };
                 if ((base.len() == 0) ||
                     (base == "pure") ||
+                    (base == "unique") ||
                     al_truthy(xae_cap_name_valid_p(base)) ||
                     al_truthy(xae_type_fbip_base_p(base))) {
                     xae_raise(concat("Type error: invalid effect parameter ", raw, " in ", nstr))
@@ -4798,6 +4799,7 @@ pub fn xae_parse_fn_tparams_loop(ps: Val, nstr: Val, seen: Val, tpacc: Val, epac
                 };
                 if ((base.len() == 0) ||
                     (base == "pure") ||
+                    (base == "unique") ||
                     al_truthy(xae_cap_name_valid_p(base)) ||
                     al_truthy(xae_type_fbip_base_p(base))) {
                     xae_raise(concat("Type error: invalid effect parameter ", raw, " in ", nstr))
@@ -7775,6 +7777,8 @@ pub fn xae_trait_method_rec(ms: Val, nm: String) -> Val {
         None
     } else if (al_at(head(ms), 0) == nm) {
         head(ms)
+    } else if (xae_base_name(al_at(head(ms), 0)) == xae_base_name(nm)) {
+        head(ms)
     } else {
         xae_trait_method_rec(tail(ms), nm)
     }
@@ -7948,8 +7952,8 @@ pub fn xae_parse_trait_hdr(hdr: Val, smap: Val) -> Val {
         } else if al_truthy(xae_known_type_sym_p(head(tail(hdr)))) {
             xae_raise(concat("Trait error: invalid type parameter ", tplow, " in trait ", low))
         } else if (al_truthy(xae_sym_bang_p(head(hdr))) ||
-            al_truthy(xae_known_type_sym_p(head(hdr))) ||
-            (string_find(raw, "/", 0) >= 0)) {
+            al_truthy(xae_known_type_sym_p(string_to_symbol(xae_base_name(low)))) ||
+            (!al_truthy(xae_qual_name_ok_p(low)))) {
             xae_raise(concat("Trait error: invalid trait name ", low))
         } else if (!(xae_lookup_trait(low, smap)).is_none()) {
             xae_raise(concat("Trait error: duplicate trait ", low))
@@ -8041,7 +8045,9 @@ pub fn xae_parse_trait_method(msig: Val, tname: String, tp: String, seen: Val, s
         let ctrs = (if al_truthy(has_eff) { tail(tail_2) } else { tail_2 });
         let tpset = xae_tparam_set(vec![tp], HashMap::new());
         let owner = xae_trait_of_method(mlow, smap);
-        if ((mraw.len() == 0) || (string_find(mraw, "/", 0) >= 0) || al_truthy(xae_sym_bang_p(head(msig)))) {
+        if ((mraw.len() == 0) ||
+            (!al_truthy(xae_qual_name_ok_p(mlow))) ||
+            al_truthy(xae_sym_bang_p(head(msig)))) {
             xae_raise(concat("Trait error: invalid method name ", mlow, " in trait ", tname))
         } else if seen.contains_key(mlow) {
             xae_raise(concat("Trait error: duplicate method ", mlow, " in trait ", tname))
@@ -8103,8 +8109,13 @@ pub fn xae_trait_chk_free(ms: Val, tname: String, genv: Val) -> Val {
         true
     } else {
         let mlow = al_at(head(ms), 0);
+        let mbase = xae_base_name(mlow);
         let v = al_map_get_or(xae_genv_bindings(genv), string_to_symbol(mlow), xae_unbound_sentinel);
-        if (al_truthy(xae_mac_reserved_p(mlow)) ||
+        let bv = al_map_get_or(xae_genv_bindings(genv), string_to_symbol(mbase), xae_unbound_sentinel);
+        if (al_truthy(xae_mac_reserved_p(mbase)) ||
+            (al_truthy(functionp(bv)) &&
+                (!(al_eq(bv, xae_unbound_sentinel))) &&
+                al_eq(al_at(bv(), 0), sym("xae-builtin"))) ||
             (al_truthy(functionp(v)) &&
                 (!(al_eq(v, xae_unbound_sentinel))) &&
                 al_eq(al_at(v(), 0), sym("xae-builtin")))) {
@@ -8114,6 +8125,19 @@ pub fn xae_trait_chk_free(ms: Val, tname: String, genv: Val) -> Val {
         } else {
             xae_trait_chk_free(tail(ms), tname, genv)
         }
+    }
+}
+
+/// Fails closed when a trait method is not owned by the module declaring the trait: module flattening qualifies
+/// every method of a trait declared inside `(module m ...)` with that module, so a method naming another one
+/// could only come from a forged flattened form.
+pub fn xae_trait_chk_method_mods(ms: Val, tname: String) -> bool {
+    if (!pairp(ms)) {
+        true
+    } else if (xae_name_mod(al_at(head(ms), 0)) == xae_name_mod(tname)) {
+        xae_trait_chk_method_mods(tail(ms), tname)
+    } else {
+        xae_raise(concat("Trait error: method ", al_at(head(ms), 0), " of trait ", tname, " is not owned by the module declaring the trait"))
     }
 }
 
@@ -8129,6 +8153,7 @@ pub fn xae_eval_trait(args: Val, genv: Val) -> Val {
             xae_raise(concat("Trait error: trait ", tname, " declares no methods"))
         } else {
             let ms = xae_parse_trait_methods(tail(args), tname, tp, HashMap::new(), smap, None);
+            let _mm = xae_trait_chk_method_mods(ms, tname);
             let _fr = xae_trait_chk_free(ms, tname, genv);
             let g1 = xae_genv_with_structs(genv, map_put(map_put(smap, sym("__xat_any_trait"), true), xae_trait_key(tname), vec![tname, tp, ms]));
             (string_to_symbol(tname), xae_trait_register_methods(ms, tname, g1))
@@ -8424,7 +8449,7 @@ pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, ty
         let mlow = al_at(rec, 0);
         if ((!symbolp(hdr)) || hdr.is_none()) {
             xae_raise(concat("Impl error: impl method of trait ", tname, " for ", ty, " must have a plain name"))
-        } else if (!(string_downcase(hdr.to_string()) == mlow)) {
+        } else if (!(xae_base_name(string_downcase(hdr.to_string())) == xae_base_name(mlow))) {
             xae_raise(concat("Impl error: expected method ", mlow, " of trait ", tname))
         } else if al_truthy(xae_params_bind_result_p(params)) {
             xae_raise(concat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " may not name a parameter result (result names the return value in contracts)"))
@@ -8481,7 +8506,7 @@ pub fn xae_impl_methods_loop(dfs: Val, trec: Val, tname: String, ty: String, tys
         xae_raise(concat("Impl error: malformed impl of trait ", tname, " for ", ty))
     } else {
         let dform = head(dfs);
-        let mnm = if (pairp(dform) &&
+        let mraw = if (pairp(dform) &&
                 pairp(tail(dform)) &&
                 symbolp(head(tail(dform))) &&
                 (!head(tail(dform)).is_none())) {
@@ -8489,11 +8514,12 @@ pub fn xae_impl_methods_loop(dfs: Val, trec: Val, tname: String, ty: String, tys
         } else {
             ""
         };
-        let rec = (if (mnm == "") { None } else { xae_trait_method_rec(al_at(trec, 2), mnm) });
-        if (mnm == "") {
+        let rec = (if (mraw == "") { None } else { xae_trait_method_rec(al_at(trec, 2), mraw) });
+        let mnm = (if rec.is_none() { mraw } else { al_at(rec, 0) });
+        if (mraw == "") {
             xae_raise(concat("Impl error: malformed method clause in impl of trait ", tname, " for ", ty))
         } else if rec.is_none() {
-            xae_raise(concat("Impl error: trait ", tname, " has no method ", mnm))
+            xae_raise(concat("Impl error: trait ", tname, " has no method ", mraw))
         } else if acc.contains_key(string_to_symbol(mnm)) {
             xae_raise(concat("Impl error: duplicate method ", mnm, " in impl of trait ", tname, " for ", ty))
         } else {
@@ -9006,9 +9032,12 @@ pub fn xae_xat_sanitize(s: String) -> String {
     xae_xat_sanitize_loop(low, 0, low.len(), "")
 }
 
-/// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to.
+/// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
+/// component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
+/// impl written in another module defines them under its own prefix, while both describe the one method `cmp`
+/// of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other trait's.
 pub fn xae_xat_impl_name(tr: String, ty: String, m: String) -> String {
-    concat("__xat_impl_", xae_xat_sanitize(tr), "_", xae_xat_sanitize(ty), "_", xae_xat_sanitize(m))
+    concat("__xat_impl_", xae_xat_sanitize(tr), "_", xae_xat_sanitize(ty), "_", xae_xat_sanitize(xae_base_name(m)))
 }
 
 /// Last start index of `pat` in `s`, or -1: the split point of a `<fn>__xat_<type>` specialization name.
@@ -13551,6 +13580,45 @@ pub fn xae_mod_last_slash(s: String, i: i64, last: i64) -> i64 {
     }
 }
 
+/// Base name of a possibly module-qualified lowercase name: everything after the last `/`. A trait declared
+/// inside `(module m ...)` is named `m/Ord` and its methods `m/cmp`, while the one method they describe, and
+/// every generated helper name derived from it, keeps the base name `cmp`.
+pub fn xae_base_name(nm: String) -> String {
+    let sl = xae_mod_last_slash(nm, 0, -1);
+    if (sl < 0) {
+        nm
+    } else {
+        (&nm[al_wrap((sl + 1))..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Module a qualified lowercase name belongs to, or nil for an unqualified one.
+pub fn xae_name_mod(nm: String) -> Val {
+    let sl = xae_mod_last_slash(nm, 0, -1);
+    if (sl <= 0) {
+        None
+    } else {
+        (&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+/// gives a declaration written inside `(module ...)`: a valid module name, one `/`, and a non-empty base name.
+pub fn xae_qual_name_ok_p(nm: String) -> bool {
+    let sl = xae_mod_last_slash(nm, 0, -1);
+    if (nm.len() == 0) {
+        None
+    } else if (sl < 0) {
+        true
+    } else if ((sl == 0) || (sl == al_wrap((nm.len() - 1)))) {
+        None
+    } else if (string_find((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "/", 0) >= 0) {
+        None
+    } else {
+        xae_mod_valid_name_p((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    }
+}
+
 /// Fast-path check testing whether a top-level form list contains any module or import declarations.
 pub fn xae_mod_has_forms_p(forms: Vec<Val>) -> bool {
     if forms.is_none() {
@@ -13935,8 +14003,10 @@ pub fn xae_mod_scan_body(field_types: Val, mod_exptyps: Val, body: Val, mname: V
                 }
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
-            } else if ((hn == "trait") || (hn == "impl")) {
-                xae_raise("Trait error: trait and impl declarations must appear outside (module ...)")
+            } else if (hn == "trait") {
+                xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, xae_mod_add_trait_defs(cons(xae_mod_trait_decl_name(f, mname), xae_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), typmap, adtset)
+            } else if (hn == "impl") {
+                xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, defmap, typmap, adtset)
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 if (!pairp(tail(f))) {
                     xae_raise(concat("Module error: invalid struct in module ", mname))
@@ -13982,6 +14052,71 @@ pub fn xae_mod_scan_body(field_types: Val, mod_exptyps: Val, body: Val, mname: V
         } else {
             xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, defmap, typmap, adtset)
         }
+    }
+}
+
+/// Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+pub fn xae_mod_trait_decl_name(f: Val, mname: String) -> String {
+    let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
+    if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) {
+        xae_mod_check_no_slash_sym(head(hdr), concat("trait in module ", mname))
+    } else {
+        xae_raise(concat("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...) in module ", mname))
+    }
+}
+
+/// Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+/// malformed method is left for the trait validator to report.
+pub fn xae_mod_trait_method_names(ms: Val, mname: String, acc: XaeStrList) -> XaeStrList {
+    if (!pairp(ms)) {
+        reverse(acc)
+    } else {
+        let m = head(ms);
+        let mh = (if pairp(m) { head(m) } else { None });
+        xae_mod_trait_method_names(tail(ms), mname, if (symbolp(mh) && (!mh.is_none())) {
+            cons(xae_mod_check_no_slash_sym(mh, concat("trait method in module ", mname)), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+/// kept private and imported exactly as the module's functions and types are.
+pub fn xae_mod_add_trait_defs(names: XaeStrList, defmap: XaeStrSet) -> XaeStrSet {
+    if names.is_none() {
+        defmap
+    } else {
+        xae_mod_add_trait_defs(tail(names), map_put(defmap, head(names), true))
+    }
+}
+
+/// Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+pub fn xae_mod_trait_exp_map(body: Vec<Val>, mname: String, acc: Val) -> Val {
+    if body.is_none() {
+        acc
+    } else {
+        let f = head(body);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "trait") &&
+            pairp(tail(f))) {
+            xae_mod_trait_exp_map(tail(body), mname, map_put(acc, xae_mod_trait_decl_name(f, mname), xae_mod_trait_method_names(tail(tail(f)), mname, None)))
+        } else {
+            xae_mod_trait_exp_map(tail(body), mname, acc)
+        }
+    }
+}
+
+/// Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+/// declares, while an unexported trait and its methods stay private to the module.
+pub fn xae_mod_add_trait_exports(exps: XaeStrList, tmap: Val, acc: XaeStrList) -> XaeStrList {
+    if exps.is_none() {
+        reverse(acc)
+    } else {
+        let e = head(exps);
+        let ms = tmap.get(e);
+        xae_mod_add_trait_exports(tail(exps), tmap, (if ms.is_none() { cons(e, acc) } else { xae_rev_onto(reverse(ms), cons(e, acc)) }))
     }
 }
 
@@ -14037,7 +14172,8 @@ pub fn xae_mod_collect_loop(outer_types: Val, mod_exptyps: Val, forms: Val, modm
                     } else {
                         let local_types = xae_mod_prescan_types(tail(tail(f)), HashMap::new());
                         let sc = xae_mod_scan_body(outer_types, mod_exptyps, tail(tail(f)), mname, None, HashMap::new(), local_types, HashMap::new());
-                        let expmap = xae_mod_verify_exports(al_at(sc, 0), al_at(sc, 1), mname, HashMap::new());
+                        let exps = xae_mod_add_trait_exports(al_at(sc, 0), xae_mod_trait_exp_map(tail(tail(f)), mname, HashMap::new()), None);
+                        let expmap = xae_mod_verify_exports(exps, al_at(sc, 1), mname, HashMap::new());
                         let mrec = vec![
                             expmap,
                             al_at(sc, 1),
@@ -16569,7 +16705,7 @@ pub fn xae_mod_rw_def_form(f: Val, env: Val) -> Val {
     } else {
         string_to_symbol(concat(curmod, "/", string_downcase(fnm.to_string())))
     };
-    let nhdr = (if pairp(hdr) { cons(nfnm, tail(hdr)) } else { nfnm });
+    let nhdr = (if pairp(hdr) { cons(nfnm, tail(xae_mod_rw_def_hdr_cons(hdr, env))) } else { nfnm });
     let env1 = xae_mod_env_with_tpset(env, tpset);
     let pr = xae_mod_rw_params(nth(2, f), HashMap::new(), env1);
     let nparams = head(pr);
@@ -16675,6 +16811,261 @@ pub fn xae_mod_rw_def_copy(f: Val, env: Val) -> Val {
         cons(sym("defun-local"), tail(cf))
     } else {
         None
+    }
+}
+
+/// Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+/// binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+/// qualified binder would otherwise claim a name another module owns.
+pub fn xae_mod_rw_trait_name(s: Val, curmod: Val) -> Val {
+    let nm = string_downcase(s.to_string());
+    if (string_find(nm, "/", 0) >= 0) {
+        xae_raise(concat("Trait error: invalid trait name ", nm))
+    } else if curmod.is_none() {
+        string_to_symbol(nm)
+    } else {
+        string_to_symbol(concat(curmod, "/", nm))
+    }
+}
+
+/// Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+/// another module's trait defines its methods under the module writing it, which is what keeps each impl body
+/// with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+pub fn xae_mod_rw_method_name(s: Val, curmod: Val, tdisp: String) -> Val {
+    let nm = string_downcase(s.to_string());
+    if (string_find(nm, "/", 0) >= 0) {
+        xae_raise(concat("Trait error: invalid method name ", nm, " in trait ", tdisp))
+    } else if curmod.is_none() {
+        string_to_symbol(nm)
+    } else {
+        string_to_symbol(concat(curmod, "/", nm))
+    }
+}
+
+/// Qualifies the `requires` / `ensures` / `decreases` clauses of a trait method signature (no body follows them,
+/// so unlike a function's contracts every remaining clause is one).
+pub fn xae_mod_rw_trait_ctrs(cs: Val, lex: Val, env: Val, acc: Val) -> Val {
+    if (!pairp(cs)) {
+        reverse(acc)
+    } else {
+        let c = head(cs);
+        if (pairp(c) && symbolp(head(c)) && al_truthy(xae_proper_list_p(c))) {
+            let elex = if (string_downcase(head(c).to_string()) == "ensures") {
+                map_put(lex, "result", true)
+            } else {
+                lex
+            };
+            xae_mod_rw_trait_ctrs(tail(cs), lex, env, cons(cons(head(c), xae_mod_rw_exprs(tail(c), elex, env)), acc))
+        } else {
+            xae_mod_rw_trait_ctrs(tail(cs), lex, env, cons(c, acc))
+        }
+    }
+}
+
+/// Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+/// the trait validator to report.
+pub fn xae_mod_rw_trait_msig(rest: Val, lex: Val, tpset: Val, env: Val) -> Val {
+    if (!(pairp(rest) &&
+        symbolp(head(rest)) &&
+        (!head(rest).is_none()) &&
+        (string_downcase(head(rest).to_string()) == "->") &&
+        pairp(tail(rest)))) {
+        rest
+    } else {
+        let nret = xae_mod_rw_type(head(tail(rest)), tpset, env);
+        let tail_2 = tail(tail(rest));
+        let has = (if pairp(tail_2) { xae_trait_cap_form_p(head(tail_2)) } else { None });
+        let ctrs = xae_mod_rw_trait_ctrs((if al_truthy(has) { tail(tail_2) } else { tail_2 }), lex, env, None);
+        let wcap = (if al_truthy(has) { cons(head(tail_2), ctrs) } else { ctrs });
+        cons(head(rest), cons(nret, wcap))
+    }
+}
+
+/// Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+/// module and every type and contract expression is resolved in the module's scope.
+pub fn xae_mod_rw_trait_method(m: Val, curmod: Val, tpset: Val, env: Val, tdisp: String) -> Val {
+    if (!(pairp(m) &&
+        symbolp(head(m)) &&
+        (!head(m).is_none()) &&
+        al_truthy(xae_proper_list_p(m)) &&
+        pairp(tail(m)))) {
+        m
+    } else {
+        let nm = xae_mod_rw_method_name(head(m), curmod, tdisp);
+        let env1 = xae_mod_env_with_tpset(env, tpset);
+        let pr = xae_mod_rw_params(head(tail(m)), HashMap::new(), env1);
+        let nsig = xae_mod_rw_trait_msig(tail(tail(m)), tail(pr), tpset, env1);
+        cons(nm, cons(head(pr), nsig))
+    }
+}
+
+/// Qualifies every method declaration of one trait.
+pub fn xae_mod_rw_trait_methods(ms: Val, curmod: Val, tpset: Val, env: Val, tdisp: String, acc: Val) -> Val {
+    if (!pairp(ms)) {
+        reverse(acc)
+    } else {
+        xae_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xae_mod_rw_trait_method(head(ms), curmod, tpset, env, tdisp), acc))
+    }
+}
+
+/// Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name`
+/// and each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept
+/// private and aliased exactly as a struct or a function of the same module is.
+pub fn xae_mod_rw_trait_form(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
+    if (!(al_truthy(xae_proper_list_p(f)) &&
+        pairp(hdr) &&
+        al_truthy(xae_proper_list_p(hdr)) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()))) {
+        xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+    } else {
+        let tdisp = string_downcase(head(hdr).to_string());
+        let nname = xae_mod_rw_trait_name(head(hdr), curmod);
+        let tpset = xae_mod_tp_set(tail(hdr), HashMap::new());
+        let nms = xae_mod_rw_trait_methods(tail(tail(f)), curmod, tpset, env, tdisp, None);
+        cons(head(f), cons(cons(nname, tail(hdr)), nms))
+    }
+}
+
+/// Collects the type-parameter names of a `(Name a)` trait header, so the trait's own type parameter stays
+/// unqualified in every method signature.
+pub fn xae_mod_tp_set(ps: Val, acc: XaeStrSet) -> XaeStrSet {
+    if (!pairp(ps)) {
+        acc
+    } else {
+        xae_mod_tp_set(tail(ps), if (symbolp(head(ps)) && (!head(ps).is_none())) {
+            map_put(acc, string_downcase(head(ps).to_string()), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+/// module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+pub fn xae_mod_rw_impl_method(d: Val, curmod: Val, env: Val, tdisp: String) -> Val {
+    if (!(pairp(d) &&
+        symbolp(head(d)) &&
+        al_truthy(xae_proper_list_p(d)) &&
+        al_truthy(xae_impl_def_head_p(head(d))) &&
+        pairp(tail(d)) &&
+        symbolp(head(tail(d))) &&
+        (!head(tail(d)).is_none()) &&
+        pairp(tail(tail(d))))) {
+        d
+    } else {
+        let nm = xae_mod_rw_method_name(head(tail(d)), curmod, tdisp);
+        let pr = xae_mod_rw_params(nth(2, d), HashMap::new(), env);
+        let lex = tail(pr);
+        let after = tail(tail(tail(d)));
+        let hasret = (
+            pairp(after) &&
+            (
+                symbolp(head(after)) &&
+                ((!head(after).is_none()) && (string_downcase(head(after).to_string()) == "->"))
+            )
+        );
+        let nret = (if al_truthy(hasret) { xae_mod_rw_ret_sig(head(tail(after)), lex, env) } else { None });
+        let after1 = (if al_truthy(hasret) { tail(tail(after)) } else { after });
+        let hascap = if pairp(after1) {
+            (if pairp(tail(after1)) { xae_trait_cap_form_p(head(after1)) } else { None })
+        } else {
+            None
+        };
+        let rawcap = (if al_truthy(hascap) { head(after1) } else { None });
+        let rem = (if al_truthy(hascap) { tail(after1) } else { after1 });
+        let nbody = xae_mod_rw_contracts_body(rem, lex, env, None);
+        let withcap = (if al_truthy(hascap) { cons(rawcap, nbody) } else { nbody });
+        let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
+        cons(head(d), cons(nm, cons(head(pr), nrest)))
+    }
+}
+
+/// Qualifies every method of one impl block.
+pub fn xae_mod_rw_impl_methods(ds: Val, curmod: Val, env: Val, tdisp: String, acc: Val) -> Val {
+    if (!pairp(ds)) {
+        reverse(acc)
+    } else {
+        xae_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(xae_mod_rw_impl_method(head(ds), curmod, env, tdisp), acc))
+    }
+}
+
+/// Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+/// declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps
+/// private), and the target type through the same type scope every signature uses, so one `(trait, type)` pair
+/// names one impl across the whole program wherever either side was declared.
+pub fn xae_mod_rw_impl_form(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
+    if (!(al_truthy(xae_proper_list_p(f)) &&
+        pairp(hdr) &&
+        (xae_proper_list_len_loop(hdr, 0) == 2) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()))) {
+        xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
+    } else {
+        let tdisp = string_downcase(head(hdr).to_string());
+        let ntr = xae_mod_rw_sym(head(hdr), HashMap::new(), None, env);
+        let nty = xae_mod_rw_type(head(tail(hdr)), HashMap::new(), env);
+        let nds = xae_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None);
+        cons(head(f), cons(vec![ntr, nty], nds))
+    }
+}
+
+/// Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
+/// scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+pub fn xae_mod_rw_hdr_tnames(ts: Val, env: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        reverse(acc)
+    } else if (!pairp(ts)) {
+        xae_rev_onto(acc, ts)
+    } else {
+        xae_mod_rw_hdr_tnames(tail(ts), env, cons(
+            if (symbolp(head(ts)) && (!head(ts).is_none())) {
+                xae_mod_rw_sym(head(ts), HashMap::new(), None, env)
+            } else {
+                head(ts)
+            },
+            acc
+        ))
+    }
+}
+
+/// Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+pub fn xae_mod_rw_hdr_tcon(p: Val, env: Val) -> Val {
+    if (pairp(p) &&
+        al_truthy(xae_proper_list_p(p)) &&
+        symbolp(head(p)) &&
+        (!head(p).is_none()) &&
+        pairp(tail(p))) {
+        cons(head(p), xae_mod_rw_hdr_tnames(tail(p), env, None))
+    } else {
+        p
+    }
+}
+
+/// Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+pub fn xae_mod_rw_hdr_tcons(ps: Val, env: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else if (!pairp(ps)) {
+        xae_rev_onto(acc, ps)
+    } else {
+        xae_mod_rw_hdr_tcons(tail(ps), env, cons(xae_mod_rw_hdr_tcon(head(ps), env), acc))
+    }
+}
+
+/// Resolves the trait constraints of a definition header before it is qualified.
+pub fn xae_mod_rw_def_hdr_cons(hdr: Val, env: Val) -> Val {
+    if (pairp(hdr) &&
+        al_truthy(xae_proper_list_p(hdr)) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none())) {
+        cons(head(hdr), xae_mod_rw_hdr_tcons(tail(hdr), env, None))
+    } else {
+        hdr
     }
 }
 
@@ -16798,8 +17189,10 @@ pub fn xae_mod_rw_top_list(outer_types: Val, forms: Val, env: Val, stk: Val, acc
                 }
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
-            } else if ((hn == "trait") || (hn == "impl")) {
-                xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(f, acc))
+            } else if (hn == "trait") {
+                xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(xae_mod_rw_trait_form(f, env), acc))
+            } else if (hn == "impl") {
+                xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(xae_mod_rw_impl_form(f, env), acc))
             } else {
                 let rw = xae_mod_rw_expr(f, HashMap::new(), env);
                 let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
@@ -16809,6 +17202,28 @@ pub fn xae_mod_rw_top_list(outer_types: Val, forms: Val, env: Val, stk: Val, acc
             let rw = xae_mod_rw_expr(f, HashMap::new(), env);
             let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
             xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(outf, acc))
+        }
+    }
+}
+
+/// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+/// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+/// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+pub fn xae_mod_decl_own(f: Val) -> Val {
+    let hn = string_downcase(head(f).to_string());
+    if (hn == "trait") {
+        let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
+        if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) {
+            xae_name_mod(string_downcase(head(hdr).to_string()))
+        } else {
+            None
+        }
+    } else {
+        let d = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { nth(2, f) } else { None });
+        if (pairp(d) && pairp(tail(d)) && symbolp(head(tail(d))) && (!head(tail(d)).is_none())) {
+            xae_name_mod(string_downcase(head(tail(d)).to_string()))
+        } else {
+            None
         }
     }
 }
@@ -16909,6 +17324,9 @@ pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, acc: Vec<
                 let _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own);
                 xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
             } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
+                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+            } else if ((hn == "trait") || (hn == "impl")) {
+                let _ok = xae_mod_chk_priv_stk(vec![f], privmap, xae_mod_decl_own(f));
                 xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
             } else {
                 let _ok = xae_mod_chk_priv_stk(vec![f], privmap, None);
@@ -20090,6 +20508,9 @@ pub fn xae_mod_chk_all_privs_pre(forms: Val, privmap: Val) -> Val {
                 xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
                 xae_mod_chk_all_privs_pre(tail(forms), privmap)
             } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
+                xae_mod_chk_all_privs_pre(tail(forms), privmap)
+            } else if ((hn == "trait") || (hn == "impl")) {
+                xae_mod_chk_priv_stk(vec![f], privmap, xae_mod_decl_own(f));
                 xae_mod_chk_all_privs_pre(tail(forms), privmap)
             } else {
                 xae_mod_chk_priv_stk(vec![f], privmap, None);
@@ -25693,10 +26114,18 @@ pub fn xae_test_t9c() -> Val {
                                                                                                                     if al_truthy(xae_assert_err("t9c-constraint-mixed-types-at-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n       (def (pick (a Ord)) ((x a) (y a)) -> i64 (cmp x y))\n       (pick 1 \"a\")", xae_make_env())) {
                                                                                                                         if al_truthy(xae_assert_err("t9c-duplicate-constraint-trait", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (def (pick (a Ord Ord)) ((x a) (y a)) -> i64 1)", xae_make_env())) {
                                                                                                                             if al_truthy(xae_assert_err("t9c-trait-method-redefined-by-def", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (def cmp (x y) 1)", xae_make_env())) {
-                                                                                                                                if al_truthy(xae_assert_err("t9c-trait-inside-module", "(module m (export f) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (def f () 1))", xae_make_env())) {
-                                                                                                                                    if al_truthy(xae_assert_err("t9c-impl-inside-module", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)) (def f () 1))", xae_make_env())) {
-                                                                                                                                        if al_truthy(xae_assert_run("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5, xae_make_env())) {
-                                                                                                                                            xae_test_t9c_xat()
+                                                                                                                                if al_truthy(xae_assert_run("t9c-trait-inside-module", "(module m (export Ord cmp f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n         (def f ((n i64)) -> i64 (cmp n 1)))\n       (import m)\n       (+ (f 7) (cmp 10 4))", 12, xae_make_env())) {
+                                                                                                                                    if al_truthy(xae_assert_run("t9c-impl-inside-module-of-imported-trait", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f)\n         (struct Pt (x i64))\n         (def- scale ((n i64)) -> i64 (* n 10))\n         (impl (Ord Pt) (def cmp ((p Pt) (q Pt)) -> i64 (- (scale (pt-x p)) (scale (pt-x q)))))\n         (def f () -> i64 (cmp (make-pt 3) (make-pt 1))))\n       (import m)\n       (f)", 20, xae_make_env())) {
+                                                                                                                                        if al_truthy(xae_assert_err("t9c-private-module-trait-rejected-outside", "(module m (export f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n         (def f () -> i64 (cmp 2 1)))\n       (import m)\n       (impl (m/Ord str) (def cmp ((x str) (y str)) -> i64 1))", xae_make_env())) {
+                                                                                                                                            if al_truthy(xae_assert_err("t9c-duplicate-module-impl-across-modules", "(module m (export Ord cmp)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)))\n       (module n (import m) (export g)\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))\n         (def g () -> i64 (cmp 1 2)))\n       (import n)\n       (g)", xae_make_env())) {
+                                                                                                                                                if al_truthy(xae_assert_run("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5, xae_make_env())) {
+                                                                                                                                                    xae_test_t9c_xat()
+                                                                                                                                                } else {
+                                                                                                                                                    None
+                                                                                                                                                }
+                                                                                                                                            } else {
+                                                                                                                                                None
+                                                                                                                                            }
                                                                                                                                         } else {
                                                                                                                                             None
                                                                                                                                         }

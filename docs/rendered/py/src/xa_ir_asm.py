@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 401 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 405 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -782,7 +782,9 @@ def xa_rt_pro_slots(extra, acc):
         return xa_rt_pro_loop(extra, buf)
 
 # Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+# A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 def xa_rt_pro_with(nslots, rawb, acc):
+    _n = xa_frame_slots_check(nslots)
     buf = xa_asm(acc, push(5))
     buf_2 = xa_asm(buf, mov_rr(5, 4))
     buf_3 = xa_asm(buf_2, push_i(nslots))
@@ -815,6 +817,32 @@ def xa_rt_data_q(lbl, val, acc):
 def xa_slot_off(slot: int) -> int:
     s8 = (slot * 8)
     return (-40 - s8)
+
+# Largest GC slot count a counted frame may declare in its `[fp-8]` header: the runtime GC stack walkers scan a frame
+# only while that header is below 65536, so the slots of a larger frame would never be traced or updated.
+def xa_frame_max_slots() -> int:
+    return 65535
+
+# Return `nslots` when a counted frame of that many GC slots stays within `xa-frame-max-slots`; otherwise fail the
+# compile, since the GC would silently skip the whole frame and leave its objects stale after the first collection.
+def xa_frame_slots_check(nslots: int) -> int:
+    if (nslots > xa_frame_max_slots()):
+        raise RuntimeError(("Frame error: a counted GC frame needs " + (str(nslots) + " slots, above the 65535 the GC stack walkers scan (nest quoted literals less deeply or split the function)")))
+    else:
+        return nslots
+
+# Highest init-frame GC slot a quoted `#(...)` literal may stage its elements in for one `rt_b_vec` call (16 KiB of
+# slots, half the 4096-slot sandbox frame cap). A literal whose `n` staging slots would end past it is built in place in
+# a heap vector instead (one slot), which keeps every startup init frame small and far below `xa-frame-max-slots`
+# however wide its quoted vectors are.
+def xa_init_qvec_slot_budget() -> int:
+    return 2048
+
+# True when a quoted vector literal of `n` elements whose staging slots start at init-frame slot `slot` evaluates its
+# elements into consecutive GC slots for `rt_b_vec`; nil selects the in-place build (`rt_w2p_alloc_vec_nil`, then one
+# `rt_rem_slot` barrier store per element). Every x86-64 and AArch64 quote emitter and slot counter uses this test.
+def xa_init_qvec_staged_p(slot: int, n: int) -> bool:
+    return al_bool((al_wrap((slot + n)) <= xa_init_qvec_slot_budget()))
 
 # Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
 # self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
@@ -6459,7 +6487,7 @@ def xa_enc_mov_r15i64_raw(off, imm, acc):
     __th_2 = cons(xa_pk3_u32(73, 199, 135, o32), __th_1)
     return cons(xa_pk_u32(i32), __th_2)
 
-# Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+# Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 def xa_inst_size_opts(ins, pos, tc_r15_p):
     if al_truthy(tc_r15_p):
         op = head(ins)
@@ -6467,7 +6495,7 @@ def xa_inst_size_opts(ins, pos, tc_r15_p):
             return 7
         elif al_num_eq(op, 150):
             return 11
-        elif al_num_eq(op, 179):
+        elif al_num_eq(op, 180):
             return 8
         else:
             return xa_inst_size(ins, pos)
@@ -6487,7 +6515,7 @@ def xa_enc_inst_raw_opts(ins, vaddr, lbls, acc, tc_r15_p, win64_p):
         return xa_enc_r15op_raw(137, nth(2, ins), nth(1, ins), acc)
     elif (al_truthy(tc_r15_p) and al_num_eq(op, 150)):
         return xa_enc_mov_r15i64_raw(nth(1, ins), nth(2, ins), acc)
-    elif (al_truthy(win64_p) and al_num_eq(op, 179)):
+    elif (al_truthy(win64_p) and al_num_eq(op, 180)):
         return cons(xa_pk_u32(xa_chk_i32(nth(1, ins), "win64-probe")), cons(xa_pk4(72, 133, 164, 36), acc))
     else:
         return xa_enc_inst_raw(ins, vaddr, lbls, acc)
@@ -6766,7 +6794,7 @@ def xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, mode, pro, ops, n
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
                 elif al_num_eq(op, 20):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, 8], ops), nk, acc)
-                elif al_num_eq(op, 179):
+                elif al_num_eq(op, 180):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), pro, ops, nk, acc)
                 elif (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, ins), 4)):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5, 0], ops), 0, acc)
@@ -6791,15 +6819,15 @@ def xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, mode, pro, ops, n
                 else:
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, ops, 0, acc)
 
-# Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+# Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 def xa_obj_x64_win64_probes(k, n, acc):
     if (k > n):
         if al_num_eq((n & 4095), 0):
             return acc
         else:
-            return cons([179, al_wrap((0 - n))], acc)
+            return cons([180, al_wrap((0 - n))], acc)
     else:
-        return xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons([179, al_wrap((0 - k))], acc))
+        return xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons([180, al_wrap((0 - k))], acc))
 
 # Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
 # skip the thread's guard page on a partially committed stack.

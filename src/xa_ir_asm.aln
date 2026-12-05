@@ -489,8 +489,10 @@
     (t (let ((buf (xa-asm acc (mov-ri 0 7)))) (xa-rt-pro-loop extra buf)))))
 
 ;; Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+;; A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 (def xa-rt-pro-with (nslots rawb acc)
-  (let* ((buf (xa-asm acc (push 5)))
+  (let* ((_n (xa-frame-slots-check nslots))
+         (buf (xa-asm acc (push 5)))
          (buf (xa-asm buf (mov-rr 5 4)))
          (buf (xa-asm buf (push-i nslots)))
          (buf (xa-asm buf (push 3)))
@@ -526,6 +528,30 @@
 ;; Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
 ;; (shared by the buffer-based init/quote emitters).
 (def xa-slot-off ((slot i64)) -> i64 (let ((s8 (* slot 8))) (- -40 s8)))
+
+;; Largest GC slot count a counted frame may declare in its `[fp-8]` header: the runtime GC stack walkers scan a frame
+;; only while that header is below 65536, so the slots of a larger frame would never be traced or updated.
+(def xa-frame-max-slots () -> i64 65535)
+
+;; Return `nslots` when a counted frame of that many GC slots stays within `xa-frame-max-slots`; otherwise fail the
+;; compile, since the GC would silently skip the whole frame and leave its objects stale after the first collection.
+(def xa-frame-slots-check ((nslots i64)) -> i64
+  (if (fx> nslots (xa-frame-max-slots))
+    (error (cat "Frame error: a counted GC frame needs " (cat (str nslots)
+             " slots, above the 65535 the GC stack walkers scan (nest quoted literals less deeply or split the function)")))
+    nslots))
+
+;; Highest init-frame GC slot a quoted `#(...)` literal may stage its elements in for one `rt_b_vec` call (16 KiB of
+;; slots, half the 4096-slot sandbox frame cap). A literal whose `n` staging slots would end past it is built in place in
+;; a heap vector instead (one slot), which keeps every startup init frame small and far below `xa-frame-max-slots`
+;; however wide its quoted vectors are.
+(def xa-init-qvec-slot-budget () -> i64 2048)
+
+;; True when a quoted vector literal of `n` elements whose staging slots start at init-frame slot `slot` evaluates its
+;; elements into consecutive GC slots for `rt_b_vec`; nil selects the in-place build (`rt_w2p_alloc_vec_nil`, then one
+;; `rt_rem_slot` barrier store per element). Every x86-64 and AArch64 quote emitter and slot counter uses this test.
+(def xa-init-qvec-staged-p ((slot i64) (n i64)) -> bool
+  (fx<= (fx+ slot n) (xa-init-qvec-slot-budget)))
 
 ;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
 ;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
@@ -4742,14 +4768,14 @@
       (cons (xa-pk3-u32 73 199 135 o32))
       (cons (xa-pk-u32 i32)))))
 
-;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 (def xa-inst-size-opts (ins pos tc-r15-p)
   (if tc-r15-p
     (let ((op (car ins)))
       (cond
         ((or (fx= op 70) (fx= op 71)) 7)
         ((fx= op 150) 11)
-        ((fx= op 179) 8)
+        ((fx= op 180) 8)
         (t (xa-inst-size ins pos))))
     (xa-inst-size ins pos)))
 
@@ -4767,7 +4793,7 @@
        (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
       ((and tc-r15-p (fx= op 150))
        (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
-      ((and win64-p (fx= op 179))
+      ((and win64-p (fx= op 180))
        (cons (xa-pk-u32 (xa-chk-i32 (nth 1 ins) "win64-probe")) (cons (xa-pk4 72 133 164 36) acc)))
       (t (xa-enc-inst-raw ins vaddr lbls acc)))))
 
@@ -5000,7 +5026,7 @@
                ((fx= op 20)
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
                   (cons (list 'alloc rel 8) ops) nk acc))
-               ((fx= op 179)
+               ((fx= op 180)
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp pro ops nk acc))
                ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done rel
@@ -5022,11 +5048,11 @@
                (t
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro ops 0 acc))))))))))
 
-;; Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+;; Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 (def xa-obj-x64-win64-probes (k n acc)
   (if (fx> k n)
-    (if (fx= (fxand n 4095) 0) acc (cons (list 179 (fx- 0 n)) acc))
-    (xa-obj-x64-win64-probes (fx+ k 4096) n (cons (list 179 (fx- 0 k)) acc))))
+    (if (fx= (fxand n 4095) 0) acc (cons (list 180 (fx- 0 n)) acc))
+    (xa-obj-x64-win64-probes (fx+ k 4096) n (cons (list 180 (fx- 0 k)) acc))))
 
 ;; Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
 ;; skip the thread's guard page on a partially committed stack.

@@ -1051,8 +1051,10 @@
     (print "  [OK] Gate 5f: q8_0 live spec caches KV in the scheduler's Radix namespace (quant mode parity)")
     t))
 
-;; At the context limit live speculative decoding finishes 'length with exactly the scheduler's tokens,
-;; stops at the smaller limit of the two engines, and rejects a prompt that cannot fit.
+;; At the context limit live speculative decoding finishes 'length with exactly the scheduler's tokens:
+;; a draft with less context than the target stops proposing (or skips draft prefill altogether when
+;; draft_ctx <= prompt_len) while the target finishes to its full context limit, and only a prompt beyond
+;; the target's context limit is rejected.
 (def- test-spec-context-cap! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((cfg (make-noeos-llama-cfg))
          (params (make-parity-llama-params 77))
@@ -1064,21 +1066,26 @@
          (d (assert-ok "cap draft init" (eng/infer-engine-init-live! sess cfg params 'none 2 4 t)))
          (tg (assert-ok "cap target init" (eng/infer-engine-init-live! sess cfg params 'none 2 4 t)))
          (sp (assert-ok "cap spec" (eng/infer-spec-generate! d tg prompt (greedy-cfg) 2 10)))
-         ;; A 3 x 2 = 6-slot draft against the (now Radix-warm) 8-slot target.
+         ;; A 3 x 2 = 6-slot draft against the (now Radix-warm) 8-slot target: finishes to target's full 8-slot cap.
          (small (assert-ok "cap small draft init" (eng/infer-engine-init-live! sess cfg params 'none 3 2 t)))
          (sp2 (assert-ok "cap spec small draft" (eng/infer-spec-generate! small (nth 6 sp) prompt (greedy-cfg) 2 10)))
-         (tiny (assert-ok "cap tiny draft init" (eng/infer-engine-init-live! sess cfg params 'none 1 4 t))))
+         ;; A 1 x 4 = 4-slot draft (< 5-token prompt) skips draft prefill and falls back cleanly to target.
+         (tiny (assert-ok "cap tiny draft init" (eng/infer-engine-init-live! sess cfg params 'none 1 4 t)))
+         (sp3 (assert-ok "cap spec tiny draft" (eng/infer-spec-generate! tiny (nth 6 sp2) prompt (greedy-cfg) 2 10))))
     (assert-eq "scheduler fills the 8-slot context" (list 4 'length)
       (list (list-len ref) (eng/rolloutresult-finish-reason (car (cdr rg)))))
     (assert-eq "spec at the context limit == scheduler" (list ref 'length) (list (nth 0 sp) (nth 4 sp)))
-    (assert-eq "spec stops at the smaller draft context" (list (take-n ref 2) 'length) (list (nth 0 sp2) (nth 4 sp2)))
-    (assert-err "prompt beyond the draft context" (eng/infer-spec-generate! tiny (nth 6 sp2) prompt (greedy-cfg) 2 3))
+    (assert-eq "spec with smaller draft finishes to target context" (list ref 'length) (list (nth 0 sp2) (nth 4 sp2)))
+    (assert-eq "spec with draft_ctx < prompt_len falls back to target"
+      (list ref 'length 0 0) (list (nth 0 sp3) (nth 4 sp3) (nth 1 sp3) (nth 2 sp3)))
+    (assert-err "prompt beyond the target context"
+      (eng/infer-spec-generate! (nth 5 sp3) (nth 6 sp3) (list 1 5 10 3 7 1 5 10 3) (greedy-cfg) 2 3))
     (assert-ok "cap scheduler teardown" (eng/infer-engine-teardown! (car rg)))
     (assert-ok "cap draft teardown" (eng/infer-engine-teardown! (nth 5 sp)))
     (assert-ok "cap small draft teardown" (eng/infer-engine-teardown! (nth 5 sp2)))
-    (assert-ok "cap target teardown" (eng/infer-engine-teardown! (nth 6 sp2)))
-    (assert-ok "cap tiny draft teardown" (eng/infer-engine-teardown! tiny))
-    (print "  [OK] Gate 5g: Live spec at the context limit == scheduler 'length (smaller limit wins, oversized prompt rejected)")
+    (assert-ok "cap tiny draft teardown" (eng/infer-engine-teardown! (nth 5 sp3)))
+    (assert-ok "cap target teardown" (eng/infer-engine-teardown! (nth 6 sp3)))
+    (print "  [OK] Gate 5g: Live spec at the context limit == scheduler 'length (target cap wins, tiny draft falls back, target-oversized prompt rejected)")
     t))
 
 ;; Preemption: contended sequences recompute exactly (== solo), a sequence outgrowing the whole

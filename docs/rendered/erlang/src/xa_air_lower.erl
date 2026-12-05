@@ -9085,12 +9085,15 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
             true -> "vec";
             false -> case (((Bn =:= "make-map") orelse (Bn =:= "map")) andalso (Argc =:= 0)) of
                 true -> "map";
-                false -> case (((Argc =:= 2) andalso (Bn =:= "i64-vec-make")) orelse
+                false -> case (((Argc =:= 2) andalso ((Bn =:= "i64-vec-make") orelse (Bn =:= "ffi-read-i64-vec"))) orelse
                     ((Argc =:= 1) andalso (Bn =:= "i64-vec-from-list"))) of
                     true -> "i64-vec";
                     false -> case (((Argc =:= 1) andalso (Bn =:= "f64-vec-from-list")) orelse
                         ((Argc =:= 2) andalso
-                            ((Bn =:= "f64-vec-add") orelse (Bn =:= "f64-vec-mul") orelse (Bn =:= "f64-vec-scale")))) of
+                            ((Bn =:= "f64-vec-add") orelse
+                                (Bn =:= "f64-vec-mul") orelse
+                                (Bn =:= "f64-vec-scale") orelse
+                                (Bn =:= "ffi-read-f64-vec")))) of
                         true -> "f64-vec";
                         false -> case (((Argc =:= 1) andalso (Bn =:= "f32-vec-from-list")) orelse
                             ((Argc =:= 2) andalso
@@ -9100,7 +9103,8 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
                                 ((Argc =:= 2) andalso ((Bn =:= "i32-vec-make") orelse (Bn =:= "i32-vec-add")))) of
                                 true -> "i32-vec";
                                 false -> case (((Argc =:= 1) andalso (Bn =:= "u8-vec-from-list")) orelse
-                                    ((Argc =:= 2) andalso (Bn =:= "u8-vec-make"))) of
+                                    ((Argc =:= 2) andalso
+                                        ((Bn =:= "u8-vec-make") orelse (Bn =:= "ffi-read-bytes") orelse (Bn =:= "sys-fd-read-bytes")))) of
                                     true -> "u8-vec";
                                     false -> nil
                                 end

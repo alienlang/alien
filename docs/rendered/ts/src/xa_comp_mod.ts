@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1035 fns, 0 structs | 115 effectful]
+// [Alien pure view (ts) | 1085 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -702,7 +702,11 @@ export function xaInitPreinternQmap(pairs: unknown, slot: unknown, maxs: unknown
   return xaInitPreinternQval(pairs, slot, maxs, al_wrap((w + 2n)), mod);
 }
 
-/** Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark. */
+/**
+ * Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark: a staged literal
+ * (`xa-init-qvec-staged-p`) holds its `n` elements in slots `slot..slot+n-1`, an in-place one only its heap vector in
+ * `slot`, and its elements build above those slots.
+ */
 export function xaInitPreinternQvec(elems: unknown, slot: unknown, maxs: unknown, w: unknown, mod: unknown): unknown {
   if ((xaChkPlen(elems, 0n) < 0n)) {
     throw new Error("Malformed vector literal: improper argument list");
@@ -711,7 +715,7 @@ export function xaInitPreinternQvec(elems: unknown, slot: unknown, maxs: unknown
     if ((n === 0n)) {
       return [maxs, al_wrap((w + 3n)), mod];
     } else {
-      const slot1 = al_wrap((slot + n));
+      const slot1 = (al_truthy(xaInitQvecStagedP(slot, n)) ? al_wrap((slot + n)) : al_wrap((slot + 1n)));
       const max1 = ((slot1 > maxs) ? slot1 : maxs);
       return xaInitPreinternQelems(elems, slot1, max1, al_wrap((w + 3n)), mod);
     }
@@ -808,16 +812,55 @@ export function xaInitEmitQvecLoopBuf(elems: unknown, sl: unknown, slot1: unknow
   }
 }
 
-/** Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. */
+/**
+ * Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. A literal too
+ * wide for init-frame staging (`xa-init-qvec-staged-p`) is built in place by `xa-init-emit-qvec-heap-buf`.
+ */
 export function xaInitEmitQvecBuf(elems: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
   const n = xaListLen(elems);
   if ((n === 0n)) {
     return cons([9n, "rt_b_vec"], cons([4n, 6n, 0n], cons([4n, 7n, 0n], acc)));
-  } else {
+  } else if (al_truthy(xaInitQvecStagedP(slot, n))) {
     const slot1 = al_wrap((slot + n));
     const topsl = al_wrap((slot1 - 1n));
     const a1 = xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc);
     return cons([9n, "rt_b_vec"], cons([14n, 6n, 5n, xaSlotOff(topsl)], cons([4n, 7n, n], a1)));
+  } else {
+    return xaInitEmitQvecHeapBuf(elems, n, slot, qenv, acc);
+  }
+}
+
+/**
+ * Emit an in-place quoted vector build as pre-normalized numeric IR: `rt_w2p_alloc_vec_nil` allocates the nil-filled
+ * `n`-element vector (from the old generation when it outgrows the nursery) into GC slot `slot`, then every element,
+ * built above that slot, is stored through the `rt_rem_slot` write barrier at the vector's current address, reloaded
+ * from the slot after each build since a collection may move it. Leaves the vector in rax.
+ */
+export function xaInitEmitQvecHeapBuf(elems: unknown, n: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
+  const voff = xaSlotOff(slot);
+  const __th_1 = acc;
+  const __th_2 = cons([4n, 7n, n], __th_1);
+  const __th_3 = cons([9n, "rt_w2p_alloc_vec_nil"], __th_2);
+  const __th_4 = cons([3n, 5n, voff, 0n], __th_3);
+  const __th_5 = xaInitEmitQvecHeapLoopBuf(elems, 0n, voff, al_wrap((slot + 1n)), qenv, __th_4);
+  return cons([2n, 0n, 5n, voff], __th_5);
+}
+
+/**
+ * Store quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the element into rsi (nested
+ * data uses slots from `slot1`), load the vector, point rdi at its element `i` (tagged address + 16 - 5 + 8i) and
+ * call `rt_rem_slot`, which stores and records the slot when an old-generation vector receives a nursery object.
+ */
+export function xaInitEmitQvecHeapLoopBuf(elems: unknown, i: unknown, voff: unknown, slot1: unknown, qenv: unknown, acc: unknown): unknown {
+  if ((elems === null)) {
+    return acc;
+  } else {
+    const __th_1 = acc;
+    const __th_2 = xaInitEmitQvalDst(head(elems), 6n, slot1, qenv, __th_1);
+    const __th_3 = cons([2n, 7n, 5n, voff], __th_2);
+    const __th_4 = cons([11n, 7n, al_wrap((11n + al_wrap((8n * i))))], __th_3);
+    const __th_5 = cons([9n, "rt_rem_slot"], __th_4);
+    return xaInitEmitQvecHeapLoopBuf(tail(elems), al_wrap((i + 1n)), voff, slot1, qenv, __th_5);
   }
 }
 
@@ -1084,7 +1127,10 @@ export function xaInitBuildQvecLoop(elems: unknown, sl: unknown, ctx: unknown, m
   }
 }
 
-/** Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`. */
+/**
+ * Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`, or in place
+ * (`xa-init-build-qvec-heap`) when its elements would overrun the init-frame staging budget.
+ */
 export function xaInitBuildQvec(elems: unknown, ctx: unknown, mod: unknown): unknown {
   if ((xaChkPlen(elems, 0n) < 0n)) {
     throw new Error("Malformed vector literal: improper argument list");
@@ -1092,6 +1138,8 @@ export function xaInitBuildQvec(elems: unknown, ctx: unknown, mod: unknown): unk
     const n = xaListLen(elems);
     if (al_equal(n, 0n)) {
       return xaInitBuildQvec0In(ctx, mod);
+    } else if ((!(al_truthy(xaInitQvecStagedP(xaFnctxXfcslot(ctx), n))))) {
+      return xaInitBuildQvecHeap(elems, n, ctx, mod);
     } else {
       const saved = xaFnctxXfcslot(ctx);
       const sp = xaCtxAllocSlots(n, ctx);
@@ -1105,6 +1153,44 @@ export function xaInitBuildQvec(elems: unknown, ctx: unknown, mod: unknown): unk
         xaEmit(xaEmit(tail(ev), movRi(7n, n)), leaRm(6n, 5n, xaSlotOff(topsl)), call("rt_b_vec"))
       );
     }
+  }
+}
+
+/**
+ * Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+ * place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into one reserved GC slot, then each element, built above that
+ * slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in rax.
+ */
+export function xaInitBuildQvecHeap(elems: unknown, n: unknown, ctx: unknown, mod: unknown): unknown {
+  const saved = xaFnctxXfcslot(ctx);
+  const sp = xaCtxAllocSlot(ctx);
+  const voff = xaSlotOff(head(sp));
+  const m1 = xaEmit(mod, movRi(7n, n), call("rt_w2p_alloc_vec_nil"), movMr(5n, voff, 0n));
+  const ev = xaInitBuildQvecHeapLoop(elems, 0n, voff, tail(sp), m1);
+  const ctx2 = xaCtxRestoreSlot(saved, head(ev));
+  return cons(ctx2, xaEmit(tail(ev), movRm(0n, 5n, voff)));
+}
+
+/**
+ * Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the
+ * element into rax, move it to rsi, point rdi at element `i` of the reloaded vector (tagged address + 16 - 5 + 8i)
+ * and call `rt_rem_slot`, which stores it and records the slot when an old-generation vector gets a nursery object.
+ */
+export function xaInitBuildQvecHeapLoop(elems: unknown, i: unknown, voff: unknown, ctx: unknown, mod: unknown): unknown {
+  if ((elems === null)) {
+    return cons(ctx, mod);
+  } else {
+    const saved = xaFnctxXfcslot(ctx);
+    const rr = xaInitBuildQval(head(elems), ctx, mod);
+    const ctx1 = xaCtxRestoreSlot(saved, head(rr));
+    const m1 = xaEmit(
+      tail(rr),
+      movRr(6n, 0n),
+      movRm(7n, 5n, voff),
+      addRi(7n, al_wrap((11n + al_wrap((8n * i))))),
+      call("rt_rem_slot")
+    );
+    return xaInitBuildQvecHeapLoop(tail(elems), al_wrap((i + 1n)), voff, ctx1, m1);
   }
 }
 
@@ -1504,8 +1590,101 @@ export function xaEmitDataProfTable(mod: unknown, acc: unknown): unknown {
   }
 }
 
-/** Assemble the entire user `.data` IR section: GC-root global ranges, strings, jump tables, closures, exports, and prof table. */
-export function xaBuildUserData(mod: unknown): unknown {
+/** Read whole literal qword records; a relocation or any other directive ends the run. */
+export function xaAirPoolQwords(xs: unknown, words: unknown): unknown {
+  if ((pairp(xs) && al_eq(caar(xs), 46n) && numberp(head(tail(head(xs)))))) {
+    return xaAirPoolQwords(tail(xs), cons(head(tail(head(xs))), words));
+  } else {
+    return cons(words, xs);
+  }
+}
+
+/** Compare full payloads after the first-word lookup: distinct tables can share the same first word. */
+export function xaAirPoolQwordsFind(words: unknown, bucket: unknown): unknown {
+  if ((bucket === null)) {
+    return null;
+  } else if (al_equal(words, caar(bucket))) {
+    return cdar(bucket);
+  } else {
+    return xaAirPoolQwordsFind(words, tail(bucket));
+  }
+}
+
+/** Move one already-validated literal run onto the reversed output. */
+export function xaAirPoolQwordsCopy(xs: unknown, end: unknown, acc: unknown): unknown {
+  if (al_eq(xs, end)) {
+    return acc;
+  } else {
+    return xaAirPoolQwordsCopy(tail(xs), end, cons(head(xs), acc));
+  }
+}
+
+/**
+ * Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
+ * Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+ */
+export function xaAirPoolRawDataLoop(xs: unknown, table: unknown, aliases: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(aliases, acc);
+  } else {
+    const f = head(xs);
+    const lab = head(tail(xs));
+    const nm = (al_eq(head(lab), 0n) ? head(tail(lab)) : null);
+    const body = tail(tail(xs));
+    if ((al_eq(head(f), 50n) &&
+      stringp(nm) &&
+      (al_truthy(stringEqAt(nm, 0n, "xbx_dr_")) || al_truthy(stringEqAt(nm, 0n, "xba_dr_"))) &&
+      al_eq(caar(body), 46n))) {
+      const run = xaAirPoolQwords(body, null);
+      const words = head(run);
+      const rest = tail(run);
+      const acc1 = cons(lab, cons(f, acc));
+      if (((xaListLen(words) >= 16n) &&
+        ((rest === null) || al_eq(caar(rest), 50n) || al_eq(caar(rest), 0n)))) {
+        const key = head(tail(head(body)));
+        const bucket = table.get(key);
+        const canon = xaAirPoolQwordsFind(words, bucket);
+        if ((canon === null)) {
+          return xaAirPoolRawDataLoop(rest, mapPut(table, key, cons(cons(words, nm), bucket)), aliases, xaAirPoolQwordsCopy(body, rest, acc1));
+        } else {
+          return xaAirPoolRawDataLoop(rest, table, mapPut(aliases, canon, cons(lab, aliases.get(canon))), cons(f, acc));
+        }
+      } else {
+        return xaAirPoolRawDataLoop(rest, table, aliases, xaAirPoolQwordsCopy(body, rest, acc1));
+      }
+    } else {
+      return xaAirPoolRawDataLoop(tail(xs), table, aliases, cons(f, acc));
+    }
+  }
+}
+
+/**
+ * Bind every original relocation target at its canonical payload. Put aliases before the canonical label so the
+ * canonical symbol still spans the full record in object symbol tables.
+ */
+export function xaAirPoolRawDataAliases(xs: unknown, aliases: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    const f = head(xs);
+    const more = (al_eq(head(f), 0n) ? aliases.get(head(tail(f))) : null);
+    return xaAirPoolRawDataAliases(tail(xs), aliases, xaRevPrepend(more, cons(f, acc)));
+  }
+}
+
+/** Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations. */
+export function xaAirPoolRawData(xs: unknown): unknown {
+  const r = xaAirPoolRawDataLoop(reverse(xs), new Map(), new Map(), null);
+  const aliases = head(r);
+  if ((al_len(aliases) === 0n)) {
+    return reverse(xs);
+  } else {
+    return xaAirPoolRawDataAliases(tail(r), aliases, null);
+  }
+}
+
+/** Assemble user data, optionally pooling native AOT runtime constants before relocation layout. */
+export function xaBuildUserDataOpts(mod: unknown, poolP: unknown): unknown {
   const rbigs = reverse(xaCmodXcmbigord(mod));
   const rsyms = reverse(xaCmodXcmsymord(mod));
   const d0 = xaAsm(null, label("xa_user_globals_start"));
@@ -1521,7 +1700,10 @@ export function xaBuildUserData(mod: unknown): unknown {
   const d6 = xaEmitDataSymstrs(rsyms, mod, d5);
   const d7 = xaEmitDataBigstrs(rbigs, mod, d6);
   const d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7);
-  const d8b = xaRevPrepend(reverse(xaCmodXcmdata(mod)), d8);
+  const d8b = xaRevPrepend(
+    (al_truthy(poolP) ? xaAirPoolRawData(xaCmodXcmdata(mod)) : reverse(xaCmodXcmdata(mod))),
+    d8
+  );
   const d9 = xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b);
   const d10 = xaAsm(d9, label("xa_exports_table"));
   const expnames = xaExportNamesFor(mod);
@@ -1533,6 +1715,16 @@ export function xaBuildUserData(mod: unknown): unknown {
   const __th_6 = xaEmitExportsTermOnto(__th_5);
   const __th_7 = xaEmitDataProfTable(mod, __th_6);
   return reverse(__th_7);
+}
+
+/** Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool. */
+export function xaBuildUserData(mod: unknown): unknown {
+  return xaBuildUserDataOpts(mod, null);
+}
+
+/** Select pooling only for native AOT finalization; code and labels have all been collected at this point. */
+export function xaBuildUserDataPooled(mod: unknown): unknown {
+  return xaBuildUserDataOpts(mod, true);
 }
 
 /** Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list. */
@@ -12323,6 +12515,32 @@ export function xaAirShakeAllStd(mod: unknown): unknown {
 }
 
 /**
+ * Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
+ * their definitions are public. A user override of a public stdlib name remains a normal export.
+ */
+export function xaAirShakePubRoots(names: unknown, locals: unknown, st: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const nm = head(names);
+    const localP = xaSbGetVal(nm, locals);
+    const keep = al_or(
+      xaTrmImplFnP(nm),
+      () => (
+        (localP === null)
+          ? (
+            (!(al_truthy(xaAirEmbeddedStdFnP(nm, locals))))
+              ? true
+              : (al_truthy(xaPubStdNameP(nm)) ? xaSbGetVal((" ?user_std:" + nm), st) : null)
+          )
+          : null
+      )
+    );
+    return xaAirShakePubRoots(tail(names), locals, st, (al_truthy(keep) ? cons(nm, acc) : acc));
+  }
+}
+
+/**
  * Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
  * stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
  */
@@ -12345,7 +12563,10 @@ export function xaAirShakeMod(mod: unknown, force_2: unknown, stdRoots: unknown,
         r0
       );
     } else if ((exps === null)) {
-      return xaShakeModFinish(mod1, xaTrmPubImplRoots(mod1), r0);
+      const tt = xaCmodTyptbl(mod1);
+      const st = ((tt === null) ? null : head(tail(tt)));
+      const pubs = xaAirShakePubRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), st, null);
+      return xaShakeModFinish(mod1, pubs, r0);
     } else {
       return xaShakeModFinish(mod1, exps, r0);
     }
@@ -12353,18 +12574,19 @@ export function xaAirShakeMod(mod: unknown, force_2: unknown, stdRoots: unknown,
 }
 
 /**
- * Collect, in source order, the user (non-embedded-stdlib) functions of `names` missing from `kept`, the
- * order-preserving subsequence of `names` that tree-shaking retained.
+ * Collect, in source order, user functions missing from the retained subsequence. A user override of a
+ * prelude name is still user code and must go through the same dead-definition checking.
  */
-export function xaAirDroppedUserFns(names: unknown, kept: unknown, locals: unknown, acc: unknown): unknown {
+export function xaAirDroppedUserFns(names: unknown, kept: unknown, locals: unknown, st: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else if ((pairp(kept) && al_equal(head(names), head(kept)))) {
-    return xaAirDroppedUserFns(tail(names), tail(kept), locals, acc);
-  } else if (al_truthy(xaAirEmbeddedStdFnP(head(names), locals))) {
-    return xaAirDroppedUserFns(tail(names), kept, locals, acc);
+    return xaAirDroppedUserFns(tail(names), tail(kept), locals, st, acc);
+  } else if ((al_truthy(xaAirEmbeddedStdFnP(head(names), locals)) &&
+    (!(al_truthy(xaSbGetVal((" ?user_std:" + head(names)), st)))))) {
+    return xaAirDroppedUserFns(tail(names), kept, locals, st, acc);
   } else {
-    return xaAirDroppedUserFns(tail(names), kept, locals, cons(head(names), acc));
+    return xaAirDroppedUserFns(tail(names), kept, locals, st, cons(head(names), acc));
   }
 }
 
@@ -12378,7 +12600,9 @@ export function xaAirCheckDroppedUserFns(mod1u: unknown, mod1s: unknown): unknow
   if ((al_eq(names, kept) || (!(xaCmodXcmexports(mod1u) === null)))) {
     return true;
   } else {
-    const dead = xaAirDroppedUserFns(names, kept, xaCmodXcmlocals(mod1u), null);
+    const tt = xaCmodTyptbl(mod1u);
+    const st = ((tt === null) ? null : head(tail(tt)));
+    const dead = xaAirDroppedUserFns(names, kept, xaCmodXcmlocals(mod1u), st, null);
     if ((dead === null)) {
       return true;
     } else {
@@ -12479,7 +12703,7 @@ export function xaAirPrepCmodHead(forms: unknown, capsStr: unknown, shk: unknown
       )
   );
   const pforms = xaPrepFormsOpts(uforms, needEmbed, allowStash);
-  const stdRoots0 = xaAirStdRoots(noStdHooksP, hmask, tfn);
+  const stdRoots0 = xaAirStdRoots(noStdHooksP, ((al_truthy(shk) && al_truthy(noStdHooksP)) ? 0n : hmask), tfn);
   const stdRoots = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0) : stdRoots0);
   const mod0a = xaCmodNew();
   const xcmo2 = ((al_truthy(o2) || (!(cflags === null))) ? [o2, null, null, cflags] : null);
@@ -14428,8 +14652,8 @@ export function xaAirM4bRtDataPalFor(td: unknown): unknown {
   }
 }
 
-/** Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`. */
-export function xaAirM4bTrampStartIr(acc: unknown): unknown {
+/** Set up the native thread/heap and find xa-cli-main in the finished export table. */
+export function xaAirM4bTrampStartPrefixIr(acc: unknown): unknown {
   return xaAsm(
     acc,
     label("_start"),
@@ -14598,8 +14822,14 @@ export function xaAirM4bTrampStartIr(acc: unknown): unknown {
     leaRip(7n, "xa_exports_table"),
     leaRip(6n, "m4b_cstr_xa_cli_main"),
     call("rt_find_export"),
-    cmpRi(0n, 0n),
-    jcc("e", ".Lm4b_nocli"),
+    cmpRi(0n, 0n)
+  );
+}
+
+/** Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue. */
+export function xaAirM4bTrampStartCustomIr(acc: unknown): unknown {
+  return xaAsm(
+    acc,
     movRr(7n, 0n),
     movRi(6n, 0n),
     movRr(2n, 4n),
@@ -14623,7 +14853,14 @@ export function xaAirM4bTrampStartIr(acc: unknown): unknown {
     jcc("ne", ".Lm4b_do_exit"),
     movRr(7n, 14n),
     sarRi(7n, 3n),
-    jmp(".Lm4b_do_exit"),
+    jmp(".Lm4b_do_exit")
+  );
+}
+
+/** Validate generic runtime flags and dispatch --call, --jit-aln, the REPL or compile daemon. */
+export function xaAirM4bTrampStartGenericIr(acc: unknown): unknown {
+  return xaAsm(
+    acc,
     label(".Lm4b_nocli"),
     call("rt_cli_validate_flags"),
     call("m4b_run_cli_call"),
@@ -14638,7 +14875,14 @@ export function xaAirM4bTrampStartIr(acc: unknown): unknown {
     movRrip(0n, "m4b_opt_gcstats"),
     cmpRi(0n, 0n),
     jcc("e", ".Lm4b_exit0"),
-    call("m4b_print_gc_stats"),
+    call("m4b_print_gc_stats")
+  );
+}
+
+/** Terminate with the selected status, or report startup heap mapping failure. */
+export function xaAirM4bTrampStartExitIr(acc: unknown): unknown {
+  return xaAsm(
+    acc,
     label(".Lm4b_exit0"),
     movRi(7n, 0n),
     label(".Lm4b_do_exit"),
@@ -16532,20 +16776,28 @@ export function xaAirM4bTrampShaniIr(acc: unknown): unknown {
   );
 }
 
-/** Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list. */
-export function xaAirM4bTrampolineIr(): unknown {
+/** Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export. */
+export function xaAirM4bTrampolineIrOpts(cliMainP: unknown): unknown {
+  const a0 = xaAirM4bTrampStartPrefixIr(null);
+  const a1 = xaAsm(a0, jcc("e", (al_truthy(cliMainP) ? ".Lm4b_exit0" : ".Lm4b_nocli")));
+  const a2 = xaAirM4bTrampStartCustomIr(a1);
+  const a3 = (al_truthy(cliMainP) ? a2 : xaAirM4bTrampStartGenericIr(a2));
+  const a4 = xaAirM4bTrampCliHelpersIr(xaAirM4bTrampStartExitIr(a3));
+  const a5 = (al_truthy(cliMainP) ? a4 : xaAirM4bTrampCliCallIr(a4));
   return reverse(
     (() => {
-      const __th_1 = null;
-      const __th_2 = xaAirM4bTrampStartIr(__th_1);
-      const __th_3 = xaAirM4bTrampCliHelpersIr(__th_2);
-      const __th_4 = xaAirM4bTrampCliCallIr(__th_3);
-      const __th_5 = xaAirM4bTrampCloIr(__th_4);
-      const __th_6 = xaAirM4bTrampTryUnwindIr(__th_5);
-      const __th_7 = xaAirM4bTrampParSbIr(__th_6);
-      return xaAirM4bTrampShaniIr(__th_7);
+      const __th_1 = a5;
+      const __th_2 = xaAirM4bTrampCloIr(__th_1);
+      const __th_3 = xaAirM4bTrampTryUnwindIr(__th_2);
+      const __th_4 = xaAirM4bTrampParSbIr(__th_3);
+      return xaAirM4bTrampShaniIr(__th_4);
     })()
   );
+}
+
+/** General-purpose trampoline layout used by JIT hosts and by template/self-test tooling. */
+export function xaAirM4bTrampolineIr(): unknown {
+  return xaAirM4bTrampolineIrOpts(null);
 }
 
 /**
@@ -17071,12 +17323,13 @@ export function xaAirM4bCompileInitProgramQs(cmod: unknown, topFn: unknown, sst:
   }
 }
 
-/** `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none). */
+/** Build pooled AOT data, then append the separately laid-out static quote images when present. */
 export function xaAirM4bUserDataQs(mod: unknown, qsd: unknown): unknown {
+  const data = xaBuildUserDataPooled(mod);
   if ((qsd === null)) {
-    return xaBuildUserData(mod);
+    return data;
   } else {
-    return xaAppendFast(xaBuildUserData(mod), qsd);
+    return xaAppendFast(data, qsd);
   }
 }
 
@@ -17175,7 +17428,10 @@ export function xaAirM4bMergeBclos(a: unknown, b: unknown): unknown {
   return xaAirM4bMergeBclosLoop(xaAppendFast(a, b), new Map(), null);
 }
 
-/** Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program. */
+/**
+ * Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+ * (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
+ */
 export function xaAirM4bStaticRtRoots(): unknown {
   return [
     "rt_gc_run",
@@ -17195,40 +17451,70 @@ export function xaAirM4bStaticRtRoots(): unknown {
     "rt_w1s_init_heap",
     "rt_freeze_const_globals",
     "rt_find_export",
-    "rt_b_format_sexp",
     "rt_write_cstr",
     "rt_write_all",
-    "rt_b_string_to_number",
-    "rt_b_number_to_string",
     "rt_w1s_str_from_cstr",
     "rt_b_cons",
     "rt_b_reverse",
-    "rt_b_parse_lisp",
-    "rt_cli_args_list",
-    "rt_b_car",
-    "rt_apply_list",
     "rt_cstr_to_num",
-    "rt_w2s_cstr_len",
+    "rt_b_f64",
     "rt_prim_oob",
     "rt_sb_stack_err",
     "rt_alloc",
     "rt_alloc_slow",
     "rt_rem_slot",
-    "rt_cli_file_arg",
-    "rt_cli_aln_file_arg",
-    "rt_cli_aln_manifest",
+    "rt_w2p_alloc_vec_nil",
     "rt_cli_env_telemetry",
-    "rt_cli_validate_flags",
-    "rt_cli_run_repl",
-    "rt_cli_run_comp_daemon",
-    "rt_cli_emit_result",
     "rt_print_profile"
   ];
 }
 
+/** Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling. */
+export function xaAirM4bGenericCliRoots(): unknown {
+  return [
+    "rt_b_format_sexp",
+    "rt_b_string_to_number",
+    "rt_b_number_to_string",
+    "rt_b_parse_lisp",
+    "rt_cli_args_list",
+    "rt_b_car",
+    "rt_apply_list",
+    "rt_w2s_cstr_len",
+    "rt_cli_file_arg",
+    "rt_cli_aln_file_arg",
+    "rt_cli_aln_manifest",
+    "rt_cli_validate_flags",
+    "rt_cli_run_repl",
+    "rt_cli_run_comp_daemon",
+    "rt_cli_emit_result"
+  ];
+}
+
+/** Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence. */
+export function xaAirM4bMainExportP(cmod: unknown): unknown {
+  const nm = "xa-cli-main";
+  return (
+    al_truthy(xaSbHasP(nm, xaCmodXcmfuns(cmod)))
+      ? (
+        al_truthy(xaStrInListP(nm, xaCmodXcmfunord(cmod)))
+          ? (() => {
+            const exps = xaCmodXcmexports(cmod);
+            if ((exps === null)) {
+              return al_bool((xaSbGetVal(nm, xaCmodXcmlocals(cmod)) === null));
+            } else {
+              return xaStrInListP(nm, exps);
+            }
+          })()
+          : null
+      )
+      : null
+  );
+}
+
 /** Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking. */
 export function xaAirM4bExtraRootsOpts(cmod: unknown, bcloRefs: unknown, bcloTbl: unknown, usesJitP: unknown): unknown {
-  const r0a = xaAirM4bStaticRtRoots();
+  const base = xaAirM4bStaticRtRoots();
+  const r0a = (al_truthy(xaAirM4bMainExportP(cmod)) ? base : xaRevPrepend(xaAirM4bGenericCliRoots(), base));
   const r0 = (
     al_truthy(usesJitP)
       ? cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a)))
@@ -18208,7 +18494,11 @@ export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJit
         ? cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
         : er0
     );
-    const roots = xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots);
+    const roots = (
+      al_truthy(xaAirM4bMainExportP(cmod0b))
+        ? extraRoots
+        : xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots)
+    );
     const fast = (
       ((index === null) || al_truthy(xaCmodSandboxP(cmod0b)))
         ? null
@@ -18303,11 +18593,12 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
   const rtData = nth(0n, raw);
   const rtRforms = nth(1n, raw);
   const rtFnLblMap = nth(3n, raw);
+  const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0b) : null);
   const sst1a = (
-    ((!(prep === null)) && (!al_truthy(jitNoteP)))
+    ((!(prep === null)) && (!al_truthy(jitNoteP)) && al_equal(cliMainP, al_at(prep, 6n)))
       ? al_at(prep, 0n)
       : xaStreamAddIr(
-        xaAirM4bTrampolineIr(),
+        xaAirM4bTrampolineIrOpts(cliMainP),
         4194304n,
         xaStreamNew((al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n), null)
       )
@@ -18985,8 +19276,8 @@ export function xaAirM4bChkWaveWorker(task: unknown): unknown {
  * after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
  * builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
  * template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
- * them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil).
- * Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index).
+ * them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p).
+ * Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p).
  */
 export function xaAirM4bRtPrep(task: unknown): unknown {
   return xaAirM4bRtPrepIndex(task, xaCompTmplIndex(xaAirM4bTmplTexts()));
@@ -18996,11 +19287,12 @@ export function xaAirM4bRtPrep(task: unknown): unknown {
 export function xaAirM4bRtPrepIndex(task: unknown, index: unknown): unknown {
   const cmodp = nth(0n, task);
   const md = nth(1n, task);
+  const cliMainP = nth(2n, task);
   const bcloTbl = xaAirRtBcloTable();
   const pal = xaAirRtPalData();
   const li = xaAirM4bTmplLinkInfo(index, 0n, null, new Map());
   return [
-    xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304n, xaStreamNew(176n, null)),
+    xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304n, xaStreamNew(176n, null)),
     xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, null),
     ((cmodp === null) ? null : xaAirRtCollectBcloRefs(null, cmodp)),
     ((md === null) ? null : reverse(tail(xaAirRtScanSexpBclos(md, bcloTbl, new Map(), null)))),
@@ -19016,7 +19308,8 @@ export function xaAirM4bRtPrepIndex(task: unknown, index: unknown): unknown {
           index
         )
     ),
-    index
+    index,
+    cliMainP
   ];
 }
 
@@ -19171,7 +19464,7 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
           : uTasks
       )
     );
-    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData]);
+    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData, xaAirM4bMainExportP(cmodp)]);
     const rawVec = head(wave);
     const prep = tail(wave);
     const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
@@ -19394,7 +19687,7 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
               : uTasks
           )
         );
-        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null]);
+        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null, xaAirM4bMainExportP(cmodp)]);
         const rawVec = head(wave);
         const prep = tail(wave);
         const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
@@ -19509,7 +19802,7 @@ export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown
       : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
   );
   const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
-  const udata = xaBuildUserData(modf);
+  const udata = xaBuildUserDataPooled(modf);
   return xaStreamFinishElfOpts(
     sstf,
     rtdata,
@@ -19666,7 +19959,7 @@ export function xaAirPrepCmodMt(forms: unknown, capsStr: unknown, shk: unknown, 
       : (al_truthy(needsPlp) ? needsPlp : al_bool((!((hmask & 96n) === 0n))))
   );
   const pforms = xaPrepFormsOpts(uforms, needEmbed, null);
-  const stdRoots0a = xaAirStdRoots(true, hmask, null);
+  const stdRoots0a = xaAirStdRoots(true, (al_truthy(shk) ? 0n : hmask), null);
   const stdRoots0 = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0a) : stdRoots0a);
   const mod0a = xaCmodNew();
   const xcmo2 = [o2, null, null, cflags];
@@ -19697,7 +19990,7 @@ export function xaAirPrepCmodMt(forms: unknown, capsStr: unknown, shk: unknown, 
 /**
  * Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
  * BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
- * xa-obj-rt-roots-for.
+ * xa-obj-rt-roots-for; `rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging.
  */
 export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: unknown): unknown {
   const base = [
@@ -19714,6 +20007,8 @@ export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: un
     "rt_intern_buf",
     "rt_b_vec",
     "rt_b_f64",
+    "rt_rem_slot",
+    "rt_w2p_alloc_vec_nil",
     "rt_pal_init_fsgsbase",
     "rt_pal_mmap_anon_raw",
     "rt_pal_munmap_raw",
@@ -19723,7 +20018,7 @@ export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: un
     "rt_pal_exit"
   ];
   const ffiRoots = (
-    (al_truthy(libP) || al_truthy(hasFfiP))
+    al_truthy(hasFfiP)
       ? [
         "rt_ffi_i64_to_val",
         "rt_ffi_u64_to_val",
@@ -19741,6 +20036,7 @@ export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: un
         "rt_ffi_cleanup_unwind",
         "rt_ffi_cleanup_pop_one",
         "rt_ffi_set_last_err",
+        "rt_ffi_clear_last_err",
         "rt_ffi_set_last_err_val"
       ]
       : null
@@ -19754,7 +20050,9 @@ export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: un
         "rt_lib_shutdown",
         "rt_lib_last_error",
         "rt_lib_init_globals_on_tc",
-        "rt_lib_tc_destroy"
+        "rt_lib_tc_destroy",
+        "rt_ffi_cleanup_unwind",
+        "rt_ffi_set_last_err_val"
       ]
       : ["rt_init_main_tc"]
   );
@@ -19984,8 +20282,12 @@ export function xaObjX64EmitTramps(exps: unknown, libPfx: unknown, fnLblMap: unk
   return xaObjX64EmitTrampsTd(exps, libPfx, null, fnLblMap, acc);
 }
 
-/** Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets). */
+/**
+ * Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+ * A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
+ */
 export function xaObjX64ProR15(nslots: unknown, acc: unknown): unknown {
+  const _n = xaFrameSlotsCheck(nslots);
   const buf = xaAsm(acc, push(5n));
   const buf_2 = xaAsm(buf, movRr(5n, 4n));
   const buf_3 = xaAsm(buf_2, pushI(nslots));
@@ -20294,7 +20596,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloRefs1 = xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0));
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
-  const cmod1 = xaAirPreinternDataLoop(rtModData, cmod0);
+  const cmod1 = cmod0;
   const ur = xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
@@ -20338,7 +20640,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     49n
   );
   const rtBssLabels = tail(tail(rtSplit));
-  const udata0 = xaBuildUserData(modf);
+  const udata0 = xaBuildUserDataPooled(modf);
   const udata = (al_truthy(saSlotsP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
   const ncode = xaNormInsts(codeAll);
   const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
@@ -20429,7 +20731,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
   const cbs = xaFfiCollectCallbacks(cmod0);
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
-  const usesJitP = xaAirRtModUsesJitP(lmod);
+  const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   const extraRoots = xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)));
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
@@ -20437,7 +20739,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloRefs1 = xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0));
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
-  const cmod1 = xaAirPreinternDataLoop(rtModData, cmod0);
+  const cmod1 = cmod0;
   const raTgt = xaAirRaTargetA64();
   const ur = xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, null);
   const cmod2 = head(ur);
@@ -20478,7 +20780,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     xaObjFlattenIrsRev(uIrs, null),
     initIr
   ], null);
-  const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
   const rtDataPal = xaBeA64RtDataPal(appleP);
   const jitSyms = xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), rtDataPal));
@@ -21332,6 +21634,504 @@ export function xaJitAlnOverlap(uforms: unknown, embed: unknown, symalist: unkno
       return xaJitX64FromCmod(full, symalist, jitvbase);
     } else {
       return tail(r);
+    }
+  }
+}
+
+/**
+ * Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
+ * `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.
+ */
+export function xaUmacStdDefNames(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const nm = (
+      (pairp(f) &&
+        symbolp(head(f)) &&
+        pairp(tail(f)) &&
+        al_truthy((() => {
+          const hn = stringDowncase(al_str(head(f)));
+          return (
+            al_equal(hn, "def") ||
+            (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
+          );
+        })()))
+        ? xaDefHdrName(nth(1n, f))
+        : null
+    );
+    return xaUmacStdDefNames(tail(forms), (((!(nm === null)) && symbolp(nm)) ? xaSbPut(al_str(nm), true, acc) : acc));
+  }
+}
+
+/** Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order. */
+export function xaUmacScratchRoots(names: unknown, stdset: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaUmacScratchRoots(tail(names), stdset, (al_truthy(xaSbHasP(head(names), stdset)) ? acc : cons(head(names), acc)));
+  }
+}
+
+/**
+ * The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
+ * user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
+ * roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
+ * so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+ */
+export function xaUmacScratchShake(mod: unknown, uforms: unknown, stdforms: unknown): unknown {
+  const stdset = xaUmacStdDefNames(stdforms, null);
+  const hooks = cons(
+    "xa-std-proper-list-p",
+    xaAirStdRoots(true, xaAirNeededHookMask(uforms, null, null), xaCmodTraceFn(mod))
+  );
+  const r0 = xaShakeSeedNames(hooks, xaCmodXcmfuns(mod), null, null);
+  return xaShakeModFinish(mod, xaUmacScratchRoots(xaCmodXcmfunord(mod), stdset, null), r0);
+}
+
+/**
+ * Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
+ * "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
+ */
+export function xaMpmReject(why: unknown): unknown {
+  throw new Error(("NOT_PRIVATE_MODULE: " + why));
+}
+
+/** Lowercase head name of a list form, or "" for anything that is not a pair headed by a non-nil symbol. */
+export function xaMpmHead(f: unknown): unknown {
+  if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)))) {
+    return stringDowncase(al_str(head(f)));
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
+ * source order; a nested `(module ...)` is rejected.
+ */
+export function xaMpmSplitBody(body: unknown, hdrs: unknown, rest: unknown): unknown {
+  if ((body === null)) {
+    return cons(reverse(hdrs), reverse(rest));
+  } else if ((pairp(body) === null)) {
+    return xaMpmReject("module body is not a proper list");
+  } else {
+    const f = head(body);
+    const hn = xaMpmHead(f);
+    if (al_equal(hn, "module")) {
+      return xaMpmReject("nested (module ...) form");
+    } else if ((al_equal(hn, "import") || al_equal(hn, "export"))) {
+      return xaMpmSplitBody(tail(body), cons(f, hdrs), rest);
+    } else {
+      return xaMpmSplitBody(tail(body), hdrs, cons(f, rest));
+    }
+  }
+}
+
+/** AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body. */
+export function xaMpmMacroNames(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((al_equal(xaMpmHead(f), "defmacro") &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)) &&
+      (!(nth(1n, f) === null)))) {
+      return xaMpmMacroNames(tail(forms), xaAvlPut(stringDowncase(al_str(nth(1n, f))), true, acc));
+    } else {
+      return xaMpmMacroNames(tail(forms), acc);
+    }
+  }
+}
+
+/** Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected). */
+export function xaMpmChkExportSyms(syms: unknown, mset: unknown): unknown {
+  if ((syms === null)) {
+    return true;
+  } else if ((pairp(syms) === null)) {
+    return xaMpmReject("malformed (export ...) clause");
+  } else {
+    const s = head(syms);
+    if ((symbolp(s) && (!(s === null)) && al_equal(al_str(s), "*"))) {
+      return xaMpmReject("(export *) may export a macro");
+    } else if ((symbolp(s) && (!(s === null)) && (!(xaAvlGet(stringDowncase(al_str(s)), mset) === null)))) {
+      return xaMpmReject(("exported defmacro " + stringDowncase(al_str(s))));
+    } else {
+      return xaMpmChkExportSyms(tail(syms), mset);
+    }
+  }
+}
+
+/**
+ * Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
+ * imports are resolved (non-partially) against the supplied macro-free dependency modules.
+ */
+export function xaMpmChkHeaders(hdrs: unknown, mset: unknown): unknown {
+  if ((hdrs === null)) {
+    return true;
+  } else {
+    const f = head(hdrs);
+    const hn = xaMpmHead(f);
+    if ((xaProperListP(f) === null)) {
+      return xaMpmReject(("malformed (" + (hn + " ...) clause")));
+    } else if (al_equal(hn, "export")) {
+      const _c = xaMpmChkExportSyms(tail(f), mset);
+      return xaMpmChkHeaders(tail(hdrs), mset);
+    } else if ((pairp(tail(f)) === null)) {
+      return xaMpmReject("malformed (import ...) clause");
+    } else {
+      return xaMpmChkHeaders(tail(hdrs), mset);
+    }
+  }
+}
+
+/** Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings. */
+export function xaMpmExportSet(hdrs: unknown, acc: unknown): unknown {
+  if ((hdrs === null)) {
+    return acc;
+  } else {
+    const f = head(hdrs);
+    if (al_equal(xaMpmHead(f), "export")) {
+      return xaMpmExportSet(tail(hdrs), xaMpmPutSyms(tail(f), acc));
+    } else {
+      return xaMpmExportSet(tail(hdrs), acc);
+    }
+  }
+}
+
+/** Add every non-nil symbol of a proper list to an AVL set of lowercase names. */
+export function xaMpmPutSyms(syms: unknown, acc: unknown): unknown {
+  if ((pairp(syms) === null)) {
+    return acc;
+  } else {
+    return xaMpmPutSyms(tail(syms), (
+      (symbolp(head(syms)) && (!(head(syms) === null)))
+        ? xaAvlPut(stringDowncase(al_str(head(syms))), true, acc)
+        : acc
+    ));
+  }
+}
+
+/** AVL set of the lowercase names every top-level def form of `forms` defines. */
+export function xaMpmDefNames(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const nm = xaUmacAnyDefName(head(forms));
+    return xaMpmDefNames(tail(forms), ((nm === null) ? acc : xaAvlPut(nm, true, acc)));
+  }
+}
+
+/** Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned). */
+export function xaMpmChkExportsKept(names: unknown, before: unknown, after: unknown): unknown {
+  if ((names === null)) {
+    return true;
+  } else if (((!(xaAvlGet(head(names), before) === null)) && (xaAvlGet(head(names), after) === null))) {
+    return xaMpmReject(("expansion dropped exported definition " + head(names)));
+  } else {
+    return xaMpmChkExportsKept(tail(names), before, after);
+  }
+}
+
+/** Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body. */
+export function xaMpmChkNoDecls(forms: unknown): unknown {
+  if ((forms === null)) {
+    return true;
+  } else {
+    const hn = xaMpmHead(head(forms));
+    if ((al_equal(hn, "module") || al_equal(hn, "import") || al_equal(hn, "export"))) {
+      return xaMpmReject(("macro expansion emitted (" + (hn + " ...)")));
+    } else {
+      return xaMpmChkNoDecls(tail(forms));
+    }
+  }
+}
+
+/**
+ * Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
+ * the first free gensym id.
+ */
+export function xaMpmBodyPrep(body: unknown): unknown {
+  const _chk = xaCheckNoInternalSymsOnlyOpts(body, null);
+  const _chkx = xaUmacChkNoXamDefs(body);
+  const _clash = xaUmacChkFnMacroClash(body, xaUmacTopMacroNames(body, null));
+  const _tmc = xaTrChkMacroCollide(body, null);
+  return (xaUmacMaxMgLoop([body], 0n) + 1n);
+}
+
+/**
+ * Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
+ * macro-helper pruning.
+ */
+export function xaMpmBodyPost(out0: unknown, hset: unknown): unknown {
+  const _dchk = xaMpmChkNoDecls(out0);
+  const _ichk = xaCheckNoInternalOpsOpts(out0, null);
+  return xaUmacPruneDeadHelpers(out0, hset);
+}
+
+/**
+ * Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
+ * resolve to a supplied module; returns `(start-id . flattened-forms)`.
+ */
+export function xaMpmFlatPrep(forms: unknown): unknown {
+  const _chk = xaCheckNoInternalSymsOnlyOpts(forms, null);
+  const _chkx = xaUmacChkNoXamDefs(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  const mforms = xaExpandModulesIfOpt(forms, null, null);
+  const _pchk = xaModEnforcePrivs(mforms);
+  const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
+  const _tmc = xaTrChkMacroCollide(mforms, null);
+  return cons((xaUmacMaxMgLoop([mforms], 0n) + 1n), mforms);
+}
+
+/** Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers. */
+export function xaMpmFlatPost(out0: unknown, hset: unknown): unknown {
+  const out1 = xaModEnforcePrivs(xaMhStrip(out0));
+  const _ichk = xaCheckNoInternalOpsOpts(out1, null);
+  return xaUmacPruneDeadHelpers(out1, hset);
+}
+
+/**
+ * Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
+ * `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+ */
+/** @caps (!try !jit) */
+export function xaMpmRunWaves(what: unknown, forms: unknown, startId: unknown): unknown {
+  const res = xaUmacRunPassTryH(forms, startId, 0n, null, xaUmacTotalFuel());
+  if (al_truthy(head(res))) {
+    return tail(res);
+  } else {
+    return xaMpmReject((what + (": " + (stringp(tail(res)) ? tail(res) : formatSexp(tail(res))))));
+  }
+}
+
+/** Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening). */
+export function xaMpmFlatten(forms: unknown): unknown {
+  const _chk = xaCheckNoInternalOps(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  return xaModEnforcePrivs(xaExpandModulesIfOpt(forms, null, null));
+}
+
+/**
+ * Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
+ * or nil when the name carries no gensym.
+ */
+export function xaMpmMgSpan(s: unknown): unknown {
+  const i = stringFind(s, "__mg_", 0n);
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const j = xaMpmDigitsEnd(s, (i + 5n), al_len(s));
+    if (((j > (i + 5n)) && (j < al_len(s)) && al_equal(al_at(s, j), 95n))) {
+      return cons(i, j);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Index of the first non-digit byte of `s` at or after `i`. */
+export function xaMpmDigitsEnd(s: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
+    return xaMpmDigitsEnd(s, (i + 1n), n);
+  } else {
+    return i;
+  }
+}
+
+/**
+ * Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
+ * expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
+ * keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
+ */
+export function xaMpmCanonLoop(stk: unknown, acc: unknown, idmap: unknown, nid: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaMpmCanonLoop(rem, cons(cons("n", null), acc), idmap, nid);
+    } else if (symbolp(x)) {
+      const s = al_str(x);
+      const sp = xaMpmMgSpan(stringDowncase(s));
+      if ((sp === null)) {
+        return xaMpmCanonLoop(rem, cons(cons("s", s), acc), idmap, nid);
+      } else {
+        const id = al_sub(s, (head(sp) + 5n), tail(sp));
+        const hit = xaAvlGet(id, idmap);
+        const k = ((hit === null) ? nid : tail(hit));
+        const cs = (al_sub(s, 0n, head(sp)) + ("__mg_c" + (al_str(k) + al_sub(s, tail(sp), al_len(s)))));
+        return xaMpmCanonLoop(rem, cons(cons("g", cs), acc), ((hit === null) ? xaAvlPut(id, k, idmap) : idmap), ((hit === null) ? (nid + 1n) : nid));
+      }
+    } else if (pairp(x)) {
+      return xaMpmCanonLoop(cons(head(x), cons(tail(x), rem)), cons(cons("p", null), acc), idmap, nid);
+    } else if (vecp(x)) {
+      return xaMpmCanonLoop(xaUmacPushVec(x, 0n, al_len(x), rem), cons(cons("v", al_len(x)), acc), idmap, nid);
+    } else {
+      return xaMpmCanonLoop(rem, cons(cons("a", x), acc), idmap, nid);
+    }
+  }
+}
+
+/** Compare two canonical token lists element by element (tag and payload `equal`). */
+export function xaMpmTokensEq(as: unknown, bs: unknown): unknown {
+  if (((as === null) && (bs === null))) {
+    return true;
+  } else if (((as === null) || (bs === null))) {
+    return null;
+  } else if ((al_equal(head(head(as)), head(head(bs))) && al_equal(tail(head(as)), tail(head(bs))))) {
+    return xaMpmTokensEq(tail(as), tail(bs));
+  } else {
+    return null;
+  }
+}
+
+/** True when two form lists are identical up to a consistent renumbering of gensym ids. */
+export function xaMpmAlphaEq(a: unknown, b: unknown): unknown {
+  return xaMpmTokensEq(xaMpmCanonLoop([a], null, null, 0n), xaMpmCanonLoop([b], null, null, 0n));
+}
+
+/** Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection. */
+export function xaMpmUnwrap(what: unknown, r: unknown): unknown {
+  if (al_equal(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
+  } else {
+    return xaMpmReject((what + (": " + (stringp(al_at(r, 1n)) ? al_at(r, 1n) : formatSexp(al_at(r, 1n))))));
+  }
+}
+
+/** Validate one module form's shape (proper list, valid module name); `what` names it in the rejection. */
+export function xaMpmChkModShape(f: unknown, what: unknown): unknown {
+  if (((!(al_equal(xaMpmHead(f), "module"))) || (xaProperListP(f) === null))) {
+    return xaMpmReject((what + " must be a (module ...) form"));
+  } else if (((pairp(tail(f)) === null) ||
+    (symbolp(nth(1n, f)) === null) ||
+    (nth(1n, f) === null) ||
+    (xaModValidNameP(stringDowncase(al_str(nth(1n, f)))) === null))) {
+    return xaMpmReject(("invalid module name in " + what));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
+ * and no nested module, so it expands identically in the reference and the module-preserving pipelines.
+ */
+export function xaMpmChkDeps(deps: unknown): unknown {
+  if ((tail(deps) === null)) {
+    return true;
+  } else {
+    const d = head(deps);
+    const _s = xaMpmChkModShape(d, "dependency");
+    const _m = (
+      al_truthy(xaUmacHasDefmacroP([d]))
+        ? xaMpmReject(("dependency module " + (stringDowncase(al_str(nth(1n, d))) + " defines a defmacro")))
+        : true
+    );
+    const _n = xaMpmSplitBody(tail(tail(d)), null, null);
+    return xaMpmChkDeps(tail(deps));
+  }
+}
+
+/** All but the last element of a non-empty proper list, in order. */
+export function xaMpmButlast(xs: unknown, acc: unknown): unknown {
+  if ((tail(xs) === null)) {
+    return reverse(acc);
+  } else {
+    return xaMpmButlast(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Last element of a non-empty proper list. */
+export function xaMpmLast(xs: unknown): unknown {
+  if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xaMpmLast(tail(xs));
+  }
+}
+
+/**
+ * Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
+ * `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
+ * independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
+ * resolve against them (full non-partial flattening). Fails closed with `NOT_PRIVATE_MODULE: <reason>` unless the
+ * target exports no macro and the printed target, read back, prefixed with the deps and flattened, matches the
+ * standard flatten-then-expand frontend over the whole program up to gensym numbering. Returns only the target text.
+ */
+/** @caps (!try !jit) */
+export function xaExpandModulePrivateMacrosSource(forms0: unknown): unknown {
+  if (((pairp(forms0) === null) || (xaProperListP(forms0) === null))) {
+    return xaMpmReject("input must be a non-empty list of (module ...) forms ending in exactly one target module");
+  } else {
+    const _d = xaMpmChkDeps(forms0);
+    const _t = xaMpmChkModShape(xaMpmLast(forms0), "target");
+    const forms = xaMpmUnwrap("reader", xaTry(
+      (() => {
+        return xaNormVecLits(forms0);
+      })
+    ));
+    const deps = xaMpmButlast(forms, null);
+    const mf = xaMpmLast(forms);
+    const mname = nth(1n, mf);
+    const sp = xaMpmSplitBody(tail(tail(mf)), null, null);
+    const hdrs = head(sp);
+    const body = tail(sp);
+    const mset = xaMpmMacroNames(body, null);
+    if ((mset === null)) {
+      return xaMpmReject("module defines no defmacro");
+    } else {
+      const _h = xaMpmChkHeaders(hdrs, mset);
+      const rprep = xaMpmUnwrap("reference expansion", xaTry(
+        (() => {
+          return xaMpmFlatPrep(forms);
+        })
+      ));
+      const rres = xaMpmRunWaves("reference expansion", tail(rprep), head(rprep));
+      const ref = xaMpmUnwrap("reference expansion", xaTry(
+        (() => {
+          return xaMpmFlatPost(head(rres), tail(rres));
+        })
+      ));
+      const bstart = xaMpmUnwrap("private expansion", xaTry(
+        (() => {
+          return xaMpmBodyPrep(body);
+        })
+      ));
+      const bres = xaMpmRunWaves("private expansion", body, bstart);
+      const ebody = xaMpmUnwrap("private expansion", xaTry(
+        (() => {
+          return xaMpmBodyPost(head(bres), tail(bres));
+        })
+      ));
+      const exps = xaMpmExportSet(hdrs, null);
+      const _k = xaMpmChkExportsKept(xaAvlKeysStk([exps], null), xaMpmDefNames(body, null), xaMpmDefNames(ebody, null));
+      const out = cons(sym("module"), cons(mname, xaAppendFast(hdrs, ebody)));
+      const txt = xaFmtSrcProgLoop([out], null, xaStdLparen(), xaStdRparen());
+      const back = xaMpmUnwrap("re-read", xaTry(
+        (() => {
+          return xaNormVecLits(xaStdParseLisp(txt));
+        })
+      ));
+      const _one = (
+        (pairp(back) && (tail(back) === null))
+          ? true
+          : xaMpmReject("re-read yielded more than one form")
+      );
+      const chk = xaMpmUnwrap("re-flatten", xaTry(
+        (() => {
+          return xaMpmFlatten(xaAppendFast(deps, back));
+        })
+      ));
+      if (al_truthy(xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk)))) {
+        return txt;
+      } else {
+        return xaMpmReject("module-preserving expansion differs from the flattened reference expansion");
+      }
     }
   }
 }

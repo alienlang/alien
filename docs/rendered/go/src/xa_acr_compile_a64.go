@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1331,15 +1331,27 @@ func xaAcrA64ObjCompileUser(funcs any, fnLblMap any, dataMap any, cmod any, pree
 	}
 }
 
+// Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+func xaAcrA64CheckObjTarget(td any) any {
+	td1 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
+	if (td1 == nil) {
+		panic(alCat("acr-compile-a64-obj: unknown target: ", alStr(td)))
+	} else if (!(alEqual(xaTgtIsa(td1), "aarch64"))) {
+		panic(alCat("acr-compile-a64-obj: not an AArch64 target: ", alStr(td)))
+	} else if (!(alTruthy(xaTgtAppleP(td1)) || alTruthy(xaTgtLinuxP(td1)))) {
+		panic(alCat("acr-compile-a64-obj: ACR is not supported on target ", xaTgtName(td1), " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
+	} else {
+		return td1
+	}
+}
+
 // Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 // reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
 // routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 // nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
 func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any) any {
-	td1 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
-	_tchk := func() any { if (td1 == nil) { return func() any { panic(alCat("acr-compile-a64-obj: unknown target: ", alStr(td))) }() }; return true }()
-	_achk := func() any { if alEqual(xaTgtIsa(td1), "aarch64") { return true }; return func() any { panic(alCat("acr-compile-a64-obj: not an AArch64 target: ", alStr(td))) }() }()
+	td1 := xaAcrA64CheckObjTarget(td)
 	appleP := xaTgtAppleP(td1)
 	libP1 := alOr(libP, func() any { return xaTgtIosP(td1) })
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
@@ -1515,9 +1527,10 @@ func xaAcrCompileA64ObjCli() any {
 	o2 := (!(alGet(opts, "o2") == nil))
 	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>") }() }()
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --file <path.aln>") }() }()
+	_chk3 := xaAcrA64CheckObjTarget(tgt)
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)
-	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt))
-	bytes := xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx, nurseryBytes)
+	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), _chk3)
+	bytes := xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, nurseryBytes)
 	xaObjWriteFile(outObj, bytes)
 	return outObj
 }
@@ -1739,7 +1752,21 @@ func xaAcrSelftestA64() any {
 						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
 					},
 				)
-				if (!(alEqual(fb, expectedFb))) {
+				badAnd := xaTry(
+					func() any {
+						return xaAcrA64CheckObjTarget("aarch64-linux-android")
+					},
+				)
+				badAnd2 := xaTry(
+					func() any {
+						return xaAcrA64CheckObjTarget("arm64-android")
+					},
+				)
+				if (vecp(badAnd) && alEq(alAt(badAnd, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target")
+				} else if (vecp(badAnd2) && alEq(alAt(badAnd2, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target")
+				} else if (!(alEqual(fb, expectedFb))) {
 					panic(alCat("acr-a64-selftest: frame bytes ", alCat(alStr(fb), alCat(" != ", alStr(expectedFb)))))
 				} else if (!(alEqual(mf, expectedFb))) {
 					panic(alCat("acr-a64-selftest: max frame ", alCat(alStr(mf), alCat(" != ", alStr(expectedFb)))))

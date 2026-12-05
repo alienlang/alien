@@ -1196,7 +1196,9 @@ function xaBeX64RtFixedArity2(rtName) {
         return 1n;
       } else if (al_equal(rtName, "rt_ffi_free_buf")) {
         return 2n;
-      } else if ((al_equal(rtName, "rt_fbip_vec_set") || al_equal(rtName, "rt_fbip_map_put"))) {
+      } else if ((al_equal(rtName, "rt_fbip_vec_set") ||
+        al_equal(rtName, "rt_fbip_map_put") ||
+        al_equal(rtName, "rt_fbip_ffi_read_f64_vec_into"))) {
         return 3n;
       } else {
         return -1n;
@@ -4444,6 +4446,7 @@ function xaBeX64EmitStackGuard(frameBytes, st) {
 /**
  * Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
  * fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+ * A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
  */
 function xaBeX64EmitPrologueOpts(fnLbl, aliases, noguardP, fr, st) {
   const countedP = xaBeX64FrCountedP(fr);
@@ -4459,6 +4462,7 @@ function xaBeX64EmitPrologueOpts(fnLbl, aliases, noguardP, fr, st) {
       ? (() => { throw new Error("Sandbox frame size limit exceeded"); })()
       : true
   );
+  const _gcFchk = (al_truthy(countedP) ? xaFrameSlotsCheck(nTot) : 0n);
   const st0 = xaBeX64EmitEntryAliases(aliases, xaBeX64Emit([0n, fnLbl], st));
   const st1a = (
     al_truthy(noguardP)
@@ -28794,7 +28798,8 @@ function xaBeX64CompileJit(forms, symalist, jitvbase) {
  * Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
  * compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
  * budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
- * `__xat_` helpers and reject them.
+ * `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+ * user macros reach (`xa-umac-scratch-shake`).
  */
 /** @caps !io */
 function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
@@ -28814,14 +28819,15 @@ function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const expanded = xaExpandMacrosLim(mforms, (al_truthy(mscratch) ? 0n : 20000n));
   const _dchk2 = (al_truthy(mscratch) ? true : xaSbxCheckDepth(expanded));
   const _nstd = xaSbCheckNoStdRedef(expanded);
-  const pforms = xaAppendFast(xaPrepStdForms(expanded), expanded);
+  const stdforms = xaPrepStdForms(expanded);
+  const pforms = xaAppendFast(stdforms, expanded);
   const cspec = xaSandboxCapsSpec(caps);
   const cf = xaCflagsWithTc([null, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP());
   const mod0a = xaCmodNew();
   const mod0 = xaBeX64CmodSetPureO2(mod0a, [null, null, null, cf]);
   const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
-  const mod1s = xaShakeMod(mod1u, null);
+  const mod1s = (al_truthy(mscratch) ? xaUmacScratchShake(mod1u, expanded, stdforms) : xaShakeMod(mod1u, null));
   const mod1c = xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true));
   const mod1f = xaInferFixparams(mod1c);
   const mod1ty = xaInferTypesMod(mod1f);
@@ -34347,6 +34353,8 @@ function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
   const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
   const lFail = (".Ltramp_fail_" + cSym);
   const lCatch = (".Ltramp_catch_" + cSym);
+  const lClrIn = (".Ltramp_clrin_" + cSym);
+  const lClrEx = (".Ltramp_clrex_" + cSym);
   const a0 = xaBeX64Win64SaveXmms(6n, [
     [12n, 4n, 264n],
     [18n, 15n],
@@ -34400,12 +34408,16 @@ function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
     const __th_3 = cons([150n, 320n, 3n], __th_2);
     const __th_4 = cons([150n, 200n, 0n], __th_3);
     const __th_5 = cons([150n, 224n, 0n], __th_4);
-    const __th_6 = cons([150n, 70048n, 0n], __th_5);
-    const __th_7 = cons([71n, 344n, 5n], __th_6);
-    const __th_8 = cons([71n, 352n, 4n], __th_7);
-    const __th_9 = cons([15n, 11n, lCatch], __th_8);
-    const __th_10 = cons([71n, 360n, 11n], __th_9);
-    return xaBeX64TrampCatchBarrierOnto(cSym, __th_10);
+    const __th_6 = cons([70n, 11n, 70048n], __th_5);
+    const __th_7 = cons([28n, 11n, 11n], __th_6);
+    const __th_8 = cons([5n, "e", lClrIn], __th_7);
+    const __th_9 = cons([9n, "rt_ffi_clear_last_err"], __th_8);
+    const __th_10 = cons([0n, lClrIn], __th_9);
+    const __th_11 = cons([71n, 344n, 5n], __th_10);
+    const __th_12 = cons([71n, 352n, 4n], __th_11);
+    const __th_13 = cons([15n, 11n, lCatch], __th_12);
+    const __th_14 = cons([71n, 360n, 11n], __th_13);
+    return xaBeX64TrampCatchBarrierOnto(cSym, __th_14);
   })();
   const a5 = xaBeX64TrampMarshalArgsWin64(params, 0n, outerOff, a4);
   const a6 = xaBeX64TrampLoadAlienArgs(0n, nparams, a5);
@@ -34423,13 +34435,17 @@ function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
   const a10 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, a9);
   const a11 = (() => {
     const __th_1 = a10;
-    const __th_2 = cons([150n, 70048n, 0n], __th_1);
-    const __th_3 = cons([71n, 70016n, 12n], __th_2);
-    const __th_4 = cons([71n, 70024n, 13n], __th_3);
-    const __th_5 = cons([70n, 11n, 70040n], __th_4);
-    const __th_6 = cons([12n, 11n, 1n], __th_5);
-    const __th_7 = cons([71n, 70040n, 11n], __th_6);
-    return cons([2n, 10n, 5n, outerOff], __th_7);
+    const __th_2 = cons([70n, 11n, 70048n], __th_1);
+    const __th_3 = cons([28n, 11n, 11n], __th_2);
+    const __th_4 = cons([5n, "e", lClrEx], __th_3);
+    const __th_5 = cons([9n, "rt_ffi_clear_last_err"], __th_4);
+    const __th_6 = cons([0n, lClrEx], __th_5);
+    const __th_7 = cons([71n, 70016n, 12n], __th_6);
+    const __th_8 = cons([71n, 70024n, 13n], __th_7);
+    const __th_9 = cons([70n, 11n, 70040n], __th_8);
+    const __th_10 = cons([12n, 11n, 1n], __th_9);
+    const __th_11 = cons([71n, 70040n, 11n], __th_10);
+    return cons([2n, 10n, 5n, outerOff], __th_11);
   })();
   const a12 = (al_equal(retTy, "void") ? a11 : (al_equal(retTy, "f64") ? cons([95n, 0n, 10n, 192n], a11) : (al_equal(retTy, "f32") ? cons([114n, 0n, 10n, 192n], a11) : cons([2n, 0n, 10n, 192n], a11))));
   const a13 = xaBeX64Win64RestoreXmms(6n, cons([1n, 4n, 10n], a12));

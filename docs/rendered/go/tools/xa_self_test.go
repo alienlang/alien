@@ -3310,15 +3310,23 @@ func xatPhase0T9cSelfcheck() any {
 	badBodyForms := xaStdParseLisp(alCat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n", "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"))
 	badTrForms := xaStdParseLisp(alCat("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n", "(impl (xa-t9c-num i64)\n", "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"))
 	badDeclForms := xaStdParseLisp(alCat("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n", "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"))
+	modSrc := alCat("(trait (xa-t9cm/ord a) (xa-t9cm/cmp ((x a) (y a)) -> i64))\n", "(struct xa-t9cm/pt (x i64))\n", "(impl (xa-t9cm/ord xa-t9cm/pt)\n", "  (def xa-t9cm/cmp ((p xa-t9cm/pt) (q xa-t9cm/pt)) -> i64\n", "    (fx- (xa-t9cm/pt-x p) (xa-t9cm/pt-x q))))\n", "(def (xa-t9cm/max (a xa-t9cm/ord)) ((x a) (y a)) -> a\n", "  (if (fx> (xa-t9cm/cmp x y) 0) x y))\n")
+	modForms := xaStdParseLisp(modSrc)
+	modTnames := xatCollectTypeNamesLoop(modForms, nil)
+	modTdecls := xatMapPutList(map[any]any{}, modTnames)
 	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
 	badAr, _bn := xatCollectAritiesLoop(badBodyForms, map[any]any{}, nil, map[any]any{})
 	badDeclAr, _dn := xatCollectAritiesLoop(badDeclForms, map[any]any{}, nil, map[any]any{})
+	modAr, modNames := xatCollectAritiesLoop(modForms, map[any]any{}, nil, modTdecls)
 	okIss := xatStaticAudit(okForms, okAr)
 	okTr := xatAuditTailRec(okForms)
 	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
 	badIss := xatStaticAudit(badBodyForms, badAr)
 	badTr := xatAuditTailRec(badTrForms)
 	badDeclIss := xatStaticAudit(badDeclForms, badDeclAr)
+	modIss := xatStaticAudit(modForms, modAr)
+	modTr := xatAuditTailRec(modForms)
+	modNs := xatAppendList(xatCheckNsLoop(modNames, nil), xatCheckTypeNsLoop(modTnames, nil))
 	if (!(okIss == nil)) {
 		return alCat("t9c positive static issues: ", stringJoin(okIss, ", "))
 	} else if (!(okTr == nil)) {
@@ -3333,6 +3341,20 @@ func xatPhase0T9cSelfcheck() any {
 		return "t9c miscounted the arity of a trait-constrained generic def"
 	} else if (member("xa-t9c-cmp", okNames) == nil) {
 		return "t9c dropped a trait method from the namespace audit"
+	} else if (!(modIss == nil)) {
+		return alCat("t9c module-scoped static issues: ", stringJoin(modIss, ", "))
+	} else if (!(modTr == nil)) {
+		return alCat("t9c module-scoped false non-tail: ", alHead(modTr))
+	} else if (!(modNs == nil)) {
+		return alCat("t9c module-scoped false ns: ", alHead(modNs))
+	} else if (member("xa-t9cm/ord", modTnames) == nil) {
+		return "t9c dropped the type name of a trait declared inside a module"
+	} else if (!(alMapGetOr(modAr, "xa-t9cm/cmp", -1) == 2)) {
+		return "t9c miscounted the declared arity of a module trait method"
+	} else if (!(alMapGetOr(modAr, "xa-t9cm/max", -1) == 2)) {
+		return "t9c miscounted the arity of a module constrained generic def"
+	} else if (member("xa-t9cm/cmp", modNames) == nil) {
+		return "t9c dropped a module trait method from the namespace audit"
 	} else if (member("xa-t9c-cmp:unbound:qq", badIss) == nil) {
 		return "t9c missed an unbound variable in an impl method body"
 	} else if (member("xa-t9c-call:arity:xa-t9c-cmp", badIss) == nil) {

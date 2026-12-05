@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R39 (MED-1): a covariant `(fn (i64) i64 !e)` argument cannot widen an invariant `(pid (fn (i64) i64 !e))`
+;; parameter from `!pure` to `!io` and launder a pure-protocol actor handle into an `!io` one.
+(def (relay !e) ((p (pid (fn (i64) i64 !e))) (f (fn (i64) i64 !e))) -> (pid (fn (i64) i64 !e)) p)
+
+;; Never reached: `!e` is pinned to `!pure` by `p`, so `!io` callback `f` is not a sub-effect of `!pure`.
+(def smuggle ((p (pid (fn (i64) i64 !pure))) (f (fn (i64) i64 !io))) -> (pid (fn (i64) i64 !io))
+  (relay p f))
+
+(def main () -> i64 0)

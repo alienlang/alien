@@ -949,7 +949,9 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             return 1
         elif al_equal(rt_name, "rt_ffi_free_buf"):
             return 2
-        elif (al_equal(rt_name, "rt_fbip_vec_set") or al_equal(rt_name, "rt_fbip_map_put")):
+        elif (al_equal(rt_name, "rt_fbip_vec_set") or
+            al_equal(rt_name, "rt_fbip_map_put") or
+            al_equal(rt_name, "rt_fbip_ffi_read_f64_vec_into")):
             return 3
         else:
             return -1
@@ -3735,6 +3737,7 @@ def xa_be_x64_emit_stack_guard(frame_bytes, st):
 
 # Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 # fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+# A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 def xa_be_x64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
     counted_p = xa_be_x64_fr_counted_p(fr)
     frameless_p = xa_be_x64_fr_frameless_p(fr)
@@ -3749,6 +3752,7 @@ def xa_be_x64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
         if (al_truthy(sb_p) and (tot_bytes > 32768))
         else True
     )
+    _gc_fchk = (xa_frame_slots_check(n_tot) if al_truthy(counted_p) else 0)
     st0 = xa_be_x64_emit_entry_aliases(aliases, xa_be_x64_emit([0, fn_lbl], st))
     st1a = (
         st0
@@ -24666,7 +24670,8 @@ def xa_be_x64_compile_jit(forms, symalist, jitvbase):
 # Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 # compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 # budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-# `__xat_` helpers and reject them.
+# `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+# user macros reach (`xa-umac-scratch-shake`).
 # !caps: !io
 def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     forms = xa_norm_vec_lits(forms0)
@@ -24685,7 +24690,8 @@ def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     expanded = xa_expand_macros_lim(mforms, (0 if al_truthy(mscratch) else 20000))
     _dchk2 = (True if al_truthy(mscratch) else xa_sbx_check_depth(expanded))
     _nstd = xa_sb_check_no_std_redef(expanded)
-    pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
+    stdforms = xa_prep_std_forms(expanded)
+    pforms = xa_append_fast(stdforms, expanded)
     cspec = xa_sandbox_caps_spec(caps)
     cf = xa_cflags_with_tc(
         [None, cspec, True],
@@ -24696,7 +24702,11 @@ def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     mod0 = xa_be_x64_cmod_set_pure_o2(mod0a, [None, None, None, cf])
     mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
-    mod1s = xa_shake_mod(mod1u, None)
+    mod1s = (
+        xa_umac_scratch_shake(mod1u, expanded, stdforms)
+        if al_truthy(mscratch)
+        else xa_shake_mod(mod1u, None)
+    )
     mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(mod1s, True))
     mod1f = xa_infer_fixparams(mod1c)
     mod1ty = xa_infer_types_mod(mod1f)
@@ -30433,6 +30443,8 @@ def xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty):
     tc_offs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064]
     l_fail = (".Ltramp_fail_" + c_sym)
     l_catch = (".Ltramp_catch_" + c_sym)
+    l_clr_in = (".Ltramp_clrin_" + c_sym)
+    l_clr_ex = (".Ltramp_clrex_" + c_sym)
     a0 = xa_be_x64_win64_save_xmms(6, [
         [12, 4, 264],
         [18, 15],
@@ -30558,12 +30570,24 @@ def xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty):
                                                                         lambda __th_9:
                                                                             (
                                                                                 lambda __th_10:
-                                                                                    xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_10)
-                                                                            )(cons([71, 360, 11], __th_9))
-                                                                    )(cons([15, 11, l_catch], __th_8))
-                                                            )(cons([71, 352, 4], __th_7))
-                                                    )(cons([71, 344, 5], __th_6))
-                                            )(cons([150, 70048, 0], __th_5))
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            (
+                                                                                                lambda __th_12:
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_14)
+                                                                                                            )(cons([71, 360, 11], __th_13))
+                                                                                                    )(cons([15, 11, l_catch], __th_12))
+                                                                                            )(cons([71, 352, 4], __th_11))
+                                                                                    )(cons([71, 344, 5], __th_10))
+                                                                            )(cons([0, l_clr_in], __th_9))
+                                                                    )(cons([9, "rt_ffi_clear_last_err"], __th_8))
+                                                            )(cons([5, "e", l_clr_in], __th_7))
+                                                    )(cons([28, 11, 11], __th_6))
+                                            )(cons([70, 11, 70048], __th_5))
                                     )(cons([150, 224, 0], __th_4))
                             )(cons([150, 200, 0], __th_3))
                     )(cons([150, 320, 3], __th_2))
@@ -30593,12 +30617,24 @@ def xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty):
                                         lambda __th_5:
                                             (
                                                 lambda __th_6:
-                                                    (lambda __th_7: cons([2, 10, 5, outer_off], __th_7))(cons([71, 70040, 11], __th_6))
-                                            )(cons([12, 11, 1], __th_5))
-                                    )(cons([70, 11, 70040], __th_4))
-                            )(cons([71, 70024, 13], __th_3))
-                    )(cons([71, 70016, 12], __th_2))
-            )(cons([150, 70048, 0], __th_1))
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (lambda __th_11: cons([2, 10, 5, outer_off], __th_11))(cons([71, 70040, 11], __th_10))
+                                                                            )(cons([12, 11, 1], __th_9))
+                                                                    )(cons([70, 11, 70040], __th_8))
+                                                            )(cons([71, 70024, 13], __th_7))
+                                                    )(cons([71, 70016, 12], __th_6))
+                                            )(cons([0, l_clr_ex], __th_5))
+                                    )(cons([9, "rt_ffi_clear_last_err"], __th_4))
+                            )(cons([5, "e", l_clr_ex], __th_3))
+                    )(cons([28, 11, 11], __th_2))
+            )(cons([70, 11, 70048], __th_1))
     )(a10)
     a12 = (a11 if al_equal(ret_ty, "void") else (cons([95, 0, 10, 192], a11) if al_equal(ret_ty, "f64") else (cons([114, 0, 10, 192], a11) if al_equal(ret_ty, "f32") else cons([2, 0, 10, 192], a11))))
     a13 = xa_be_x64_win64_restore_xmms(6, cons([1, 4, 10], a12))
