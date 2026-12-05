@@ -1008,6 +1008,8 @@
              ((and (not (null effects)) (has effects hd))
               (cons nil (cat "purity violation in " ctx ": pure code cannot call effectful function "
                              (str hd) " (" (get effects hd) ")")))
+             ((and (eq hd 'ffi-callback) (not (has bnd hd)))
+              (cons nil (cat "purity violation in " ctx ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi")))
              ((and (xal-proper-list-p (cdr expr))
                    (xal-pure-builtin-p hd)
                    (not (has bnd hd))
