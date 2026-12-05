@@ -74,12 +74,6 @@
 (def- info-int ((info str) (key str)) -> i64
   (parse-info-field-loop (s/split-ws info) (cat key "=")))
 
-;; Computes mean of a list of f64 values as a scalar checksum for parity checking.
-(def- mean-list-loop ((xs (list any)) (sum f64) (cnt i64)) -> f64
-  (if (null xs)
-    (if (fx> cnt 0) (f64/ sum (f64 cnt)) 0.0)
-    (mean-list-loop (cdr xs) (f64+ sum (f64 (car xs))) (fx+ cnt 1))))
-
 ;; Computes absolute f64 difference.
 (def- abs-f64 ((x f64)) -> f64
   (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -294,6 +288,22 @@
            (_ (free-tensors! sess outs)))
       (run-k-steps! sess cg rt-ins (fx- k 1)))))
 
+;; Formats a flat list of numeric values as space-separated strings for elementwise parity checks.
+(def- join-vals-loop ((xs (list any)) (acc (list str))) -> str
+  (if (null xs)
+    (string-join (reverse acc) " ")
+    (join-vals-loop (cdr xs) (cons (str (f64 (car xs))) acc))))
+
+;; Computes elementwise max-abs difference between two numeric token lists.
+(def- max-abs-toks-loop ((as (list str)) (bs (list str)) (best f64)) -> f64
+  (cond
+    ((and (null as) (null bs)) best)
+    ((or (null as) (null bs)) (error "PARITY MISMATCH: output length mismatch"))
+    (t
+     (let* ((d (abs-f64 (f64- (parse-f64-tok (car as)) (parse-f64-tok (car bs)))))
+            (nb (if (f64> d best) d best)))
+       (max-abs-toks-loop (cdr as) (cdr bs) nb)))))
+
 ;; Persistent worker loop reading PREP / STEP / CLEANUP / QUIT commands from stdin.
 (def- worker-loop! ((sess rt/RtSession) (cur any)) -> i64 (!io !fs !fs-ro !net !try)
   (let ((raw (read-line)))
@@ -325,15 +335,15 @@
                       (_ (run-k-steps! sess cg rt-ins 2))
                       (outs3 (assert-ok "prep-out" (frt/ml-exec-compiled! sess cg rt-ins nil)))
                       (chk-vals (assert-ok "prep-dl" (xrt/ml-to-host-list! sess (car outs3))))
-                      (chk (mean-list-loop chk-vals 0.0 0))
                       (_ (free-tensors! sess outs3))
                       (info (assert-ok "prep-info" (frt/ml-plan-info sess cg)))
                       (ops (info-int info "ops"))
                       (allocs-raw (info-int info "arena_last_host_allocs"))
-                      (allocs (if (fx>= allocs-raw 0) allocs-raw ops))
+                      (allocs-s (if (fx>= allocs-raw 0) (str allocs-raw) (cat "~" (str ops))))
                       (abytes-raw (info-int info "arena_bytes"))
                       (abytes (if (fx>= abytes-raw 0) abytes-raw 0)))
-                 (print (cat "PREPPED " (str ops) " " (str allocs) " " (str abytes) " " (str chk)))
+                 (print (cat "PREPPED " (str ops) " " allocs-s " " (str abytes) " " (str (length chk-vals))))
+                 (print (cat "VALS " (join-vals-loop chk-vals nil)))
                  (worker-loop! sess wl)))
               ((equal cmd "STEP")
                (let* ((iters (req-int "step-iters" (at toks 1)))
@@ -407,17 +417,19 @@
   (let* ((iters (cond ((fx<= b 20) 15) ((fx<= b 256) 5) (t 2)))
          (pcmd (cat "PREP " model " " mode " " (str b)))
          (pw3 (s/split-ws (worker-rpc! ph-w3 pcmd)))
+         (vw3-line (proc-read-line ph-w3))
          (pbase (s/split-ws (worker-rpc! ph-base pcmd)))
+         (vbase-line (proc-read-line ph-base))
          (ppt (s/split-ws (worker-rpc! ph-pt pcmd)))
          (ops-w3 (at pw3 1))
          (alloc-w3 (at pw3 2))
-         (chk-w3 (parse-f64-tok (at pw3 4)))
          (ops-base (at pbase 1))
          (alloc-base (at pbase 2))
-         (chk-base (parse-f64-tok (at pbase 4)))
-         (diff (abs-f64 (f64- chk-w3 chk-base)))
+         (vw3-toks (cdr (s/split-ws (if (null vw3-line) "" (s/trim vw3-line)))))
+         (vbase-toks (cdr (s/split-ws (if (null vbase-line) "" (s/trim vbase-line)))))
+         (diff (max-abs-toks-loop vw3-toks vbase-toks 0.0))
          (_ (if (f64> diff 1e-4)
-              (error (cat "PARITY MISMATCH " model "/" mode "/B=" (str b) ": diff=" (str diff)))
+              (error (cat "PARITY MISMATCH " model "/" mode "/B=" (str b) ": max_abs=" (str diff)))
               t))
          (res (interleaved-rounds-loop! 0 9 iters ph-w3 ph-base ph-pt nil nil nil nil))
          (w3-s (s/sort-ints (at res 0)))
@@ -471,7 +483,7 @@
          (_r3 (proc-read-line ph-pt))
          (batches '(1 20 256 2048)))
     (print (cat "# CPU RecSys PLAN_RUN Interleaved A/B Benchmark (threads=" nthreads ", 9 interleaved rounds after warmup)"))
-    (print "| Model | Mode | B | Base ms (p10/p90) | W3 ms (p10/p90) | Speedup | PT Eager ms | PT Compile ms | Ops (Base->W3) | Allocs/step (Base->W3) | Parity |")
+    (print "| Model | Mode | B | Base ms (p10/p90) | W3 ms (p10/p90) | Speedup | PT Eager ms | PT Compile ms | Ops (Base->W3) | Allocs/step (~ops Base->W3) | MaxAbs Parity |")
     (print "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     (bench-batches-loop! ph-w3 ph-base ph-pt "dlrm" "infer" batches)
     (bench-batches-loop! ph-w3 ph-base ph-pt "dlrm" "train" batches)

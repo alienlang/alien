@@ -1698,6 +1698,233 @@
           rc
           (cuda-lower-concat-loop! sess dt (cdr in-nodes) (cdr refs) ax (fx+ cum-ax ax-len) inner out-ref out-strides (cdr rc))))))
 
+  ;; CR1-W3 begin
+  ;; Emits a 1D/2D f32 sum reduction on CUDA for (outer, alen, inner) -> (outer * inner).
+  (def- cuda-emit-reduce-sum-f32! ((sess rt/RtSession)
+                                   (in-ref str)
+                                   (outer i64)
+                                   (alen i64)
+                                   (inner i64)
+                                   (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((out-n (fx* outer inner))
+           (rk (cuda-ensure-kernel! sess st "reduce:sum:f32" 'reduce-axis 'sum 'f32)))
+      (if (eq (car rk) 'err)
+        rk
+        (let* ((kid (car (cdr rk)))
+               (st1 (cdr (cdr rk)))
+               (ra (cuda-alloc-zero 'f32 out-n st1)))
+          (if (eq (car ra) 'err)
+            ra
+            (let* ((out-ref (car (cdr ra)))
+                   (st2 (cdr (cdr ra))))
+              (if (or (fx<= out-n 0) (fx<= inner 0))
+                (cons 'ok (cons out-ref st2))
+                (let* ((bx (cops/cuda-op-block-1d))
+                       (gd (cops/cuda-op-grid-1d out-n bx))
+                       (bd (list bx 1 1))
+                       (args (list (cat "r:f32:" in-ref)
+                                   (cat "w:f32:" out-ref)
+                                   (cat "s:i64:" (str outer))
+                                   (cat "s:i64:" (str alen))
+                                   (cat "s:i64:" (str inner))))
+                       (em (emit-op st2 (fmt-cuda-launch kid gd bd args))))
+                  (cons 'ok (cons out-ref (cdr em)))))))))))
+
+  ;; Computes (list xhat rstd-b d-m st) for f32 LayerNorm on CUDA over shape (m, d).
+  (def- cuda-emit-layernorm-stats! ((sess rt/RtSession)
+                                    (x-ref str)
+                                    (m i64)
+                                    (d i64)
+                                    (eps f64)
+                                    (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((md (fx* m d))
+           (rf-d (format-wire-scalar 'f32 (f64 d)))
+           (rf-eps (format-wire-scalar 'f32 eps)))
+      (cond
+        ((eq (car rf-d) 'err) (cons 'err (cons (cdr rf-d) st)))
+        ((eq (car rf-eps) 'err) (cons 'err (cons (cdr rf-eps) st)))
+        (t
+         (let ((r1 (cuda-emit-reduce-sum-f32! sess x-ref m d 1 st)))
+           (if (eq (car r1) 'err)
+             r1
+             (let* ((sum-x (car (cdr r1)))
+                    (e-d (emit-op (cdr (cdr r1)) (cat "FILL f32 " (str m) " " (cdr rf-d))))
+                    (d-m (car e-d))
+                    (r2 (cuda-emit-binary! sess 'div 'f32 'f32 sum-x d-m m (cdr e-d))))
+               (if (eq (car r2) 'err)
+                 r2
+                 (let* ((mu (car (cdr r2)))
+                        (r3 (cuda-emit-copy-strided! sess 'f32 mu 0 (list m d) (list 1 0) md 0 (list d 1) (cdr (cdr r2)))))
+                   (if (eq (car r3) 'err)
+                     r3
+                     (let* ((mu-b (car (cdr r3)))
+                            (r4 (cuda-emit-binary! sess 'sub 'f32 'f32 x-ref mu-b md (cdr (cdr r3)))))
+                       (if (eq (car r4) 'err)
+                         r4
+                         (let* ((xc (car (cdr r4)))
+                                (r5 (cuda-emit-binary! sess 'mul 'f32 'f32 xc xc md (cdr (cdr r4)))))
+                           (if (eq (car r5) 'err)
+                             r5
+                             (let* ((xc2 (car (cdr r5)))
+                                    (r6 (cuda-emit-reduce-sum-f32! sess xc2 m d 1 (cdr (cdr r5)))))
+                               (if (eq (car r6) 'err)
+                                 r6
+                                 (let* ((sum-sq (car (cdr r6)))
+                                        (r7 (cuda-emit-binary! sess 'div 'f32 'f32 sum-sq d-m m (cdr (cdr r6)))))
+                                   (if (eq (car r7) 'err)
+                                     r7
+                                     (let* ((var (car (cdr r7)))
+                                            (e-eps (emit-op (cdr (cdr r7)) (cat "FILL f32 " (str m) " " (cdr rf-eps))))
+                                            (eps-m (car e-eps))
+                                            (r8 (cuda-emit-binary! sess 'add 'f32 'f32 var eps-m m (cdr e-eps))))
+                                       (if (eq (car r8) 'err)
+                                         r8
+                                         (let* ((ve (car (cdr r8)))
+                                                (r9 (cuda-emit-unary! sess 'rsqrt 'f32 ve m (cdr (cdr r8)))))
+                                           (if (eq (car r9) 'err)
+                                             r9
+                                             (let* ((rstd (car (cdr r9)))
+                                                    (r10 (cuda-emit-copy-strided! sess 'f32 rstd 0 (list m d) (list 1 0) md 0 (list d 1) (cdr (cdr r9)))))
+                                               (if (eq (car r10) 'err)
+                                                 r10
+                                                 (let* ((rstd-b (car (cdr r10)))
+                                                        (r11 (cuda-emit-binary! sess 'mul 'f32 'f32 xc rstd-b md (cdr (cdr r10)))))
+                                                   (if (eq (car r11) 'err)
+                                                     r11
+                                                     (cons 'ok (list (car (cdr r11)) rstd-b d-m (cdr (cdr r11))))))))))))))))))))))))))))))
+
+  ;; Lowers 'layer-norm on CUDA into pure VRAM ops matching f32 LayerNorm semantics.
+  (def- cuda-emit-layernorm-fwd! ((sess rt/RtSession)
+                                  (x-ref str)
+                                  (w-ref str)
+                                  (b-ref (? str))
+                                  (m i64)
+                                  (d i64)
+                                  (eps f64)
+                                  (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let ((md (fx* m d)))
+      (if (fx<= md 0)
+        (cuda-alloc-zero 'f32 0 st)
+        (let ((rs (cuda-emit-layernorm-stats! sess x-ref m d eps st)))
+          (if (eq (car rs) 'err)
+            rs
+            (let* ((vals (cdr rs))
+                   (xhat (at vals 0))
+                   (st1 (at vals 3))
+                   (rw (cuda-emit-copy-strided! sess 'f32 w-ref 0 (list m d) (list 0 1) md 0 (list d 1) st1)))
+              (if (eq (car rw) 'err)
+                rw
+                (let* ((w-b (car (cdr rw)))
+                       (ry0 (cuda-emit-binary! sess 'mul 'f32 'f32 xhat w-b md (cdr (cdr rw)))))
+                  (if (or (eq (car ry0) 'err) (null b-ref))
+                    ry0
+                    (let* ((y0 (car (cdr ry0)))
+                           (rb (cuda-emit-copy-strided! sess 'f32 b-ref 0 (list m d) (list 0 1) md 0 (list d 1) (cdr (cdr ry0)))))
+                      (if (eq (car rb) 'err)
+                        rb
+                        (cuda-emit-binary! sess 'add 'f32 'f32 y0 (car (cdr rb)) md (cdr (cdr rb))))))))))))))
+
+  ;; Lowers 'layer-norm-bwd on CUDA into pure VRAM ops returning packed [dx|dw|optional db].
+  (def- cuda-emit-layernorm-bwd! ((sess rt/RtSession)
+                                  (dy-ref str)
+                                  (x-ref str)
+                                  (w-ref str)
+                                  (m i64)
+                                  (d i64)
+                                  (eps f64)
+                                  (has-b bool)
+                                  (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((md (fx* m d))
+           (total (fx+ md (if has-b (fx* 2 d) d))))
+      (if (fx<= md 0)
+        (cuda-alloc-zero 'f32 total st)
+        (let ((rs (cuda-emit-layernorm-stats! sess x-ref m d eps st)))
+          (if (eq (car rs) 'err)
+            rs
+            (let* ((vals (cdr rs))
+                   (xhat (at vals 0))
+                   (rstd-b (at vals 1))
+                   (d-m (at vals 2))
+                   (st1 (at vals 3))
+                   (rw (cuda-emit-copy-strided! sess 'f32 w-ref 0 (list m d) (list 0 1) md 0 (list d 1) st1)))
+              (if (eq (car rw) 'err)
+                rw
+                (let* ((w-b (car (cdr rw)))
+                       (rg (cuda-emit-binary! sess 'mul 'f32 'f32 dy-ref w-b md (cdr (cdr rw)))))
+                  (if (eq (car rg) 'err)
+                    rg
+                    (let* ((g (car (cdr rg)))
+                           (rs1 (cuda-emit-reduce-sum-f32! sess g m d 1 (cdr (cdr rg)))))
+                      (if (eq (car rs1) 'err)
+                        rs1
+                        (let* ((s1 (car (cdr rs1)))
+                               (rgx (cuda-emit-binary! sess 'mul 'f32 'f32 g xhat md (cdr (cdr rs1)))))
+                          (if (eq (car rgx) 'err)
+                            rgx
+                            (let* ((gx (car (cdr rgx)))
+                                   (rs2 (cuda-emit-reduce-sum-f32! sess gx m d 1 (cdr (cdr rgx)))))
+                              (if (eq (car rs2) 'err)
+                                rs2
+                                (let* ((s2 (car (cdr rs2)))
+                                       (rc1 (cuda-emit-binary! sess 'div 'f32 'f32 s1 d-m m (cdr (cdr rs2)))))
+                                  (if (eq (car rc1) 'err)
+                                    rc1
+                                    (let* ((c1 (car (cdr rc1)))
+                                           (rc2 (cuda-emit-binary! sess 'div 'f32 'f32 s2 d-m m (cdr (cdr rc1)))))
+                                      (if (eq (car rc2) 'err)
+                                        rc2
+                                        (let* ((c2 (car (cdr rc2)))
+                                               (rc1b (cuda-emit-copy-strided! sess 'f32 c1 0 (list m d) (list 1 0) md 0 (list d 1) (cdr (cdr rc2)))))
+                                          (if (eq (car rc1b) 'err)
+                                            rc1b
+                                            (let* ((c1-b (car (cdr rc1b)))
+                                                   (rc2b (cuda-emit-copy-strided! sess 'f32 c2 0 (list m d) (list 1 0) md 0 (list d 1) (cdr (cdr rc1b)))))
+                                              (if (eq (car rc2b) 'err)
+                                                rc2b
+                                                (let* ((c2-b (car (cdr rc2b)))
+                                                       (rsub1 (cuda-emit-binary! sess 'sub 'f32 'f32 g c1-b md (cdr (cdr rc2b)))))
+                                                  (if (eq (car rsub1) 'err)
+                                                    rsub1
+                                                    (let* ((t1 (car (cdr rsub1)))
+                                                           (rm2 (cuda-emit-binary! sess 'mul 'f32 'f32 xhat c2-b md (cdr (cdr rsub1)))))
+                                                      (if (eq (car rm2) 'err)
+                                                        rm2
+                                                        (let* ((t2 (car (cdr rm2)))
+                                                               (rsub2 (cuda-emit-binary! sess 'sub 'f32 'f32 t1 t2 md (cdr (cdr rm2)))))
+                                                          (if (eq (car rsub2) 'err)
+                                                            rsub2
+                                                            (let* ((t3 (car (cdr rsub2)))
+                                                                   (rdx (cuda-emit-binary! sess 'mul 'f32 'f32 rstd-b t3 md (cdr (cdr rsub2)))))
+                                                              (if (eq (car rdx) 'err)
+                                                                rdx
+                                                                (let* ((dx-ref (car (cdr rdx)))
+                                                                       (rdyx (cuda-emit-binary! sess 'mul 'f32 'f32 dy-ref xhat md (cdr (cdr rdx)))))
+                                                                  (if (eq (car rdyx) 'err)
+                                                                    rdyx
+                                                                    (let* ((dyx (car (cdr rdyx)))
+                                                                           (rdw (cuda-emit-reduce-sum-f32! sess dyx 1 m d (cdr (cdr rdyx)))))
+                                                                      (if (eq (car rdw) 'err)
+                                                                        rdw
+                                                                        (let* ((dw-ref (car (cdr rdw)))
+                                                                               (ra (cuda-alloc-zero 'f32 total (cdr (cdr rdw)))))
+                                                                          (if (eq (car ra) 'err)
+                                                                            ra
+                                                                            (let* ((out-ref (car (cdr ra)))
+                                                                                   (rcp1 (cuda-copy-strided-into! sess 'f32 dx-ref out-ref 0 (list md) (list 1) 0 (list 1) (cdr (cdr ra)))))
+                                                                              (if (eq (car rcp1) 'err)
+                                                                                rcp1
+                                                                                (let ((rcp2 (cuda-copy-strided-into! sess 'f32 dw-ref out-ref 0 (list d) (list 1) md (list 1) (cdr rcp1))))
+                                                                                  (if (or (eq (car rcp2) 'err) (not has-b))
+                                                                                    (if (eq (car rcp2) 'err) rcp2 (cons 'ok (cons out-ref (cdr rcp2))))
+                                                                                    (let ((rdb (cuda-emit-reduce-sum-f32! sess dy-ref 1 m d (cdr rcp2))))
+                                                                                      (if (eq (car rdb) 'err)
+                                                                                        rdb
+                                                                                        (let ((rcp3 (cuda-copy-strided-into! sess 'f32 (car (cdr rdb)) out-ref 0 (list d) (list 1) (fx+ md d) (list 1) (cdr (cdr rdb)))))
+                                                                                          (if (eq (car rcp3) 'err)
+                                                                                            rcp3
+                                                                                            (cons 'ok (cons out-ref (cdr rcp3))))))))))))))))))))))))))))))))))))))))))))))))
+  ;; CR1-W3 end
+
   ;; Lowers a single unfused 'rt-op MlNode on --backend cuda into 100% VRAM batch ops.
   (def- lower-rt-op-node-cuda! ((sess rt/RtSession)
                                 (nd gr/MlNode)
@@ -1995,6 +2222,23 @@
                                                 (e6 (emit-op (cdr e5) (cat "FILL " dt-s " " (str n2) " " (cdr rf-zero))))
                                                 (r-zero (car e6)))
                                            (cuda-emit-where! sess dt r-cond r-ninf r-zero n2 (cdr e6)))))))))))))))
+                   ;; CR1-W3 begin
+                   ((eq op 'layer-norm)
+                    (let* ((x (car ins))
+                           (w (car (cdr ins)))
+                           (d (sh/shape-numel (gr/mlnode-shape w)))
+                           (m (if (fx> d 0) (fx/ (sh/shape-numel (gr/mlnode-shape x)) d) 0))
+                           (b-ref (if (pairp (cdr (cdr in-refs))) (car (cdr (cdr in-refs))) nil)))
+                      (cuda-emit-layernorm-fwd! sess (car in-refs) (car (cdr in-refs)) b-ref m d (car attrs) st)))
+                   ((eq op 'layer-norm-bwd)
+                    (let* ((x (car (cdr ins)))
+                           (w (car (cdr (cdr ins))))
+                           (d (sh/shape-numel (gr/mlnode-shape w)))
+                           (m (if (fx> d 0) (fx/ (sh/shape-numel (gr/mlnode-shape x)) d) 0))
+                           (has-b (fx> (car (cdr attrs)) 0)))
+                      (cuda-emit-layernorm-bwd! sess (car in-refs) (car (cdr in-refs)) (car (cdr (cdr in-refs)))
+                                                m d (car attrs) has-b st)))
+                   ;; CR1-W3 end
                    (t (cons 'err (cons (cat "ml-exec-compiled!: unsupported rt-op: " (str op)) st))))))
           (if (eq (car res) 'err)
             res
@@ -2476,6 +2720,19 @@
                     (em (emit-op st line)))
                (cons 'ok (bind-node (cdr em) nidx (car em)))))))
         (t (cons 'err (cons (cat "ml-compile-fast: unknown cpu fuse spec: " (str kind)) st))))))
+
+  ;; Dispatches one CPU 'rt-op step through skip-set, fused lowering, or standard lowering.
+  (def- lower-cpu-rt-op-step ((nd gr/MlNode) (step-kids any) (node-map any) (st ExecState)) -> (pair sym any)
+    (let* ((nidx (gr/mlnode-idx nd))
+           (cpu-skips (map-get-or step-kids "__cpu:skip-set" nil))
+           (cpu-fmap (map-get-or step-kids "__cpu:fuse-map" nil)))
+      (cond
+        ((and (not (null cpu-skips)) (has cpu-skips nidx))
+         (cons 'ok st))
+        ((and (not (null cpu-fmap)) (has cpu-fmap nidx))
+         (lower-cpu-fused-node nidx (get cpu-fmap nidx) st))
+        (t
+         (lower-rt-op-node nd node-map st)))))
   ;; CR1-W3 end
 
   ;; Lowers all steps of a FusedPlan into ExecState.
@@ -2497,30 +2754,14 @@
                r
                (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))
           ((eq kind 'rt-op)
-           (if (execstate-is-cuda st)
-             (let ((r (lower-rt-op-node-cuda! sess (fu/fusedstep-rt-node step) node-map st)))
-               (if (eq (car r) 'err)
-                 r
-                 (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r))))
-             ;; CR1-W3 begin
-             (let* ((nd (fu/fusedstep-rt-node step))
-                    (nidx (gr/mlnode-idx nd))
-                    (cpu-skips (map-get-or step-kids "__cpu:skip-set" nil))
-                    (cpu-fmap (map-get-or step-kids "__cpu:fuse-map" nil)))
-               (cond
-                 ((and (not (null cpu-skips)) (has cpu-skips nidx))
-                  (lower-steps-loop! sess (cdr steps) step-kids node-map st))
-                 ((and (not (null cpu-fmap)) (has cpu-fmap nidx))
-                  (let ((r (lower-cpu-fused-node nidx (get cpu-fmap nidx) st)))
-                    (if (eq (car r) 'err)
-                      r
-                      (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))
-                 (t
-                  (let ((r (lower-rt-op-node nd node-map st)))
-                    (if (eq (car r) 'err)
-                      r
-                      (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))))))
-             ;; CR1-W3 end
+           (let ((r (if (execstate-is-cuda st)
+                      (lower-rt-op-node-cuda! sess (fu/fusedstep-rt-node step) node-map st)
+                      ;; CR1-W3 begin
+                      (lower-cpu-rt-op-step (fu/fusedstep-rt-node step) step-kids node-map st))))
+                      ;; CR1-W3 end
+             (if (eq (car r) 'err)
+               r
+               (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))
           (t
            (cons 'err (cons (cat "ml-exec-compiled!: unknown FusedStep kind: " (str kind)) st)))))))
 
