@@ -636,13 +636,16 @@
       ((fx= (i64-vec-ref labels (fx+ ro j)) v) t)
       (t (row-contains labels ro (fx+ j 1) k v))))
 
-  ;; Counts how many of gt[go..go+k) (ignoring -1) appear in labels[lo..lo+k).
+  ;; Counts the distinct ids of gt[go..go+k) (ignoring -1) that appear in labels[lo..lo+k); a truth
+  ;; id repeated (duplicate external ids) counts once, as in a set intersection.
   (def- overlap-loop ((labels i64-vec) (lo i64) (gt i64-vec) (go i64) (j i64) (k i64) (acc i64)) -> i64
     (if (fx>= j k)
       acc
       (let ((g (i64-vec-ref gt (fx+ go j))))
         (overlap-loop labels lo gt go (fx+ j 1) k
-                      (if (and (fx>= g 0) (row-contains labels lo 0 k g)) (fx+ acc 1) acc)))))
+                      (if (and (fx>= g 0) (not (row-contains gt go 0 j g)) (row-contains labels lo 0 k g))
+                        (fx+ acc 1)
+                        acc)))))
 
   ;; Sums per-query overlap counts.
   (def- recall-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (k i64) (qi i64) (nq i64) (acc i64)) -> i64
@@ -658,14 +661,17 @@
       0.0
       (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64 (fx* nq k)))))
 
-  ;; Counts queries whose true nearest neighbor appears in the first k results.
+  ;; Counts queries whose true nearest neighbor appears in the first k results. A -1 (padding)
+  ;; truth means the query has no neighbor, so it never matches the -1 padding of a short result row.
   (def- hit-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (k i64) (qi i64) (nq i64) (acc i64)) -> i64
     (if (fx>= qi nq)
       acc
-      (hit-loop labels lk gt gk k (fx+ qi 1) nq
-                (if (row-contains labels (fx* qi lk) 0 k (i64-vec-ref gt (fx* qi gk))) (fx+ acc 1) acc))))
+      (let ((g (i64-vec-ref gt (fx* qi gk))))
+        (hit-loop labels lk gt gk k (fx+ qi 1) nq
+                  (if (and (fx>= g 0) (row-contains labels (fx* qi lk) 0 k g)) (fx+ acc 1) acc)))))
 
-  ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results.
+  ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results
+  ;; (a query whose truth is the -1 padding counts as a miss, as recall ignores -1 truths).
   (def ann-hit-rate-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
     (if (fx<= nq 0) 0.0 (f64/ (f64 (hit-loop labels lk gt gk k 0 nq 0)) (f64 nq))))
 
@@ -676,11 +682,12 @@
       ((fx= (i64-vec-ref labels (fx+ ro j)) v) j)
       (t (rank-of labels ro (fx+ j 1) k v))))
 
-  ;; Sums reciprocal ranks of each query's true nearest neighbor.
+  ;; Sums reciprocal ranks of each query's true nearest neighbor; a -1 (padding) truth scores 0.
   (def- mrr-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (qi i64) (nq i64) (acc f64)) -> f64
     (if (fx>= qi nq)
       acc
-      (let ((r (rank-of labels (fx* qi lk) 0 lk (i64-vec-ref gt (fx* qi gk)))))
+      (let* ((g (i64-vec-ref gt (fx* qi gk)))
+             (r (if (fx< g 0) -1 (rank-of labels (fx* qi lk) 0 lk g))))
         (mrr-loop labels lk gt gk (fx+ qi 1) nq (if (fx< r 0) acc (f64+ acc (f64/ 1.0 (f64 (fx+ r 1)))))))))
 
   ;; Mean reciprocal rank of each query's exact nearest neighbor within its full result row.
