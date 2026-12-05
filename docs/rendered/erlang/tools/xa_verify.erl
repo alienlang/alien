@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 981 fns, 0 structs | 35 effectful]
+% [Alien pure view (erlang) | 1006 fns, 0 structs | 35 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xan_write_stdout/1, xan_write_stderr/1, xan_err/1, xan_rev_append/2, xan_append_fast/2, xan_list_all_p/2, xan_list_any_p/2, xan_list_map_rev/3, xan_list_map/2, xan_proper_list_len_loop/2, xan_proper_list_len/1, xan_proper_list_p/1, xan_all_symbols_p/1, xan_law_form_valid_p/1, xan_abs/1, xan_gcd_loop/2, xan_gcd/2, xan_ceil_div/2, xan_regular_file_p/1, xan_format_ms/1, xan_str_starts_with_p/2, xan_str_contains_p/2, xan_join/2, xan_json_esc_loop/4, xan_json_str/1, xan_vec_to_list_loop/3, xan_vec_to_list/1, xan_fx_min/0, xan_fx_max/0, xan_i64_raw_min/0, xan_i64_raw_max/0, xan_vlen_max/0, xan_i32_min/0, xan_i32_max/0, xan_i64vec_cap/0, xan_i32vec_cap/0, xan_f32vec_cap/0, xan_u8vec_cap/0, xan_tylen_max/0, xan_has_f64_p/1, xan_parse_lisp/1, xan_bang_base_p/1, xan_packed_vec_base_p/1, xan_tylen_lit_p/1, xan_tylen_len_op/1, xan_unbang_type_str/1, xan_builtin_type_name_p/1, xan_known_prim_type_p/1, xan_arrow_sym_p/1, xan_sym_bang_p/1, xan_cap_name_valid_p/1, xan_eff_var_p/1, xan_cap_form_p/1, xan_parse_one_cap/2, xan_parse_cap_list_loop/4, xan_parse_fn_cap_spec/2, xan_valid_fn_eff_list_p/2, xan_valid_fn_eff_p/2, xan_str_lt_loop/5, xan_insert_str_sorted/2, xan_norm_fn_eff_list/2, xan_norm_fn_eff/1, xan_when_kw_p/1, xan_split_match_clause/1, xan_special_head_p/1, xan_def_head_p/1, xan_pure_special_p/1, xan_impure_op_p/1, xan_pure_builtin_p/1, xan_reserved_op_p/1, xan_mod_seg_start_p/1, xan_mod_seg_char_p/1, xan_mod_valid_name_loop/5, xan_mod_valid_name_p/1, xan_last_slash_loop/3, xan_has_slash_p/1, xan_mod_qual_sym/2, xan_mod_has_forms_p/1, xan_parse_type_header/1, xan_parse_def_header/1, xan_validate_tparams_loop/3, xan_validate_tparams/2, xan_tparam_epflags_loop/3, xan_tparam_epflags/1, xan_tmap_entry/1, xan_tmap_arity/2, xan_tmap_epflags/2, xan_split_def_params_loop/6, xan_split_def_params/2, xan_rest_kw_p/1, xan_rest_type_valid_p/1, xan_parse_bind_specs_loop/6, xan_parse_bind_specs/2, xan_parse_lambda_rest/6, xan_parse_lambda_params_loop/6, xan_split_lambda/2, xan_extract_binder_names/2, xan_mod_add_struct_names/3, xan_mod_add_data_var_fields/3, xan_mod_add_data_vars/4, xan_mod_collect_exps/4, xan_mod_scan_body/8, xan_mod_verify_exports/4, xan_mod_parse_import_opts/4, xan_mod_list_to_str_set/2, xan_mod_check_only_exported/3, xan_mod_is_nullary_orig_p/2, xan_mod_add_unqual_exps/8, xan_mod_build_impenv/8, xan_mod_cycle_dfs/4, xan_mod_cycle_imps/5, xan_mod_rewrite_sym/7, xan_mod_rw_type/6, xan_mod_rw_type_list/7, xan_mod_rw_expr_list/9, xan_let_lhs_parts/1, xan_mod_rw_let_binds/11, xan_mod_rw_typed_specs/7, xan_mod_rw_pat/7, xan_find_last_dunder_loop/4, xan_mod_is_nullary_qual_p/2, xan_mod_rw_pat_list/8, xan_mod_rw_match_clauses/9, xan_mod_rw_cond_clauses/9, xan_mod_rw_case_clauses/9, xan_mod_rw_expr/8, xan_mod_bind_syms/2, xan_mod_rw_params/9, xan_mod_rw_struct_fields/7, xan_mod_rw_data_vars/7, xan_mod_is_type_head_p/5, xan_mod_is_type_qual_p/2, xan_ret_mentions_result_loop/5, xan_ret_mentions_result_p/5, xan_mod_or_members_type_p/6, xan_mod_or_type_p/6, xan_mod_rw_ret_spec/8, xan_mod_rw_clauses_and_body/9, xan_mod_rw_form/6, xan_mod_rw_form_list/7, xan_mod_collect_all/5, xan_mod_check_cycles/3, xan_mod_flatten_mods/3, xan_mod_collect_top_typs/2, xan_mod_collect_top_defs/2, xan_flatten_modules/1, xan_thread_bad_head_p/1, xan_has_thread_loop/1, xan_thread_used_loop/2, xan_thread_fresh/2, xan_thread_apply_step/2, xan_thread_build_letstar/5, xan_thread_pat_bind_list/2, xan_thread_pat_bind/2, xan_thread_expand_list/5, xan_thread_expand_bnds/7, xan_thread_expand_cond/5, xan_thread_expand_case/5, xan_thread_expand_match/5, xan_thread_expand_expr/4, xan_thread_expand_params/5, xan_thread_expand_rest/4, xan_thread_expand_top_loop/4, xan_expand_thread_forms/1, xan_valid_bang_type_p/1, xan_type_is_unique_p/1, xan_collapse_opt_type/1, xan_canon_prim_sym/1, xan_canon_prim_type_list/2, xan_canon_prim_type_expr/1, xan_type_member_p/2, xan_flatten_or_types/3, xan_normalize_or_type/1, xan_or_type_args_p/6, xan_type_list_mentions_future_p/4, xan_fields_mention_future_p/4, xan_variants_mention_future_p/4, xan_type_mentions_future_p/4, xan_type_expr_list_p/7, xan_type_expr_p_in/7, xan_type_args_p/6, xan_type_expr_p/5, xan_type_expr_expanded_p/5, xan_type_kind_list_in/6, xan_flatten_union_kinds/3, xan_make_union_kind/1, xan_or_member_kinds_in/5, xan_type_kind_in/5, xan_type_kind_args_in/6, xan_packed_vec_kind/1, xan_norm_fn_eff_tok/3, xan_norm_fn_eff_bound_list/3, xan_norm_fn_eff_bound/2, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_opt_kind_p/1, xan_pid_kind_p/1, xan_union_kind_p/1, xan_kind_list_has_bool_p/1, xan_kind_list_has_int_p/1, xan_kind_opt_or_union_has_int_p/1, xan_tuple_kind_p/1, xan_values_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_list_compat_p/2, xan_kind_all_compat_p/2, xan_kind_any_compat_p/2, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_bool_or_opt_bool_p/1, xan_unwrap_single_val/1, xan_multi_values_kind_p/1, xan_kind_guard_list_compat_p/3, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_eff_list/3, xan_subst_eff/2, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_tylen_indexed_p/1, xan_tylen_free_loop/1, xan_tylen_unmodelled_p/1, xan_tylen_unmodelled_loop/1, xan_tylen_modelled_ok_p/1, xan_tylen_pos_ok_p/2, xan_resolve_type_expr_in/7, xan_resolve_type_expr/6, xan_resolve_param_type_expr/6, xan_resolve_ret_type_expr_in/7, xan_resolve_ret_type_expr/6, xan_resolve_def_ret_type_expr/6, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_rest_param/11, xan_parse_params/11, xan_norm_let_binds/7, xan_norm_let_list/7, xan_norm_let_cond/7, xan_norm_let_case/7, xan_norm_let_match/7, xan_norm_let_expr/6, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/4, xan_tylen_fact/2, xan_tylen_param_facts/3, xan_tylen_ret_ens/1, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_dist_pat_or/2, xan_dist_pat_or_alts/3, xan_dist_pat_args/2, xan_cart_cons_pats/4, xan_cons_each_tail/4, xan_wrap_ctor_arg_lists/3, xan_push_or_items/4, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_spec_rows_ctor/5, xan_filter_irref_col0/3, xan_all_variants_rows_cov_p/5, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_typed_specs/4, xan_audit_rest_spec/4, xan_audit_eff_let_binds/5, xan_audit_eff_match/4, xan_audit_eff_case/4, xan_audit_eff_cond/4, xan_audit_eff_expr_list/4, xan_audit_eff_expr/4, xan_audit_let_binds/11, xan_audit_expr_list/9, xan_audit_cond_clauses/9, xan_audit_case_clauses/9, xan_audit_match_clauses/9, xan_audit_expr/9, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3, xan_lin_const/1, xan_lin_var/1, xan_lin_var_c/2, xan_lin_scale_coeffs/3, xan_lin_scale/2, xan_lin_merge_coeffs/3, xan_lin_add/2, xan_lin_neg_coeffs/2, xan_lin_neg/1, xan_lin_sub/2, xan_lin_is_contra_p/1, xan_lin_is_taut_p/1, xan_lin_coeff/2, xan_lin_coeffs_gcd/2, xan_lin_all_div_p/2, xan_lin_div_coeffs/3, xan_lin_cg_div/2, xan_term_kind/2, xan_term_is_int_p/2, xan_lin_valid_coeffs_p/3, xan_lin_valid_p/2, xan_mono_cmp/2, xan_mono_mul/3, xan_poly_const/1, xan_poly_var/1, xan_poly_add/3, xan_poly_scale/3, xan_poly_neg/1, xan_poly_sub/2, xan_poly_mul_term/4, xan_poly_mul_loop/3, xan_poly_mul/2, xan_k_poly_valid_binder_p/1, xan_k_poly_of_ast/2, xan_k_poly_fold_add/3, xan_k_poly_fold_mul/3, xan_k_poly_fold_sub/3, xan_k_poly_eval_par_binds/4, xan_k_poly_eval_seq_binds/2, xan_k_poly_progn/2, xan_k_make_poly_env/3, xan_k_check_poly_law/3, xan_k_poly_of_lin_rhs/4, xan_k_poly_lin_loop/4, xan_k_poly_replay_defs/5, xan_k_check_poly_def_eq/6, xan_pair_mem_sym_p/3, xan_exact_int_vec_kind_p/1, xan_terms_disjoint_p/3, xan_k_check_teq_list/7, xan_k_check_teq/7, xan_k_load_bank/3, xan_k_eval_comb/4, xan_k_extract_unit_bound/2, xan_k_replay_cg/7, xan_k_check_refutation/6, xan_s_adj_add_one/4, xan_s_adj_add/4, xan_s_cc_init_hyps/2, xan_s_cc_bfs_step/8, xan_s_cc_find_proof/3, xan_s_cc_add_struct_projs/3, xan_s_cc_group_apps_loop/4, xan_s_cc_multi_buckets/3, xan_s_cc_build_buckets/2, xan_s_cc_args_proofs/4, xan_s_cc_inj_fields/8, xan_s_cc_pair_step/6, xan_s_cc_round_bucket/4, xan_s_cc_round_buckets/4, xan_s_cc_saturate_buckets/4, xan_s_cc_saturate/4, xan_s_cc_check_tne/2, xan_s_cc_check_disjoint_inner/4, xan_s_cc_check_disjoint_list/3, xan_s_cc_check_disjoint/3, xan_s_cc_collect_int_eqs_inner/5, xan_s_cc_collect_int_eqs_list/4, xan_s_cc_collect_int_eqs/4, xan_s_emit_step/3, xan_s_inject_cc_eqs/2, xan_s_find_fdiv_c_pair/4, xan_s_inject_static_nl/4, xan_s_gcd_norm_loop/5, xan_s_dedup_active_loop/3, xan_s_dedup_collect/3, xan_s_norm_and_dedup/1, xan_s_collect_bounds/3, xan_s_emit_one_mccormick/9, xan_s_find_fmod_and_mul/5, xan_s_find_fmod_and_mul_loop/7, xan_s_enrich_nl/7, xan_s_find_lin_defs/2, xan_s_find_eq_pairs/3, xan_s_build_poly_defs/6, xan_s_find_undef_unit_var/2, xan_s_find_undef_unit_loop/3, xan_s_poly_def_pass_eqs/4, xan_s_poly_def_pass_muls/5, xan_s_try_poly_contra/4, xan_s_scan_poly_strict/4, xan_s_collect_nl_vars/3, xan_s_find_unit_eq/2, xan_s_pick_unit_var/3, xan_s_subst_var_loop/10, xan_s_elim_unit_eqs/4, xan_s_count_signs_fused/6, xan_s_pick_best_var/5, xan_s_part_by_var/5, xan_s_fm_cross_inner/10, xan_s_fm_cross/8, xan_s_fm_loop/2, xan_rat_le_p/2, xan_rat_max/2, xan_rat_min/2, xan_eval_other_vars/4, xan_trace_upper/4, xan_trace_lower/4, xan_s_backsub_int/2, xan_s_classify_nl_loop/6, xan_s_classify_nl/2, xan_s_try_bound_comb/7, xan_s_prop_one_ineq_vars/7, xan_s_prop_bounds_pass/5, xan_s_prop_bounds_rounds/5, xan_s_refute_lia_ex/7, xan_s_refute_lia/6, xan_s_prove_lia_only_ex/5, xan_s_find_vlen_id/3, xan_s_cc_add_vec_axioms/7, xan_s_add_int_args/3, xan_s_add_bucket_int_args/3, xan_s_add_buckets_int_args/3, xan_s_add_tne_ints/3, xan_s_add_adj_ints/3, xan_s_cc_relevant_ints/4, xan_s_cc_add_lia_eqs_inner/9, xan_s_cc_add_lia_eqs_loop/8, xan_prove_refutation_core/5, xan_prove_refutation/5, xan_st_init/0, xan_st_true_id/0, xan_st_false_id/0, xan_st_evs/1, xan_st_mode/1, xan_st_alloc_fresh/2, xan_st_alloc_cached/3, xan_st_add_le/2, xan_st_add_eq_int/2, xan_st_add_teq/3, xan_st_add_tne/3, xan_st_bump_vc/3, xan_st_with_evs/3, xan_st_int_const/2, xan_st_lit/3, xan_st_assume_range/4, xan_st_vlen/2, xan_st_sizeof/2, xan_ids_key/2, xan_st_app/5, xan_st_check_dead/1, xan_vc_prove_le/3, xan_vc_prove_nz/3, xan_vc_prove_int_eq/4, xan_vc_prove_range/5, xan_vc_refute_all_states/4, xan_vc_prune_states/2, xan_vc_prune_branches/2, xan_ev_kind_in_p/2, xan_ev_term_eq_p/3, xan_ev_terms_eq_p/3, xan_ev_logged_p/4, xan_st_add_ev_fact/3, xan_st_add_int_facts/3, xan_ev_id_in_p/2, xan_ev_int_seed/2, xan_ev_int_ok_ids/2, xan_ev_int_ok_rb_p/3, xan_ev_int_rb_seed/4, xan_ev_int_step/2, xan_ev_int_close/2, xan_ev_any_eq_p/3, xan_ev_int_known_p/2, xan_ev_int_rb_known_p/3, xan_ev_vacuous_p/3, xan_ev_fail/1, xan_ev_justify/3, xan_st_event/3, xan_st_ev_off/1, xan_st_checking_p/1, xan_st_ev_restore/2, xan_st_ev_restore_list/3, xan_st_ev_reset_ests/2, xan_ge_smap/1, xan_ge_dmap/1, xan_ge_vmap/1, xan_ge_fnmap/1, xan_ge_tsigs/1, xan_ge_cg/1, xan_ge_cur_fn/1, xan_ge_cur_pids/1, xan_ge_cur_decs/1, xan_ge_cur_adts/1, xan_ge_idepth/1, xan_ge_sopmap/1, xan_ge_tctx/1, xan_ge_tparams/1, xan_ge_with_scope/3, xan_ge_with_inline/3, xan_ge_for_lambda/1, xan_st_assume_tuple_len/3, xan_vc_resolve_local_kind/4, xan_bind_tparams/3, xan_unify_one/4, xan_unify_list/4, xan_extract_field_types/2, xan_resolve_tp_args/3, xan_lookup_struct_op/3, xan_lookup_struct_field_op/6, xan_vc_eval_args_typed/5, xan_vc_eval_args_typed_loop/5, xan_vc_eval_args_step_k/6, xan_vc_expected_adt_arg_ks/3, xan_vc_expected_struct_arg_ks/3, xan_vc_eval_args/4, xan_vc_eval_args_loop/4, xan_vc_rev_arg_brs/2, xan_vc_eval_args_step/5, xan_vc_append_arg_results/4, xan_vc_prove_pred/5, xan_vc_assume_pred_list/5, xan_vc_assume_preds/4, xan_vc_prove_preds_on_st/5, xan_vc_eval_cond/4, xan_vc_ests_states/2, xan_vc_cond_and_ests/4, xan_vc_cond_and/5, xan_vc_cond_or_ests/4, xan_vc_cond_or/5, xan_vc_cond_map_list/6, xan_vc_cond_over_env_sts/5, xan_vc_cond_from_bool_brs/3, xan_int_operands_ok_p/3, xan_arith_result_kind/3, xan_vc_cond_cmp_brs/5, xan_kind_list_decidable_eq_p/4, xan_data_variants_decidable_eq_p/5, xan_kind_decidable_eq_p/4, xan_kind_runtime_equal_p/1, xan_vc_cond_equal_brs/4, xan_vc_cond_eq_brs/3, xan_all_nonnull_validated_p/1, xan_nonnull_validated_kind_p/1, xan_type_pred_op_p/1, xan_narrow_pred_op_p/1, xan_pred_kind_match/2, xan_kind_atomic_members/1, xan_filter_pred_members/4, xan_narrow_kind_by_pred/3, xan_pred_disjoint_tag/1, xan_kind_disjoint_tag/1, xan_st_assert_val_tag_eq/3, xan_st_assert_val_tag_ne/3, xan_vc_split_type_pred_one/4, xan_vc_cond_type_pred/4, xan_vc_cond_list_pred/4, xan_vc_eval_let_binds/5, xan_vc_eval_one_bind/8, xan_vc_check_let_kinds/3, xan_vc_bind_results/4, xan_vc_eval_progn/5, xan_vc_eval_progn_rest/6, xan_vc_eval_over_ests/5, xan_vc_known_const/2, xan_vc_known_const_loop/4, xan_pow2_loop/2, xan_vc_prove_int_args_range/6, xan_vc_guard_int_args/8, xan_vc_eval_arith_op/4, xan_vc_vec_cap_for/1, xan_vc_prove_vec_elem_range/4, xan_vc_vec_elem_kind/1, xan_all_kinds_equal_loop/2, xan_all_kinds_equal_p/1, xan_vc_eval_vec_op/3, xan_vc_eval_safe_stdlib/3, xan_vc_ctor_info_of/2, xan_vc_find_bound_ctor_loop/3, xan_vc_find_bound_ctor/2, xan_pat_wild_like_p/2, xan_pats_any_wild_like_p/2, xan_vc_match_pat/8, xan_vc_tag_env/3, xan_vc_field_kinds/5, xan_vc_alloc_adt_fields/4, xan_vc_add_adt_sizeof_eq/4, xan_vc_sum_adt_sizes/4, xan_vc_match_subpats/6, xan_vc_match_subpat_one/7, xan_vc_match_or_alts/7, xan_vc_match_or_step/8, xan_vc_expand_adt_variants/7, xan_vc_expand_adt_sts/5, xan_pat_is_ctor_refut_p/3, xan_pats_any_ctor_refut_p/3, xan_prescan_nested_pat/4, xan_prescan_ctor_arg/5, xan_prescan_arg_or/5, xan_prescan_ctor_args/6, xan_prescan_top_pat/6, xan_prescan_top_or/6, xan_vc_prescan_match_utd/6, xan_vc_eval_match_clauses/9, xan_st_event_list/4, xan_ev_pat_shape/2, xan_ev_ctor_term_p/2, xan_ev_pat_flat_p/2, xan_ev_pats_flat_p/2, xan_ev_match_kind/3, xan_vc_retype_ctor_brs/4, xan_vc_eval_match_clauses_loop/9, xan_vc_match_arm_sts/9, xan_vc_eval_guard_ests/5, xan_vc_eval_measure_expr/4, xan_vc_eval_measures/5, xan_vc_prove_all_nonneg/3, xan_vc_prove_entry_measures/5, xan_st_with_counts/3, xan_vc_prove_lex_dec/3, xan_vc_collect_adt_sizes/5, xan_vc_prove_adt_dec/3, xan_type_list_has_tparam_p/2, xan_type_has_tparam_p/2, xan_mark_poly_ret_list/4, xan_kind_list_has_tparam_p/1, xan_kind_has_tparam_p/1, xan_mark_poly_ret_kind/3, xan_vc_bind_call_env/6, xan_sig_param_guards/1, xan_sig_param_guarded_p/1, xan_sig_ret_bare_tparam_p/1, xan_ev_guard_kind/1, xan_vc_guard_ret_brs/4, xan_vc_check_arg_kinds/3, xan_vc_eval_vec_lit/2, xan_vc_eval_vec_lit_datum/3, xan_vc_eval_tuple_lit_elems/4, xan_vc_eval_vec_lit_typed/3, xan_vc_check_vec_homog_elems/4, xan_vc_infer_tuple_kinds/3, xan_vc_prove_tuple_slot_ranges/4, xan_any_utd_p/1, xan_vc_eval_vec_ctor_brs/4, xan_vc_eval_vec_ctor/5, xan_vc_narrow_root_vid/2, xan_vc_narrow_var_pred_in_ests/5, xan_vc_narrow_nonnull_and/2, xan_vc_narrow_nonnull_or_false/2, xan_vc_narrow_nonnull_ests/3, xan_vc_has_values_kind_p/1, xan_vc_check_single_value_brs/1, xan_vc_eval_values_brs/2, xan_vc_resolve_bind_specs/4, xan_vc_all_nonnull_p/1, xan_vc_project_val_slots/6, xan_vc_bind_one_slot_list/7, xan_vc_bind_from_arg_brs/6, xan_vc_bind_from_prod_brs/6, xan_vc_eval_bind/6, xan_vc_resolve_lambda_params/5, xan_vc_lambda_param_guards/2, xan_vc_check_ret_value/6, xan_vc_check_lambda_brs/6, xan_vc_eval_lambda/5, xan_vc_eval_or_split_brs/3, xan_vc_eval_or_on_ests/5, xan_vc_eval_or/5, xan_vc_eval_and_on_ests/5, xan_vc_eval_and/5, xan_vc_eval/5, xan_vc_sts_to_brs/4, xan_vc_eval_on_sts/6, xan_vc_cond_map_ests/5, xan_vc_ests_to_false_brs/2, xan_vc_eval_cond_clauses/5, xan_case_validate_clauses/3, xan_case_key_tag/1, xan_case_add_keys/2, xan_vc_case_match_keys/4, xan_vc_case_match_key_list/5, xan_vc_case_one_key/6, xan_vc_eval_case_clauses/8, xan_vc_case_split_sts/6, xan_vc_eval_case_brs/6, xan_vc_eval_match_brs/6, xan_vc_eval_cons_brs/3, xan_field_type_guarded_p/2, xan_field_guards/3, xan_vc_eval_adt_ctor/5, xan_build_sopmap_fields/6, xan_put_sym_list/3, xan_build_sopmap/3, xan_struct_fields_all_int_p/3, xan_struct_is_raw_i64_p/3, xan_vc_eval_struct_op/5, xan_vc_build_updated_fields/10, xan_vc_inst_fn_sig/6, xan_vc_contract_guard_check/4, xan_vc_eval_fn_call/5, xan_vc_alloc_params_g/9, xan_vc_alloc_params/8, xan_vc_check_values_ret_ranges/6, xan_vc_check_ensures_on_brs/8, xan_vc_assume_preds_ests/3, xan_vc_assume_requires_ests/4, xan_vc_verify_typed_defun/11, xan_has_adt_kind_p/1, xan_vc_verify_defun_on_req_sts/10, xan_del_syms/2, xan_untyped_f64_lit_p/1, xan_untyped_elem_const_ok_p/2, xan_untyped_elem_list_ok_p/2, xan_untyped_is_fx_lit/1, xan_untyped_int_const_list_p/1, xan_untyped_int_const_expr_p/1, xan_untyped_fx_const_ok_p/2, xan_is_typed_vec_op_p/1, xan_untyped_const_vec_info/2, xan_untyped_match_has_catchall_p/2, xan_untyped_safety_list/8, xan_untyped_safety_binds/11, xan_untyped_safety_expr/8, xan_untyped_safety_cond/8, xan_untyped_safety_case/8, xan_untyped_safety_match/8, xan_vc_verify_law/10, xan_repeat_kind/3, xan_has_any_nonnull_p/1, xan_bind_fn_tparams/2, xan_typed_param_kinds_in/5, xan_try_build_tsig_core/5, xan_try_build_tsig/4, xan_build_tsigs/5, xan_audit_all_defuns/8, xan_audit_all_laws/9, xan_verify_all_defuns/14, xan_verify_all_laws/13, xan_norm_struct_form/1, xan_norm_struct_forms/2, xan_mnorm_clauses/2, xan_mnorm_match_form/1, xan_mnorm_eval/2, xan_mnorm_cont/2, xan_t9c_lc/1, xan_t9c_modeled_type_p/1, xan_t9c_impl_name/3, xan_t9c_inst_sfx/2, xan_t9c_inst_name/2, xan_t9c_impl_key/2, xan_t9c_meth_key/3, xan_t9c_gt_traits/1, xan_t9c_gt_mmap/1, xan_t9c_gt_implset/1, xan_t9c_gt_implmeth/1, xan_t9c_gt_impltypes/1, xan_t9c_gt_gmap/1, xan_t9c_gt_rmap/1, xan_t9c_gt_imap/1, xan_t9c_hdr_name/1, xan_t9c_any_constraint_p/1, xan_t9c_constrained_hdr_p/1, xan_t9c_present_p/1, xan_t9c_push_vec/3, xan_t9c_scan_reserved/1, xan_t9c_has_letter_p/2, xan_t9c_syntax_name_p/1, xan_t9c_reserved_name_p/1, xan_t9c_mtype_ok_p/2, xan_t9c_parse_mparams/5, xan_t9c_parse_contracts/3, xan_t9c_parse_method/3, xan_t9c_parse_methods/5, xan_t9c_reg_methods/3, xan_t9c_add_trait/3, xan_t9c_find_method/2, xan_t9c_params_match_p/4, xan_t9c_split_impl_tail/3, xan_t9c_parse_impl_def/5, xan_t9c_parse_impl_defs/7, xan_t9c_check_complete/4, xan_t9c_add_impl_type/3, xan_t9c_add_impl/5, xan_t9c_rest_param_p/1, xan_t9c_parse_ghdr/7, xan_t9c_parse_generic/2, xan_t9c_def_ret/1, xan_t9c_fieldspecs_ok_p/1, xan_t9c_var_field_names/3, xan_t9c_data_names/2, xan_t9c_decl_names/1, xan_t9c_module_names/2, xan_t9c_add_decl_names/2, xan_t9c_collect_loop/8, xan_t9c_check_name_clashes/3, xan_t9c_tuple_cons/3, xan_t9c_tuple_join/3, xan_t9c_tuples/2, xan_t9c_check_constraints/3, xan_t9c_bind_tymap/3, xan_t9c_subst_ty/2, xan_t9c_subst_ty_list/3, xan_t9c_subst_params/3, xan_t9c_subst_binds/3, xan_t9c_subst_body/2, xan_t9c_subst_body_list/3, xan_t9c_subst_tail/2, xan_t9c_gret/1, xan_t9c_bool_op_p/1, xan_t9c_int_op_p/1, xan_t9c_str_op_p/1, xan_t9c_member_lc_p/2, xan_t9c_ring_op_p/1, xan_t9c_all_i64_p/3, xan_t9c_typeof/3, xan_t9c_typeof_call/3, xan_t9c_solve_loop/7, xan_t9c_order_sol/6, xan_t9c_solve/4, xan_t9c_param_env/2, xan_t9c_param_tvenv/3, xan_t9c_cmap/3, xan_t9c_drop_params/2, xan_t9c_drop_pat/2, xan_t9c_check_shadow/3, xan_t9c_param_names/2, xan_t9c_pat_syms/2, xan_t9c_rw_atom/4, xan_t9c_rw_items/7, xan_t9c_rw_binds/10, xan_t9c_rw_let/6, xan_t9c_rw_lambda/6, xan_t9c_rw_clauses/7, xan_t9c_rw_case_clauses/7, xan_t9c_rw_case/6, xan_t9c_rw_match/6, xan_t9c_rw_trait_call/6, xan_t9c_rw_generic_call/6, xan_t9c_rw/6, xan_t9c_emit_impl/6, xan_t9c_emit_inst/3, xan_t9c_emit_insts/4, xan_t9c_emit_def/2, xan_t9c_emit_loop/3, xan_t9c_rmap_defs/3, xan_t9c_rmap_impls/3, xan_t9c_rmap_insts/3, xan_t9c_build_imap/6, xan_t9c_has_module_p/1, xan_t9c_desugar/1, xan_prepare_forms/1, xan_verify_forms/1, xan_verify_source/1, xan_strip_fx_poly_list/2, xan_strip_fx_poly/1, xan_vc_bind_alpha_params/4, xan_vc_prove_val_eq_list/10, xan_vc_prove_val_eq/11, xan_vc_check_equiv_brs2/13, xan_vc_check_equiv_brs1/13, xan_vc_prove_equiv_on_sts/12, xan_vc_equiv_trap_pass/9, xan_vc_equiv_trap_from/9, xan_vc_equiv_trap_brs/9, xan_vc_equiv_trap_rets/6, xan_vc_prove_defun_equiv/12, xan_equiv_err_in/2, xan_vc_prove_pure_eff_poly_equiv/4, xan_defun_sig_equal_p/2, xan_verify_opt_equiv_defuns/7, xan_verify_prepared_prog/1, xan_verify_opt_equiv/2, xan_st_report/3, xan_st_all_rejected/2, xan_st_kernel_forgeries/0, xan_st_contracts/0, xan_st_rec_adt/0, xan_st_call_graph/0, xan_st_modules_laws_parity/0, xan_st_int_gaps/0, xan_st_hardening/0, xan_st_opt_equiv/0, xan_st_reader_agree/1, xan_st_reader/0, xan_st_all_agree/2, xan_st_all_rejected_not/2, xan_st_r5_or_hygiene/0, xan_st_w2_aliases_poly_containers/0, xan_st_types_audit_soundness/0, xan_st_else_or_patterns/0, xan_st_t7_types/0, xan_st_r6_soundness_and_regressions/0, xan_st_typed_lets/0, xan_st_w8_bug_fixes/0, xan_st_t9a_unions_pid_rest/0, xan_st_t9b_eff_data_and_len_vecs/0, xan_st_t9c_traits_constrained_generics/0, xan_st_eqv_rejected/3, xan_st_eqv_first_fail/2, xan_st_equiv_trap_model/0, xan_st_contract_guards/0, xan_st_rejected_why/1, xan_st_eqv_rejected_why/2, xan_st_r29_contract_mode/0, xan_st_values_slot_events/0, xan_st_r32_contract_equiv/0, xan_st_int_ok_readbacks/0, xan_st_values_forward_events/0, xan_st_r34_contract_equiv/0, xan_run_self_test/0, xan_print_help/0, xan_parse_args/2, xa_cli_main/0]).
+-export([xan_write_stdout/1, xan_write_stderr/1, xan_err/1, xan_rev_append/2, xan_append_fast/2, xan_list_all_p/2, xan_list_any_p/2, xan_list_map_rev/3, xan_list_map/2, xan_proper_list_len_loop/2, xan_proper_list_len/1, xan_proper_list_p/1, xan_all_symbols_p/1, xan_law_form_valid_p/1, xan_abs/1, xan_gcd_loop/2, xan_gcd/2, xan_ceil_div/2, xan_regular_file_p/1, xan_format_ms/1, xan_str_starts_with_p/2, xan_str_contains_p/2, xan_join/2, xan_json_esc_loop/4, xan_json_str/1, xan_vec_to_list_loop/3, xan_vec_to_list/1, xan_fx_min/0, xan_fx_max/0, xan_i64_raw_min/0, xan_i64_raw_max/0, xan_vlen_max/0, xan_i32_min/0, xan_i32_max/0, xan_i64vec_cap/0, xan_i32vec_cap/0, xan_f32vec_cap/0, xan_u8vec_cap/0, xan_tylen_max/0, xan_has_f64_p/1, xan_parse_lisp/1, xan_bang_base_p/1, xan_packed_vec_base_p/1, xan_tylen_lit_p/1, xan_tylen_len_op/1, xan_unbang_type_str/1, xan_builtin_type_name_p/1, xan_known_prim_type_p/1, xan_arrow_sym_p/1, xan_sym_bang_p/1, xan_cap_name_valid_p/1, xan_eff_var_p/1, xan_cap_form_p/1, xan_parse_one_cap/2, xan_parse_cap_list_loop/4, xan_parse_fn_cap_spec/2, xan_valid_fn_eff_list_p/2, xan_valid_fn_eff_p/2, xan_str_lt_loop/5, xan_insert_str_sorted/2, xan_norm_fn_eff_list/2, xan_norm_fn_eff/1, xan_when_kw_p/1, xan_split_match_clause/1, xan_special_head_p/1, xan_def_head_p/1, xan_pure_special_p/1, xan_impure_op_p/1, xan_pure_builtin_p/1, xan_reserved_op_p/1, xan_mod_seg_start_p/1, xan_mod_seg_char_p/1, xan_mod_valid_name_loop/5, xan_mod_valid_name_p/1, xan_last_slash_loop/3, xan_has_slash_p/1, xan_mod_qual_sym/2, xan_mod_has_forms_p/1, xan_parse_type_header/1, xan_parse_def_header/1, xan_validate_tparams_loop/3, xan_validate_tparams/2, xan_tparam_epflags_loop/3, xan_tparam_epflags/1, xan_tmap_entry/1, xan_tmap_arity/2, xan_tmap_epflags/2, xan_split_def_params_loop/6, xan_split_def_params/2, xan_rest_kw_p/1, xan_rest_type_valid_p/1, xan_parse_bind_specs_loop/6, xan_parse_bind_specs/2, xan_parse_lambda_rest/6, xan_parse_lambda_params_loop/6, xan_split_lambda/2, xan_extract_binder_names/2, xan_mod_add_struct_names/3, xan_mod_add_data_var_fields/3, xan_mod_add_data_vars/4, xan_mod_collect_exps/4, xan_mod_scan_body/8, xan_mod_verify_exports/4, xan_mod_parse_import_opts/4, xan_mod_list_to_str_set/2, xan_mod_check_only_exported/3, xan_mod_is_nullary_orig_p/2, xan_mod_add_unqual_exps/8, xan_mod_build_impenv/8, xan_mod_cycle_dfs/4, xan_mod_cycle_imps/5, xan_mod_rewrite_sym/7, xan_mod_rw_type/6, xan_mod_rw_type_list/7, xan_mod_rw_expr_list/9, xan_let_lhs_parts/1, xan_mod_rw_let_binds/11, xan_mod_rw_typed_specs/7, xan_mod_rw_pat/7, xan_find_last_dunder_loop/4, xan_mod_is_nullary_qual_p/2, xan_mod_rw_pat_list/8, xan_mod_rw_match_clauses/9, xan_mod_rw_cond_clauses/9, xan_mod_rw_case_clauses/9, xan_mod_rw_expr/8, xan_mod_bind_syms/2, xan_mod_rw_params/9, xan_mod_rw_struct_fields/7, xan_mod_rw_data_vars/7, xan_mod_is_type_head_p/5, xan_mod_is_type_qual_p/2, xan_ret_mentions_result_loop/5, xan_ret_mentions_result_p/5, xan_mod_or_members_type_p/6, xan_mod_or_type_p/6, xan_mod_rw_ret_spec/8, xan_mod_rw_clauses_and_body/9, xan_mod_rw_form/6, xan_mod_rw_form_list/7, xan_mod_collect_all/5, xan_mod_check_cycles/3, xan_mod_flatten_mods/3, xan_mod_collect_top_typs/2, xan_mod_collect_top_defs/2, xan_flatten_modules/1, xan_thread_bad_head_p/1, xan_has_thread_loop/1, xan_thread_used_loop/2, xan_thread_fresh/2, xan_thread_apply_step/2, xan_thread_build_letstar/5, xan_thread_pat_bind_list/2, xan_thread_pat_bind/2, xan_thread_expand_list/5, xan_thread_expand_bnds/7, xan_thread_expand_cond/5, xan_thread_expand_case/5, xan_thread_expand_match/5, xan_thread_expand_expr/4, xan_thread_expand_params/5, xan_thread_expand_rest/4, xan_thread_expand_top_loop/4, xan_expand_thread_forms/1, xan_valid_bang_type_p/1, xan_type_is_unique_p/1, xan_collapse_opt_type/1, xan_canon_prim_sym/1, xan_canon_prim_type_list/2, xan_canon_prim_type_expr/1, xan_type_member_p/2, xan_flatten_or_types/3, xan_normalize_or_type/1, xan_or_type_args_p/6, xan_type_list_mentions_future_p/4, xan_fields_mention_future_p/4, xan_variants_mention_future_p/4, xan_type_mentions_future_p/4, xan_type_expr_list_p/7, xan_type_expr_p_in/7, xan_type_args_p/6, xan_type_expr_p/5, xan_type_expr_expanded_p/5, xan_type_kind_list_in/6, xan_flatten_union_kinds/3, xan_make_union_kind/1, xan_or_member_kinds_in/5, xan_type_kind_in/5, xan_type_kind_args_in/6, xan_packed_vec_kind/1, xan_norm_fn_eff_tok/3, xan_norm_fn_eff_bound_list/3, xan_norm_fn_eff_bound/2, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_opt_kind_p/1, xan_pid_kind_p/1, xan_union_kind_p/1, xan_kind_list_has_bool_p/1, xan_kind_list_has_int_p/1, xan_kind_opt_or_union_has_int_p/1, xan_tuple_kind_p/1, xan_values_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_list_compat_p/2, xan_kind_all_compat_p/2, xan_kind_any_compat_p/2, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_bool_or_opt_bool_p/1, xan_unwrap_single_val/1, xan_multi_values_kind_p/1, xan_kind_guard_list_compat_p/3, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_eff_list/3, xan_subst_eff/2, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_tylen_indexed_p/1, xan_tylen_free_loop/1, xan_tylen_unmodelled_p/1, xan_tylen_unmodelled_loop/1, xan_tylen_modelled_ok_p/1, xan_tylen_pos_ok_p/2, xan_resolve_type_expr_in/7, xan_resolve_type_expr/6, xan_resolve_param_type_expr/6, xan_resolve_ret_type_expr_in/7, xan_resolve_ret_type_expr/6, xan_resolve_def_ret_type_expr/6, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_rest_param/11, xan_parse_params/11, xan_norm_let_binds/7, xan_norm_let_list/7, xan_norm_let_cond/7, xan_norm_let_case/7, xan_norm_let_match/7, xan_norm_let_expr/6, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/4, xan_tylen_fact/2, xan_tylen_param_facts/3, xan_tylen_ret_ens/1, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_dist_pat_or/2, xan_dist_pat_or_alts/3, xan_dist_pat_args/2, xan_cart_cons_pats/4, xan_cons_each_tail/4, xan_wrap_ctor_arg_lists/3, xan_push_or_items/4, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_spec_rows_ctor/5, xan_filter_irref_col0/3, xan_all_variants_rows_cov_p/5, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_typed_specs/4, xan_audit_rest_spec/4, xan_audit_eff_let_binds/5, xan_audit_eff_match/4, xan_audit_eff_case/4, xan_audit_eff_cond/4, xan_audit_eff_expr_list/4, xan_audit_eff_expr/4, xan_audit_let_binds/11, xan_audit_expr_list/9, xan_audit_cond_clauses/9, xan_audit_case_clauses/9, xan_audit_match_clauses/9, xan_audit_expr/9, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3, xan_lin_const/1, xan_lin_var/1, xan_lin_var_c/2, xan_lin_scale_coeffs/3, xan_lin_scale/2, xan_lin_merge_coeffs/3, xan_lin_add/2, xan_lin_neg_coeffs/2, xan_lin_neg/1, xan_lin_sub/2, xan_lin_is_contra_p/1, xan_lin_is_taut_p/1, xan_lin_coeff/2, xan_lin_coeffs_gcd/2, xan_lin_all_div_p/2, xan_lin_div_coeffs/3, xan_lin_cg_div/2, xan_term_kind/2, xan_term_is_int_p/2, xan_lin_valid_coeffs_p/3, xan_lin_valid_p/2, xan_mono_cmp/2, xan_mono_mul/3, xan_poly_const/1, xan_poly_var/1, xan_poly_add/3, xan_poly_scale/3, xan_poly_neg/1, xan_poly_sub/2, xan_poly_mul_term/4, xan_poly_mul_loop/3, xan_poly_mul/2, xan_k_poly_valid_binder_p/1, xan_k_poly_of_ast/2, xan_k_poly_fold_add/3, xan_k_poly_fold_mul/3, xan_k_poly_fold_sub/3, xan_k_poly_eval_par_binds/4, xan_k_poly_eval_seq_binds/2, xan_k_poly_progn/2, xan_k_make_poly_env/3, xan_k_check_poly_law/3, xan_k_poly_of_lin_rhs/4, xan_k_poly_lin_loop/4, xan_k_poly_replay_defs/5, xan_k_check_poly_def_eq/6, xan_pair_mem_sym_p/3, xan_exact_int_vec_kind_p/1, xan_terms_disjoint_p/3, xan_k_check_teq_list/7, xan_k_check_teq/7, xan_k_load_bank/3, xan_k_eval_comb/4, xan_k_extract_unit_bound/2, xan_k_replay_cg/7, xan_k_check_refutation/6, xan_s_adj_add_one/4, xan_s_adj_add/4, xan_s_cc_init_hyps/2, xan_s_cc_bfs_step/8, xan_s_cc_find_proof/3, xan_s_cc_add_struct_projs/3, xan_s_cc_group_apps_loop/4, xan_s_cc_multi_buckets/3, xan_s_cc_build_buckets/2, xan_s_cc_args_proofs/4, xan_s_cc_inj_fields/8, xan_s_cc_pair_step/6, xan_s_cc_round_bucket/4, xan_s_cc_round_buckets/4, xan_s_cc_saturate_buckets/4, xan_s_cc_saturate/4, xan_s_cc_check_tne/2, xan_s_cc_check_disjoint_inner/4, xan_s_cc_check_disjoint_list/3, xan_s_cc_check_disjoint/3, xan_s_cc_collect_int_eqs_inner/5, xan_s_cc_collect_int_eqs_list/4, xan_s_cc_collect_int_eqs/4, xan_s_emit_step/3, xan_s_inject_cc_eqs/2, xan_s_find_fdiv_c_pair/4, xan_s_inject_static_nl/4, xan_s_gcd_norm_loop/5, xan_s_dedup_active_loop/3, xan_s_dedup_collect/3, xan_s_norm_and_dedup/1, xan_s_collect_bounds/3, xan_s_emit_one_mccormick/9, xan_s_find_fmod_and_mul/5, xan_s_find_fmod_and_mul_loop/7, xan_s_enrich_nl/7, xan_s_find_lin_defs/2, xan_s_find_eq_pairs/3, xan_s_build_poly_defs/6, xan_s_find_undef_unit_var/2, xan_s_find_undef_unit_loop/3, xan_s_poly_def_pass_eqs/4, xan_s_poly_def_pass_muls/5, xan_s_try_poly_contra/4, xan_s_scan_poly_strict/4, xan_s_collect_nl_vars/3, xan_s_find_unit_eq/2, xan_s_pick_unit_var/3, xan_s_subst_var_loop/10, xan_s_elim_unit_eqs/4, xan_s_count_signs_fused/6, xan_s_pick_best_var/5, xan_s_part_by_var/5, xan_s_fm_cross_inner/10, xan_s_fm_cross/8, xan_s_fm_loop/2, xan_rat_le_p/2, xan_rat_max/2, xan_rat_min/2, xan_eval_other_vars/4, xan_trace_upper/4, xan_trace_lower/4, xan_s_backsub_int/2, xan_s_classify_nl_loop/6, xan_s_classify_nl/2, xan_s_try_bound_comb/7, xan_s_prop_one_ineq_vars/7, xan_s_prop_bounds_pass/5, xan_s_prop_bounds_rounds/5, xan_s_refute_lia_ex/7, xan_s_refute_lia/6, xan_s_prove_lia_only_ex/5, xan_s_find_vlen_id/3, xan_s_cc_add_vec_axioms/7, xan_s_add_int_args/3, xan_s_add_bucket_int_args/3, xan_s_add_buckets_int_args/3, xan_s_add_tne_ints/3, xan_s_add_adj_ints/3, xan_s_cc_relevant_ints/4, xan_s_cc_add_lia_eqs_inner/9, xan_s_cc_add_lia_eqs_loop/8, xan_prove_refutation_core/5, xan_prove_refutation/5, xan_st_init/0, xan_st_true_id/0, xan_st_false_id/0, xan_st_evs/1, xan_st_mode/1, xan_st_alloc_fresh/2, xan_st_alloc_cached/3, xan_st_add_le/2, xan_st_add_eq_int/2, xan_st_add_teq/3, xan_st_add_tne/3, xan_st_bump_vc/3, xan_st_with_evs/3, xan_st_int_const/2, xan_st_lit/3, xan_st_assume_range/4, xan_st_vlen/2, xan_st_sizeof/2, xan_ids_key/2, xan_st_app/5, xan_st_check_dead/1, xan_vc_prove_le/3, xan_vc_prove_nz/3, xan_vc_prove_int_eq/4, xan_vc_prove_range/5, xan_vc_refute_all_states/4, xan_vc_prune_states/2, xan_vc_prune_branches/2, xan_ev_kind_in_p/2, xan_ev_term_eq_p/3, xan_ev_terms_eq_p/3, xan_ev_logged_p/4, xan_st_add_ev_fact/3, xan_st_add_int_facts/3, xan_ev_id_in_p/2, xan_ev_int_seed/2, xan_ev_int_ok_ids/2, xan_ev_int_ok_rb_p/3, xan_ev_int_rb_seed/4, xan_ev_int_step/2, xan_ev_int_close/2, xan_ev_any_eq_p/3, xan_ev_int_known_p/2, xan_ev_int_rb_known_p/3, xan_ev_vacuous_p/3, xan_ev_fail/1, xan_ev_justify/3, xan_st_event/3, xan_st_ev_off/1, xan_st_checking_p/1, xan_st_ev_restore/2, xan_st_ev_restore_list/3, xan_st_ev_reset_ests/2, xan_ge_smap/1, xan_ge_dmap/1, xan_ge_vmap/1, xan_ge_fnmap/1, xan_ge_tsigs/1, xan_ge_cg/1, xan_ge_cur_fn/1, xan_ge_cur_pids/1, xan_ge_cur_decs/1, xan_ge_cur_adts/1, xan_ge_idepth/1, xan_ge_sopmap/1, xan_ge_tctx/1, xan_ge_tparams/1, xan_ge_with_scope/3, xan_ge_with_inline/3, xan_ge_for_lambda/1, xan_st_assume_tuple_len/3, xan_vc_resolve_local_kind/4, xan_bind_tparams/3, xan_unify_one/4, xan_unify_list/4, xan_extract_field_types/2, xan_resolve_tp_args/3, xan_lookup_struct_op/3, xan_lookup_struct_field_op/6, xan_vc_eval_args_typed/5, xan_vc_eval_args_typed_loop/5, xan_vc_eval_args_step_k/6, xan_vc_expected_adt_arg_ks/3, xan_vc_expected_struct_arg_ks/3, xan_vc_eval_args/4, xan_vc_eval_args_loop/4, xan_vc_rev_arg_brs/2, xan_vc_eval_args_step/5, xan_vc_append_arg_results/4, xan_vc_prove_pred/5, xan_vc_assume_pred_list/5, xan_vc_assume_preds/4, xan_vc_prove_preds_on_st/5, xan_vc_eval_cond/4, xan_vc_ests_states/2, xan_vc_cond_and_ests/4, xan_vc_cond_and/5, xan_vc_cond_or_ests/4, xan_vc_cond_or/5, xan_vc_cond_map_list/6, xan_vc_cond_over_env_sts/5, xan_vc_cond_from_bool_brs/3, xan_int_operands_ok_p/3, xan_arith_result_kind/3, xan_vc_cond_cmp_brs/5, xan_kind_list_decidable_eq_p/4, xan_data_variants_decidable_eq_p/5, xan_kind_decidable_eq_p/4, xan_kind_runtime_equal_p/1, xan_vc_cond_equal_brs/4, xan_vc_cond_eq_brs/3, xan_all_nonnull_validated_p/1, xan_nonnull_validated_kind_p/1, xan_type_pred_op_p/1, xan_narrow_pred_op_p/1, xan_pred_kind_match/2, xan_kind_atomic_members/1, xan_filter_pred_members/4, xan_narrow_kind_by_pred/3, xan_pred_disjoint_tag/1, xan_kind_disjoint_tag/1, xan_st_assert_val_tag_eq/3, xan_st_assert_val_tag_ne/3, xan_vc_split_type_pred_one/4, xan_vc_cond_type_pred/4, xan_vc_cond_list_pred/4, xan_vc_eval_let_binds/5, xan_vc_eval_one_bind/8, xan_vc_check_let_kinds/3, xan_vc_bind_results/4, xan_vc_eval_progn/5, xan_vc_eval_progn_rest/6, xan_vc_eval_over_ests/5, xan_vc_known_const/2, xan_vc_known_const_loop/4, xan_pow2_loop/2, xan_vc_prove_int_args_range/6, xan_vc_guard_int_args/8, xan_vc_eval_arith_op/4, xan_vc_vec_cap_for/1, xan_vc_prove_vec_elem_range/4, xan_vc_vec_elem_kind/1, xan_all_kinds_equal_loop/2, xan_all_kinds_equal_p/1, xan_vc_eval_vec_op/3, xan_vc_eval_safe_stdlib/3, xan_vc_ctor_info_of/2, xan_vc_find_bound_ctor_loop/3, xan_vc_find_bound_ctor/2, xan_pat_wild_like_p/2, xan_pats_any_wild_like_p/2, xan_vc_match_pat/8, xan_vc_tag_env/3, xan_vc_field_kinds/5, xan_vc_alloc_adt_fields/4, xan_vc_add_adt_sizeof_eq/4, xan_vc_sum_adt_sizes/4, xan_vc_match_subpats/6, xan_vc_match_subpat_one/7, xan_vc_match_or_alts/7, xan_vc_match_or_step/8, xan_vc_expand_adt_variants/7, xan_vc_expand_adt_sts/5, xan_pat_is_ctor_refut_p/3, xan_pats_any_ctor_refut_p/3, xan_prescan_nested_pat/4, xan_prescan_ctor_arg/5, xan_prescan_arg_or/5, xan_prescan_ctor_args/6, xan_prescan_top_pat/6, xan_prescan_top_or/6, xan_vc_prescan_match_utd/6, xan_vc_eval_match_clauses/9, xan_st_event_list/4, xan_ev_pat_shape/2, xan_ev_ctor_term_p/2, xan_ev_pat_flat_p/2, xan_ev_pats_flat_p/2, xan_ev_match_kind/3, xan_vc_retype_ctor_brs/4, xan_vc_eval_match_clauses_loop/9, xan_vc_match_arm_sts/9, xan_vc_eval_guard_ests/5, xan_vc_eval_measure_expr/4, xan_vc_eval_measures/5, xan_vc_prove_all_nonneg/3, xan_vc_prove_entry_measures/5, xan_st_with_counts/3, xan_vc_prove_lex_dec/3, xan_vc_collect_adt_sizes/5, xan_vc_prove_adt_dec/3, xan_type_list_has_tparam_p/2, xan_type_has_tparam_p/2, xan_mark_poly_ret_list/4, xan_kind_list_has_tparam_p/1, xan_kind_has_tparam_p/1, xan_mark_poly_ret_kind/3, xan_vc_bind_call_env/6, xan_sig_param_guards/1, xan_sig_param_guarded_p/1, xan_sig_ret_bare_tparam_p/1, xan_ev_guard_kind/1, xan_vc_guard_ret_brs/4, xan_vc_check_arg_kinds/3, xan_vc_eval_vec_lit/2, xan_vc_eval_vec_lit_datum/3, xan_vc_eval_tuple_lit_elems/4, xan_vc_eval_vec_lit_typed/3, xan_vc_check_vec_homog_elems/4, xan_vc_infer_tuple_kinds/3, xan_vc_prove_tuple_slot_ranges/4, xan_any_utd_p/1, xan_vc_eval_vec_ctor_brs/4, xan_vc_eval_vec_ctor/5, xan_vc_narrow_root_vid/2, xan_vc_narrow_var_pred_in_ests/5, xan_vc_narrow_nonnull_and/2, xan_vc_narrow_nonnull_or_false/2, xan_vc_narrow_nonnull_ests/3, xan_vc_has_values_kind_p/1, xan_vc_check_single_value_brs/1, xan_vc_eval_values_brs/2, xan_vc_resolve_bind_specs/4, xan_vc_all_nonnull_p/1, xan_vc_project_val_slots/6, xan_vc_bind_one_slot_list/7, xan_vc_bind_from_arg_brs/6, xan_vc_bind_from_prod_brs/6, xan_vc_eval_bind/6, xan_vc_resolve_lambda_params/5, xan_vc_lambda_param_guards/2, xan_vc_check_ret_value/6, xan_vc_check_lambda_brs/6, xan_vc_eval_lambda/5, xan_vc_eval_or_split_brs/3, xan_vc_eval_or_on_ests/5, xan_vc_eval_or/5, xan_vc_eval_and_on_ests/5, xan_vc_eval_and/5, xan_vc_eval/5, xan_vc_sts_to_brs/4, xan_vc_eval_on_sts/6, xan_vc_cond_map_ests/5, xan_vc_ests_to_false_brs/2, xan_vc_eval_cond_clauses/5, xan_case_validate_clauses/3, xan_case_key_tag/1, xan_case_add_keys/2, xan_vc_case_match_keys/4, xan_vc_case_match_key_list/5, xan_vc_case_one_key/6, xan_vc_eval_case_clauses/8, xan_vc_case_split_sts/6, xan_vc_eval_case_brs/6, xan_vc_eval_match_brs/6, xan_vc_eval_cons_brs/3, xan_field_type_guarded_p/2, xan_field_guards/3, xan_vc_eval_adt_ctor/5, xan_build_sopmap_fields/6, xan_put_sym_list/3, xan_build_sopmap/3, xan_struct_fields_all_int_p/3, xan_struct_is_raw_i64_p/3, xan_vc_eval_struct_op/5, xan_vc_build_updated_fields/10, xan_vc_inst_fn_sig/6, xan_vc_contract_guard_check/4, xan_vc_eval_fn_call/5, xan_vc_alloc_params_g/9, xan_vc_alloc_params/8, xan_vc_check_values_ret_ranges/6, xan_vc_check_ensures_on_brs/8, xan_vc_assume_preds_ests/3, xan_vc_assume_requires_ests/4, xan_vc_verify_typed_defun/11, xan_has_adt_kind_p/1, xan_vc_verify_defun_on_req_sts/10, xan_del_syms/2, xan_untyped_f64_lit_p/1, xan_untyped_elem_const_ok_p/2, xan_untyped_elem_list_ok_p/2, xan_untyped_is_fx_lit/1, xan_untyped_int_const_list_p/1, xan_untyped_int_const_expr_p/1, xan_untyped_fx_const_ok_p/2, xan_is_typed_vec_op_p/1, xan_untyped_const_vec_info/2, xan_untyped_match_has_catchall_p/2, xan_untyped_safety_list/8, xan_untyped_safety_binds/11, xan_untyped_safety_expr/8, xan_untyped_safety_cond/8, xan_untyped_safety_case/8, xan_untyped_safety_match/8, xan_vc_verify_law/10, xan_repeat_kind/3, xan_has_any_nonnull_p/1, xan_bind_fn_tparams/2, xan_typed_param_kinds_in/5, xan_try_build_tsig_core/5, xan_try_build_tsig/4, xan_build_tsigs/5, xan_audit_all_defuns/8, xan_audit_all_laws/9, xan_verify_all_defuns/14, xan_verify_all_laws/13, xan_norm_struct_form/1, xan_norm_struct_forms/2, xan_mnorm_clauses/2, xan_mnorm_match_form/1, xan_mnorm_eval/2, xan_mnorm_cont/2, xan_t9c_lc/1, xan_t9c_modeled_type_p/1, xan_t9c_impl_name/3, xan_t9c_inst_sfx/2, xan_t9c_inst_name/2, xan_t9c_impl_key/2, xan_t9c_meth_key/3, xan_t9c_gt_traits/1, xan_t9c_gt_mmap/1, xan_t9c_gt_implset/1, xan_t9c_gt_implmeth/1, xan_t9c_gt_impltypes/1, xan_t9c_gt_gmap/1, xan_t9c_gt_rmap/1, xan_t9c_gt_imap/1, xan_t9c_hdr_name/1, xan_t9c_any_constraint_p/1, xan_t9c_constrained_hdr_p/1, xan_t9c_present_p/1, xan_t9c_push_vec/3, xan_t9c_scan_reserved/1, xan_t9c_has_letter_p/2, xan_t9c_syntax_name_p/1, xan_t9c_reserved_name_p/1, xan_t9c_mtype_ok_p/2, xan_t9c_parse_mparams/5, xan_t9c_parse_contracts/3, xan_t9c_parse_method/3, xan_t9c_parse_methods/5, xan_t9c_reg_methods/3, xan_t9c_add_trait/3, xan_t9c_find_method/2, xan_t9c_params_match_p/4, xan_t9c_split_impl_tail/3, xan_t9c_parse_impl_def/5, xan_t9c_parse_impl_defs/7, xan_t9c_check_complete/4, xan_t9c_add_impl_type/3, xan_t9c_add_impl/5, xan_t9c_rest_param_p/1, xan_t9c_parse_trait_bounds/5, xan_t9c_parse_ghdr/7, xan_t9c_parse_generic/2, xan_t9c_ret_ref_p/2, xan_t9c_ret_base/2, xan_t9c_def_ret/1, xan_t9c_fieldspecs_ok_p/1, xan_t9c_var_field_names/3, xan_t9c_data_names/2, xan_t9c_decl_names/1, xan_t9c_module_names/2, xan_t9c_add_decl_names/2, xan_t9c_collect_loop/8, xan_t9c_check_name_clashes/3, xan_t9c_tuple_cons/3, xan_t9c_tuple_join/3, xan_t9c_filter_types/3, xan_t9c_intersect_types_loop/3, xan_t9c_intersect_types/2, xan_t9c_tuples/2, xan_t9c_check_constraints/3, xan_t9c_bind_tymap/3, xan_t9c_subst_ty/2, xan_t9c_subst_ty_list/3, xan_t9c_subst_params/3, xan_t9c_subst_binds/3, xan_t9c_subst_body/2, xan_t9c_subst_body_list/3, xan_t9c_subst_tail/3, xan_t9c_gret/1, xan_t9c_bool_op_p/1, xan_t9c_int_op_p/1, xan_t9c_str_op_p/1, xan_t9c_member_lc_p/2, xan_t9c_ring_op_p/1, xan_t9c_all_i64_p/3, xan_t9c_typeof/3, xan_t9c_typeof_call/3, xan_t9c_param_type/1, xan_t9c_solve_loop/7, xan_t9c_has_all_impls/3, xan_t9c_order_sol/6, xan_t9c_solve/4, xan_t9c_param_env/2, xan_t9c_param_tvenv/3, xan_t9c_cmap/3, xan_t9c_drop_params/2, xan_t9c_drop_pat/2, xan_t9c_check_shadow/3, xan_t9c_param_names/2, xan_t9c_pat_syms/2, xan_t9c_rw_atom/4, xan_t9c_rw_items/7, xan_t9c_str_mem_p/2, xan_t9c_tvs_union/2, xan_t9c_last_expr/1, xan_t9c_tvs_binds/5, xan_t9c_tvs_bind_vals/5, xan_t9c_tvs_cond/4, xan_t9c_tvs_case/4, xan_t9c_tvs_match/4, xan_t9c_tvs_gen_ret/6, xan_t9c_tvs_of/3, xan_t9c_tvs_have_trait_p/3, xan_t9c_tvs_have_all_p/3, xan_t9c_check_gen_args/7, xan_t9c_rw_binds/10, xan_t9c_rw_let/6, xan_t9c_rw_bind/6, xan_t9c_rw_lambda/6, xan_t9c_rw_clauses/7, xan_t9c_rw_case_clauses/7, xan_t9c_rw_case/6, xan_t9c_rw_match/6, xan_t9c_rw_trait_call/6, xan_t9c_rw_generic_call/6, xan_t9c_rw/6, xan_t9c_rw_params/7, xan_t9c_rw_def_body/9, xan_t9c_rw_tail/7, xan_t9c_emit_impl/6, xan_t9c_emit_inst/3, xan_t9c_emit_insts/4, xan_t9c_emit_def/2, xan_t9c_emit_loop/3, xan_t9c_rmap_defs/3, xan_t9c_rmap_impls/3, xan_t9c_rmap_insts/3, xan_t9c_build_imap/6, xan_t9c_has_module_p/1, xan_t9c_desugar/1, xan_prepare_forms/1, xan_verify_forms/1, xan_verify_source/1, xan_strip_fx_poly_list/2, xan_strip_fx_poly/1, xan_vc_bind_alpha_params/4, xan_vc_prove_val_eq_list/10, xan_vc_prove_val_eq/11, xan_vc_check_equiv_brs2/13, xan_vc_check_equiv_brs1/13, xan_vc_prove_equiv_on_sts/12, xan_vc_equiv_trap_pass/9, xan_vc_equiv_trap_from/9, xan_vc_equiv_trap_brs/9, xan_vc_equiv_trap_rets/6, xan_vc_prove_defun_equiv/12, xan_equiv_err_in/2, xan_vc_prove_pure_eff_poly_equiv/4, xan_defun_sig_equal_p/2, xan_verify_opt_equiv_defuns/7, xan_verify_prepared_prog/1, xan_verify_opt_equiv/2, xan_st_report/3, xan_st_all_rejected/2, xan_st_kernel_forgeries/0, xan_st_contracts/0, xan_st_rec_adt/0, xan_st_call_graph/0, xan_st_modules_laws_parity/0, xan_st_int_gaps/0, xan_st_hardening/0, xan_st_opt_equiv/0, xan_st_reader_agree/1, xan_st_reader/0, xan_st_all_agree/2, xan_st_all_rejected_not/2, xan_st_r5_or_hygiene/0, xan_st_w2_aliases_poly_containers/0, xan_st_types_audit_soundness/0, xan_st_else_or_patterns/0, xan_st_t7_types/0, xan_st_r6_soundness_and_regressions/0, xan_st_typed_lets/0, xan_st_w8_bug_fixes/0, xan_st_t9a_unions_pid_rest/0, xan_st_t9b_eff_data_and_len_vecs/0, xan_st_t9c_traits_constrained_generics/0, xan_st_eqv_rejected/3, xan_st_eqv_first_fail/2, xan_st_equiv_trap_model/0, xan_st_contract_guards/0, xan_st_rejected_why/1, xan_st_eqv_rejected_why/2, xan_st_r29_contract_mode/0, xan_st_values_slot_events/0, xan_st_r32_contract_equiv/0, xan_st_int_ok_readbacks/0, xan_st_values_forward_events/0, xan_st_r34_contract_equiv/0, xan_run_self_test/0, xan_print_help/0, xan_parse_args/2, xa_cli_main/0]).
 -export_type([xan_strlist/0, xan_symlist/0, xan_intlist/0, xan_strmap/0, xan_strset/0, xan_symset/0, xan_intset/0, xan_intuset/0, xan_intanyumap/0, xan_intcntumap/0, xan_anyumap/0, xan_strpair/0, xan_respair/0, xan_res/1, xan_pred/1]).
 
 %% Type aliases for common native verifier container, result, and predicate shapes.
@@ -21502,13 +21502,13 @@ xan_t9c_hdr_name(Hdr) ->
         end
     end.
 
-%% Scan a def header's parameter list for a (tyvar Trait) pair that marks the whole header as constrained.
+%% Scan a def header's parameter list for a `(tyvar Trait ...)` constraint list that marks the header as constrained.
 xan_t9c_any_constraint_p(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
         false -> case (al_pairp(al_car(Ps)) andalso
             al_truthy(xan_proper_list_p(al_car(Ps))) andalso
-            (xan_proper_list_len(al_car(Ps)) =:= 2)) of
+            (xan_proper_list_len(al_car(Ps)) >= 2)) of
             true -> true;
             false -> xan_t9c_any_constraint_p(al_cdr(Ps))
         end
@@ -22071,7 +22071,26 @@ xan_t9c_rest_param_p(Ps) ->
         end
     end.
 
-%% Validate the parameters of a constrained generic header: every value parameter carries a trait constraint.
+%% Validate one type parameter's list of trait bounds `(Trait1 Trait2 ...)`, rejecting undeclared or duplicate bounds.
+xan_t9c_parse_trait_bounds(Ts, Traits, Seen, Ctx, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            Tr = al_car(Ts),
+            case (not (is_atom(Tr) andalso (not (Tr =:= nil orelse Tr =:= [])) andalso (not (Tr =:= true)))) of
+                true -> xan_err_cat("Malformed trait constraint in ", Ctx);
+                false -> case (not maps:is_key(xan_t9c_lc(Tr), Traits)) of
+                    true -> xan_err_cat("Undeclared trait constraint in ", (Ctx ++ (": " ++ al_str(Tr))));
+                    false -> case maps:is_key(xan_t9c_lc(Tr), Seen) of
+                        true -> xan_err_cat("Duplicate trait constraint in ", (Ctx ++ (": " ++ al_str(Tr))));
+                        false -> Tlc = xan_t9c_lc(Tr),
+                        xan_t9c_parse_trait_bounds(al_cdr(Ts), Traits, al_put(Seen, Tlc, true), Ctx, al_cons(Tlc, Acc))
+                    end
+                end
+            end
+    end.
+
+%% Validate the parameters of a constrained generic header: every value parameter carries one or more trait bounds.
 xan_t9c_parse_ghdr(Ps, Traits, Gname, Seen, Tvs, Trs, Eps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(true, al_vec([lists:reverse(Tvs), lists:reverse(Trs), lists:reverse(Eps)]));
@@ -22098,9 +22117,8 @@ xan_t9c_parse_ghdr(Ps, Traits, Gname, Seen, Tvs, Trs, Eps) ->
                     true -> xan_err_cat("Every value type parameter must carry a trait constraint in ", Ctx);
                     false -> case (not ((is_list(P) andalso P =/= []) andalso
                         al_truthy(xan_proper_list_p(P)) andalso
-                        (xan_proper_list_len(P) =:= 2) andalso
-                        is_atom(al_car(P)) andalso
-                        is_atom(al_nth(1, P)))) of
+                        (xan_proper_list_len(P) >= 2) andalso
+                        is_atom(al_car(P)))) of
                         true -> xan_err_cat("Malformed type parameter constraint in ", Ctx);
                         false -> case (al_null(al_car(P)) orelse
                             (al_car(P) =:= true) orelse
@@ -22110,18 +22128,18 @@ xan_t9c_parse_ghdr(Ps, Traits, Gname, Seen, Tvs, Trs, Eps) ->
                             true -> xan_err_cat("Invalid constrained type parameter in ", Ctx);
                             false -> case maps:is_key(xan_t9c_lc(al_car(P)), Seen) of
                                 true -> xan_err_cat("Duplicate type parameter in ", Ctx);
-                                false -> case (not maps:is_key(xan_t9c_lc(al_nth(1, P)), Traits)) of
-                                    true -> xan_err_cat("Undeclared trait constraint in ", (Ctx ++ (": " ++ al_str(al_nth(1, P)))));
-                                    false -> xan_t9c_parse_ghdr(
+                                false -> xan_let_ok(
+                                    (bnds(xan_t9c_parse_trait_bounds(al_cdr(P), Traits, #{}, Ctx, nil)))(),
+                                    [xan_t9c_parse_ghdr(
                                         al_cdr(Ps),
                                         Traits,
                                         Gname,
                                         al_put(Seen, xan_t9c_lc(al_car(P)), true),
                                         al_cons(al_car(P), Tvs),
-                                        al_cons(xan_t9c_lc(al_nth(1, P)), Trs),
+                                        al_cons(bnds, Trs),
                                         Eps
-                                    )
-                                end
+                                    )]
+                                )
                             end
                         end
                     end
@@ -22153,14 +22171,58 @@ xan_t9c_parse_generic(F, Traits) ->
         end
     end.
 
-%% Declared return type of a def form when it is one of the modelled scalars, else nil.
+%% Unwrap an inline refined scalar return type `(T pred)` to `T` only when `T` is a modelled scalar or a
+%% type variable in `tvs`, so parameterized types such as `(vec (or i64 str))` are never misread as refinements.
+xan_t9c_ret_ref_p(Rt, Tvs) ->
+    case (is_list(Rt) andalso Rt =/= []) of
+        true ->
+            case al_truthy(xan_proper_list_p(Rt)) of
+                true ->
+                    case (xan_proper_list_len(Rt) =:= 2) of
+                        true ->
+                            case is_atom(al_car(Rt)) of
+                                true ->
+                                    case al_pairp(al_car(al_cdr(Rt))) of
+                                        true ->
+                                            case xan_t9c_modeled_type_p(al_car(Rt)) of
+                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                _ ->
+                                                    case (not (Tvs =:= nil orelse Tvs =:= [])) of
+                                                        true ->
+                                                            xan_t9c_member_lc_p(al_car(Rt), Tvs);
+                                                        false -> nil
+                                                    end
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Unwrap an inline refined scalar return type `(T pred)` to its base symbol `T`, leaving other shapes untouched.
+xan_t9c_ret_base(Rt, Tvs) ->
+    case al_truthy(xan_t9c_ret_ref_p(Rt, Tvs)) of
+        true -> al_car(Rt);
+        false -> Rt
+    end.
+
+%% Declared return type of a def form when its base is one of the modelled scalars, else nil.
 xan_t9c_def_ret(F) ->
     Tail = al_cdr(al_cdr(al_cdr(F))),
     case ((is_list(Tail) andalso Tail =/= []) andalso
         al_truthy(xan_arrow_sym_p(al_car(Tail))) andalso
-        al_pairp(al_cdr(Tail)) andalso
-        al_truthy(xan_t9c_modeled_type_p(al_car(al_cdr(Tail))))) of
-        true -> al_car(al_cdr(Tail));
+        al_pairp(al_cdr(Tail))) of
+        true ->
+            Base = xan_t9c_ret_base(al_car(al_cdr(Tail)), nil),
+            case al_truthy(xan_t9c_modeled_type_p(Base)) of
+                true -> Base;
+                false -> nil
+            end;
         false -> nil
     end.
 
@@ -22434,24 +22496,61 @@ xan_t9c_tuple_join(Tys, Rest, Acc) ->
         false -> xan_t9c_tuple_join(al_cdr(Tys), Rest, xan_t9c_tuple_cons(al_car(Tys), Rest, Acc))
     end.
 
-%% Cartesian product of the impl types of each constraint: the exact set of instances that must be verified.
+%% Filter a candidate concrete type list to those that also appear in `other`, preserving order.
+xan_t9c_filter_types(Tys, Other, Acc) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xan_t9c_member_lc_p(al_car(Tys), Other)) of
+            true -> xan_t9c_filter_types(al_cdr(Tys), Other, al_cons(al_car(Tys), Acc));
+            false -> xan_t9c_filter_types(al_cdr(Tys), Other, Acc)
+        end
+    end.
+
+%% Concrete types implementing every trait in `tr-list`, in declaration order of the first trait.
+xan_t9c_intersect_types_loop(Trs, Impltypes, Cur) ->
+    case ((Trs =:= nil orelse Trs =:= []) orelse (Cur =:= nil orelse Cur =:= [])) of
+        true -> Cur;
+        false ->
+            xan_t9c_intersect_types_loop(
+                al_cdr(Trs),
+                Impltypes,
+                xan_t9c_filter_types(Cur, al_map_get_or(Impltypes, al_car(Trs), nil), nil)
+            )
+    end.
+
+%% Concrete types satisfying all trait bounds of one constrained type parameter.
+xan_t9c_intersect_types(TrList, Impltypes) ->
+    case (TrList =:= nil orelse TrList =:= []) of
+        true -> nil;
+        false ->
+            xan_t9c_intersect_types_loop(
+                al_cdr(TrList),
+                Impltypes,
+                al_map_get_or(Impltypes, al_car(TrList), nil)
+            )
+    end.
+
+%% Cartesian product of the impl types satisfying each constraint: the exact set of instances that must be verified.
 xan_t9c_tuples(Trs, Impltypes) ->
     case (Trs =:= nil orelse Trs =:= []) of
         true -> [nil];
         false ->
             xan_t9c_tuple_join(
-                al_map_get_or(Impltypes, al_car(Trs), nil),
+                xan_t9c_intersect_types(al_car(Trs), Impltypes),
                 xan_t9c_tuples(al_cdr(Trs), Impltypes),
                 nil
             )
     end.
 
-%% Every constraint of a generic needs at least one impl, else its instances could never be verified.
+%% Every constraint set of a generic needs at least one concrete type implementing all its traits.
 xan_t9c_check_constraints(Trs, Impltypes, Gname) ->
     case (Trs =:= nil orelse Trs =:= []) of
         true -> [true];
-        false -> case al_null(al_map_get_or(Impltypes, al_car(Trs), nil)) of
-            true -> xan_err_cat("Missing impl for trait constraint ", (al_car(Trs) ++ (" of " ++ al_str(Gname))));
+        false -> case al_null(xan_t9c_intersect_types(al_car(Trs), Impltypes)) of
+            true -> xan_err_cat(
+                "Missing impl for trait constraint ",
+                (al_car(al_car(Trs)) ++ (" of " ++ al_str(Gname)))
+            );
             false -> xan_t9c_check_constraints(al_cdr(Trs), Impltypes, Gname)
         end
     end.
@@ -22480,7 +22579,7 @@ xan_t9c_subst_ty_list(Tys, Tymap, Acc) ->
         false -> xan_t9c_subst_ty_list(al_cdr(Tys), Tymap, al_cons(xan_t9c_subst_ty(al_car(Tys), Tymap), Acc))
     end.
 
-%% Substitute type variables in a typed parameter list, leaving parameter names untouched.
+%% Substitute type variables in a typed or inline-refined parameter list, leaving parameter names untouched.
 xan_t9c_subst_params(Ps, Tymap, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -22494,7 +22593,13 @@ xan_t9c_subst_params(Ps, Tymap, Acc) ->
                     (xan_proper_list_len(P) =:= 2) andalso
                     is_atom(al_car(P))) of
                     true -> [al_car(P), xan_t9c_subst_ty(al_nth(1, P), Tymap)];
-                    false -> P
+                    false -> case ((is_list(P) andalso P =/= []) andalso
+                        al_truthy(xan_proper_list_p(P)) andalso
+                        (xan_proper_list_len(P) =:= 3) andalso
+                        is_atom(al_car(P))) of
+                        true -> [al_car(P), xan_t9c_subst_ty(al_nth(1, P), Tymap), xan_t9c_subst_body(al_nth(2, P), Tymap)];
+                        false -> P
+                    end
                 end, Acc)
             )
     end.
@@ -22538,15 +22643,20 @@ xan_t9c_subst_body(E, Tymap) ->
                 true -> xan_t9c_subst_body_list(E, Tymap, nil);
                 false -> case (al_car(E) =:= quote) of
                     true -> E;
-                    false -> case (((al_car(E) =:= 'let') orelse (al_car(E) =:= 'let*')) andalso
+                    false -> case (((al_car(E) =:= 'let') orelse (al_car(E) =:= 'let*') orelse (al_car(E) =:= 'par-let')) andalso
                         (xan_proper_list_len(E) >= 3) andalso
                         al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
                         true -> [al_car(E) | al_cons(xan_t9c_subst_binds(al_car(al_cdr(E)), Tymap, nil), xan_t9c_subst_body_list(al_cdr(al_cdr(E)), Tymap, nil))];
-                        false -> case ((al_car(E) =:= lambda) andalso
-                            (xan_proper_list_len(E) >= 3) andalso
+                        false -> case (((al_car(E) =:= bind) orelse (al_car(E) =:= 'mv-let')) andalso
+                            (xan_proper_list_len(E) >= 4) andalso
                             al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
-                            true -> [al_car(E) | al_cons(xan_t9c_subst_params(al_car(al_cdr(E)), Tymap, nil), xan_t9c_subst_tail(al_cdr(al_cdr(E)), Tymap))];
-                            false -> xan_t9c_subst_body_list(E, Tymap, nil)
+                            true -> [al_car(E) | [xan_t9c_subst_params(al_car(al_cdr(E)), Tymap, nil) | al_cons(xan_t9c_subst_body(al_nth(2, E), Tymap), xan_t9c_subst_body_list(al_cdr(al_cdr(al_cdr(E))), Tymap, nil))]];
+                            false -> case ((al_car(E) =:= lambda) andalso
+                                (xan_proper_list_len(E) >= 3) andalso
+                                al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
+                                true -> [al_car(E) | al_cons(xan_t9c_subst_params(al_car(al_cdr(E)), Tymap, nil), xan_t9c_subst_tail(al_cdr(al_cdr(E)), Tymap, nil))];
+                                false -> xan_t9c_subst_body_list(E, Tymap, nil)
+                            end
                         end
                     end
                 end
@@ -22561,22 +22671,27 @@ xan_t9c_subst_body_list(Es, Tymap, Acc) ->
         false -> xan_t9c_subst_body_list(al_cdr(Es), Tymap, al_cons(xan_t9c_subst_body(al_car(Es), Tymap), Acc))
     end.
 
-%% Substitute type variables across a def tail, covering the return type and every body type position.
-xan_t9c_subst_tail(Tail, Tymap) ->
+%% Substitute type variables across a def tail, covering plain and refined return types and body type positions.
+xan_t9c_subst_tail(Tail, Tymap, Tvs) ->
     case ((is_list(Tail) andalso Tail =/= []) andalso
         al_truthy(xan_arrow_sym_p(al_car(Tail))) andalso
         al_pairp(al_cdr(Tail))) of
-        true -> [al_car(Tail) | al_cons(xan_t9c_subst_ty(al_car(al_cdr(Tail)), Tymap), xan_t9c_subst_body_list(al_cdr(al_cdr(Tail)), Tymap, nil))];
+        true ->
+            Rt = al_car(al_cdr(Tail)),
+            [al_car(Tail) | al_cons(case al_truthy(xan_t9c_ret_ref_p(Rt, Tvs)) of
+    true -> [xan_t9c_subst_ty(al_car(Rt), Tymap), xan_t9c_subst_body(al_car(al_cdr(Rt)), Tymap)];
+    false -> xan_t9c_subst_ty(Rt, Tymap)
+end, xan_t9c_subst_body_list(al_cdr(al_cdr(Tail)), Tymap, nil))];
         false -> xan_t9c_subst_body_list(Tail, Tymap, nil)
     end.
 
-%% Declared return type of a constrained generic, before substitution.
+%% Declared return base type of a constrained generic, before substitution.
 xan_t9c_gret(G) ->
     Tail = al_at(G, 6),
     case ((is_list(Tail) andalso Tail =/= []) andalso
         al_truthy(xan_arrow_sym_p(al_car(Tail))) andalso
         al_pairp(al_cdr(Tail))) of
-        true -> al_car(al_cdr(Tail));
+        true -> xan_t9c_ret_base(al_car(al_cdr(Tail)), al_at(G, 2));
         false -> nil
     end.
 
@@ -22738,20 +22853,31 @@ xan_t9c_typeof_call(E, Env, Gt) ->
         end
     end.
 
+%% Extract the declared type from a typed `(name ty)` or inline-refined `(name ty pred)` parameter, or nil.
+xan_t9c_param_type(P) ->
+    case ((is_list(P) andalso P =/= []) andalso
+        al_truthy(xan_proper_list_p(P)) andalso
+        is_atom(al_car(P)) andalso
+        al_truthy(begin
+            N = xan_proper_list_len(P),
+            ((N =:= 2) orelse (N =:= 3))
+        end)) of
+        true -> al_nth(1, P);
+        false -> nil
+    end.
+
 %% Match declared parameter types against inferred argument types, binding each type variable consistently.
 xan_t9c_solve_loop(Ps, Args, Env, Gt, Tvs, Bm, Gname) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
         true -> al_cons(true, Bm);
         false ->
-            P = al_car(Ps),
-            case (not ((is_list(P) andalso P =/= []) andalso
-                al_truthy(xan_proper_list_p(P)) andalso
-                (xan_proper_list_len(P) =:= 2) andalso
-                is_atom(al_nth(1, P)) andalso
-                al_truthy(xan_t9c_member_lc_p(al_nth(1, P), Tvs)))) of
+            Pty = xan_t9c_param_type(al_car(Ps)),
+            case (not (is_atom(Pty) andalso
+                (not (Pty =:= nil orelse Pty =:= [])) andalso
+                al_truthy(xan_t9c_member_lc_p(Pty, Tvs)))) of
                 true -> xan_t9c_solve_loop(al_cdr(Ps), al_cdr(Args), Env, Gt, Tvs, Bm, Gname);
                 false ->
-                    Tvlc = xan_t9c_lc(al_nth(1, P)),
+                    Tvlc = xan_t9c_lc(Pty),
                     Aty = xan_t9c_typeof(al_car(Args), Env, Gt),
                     case (Aty =:= nil orelse Aty =:= []) of
                         true -> xan_err_cat("Cannot infer the concrete type of an argument to constrained generic ", Gname);
@@ -22763,13 +22889,27 @@ xan_t9c_solve_loop(Ps, Args, Env, Gt, Tvs, Bm, Gname) ->
             end
     end.
 
-%% Order a solved binding into header order, checking every solution implements the constraint it was bound for.
+%% True when `tylc` implements every trait in `tr-list`.
+xan_t9c_has_all_impls(TrList, Tylc, Implset) ->
+    case (TrList =:= nil orelse TrList =:= []) of
+        true -> true;
+        false -> case (not maps:is_key(xan_t9c_impl_key(al_car(TrList), Tylc), Implset)) of
+            true -> nil;
+            false -> xan_t9c_has_all_impls(al_cdr(TrList), Tylc, Implset)
+        end
+    end.
+
+%% Order a solved binding into header order, checking every solution implements every trait bound on it.
 xan_t9c_order_sol(Tvs, Trs, Bm, Gt, Gname, Acc) ->
     case (Tvs =:= nil orelse Tvs =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
         false -> case (not maps:is_key(xan_t9c_lc(al_car(Tvs)), Bm)) of
             true -> xan_err_cat("Unresolved type parameter in call to constrained generic ", Gname);
-            false -> case (not maps:is_key(xan_t9c_impl_key(al_car(Trs), xan_t9c_lc(maps:get(xan_t9c_lc(al_car(Tvs)), Bm, nil))), xan_t9c_gt_implset(Gt))) of
+            false -> case (not al_truthy(xan_t9c_has_all_impls(
+                al_car(Trs),
+                xan_t9c_lc(maps:get(xan_t9c_lc(al_car(Tvs)), Bm, nil)),
+                xan_t9c_gt_implset(Gt)
+            ))) of
                 true -> xan_err_cat("Missing impl for the type argument of constrained generic ", Gname);
                 false -> xan_t9c_order_sol(
                     al_cdr(Tvs),
@@ -22794,20 +22934,17 @@ xan_t9c_solve(G, Args, Env, Gt) ->
             )
     end.
 
-%% Type environment of a typed parameter list, holding only the modelled scalar types resolution can use.
+%% Type environment of a typed or refined parameter list, holding only the modelled scalar types resolution can use.
 xan_t9c_param_env(Ps, Env) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Env;
         false ->
             P = al_car(Ps),
+            Pty = xan_t9c_param_type(P),
             xan_t9c_param_env(
                 al_cdr(Ps),
-                case ((is_list(P) andalso P =/= []) andalso
-                    al_truthy(xan_proper_list_p(P)) andalso
-                    (xan_proper_list_len(P) =:= 2) andalso
-                    is_atom(al_car(P)) andalso
-                    al_truthy(xan_t9c_modeled_type_p(al_nth(1, P)))) of
-                    true -> al_put(Env, xan_t9c_lc(al_car(P)), al_nth(1, P));
+                case ((not (Pty =:= nil orelse Pty =:= [])) andalso al_truthy(xan_t9c_modeled_type_p(Pty))) of
+                    true -> al_put(Env, xan_t9c_lc(al_car(P)), Pty);
                     false -> case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P))) of
                         true -> maps:remove(xan_t9c_lc(al_car(P)), Env);
                         false -> case is_atom(P) of
@@ -22819,29 +22956,27 @@ xan_t9c_param_env(Ps, Env) ->
             )
     end.
 
-%% Map each parameter declared at a type variable to that variable, so a trait call inside a generic body is
-%% checked against the constraint the header actually declares.
+%% Map each parameter declared at a type variable to a singleton list of that variable, so trait and generic calls
+%% inside a generic body are checked against the constraints the header actually declares.
 xan_t9c_param_tvenv(Ps, Tvs, Env) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Env;
         false ->
             P = al_car(Ps),
+            Pty = xan_t9c_param_type(P),
             xan_t9c_param_tvenv(
                 al_cdr(Ps),
                 Tvs,
-                case ((is_list(P) andalso P =/= []) andalso
-                    al_truthy(xan_proper_list_p(P)) andalso
-                    (xan_proper_list_len(P) =:= 2) andalso
-                    is_atom(al_car(P)) andalso
-                    is_atom(al_nth(1, P)) andalso
-                    al_truthy(xan_t9c_member_lc_p(al_nth(1, P), Tvs))) of
-                    true -> al_put(Env, xan_t9c_lc(al_car(P)), xan_t9c_lc(al_nth(1, P)));
+                case (is_atom(Pty) andalso
+                    (not (Pty =:= nil orelse Pty =:= [])) andalso
+                    al_truthy(xan_t9c_member_lc_p(Pty, Tvs))) of
+                    true -> al_put(Env, xan_t9c_lc(al_car(P)), [xan_t9c_lc(Pty)]);
                     false -> Env
                 end
             )
     end.
 
-%% Constraint map of a generic header, pairing each type variable with the trait it must satisfy.
+%% Constraint map of a generic header, pairing each type variable with the list of traits it must satisfy.
 xan_t9c_cmap(Tvs, Trs, Acc) ->
     case ((Tvs =:= nil orelse Tvs =:= []) orelse (Trs =:= nil orelse Trs =:= [])) of
         true -> Acc;
@@ -22954,8 +23089,310 @@ xan_t9c_rw_items(Es, Env, Tvenv, Cmap, Gt, Ctx, Acc) ->
             )
     end.
 
-%% Rewrite let/let* bindings, extending the type environment with each binder's declared or inferred type.
-%% A parallel `let` reads both environments from the entry scope, so one binder never sees another's tag.
+%% String membership check used for trait-bound lists and type-variable tag sets.
+xan_t9c_str_mem_p(S, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (S =:= al_car(Xs)) of
+            true -> true;
+            false -> xan_t9c_str_mem_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% Deduplicated union of two lowercase type-variable tag lists.
+xan_t9c_tvs_union(A, B) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> B;
+        false -> case al_truthy(xan_t9c_str_mem_p(al_car(A), B)) of
+            true -> xan_t9c_tvs_union(al_cdr(A), B);
+            false -> xan_t9c_tvs_union(al_cdr(A), al_cons(al_car(A), B))
+        end
+    end.
+
+%% Final expression of a non-empty body sequence, or nil when empty.
+xan_t9c_last_expr(Es) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Es)) of
+            true -> al_car(Es);
+            false -> xan_t9c_last_expr(al_cdr(Es))
+        end
+    end.
+
+%% Propagate type-variable tags across `let`/`let*`/`par-let` bindings for expression-level constraint tracking.
+xan_t9c_tvs_binds(Bs, Seq, Itv, Ctv, Gt) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> Ctv;
+        false ->
+            B = al_car(Bs),
+            Ut = case al_truthy(Seq) of
+                true -> Ctv;
+                false -> Itv
+            end,
+            case (not ((is_list(B) andalso B =/= []) andalso
+                al_truthy(xan_proper_list_p(B)) andalso
+                (xan_proper_list_len(B) =:= 2))) of
+                true -> xan_t9c_tvs_binds(al_cdr(Bs), Seq, Itv, Ctv, Gt);
+                false ->
+                    Nm = case (al_pairp(al_car(B)) andalso
+                        al_truthy(xan_proper_list_p(al_car(B))) andalso
+                        is_atom(al_car(al_car(B)))) of
+                        true -> al_car(al_car(B));
+                        false -> al_car(B)
+                    end,
+                    Tags = xan_t9c_tvs_of(al_nth(1, B), Ut, Gt),
+                    Ntv = case (not is_atom(Nm)) of
+                        true -> Ctv;
+                        false -> case (Tags =:= nil orelse Tags =:= []) of
+                            true -> maps:remove(xan_t9c_lc(Nm), Ctv);
+                            false -> al_put(Ctv, xan_t9c_lc(Nm), Tags)
+                        end
+                    end,
+                    xan_t9c_tvs_binds(al_cdr(Bs), Seq, Itv, Ntv, Gt)
+            end
+    end.
+
+%% Propagate positional `(values ...)` type-variable tags into `bind`/`mv-let` binders.
+xan_t9c_tvs_bind_vals(Ps, Vs, Itv, Ctv, Gt) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Ctv;
+        false ->
+            P = al_car(Ps),
+            Nm = case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P))) of
+                true -> al_car(P);
+                false -> case is_atom(P) of
+                    true -> P;
+                    false -> nil
+                end
+            end,
+            Tags = case (is_list(Vs) andalso Vs =/= []) of
+                true -> xan_t9c_tvs_of(al_car(Vs), Itv, Gt);
+                false -> nil
+            end,
+            Ntv = case (Nm =:= nil orelse Nm =:= []) of
+                true -> Ctv;
+                false -> case (Tags =:= nil orelse Tags =:= []) of
+                    true -> maps:remove(xan_t9c_lc(Nm), Ctv);
+                    false -> al_put(Ctv, xan_t9c_lc(Nm), Tags)
+                end
+            end,
+            xan_t9c_tvs_bind_vals(
+                al_cdr(Ps),
+                case (is_list(Vs) andalso Vs =/= []) of
+                    true -> al_cdr(Vs);
+                    false -> nil
+                end,
+                Itv,
+                Ntv,
+                Gt
+            )
+    end.
+
+%% Union of type-variable tags produced across every clause body of a `cond` expression.
+xan_t9c_tvs_cond(Cls, Tvenv, Gt, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> Acc;
+        false ->
+            C = al_car(Cls),
+            xan_t9c_tvs_cond(
+                al_cdr(Cls),
+                Tvenv,
+                Gt,
+                case ((is_list(C) andalso C =/= []) andalso
+                    al_truthy(xan_proper_list_p(C)) andalso
+                    al_pairp(al_cdr(C))) of
+                    true -> xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(al_cdr(C)), Tvenv, Gt), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Union of type-variable tags produced across every clause body of a `case` expression.
+xan_t9c_tvs_case(Cls, Tvenv, Gt, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> Acc;
+        false ->
+            C = al_car(Cls),
+            xan_t9c_tvs_case(
+                al_cdr(Cls),
+                Tvenv,
+                Gt,
+                case ((is_list(C) andalso C =/= []) andalso
+                    al_truthy(xan_proper_list_p(C)) andalso
+                    al_pairp(al_cdr(C))) of
+                    true -> xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(al_cdr(C)), Tvenv, Gt), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Union of type-variable tags produced across every arm body of a `match` expression.
+xan_t9c_tvs_match(Cls, Tvenv, Gt, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> Acc;
+        false ->
+            C = al_car(Cls),
+            xan_t9c_tvs_match(
+                al_cdr(Cls),
+                Tvenv,
+                Gt,
+                case ((is_list(C) andalso C =/= []) andalso
+                    al_truthy(xan_proper_list_p(C)) andalso
+                    al_pairp(al_cdr(C))) of
+                    true ->
+                        Ntv = xan_t9c_drop_pat(al_car(C), Tvenv),
+                        xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(al_cdr(C)), Ntv, Gt), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect type-variable tags of arguments passed at parameter positions typed at `gtvlc` in a generic call.
+xan_t9c_tvs_gen_ret(Ps, Args, Gtvlc, Tvenv, Gt, Acc) ->
+    case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
+        true -> Acc;
+        false ->
+            Pty = xan_t9c_param_type(al_car(Ps)),
+            xan_t9c_tvs_gen_ret(
+                al_cdr(Ps),
+                al_cdr(Args),
+                Gtvlc,
+                Tvenv,
+                Gt,
+                case (is_atom(Pty) andalso (not (Pty =:= nil orelse Pty =:= [])) andalso (xan_t9c_lc(Pty) =:= Gtvlc)) of
+                    true -> xan_t9c_tvs_union(xan_t9c_tvs_of(al_car(Args), Tvenv, Gt), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Compute all caller type variables an expression can evaluate to, closing constraint-laundering through
+%% `if`/`cond`/`let`/`par-let`/`bind`/trait-call/generic-call wrappers.
+xan_t9c_tvs_of(E, Tvenv, Gt) ->
+    case ((Tvenv =:= nil orelse Tvenv =:= []) orelse (al_len(Tvenv) =:= 0)) of
+        true -> nil;
+        false -> case (is_atom(E) andalso (not (E =:= nil orelse E =:= []))) of
+            true -> al_map_get_or(Tvenv, xan_t9c_lc(E), nil);
+            false -> case (not ((is_list(E) andalso E =/= []) andalso
+                al_truthy(xan_proper_list_p(E)) andalso
+                is_atom(al_car(E)))) of
+                true -> nil;
+                false -> Hd = al_car(E),
+                Hlc = xan_t9c_lc(al_car(E)),
+                case ((Hd =:= quote) orelse (Hd =:= '__xa_vec_lit') orelse (Hd =:= '__xan_float')) of
+                    true -> nil;
+                    false -> case ((Hd =:= 'if') andalso (xan_proper_list_len(E) =:= 4)) of
+                        true -> xan_t9c_tvs_union(xan_t9c_tvs_of(al_nth(2, E), Tvenv, Gt), xan_t9c_tvs_of(al_nth(3, E), Tvenv, Gt));
+                        false -> case (Hd =:= 'cond') of
+                            true -> xan_t9c_tvs_cond(al_cdr(E), Tvenv, Gt, nil);
+                            false -> case ((Hd =:= 'case') andalso (xan_proper_list_len(E) >= 2)) of
+                                true -> xan_t9c_tvs_case(al_cdr(al_cdr(E)), Tvenv, Gt, nil);
+                                false -> case (((Hd =:= match) orelse (Hd =:= 'recv-match')) andalso (xan_proper_list_len(E) >= 2)) of
+                                    true -> xan_t9c_tvs_match(al_cdr(al_cdr(E)), Tvenv, Gt, nil);
+                                    false -> case (((Hd =:= progn) orelse (Hd =:= 'with-arena')) andalso al_pairp(al_cdr(E))) of
+                                        true -> xan_t9c_tvs_of(xan_t9c_last_expr(al_cdr(E)), Tvenv, Gt);
+                                        false -> case (((Hd =:= 'let') orelse (Hd =:= 'let*') orelse (Hd =:= 'par-let')) andalso
+                                            (xan_proper_list_len(E) >= 3) andalso
+                                            al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
+                                            true -> xan_t9c_tvs_of(
+                                                xan_t9c_last_expr(al_cdr(al_cdr(E))),
+                                                xan_t9c_tvs_binds(al_car(al_cdr(E)), (Hd =:= 'let*'), Tvenv, Tvenv, Gt),
+                                                Gt
+                                            );
+                                            false -> case (((Hd =:= bind) orelse (Hd =:= 'mv-let')) andalso
+                                                (xan_proper_list_len(E) >= 4) andalso
+                                                al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
+                                                true -> Prod = al_nth(2, E),
+                                                Vs = case ((is_list(Prod) andalso Prod =/= []) andalso
+                                                    al_truthy(xan_proper_list_p(Prod)) andalso
+                                                    (al_car(Prod) =:= values)) of
+                                                    true -> al_cdr(Prod);
+                                                    false -> nil
+                                                end,
+                                                Ntv = xan_t9c_tvs_bind_vals(
+                                                    al_car(al_cdr(E)),
+                                                    Vs,
+                                                    Tvenv,
+                                                    xan_t9c_drop_params(al_car(al_cdr(E)), Tvenv),
+                                                    Gt
+                                                ),
+                                                xan_t9c_tvs_of(xan_t9c_last_expr(al_cdr(al_cdr(al_cdr(E)))), Ntv, Gt);
+                                                false -> case maps:is_key(Hlc, xan_t9c_gt_mmap(Gt)) of
+                                                    true -> Trec = maps:get(maps:get(Hlc, xan_t9c_gt_mmap(Gt), nil), xan_t9c_gt_traits(Gt), nil),
+                                                    Mrec = xan_t9c_find_method(al_at(Trec, 2), Hlc),
+                                                    case ((not (Mrec =:= nil orelse Mrec =:= [])) andalso
+                                                        al_pairp(al_cdr(E)) andalso
+                                                        (xan_t9c_lc(al_at(Mrec, 2)) =:= xan_t9c_lc(al_at(Trec, 1)))) of
+                                                        true -> xan_t9c_tvs_of(al_car(al_cdr(E)), Tvenv, Gt);
+                                                        false -> nil
+                                                    end;
+                                                    false -> case maps:is_key(Hlc, xan_t9c_gt_gmap(Gt)) of
+                                                        true -> G = maps:get(Hlc, xan_t9c_gt_gmap(Gt), nil),
+                                                        Rt = xan_t9c_gret(G),
+                                                        case (is_atom(Rt) andalso
+                                                            (not (Rt =:= nil orelse Rt =:= [])) andalso
+                                                            al_truthy(xan_t9c_member_lc_p(Rt, al_at(G, 2)))) of
+                                                            true -> xan_t9c_tvs_gen_ret(al_at(G, 5), al_cdr(E), xan_t9c_lc(Rt), Tvenv, Gt, nil);
+                                                            false -> nil
+                                                        end;
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
+xan_t9c_tvs_have_trait_p(Tvs, Trlc, Cmap) ->
+    case (Tvs =:= nil orelse Tvs =:= []) of
+        true -> true;
+        false -> case (not al_truthy(xan_t9c_str_mem_p(Trlc, al_map_get_or(Cmap, al_car(Tvs), nil)))) of
+            true -> nil;
+            false -> xan_t9c_tvs_have_trait_p(al_cdr(Tvs), Trlc, Cmap)
+        end
+    end.
+
+%% True when every caller type variable in `tvs` declares every trait required in `req-trs`.
+xan_t9c_tvs_have_all_p(Tvs, ReqTrs, Cmap) ->
+    case (ReqTrs =:= nil orelse ReqTrs =:= []) of
+        true -> true;
+        false -> case (not al_truthy(xan_t9c_tvs_have_trait_p(Tvs, al_car(ReqTrs), Cmap))) of
+            true -> nil;
+            false -> xan_t9c_tvs_have_all_p(Tvs, al_cdr(ReqTrs), Cmap)
+        end
+    end.
+
+%% Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic.
+xan_t9c_check_gen_args(Ps, Args, G, Tvenv, Cmap, Gt, Ctx) ->
+    case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
+        true -> [true];
+        false ->
+            Pty = xan_t9c_param_type(al_car(Ps)),
+            case (not (is_atom(Pty) andalso
+                (not (Pty =:= nil orelse Pty =:= [])) andalso
+                al_truthy(xan_t9c_member_lc_p(Pty, al_at(G, 2))))) of
+                true -> xan_t9c_check_gen_args(al_cdr(Ps), al_cdr(Args), G, Tvenv, Cmap, Gt, Ctx);
+                false ->
+                    ArgTvs = xan_t9c_tvs_of(al_car(Args), Tvenv, Gt),
+                    GCmap = xan_t9c_cmap(al_at(G, 2), al_at(G, 3), #{}),
+                    ReqTrs = al_map_get_or(GCmap, xan_t9c_lc(Pty), nil),
+                    case (not al_truthy(xan_t9c_tvs_have_all_p(ArgTvs, ReqTrs, Cmap))) of
+                        true -> xan_err_cat("Unconstrained call to constrained generic ", (al_str(al_at(G, 1)) ++ (" in " ++ Ctx)));
+                        false -> xan_t9c_check_gen_args(al_cdr(Ps), al_cdr(Args), G, Tvenv, Cmap, Gt, Ctx)
+                    end
+            end
+    end.
+
+%% Rewrite let/let*/par-let bindings, extending the type environment with each binder's declared or inferred type.
+%% A parallel `let` or `par-let` reads both environments from the entry scope, so one binder never sees another's tag.
 xan_t9c_rw_binds(Bs, Cmap, Gt, Ctx, Seq, Ienv, Itv, Cenv, Ctv, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> al_cons(true, al_vec([lists:reverse(Acc), Cenv, Ctv]));
@@ -22993,6 +23430,7 @@ xan_t9c_rw_binds(Bs, Cmap, Gt, Ctx, Seq, Ienv, Itv, Cenv, Ctv, Acc) ->
                                 true -> Dty;
                                 false -> xan_t9c_typeof(al_nth(1, B), Ue, Gt)
                             end,
+                            Tvs = xan_t9c_tvs_of(al_nth(1, B), Ut, Gt),
                             case (not is_atom(Nm)) of
                                 true -> al_cons(nil, ("Malformed let binder in " ++ Ctx));
                                 false -> case (maps:is_key(xan_t9c_lc(Nm), xan_t9c_gt_mmap(Gt)) orelse
@@ -23010,8 +23448,8 @@ xan_t9c_rw_binds(Bs, Cmap, Gt, Ctx, Seq, Ienv, Itv, Cenv, Ctv, Acc) ->
                                             true -> al_put(Cenv, xan_t9c_lc(Nm), Ty);
                                             false -> maps:remove(xan_t9c_lc(Nm), Cenv)
                                         end,
-                                        case (is_atom(al_nth(1, B)) andalso maps:is_key(xan_t9c_lc(al_nth(1, B)), Ut)) of
-                                            true -> al_put(Ctv, xan_t9c_lc(Nm), maps:get(xan_t9c_lc(al_nth(1, B)), Ut, nil));
+                                        case (not (Tvs =:= nil orelse Tvs =:= [])) of
+                                            true -> al_put(Ctv, xan_t9c_lc(Nm), Tvs);
                                             false -> maps:remove(xan_t9c_lc(Nm), Ctv)
                                         end,
                                         al_cons([al_car(B), iv], Acc)
@@ -23023,7 +23461,7 @@ xan_t9c_rw_binds(Bs, Cmap, Gt, Ctx, Seq, Ienv, Itv, Cenv, Ctv, Acc) ->
             end
     end.
 
-%% Rewrite a let/let* form under the environment its own binders establish.
+%% Rewrite a let/let*/par-let form under the environment its own binders establish.
 xan_t9c_rw_let(E, Env, Tvenv, Cmap, Gt, Ctx) ->
     xan_let_ok(
         (br(
@@ -23044,6 +23482,28 @@ xan_t9c_rw_let(E, Env, Tvenv, Cmap, Gt, Ctx) ->
             (bod(xan_t9c_rw_items(al_cdr(al_cdr(E)), al_at(br, 1), al_at(br, 2), Cmap, Gt, Ctx, nil)))(),
             [[true | [al_car(E) | al_cons(al_at(br, 0), bod)]]]
         )]
+    ).
+
+%% Rewrite a `bind`/`mv-let` form, rejecting shadowed trait/generic names and updating binder environments.
+xan_t9c_rw_bind(E, Env, Tvenv, Cmap, Gt, Ctx) ->
+    Ps = al_car(al_cdr(E)),
+    Prod = al_nth(2, E),
+    xan_let_ok(
+        (a__s(xan_t9c_check_shadow(xan_t9c_param_names(Ps, nil), Gt, Ctx)))(pr(xan_t9c_rw(Prod, Env, Tvenv, Cmap, Gt, Ctx))),
+        [begin
+            Vs = case ((is_list(Prod) andalso Prod =/= []) andalso
+                al_truthy(xan_proper_list_p(Prod)) andalso
+                (al_car(Prod) =:= values)) of
+                true -> al_cdr(Prod);
+                false -> nil
+            end,
+            Nenv = xan_t9c_param_env(Ps, Env),
+            Ntv = xan_t9c_tvs_bind_vals(Ps, Vs, Tvenv, xan_t9c_drop_params(Ps, Tvenv), Gt),
+            xan_let_ok(
+                (bod(xan_t9c_rw_items(al_cdr(al_cdr(al_cdr(E))), Nenv, Ntv, Cmap, Gt, Ctx, nil)))(),
+                [[true | [al_car(E) | [Ps | al_cons(pr, bod)]]]]
+            )
+        end]
     ).
 
 %% Rewrite a lambda, typing its parameters and shadowing any outer binder of the same name.
@@ -23137,9 +23597,7 @@ xan_t9c_rw_trait_call(E, Env, Tvenv, Cmap, Gt, Ctx) ->
     Args = al_cdr(E),
     case (not (xan_proper_list_len(Args) =:= xan_proper_list_len(al_at(Mrec, 1)))) of
         true -> xan_err_cat("Trait method call arity mismatch for ", (al_str(M) ++ (" in " ++ Ctx)));
-        false -> case (is_atom(al_car(Args)) andalso
-            maps:is_key(xan_t9c_lc(al_car(Args)), Tvenv) andalso
-            (not (al_map_get_or(Cmap, maps:get(xan_t9c_lc(al_car(Args)), Tvenv, nil), "") =:= Trlc))) of
+        false -> case (not al_truthy(xan_t9c_tvs_have_trait_p(xan_t9c_tvs_of(al_car(Args), Tvenv, Gt), Trlc, Cmap))) of
             true -> xan_err_cat("Unconstrained trait method call: ", (al_str(M) ++ (" in " ++ Ctx)));
             false -> Rty = xan_t9c_typeof(al_car(Args), Env, Gt),
             case (Rty =:= nil orelse Rty =:= []) of
@@ -23158,11 +23616,12 @@ xan_t9c_rw_trait_call(E, Env, Tvenv, Cmap, Gt, Ctx) ->
         end
     end.
 
-%% Resolve a call to a constrained generic into the monomorphic instance its argument types select.
+%% Resolve a call to a constrained generic into the monomorphic instance its argument types select,
+%% after checking that any caller type variable passed in satisfies the callee's trait bounds.
 xan_t9c_rw_generic_call(E, Env, Tvenv, Cmap, Gt, Ctx) ->
     G = maps:get(xan_t9c_lc(al_car(E)), xan_t9c_gt_gmap(Gt), nil),
     xan_let_ok(
-        (sol(xan_t9c_solve(G, al_cdr(E), Env, Gt)))(as(xan_t9c_rw_items(al_cdr(E), Env, Tvenv, Cmap, Gt, Ctx, nil))),
+        (sol(xan_t9c_solve(G, al_cdr(E), Env, Gt)))(a__ck(xan_t9c_check_gen_args(al_at(G, 5), al_cdr(E), G, Tvenv, Cmap, Gt, Ctx)), as(xan_t9c_rw_items(al_cdr(E), Env, Tvenv, Cmap, Gt, Ctx, nil))),
         [[true | al_cons(xan_t9c_inst_name(al_at(G, 1), sol), as)]]
     ).
 
@@ -23178,24 +23637,29 @@ xan_t9c_rw(E, Env, Tvenv, Cmap, Gt, Ctx) ->
                     (al_car(E) =:= '__xa_vec_lit') orelse
                     (al_car(E) =:= '__xan_float')) of
                     true -> al_cons(true, E);
-                    false -> case (((al_car(E) =:= 'let') orelse (al_car(E) =:= 'let*')) andalso
+                    false -> case (((al_car(E) =:= 'let') orelse (al_car(E) =:= 'let*') orelse (al_car(E) =:= 'par-let')) andalso
                         (xan_proper_list_len(E) >= 3) andalso
                         al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
                         true -> xan_t9c_rw_let(E, Env, Tvenv, Cmap, Gt, Ctx);
-                        false -> case ((al_car(E) =:= lambda) andalso
-                            (xan_proper_list_len(E) >= 3) andalso
+                        false -> case (((al_car(E) =:= bind) orelse (al_car(E) =:= 'mv-let')) andalso
+                            (xan_proper_list_len(E) >= 4) andalso
                             al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
-                            true -> xan_t9c_rw_lambda(E, Env, Tvenv, Cmap, Gt, Ctx);
-                            false -> case (((al_car(E) =:= match) orelse (al_car(E) =:= 'recv-match')) andalso
-                                (xan_proper_list_len(E) >= 2)) of
-                                true -> xan_t9c_rw_match(E, Env, Tvenv, Cmap, Gt, Ctx);
-                                false -> case ((al_car(E) =:= 'case') andalso (xan_proper_list_len(E) >= 2)) of
-                                    true -> xan_t9c_rw_case(E, Env, Tvenv, Cmap, Gt, Ctx);
-                                    false -> case maps:is_key(xan_t9c_lc(al_car(E)), xan_t9c_gt_mmap(Gt)) of
-                                        true -> xan_t9c_rw_trait_call(E, Env, Tvenv, Cmap, Gt, Ctx);
-                                        false -> case maps:is_key(xan_t9c_lc(al_car(E)), xan_t9c_gt_gmap(Gt)) of
-                                            true -> xan_t9c_rw_generic_call(E, Env, Tvenv, Cmap, Gt, Ctx);
-                                            false -> xan_t9c_rw_items(E, Env, Tvenv, Cmap, Gt, Ctx, nil)
+                            true -> xan_t9c_rw_bind(E, Env, Tvenv, Cmap, Gt, Ctx);
+                            false -> case ((al_car(E) =:= lambda) andalso
+                                (xan_proper_list_len(E) >= 3) andalso
+                                al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
+                                true -> xan_t9c_rw_lambda(E, Env, Tvenv, Cmap, Gt, Ctx);
+                                false -> case (((al_car(E) =:= match) orelse (al_car(E) =:= 'recv-match')) andalso
+                                    (xan_proper_list_len(E) >= 2)) of
+                                    true -> xan_t9c_rw_match(E, Env, Tvenv, Cmap, Gt, Ctx);
+                                    false -> case ((al_car(E) =:= 'case') andalso (xan_proper_list_len(E) >= 2)) of
+                                        true -> xan_t9c_rw_case(E, Env, Tvenv, Cmap, Gt, Ctx);
+                                        false -> case maps:is_key(xan_t9c_lc(al_car(E)), xan_t9c_gt_mmap(Gt)) of
+                                            true -> xan_t9c_rw_trait_call(E, Env, Tvenv, Cmap, Gt, Ctx);
+                                            false -> case maps:is_key(xan_t9c_lc(al_car(E)), xan_t9c_gt_gmap(Gt)) of
+                                                true -> xan_t9c_rw_generic_call(E, Env, Tvenv, Cmap, Gt, Ctx);
+                                                false -> xan_t9c_rw_items(E, Env, Tvenv, Cmap, Gt, Ctx, nil)
+                                            end
                                         end
                                     end
                                 end
@@ -23206,6 +23670,108 @@ xan_t9c_rw(E, Env, Tvenv, Cmap, Gt, Ctx) ->
             end
         end
     end.
+
+%% Rewrite trait/generic calls inside inline parameter refinement predicates `(name ty pred)`.
+xan_t9c_rw_params(Ps, Env, Tvenv, Cmap, Gt, Ctx, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                al_truthy(xan_proper_list_p(P)) andalso
+                (xan_proper_list_len(P) =:= 3) andalso
+                is_atom(al_car(P))) of
+                true ->
+                    xan_let_ok(
+                        (pr(xan_t9c_rw(al_nth(2, P), Env, Tvenv, Cmap, Gt, Ctx)))(),
+                        [xan_t9c_rw_params(
+                            al_cdr(Ps),
+                            Env,
+                            Tvenv,
+                            Cmap,
+                            Gt,
+                            Ctx,
+                            al_cons([al_car(P), al_nth(1, P), pr], Acc)
+                        )]
+                    );
+                false -> xan_t9c_rw_params(al_cdr(Ps), Env, Tvenv, Cmap, Gt, Ctx, al_cons(P, Acc))
+            end
+    end.
+
+%% Rewrite a def's contract/body forms, binding `result` to the return type only inside `ensures` clauses.
+xan_t9c_rw_def_body(Es, Env, Tvenv, Cmap, Gt, Ctx, RetTy, RetTvs, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            E = al_car(Es),
+            IsEns = case (is_list(E) andalso E =/= []) of
+                true ->
+                    case al_truthy(xan_proper_list_p(E)) of
+                        true ->
+                            (is_atom(al_car(E)) andalso (xan_t9c_lc(al_car(E)) =:= "ensures"));
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            EEnv = case (al_truthy(IsEns) andalso al_truthy(xan_t9c_modeled_type_p(RetTy))) of
+                true -> al_put(Env, "result", RetTy);
+                false -> Env
+            end,
+            ETv = case (al_truthy(IsEns) andalso (not (RetTvs =:= nil orelse RetTvs =:= []))) of
+                true -> al_put(Tvenv, "result", RetTvs);
+                false -> Tvenv
+            end,
+            xan_let_ok(
+                (r(xan_t9c_rw(E, EEnv, ETv, Cmap, Gt, Ctx)))(),
+                [xan_t9c_rw_def_body(al_cdr(Es), Env, Tvenv, Cmap, Gt, Ctx, RetTy, RetTvs, al_cons(r, Acc))]
+            )
+    end.
+
+%% Rewrite a def tail starting after params: preserve `-> RetType` (rewriting inline refinement preds with `result`),
+%% preserve any capability annotation, and rewrite contracts and body forms.
+xan_t9c_rw_tail(Tl, Env, Tvenv, Cmap, Gt, Ctx, RetTvs) ->
+    HasRet = case (is_list(Tl) andalso Tl =/= []) of
+        true ->
+            case al_truthy(xan_arrow_sym_p(al_car(Tl))) of true -> al_pairp(al_cdr(Tl)); false -> nil end;
+        false -> nil
+    end,
+    Rt = case al_truthy(HasRet) of
+        true -> al_car(al_cdr(Tl));
+        false -> nil
+    end,
+    IsRef = case al_truthy(HasRet) of true -> xan_t9c_ret_ref_p(Rt, nil); false -> nil end,
+    Rbase = case al_truthy(HasRet) of
+        true -> xan_t9c_ret_base(Rt, nil);
+        false -> nil
+    end,
+    Rest1 = case al_truthy(HasRet) of
+        true -> al_cdr(al_cdr(Tl));
+        false -> Tl
+    end,
+    REnv = case al_truthy(xan_t9c_modeled_type_p(Rbase)) of
+        true -> al_put(Env, "result", Rbase);
+        false -> Env
+    end,
+    RTv = case (not (RetTvs =:= nil orelse RetTvs =:= [])) of
+        true -> al_put(Tvenv, "result", RetTvs);
+        false -> Tvenv
+    end,
+    xan_let_ok(
+        (rt2(
+            case al_truthy(IsRef) of
+                true ->
+                    xan_let_ok(
+                        (pr(xan_t9c_rw(al_car(al_cdr(Rt)), REnv, RTv, Cmap, Gt, Ctx)))(),
+                        [[true | [al_car(Rt), pr]]]
+                    );
+                false -> al_cons(true, Rt)
+            end
+        ))(bd(xan_t9c_rw_def_body(Rest1, Env, Tvenv, Cmap, Gt, Ctx, Rbase, RetTvs, nil))),
+        [al_cons(true, case al_truthy(HasRet) of
+            true -> [al_car(Tl) | al_cons(rt2, bd)];
+            false -> bd
+        end)]
+    ).
 
 %% Emit the lowered functions of one impl block in the order its trait declares them, carrying the trait's
 %% contracts ahead of the impl's own so every obligation of the trait is proved at the concrete type.
@@ -23218,7 +23784,7 @@ xan_t9c_emit_impl(Ms, Trlc, Tylc, Implmeth, Gt, Acc) ->
             Env = xan_t9c_param_env(al_at(R, 1), #{}),
             Ctx = ("impl method " ++ al_str(Nm)),
             xan_let_ok(
-                (a__s(xan_t9c_check_shadow(xan_t9c_param_names(al_at(R, 1), nil), Gt, Ctx)))(cs(xan_t9c_rw_items(al_at(R, 3), Env, #{}, #{}, Gt, Ctx, nil)), bd(xan_t9c_rw_items(al_at(R, 4), Env, #{}, #{}, Gt, Ctx, nil))),
+                (a__s(xan_t9c_check_shadow(xan_t9c_param_names(al_at(R, 1), nil), Gt, Ctx)))(cs(xan_t9c_rw_def_body(al_at(R, 3), Env, #{}, #{}, Gt, Ctx, al_at(R, 2), nil, nil)), bd(xan_t9c_rw_items(al_at(R, 4), Env, #{}, #{}, Gt, Ctx, nil))),
                 [xan_t9c_emit_impl(
                     al_cdr(Ms),
                     Trlc,
@@ -23234,24 +23800,34 @@ xan_t9c_emit_impl(Ms, Trlc, Tylc, Implmeth, Gt, Acc) ->
 xan_t9c_emit_inst(G, Tys, Gt) ->
     Tymap = xan_t9c_bind_tymap(al_at(G, 2), Tys, #{}),
     Nm = xan_t9c_inst_name(al_at(G, 1), Tys),
-    Ps = xan_t9c_subst_params(al_at(G, 5), Tymap, nil),
+    Ps0 = xan_t9c_subst_params(al_at(G, 5), Tymap, nil),
+    Env = xan_t9c_param_env(Ps0, #{}),
+    Tvenv = xan_t9c_param_tvenv(al_at(G, 5), al_at(G, 2), #{}),
+    Cmap = xan_t9c_cmap(al_at(G, 2), al_at(G, 3), #{}),
+    Gret = xan_t9c_gret(G),
+    RetTvs = case (is_atom(Gret) andalso
+        (not (Gret =:= nil orelse Gret =:= [])) andalso
+        al_truthy(xan_t9c_member_lc_p(Gret, al_at(G, 2)))) of
+        true -> [xan_t9c_lc(Gret)];
+        false -> nil
+    end,
     Ctx = ("constrained generic instance " ++ al_str(Nm)),
     xan_let_ok(
-        (a__s(xan_t9c_check_shadow(xan_t9c_param_names(Ps, nil), Gt, Ctx)))(tl(
-            xan_t9c_rw_items(
-                xan_t9c_subst_tail(al_at(G, 6), Tymap),
-                xan_t9c_param_env(Ps, #{}),
-                xan_t9c_param_tvenv(al_at(G, 5), al_at(G, 2), #{}),
-                xan_t9c_cmap(al_at(G, 2), al_at(G, 3), #{}),
+        (a__s(xan_t9c_check_shadow(xan_t9c_param_names(Ps0, nil), Gt, Ctx)))(ps(xan_t9c_rw_params(Ps0, Env, Tvenv, Cmap, Gt, Ctx, nil)), tl(
+            xan_t9c_rw_tail(
+                xan_t9c_subst_tail(al_at(G, 6), Tymap, al_at(G, 2)),
+                Env,
+                Tvenv,
+                Cmap,
                 Gt,
                 Ctx,
-                nil
+                RetTvs
             )
         )),
         [[true | [al_at(G, 0) | [case al_null(al_at(G, 4)) of
             true -> Nm;
             false -> al_cons(Nm, al_at(G, 4))
-        end | al_cons(Ps, tl)]]]]
+        end | al_cons(ps, tl)]]]]
     ).
 
 %% Emit every instance a constrained generic needs, one per concrete type tuple of its constraints.
@@ -23265,27 +23841,13 @@ xan_t9c_emit_insts(G, Tuples, Gt, Acc) ->
             )
     end.
 
-%% Rewrite an ordinary def in place so its contracts and body call lowered impls and monomorphic instances.
+%% Rewrite an ordinary def in place so its parameter refinements, contracts, and body call lowered targets.
 xan_t9c_emit_def(F, Gt) ->
+    Ctx = ("function " ++ al_str(xan_t9c_hdr_name(al_car(al_cdr(F))))),
+    Env = xan_t9c_param_env(al_nth(2, F), #{}),
     xan_let_ok(
-        (a__s(
-            xan_t9c_check_shadow(
-                xan_t9c_param_names(al_nth(2, F), nil),
-                Gt,
-                ("function " ++ al_str(xan_t9c_hdr_name(al_car(al_cdr(F)))))
-            )
-        ))(tl(
-            xan_t9c_rw_items(
-                al_cdr(al_cdr(al_cdr(F))),
-                xan_t9c_param_env(al_nth(2, F), #{}),
-                #{},
-                #{},
-                Gt,
-                ("function " ++ al_str(xan_t9c_hdr_name(al_car(al_cdr(F))))),
-                nil
-            )
-        )),
-        [[true | [al_car(F) | [al_car(al_cdr(F)) | al_cons(al_nth(2, F), tl)]]]]
+        (a__s(xan_t9c_check_shadow(xan_t9c_param_names(al_nth(2, F), nil), Gt, Ctx)))(ps(xan_t9c_rw_params(al_nth(2, F), Env, #{}, #{}, Gt, Ctx, nil)), tl(xan_t9c_rw_tail(al_cdr(al_cdr(al_cdr(F))), Env, #{}, #{}, Gt, Ctx, nil))),
+        [[true | [al_car(F) | [al_car(al_cdr(F)) | al_cons(ps, tl)]]]]
     ).
 
 %% Rewrite one top-level form at a time, replacing trait and impl blocks and constrained generics with lowerings.
@@ -26181,7 +26743,7 @@ xan_st_t9c_traits_constrained_generics() ->
     Ord = ("(trait (Ord a)\n" ++ "  (cmp ((x a) (y a)) -> i64\n" ++ "    (ensures (and (or (not (>= result 0)) (>= x y))\n" ++ "                  (or (not (< result 0)) (< x y))))))\n"),
     OrdImpl = ("(impl (Ord i64)\n" ++ "  (def cmp ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n"),
     Tag = ("(trait (Tag c) (tg ((x c)) -> i64))" ++ " (impl (Tag i64) (def tg ((x i64)) -> i64 7)) "),
-    OkSrc = (Ord ++ "(trait (Show b) (shw ((x b)) -> i64 (ensures (>= result 0))))\n" ++ "(trait (Tag c) (tg ((x c)) -> i64))\n" ++ OrdImpl ++ "(impl (Show i64) (def shw ((x i64)) -> i64 (ensures (>= result 1)) 1))\n" ++ "(impl (Show str) (def shw ((x str)) -> i64 2))\n" ++ "(impl (Tag bool) (def tg ((x bool)) -> i64 (if x 1 0)))\n" ++ "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a\n" ++ "  (ensures (and (>= result x) (>= result y)))\n" ++ "  (if (>= (cmp x y) 0) x y))\n" ++ "(def (tagged (b Show)) ((v b)) -> i64 (ensures (>= result 0)) (shw v))\n" ++ "(def (flag (c Tag)) ((v c)) -> i64\n" ++ "  (ensures (>= result 0))\n" ++ "  (let ((r (tg v))) (if (>= r 0) r 0)))\n" ++ "(def max-i64 ((p i64) (q i64)) -> i64\n" ++ "  (ensures (and (>= result p) (>= result q))) (max-of p q 0))\n" ++ "(def max-i64-str ((p i64) (q i64)) -> i64 (ensures (>= result q)) (max-of p q \"k\"))\n" ++ "(def tag-both ((n i64) (s str)) -> i64 (ensures (>= result 0)) (+ (tagged n) (tagged s)))\n" ++ "(def flag-bool ((b bool)) -> i64 (ensures (>= result 0)) (flag b))\n" ++ "(def cmp-direct ((p i64) (q i64)) -> i64\n" ++ "  (ensures (or (not (>= result 0)) (>= p q))) (cmp p q))\n" ++ "(def let-recv ((p i64)) -> i64 (ensures (>= result 1)) (let (((u i64) p)) (shw u)))\n" ++ "(def sum-recv ((p i64)) -> i64 (requires (and (>= p 0) (< p 100)))\n" ++ "  (ensures (>= result 1)) (shw (+ p 1)))\n" ++ "(def nested ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (shw (max-of p q 7)))\n" ++ "(def threaded ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (->> p (max-of q 7) (shw)))\n"),
+    OkSrc = (Ord ++ "(trait (Show b) (shw ((x b)) -> i64 (ensures (>= result 0))))\n" ++ "(trait (Tag c) (tg ((x c)) -> i64))\n" ++ OrdImpl ++ "(impl (Show i64) (def shw ((x i64)) -> i64 (ensures (>= result 1)) 1))\n" ++ "(impl (Show str) (def shw ((x str)) -> i64 2))\n" ++ "(impl (Tag bool) (def tg ((x bool)) -> i64 (if x 1 0)))\n" ++ "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a\n" ++ "  (ensures (and (>= result x) (>= result y)))\n" ++ "  (if (>= (cmp x y) 0) x y))\n" ++ "(def (tagged (b Show)) ((v b)) -> i64 (ensures (>= result 0)) (shw v))\n" ++ "(def (flag (c Tag)) ((v c)) -> i64\n" ++ "  (ensures (>= result 0))\n" ++ "  (let ((r (tg v))) (if (>= r 0) r 0)))\n" ++ "(def max-i64 ((p i64) (q i64)) -> i64\n" ++ "  (ensures (and (>= result p) (>= result q))) (max-of p q 0))\n" ++ "(def max-i64-str ((p i64) (q i64)) -> i64 (ensures (>= result q)) (max-of p q \"k\"))\n" ++ "(def tag-both ((n i64) (s str)) -> i64 (ensures (>= result 0)) (+ (tagged n) (tagged s)))\n" ++ "(def flag-bool ((b bool)) -> i64 (ensures (>= result 0)) (flag b))\n" ++ "(def cmp-direct ((p i64) (q i64)) -> i64\n" ++ "  (ensures (or (not (>= result 0)) (>= p q))) (cmp p q))\n" ++ "(def let-recv ((p i64)) -> i64 (ensures (>= result 1)) (let (((u i64) p)) (shw u)))\n" ++ "(def sum-recv ((p i64)) -> i64 (requires (and (>= p 0) (< p 100)))\n" ++ "  (ensures (>= result 1)) (shw (+ p 1)))\n" ++ "(def nested ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (shw (max-of p q 7)))\n" ++ "(def threaded ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (->> p (max-of q 7) (shw)))\n" ++ "(def (ord-show (a Ord Show)) ((x a) (y a)) -> i64\n" ++ "  (ensures (>= result 1))\n" ++ "  (if (>= (cmp x y) 0) (shw x) (shw y)))\n" ++ "(def use-ord-show ((p i64) (q i64)) -> i64 (ensures (>= result 1)) (ord-show p q))\n" ++ "(def ens-result-trait ((p i64)) -> i64\n" ++ "  (requires (and (>= p 0) (< p 100)))\n" ++ "  (ensures (>= (cmp result p) 0))\n" ++ "  (+ p 1))\n" ++ "(def ref-param-trait ((p i64 (> p 0))) -> i64 (ensures (>= result 1)) (shw p))\n" ++ "(def parlet-rebind-trait ((x i64)) -> i64 (ensures (= result 2)) (par-let ((x \"k\")) (shw x)))\n"),
     OkR = xan_verify_source(OkSrc),
     BadSrcs = [
         (Ord ++ "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))"),
@@ -26274,6 +26836,13 @@ xan_st_t9c_traits_constrained_generics() ->
         ("(trait (Sh a) (shw ((x a)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def f () -> i64 (ensures (= result 2)) (case 'shw (shw 1) (else 2)))"),
         ("(trait (Sh a) (shw ((x a)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def f ((s sym)) -> i64 (ensures (= result 2)) (case s (shw 1) (else 2)))"),
         ("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))" ++ " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))" ++ " (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def (g (b Sh)) ((v b)) -> i64 (let ((u v)) (cmp u u)))" ++ " (def top ((n i64)) -> i64 (g n))"),
+        ("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))" ++ " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))" ++ " (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def (g (a Ord) (b Sh)) ((u a) (v b)) -> i64 (ensures (= result 0)) (par-let ((u v)) (cmp u u)))"),
+        ("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))" ++ " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))" ++ " (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def (g (a Ord) (b Sh)) ((u a) (v b)) -> i64 (ensures (= result 0)) (bind (u) (values v) (cmp u u)))"),
+        ("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))" ++ " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))" ++ " (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (cmp (if t v v) v))"),
+        ("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))" ++ " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))" ++ " (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (let ((u (if t v v))) (cmp u u)))"),
+        ("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64))" ++ " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))" ++ " (impl (Sh i64) (def shw ((x i64)) -> i64 1))" ++ " (def (f (a Ord)) ((x a)) -> i64 (cmp x x))" ++ " (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (f v))"),
+        (Ord ++ OrdImpl ++ "(def (f (a Ord Ord)) ((x a)) -> i64 (cmp x x))"),
+        (Ord ++ OrdImpl ++ "(trait (OnlyStr b) (os ((x b)) -> i64))" ++ " (impl (OnlyStr str) (def os ((x str)) -> i64 0))" ++ " (def (f (a Ord OnlyStr)) ((x a)) -> i64 (cmp x x))"),
         (Ord ++ OrdImpl ++ "(def __xat_impl_ord_i64_cmp ((x i64) (y i64)) -> i64 0)"),
         (Ord ++ OrdImpl ++ "(def h ((__xat_x i64)) -> i64 __xat_x)"),
         (Ord ++ OrdImpl ++ "(def (mx (a Ord)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))" ++ " (def h ((x i64)) -> i64 (mx__xat_i64 x x))"),
