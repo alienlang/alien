@@ -671,7 +671,9 @@
                 (call-ext-raw-void "posix_spawn_file_actions_adddup2" 0 fa_i err_fd 2)
                 (call-ext-raw-void "posix_spawn_file_actions_addinherit_np" 0 fa_i 2))
               (store i32 (i64->ptr pid_i) 0 (trunc i32 0))
-              (let ((rc3 i64 (call-ext-raw "posix_spawn" 0 pid_i path fa_i attr_i argv envp)))
+              ;; No recorded envp (the Darwin entry does not save one): pass the live process environment.
+              (let ((rc3 i64 (call-ext-raw "posix_spawn" 0 pid_i path fa_i attr_i argv
+                               (if (!= envp 0) envp (load i64 (i64->ptr (call-ext-raw "_NSGetEnviron" 0)) 0)))))
                 (call-ext-raw-void "posix_spawn_file_actions_destroy" 0 fa_i)
                 (call-ext-raw-void "posix_spawnattr_destroy" 0 attr_i)
                 (if (!= rc3 0)
@@ -783,7 +785,7 @@
           (ret 0))
         (portable (ret 0))))
 
-    ;; GC-safe worker thread spawn on Apple: 8 MiB pthread stack, 32-byte start packet {entry_fn, arg, tc, flags},
+    ;; GC-safe worker thread spawn on Apple: detached thread with an 8 MiB pthread stack, 32-byte start packet {entry_fn, arg, tc, flags},
     ;; launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir) so pthread
     ;; owns and reclaims the stack on exit. Returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn_tc" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64)) -> (i64)
@@ -808,7 +810,9 @@
                 (progn
                   (call-ext-raw-void "free" 0 pkt)
                   (ret (- 0 (call "rt_pal_map_os_errno" rc1)))))
-              ;; 8 MiB stack size (8388608 bytes) reclaimed automatically on thread exit.
+              ;; Detached (PTHREAD_CREATE_DETACHED = 2) with an 8 MiB stack: nobody joins these threads, so
+              ;; libSystem reclaims the stack and thread record as soon as the start routine returns.
+              (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 2)
               (let ((rc2 i64 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))
                 (if (!= rc2 0)
                   (progn
