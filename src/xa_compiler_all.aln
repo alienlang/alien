@@ -217569,7 +217569,7 @@ zD U2 ^ !zD0 #AA
     (data "acr_d_msg_mbox_full" "string" "ACR actor mailbox capacity exceeded\n")
     (data "acr_d_msg_mv_timeout" "string" "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n")
     (data "acr_d_msg_mv_kind" "string" "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n")
-    (data "acr_d_msg_mv_remap" "string" "ACR linear send: heap pages could not be restored after a failed remap\n")
+    (data "acr_d_msg_mv_remap" "string" "ACR linear send: heap pages could not be restored after a failed remap")
     (data "acr_d_err_pfx" "string" "Error: ")
     (data "acr_d_nl" "string" "\n")))
 
@@ -218221,7 +218221,9 @@ zD U2 ^ !zD0 #AA
              (fp i64 (load i64 (i64->ptr (+ srsp (if (== (arch-id) 0) 40 0))) 0))
              (sv i64 (load i64 (i64->ptr (+ atc 122920)) 0))
              (cap i64 (shl (+ (load i64 (i64->ptr blk) 0) 1) 6)))
-        (if (!= (load i64 (i64->ptr blk) 24) 0) (ret 0))
+        (if (or (!= (load i64 (i64->ptr blk) 24) 0)
+                (!= (load i64 (i64->ptr atc) 128) 0))
+          (ret 0))
         (if (or (<= used 0) (> used 4096) (!= (and used 7) 0)) (ret 0))
         (if (or (u< sv srsp) (u> (+ sv 48) top)) (ret 0))
         (while (!= fp 0)
@@ -220727,10 +220729,12 @@ zD U2 ^ !zD0 #AA
                 (if (== blk 0) (ret))
                 (store i64 (i64->ptr blk) 0 cls)
                 (store i64 (i64->ptr blk) 24 0)
-                (let ((hlen i64 0))
-                  (if (> used 0)
+                (let ((hlen i64 0)
+                      (remcnt i64 (load i64 (i64->ptr tc) 128)))
+                  (if (or (> used 0) (!= remcnt 0))
                     (if (!= os 0)
-                      ;; An ordinary minor GC: survivors move into the actor's old generation, which stays put.
+                      ;; An ordinary minor GC: survivors move into the actor's old generation, which stays put,
+                      ;; and any remembered-set entries (e.g. direct large old-gen allocs with used == 0) drain.
                       (call-void "rt_gc_entry")
                       (let ((g0 i64 (load i64 (i64->ptr tc) 144))
                             (g1 i64 (load i64 (i64->ptr tc) 152))
@@ -220749,8 +220753,10 @@ zD U2 ^ !zD0 #AA
                         (store i64 (i64->ptr tc) 160 g2)
                         (store i64 (i64->ptr tc) 168 g3))))
                   (store i64 (i64->ptr blk) 16 hlen)
-                  ;; The slot may be recycled only if the slab nursery is now empty (flag 2 forbids a stack detach).
-                  (if (!= (hp-get) cns) (store i64 (i64->ptr blk) 24 2))
+                  ;; The slot may be recycled only if the slab nursery is now empty and the remset is clear
+                  ;; (flag 2 forbids a stack detach).
+                  (if (or (!= (hp-get) cns) (!= (load i64 (i64->ptr tc) 128) 0))
+                    (store i64 (i64->ptr blk) 24 2))
                   (store i64 (i64->ptr act) 248 blk))))))))
 
     ;; Undo rt_acr_park_evac right after the recv switch returns (before any allocation): move the block's objects back
@@ -220764,6 +220770,7 @@ zD U2 ^ !zD0 #AA
         (let ((blk i64 (load i64 (i64->ptr act) 248)))
           (if (== blk 0) (ret))
           (let ((hlen i64 (load i64 (i64->ptr blk) 16))
+                (fl i64 (load i64 (i64->ptr blk) 24))
                 (ns i64 (load i64 (i64->ptr tc) 16))
                 (ne i64 (load i64 (i64->ptr tc) 24))
                 (nb i64 (load i64 (i64->ptr tc) 16)))
@@ -220794,8 +220801,10 @@ zD U2 ^ !zD0 #AA
                 (store i64 (i64->ptr tc) 152 g1)
                 (store i64 (i64->ptr tc) 160 g2)
                 (store i64 (i64->ptr tc) 168 g3)))
-            (hp-set nb)
-            (hl-set ne)
+            (if (or (> hlen 0) (== (and fl 2) 0))
+              (progn
+                (hp-set nb)
+                (hl-set ne)))
             (store i64 (i64->ptr act) 248 0)
             (call-void "rt_acr_cblk_free" blk)))))
 
@@ -221354,7 +221363,21 @@ zD U2 ^ !zD0 #AA
         (let ((ob i64 (tc-load old-bump))
               (oe i64 (tc-load old-end)))
           (if (u> (+ ob sz) oe)
-            (let ((tc i64 (tc-load base)))
+            (let* ((tc i64 (tc-load base))
+                   (os1 i64 (tc-load old-start))
+                   (ns i64 (tc-load nursery-start))
+                   (cur_hp i64 (hp-get))
+                   (used_n i64 (if (and (!= ns 0) (u>= cur_hp ns)) (- cur_hp ns) 0))
+                   (old_used i64 (if (u>= ob os1) (- ob os1) 0))
+                   (need0 i64 (+ (+ (+ old_used used_n) sz) 4096))
+                   (min_sz i64 (and (+ need0 4095) -4096)))
+              ;; Fail cleanly before setting is-major or entering rt_gc_entry when the minimal major to-space
+              ;; cannot fit (4 GiB cap or RLIMIT_AS/ENOMEM), so xa-try callers never inherit a stale is-major.
+              (if (u> min_sz 4294967296) (ret 0))
+              (if (== (and (tc-load old-alt-start) 1) 0)
+                (let ((pm i64 (sys mmap 0 min_sz 3 34 -1 0)))
+                  (if (or (<= pm 0) (u> pm -4096)) (ret 0))
+                  (sys-void munmap pm min_sz)))
               (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
                 (let ((cur_hp i64 (hp-get))
                       (sbhp i64 (load i64 (i64->ptr (+ tc 408)) 0)))
@@ -221392,53 +221415,69 @@ zD U2 ^ !zD0 #AA
     ;; Adopt a linear-send token into the receiving heap: reserve old-generation space whose data pages line up
     ;; with the staged ones, move them in with mremap(MREMAP_MAYMOVE | MREMAP_FIXED) (one VMA we own, so only
     ;; resource limits can fail it), copy the head/tail bytes from the token and free the token. A failed remap copies
-    ;; instead; when it may have discarded the heap pages under dst they are first restored in place with
-    ;; MAP_FIXED_NOREPLACE, and a range already taken by another mapping is fatal rather than reused. Returns the
-    ;; new vector, a normal GC-managed old object that this heap's GC frees when dropped and may update in place.
+    ;; instead; EPERM/ENOSYS/EACCES/EINVAL fail before MREMAP_FIXED unmaps dst, while other failures restore dst in
+    ;; place with MAP_FIXED_NOREPLACE and otherwise drop the token and raise a catchable OOM/remap error (never
+    ;; killing the process). Returns the new vector, a normal GC-managed old object that this heap's GC frees when
+    ;; dropped and may update in place.
     (routine "rt_acr_mv_adopt" ((m i64)) -> (val)
       (attrs noguard)
-      (let* ((pg i64 (load i64 (i64->ptr m) 24))
+      (let* ((tc i64 (tc-load base))
+             (pg i64 (load i64 (i64->ptr m) 24))
              (len i64 (load i64 (i64->ptr m) 32))
              (h i64 (load i64 (i64->ptr m) 40))
              (tl i64 (load i64 (i64->ptr m) 48))
              (totb i64 (load i64 (i64->ptr m) 56))
              (al i64 (if (u>= totb 4194304) 2097152 4096))
-             (sz i64 (+ totb al))
-             (p i64 (call "rt_acr_mv_old_bump" sz)))
-        (if (== p 0)
-          (progn
+             (sz i64 (+ totb al)))
+        ;; Arm TC transient-mmap unwind slots so OOM inside rt_acr_mv_old_bump's rt_gc_entry never leaks pg or m.
+        (store i64 (i64->ptr (+ tc 88)) 0 pg)
+        (store i64 (i64->ptr (+ tc 312)) 0 len)
+        (store i64 (i64->ptr (+ tc 65504)) 0 m)
+        (store i64 (i64->ptr (+ tc 65512)) 0 (load i64 (i64->ptr m) 8))
+        (let ((p i64 (call "rt_acr_mv_old_bump" sz)))
+          (store i64 (i64->ptr (+ tc 88)) 0 0)
+          (store i64 (i64->ptr (+ tc 312)) 0 0)
+          (store i64 (i64->ptr (+ tc 65504)) 0 0)
+          (store i64 (i64->ptr (+ tc 65512)) 0 0)
+          (if (== p 0)
+            (progn
+              (call-void "rt_acr_mv_drop" m)
+              (call-void "rt_gc_oom")
+              (ret (nil))))
+          (let* ((q2 i64 (+ p (and (- (- pg h) p) (- al 1))))
+                 (dst i64 (+ q2 h))
+                 (gap i64 (- q2 p))
+                 (tail i64 (- (+ p sz) (+ q2 totb))))
+            (if (!= gap 0) (store i64 (i64->ptr p) 0 (or (shl gap 8) 16)))
+            (if (!= tail 0) (store i64 (i64->ptr (+ q2 totb)) 0 (or (shl tail 8) 16)))
+            ;; A retained ring old generation (old-alt bit 0) keeps split VMAs for good, so it draws on the pin budget.
+            (let ((rc i64 (if (== (call "rt_acr_mv_pin_ok" (and (tc-load old-alt-start) 1)) 0)
+                            -22
+                            (call "rt_acr_sys_mremap" pg len len 3 dst))))
+              (if (== rc dst)
+                (store i64 (i64->ptr m) 24 0)
+                (progn
+                  ;; EINVAL, EPERM, ENOSYS and EACCES fail before MREMAP_FIXED unmaps dst, so dst is still mapped
+                  ;; and the copy fallback succeeds directly; other failures may leave a hole at dst.
+                  (if (and (!= rc -22) (!= rc -1) (!= rc -38) (!= rc -13))
+                    ;; MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+                    (let ((rr i64 (sys mmap dst len 3 1048610 -1 0)))
+                      (if (!= rr dst)
+                        (progn
+                          (if (and (> rr 0) (u<= rr -4096)) (sys-void munmap rr len))
+                          ;; Never recycle an old generation that may have an unmapped hole as a ring to-space.
+                          (if (!= (and (tc-load old-alt-start) 1) 0)
+                            (call-void "rt_w1s_ring_leave" (tc-load old-start) (tc-load old-end)))
+                          (call-void "rt_acr_mv_drop" m)
+                          (if (or (== rc -12) (== rr -12))
+                            (call-void "rt_gc_oom")
+                            (call-void "rt_fatal_str" (data "acr_d_msg_mv_remap")))
+                          (ret (nil))))))
+                  (memcpy (i64->ptr dst) (i64->ptr pg) len))))
+            (memcpy (i64->ptr q2) (i64->ptr (+ m 64)) h)
+            (memcpy (i64->ptr (+ dst len)) (i64->ptr (+ (+ m 64) h)) tl)
             (call-void "rt_acr_mv_drop" m)
-            (call-void "rt_gc_oom")
-            (ret (nil))))
-        (let* ((q2 i64 (+ p (and (- (- pg h) p) (- al 1))))
-               (dst i64 (+ q2 h))
-               (gap i64 (- q2 p))
-               (tail i64 (- (+ p sz) (+ q2 totb))))
-          (if (!= gap 0) (store i64 (i64->ptr p) 0 (or (shl gap 8) 16)))
-          (if (!= tail 0) (store i64 (i64->ptr (+ q2 totb)) 0 (or (shl tail 8) 16)))
-          ;; A retained ring old generation (old-alt bit 0) keeps split VMAs for good, so it draws on the pin budget.
-          (let ((rc i64 (if (== (call "rt_acr_mv_pin_ok" (and (tc-load old-alt-start) 1)) 0)
-                          -22
-                          (call "rt_acr_sys_mremap" pg len len 3 dst))))
-            (if (== rc dst)
-              (store i64 (i64->ptr m) 24 0)
-              (progn
-                ;; EINVAL is reported before MREMAP_FIXED unmaps anything; other failures may leave a hole.
-                (if (!= rc -22)
-                  ;; MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
-                  (let ((rr i64 (sys mmap dst len 3 1048610 -1 0)))
-                    (if (!= rr dst)
-                      (progn
-                        (if (and (> rr 0) (u<= rr -4096)) (sys-void munmap rr len))
-                        (call-void "rt_acr_mv_drop" m)
-                        (sys-void write 2 (+ (- (val->i64 (data "acr_d_msg_mv_remap")) 2) 16) 71)
-                        (sys-void exit_group 1)
-                        (ret (nil))))))
-                (memcpy (i64->ptr dst) (i64->ptr pg) len))))
-          (memcpy (i64->ptr q2) (i64->ptr (+ m 64)) h)
-          (memcpy (i64->ptr (+ dst len)) (i64->ptr (+ (+ m 64) h)) tl)
-          (call-void "rt_acr_mv_drop" m)
-          (ret (i64->val (or q2 5))))))
+            (ret (i64->val (or q2 5)))))))
 
     ;; (send pid msg) for a uniquely owned `!i64-vec` / `!f64-vec` message (lowering mark `send-move`): a local
     ;; destination receives the detached vector as an O(1) ownership token; remote, small or non-heap messages and

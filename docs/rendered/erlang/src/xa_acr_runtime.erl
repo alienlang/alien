@@ -628,7 +628,7 @@ xa_acr_rt_data_forms() ->
             data,
             "acr_d_msg_mv_remap",
             "string",
-            "ACR linear send: heap pages could not be restored after a failed remap\n"
+            "ACR linear send: heap pages could not be restored after a failed remap"
         ],
         [data, "acr_d_err_pfx", "string", "Error: "],
         [data, "acr_d_nl", "string", "\n"]
@@ -1887,7 +1887,15 @@ xa_acr_rt_core_routines() ->
                     [sv, i64, [load, i64, ['i64->ptr', ['+', atc, 122920]], 0]],
                     [cap, i64, [shl, ['+', [load, i64, ['i64->ptr', blk], 0], 1], 6]]
                 ],
-                ['if', ['!=', [load, i64, ['i64->ptr', blk], 24], 0], [ret, 0]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', [load, i64, ['i64->ptr', blk], 24], 0],
+                        ['!=', [load, i64, ['i64->ptr', atc], 128], 0]
+                    ],
+                    [ret, 0]
+                ],
                 ['if', ['or', ['<=', used, 0], ['>', used, 4096], ['!=', ['and', used, 7], 0]], [ret, 0]],
                 ['if', ['or', ['u<', sv, srsp], ['u>', ['+', sv, 48], top]], [ret, 0]],
                 [
@@ -6492,10 +6500,10 @@ xa_acr_rt_abi_routines() ->
                                 [store, i64, ['i64->ptr', blk], 24, 0],
                                 [
                                     'let',
-                                    [[hlen, i64, 0]],
+                                    [[hlen, i64, 0], [remcnt, i64, [load, i64, ['i64->ptr', tc], 128]]],
                                     [
                                         'if',
-                                        ['>', used, 0],
+                                        ['or', ['>', used, 0], ['!=', remcnt, 0]],
                                         [
                                             'if',
                                             ['!=', os, 0],
@@ -6524,7 +6532,11 @@ xa_acr_rt_abi_routines() ->
                                         ]
                                     ],
                                     [store, i64, ['i64->ptr', blk], 16, hlen],
-                                    ['if', ['!=', ['hp-get'], cns], [store, i64, ['i64->ptr', blk], 24, 2]],
+                                    [
+                                        'if',
+                                        ['or', ['!=', ['hp-get'], cns], ['!=', [load, i64, ['i64->ptr', tc], 128], 0]],
+                                        [store, i64, ['i64->ptr', blk], 24, 2]
+                                    ],
                                     [store, i64, ['i64->ptr', act], 248, blk]
                                 ]
                             ]
@@ -6552,6 +6564,7 @@ xa_acr_rt_abi_routines() ->
                         'let',
                         [
                             [hlen, i64, [load, i64, ['i64->ptr', blk], 16]],
+                            [fl, i64, [load, i64, ['i64->ptr', blk], 24]],
                             [ns, i64, [load, i64, ['i64->ptr', tc], 16]],
                             [ne, i64, [load, i64, ['i64->ptr', tc], 24]],
                             [nb, i64, [load, i64, ['i64->ptr', tc], 16]]
@@ -6591,8 +6604,7 @@ xa_acr_rt_abi_routines() ->
                                 [store, i64, ['i64->ptr', tc], 168, g3]
                             ]
                         ],
-                        ['hp-set', nb],
-                        ['hl-set', ne],
+                        ['if', ['or', ['>', hlen, 0], ['==', ['and', fl, 2], 0]], [progn, ['hp-set', nb], ['hl-set', ne]]],
                         [store, i64, ['i64->ptr', act], 248, 0],
                         ['call-void', "rt_acr_cblk_free", blk]
                     ]
@@ -7634,8 +7646,28 @@ xa_acr_rt_abi_routines() ->
                         'if',
                         ['u>', ['+', ob, sz], oe],
                         [
-                            'let',
-                            [[tc, i64, ['tc-load', base]]],
+                            'let*',
+                            [
+                                [tc, i64, ['tc-load', base]],
+                                [os1, i64, ['tc-load', 'old-start']],
+                                [ns, i64, ['tc-load', 'nursery-start']],
+                                [cur_hp, i64, ['hp-get']],
+                                [used_n, i64, ['if', ['and', ['!=', ns, 0], ['u>=', cur_hp, ns]], ['-', cur_hp, ns], 0]],
+                                [old_used, i64, ['if', ['u>=', ob, os1], ['-', ob, os1], 0]],
+                                [need0, i64, ['+', ['+', ['+', old_used, used_n], sz], 4096]],
+                                [min_sz, i64, ['and', ['+', need0, 4095], -4096]]
+                            ],
+                            ['if', ['u>', min_sz, 4294967296], [ret, 0]],
+                            [
+                                'if',
+                                ['==', ['and', ['tc-load', 'old-alt-start'], 1], 0],
+                                [
+                                    'let',
+                                    [[pm, i64, [sys, mmap, 0, min_sz, 3, 34, -1, 0]]],
+                                    ['if', ['or', ['<=', pm, 0], ['u>', pm, -4096]], [ret, 0]],
+                                    ['sys-void', munmap, pm, min_sz]
+                                ]
+                            ],
                             [
                                 'if',
                                 ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
@@ -7700,78 +7732,99 @@ xa_acr_rt_abi_routines() ->
             [
                 'let*',
                 [
+                    [tc, i64, ['tc-load', base]],
                     [pg, i64, [load, i64, ['i64->ptr', m], 24]],
                     [len, i64, [load, i64, ['i64->ptr', m], 32]],
                     [h, i64, [load, i64, ['i64->ptr', m], 40]],
                     [tl, i64, [load, i64, ['i64->ptr', m], 48]],
                     [totb, i64, [load, i64, ['i64->ptr', m], 56]],
                     [al, i64, ['if', ['u>=', totb, 4194304], 2097152, 4096]],
-                    [sz, i64, ['+', totb, al]],
-                    [p, i64, [call, "rt_acr_mv_old_bump", sz]]
+                    [sz, i64, ['+', totb, al]]
                 ],
+                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, pg],
+                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, len],
+                [store, i64, ['i64->ptr', ['+', tc, 65504]], 0, m],
+                [store, i64, ['i64->ptr', ['+', tc, 65512]], 0, [load, i64, ['i64->ptr', m], 8]],
                 [
-                    'if',
-                    ['==', p, 0],
-                    [progn, ['call-void', "rt_acr_mv_drop", m], ['call-void', "rt_gc_oom"], [ret, [nil]]]
-                ],
-                [
-                    'let*',
+                    'let',
+                    [[p, i64, [call, "rt_acr_mv_old_bump", sz]]],
+                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tc, 65504]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tc, 65512]], 0, 0],
                     [
-                        [q2, i64, ['+', p, ['and', ['-', ['-', pg, h], p], ['-', al, 1]]]],
-                        [dst, i64, ['+', q2, h]],
-                        [gap, i64, ['-', q2, p]],
-                        [tail, i64, ['-', ['+', p, sz], ['+', q2, totb]]]
+                        'if',
+                        ['==', p, 0],
+                        [progn, ['call-void', "rt_acr_mv_drop", m], ['call-void', "rt_gc_oom"], [ret, [nil]]]
                     ],
-                    ['if', ['!=', gap, 0], [store, i64, ['i64->ptr', p], 0, ['or', [shl, gap, 8], 16]]],
-                    ['if', ['!=', tail, 0], [store, i64, ['i64->ptr', ['+', q2, totb]], 0, ['or', [shl, tail, 8], 16]]],
                     [
-                        'let',
+                        'let*',
                         [
+                            [q2, i64, ['+', p, ['and', ['-', ['-', pg, h], p], ['-', al, 1]]]],
+                            [dst, i64, ['+', q2, h]],
+                            [gap, i64, ['-', q2, p]],
+                            [tail, i64, ['-', ['+', p, sz], ['+', q2, totb]]]
+                        ],
+                        ['if', ['!=', gap, 0], [store, i64, ['i64->ptr', p], 0, ['or', [shl, gap, 8], 16]]],
+                        ['if', ['!=', tail, 0], [store, i64, ['i64->ptr', ['+', q2, totb]], 0, ['or', [shl, tail, 8], 16]]],
+                        [
+                            'let',
                             [
-                                rc,
-                                i64,
                                 [
-                                    'if',
-                                    ['==', [call, "rt_acr_mv_pin_ok", ['and', ['tc-load', 'old-alt-start'], 1]], 0],
-                                    -22,
-                                    [call, "rt_acr_sys_mremap", pg, len, len, 3, dst]
+                                    rc,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['==', [call, "rt_acr_mv_pin_ok", ['and', ['tc-load', 'old-alt-start'], 1]], 0],
+                                        -22,
+                                        [call, "rt_acr_sys_mremap", pg, len, len, 3, dst]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['==', rc, dst],
+                                [store, i64, ['i64->ptr', m], 24, 0],
+                                [
+                                    progn,
+                                    [
+                                        'if',
+                                        ['and', ['!=', rc, -22], ['!=', rc, -1], ['!=', rc, -38], ['!=', rc, -13]],
+                                        [
+                                            'let',
+                                            [[rr, i64, [sys, mmap, dst, len, 3, 1048610, -1, 0]]],
+                                            [
+                                                'if',
+                                                ['!=', rr, dst],
+                                                [
+                                                    progn,
+                                                    ['if', ['and', ['>', rr, 0], ['u<=', rr, -4096]], ['sys-void', munmap, rr, len]],
+                                                    [
+                                                        'if',
+                                                        ['!=', ['and', ['tc-load', 'old-alt-start'], 1], 0],
+                                                        ['call-void', "rt_w1s_ring_leave", ['tc-load', 'old-start'], ['tc-load', 'old-end']]
+                                                    ],
+                                                    ['call-void', "rt_acr_mv_drop", m],
+                                                    [
+                                                        'if',
+                                                        ['or', ['==', rc, -12], ['==', rr, -12]],
+                                                        ['call-void', "rt_gc_oom"],
+                                                        ['call-void', "rt_fatal_str", [data, "acr_d_msg_mv_remap"]]
+                                                    ],
+                                                    [ret, [nil]]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [memcpy, ['i64->ptr', dst], ['i64->ptr', pg], len]
                                 ]
                             ]
                         ],
-                        [
-                            'if',
-                            ['==', rc, dst],
-                            [store, i64, ['i64->ptr', m], 24, 0],
-                            [
-                                progn,
-                                [
-                                    'if',
-                                    ['!=', rc, -22],
-                                    [
-                                        'let',
-                                        [[rr, i64, [sys, mmap, dst, len, 3, 1048610, -1, 0]]],
-                                        [
-                                            'if',
-                                            ['!=', rr, dst],
-                                            [
-                                                progn,
-                                                ['if', ['and', ['>', rr, 0], ['u<=', rr, -4096]], ['sys-void', munmap, rr, len]],
-                                                ['call-void', "rt_acr_mv_drop", m],
-                                                ['sys-void', write, 2, ['+', ['-', ['val->i64', [data, "acr_d_msg_mv_remap"]], 2], 16], 71],
-                                                ['sys-void', exit_group, 1],
-                                                [ret, [nil]]
-                                            ]
-                                        ]
-                                    ]
-                                ],
-                                [memcpy, ['i64->ptr', dst], ['i64->ptr', pg], len]
-                            ]
-                        ]
-                    ],
-                    [memcpy, ['i64->ptr', q2], ['i64->ptr', ['+', m, 64]], h],
-                    [memcpy, ['i64->ptr', ['+', dst, len]], ['i64->ptr', ['+', ['+', m, 64], h]], tl],
-                    ['call-void', "rt_acr_mv_drop", m],
-                    [ret, ['i64->val', ['or', q2, 5]]]
+                        [memcpy, ['i64->ptr', q2], ['i64->ptr', ['+', m, 64]], h],
+                        [memcpy, ['i64->ptr', ['+', dst, len]], ['i64->ptr', ['+', ['+', m, 64], h]], tl],
+                        ['call-void', "rt_acr_mv_drop", m],
+                        [ret, ['i64->val', ['or', q2, 5]]]
+                    ]
                 ]
             ]
         ],
