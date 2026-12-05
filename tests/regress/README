@@ -1,4 +1,5 @@
 Alien regression corpus (run by `alien-test`, phase "Regress", and `build/alien-runner`)
+`alien-test` Phase 0 also lints every case below (header line, mode list, NAME.expected) without running it.
 
 Each case is a pair of files:
 
