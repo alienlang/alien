@@ -13050,7 +13050,7 @@ export function xaAirOptSelftest(): unknown {
     ), "l-unpriv-callrt-no-eff-forge"),
     xaAirOptStCheck((() => {
       const er = xaAirOptBlksRpoOpt([], null, null);
-      return (al_bool((head(er) === null)) && al_bool((al_len(tail(er)) === 0n)));
+      return (al_bool((head(er) === null)) && al_bool((xaAirOptRnCount(tail(er)) === 0n)));
     })(), "rpo-empty-blocks")
   ];
   const fails = xaAirOptStCollectFails(checks, null);
