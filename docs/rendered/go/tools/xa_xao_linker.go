@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 697 fns, 0 structs | 195 effectful]
-// effects: sys-exec=37, spawn=7, pmap=2
+// [Alien pure view (go) | 699 fns, 0 structs | 197 effectful]
+// effects: sys-exec=37, spawn=8, pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -9277,9 +9277,8 @@ func xalValidPlanPathP(p string, cacheDir string) bool {
 	}
 }
 
-// Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
-// (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
-// to estimate authentication work; the reader still authenticates the bytes it reads.
+// Decode and validate each object path, rejecting plans copied outside their original cache directory.
+// Stat only while estimating parallel work; the authenticated reader handles absence on either path.
 // local
 // !caps: (!fs-ro !try)
 func xalDecPlanPaths(buf string, pos int64, n int64, rem int64, cacheDir string, acc XalStrList, bytesLeft int64) any {
@@ -9295,6 +9294,8 @@ func xalDecPlanPaths(buf string, pos int64, n int64, rem int64, cacheDir string,
 		p, np := xalReadStrAt(buf, pos)
 		if (!(alTruthy(xalValidPlanPathP(p, cacheDir)))) {
 			return alValues(nil, nil, nil)
+		} else if (bytesLeft == 0) {
+			return xalDecPlanPaths(buf, np, n, alWrap((rem - 1)), cacheDir, alCons(p, acc), 0)
 		} else {
 			st := xalStatQuiet(p)
 			if (st == nil) {
@@ -9327,7 +9328,15 @@ func xalTryLoadPlanPar(key any, planPath any, mkey any, cacheDir any, workers an
 			if ((cnt < 0) || (cnt > 1000000)) {
 				panic("Invalid _plan_v2.bin entry count")
 			} else {
-				paths, ok, parallelWork := xalDecPlanPaths(buf, 76, alLen(buf), cnt, cacheDir, nil, 4194304)
+				paths, ok, parallelWork := xalDecPlanPaths(
+	buf,
+	76,
+	alLen(buf),
+	cnt,
+	cacheDir,
+	nil,
+	func() any { if ((workers > 1) && (cnt >= 16)) { return 4194304 }; return 0 }(),
+)
 				if (!alTruthy(ok)) {
 					return alValues(nil, nil, nil, nil)
 				} else {
@@ -13943,7 +13952,7 @@ func xalPreflightBuild(cacheDir any, outElf any) (any, any, any, any, any) {
 				return alSym("fallback"), nil, nil, nil, nil
 			} else {
 				needTmp, needOld := xalCacheReapNeeds(cdirR)
-				script := alCat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", xalShMeScript(), xalPgsafeDefsScript(), "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; ", "chk_anc() { [ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; ", "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; ", "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; ", "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; ", "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; ", "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; ", "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; ", "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; ", "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; ", "shift; done; unset IFS; set +f; ", "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; ", "directory=$cdir; ", func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi")
+				script := alCat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", xalShMeScript(), xalPgsafeDefsScript(), "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; ", "chk_anc() { [ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; ", "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; ", "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; ", "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; ", "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; ", "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; ", "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; ", "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; ", "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; ", "shift; done; unset IFS; set +f; ", "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; ", "directory=$cdir; ", func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi")
 				res := sysExec([]any{"/bin/sh", "-c", script, "_", cdirClean, cdirR, rawKd, kdirR, kfR, odR}, "")
 				rc := alHead(res)
 				out := alHead(alTail(res))
@@ -13988,6 +13997,52 @@ func xalCacheDirAccessErr(cacheDir string) any {
 	}
 }
 
+// Run the independent filesystem preflight while the coordinator hashes compiler bytes.
+// local
+// !caps: (!fs-ro !exec !actors !try)
+func xalPreflightWorker(parent AlPid[any], cacheDir string, outElf string) any {
+	res := xaTry(
+		func() any {
+			status, dir, key, secret, stage := xalPreflightBuild(cacheDir, outElf)
+			return []any{status, dir, key, secret, stage}
+		},
+	)
+	return send(parent, []any{alSym("xal-preflight"), self(), res})
+}
+
+// Keep the compiler snapshot local; only the small preflight result crosses an actor boundary.
+// Serial/one-worker builds and small compiler files keep the cheaper sequential path.
+// local
+// !caps: (!fs-ro !exec !actors !try)
+func xalPreflightAndKey(cacheDir string, outElf string, target string, tcMode string, bytes string, workers int64) (any, any, any, any, any, any) {
+	if ((!(workers == 1)) && (alLen(bytes) >= 4194304)) {
+		worker := spawn(xalPreflightWorker, []any{self(), cacheDir, outElf})
+		compKey := xalCompilerCacheKeyTc(target, tcMode, bytes)
+		r := func() any {
+			__xar_msg := alRecv() // recv-match
+			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 3) && (alAt(__xar_msg, 0) == alSym("xal-preflight")) && true && true) {
+				pid := alAt(__xar_msg, 1)
+				_ = pid
+				result := alAt(__xar_msg, 2)
+				_ = result
+				if alEqual(pid, worker) {
+					return result
+				}
+			}
+			return nil
+		}()
+		if alEq(alAt(r, 0), alSym("ok")) {
+			p := alAt(r, 1)
+			return alAt(p, 0), alAt(p, 1), alAt(p, 2), alAt(p, 3), alAt(p, 4), compKey
+		} else {
+			panic(alAt(r, 1))
+		}
+	} else {
+		pstat, pdir, kp, sec, sinfo := xalPreflightBuild(cacheDir, outElf)
+		return pstat, pdir, kp, sec, sinfo, nil
+	}
+}
+
 // Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildManifestTargetTc(manifestPath any, outElf any, compilerBin any, cacheDir any, wbPair any, target any, tcMode any) any {
@@ -14019,7 +14074,7 @@ func xalBuildManifestTargetTc(manifestPath any, outElf any, compilerBin any, cac
 				} else if alTruthy(ialias) {
 					return alValues(nil, alCat("XAO output aliases a build input: ", ialias))
 				} else {
-					pstat, pdir, kp, sec, sinfo := xalPreflightBuild(cacheDir, outElf)
+					pstat, pdir, kp, sec, sinfo, preKey := xalPreflightAndKey(cacheDir, outElf, ntgt, tcm, bytes, alHead(wbPair))
 					if alEq(pstat, alSym("bad-cache")) {
 						return alValues(nil, "XAO cache must be a private, user-owned directory containing regular cache files")
 					} else if alEq(pstat, alSym("bad-key")) {
@@ -14027,7 +14082,7 @@ func xalBuildManifestTargetTc(manifestPath any, outElf any, compilerBin any, cac
 					} else if alEq(pstat, alSym("bad-out")) {
 						return alValues(nil, "Cannot stage XAO output under an untrusted or inaccessible directory")
 					} else if alEq(pstat, alSym("ok")) {
-						key := xalCompilerCacheKeyTc(ntgt, tcm, bytes)
+						key := alOr(preKey, func() any { return xalCompilerCacheKeyTc(ntgt, tcm, bytes) })
 						sdir := func() any { if (alTruthy(sinfo) && alEq(alAt(sinfo, 0), alSym("stage"))) { return alAt(sinfo, 1) }; return nil }()
 						return xalBuildManifestPrivate(
 							manifestPath,
@@ -14045,7 +14100,7 @@ func xalBuildManifestTargetTc(manifestPath any, outElf any, compilerBin any, cac
 							if alTruthy(serr) {
 								return alValues(nil, serr)
 							} else {
-								key := xalCompilerCacheKeyTc(ntgt, tcm, bytes)
+								key := alOr(preKey, func() any { return xalCompilerCacheKeyTc(ntgt, tcm, bytes) })
 								return xalBuildManifestPrivate(
 									manifestPath,
 									outElf,

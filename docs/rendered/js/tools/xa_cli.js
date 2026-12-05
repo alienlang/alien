@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 521 fns, 0 structs | 199 effectful]
-// effects: sys-exec=62, io=3
+// [Alien pure view (js) | 526 fns, 0 structs | 204 effectful]
+// effects: sys-exec=64, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1445,10 +1445,10 @@ function xacReadProcUuid() {
   }
 }
 
-/** Parse effective UID from /proc/self/status without forking, returning true only when proven non-root. */
+/** Read the effective UID from procfs, or return nil if it cannot be established without a fork. */
 // local
-/** @caps (!fs-ro !try) @returns {boolean} */
-function xacProcEuidNonzeroP() {
+/** @caps (!fs-ro !try) @returns {unknown} */
+function xacProcEuid() {
   const r = xaTry(
     (() => {
       return readFile("/proc/self/status");
@@ -1471,14 +1471,22 @@ function xacProcEuidNonzeroP() {
         const p1 = al_wrap((t1 + 1n));
         const t2 = bytesFindByte(txt, p1, 9n);
         const euid = ((t2 > p1) ? al_sub(txt, p1, t2) : "");
-        return (
-          (al_len(euid) > 0n)
-            ? (al_truthy(xacAllDigitsP(euid)) ? al_bool((!(al_equal(euid, "0")))) : null)
-            : null
-        );
+        if (((al_len(euid) > 0n) && al_truthy(xacAllDigitsP(euid)))) {
+          return euid;
+        } else {
+          return null;
+        }
       }
     }
   }
+}
+
+/** Restrict the pre-created staging-file path to callers proven not to be root. */
+// local
+/** @caps (!fs-ro !try) @returns {boolean} */
+function xacProcEuidNonzeroP() {
+  const euid = xacProcEuid();
+  return (al_truthy(euid) ? al_bool((!(al_equal(euid, "0")))) : null);
 }
 
 /** Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking. */
@@ -2840,6 +2848,112 @@ function xacCheckDaemonSock(ddir, sock) {
   }
 }
 
+/** Resolve the client endpoint without a shell, keeping the managed start/stop path separate. */
+// local
+/** @param {XacOpts} opts @param {string} uid @caps (!fs-ro !exec !try) @returns {XacResult<string>} */
+function xacDaemonClientDir(opts, uid) {
+  const explicit = opts.get("daemon-dir");
+  const xdg = (al_truthy(explicit) ? null : xacGetenv("XDG_RUNTIME_DIR"));
+  const runtime = ((al_truthy(xdg) && (al_len(xdg) > 0n)) ? xdg : null);
+  const raw = (
+    al_truthy(explicit)
+      ? explicit
+      : xacPathJoin((al_truthy(runtime) ? runtime : "/tmp"), ("alien_daemon_" + uid))
+  );
+  if ((al_truthy(explicit) && ((al_len(explicit) === 0n) || al_truthy(xacHasBadPathCtrlP(explicit))))) {
+    return cons(null, "invalid --daemon-dir path");
+  } else if ((al_truthy(runtime) && al_truthy(xacHasBadPathCtrlP(runtime)))) {
+    return cons(null, "invalid XDG_RUNTIME_DIR path");
+  } else {
+    const xdgLink = (al_truthy(runtime) ? xacPathSymlinkHit(runtime) : null);
+    const link = (al_truthy(xdgLink) ? null : xacPathSymlinkHit(raw));
+    const cwd = (al_truthy(xacAbsPathP(raw)) ? null : xacCurrentDir());
+    if (al_truthy(xdgLink)) {
+      return cons(null, ("Security error: refusing symlinked daemon runtime directory: " + xdgLink));
+    } else if (al_truthy(link)) {
+      return cons(
+        null,
+        (
+          al_truthy(explicit)
+            ? ("Security error: refusing symlinked --daemon-dir path: " + link)
+            : "untrusted or inaccessible daemon directory"
+        )
+      );
+    } else if ((al_truthy(cwd) || al_truthy(xacAbsPathP(raw)))) {
+      return cons(true, xacCallerPath(cwd, xacStripTrailingSlashes(raw)));
+    } else {
+      return cons(null, "could not resolve daemon directory");
+    }
+  }
+}
+
+/**
+ * Fetch ownership, socket mode and the compiler identity in one no-follow stat batch.
+ * sys-lstat lacks uid/dev/ino; canonicalize only the compiler, never the endpoint entries.
+ */
+// local
+/** @param {XacOpts} opts @param {unknown} compiler @caps (!fs-ro !exec !try) @returns {XacResult<unknown>} */
+function xacDaemonClientEndpoint(opts, compiler) {
+  const uid = al_or(
+    xacProcEuid(),
+    () => (() => {
+      const r = sysExec(["/usr/bin/id", "-u"], "");
+      if ((head(r) === 0n)) {
+        return xacTrim(head(tail(r)));
+      } else {
+        return null;
+      }
+    })()
+  );
+  const comp = (al_truthy(compiler) ? xacRealpath(compiler) : null);
+  if (((uid === null) || (al_truthy(compiler) && (comp === null)))) {
+    return cons(null, "could not determine daemon client identity");
+  } else {
+    return xacLetOk((dir(xacDaemonClientDir(opts, uid)))(), (() => {
+      const sock = xacPathJoin(dir, "alien.sock");
+      const paths = (al_truthy(comp) ? [dir, sock, comp] : [dir, sock]);
+      const res = sysExec(append(["/usr/bin/stat", "-c", "%u:%f:%d:%i:%s:%Y", "--"], paths), "");
+      const out = head(tail(res));
+      const nl1 = bytesFindByte(out, 0n, 10n);
+      const nl2 = ((nl1 < 0n) ? -1n : bytesFindByte(out, al_wrap((nl1 + 1n)), 10n));
+      if (((nl1 < 0n) || (!(al_truthy(stringEqAt(out, 0n, (uid + ":41c0:"))))))) {
+        if (((nl1 < 0n) && (xacTryLstat(dir) === null))) {
+          return cons(null, "daemon not running");
+        } else {
+          return cons(null, "untrusted or inaccessible daemon directory");
+        }
+      } else if ((nl2 < 0n)) {
+        return cons(
+          null,
+          (
+            (xacTryLstat(sock) === null)
+              ? "daemon not running"
+              : "untrusted daemon socket ownership or symlink"
+          )
+        );
+      } else if ((!(al_truthy(stringEqAt(out, al_wrap((nl1 + 1n)), (uid + ":c180:")))))) {
+        return cons(null, "untrusted daemon socket ownership or symlink");
+      } else if ((!(head(res) === 0n))) {
+        return cons(null, "could not fingerprint compiler");
+      } else if ((comp === null)) {
+        return cons(true, cons(sock, null));
+      } else {
+        const ownerEnd = bytesFindByte(out, al_wrap((nl2 + 1n)), 58n);
+        const modeEnd = ((ownerEnd < 0n) ? -1n : bytesFindByte(out, al_wrap((ownerEnd + 1n)), 58n));
+        const end = al_wrap((al_len(out) - 1n));
+        if (((ownerEnd >= 0n) &&
+          (modeEnd >= 0n) &&
+          (al_wrap((modeEnd + 1n)) < end) &&
+          (al_at(out, end) === 10n))) {
+          return cons(true, cons(sock, al_sub(out, al_wrap((modeEnd + 1n)), end)));
+        } else {
+          return cons(null, "could not fingerprint compiler");
+        }
+      }
+    })());
+  }
+}
+
 /** Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile. */
 /** @param {string} pidfile @caps !exec @returns {string} */
 function xacReadTrustedPid(pidfile) {
@@ -2906,18 +3020,44 @@ function xacDoDaemon(opts, selfDir, t0) {
   })());
 }
 
+/** Read the private pipe in chunks, avoiding one syscall per byte of RPC frame. */
+// local
+/** @param {boolean} pipeP @caps (!io !fs-ro !try) @returns {unknown} */
+function xacUxRpcReadRequest(pipeP) {
+  if (al_truthy(pipeP)) {
+    const r = xaTry(
+      (() => {
+        return readFile("/proc/self/fd/0");
+      })
+    );
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      const frame = al_at(r, 1n);
+      const n = al_len(frame);
+      if (((n > 0n) && (n <= 65536n) && (bytesFindByte(frame, 0n, 10n) === al_wrap((n - 1n))))) {
+        return frame;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return (readLine() + "\n");
+  }
+}
+
 /**
  * The watchdog covers connect, send and receive together. A full accept queue
  * can block unix-connect even before the bounded read and write operations.
  */
-/** @param {string} sock @param {bigint} waitMs @caps (!io !net) @returns {bigint} */
-function xacUxRpcWorker(sock, waitMs) {
-  const req = readLine();
-  const fd = unixConnect(sock);
+/** @param {string} sock @param {bigint} waitMs @param {boolean} pipeP @caps (!io !fs-ro !net !try) @returns {bigint} */
+function xacUxRpcWorker(sock, waitMs, pipeP) {
+  const frame = xacUxRpcReadRequest(pipeP);
+  const fd = (al_truthy(frame) ? unixConnect(sock) : null);
   if ((fd === null)) {
     return 2n;
   } else {
-    const sent = unixWriteBounded(fd, (req + "\n"), waitMs);
+    const sent = unixWriteBounded(fd, frame, waitMs);
     const reply = (al_truthy(sent) ? unixReadLineBounded(fd, 262144n, waitMs) : null);
     unixClose(fd);
     if ((reply === null)) {
@@ -2950,7 +3090,8 @@ function xacUxRpc(sock, reqStr, deadline, waitMs) {
             ("/proc/" + self + "/exe"),
             "--internal-daemon-rpc",
             sock,
-            waitMs
+            waitMs,
+            "pipe"
           ]
           : [
             "/bin/sh",
@@ -4451,16 +4592,13 @@ function xacTryBuildFast(opts, compiler, binPath) {
     al_truthy(xacHasBadCtrlP(trace)))) {
     return null;
   } else {
-    const dres = xacResolveDaemonDir(opts, null);
-    if ((head(dres) === null)) {
+    const endpoint = xacDaemonClientEndpoint(opts, compiler);
+    if ((head(endpoint) === null)) {
       return null;
     } else {
-      const ddir = tail(dres);
-      const sock = xacPathJoin(ddir, "alien.sock");
-      const fingerprint = xacCompilerFingerprint(compiler);
-      if (((fingerprint === null) ||
-        (!(al_equal(xacCheckDaemonSock(ddir, sock), "ok"))) ||
-        (!(al_truthy(xacDaemonMatchesP(sock, fingerprint)))))) {
+      const sock = head(tail(endpoint));
+      const fingerprint = tail(tail(endpoint));
+      if ((!(al_truthy(xacDaemonMatchesP(sock, fingerprint))))) {
         return null;
       } else {
         const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(opts.get("strict-types")) ? " strict" : " nil"));
@@ -5762,6 +5900,13 @@ function xacEvalLimitOkP(s) {
   return (al_truthy(xacPosUintStr(s)) ? al_bool((al_len(s) <= 18n)) : null);
 }
 
+/** Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker. */
+// local
+/** @param {XacOpts} opts @param {string} req @caps (!fs-ro !exec !try) @returns {XacResult<string>} */
+function xacEvalRpc(opts, req) {
+  return xacLetOk((endpoint(xacDaemonClientEndpoint(opts, null)))(), xacUxRpc(head(endpoint), req, "7s", "7000"));
+}
+
 /** Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX. */
 /** @param {XacOpts} opts @param {bigint} t0 @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDoEvalFast(opts, t0) {
@@ -5786,71 +5931,63 @@ function xacDoEvalFast(opts, t0) {
       al_truthy(xacHasBadCtrlP(capsStr)))) {
       return xacErrOpts(opts, "eval-fast", "unsafe control character in eval-fast input", 1n, t0);
     } else {
-      return xacLetOkWith(e(xacErrOpts(opts, "eval-fast", ("parse error: " + e), 1n, t0)), _pchk(xacParseLisp(codeStr))(), xacLetOkWith(e(xacErrOpts(opts, "eval-fast", e, 1n, t0)), (ddir(xacResolveDaemonDir(opts, null)))(), (() => {
-        const sock = xacPathJoin(ddir, "alien.sock");
-        const sockSt = xacCheckDaemonSock(ddir, sock);
-        if (al_equal(sockSt, "untrusted")) {
-          return xacErrOpts(opts, "eval-fast", "untrusted daemon socket ownership or symlink", 1n, t0);
-        } else if (al_equal(sockSt, "missing")) {
-          return xacErrOpts(opts, "eval-fast", "eval-fast requires a running daemon (run --daemon-start first)", 1n, t0);
-        } else {
-          const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(opts.get("strict-types")) ? " strict" : ""));
-          const req = bytesConcat(
-            [
-              "(eval ",
-              xacLispStr(codeStr),
-              " ",
-              xacLispStr(fnName),
-              " ",
-              xacLispStr(argsStr),
-              " ",
-              xacLispStr(capsStr),
-              " ",
-              maxBytes,
-              " ",
-              maxSteps,
-              noTcPart,
-              ")"
-            ]
-          );
-          return xacLetOkWith(e(
-            xacErrOpts(opts, "eval-fast", (
-              al_equal(e, "daemon not running")
-                ? "eval-fast requires a running daemon (run --daemon-start first)"
-                : e
-            ), 1n, t0)
-          ), (rep(xacUxRpc(sock, req, "7s", "7000")))(), (al_truthy(xacStartsWithP(rep, "OK ")) ? (() => {
-            const valS = al_sub(rep, 3n, al_len(rep));
-            const ms = xacFormatMs((sysTimeNs() - t0));
-            if (al_truthy(opts.get("json"))) {
-              print(
-                bytesConcat(
-                  [
-                    "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
-                    xacJsonStr(fnName),
-                    ",\"result\":",
-                    xacJsonStr(valS),
-                    ",\"ms\":",
-                    ms,
-                    "}"
-                  ]
-                )
-              );
-            } else {
-              print(valS);
-            }
-            return 0n;
-          })() : (al_truthy(xacStartsWithP(rep, "ERR ")) ? (() => {
-            const emsg = al_sub(rep, 4n, al_len(rep));
-            if (al_truthy(opts.get("json"))) {
-              return xacEmitJsonErrFn("eval-fast", emsg, fnName, 1n, t0);
-            } else {
-              xacWriteStderr(("xa_cli: error: " + emsg + "\n"));
-              return 1n;
-            }
-          })() : xacErrOpts(opts, "eval-fast", ("unexpected daemon reply: " + rep), 1n, t0))));
-        }
-      })()));
+      return xacLetOkWith(e(xacErrOpts(opts, "eval-fast", ("parse error: " + e), 1n, t0)), _pchk(xacParseLisp(codeStr))(), (() => {
+        const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(opts.get("strict-types")) ? " strict" : ""));
+        const req = bytesConcat(
+          [
+            "(eval ",
+            xacLispStr(codeStr),
+            " ",
+            xacLispStr(fnName),
+            " ",
+            xacLispStr(argsStr),
+            " ",
+            xacLispStr(capsStr),
+            " ",
+            maxBytes,
+            " ",
+            maxSteps,
+            noTcPart,
+            ")"
+          ]
+        );
+        return xacLetOkWith(e(
+          xacErrOpts(opts, "eval-fast", (
+            al_equal(e, "daemon not running")
+              ? "eval-fast requires a running daemon (run --daemon-start first)"
+              : e
+          ), 1n, t0)
+        ), (rep(xacEvalRpc(opts, req)))(), (al_truthy(xacStartsWithP(rep, "OK ")) ? (() => {
+          const valS = al_sub(rep, 3n, al_len(rep));
+          const ms = xacFormatMs((sysTimeNs() - t0));
+          if (al_truthy(opts.get("json"))) {
+            print(
+              bytesConcat(
+                [
+                  "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
+                  xacJsonStr(fnName),
+                  ",\"result\":",
+                  xacJsonStr(valS),
+                  ",\"ms\":",
+                  ms,
+                  "}"
+                ]
+              )
+            );
+          } else {
+            print(valS);
+          }
+          return 0n;
+        })() : (al_truthy(xacStartsWithP(rep, "ERR ")) ? (() => {
+          const emsg = al_sub(rep, 4n, al_len(rep));
+          if (al_truthy(opts.get("json"))) {
+            return xacEmitJsonErrFn("eval-fast", emsg, fnName, 1n, t0);
+          } else {
+            xacWriteStderr(("xa_cli: error: " + emsg + "\n"));
+            return 1n;
+          }
+        })() : xacErrOpts(opts, "eval-fast", ("unexpected daemon reply: " + rep), 1n, t0))));
+      })());
     }
   }
 }
@@ -11406,7 +11543,7 @@ function xaCliMain() {
   if (al_equal(head(args), "--internal-daemon-rpc")) {
     const ms = xacParseUint(nth(2n, args));
     if (((!(head(tail(args)) === null)) && al_truthy(ms) && (ms >= 1n) && (ms <= 60000n))) {
-      return xacUxRpcWorker(head(tail(args)), ms);
+      return xacUxRpcWorker(head(tail(args)), ms, al_equal(al_list_head_or(tail(tail(tail(args))), null), "pipe"));
     } else {
       return 1n;
     }

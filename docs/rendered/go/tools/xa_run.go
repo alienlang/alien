@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 199 fns, 0 structs | 81 effectful]
+// [Alien pure view (go) | 200 fns, 0 structs | 82 effectful]
 // effects: sys-exec=34, io=6
 package alien
 
@@ -3379,6 +3379,26 @@ func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, 
 	)
 }
 
+// Shield an executable path containing '=' from env's NAME=VALUE argument parser.
+// local
+// !caps: (!fs-ro !try)
+func xarEqualsSafeArgv(exe string, args XarStrList) XarStrList {
+	niceBin := func() any {
+		if (alTruthy(xarRegularFileP("/usr/bin/nice")) && alTruthy(xarExecutableP("/usr/bin/nice"))) {
+			return "/usr/bin/nice"
+		} else if (alTruthy(xarRegularFileP("/bin/nice")) && alTruthy(xarExecutableP("/bin/nice"))) {
+			return "/bin/nice"
+		} else {
+			return nil
+		}
+	}()
+	if alTruthy(niceBin) {
+		return alCons(niceBin, alCons("-n", alCons("0", alCons("--", alCons(exe, args)))))
+	} else {
+		return alCons("/bin/sh", alCons("-c", alCons("exec -- \"$@\"", alCons("_", alCons(exe, args)))))
+	}
+}
+
 // Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 // !caps: (!fs-ro !try)
 func xarBuildExecArgv(binPath string, scriptPath string, scriptArgs XarStrList) XarStrList {
@@ -3394,32 +3414,13 @@ func xarBuildExecArgv(binPath string, scriptPath string, scriptArgs XarStrList) 
 			return nil
 		}
 	}()
-	niceBin := func() any {
-		if (alTruthy(xarRegularFileP("/usr/bin/nice")) && alTruthy(xarExecutableP("/usr/bin/nice"))) {
-			return "/usr/bin/nice"
-		} else if (alTruthy(xarRegularFileP("/bin/nice")) && alTruthy(xarExecutableP("/bin/nice"))) {
-			return "/bin/nice"
-		} else {
-			return nil
-		}
-	}()
-	hasEq := xarStrContainsP(safeBin, "=")
-	eqCmd := func() any { if (!(niceBin == nil)) { return alCons(niceBin, alCons("-n", alCons("0", alCons("--", alCons(safeBin, scriptArgs))))) }; return alCons("/bin/sh", alCons("-c", alCons("exec -- \"$@\"", alCons("_", alCons(safeBin, scriptArgs))))) }()
-	if (alTruthy(haveScript) && (!(envBin == nil))) {
-		envAssign := alCat("ALIEN_SCRIPT_PATH=", absScript)
-		if alTruthy(hasEq) {
-			return alCons(envBin, alCons("--", alCons(envAssign, eqCmd)))
-		} else {
-			return alCons(envBin, alCons("--", alCons(envAssign, alCons(safeBin, scriptArgs))))
-		}
+	envCmd := func() any { if (alTruthy(envBin) && (stringFind(safeBin, "=", 0) >= 0)) { return xarEqualsSafeArgv(safeBin, scriptArgs) }; return alCons(safeBin, scriptArgs) }()
+	if (alTruthy(haveScript) && alTruthy(envBin)) {
+		return alCons(envBin, alCons("--", alCons(alCat("ALIEN_SCRIPT_PATH=", absScript), envCmd)))
 	} else if alTruthy(haveScript) {
 		return alCons("/bin/sh", alCons("-c", alCons("ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"", alCons("_", alCons(absScript, alCons(safeBin, scriptArgs))))))
-	} else if (!(envBin == nil)) {
-		if alTruthy(hasEq) {
-			return alCons(envBin, alCons("-u", alCons("ALIEN_SCRIPT_PATH", alCons("--", eqCmd))))
-		} else {
-			return alCons(envBin, alCons("-u", alCons("ALIEN_SCRIPT_PATH", alCons("--", alCons(safeBin, scriptArgs)))))
-		}
+	} else if alTruthy(envBin) {
+		return alCons(envBin, alCons("-u", alCons("ALIEN_SCRIPT_PATH", alCons("--", envCmd))))
 	} else {
 		return alCons("/bin/sh", alCons("-c", alCons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", alCons("_", alCons(safeBin, scriptArgs)))))
 	}
