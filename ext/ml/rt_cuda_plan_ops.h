@@ -560,6 +560,310 @@ static bool rt_cuda_ensure_plan_ops_mod(RtState *st, char *errcode, char *errbuf
     return true;
 }
 
+/* CR3-W1 begin */
+/* -------------------------------------------------------------------------
+ * alien_topk_f32_radix: deterministic per-row f32 TOPK (values [B, K] f32 + indices [B, K] i64).
+ *
+ * One 1024-thread CTA per row. Every score maps to a 32-bit key whose unsigned order is TOPK's
+ * total order (NaN of any sign or payload highest, then +inf .. -inf, -0.0 == +0.0): the order of
+ * the CPU stable descending ARGSORT. 8-bit MSB radix-select passes (warp-aggregated match.any
+ * shared histograms, digit chosen by a warp-0 scan) narrow the K-th largest key. As soon as the
+ * keys at or above the resolved prefix fit the 4096-entry shared buffer, one scan compacts them
+ * as composites (key << 32 | ~index, unique per element, so slot order is irrelevant) and a
+ * bitonic sort orders them by value descending, index ascending. Rows whose ties exceed the
+ * buffer finish all four passes (exact K-th key T) and take every key > T plus the lowest-index
+ * keys == T through block-wide ballot prefix ranks. Output values are the original score bits.
+ * Host contract: 1 <= K <= N < 2^31, K <= 1024, S = pow2 >= max(K, 2), blockDim = 1024.
+ * ------------------------------------------------------------------------- */
+#define RT_TK_CAP "4096"
+/* key(U) -> %r31 (clobbers %r30, %r32, %p5, %p6). */
+#define RT_TK_KEY(U) \
+    "  and.b32 %r30, " U ", 0x7FFFFFFF;\n" \
+    "  setp.gt.u32 %p5, %r30, 0x7F800000;\n" \
+    "  setp.eq.u32 %p6, %r30, 0;\n" \
+    "  selp.b32 %r31, 0, " U ", %p6;\n" \
+    "  shr.s32 %r32, %r31, 31;\n" \
+    "  or.b32 %r32, %r32, 0x80000000;\n" \
+    "  xor.b32 %r31, %r31, %r32;\n" \
+    "  selp.b32 %r31, 0xFFFFFFFF, %r31, %p5;\n"
+/* Histogram one loaded element: keys matching the radix prefix add to their digit's bin, one
+ * shared atomic per distinct digit per warp (match.any leader). */
+#define RT_TK_HIST(U, PV) \
+    RT_TK_KEY(U) \
+    "  xor.b32 %r33, %r31, %r10;\n" \
+    "  and.b32 %r33, %r33, %r12;\n" \
+    "  setp.eq.u32 %p7, %r33, 0;\n" \
+    "  and.pred %p7, %p7, " PV ";\n" \
+    "  shr.b32 %r34, %r31, %r9;\n" \
+    "  and.b32 %r34, %r34, 255;\n" \
+    "  selp.b32 %r34, %r34, 256, %p7;\n" \
+    "  match.any.sync.b32 %r35, %r34, 0xFFFFFFFF;\n" \
+    "  and.b32 %r36, %r35, %r8;\n" \
+    "  setp.eq.u32 %p8, %r36, 0;\n" \
+    "  and.pred %p8, %p8, %p7;\n" \
+    "  popc.b32 %r37, %r35;\n" \
+    "  shl.b32 %r36, %r34, 2;\n" \
+    "  add.u32 %r36, %r36, %r13;\n" \
+    "  @%p8 red.shared.add.u32 [%r36], %r37;\n"
+/* Compaction of one element: keys >= prefix %r10 take a warp-aggregated slot of the buffer. */
+#define RT_TK_COMP(U, PV, I) \
+    RT_TK_KEY(U) \
+    "  setp.ge.u32 %p7, %r31, %r10; and.pred %p7, %p7, " PV ";\n" \
+    "  vote.sync.ballot.b32 %r40, %p7, 0xFFFFFFFF;\n" \
+    "  popc.b32 %r41, %r40; and.b32 %r42, %r40, %r8; popc.b32 %r42, %r42;\n" \
+    "  mov.u32 %r43, 0; setp.ne.u32 %p8, %r41, 0; setp.eq.u32 %p9, %r6, 0; and.pred %p8, %p8, %p9;\n" \
+    "  @%p8 atom.shared.add.u32 %r43, [%r16+12], %r41;\n" \
+    "  shfl.sync.idx.b32 %r43, %r43, 0, 31, 0xFFFFFFFF;\n" \
+    "  add.u32 %r43, %r43, %r42; shl.b32 %r43, %r43, 3; add.u32 %r43, %r43, %r14;\n" \
+    "  not.b32 %r44, " I "; mov.b64 %rd9, {%r44, %r31};\n" \
+    "  @%p7 st.shared.u64 [%r43], %rd9;\n"
+/* Predicated coalesced load of element I (register) into U under PV. */
+#define RT_TK_LOAD(I, U, PV, RD) \
+    "  setp.lt.u32 " PV ", " I ", %r0;\n" \
+    "  mul.wide.u32 " RD ", " I ", 4;\n" \
+    "  add.s64 " RD ", %rd3, " RD ";\n" \
+    "  mov.b32 " U ", 0;\n" \
+    "  @" PV " ld.global.nc.b32 " U ", [" RD "];\n"
+/* Four strided elements t + j * ntid + tid per thread and iteration. */
+#define RT_TK_LOAD4 \
+    "  add.u32 %r20, %r17, %r3; add.u32 %r21, %r20, %r4; add.u32 %r22, %r21, %r4; add.u32 %r23, %r22, %r4;\n" \
+    RT_TK_LOAD("%r20", "%r24", "%p1", "%rd4") RT_TK_LOAD("%r21", "%r25", "%p2", "%rd5") \
+    RT_TK_LOAD("%r22", "%r26", "%p3", "%rd6") RT_TK_LOAD("%r23", "%r27", "%p4", "%rd7")
+/* Warp-0 digit walk over one bin (count Q, bin b0 - J): the first crossing of rem wins. */
+#define RT_TK_WALK(Q, J) \
+    "  add.u32 %r57, %r54, " Q ";\n" \
+    "  setp.ge.u32 %p12, %r57, %r11;\n" \
+    "  setp.eq.u32 %p13, %r55, 0;\n" \
+    "  and.pred %p12, %p12, %p13;\n" \
+    "  @%p12 sub.u32 %r56, %r53, " J ";\n" \
+    "  @%p12 mov.u32 %r60, " Q ";\n" \
+    "  @%p12 mov.u32 %r55, 1;\n" \
+    "  setp.eq.u32 %p13, %r55, 0;\n" \
+    "  @%p13 mov.u32 %r54, %r57;\n"
+/* Inclusive warp scan of REG via shfl.up. */
+#define RT_TK_SCAN(REG, T) \
+    "  shfl.sync.up.b32 " T "|%p9, " REG ", 1, 0, 0xFFFFFFFF;\n  @%p9 add.u32 " REG ", " REG ", " T ";\n" \
+    "  shfl.sync.up.b32 " T "|%p9, " REG ", 2, 0, 0xFFFFFFFF;\n  @%p9 add.u32 " REG ", " REG ", " T ";\n" \
+    "  shfl.sync.up.b32 " T "|%p9, " REG ", 4, 0, 0xFFFFFFFF;\n  @%p9 add.u32 " REG ", " REG ", " T ";\n" \
+    "  shfl.sync.up.b32 " T "|%p9, " REG ", 8, 0, 0xFFFFFFFF;\n  @%p9 add.u32 " REG ", " REG ", " T ";\n" \
+    "  shfl.sync.up.b32 " T "|%p9, " REG ", 16, 0, 0xFFFFFFFF;\n  @%p9 add.u32 " REG ", " REG ", " T ";\n"
+
+#define RT_TK_PTX_HEAD \
+    ".visible .entry alien_topk_f32_radix(\n" \
+    "  .param .u64 p_x, .param .u64 p_vals, .param .u64 p_idx,\n" \
+    "  .param .u32 p_N, .param .u32 p_K, .param .u32 p_S\n" \
+    ") .reqntid 1024, 1, 1 {\n" \
+    "  .reg .pred %p<16>; .reg .b32 %r<64>; .reg .b64 %rd<20>;\n" \
+    "  .shared .align 16 .b64 tk_cand[" RT_TK_CAP "];\n" \
+    "  .shared .align 16 .b32 tk_hist[256];\n" \
+    "  .shared .align 16 .b32 tk_wsum[64];\n" \
+    "  .shared .align 16 .b32 tk_state[4];\n" \
+    "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_vals]; ld.param.u64 %rd2, [p_idx];\n" \
+    "  ld.param.u32 %r0, [p_N]; ld.param.u32 %r1, [p_K]; ld.param.u32 %r2, [p_S];\n" \
+    "  mov.u32 %r3, %tid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %ctaid.x;\n" \
+    "  and.b32 %r6, %r3, 31; shr.u32 %r7, %r3, 5; mov.u32 %r8, %lanemask_lt;\n" \
+    "  mov.u32 %r13, tk_hist; mov.u32 %r14, tk_cand; mov.u32 %r15, tk_wsum; mov.u32 %r16, tk_state;\n" \
+    "  mul.wide.u32 %rd3, %r5, %r0; shl.b64 %rd3, %rd3, 2; add.s64 %rd3, %rd0, %rd3;\n" \
+    "  shl.b32 %r18, %r4, 2;\n" \
+    /* Zero the S ordered-path sort slots (entries K..S-1 stay 0, below every real composite); */ \
+    /* state = {prefix 0, rem K, compaction total 0, compaction cursor 0}. */ \
+    "  setp.lt.u32 %p0, %r3, %r2;\n" \
+    "  shl.b32 %r30, %r3, 3; add.u32 %r30, %r30, %r14; mov.b64 %rd8, 0;\n" \
+    "  @%p0 st.shared.u64 [%r30], %rd8;\n" \
+    "  setp.eq.u32 %p0, %r3, 0; mov.u32 %r31, 0;\n" \
+    "  @%p0 st.shared.v4.u32 [%r16], {%r31, %r1, %r31, %r31};\n" \
+    "  mov.u32 %r9, 24;\n"
+
+/* Radix pass: zero bins, histogram (4 loads in flight per thread), warp 0 picks the digit and
+ * flags compaction when the keys at or above the new prefix fit the buffer. */
+#define RT_TK_PTX_PASS \
+    "TK_PASS:\n" \
+    "  setp.lt.u32 %p0, %r3, 256;\n" \
+    "  shl.b32 %r30, %r3, 2; add.u32 %r30, %r30, %r13;\n" \
+    "  mov.u32 %r31, 0; @%p0 st.shared.u32 [%r30], %r31;\n" \
+    "  bar.sync 0;\n" \
+    "  ld.shared.u32 %r10, [%r16];\n" \
+    "  add.u32 %r30, %r9, 8; mov.b32 %r12, 0xFFFFFFFF; shl.b32 %r12, %r12, %r30;\n" \
+    "  mov.u32 %r17, 0;\n" \
+    "TK_H_LOOP:\n" \
+    "  setp.ge.u32 %p0, %r17, %r0; @%p0 bra TK_H_DONE;\n" \
+    RT_TK_LOAD4 \
+    RT_TK_HIST("%r24", "%p1") RT_TK_HIST("%r25", "%p2") RT_TK_HIST("%r26", "%p3") RT_TK_HIST("%r27", "%p4") \
+    "  add.u32 %r17, %r17, %r18; bra TK_H_LOOP;\n" \
+    "TK_H_DONE:\n" \
+    "  bar.sync 0;\n" \
+    "  setp.ne.u32 %p0, %r7, 0; @%p0 bra TK_SEL_DONE;\n" \
+    "  ld.shared.u32 %r11, [%r16+4];\n" \
+    "  shl.b32 %r40, %r6, 5; sub.u32 %r40, 992, %r40; add.u32 %r40, %r40, %r13;\n" \
+    "  ld.shared.v4.u32 {%r41, %r42, %r43, %r44}, [%r40];\n" \
+    "  ld.shared.v4.u32 {%r45, %r46, %r47, %r48}, [%r40+16];\n" \
+    "  add.u32 %r49, %r41, %r42; add.u32 %r49, %r49, %r43; add.u32 %r49, %r49, %r44;\n" \
+    "  add.u32 %r49, %r49, %r45; add.u32 %r49, %r49, %r46; add.u32 %r49, %r49, %r47; add.u32 %r49, %r49, %r48;\n" \
+    "  mov.u32 %r50, %r49;\n" \
+    RT_TK_SCAN("%r50", "%r51") \
+    "  sub.u32 %r52, %r50, %r49;\n" \
+    "  setp.lt.u32 %p10, %r52, %r11; setp.le.u32 %p11, %r11, %r50; and.pred %p10, %p10, %p11;\n" \
+    "  shl.b32 %r53, %r6, 3; sub.u32 %r53, 255, %r53;\n" \
+    "  mov.u32 %r54, %r52; mov.u32 %r55, 0; mov.u32 %r56, 0; mov.u32 %r60, 0;\n" \
+    RT_TK_WALK("%r48", "0") RT_TK_WALK("%r47", "1") RT_TK_WALK("%r46", "2") RT_TK_WALK("%r45", "3") \
+    RT_TK_WALK("%r44", "4") RT_TK_WALK("%r43", "5") RT_TK_WALK("%r42", "6") RT_TK_WALK("%r41", "7") \
+    "  shl.b32 %r58, %r56, %r9; or.b32 %r58, %r58, %r10; sub.u32 %r59, %r11, %r54;\n" \
+    /* keys >= new prefix: (K - rem') definite + bin count. */ \
+    "  sub.u32 %r61, %r1, %r59; add.u32 %r61, %r61, %r60;\n" \
+    "  setp.gt.u32 %p11, %r61, " RT_TK_CAP "; selp.u32 %r61, 0, %r61, %p11;\n" \
+    "  @%p10 st.shared.u32 [%r16], %r58;\n" \
+    "  @%p10 st.shared.u32 [%r16+4], %r59;\n" \
+    "  @%p10 st.shared.u32 [%r16+8], %r61;\n" \
+    "TK_SEL_DONE:\n" \
+    "  bar.sync 0;\n" \
+    "  ld.shared.u32 %r11, [%r16+8]; setp.ne.u32 %p0, %r11, 0; @%p0 bra TK_COMPACT;\n" \
+    "  setp.eq.u32 %p0, %r9, 0; @%p0 bra TK_PASS_END;\n" \
+    "  sub.u32 %r9, %r9, 8; bra TK_PASS;\n"
+
+/* Compaction: every key >= prefix (exactly %r11 of them, <= CAP) lands in the buffer; the unused
+ * tail up to the pow2 sort size is zeroed. */
+#define RT_TK_PTX_COMPACT \
+    "TK_COMPACT:\n" \
+    "  ld.shared.u32 %r10, [%r16]; mov.u32 %r17, 0;\n" \
+    "TK_C_LOOP:\n" \
+    "  setp.ge.u32 %p0, %r17, %r0; @%p0 bra TK_C_DONE;\n" \
+    RT_TK_LOAD4 \
+    RT_TK_COMP("%r24", "%p1", "%r20") RT_TK_COMP("%r25", "%p2", "%r21") \
+    RT_TK_COMP("%r26", "%p3", "%r22") RT_TK_COMP("%r27", "%p4", "%r23") \
+    "  add.u32 %r17, %r17, %r18; bra TK_C_LOOP;\n" \
+    "TK_C_DONE:\n" \
+    "  max.u32 %r19, %r11, 2; sub.u32 %r19, %r19, 1; clz.b32 %r19, %r19; sub.u32 %r19, 32, %r19;\n" \
+    "  mov.u32 %r30, 1; shl.b32 %r19, %r30, %r19;\n" \
+    "  add.u32 %r20, %r11, %r3;\n" \
+    "TK_C_PAD:\n" \
+    "  setp.ge.u32 %p0, %r20, %r19; @%p0 bra TK_C_PADDED;\n" \
+    "  shl.b32 %r30, %r20, 3; add.u32 %r30, %r30, %r14; st.shared.u64 [%r30], %rd8;\n" \
+    "  add.u32 %r20, %r20, %r4; bra TK_C_PAD;\n" \
+    "TK_C_PADDED:\n" \
+    "  bar.sync 0;\n" \
+    "  bra TK_SORT;\n"
+
+/* Ordered selection after four passes: positions come from block-wide ballot prefix counts
+ * packed (gt << 16 | eq) into double-buffered per-warp totals, so every thread tracks the same
+ * running counts and the early exit (all > T and enough == T found) is block-uniform. */
+#define RT_TK_PTX_SELECT \
+    "TK_PASS_END:\n" \
+    "  ld.shared.u32 %r10, [%r16]; ld.shared.u32 %r11, [%r16+4];\n" \
+    "  sub.u32 %r60, %r1, %r11; mov.u32 %r61, 0; mov.u32 %r62, 0; mov.u32 %r63, 0; mov.u32 %r17, 0;\n" \
+    "TK_S_LOOP:\n" \
+    "  setp.ge.u32 %p0, %r17, %r0; @%p0 bra TK_S_DONE;\n" \
+    "  setp.eq.u32 %p1, %r61, %r60; setp.ge.u32 %p2, %r62, %r11; and.pred %p1, %p1, %p2; @%p1 bra TK_S_DONE;\n" \
+    "  add.u32 %r20, %r17, %r3;\n" \
+    RT_TK_LOAD("%r20", "%r24", "%p3", "%rd4") \
+    RT_TK_KEY("%r24") \
+    "  setp.gt.u32 %p4, %r31, %r10; and.pred %p4, %p4, %p3;\n" \
+    "  setp.eq.u32 %p5, %r31, %r10; and.pred %p5, %p5, %p3;\n" \
+    "  vote.sync.ballot.b32 %r40, %p4, 0xFFFFFFFF; vote.sync.ballot.b32 %r41, %p5, 0xFFFFFFFF;\n" \
+    "  and.b32 %r42, %r40, %r8; popc.b32 %r42, %r42; and.b32 %r43, %r41, %r8; popc.b32 %r43, %r43;\n" \
+    "  popc.b32 %r44, %r40; popc.b32 %r45, %r41; shl.b32 %r44, %r44, 16; or.b32 %r44, %r44, %r45;\n" \
+    "  shl.b32 %r46, %r7, 2; add.u32 %r46, %r46, %r15; add.u32 %r46, %r46, %r63;\n" \
+    "  setp.eq.u32 %p6, %r6, 0; @%p6 st.shared.u32 [%r46], %r44;\n" \
+    "  bar.sync 0;\n" \
+    "  shl.b32 %r47, %r6, 2; add.u32 %r47, %r47, %r15; add.u32 %r47, %r47, %r63;\n" \
+    "  ld.shared.u32 %r48, [%r47]; mov.u32 %r49, %r48;\n" \
+    RT_TK_SCAN("%r49", "%r51") \
+    "  sub.u32 %r50, %r49, %r48;\n" \
+    "  shfl.sync.idx.b32 %r51, %r49, 31, 31, 0xFFFFFFFF;\n" \
+    "  shfl.sync.idx.b32 %r52, %r50, %r7, 31, 0xFFFFFFFF;\n" \
+    "  shr.u32 %r53, %r52, 16; and.b32 %r54, %r52, 0xFFFF;\n" \
+    "  not.b32 %r55, %r20; mov.b64 %rd9, {%r55, %r31};\n" \
+    "  add.u32 %r56, %r61, %r53; add.u32 %r56, %r56, %r42; shl.b32 %r56, %r56, 3; add.u32 %r56, %r56, %r14;\n" \
+    "  @%p4 st.shared.u64 [%r56], %rd9;\n" \
+    "  add.u32 %r57, %r62, %r54; add.u32 %r57, %r57, %r43;\n" \
+    "  setp.lt.u32 %p7, %r57, %r11; and.pred %p7, %p7, %p5;\n" \
+    "  add.u32 %r57, %r57, %r60; shl.b32 %r57, %r57, 3; add.u32 %r57, %r57, %r14;\n" \
+    "  @%p7 st.shared.u64 [%r57], %rd9;\n" \
+    "  shr.u32 %r58, %r51, 16; add.u32 %r61, %r61, %r58; and.b32 %r58, %r51, 0xFFFF; add.u32 %r62, %r62, %r58;\n" \
+    "  xor.b32 %r63, %r63, 128;\n" \
+    "  add.u32 %r17, %r17, %r4; bra TK_S_LOOP;\n" \
+    "TK_S_DONE:\n" \
+    "  mov.u32 %r19, %r2;\n" \
+    "  bar.sync 0;\n"
+
+/* Descending bitonic sort of the %r19 (pow2) composites, then the K winners are written out. */
+#define RT_TK_PTX_SORT \
+    "TK_SORT:\n" \
+    "  mov.u32 %r20, 2;\n" \
+    "TK_BK:\n" \
+    "  setp.gt.u32 %p0, %r20, %r19; @%p0 bra TK_B_DONE;\n" \
+    "  shr.u32 %r21, %r20, 1;\n" \
+    "TK_BJ:\n" \
+    "  setp.eq.u32 %p0, %r21, 0; @%p0 bra TK_BJ_DONE;\n" \
+    "  mov.u32 %r26, %r3;\n" \
+    "TK_BI:\n" \
+    "  setp.ge.u32 %p0, %r26, %r19; @%p0 bra TK_BI_DONE;\n" \
+    "  xor.b32 %r22, %r26, %r21; setp.gt.u32 %p1, %r22, %r26;\n" \
+    "  shl.b32 %r23, %r26, 3; add.u32 %r23, %r23, %r14; shl.b32 %r24, %r22, 3; add.u32 %r24, %r24, %r14;\n" \
+    "  mov.b64 %rd10, 0; mov.b64 %rd11, 0;\n" \
+    "  @%p1 ld.shared.u64 %rd10, [%r23];\n" \
+    "  @%p1 ld.shared.u64 %rd11, [%r24];\n" \
+    "  and.b32 %r25, %r26, %r20; setp.eq.u32 %p3, %r25, 0; setp.ne.u32 %p6, %r25, 0;\n" \
+    "  setp.lt.u64 %p4, %rd10, %rd11; setp.gt.u64 %p5, %rd10, %rd11;\n" \
+    "  and.pred %p4, %p4, %p3; and.pred %p5, %p5, %p6; or.pred %p4, %p4, %p5; and.pred %p4, %p4, %p1;\n" \
+    "  @%p4 st.shared.u64 [%r23], %rd11;\n" \
+    "  @%p4 st.shared.u64 [%r24], %rd10;\n" \
+    "  add.u32 %r26, %r26, %r4; bra TK_BI;\n" \
+    "TK_BI_DONE:\n" \
+    "  bar.sync 0;\n" \
+    "  shr.u32 %r21, %r21, 1; bra TK_BJ;\n" \
+    "TK_BJ_DONE:\n" \
+    "  shl.b32 %r20, %r20, 1; bra TK_BK;\n" \
+    "TK_B_DONE:\n" \
+    "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra TK_END;\n" \
+    "  shl.b32 %r23, %r3, 3; add.u32 %r23, %r23, %r14; ld.shared.u64 %rd10, [%r23];\n" \
+    "  cvt.u32.u64 %r24, %rd10; not.b32 %r24, %r24;\n" \
+    "  mul.wide.u32 %rd12, %r24, 4; add.s64 %rd12, %rd3, %rd12; ld.global.nc.b32 %r25, [%rd12];\n" \
+    "  mul.wide.u32 %rd13, %r5, %r1; cvt.u64.u32 %rd14, %r3; add.s64 %rd13, %rd13, %rd14;\n" \
+    "  shl.b64 %rd15, %rd13, 2; add.s64 %rd15, %rd1, %rd15; st.global.b32 [%rd15], %r25;\n" \
+    "  shl.b64 %rd16, %rd13, 3; add.s64 %rd16, %rd2, %rd16; cvt.u64.u32 %rd17, %r24; st.global.u64 [%rd16], %rd17;\n" \
+    "TK_END: ret;\n" \
+    "}\n" \
+    "\n"
+
+#define RT_CUDA_TOPK_F32_PTX_SRC \
+    RT_TK_PTX_HEAD RT_TK_PTX_PASS RT_TK_PTX_COMPACT RT_TK_PTX_SELECT RT_TK_PTX_SORT
+/* CR3-W1 end */
+
+/* CR3-W1 begin */
+/* alien_plan_batch_copy: up to 128 device-to-device copies in one launch (PLAN_RUN replay staging).
+ * Grid = (entries, gy), block = 256; entry x = {dst, src, nbytes} in the by-value parameter table,
+ * read through a register-addressed ld.param. CTAs (x, 0..gy-1) stride 16-byte vectors over the
+ * entry, then single bytes over the tail. Host contract: dst and src 16-byte aligned, no overlap. */
+#define RT_CUDA_BCOPY_PTX_SRC \
+    ".visible .entry alien_plan_batch_copy(\n" \
+    "  .param .align 8 .b8 p_tab[3072], .param .u32 p_n\n" \
+    ") {\n" \
+    "  .reg .pred %p<4>; .reg .b32 %r<12>; .reg .b64 %rd<20>; .reg .b16 %h<2>;\n" \
+    "  ld.param.u32 %r0, [p_n]; mov.u32 %r1, %ctaid.x;\n" \
+    "  setp.ge.u32 %p0, %r1, %r0; @%p0 bra BC_END;\n" \
+    "  mov.u64 %rd0, p_tab; mul.wide.u32 %rd1, %r1, 24; add.u64 %rd0, %rd0, %rd1;\n" \
+    "  ld.param.u64 %rd2, [%rd0]; ld.param.u64 %rd3, [%rd0+8]; ld.param.u64 %rd4, [%rd0+16];\n" \
+    "  mov.u32 %r2, %ctaid.y; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x; mov.u32 %r5, %nctaid.y;\n" \
+    "  mul.wide.u32 %rd5, %r2, %r3; cvt.u64.u32 %rd6, %r4; add.u64 %rd5, %rd5, %rd6;\n" \
+    "  mul.wide.u32 %rd7, %r5, %r3; shr.u64 %rd8, %rd4, 4; mov.u64 %rd9, %rd5;\n" \
+    "BC_V:\n" \
+    "  setp.ge.u64 %p1, %rd9, %rd8; @%p1 bra BC_T;\n" \
+    "  shl.b64 %rd10, %rd9, 4; add.u64 %rd11, %rd3, %rd10; add.u64 %rd12, %rd2, %rd10;\n" \
+    "  ld.global.nc.v4.u32 {%r6, %r7, %r8, %r9}, [%rd11];\n" \
+    "  st.global.v4.u32 [%rd12], {%r6, %r7, %r8, %r9};\n" \
+    "  add.u64 %rd9, %rd9, %rd7; bra BC_V;\n" \
+    "BC_T:\n" \
+    "  shl.b64 %rd13, %rd8, 4; add.u64 %rd14, %rd13, %rd5;\n" \
+    "BC_TL:\n" \
+    "  setp.ge.u64 %p2, %rd14, %rd4; @%p2 bra BC_END;\n" \
+    "  add.u64 %rd15, %rd3, %rd14; ld.global.nc.u8 %h0, [%rd15];\n" \
+    "  add.u64 %rd16, %rd2, %rd14; st.global.u8 [%rd16], %h0;\n" \
+    "  add.u64 %rd14, %rd14, %rd7; bra BC_TL;\n" \
+    "BC_END: ret;\n" \
+    "}\n" \
+    "\n"
+/* CR3-W1 end */
+
 /* CR2-W3 begin */
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 GPU Plan RecSys Kernels (sm_80 / sm_86 / sm_90, 0 register spills)
@@ -3787,7 +4091,19 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  add.u32 %r11, %r11, %r8; bra IBS_E;\n"
     "IBS_END: ret;\n"
     "}\n"
-    "\n";
+    "\n"
+    /* CR3-W1: TOPK_F32 and the replay batch copy ride in this module so rt_cuda_shutdown owns
+     * their lifetime. */
+    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC;
+/* CR3-W1 begin */
+/* alien_topk_f32_radix handle of the most recently loaded plan_recsys module. RtState (rt_common.h)
+ * has no slot for it; every module load goes through rt_cuda_ensure_plan_recsys_mod, which
+ * refreshes this pair, so a matching module pointer always names a live, current function. */
+static struct { CUmodule mod; CUfunction fn; } g_rt_topk_fn;
+/* Same for alien_plan_batch_copy; ok is -1 until the one-time probe ran on that module, then 1 when
+ * the kernel copied correctly (a test driver that does not execute PTX fails it: 0, plain copies). */
+static struct { CUmodule mod; CUfunction fn; int ok; } g_rt_bcopy;
+/* CR3-W1 end */
 /* Lazy loader for RT_CUDA_PLAN_RECSYS_PTX. Must run outside stream capture (the plan
  * warm-up pass and every eager op call it before any capture). */
 __attribute__((unused))
@@ -3810,6 +4126,7 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *err
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(plan_recsys) failed: %d", r);
         return false;
     }
+    CUfunction topk_fn = NULL, bcopy_fn = NULL;
     struct { CUfunction *fn; const char *name; } tab[] = {
         { &st->cu.fn_pr_tbe_fwd, "alien_pr_tbe_fwd" },
         { &st->cu.fn_pr_tbe_insert, "alien_pr_tbe_insert" },
@@ -3826,6 +4143,9 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *err
         { &st->cu.fn_pr_hstu_fwd, "alien_pr_hstu_fwd" },
         { &st->cu.fn_pr_hstu_dq, "alien_pr_hstu_dq" },
         { &st->cu.fn_pr_hstu_dkv, "alien_pr_hstu_dkv" },
+        /* CR3-W1 */
+        { &topk_fn, "alien_topk_f32_radix" },
+        { &bcopy_fn, "alien_plan_batch_copy" },
     };
     for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); ++i) {
         if (st->cu.cuModuleGetFunction(tab[i].fn, mod, tab[i].name) != CUDA_SUCCESS) {
@@ -3836,6 +4156,11 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *err
         }
     }
     st->cu.plan_recsys_mod = mod;
+    g_rt_topk_fn.mod = mod;
+    g_rt_topk_fn.fn = topk_fn;
+    g_rt_bcopy.mod = mod;
+    g_rt_bcopy.fn = bcopy_fn;
+    g_rt_bcopy.ok = -1;
     return true;
 }
 /* CR2-W3 end */
@@ -5040,6 +5365,249 @@ static bool rt_cuda_op_hstu_bwd(RtState *st, const RtSlot *dO, const RtSlot *Q, 
     return true;
 }
 /* CR2-W3 end */
+
+/* CR3-W1 begin */
+/* -------------------------------------------------------------------------
+ * TOPK_F32: per-row top-K of f32 scores [B, N] -> values [B, K] f32 (a fresh handle) plus
+ * indices [B, K] i64 written into a caller-provided i64 tensor. Order: value descending with
+ * NaN (any payload) first and -0.0 == +0.0, ties by lowest index; exactly the first K columns
+ * of a stable descending ARGSORT. Both backends share the validation and the key mapping.
+ * ------------------------------------------------------------------------- */
+#define RT_TOPK_CUDA_MAX_K 1024
+
+/* Maps an f32 bit pattern to an unsigned key ordered like TOPK (the kernel's RT_TK_KEY). */
+static inline uint32_t rt_topk_f32_key(uint32_t u) {
+    uint32_t a = u & 0x7FFFFFFFu;
+    if (a > 0x7F800000u) return 0xFFFFFFFFu;
+    if (a == 0) u = 0;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/* Rejects stale handles, dtype / shape / backend mismatches and overlapping in/out buffers. */
+static bool rt_topk_check(const RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K,
+                          const RtSlot *idx, char *errcode, char *errbuf, size_t errsz) {
+    int64_t bn = 0, bk = 0;
+    if (!x || !idx) return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "TOPK_F32 stale handle");
+    if (x->dtype != DT_F32 || idx->dtype != DT_I64)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "BAD_DTYPE", "TOPK_F32 needs f32 scores and an i64 index tensor");
+    if (B < 0 || N < 0 || K < 0 || K > N || N > INT32_MAX || B > INT32_MAX ||
+        __builtin_mul_overflow(B, N, &bn) || __builtin_mul_overflow(B, K, &bk) ||
+        x->numel != bn || idx->numel != bk)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                                "TOPK_F32 needs 0 <= K <= N < 2^31, scores[B*N] and indices[B*K]");
+    if (x->is_cuda != st->is_cuda || idx->is_cuda != st->is_cuda)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TOPK_F32 tensors are on another backend");
+    if (st->is_cuda && K > RT_TOPK_CUDA_MAX_K)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CUDA TOPK_F32 supports K <= 1024");
+    const uint8_t *xa = st->is_cuda ? (const uint8_t *)(uintptr_t)x->dev_ptr : (const uint8_t *)x->host_ptr;
+    const uint8_t *ia = st->is_cuda ? (const uint8_t *)(uintptr_t)idx->dev_ptr : (const uint8_t *)idx->host_ptr;
+    if (x == idx || (x->nbytes && idx->nbytes && xa < ia + idx->nbytes && ia < xa + x->nbytes))
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TOPK_F32 indices overlap the scores");
+    return true;
+}
+
+/* Restores the min-heap property below position `i` (root = smallest composite). */
+static inline void rt_topk_sift_down(uint64_t *h, int64_t n, int64_t i) {
+    uint64_t v = h[i];
+    for (;;) {
+        int64_t c = 2 * i + 1;
+        if (c >= n) break;
+        if (c + 1 < n && h[c + 1] < h[c]) c++;
+        if (h[c] >= v) break;
+        h[i] = h[c];
+        i = c;
+    }
+    h[i] = v;
+}
+
+/* One row: keep the K largest composites (key << 32 | ~index, unique) in a min-heap, then
+ * heap-sort them descending and emit original value bits and indices. */
+static void rt_topk_row(const float *x, int64_t N, int64_t K, uint64_t *h, float *vals, int64_t *idx) {
+    int64_t n = 0;
+    for (int64_t i = 0; i < N; ++i) {
+        uint32_t u;
+        memcpy(&u, &x[i], 4);
+        uint64_t c = ((uint64_t)rt_topk_f32_key(u) << 32) | (uint32_t)~(uint32_t)i;
+        if (n < K) {
+            int64_t j = n++;
+            while (j > 0 && h[(j - 1) / 2] > c) { h[j] = h[(j - 1) / 2]; j = (j - 1) / 2; }
+            h[j] = c;
+        } else if (K > 0 && c > h[0]) {
+            h[0] = c;
+            rt_topk_sift_down(h, n, 0);
+        }
+    }
+    for (int64_t e = n - 1; e > 0; --e) {
+        uint64_t t = h[0]; h[0] = h[e]; h[e] = t;
+        rt_topk_sift_down(h, e, 0);
+    }
+    for (int64_t r = 0; r < n; ++r) {
+        uint32_t i = ~(uint32_t)h[r];
+        memcpy(&vals[r], &x[i], 4);
+        idx[r] = (int64_t)i;
+    }
+}
+
+typedef struct {
+    const float *x;
+    float *vals;
+    int64_t *idx;
+    uint64_t *heaps;
+    int64_t B, N, K;
+} RtTopkTask;
+
+/* Pool worker: a contiguous span of rows with a private K-entry heap. */
+static void rt_topk_worker(void *ctx, int tid, int nt) {
+    const RtTopkTask *t = (const RtTopkTask *)ctx;
+    int64_t r0 = t->B * tid / nt, r1 = t->B * (tid + 1) / nt;
+    for (int64_t r = r0; r < r1; ++r)
+        rt_topk_row(t->x + r * t->N, t->N, t->K, t->heaps + (size_t)tid * (size_t)t->K,
+                    t->vals + r * t->K, t->idx + r * t->K);
+}
+
+/* CPU TOPK_F32 (reference semantics). Scratch is reserved before any output byte is written. */
+static bool rt_op_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K, RtSlot *idx,
+                           uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_topk_check(st, x, B, N, K, idx, errcode, errbuf, errsz)) return false;
+    int nt = (B >= 2 && B * N >= 65536) ? (int)(B < RT_POOL_MAX_THREADS ? B : RT_POOL_MAX_THREADS) : 1;
+    size_t hbytes = 0;
+    if (__builtin_mul_overflow((size_t)nt * (size_t)(K > 0 ? K : 1), sizeof(uint64_t), &hbytes))
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TOPK_F32 scratch overflow");
+    uint64_t *heaps = (uint64_t *)malloc(hbytes);
+    if (!heaps) return rt_cuda_plan_err(errcode, errbuf, errsz, "ALLOC_FAIL", "TOPK_F32 scratch OOM");
+    int slot = rt_alloc_slot_ex(st, DT_F32, B * K, false, out_h, errbuf, errsz);
+    if (slot < 0) { free(heaps); return rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", ""); }
+    if (B * K > 0) {
+        RtTopkTask t = { (const float *)x->host_ptr, (float *)st->slots[slot].host_ptr,
+                         (int64_t *)idx->host_ptr, heaps, B, N, K };
+        if (nt > 1) rt_pool_run(&st->pool, nt, rt_topk_worker, &t);
+        else rt_topk_worker(&t, 0, 1);
+    }
+    free(heaps);
+    return true;
+}
+
+/* CUDA TOPK_F32: one stream-ordered launch (CUDA Graph capturable, no host sync, no scratch). */
+static bool rt_cuda_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K, RtSlot *idx,
+                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_topk_check(st, x, B, N, K, idx, errcode, errbuf, errsz)) return false;
+    if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
+    if (g_rt_topk_fn.mod != st->cu.plan_recsys_mod || !g_rt_topk_fn.fn) {
+        CUfunction fn = NULL;
+        if (st->cu.cuModuleGetFunction(&fn, st->cu.plan_recsys_mod, "alien_topk_f32_radix") != CUDA_SUCCESS || !fn)
+            return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleGetFunction(alien_topk_f32_radix) failed");
+        g_rt_topk_fn.mod = st->cu.plan_recsys_mod;
+        g_rt_topk_fn.fn = fn;
+    }
+    int slot = rt_alloc_slot_ex(st, DT_F32, B * K, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
+    if (B * K == 0) return true;
+    uint32_t n32 = (uint32_t)N, k32 = (uint32_t)K, s32 = 2;
+    while (s32 < k32) s32 <<= 1;
+    CUdeviceptr px = x->dev_ptr, pv = st->slots[slot].dev_ptr, pi = idx->dev_ptr;
+    void *params[6] = { &px, &pv, &pi, &n32, &k32, &s32 };
+    CUresult r = st->cu.cuLaunchKernel(g_rt_topk_fn.fn, (unsigned int)B, 1u, 1u, 1024u, 1u, 1u,
+                                       0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, slot); *out_h = 0;
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "TOPK_F32 launch failed");
+    }
+    st->cuda_launches++;
+    return true;
+}
+/* CR3-W1 end */
+
+/* CR3-W1 begin */
+/* -------------------------------------------------------------------------
+ * Batched device-to-device copies for PLAN_RUN replays: staging N plan inputs (and returning M
+ * outputs) costs one alien_plan_batch_copy launch per 128 copies instead of N + M
+ * cuMemcpyDtoDAsync_v2 calls. Copies over 1 MiB, unaligned ones and drivers that fail the probe
+ * use the copy engine as before; every path is stream ordered on st->cu.stream.
+ * ------------------------------------------------------------------------- */
+typedef struct { CUdeviceptr dst, src; uint64_t nbytes; } RtCudaCopy;
+_Static_assert(sizeof(RtCudaCopy) == 24, "batch-copy parameter table entry must be 24 bytes");
+#define RT_CUDA_BCOPY_MAX 128
+#define RT_CUDA_BCOPY_BIG ((uint64_t)1 << 20)
+
+/* One-time correctness probe: 37 bytes (2 vectors + a 5-byte tail) through the kernel, read back. */
+static bool rt_cuda_bcopy_probe(RtState *st) {
+    uint8_t pat[37], got[37];
+    for (int i = 0; i < 37; ++i) pat[i] = (uint8_t)(i * 7 + 3);
+    CUdeviceptr src = 0, dst = 0;
+    size_t sa = 0, da = 0;
+    bool ok = rt_cuda_alloc_dev(st, 64, &src, &sa) && rt_cuda_alloc_dev(st, 64, &dst, &da);
+    ok = ok && st->cu.cuMemcpyHtoD_v2(src, pat, sizeof(pat)) == CUDA_SUCCESS &&
+         st->cu.cuMemsetD8Async(dst, 0, 64, st->cu.stream) == CUDA_SUCCESS;
+    RtCudaCopy tab[RT_CUDA_BCOPY_MAX];
+    memset(tab, 0, sizeof(tab));
+    tab[0] = (RtCudaCopy){ dst, src, sizeof(pat) };
+    uint32_t n = 1;
+    void *params[2] = { tab, &n };
+    ok = ok && st->cu.cuLaunchKernel(g_rt_bcopy.fn, 1u, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL) == CUDA_SUCCESS;
+    ok = ok && rt_cuda_sync(st) == CUDA_SUCCESS && st->cu.cuMemcpyDtoH_v2(got, dst, sizeof(got)) == CUDA_SUCCESS &&
+         memcmp(got, pat, sizeof(pat)) == 0;
+    if (src) rt_cuda_free_dev(st, src, sa);
+    if (dst) rt_cuda_free_dev(st, dst, da);
+    return ok;
+}
+
+/* True when the batch-copy kernel is loaded for this session and passed its probe. Never during a
+ * stream capture (module loading and the probe's sync are not capturable). */
+static bool rt_cuda_bcopy_ready(RtState *st) {
+    char ec[64], eb[256];
+    if (st->cu.is_capturing || !rt_cuda_ensure_plan_recsys_mod(st, ec, eb, sizeof(eb))) return false;
+    if (g_rt_bcopy.mod != st->cu.plan_recsys_mod || !g_rt_bcopy.fn) {
+        CUfunction fn = NULL;
+        if (st->cu.cuModuleGetFunction(&fn, st->cu.plan_recsys_mod, "alien_plan_batch_copy") != CUDA_SUCCESS || !fn)
+            return false;
+        g_rt_bcopy.mod = st->cu.plan_recsys_mod;
+        g_rt_bcopy.fn = fn;
+        g_rt_bcopy.ok = -1;
+    }
+    if (g_rt_bcopy.ok < 0) g_rt_bcopy.ok = rt_cuda_bcopy_probe(st) ? 1 : 0;
+    return g_rt_bcopy.ok == 1;
+}
+
+/* Launches one batch of m <= RT_CUDA_BCOPY_MAX table entries. */
+static bool rt_cuda_bcopy_launch(RtState *st, RtCudaCopy *tab, uint32_t m, uint64_t maxb) {
+    uint64_t gy = (maxb + 65535u) / 65536u;
+    if (gy < 1) gy = 1;
+    if (gy > 32) gy = 32;
+    void *params[2] = { tab, &m };
+    return st->cu.cuLaunchKernel(g_rt_bcopy.fn, m, (unsigned int)gy, 1u, 256u, 1u, 1u,
+                                 0, st->cu.stream, params, NULL) == CUDA_SUCCESS;
+}
+
+/* Stream-ordered copies c[0..n); *batches counts batch-kernel launches. False on a CUDA error. */
+static bool rt_cuda_copy_many(RtState *st, const RtCudaCopy *c, int n, bool allow_batch, uint64_t *batches) {
+    static RtCudaCopy tab[RT_CUDA_BCOPY_MAX];
+    bool batch = allow_batch && n >= 2 && rt_cuda_bcopy_ready(st);
+    uint32_t m = 0;
+    uint64_t maxb = 0;
+    for (int i = 0; i < n; ++i) {
+        if (c[i].nbytes == 0) continue;
+        if (!batch || c[i].nbytes > RT_CUDA_BCOPY_BIG || ((c[i].dst | c[i].src) & 15u) != 0) {
+            if (st->cu.cuMemcpyDtoDAsync_v2(c[i].dst, c[i].src, (size_t)c[i].nbytes, st->cu.stream) != CUDA_SUCCESS)
+                return false;
+            continue;
+        }
+        tab[m++] = c[i];
+        if (c[i].nbytes > maxb) maxb = c[i].nbytes;
+        if (m == RT_CUDA_BCOPY_MAX) {
+            if (!rt_cuda_bcopy_launch(st, tab, m, maxb)) return false;
+            if (batches) (*batches)++;
+            m = 0;
+            maxb = 0;
+        }
+    }
+    if (m == 1) return st->cu.cuMemcpyDtoDAsync_v2(tab[0].dst, tab[0].src, (size_t)tab[0].nbytes, st->cu.stream) == CUDA_SUCCESS;
+    if (m > 1) {
+        if (!rt_cuda_bcopy_launch(st, tab, m, maxb)) return false;
+        if (batches) (*batches)++;
+    }
+    return true;
+}
+/* CR3-W1 end */
 
 #endif /* !RT_CUDA_PLAN_OPS_PTX_ONLY */
 
