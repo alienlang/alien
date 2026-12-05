@@ -6,6 +6,7 @@
 
 (module exp.ml.dist
   (import exp.str :as s)
+  (import exp.ml.pytree_keys :as keys)
   (import exp.ml.num :as num)
   (import exp.ml.shape :as sh)
   (import exp.ml.tensor :as ten)
@@ -53,10 +54,13 @@
       ((numberp v) (f64 v))
       (t 0.0)))
 
-  ;; Computes exact non-divisible rank shard bounds [floor(r*N/W), floor((r+1)*N/W)).
+  ;; Computes exact non-divisible rank shard bounds [floor(r*N/W), floor((r+1)*N/W)) without fixnum overflow.
   (def dist-chunk-bounds ((numel i64) (rank i64) (world-size i64)) -> (pair i64 i64)
-    (let* ((start (fx/ (fx* rank numel) world-size))
-           (end (fx/ (fx* (fx+ rank 1) numel) world-size)))
+    (let* ((q (fx/ numel world-size))
+           (rem (fxmod numel world-size))
+           (start (fx+ (fx* rank q) (fx/ (fx* rank rem) world-size)))
+           (r1 (fx+ rank 1))
+           (end (fx+ (fx* r1 q) (fx/ (fx* r1 rem) world-size))))
       (cons start end)))
 
   ;; Returns the element at index idx in a list of i64.
@@ -479,18 +483,17 @@
            (validate-sharded-tables-loop (cdr tables) (cdr offs) emb-dim global-b)
            nil)))))
 
-  ;; Table-wise sharded EmbeddingBagCollection forward over AllToAllv.
-  ;; Each rank holds local-tables (count = rank-table-counts[rank]), runs fused EmbeddingBag on the global
-  ;; batch (W * local-b), exchanges rank chunks via dist-all-to-all-v!, and returns (local-b, total_T * D).
-  (def sharded-embedding-bag-fwd! ((pg DistGroup)
-                                   (seq i64)
-                                   (local-tables (list ten/Tensor))
-                                   (global-vals (list ten/Tensor))
-                                   (global-offs (list ten/Tensor))
-                                   (rank-table-counts (list i64))
-                                   (local-b i64)
-                                   (emb-dim i64)
-                                   (mode sym)) -> (pair sym any) (!io !fs !net !try)
+  ;; Internal table-wise EmbeddingBag forward accepting default-dt for ranks holding zero local tables.
+  (def- sharded-embedding-bag-fwd-typed! ((pg DistGroup)
+                                         (seq i64)
+                                         (local-tables (list ten/Tensor))
+                                         (global-vals (list ten/Tensor))
+                                         (global-offs (list ten/Tensor))
+                                         (rank-table-counts (list i64))
+                                         (local-b i64)
+                                         (emb-dim i64)
+                                         (mode sym)
+                                         (default-dt sym)) -> (pair sym any) (!io !fs !net !try)
     (let* ((sess (distgroup-sess pg))
            (w (distgroup-world-size pg))
            (my-rank (distgroup-rank pg))
@@ -523,7 +526,7 @@
                      (send-splits (repeat-i64-loop send-chunk w '()))
                      (recv-splits (scale-i64-list rank-table-counts (fx* local-b emb-dim)))
                      (recv-total (fx* local-b (fx* total-t emb-dim)))
-                     (dt (if (null local-tables) 'f32 (ten/tensor-dtype (car local-tables))))
+                     (dt (if (null local-tables) default-dt (ten/tensor-dtype (car local-tables))))
                      (local-pooled (if (fx= local-t 0)
                                      (ten/tensor-zeros (list 0) dt)
                                      (let* ((outs (eval-local-eb-list local-tables global-vals global-offs mode '()))
@@ -550,6 +553,21 @@
                         (if (eq (car r-out) 'err)
                           (let ((_ff (free-tensor! sess flat-recv))) r-out)
                           (cons 'ok (cons (car (cdr r-out)) seq1)))))))))))))))
+
+  ;; Table-wise sharded EmbeddingBagCollection forward over AllToAllv.
+  ;; Each rank holds local-tables (count = rank-table-counts[rank]), runs fused EmbeddingBag on the global
+  ;; batch (W * local-b), exchanges rank chunks via dist-all-to-all-v!, and returns (local-b, total_T * D).
+  (def sharded-embedding-bag-fwd! ((pg DistGroup)
+                                   (seq i64)
+                                   (local-tables (list ten/Tensor))
+                                   (global-vals (list ten/Tensor))
+                                   (global-offs (list ten/Tensor))
+                                   (rank-table-counts (list i64))
+                                   (local-b i64)
+                                   (emb-dim i64)
+                                   (mode sym)) -> (pair sym any) (!io !fs !net !try)
+    (sharded-embedding-bag-fwd-typed! pg seq local-tables global-vals global-offs
+                                      rank-table-counts local-b emb-dim mode 'f32))
 
   ;; ---------------------------------------------------------------------------
   ;; Distributed Data Parallel (DDP)
@@ -770,11 +788,14 @@
              (decay (f64- 1.0 (f64* lr wd)))
              (new-m (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta1) m-sh)
                                (ops/t-mul (ten/tensor-full '() dt one-m-b1) g-sh)))
+             ;; Scale before squaring and divide sqrt(v) by sqrt(bc2) to match optim.aln without f32/f16 overflow.
+             (scaled-g (ops/t-mul (ten/tensor-full '() dt one-m-b2) g-sh))
              (new-v (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta2) v-sh)
-                               (ops/t-mul (ten/tensor-full '() dt one-m-b2) (ops/t-mul g-sh g-sh))))
+                               (ops/t-mul scaled-g g-sh)))
              (m-hat (ops/t-div new-m (ten/tensor-full '() dt bc1)))
-             (v-hat (ops/t-div new-v (ten/tensor-full '() dt bc2)))
-             (denom (ops/t-add (ops/t-sqrt v-hat) (ten/tensor-full '() dt eps)))
+             (sqrt-bc2 (ops/t-sqrt (ten/tensor-full '() dt bc2)))
+             (sqrt-v-hat (ops/t-div (ops/t-sqrt new-v) sqrt-bc2))
+             (denom (ops/t-add sqrt-v-hat (ten/tensor-full '() dt eps)))
              (delta (ops/t-mul (ten/tensor-full '() dt lr) (ops/t-div m-hat denom)))
              (new-p (ops/t-sub (ops/t-mul p-sh (ten/tensor-full '() dt decay)) delta))
              (r (ex/ml-run! sess (list new-p new-m new-v) nil)))
@@ -1209,13 +1230,14 @@
                                    (seq2 (cdr (cdr ar-dx))))
                               (cons 'ok (list y-out dx dw1-col db1-col dw2-row db2-rep seq2))))))))))))))))
 
-  ;; Accumulates the sum of squared elements across a list of gradient tensors on sess.
+  ;; Accumulates the f64 sum of squared elements across gradient leaves so f16/bf16/f32 leaves do not overflow.
   (def- sum-sq-leaves! ((sess rt/RtSession) (leaves (list ten/Tensor))
                        (acc f64)) -> (pair sym any) (!io !fs !net !try)
     (if (null leaves)
       (cons 'ok acc)
       (let* ((g (car leaves))
-             (sq-r (eval-one-rt! sess (ops/t-sum (ops/t-mul g g) nil nil))))
+             (g64 (if (eq (ten/tensor-dtype g) 'f64) g (ops/t-cast g 'f64)))
+             (sq-r (eval-one-rt! sess (ops/t-sum (ops/t-mul g64 g64) nil nil))))
         (if (eq (car sq-r) 'err)
           sq-r
           (let* ((sq-t (cdr sq-r))
@@ -1225,14 +1247,18 @@
               v-r
               (sum-sq-leaves! sess (cdr leaves) (f64+ acc (cdr v-r)))))))))
 
-  ;; Scales every leaf tensor in a PyTree by scale and materializes on sess.
+  ;; Scales every leaf tensor in a PyTree by f64 scale (avoiding f16/bf16 underflow) and materializes on sess.
   (def- scale-tree-rt! ((sess rt/RtSession) (tree any) (scale f64)) -> (pair sym any) (!io !fs !net !try)
     (let ((leaves (ag/tree-leaves tree)))
       (if (null leaves)
         (cons 'ok tree)
-        (let* ((scaled-tree (ag/tree-map
+        (let* ((s-f64 (ten/tensor-full '() 'f64 scale))
+               (scaled-tree (ag/tree-map
                               (lambda ((g ten/Tensor)) -> ten/Tensor
-                                (ops/t-mul g (ten/tensor-full '() (ten/tensor-dtype g) scale)))
+                                (let ((dt (ten/tensor-dtype g)))
+                                  (if (eq dt 'f64)
+                                    (ops/t-mul g s-f64)
+                                    (ops/t-cast (ops/t-mul (ops/t-cast g 'f64) s-f64) dt))))
                               tree))
                (scaled-leaves (ag/tree-leaves scaled-tree))
                (r (ex/ml-run! sess scaled-leaves nil)))
@@ -1241,6 +1267,23 @@
             (let* ((rt-leaves (cdr r)))
               (cons 'ok (rebuild-tree-from-leaves tree rt-leaves))))))))
 
+  ;; Rebuilds a vector PyTree in index order matching ag/tree-leaves traversal.
+  (def- rebuild-vec-step ((v any) (i i64) (n i64) (leaves (list ten/Tensor))
+                          (acc (list any))) -> (pair any (list ten/Tensor))
+    (if (fx>= i n)
+      (cons (apply vec (reverse acc)) leaves)
+      (let ((r (rebuild-tree-step (at v i) leaves)))
+        (rebuild-vec-step v (fx+ i 1) n (cdr r) (cons (car r) acc)))))
+
+  ;; Rebuilds a map PyTree in canonical pytree-map-entries key order matching ag/tree-leaves.
+  (def- rebuild-map-entries-step ((m any) (entries (list (pair str any))) (leaves (list ten/Tensor))
+                                  (acc any)) -> (pair any (list ten/Tensor))
+    (if (null entries)
+      (cons acc leaves)
+      (let* ((k (cdr (car entries)))
+             (r (rebuild-tree-step (get m k) leaves)))
+        (rebuild-map-entries-step m (cdr entries) (cdr r) (put acc k (car r))))))
+
   ;; Rebuilds a PyTree structure replacing leaves in canonical order from rt-leaves.
   (def- rebuild-tree-step ((tree any) (leaves (list ten/Tensor))) -> (pair any (list ten/Tensor))
     (cond
@@ -1248,23 +1291,15 @@
        (cons (car leaves) (cdr leaves)))
       ((null tree)
        (cons nil leaves))
+      ((vecp tree)
+       (rebuild-vec-step tree 0 (len tree) leaves nil))
       ((pairp tree)
        (let* ((ra (rebuild-tree-step (car tree) leaves))
               (rb (rebuild-tree-step (cdr tree) (cdr ra))))
          (cons (cons (car ra) (car rb)) (cdr rb))))
       ((mapp tree)
-       (let ((ks (s/sort-strings (map-keys tree))))
-         (rebuild-map-step tree ks leaves (map))))
+       (rebuild-map-entries-step tree (keys/pytree-map-entries tree) leaves (map)))
       (t (cons tree leaves))))
-
-  ;; Rebuilds a map PyTree replacing leaf values in sorted key order.
-  (def- rebuild-map-step ((m any) (ks (list str)) (leaves (list ten/Tensor))
-                          (acc any)) -> (pair any (list ten/Tensor))
-    (if (null ks)
-      (cons acc leaves)
-      (let* ((k (car ks))
-             (r (rebuild-tree-step (map-get-or m k nil) leaves)))
-        (rebuild-map-step m (cdr ks) (cdr r) (put acc k (car r))))))
 
   ;; Rebuilds a PyTree from a flat list of replacement leaves.
   (def- rebuild-tree-from-leaves ((tree any) (leaves (list ten/Tensor))) -> any
@@ -1363,6 +1398,13 @@
         (eval-local-eb-bwd-loop global-dout (cdr tables) (cdr vals-list) (cdr offs-list)
                                 emb-dim (fx+ col-off emb-dim) mode (cons dw acc)))))
 
+  ;; Checks that every local embedding table matches expected floating dtype dt.
+  (def- tables-match-dtype-p ((tables (list ten/Tensor)) (dt sym)) -> bool
+    (if (null tables)
+      t
+      (and (eq (ten/tensor-dtype (car tables)) dt)
+           (tables-match-dtype-p (cdr tables) dt))))
+
   ;; Table-wise sharded EmbeddingBag forward + backward over AllToAllv.
   (def- sharded-eb-table-wise! ((pg DistGroup) (seq i64)
                                 (local-tables (list ten/Tensor))
@@ -1375,16 +1417,21 @@
            (w (distgroup-world-size pg))
            (my-rank (distgroup-rank pg))
            (local-t (if (fx= (length rank-table-counts) w) (nth-i64 rank-table-counts my-rank) -1))
-           (total-t (sum-i64-list rank-table-counts 0))
-           (dout-sh (ten/tensor-shape local-dout)))
+           (total-t (sum-bounded-counts rank-table-counts w 1125899906842623 0))
+           (dout-sh (ten/tensor-shape local-dout))
+           (dout-dt (ten/tensor-dtype local-dout)))
       (cond
+        ((or (fx< total-t 0) (not (sh/shape-valid-p (list local-b total-t emb-dim))))
+         (cons 'err "sharded-embedding-bag-fwd-bwd!: table-wise rank-table-counts overflow or invalid"))
         ((not (and (fx= (ten/tensor-rank local-dout) 2)
+                   (emb-float-dtype-p dout-dt)
+                   (tables-match-dtype-p local-tables dout-dt)
                    (fx= (car dout-sh) local-b)
                    (fx= (car (cdr dout-sh)) (fx* total-t emb-dim))))
-         (cons 'err "sharded-embedding-bag-fwd-bwd!: table-wise local-dout shape mismatch"))
+         (cons 'err "sharded-embedding-bag-fwd-bwd!: table-wise local-dout shape or dtype mismatch"))
         (t
-         (let ((fwd-r (sharded-embedding-bag-fwd! pg seq local-tables global-vals global-offs
-                                                  rank-table-counts local-b emb-dim mode)))
+         (let ((fwd-r (sharded-embedding-bag-fwd-typed! pg seq local-tables global-vals global-offs
+                                                        rank-table-counts local-b emb-dim mode dout-dt)))
            (if (eq (car fwd-r) 'err)
              fwd-r
              (let* ((out-t (car (cdr fwd-r)))
@@ -1646,9 +1693,11 @@
            (my-rank (distgroup-rank pg))
            (global-b (fx* w local-b))
            (c-count (nth-i64 rank-col-counts my-rank))
-           (total-d (sum-i64-list rank-col-counts 0))
+           (total-d (sum-bounded-counts rank-col-counts w 1125899906842623 0))
            (dout-sh (ten/tensor-shape local-dout)))
       (cond
+        ((fx< total-d 0)
+         (cons 'err "sharded-embedding-bag-fwd-bwd!: column-wise rank-col-counts overflow or invalid"))
         ((or (not (fx= (length local-tables) 1))
              (not (fx= (length global-vals) 1))
              (not (fx= (length global-offs) 1)))
