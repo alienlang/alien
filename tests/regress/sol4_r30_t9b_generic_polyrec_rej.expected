@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in swap: return expected (pair a b), got (pair a any)

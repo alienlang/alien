@@ -110,16 +110,13 @@
   (def- argv-str ((v (? str))) -> str
     (if (stringp v) v ""))
 
-  ;; Identity, applied dynamically by gradual below.
-  (def- (gradual-id a) ((v a)) -> a
-    v)
-
   ;; Hand a value back at the call site's own result type. The handful of entry points that return it kept an
   ;; unannotated (gradual) result before this module was typed, and their callers use the value directly, so
   ;; pinning those results to (? str) would reject code that compiles today; each such result is still nil on
-  ;; failure and must be tested with null/stringp.
+  ;; failure and must be tested with null/stringp. A map lookup reads back as gradual any, which meets b (b occurs
+  ;; only in the result, so each call reads any as well).
   (def- (gradual a b) ((v a)) -> b
-    (apply gradual-id (list v)))
+    (get (map 0 v) 0))
 
   ;; Check whether a string contains a NUL byte, used to guard all OS/path/argv boundaries.
   (def- has-nul-p ((s str)) -> bool
