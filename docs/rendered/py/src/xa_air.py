@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 530 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 532 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -87,7 +87,7 @@ def xa_air_err(msg) -> XaAirRes:
 def xa_air_err_p(res: XaAirRes) -> bool:
     return al_bool((head(res) is None))
 
-# Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+# Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 16 elements build the
 # vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 def xa_air_list_to_vec(xs: list[Any]) -> list[Any]:
     if (xs is None):
@@ -123,7 +123,136 @@ def xa_air_list_to_vec(xs: list[Any]) -> list[Any]:
                                 elif (tail(t7) is None):
                                     return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6), head(t7)]
                                 else:
-                                    return vec(*xs)
+                                    return xa_air_list_to_vec_long(xs, tail(t7))
+
+# xa-air-list-to-vec for a list of more than 8 elements (`t8`: the cell of its ninth): one direct `vec` call up to 16
+# elements, `apply` beyond.
+def xa_air_list_to_vec_long(xs: list[Any], t8) -> list[Any]:
+    c1 = tail(xs)
+    c2 = tail(c1)
+    c3 = tail(c2)
+    c4 = tail(c3)
+    c5 = tail(c4)
+    c6 = tail(c5)
+    c7 = tail(c6)
+    t9 = tail(t8)
+    if (t9 is None):
+        return [head(xs), head(c1), head(c2), head(c3), head(c4), head(c5), head(c6), head(c7), head(t8)]
+    else:
+        t10 = tail(t9)
+        if (t10 is None):
+            return [head(xs), head(c1), head(c2), head(c3), head(c4), head(c5), head(c6), head(c7), head(t8), head(t9)]
+        else:
+            t11 = tail(t10)
+            if (t11 is None):
+                return [
+                    head(xs),
+                    head(c1),
+                    head(c2),
+                    head(c3),
+                    head(c4),
+                    head(c5),
+                    head(c6),
+                    head(c7),
+                    head(t8),
+                    head(t9),
+                    head(t10)
+                ]
+            else:
+                t12 = tail(t11)
+                if (t12 is None):
+                    return [
+                        head(xs),
+                        head(c1),
+                        head(c2),
+                        head(c3),
+                        head(c4),
+                        head(c5),
+                        head(c6),
+                        head(c7),
+                        head(t8),
+                        head(t9),
+                        head(t10),
+                        head(t11)
+                    ]
+                else:
+                    t13 = tail(t12)
+                    if (t13 is None):
+                        return [
+                            head(xs),
+                            head(c1),
+                            head(c2),
+                            head(c3),
+                            head(c4),
+                            head(c5),
+                            head(c6),
+                            head(c7),
+                            head(t8),
+                            head(t9),
+                            head(t10),
+                            head(t11),
+                            head(t12)
+                        ]
+                    else:
+                        t14 = tail(t13)
+                        if (t14 is None):
+                            return [
+                                head(xs),
+                                head(c1),
+                                head(c2),
+                                head(c3),
+                                head(c4),
+                                head(c5),
+                                head(c6),
+                                head(c7),
+                                head(t8),
+                                head(t9),
+                                head(t10),
+                                head(t11),
+                                head(t12),
+                                head(t13)
+                            ]
+                        else:
+                            t15 = tail(t14)
+                            if (t15 is None):
+                                return [
+                                    head(xs),
+                                    head(c1),
+                                    head(c2),
+                                    head(c3),
+                                    head(c4),
+                                    head(c5),
+                                    head(c6),
+                                    head(c7),
+                                    head(t8),
+                                    head(t9),
+                                    head(t10),
+                                    head(t11),
+                                    head(t12),
+                                    head(t13),
+                                    head(t14)
+                                ]
+                            elif (tail(t15) is None):
+                                return [
+                                    head(xs),
+                                    head(c1),
+                                    head(c2),
+                                    head(c3),
+                                    head(c4),
+                                    head(c5),
+                                    head(c6),
+                                    head(c7),
+                                    head(t8),
+                                    head(t9),
+                                    head(t10),
+                                    head(t11),
+                                    head(t12),
+                                    head(t13),
+                                    head(t14),
+                                    head(t15)
+                                ]
+                            else:
+                                return vec(*xs)
 
 # Tail-recursively maps a unary function over a list into an accumulator, preserving order.
 def xa_air_map_list_loop[A, B](f: XaAirMapper[A, B], xs: list[A], acc: list[B]) -> list[B]:
@@ -3963,6 +4092,11 @@ def xa_air_v_set_eq_p(m1, m2, ordered_keys):
     else:
         return xa_air_v_set_subset_loop(map_keys(m1), m1, m2)
 
+# True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
+# `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
+def xa_air_v_set_grew_p(old, new):
+    return al_bool((not al_num_eq((0 if (old is None) else al_len(old)), (0 if (new is None) else al_len(new)))))
+
 # Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 def xa_air_v_wl_push(b, wl, in_wl):
     if (not al_truthy(xa_sb_has_p(b, in_wl))):
@@ -5003,10 +5137,11 @@ def xa_air_v_mem_operands(args):
         ]
 
 # Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
-# refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
-# this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
-# header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
-# applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+# refinement, or only the header word of a tag-N object when a `tag` refinement contradicts that kind. Facts that
+# disagree describe a path no value takes, and the one access the compiler emits there is a union member guard
+# reading the header of a tag-5 object it statically knows as a string, so every other offset fails closed and a
+# contradicting non-pointer tag (0 or 7) admits none. Returns `(name tag min-off max-off var-size-p)`, or nil when
+# no layout is known.
 def xa_air_v_offset_window(bname, valtbl, blocks):
     kf = xa_air_v_chain_get_fact_loop(bname, "kind", valtbl, blocks, {}, 0)
     if (kf is None):
@@ -5019,10 +5154,12 @@ def xa_air_v_offset_window(bname, valtbl, blocks):
         else:
             tf = xa_air_v_chain_get_fact_loop(bname, "tag", valtbl, blocks, {}, 0)
             tg = (None if (tf is None) else tail(tf))
-            if (numberp(tg) and (not al_num_eq(tg, nth(1, kinfo)))):
-                return [("tag " + str(tg)), tg, (0 - tg), -1, True]
-            else:
+            if ((not numberp(tg)) or al_num_eq(tg, nth(1, kinfo))):
                 return [kname, nth(1, kinfo), nth(2, kinfo), nth(3, kinfo), nth(4, kinfo)]
+            elif ((tg >= 1) and (tg <= 6)):
+                return [(kname + (" refined to tag " + str(tg))), tg, (0 - tg), (0 - tg), None]
+            else:
+                return [(kname + (" refined to non-pointer tag " + str(tg))), tg, 0, -8, None]
 
 # Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
 def xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, errs):
@@ -6992,25 +7129,17 @@ def xa_air_v_check_ext_call(args, dsts, valtbl, fn_name, blk_name, src, opstr, e
         if al_truthy(nf_ok)
         else xa_air_v_push_err(e0, fn_name, blk_name, src, (opstr + " arg1 must be non-negative (i nfixed)"))
     )
-    e2 = (
-        xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " supports at most 1 return value"))
-        if (pairp(dsts) and pairp(tail(dsts)))
-        else (
+    e2 = (xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " supports at most 1 return value")) if (pairp(dsts) and pairp(tail(dsts))) else ((
+        lambda rty:
             (
-                lambda rty:
-                    (
-                        e1
-                        if (al_truthy(xa_air_v_type_is_p(rty, "i64")) or
-                            al_truthy(xa_air_v_type_is_p(rty, "ptr")) or
-                            al_truthy(xa_air_v_type_is_p(rty, "f64")) or
-                            al_truthy(xa_air_v_type_is_p(rty, "f32")))
-                        else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " return must be raw i64/ptr/f64/f32 (never val)"))
-                    )
-            )(xa_air_v_dst_type(head(dsts)))
-            if pairp(dsts)
-            else e1
-        )
-    )
+                e1
+                if (al_truthy(xa_air_v_type_is_p(rty, "i64")) or
+                    al_truthy(xa_air_v_type_is_p(rty, "ptr")) or
+                    al_truthy(xa_air_v_type_is_p(rty, "f64")) or
+                    al_truthy(xa_air_v_type_is_p(rty, "f32")))
+                else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " return must be raw i64/ptr/f64/f32 (never val)"))
+            )
+    )(xa_air_v_dst_type(head(dsts))) if pairp(dsts) else e1))
     cargs = (tail(tail(args)) if (pairp(args) and pairp(tail(args))) else None)
     return xa_air_v_check_ext_args(cargs, 0, nfixed, valtbl, fn_name, blk_name, src, opstr, e2)
 
@@ -8457,10 +8586,12 @@ def xa_air_v_prop_arena_edges(edges, aout, kout, blocks, rstack_m, ain_m, kin_m,
         new_a = (edge_a if (seen_p is None) else (edge_a if ((tail(old_ah) is None) or al_num_eq(al_len(tail(old_ah)), 0)) else (tail(old_ah) if ((edge_a is None) or al_num_eq(al_len(edge_a), 0)) else xa_air_v_merge_arena_vals_loop(map_keys(edge_a), tail(old_ah), edge_a, tail(old_ah)))))
         new_k = (edge_k if (seen_p is None) else xa_air_v_set_union(tail(old_kh), edge_k, ordered_vars))
         changed = (
-            al_bool((seen_p is None)) or
-            (
-                al_bool((not al_truthy(xa_air_v_arena_vals_eq_p(tail(old_ah), new_a, ordered_vars)))) or
-                al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_kh), new_k, ordered_vars))))
+            True
+            if (seen_p is None)
+            else (
+                True
+                if (not al_truthy(xa_air_v_arena_vals_eq_p(tail(old_ah), new_a, ordered_vars)))
+                else xa_air_v_set_grew_p(tail(old_kh), new_k)
             )
         )
         wp = (xa_air_v_wl_push(tb, wl, in_wl) if al_truthy(changed) else cons(wl, in_wl))
@@ -9182,10 +9313,11 @@ def xa_air_v_p1_prop_edges(edges, dout, pout, blocks, din_m, pin_m, wl, in_wl, o
         new_d = (edge_d if (seen_p is None) else xa_air_v_set_union(tail(old_dh), edge_d, ordered_vars))
         new_p = (edge_p if (seen_p is None) else xa_air_v_set_union(tail(old_ph), edge_p, ordered_vars))
         changed = (
-            al_bool((seen_p is None)) or
-            (
-                al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_dh), new_d, ordered_vars)))) or
-                al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_ph), new_p, ordered_vars))))
+            True
+            if (seen_p is None)
+            else al_or(
+                xa_air_v_set_grew_p(tail(old_dh), new_d),
+                lambda: xa_air_v_set_grew_p(tail(old_ph), new_p)
             )
         )
         wp = (xa_air_v_wl_push(tb, wl, in_wl) if al_truthy(changed) else cons(wl, in_wl))
@@ -10267,10 +10399,7 @@ def xa_air_v_consume_prop(edges, cout, blocks, cin_m, wl, in_wl, valtbl, ordered
         edge_c = xa_air_v_consume_edge_params(arg_ops, tparams, cout, valtbl, blocks, cclean)
         old_h = xa_sb_get(tb, cin_m)
         new_c = (edge_c if (old_h is None) else xa_air_v_set_union(tail(old_h), edge_c, ordered_vars))
-        changed = (
-            al_bool((old_h is None)) or
-            al_bool((not al_truthy(xa_air_v_set_eq_p(tail(old_h), new_c, ordered_vars))))
-        )
+        changed = (True if (old_h is None) else xa_air_v_set_grew_p(tail(old_h), new_c))
         wp = (xa_air_v_wl_push(tb, wl, in_wl) if al_truthy(changed) else cons(wl, in_wl))
         return xa_air_v_consume_prop(tail(edges), cout, blocks, xa_sb_put(tb, new_c, cin_m), head(wp), tail(wp), valtbl, ordered_vars)
 
@@ -11402,8 +11531,38 @@ def xa_air_m4a_selftest():
         ]
     ]
     e6 = xa_air_m4a_check_pass_all(r1_pos_unpriv, None, e5)
-    if (e6 is None):
+    ow_neg = [
+        [
+            "rev-ow-pair-tag5-far",
+            "(air-module ow1 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))"
+        ],
+        [
+            "rev-ow-pair-tag5-car",
+            "(air-module ow2 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w val) (l.load val q (i 7))) (ret w))))"
+        ],
+        [
+            "rev-ow-string-tag5-past-hdr",
+            "(air-module ow3 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 3))) (ret w))))"
+        ],
+        [
+            "rev-ow-pair-tag0-word",
+            "(air-module ow4 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 0)))\n                    (= (w i64) (l.load i64 q (i 8))) (ret w))))"
+        ]
+    ]
+    e7 = xa_air_m4a_check_reject_all(ow_neg, None, e6)
+    ow_pos = [
+        [
+            "rev-ow-pos-string-tag5-hdr",
+            "(air-module ow5 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i -5))) (ret w))))"
+        ],
+        [
+            "rev-ow-pos-pair-tag1-cdr",
+            "(air-module ow6 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 1)))\n                    (= (w val) (l.load val q (i 15))) (ret w))))"
+        ]
+    ]
+    e8 = xa_air_m4a_check_pass_all(ow_pos, None, e7)
+    if (e8 is None):
         return [True, "xa-air-m4a-selftest"]
     else:
-        return [None, "xa-air-m4a-selftest", reverse(e6)]
+        return [None, "xa-air-m4a-selftest", reverse(e8)]
 

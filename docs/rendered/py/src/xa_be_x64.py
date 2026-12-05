@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 764 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 766 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -22298,6 +22298,41 @@ def xa_be_x64_tail_frame_selftest(a64_p):
         if al_truthy(xa_be_x64_tail_frame_test_loop(fns, target, a64_p, None))
         else None
     )
+
+# Normal successor lists (xa-air-ra-mblk-norm-succs) of MIR blocks `blks` from index `i` down to 0, in block order.
+def xa_be_x64_norm_succs_loop(blks, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        return xa_be_x64_norm_succs_loop(blks, al_wrap((i - 1)), cons(xa_air_ra_mblk_norm_succs(al_vec_ref(blks, i)), acc))
+
+# Arena-edge shape `m1` .. `m5` of xa-air-ra-arena-edge-air built by the x86-64 (`x64-`) or AArch64 (`a64-`) backend's
+# own MIR builder, then allocated by linear scan or, under a leading `fast-`, the fast allocator. Each block must get
+# the normal successors the AIR-to-MIR bridge derives (a lost normal edge would escape the arena region checks), so
+# the allocator refuses m3 .. m5 naming the handler and the post-RA checker's `(ok errs)` accepts m1/m2.
+def xa_be_x64_arena_edge_refusal(which):
+    fast_p = (string_eq_at(which, 0, "fast-") if (al_len(which) > 5) else None)
+    n0 = (al_sub(which, 5, al_len(which)) if al_truthy(fast_p) else which)
+    a64_p = (string_eq_at(n0, 0, "a64-") if (al_len(n0) > 4) else None)
+    x64_p = (string_eq_at(n0, 0, "x64-") if (al_len(n0) > 4) else None)
+    _pok = (
+        True
+        if (al_truthy(a64_p) or al_truthy(x64_p))
+        else raise_err(("be-arena-edge: expected an x64- or a64- shape, got " + which))
+    )
+    tgt = (xa_air_ra_target_a64() if al_truthy(a64_p) else xa_air_ra_target_x64())
+    f = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_arena_edge_air(al_sub(n0, 4, al_len(n0)))))))
+    mfn = head((xa_be_a64_build_mir(f, tgt) if al_truthy(a64_p) else xa_be_x64_build_mir(f, tgt)))
+    blks = xa_air_ra_mfn_blks(mfn)
+    bblks = xa_air_ra_mfn_blks(xa_air_ra_from_air_fn(f, tgt))
+    if al_equal(xa_be_x64_norm_succs_loop(blks, al_wrap((al_len(blks) - 1)), None), xa_be_x64_norm_succs_loop(bblks, al_wrap((al_len(bblks) - 1)), None)):
+        return xa_air_ra_check_result(
+            mfn,
+            tgt,
+            (xa_air_ra_allocate_fast(mfn, tgt) if al_truthy(fast_p) else xa_air_ra_allocate(mfn, tgt))
+        )
+    else:
+        raise RuntimeError(("be-arena-edge: backend MIR normal successors differ from the AIR-to-MIR bridge for " + which))
 
 # Selftest helper: collect the `jl` targets of every contiguous sandbox fuel tick (gs:[328] load, `sub 1`, store, `jl`).
 def xa_be_x64_ir_fuel_tick_tgts(ir, acc):

@@ -41,7 +41,7 @@
 ;; Tests whether an AIR result pair represents an error (car is nil).
 (def xa-air-err-p ((res xa-air-res)) -> bool (null (car res)))
 
-;; Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+;; Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 16 elements build the
 ;; vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 (def xa-air-list-to-vec ((xs list)) -> vec
   (if (null xs)
@@ -70,7 +70,48 @@
                                  (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6)))
                                 ((null (cdr t7))
                                  (vec (car xs) (car t1) (car t2) (car t3) (car t4) (car t5) (car t6) (car t7)))
-                                (t (apply vec xs))))))))))))))))))
+                                (t (xa-air-list-to-vec-long xs (cdr t7)))))))))))))))))))
+
+;; xa-air-list-to-vec for a list of more than 8 elements (`t8`: the cell of its ninth): one direct `vec` call up to 16
+;; elements, `apply` beyond.
+(def xa-air-list-to-vec-long ((xs list) t8) -> vec
+  (let* ((c1 (cdr xs))
+         (c2 (cdr c1))
+         (c3 (cdr c2))
+         (c4 (cdr c3))
+         (c5 (cdr c4))
+         (c6 (cdr c5))
+         (c7 (cdr c6))
+         (t9 (cdr t8)))
+    (if (null t9)
+      (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8))
+      (let ((t10 (cdr t9)))
+        (if (null t10)
+          (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9))
+          (let ((t11 (cdr t10)))
+            (if (null t11)
+              (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9) (car t10))
+              (let ((t12 (cdr t11)))
+                (if (null t12)
+                  (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9)
+                       (car t10) (car t11))
+                  (let ((t13 (cdr t12)))
+                    (if (null t13)
+                      (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9)
+                           (car t10) (car t11) (car t12))
+                      (let ((t14 (cdr t13)))
+                        (if (null t14)
+                          (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8) (car t9)
+                               (car t10) (car t11) (car t12) (car t13))
+                          (let ((t15 (cdr t14)))
+                            (cond
+                              ((null t15)
+                               (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8)
+                                    (car t9) (car t10) (car t11) (car t12) (car t13) (car t14)))
+                              ((null (cdr t15))
+                               (vec (car xs) (car c1) (car c2) (car c3) (car c4) (car c5) (car c6) (car c7) (car t8)
+                                    (car t9) (car t10) (car t11) (car t12) (car t13) (car t14) (car t15)))
+                              (t (apply vec xs)))))))))))))))))
 
 ;; Tail-recursively maps a unary function over a list into an accumulator, preserving order.
 (def (xa-air-map-list-loop a b) ((f (xa-air-mapper a b)) (xs (list a)) (acc (list b))) -> (list b)
@@ -2857,6 +2898,11 @@
       ((fx= n1 0) t)
       (t (xa-air-v-set-subset-loop (map-keys m1) m1 m2)))))
 
+;; True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
+;; `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
+(def xa-air-v-set-grew-p (old new)
+  (not (fx= (if (null old) 0 (map-len old)) (if (null new) 0 (map-len new)))))
+
 ;; Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 (def xa-air-v-wl-push (b wl in-wl)
   (if (not (xa-sb-has-p b in-wl))
@@ -3682,10 +3728,11 @@
            (if (pairp (cdr (cdr args))) (nth 2 args) nil)))))
 
 ;; Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
-;; refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
-;; this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
-;; header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
-;; applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+;; refinement, or only the header word of a tag-N object when a `tag` refinement contradicts that kind. Facts that
+;; disagree describe a path no value takes, and the one access the compiler emits there is a union member guard
+;; reading the header of a tag-5 object it statically knows as a string, so every other offset fails closed and a
+;; contradicting non-pointer tag (0 or 7) admits none. Returns `(name tag min-off max-off var-size-p)`, or nil when
+;; no layout is known.
 (def xa-air-v-offset-window (bname valtbl blocks)
   (let ((kf (xa-air-v-chain-get-fact-loop bname "kind" valtbl blocks (map) 0)))
     (if (null kf)
@@ -3696,9 +3743,12 @@
           nil
           (let* ((tf (xa-air-v-chain-get-fact-loop bname "tag" valtbl blocks (map) 0))
                  (tg (if (null tf) nil (cdr tf))))
-            (if (and (numberp tg) (not (= tg (nth 1 kinfo))))
-              (list (cat "tag " (str tg)) tg (- 0 tg) -1 t)
-              (list kname (nth 1 kinfo) (nth 2 kinfo) (nth 3 kinfo) (nth 4 kinfo)))))))))
+            (cond
+              ((or (not (numberp tg)) (= tg (nth 1 kinfo)))
+               (list kname (nth 1 kinfo) (nth 2 kinfo) (nth 3 kinfo) (nth 4 kinfo)))
+              ((and (>= tg 1) (<= tg 6))
+               (list (cat kname (cat " refined to tag " (str tg))) tg (- 0 tg) (- 0 tg) nil))
+              (t (list (cat kname (cat " refined to non-pointer tag " (str tg))) tg 0 -8 nil)))))))))
 
 ;; Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
 (def xa-air-v-check-const-offset (opstr args valtbl blocks fn-name blk-name src errs)
@@ -4836,18 +4886,20 @@
          (e1 (if nf-ok
                e0
                (xa-air-v-push-err e0 fn-name blk-name src (cat opstr " arg1 must be non-negative (i nfixed)"))))
-         (e2 (if (and (pairp dsts) (pairp (cdr dsts)))
-               (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " supports at most 1 return value"))
-               (if (pairp dsts)
-                 (let ((rty (xa-air-v-dst-type (car dsts))))
-                   (if (or (xa-air-v-type-is-p rty "i64")
-                           (xa-air-v-type-is-p rty "ptr")
-                           (xa-air-v-type-is-p rty "f64")
-                           (xa-air-v-type-is-p rty "f32"))
-                     e1
-                     (xa-air-v-push-err e1 fn-name blk-name src
-                       (cat opstr " return must be raw i64/ptr/f64/f32 (never val)"))))
-                 e1)))
+         (e2
+           (cond
+             ((and (pairp dsts) (pairp (cdr dsts)))
+              (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " supports at most 1 return value")))
+             ((pairp dsts)
+              (let ((rty (xa-air-v-dst-type (car dsts))))
+                (if (or (xa-air-v-type-is-p rty "i64")
+                        (xa-air-v-type-is-p rty "ptr")
+                        (xa-air-v-type-is-p rty "f64")
+                        (xa-air-v-type-is-p rty "f32"))
+                  e1
+                  (xa-air-v-push-err e1 fn-name blk-name src
+                    (cat opstr " return must be raw i64/ptr/f64/f32 (never val)")))))
+             (t e1)))
          (cargs (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)))
     (xa-air-v-check-ext-args cargs 0 nfixed valtbl fn-name blk-name src opstr e2)))
 
@@ -6083,7 +6135,7 @@
            (new-k (if (null seen-p) edge-k (xa-air-v-set-union (cdr old-kh) edge-k ordered-vars)))
            (changed (or (null seen-p)
                         (not (xa-air-v-arena-vals-eq-p (cdr old-ah) new-a ordered-vars))
-                        (not (xa-air-v-set-eq-p (cdr old-kh) new-k ordered-vars))))
+                        (xa-air-v-set-grew-p (cdr old-kh) new-k)))
            (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
       (xa-air-v-prop-arena-edges (cdr edges) aout kout blocks rstack-m
         (xa-sb-put tb new-a ain-m)
@@ -6682,8 +6734,8 @@
            (new-d (if (null seen-p) edge-d (xa-air-v-set-union (cdr old-dh) edge-d ordered-vars)))
            (new-p (if (null seen-p) edge-p (xa-air-v-set-union (cdr old-ph) edge-p ordered-vars)))
            (changed (or (null seen-p)
-                        (not (xa-air-v-set-eq-p (cdr old-dh) new-d ordered-vars))
-                        (not (xa-air-v-set-eq-p (cdr old-ph) new-p ordered-vars))))
+                        (xa-air-v-set-grew-p (cdr old-dh) new-d)
+                        (xa-air-v-set-grew-p (cdr old-ph) new-p)))
            (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
       (xa-air-v-p1-prop-edges (cdr edges) dout pout blocks
         (xa-sb-put tb new-d din-m)
@@ -7474,7 +7526,7 @@
            (edge-c (xa-air-v-consume-edge-params arg-ops tparams cout valtbl blocks cclean))
            (old-h (xa-sb-get tb cin-m))
            (new-c (if (null old-h) edge-c (xa-air-v-set-union (cdr old-h) edge-c ordered-vars)))
-           (changed (or (null old-h) (not (xa-air-v-set-eq-p (cdr old-h) new-c ordered-vars))))
+           (changed (or (null old-h) (xa-air-v-set-grew-p (cdr old-h) new-c)))
            (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
       (xa-air-v-consume-prop (cdr edges) cout blocks
         (xa-sb-put tb new-c cin-m) (car wp) (cdr wp) valtbl ordered-vars))))
@@ -8694,5 +8746,37 @@
                       (= (m2 i64) (v.movemask v))
                       (= (s i64) (l.add m1 m2))
                       (ret s))))")))
-         (e6 (xa-air-m4a-check-pass-all r1-pos-unpriv nil e5)))
-    (if (null e6) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e6)))))
+         (e6 (xa-air-m4a-check-pass-all r1-pos-unpriv nil e5))
+         ;; A `tag` refinement contradicting the value's `kind` admits only the header word of a tag-N object (the union
+         ;; member guard's subtag probe); offsets past it and any access through a non-pointer tag fail closed.
+         (ow-neg
+           (list
+             (list "rev-ow-pair-tag5-far"
+               "(air-module ow1 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))")
+             (list "rev-ow-pair-tag5-car"
+               "(air-module ow2 (func f ((x val)) -> (val) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))
+                    (= (w val) (l.load val q (i 7))) (ret w))))")
+             (list "rev-ow-string-tag5-past-hdr"
+               "(air-module ow3 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i 3))) (ret w))))")
+             (list "rev-ow-pair-tag0-word"
+               "(air-module ow4 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 0)))
+                    (= (w i64) (l.load i64 q (i 8))) (ret w))))")))
+         (e7 (xa-air-m4a-check-reject-all ow-neg nil e6))
+         (ow-pos
+           (list
+             (list "rev-ow-pos-string-tag5-hdr"
+               "(air-module ow5 (func f ((x val)) -> (i64) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))
+                    (= (w i64) (l.load i64 q (i -5))) (ret w))))")
+             (list "rev-ow-pos-pair-tag1-cdr"
+               "(air-module ow6 (func f ((x val)) -> (val) (attrs (effects read) (caps))
+                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 1)))
+                    (= (w val) (l.load val q (i 15))) (ret w))))")))
+         (e8 (xa-air-m4a-check-pass-all ow-pos nil e7)))
+    (if (null e8) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e8)))))
