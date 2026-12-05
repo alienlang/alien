@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 561 fns, 0 structs | 209 effectful]
-// effects: sys-exec=64, io=3
+// [Alien pure view (js) | 568 fns, 0 structs | 214 effectful]
+// effects: sys-exec=65, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1808,7 +1808,7 @@ function xacPrintHelp() {
   print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)");
   print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
   print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
-  print("  --target <triple>         Target OS/arch (default: x86-64-linux)");
+  print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)");
   print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),");
   print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),");
   print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),");
@@ -1816,7 +1816,8 @@ function xacPrintHelp() {
   print("                            x86-64-linux-android (x86_64-linux-android, android-x64),");
   print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),");
   print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)");
-  print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)");
+  print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;");
+  print("                            default: temp file cleaned up after run)");
   print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),");
   print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools");
   print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)");
@@ -2049,18 +2050,25 @@ function xacNonX64TargetP(opts) {
   return (al_bool((!(tgt === null))) && al_bool((!(al_equal(tgt, "x86-64-linux")))));
 }
 
-/** Check whether any object-emission or host-linking output flag is active. */
+/**
+ * Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
+ * link `darwin-tmp-link`).
+ */
 /** @param {XacOpts} opts @returns {boolean} */
 function xacObjModeP(opts) {
   return (
-    al_bool((!(opts.get("out-obj") === null))) ||
-    (
-      al_bool((!(opts.get("link-exe") === null))) ||
-      (
-        al_bool((!(opts.get("link-shared") === null))) ||
-        al_bool((!(opts.get("link-staticlib") === null)))
+    (!(opts.get("out-obj") === null))
+      ? true
+      : al_or(
+        opts.get("darwin-tmp-link"),
+        () => (
+          al_bool((!(opts.get("link-exe") === null))) ||
+          (
+            al_bool((!(opts.get("link-shared") === null))) ||
+            al_bool((!(opts.get("link-staticlib") === null)))
+          )
+        )
       )
-    )
   );
 }
 
@@ -3772,6 +3780,72 @@ function xacHostDarwinP() {
 }
 
 /**
+ * Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
+ * gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
+ */
+/** @caps (!fs-ro !exec !try) @returns {boolean} */
+function xacHostMacosArm64P() {
+  return (
+    al_truthy(xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist"))
+      ? (() => {
+        const ex = sysExec(["uname", "-sm"], "");
+        return (al_bool((nth(0n, ex) === 0n)) && al_equal(xacTrim(nth(1n, ex)), "Darwin arm64"));
+      })()
+      : null
+  );
+}
+
+/**
+ * True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
+ * --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
+ */
+// local
+/** @param {XacOpts} opts @returns {boolean} */
+function xacSourceBuildP(opts) {
+  return (
+    (al_bool((!(opts.get("file") === null))) || al_bool((!(opts.get("manifest") === null)))) &&
+    (al_bool((opts.get("help") === null)) && al_bool((xacActiveNonCompileFlag(opts) === null)))
+  );
+}
+
+/**
+ * Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
+ * aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
+ * without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
+ * removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
+ */
+/** @param {XacOpts} opts @caps (!fs-ro !exec !try) @returns {XacOpts} */
+function xacHostDarwinOpts(opts) {
+  const tgt = opts.get("target");
+  if (((!al_truthy(xacSourceBuildP(opts))) ||
+    (!((tgt === null) || al_equal(tgt, "aarch64-apple-darwin"))) ||
+    (!al_truthy(xacHostMacosArm64P())))) {
+    return opts;
+  } else {
+    const o1 = ((tgt === null) ? mapPut(opts, "target", "aarch64-apple-darwin") : opts);
+    if (al_truthy(o1.get("lib"))) {
+      return o1;
+    } else if (((!(o1.get("bin") === null)) && (xacOutputModeCount(o1) === 1n))) {
+      return mapPut(mapDel(o1, "bin"), "link-exe", o1.get("bin"));
+    } else if ((xacOutputModeCount(o1) === 0n)) {
+      return mapPut(o1, "darwin-tmp-link", true);
+    } else {
+      return o1;
+    }
+  }
+}
+
+/** Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged. */
+/** @param {XacResult<unknown>} r @caps (!fs-ro !exec !try) @returns {XacResult<unknown>} */
+function xacHostDarwinResult(r) {
+  if (al_truthy(head(r))) {
+    return cons(true, xacHostDarwinOpts(tail(r)));
+  } else {
+    return r;
+  }
+}
+
+/**
  * Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
  * `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
  * passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -5116,12 +5190,28 @@ function xacPreflightLinkTool(opts) {
       return cons(true, ln);
     }
   } else {
-    const cc = xacFindHostBin("cc");
+    const cc = (al_truthy(xacAppleTargetP(opts)) ? xacFindAppleCc() : xacFindHostBin("cc"));
     if ((cc === null)) {
       return cons(null, ("--" + mode + " requires host C compiler 'cc' (not found on PATH)"));
     } else {
       return cons(true, cc);
     }
+  }
+}
+
+/**
+ * Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
+ * `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
+ */
+// local
+/** @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacFindAppleCc() {
+  const ev = xacGetenv("CC");
+  const hit = (((ev === null) || (al_len(ev) === 0n) || al_truthy(xacHasBadPathCtrlP(ev))) ? null : (al_truthy(xacAbsPathP(ev)) ? (al_truthy(xacJitSafeExecP(ev)) ? ev : null) : ((stringFind(ev, "/", 0n) >= 0n) ? null : xacFindHostBin(ev))));
+  if ((hit === null)) {
+    return xacFindHostBin("cc");
+  } else {
+    return hit;
   }
 }
 
@@ -5174,11 +5264,31 @@ function xacBuildHostLinkArgv(opts, tool, objPath, outPath) {
   } else if (al_truthy(xacWindowsTargetP(opts))) {
     return xacBuildWinLinkArgv(opts, tool, objPath, outPath);
   } else if ((!(opts.get("link-shared") === null))) {
-    const head_2 = (al_truthy(apple) ? [tool, "-dynamiclib", objPath] : (al_truthy(android) ? [tool, "-shared", objPath] : [tool, "-shared", objPath, "-pthread"]));
+    const head_2 = (al_truthy(apple) ? append([tool, "-dynamiclib"], xacDarwinLinkArchArgs(opts), [objPath]) : (al_truthy(android) ? [tool, "-shared", objPath] : [tool, "-shared", objPath, "-pthread"]));
     return append(head_2, dirArgs, libArgs, (al_truthy(android) ? ["-llog", "-o", outPath] : ["-o", outPath]));
   } else {
-    const head_2 = ((al_truthy(apple) || al_truthy(android)) ? [tool, objPath] : [tool, objPath, "-pthread"]);
-    return append(head_2, dirArgs, libArgs, ["-o", outPath]);
+    const head_2 = (al_truthy(apple) ? append([tool], xacDarwinLinkArchArgs(opts), [objPath]) : (al_truthy(android) ? [tool, objPath] : [tool, objPath, "-pthread"]));
+    return append(
+      head_2,
+      dirArgs,
+      libArgs,
+      ["-o", outPath],
+      (al_truthy(xacDarwinTargetP(opts)) ? ["-lpthread", "-lm"] : null)
+    );
+  }
+}
+
+/**
+ * clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
+ * ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
+ */
+// local
+/** @param {XacOpts} opts @returns {XacStrList} */
+function xacDarwinLinkArchArgs(opts) {
+  if (al_truthy(xacDarwinTargetP(opts))) {
+    return ["-arch", "arm64", ("-mmacosx-version-min=" + al_map_get_or(opts, "minos", "14.0"))];
+  } else {
+    return null;
   }
 }
 
@@ -5206,9 +5316,30 @@ function xacEchoCrossLinkCmd(opts, argv) {
   }
 }
 
-/** Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib. */
+/**
+ * Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
+ * A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
+ */
 /** @param {XacOpts} opts @param {string} compiler @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacDoCompileObj(opts, compiler, t0) {
+  if (al_truthy(opts.get("darwin-tmp-link"))) {
+    return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), dir(xacMktempDir("xa_cli_bin"))(), (() => {
+      const rc = xacDoCompileObjAt(mapPut(opts, "link-exe", xacPathJoin(dir, "a.out")), compiler, t0);
+      xacRmTempDir(dir);
+      return rc;
+    })());
+  } else {
+    return xacDoCompileObjAt(opts, compiler, t0);
+  }
+}
+
+/**
+ * `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
+ * Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
+ */
+// local
+/** @param {XacOpts} opts @param {string} compiler @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
+function xacDoCompileObjAt(opts, compiler, t0) {
   return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), linkTool(xacPreflightLinkTool(opts))(), (() => {
     const outObj = opts.get("out-obj");
     const linkExe = opts.get("link-exe");
@@ -5219,8 +5350,17 @@ function xacDoCompileObj(opts, compiler, t0) {
         ? outObj
         : (al_truthy(linkExe) ? linkExe : (al_truthy(linkShared) ? linkShared : linkStatic))
     );
-    const willRun = (al_bool((!(linkExe === null))) && al_bool((!(opts.get("run") === null))));
-    const emitOk = (al_truthy(opts.get("json")) ? al_bool((!al_truthy(willRun))) : true);
+    const tmpLink = al_bool((!(opts.get("darwin-tmp-link") === null)));
+    const willRun = (
+      (!(linkExe === null))
+        ? (
+          (!(opts.get("run") === null))
+            ? true
+            : (al_truthy(tmpLink) ? al_bool((!(opts.get("acr") === null))) : null)
+        )
+        : null
+    );
+    const emitOk = (al_truthy(opts.get("json")) ? al_bool((!al_truthy(willRun))) : (al_truthy(tmpLink) ? null : true));
     return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), tmpDir(xacBuildStagingDir(dest))(), (() => {
       const stagedObj = xacPathJoin(tmpDir, xacStagedObjName(opts));
       const cmd = xacObjCompileArgv(opts, compiler, stagedObj);
@@ -5280,7 +5420,7 @@ function xacDoCompileObj(opts, compiler, t0) {
             xacEmitBuildOk(opts, dest, bname, lerr, t0);
           }
           if (al_truthy(willRun)) {
-            return xacRunBuilt(opts, dest, null, bname, t0);
+            return xacRunBuilt(opts, dest, tmpLink, bname, t0);
           } else {
             return 0n;
           }
@@ -12217,7 +12357,7 @@ function xaCliMain() {
   } else if ((args === null)) {
     return xacErr("no arguments given (use --help for usage)");
   } else {
-    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(opts0.get("args")))), (() => {
+    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts0.get("args")))), (() => {
       const sourceOutputErr = xacSourceOutputConflictErr(opts0);
       const preErr = (al_truthy(opts0.get("help")) ? null : ((al_truthy(opts0.get("strict-types")) && al_truthy(opts0.get("no-typecheck"))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy(opts0.get("native")) &&
         (opts0.get("verify") === null) &&
