@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
-;;; scripts/build-xcframework.aln -- Build an Apple XCFramework (macOS + iOS + iOS Simulator) from one Alien source.
+;;; tools/scripts/build-xcframework.aln -- Build an Apple XCFramework (macOS + iOS + iOS Simulator) from one Alien source.
 ;;; For each of aarch64-apple-darwin, aarch64-apple-ios and aarch64-apple-ios-sim it runs alien-cli
 ;;; (--out-obj --lib --emit-header --emit-modulemap), archives the object into lib<Name>.a deterministically,
 ;;; then runs `xcodebuild -create-xcframework` when xcodebuild exists; otherwise it writes a deterministic
 ;;; build plan/manifest (xcframework-plan.json) and prints [SKIP] xcodebuild not found.
-;;; Usage: scripts/build-xcframework.aln --file <src.aln> --name <Name> [--out <dir>] [--lib-prefix <pfx>]
+;;; Usage: tools/scripts/build-xcframework.aln --file <src.aln> --name <Name> [--out <dir>] [--lib-prefix <pfx>]
 ;;;        [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>] [-O2] [--plan-only]
 
 (import exp.str :as s)
@@ -55,10 +55,10 @@
         (ident-loop s (fx+ i 1) n)
         nil))))
 
-;; Locate the alien CLI: --alien, $ALIEN, <repo>/build/alien next to this script, then PATH.
+;; Locate the alien CLI: --alien, $ALIEN, <repo>/build/alien (this script lives in <repo>/tools/scripts/), then PATH.
 (def find-alien (opts) (!fs-ro !exec)
   (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (repo (if (stringp sp) (sh/dirname (sh/dirname (let ((r (sh/realpath sp))) (if (null r) sp r)))) nil))
+         (repo (if (stringp sp) (sh/dirname (sh/dirname (sh/dirname (let ((r (sh/realpath sp))) (if (null r) sp r))))) nil))
          (cands (list (get opts "alien") (sh/getenv "ALIEN") (if (null repo) nil (sh/path-join repo "build/alien")) (sh/which "alien"))))
     (first-exec cands)))
 
