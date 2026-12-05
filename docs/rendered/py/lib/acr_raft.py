@@ -363,6 +363,41 @@ class AcrRaft__RaftRouterSt:
     stat_dup: int
     stat_reord: int
 
+# Thread a struct through a sequence of (setter-fn value) updates in left-to-right order.
+# macro
+def acr_raft__set_st(st, *updates):
+    go = (lambda self, acc, us: (acc if (us is None) else self(self, [head(head(us)), acc, head(tail(head(us)))], tail(us))))
+    return go(go, st, updates)
+
+# Emit a correlated router control RPC allocating ref via new-ref and awaiting reply up to 2000 ms.
+# macro
+def acr_raft__rcall(cluster, msg_ctor, *args):
+    return [
+        sym("let"),
+        [[sym("__ref"), [sym("new-ref"), cluster]]],
+        [
+            sym("router-call"),
+            cluster,
+            sym("__ref"),
+            cons(msg_ctor, cons([sym("self")], cons(sym("__ref"), args))),
+            2000
+        ]
+    ]
+
+# Emit a correlated router RPC and extract one RaftResult variant, returning default on nil or mismatch.
+# macro
+def acr_raft__rcall_as(cluster, msg_ctor, args, default, pat, expr):
+    return [
+        sym("let"),
+        [[sym("__res"), cons(sym("rcall"), cons(cluster, cons(msg_ctor, args)))]],
+        [
+            sym("if"),
+            [sym("null"), sym("__res")],
+            default,
+            [sym("match"), sym("__res"), [pat, expr], [sym("_"), default]]
+        ]
+    ]
+
 # Logical clock period in milliseconds: one heartbeat per tick on leaders.
 # local
 def acr_raft__tick_ms() -> int:
@@ -449,31 +484,13 @@ def acr_raft__log_drop_range(m: dict[int, AcrRaft__RaftLogEntry], from_: int, to
 # Append one entry at last-index + 1 in O(log n), updating the cached tail index and term.
 # local
 def acr_raft__st_append(st: AcrRaft__RaftNodeState, e: AcrRaft__RaftLogEntry) -> AcrRaft__RaftNodeState:
-    return acr_raft__raftnodestate_with_last_term(
-        acr_raft__raftnodestate_with_last_index(
-            acr_raft__raftnodestate_with_log(
-                st,
-                map_put(acr_raft__raftnodestate_log(st), acr_raft__raftlogentry_index(e), e)
-            ),
-            acr_raft__raftlogentry_index(e)
-        ),
-        acr_raft__raftlogentry_term(e)
-    )
+    return acr_raft__set_st(st, acr_raft__raftnodestate_with_log(map_put(acr_raft__raftnodestate_log(st), acr_raft__raftlogentry_index(e), e)), acr_raft__raftnodestate_with_last_index(acr_raft__raftlogentry_index(e)), acr_raft__raftnodestate_with_last_term(acr_raft__raftlogentry_term(e)))
 
 # Drop every entry after keep-index (conflict truncation), recomputing the cached tail.
 # local
 def acr_raft__st_truncate_after(st: AcrRaft__RaftNodeState, keep_index: int) -> AcrRaft__RaftNodeState:
     keep_term = acr_raft__raft_term_at(st, keep_index)
-    return acr_raft__raftnodestate_with_last_term(
-        acr_raft__raftnodestate_with_last_index(
-            acr_raft__raftnodestate_with_log(
-                st,
-                acr_raft__log_drop_range(acr_raft__raftnodestate_log(st), al_wrap((keep_index + 1)), acr_raft__raftnodestate_last_index(st))
-            ),
-            keep_index
-        ),
-        keep_term
-    )
+    return acr_raft__set_st(st, acr_raft__raftnodestate_with_log(acr_raft__log_drop_range(acr_raft__raftnodestate_log(st), al_wrap((keep_index + 1)), acr_raft__raftnodestate_last_index(st))), acr_raft__raftnodestate_with_last_index(keep_index), acr_raft__raftnodestate_with_last_term(keep_term))
 
 # Insert chronological entries into an indexed log map.
 # local
@@ -521,10 +538,7 @@ def acr_raft__raft_make_node(id: int, term: int, role: str, voted_for: int | Non
 # local
 def acr_raft__step_down_if_higher(st: AcrRaft__RaftNodeState, rpc_term: int) -> AcrRaft__RaftNodeState:
     if (rpc_term > acr_raft__raftnodestate_term(st)):
-        return acr_raft__raftnodestate_with_voted_for(
-            acr_raft__raftnodestate_with_role(acr_raft__raftnodestate_with_term(st, rpc_term), sym("follower")),
-            None
-        )
+        return acr_raft__set_st(st, acr_raft__raftnodestate_with_term(rpc_term), acr_raft__raftnodestate_with_role(sym("follower")), acr_raft__raftnodestate_with_voted_for(None))
     else:
         return st
 
@@ -1661,16 +1675,7 @@ def acr_raft__router_forward(rs: AcrRaft__RaftRouterSt, from_: int, to: int, rpc
             ))
         elif (al_truthy(acr_raft__chaos_hit(acr_raft__raftrouterst_reorder_every(rs1), c)) and
             (acr_raft__raftrouterst_held(rs1) is None)):
-            return acr_raft__raftrouterst_with_held(
-                acr_raft__raftrouterst_with_held_to(
-                    acr_raft__raftrouterst_with_held_from(
-                        acr_raft__raftrouterst_with_stat_reord(rs1, al_wrap((acr_raft__raftrouterst_stat_reord(rs1) + 1))),
-                        from_
-                    ),
-                    to
-                ),
-                rpc
-            )
+            return acr_raft__set_st(rs1, acr_raft__raftrouterst_with_stat_reord(al_wrap((acr_raft__raftrouterst_stat_reord(rs1) + 1))), acr_raft__raftrouterst_with_held_from(from_), acr_raft__raftrouterst_with_held_to(to), acr_raft__raftrouterst_with_held(rpc))
         else:
             acr_raft__router_deliver(rs1, from_, to, rpc)
             return acr_raft__release_held(acr_raft__raftrouterst_with_stat_fwd(rs1, al_wrap((acr_raft__raftrouterst_stat_fwd(rs1) + 1))))
@@ -1774,13 +1779,7 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
             acr_raft__router_to_node(rs, lid, AcrRaft__NodeCompact(reply_to, ref), reply_to, ref, AcrRaft__ResBool(None))
             return acr_raft__router_loop(rs)
         case AcrRaft__RouterChaos(reply_to, ref, drop_every, dup_every, reorder_every):
-            rs1 = acr_raft__raftrouterst_with_reorder_every(
-                acr_raft__raftrouterst_with_dup_every(
-                    acr_raft__raftrouterst_with_drop_every(rs, drop_every),
-                    dup_every
-                ),
-                reorder_every
-            )
+            rs1 = acr_raft__set_st(rs, acr_raft__raftrouterst_with_drop_every(drop_every), acr_raft__raftrouterst_with_dup_every(dup_every), acr_raft__raftrouterst_with_reorder_every(reorder_every))
             rs2 = (rs1 if (reorder_every > 0) else acr_raft__release_held(rs1))
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
             return acr_raft__router_loop(rs2)
@@ -2001,74 +2000,37 @@ def acr_raft__raft_kv_cas_on(cluster: AcrRaft__RaftCluster, node_id: int, key: s
 # Split the transport into group-a, group-b, and a third group of all unlisted nodes.
 # !caps: !actors
 def acr_raft__raft_partition(cluster: AcrRaft__RaftCluster, group_a: list[int], group_b: list[int]) -> bool:
-    return acr_raft__result_bool((
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterPartition(self(), ref, group_a, group_b), 2000)
-    )(acr_raft__new_ref(cluster)))
+    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routerpartition, group_a, group_b))
 
 # Restore full transport connectivity.
 # !caps: !actors
 def acr_raft__raft_heal(cluster: AcrRaft__RaftCluster) -> bool:
-    return acr_raft__result_bool((
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterHeal(self(), ref), 2000)
-    )(acr_raft__new_ref(cluster)))
+    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routerheal))
 
 # Crash one replica: it stops participating but keeps persistent state for restart.
 # !caps: !actors
 def acr_raft__raft_kill_node(cluster: AcrRaft__RaftCluster, id: int) -> bool:
-    return acr_raft__result_bool((
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterAlive(self(), ref, id, None), 2000)
-    )(acr_raft__new_ref(cluster)))
+    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routeralive, id, None))
 
 # Restart one replica; it catches up from AppendEntries or an InstallSnapshot.
 # !caps: !actors
 def acr_raft__raft_restart_node(cluster: AcrRaft__RaftCluster, id: int) -> bool:
-    return acr_raft__result_bool((
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterAlive(self(), ref, id, True), 2000)
-    )(acr_raft__new_ref(cluster)))
+    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routeralive, id, True))
 
 # Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off).
 # !caps: !actors
 def acr_raft__raft_set_chaos(cluster: AcrRaft__RaftCluster, drop_every: int, dup_every: int, reorder_every: int) -> bool:
-    return acr_raft__result_bool((
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterChaos(self(), ref, drop_every, dup_every, reorder_every), 2000)
-    )(acr_raft__new_ref(cluster)))
+    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routerchaos, drop_every, dup_every, reorder_every))
 
 # Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout.
 # !caps: !actors
 def acr_raft__raft_chaos_stats(cluster: AcrRaft__RaftCluster) -> tuple[int, int, int, int] | None:
-    res = (
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterStats(self(), ref), 2000)
-    )(acr_raft__new_ref(cluster))
-    if (res is None):
-        return None
-    else:
-        match res:
-            case AcrRaft__ResStats(f, d, u, r):
-                return [f, d, u, r]
-            case _:
-                return None
+    return acr_raft__rcall_as(cluster, acr_raft__routerstats, None, None, AcrRaft__ResStats(f, d, u, r), [f, d, u, r])
 
 # Return the discovered majority-backed leader id, or -1 while none is known.
 # !caps: !actors
 def acr_raft__raft_leader(cluster: AcrRaft__RaftCluster) -> int:
-    res = (
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterLeader(self(), ref), 2000)
-    )(acr_raft__new_ref(cluster))
-    if (res is None):
-        return -1
-    else:
-        match res:
-            case AcrRaft__ResLeader(id):
-                return id
-            case _:
-                return -1
+    return acr_raft__rcall_as(cluster, acr_raft__routerleader, None, -1, AcrRaft__ResLeader(id), id)
 
 # Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
 # !caps: !actors
@@ -2083,32 +2045,15 @@ def acr_raft__raft_await_leader(cluster: AcrRaft__RaftCluster, timeout_ms: int) 
 # Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
 # !caps: !actors
 def acr_raft__raft_node_state(cluster: AcrRaft__RaftCluster, id: int) -> AcrRaft__RaftNodeState | None:
-    res = (
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterInspect(self(), ref, id), 2000)
-    )(acr_raft__new_ref(cluster))
-    if (res is None):
-        return None
-    else:
-        match res:
-            case AcrRaft__ResState(st):
-                return st
-            case _:
-                return None
+    return acr_raft__rcall_as(cluster, acr_raft__routerinspect, id(), None, AcrRaft__ResState(st), st)
 
 # Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot.
 # !caps: !actors
 def acr_raft__raft_snapshot(cluster: AcrRaft__RaftCluster) -> bool:
-    return acr_raft__result_bool((
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterSnapshot(self(), ref), 2000)
-    )(acr_raft__new_ref(cluster)))
+    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routersnapshot))
 
 # Stop the router and every replica actor.
 # !caps: !actors
 def acr_raft__raft_cluster_stop(cluster: AcrRaft__RaftCluster) -> bool:
-    return acr_raft__result_bool((
-        lambda ref:
-            acr_raft__router_call(cluster, ref, AcrRaft__RouterStop(self(), ref), 2000)
-    )(acr_raft__new_ref(cluster)))
+    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routerstop))
 

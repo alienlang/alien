@@ -1024,24 +1024,47 @@ pub mod acr_qos {
         }
     }
 
+    /// Emit a make-qosst expression replacing only the specified (:field expr) pairs on st.
+    // macro
+    pub fn upd_qosst(st: Val, updates: Val) -> Val {
+        let fields = vec![
+            cons(sym(":hi"), sym("qosst-hi")),
+            cons(sym(":nm"), sym("qosst-nm")),
+            cons(sym(":lo"), sym("qosst-lo")),
+            cons(sym(":idle"), sym("qosst-idle")),
+            cons(sym(":busy"), sym("qosst-busy")),
+            cons(sym(":classes"), sym("qosst-classes")),
+            cons(sym(":ctr"), sym("qosst-ctr")),
+            cons(sym(":streak"), sym("qosst-streak")),
+            cons(sym(":aging-ns"), sym("qosst-aging-ns")),
+            cons(sym(":burst"), sym("qosst-burst")),
+            cons(sym(":cap"), sym("qosst-cap")),
+            cons(sym(":seq"), sym("qosst-seq")),
+            cons(sym(":abandoned"), sym("qosst-abandoned"))
+        ];
+        let find_u = (|self_, f, acc_fn, us| {
+            if us.is_none() {
+                vec![acc_fn, st]
+            } else if al_eq(head(head(us)), f) {
+                head(tail(head(us)))
+            } else {
+                self_(self_, f, acc_fn, tail(us))
+            }
+        });
+        let args = (|self_, fs, acc| {
+            if fs.is_none() {
+                reverse(acc)
+            } else {
+                self_(self_, tail(fs), cons(find_u(find_u, head(head(fs)), tail(head(fs)), updates), acc))
+            }
+        });
+        cons(sym("make-qosst"), args(args, fields, None))
+    }
+
     /// Replace all three lane queues.
     // local
     fn qos_st_set_queues<A, R>(st: QosSt<A, R>, hi: QosQueue<A, R>, nm: QosQueue<A, R>, lo: QosQueue<A, R>) -> QosSt<A, R> {
-        make_qosst(
-            hi,
-            nm,
-            lo,
-            qosst_idle(st),
-            qosst_busy(st),
-            qosst_classes(st),
-            qosst_ctr(st),
-            qosst_streak(st),
-            qosst_aging_ns(st),
-            qosst_burst(st),
-            qosst_cap(st),
-            qosst_seq(st),
-            qosst_abandoned(st)
-        )
+        upd_qosst(st, _hi(hi), _nm(nm), _lo(lo))
     }
 
     /// Replace the queue of one lane.
@@ -1059,61 +1082,19 @@ pub mod acr_qos {
     /// Replace the worker bookkeeping maps.
     // local
     fn qos_st_set_workers<A, R>(st: QosSt<A, R>, idle: HashMap<Symbol, Vec<Pid<QosWorkerCmd<A, R>>>>, busy: HashMap<Pid<QosWorkerCmd<A, R>>, QosTask<A, R>>, classes: HashMap<Pid<QosWorkerCmd<A, R>>, Symbol>) -> QosSt<A, R> {
-        make_qosst(
-            qosst_hi(st),
-            qosst_nm(st),
-            qosst_lo(st),
-            idle,
-            busy,
-            classes,
-            qosst_ctr(st),
-            qosst_streak(st),
-            qosst_aging_ns(st),
-            qosst_burst(st),
-            qosst_cap(st),
-            qosst_seq(st),
-            qosst_abandoned(st)
-        )
+        upd_qosst(st, _idle(idle), _busy(busy), _classes(classes))
     }
 
     /// Replace the counters and streak.
     // local
     fn qos_st_set_ctr<A, R>(st: QosSt<A, R>, ctr: HashMap<String, i64>, streak: i64) -> QosSt<A, R> {
-        make_qosst(
-            qosst_hi(st),
-            qosst_nm(st),
-            qosst_lo(st),
-            qosst_idle(st),
-            qosst_busy(st),
-            qosst_classes(st),
-            ctr,
-            streak,
-            qosst_aging_ns(st),
-            qosst_burst(st),
-            qosst_cap(st),
-            qosst_seq(st),
-            qosst_abandoned(st)
-        )
+        upd_qosst(st, _ctr(ctr), _streak(streak))
     }
 
     /// Replace the last assigned id and the abandoned set.
     // local
     fn qos_st_set_ids<A, R>(st: QosSt<A, R>, seq: i64, abandoned: HashMap<i64, bool>) -> QosSt<A, R> {
-        make_qosst(
-            qosst_hi(st),
-            qosst_nm(st),
-            qosst_lo(st),
-            qosst_idle(st),
-            qosst_busy(st),
-            qosst_classes(st),
-            qosst_ctr(st),
-            qosst_streak(st),
-            qosst_aging_ns(st),
-            qosst_burst(st),
-            qosst_cap(st),
-            seq,
-            abandoned
-        )
+        upd_qosst(st, _seq(seq), _abandoned(abandoned))
     }
 
     /// Bump one counter, keeping the streak.
@@ -1843,39 +1824,94 @@ pub mod acr_qos {
         qos_sched_start_opts(workers, 1, 5, 8, worker_fn)
     }
 
+    /// Emit a recv-match over all 6 synchronous QosReply control variants matching ref with after-clause.
+    // macro
+    pub fn qos_recv_ctl(ref_: Val, after_ms: Val, after_body: Val) -> Val {
+        let ctors = vec![
+            vec![sym("qossubmitted"), sym("r2"), sym("a"), sym("b")],
+            vec![sym("qosprioack"), sym("r2"), sym("a")],
+            vec![sym("qoscancelack"), sym("r2"), sym("a")],
+            vec![sym("qosstatsack"), sym("r2"), sym("a")],
+            vec![sym("qoslaneack"), sym("r2"), sym("a")],
+            vec![sym("qosstopack"), sym("r2"), sym("a")]
+        ];
+        let mk = (|self_, xs, acc| {
+            if xs.is_none() {
+                reverse(cons(vec![vec![sym(":after"), after_ms], after_body], acc))
+            } else {
+                self_(self_, tail(xs), cons(vec![head(xs), sym(":when"), vec![sym("fx="), sym("r2"), ref_], head(xs)], acc))
+            }
+        });
+        cons(sym("recv-match"), mk(mk, ctors, None))
+    }
+
+    /// Emit a recv-match over terminal QosDone/QosFailed replies from sched matching id with after-clause.
+    // macro
+    pub fn qos_recv_term(sched: Val, id: Val, after_ms: Val, after_body: Val) -> Val {
+        let guard = vec![
+            sym("and"),
+            vec![sym("equal"), sym("s"), sched],
+            vec![sym("or"), vec![sym("fx<"), id, 0], vec![sym("fx="), sym("i"), id]]
+        ];
+        vec![
+            sym("recv-match"),
+            vec![
+                vec![sym("qosdone"), sym("s"), sym("i"), sym("l"), sym("v"), sym("w"), sym("x")],
+                sym(":when"),
+                guard,
+                vec![
+                    sym("cons"),
+                    vec![sym("quote"), sym(":ok")],
+                    vec![sym("qosdone"), sym("s"), sym("i"), sym("l"), sym("v"), sym("w"), sym("x")]
+                ]
+            ],
+            vec![
+                vec![sym("qosfailed"), sym("s"), sym("i"), sym("l")],
+                sym(":when"),
+                guard,
+                vec![
+                    sym("cons"),
+                    vec![sym("quote"), sym(":ok")],
+                    vec![sym("qosfailed"), sym("s"), sym("i"), sym("l")]
+                ]
+            ],
+            vec![vec![sym(":after"), after_ms], after_body]
+        ]
+    }
+
+    /// Emit a synchronous dispatcher control RPC: send msg-form (using __ref and __me), await reply, extract pat.
+    // macro
+    pub fn qos_sched_rpc(sched: Val, msg_form: Val, default: Val, pat: Val, expr: Val) -> Val {
+        vec![
+            sym("let*"),
+            vec![
+                vec![vec![sym("__me"), vec![sym("pid"), vec![sym("qosreply"), sym("r")]]], vec![sym("self")]],
+                vec![sym("__ref"), vec![sym("qos-fresh-ref")]]
+            ],
+            vec![sym("send"), sched, msg_form],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        vec![sym("__rep"), vec![sym("?"), vec![sym("qosreply"), sym("r")]]],
+                        vec![sym("qos-ctl-wait"), sched, sym("__ref"), 25]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("null"), sym("__rep")],
+                    default,
+                    vec![sym("match"), sym("__rep"), vec![pat, expr], vec![sym("_"), default]]
+                ]
+            ]
+        ]
+    }
+
     /// Take an already-queued dispatcher reply for ref without waiting, or nil.
     // local
     // !caps: !actors
     fn qos_ctl_drain<R>(ref_: i64) -> Option<QosReply<R>> {
-        let __xar_msg = recv_timeout(0); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_qos::QosReply::QosSubmitted(r2, i, o) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosSubmitted(r2, i, o)
-                    }
-                    acr_qos::QosReply::QosPrioAck(r2, f) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosPrioAck(r2, f)
-                    }
-                    acr_qos::QosReply::QosCancelAck(r2, s) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosCancelAck(r2, s)
-                    }
-                    acr_qos::QosReply::QosStatsAck(r2, s) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosStatsAck(r2, s)
-                    }
-                    acr_qos::QosReply::QosLaneAck(r2, c) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosLaneAck(r2, c)
-                    }
-                    acr_qos::QosReply::QosStopAck(r2, c) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosStopAck(r2, c)
-                    }
-                    _ => None
-                }
-            }
-        }
+        qos_recv_ctl(ref_, 0, None)
     }
 
     /// Wait for the dispatcher's reply to ref, probing its liveness after each quiet slice; nil once
@@ -1883,39 +1919,11 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors)
     fn qos_ctl_wait<A, R>(sched: Pid<QosCmd<A, R>>, ref_: i64, slice: i64) -> Option<QosReply<R>> {
-        let __xar_msg = recv_timeout(slice); // recv-match
-        match __xar_msg {
-            None => {
-                if al_truthy(qos_alive_p(sched)) {
-                    qos_ctl_wait(sched, ref_, qos_next_slice(slice))
-                } else {
-                    qos_ctl_drain(ref_)
-                }
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_qos::QosReply::QosSubmitted(r2, i, o) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosSubmitted(r2, i, o)
-                    }
-                    acr_qos::QosReply::QosPrioAck(r2, f) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosPrioAck(r2, f)
-                    }
-                    acr_qos::QosReply::QosCancelAck(r2, s) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosCancelAck(r2, s)
-                    }
-                    acr_qos::QosReply::QosStatsAck(r2, s) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosStatsAck(r2, s)
-                    }
-                    acr_qos::QosReply::QosLaneAck(r2, c) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosLaneAck(r2, c)
-                    }
-                    acr_qos::QosReply::QosStopAck(r2, c) if (r2 == ref_) => {
-                        acr_qos::QosReply::QosStopAck(r2, c)
-                    }
-                    _ => None
-                }
-            }
-        }
+        qos_recv_ctl(ref_, slice, if al_truthy(qos_alive_p(sched)) {
+            qos_ctl_wait(sched, ref_, qos_next_slice(slice))
+        } else {
+            qos_ctl_drain(ref_)
+        })
     }
 
     /// Submit arg on lane and return its scheduler-assigned id (strictly increasing per scheduler), or
@@ -1923,22 +1931,7 @@ pub mod acr_qos {
     /// in-flight submit; the terminal QosDone/QosFailed for the id later goes to the caller.
     // !caps: (!io !actors)
     pub fn qos_submit<A, R>(sched: Pid<QosCmd<A, R>>, lane: Symbol, arg: A) -> i64 {
-        let me: Pid<QosReply<R>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(sched, acr_qos::QosCmd::QosSubmit(ref_, qos_lane_norm(lane), arg, me, sys_time_ns()));
-        let rep: Option<QosReply<R>> = qos_ctl_wait(sched, ref_, 25);
-        if rep.is_none() {
-            -1
-        } else {
-            match rep {
-                acr_qos::QosReply::QosSubmitted(_, id, _) => {
-                    id
-                }
-                _ => {
-                    -1
-                }
-            }
-        }
+        qos_sched_rpc(sched, acr_qos::QosCmd::QosSubmit(__ref, qos_lane_norm(lane), arg, __me, sys_time_ns()), -1, acr_qos::QosReply::QosSubmitted(_wild, id, _wild), id)
     }
 
     /// Take an already-queued terminal reply from sched for id (any id when id < 0) without waiting:
@@ -1946,23 +1939,7 @@ pub mod acr_qos {
     // local
     // !caps: !actors
     fn qos_await_drain<A, R>(sched: Pid<QosCmd<A, R>>, id: i64) -> (Symbol, Option<QosReply<R>>) {
-        let __xar_msg = recv_timeout(0); // recv-match
-        match __xar_msg {
-            None => {
-                cons(sym(":dead"), None)
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_qos::QosReply::QosDone(s, i, l, v, w, x) if ((s == sched) && ((id < 0) || (i == id))) => {
-                        cons(sym(":ok"), acr_qos::QosReply::QosDone(s, i, l, v, w, x))
-                    }
-                    acr_qos::QosReply::QosFailed(s, i, l) if ((s == sched) && ((id < 0) || (i == id))) => {
-                        cons(sym(":ok"), acr_qos::QosReply::QosFailed(s, i, l))
-                    }
-                    _ => None
-                }
-            }
-        }
+        qos_recv_term(sched, id, 0, cons(sym(":dead"), None))
     }
 
     /// Wait until deadline (< 0: none) for sched's terminal reply to id (any id when id < 0), matching
@@ -1971,29 +1948,7 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors)
     fn qos_await_loop<A, R>(sched: Pid<QosCmd<A, R>>, id: i64, slice: i64, deadline: i64) -> (Symbol, Option<QosReply<R>>) {
-        let __xar_msg = recv_timeout(qos_slice_wait(slice, deadline)); // recv-match
-        match __xar_msg {
-            None => {
-                if ((deadline >= 0) && (sys_time_ns() >= deadline)) {
-                    cons(sym(":timeout"), None)
-                } else if al_truthy(qos_alive_p(sched)) {
-                    qos_await_loop(sched, id, qos_next_slice(slice), deadline)
-                } else {
-                    qos_await_drain(sched, id)
-                }
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_qos::QosReply::QosDone(s, i, l, v, w, x) if ((s == sched) && ((id < 0) || (i == id))) => {
-                        cons(sym(":ok"), acr_qos::QosReply::QosDone(s, i, l, v, w, x))
-                    }
-                    acr_qos::QosReply::QosFailed(s, i, l) if ((s == sched) && ((id < 0) || (i == id))) => {
-                        cons(sym(":ok"), acr_qos::QosReply::QosFailed(s, i, l))
-                    }
-                    _ => None
-                }
-            }
-        }
+        qos_recv_term(sched, id, qos_slice_wait(slice, deadline), (if ((deadline >= 0) && (sys_time_ns() >= deadline)) { cons(sym(":timeout"), None) } else { (if al_truthy(qos_alive_p(sched)) { qos_await_loop(sched, id, qos_next_slice(slice), deadline) } else { qos_await_drain(sched, id) }) }))
     }
 
     /// Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
@@ -2059,65 +2014,20 @@ pub mod acr_qos {
     /// returns the total worker count, or -1 when the scheduler is gone or stopping.
     // !caps: (!io !actors)
     pub fn qos_spawn_lane<A, R>(sched: Pid<QosCmd<A, R>>, lane: Symbol, count: i64) -> i64 {
-        let me: Pid<QosReply<R>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(sched, acr_qos::QosCmd::QosAddLane(ref_, lane, count, me));
-        let rep = qos_ctl_wait(sched, ref_, 25);
-        if rep.is_none() {
-            -1
-        } else {
-            match rep {
-                acr_qos::QosReply::QosLaneAck(_, c) => {
-                    c
-                }
-                _ => {
-                    -1
-                }
-            }
-        }
+        qos_sched_rpc(sched, acr_qos::QosCmd::QosAddLane(__ref, lane, count, __me), -1, acr_qos::QosReply::QosLaneAck(_wild, c), c)
     }
 
     /// Move a still-queued task to another lane, dispatching it at once if an eligible worker is idle;
     /// t when it was found queued and the target lane had room.
     // !caps: (!io !actors)
     pub fn qos_set_priority<A, R>(sched: Pid<QosCmd<A, R>>, id: i64, lane: Symbol) -> bool {
-        let me: Pid<QosReply<R>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(sched, acr_qos::QosCmd::QosSetPrio(ref_, id, lane, me));
-        let rep = qos_ctl_wait(sched, ref_, 25);
-        if rep.is_none() {
-            None
-        } else {
-            match rep {
-                acr_qos::QosReply::QosPrioAck(_, f) => {
-                    f
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        qos_sched_rpc(sched, acr_qos::QosCmd::QosSetPrio(__ref, id, lane, __me), None, acr_qos::QosReply::QosPrioAck(_wild, f), f)
     }
 
     /// Dispatcher telemetry snapshot (an empty map when the scheduler is gone).
     // !caps: (!io !actors)
     pub fn qos_stats<A, R>(sched: Pid<QosCmd<A, R>>) -> QosStats {
-        let me: Pid<QosReply<R>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(sched, acr_qos::QosCmd::QosStatsReq(ref_, me));
-        let rep = qos_ctl_wait(sched, ref_, 25);
-        if rep.is_none() {
-            HashMap::new()
-        } else {
-            match rep {
-                acr_qos::QosReply::QosStatsAck(_, s) => {
-                    s
-                }
-                _ => {
-                    HashMap::new()
-                }
-            }
-        }
+        qos_sched_rpc(sched, acr_qos::QosCmd::QosStatsReq(__ref, __me), HashMap::new(), acr_qos::QosReply::QosStatsAck(_wild, s), s)
     }
 
     /// Stop the dispatcher: queued tasks and tasks of killed workers get QosFailed (each task's terminal
@@ -2126,22 +2036,7 @@ pub mod acr_qos {
     /// scheduler was already gone.
     // !caps: (!io !actors)
     pub fn qos_sched_stop<A, R>(sched: Pid<QosCmd<A, R>>) -> bool {
-        let me: Pid<QosReply<R>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(sched, acr_qos::QosCmd::QosSchedStop(ref_, me));
-        let rep = qos_ctl_wait(sched, ref_, 25);
-        if rep.is_none() {
-            None
-        } else {
-            match rep {
-                acr_qos::QosReply::QosStopAck(_, c) => {
-                    c
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        qos_sched_rpc(sched, acr_qos::QosCmd::QosSchedStop(__ref, __me), None, acr_qos::QosReply::QosStopAck(_wild, c), c)
     }
 
     /// Usage reports sent by a metered actor to its guard: absolute used and peak bytes after every change
@@ -2600,114 +2495,73 @@ pub mod acr_qos {
         QosChanSt { front, back, depth, high, low, bp, pfront, pback, npark, waiter, consumer, watcher, dead, closed, ctr }
     }
 
+    /// Emit a make-qoschanst expression replacing only the specified (:field expr) pairs on st.
+    // macro
+    pub fn upd_qoschanst(st: Val, updates: Val) -> Val {
+        let fields = vec![
+            cons(sym(":front"), sym("qoschanst-front")),
+            cons(sym(":back"), sym("qoschanst-back")),
+            cons(sym(":depth"), sym("qoschanst-depth")),
+            cons(sym(":high"), sym("qoschanst-high")),
+            cons(sym(":low"), sym("qoschanst-low")),
+            cons(sym(":bp"), sym("qoschanst-bp")),
+            cons(sym(":pfront"), sym("qoschanst-pfront")),
+            cons(sym(":pback"), sym("qoschanst-pback")),
+            cons(sym(":npark"), sym("qoschanst-npark")),
+            cons(sym(":waiter"), sym("qoschanst-waiter")),
+            cons(sym(":consumer"), sym("qoschanst-consumer")),
+            cons(sym(":watcher"), sym("qoschanst-watcher")),
+            cons(sym(":dead"), sym("qoschanst-dead")),
+            cons(sym(":closed"), sym("qoschanst-closed")),
+            cons(sym(":ctr"), sym("qoschanst-ctr"))
+        ];
+        let find_u = (|self_, f, acc_fn, us| {
+            if us.is_none() {
+                vec![acc_fn, st]
+            } else if al_eq(head(head(us)), f) {
+                head(tail(head(us)))
+            } else {
+                self_(self_, f, acc_fn, tail(us))
+            }
+        });
+        let args = (|self_, fs, acc| {
+            if fs.is_none() {
+                reverse(acc)
+            } else {
+                self_(self_, tail(fs), cons(find_u(find_u, head(head(fs)), tail(head(fs)), updates), acc))
+            }
+        });
+        cons(sym("make-qoschanst"), args(args, fields, None))
+    }
+
     /// Replace the item FIFO and depth, tracking the depth high-water mark.
     // local
     fn qos_cs_items<V>(st: QosChanSt<V>, front: Vec<V>, back: Vec<V>, depth: i64) -> QosChanSt<V> {
-        make_qoschanst(
-            front,
-            back,
-            depth,
-            qoschanst_high(st),
-            qoschanst_low(st),
-            qoschanst_bp(st),
-            qoschanst_pfront(st),
-            qoschanst_pback(st),
-            qoschanst_npark(st),
-            qoschanst_waiter(st),
-            qoschanst_consumer(st),
-            qoschanst_watcher(st),
-            qoschanst_dead(st),
-            qoschanst_closed(st),
-            qos_raise(qoschanst_ctr(st), "max_depth", depth)
-        )
+        upd_qoschanst(st, _front(front), _back(back), _depth(depth), _ctr(qos_raise(qoschanst_ctr(st), "max_depth", depth)))
     }
 
     /// Replace the back-pressure flag and counters.
     // local
     fn qos_cs_flow<V>(st: QosChanSt<V>, bp: bool, ctr: HashMap<String, i64>) -> QosChanSt<V> {
-        make_qoschanst(
-            qoschanst_front(st),
-            qoschanst_back(st),
-            qoschanst_depth(st),
-            qoschanst_high(st),
-            qoschanst_low(st),
-            bp,
-            qoschanst_pfront(st),
-            qoschanst_pback(st),
-            qoschanst_npark(st),
-            qoschanst_waiter(st),
-            qoschanst_consumer(st),
-            qoschanst_watcher(st),
-            qoschanst_dead(st),
-            qoschanst_closed(st),
-            ctr
-        )
+        upd_qoschanst(st, _bp(bp), _ctr(ctr))
     }
 
     /// Replace the parked-producer FIFO.
     // local
     fn qos_cs_park<V>(st: QosChanSt<V>, pf: Vec<QosParked<V>>, pb: Vec<QosParked<V>>, n: i64) -> QosChanSt<V> {
-        make_qoschanst(
-            qoschanst_front(st),
-            qoschanst_back(st),
-            qoschanst_depth(st),
-            qoschanst_high(st),
-            qoschanst_low(st),
-            qoschanst_bp(st),
-            pf,
-            pb,
-            n,
-            qoschanst_waiter(st),
-            qoschanst_consumer(st),
-            qoschanst_watcher(st),
-            qoschanst_dead(st),
-            qoschanst_closed(st),
-            qoschanst_ctr(st)
-        )
+        upd_qoschanst(st, _pfront(pf), _pback(pb), _npark(n))
     }
 
     /// Replace the consumer's blocked take.
     // local
     fn qos_cs_wait<V>(st: QosChanSt<V>, w: Option<QosWaiter<V>>) -> QosChanSt<V> {
-        make_qoschanst(
-            qoschanst_front(st),
-            qoschanst_back(st),
-            qoschanst_depth(st),
-            qoschanst_high(st),
-            qoschanst_low(st),
-            qoschanst_bp(st),
-            qoschanst_pfront(st),
-            qoschanst_pback(st),
-            qoschanst_npark(st),
-            w,
-            qoschanst_consumer(st),
-            qoschanst_watcher(st),
-            qoschanst_dead(st),
-            qoschanst_closed(st),
-            qoschanst_ctr(st)
-        )
+        upd_qoschanst(st, _waiter(w))
     }
 
     /// Replace the bound consumer and terminal flags.
     // local
     fn qos_cs_term<V>(st: QosChanSt<V>, consumer: Option<Pid<QosChanReply<V>>>, dead: bool, closed: bool) -> QosChanSt<V> {
-        make_qoschanst(
-            qoschanst_front(st),
-            qoschanst_back(st),
-            qoschanst_depth(st),
-            qoschanst_high(st),
-            qoschanst_low(st),
-            qoschanst_bp(st),
-            qoschanst_pfront(st),
-            qoschanst_pback(st),
-            qoschanst_npark(st),
-            qoschanst_waiter(st),
-            consumer,
-            qoschanst_watcher(st),
-            dead,
-            closed,
-            qoschanst_ctr(st)
-        )
+        upd_qoschanst(st, _consumer(consumer), _dead(dead), _closed(closed))
     }
 
     /// Bump one broker counter by delta.
@@ -3115,42 +2969,64 @@ pub mod acr_qos {
         )
     }
 
+    /// Emit a recv-match over all 7 QosChanReply variants matching ref with after-clause.
+    // macro
+    pub fn qos_recv_chan(ref_: Val, after_ms: Val, after_body: Val) -> Val {
+        let ctors = vec![
+            vec![sym("qosrsent"), sym("r2"), sym("x")],
+            vec![sym("qosrgot"), sym("r2"), sym("x")],
+            vec![sym("qosrcancelack"), sym("r2"), sym("x")],
+            vec![sym("qosritem"), sym("r2"), sym("x")],
+            vec![sym("qosrstats"), sym("r2"), sym("x")],
+            vec![sym("qosrbind"), sym("r2"), sym("x")],
+            vec![sym("qosrack"), sym("r2")]
+        ];
+        let mk = (|self_, xs, acc| {
+            if xs.is_none() {
+                reverse(cons(vec![vec![sym(":after"), after_ms], after_body], acc))
+            } else {
+                self_(self_, tail(xs), cons(
+                    vec![
+                        head(xs),
+                        sym(":when"),
+                        vec![sym("fx="), sym("r2"), ref_],
+                        vec![sym("cons"), vec![sym("quote"), sym(":ok")], head(xs)]
+                    ],
+                    acc
+                ))
+            }
+        });
+        cons(sym("recv-match"), mk(mk, ctors, None))
+    }
+
+    /// Emit a synchronous channel broker RPC: send msg-form (using __ref and __me), await reply, extract pat.
+    // macro
+    pub fn qos_chan_rpc(ch: Val, msg_form: Val, default: Val, pat: Val, expr: Val) -> Val {
+        vec![
+            sym("let*"),
+            vec![
+                vec![vec![sym("__me"), vec![sym("pid"), vec![sym("qoschanreply"), sym("v")]]], vec![sym("self")]],
+                vec![sym("__ref"), vec![sym("qos-fresh-ref")]]
+            ],
+            vec![sym("send"), ch, msg_form],
+            vec![
+                sym("let"),
+                vec![vec![sym("__rep"), vec![sym("cdr"), vec![sym("qos-cw-wait"), ch, sym("__ref"), 25, -1]]]],
+                vec![
+                    sym("if"),
+                    vec![sym("null"), sym("__rep")],
+                    default,
+                    vec![sym("match"), sym("__rep"), vec![pat, expr], vec![sym("_"), default]]
+                ]
+            ]
+        ]
+    }
+
     /// Take an already-queued broker reply for ref without waiting: (pair :ok reply) or (pair :dead nil).
     // local
     // !caps: !actors
     fn qos_cw_drain<V>(ref_: i64) -> (Symbol, Option<QosChanReply<V>>) {
-        let __xar_msg = recv_timeout(0); // recv-match
-        match __xar_msg {
-            None => {
-                cons(sym(":dead"), None)
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_qos::QosChanReply::QosRSent(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRSent(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRGot(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRGot(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRCancelAck(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRCancelAck(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRItem(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRItem(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRStats(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRStats(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRBind(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRBind(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRAck(r2) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRAck(r2))
-                    }
-                    _ => None
-                }
-            }
-        }
+        qos_recv_chan(ref_, 0, cons(sym(":dead"), None))
     }
 
     /// Wait for the broker's next reply to ref until deadline-ns (< 0: no deadline), probing broker
@@ -3160,48 +3036,7 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors)
     fn qos_cw_wait<V>(ch: Pid<QosChanCmd<V>>, ref_: i64, slice: i64, deadline: i64) -> (Symbol, Option<QosChanReply<V>>) {
-        let __xar_msg = recv_timeout(qos_slice_wait(slice, deadline)); // recv-match
-        match __xar_msg {
-            None => {
-                if ((deadline >= 0) && (sys_time_ns() >= deadline)) {
-                    if al_truthy(qos_alive_p(ch)) {
-                        cons(sym(":timeout"), None)
-                    } else {
-                        qos_cw_drain(ref_)
-                    }
-                } else if al_truthy(qos_alive_p(ch)) {
-                    qos_cw_wait(ch, ref_, qos_next_slice(slice), deadline)
-                } else {
-                    qos_cw_drain(ref_)
-                }
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_qos::QosChanReply::QosRSent(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRSent(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRGot(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRGot(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRCancelAck(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRCancelAck(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRItem(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRItem(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRStats(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRStats(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRBind(r2, x) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRBind(r2, x))
-                    }
-                    acr_qos::QosChanReply::QosRAck(r2) if (r2 == ref_) => {
-                        cons(sym(":ok"), acr_qos::QosChanReply::QosRAck(r2))
-                    }
-                    _ => None
-                }
-            }
-        }
+        qos_recv_chan(ref_, qos_slice_wait(slice, deadline), (if ((deadline >= 0) && (sys_time_ns() >= deadline)) { (if al_truthy(qos_alive_p(ch)) { cons(sym(":timeout"), None) } else { qos_cw_drain(ref_) }) } else { (if al_truthy(qos_alive_p(ch)) { qos_cw_wait(ch, ref_, qos_next_slice(slice), deadline) } else { qos_cw_drain(ref_) }) }))
     }
 
     /// Absolute deadline timeout-ms from now (clamped against i64 overflow), or -1 to wait without one.
@@ -3342,23 +3177,7 @@ pub mod acr_qos {
     /// is closed or dead, or the broker is gone.
     // !caps: (!io !actors)
     pub fn qos_chan_bind<V>(ch: Pid<QosChanCmd<V>>) -> bool {
-        let me: Pid<QosChanReply<V>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(ch, acr_qos::QosChanCmd::QosBind(ref_, me));
-        let w = qos_cw_wait(ch, ref_, 25, -1);
-        let rep = tail(w);
-        if rep.is_none() {
-            None
-        } else {
-            match rep {
-                acr_qos::QosChanReply::QosRBind(_, ok) => {
-                    ok
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        qos_chan_rpc(ch, acr_qos::QosChanCmd::QosBind(__ref, __me), None, acr_qos::QosChanReply::QosRBind(_wild, ok), ok)
     }
 
     /// Non-blocking send: QosAccepted, QosFull while back-pressure is engaged, QosDeadConsumer, or
@@ -3408,22 +3227,7 @@ pub mod acr_qos {
     /// Channel telemetry snapshot (an empty map when the broker is gone).
     // !caps: (!io !actors)
     pub fn qos_chan_stats<V>(ch: Pid<QosChanCmd<V>>) -> QosChanStats {
-        let me: Pid<QosChanReply<V>> = self_();
-        let ref_ = qos_fresh_ref();
-        send(ch, acr_qos::QosChanCmd::QosCStats(ref_, me));
-        let rep = tail(qos_cw_wait(ch, ref_, 25, -1));
-        if rep.is_none() {
-            HashMap::new()
-        } else {
-            match rep {
-                acr_qos::QosChanReply::QosRStats(_, s) => {
-                    s
-                }
-                _ => {
-                    HashMap::new()
-                }
-            }
-        }
+        qos_chan_rpc(ch, acr_qos::QosChanCmd::QosCStats(__ref, __me), HashMap::new(), acr_qos::QosChanReply::QosRStats(_wild, s), s)
     }
 
     /// Close the channel: blocked producers get QosClosed, a blocked take QosRecvClosed, later sends

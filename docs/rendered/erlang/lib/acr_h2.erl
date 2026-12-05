@@ -2191,44 +2191,28 @@ acr_h2_response(Status, Headers, Body) ->
     M2 = al_put(M1, ':body', {h2vstr, Body}),
     M2.
 
+%% Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
+% @macro
+h2_map_field(M, K, Tag, Fallback) ->
+    ['if', [has, M, K], [match, [get, M, K], [[Tag, v], v], ['_', Fallback]], Fallback].
+
 %% Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
 % local
 % -spec h2_map_str(#{atom() => h2val()}, atom(), string()) -> string().
 h2_map_str(M, K, Fallback) ->
-    case maps:is_key(K, M) of
-        true ->
-            case maps:get(K, M, nil) of
-                {h2vstr, V} -> V;
-                _ -> Fallback
-            end;
-        false -> Fallback
-    end.
+    h2_map_field(M, K, h2vstr, Fallback).
 
 %% Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
 % local
 % -spec h2_map_i64(#{atom() => h2val()}, atom(), integer()) -> integer().
 h2_map_i64(M, K, Fallback) ->
-    case maps:is_key(K, M) of
-        true ->
-            case maps:get(K, M, nil) of
-                {h2vint, V} -> V;
-                _ -> Fallback
-            end;
-        false -> Fallback
-    end.
+    h2_map_field(M, K, h2vint, Fallback).
 
 %% Extract a string-to-string header map from an H2Val map, returning empty map if missing.
 % local
 % -spec h2_map_hdrs(#{atom() => h2val()}, atom()) -> #{string() => string()}.
 h2_map_hdrs(M, K) ->
-    case maps:is_key(K, M) of
-        true ->
-            case maps:get(K, M, nil) of
-                {h2vhdrs, V} -> V;
-                _ -> #{}
-            end;
-        false -> #{}
-    end.
+    h2_map_field(M, K, h2vhdrs, #{}).
 
 %% Return the :method string from an HTTP/2 request map.
 % -spec acr_h2_req_method(h2reqmap()) -> string().

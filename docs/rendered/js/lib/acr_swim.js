@@ -231,193 +231,89 @@ function acr_swim__idleProbe() {
   return acr_swim__makeSwimprobe(sym("idle"), 0n, "", null, 0n);
 }
 
-/** Copy of st with a new membership map. */
+/** Emit one SwimState construction, copying all fields not explicitly replaced by an update. */
+// macro
+function acr_swim__swimCopyState(st, ...updates) {
+  const fieldValue = ((self, field, xs) => {
+    if ((xs === null)) {
+      return tail(field);
+    } else if (al_eq(head(field), head(head(xs)))) {
+      return head(tail(head(xs)));
+    } else {
+      return self(self, field, tail(xs));
+    }
+  });
+  const fields = ((self, xs, acc) => {
+    if ((xs === null)) {
+      return reverse(acc);
+    } else {
+      return self(self, tail(xs), cons(fieldValue(fieldValue, head(xs), updates), acc));
+    }
+  });
+  return [sym("make-swimstate"), ...(fields(fields, [[sym("id"), sym("swimstate-id"), st], [sym("me"), sym("swimstate-me"), st], [sym("cfg"), sym("swimstate-cfg"), st], [sym("incarnation"), sym("swimstate-incarnation"), st], [sym("members"), sym("swimstate-members"), st], [sym("crdts"), sym("swimstate-crdts"), st], [sym("probe"), sym("swimstate-probe"), st], [sym("next-seq"), sym("swimstate-next-seq"), st], [sym("next-probe-ns"), sym("swimstate-next-probe-ns"), st], [sym("rng"), sym("swimstate-rng"), st], [sym("relays"), sym("swimstate-relays"), st], [sym("next-tick-ns"), sym("swimstate-next-tick-ns"), st], [sym("probe-cursor"), sym("swimstate-probe-cursor"), st]], null))];
+}
+
+/** Replace the membership map without changing other state. */
 // local
 /** @param {AcrSwim__SwimState} st @param {ReadonlyMap<string, AcrSwim__SwimMember>} m @returns {AcrSwim__SwimState} */
 function acr_swim__withMembers(st, m) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    m,
-    acr_swim__swimstateCrdts(st),
-    acr_swim__swimstateProbe(st),
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    acr_swim__swimstateRng(st),
-    acr_swim__swimstateRelays(st),
-    acr_swim__swimstateNextTickNs(st),
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, members(m));
 }
 
-/** Copy of st with a new incarnation and membership map (self-refutation). */
+/** Commit the new incarnation and membership map together during self-refutation. */
 // local
 /** @param {AcrSwim__SwimState} st @param {bigint} inc @param {ReadonlyMap<string, AcrSwim__SwimMember>} m @returns {AcrSwim__SwimState} */
 function acr_swim__withIncMembers(st, inc, m) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    inc,
-    m,
-    acr_swim__swimstateCrdts(st),
-    acr_swim__swimstateProbe(st),
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    acr_swim__swimstateRng(st),
-    acr_swim__swimstateRelays(st),
-    acr_swim__swimstateNextTickNs(st),
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, incarnation(inc), members(m));
 }
 
-/** Copy of st with a new CRDT map. */
+/** Replace the local CRDT map after a gossip merge or update. */
 // local
 /** @param {AcrSwim__SwimState} st @param {ReadonlyMap<string, crdt.Crdtval>} cm @returns {AcrSwim__SwimState} */
 function acr_swim__withCrdts(st, cm) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    acr_swim__swimstateMembers(st),
-    cm,
-    acr_swim__swimstateProbe(st),
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    acr_swim__swimstateRng(st),
-    acr_swim__swimstateRelays(st),
-    acr_swim__swimstateNextTickNs(st),
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, crdts(cm));
 }
 
-/** Copy of st with a new probe record. */
+/** Replace the outstanding probe record. */
 // local
 /** @param {AcrSwim__SwimState} st @param {AcrSwim__SwimProbe} pr @returns {AcrSwim__SwimState} */
 function acr_swim__withProbe(st, pr) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    acr_swim__swimstateMembers(st),
-    acr_swim__swimstateCrdts(st),
-    pr,
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    acr_swim__swimstateRng(st),
-    acr_swim__swimstateRelays(st),
-    acr_swim__swimstateNextTickNs(st),
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, probe(pr));
 }
 
-/** Copy of st with a new PRNG state. */
+/** Advance the stored PRNG state. */
 // local
 /** @param {AcrSwim__SwimState} st @param {bigint} rng @returns {AcrSwim__SwimState} */
 function acr_swim__withRng(st, rng) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    acr_swim__swimstateMembers(st),
-    acr_swim__swimstateCrdts(st),
-    acr_swim__swimstateProbe(st),
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    rng,
-    acr_swim__swimstateRelays(st),
-    acr_swim__swimstateNextTickNs(st),
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, rng(rng));
 }
 
-/** Copy of st with a new relay table. */
+/** Replace the outstanding ping-req relays. */
 // local
 /** @param {AcrSwim__SwimState} st @param {readonly AcrSwim__SwimRelay[]} rs @returns {AcrSwim__SwimState} */
 function acr_swim__withRelays(st, rs) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    acr_swim__swimstateMembers(st),
-    acr_swim__swimstateCrdts(st),
-    acr_swim__swimstateProbe(st),
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    acr_swim__swimstateRng(st),
-    rs,
-    acr_swim__swimstateNextTickNs(st),
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, relays(rs));
 }
 
-/** Copy of st with new probe, sequence counter, next-probe deadline and PRNG state. */
+/** Record the probe, next sequence and deadline, and PRNG state for a new round. */
 // local
 /** @param {AcrSwim__SwimState} st @param {AcrSwim__SwimProbe} pr @param {bigint} seq @param {bigint} nextP @param {bigint} rng @returns {AcrSwim__SwimState} */
 function acr_swim__withProbeRound(st, pr, seq, nextP, rng) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    acr_swim__swimstateMembers(st),
-    acr_swim__swimstateCrdts(st),
-    pr,
-    seq,
-    nextP,
-    rng,
-    acr_swim__swimstateRelays(st),
-    acr_swim__swimstateNextTickNs(st),
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, probe(pr), nextSeq(seq), nextProbeNs(nextP), rng(rng));
 }
 
-/** Copy of st with a new round-robin probe cursor (id of the last probed member). */
+/** Advance the round-robin probe cursor to the last probed member. */
 // local
 /** @param {AcrSwim__SwimState} st @param {string} c @returns {AcrSwim__SwimState} */
 function acr_swim__withCursor(st, c) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    acr_swim__swimstateMembers(st),
-    acr_swim__swimstateCrdts(st),
-    acr_swim__swimstateProbe(st),
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    acr_swim__swimstateRng(st),
-    acr_swim__swimstateRelays(st),
-    acr_swim__swimstateNextTickNs(st),
-    c
-  );
+  return acr_swim__swimCopyState(st, probeCursor(c));
 }
 
-/** Copy of st with a new monotonic next-tick deadline. */
+/** Set the monotonic deadline for the next tick. */
 // local
 /** @param {AcrSwim__SwimState} st @param {bigint} tNs @returns {AcrSwim__SwimState} */
 function acr_swim__withNextTick(st, tNs) {
-  return acr_swim__makeSwimstate(
-    acr_swim__swimstateId(st),
-    acr_swim__swimstateMe(st),
-    acr_swim__swimstateCfg(st),
-    acr_swim__swimstateIncarnation(st),
-    acr_swim__swimstateMembers(st),
-    acr_swim__swimstateCrdts(st),
-    acr_swim__swimstateProbe(st),
-    acr_swim__swimstateNextSeq(st),
-    acr_swim__swimstateNextProbeNs(st),
-    acr_swim__swimstateRng(st),
-    acr_swim__swimstateRelays(st),
-    tNs,
-    acr_swim__swimstateProbeCursor(st)
-  );
+  return acr_swim__swimCopyState(st, nextTickNs(tNs));
 }
 
 /**

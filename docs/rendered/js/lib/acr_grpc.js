@@ -584,18 +584,32 @@ function acr_grpc__msUntil(deadline, now) {
   }
 }
 
+/** Emit a flat concatenation of octets, most significant first, for fixed-width wire fields. */
+// macro
+function acr_grpc__grpcBeBytes(value, width) {
+  const octets = ((self, i, acc) => {
+    if ((i === width)) {
+      return acc;
+    } else {
+      const v = ((i === 0n) ? value : [sym("fxshr"), value, (i * 8n)]);
+      return self(self, (i + 1n), cons([sym("bytes-byte"), [sym("fxand"), v, 255n]], acc));
+    }
+  });
+  return cons(sym("cat"), octets(octets, 0n, null));
+}
+
 /** Encode v as 4 big-endian bytes. */
 // local
 /** @param {bigint} v @returns {string} */
 function acr_grpc__u32Be(v) {
-  return (bytesByte(((v >> 24n) & 255n)) + bytesByte(((v >> 16n) & 255n)) + bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
+  return acr_grpc__grpcBeBytes(v, 4n);
 }
 
 /** Encode v as 2 big-endian bytes. */
 // local
 /** @param {bigint} v @returns {string} */
 function acr_grpc__u16Be(v) {
-  return (bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
+  return acr_grpc__grpcBeBytes(v, 2n);
 }
 
 /** Read a big-endian 16-bit integer at off. */
@@ -4485,6 +4499,12 @@ function acr_grpc__parseStatus(s) {
   }
 }
 
+/** Build a failed response for paths that have neither messages nor response metadata. */
+// macro
+function acr_grpc__grpcStreamError(code, detail) {
+  return [sym("make-grpcstreamresponse"), code, detail, null, [sym("map")], [sym("map")]];
+}
+
 /**
  * Interpret gRPC status and message framing. A valid terminal status takes precedence over HTTP
  * fallback. H2Ok does not distinguish empty END_STREAM DATA from END_STREAM on initial headers.
@@ -4546,28 +4566,16 @@ function acr_grpc__interpret(res) {
     }
   }
   if (false) {
-    return acr_grpc__makeGrpcstreamresponse(
-      ((code === 8n) ? 1n : ((code === 7n) ? 14n : 13n)),
-      ("stream reset (HTTP/2 error " + al_str(code) + ")"),
-      null,
-      new Map(),
-      new Map()
-    );
+    return acr_grpc__grpcStreamError(((code === 8n) ? 1n : ((code === 7n) ? 14n : 13n)), ("stream reset (HTTP/2 error " + al_str(code) + ")"));
   }
   if (false) {
-    return acr_grpc__makeGrpcstreamresponse(
-      14n,
-      ("connection GOAWAY (HTTP/2 error " + al_str(code) + ")"),
-      null,
-      new Map(),
-      new Map()
-    );
+    return acr_grpc__grpcStreamError(14n, ("connection GOAWAY (HTTP/2 error " + al_str(code) + ")"));
   }
   if (false) {
     if (al_equal(detail, "request timeout")) {
-      return acr_grpc__makeGrpcstreamresponse(4n, "deadline exceeded", null, new Map(), new Map());
+      return acr_grpc__grpcStreamError(4n, "deadline exceeded");
     } else {
-      return acr_grpc__makeGrpcstreamresponse(14n, detail, null, new Map(), new Map());
+      return acr_grpc__grpcStreamError(14n, detail);
     }
   }
   return null;
@@ -4771,7 +4779,7 @@ function acr_grpc__callAwait(proxy, until) {
 /** @param {AcrGrpc__GrpcClient} c @param {string} path @param {string} body @param {ReadonlyMap<string, string>} md @param {bigint} timeoutMs @caps (!io !actors) @returns {AcrGrpc__GrpcStreamResponse} */
 function acr_grpc__grpcCallRaw(c, path, body, md, timeoutMs) {
   if ((!al_truthy(acr_grpc__grpcPathOk(path)))) {
-    return acr_grpc__makeGrpcstreamresponse(3n, "invalid grpc request path", null, new Map(), new Map());
+    return acr_grpc__grpcStreamError(3n, "invalid grpc request path");
   } else {
     const wait = ((timeoutMs > 0n) ? acr_grpc__imin(timeoutMs, 86400000n) : 3600000n);
     const until = al_wrap((net.acrMonotonicNs() + al_wrap((wait * 1000000n))));
@@ -4796,7 +4804,7 @@ function acr_grpc__grpcCallRaw(c, path, body, md, timeoutMs) {
 function acr_grpc__grpcCallStream(c, service, method, req, md, timeoutMs) {
   const __xar_m = pb.grpcEncodeFrame(null, req);
   if (false) {
-    return acr_grpc__makeGrpcstreamresponse(8n, e, null, new Map(), new Map());
+    return acr_grpc__grpcStreamError(8n, e);
   }
   if (false) {
     return acr_grpc__grpcCallRaw(c, ("/" + service + "/" + method), wire, md, timeoutMs);

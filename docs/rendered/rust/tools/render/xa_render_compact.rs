@@ -1,10 +1,23 @@
-// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once).
+// macro
+pub fn xar_cs_m_sym_in(x: Val, syms: Val) -> Val {
+    let go = (|self_, v, xs, acc| {
+        if xs.is_none() {
+            reverse(acc)
+        } else {
+            self_(self_, v, tail(xs), cons(vec![sym("eq"), v, vec![sym("quote"), head(xs)]], acc))
+        }
+    });
+    vec![sym("let"), vec![vec![sym("x#"), x]], vec![sym("or"), unquote_splicing(go(go, sym("x#"), syms, None))]]
+}
 
 /// Only aliases whose behaviour is identical for EVERY input (including ill-typed ones and
 /// error messages) may be canonicalized: verified against the compiler.  The polymorphic
@@ -13,21 +26,16 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 /// ones raise on wrong types or differ on valid input (f64->str 5 = "5.0"), the polymorphic
 /// ones silently accept, so rewriting one into the other would change behaviour.
 pub fn xar_compact_rename_builtin(hn: Val) -> Val {
-    if (hn == "string-append") {
-        sym("cat")
-    } else if (hn == "substring") {
-        sym("sub")
-    } else if (hn == "map-get") {
-        sym("get")
-    } else if (hn == "map-get-or") {
-        sym("get-or")
-    } else if (hn == "map-has") {
-        sym("has")
-    } else if (hn == "map-del") {
-        sym("del")
-    } else {
-        None
-    }
+    xar_pjtr_m_str_case(
+        hn,
+        "string-append"(sym("cat")),
+        "substring"(sym("sub")),
+        "map-get"(sym("get")),
+        "map-get-or"(sym("get-or")),
+        "map-has"(sym("has")),
+        "map-del"(sym("del")),
+        else_(None)
+    )
 }
 
 /// Record a non-wildcard bound symbol in the compact rewriter's lexical shadow set.
@@ -81,12 +89,6 @@ pub fn xar_compact_params_list_ctx(ps: Val, bound: Val, stbl: Val, mod_ctx: Val,
     } else {
         reverse(xar_rev_append(acc, ps))
     }
-}
-
-/// Convenience wrapper compacting parameter refinement predicates without symbol-table or module
-/// context.
-pub fn xar_compact_params_list(ps: Val, bound: Val, acc: Val) -> Val {
-    xar_compact_params_list_ctx(ps, bound, None, None, acc)
 }
 
 /// Add all destructured binder variables of an `mv-let`/`bind` form to the compact rewriter's shadow
@@ -145,11 +147,6 @@ pub fn xar_compact_expr_list_ctx(xs: Val, bound: Val, stbl: Val, mod_ctx: Val, a
     } else {
         xar_compact_expr_list_ctx(tail(xs), bound, stbl, mod_ctx, cons(xar_compact_expr_ctx(head(xs), bound, stbl, mod_ctx), acc))
     }
-}
-
-/// Convenience wrapper compacting a list of expressions without symbol-table or module context.
-pub fn xar_compact_expr_list(xs: Val, bound: Val, acc: Val) -> Val {
-    xar_compact_expr_list_ctx(xs, bound, None, None, acc)
 }
 
 /// Compact parallel `let`/`par-let` binding RHS expressions under the outer shadow set while
@@ -318,11 +315,6 @@ pub fn xar_compact_ret_rest_ctx(rest: Val, bound: Val, stbl: Val, mod_ctx: Val) 
     xar_compact_ret_rest_tp(rest, bound, stbl, None, mod_ctx)
 }
 
-/// Convenience wrapper compacting a function/lambda tail without symbol-table or module context.
-pub fn xar_compact_ret_rest(rest: Val, bound: Val) -> Val {
-    xar_compact_ret_rest_ctx(rest, bound, None, None)
-}
-
 /// Quasiquote depth-aware walker for AST compact rewriting (Sol-5):
 /// never rewrites heads or keywords inside quasiquoted data; only rewrites active unquoted code at depth 1.
 pub fn xar_compact_qq_ctx(expr: Val, depth: Val, bound: Val, stbl: Val, mod_ctx: Val) -> Val {
@@ -431,12 +423,6 @@ pub fn xar_compact_expr_ctx(expr: Val, bound: Val, stbl: Val, mod_ctx: Val) -> V
     }
 }
 
-/// Convenience wrapper running AST-level compact canonicalization with no symbol-table or module
-/// context.
-pub fn xar_compact_expr(expr: Val, bound: Val) -> Val {
-    xar_compact_expr_ctx(expr, bound, None, None)
-}
-
 /// Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
 /// with top-level shadow bindings seeded in `top-bound`.
 pub fn xar_compact_top_form_ctx_b(f: Val, top_bound: Val, stbl: Val, mod_ctx: Val) -> Val {
@@ -517,11 +503,6 @@ pub fn xar_compact_top_form_ctx(f: Val, stbl: Val, mod_ctx: Val) -> Val {
     xar_compact_top_form_ctx_b(f, HashMap::new(), stbl, mod_ctx)
 }
 
-/// Convenience wrapper canonicalizing a single top-level form without symbol-table or module context.
-pub fn xar_compact_top_form(f: Val) -> Val {
-    xar_compact_top_form_ctx(f, None, None)
-}
-
 /// Inner loop for `xar-compact-forms-ctx` carrying top-level shadow bindings across forms.
 pub fn xar_compact_forms_ctx_loop(forms: Val, top_bound: Val, stbl: Val, mod_ctx: Val, acc: Val) -> Val {
     if forms.is_none() {
@@ -541,11 +522,6 @@ pub fn xar_compact_forms_ctx_loop(forms: Val, top_bound: Val, stbl: Val, mod_ctx
 /// top-level user definitions (`def`/`defmacro`/`data`/`struct`) for shadow-safe renaming.
 pub fn xar_compact_forms_ctx(forms: Val, stbl: Val, mod_ctx: Val, acc: Val) -> Val {
     xar_compact_forms_ctx_loop(forms, xar_cs_collect_topfns(forms), stbl, mod_ctx, acc)
-}
-
-/// Convenience wrapper canonicalizing a form list without symbol-table or module context.
-pub fn xar_compact_forms(forms: Val, acc: Val) -> Val {
-    xar_compact_forms_ctx(forms, None, None, acc)
 }
 
 /// Tail-recursive flat formatter (handles strings with escapes, 'quote, #(vec), dotted pairs)
@@ -1331,12 +1307,7 @@ pub fn xar_cs_close_frame(stk: Val) -> Val {
             if (al_eq(pk, sym("expr")) &&
                 (al_at(par, 1) >= 1) &&
                 (al_at(par, 5)).is_none() &&
-                (!(al_eq(fk, sym("params")) ||
-                    al_eq(fk, sym("param-pair")) ||
-                    al_eq(fk, sym("bnd")) ||
-                    al_eq(fk, sym("bnds")) ||
-                    al_eq(fk, sym("bnds-star")) ||
-                    al_eq(fk, sym("pat"))))) {
+                (!(al_truthy(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat))))) {
                 rem
             } else {
                 let fextra = al_at(fr, 4);
@@ -1346,20 +1317,10 @@ pub fn xar_cs_close_frame(stk: Val) -> Val {
                 let pextra = al_at(par, 4);
                 let pctx = (if al_eq(al_at(par, 5), sym("ret-ty")) { None } else { al_at(par, 5) });
                 let pqq = al_at(par, 6);
-                let npar = (if al_eq(fk, sym("params")) { if al_eq(pk, sym("bind")) {
-                    vec![pk, pidx, pq, pbound, fextra, pctx, pqq]
-                } else {
-                    vec![pk, pidx, pq, fextra, pextra, pctx, pqq]
-                } } else { (if al_eq(fk, sym("param-pair")) { if (al_eq(pk, sym("params")) || al_eq(pk, sym("bnd"))) {
-                    vec![pk, pidx, pq, pbound, fextra, pctx, pqq]
-                } else {
-                    vec![pk, pidx, pq, pbound, pextra, pctx, pqq]
-                } } else { (if al_eq(fk, sym("bnd")) { (if al_eq(pk, sym("bnds")) { vec![pk, pidx, pq, pbound, fextra, pctx, pqq] } else { (if al_eq(pk, sym("bnds-star")) { vec![pk, pidx, pq, fextra, fextra, pctx, pqq] } else { vec![pk, pidx, pq, pbound, pextra, pctx, pqq] }) }) } else { (if (al_eq(fk, sym("bnds")) || al_eq(fk, sym("bnds-star"))) { if (al_eq(pk, sym("let")) || al_eq(pk, sym("par-let")) || al_eq(pk, sym("let*"))) {
-                    vec![pk, pidx, pq, fextra, pextra, pctx, pqq]
-                } else {
-                    vec![pk, pidx, pq, pbound, pextra, pctx, pqq]
-                } } else { (if al_eq(fk, sym("pat")) { (if al_eq(pk, sym("match-cl")) { vec![pk, pidx, pq, fextra, pextra, pctx, pqq] } else { (if al_eq(pk, sym("pat")) { vec![pk, pidx, pq, pbound, fextra, pctx, pqq] } else { vec![pk, pidx, pq, pbound, pextra, pctx, pqq] }) }) } else { vec![pk, pidx, pq, pbound, pextra, pctx, pqq] }) }) }) }) });
-                cons(npar, tail(rem))
+                let nb = (if (al_eq(fk, sym("params")) && (!(al_eq(pk, sym("bind"))))) { fextra } else { (if (al_eq(fk, sym("bnd")) && al_eq(pk, sym("bnds-star"))) { fextra } else { (if (al_truthy(xar_cs_m_sym_in(fk, bnds, bnds_star)) &&
+                    al_truthy(xar_cs_m_sym_in(pk, let_, par_let, let_star_))) { fextra } else { (if (al_eq(fk, sym("pat")) && al_eq(pk, sym("match-cl"))) { fextra } else { pbound }) }) }) });
+                let ne = (if (al_eq(fk, sym("params")) && al_eq(pk, sym("bind"))) { fextra } else { (if (al_eq(fk, sym("param-pair")) && al_truthy(xar_cs_m_sym_in(pk, params, bnd))) { fextra } else { (if (al_eq(fk, sym("bnd")) && al_truthy(xar_cs_m_sym_in(pk, bnds, bnds_star))) { fextra } else { (if (al_eq(fk, sym("pat")) && al_eq(pk, sym("pat"))) { fextra } else { pextra }) }) }) });
+                cons(vec![pk, pidx, pq, nb, ne, pctx, pqq], tail(rem))
             }
         }
     }
@@ -1505,58 +1466,10 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
             } else if (al_eq(fk, sym("expr")) && (fidx == 0)) {
                 let hn = xar_cs_decode_sym(src, i, end);
                 let is_bar = xar_cs_bar_tok_p(src, i, end);
-                if ((hn == "quote") || (hn == "export") || (hn == "import")) {
+                if al_truthy(xar_pjtr_m_str_in(hn, "quote", "export", "import")) {
                     (cons(vec![fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
                 } else if (hn == "quasiquote") {
                     (cons(vec![sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)
-                } else if al_truthy(xar_str_eq2(hn, "defun", "def")) {
-                    let nfr = vec![sym("defun"), 1, 0, fbound, fextra, None, 0];
-                    if ((!al_truthy(is_bar)) && (hn == "defun")) {
-                        (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def", out))
-                    } else {
-                        (cons(nfr, rem), span_start, out)
-                    }
-                } else if al_truthy(xar_str_eq2(hn, "defun-local", "def-")) {
-                    let nfr = vec![sym("defun"), 1, 0, fbound, fextra, None, 0];
-                    if ((!al_truthy(is_bar)) && (hn == "defun-local")) {
-                        (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def-", out))
-                    } else {
-                        (cons(nfr, rem), span_start, out)
-                    }
-                } else if (hn == "defmacro") {
-                    (cons(vec![sym("defun"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if (hn == "lambda") {
-                    (cons(vec![sym("lambda"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if (hn == "let") {
-                    (cons(vec![sym("let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if (hn == "par-let") {
-                    (cons(vec![sym("par-let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if (hn == "let*") {
-                    (cons(vec![sym("let*"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if al_truthy(xar_str_eq2(hn, "mv-let", "bind")) {
-                    let nfr = vec![sym("bind"), 1, 0, fbound, fbound, None, 0];
-                    if ((!al_truthy(is_bar)) && (hn == "mv-let")) {
-                        (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "bind", out))
-                    } else {
-                        (cons(nfr, rem), span_start, out)
-                    }
-                } else if (hn == "case") {
-                    (cons(vec![sym("case"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if (hn == "match") {
-                    (cons(vec![sym("match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if (hn == "recv-match") {
-                    (cons(vec![sym("recv-match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                } else if al_truthy(xar_str_eq2(hn, "defstruct", "struct")) {
-                    let nfr = vec![sym("struct"), 1, 1, fbound, fextra, None, 0];
-                    if ((!al_truthy(is_bar)) && (hn == "defstruct")) {
-                        (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "struct", out))
-                    } else {
-                        (cons(nfr, rem), span_start, out)
-                    }
-                } else if (hn == "data") {
-                    (cons(vec![sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
-                } else if (hn == "type") {
-                    (cons(vec![sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
                 } else if (hn == "make-map") {
                     let nfr = vec![sym("expr"), 1, 0, fbound, fextra, None, 0];
                     if ((!al_truthy(is_bar)) &&
@@ -1571,6 +1484,57 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
                         (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "map", out))
                     } else {
                         (cons(nfr, rem), span_start, out)
+                    }
+                } else if al_truthy(xar_pjtr_m_str_in(
+                    hn,
+                    "defun",
+                    "def",
+                    "defun-local",
+                    "def-",
+                    "defmacro",
+                    "lambda",
+                    "let",
+                    "par-let",
+                    "let*",
+                    "mv-let",
+                    "bind",
+                    "case",
+                    "match",
+                    "recv-match",
+                    "defstruct",
+                    "struct",
+                    "data",
+                    "type"
+                )) {
+                    let nfr = xar_pjtr_m_str_case(
+                        hn,
+                        ("defun"("def", "defun-local", "def-", "defmacro"))(vec![sym("defun"), 1, 0, fbound, fextra, None, 0]),
+                        "lambda"(vec![sym("lambda"), 1, 0, fbound, fextra, None, 0]),
+                        "let"(vec![sym("let"), 1, 0, fbound, fextra, None, 0]),
+                        "par-let"(vec![sym("par-let"), 1, 0, fbound, fextra, None, 0]),
+                        "let*"(vec![sym("let*"), 1, 0, fbound, fextra, None, 0]),
+                        "mv-let"("bind")(vec![sym("bind"), 1, 0, fbound, fbound, None, 0]),
+                        "case"(vec![sym("case"), 1, 0, fbound, fextra, None, 0]),
+                        "match"(vec![sym("match"), 1, 0, fbound, fextra, None, 0]),
+                        "recv-match"(vec![sym("recv-match"), 1, 0, fbound, fextra, None, 0]),
+                        else_(vec![sym("struct"), 1, 1, fbound, fextra, None, 0])
+                    );
+                    let rep = if al_truthy(is_bar) {
+                        None
+                    } else {
+                        xar_pjtr_m_str_case(
+                            hn,
+                            "defun"("def"),
+                            "defun-local"("def-"),
+                            "mv-let"("bind"),
+                            "defstruct"("struct"),
+                            else_(None)
+                        )
+                    };
+                    if rep.is_none() {
+                        (cons(nfr, rem), span_start, out)
+                    } else {
+                        (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, rep, out))
                     }
                 } else {
                     let nfr = vec![sym("expr"), 1, 0, fbound, fextra, None, 0];
@@ -1645,12 +1609,6 @@ pub fn xar_cs_loop_ann(src: Val, idx: Val, n: Val, topfns: Val, stk: Val, pendin
             xar_cs_loop_ann(src, end, n, topfns, nstk, None, nspan, nout, annotate, rem0)
         }
     }
-}
-
-/// Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
-/// canonicalizing exact aliases (without annotations).
-pub fn xar_cs_loop(src: Val, idx: Val, n: Val, topfns: Val, stk: Val, pending: Val, span_start: Val, out: Val) -> Val {
-    xar_cs_loop_ann(src, idx, n, topfns, stk, pending, span_start, out, None, None)
 }
 
 /// Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias

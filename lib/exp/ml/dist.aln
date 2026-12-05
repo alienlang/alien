@@ -251,6 +251,19 @@
   ;; Collective communication primitives
   ;; ---------------------------------------------------------------------------
 
+  ;; Emit the RPC and handle cleanup after materialization into rh.
+  ;; The RPC uses local in-h; only a successful result computes the output shape.
+  (defmacro collective-result (rpc out-shape cleanup)
+    `(if (eq (car rh) 'err)
+       rh
+       (let* ((in-h (car (cdr rh)))
+              (owned (cdr (cdr rh)))
+              (r ,rpc)
+              (,cleanup (free-if-owned! sess in-h owned)))
+         (if (eq (car r) 'err)
+           r
+           (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt ,out-shape) (fx+ seq 1)))))))
+
   ;; All-reduces tensor across pg with op ('sum, 'mean, or 'max), preserving shape and dtype.
   (def dist-all-reduce! ((pg DistGroup) (seq i64) (t ten/Tensor) (op any)) -> (pair sym any) (!io !fs !net !try)
     (let* ((sess (distgroup-sess pg))
@@ -258,15 +271,7 @@
            (dt (ten/tensor-dtype t))
            (shape (ten/tensor-shape t))
            (rh (ensure-rt-handle! sess t)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((in-h (car (cdr rh)))
-               (owned (cdr (cdr rh)))
-               (r (rt/rt-dist-allreduce sess pg-id seq (op-to-str op) in-h))
-               (_d3 (free-if-owned! sess in-h owned)))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt shape) (fx+ seq 1))))))))
+      (collective-result (rt/rt-dist-allreduce sess pg-id seq (op-to-str op) in-h) shape _d3)))
 
   ;; All-gathers tensor across pg and wraps the output handle with target-shape.
   (def- dist-all-gather-shaped! ((pg DistGroup) (seq i64) (t ten/Tensor)
@@ -275,15 +280,7 @@
            (pg-id (distgroup-pg-id pg))
            (dt (ten/tensor-dtype t))
            (rh (ensure-rt-handle! sess t)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((in-h (car (cdr rh)))
-               (owned (cdr (cdr rh)))
-               (r (rt/rt-dist-allgather sess pg-id seq in-h))
-               (_d4 (free-if-owned! sess in-h owned)))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt target-shape) (fx+ seq 1))))))))
+      (collective-result (rt/rt-dist-allgather sess pg-id seq in-h) target-shape _d4)))
 
   ;; All-gathers tensor across pg along axis 0, returning (ok . (out-tensor . next-seq)).
   (def dist-all-gather! ((pg DistGroup) (seq i64) (t ten/Tensor) (axis i64)) -> (pair sym any) (!io !fs !net !try)
@@ -316,15 +313,8 @@
            (bounds (dist-chunk-bounds (ten/tensor-numel t) (distgroup-rank pg) (distgroup-world-size pg)))
            (shard-len (fx- (cdr bounds) (car bounds)))
            (rh (ensure-rt-handle! sess t)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((in-h (car (cdr rh)))
-               (owned (cdr (cdr rh)))
-               (r (rt/rt-dist-reducescatter sess pg-id seq (op-to-str op) in-h))
-               (_d5 (free-if-owned! sess in-h owned)))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt (list shard-len)) (fx+ seq 1))))))))
+      (collective-result (rt/rt-dist-reducescatter sess pg-id seq (op-to-str op) in-h)
+                         (list shard-len) _d5)))
 
   ;; Broadcasts tensor from src-rank to all ranks in pg, preserving shape and dtype.
   (def dist-broadcast! ((pg DistGroup) (seq i64) (t ten/Tensor) (src-rank i64)) -> (pair sym any) (!io !fs !net !try)
@@ -333,15 +323,7 @@
            (dt (ten/tensor-dtype t))
            (shape (ten/tensor-shape t))
            (rh (ensure-rt-handle! sess t)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((in-h (car (cdr rh)))
-               (owned (cdr (cdr rh)))
-               (r (rt/rt-dist-broadcast sess pg-id seq src-rank in-h))
-               (_d6 (free-if-owned! sess in-h owned)))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt shape) (fx+ seq 1))))))))
+      (collective-result (rt/rt-dist-broadcast sess pg-id seq src-rank in-h) shape _d6)))
 
   ;; Equal-split AllToAll collective across all ranks in pg, preserving shape and dtype.
   (def dist-all-to-all! ((pg DistGroup) (seq i64) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
@@ -350,15 +332,7 @@
            (dt (ten/tensor-dtype t))
            (shape (ten/tensor-shape t))
            (rh (ensure-rt-handle! sess t)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((in-h (car (cdr rh)))
-               (owned (cdr (cdr rh)))
-               (r (rt/rt-dist-all-to-all sess pg-id seq in-h))
-               (_d7 (free-if-owned! sess in-h owned)))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt shape) (fx+ seq 1))))))))
+      (collective-result (rt/rt-dist-all-to-all sess pg-id seq in-h) shape _d7)))
 
   ;; Recognizes exact non-negative integers in [0, limit] before any fixnum operation runs.
   (def- bounded-nat-p ((x any) (limit i64)) -> bool
@@ -400,15 +374,8 @@
          (cons 'err "dist-all-to-all-v!: invalid out-shape or recv-splits"))
         (t
          (let ((rh (ensure-rt-handle! sess t)))
-           (if (eq (car rh) 'err)
-             rh
-             (let* ((in-h (car (cdr rh)))
-                    (owned (cdr (cdr rh)))
-                    (r (rt/rt-dist-all-to-all-v sess pg-id seq in-h send-splits recv-splits))
-                    (_d8 (free-if-owned! sess in-h owned)))
-               (if (eq (car r) 'err)
-                 r
-                 (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt out-shape) (fx+ seq 1)))))))))))
+           (collective-result (rt/rt-dist-all-to-all-v sess pg-id seq in-h send-splits recv-splits)
+                              out-shape _d8))))))
 
   ;; Helper: repeats val n times into a list of i64.
   (def- repeat-i64-loop ((val i64) (n i64) (acc (list i64))) -> (list i64)

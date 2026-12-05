@@ -152,68 +152,60 @@
   (def- idle-probe () -> SwimProbe
     (make-swimprobe 'idle 0 "" nil 0))
 
-  ;; Copy of st with a new membership map.
+  ;; Emit one SwimState construction, copying all fields not explicitly replaced by an update.
+  (defmacro swim-copy-state (st &rest updates)
+    (let* ((field-value (lambda (self field xs)
+                          (cond
+                            ((null xs) (cdr field))
+                            ((eq (car field) (car (car xs))) (car (cdr (car xs))))
+                            (t (self self field (cdr xs))))))
+           (fields (lambda (self xs acc)
+                     (if (null xs) (reverse acc)
+                       (self self (cdr xs) (cons (field-value field-value (car xs) updates) acc))))))
+      `(make-swimstate
+         ,@(fields fields
+             `((id . (swimstate-id ,st)) (me . (swimstate-me ,st)) (cfg . (swimstate-cfg ,st))
+               (incarnation . (swimstate-incarnation ,st)) (members . (swimstate-members ,st))
+               (crdts . (swimstate-crdts ,st)) (probe . (swimstate-probe ,st))
+               (next-seq . (swimstate-next-seq ,st)) (next-probe-ns . (swimstate-next-probe-ns ,st))
+               (rng . (swimstate-rng ,st)) (relays . (swimstate-relays ,st))
+               (next-tick-ns . (swimstate-next-tick-ns ,st)) (probe-cursor . (swimstate-probe-cursor ,st))) nil))))
+
+  ;; Replace the membership map without changing other state.
   (def- with-members ((st SwimState) (m (map str SwimMember))) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st) m
-      (swimstate-crdts st) (swimstate-probe st) (swimstate-next-seq st) (swimstate-next-probe-ns st)
-      (swimstate-rng st) (swimstate-relays st) (swimstate-next-tick-ns st) (swimstate-probe-cursor st)))
+    (swim-copy-state st (members m)))
 
-  ;; Copy of st with a new incarnation and membership map (self-refutation).
+  ;; Commit the new incarnation and membership map together during self-refutation.
   (def- with-inc-members ((st SwimState) (inc i64) (m (map str SwimMember))) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) inc m
-      (swimstate-crdts st) (swimstate-probe st) (swimstate-next-seq st) (swimstate-next-probe-ns st)
-      (swimstate-rng st) (swimstate-relays st) (swimstate-next-tick-ns st) (swimstate-probe-cursor st)))
+    (swim-copy-state st (incarnation inc) (members m)))
 
-  ;; Copy of st with a new CRDT map.
+  ;; Replace the local CRDT map after a gossip merge or update.
   (def- with-crdts ((st SwimState) (cm (map str crdt/CrdtVal))) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st)
-      (swimstate-members st) cm (swimstate-probe st) (swimstate-next-seq st)
-      (swimstate-next-probe-ns st) (swimstate-rng st) (swimstate-relays st) (swimstate-next-tick-ns st) (swimstate-probe-cursor st)))
+    (swim-copy-state st (crdts cm)))
 
-  ;; Copy of st with a new probe record.
+  ;; Replace the outstanding probe record.
   (def- with-probe ((st SwimState) (pr SwimProbe)) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st)
-      (swimstate-members st) (swimstate-crdts st) pr (swimstate-next-seq st)
-      (swimstate-next-probe-ns st) (swimstate-rng st) (swimstate-relays st) (swimstate-next-tick-ns st) (swimstate-probe-cursor st)))
+    (swim-copy-state st (probe pr)))
 
-  ;; Copy of st with a new PRNG state.
+  ;; Advance the stored PRNG state.
   (def- with-rng ((st SwimState) (rng i64)) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st)
-      (swimstate-members st) (swimstate-crdts st) (swimstate-probe st) (swimstate-next-seq st)
-      (swimstate-next-probe-ns st) rng (swimstate-relays st) (swimstate-next-tick-ns st) (swimstate-probe-cursor st)))
+    (swim-copy-state st (rng rng)))
 
-  ;; Copy of st with a new relay table.
+  ;; Replace the outstanding ping-req relays.
   (def- with-relays ((st SwimState) (rs (list SwimRelay))) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st)
-      (swimstate-members st) (swimstate-crdts st) (swimstate-probe st) (swimstate-next-seq st)
-      (swimstate-next-probe-ns st) (swimstate-rng st) rs (swimstate-next-tick-ns st) (swimstate-probe-cursor st)))
+    (swim-copy-state st (relays rs)))
 
-  ;; Copy of st with new probe, sequence counter, next-probe deadline and PRNG state.
+  ;; Record the probe, next sequence and deadline, and PRNG state for a new round.
   (def- with-probe-round ((st SwimState) (pr SwimProbe) (seq i64) (next-p i64) (rng i64)) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st)
-      (swimstate-members st) (swimstate-crdts st) pr seq next-p rng
-      (swimstate-relays st) (swimstate-next-tick-ns st) (swimstate-probe-cursor st)))
+    (swim-copy-state st (probe pr) (next-seq seq) (next-probe-ns next-p) (rng rng)))
 
-  ;; Copy of st with a new round-robin probe cursor (id of the last probed member).
+  ;; Advance the round-robin probe cursor to the last probed member.
   (def- with-cursor ((st SwimState) (c str)) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st)
-      (swimstate-members st) (swimstate-crdts st) (swimstate-probe st) (swimstate-next-seq st)
-      (swimstate-next-probe-ns st) (swimstate-rng st) (swimstate-relays st) (swimstate-next-tick-ns st) c))
+    (swim-copy-state st (probe-cursor c)))
 
-  ;; Copy of st with a new monotonic next-tick deadline.
+  ;; Set the monotonic deadline for the next tick.
   (def- with-next-tick ((st SwimState) (t-ns i64)) -> SwimState
-    (make-swimstate
-      (swimstate-id st) (swimstate-me st) (swimstate-cfg st) (swimstate-incarnation st)
-      (swimstate-members st) (swimstate-crdts st) (swimstate-probe st) (swimstate-next-seq st)
-      (swimstate-next-probe-ns st) (swimstate-rng st) (swimstate-relays st) t-ns (swimstate-probe-cursor st)))
+    (swim-copy-state st (next-tick-ns t-ns)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Pure Helpers: PRNG, Status Precedence, Membership & CRDT Wire Maps

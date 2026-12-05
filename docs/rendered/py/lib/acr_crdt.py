@@ -2,6 +2,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -1020,40 +1026,32 @@ def acr_crdt__crdt_tag_rank(v: AcrCrdt__CrdtVal) -> int:
 def acr_crdt__crdt_same_variant(a: AcrCrdt__CrdtVal, b: AcrCrdt__CrdtVal) -> bool:
     return al_bool(al_num_eq(acr_crdt__crdt_tag_rank(a), acr_crdt__crdt_tag_rank(b)))
 
+# Generate a typed join arm per variant; an unexpected second tag keeps the original state.
+# macro
+def acr_crdt__crdt_join_variants(a, b, *variants):
+    arms = (lambda self, xs: (
+        None
+        if (xs is None)
+        else (
+            lambda row:
+                (
+                    lambda tag:
+                        (
+                            lambda join:
+                                cons(
+                                    [[tag, sym("left")], [sym("match"), b, [[tag, sym("right")], [tag, [join, sym("left"), sym("right")]]], [sym("_"), a]]],
+                                    self(self, tail(xs))
+                                )
+                        )(head(tail(row)))
+                )(head(row))
+        )(head(xs))
+    ))
+    return [sym("match"), a, *(arms(arms, variants))]
+
 # Merge two states of the same variant with that variant's semilattice join.
 # local
 def acr_crdt__crdt_merge_same(a: AcrCrdt__CrdtVal, b: AcrCrdt__CrdtVal) -> AcrCrdt__CrdtVal:
-    match a:
-        case AcrCrdt__CrdtGCounter(ga):
-            match b:
-                case AcrCrdt__CrdtGCounter(gb):
-                    return AcrCrdt__CrdtGCounter(acr_crdt__gcounter_merge(ga, gb))
-                case _:
-                    return a
-        case AcrCrdt__CrdtPNCounter(pa):
-            match b:
-                case AcrCrdt__CrdtPNCounter(pb):
-                    return AcrCrdt__CrdtPNCounter(acr_crdt__pncounter_merge(pa, pb))
-                case _:
-                    return a
-        case AcrCrdt__CrdtLWW(la):
-            match b:
-                case AcrCrdt__CrdtLWW(lb):
-                    return AcrCrdt__CrdtLWW(acr_crdt__lww_merge(la, lb))
-                case _:
-                    return a
-        case AcrCrdt__CrdtORSet(oa):
-            match b:
-                case AcrCrdt__CrdtORSet(ob):
-                    return AcrCrdt__CrdtORSet(acr_crdt__orset_merge(oa, ob))
-                case _:
-                    return a
-        case AcrCrdt__CrdtMVReg(ma):
-            match b:
-                case AcrCrdt__CrdtMVReg(mb):
-                    return AcrCrdt__CrdtMVReg(acr_crdt__mvreg_merge(ma, mb))
-                case _:
-                    return a
+    return acr_crdt__crdt_join_variants(a, b, AcrCrdt__CrdtGCounter(acr_crdt__gcounter_merge), AcrCrdt__CrdtPNCounter(acr_crdt__pncounter_merge), AcrCrdt__CrdtLWW(acr_crdt__lww_merge), AcrCrdt__CrdtORSet(acr_crdt__orset_merge), AcrCrdt__CrdtMVReg(acr_crdt__mvreg_merge))
 
 # Join two tagged CrdtVal states as an ordinal sum: same variants merge, otherwise the higher
 # crdt-tag-rank variant wins, so merge(a, b) == merge(b, a) and every gossip key converges.
