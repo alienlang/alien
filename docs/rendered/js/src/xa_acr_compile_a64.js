@@ -177,6 +177,8 @@ function xaAcrA64StripSvcApple(ir, acc) {
       ],
       acc
     ));
+  } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_sys_mremap"])) {
+    return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), cons([sym("ret")], cons([sym("movn"), 0n, 21n, 0n], cons([sym("lbl"), "rt_acr_sys_mremap"], acc))));
   } else if ((al_equal(head(ir), [sym("movz"), 8n, 94n, 0n]) &&
     pairp(tail(ir)) &&
     al_equal(head(tail(ir)), [sym("svc"), 0n]))) {

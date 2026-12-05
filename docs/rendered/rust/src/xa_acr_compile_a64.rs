@@ -142,6 +142,11 @@ fn xa_acr_a64_strip_svc_apple(ir: Val, acc: Val) -> Val {
             ],
             acc
         ))
+    } else if (head(ir) == vec![sym("lbl"), "rt_acr_sys_mremap"]) {
+        xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), cons(
+            vec![sym("ret")],
+            cons(vec![sym("movn"), 0, 21, 0], cons(vec![sym("lbl"), "rt_acr_sys_mremap"], acc))
+        ))
     } else if ((head(ir) == vec![sym("movz"), 8, 94, 0]) &&
         pairp(tail(ir)) &&
         (head(tail(ir)) == vec![sym("svc"), 0])) {
