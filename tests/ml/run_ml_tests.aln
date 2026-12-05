@@ -698,7 +698,8 @@
        "      \"M9_INFER_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m9 infer pure probe failed\"))))\n"))
 
-;; Run the M9 suite: --caps none purity probes, M9 inference tests, RLVR demo, DLRM, and all M9 suites.
+;; Run the M9 suite: --caps none purity probes, M9 inference tests, RLVR demo, DLRM, all M9 suites,
+;; the CUDA Graph / built-in PTX / exec_rt audit, and the R12 GPU-verifier/graph regressions.
 (def run-m9 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m9_pure_probe.aln"))
          (wr (sh/write-atomic probe-path (m9-pure-probe-src) 384))
@@ -745,6 +746,15 @@
         nil "M9B_RECSYS_PROD_OK" (ml-modes))
       (run-modes repo-dir alien "m9b_bug_swarm_r5_test" "tests/ml/m9b_bug_swarm_r5_test.aln"
         nil "M9B_BUG_SWARM_R5_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_cgraph_ptx_audit_test" "tests/ml/m9_cgraph_ptx_audit_test.aln"
+        nil "M9_CGRAPH_PTX_AUDIT_OK" (ml-modes))
+      (run-modes repo-dir alien "m9_gpuverify_r12_test" "tests/ml/m9_gpuverify_r12_test.aln"
+        nil "ALL M9 GPU VERIFIER R12 TESTS PASSED" (ml-modes))
+      (run-marker-check repo-dir
+        "m9_cudagraph_r12_test"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m9_cudagraph_r12_test.aln" "--run" "xa-cli-main")
+        nil
+        "M9_CUDAGRAPH_R12_PASSED")
       (run-marker-check repo-dir
         "m9 example (examples/ml/train_dlrm.aln)"
         (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln" "--run" "main")
