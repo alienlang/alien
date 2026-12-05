@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 895 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11449,31 +11449,35 @@ func xaAirLRegDstsVt(dsts any, op any, facts any, blkId any, idx any, valtbl any
 	}
 }
 
-// Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
-// 1-dst cases directly without tuple allocation.
+// Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
 func xaAirLRegInstsVt(insts any, i any, n any, blkId any, valtbl any, valordRev any, vid any) any {
 	if (i >= n) {
 		return []any{valtbl, valordRev, vid}
 	} else {
-		ins := alVecRef(insts, i)
-		dsts := xaAirInstDsts(ins)
+		fields := alTail(alVecRef(insts, i))
+		dsts := alHead(fields)
 		if (dsts == nil) {
 			return xaAirLRegInstsVt(insts, alWrap((i + 1)), n, blkId, valtbl, valordRev, vid)
-		} else if (alTail(dsts) == nil) {
-			d := alHead(dsts)
-			dname := alHead(d)
-			return xaAirLRegInstsVt(
-				insts,
-				alWrap((i + 1)),
-				n,
-				blkId,
-				alPut(valtbl, dname, []any{vid, alHead(alTail(d)), xaAirInstFacts(ins), blkId, i, xaAirInstOp(ins)}),
-				alCons(dname, valordRev),
-				alWrap((vid + 1)),
-			)
 		} else {
-			st := xaAirLRegDstsVt(dsts, xaAirInstOp(ins), xaAirInstFacts(ins), blkId, i, valtbl, valordRev, vid)
-			return xaAirLRegInstsVt(insts, alWrap((i + 1)), n, blkId, nth(0, st), nth(1, st), nth(2, st))
+			tail := alTail(fields)
+			op := alHead(tail)
+			facts := alHead(alTail(alTail(tail)))
+			if (alTail(dsts) == nil) {
+				d := alHead(dsts)
+				dname := alHead(d)
+				return xaAirLRegInstsVt(
+					insts,
+					alWrap((i + 1)),
+					n,
+					blkId,
+					alPut(valtbl, dname, []any{vid, alHead(alTail(d)), facts, blkId, i, op}),
+					alCons(dname, valordRev),
+					alWrap((vid + 1)),
+				)
+			} else {
+				st := xaAirLRegDstsVt(dsts, op, facts, blkId, i, valtbl, valordRev, vid)
+				return xaAirLRegInstsVt(insts, alWrap((i + 1)), n, blkId, alHead(st), alHead(alTail(st)), nth(2, st))
+			}
 		}
 	}
 }
@@ -11493,8 +11497,15 @@ func xaAirLBuildBlksLoop(rawBlks any, blkId any, loophdr any, selfTgt any, blkAc
 		battrs := func() any { if (alTruthy(loophdr) && alEqual(bname, selfTgt)) { return alCons("loop-header", battrs0) }; return battrs0 }()
 		blk := xaAirMkBlk(blkId, bname, bparams, instsVec, term, battrs)
 		nblkidx := alPut(blkidx, bname, blkId)
-		stp := func() any { if (bparams == nil) { return []any{valtbl, valordRev, vid} }; return xaAirLRegParamsVt(bparams, blkId, valtbl, valordRev, vid) }()
-		sti := xaAirLRegInstsVt(instsVec, 0, alLen(instsVec), blkId, nth(0, stp), nth(1, stp), nth(2, stp))
+		instN := alLen(instsVec)
+		sti := func() any {
+			if (bparams == nil) {
+				return xaAirLRegInstsVt(instsVec, 0, instN, blkId, valtbl, valordRev, vid)
+			} else {
+				stp := xaAirLRegParamsVt(bparams, blkId, valtbl, valordRev, vid)
+				return xaAirLRegInstsVt(instsVec, 0, instN, blkId, alHead(stp), alHead(alTail(stp)), nth(2, stp))
+			}
+		}()
 		return xaAirLBuildBlksLoop(
 			alTail(rawBlks),
 			alWrap((blkId + 1)),
@@ -16975,36 +16986,6 @@ func xaAirH2lStSubst(st any) any {
 	return alVecRef(alVecRef(st, 5), 2)
 }
 
-// Read the label of the currently open AIR-L basic block, or nil when closed.
-func xaAirH2lStBname(st any) any {
-	h := alVecRef(st, 4)
-	if (h == nil) {
-		return nil
-	} else {
-		return alVecRef(h, 0)
-	}
-}
-
-// Read the SSA block-parameter list of the currently open AIR-L basic block.
-func xaAirH2lStBparams(st any) any {
-	h := alVecRef(st, 4)
-	if (h == nil) {
-		return nil
-	} else {
-		return alVecRef(h, 1)
-	}
-}
-
-// Read the attribute list of the currently open AIR-L basic block.
-func xaAirH2lStBattrs(st any) any {
-	h := alVecRef(st, 4)
-	if (h == nil) {
-		return nil
-	} else {
-		return alVecRef(h, 2)
-	}
-}
-
 // Read the source-location metadata attached to the AIR-H instruction currently being lowered.
 func xaAirH2lStSrc(st any) any {
 	return alVecRef(alVecRef(st, 5), 3)
@@ -17066,14 +17047,7 @@ func xaAirH2lStSetVidInst(st any, vid any, ins any) any {
 
 // Prepend a lowered AIR-L instruction onto the currently open block's reversed instruction list.
 func xaAirH2lStPushInst(st any, ins any) any {
-	return []any{
-		alVecRef(st, 0),
-		alCons(ins, alVecRef(st, 1)),
-		alVecRef(st, 2),
-		alVecRef(st, 3),
-		alVecRef(st, 4),
-		alVecRef(st, 5),
-	}
+	return vecSet(st, 1, alCons(ins, alVecRef(st, 1)))
 }
 
 // Update the next `lb_*` basic-block ID counter in the hot H->L state.
@@ -17252,15 +17226,11 @@ func xaAirH2lEmitInst(ins any, st any) any {
 	return xaAirH2lStPushInst(st, ins)
 }
 
-// Finalize the currently open AIR-L basic block with a terminator, reversing instructions into order.
+// Record a raw block in lowering order, unpacking the shared header only once.
 func xaAirH2lCloseBlk(term any, st any) any {
-	fblk := []any{
-		xaAirH2lStBname(st),
-		xaAirH2lStBparams(st),
-		reverse(xaAirH2lStInsts(st)),
-		term,
-		xaAirH2lStBattrs(st),
-	}
+	hdr := alVecRef(st, 4)
+	insts := reverse(xaAirH2lStInsts(st))
+	fblk := func() any { if (hdr == nil) { return []any{nil, nil, insts, term, nil} }; return []any{alVecRef(hdr, 0), alVecRef(hdr, 1), insts, term, alVecRef(hdr, 2)} }()
 	return xaAirH2lStAddFblk(st, fblk)
 }
 
@@ -17462,6 +17432,29 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 	fk := xaAirH2lExtractFactKind(facts)
 	if (!(fk == nil)) {
 		return fk
+	} else if alEqual(op, "h.const") {
+		if (args == nil) {
+			return nil
+		} else {
+			tg := xaAirVOpTag(alHead(args))
+			if alEq(tg, alSym("imm-i")) {
+				return "fix"
+			} else if alEq(tg, alSym("imm-nil")) {
+				return "nil"
+			} else if alEq(tg, alSym("imm-sym")) {
+				return "symbol"
+			} else if alEq(tg, alSym("imm-str")) {
+				return "string"
+			} else if alEq(tg, alSym("imm-data")) {
+				return xaSbGetVal(alStr(xaAirVOpArg1(alHead(args))), dataMap)
+			} else {
+				return nil
+			}
+		}
+	} else if alEqual(op, "l.fix.word") {
+		return "fix"
+	} else if alTruthy(stringEqAt(op, 0, "l.")) {
+		return nil
 	} else if alEqual(op, "h.refine") {
 		f1 := func() any { if pairp(alTail(args)) { return xaAirVOpArg1(nth(1, args)) }; return nil }()
 		rk := func() any { if (f1 == nil) { return nil }; return xaAirH2lExtractFactKind([]any{f1}) }()
@@ -17474,28 +17467,9 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 		}
 	} else if alEqual(op, "h.check") {
 		if pairp(args) {
-			return alStr(xaAirVOpArg1(nth(0, args)))
+			return alStr(xaAirVOpArg1(alHead(args)))
 		} else {
 			return nil
-		}
-	} else if alEqual(op, "h.const") {
-		if (args == nil) {
-			return nil
-		} else {
-			tg := xaAirVOpTag(nth(0, args))
-			if alEq(tg, alSym("imm-i")) {
-				return "fix"
-			} else if alEq(tg, alSym("imm-nil")) {
-				return "nil"
-			} else if alEq(tg, alSym("imm-sym")) {
-				return "symbol"
-			} else if alEq(tg, alSym("imm-str")) {
-				return "string"
-			} else if alEq(tg, alSym("imm-data")) {
-				return xaSbGetVal(alStr(xaAirVOpArg1(nth(0, args))), dataMap)
-			} else {
-				return nil
-			}
 		}
 	} else if alEqual(op, "h.cons") {
 		return "pair"
@@ -17512,7 +17486,6 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 				alEqual(op, "h.fx.shr") ||
 				alEqual(op, "h.fx.div") ||
 				alEqual(op, "h.fx.mod"))) ||
-		alEqual(op, "l.fix.word") ||
 		alEqual(op, "h.vec.len") ||
 		alEqual(op, "h.str.len") ||
 		alEqual(op, "h.str.byte")) {
@@ -17786,9 +17759,10 @@ func xaAirH2lMarkInstBlkrefs(ops any, acc any) any {
 		return acc
 	} else {
 		o := alHead(ops)
-		if alEq(xaAirVOpTag(o), alSym("blk-ref")) {
-			return xaAirH2lMarkInstBlkrefs(alTail(ops), xaSbPut(nth(1, o), true, acc))
-		} else if (pairp(o) && alEq(alHead(o), alSym("sw-arm"))) {
+		tag := func() any { if pairp(o) { return alHead(o) }; return nil }()
+		if alEq(tag, alSym("blk-ref")) {
+			return xaAirH2lMarkInstBlkrefs(alTail(ops), xaSbPut(alHead(alTail(o)), true, acc))
+		} else if alEq(tag, alSym("sw-arm")) {
 			return xaAirH2lMarkInstBlkrefs(alCons(nth(2, o), alTail(ops)), acc)
 		} else {
 			return xaAirH2lMarkInstBlkrefs(alTail(ops), acc)
@@ -18573,26 +18547,31 @@ func xaAirH2lConstFixnum(opnd any, valtbl any, blocks any) any {
 		if (ve == nil) {
 			return nil
 		} else {
-			ve4 := alTail(alTail(alTail(alTail(ve))))
-			defOp := alStr(alHead(alTail(ve4)))
-			defBlk := nth(3, ve)
-			defIdx := alHead(ve4)
-			if (alEqual(defOp, "h.const") && (defBlk >= 0) && (defIdx >= 0)) {
-				blk := xaAirVBlkAt(blocks, defBlk)
-				inst := xaAirVInstAt(xaAirBlkInsts(blk), defIdx)
-				iargs := xaAirInstArgs(inst)
-				if (pairp(iargs) && alEq(xaAirVOpTag(alHead(iargs)), alSym("imm-i"))) {
-					n := xaAirVOpArg1(alHead(iargs))
-					if (numberp(n) && (!f64p(n)) && alTruthy(xaAirLFixnumFits(n))) {
-						return alCons(true, n)
+			defSite := alTail(alTail(alTail(ve)))
+			defInst := alTail(defSite)
+			op0 := alHead(alTail(defInst))
+			if (!(alEqual(func() any { if stringp(op0) { return op0 }; return alStr(op0) }(), "h.const"))) {
+				return nil
+			} else {
+				b := alHead(defSite)
+				i := alHead(defInst)
+				if ((b >= 0) && (i >= 0)) {
+					blk := xaAirVBlkAt(blocks, b)
+					inst := xaAirVInstAt(xaAirBlkInsts(blk), i)
+					iargs := xaAirInstArgs(inst)
+					if (pairp(iargs) && alEq(xaAirVOpTag(alHead(iargs)), alSym("imm-i"))) {
+						n := xaAirVOpArg1(alHead(iargs))
+						if (numberp(n) && (!f64p(n)) && alTruthy(xaAirLFixnumFits(n))) {
+							return alCons(true, n)
+						} else {
+							return nil
+						}
 					} else {
 						return nil
 					}
 				} else {
 					return nil
 				}
-			} else {
-				return nil
 			}
 		}
 	}
@@ -19508,7 +19487,7 @@ func xaAirH2lEmitGenDivmod(isDiv any, aOp any, bOp any, dst any, aFix any, bFix 
 }
 
 // Direct runtime-mapped H ops (fallback for larger vec.new or ops without inline fast paths)
-func xaAirH2lRtOpName(op any, nargs any) any {
+func xaAirH2lRtOpName(op any, args any) any {
 	if alEqual(op, "h.div") {
 		return "rt_div2"
 	} else if alEqual(op, "h.mod") {
@@ -19528,7 +19507,7 @@ func xaAirH2lRtOpName(op any, nargs any) any {
 	} else if alEqual(op, "h.str.byte") {
 		return "rt_b_char_code_at"
 	} else if alEqual(op, "h.str.cat") {
-		if (nargs == 2) {
+		if (xaListLen(args) == 2) {
 			return "rt_str_append2"
 		} else {
 			return "rt_b_string_append"
@@ -22333,45 +22312,69 @@ func xaAirH2lEmitF64ToStr(ins any, args any, origArgs any, dsts any, facts any, 
 	}
 }
 
-// Dispatch one AIR-H instruction -> AIR-L, fast-pathing pass-through (`l.*`, `h.const`, `call`, `call.clo`)
-// and simple H-ops before computing arithmetic/kind/constant metadata needed only by numeric/indexing ops.
+// Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
+// facts or attributes when an unchanged instruction can be forwarded verbatim.
 func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
-	op0 := xaAirInstOp(ins)
+	fields := alTail(ins)
+	opArgs := alTail(fields)
+	argMeta := alTail(opArgs)
+	meta := alTail(argMeta)
+	op0 := alHead(opArgs)
 	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-	dsts := xaAirInstDsts(ins)
-	subst := xaAirH2lStSubst(st)
-	origArgs := xaAirInstArgs(ins)
-	args := func() any { if (alLen(subst) == 0) { return origArgs }; return xaAirH2lSubstOps(origArgs, subst) }()
-	facts := xaAirInstFacts(ins)
-	src := xaAirInstSrc(ins)
-	attrs := xaAirInstAttrs(ins)
+	dsts := alHead(fields)
+	src := alHead(alTail(meta))
 	st0 := xaAirH2lStSetSrc(st, src)
-	if alTruthy(xaAirH2lVsSkipP(dsts, st0)) {
+	action := xaAirH2lVsAction(dsts, xaAirH2lStVs(st0))
+	if alEq(action, alSym("skip")) {
 		return st0
-	} else if (!(xaAirH2lVsCmpKnown(dsts, st0) == nil)) {
+	} else if (!(action == nil)) {
 		return xaAirH2lEmitDst(
 			alHead(alHead(dsts)),
 			"b1",
 			"l.eq",
 			[]any{
 				[]any{alSym("imm-i"), 0},
-				[]any{
-					alSym("imm-i"),
-					func() any { if alEq(xaAirH2lVsCmpKnown(dsts, st0), true) { return 0 }; return 1 }(),
-				},
+				[]any{alSym("imm-i"), func() any { if alEq(action, true) { return 0 }; return 1 }()},
 			},
 			nil,
 			st0,
 		)
-	} else if (((alLen(op) >= 2) && (alAt(op, 0) == 108) && (alAt(op, 1) == 46)) ||
-		alEqual(op, "h.const") ||
-		alEqual(op, "call") ||
-		alEqual(op, "call.clo")) {
-		return xaAirH2lEmitInst(
-			func() any { if alEq(args, origArgs) { return ins }; return xaAirMkInst(dsts, op0, args, facts, src, attrs) }(),
-			st0,
-		)
-	} else if alEqual(op, "h.refine") {
+	} else {
+		origArgs := alHead(argMeta)
+		subst := xaAirH2lStSubst(st0)
+		args := func() any { if ((origArgs == nil) || (alLen(subst) == 0)) { return origArgs }; return xaAirH2lSubstScan(origArgs, origArgs, subst) }()
+		if (alTruthy(stringEqAt(op, 0, "l.")) ||
+			alEqual(op, "h.const") ||
+			alEqual(op, "call") ||
+			alEqual(op, "call.clo")) {
+			return xaAirH2lEmitInst(
+				func() any { if alEq(args, origArgs) { return ins }; return xaAirMkInst(dsts, op0, args, alHead(meta), src, nth(2, meta)) }(),
+				st0,
+			)
+		} else {
+			return xaAirH2lInstH(
+				ins,
+				op0,
+				op,
+				dsts,
+				origArgs,
+				args,
+				alHead(meta),
+				src,
+				nth(2, meta),
+				subst,
+				valtbl,
+				blocks,
+				st0,
+			)
+		}
+	}
+}
+
+// Lower simple H-ops before handing arithmetic and runtime specializations to the slow dispatch.
+// local
+func xaAirH2lInstH(ins any, op0 any, op any, dsts any, origArgs any, args any, facts any, src any, attrs any, subst any, valtbl any, blocks any, st0 any) any {
+	if alEqual(op, "h.refine") {
 		a0 := nth(0, args)
 		if (alEq(xaAirVOpTag(a0), alSym("var")) &&
 			pairp(dsts) &&
@@ -22524,30 +22527,23 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 	}
 }
 
-// Compute whether argument `j` is statically known to be a fixnum via attribute `ak`, `kmap`, or fact chain.
+// Check the kind attribute and the operand's aliases before looking up its defining AIR instruction.
 func xaAirH2lArgFixP(j any, ak any, origArgs any, args any, kmap any, valtbl any, blocks any) any {
 	return alOr(
 		alEqual(ak, "fix"),
 		func() any {
 			return alOr(
-				alAnd(
-					(j < xaListLen(origArgs)),
-					func() any {
-						return xaAirH2lOpIsKindP(nth(j, origArgs), kmap, "fix")
-					},
-				),
+				xaAirH2lOpIsKindP(nth(j, origArgs), kmap, "fix"),
 				func() any {
-					return alAnd(
-						(j < xaListLen(args)),
-						func() any {
-							return alOr(
-								xaAirH2lOpIsKindP(nth(j, args), kmap, "fix"),
-								func() any {
-									return xaAirH2lOpKnownFixP(nth(j, args), valtbl, blocks)
-								},
-							)
-						},
-					)
+					return func() any {
+						a := nth(j, args)
+						return alOr(
+							xaAirH2lOpIsKindP(a, kmap, "fix"),
+							func() any {
+								return xaAirH2lOpKnownFixP(a, valtbl, blocks)
+							},
+						)
+					}()
 				},
 			)
 		},
@@ -22563,12 +22559,9 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 	d0ty := func() any { if pairp(dsts) { return xaAirVDstType(alHead(dsts)) }; return nil }()
 	hasA0 := pairp(args)
 	hasA1 := alAnd(hasA0, func() any { return pairp(alTail(args)) })
-	ak0h := xaAirVGetAttr(attrs, "k0")
-	ak0 := func() any { if (ak0h == nil) { return nil }; return alTail(ak0h) }()
-	ak1h := xaAirVGetAttr(attrs, "k1")
-	ak1 := func() any { if (ak1h == nil) { return nil }; return alTail(ak1h) }()
-	ak2h := xaAirVGetAttr(attrs, "k2")
-	ak2 := func() any { if (ak2h == nil) { return nil }; return alTail(ak2h) }()
+	ak0 := func() any { if (attrs == nil) { return nil }; return alTail(xaAirVGetAttr(attrs, "k0")) }()
+	ak1 := func() any { if (attrs == nil) { return nil }; return alTail(xaAirVGetAttr(attrs, "k1")) }()
+	ak2 := func() any { if (attrs == nil) { return nil }; return alTail(xaAirVGetAttr(attrs, "k2")) }()
 	if (alEqual(op, "h.vec.len") && (!(xaAirH2lVsLenKnown(dst, st0) == nil))) {
 		return xaAirH2lEmitConstLen(xaAirH2lVsLenKnown(dst, st0), dst, st0)
 	} else if (alEqual(op, "h.vec.len") &&
@@ -23158,16 +23151,17 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
 		}
 	} else {
-		rtn := xaAirH2lRtOpName(op, xaListLen(args))
-		gai := xaAirH2lGenArithInfoAttrs(op, attrs)
-		gci := xaAirH2lGenCmpInfo(op)
-		if ((!(xaAirH2lFxBinLOp(op) == nil)) ||
-			(!(xaAirH2lFxCmpLOp(op) == nil)) ||
-			alEqual(op, "h.fx.mul") ||
-			alEqual(op, "h.fx.shl") ||
-			alEqual(op, "h.fx.shr") ||
-			alEqual(op, "h.fx.div") ||
-			alEqual(op, "h.fx.mod") ||
+		fxP := stringEqAt(op, 0, "h.fx.")
+		gai := func() any { if alTruthy(fxP) { return nil }; return xaAirH2lGenArithInfoAttrs(op, attrs) }()
+		gci := func() any { if alTruthy(fxP) { return nil }; return xaAirH2lGenCmpInfo(op) }()
+		if ((alTruthy(fxP) &&
+				((!(xaAirH2lFxBinLOp(op) == nil)) ||
+					(!(xaAirH2lFxCmpLOp(op) == nil)) ||
+					alEqual(op, "h.fx.mul") ||
+					alEqual(op, "h.fx.shl") ||
+					alEqual(op, "h.fx.shr") ||
+					alEqual(op, "h.fx.div") ||
+					alEqual(op, "h.fx.mod"))) ||
 			(!(gai == nil)) ||
 			(!(gci == nil)) ||
 			alEqual(op, "h.div") ||
@@ -23208,21 +23202,27 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			} else {
 				return xaAirH2lEmitFx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, aConst, bConst, st0)
 			}
-		} else if (!(rtn == nil)) {
-			br := xaAirH2lBoxI64IdxOp(op, args, valtbl, st0)
-			rargs := alHead(br)
-			st1 := alTail(br)
-			rattrs := xaAirH2lReuseAttrs(op, attrs)
-			return xaAirH2lEmitFacts(
-				dsts,
-				"call.rt",
-				alCons([]any{alSym("imm-sym"), rtn}, rargs),
-				facts,
-				rattrs,
-				st1,
-			)
 		} else {
-			return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
+			rtn := xaAirH2lRtOpName(op, args)
+			if (rtn == nil) {
+				return xaAirH2lEmitInst(
+					func() any { if alEq(args, origArgs) { return ins }; return xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs) }(),
+					st0,
+				)
+			} else {
+				br := xaAirH2lBoxI64IdxOp(op, args, valtbl, st0)
+				rargs := alHead(br)
+				st1 := alTail(br)
+				rattrs := xaAirH2lReuseAttrs(op, attrs)
+				return xaAirH2lEmitFacts(
+					dsts,
+					"call.rt",
+					alCons([]any{alSym("imm-sym"), rtn}, rargs),
+					facts,
+					rattrs,
+					st1,
+				)
+			}
 		}
 	}
 }
@@ -25563,36 +25563,19 @@ func xaAirH2lVsInbP(dst any, st any) any {
 	)
 }
 
-// Truth ('t or 'f) of the length comparison producing the single destination `dsts`, decided by the dominating length
-// facts (`xa-air-h2l-vs-cmp-truth`), else nil.
-func xaAirH2lVsCmpKnown(dsts any, st any) any {
-	vs := xaAirH2lStVs(st)
+// Skip a read replaced by a dominating one, fold a decided length comparison ('t / 'f), or lower normally (nil).
+// local
+func xaAirH2lVsAction(dsts any, vs any) any {
 	if ((!(vs == nil)) && pairp(dsts) && (alTail(dsts) == nil)) {
-		return xaSbGetVal(alHead(alHead(dsts)), alVecRef(vs, 5))
+		dst := alHead(alHead(dsts))
+		if alTruthy(xaSbHasP(dst, alVecRef(vs, 0))) {
+			return alSym("skip")
+		} else {
+			return xaSbGetVal(dst, alVecRef(vs, 5))
+		}
 	} else {
 		return nil
 	}
-}
-
-// True when the instruction producing `dst` is a read replaced by a dominating one (emit nothing).
-func xaAirH2lVsSkipP(dsts any, st any) any {
-	vs := xaAirH2lStVs(st)
-	return alAnd(
-		(!(vs == nil)),
-		func() any {
-			return alAnd(
-				pairp(dsts),
-				func() any {
-					return alAnd(
-						(alTail(dsts) == nil),
-						func() any {
-							return xaSbHasP(alHead(alHead(dsts)), alVecRef(vs, 0))
-						},
-					)
-				},
-			)
-		},
-	)
 }
 
 // Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
