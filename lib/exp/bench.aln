@@ -161,37 +161,6 @@
   ;; Pure sorting and i64 / f64 statistics
   ;; -------------------------------------------------------------------------
 
-  ;; Splits alternating elements into reversed halves, taking two per step without changing tie order.
-  (def- (split-alt a) ((xs (list a)) (a-acc (list a)) (b-acc (list a))) -> (pair (list a) (list a))
-    (if (null xs)
-      (cons a-acc b-acc)
-      (let ((tail (cdr xs))
-            (next-a (cons (car xs) a-acc)))
-        (if (null tail)
-          (cons b-acc next-a)
-          (split-alt (cdr tail) next-a (cons (car tail) b-acc))))))
-
-  ;; Reverses a prefix directly onto the untouched suffix of a merge.
-  (def- (finish-merge a) ((acc (list a)) (tail (list a))) -> (list a)
-    (if (null acc)
-      tail
-      (finish-merge (cdr acc) (cons (car acc) tail))))
-
-  ;; Merge two ascending integer lists tail-recursively.
-  (def- merge-i64 ((xs IntList) (ys IntList) (acc IntList)) -> IntList
-    (cond
-      ((null xs) (finish-merge acc ys))
-      ((null ys) (finish-merge acc xs))
-      ((<= (car xs) (car ys)) (merge-i64 (cdr xs) ys (cons (car xs) acc)))
-      (t (merge-i64 xs (cdr ys) (cons (car ys) acc)))))
-
-  ;; Sort a list of exact integers in ascending order via merge sort.
-  (def- sort-i64 ((xs IntList)) -> IntList
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (split-alt xs nil nil)))
-        (merge-i64 (sort-i64 (car sp)) (sort-i64 (cdr sp)) nil))))
-
   ;; Averages two f64 values without intermediate overflow while propagating any NaN.
   (def- avg-f64 ((a f64) (b f64)) -> f64
     (cond
@@ -391,7 +360,7 @@
   (def median-i64 ((xs IntList))
     (if (null xs)
       nil
-      (let* ((s (sort-i64 xs))
+      (let* ((s (s/sort-ints xs))
              (n (length s))
              (mid (/ n 2)))
         (if (= (mod n 2) 1)
