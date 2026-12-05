@@ -4553,25 +4553,6 @@ def xa_air_rt_w1s_gc_arena_routines():
                                     sym("if"),
                                     [
                                         sym("or"),
-                                        [sym("u<"), [sym("-"), sym("ov1"), sym("os")], sym("osz")],
-                                        [sym("u<"), [sym("-"), sym("ov1"), sym("ns")], sym("nsz")]
-                                    ],
-                                    [
-                                        sym("let"),
-                                        [
-                                            [
-                                                sym("pf"),
-                                                sym("i64"),
-                                                [sym("load-vol"), sym("i64"), [sym("i64->ptr"), [sym("and"), sym("ov1"), -8]], 0]
-                                            ]
-                                        ],
-                                        [sym("set!"), sym("pf"), 0]
-                                    ]
-                                ],
-                                [
-                                    sym("if"),
-                                    [
-                                        sym("or"),
                                         [sym("u<"), [sym("-"), sym("ov0"), sym("os")], sym("osz")],
                                         [sym("u<"), [sym("-"), sym("ov0"), sym("ns")], sym("nsz")]
                                     ],
@@ -5899,21 +5880,6 @@ def xa_air_rt_w1s_gc_arena_routines():
                                     [sym("ov1"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scan")], 16]]
                                 ],
                                 [sym("set!"), sym("scan"), [sym("+"), sym("scan"), 24]],
-                                [
-                                    sym("if"),
-                                    [sym("u<"), [sym("-"), sym("ov1"), sym("ns")], sym("tagged_span")],
-                                    [
-                                        sym("let"),
-                                        [
-                                            [
-                                                sym("pf"),
-                                                sym("i64"),
-                                                [sym("load-vol"), sym("i64"), [sym("i64->ptr"), [sym("and"), sym("ov1"), -8]], 0]
-                                            ]
-                                        ],
-                                        [sym("set!"), sym("pf"), 0]
-                                    ]
-                                ],
                                 [
                                     sym("if"),
                                     [sym("u<"), [sym("-"), sym("ov0"), sym("ns")], sym("tagged_span")],
@@ -9320,8 +9286,13 @@ def xa_air_rt_w1s_gc_arena_routines():
                                                                         [sym("dop"), sym("ptr"), [sym("i64->ptr"), sym("dobj")]]
                                                                     ],
                                                                     [sym("store"), sym("i64"), sym("ndp"), 0, sym("dhdr")],
-                                                                    [sym("store"), sym("i64"), sym("ndp"), 8, [sym("load"), sym("i64"), sym("dop"), 8]],
-                                                                    [sym("store"), sym("i64"), sym("ndp"), 16, [sym("load"), sym("i64"), sym("dop"), 16]],
+                                                                    [
+                                                                        sym("vstore"),
+                                                                        [sym("vec"), sym("i8"), 16],
+                                                                        sym("ndp"),
+                                                                        8,
+                                                                        [sym("vload"), [sym("vec"), sym("i8"), 16], sym("dop"), 8]
+                                                                    ],
                                                                     [sym("store"), sym("i64"), sym("dop"), 0, [sym("or"), sym("ndst"), 1]],
                                                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur_dst")], 16, [sym("or"), sym("ndst"), 1]],
                                                                     [sym("set!"), sym("cur_dst"), sym("ndst")],

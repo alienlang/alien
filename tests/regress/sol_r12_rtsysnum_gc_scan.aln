@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Keep aliased improper pairs, distant nursery references, and immediate cdrs live across Cheney scans.
+
+;; Frozen cdr chains must preserve adjacent car/cdr words, including a final improper tail.
+(def- r12-frozen ()
+  '((1 . forever) #(2 3) (4 5 . finished) . frozen-tail))
+
+;; Create aliased children and fill the chain with both immediate and heap-valued cdrs.
+(def- r12-fill ((n i64) acc)
+  (if (fx= n 0)
+    acc
+    (let* ((text (cat "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:" (str n)))
+           (pair (cons n text))
+           (ends (vec (cons pair pair) (cons pair nil) (cons pair -123456789)))
+           (next (cons ends acc)))
+      (r12-fill (fx- n 1) next))))
+
+;; Check that forwarding copied shared objects once and did not rewrite the nil or fixnum slots.
+(def- r12-check ((i i64) xs) -> bool
+  (if (null xs)
+    t
+    (let* ((ends (car xs))
+           (twins (at ends 0))
+           (empty (at ends 1))
+           (num (at ends 2))
+           (pair (car twins)))
+      (if (and (eq pair (cdr twins)) (eq pair (car empty)) (eq pair (car num))
+               (null (cdr empty)) (= (cdr num) -123456789) (= (car pair) i)
+               (equal (cdr pair) (cat "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:" (str i))))
+        (r12-check (fx+ i 1) (cdr xs))
+        nil))))
+
+;; Keep two ages of survivors live while allocating a third graph large enough to trigger collections.
+(def main ()
+  (let* ((old (r12-fill 7000 nil))
+         (young (r12-fill 17000 nil))
+         (churn (r12-fill 30000 nil))
+         (frozen (r12-frozen)))
+    (list (r12-check 1 old) (r12-check 1 young) (r12-check 1 churn)
+          (cdr (car frozen)) (at (cadr frozen) 1) (cdr (cdr (car (cddr frozen)))) (cdr (cddr frozen)))))
