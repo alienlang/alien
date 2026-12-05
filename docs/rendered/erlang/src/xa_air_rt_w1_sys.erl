@@ -5079,7 +5079,11 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             ],
                             [m, i64, [sys, mmap, 0, init_osz, 3, 34, -1, 0]]
                         ],
-                        ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
+                        [
+                            'if',
+                            ['or', ['<=', m, 0], ['u>', m, -4096]],
+                            [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+                        ],
                         ['tc-store', 'old-start', m],
                         ['tc-store', 'old-bump', m],
                         ['tc-store', 'old-end', ['+', m, init_osz]],
@@ -5104,7 +5108,11 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                 [
                                     'let',
                                     [[m, i64, [sys, mmap, 0, nsz, 3, 34, -1, 0]]],
-                                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
+                                    [
+                                        'if',
+                                        ['or', ['<=', m, 0], ['u>', m, -4096]],
+                                        [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+                                    ],
                                     ['set!', to_s, m],
                                     ['set!', to_e, ['+', m, nsz]]
                                 ]
@@ -5230,7 +5238,11 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     [
                         while,
                         ['u<', new_sz, need],
-                        ['if', ['u>=', new_sz, 4294967296], [progn, ['call-void', "rt_gc_oom"], [ret]]],
+                        [
+                            'if',
+                            ['u>=', new_sz, 4294967296],
+                            [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
+                        ],
                         ['set!', new_sz, [shl, new_sz, 1]]
                     ],
                     [
@@ -5290,7 +5302,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             [
                                 'if',
                                 ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
-                                [progn, ['call-void', "rt_gc_oom"], [ret]]
+                                [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
                             ]
                         ]
                     ],
