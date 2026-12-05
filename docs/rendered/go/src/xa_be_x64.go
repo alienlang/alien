@@ -4273,6 +4273,7 @@ func xaBeX64EmitStackGuard(frameBytes any, st any) any {
 
 // Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 // fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+// A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 func xaBeX64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st any) any {
 	countedP := xaBeX64FrCountedP(fr)
 	framelessP := xaBeX64FrFramelessP(fr)
@@ -4283,6 +4284,7 @@ func xaBeX64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st an
 	totBytes := xaBeX64FrTotBytes(fr)
 	sbP := alAnd((!alTruthy(noguardP)), func() any { return xaCmodSandboxP(nth(2, st)) })
 	_sbFchk := func() any { if (alTruthy(sbP) && (totBytes > 32768)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
+	_gcFchk := func() any { if alTruthy(countedP) { return xaFrameSlotsCheck(nTot) }; return 0 }()
 	st0 := xaBeX64EmitEntryAliases(aliases, xaBeX64Emit([]any{0, fnLbl}, st))
 	st1a := func() any {
 		if alTruthy(noguardP) {
@@ -30077,7 +30079,8 @@ func xaBeX64CompileJit(forms any, symalist any, jitvbase any) any {
 // Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 // compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 // budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-// `__xat_` helpers and reject them.
+// `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+// user macros reach (`xa-umac-scratch-shake`).
 // !caps: !io
 func xaBeX64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 	forms := xaNormVecLits(forms0)
@@ -30092,14 +30095,15 @@ func xaBeX64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	expanded := xaExpandMacrosLim(mforms, func() any { if alTruthy(mscratch) { return 0 }; return 20000 }())
 	_dchk2 := func() any { if alTruthy(mscratch) { return true }; return xaSbxCheckDepth(expanded) }()
 	_nstd := xaSbCheckNoStdRedef(expanded)
-	pforms := xaAppendFast(xaPrepStdForms(expanded), expanded)
+	stdforms := xaPrepStdForms(expanded)
+	pforms := xaAppendFast(stdforms, expanded)
 	cspec := xaSandboxCapsSpec(caps)
 	cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 	mod0a := xaCmodNew()
 	mod0 := xaBeX64CmodSetPureO2(mod0a, []any{nil, nil, nil, cf})
 	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
-	mod1s := xaShakeMod(mod1u, nil)
+	mod1s := func() any { if alTruthy(mscratch) { return xaUmacScratchShake(mod1u, expanded, stdforms) }; return xaShakeMod(mod1u, nil) }()
 	mod1c := xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true))
 	mod1f := xaInferFixparams(mod1c)
 	mod1ty := xaInferTypesMod(mod1f)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 125 fns, 22 structs | 77 effectful]
+// [Alien pure view (js) | 128 fns, 22 structs | 81 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -67,7 +67,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_reload
 
-// export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
+// export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspece, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
 
 // import result as res
 
@@ -1067,9 +1067,13 @@ function acr_reload__reloadBuildXao7Bytes(objId, arch, textBytes, gdataBytes, cd
   );
 }
 
-/** Descriptor for one versioned actor behavior module supporting hot upgrade and rollback. */
+/**
+ * Descriptor for one versioned actor behavior module supporting hot upgrade and rollback.
+ * The !e parameter publishes the behavior callbacks' capabilities, so the whole reload path
+ * invokes them through statically checked calls instead of dynamic dispatch.
+ */
 /** @template S, Q, R, K, X */
-class AcrReload__VersionSpec {
+class AcrReload__VersionSpecE {
   constructor(version, handleCall, handleCast, codeChange, rollbackFn, healthCheck, metadata, xaoInfo) {
     this.version = version;
     this.handleCall = handleCall;
@@ -1083,10 +1087,34 @@ class AcrReload__VersionSpec {
   }
 }
 
-/** Convenience constructor for a VersionSpec without an attached XAO artifact. */
-/** @template S, Q, R, K, X @param {string} version @param {((a0: S, a1: Q) => [S, R])} handleCall @param {((a0: S, a1: K) => S)} handleCast @param {((a0: string, a1: S, a2: X) => res.Result<S, string>)} codeChange @param {(((a0: string, a1: string, a2: S) => S) | null)} rollbackFn @param {(((a0: S) => res.Result<boolean, string>) | null)} healthCheck @param {ReadonlyMap<string, string>} metadata @returns {AcrReload__VersionSpec<S, Q, R, K, X>} */
+/**
+ * Backwards-compatible 5-parameter spelling of a spec whose callbacks publish no effects:
+ * only this instantiation pays for dynamic invocation.
+ */
+/** @template S, Q, R, K, X @typedef {AcrReload__VersionSpecE<S, Q, R, K, X>} AcrReload__VersionSpec */
+
+/** Stable accessor name for the version symbol at any effect instantiation. */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps !e @returns {string} */
+function acr_reload__versionspecVersion(spec) {
+  return acr_reload__versionspeceVersion(spec);
+}
+
+/** Stable accessor name for the release metadata at any effect instantiation. */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps !e @returns {ReadonlyMap<string, string>} */
+function acr_reload__versionspecMetadata(spec) {
+  return acr_reload__versionspeceMetadata(spec);
+}
+
+/** Stable accessor name for the attached artifact record at any effect instantiation. */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps !e @returns {(AcrReload__XaoInfo | null)} */
+function acr_reload__versionspecXaoInfo(spec) {
+  return acr_reload__versionspeceXaoInfo(spec);
+}
+
+/** Convenience constructor for a VersionSpecE without an attached XAO artifact. */
+/** @template S, Q, R, K, X @param {string} version @param {((a0: S, a1: Q) => [S, R])} handleCall @param {((a0: S, a1: K) => S)} handleCast @param {((a0: string, a1: S, a2: X) => res.Result<S, string>)} codeChange @param {(((a0: string, a1: string, a2: S) => S) | null)} rollbackFn @param {(((a0: S) => res.Result<boolean, string>) | null)} healthCheck @param {ReadonlyMap<string, string>} metadata @caps !e @returns {AcrReload__VersionSpecE<S, Q, R, K, X>} */
 function acr_reload__makeVersionSpec(version, handleCall, handleCast, codeChange, rollbackFn, healthCheck, metadata) {
-  return acr_reload__makeVersionspec(
+  return acr_reload__makeVersionspece(
     version,
     handleCall,
     handleCast,
@@ -1316,29 +1344,30 @@ function acr_reload__acrMonotonicNs() {
 }
 
 /**
- * Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
- * carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
+ * Interpret an invocation inside the worker's exception boundary. The spec's !e instantiation
+ * publishes exactly what the behavior callbacks may do, so every call here is statically checked
+ * and the module composes with programs holding escaping effectful closures.
  */
 // local
-/** @template S, Q, R, K, X @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @caps !dyn @returns {res.Result<AcrReload__WorkValue<S, R>, string>} */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @caps !e @returns {res.Result<AcrReload__WorkValue<S, R>, string>} */
 function acr_reload__runWork(spec, op) {
   const __xar_m = op;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__DoCall")) {
     const st = __xar_m.state;
     const req = __xar_m.req;
-    const p = acr_reload__versionspecHandleCall(spec)(st, req);
+    const p = acr_reload__versionspeceHandleCall(spec)(st, req);
     return res.ok(AcrReload__WorkCall(head(p), tail(p)));
   }
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__DoCast")) {
     const st = __xar_m.state;
     const msg = __xar_m.msg;
-    return res.ok(AcrReload__WorkState(acr_reload__versionspecHandleCast(spec)(st, msg)));
+    return res.ok(AcrReload__WorkState(acr_reload__versionspeceHandleCast(spec)(st, msg)));
   }
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__DoChange")) {
     const vsn = __xar_m.oldVsn;
     const st = __xar_m.state;
     const extra = __xar_m.extra;
-    const __xar_m_2 = acr_reload__versionspecCodeChange(spec)(vsn, st, extra);
+    const __xar_m_2 = acr_reload__versionspeceCodeChange(spec)(vsn, st, extra);
     if (false) {
       return res.ok(AcrReload__WorkState(migrated));
     }
@@ -1349,7 +1378,7 @@ function acr_reload__runWork(spec, op) {
   }
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__DoHealth")) {
     const st = __xar_m.state;
-    const check = acr_reload__versionspecHealthCheck(spec);
+    const check = acr_reload__versionspeceHealthCheck(spec);
     if ((check === null)) {
       return res.ok(AcrReload__WorkHealth());
     } else {
@@ -1371,7 +1400,7 @@ function acr_reload__runWork(spec, op) {
     const failed = __xar_m.failedVsn;
     const old = __xar_m.oldVsn;
     const live = __xar_m.liveState;
-    const hook = acr_reload__versionspecRollbackFn(spec);
+    const hook = acr_reload__versionspeceRollbackFn(spec);
     if ((hook === null)) {
       return res.err("no rollback hook");
     } else {
@@ -1383,7 +1412,7 @@ function acr_reload__runWork(spec, op) {
 
 /** Run the operation once the server sent 'run, unless its exit was already queued, and report back. */
 // local
-/** @template S, Q, R, K, X @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} to_2 @param {bigint} ref @param {bigint} deadline @caps (!io !actors !try !dyn) @returns {string} */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} to_2 @param {bigint} ref @param {bigint} deadline @caps (!io !actors !try !e) @returns {string} */
 function acr_reload__workRun(spec, op, to_2, ref, deadline) {
   const __xar_msg = recvTimeout(0n); // recv-match
   if (__xar_msg === null) {
@@ -1421,7 +1450,7 @@ function acr_reload__workRun(spec, op, to_2, ref, deadline) {
  * once running, the untrapped link kills it with its server.
  */
 // local
-/** @template S, Q, R, K, X @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} to_2 @param {bigint} ref @param {bigint} deadline @caps (!io !actors !try !dyn) @returns {string} */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} to_2 @param {bigint} ref @param {bigint} deadline @caps (!io !actors !try !e) @returns {string} */
 function acr_reload__workLoop(spec, op, to_2, ref, deadline) {
   sup.trapExit(true);
   sup.link(to_2);
@@ -1450,7 +1479,7 @@ function acr_reload__workLoop(spec, op, to_2, ref, deadline) {
  * version shares the dispatcher.
  */
 // local
-/** @template S, Q, R, K, X @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} to_2 @param {bigint} ref @param {bigint} deadline @caps (!io !actors !try !dyn) @returns {boolean} */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @param {AcrReload__WorkOp<S, Q, K, X>} op @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} to_2 @param {bigint} ref @param {bigint} deadline @caps (!io !actors !try !e) @returns {boolean} */
 function acr_reload__modDispatch(spec, op, to_2, ref, deadline) {
   const r = xaTry(
     (() => {
@@ -1472,7 +1501,7 @@ function acr_reload__modDispatch(spec, op, to_2, ref, deadline) {
 
 /** Dispatch without invoking user code or waiting for another server's worker. */
 // local
-/** @template S, Q, R, K, X @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @caps (!io !actors !try !dyn) @returns {string} */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps (!io !actors !try !e) @returns {string} */
 function acr_reload__modActorLoop(spec) {
   const __xar_msg = recv(); // recv-match
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrReload__ModWork")) {
@@ -1497,7 +1526,7 @@ function acr_reload__modActorLoop(spec) {
  * dispatcher (and with it every other server on the version) down; the exit notices are discarded.
  */
 // local
-/** @template S, Q, R, K, X @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @caps (!io !actors !try !dyn) @returns {AcrReload__ModActorPid<S, Q, R, K, X>} */
+/** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps (!io !actors !try !e) @returns {AcrReload__ModActorPid<S, Q, R, K, X>} */
 function acr_reload__spawnModActor(spec) {
   return spawn(
     (() => {
@@ -1752,17 +1781,18 @@ function acr_reload__regRecordAudit(reg, action, fromVsn, toVsn, outcome, detail
 
 /**
  * Register an immutable version identity. Reusing a version name would invalidate saved entries.
- * Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
+ * The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+ * needs no dynamic dispatch.
  */
-/** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @caps (!io !actors !try !dyn) @returns {res.Result<string, string>} */
+/** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps (!io !actors !try !e) @returns {res.Result<string, string>} */
 function acr_reload__reloadRegisterVersion(reg, spec) {
-  const vsn = acr_reload__versionspecVersion(spec);
+  const vsn = acr_reload__versionspeceVersion(spec);
   const mpid = acr_reload__spawnModActor(spec);
   const ent = acr_reload__makeRegmodentry(
     vsn,
     mpid,
-    acr_reload__versionspecMetadata(spec),
-    acr_reload__versionspecXaoInfo(spec)
+    acr_reload__versionspeceMetadata(spec),
+    acr_reload__versionspeceXaoInfo(spec)
   );
   const resp = otp.genCall(reg, AcrReload__RegRegister(ent, sym("register"), "registered"), 5000n);
   if ((resp === null)) {
@@ -1788,9 +1818,9 @@ function acr_reload__reloadRegisterVersion(reg, spec) {
  * Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
  * This neither loads the XAO's code nor proves that the behavior was built from the artifact.
  */
-/** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {AcrReload__VersionSpec<S, Q, R, K, X>} spec @param {string} xaoPath @param {(string | null)} expectedSha256 @param {(string | null)} expectedArch @caps (!io !fs-ro !actors !try !dyn) @returns {res.Result<AcrReload__XaoInfo, string>} */
+/** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @param {string} xaoPath @param {(string | null)} expectedSha256 @param {(string | null)} expectedArch @caps (!io !fs-ro !actors !try !e) @returns {res.Result<AcrReload__XaoInfo, string>} */
 function acr_reload__reloadLoadXaoVersion(reg, spec, xaoPath, expectedSha256, expectedArch) {
-  const vsn = acr_reload__versionspecVersion(spec);
+  const vsn = acr_reload__versionspeceVersion(spec);
   const __xar_m = acr_reload__reloadValidateXaoFile(xaoPath, expectedSha256, expectedArch);
   if (false) {
     acr_reload__regRecordAudit(reg, sym("load-xao"), acr_reload__reloadCurrentVersion(reg), vsn, sym("rejected"), reason);
@@ -1798,7 +1828,7 @@ function acr_reload__reloadLoadXaoVersion(reg, spec, xaoPath, expectedSha256, ex
   }
   if (false) {
     const mpid = acr_reload__spawnModActor(spec);
-    const ent = acr_reload__makeRegmodentry(vsn, mpid, acr_reload__versionspecMetadata(spec), info);
+    const ent = acr_reload__makeRegmodentry(vsn, mpid, acr_reload__versionspeceMetadata(spec), info);
     const detail = ("manifest-only (behavior registered separately): xao=" + acr_reload__xaoinfoObjId(info) + " sha256=" + acr_reload__xaoinfoSha256Hex(info));
     const resp = otp.genCall(reg, AcrReload__RegRegister(ent, sym("load-xao"), detail), 5000n);
     if ((resp === null)) {

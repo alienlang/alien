@@ -883,29 +883,29 @@ func chanCtrlOwnerDead[A any](worker AlPid[BoundedFrame[A]], reason AlSym, sent 
 	panic("non-exhaustive")
 }
 
-// After the consumer dies, immediately answer further sends with SessionClosed
-// and exit once the producer closes or terminates.
+// After the consumer dies or close completes, keep answering further sends and closes
+// immediately with SessionClosed and exit once the producer terminates.
 // local
 // !caps: !actors
-func chanCtrlDead(owner AlPid[ChanReply], reason AlSym) bool {
+func chanCtrlClosed(owner AlPid[ChanReply], reason AlSym) bool {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(ChanSendReq); ok {
 		reply := __xar_v.Reply
 		_ = reply
 		send(reply, ChanAck{From: self(), Result: makeSessionclosed(reason)})
-		return chanCtrlDead(owner, reason)
+		return chanCtrlClosed(owner, reason)
 	}
 	if __xar_v, ok := __xar_msg.(ChanCloseReq); ok {
 		reply := __xar_v.Reply
 		_ = reply
 		send(reply, ChanAck{From: self(), Result: makeSessionclosed(reason)})
-		return true
+		return chanCtrlClosed(owner, reason)
 	}
 	if _, ok := __xar_msg.(ChanCredit); ok {
-		return chanCtrlDead(owner, reason)
+		return chanCtrlClosed(owner, reason)
 	}
 	if _, ok := __xar_msg.(ChanDrained); ok {
-		return chanCtrlDead(owner, reason)
+		return chanCtrlClosed(owner, reason)
 	}
 	if (alIsPair(__xar_msg) &&
 		(alHead(__xar_msg) == alSym("down")) &&
@@ -951,10 +951,11 @@ func chanCtrlJoining[A any](owner AlPid[ChanReply], worker AlPid[BoundedFrame[A]
 		if alEqual(from, worker) {
 			if (alTruthy(drained) && alEq(reason, alSym("normal"))) {
 				send(owner, ChanAck{From: self(), Result: true})
+				return chanCtrlClosed(owner, alSym("closed"))
 			} else {
 				send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
+				return chanCtrlClosed(owner, reason)
 			}
-			return true
 		}
 	}
 	if (alIsPair(__xar_msg) &&
@@ -1016,15 +1017,10 @@ func chanCtrlRecv[A any](owner AlPid[ChanReply], worker AlPid[BoundedFrame[A]], 
 		reason := alHead(alTail(alTail(__xar_msg)))
 		_ = reason
 		if alEqual(from, worker) {
-			if alTruthy(waitingClose) {
+			if (alTruthy(waitingClose) || alTruthy(pendingSendP(pendingSend))) {
 				send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
-				return true
-			} else if alTruthy(pendingSendP(pendingSend)) {
-				send(owner, ChanAck{From: self(), Result: makeSessionclosed(reason)})
-				return chanCtrlDead(owner, reason)
-			} else {
-				return chanCtrlDead(owner, reason)
 			}
+			return chanCtrlClosed(owner, reason)
 		}
 	}
 	if (alIsPair(__xar_msg) &&
@@ -1124,7 +1120,7 @@ func boundedChanNew[A any, Ignored any](capacity int64, consume func(BoundedRece
 }
 
 // Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-// Repeated sends after SessionClosed return SessionClosed immediately without blocking.
+// Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
 // !caps: !actors
 func boundedChanSend[A any](ch BoundedChan[A], value A) any /* bool | SessionClosed */ {
 	owner := boundedchanOwner(ch)
@@ -1218,8 +1214,9 @@ func boundedChanRecv[A any](receiver BoundedReceiver[A]) SessionResult[A] {
 	}
 }
 
-// Atomically send credited EOF through the coordinator and join the consumer. Closing after
-// SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
+// Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
+// or sends after close or SessionClosed return SessionClosed immediately without blocking;
+// the coordinator exits automatically once the owner terminates.
 // !caps: !actors
 func boundedChanClose[A any](ch BoundedChan[A]) any /* bool | SessionClosed */ {
 	owner := boundedchanOwner(ch)
@@ -1235,7 +1232,6 @@ func boundedChanClose[A any](ch BoundedChan[A]) any /* bool | SessionClosed */ {
 			res := __xar_v.Result
 			_ = res
 			if alEqual(from, ctrl) {
-				awaitDown(ctrl)
 				return res
 			}
 		}

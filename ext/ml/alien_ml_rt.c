@@ -6,6 +6,7 @@
 #include "rt_cpu_bf16.h"
 /* CR1-W1 end */
 #include "rt_ops.h"
+#include "rt_gemm.h"
 /* CR1-W3 begin */
 #include "rt_cpu_fused_ops.h"
 /* CR1-W3 end */
@@ -1290,8 +1291,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             }
             return true;
         }
-        return rt_op_gemm(st, sa, sb, M, N, K, ta != 0, tb != 0,
-                          out_h, errcode, errbuf, errsz);
+        return rt_gemm2_op(st, sa, sb, M, N, K, ta != 0, tb != 0,
+                           out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "BMM") == 0) {
         if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "BMM expects 8 args"); return false; }
@@ -1343,8 +1344,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             }
             return true;
         }
-        return rt_op_bmm(st, sa, sb, B, M, N, K, ta != 0, tb != 0,
-                         out_h, errcode, errbuf, errsz);
+        return rt_gemm2_bmm_op(st, sa, sb, B, M, N, K, ta != 0, tb != 0,
+                               out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "REDUCE_AXIS") == 0) {
         if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "REDUCE_AXIS expects 5 args"); return false; }

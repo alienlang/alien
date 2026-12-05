@@ -446,14 +446,16 @@
 (def xa-init-preintern-qmap (pairs slot maxs w mod)
   (xa-init-preintern-qval pairs slot maxs (fx+ w 2) mod))
 
-;; Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark.
+;; Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark: a staged literal
+;; (`xa-init-qvec-staged-p`) holds its `n` elements in slots `slot..slot+n-1`, an in-place one only its heap vector in
+;; `slot`, and its elements build above those slots.
 (def xa-init-preintern-qvec (elems slot maxs w mod)
   (if (< (xa-chk-plen elems 0) 0)
     (error "Malformed vector literal: improper argument list")
     (let ((n (xa-list-len elems)))
       (if (fx= n 0)
         (list maxs (fx+ w 3) mod)
-        (let* ((slot1 (fx+ slot n))
+        (let* ((slot1 (if (xa-init-qvec-staged-p slot n) (fx+ slot n) (fx+ slot 1)))
                (max1 (if (fx> slot1 maxs) slot1 maxs)))
           (xa-init-preintern-qelems elems slot1 max1 (fx+ w 3) mod))))))
 
@@ -527,17 +529,46 @@
       (cons (list 3 5 (xa-slot-off sl) 0))
       (xa-init-emit-qvec-loop-buf (cdr elems) (fx- sl 1) slot1 qenv))))
 
-;; Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator.
+;; Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. A literal too
+;; wide for init-frame staging (`xa-init-qvec-staged-p`) is built in place by `xa-init-emit-qvec-heap-buf`.
 (def xa-init-emit-qvec-buf (elems slot qenv acc)
   (let ((n (xa-list-len elems)))
-    (if (fx= n 0)
-      (cons (list 9 "rt_b_vec") (cons (list 4 6 0) (cons (list 4 7 0) acc)))
-      (let* ((slot1 (fx+ slot n))
-             (topsl (fx- slot1 1))
-             (a1 (xa-init-emit-qvec-loop-buf elems topsl slot1 qenv acc)))
-        (cons (list 9 "rt_b_vec")
-          (cons (list 14 6 5 (xa-slot-off topsl))
-            (cons (list 4 7 n) a1)))))))
+    (cond
+      ((fx= n 0) (cons (list 9 "rt_b_vec") (cons (list 4 6 0) (cons (list 4 7 0) acc))))
+      ((xa-init-qvec-staged-p slot n)
+       (let* ((slot1 (fx+ slot n))
+              (topsl (fx- slot1 1))
+              (a1 (xa-init-emit-qvec-loop-buf elems topsl slot1 qenv acc)))
+         (cons (list 9 "rt_b_vec")
+           (cons (list 14 6 5 (xa-slot-off topsl))
+             (cons (list 4 7 n) a1)))))
+      (t (xa-init-emit-qvec-heap-buf elems n slot qenv acc)))))
+
+;; Emit an in-place quoted vector build as pre-normalized numeric IR: `rt_w2p_alloc_vec_nil` allocates the nil-filled
+;; `n`-element vector (from the old generation when it outgrows the nursery) into GC slot `slot`, then every element,
+;; built above that slot, is stored through the `rt_rem_slot` write barrier at the vector's current address, reloaded
+;; from the slot after each build since a collection may move it. Leaves the vector in rax.
+(def xa-init-emit-qvec-heap-buf (elems n slot qenv acc)
+  (let ((voff (xa-slot-off slot)))
+    (->> acc
+      (cons (list 4 7 n))
+      (cons (list 9 "rt_w2p_alloc_vec_nil"))
+      (cons (list 3 5 voff 0))
+      (xa-init-emit-qvec-heap-loop-buf elems 0 voff (fx+ slot 1) qenv)
+      (cons (list 2 0 5 voff)))))
+
+;; Store quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the element into rsi (nested
+;; data uses slots from `slot1`), load the vector, point rdi at its element `i` (tagged address + 16 - 5 + 8i) and
+;; call `rt_rem_slot`, which stores and records the slot when an old-generation vector receives a nursery object.
+(def xa-init-emit-qvec-heap-loop-buf (elems i voff slot1 qenv acc)
+  (if (null elems)
+    acc
+    (->> acc
+      (xa-init-emit-qval-dst (car elems) 6 slot1 qenv)
+      (cons (list 2 7 5 voff))
+      (cons (list 11 7 (fx+ 11 (fx* 8 i))))
+      (cons (list 9 "rt_rem_slot"))
+      (xa-init-emit-qvec-heap-loop-buf (cdr elems) (fx+ i 1) voff slot1 qenv))))
 
 ;; Emit a quoted list's right-to-left `rt_b_cons` loop directly as pre-normalized numeric IR, keeping atom-car
 ;; steps in registers (`mov rsi, rax`) and spilling to GC-rooted `[rbp+toff]` only before compound-car calls.
@@ -731,24 +762,51 @@
            (m1 (xa-emit (cdr rr) (mov-mr 5 (xa-slot-off sl) 0))))
       (xa-init-build-qvec-loop (cdr elems) (- sl 1) ctx1 m1))))
 
-;; Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`.
+;; Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`, or in place
+;; (`xa-init-build-qvec-heap`) when its elements would overrun the init-frame staging budget.
 (def xa-init-build-qvec (elems ctx mod)
   (if (< (xa-chk-plen elems 0) 0)
     (error "Malformed vector literal: improper argument list")
     (let ((n (xa-list-len elems)))
-      (if (equal n 0)
-        (xa-init-build-qvec0-in ctx mod)
-        (let* ((saved (xa-fnctx-xfcslot ctx))
-               (sp (xa-ctx-alloc-slots n ctx))
-               (base (car sp))
-               (ctx1 (cdr sp))
-               (topsl (- (+ base n) 1))
-               (ev (xa-init-build-qvec-loop elems topsl ctx1 mod))
-               (ctx2 (xa-ctx-restore-slot saved (car ev))))
-          (cons ctx2
-            (xa-emit (xa-emit (cdr ev) (mov-ri 7 n))
-              (lea-rm 6 5 (xa-slot-off topsl))
-              (call "rt_b_vec"))))))))
+      (cond
+        ((equal n 0) (xa-init-build-qvec0-in ctx mod))
+        ((not (xa-init-qvec-staged-p (xa-fnctx-xfcslot ctx) n)) (xa-init-build-qvec-heap elems n ctx mod))
+        (t
+         (let* ((saved (xa-fnctx-xfcslot ctx))
+                (sp (xa-ctx-alloc-slots n ctx))
+                (base (car sp))
+                (ctx1 (cdr sp))
+                (topsl (- (+ base n) 1))
+                (ev (xa-init-build-qvec-loop elems topsl ctx1 mod))
+                (ctx2 (xa-ctx-restore-slot saved (car ev))))
+           (cons ctx2
+             (xa-emit (xa-emit (cdr ev) (mov-ri 7 n))
+               (lea-rm 6 5 (xa-slot-off topsl))
+               (call "rt_b_vec")))))))))
+
+;; Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+;; place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into one reserved GC slot, then each element, built above that
+;; slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in rax.
+(def xa-init-build-qvec-heap (elems n ctx mod)
+  (let* ((saved (xa-fnctx-xfcslot ctx))
+         (sp (xa-ctx-alloc-slot ctx))
+         (voff (xa-slot-off (car sp)))
+         (m1 (xa-emit mod (mov-ri 7 n) (call "rt_w2p_alloc_vec_nil") (mov-mr 5 voff 0)))
+         (ev (xa-init-build-qvec-heap-loop elems 0 voff (cdr sp) m1))
+         (ctx2 (xa-ctx-restore-slot saved (car ev))))
+    (cons ctx2 (xa-emit (cdr ev) (mov-rm 0 5 voff)))))
+
+;; Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the
+;; element into rax, move it to rsi, point rdi at element `i` of the reloaded vector (tagged address + 16 - 5 + 8i)
+;; and call `rt_rem_slot`, which stores it and records the slot when an old-generation vector gets a nursery object.
+(def xa-init-build-qvec-heap-loop (elems i voff ctx mod)
+  (if (null elems)
+    (cons ctx mod)
+    (let* ((saved (xa-fnctx-xfcslot ctx))
+           (rr (xa-init-build-qval (car elems) ctx mod))
+           (ctx1 (xa-ctx-restore-slot saved (car rr)))
+           (m1 (xa-emit (cdr rr) (mov-rr 6 0) (mov-rm 7 5 voff) (add-ri 7 (fx+ 11 (fx* 8 i))) (call "rt_rem_slot"))))
+      (xa-init-build-qvec-heap-loop (cdr elems) (fx+ i 1) voff ctx1 m1))))
 
 ;; Fast path emitting startup construction of an empty quoted vector `#()`.
 (def xa-init-build-qvec0-in (ctx mod)
@@ -12384,7 +12442,8 @@
 (def xa-air-m4b-merge-bclos (a b)
   (xa-air-m4b-merge-bclos-loop (xa-append-fast a b) (map) nil))
 
-;; Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
+;; Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+;; (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 (def xa-air-m4b-static-rt-roots ()
   (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
         "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
@@ -12395,7 +12454,7 @@
         "rt_b_number_to_string" "rt_w1s_str_from_cstr" "rt_b_cons"
         "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_apply_list"
         "rt_cstr_to_num" "rt_w2s_cstr_len" "rt_prim_oob"
-        "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
+        "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot" "rt_w2p_alloc_vec_nil"
         "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest"
         "rt_cli_env_telemetry" "rt_cli_validate_flags"
         "rt_cli_run_repl" "rt_cli_run_comp_daemon"
@@ -14091,12 +14150,13 @@
 
 ;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 ;; BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
-;; xa-obj-rt-roots-for.
+;; xa-obj-rt-roots-for; `rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging.
 (def xa-obj-rt-extra-roots (lib-p has-ffi-p bclo-flbls)
   (let* ((base (list "rt_gc_run" "rt_alloc_slow" "rt_cons_slow"
                      "rt_err_arity" "rt_err_notfn" "rt_sb_stack_err"
                      "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to_depth"
                      "rt_freeze_const_globals" "rt_intern_buf" "rt_b_vec" "rt_b_f64"
+                     "rt_rem_slot" "rt_w2p_alloc_vec_nil"
                      "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
                      "rt_pal_stack_limit_raw" "rt_pal_futex_table_init"
                      "rt_pal_futex_table_destroy" "rt_pal_exit"))
@@ -14259,8 +14319,10 @@
   (xa-obj-x64-emit-tramps-td exps lib-pfx nil fn-lbl-map acc))
 
 ;; Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+;; A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 (def xa-obj-x64-pro-r15 (nslots acc)
-  (let* ((buf (xa-asm acc (push 5)))
+  (let* ((_n (xa-frame-slots-check nslots))
+         (buf (xa-asm acc (push 5)))
          (buf (xa-asm buf (mov-rr 5 4)))
          (buf (xa-asm buf (push-i nslots)))
          (buf (xa-asm buf (push 3)))
@@ -15249,3 +15311,333 @@
                           (p (xa-jit-x64-from-cmod kept symalist jitvbase)))
                   (cons w p))))
          (if (eq (car r) 'whole) (xa-jit-x64-from-cmod full symalist jitvbase) (cdr r)))))))
+
+;;; ============================================================================
+;;; Defmacro Scratch-Sandbox Demand Shake
+;;; ============================================================================
+
+;; Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
+;; `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.
+(def xa-umac-std-def-names (forms acc)
+  (if (null (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (nm (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+                        (let ((hn (string-downcase (str (car f)))))
+                          (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))))
+                 (xa-def-hdr-name (nth 1 f))
+                 nil)))
+      (xa-umac-std-def-names (cdr forms) (if (and (not (null nm)) (symbolp nm)) (xa-sb-put (str nm) t acc) acc)))))
+
+;; Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order.
+(def xa-umac-scratch-roots (names stdset acc)
+  (if (null names)
+    (reverse acc)
+    (xa-umac-scratch-roots (cdr names) stdset
+      (if (xa-sb-has-p (car names) stdset) acc (cons (car names) acc)))))
+
+;; The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
+;; user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
+;; roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
+;; so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+(def xa-umac-scratch-shake (mod uforms stdforms)
+  (let* ((stdset (xa-umac-std-def-names stdforms nil))
+         (hooks (cons "xa-std-proper-list-p"
+                  (xa-air-std-roots t (xa-air-needed-hook-mask uforms nil nil) (xa-cmod-trace-fn mod))))
+         (r0 (xa-shake-seed-names hooks (xa-cmod-xcmfuns mod) nil nil)))
+    (xa-shake-mod-finish mod (xa-umac-scratch-roots (xa-cmod-xcmfunord mod) stdset nil) r0)))
+
+;;; ============================================================================
+;;; Module-Preserving Private-Macro Expansion (cacheable pre-expanded library modules)
+;;; ============================================================================
+
+;; Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
+;; "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
+(def xa-mpm-reject (why)
+  (error (cat "NOT_PRIVATE_MODULE: " why)))
+
+;; Lowercase head name of a list form, or "" for anything that is not a pair headed by a non-nil symbol.
+(def xa-mpm-head (f)
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f))))
+    (string-downcase (str (car f)))
+    ""))
+
+;; Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
+;; source order; a nested `(module ...)` is rejected.
+(def xa-mpm-split-body (body hdrs rest)
+  (cond
+    ((null body) (cons (reverse hdrs) (reverse rest)))
+    ((null (pairp body)) (xa-mpm-reject "module body is not a proper list"))
+    (t
+     (let* ((f (car body))
+            (hn (xa-mpm-head f)))
+       (cond
+         ((equal hn "module") (xa-mpm-reject "nested (module ...) form"))
+         ((or (equal hn "import") (equal hn "export"))
+          (xa-mpm-split-body (cdr body) (cons f hdrs) rest))
+         (t (xa-mpm-split-body (cdr body) hdrs (cons f rest))))))))
+
+;; AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body.
+(def xa-mpm-macro-names (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (equal (xa-mpm-head f) "defmacro") (pairp (cdr f)) (symbolp (nth 1 f)) (not (null (nth 1 f))))
+        (xa-mpm-macro-names (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) t acc))
+        (xa-mpm-macro-names (cdr forms) acc)))))
+
+;; Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected).
+(def xa-mpm-chk-export-syms (syms mset)
+  (cond
+    ((null syms) t)
+    ((null (pairp syms)) (xa-mpm-reject "malformed (export ...) clause"))
+    (t
+     (let ((s (car syms)))
+       (cond
+         ((and (symbolp s) (not (null s)) (equal (str s) "*")) (xa-mpm-reject "(export *) may export a macro"))
+         ((and (symbolp s) (not (null s)) (not (null (xa-avl-get (string-downcase (str s)) mset))))
+          (xa-mpm-reject (cat "exported defmacro " (string-downcase (str s)))))
+         (t (xa-mpm-chk-export-syms (cdr syms) mset)))))))
+
+;; Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
+;; imports are resolved (non-partially) against the supplied macro-free dependency modules.
+(def xa-mpm-chk-headers (hdrs mset)
+  (if (null hdrs)
+    t
+    (let* ((f (car hdrs))
+           (hn (xa-mpm-head f)))
+      (cond
+        ((null (xa-proper-list-p f)) (xa-mpm-reject (cat "malformed (" (cat hn " ...) clause"))))
+        ((equal hn "export")
+         (let ((_c (xa-mpm-chk-export-syms (cdr f) mset)))
+           (xa-mpm-chk-headers (cdr hdrs) mset)))
+        ((null (pairp (cdr f))) (xa-mpm-reject "malformed (import ...) clause"))
+        (t (xa-mpm-chk-headers (cdr hdrs) mset))))))
+
+;; Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings.
+(def xa-mpm-export-set (hdrs acc)
+  (if (null hdrs)
+    acc
+    (let ((f (car hdrs)))
+      (if (equal (xa-mpm-head f) "export")
+        (xa-mpm-export-set (cdr hdrs) (xa-mpm-put-syms (cdr f) acc))
+        (xa-mpm-export-set (cdr hdrs) acc)))))
+
+;; Add every non-nil symbol of a proper list to an AVL set of lowercase names.
+(def xa-mpm-put-syms (syms acc)
+  (if (null (pairp syms))
+    acc
+    (xa-mpm-put-syms (cdr syms)
+      (if (and (symbolp (car syms)) (not (null (car syms))))
+        (xa-avl-put (string-downcase (str (car syms))) t acc)
+        acc))))
+
+;; AVL set of the lowercase names every top-level def form of `forms` defines.
+(def xa-mpm-def-names (forms acc)
+  (if (null forms)
+    acc
+    (let ((nm (xa-umac-any-def-name (car forms))))
+      (xa-mpm-def-names (cdr forms) (if (null nm) acc (xa-avl-put nm t acc))))))
+
+;; Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned).
+(def xa-mpm-chk-exports-kept (names before after)
+  (cond
+    ((null names) t)
+    ((and (not (null (xa-avl-get (car names) before))) (null (xa-avl-get (car names) after)))
+     (xa-mpm-reject (cat "expansion dropped exported definition " (car names))))
+    (t (xa-mpm-chk-exports-kept (cdr names) before after))))
+
+;; Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body.
+(def xa-mpm-chk-no-decls (forms)
+  (if (null forms)
+    t
+    (let ((hn (xa-mpm-head (car forms))))
+      (if (or (equal hn "module") (equal hn "import") (equal hn "export"))
+        (xa-mpm-reject (cat "macro expansion emitted (" (cat hn " ...)")))
+        (xa-mpm-chk-no-decls (cdr forms))))))
+
+;; Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
+;; the first free gensym id.
+(def xa-mpm-body-prep (body)
+  (let* ((_chk (xa-check-no-internal-syms-only-opts body nil))
+         (_chkx (xa-umac-chk-no-xam-defs body))
+         (_clash (xa-umac-chk-fn-macro-clash body (xa-umac-top-macro-names body nil)))
+         (_tmc (xa-tr-chk-macro-collide body nil)))
+    (+ (xa-umac-max-mg-loop (list body) 0) 1)))
+
+;; Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
+;; macro-helper pruning.
+(def xa-mpm-body-post (out0 hset)
+  (let* ((_dchk (xa-mpm-chk-no-decls out0))
+         (_ichk (xa-check-no-internal-ops-opts out0 nil)))
+    (xa-umac-prune-dead-helpers out0 hset)))
+
+;; Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
+;; resolve to a supplied module; returns `(start-id . flattened-forms)`.
+(def xa-mpm-flat-prep (forms)
+  (let* ((_chk (xa-check-no-internal-syms-only-opts forms nil))
+         (_chkx (xa-umac-chk-no-xam-defs forms))
+         (_nchk (xa-mod-chk-nested-modimp forms))
+         (mforms (xa-expand-modules-if-opt forms nil nil))
+         (_pchk (xa-mod-enforce-privs mforms))
+         (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
+         (_tmc (xa-tr-chk-macro-collide mforms nil)))
+    (cons (+ (xa-umac-max-mg-loop (list mforms) 0) 1) mforms)))
+
+;; Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers.
+(def xa-mpm-flat-post (out0 hset)
+  (let* ((out1 (xa-mod-enforce-privs (xa-mh-strip out0)))
+         (_ichk (xa-check-no-internal-ops-opts out1 nil)))
+    (xa-umac-prune-dead-helpers out1 hset)))
+
+;; Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
+;; `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+(def xa-mpm-run-waves (what forms start-id) (!try !jit)
+  (let ((res (xa-umac-run-pass-try-h forms start-id 0 nil (xa-umac-total-fuel))))
+    (if (car res)
+      (cdr res)
+      (xa-mpm-reject (cat what (cat ": " (if (stringp (cdr res)) (cdr res) (format-sexp (cdr res)))))))))
+
+;; Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening).
+(def xa-mpm-flatten (forms)
+  (let* ((_chk (xa-check-no-internal-ops forms))
+         (_nchk (xa-mod-chk-nested-modimp forms)))
+    (xa-mod-enforce-privs (xa-expand-modules-if-opt forms nil nil))))
+
+;; Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
+;; or nil when the name carries no gensym.
+(def xa-mpm-mg-span (s)
+  (let ((i (string-find s "__mg_" 0)))
+    (if (< i 0)
+      nil
+      (let ((j (xa-mpm-digits-end s (+ i 5) (len s))))
+        (if (and (> j (+ i 5)) (< j (len s)) (equal (char-code-at s j) 95))
+          (cons i j)
+          nil)))))
+
+;; Index of the first non-digit byte of `s` at or after `i`.
+(def xa-mpm-digits-end (s i n)
+  (if (and (< i n) (>= (char-code-at s i) 48) (<= (char-code-at s i) 57))
+    (xa-mpm-digits-end s (+ i 1) n)
+    i))
+
+;; Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
+;; expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
+;; keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
+(def xa-mpm-canon-loop (stk acc idmap nid)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null x) (xa-mpm-canon-loop rem (cons (cons "n" nil) acc) idmap nid))
+        ((symbolp x)
+         (let* ((s (str x))
+                (sp (xa-mpm-mg-span (string-downcase s))))
+           (if (null sp)
+             (xa-mpm-canon-loop rem (cons (cons "s" s) acc) idmap nid)
+             (let* ((id (sub s (+ (car sp) 5) (cdr sp)))
+                    (hit (xa-avl-get id idmap))
+                    (k (if (null hit) nid (cdr hit)))
+                    (cs (cat (sub s 0 (car sp)) (cat "__mg_c" (cat (str k) (sub s (cdr sp) (len s)))))))
+               (xa-mpm-canon-loop rem (cons (cons "g" cs) acc)
+                 (if (null hit) (xa-avl-put id k idmap) idmap) (if (null hit) (+ nid 1) nid))))))
+        ((pairp x) (xa-mpm-canon-loop (cons (car x) (cons (cdr x) rem)) (cons (cons "p" nil) acc) idmap nid))
+        ((vecp x) (xa-mpm-canon-loop (xa-umac-push-vec x 0 (len x) rem) (cons (cons "v" (len x)) acc) idmap nid))
+        (t (xa-mpm-canon-loop rem (cons (cons "a" x) acc) idmap nid))))))
+
+;; Compare two canonical token lists element by element (tag and payload `equal`).
+(def xa-mpm-tokens-eq (as bs)
+  (cond
+    ((and (null as) (null bs)) t)
+    ((or (null as) (null bs)) nil)
+    ((and (equal (car (car as)) (car (car bs))) (equal (cdr (car as)) (cdr (car bs))))
+     (xa-mpm-tokens-eq (cdr as) (cdr bs)))
+    (t nil)))
+
+;; True when two form lists are identical up to a consistent renumbering of gensym ids.
+(def xa-mpm-alpha-eq (a b)
+  (xa-mpm-tokens-eq (xa-mpm-canon-loop (list a) nil nil 0) (xa-mpm-canon-loop (list b) nil nil 0)))
+
+;; Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection.
+(def xa-mpm-unwrap (what r)
+  (if (equal (at r 0) 'ok)
+    (at r 1)
+    (xa-mpm-reject (cat what (cat ": " (if (stringp (at r 1)) (at r 1) (format-sexp (at r 1))))))))
+
+;; Validate one module form's shape (proper list, valid module name); `what` names it in the rejection.
+(def xa-mpm-chk-mod-shape (f what)
+  (cond
+    ((or (not (equal (xa-mpm-head f) "module")) (null (xa-proper-list-p f)))
+     (xa-mpm-reject (cat what " must be a (module ...) form")))
+    ((or (null (pairp (cdr f))) (null (symbolp (nth 1 f))) (null (nth 1 f))
+         (null (xa-mod-valid-name-p (string-downcase (str (nth 1 f))))))
+     (xa-mpm-reject (cat "invalid module name in " what)))
+    (t t)))
+
+;; Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
+;; and no nested module, so it expands identically in the reference and the module-preserving pipelines.
+(def xa-mpm-chk-deps (deps)
+  (if (null (cdr deps))
+    t
+    (let* ((d (car deps))
+           (_s (xa-mpm-chk-mod-shape d "dependency"))
+           (_m (if (xa-umac-has-defmacro-p (list d))
+                 (xa-mpm-reject (cat "dependency module " (cat (string-downcase (str (nth 1 d))) " defines a defmacro")))
+                 t))
+           (_n (xa-mpm-split-body (cdr (cdr d)) nil nil)))
+      (xa-mpm-chk-deps (cdr deps)))))
+
+;; All but the last element of a non-empty proper list, in order.
+(def xa-mpm-butlast (xs acc)
+  (if (null (cdr xs))
+    (reverse acc)
+    (xa-mpm-butlast (cdr xs) (cons (car xs) acc))))
+
+;; Last element of a non-empty proper list.
+(def xa-mpm-last (xs)
+  (if (null (cdr xs)) (car xs) (xa-mpm-last (cdr xs))))
+
+;; Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
+;; `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
+;; independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
+;; resolve against them (full non-partial flattening). Fails closed with `NOT_PRIVATE_MODULE: <reason>` unless the
+;; target exports no macro and the printed target, read back, prefixed with the deps and flattened, matches the
+;; standard flatten-then-expand frontend over the whole program up to gensym numbering. Returns only the target text.
+(def xa-expand-module-private-macros-source (forms0) (!try !jit)
+  (cond
+    ((or (null (pairp forms0)) (null (xa-proper-list-p forms0)))
+     (xa-mpm-reject "input must be a non-empty list of (module ...) forms ending in exactly one target module"))
+    (t
+     (let* ((_d (xa-mpm-chk-deps forms0))
+            (_t (xa-mpm-chk-mod-shape (xa-mpm-last forms0) "target"))
+            (forms (xa-mpm-unwrap "reader" (xa-try (lambda () (xa-norm-vec-lits forms0)))))
+            (deps (xa-mpm-butlast forms nil))
+            (mf (xa-mpm-last forms))
+            (mname (nth 1 mf))
+            (sp (xa-mpm-split-body (cdr (cdr mf)) nil nil))
+            (hdrs (car sp))
+            (body (cdr sp))
+            (mset (xa-mpm-macro-names body nil)))
+       (if (null mset)
+         (xa-mpm-reject "module defines no defmacro")
+         (let* ((_h (xa-mpm-chk-headers hdrs mset))
+                (rprep (xa-mpm-unwrap "reference expansion" (xa-try (lambda () (xa-mpm-flat-prep forms)))))
+                (rres (xa-mpm-run-waves "reference expansion" (cdr rprep) (car rprep)))
+                (ref (xa-mpm-unwrap "reference expansion"
+                       (xa-try (lambda () (xa-mpm-flat-post (car rres) (cdr rres))))))
+                (bstart (xa-mpm-unwrap "private expansion" (xa-try (lambda () (xa-mpm-body-prep body)))))
+                (bres (xa-mpm-run-waves "private expansion" body bstart))
+                (ebody (xa-mpm-unwrap "private expansion"
+                         (xa-try (lambda () (xa-mpm-body-post (car bres) (cdr bres))))))
+                (exps (xa-mpm-export-set hdrs nil))
+                (_k (xa-mpm-chk-exports-kept (xa-avl-keys-stk (list exps) nil)
+                      (xa-mpm-def-names body nil) (xa-mpm-def-names ebody nil)))
+                (out (cons 'module (cons mname (xa-append-fast hdrs ebody))))
+                (txt (xa-fmt-src-prog-loop (list out) nil (xa-std-lparen) (xa-std-rparen)))
+                (back (xa-mpm-unwrap "re-read" (xa-try (lambda () (xa-norm-vec-lits (xa-std-parse-lisp txt))))))
+                (_one (if (and (pairp back) (null (cdr back))) t (xa-mpm-reject "re-read yielded more than one form")))
+                (chk (xa-mpm-unwrap "re-flatten" (xa-try (lambda () (xa-mpm-flatten (xa-append-fast deps back)))))))
+           (if (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits chk))
+             txt
+             (xa-mpm-reject "module-preserving expansion differs from the flattened reference expansion"))))))))

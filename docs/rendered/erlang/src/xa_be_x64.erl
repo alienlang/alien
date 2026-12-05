@@ -4261,6 +4261,7 @@ xa_be_x64_emit_stack_guard(FrameBytes, St) ->
 
 %% Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 %% fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+%% A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 xa_be_x64_emit_prologue_opts(FnLbl, Aliases, NoguardP, Fr, St) ->
     CountedP = xa_be_x64_fr_counted_p(Fr),
     FramelessP = xa_be_x64_fr_frameless_p(Fr),
@@ -4273,6 +4274,10 @@ xa_be_x64_emit_prologue_opts(FnLbl, Aliases, NoguardP, Fr, St) ->
     _SbFchk = case (al_truthy(SbP) andalso (TotBytes > 32768)) of
         true -> error("Sandbox frame size limit exceeded");
         false -> true
+    end,
+    _GcFchk = case al_truthy(CountedP) of
+        true -> xa_frame_slots_check(NTot);
+        false -> 0
     end,
     St0 = xa_be_x64_emit_entry_aliases(Aliases, xa_be_x64_emit([0, FnLbl], St)),
     St1a = case al_truthy(NoguardP) of
@@ -32254,7 +32259,8 @@ xa_be_x64_compile_jit(Forms, Symalist, Jitvbase) ->
 %% Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 %% compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 %% budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-%% `__xat_` helpers and reject them.
+%% `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+%% user macros reach (`xa-umac-scratch-shake`).
 % !caps: !io
 xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Forms = xa_norm_vec_lits(Forms0),
@@ -32290,7 +32296,8 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
         false -> xa_sbx_check_depth(Expanded)
     end,
     _Nstd = xa_sb_check_no_std_redef(Expanded),
-    Pforms = xa_append_fast(xa_prep_std_forms(Expanded), Expanded),
+    Stdforms = xa_prep_std_forms(Expanded),
+    Pforms = xa_append_fast(Stdforms, Expanded),
     Cspec = xa_sandbox_caps_spec(Caps),
     Cf = xa_cflags_with_tc(
         [nil, Cspec, true],
@@ -32301,7 +32308,10 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Mod0 = xa_be_x64_cmod_set_pure_o2(Mod0a, [nil, nil, nil, Cf]),
     Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(Pforms, Mod0)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), true)),
-    Mod1s = xa_shake_mod(Mod1u, nil),
+    Mod1s = case al_truthy(Mscratch) of
+        true -> xa_umac_scratch_shake(Mod1u, Expanded, Stdforms);
+        false -> xa_shake_mod(Mod1u, nil)
+    end,
     Mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(Mod1s, true)),
     Mod1f = xa_infer_fixparams(Mod1c),
     Mod1ty = xa_infer_types_mod(Mod1f),

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Verifies `xa-validate-fn-type-effs` runs even when all parameter types normalize to `any` (`hastyp == nil`).
+(def f ((g (or (fn () i64 !e) bool)))
+  1)
+
+;; Entry referencing `f`.
+(def main () -> i64
+  (f t))

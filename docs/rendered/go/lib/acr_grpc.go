@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 240 fns, 28 structs | 96 effectful]
+// [Alien pure view (go) | 246 fns, 28 structs | 99 effectful]
 // effects: spawn=12
 package acr_grpc
 
@@ -2025,39 +2025,38 @@ func gsDecodeFrame(buf string) h2.H2framedecoderes {
 	}
 }
 
-// If a mailbox cannot take the terminal message, close independently: even a monitor notice may
-// be dropped on a full mailbox. The manager still watches the coordinator for fallback cleanup.
+// If a mailbox cannot take the terminal message, kill the coordinator so the manager's monitor closes
+// the transport exactly once (avoiding double-close on raw TCP fds).
 // local
-// !caps: (!io !actors !try)
-func gsReaderAbort(tr h2.H2transport, coord AlPid[GsMsg]) AlSym {
-	trClose(tr)
+// !caps: (!actors !try)
+func gsReaderAbort(coord AlPid[GsMsg]) AlSym {
 	sup.exitActor(coord, alSym("kill"))
 	return alSym("coord-unavailable")
 }
 
 // Forward EOF or a protocol error, with an out-of-band teardown on mailbox failure.
 // local
-// !caps: (!io !actors !try)
-func gsReaderEnd(tr h2.H2transport, coord AlPid[GsMsg], code int64, detail string) AlSym {
+// !caps: (!actors !try)
+func gsReaderEnd(coord AlPid[GsMsg], code int64, detail string) AlSym {
 	if alTruthy(grpcSend(coord, GsInEnd{Code: code, Detail: detail})) {
 		return alSym("input-ended")
 	} else {
-		return gsReaderAbort(tr, coord)
+		return gsReaderAbort(coord)
 	}
 }
 
-// Deliver one frame at a time, explicitly closing when the coordinator cannot keep up.
+// Deliver one frame at a time, aborting when the coordinator cannot keep up.
 // local
 // !caps: (!io !actors !try)
 func gsReaderLoop(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 	__xar_m := gsDecodeFrame(buf)
 	if false {
 		if (!(alTruthy(grpcSend(coord, GsInFrame{Frame: frame, AtNs: net.acrMonotonicNs()})))) {
-			return gsReaderAbort(tr, coord)
+			return gsReaderAbort(coord)
 		} else {
 			__xar_msg := alRecvTimeout(20000) // recv-match
 			if __xar_msg == nil {
-				return gsReaderAbort(tr, coord)
+				return gsReaderAbort(coord)
 			} else {
 				__xar_m_2 := alAt(__xar_msg, 1)
 				if _, ok := __xar_m_2.(GsReadNext); ok {
@@ -2070,7 +2069,6 @@ func gsReaderLoop(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 					p := alHead(alTail(__xar_m_2))
 					_ = p
 					if alEqual(p, coord) {
-						trClose(tr)
 						return alSym("coord-down")
 					}
 				}
@@ -2079,12 +2077,12 @@ func gsReaderLoop(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 		}
 	}
 	if false {
-		return gsReaderEnd(tr, coord, code, detail)
+		return gsReaderEnd(coord, code, detail)
 	}
 	if false {
 		chunk := trRead(tr, 65536)
 		if ((chunk == nil) || (alLen(chunk) == 0)) {
-			return gsReaderEnd(tr, coord, 0, "eof")
+			return gsReaderEnd(coord, 0, "eof")
 		} else {
 			return gsReaderLoop(tr, alCat(buf, chunk), coord)
 		}
@@ -2099,13 +2097,13 @@ func gsReaderPreface(tr h2.H2transport, buf string, coord AlPid[GsMsg]) AlSym {
 	pre := h2.acrH2Preface()
 	n := imin(alLen(buf), 24)
 	if (!(alEqual(alSub(buf, 0, n), alSub(pre, 0, n)))) {
-		return gsReaderEnd(tr, coord, 1, "invalid connection preface")
+		return gsReaderEnd(coord, 1, "invalid connection preface")
 	} else if (alLen(buf) >= 24) {
 		return gsReaderLoop(tr, alSub(buf, 24, alLen(buf)), coord)
 	} else {
 		chunk := trRead(tr, 65536)
 		if ((chunk == nil) || (alLen(chunk) == 0)) {
-			return gsReaderEnd(tr, coord, 0, "eof")
+			return gsReaderEnd(coord, 0, "eof")
 		} else {
 			return gsReaderPreface(tr, alCat(buf, chunk), coord)
 		}
@@ -2957,7 +2955,7 @@ func gsParseHdrs(pairs []struct{ Head string; Tail string }, trailersP bool, see
 	}
 }
 
-// Check required request pseudo-headers after parsing.
+// Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
 // local
 func gsReqHdrs(pairs []struct{ Head string; Tail string }) GsReqHdrs {
 	r := gsParseHdrs(pairs, nil, nil, makeGsreqhdrs("", map[any]any{}, map[any]any{}), map[any]any{})
@@ -2966,8 +2964,10 @@ func gsReqHdrs(pairs []struct{ Head string; Tail string }) GsReqHdrs {
 		return r
 	} else if (!(alHas(ps, ":method") && alHas(ps, ":scheme") && alHas(ps, ":path"))) {
 		return gsreqhdrsWithErr(r, "missing required pseudo-header")
-	} else if (alLen(alGet(ps, ":path")) == 0) {
-		return gsreqhdrsWithErr(r, "empty :path")
+	} else if ((alLen(alGet(ps, ":method")) == 0) ||
+		(alLen(alGet(ps, ":scheme")) == 0) ||
+		(alLen(alGet(ps, ":path")) == 0)) {
+		return gsreqhdrsWithErr(r, "empty required pseudo-header")
 	} else {
 		return r
 	}
@@ -3069,10 +3069,10 @@ func gsHpackFieldEnd(block string, pos int64, prefix int64) int64 {
 	panic("non-exhaustive")
 }
 
-// Decode one representation at a time, charging RFC 7541 field sizes before retaining any pair.
-// On overflow close the connection rather than trying to reuse a partial dynamic table.
+// Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
+// table size updates before retaining any pair. On overflow close the connection.
 // local
-func gsHpackDecode(ctx h2.Hpackctx, block string, pos int64, size int64, count int64, acc []struct{ Head string; Tail string }) h2.Hpackdecoderes {
+func gsHpackDecode(ctx h2.Hpackctx, block string, pos int64, size int64, count int64, upds int64, acc []struct{ Head string; Tail string }) h2.Hpackdecoderes {
 	if (pos == alLen(block)) {
 		return h2.hpackok(reverse(acc), ctx)
 	} else {
@@ -3093,6 +3093,8 @@ func gsHpackDecode(ctx h2.Hpackctx, block string, pos int64, size int64, count i
 			return h2.hpackerr("truncated HPACK representation")
 		} else if ((prefix == 5) && (count > 0)) {
 			return h2.hpackerr("HPACK size update after header field")
+		} else if ((prefix == 5) && (upds >= 32)) {
+			return h2.hpackerr("too many HPACK dynamic table size updates")
 		} else if ((!(prefix == 5)) && (count >= 128)) {
 			return h2.hpackerr("too many decoded header fields")
 		} else {
@@ -3102,14 +3104,14 @@ func gsHpackDecode(ctx h2.Hpackctx, block string, pos int64, size int64, count i
 			}
 			if false {
 				if (fields == nil) {
-					return gsHpackDecode(ctx1, block, next, size, count, acc)
+					return gsHpackDecode(ctx1, block, next, size, count, alWrap((upds + 1)), acc)
 				} else {
 					p := alHead(fields)
 					total := alWrap((size + alWrap((32 + alWrap((alLen(alHead(p)) + alLen(alTail(p))))))))
 					if (total > 65536) {
 						return h2.hpackerr("decoded header list exceeds 64 KiB")
 					} else {
-						return gsHpackDecode(ctx1, block, next, total, alWrap((count + 1)), alCons(p, acc))
+						return gsHpackDecode(ctx1, block, next, total, alWrap((count + 1)), upds, alCons(p, acc))
 					}
 				}
 			}
@@ -3122,7 +3124,7 @@ func gsHpackDecode(ctx h2.Hpackctx, block string, pos int64, size int64, count i
 // local
 // !caps: (!io !actors !dyn !try)
 func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *GsConn {
-	_ = gsHpackDecode(gsconnDec(st), block, 0, 0, 0, nil)
+	_ = gsHpackDecode(gsconnDec(st), block, 0, 0, 0, 0, nil)
 	if false {
 		return gsFatal(st, 9, detail)
 	}
@@ -3688,18 +3690,22 @@ func gsWatcherDown(st GsConn, w AlPid[GsWatchMsg]) GsConn {
 // Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is
 // the activity count at the last progress mark. A connection with no running handler whose
 // progress-at is older than the idle budget is closed cleanly with GOAWAY(NO_ERROR), whatever
-// half-open streams, PINGs or other control frames it carries.
+// half-open streams, PINGs or other control frames it carries. A header block left unfinished
+// (CONTINUATION pending) for 2 s is a connection error, GOAWAY(PROTOCOL_ERROR), busy or not.
 // local
 // !caps: (!io !actors !dyn !try)
 func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 	now := net.acrMonotonicNs()
 	init := (!alTruthy(gsconnGotSettings(st)))
+	inCont := (!(gsconnContSid(st) == 0))
+	contUntil := func() any { if alTruthy(inCont) { return alWrap((gsconnContAt(st) + 2000000000)) }; return 0 }()
 	s0 := gsDrain(gsExpireDue(st, mapKeys(gsconnStreams(st)), now))
 	busy := gsBusyP(gsconnStreams(s0), mapKeys(gsconnStreams(s0)))
 	s := func() any { if (alTruthy(busy) || (!(gsconnActivity(s0) == seen))) { return gsconnWithProgressAt(s0, now) }; return s0 }()
 	ss := gsconnStreams(s)
 	idleNs := gsIdleNs(s)
 	idleAt := alWrap((gsconnProgressAt(s) + idleNs))
+	baseUntil := func() any { if alTruthy(init) { return gsconnPrefaceUntil(s) }; return idleAt }()
 	until := func() any {
 		if alTruthy(gsSendableP(s, mapKeys(ss))) {
 			return now
@@ -3707,7 +3713,7 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 			return gsNextDeadline(
 				ss,
 				mapKeys(ss),
-				func() any { if alTruthy(init) { return gsconnPrefaceUntil(s) }; return idleAt }(),
+				func() any { if alTruthy(inCont) { return imin(baseUntil, contUntil) }; return baseUntil }(),
 				idleNs,
 			)
 		}
@@ -3715,6 +3721,9 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 	if (alTruthy(init) && (now >= gsconnPrefaceUntil(s))) {
 		gsShutdown(s)
 		return alSym("preface-timeout")
+	} else if (alTruthy(inCont) && (now >= contUntil)) {
+		gsFatal(s, 1, "header block timeout")
+		return alSym("header-timeout")
 	} else if ((!alTruthy(init)) && (!alTruthy(busy)) && (now >= idleAt)) {
 		gsFatal(s, 0, "idle timeout")
 		return alSym("idle-timeout")
@@ -3978,9 +3987,7 @@ func gsMgrDrain(m GsMgr, deadlineNs int64) bool {
 // local
 // !caps: (!io !actors !dyn !try)
 func gsMgrAdmit(m GsMgr, tr h2.H2transport, pc string, acceptor AlPid[GsAcceptAck], deadline int64) GsMgr {
-	if (!(net.acrMonotonicNs() < deadline)) {
-		return m
-	} else if (alLen(gsmgrConns(m)) >= gsConnCap()) {
+	if ((!(net.acrMonotonicNs() < deadline)) || (alLen(gsmgrConns(m)) >= gsConnCap())) {
 		grpcSend(acceptor, GsAcceptAcked{Deadline: deadline, Owned: nil})
 		return m
 	} else {
@@ -4188,39 +4195,36 @@ func gsTlsAcceptLoop(lfd int64, cfg tls.Tlsservercfg, tmo int64, mgr AlPid[GsMgr
 	}
 }
 
-// Transfer a transport only after acknowledged admission; a dead or stalled manager cannot orphan it.
+// Transfer a transport only after acknowledged admission. The manager answers every offer (a stale one, past
+// deadline, with owned nil), so waiting for that answer or its down notice with no racing timeout keeps a single
+// owner: either a coordinator owns tr, or this acceptor closes it.
 // local
 // !caps: (!io !actors !try)
 func gsHandoff(mgr AlPid[GsMgrMsg], tr h2.H2transport, pc string) bool {
 	deadline := alWrap((net.acrMonotonicNs() + 1000000000))
 	if (alTruthy(grpcSend(mgr, GsMgrAccept{Tr: tr, PeerCert: pc, Acceptor: self(), Deadline: deadline})) &&
 		alTruthy(func() any {
-			__xar_msg := alRecvTimeout(msUntil(deadline, net.acrMonotonicNs())) // recv-match
-			if __xar_msg == nil {
-				return nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(GsAcceptAcked); ok {
-					d := __xar_v.Deadline
-					_ = d
-					owned := __xar_v.Owned
-					_ = owned
-					if (d == deadline) {
-						return owned
-					}
+			__xar_msg := alRecv() // recv-match
+			if __xar_v, ok := __xar_msg.(GsAcceptAcked); ok {
+				d := __xar_v.Deadline
+				_ = d
+				owned := __xar_v.Owned
+				_ = owned
+				if (d == deadline) {
+					return owned
 				}
-				if (alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("down")) &&
-					(alIsPair(alTail(__xar_m)) &&
-						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-					p := alHead(alTail(__xar_m))
-					_ = p
-					if alEqual(p, mgr) {
-						return nil
-					}
-				}
-				return nil
 			}
+			if (alIsPair(__xar_msg) &&
+				(alHead(__xar_msg) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg)) &&
+					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+				p := alHead(alTail(__xar_msg))
+				_ = p
+				if alEqual(p, mgr) {
+					return nil
+				}
+			}
+			return nil
 		}())) {
 		return true
 	} else {
@@ -4319,12 +4323,27 @@ func gsHsMs(topts map[AlSym]string, dflt int64) int64 {
 // 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
 // mTLS, 'timeout-ms); ALPN is always "h2". The options are parsed once; one accept loop hands every
 // socket to its own handshake actor, so silent sockets cannot block new clients. nil when the options
-// are invalid or the port cannot be bound.
+// are invalid (an unreadable 'client-ca-pem path included) or the port cannot be bound.
 // !caps: (!io !fs-ro !actors !dyn !try)
 func grpcServerStartTlsOpts(port int64, routes GrpcRoutes, certDer string, key string, topts map[AlSym]string, opts GrpcServerOpts) *GrpcServer {
 	o := gsNormOpts(opts)
 	tmo := gsHsMs(topts, grpcserveroptsHandshakeMs(o))
-	cfg := func() any { if (alTruthy(tlsOptsOk(key, certDer, topts)) && (tmo > 0)) { return tls.acrTlsServerCfgOpts(certDer, key, alPut(topts, alSym("alpn"), "h2")) }; return nil }()
+	cfg := func() any {
+		if (alTruthy(tlsOptsOk(key, certDer, topts)) && (tmo > 0)) {
+			r := xaTry(
+				func() *tls.Tlsservercfg {
+					return tls.acrTlsServerCfgOpts(certDer, key, alPut(topts, alSym("alpn"), "h2"))
+				},
+			)
+			if (vecp(r) && alEq(alAt(r, 0), alSym("ok"))) {
+				return alAt(r, 1)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}()
 	if (cfg == nil) {
 		return nil
 	} else {
@@ -4358,7 +4377,8 @@ func grpcServerPort(srv GrpcServer) int64 {
 }
 
 // Stop a server: close the listener (waking every acceptor), GOAWAY and close every connection, and
-// wait until acceptors and connections are gone; t when shutdown completed in time.
+// wait until acceptors and connections are gone; t when shutdown completed in time. The manager exits right
+// after replying and its down notice is consumed, so the caller's mailbox is left as it was.
 // !caps: (!io !actors)
 func grpcServerStop(srv GrpcServer) bool {
 	var me AlPid[GsMgrReply] = self()
@@ -4374,6 +4394,23 @@ func grpcServerStop(srv GrpcServer) bool {
 		if __xar_v, ok := __xar_m.(GsMgrStopped); ok {
 			ok := __xar_v.Ok
 			_ = ok
+			{
+				__xar_msg_2 := alRecvTimeout(5000) // recv-match
+				if __xar_msg_2 == nil {
+					_ = nil
+				} else {
+					__xar_m_2 := alAt(__xar_msg_2, 1)
+					if ((alIsPair(__xar_m_2) &&
+							(alHead(__xar_m_2) == alSym("down")) &&
+							(alIsPair(alTail(__xar_m_2)) &&
+								(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+						func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, mgr) }()) {
+						p := alHead(alTail(__xar_m_2))
+						_ = p
+						_ = true
+					}
+				}
+			}
 			return ok
 		}
 		if (alIsPair(__xar_m) &&
@@ -4480,7 +4517,7 @@ func interpret(res h2.H2result) GrpcStreamResponse {
 		src := func() any { if ((alLen(trl) == 0) && (alLen(body) == 0)) { return hdrs }; return trl }()
 		code := parseStatus(alMapGetOr(src, "grpc-status", ""))
 		msg := grpcPctDecode(alMapGetOr(src, "grpc-message", ""))
-		if ((code < 0) && (!(status == 200))) {
+		if ((!(status == 200)) && ((code < 0) || (code == 0))) {
 			return makeGrpcstreamresponse(
 				grpcHttpStatusToCode(status),
 				alCat("HTTP status ", alStr(status)),
@@ -4578,7 +4615,9 @@ type GrpcCallDone struct {
 
 func (GrpcCallDone) isGrpcCallReply() {}
 
-// Use only the time left after H2 admission. Cancel a timed-out request as soon as its ID is known.
+// Use only the time left after H2 admission. Every wait here (admission, response) ends by the deadline and a
+// timed-out request is cancelled without waiting for an answer, so the proxy running this exits right after the
+// deadline and grpc-call-raw can always collect its exit.
 // local
 // !caps: (!io !actors)
 func callH2(client h2.H2client, path string, body string, md map[string]string, timeoutP bool, until int64) h2.H2result {
@@ -4586,12 +4625,13 @@ func callH2(client h2.H2client, path string, body string, md map[string]string, 
 	if (left == 0) {
 		return h2.h2err("request timeout")
 	} else {
-		handle := h2.acrH2RequestAsync(
+		handle := h2.acrH2RequestAsyncWithin(
 			client,
 			"POST",
 			path,
 			callHeaders(md, func() any { if alTruthy(timeoutP) { return left }; return 0 }()),
 			body,
+			left,
 		)
 		remaining := msUntil(until, net.acrMonotonicNs())
 		r := func() any { if (remaining == 0) { return h2.h2err("request timeout") }; return h2.acrH2Await(handle, remaining) }()
@@ -4600,7 +4640,7 @@ func callH2(client h2.H2client, path string, body string, md map[string]string, 
 			_ = r
 			if false {
 				if (alEqual(detail, "request timeout") && (sid >= 0)) {
-					h2.acrH2ResetStream(client, sid, 8)
+					h2.acrH2CancelStream(client, sid)
 				}
 			} else {
 				_ = nil
@@ -4610,43 +4650,163 @@ func callH2(client h2.H2client, path string, body string, md map[string]string, 
 	}
 }
 
-// Count admission and response time against one deadline. The proxy can cancel after a late ID.
-// H2 owns uploads; it must discard queued outbound DATA if trailers-only finishes a call early.
+// Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
+// local
+func pathOkLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c >= 33) && (c <= 126))
+	}()) {
+		return pathOkLoop(s, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
+// local
+func grpcPathOk(path string) bool {
+	return alAnd(
+		(alLen(path) > 0),
+		func() any {
+			return alAnd((alAt(path, 0) == 47), func() any { return pathOkLoop(path, 0, alLen(path)) })
+		},
+	)
+}
+
+// Upper bound on how long a call waits for its proxy's down notice once the proxy has replied or the deadline
+// passed. The proxy exits right after replying and every wait it makes ends by the deadline, so this is only
+// reached when the scheduler cannot run it for that long.
+// local
+func callReapMs() int64 {
+	return 2000
+}
+
+// Consume the down notice of a proxy that is exiting, so no monitor message outlives the call.
+// local
+// !caps: !actors
+func callReap(proxy AlPid[GrpcCallReply]) bool {
+	__xar_msg := alRecvTimeout(callReapMs()) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			if alEqual(p, proxy) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// After the caller's deadline: the proxy's own waits share it, so it now replies (a response that made the deadline
+// by the proxy's clock is still returned) or exits without replying. Either way its down notice is consumed.
+// local
+// !caps: !actors
+func callWindDown(proxy AlPid[GrpcCallReply]) h2.H2result {
+	__xar_msg := alRecvTimeout(callReapMs()) // recv-match
+	if __xar_msg == nil {
+		return h2.h2err("request timeout")
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(GrpcCallDone); ok {
+			from := __xar_v.From
+			_ = from
+			r := __xar_v.Res
+			_ = r
+			if alEqual(from, proxy) {
+				callReap(proxy)
+				return r
+			}
+		}
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			if alEqual(p, proxy) {
+				return h2.h2err("request timeout")
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Wait for the proxy's reply until the deadline, consuming its down notice on every path (reply, crash, deadline).
+// A normal exit without a reply means the proxy saw the deadline pass first, so it is DEADLINE_EXCEEDED rather than
+// a failure, whichever of that notice and this actor's own timer arrives first.
+// local
+// !caps: (!io !actors)
+func callAwait(proxy AlPid[GrpcCallReply], until int64) h2.H2result {
+	__xar_msg := alRecvTimeout(msUntil(until, net.acrMonotonicNs())) // recv-match
+	if __xar_msg == nil {
+		return callWindDown(proxy)
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(GrpcCallDone); ok {
+			from := __xar_v.From
+			_ = from
+			r := __xar_v.Res
+			_ = r
+			if alEqual(from, proxy) {
+				callReap(proxy)
+				return r
+			}
+		}
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			reason := alHead(alTail(alTail(__xar_m)))
+			_ = reason
+			if alEqual(p, proxy) {
+				if alEq(reason, alSym("normal")) {
+					return h2.h2err("request timeout")
+				} else {
+					return h2.h2err("request proxy failed")
+				}
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
+// reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
+// reply and down notice are both consumed. H2 owns uploads; it must discard queued outbound DATA if trailers-only
+// finishes a call early.
 // !caps: (!io !actors)
 func grpcCallRaw(c GrpcClient, path string, body string, md map[string]string, timeoutMs int64) GrpcStreamResponse {
-	wait := func() any { if (timeoutMs > 0) { return imin(timeoutMs, 86400000) }; return 3600000 }()
-	until := alWrap((net.acrMonotonicNs() + alWrap((wait * 1000000))))
-	var me AlPid[GrpcCallReply] = self()
-	var proxy AlPid[GrpcCallReply] = spawn(
-		func() any {
-			r := callH2(grpcclientH2(c), path, body, md, (timeoutMs > 0), until)
-			if (msUntil(until, net.acrMonotonicNs()) > 0) {
-				send(me, GrpcCallDone{From: self(), Res: r})
-			}
-			return alSym("done")
-		},
-		nil,
-	)
-	return interpret(
-		func() any {
-			__xar_msg := alRecvTimeout(msUntil(until, net.acrMonotonicNs())) // recv-match
-			if __xar_msg == nil {
-				return h2.h2err("request timeout")
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(GrpcCallDone); ok {
-					from := __xar_v.From
-					_ = from
-					r := __xar_v.Res
-					_ = r
-					if alEqual(from, proxy) {
-						return r
-					}
+	if (!alTruthy(grpcPathOk(path))) {
+		return makeGrpcstreamresponse(3, "invalid grpc request path", nil, map[any]any{}, map[any]any{})
+	} else {
+		wait := func() any { if (timeoutMs > 0) { return imin(timeoutMs, 86400000) }; return 3600000 }()
+		until := alWrap((net.acrMonotonicNs() + alWrap((wait * 1000000))))
+		var me AlPid[GrpcCallReply] = self()
+		var proxy AlPid[GrpcCallReply] = spawn(
+			func() any {
+				r := callH2(grpcclientH2(c), path, body, md, (timeoutMs > 0), until)
+				if (msUntil(until, net.acrMonotonicNs()) > 0) {
+					send(me, GrpcCallDone{From: self(), Res: r})
 				}
-				return nil
-			}
-		}(),
-	)
+				return alSym("done")
+			},
+			nil,
+		)
+		monitor(proxy)
+		return interpret(callAwait(proxy, until))
+	}
 }
 
 // Perform a server-streaming call returning every response message.
@@ -4700,13 +4860,7 @@ func grpcRekey(c GrpcClient, requestPeer bool) bool {
 func grpcClose(c GrpcClient) bool {
 	__xar_m := grpcclientTransport(c)
 	if false {
-		ok := h2.acrH2Close(grpcclientH2(c))
-		return alAnd(
-			ok,
-			func() any {
-				return alOr((net.acrTcpReadOpt(fd, 0, 0) == nil), func() any { return net.acrTcpClose(fd) })
-			},
-		)
+		return h2.acrH2Close(grpcclientH2(c))
 	}
 	if false {
 		until := tlsUntil(5000)

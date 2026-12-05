@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 178 fns, 9 structs | 94 effectful]
+% [Alien pure view (erlang) | 180 fns, 9 structs | 96 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
@@ -37,7 +37,9 @@
 %% caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
 %% From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
 %% AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
-%% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil} | {tlsstreamtaken, pid()}.
+%% TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
+%% once, at stream start), left by whichever stream wait consumed that notice.
+%% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil} | {tlsstreamtaken, pid()} | {tlsstreamgone, pid()}.
 
 %% Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
 %% module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
@@ -2193,8 +2195,33 @@ tls_stream_writer_loop(Conn, Owner, ReaperOwned) ->
         _ -> tls_stream_writer_loop(Conn, Owner, ReaperOwned)
     end.
 
+%% A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
+%% wait on this stream fails at once instead of timing out, and fail this one (nil).
+% local
+% !caps: !actors
+% -spec tls_writer_gone(pid(), pid()) -> boolean().
+tls_writer_gone(Me, Wpid) ->
+    (Me ! {tlsstreamgone, Wpid}),
+    nil.
+
+%% Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
+%% so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
+% local
+% !caps: !actors
+% -spec tls_writer_reap(pid()) -> boolean().
+tls_writer_reap(Wpid) ->
+    receive
+        [down, P, _] when (P =:= Wpid) -> true;
+        {tlsstreamgone, W} when (W =:= Wpid) -> true
+    after 2000 ->
+        nil
+    end.
+
 %% Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
 %% Handler framing fields are replaced; an informational status never keeps the connection alive.
+%% For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
+%% map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
+%% the returned stream handle may then be written and ended from another actor.
 % !caps: (!io !actors)
 % -spec acr_http_stream_start(A, integer(), #{K => U} | nil) -> #{atom() => V}.
 acr_http_stream_start(ReqOrFd, Status, Headers) ->
@@ -2247,38 +2274,53 @@ end, H2)
     case (al_truthy(IsReq) andalso maps:is_key(':tls-conn', Rq)) of
         true ->
             Me = self(),
-            TlsConn = maps:get(':tls-conn', Rq, nil),
-            ReaperOpt = case (maps:is_key(':tls-reaper', Rq) andalso is_pid(maps:get(':tls-reaper', Rq, nil))) of
-                true -> maps:get(':tls-reaper', Rq, nil);
-                false -> nil
-            end,
-            ReaperOwned = (not (ReaperOpt =:= nil orelse ReaperOpt =:= [])),
-            WaitMs = case (Tmo > 0) of
-                true -> Tmo;
-                false -> 15000
-            end,
-            Wpid = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Me),
-    tls_stream_writer_loop(TlsConn, Me, ReaperOwned) end, nil) end),
-            _Reg = case al_truthy(ReaperOwned) of
-                true -> (ReaperOpt ! ['track-writer', Wpid]);
-                false -> nil
-            end,
-            _M = erlang:monitor(process, Wpid),
-            _Taken = (Me ! {tlsstreamtaken, Wpid}),
-            _S = (Wpid ! {tlsstreamwrite, Me, Wire}),
-            Ok = receive
-                {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
-                    true -> true;
-                    false ->
-                        (Wpid ! {tlsstreamcancel}),
+            case ((not maps:is_key(':tls-owner', Rq)) orelse (not (Me =:= maps:get(':tls-owner', Rq, nil)))) of
+                true -> hrec(#{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody});
+                false ->
+                    Prior = receive
+                        {tlsstreamtaken, W} -> W
+                    after 0 ->
                         nil
-                end;
-                [down, P, _] when (P =:= Wpid) -> nil
-            after WaitMs ->
-                (Wpid ! {tlsstreamcancel}),
-                nil
-            end,
-            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':tls-writer' => Wpid});
+                    end,
+                    case (not (Prior =:= nil orelse Prior =:= [])) of
+                        true ->
+                            (Me ! {tlsstreamtaken, Prior}),
+                            hrec(#{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody});
+                        false ->
+                            TlsConn = maps:get(':tls-conn', Rq, nil),
+                            ReaperOpt = case (maps:is_key(':tls-reaper', Rq) andalso is_pid(maps:get(':tls-reaper', Rq, nil))) of
+                                true -> maps:get(':tls-reaper', Rq, nil);
+                                false -> nil
+                            end,
+                            ReaperOwned = (not (ReaperOpt =:= nil orelse ReaperOpt =:= [])),
+                            WaitMs = case (Tmo > 0) of
+                                true -> Tmo;
+                                false -> 15000
+                            end,
+                            Wpid = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Me),
+    tls_stream_writer_loop(TlsConn, Me, ReaperOwned) end, nil) end),
+                            _Reg = case al_truthy(ReaperOwned) of
+                                true -> (ReaperOpt ! ['track-writer', Wpid]);
+                                false -> nil
+                            end,
+                            _M = erlang:monitor(process, Wpid),
+                            _Taken = (Me ! {tlsstreamtaken, Wpid}),
+                            _S = (Wpid ! {tlsstreamwrite, Me, Wire}),
+                            Ok = receive
+                                {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
+                                    true -> true;
+                                    false ->
+                                        (Wpid ! {tlsstreamcancel}),
+                                        nil
+                                end;
+                                [down, P, _] when (P =:= Wpid) -> tls_writer_gone(Me, Wpid)
+                            after WaitMs ->
+                                (Wpid ! {tlsstreamcancel}),
+                                nil
+                            end,
+                            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':tls-writer' => Wpid, ':tls-starter' => Me})
+                    end
+            end;
         false ->
             Nw = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
             Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))),
@@ -2306,11 +2348,15 @@ acr_http_stream_chunk(St0, Data) ->
                         true ->
                             Me = self(),
                             Wpid = maps:get(':tls-writer', St, nil),
+                            Own = (maps:is_key(':tls-starter', St) andalso (Me =:= maps:get(':tls-starter', St, nil))),
+                            _M = case al_truthy(Own) of
+                                true -> nil;
+                                false -> erlang:monitor(process, Wpid)
+                            end,
                             WaitMs = case (Tmo > 0) of
                                 true -> Tmo;
                                 false -> 15000
                             end,
-                            erlang:monitor(process, Wpid),
                             (Wpid ! {tlsstreamwrite, Me, Frame}),
                             receive
                                 {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
@@ -2319,7 +2365,11 @@ acr_http_stream_chunk(St0, Data) ->
                                         (Wpid ! {tlsstreamcancel}),
                                         nil
                                 end;
-                                [down, P, _] when (P =:= Wpid) -> nil
+                                [down, P, _] when (P =:= Wpid) -> case al_truthy(Own) of
+                                    true -> tls_writer_gone(Me, Wpid);
+                                    false -> nil
+                                end;
+                                {tlsstreamgone, W} when (((Own =/= nil) andalso (Own =/= false)) andalso (W =:= Wpid)) -> tls_writer_gone(Me, Wpid)
                             after WaitMs ->
                                 (Wpid ! {tlsstreamcancel}),
                                 nil
@@ -2344,17 +2394,22 @@ acr_http_stream_end(St0) ->
     case maps:is_key(':tls-writer', St) of
         true -> Me = self(),
         Wpid = maps:get(':tls-writer', St, nil),
+        Own = (maps:is_key(':tls-starter', St) andalso (Me =:= maps:get(':tls-starter', St, nil))),
+        _M = case al_truthy(Own) of
+            true -> nil;
+            false -> erlang:monitor(process, Wpid)
+        end,
         Tmo = maps:get(':timeout-ms', St, nil),
         case (not al_truthy(maps:get(':ok', St, nil))) of
             true ->
                 (Wpid ! {tlsstreamcancel}),
+                tls_writer_reap(Wpid),
                 hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
             false ->
                 WaitMs = case (Tmo > 0) of
                     true -> Tmo;
                     false -> 15000
                 end,
-                erlang:monitor(process, Wpid),
                 (Wpid ! {tlsstreamfinish, Me, case al_truthy(maps:get(':no-body', St, nil)) of
     true -> "";
     false -> "0\r\n\r\n"
@@ -2364,15 +2419,13 @@ end}),
                         true -> (Wpid ! {tlsstreamfinishack});
                         false -> nil
                     end,
-                    receive
-                        [down, P, _] when (P =:= Wpid) -> true
-                    after 200 ->
-                        nil
-                    end,
-                    hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok, ':tls-conn' => FinalConn});
-                    [down, P_1, _] when (P_1 =:= Wpid) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                    tls_writer_reap(Wpid),
+                    hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok, ':tls-conn' => FinalConn, ':tls-reaped' => Own});
+                    [down, P, _] when (P =:= Wpid) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
+                    {tlsstreamgone, W} when (((Own =/= nil) andalso (Own =/= false)) andalso (W =:= Wpid)) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
                 after WaitMs ->
                     (Wpid ! {tlsstreamcancel}),
+                    tls_writer_reap(Wpid),
                     hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
                 end
         end;
@@ -3610,7 +3663,7 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
                         true -> Req1;
                         false -> al_put(Req1, ':keep-alive', Ka)
                     end,
-                    Req = al_put(Req2, ':tls-reaper', Reaper),
+                    Req = al_put(al_put(Req2, ':tls-reaper', Reaper), ':tls-owner', self()),
                     HeadP = (maps:get(':method', Req, nil) =:= "HEAD"),
                     Resp = case (0 =:= 1) of
                         true -> resp;
@@ -3625,8 +3678,20 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
                         case (al_truthy(Ka) andalso
                             al_truthy(maps:get(':keep-alive', Resp, nil)) andalso
                             (not (C2 =:= nil orelse C2 =:= []))) of
-                            true -> https_conn_serve_loop(C2, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Reaper);
-                            false -> C2
+                            true -> case ((not (Taken =:= nil orelse Taken =:= [])) andalso
+                                (not (maps:is_key(':tls-reaped', Resp) andalso al_truthy(maps:get(':tls-reaped', Resp, nil))))) of
+                                true -> tls_writer_reap(Taken);
+                                false -> nil
+                            end,
+                            https_conn_serve_loop(C2, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Reaper);
+                            false -> case (not (C2 =:= nil orelse C2 =:= [])) of
+                                true -> C2;
+                                false -> case (not (Taken =:= nil orelse Taken =:= [])) of
+                                    true -> (Taken ! {tlsstreamcancel});
+                                    false -> nil
+                                end,
+                                nil
+                            end
                         end;
                         false -> case (not (Taken =:= nil orelse Taken =:= [])) of
                             true -> (Taken ! {tlsstreamcancel}),
@@ -3663,6 +3728,7 @@ https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, Reaper) ->
     Conn = acr_tls:acr_tls_accept_fd(Cfd, CertDer, PrivSeed, maps:get(':handshake-timeout-ms', Cfg, nil)),
     case (Conn =:= nil orelse Conn =:= []) of
         true ->
+            acr_net:acr_tcp_close(Cfd),
             (Reaper ! [closed | [self()]]),
             'bad-handshake';
         false ->
@@ -3676,7 +3742,7 @@ https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, Reaper) ->
             ),
             case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
                 true -> acr_tls:acr_tls_close(FinalConn);
-                false -> nil
+                false -> acr_net:acr_tcp_close(Cfd)
             end,
             (Reaper ! [closed | [self()]]),
             ok

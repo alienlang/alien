@@ -6982,6 +6982,45 @@ func xaAirRtPalCompatRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_pal_waitid_exited_nowait_nohang",
+			[]any{[]any{alSym("pid"), alSym("i64")}, []any{alSym("si"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("apple"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("rc"),
+								alSym("i64"),
+								[]any{
+									alSym("sext"),
+									alSym("i64"),
+									[]any{
+										alSym("trunc"),
+										alSym("i32"),
+										[]any{alSym("call-ext-raw"), "waitid", 0, 1, alSym("pid"), alSym("si"), 37},
+									},
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), alSym("rc"), 0},
+							[]any{alSym("tailcall"), "rt_pal_neg_errno"},
+						},
+						[]any{alSym("ret"), 0},
+					},
+				},
+				[]any{alSym("portable"), []any{alSym("ret"), -38}},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_pal_sys_kill",
 			[]any{[]any{alSym("pid"), alSym("i64")}, []any{alSym("sig"), alSym("i64")}},
 			alSym("->"),

@@ -164,6 +164,14 @@
     ((list a b c) (grpc/grpc-ok (cat (frame1 a) (frame1 b) (frame1 c))))
     (_ (grpc/grpc-error 13 "wrong binary metadata multiplicity"))))
 
+;; test.Echo/SpaceErr: error message with leading and trailing spaces (RFC 9113 percent-encoding check).
+(def- h-space-err ((req str) (md (map str str))) -> grpc/GrpcReply
+  (grpc/grpc-error 3 " leading space "))
+
+;; test.Echo/SpaceTrl: unary OK with a space-padded custom trailer, which must reach the wire trimmed.
+(def- h-space-trl ((req str) (md (map str str))) -> grpc/GrpcReply
+  (grpc/grpc-reply-full "ok" 0 "" (map "x-pad" " padded " "x-ok" "clean")))
+
 ;; test.Stream/Count: emit count messages "item-<i>", then end with OK (or ABORTED for count 0).
 (def- h-count ((req str) (md (map str str)) (em grpc/GrpcEmitter)) -> grpc/GrpcStatus (!io !actors)
   (let* ((fs (fields-of req))
@@ -202,8 +210,10 @@
          (r7 (grpc/grpc-route-unary r6 "test.Echo" "Size" h-size))
          (r8 (grpc/grpc-route-unary r7 "test.Echo" "Who" h-who))
          (r9 (grpc/grpc-route-unary r8 "test.Echo" "Binary" h-bin))
-         (r10 (grpc/grpc-route-unary r9 "test.Echo" "Edge" h-edge)))
-    (grpc/grpc-route-stream r10 "test.Stream" "Count" h-count)))
+         (r10 (grpc/grpc-route-unary r9 "test.Echo" "Edge" h-edge))
+         (r11 (grpc/grpc-route-unary r10 "test.Echo" "SpaceErr" h-space-err))
+         (r12 (grpc/grpc-route-unary r11 "test.Echo" "SpaceTrl" h-space-trl)))
+    (grpc/grpc-route-stream r12 "test.Stream" "Count" h-count)))
 
 ;; ============================================================================
 ;; (a) Pure helpers
@@ -233,8 +243,12 @@
 (def- test-pure () -> bool !io
   (print "[pure helpers]")
   (check "pct encode" (equal (grpc/grpc-pct-encode (cat "a b%c\n" (hex "c3a9"))) "a b%25c%0A%C3%A9"))
+  (check "pct encode edge spaces" (equal (grpc/grpc-pct-encode " a b ") "%20a b%20"))
+  (check "pct encode single space" (equal (grpc/grpc-pct-encode " ") "%20"))
   (check "pct decode" (equal (grpc/grpc-pct-decode "a b%25c%0A%C3%A9") (cat "a b%c\n" (hex "c3a9"))))
+  (check "pct decode NUL and CRLF" (equal (grpc/grpc-pct-decode "%00%0d%0a%20") (cat (hex "000d0a") " ")))
   (check "pct decode keeps malformed escapes" (equal (grpc/grpc-pct-decode "100%zz%4") "100%zz%4"))
+  (check "pct decode trailing percent" (equal (grpc/grpc-pct-decode "end%") "end%"))
   (check "b64 encode" (equal (grpc/grpc-base64-encode (cat "foobar" (hex "00ff"))) "Zm9vYmFyAP8="))
   (check "b64 decode padded" (equal (need "b64" (grpc/grpc-base64-decode "Zm9vYmFyAP8=")) (cat "foobar" (hex "00ff"))))
   (check "b64 decode unpadded" (equal (need "b64u" (grpc/grpc-base64-decode "Zm9vYmFyAP8")) (cat "foobar" (hex "00ff"))))
@@ -256,6 +270,11 @@
   (check "timeout rejects bare unit" (fx< (grpc/grpc-parse-timeout "m") 0))
   (check "format timeout ms" (equal (grpc/grpc-format-timeout 1000) "1000m"))
   (check "format timeout large" (equal (grpc/grpc-format-timeout 200000000) "200000S"))
+  (check "format timeout negative clamps to 0m" (equal (grpc/grpc-format-timeout -5) "0m"))
+  (check "format timeout zero clamps to 0m" (equal (grpc/grpc-format-timeout 0) "0m"))
+  (check "format timeout max i64 clamps safely"
+    (and (equal (grpc/grpc-format-timeout 1152921504606846975) "99999999S")
+         (fx= (grpc/grpc-parse-timeout (grpc/grpc-format-timeout 1152921504606846975)) 99999999000)))
   (check "http 404 -> UNIMPLEMENTED" (fx= (grpc/grpc-http-status-to-code 404) (grpc/grpc-code 'unimplemented)))
   (check "http 503 -> UNAVAILABLE" (fx= (grpc/grpc-http-status-to-code 503) (grpc/grpc-code 'unavailable)))
   (check "http 401 -> UNAUTHENTICATED" (fx= (grpc/grpc-http-status-to-code 401) (grpc/grpc-code 'unauthenticated)))
@@ -583,6 +602,18 @@
            (equal (field-bytes (need "lk" (fields-of (grpc/grpcresponse-payload r))) 1) "v1"))))
   (let ((r (grpc/grpc-call c "test.Echo" "Crash" "x" (map) 5000)))
     (check (cat label " crashed handler -> UNKNOWN") (fx= (grpc/grpcresponse-status r) (grpc/grpc-code 'unknown))))
+  (let ((r (grpc/grpc-call c "test.Echo" "SpaceErr" "" (map) 5000)))
+    (check (cat label " leading/trailing space grpc-message")
+      (and (fx= (grpc/grpcresponse-status r) 3) (equal (grpc/grpcresponse-message r) " leading space "))))
+  (let ((r (grpc/grpc-call c "test.Echo" "SpaceTrl" "" (map) 5000)))
+    (check (cat label " space-padded custom trailer trimmed cleanly")
+      (and (fx= (grpc/grpcresponse-status r) 0)
+           (equal (get-or (grpc/grpcresponse-trailers r) "x-ok" "") "clean")
+           (equal (get-or (grpc/grpcresponse-trailers r) "x-pad" "") "padded"))))
+  (let ((r (grpc/grpc-call-raw c "/bad\r\npath" "" (map) 5000)))
+    (check (cat label " invalid :path rejected client-side") (fx= (grpc/grpcstreamresponse-status r) 3)))
+  (let ((r (grpc/grpc-call-raw c "no-leading-slash" "" (map) 5000)))
+    (check (cat label " missing slash :path rejected client-side") (fx= (grpc/grpcstreamresponse-status r) 3)))
   ;; Client-side deadline: the client gives up after 200 ms and cancels the stream.
   (let* ((t0 (sys-time-ns))
          (r (grpc/grpc-call c "test.Echo" "Slow" (echo-req "late" 3000 "" 0) (map) 200))
@@ -703,6 +734,9 @@
       ((equal p "/fake/Busy") (make-fakeplan (list (cons ":status" "503")) "" nil))
       ((equal p "/fake/BusyExplicit")
        (make-fakeplan (list (cons ":status" "503") (cons "grpc-status" "7")) "" nil))
+      ((equal p "/fake/Err500Ok")
+       (make-fakeplan (list (cons ":status" "500") (cons "content-type" "application/grpc") (cons "grpc-status" "0"))
+         "" nil))
       ((equal p "/fake/Partial")
        (make-fakeplan (fake-ok-hdrs) (cat (frame1 "first") (frame1 "second")) (list (cons "grpc-status" "10"))))
       ((equal p "/fake/Msg")
@@ -799,6 +833,7 @@
     (check "client: status in headers but body without trailers -> INTERNAL" (fx= (funcall st "HdrStatus") 13))
     (check "client: HTTP 503 -> UNAVAILABLE" (fx= (funcall st "Busy") 14))
     (check "client: explicit grpc-status takes precedence over HTTP 503" (fx= (funcall st "BusyExplicit") 7))
+    (check "client: HTTP 500 with grpc-status 0 does not succeed" (fx= (funcall st "Err500Ok") 2))
     (let ((r (grpc/grpc-call-stream c "fake" "Partial" "" (map) 5000)))
       (check "client: streams retain messages before ABORTED"
         (and (fx= (grpc/grpcstreamresponse-status r) 10)
@@ -968,10 +1003,127 @@
                                   (h2/acr-h2-frame-ping "abcdefgh" nil)))))
       (check "raw: interleaved frame in header block -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
       (net/acr-tcp-close fd))
+    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 3 (req-block "/test.Echo/Unary"))
+                                  (h2/acr-h2-encode-frame 0 1 2 "evil")))))
+      (check "raw: DATA on even stream <= last-sid -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
+      (net/acr-tcp-close fd))
+    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 3 (req-block "/test.Echo/Unary"))
+                                  (h2/acr-h2-frame-rst-stream 2 0)))))
+      (check "raw: RST_STREAM on even stream <= last-sid -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
+      (net/acr-tcp-close fd))
+    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 3 (req-block "/test.Echo/Unary"))
+                                  (h2/acr-h2-frame-window-update 2 100)))))
+      (check "raw: WINDOW_UPDATE on even stream <= last-sid -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
+      (net/acr-tcp-close fd))
+    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 8 0 99 (hex "00000000"))))))
+      (check "raw: zero WINDOW_UPDATE on idle stream -> GOAWAY(PROTOCOL_ERROR)" (fx= (read-goaway fd "" 5) 1))
+      (net/acr-tcp-close fd))
+    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 1 (repeat-str (hex "20") 40 nil))))))
+      (check "raw: HPACK size-update flood -> COMPRESSION_ERROR" (fx= (read-goaway fd "" 5) 9))
+      (net/acr-tcp-close fd))
+    (let* ((blk (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                       (list (cons ":method" "POST") (cons ":scheme" "") (cons ":path" "/test.Echo/Unary")
+                             (cons "content-type" "application/grpc") (cons "te" "trailers"))
+                       nil)))
+           (fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 1 blk))))
+           (rst (need "empty :scheme reset" (await-frame fd "" 3 0 1 8))))
+      (check "raw: empty :scheme -> RST_STREAM(PROTOCOL_ERROR)"
+        (equal (h2/h2frame-payload (car rst)) (hex "00000001")))
+      (net/acr-tcp-close fd))
+    (let* ((blk (req-block-extra "/test.Echo/Unary" (list (cons "x-bad" " leading"))))
+           (fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 1 blk))))
+           (rst (need "leading space header reset" (await-frame fd "" 3 0 1 8))))
+      (check "raw: leading space in request header -> RST_STREAM(PROTOCOL_ERROR)"
+        (equal (h2/h2frame-payload (car rst)) (hex "00000001")))
+      (net/acr-tcp-close fd))
+    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 0 1 (req-block "/test.Echo/Unary"))))))
+      (check "raw: stalled CONTINUATION evicted -> GOAWAY(PROTOCOL_ERROR)" (fx= (read-goaway fd "" 8) 1))
+      (net/acr-tcp-close fd))
     (test-raw-request port pre)
     (test-header-budget port pre)
     (test-stalled-preface port)
     t))
+
+;; Count and discard every message already queued in this actor's mailbox.
+(def- drain-count ((n i64)) -> i64 !actors
+  (let ((m (recv-timeout 0)))
+    (if (null m) n (drain-count (fx+ n 1)))))
+
+;; Make n unary calls, returning how many did not succeed.
+(def- ok-calls ((c grpc/GrpcClient) (n i64) (bad i64)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    bad
+    (let ((r (grpc/grpc-call c "test.Echo" "Validate" (echo-req "z" 0 "" 0) (map) 5000)))
+      (ok-calls c (fx- n 1) (if (fx= (grpc/grpcresponse-status r) 0) bad (fx+ bad 1))))))
+
+;; Run k batches of n calls, requiring every call to succeed and leave nothing behind in the mailbox; returns the
+;; batch times in milliseconds, latest first.
+(def- timed-batches ((c grpc/GrpcClient) (label str) (k i64) (n i64) (acc (list i64))) -> (list i64) (!io !actors)
+  (if (fx<= k 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (bad (ok-calls c n 0))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (left (drain-count 0)))
+      (check (cat label " hygiene: batch of " (str n) " calls succeeds") (fx= bad 0))
+      (check (cat label " hygiene: no message left after " (str n) " calls, got " (str left)) (fx= left 0))
+      (timed-batches c label (fx- k 1) n (cons ms acc)))))
+
+;; Last element of a non-empty list.
+(def- last-of ((xs (list i64))) -> i64
+  (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+;; One racing caller: n calls whose handler sleeps within 4 ms either side of the timeout, then a report packing the
+;; DEADLINE_EXCEEDED, UNAVAILABLE and other-failure counts with the messages left in this caller's mailbox.
+(def- race-caller ((c grpc/GrpcClient) (idx i64) (i i64) (n i64) (tmo i64) (dl i64) (un i64) (ot i64)
+                   (parent (pid TMsg))) -> sym (!io !actors)
+  (if (fx>= i n)
+    (progn
+      (send parent (TRep 'race idx (fx+ (fx* dl 1000000) (fx+ (fx* un 10000) (fx+ (fx* ot 100) (drain-count 0))))))
+      'done)
+    (let* ((sleep (fx+ (fx- tmo 4) (fxmod (fx+ (fx* idx 7) i) 9)))
+           (st (grpc/grpcresponse-status
+                 (grpc/grpc-call c "test.Echo" "Slow" (echo-req "race" sleep "" 0) (map) tmo))))
+      (race-caller c idx (fx+ i 1) n tmo (if (fx= st 4) (fx+ dl 1) dl) (if (fx= st 14) (fx+ un 1) un)
+        (if (or (fx= st 0) (fx= st 4) (fx= st 14)) ot (fx+ ot 1)) parent))))
+
+;; Spawn k racing callers on one shared client.
+(def- spawn-racers ((c grpc/GrpcClient) (k i64) (n i64) (tmo i64) (parent (pid TMsg))) -> bool (!io !actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn (lambda () (race-caller c (fx- k 1) 0 n tmo 0 0 0 parent)) nil)
+      (spawn-racers c (fx- k 1) n tmo parent))))
+
+;; Collect k packed racer reports, summing each field (deadline, unavailable, other, leftover).
+(def- collect-racers ((k i64) (dl i64) (un i64) (ot i64) (left i64)) -> (list i64) !actors
+  (if (fx<= k 0)
+    (list dl un ot left)
+    (let ((v (await-rep 'race 60000)))
+      (if (fx< v 0)
+        (list dl un (fx+ ot 1000) left)
+        (collect-racers (fx- k 1) (fx+ dl (fx/ v 1000000)) (fx+ un (fxmod (fx/ v 10000) 100))
+          (fx+ ot (fxmod (fx/ v 100) 100)) (fx+ left (fxmod v 100)))))))
+
+;; grpc-call-raw leaves the caller's mailbox exactly as it found it (no stale proxy reply or down notice) on success
+;; and on deadline, so 5,000 calls on one actor run in linear time; and a proxy that gives up at the deadline is
+;; reported as DEADLINE_EXCEEDED, never UNAVAILABLE, whichever of its exit and the caller's timer arrives first.
+(def- check-call-hygiene ((c grpc/GrpcClient) (label str)) -> bool (!io !actors)
+  (check (cat label " hygiene: mailbox empty before") (fx= (drain-count 0) 0))
+  (let* ((ts (timed-batches c label 5 1000 nil))
+         (latest (car ts))
+         (first-ms (last-of ts)))
+    (check (cat label " hygiene: 5 x 1000 calls in linear time (" (str first-ms) " ms then " (str latest) " ms)")
+      (fx<= latest (fx+ (fx* 4 first-ms) 1500))))
+  (let (((me (pid TMsg)) (self)))
+    (spawn-racers c 8 25 40 me)
+    (let ((r (collect-racers 8 0 0 0 0)))
+      (check (cat label " deadline race: 200 calls report DEADLINE_EXCEEDED, never UNAVAILABLE "
+                  (str r))
+        (and (fx> (nth 0 r) 0) (fx= (nth 1 r) 0) (fx= (nth 2 r) 0)))
+      (check (cat label " deadline race: callers' mailboxes empty " (str r)) (fx= (nth 3 r) 0))))
+  (check (cat label " hygiene: mailbox empty after") (fx= (drain-count 0) 0))
+  t)
 
 ;; Hold the stream window at zero while a single emit crosses the one-MiB queue threshold.
 (def- test-emit-backpressure () -> bool (!io !actors !dyn !try)
@@ -1010,11 +1162,13 @@
     (check-errors c "h2c")
     (check-stream-and-flow c "h2c")
     (check-malformed c "h2c")
+    (check-call-hygiene c "h2c")
     (test-raw-protocol port)
     (check "h2c unary after raw protocol errors" (fx= (grpc/grpcresponse-status
                                                         (grpc/grpc-call c "test.Echo" "Validate" (echo-req "z" 0 "" 0) (map) 5000)) 0))
     (check "h2c client close" (grpc/grpc-close c))
     (check "h2c server stop" (grpc/grpc-server-stop srv))
+    (check "h2c close and stop leave no down notice behind" (fx= (drain-count 0) 0))
     (check "h2c listener closed after stop" (null (grpc/grpc-connect "127.0.0.1" port))))
   (test-limits)
   (test-emit-backpressure)
@@ -1162,8 +1316,20 @@
   (test-anonymous-wire-identity pki)
   (check "tls server rejects bad key"
     (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) "short" (map 'key-kind "p256"))))
+  (check "tls server rejects zero P-256 scalar"
+    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (repeat-str (hex "00") 32 nil)
+            (map 'key-kind "p256"))))
   (check "tls server rejects bad cipher option"
     (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki) (map 'cipher-pref "rc4"))))
+  (check "tls server rejects require-client-cert without CA"
+    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki)
+            (map 'key-kind "p256" 'require-client-cert "1"))))
+  (check "tls server rejects invalid client-ca-pem"
+    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki)
+            (map 'key-kind "p256" 'client-ca-pem "not-a-valid-pem-or-path"))))
+  (check "tls server rejects malformed timeout-ms"
+    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki)
+            (map 'key-kind "p256" 'timeout-ms "-1"))))
   (print "  mTLS identity, 16-way multiplexing, KeyUpdate both ways, anonymous refusal, both suites: PASS")
   t)
 

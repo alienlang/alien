@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 125 fns, 22 structs | 77 effectful]
+% [Alien pure view (erlang) | 128 fns, 22 structs | 81 effectful]
 % effects: spawn=5
 -module(acr_reload).
--export([reload_sha256_hex/1, reload_validate_xao_bytes/3, reload_validate_xao_file/3, reload_build_xao7_bytes/5, make_version_spec/7, reload_registry_start/0, reload_register_version/2, reload_load_xao_version/5, reload_get_version/2, reload_current_version/1, reload_history/1, reload_registry_stop/1, reload_server_start/3, reload_call_result/3, reload_call/3, reload_cast/2, reload_upgrade/5, reload_downgrade/4, reload_suspend_lease/3, reload_suspend/2, reload_resume/2, reload_status/2, reload_server_stop/2, reload_fleet_start/4, reload_fleet_stop/2, reload_fleet_upgrade/8]).
+-export([reload_sha256_hex/1, reload_validate_xao_bytes/3, reload_validate_xao_file/3, reload_build_xao7_bytes/5, versionspec_version/1, versionspec_metadata/1, versionspec_xao_info/1, make_version_spec/7, reload_registry_start/0, reload_register_version/2, reload_load_xao_version/5, reload_get_version/2, reload_current_version/1, reload_history/1, reload_registry_stop/1, reload_server_start/3, reload_call_result/3, reload_call/3, reload_cast/2, reload_upgrade/5, reload_downgrade/4, reload_suspend_lease/3, reload_suspend/2, reload_resume/2, reload_status/2, reload_server_stop/2, reload_fleet_start/4, reload_fleet_stop/2, reload_fleet_upgrade/8]).
 -export_type([reloadsrvpid/5, modactorpid/5, reloadregpid/5]).
 
 %% Verified metadata extracted from a real XAO7 (.xao2) or XAO1 (.xao) artifact.
@@ -11,7 +11,9 @@
 -record(xao1bound, {section, offset, width, arch, reference}).
 
 %% Descriptor for one versioned actor behavior module supporting hot upgrade and rollback.
--record(versionspec, {version, handle_call, handle_cast, code_change, rollback_fn, health_check, metadata, xao_info}).
+%% The !e parameter publishes the behavior callbacks' capabilities, so the whole reload path
+%% invokes them through statically checked calls instead of dynamic dispatch.
+-record(versionspece, {version, handle_call, handle_cast, code_change, rollback_fn, health_check, metadata, xao_info}).
 
 %% Structured audit record capturing every registry and lifecycle reload transition.
 -record(reloadauditentry, {seq, timestamp_ns, action, from_vsn, to_vsn, outcome, detail}).
@@ -45,6 +47,10 @@
 
 %% Pair each worker with its rollout state, preserving input order in the final report.
 -record(fleetitem, {worker, reserved, upgrade, error}).
+
+%% Backwards-compatible 5-parameter spelling of a spec whose callbacks publish no effects:
+%% only this instantiation pays for dynamic invocation.
+%% -type versionspec(S, Q, R, K, X) :: versionspece(S, Q, R, K, X).
 
 %% Correlated replies use a one-shot inbox for each public operation.
 %% -type reloadsrvreply(R) :: {srvcallreply, integer(), R} | {srvcallfailed, integer(), string()} | {srvupgradereply, integer(), result:result(atom(), string())} | {srvboolreply, integer(), boolean()} | {srvstatusreply, integer(), reloadstatus()} | {srvrestored, integer(), atom()} | {srvstopped, integer()} | {srvrpcdone, pid(), reloadsrvreply(R) | nil}.
@@ -1111,29 +1117,48 @@ reload_build_xao7_bytes(ObjId, Arch, TextBytes, GdataBytes, CdataBytes) ->
         ]
     ).
 
-make_versionspec(Version, HandleCall, HandleCast, CodeChange, RollbackFn, HealthCheck, Metadata, XaoInfo) -> #versionspec{version = Version, handle_call = HandleCall, handle_cast = HandleCast, code_change = CodeChange, rollback_fn = RollbackFn, health_check = HealthCheck, metadata = Metadata, xao_info = XaoInfo}.
-versionspec_p(X) -> is_record(X, versionspec).
-versionspec_version(#versionspec{version = Val}) -> Val.
-versionspec_with_version(Rec, Val) -> Rec#versionspec{version = Val}.
-versionspec_handle_call(#versionspec{handle_call = Val}) -> Val.
-versionspec_with_handle_call(Rec, Val) -> Rec#versionspec{handle_call = Val}.
-versionspec_handle_cast(#versionspec{handle_cast = Val}) -> Val.
-versionspec_with_handle_cast(Rec, Val) -> Rec#versionspec{handle_cast = Val}.
-versionspec_code_change(#versionspec{code_change = Val}) -> Val.
-versionspec_with_code_change(Rec, Val) -> Rec#versionspec{code_change = Val}.
-versionspec_rollback_fn(#versionspec{rollback_fn = Val}) -> Val.
-versionspec_with_rollback_fn(Rec, Val) -> Rec#versionspec{rollback_fn = Val}.
-versionspec_health_check(#versionspec{health_check = Val}) -> Val.
-versionspec_with_health_check(Rec, Val) -> Rec#versionspec{health_check = Val}.
-versionspec_metadata(#versionspec{metadata = Val}) -> Val.
-versionspec_with_metadata(Rec, Val) -> Rec#versionspec{metadata = Val}.
-versionspec_xao_info(#versionspec{xao_info = Val}) -> Val.
-versionspec_with_xao_info(Rec, Val) -> Rec#versionspec{xao_info = Val}.
+make_versionspece(Version, HandleCall, HandleCast, CodeChange, RollbackFn, HealthCheck, Metadata, XaoInfo) -> #versionspece{version = Version, handle_call = HandleCall, handle_cast = HandleCast, code_change = CodeChange, rollback_fn = RollbackFn, health_check = HealthCheck, metadata = Metadata, xao_info = XaoInfo}.
+versionspece_p(X) -> is_record(X, versionspece).
+versionspece_version(#versionspece{version = Val}) -> Val.
+versionspece_with_version(Rec, Val) -> Rec#versionspece{version = Val}.
+versionspece_handle_call(#versionspece{handle_call = Val}) -> Val.
+versionspece_with_handle_call(Rec, Val) -> Rec#versionspece{handle_call = Val}.
+versionspece_handle_cast(#versionspece{handle_cast = Val}) -> Val.
+versionspece_with_handle_cast(Rec, Val) -> Rec#versionspece{handle_cast = Val}.
+versionspece_code_change(#versionspece{code_change = Val}) -> Val.
+versionspece_with_code_change(Rec, Val) -> Rec#versionspece{code_change = Val}.
+versionspece_rollback_fn(#versionspece{rollback_fn = Val}) -> Val.
+versionspece_with_rollback_fn(Rec, Val) -> Rec#versionspece{rollback_fn = Val}.
+versionspece_health_check(#versionspece{health_check = Val}) -> Val.
+versionspece_with_health_check(Rec, Val) -> Rec#versionspece{health_check = Val}.
+versionspece_metadata(#versionspece{metadata = Val}) -> Val.
+versionspece_with_metadata(Rec, Val) -> Rec#versionspece{metadata = Val}.
+versionspece_xao_info(#versionspece{xao_info = Val}) -> Val.
+versionspece_with_xao_info(Rec, Val) -> Rec#versionspece{xao_info = Val}.
 
-%% Convenience constructor for a VersionSpec without an attached XAO artifact.
-% -spec make_version_spec(atom(), fun((S, Q) -> {S, R}), fun((S, K) -> S), fun((atom(), S, X) -> result:result(S, string())), fun((atom(), atom(), S) -> S) | nil, fun((S) -> result:result(boolean(), string())) | nil, #{atom() => string()}) -> versionspec(S, Q, R, K, X).
+%% Stable accessor name for the version symbol at any effect instantiation.
+% !caps: !e
+% -spec versionspec_version(versionspece(S, Q, R, K, X)) -> atom().
+versionspec_version(Spec) ->
+    versionspece_version(Spec).
+
+%% Stable accessor name for the release metadata at any effect instantiation.
+% !caps: !e
+% -spec versionspec_metadata(versionspece(S, Q, R, K, X)) -> #{atom() => string()}.
+versionspec_metadata(Spec) ->
+    versionspece_metadata(Spec).
+
+%% Stable accessor name for the attached artifact record at any effect instantiation.
+% !caps: !e
+% -spec versionspec_xao_info(versionspece(S, Q, R, K, X)) -> xaoinfo() | nil.
+versionspec_xao_info(Spec) ->
+    versionspece_xao_info(Spec).
+
+%% Convenience constructor for a VersionSpecE without an attached XAO artifact.
+% !caps: !e
+% -spec make_version_spec(atom(), fun((S, Q) -> {S, R}), fun((S, K) -> S), fun((atom(), S, X) -> result:result(S, string())), fun((atom(), atom(), S) -> S) | nil, fun((S) -> result:result(boolean(), string())) | nil, #{atom() => string()}) -> versionspece(S, Q, R, K, X).
 make_version_spec(Version, HandleCall, HandleCast, CodeChange, RollbackFn, HealthCheck, Metadata) ->
-    make_versionspec(
+    make_versionspece(
         Version,
         HandleCall,
         HandleCast,
@@ -1283,22 +1308,23 @@ a___acr_rt_monotonic_ns(Unused) ->
 acr_monotonic_ns() ->
     a___acr_rt_monotonic_ns(0).
 
-%% Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
-%% carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
+%% Interpret an invocation inside the worker's exception boundary. The spec's !e instantiation
+%% publishes exactly what the behavior callbacks may do, so every call here is statically checked
+%% and the module composes with programs holding escaping effectful closures.
 % local
-% !caps: !dyn
-% -spec run_work(versionspec(S, Q, R, K, X), workop(S, Q, K, X)) -> result:result(workvalue(S, R), string()).
+% !caps: !e
+% -spec run_work(versionspece(S, Q, R, K, X), workop(S, Q, K, X)) -> result:result(workvalue(S, R), string()).
 run_work(Spec, Op) ->
     case Op of
-        {docall, St, Req} -> P = (versionspec_handle_call(Spec))(St, Req),
+        {docall, St, Req} -> P = (versionspece_handle_call(Spec))(St, Req),
         result:ok({workcall, al_car(P), al_cdr(P)});
-        {docast, St_1, Msg} -> result:ok({workstate, (versionspec_handle_cast(Spec))(St_1, Msg)});
-        {dochange, Vsn, St_2, Extra} -> case (versionspec_code_change(Spec))(Vsn, St_2, Extra) of
+        {docast, St_1, Msg} -> result:ok({workstate, (versionspece_handle_cast(Spec))(St_1, Msg)});
+        {dochange, Vsn, St_2, Extra} -> case (versionspece_code_change(Spec))(Vsn, St_2, Extra) of
             _ -> result:ok({workstate, migrated});
             _ -> result:err(e);
             _ -> nil
         end;
-        {dohealth, St_3} -> Check = versionspec_health_check(Spec),
+        {dohealth, St_3} -> Check = versionspece_health_check(Spec),
         case (Check =:= nil orelse Check =:= []) of
             true -> result:ok({workhealth});
             false ->
@@ -1311,7 +1337,7 @@ run_work(Spec, Op) ->
                     _ -> nil
                 end
         end;
-        {dorollback, Failed, Old, Live} -> Hook = versionspec_rollback_fn(Spec),
+        {dorollback, Failed, Old, Live} -> Hook = versionspece_rollback_fn(Spec),
         case (Hook =:= nil orelse Hook =:= []) of
             true -> result:err("no rollback hook");
             false -> result:ok({workstate, Hook(Failed, Old, Live)})
@@ -1321,8 +1347,8 @@ run_work(Spec, Op) ->
 
 %% Run the operation once the server sent 'run, unless its exit was already queued, and report back.
 % local
-% !caps: (!io !actors !try !dyn)
-% -spec work_run(versionspec(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> atom().
+% !caps: (!io !actors !try !e)
+% -spec work_run(versionspece(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> atom().
 work_run(Spec, Op, To, Ref, Deadline) ->
     receive
         [exit, P, _] when (P =:= To) -> dead
@@ -1344,8 +1370,8 @@ end});
 %% (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
 %% once running, the untrapped link kills it with its server.
 % local
-% !caps: (!io !actors !try !dyn)
-% -spec work_loop(versionspec(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> atom().
+% !caps: (!io !actors !try !e)
+% -spec work_loop(versionspece(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> atom().
 work_loop(Spec, Op, To, Ref, Deadline) ->
     acr_supervisor:trap_exit(true),
     acr_supervisor:link(To),
@@ -1361,8 +1387,8 @@ work_loop(Spec, Op, To, Ref, Deadline) ->
 %% caught by the worker's own link); a failed spawn or send never escapes, since every server of this
 %% version shares the dispatcher.
 % local
-% !caps: (!io !actors !try !dyn)
-% -spec mod_dispatch(versionspec(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> boolean().
+% !caps: (!io !actors !try !e)
+% -spec mod_dispatch(versionspece(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> boolean().
 mod_dispatch(Spec, Op, To, Ref, Deadline) ->
     R = al_try(fun() -> Worker = spawn(fun() -> al_apply(fun() -> work_loop(Spec, Op, To, Ref, Deadline) end, nil) end),
     case al_truthy(srv_send(To, {srvworkstarted, Ref, Worker})) of
@@ -1373,8 +1399,8 @@ mod_dispatch(Spec, Op, To, Ref, Deadline) ->
 
 %% Dispatch without invoking user code or waiting for another server's worker.
 % local
-% !caps: (!io !actors !try !dyn)
-% -spec mod_actor_loop(versionspec(S, Q, R, K, X)) -> atom().
+% !caps: (!io !actors !try !e)
+% -spec mod_actor_loop(versionspece(S, Q, R, K, X)) -> atom().
 mod_actor_loop(Spec) ->
     receive
         {modwork, Ref, To, Deadline, Op} -> case (remaining_ms(Deadline) > 0) of
@@ -1390,8 +1416,8 @@ mod_actor_loop(Spec) ->
 %% servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 %% dispatcher (and with it every other server on the version) down; the exit notices are discarded.
 % local
-% !caps: (!io !actors !try !dyn)
-% -spec spawn_mod_actor(versionspec(S, Q, R, K, X)) -> modactorpid(S, Q, R, K, X).
+% !caps: (!io !actors !try !e)
+% -spec spawn_mod_actor(versionspece(S, Q, R, K, X)) -> modactorpid(S, Q, R, K, X).
 spawn_mod_actor(Spec) ->
     spawn(fun() -> al_apply(fun() -> acr_supervisor:trap_exit(true),
     mod_actor_loop(Spec) end, nil) end).
@@ -1539,13 +1565,14 @@ reg_record_audit(Reg, Action, FromVsn, ToVsn, Outcome, Detail) ->
     (not (Resp =:= nil orelse Resp =:= [])).
 
 %% Register an immutable version identity. Reusing a version name would invalidate saved entries.
-%% Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
-% !caps: (!io !actors !try !dyn)
-% -spec reload_register_version(reloadregpid(S, Q, R, K, X), versionspec(S, Q, R, K, X)) -> result:result(atom(), string()).
+%% The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+%% needs no dynamic dispatch.
+% !caps: (!io !actors !try !e)
+% -spec reload_register_version(reloadregpid(S, Q, R, K, X), versionspece(S, Q, R, K, X)) -> result:result(atom(), string()).
 reload_register_version(Reg, Spec) ->
-    Vsn = versionspec_version(Spec),
+    Vsn = versionspece_version(Spec),
     Mpid = spawn_mod_actor(Spec),
-    Ent = make_regmodentry(Vsn, Mpid, versionspec_metadata(Spec), versionspec_xao_info(Spec)),
+    Ent = make_regmodentry(Vsn, Mpid, versionspece_metadata(Spec), versionspece_xao_info(Spec)),
     Resp = acr_otp:gen_call(Reg, {regregister, Ent, register, "registered"}, 5000),
     case (Resp =:= nil orelse Resp =:= []) of
         true ->
@@ -1563,15 +1590,15 @@ reload_register_version(Reg, Spec) ->
 
 %% Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 %% This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-% !caps: (!io !fs-ro !actors !try !dyn)
-% -spec reload_load_xao_version(reloadregpid(S, Q, R, K, X), versionspec(S, Q, R, K, X), string(), string() | nil, atom() | nil) -> result:result(xaoinfo(), string()).
+% !caps: (!io !fs-ro !actors !try !e)
+% -spec reload_load_xao_version(reloadregpid(S, Q, R, K, X), versionspece(S, Q, R, K, X), string(), string() | nil, atom() | nil) -> result:result(xaoinfo(), string()).
 reload_load_xao_version(Reg, Spec, XaoPath, ExpectedSha256, ExpectedArch) ->
-    Vsn = versionspec_version(Spec),
+    Vsn = versionspece_version(Spec),
     case reload_validate_xao_file(XaoPath, ExpectedSha256, ExpectedArch) of
         _ -> reg_record_audit(Reg, 'load-xao', reload_current_version(Reg), Vsn, rejected, reason),
         result:err(reason);
         _ -> Mpid = spawn_mod_actor(Spec),
-        Ent = make_regmodentry(Vsn, Mpid, versionspec_metadata(Spec), info),
+        Ent = make_regmodentry(Vsn, Mpid, versionspece_metadata(Spec), info),
         Detail = ("manifest-only (behavior registered separately): xao=" ++ xaoinfo_obj_id(info) ++ " sha256=" ++ xaoinfo_sha256_hex(info)),
         Resp = acr_otp:gen_call(Reg, {regregister, Ent, 'load-xao', Detail}, 5000),
         case (Resp =:= nil orelse Resp =:= []) of
