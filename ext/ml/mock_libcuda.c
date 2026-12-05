@@ -581,13 +581,21 @@ static void mock_exec_pr_tbe_assign(const MockGraphNode *n) {
     int64_t *rows = (int64_t *)(uintptr_t)n->params[2];
     int64_t *cnt = (int64_t *)(uintptr_t)n->params[3];
     int64_t cap = mock_read_s64(n->params[4]), rows_cap = mock_read_s64(n->params[5]);
+    int64_t *claim = (int64_t *)(uintptr_t)n->params[6];
     if (!keys || !vals || !rows || !cnt) return;
     for (int64_t h = 0; h < cap; ++h) {
         if (keys[h] == -1) continue;
-        int64_t slot = (*cnt)++;
-        if (slot >= rows_cap) { vals[h] = -1; continue; }
+        if (claim) ++*claim;
+        /* Bounded claim: cnt[0] never exceeds rows_cap (the device publishes min(claims, rows_cap)). */
+        int64_t slot = -1, old = __atomic_load_n(cnt, __ATOMIC_RELAXED);
+        while (old < rows_cap) {
+            if (__atomic_compare_exchange_n(cnt, &old, old + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                slot = old;
+                break;
+            }
+        }
         vals[h] = slot;
-        rows[slot] = keys[h];
+        if (slot >= 0) rows[slot] = keys[h];
     }
 }
 
@@ -633,13 +641,19 @@ static void mock_exec_pr_tbe_adagrad(const MockGraphNode *n) {
     float *grads = (float *)(uintptr_t)n->params[3];
     const int64_t *cnt = (const int64_t *)(uintptr_t)n->params[4];
     int64_t D = mock_read_s64(n->params[5]);
-    float lr = mock_read_f32(n->params[6]), eps = mock_read_f32(n->params[7]);
-    float wd = mock_read_f32(n->params[8]), inv_d = mock_read_f32(n->params[9]);
-    int32_t wdt = mock_read_s32(n->params[10]);
+    int64_t rows_cap = mock_read_s64(n->params[6]), R = mock_read_s64(n->params[7]);
+    float lr = mock_read_f32(n->params[8]), eps = mock_read_f32(n->params[9]);
+    float wd = mock_read_f32(n->params[10]), inv_d = mock_read_f32(n->params[11]);
+    int32_t wdt = mock_read_s32(n->params[12]);
     if (!w || !acc || !rows || !grads || !cnt || D <= 0) return;
-    for (int64_t s = 0; s < *cnt; ++s) {
+    int64_t active = *cnt < rows_cap ? *cnt : rows_cap;
+    for (int64_t s = 0; s < active; ++s) {
         int64_t row = rows[s];
         float *g = grads + s * D;
+        if (row < 0 || row >= R) {
+            for (int64_t j = 0; j < D; ++j) g[j] = 0.0f;
+            continue;
+        }
         float lanes[16] = {0}, sum = 0.0f;
         int64_t d = 0;
         if (D >= 16) {
@@ -961,9 +975,9 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     static const int PR_FWD[16] = {8,8,8,8,8,8, 8,8,8,8,8, 4,4,4,4,4};
     static const int PR_QFWD[18] = {8,8,8,8,8,8,8, 8,8,8,8,8,8, 4,4,4,4,4};
     static const int PR_INS[12] = {8,8,8,8, 8,8,8,8,8, 4,4,4};
-    static const int PR_ASG[6] = {8,8,8,8, 8,8};
+    static const int PR_ASG[7] = {8,8,8,8, 8,8, 8};
     static const int PR_ACC[18] = {8,8,8,8,8,8,8,8, 8,8,8,8,8,8, 4,4,4,4};
-    static const int PR_UPD[11] = {8,8,8,8,8, 8, 4,4,4,4, 4};
+    static const int PR_UPD[13] = {8,8,8,8,8, 8,8,8, 4,4,4,4, 4};
     static const int PR_IF[6] = {8,8,8, 8,8,8};
     static const int PR_IB[7] = {8,8,8,8, 8,8,8};
     static const int PR_GE[8] = {8,8,8, 8,8, 4, 8,8};
@@ -985,9 +999,9 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     else if (strcmp(name, "alien_pr_tbe_fwd") == 0) { src = PR_FWD; n = 16; }
     else if (strcmp(name, "alien_pr_tbe_quant_fwd") == 0) { src = PR_QFWD; n = 18; }
     else if (strcmp(name, "alien_pr_tbe_insert") == 0) { src = PR_INS; n = 12; }
-    else if (strcmp(name, "alien_pr_tbe_assign") == 0) { src = PR_ASG; n = 6; }
+    else if (strcmp(name, "alien_pr_tbe_assign") == 0) { src = PR_ASG; n = 7; }
     else if (strcmp(name, "alien_pr_tbe_accum") == 0) { src = PR_ACC; n = 18; }
-    else if (strcmp(name, "alien_pr_tbe_adagrad") == 0) { src = PR_UPD; n = 11; }
+    else if (strcmp(name, "alien_pr_tbe_adagrad") == 0) { src = PR_UPD; n = 13; }
     else if (strncmp(name, "alien_pr_interact_fwd", 21) == 0) { src = PR_IF; n = 6; }
     else if (strncmp(name, "alien_pr_interact_bwd", 21) == 0) { src = PR_IB; n = 7; }
     else if (strcmp(name, "alien_pr_gemm_epi") == 0) { src = PR_GE; n = 8; }

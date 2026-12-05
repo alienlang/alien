@@ -564,7 +564,7 @@ static bool rt_cuda_ensure_plan_ops_mod(RtState *st, char *errcode, char *errbuf
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 GPU Plan RecSys Kernels (sm_80 / sm_86 / sm_90, 0 register spills)
  *
- * Thirteen kernels that move the remaining RecSys plan ops onto the device so a whole
+ * Fifteen kernels that move the remaining RecSys plan ops onto the device so a whole
  * DLRM or jagged HSTU PLAN_RUN graph is stream-ordered and CUDA-Graph-capturable:
  * TBE forward (f32 / bf16 / f16 weights), the 4-kernel sparse TBE backward + RowWiseAdagrad
  * (hash dedup, slot assignment, atomic row-gradient accumulation, per-row update), fused
@@ -750,23 +750,49 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "TI_END: ret;\n"
     "}\n"
     "\n"
-    /* 3. alien_pr_tbe_assign: thread per hash bucket; every occupied bucket claims a dense active slot through */
-    /*    atom.add on the i64 counter cnt[0] (the op's active-row output), recording vals[h] = slot, rows[slot] = key. */
+    /* 3. alien_pr_tbe_assign: thread per hash bucket; every occupied bucket claims a dense active slot and records */
+    /*    vals[h] = slot (-1 when rows[] is full), rows[slot] = key. Claims are warp-aggregated: one ballot, then the */
+    /*    leader takes n slots with a single atom.add on the unbounded claim counter *p_claim and publishes */
+    /*    min(end, rows_cap) into cnt[0] (the op's active-row output) with atom.max, so cnt[0] never exceeds rows_cap */
+    /*    even when overlapping malformed bags insert more distinct rows than rows[] holds, and no claim retries. */
     ".visible .entry alien_pr_tbe_assign(\n"
-    "  .param .u64 p_keys, .param .u64 p_vals, .param .u64 p_rows, .param .u64 p_cnt, .param .s64 p_cap, .param .s64 p_rows_cap\n"
+    "  .param .u64 p_keys, .param .u64 p_vals, .param .u64 p_rows, .param .u64 p_cnt, .param .s64 p_cap, .param .s64 p_rows_cap,\n"
+    "  .param .u64 p_claim\n"
     ") {\n"
-    "  .reg .pred %p<4>; .reg .b32 %r<8>; .reg .b64 %rd<16>;\n"
+    "  .reg .pred %p<8>; .reg .b32 %r<16>; .reg .b64 %rd<20>;\n"
     "  ld.param.u64 %rd0, [p_keys]; ld.param.u64 %rd1, [p_vals]; ld.param.u64 %rd2, [p_rows]; ld.param.u64 %rd3, [p_cnt];\n"
-    "  ld.param.s64 %rd4, [p_cap]; ld.param.s64 %rd5, [p_rows_cap];\n"
+    "  ld.param.s64 %rd4, [p_cap]; ld.param.s64 %rd5, [p_rows_cap]; ld.param.u64 %rd16, [p_claim];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
     "  mul.wide.u32 %rd6, %r0, %r1; cvt.u64.u32 %rd7, %r2; add.s64 %rd6, %rd6, %rd7;\n"
-    "  setp.ge.s64 %p0, %rd6, %rd4; @%p0 bra TA_END;\n"
-    "  shl.b64 %rd7, %rd6, 3; add.s64 %rd8, %rd0, %rd7; ld.global.s64 %rd9, [%rd8];\n"
-    "  setp.eq.s64 %p0, %rd9, -1; @%p0 bra TA_END;\n"
-    "  atom.global.add.u64 %rd10, [%rd3], 1;\n"
-    "  setp.ge.s64 %p1, %rd10, %rd5; @%p1 mov.s64 %rd10, -1;\n"
+    "  mov.s64 %rd9, -1; shl.b64 %rd7, %rd6, 3;\n"
+    "  setp.lt.s64 %p0, %rd6, %rd4;\n"
+    "  @%p0 add.s64 %rd8, %rd0, %rd7;\n"
+    "  @%p0 ld.global.s64 %rd9, [%rd8];\n"
+    "  setp.ne.s64 %p1, %rd9, -1;\n"
+    "  vote.sync.ballot.b32 %r3, %p1, 0xffffffff;\n"
+    "  setp.eq.b32 %p2, %r3, 0; @%p2 bra TA_END;\n"
+    "  popc.b32 %r4, %r3;\n"
+    "  mov.u32 %r5, %lanemask_lt; and.b32 %r6, %r3, %r5; popc.b32 %r6, %r6;\n"
+    "  neg.s32 %r7, %r3; and.b32 %r7, %r7, %r3; bfind.u32 %r8, %r7;\n"
+    "  and.b32 %r9, %r2, 31; setp.eq.u32 %p3, %r9, %r8;\n"
+    "  mov.u32 %r10, 0; mov.u32 %r11, 0;\n"
+    "  @!%p3 bra TA_BCAST;\n"
+    "  cvt.u64.u32 %rd12, %r4;\n"
+    "  atom.global.add.u64 %rd10, [%rd16], %rd12;\n"
+    "  setp.ge.s64 %p4, %rd10, %rd5; @%p4 bra TA_BCAST;\n"
+    "  sub.s64 %rd13, %rd5, %rd10; min.s64 %rd13, %rd13, %rd12; add.s64 %rd14, %rd10, %rd13;\n"
+    "  atom.global.max.s64 %rd15, [%rd3], %rd14;\n"
+    "  cvt.u32.u64 %r10, %rd10; cvt.u32.u64 %r11, %rd13;\n"
+    "TA_BCAST:\n"
+    "  shfl.sync.idx.b32 %r10, %r10, %r8, 31, 0xffffffff;\n"
+    "  shfl.sync.idx.b32 %r11, %r11, %r8, 31, 0xffffffff;\n"
+    "  @!%p1 bra TA_END;\n"
+    "  setp.lt.u32 %p6, %r6, %r11;\n"
+    "  mov.s64 %rd10, -1;\n"
+    "  @%p6 add.u32 %r12, %r10, %r6;\n"
+    "  @%p6 cvt.u64.u32 %rd10, %r12;\n"
     "  add.s64 %rd8, %rd1, %rd7; st.global.s64 [%rd8], %rd10;\n"
-    "  @%p1 bra TA_END;\n"
+    "  @!%p6 bra TA_END;\n"
     "  shl.b64 %rd11, %rd10, 3; add.s64 %rd11, %rd2, %rd11; st.global.s64 [%rd11], %rd9;\n"
     "TA_END: ret;\n"
     "}\n"
@@ -871,24 +897,27 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "TC_END: ret;\n"
     "}\n"
     "\n"
-    /* 5. alien_pr_tbe_adagrad: one warp per active slot (block = ntid.x / 32 warps, slots >= cnt[0] exit). Mirrors */
+    /* 5. alien_pr_tbe_adagrad: one warp per active slot (block = ntid.x / 32 warps, slots >= min(cnt[0], rows_cap) */
+    /*    exit; a slot whose row is outside [0, R) only re-zeroes its gradient row). Mirrors */
     /*    rt_tbe_adagrad_update_row_ex in RNE mode: 16 lane partials of g_eff^2 summed in lane order plus a sequential tail, */
     /*    acc' = acc + sum * (1/D) (copy when sum == 0), w -= g_eff * (lr / (sqrt(acc') + eps)) with the scalar */
     /*    lr * (g_eff / denom) fallback, RNE narrowing for bf16 / f16 weights. Re-zeroes the slot's gradient row. */
     ".visible .entry alien_pr_tbe_adagrad(\n"
     "  .param .u64 p_w, .param .u64 p_acc, .param .u64 p_rows, .param .u64 p_grads, .param .u64 p_cnt,\n"
-    "  .param .s64 p_D, .param .f32 p_lr, .param .f32 p_eps, .param .f32 p_wd, .param .f32 p_inv_d, .param .s32 p_wdt\n"
+    "  .param .s64 p_D, .param .s64 p_rows_cap, .param .s64 p_R,\n"
+    "  .param .f32 p_lr, .param .f32 p_eps, .param .f32 p_wd, .param .f32 p_inv_d, .param .s32 p_wdt\n"
     ") {\n"
     "  .reg .pred %p<12>; .reg .b32 %r<24>; .reg .b64 %rd<32>; .reg .f32 %f<24>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_w]; ld.param.u64 %rd1, [p_acc]; ld.param.u64 %rd2, [p_rows]; ld.param.u64 %rd3, [p_grads];\n"
-    "  ld.param.u64 %rd4, [p_cnt]; ld.param.s64 %rd5, [p_D];\n"
+    "  ld.param.u64 %rd4, [p_cnt]; ld.param.s64 %rd5, [p_D]; ld.param.s64 %rd20, [p_rows_cap]; ld.param.s64 %rd21, [p_R];\n"
     "  ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_eps]; ld.param.f32 %f2, [p_wd]; ld.param.f32 %f3, [p_inv_d];\n"
     "  ld.param.s32 %r0, [p_wdt];\n"
     "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mov.u32 %r4, %ntid.x; shr.u32 %r4, %r4, 5; shr.u32 %r5, %r2, 5;\n"
     "  and.b32 %r2, %r2, 31; mul.wide.u32 %rd6, %r1, %r4; cvt.u64.u32 %rd7, %r5; add.s64 %rd6, %rd6, %rd7; cvt.u64.u32 %rd7, %r2;\n"
-    "  ld.global.s64 %rd8, [%rd4]; setp.ge.s64 %p0, %rd6, %rd8; @%p0 bra TD_END;\n"
+    "  ld.global.s64 %rd8, [%rd4]; min.s64 %rd8, %rd8, %rd20; setp.ge.s64 %p0, %rd6, %rd8; @%p0 bra TD_END;\n"
     "  shl.b64 %rd9, %rd6, 3; add.s64 %rd9, %rd2, %rd9; ld.global.s64 %rd10, [%rd9];\n"
     "  mul.lo.s64 %rd11, %rd6, %rd5; shl.b64 %rd11, %rd11, 2; add.s64 %rd11, %rd3, %rd11;\n"
+    "  setp.lt.s64 %p0, %rd10, 0; setp.ge.s64 %p1, %rd10, %rd21; or.pred %p0, %p0, %p1; @%p0 bra TD_ZERO;\n"
     "  mul.lo.s64 %rd12, %rd10, %rd5;\n"
     "  setp.ne.f32 %p1, %f2, 0f00000000;\n"
     "  mov.f32 %f4, 0f00000000;\n"
@@ -4495,7 +4524,10 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
         cap <<= 1;
     }
     /* Scratch layout (256 B aligned): keys[cap] i64 | vals[cap] i64 | rows[rows_cap] i64 |
-     * grads[rows_cap * D] f32 | count i64 (direct mode only). */
+     * grads[rows_cap * D] f32 | count i64 (direct mode only), claim i64 (unbounded slot claims).
+     * Overlapping malformed bags can insert more than rows_cap distinct rows: assign keeps the count
+     * at min(claims, rows_cap) (excess rows get no slot) and the update kernel also bounds its slots
+     * by rows_cap and its rows by R. */
     size_t a_keys = 0, a_vals = 0, a_rows = 0, a_grads = 0, a_cnt = 0, total = 0, gbytes = 0;
     size_t rc = (size_t)(rows_cap > 0 ? rows_cap : 1);
     if (__builtin_mul_overflow(rc * (size_t)D, (size_t)4, &gbytes))
@@ -4532,7 +4564,9 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
         p_cnt = base + a_cnt;
     }
     CUdeviceptr p_keys = base + a_keys, p_vals = base + a_vals, p_rows = base + a_rows, p_grads = base + a_grads;
-    bool ok = rt_pr_memset32(st, p_cnt, 0u, 2u, errcode, errbuf, errsz);
+    CUdeviceptr p_claim = base + a_cnt + 8u;
+    bool ok = rt_pr_memset32(st, base + a_cnt, 0u, 4u, errcode, errbuf, errsz) &&
+              (p_cnt == base + a_cnt || rt_pr_memset32(st, p_cnt, 0u, 2u, errcode, errbuf, errsz));
     if (ok && need_zero) {
         ok = rt_pr_memset32(st, p_grads, 0u, gbytes / 4u, errcode, errbuf, errsz);
         if (ok && ps) ps->dirty = false;
@@ -4546,10 +4580,10 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
         CUdeviceptr pw = w->dev_ptr, pacc = acc->dev_ptr, pdout = dout->dev_ptr, pro = ro->dev_ptr,
                     pidx = idx->dev_ptr, pbo = bo->dev_ptr, ppsw = psw ? psw->dev_ptr : (CUdeviceptr)0;
         void *p_ins[12] = { &pro, &pidx, &pbo, &p_keys, &B, &T, &L, &R, &mask, &i64, &ro64, &bo64 };
-        void *p_asg[6] = { &p_keys, &p_vals, &p_rows, &p_cnt, &cap, &rows_cap64 };
+        void *p_asg[7] = { &p_keys, &p_vals, &p_rows, &p_cnt, &cap, &rows_cap64, &p_claim };
         void *p_acc[18] = { &pro, &pidx, &pbo, &ppsw, &pdout, &p_keys, &p_vals, &p_grads,
                             &B, &T, &D, &L, &R, &mask, &mi, &i64, &ro64, &bo64 };
-        void *p_upd[11] = { &pw, &pacc, &p_rows, &p_grads, &p_cnt, &D, &lrf, &epsf, &wdf, &inv_d, &wdt };
+        void *p_upd[13] = { &pw, &pacc, &p_rows, &p_grads, &p_cnt, &D, &rows_cap64, &R, &lrf, &epsf, &wdf, &inv_d, &wdt };
         ok = rt_pr_memset32(st, p_keys, 0xFFFFFFFFu, (size_t)cap * 2u, errcode, errbuf, errsz) &&
              rt_pr_launch(st, st->cu.fn_pr_tbe_insert, rt_cuda_grid_1d((uint64_t)tb, 128u), 1u, 1u, 128u, 1u, 0u,
                           p_ins, "TBE_BWD insert", errcode, errbuf, errsz) &&
@@ -4698,6 +4732,10 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
         if (st->cu.is_capturing || !rt_cublaslt_init(st, eb, sizeof(eb))) return 0;
     }
     struct RtCublasLt *lt = st->cublaslt;
+    rt_cublaslt_reap_retired(st);
+    char bufs_eb[256] = {0};
+    RtLtStreamBufs *bufs = rt_lt_stream_bufs(st, bufs_eb, sizeof(bufs_eb));
+    if (!bufs) return 0;
     RtLtEntry *hit = NULL, *oldest = &lt->entries[0];
     for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) {
         RtLtEntry *e = &lt->entries[i];
@@ -4707,7 +4745,7 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
     if (!hit) {
         if (st->cu.is_capturing) return 0;
         char ec[64] = {0}, eb[256] = {0};
-        if (!rt_lt_entry_prepare(st, oldest, key, a, b, (RtSlot *)bias, NULL, 0, ec, eb, sizeof(eb))) {
+        if (!rt_lt_entry_prepare(st, bufs, oldest, key, a, b, (RtSlot *)bias, NULL, 0, ec, eb, sizeof(eb))) {
             if (st->poisoned) {
                 if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", eb);
@@ -4720,7 +4758,7 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
     hit->used = ++lt->clock;
     cublasStatus_t status = rt_lt_bind_aux(lt, hit->op, (RtSlot *)bias, NULL);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = rt_lt_matmul(st, hit, (const void *)(uintptr_t)b->dev_ptr, a, (void *)(uintptr_t)out->dev_ptr,
+        status = rt_lt_matmul(st, bufs, hit, (const void *)(uintptr_t)b->dev_ptr, a, (void *)(uintptr_t)out->dev_ptr,
                               &hit->algo, hit->workspace_size);
     if (status != CUBLAS_STATUS_SUCCESS) {
         if (errcode) strcpy(errcode, "ERR_CUDA");
