@@ -231,8 +231,8 @@
       (cat msg (bytes-byte 128) (zero-bytes zeros-needed)
            (bytes-u32-be hi-bits) (bytes-u32-be lo-bits))))
 
-  ;; Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
-  (def- sha1-schedule ((msg str) (off i64) (t-idx i64) (w !i64-vec)) -> i64-vec
+  ;; Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
+  (def- sha1-schedule ((msg str) (off i64) (t-idx i64) (w (!i64-vec 80))) -> (i64-vec 80)
     (if (fx>= t-idx 80)
       w
       (let* ((word (if (fx< t-idx 16)
@@ -243,11 +243,11 @@
                               (fxxor (i64-vec-ref w (fx- t-idx 14))
                                      (i64-vec-ref w (fx- t-idx 16))))
                        1)))
-             ((w1 !i64-vec) (i64-vec-set w t-idx word)))
+             ((w1 (!i64-vec 80)) (i64-vec-set w t-idx word)))
         (sha1-schedule msg off (fx+ t-idx 1) w1))))
 
   ;; Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-  (def- sha1-rounds ((w i64-vec) (t-idx i64)
+  (def- sha1-rounds ((w (i64-vec 80)) (t-idx i64)
                      (a i64) (b i64) (c i64) (d i64) (e i64)
                      (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> (tuple i64 i64 i64 i64 i64)
     (if (fx>= t-idx 80)
@@ -1472,7 +1472,7 @@
       (ws-accept-loop lfd reaper poll-ms)))
 
   ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
-  (def (acr-ws-serve-opts r !e) ((port i64) (handler (fn (WsConn) r !e)) (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+  (def (acr-ws-serve-opts r !e) ((port i64) (handler (fn (WsConn) r !e)) (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !e)
     (let ((lp (net/acr-tcp-listen-opt port)))
       (if (null lp)
         nil
@@ -1480,15 +1480,16 @@
                (bound-port (cdr lp))
                (poll-ms (wsopts-accept-poll-ms opts))
                (reaper (spawn (lambda () (ws-reaper-loop handler opts (self) (map))) nil))
-               (specs (list (list 'ws-listener ws-accept-loop (list lfd reaper poll-ms))))
-               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (specs (list (sup/acr-child-spec 'ws-listener
+                              (lambda () (ws-accept-loop lfd reaper poll-ms)))))
+               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))
           (make-wsserver lfd bound-port sup-pid reaper)))))
 
   ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
-  (def (acr-ws-serve r !e) ((port i64) (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+  (def (acr-ws-serve r !e) ((port i64) (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !e)
     (acr-ws-serve-opts port handler (acr-ws-default-opts)))
 
   ;; Return the bound TCP port number of a running WebSocket server.
@@ -1539,7 +1540,8 @@
     (WssPumpCredit (n i64)))
 
   ;; WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
-  ;; count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+  ;; count, bytes needed for progress, fragmented-message reassembly, pump EOF / terminal flags, and the
+  ;; auto-Pong window: whether a Pong awaits the writer's acknowledgement, and the latest unanswered Ping.
   (struct WssRd
     (buf str)
     (off i64)
@@ -1551,7 +1553,9 @@
     (frag-parts (list str))
     (frag-count i64)
     (eof bool)
-    (closed bool))
+    (closed bool)
+    (pong-out bool)
+    (pong-pend (? str)))
 
   ;; One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
   (struct WssRdOut
@@ -1698,17 +1702,17 @@
 
   ;; Fresh reader state holding the plaintext left over from the HTTP upgrade.
   (def- wss-rd-init ((leftover str)) -> WssRd
-    (make-wssrd leftover 0 nil 0 2 0 0 nil 0 nil nil))
+    (make-wssrd leftover 0 nil 0 2 0 0 nil 0 nil nil nil nil))
 
   ;; Copy a reader state with new buffer position, need, and fragment state.
   (def- wss-rd-with ((st WssRd) (buf str) (off i64) (need i64) (frag-op i64) (frag-len i64)
                      (frag-parts (list str)) (frag-count i64)) -> WssRd
     (make-wssrd buf off (wssrd-pend st) (wssrd-pend-len st) need frag-op frag-len frag-parts frag-count
-      (wssrd-eof st) (wssrd-closed st)))
+      (wssrd-eof st) (wssrd-closed st) (wssrd-pong-out st) (wssrd-pong-pend st)))
 
   ;; Terminal reader state: every buffer released and further reads answered with nil.
   (def- wss-rd-closed ((st WssRd)) -> WssRd
-    (make-wssrd "" 0 nil 0 2 0 0 nil 0 t t))
+    (make-wssrd "" 0 nil 0 2 0 0 nil 0 t t nil nil))
 
   ;; Join pending chunks onto the unread tail of buf in one copy.
   (def- wss-rd-compact ((st WssRd)) -> WssRd
@@ -1716,24 +1720,52 @@
            (tail (sub buf (wssrd-off st) (len buf))))
       (make-wssrd (bytes-concat (cons tail (reverse (wssrd-pend st)))) 0 nil 0 (wssrd-need st)
         (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
-        (wssrd-eof st) (wssrd-closed st))))
+        (wssrd-eof st) (wssrd-closed st) (wssrd-pong-out st) (wssrd-pong-pend st))))
 
   ;; Queue one plaintext chunk from the pump without copying the buffer.
   (def- wss-rd-add-chunk ((st WssRd) (chunk str)) -> WssRd
     (make-wssrd (wssrd-buf st) (wssrd-off st) (cons chunk (wssrd-pend st)) (fx+ (wssrd-pend-len st) (len chunk))
       (wssrd-need st) (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
-      (wssrd-eof st) (wssrd-closed st)))
+      (wssrd-eof st) (wssrd-closed st) (wssrd-pong-out st) (wssrd-pong-pend st)))
 
   ;; Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
   (def- wss-rd-set-eof ((st WssRd)) -> WssRd
     (make-wssrd (wssrd-buf st) (wssrd-off st) (wssrd-pend st) (wssrd-pend-len st) (wssrd-need st)
-      (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st) t (wssrd-closed st)))
+      (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st) t (wssrd-closed st)
+      (wssrd-pong-out st) (wssrd-pong-pend st)))
 
-  ;; Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
-  ;; a backpressured writer cannot stretch a receive past its deadline.
+  ;; Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
+  (def- wss-rd-pong ((st WssRd) (out bool) (pending (? str))) -> WssRd
+    (make-wssrd (wssrd-buf st) (wssrd-off st) (wssrd-pend st) (wssrd-pend-len st) (wssrd-need st)
+      (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
+      (wssrd-eof st) (wssrd-closed st) out pending))
+
+  ;; Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
+  ;; stretch a receive past its deadline; the acknowledgement comes back to this reader.
   (def- wss-post-frame ((writer (pid WsWriterCmd)) (opcode i64) (payload str)) -> bool !actors
     (let (((me (pid WsWriterReply)) (self)))
       (send writer (WsWriteFrame me opcode t payload))))
+
+  ;; Answer a Ping. At most one Pong is in flight: while the writer has not acknowledged it, only the
+  ;; latest Ping payload is remembered (RFC 6455 5.5.3), so a Ping flood cannot queue unbounded Pong
+  ;; records on the writer or acknowledgements on this reader.
+  (def- wss-rd-queue-pong ((st WssRd) (writer (pid WsWriterCmd)) (payload str)) -> WssRd !actors
+    (if (wssrd-pong-out st)
+      (wss-rd-pong st t payload)
+      (progn
+        (wss-post-frame writer 10 payload)
+        (wss-rd-pong st t nil))))
+
+  ;; A writer acknowledgement retires the in-flight Pong: send the latest pending Ping's Pong, if any,
+  ;; or leave the window empty. Terminal states ignore it (only the Close acknowledgement remains).
+  (def- wss-rd-pong-acked ((st WssRd) (writer (pid WsWriterCmd))) -> WssRd !actors
+    (let ((pending (wssrd-pong-pend st)))
+      (cond
+        ((wssrd-closed st) st)
+        ((null pending) (wss-rd-pong st nil nil))
+        (t
+         (wss-post-frame writer 10 pending)
+         (wss-rd-pong st t nil)))))
 
   ;; Queue a Close frame (at most once per connection) on the writer, optionally closing the transport.
   (def- wss-post-close ((writer (pid WsWriterCmd)) (code i64) (reason str) (shutdown bool)) -> bool !actors
@@ -1765,7 +1797,8 @@
               (make-wssrdout done (make-wsmessage 'close reason code)))))))))
 
   ;; Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-  ;; chunk consumed; on timeout the state is returned unchanged with a nil message.
+  ;; chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
+  ;; returned with a nil message.
   (def- wss-rd-wait ((st WssRd) (is-client bool) (max-frame-bytes i64) (writer (pid WsWriterCmd))
                      (pump (? (pid WssPumpCmd))) (deadline-ns i64)) -> WssRdOut (!io !actors)
     (let ((ms (if (< deadline-ns 0) -1 (wss-ms-left deadline-ns))))
@@ -1777,7 +1810,9 @@
             (if (null pump) nil (send pump (WssPumpCredit 1)))
             (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
            ((WsReaderPumpEof)
-            (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))))
+            (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))
+           ((WsWriteAck _ _ _)
+            (wss-rd-wait (wss-rd-pong-acked st writer) is-client max-frame-bytes writer pump deadline-ns))))
         (t
          (recv-match
            ((WsReaderPumpData chunk)
@@ -1785,10 +1820,12 @@
             (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
            ((WsReaderPumpEof)
             (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))
+           ((WsWriteAck _ _ _)
+            (wss-rd-wait (wss-rd-pong-acked st writer) is-client max-frame-bytes writer pump deadline-ns))
            ((:after ms) (make-wssrdout st nil)))))))
 
-  ;; Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
-  ;; reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+  ;; Apply one parsed frame: answer Pings through the one-Pong window, deliver Pongs outside fragmentation,
+  ;; finish on Close, and reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
   (def- wss-rd-frame ((st WssRd) (fin bool) (opcode i64) (payload str) (used i64) (is-client bool)
                       (max-frame-bytes i64) (writer (pid WsWriterCmd)) (pump (? (pid WssPumpCmd)))
                       (deadline-ns i64)) -> WssRdOut (!io !actors)
@@ -1801,8 +1838,7 @@
            (plen (len payload)))
       (cond
         ((fx= opcode 9)
-         (wss-post-frame writer 10 payload)
-         (wss-rd-next (wss-rd-with st buf off1 2 frag-op frag-len parts fcount)
+         (wss-rd-next (wss-rd-queue-pong (wss-rd-with st buf off1 2 frag-op frag-len parts fcount) writer payload)
            is-client max-frame-bytes writer pump deadline-ns))
         ((fx= opcode 10)
          (let ((st1 (wss-rd-with st buf off1 2 frag-op frag-len parts fcount)))
@@ -2017,7 +2053,7 @@
          (send reply-to (WsReadAns rself nil))
          'stopped)
         ((WsWriteAck _ _ _)
-         (wss-reader-loop st is-client max-frame-bytes writer pump owner))
+         (wss-reader-loop (wss-rd-pong-acked st writer) is-client max-frame-bytes writer pump owner))
         ((list 'down _ _)
          (wss-reader-loop st is-client max-frame-bytes writer pump owner)))))
 
@@ -2232,7 +2268,7 @@
   ;; by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
   (def (acr-wss-serve-opts r !e) ((port i64) (cert-der str) (priv-seed str)
                                   (handler (fn (WsConn) r !e))
-                                  (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+                                  (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !e)
     (let ((lp (net/acr-tcp-listen-opt port)))
       (if (null lp)
         nil
@@ -2242,8 +2278,9 @@
                (reaper (spawn (lambda ()
                          (wss-reaper-loop cert-der priv-seed handler opts (self) (map)))
                          nil))
-               (specs (list (list 'wss-listener ws-accept-loop (list lfd reaper poll-ms))))
-               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (specs (list (sup/acr-child-spec 'wss-listener
+                              (lambda () (ws-accept-loop lfd reaper poll-ms)))))
+               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))
@@ -2251,5 +2288,5 @@
 
   ;; Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
   (def (acr-wss-serve r !e) ((port i64) (cert-der str) (priv-seed str)
-                             (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+                             (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !e)
     (acr-wss-serve-opts port cert-der priv-seed handler (acr-ws-default-opts))))

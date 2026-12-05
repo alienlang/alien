@@ -26,8 +26,9 @@
 ;; Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
 ;; that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
 ;; retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
-;; declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
-;; Every routine here takes and returns tagged vals only.
+;; declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file
+;; transfer hook, which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and
+;; returns tagged vals only.
 (def- xa-acr-p-hook-info (nm)
   (if (not (stringp nm))
     nil
@@ -45,6 +46,7 @@
         ((equal b "__acr_rt_tcp_connect") (list "rt_acr_tcp_connect" "io" 3))
         ((equal b "__acr_rt_tcp_read") (list "rt_acr_tcp_read" "io" 3))
         ((equal b "__acr_rt_tcp_write") (list "rt_acr_tcp_write" "io" 3))
+        ((equal b "__acr_rt_tcp_sendfile") (list "rt_acr_tcp_sendfile" (list "io" "fs-ro") 3))
         ((equal b "__acr_rt_tcp_close") (list "rt_acr_tcp_close" "io" 1))
         ((equal b "__acr_rt_tcp6_listen") (list "rt_acr_tcp6_listen" "io" 1))
         ((equal b "__acr_rt_tcp6_listen_reuseport") (list "rt_acr_tcp6_listen_reuseport" "io" 1))
@@ -110,10 +112,39 @@
      (error (cat "acr-pass: hook stub " tgt " result is not a single val in " fn-name " (" opstr ")")))
     (t t)))
 
-;; Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
-;; final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+;; Fold the capability bits of hook capability names cs onto acc (tail-recursive).
+(def- xa-acr-p-hook-cap-mask-acc (cs acc)
+  (if (pairp cs)
+    (xa-acr-p-hook-cap-mask-acc (cdr cs) (fxor acc (xa-air-cap-bit (car cs))))
+    acc))
+
+;; Capability bitmask of a hook capability field: one capability name, or a list of names that must all hold.
+(def- xa-acr-p-hook-cap-mask (c)
+  (cond
+    ((null c) 0)
+    ((pairp c) (xa-acr-p-hook-cap-mask-acc c 0))
+    (t (xa-air-cap-bit c))))
+
+;; Append " !<name>" for every remaining hook capability name in cs onto acc (tail-recursive).
+(def- xa-acr-p-hook-cap-str-acc (cs acc)
+  (if (pairp cs)
+    (xa-acr-p-hook-cap-str-acc (cdr cs) (xa-cat3 acc " !" (car cs)))
+    acc))
+
+;; Display form ("io" or "io !fs-ro") of a hook capability field for diagnostics.
+(def- xa-acr-p-hook-cap-str (c)
+  (cond
+    ((null c) "")
+    ((pairp c) (xa-acr-p-hook-cap-str-acc (cdr c) (car c)))
+    (t c)))
+
+;; Prefix the hook capability attribute ((cap <c>), or (caps <mask>) for a multi-capability hook) to a
+;; rewritten call.rt/tailcall.rt attribute list, so the final AIR verification still requires the caller to
+;; hold every capability the replaced stub call needed.
 (def- xa-acr-p-hook-attrs (attrs hk)
-  (cons (list "cap" (nth 1 hk)) attrs))
+  (if (pairp (nth 1 hk))
+    (cons (list "caps" (xa-acr-p-hook-cap-mask (nth 1 hk))) attrs)
+    (cons (list "cap" (nth 1 hk)) attrs)))
 
 ;; Strip the internal __xa_b_ builtin-alias prefix when present.
 (def- xa-acr-p-strip-b-pfx (nm)
@@ -194,6 +225,7 @@
     ((equal nm "rt_b_par_run") "rt_acr_par_run")
     ((equal nm "rt_b_node_listen") "rt_acr_node_listen")
     ((equal nm "rt_b_node_connect") "rt_acr_node_connect")
+    ((equal nm "rt_b_shm_ring_call") "rt_acr_io_shm_ring_call")
     (t nil)))
 
 ;; Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
@@ -318,6 +350,9 @@
       ((or (equal s "node-connect") (equal s "node_connect")
            (equal s "rt_b_node_connect") (equal s "rt_clo_node_connect"))
        "__acr_b_node_connect")
+      ((or (equal s "shm-ring-call") (equal s "shm_ring_call")
+           (equal s "rt_b_shm_ring_call") (equal s "rt_clo_shm_ring_call"))
+       "__acr_b_shm_ring_call")
       (t nil))))
 
 ;; Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
@@ -362,7 +397,8 @@
       (equal lbl "rt_clo_pfold")
       (equal lbl "rt_clo_par_run")
       (equal lbl "rt_clo_node_listen")
-      (equal lbl "rt_clo_node_connect")))
+      (equal lbl "rt_clo_node_connect")
+      (equal lbl "rt_clo_shm_ring_call")))
 
 ;; Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
 (def- xa-acr-p-forbidden-hclo-p (nm user-fns)
@@ -425,11 +461,11 @@
          (xa-acr-p-filter-bclo-refs (cdr refs) acc))
         (t (xa-acr-p-filter-bclo-refs (cdr refs) (cons r acc)))))))
 
-;; Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
-;; source effect tags of every non-entry function, holds the capability's bit).
+;; Return t iff AIR function fn declares capability cap, or every capability of a cap list (its caps mask,
+;; which lowering takes from the source effect tags of every non-entry function, holds those bits).
 (def- xa-acr-p-fn-declares-cap-p (fn cap)
   (let ((c (xa-air-fn-caps fn))
-        (b (xa-air-cap-bit cap)))
+        (b (xa-acr-p-hook-cap-mask cap)))
     (and (numberp c) (fx> b 0) (xa-air-cap-allowed-p b c))))
 
 ;; Return t iff a function attribute list attrs carries var-results (the function returns a variable number of values).
@@ -449,7 +485,7 @@
         (params (xa-air-fn-params fn)))
     (cond
       ((not (xa-acr-p-fn-declares-cap-p fn (nth 1 hk)))
-       (error (xa-cat4 "acr-pass: hook stub " nm " must declare !" (nth 1 hk))))
+       (error (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk)))))
       ((not (fx= (xa-list-len params) (nth 2 hk)))
        (error (cat "acr-pass: hook stub " nm " takes " (str (xa-list-len params)) " parameter(s), expected "
                 (str (nth 2 hk)))))
@@ -1263,12 +1299,15 @@
          (r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod mut (nth 2 s1) (nth 6 s1) t)))))
     (xa-acr-st-expect-msg label r needle)))
 
-;; Return t iff attribute list attrs carries (cap c).
+;; Return t iff attribute list attrs carries (cap c), or (caps c) when c is a capability bitmask.
 (def- xa-acr-st-attrs-cap-p (attrs c)
   (cond
     ((null attrs) nil)
-    ((and (pairp (car attrs)) (equal (str (car (car attrs))) "cap") (pairp (cdr (car attrs)))
+    ((and (stringp c) (pairp (car attrs)) (equal (str (car (car attrs))) "cap") (pairp (cdr (car attrs)))
           (equal (str (nth 1 (car attrs))) c))
+     t)
+    ((and (numberp c) (pairp (car attrs)) (equal (str (car (car attrs))) "caps") (pairp (cdr (car attrs)))
+          (equal (nth 1 (car attrs)) c))
      t)
     (t (xa-acr-st-attrs-cap-p (cdr attrs) c))))
 
@@ -1306,7 +1345,7 @@
   (if (null fns)
     (if (and (fx= (car acc) 0) (fx> (cdr acc) 0))
       t
-      (error (cat "acr-pass-selftest FAILED: hook sites of " rt-name " missing (cap " c "): "
+      (error (cat "acr-pass-selftest FAILED: hook sites of " rt-name " missing (cap " (str c) "): "
                (format-sexp acc))))
     (let ((blks (xa-air-fn-blocks (car fns))))
       (xa-acr-st-assert-hook-cap (cdr fns) rt-name c
@@ -1481,6 +1520,20 @@
     (xa-acr-st-assert-hook-cap h-fns "rt_acr_unlink" "actors" (cons 0 0))
     (xa-acr-st-assert-hook-cap a-fns "rt_acr_exit_signal" "actors" (cons 0 0))
     (xa-acr-st-assert-hook-cap a-fns "rt_acr_udp_send_to" "io" (cons 0 0)))
+  ;; 1e. The file transfer hook opens paths, so its stub must declare both !io and !fs-ro and each rewritten
+  ;; site carries (caps 3) (io | fs-ro), never the write hook's io-only (cap io).
+  (xa-acr-st-expect-audit-msg "hook-stub-sendfile-io-only"
+    '((def __acr_rt_tcp_sendfile (fd spec tmo) !io (let ((_t (sys-time-ns))) (if (fx= _t 0) nil fd)))
+      (def f (fd) !io (__acr_rt_tcp_sendfile fd "x" 0)))
+    nil "must declare !io !fs-ro")
+  (let* ((s-f (xa-air-m4b-stage1-user
+                '((def __acr_rt_tcp_sendfile (fd spec tmo) (!io !fs-ro)
+                    (let ((_t (sys-time-ns))) (if (fx= _t 0) nil fd)))
+                  (def do-sendfile (fd) (!io !fs-ro) (__acr_rt_tcp_sendfile fd "x" 0)))
+                "all" t nil nil))
+         (f-r (xa-acr-audit-and-rewrite-mod (nth 4 s-f) (nth 2 s-f) (nth 6 s-f) t))
+         (f-fns (xa-air-mod-funcs (nth 0 f-r))))
+    (xa-acr-st-assert-hook-cap f-fns "rt_acr_tcp_sendfile" 3 (cons 0 0)))
   ;; 2. Synthetic bclo-refs0 and lmod-data rejections
   (let* ((s-ok (xa-air-m4b-stage1-user '((def id (x) x)) "all" t nil nil))
          (r-bclo (xa-try (lambda ()

@@ -2816,12 +2816,15 @@ function xacDaemonClientEndpoint(opts: XacOpts, compiler: unknown): XacResult<un
       const nl1 = bytesFindByte(out, 0n, 10n);
       const nl2 = ((nl1 < 0n) ? -1n : bytesFindByte(out, al_wrap((nl1 + 1n)), 10n));
       if (((nl1 < 0n) || (!(al_truthy(stringEqAt(out, 0n, (uid + ":41c0:"))))))) {
-        if (((nl1 < 0n) && (xacTryLstat(dir) === null))) {
-          return cons(null, "daemon not running");
-        } else {
-          return cons(null, "untrusted or inaccessible daemon directory");
-        }
-      } else if ((nl2 < 0n)) {
+        return cons(
+          null,
+          (
+            (xacTryLstat(dir) === null)
+              ? "daemon not running"
+              : "untrusted or inaccessible daemon directory"
+          )
+        );
+      } else if (((nl2 < 0n) || (!(al_truthy(stringEqAt(out, al_wrap((nl1 + 1n)), (uid + ":c180:"))))))) {
         return cons(
           null,
           (
@@ -2830,8 +2833,6 @@ function xacDaemonClientEndpoint(opts: XacOpts, compiler: unknown): XacResult<un
               : "untrusted daemon socket ownership or symlink"
           )
         );
-      } else if ((!(al_truthy(stringEqAt(out, al_wrap((nl1 + 1n)), (uid + ":c180:")))))) {
-        return cons(null, "untrusted daemon socket ownership or symlink");
       } else if ((!(head(res) === 0n))) {
         return cons(null, "could not fingerprint compiler");
       } else if ((comp === null)) {
@@ -5775,16 +5776,36 @@ export function xacEvalLimitOkP(s: unknown): boolean {
   return (al_truthy(xacPosUintStr(s)) ? al_bool((al_len(s) <= 18n)) : null);
 }
 
-/** Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker. */
+/**
+ * Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
+ * sending the eval request: a daemon left over from a replaced compiler would otherwise evaluate with the stale build
+ * (`--fast` builds cold in that case).
+ */
 // local
 /** @caps (!fs-ro !exec !try) */
-function xacEvalRpc(opts: XacOpts, req: string): XacResult<string> {
-  return xacLetOk((endpoint(xacDaemonClientEndpoint(opts, null)))(), xacUxRpc(head(endpoint), req, "7s", "7000"));
+function xacEvalRpc(opts: XacOpts, compiler: string, req: string): XacResult<string> {
+  return xacLetOk((endpoint(xacDaemonClientEndpoint(opts, compiler)))(), (() => {
+    const sock = head(endpoint);
+    const idr = xacUxRpc(sock, "(identity)", "7s", "7000");
+    if ((head(idr) === null)) {
+      return idr;
+    } else if (al_truthy(xacDaemonIdentityMatchesP(idr, tail(endpoint)))) {
+      return xacUxRpc(sock, req, "7s", "7000");
+    } else {
+      return cons(
+        null,
+        "the daemon runs a different compiler build (restart it: --daemon-stop, then --daemon-start)"
+      );
+    }
+  })());
 }
 
-/** Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX. */
+/**
+ * Handle --eval-fast: validate limits/syntax, check daemon socket trust and compiler identity, and run a sandboxed
+ * eval RPC over AF_UNIX.
+ */
 /** @caps (!io !fs !net !exec !try) */
-export function xacDoEvalFast(opts: XacOpts, t0: bigint): bigint {
+export function xacDoEvalFast(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fnName = opts.get("run");
   if ((fnName === null)) {
     return xacErrOpts(opts, "eval-fast", "--eval-fast requires --run <fn>", 1n, t0);
@@ -5832,7 +5853,7 @@ export function xacDoEvalFast(opts: XacOpts, t0: bigint): bigint {
               ? "eval-fast requires a running daemon (run --daemon-start first)"
               : e
           ), 1n, t0)
-        ), (rep(xacEvalRpc(opts, req)))(), (al_truthy(xacStartsWithP(rep, "OK ")) ? (() => {
+        ), (compiler(xacResolveCompiler(opts, selfDir)))(rep(xacEvalRpc(opts, compiler, req))), (al_truthy(xacStartsWithP(rep, "OK ")) ? (() => {
           const valS = al_sub(rep, 3n, al_len(rep));
           const ms = xacFormatMs((sysTimeNs() - t0));
           if (al_truthy(opts.get("json"))) {
@@ -5976,7 +5997,10 @@ export function xacLeanSkipChar(s: string, i: bigint, n: bigint): bigint {
   }
 }
 
-/** Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide). */
+/**
+ * Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+ * Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
+ */
 export function xacLeanForbiddenTokP(tok: string): boolean {
   return (
     al_equal(tok, "sorry") ||
@@ -5987,10 +6011,13 @@ export function xacLeanForbiddenTokP(tok: string): boolean {
         (
           al_equal(tok, "axiom") ||
           (
-            al_equal(tok, "unsafe") ||
+            al_equal(tok, "opaque") ||
             (
-              al_equal(tok, "implemented_by") ||
-              (al_equal(tok, "extern") || (al_equal(tok, "partial") || al_equal(tok, "native_decide")))
+              al_equal(tok, "unsafe") ||
+              (
+                al_equal(tok, "implemented_by") ||
+                (al_equal(tok, "extern") || (al_equal(tok, "partial") || al_equal(tok, "native_decide")))
+              )
             )
           )
         )
@@ -9305,20 +9332,29 @@ export function xacPreludeThmP(tname: string): boolean {
               (
                 al_equal(tname, "aMapGetOrList_remove_ne") ||
                 (
-                  al_equal(tname, "aMapHasList_put_eq") ||
+                  al_equal(tname, "aMapAnyDataTagCmp_sym") ||
                   (
-                    al_equal(tname, "aMapHasList_put_ne") ||
+                    al_equal(tname, "aMapAnyDataTagCmp_str") ||
                     (
-                      al_equal(tname, "aMapHasList_remove_eq") ||
+                      al_equal(tname, "aMapAnyDataTagCmp_nil") ||
                       (
-                        al_equal(tname, "aMapHasList_remove_ne") ||
+                        al_equal(tname, "aMapHasList_put_eq") ||
                         (
-                          al_equal(tname, "aI64VecLenTyped_set") ||
+                          al_equal(tname, "aMapHasList_put_ne") ||
                           (
-                            al_equal(tname, "aI32VecLenTyped_set") ||
+                            al_equal(tname, "aMapHasList_remove_eq") ||
                             (
-                              al_equal(tname, "aU8VecLenTyped_set") ||
-                              (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                              al_equal(tname, "aMapHasList_remove_ne") ||
+                              (
+                                al_equal(tname, "aI64VecLenTyped_set") ||
+                                (
+                                  al_equal(tname, "aI32VecLenTyped_set") ||
+                                  (
+                                    al_equal(tname, "aU8VecLenTyped_set") ||
+                                    (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                                  )
+                                )
+                              )
                             )
                           )
                         )
@@ -9646,7 +9682,7 @@ export function xacVerifyLeanKernel(opts: XacOpts, fileP: string, leanBin: strin
       const leanLines = xacCountLines(leanTxt);
       if ((!(forb === null))) {
         xacRmTempDir(leanDir);
-        return xacErrOpts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1n, t0);
+        return xacErrOpts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1n, t0);
       } else if ((specTheorems < contractsCnt)) {
         xacRmTempDir(leanDir);
         return xacErrOpts(opts, "verify", ("Lean proof count (" + String(specTheorems) + ") < declared contracts (" + String(contractsCnt) + ")"), 1n, t0);
@@ -10478,7 +10514,7 @@ function xacDispatchBuildSt(opts: XacOpts, selfDir: string, t0: bigint, fileSt: 
   } else if (al_truthy(opts.get("daemon-status"))) {
     return xacDoDaemonStatus(opts, t0);
   } else if ((!(opts.get("eval-fast") === null))) {
-    return xacDoEvalFast(opts, t0);
+    return xacDoEvalFast(opts, selfDir, t0);
   } else if ((!(opts.get("setup-git-diff") === null))) {
     return xacDoSetupGitDiff(opts, selfDir, t0);
   } else if ((!(opts.get("jit-aln") === null))) {

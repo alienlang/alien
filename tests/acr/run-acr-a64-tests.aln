@@ -252,8 +252,9 @@
                      (list "--" "5000000" "100") (cons (cons "ALIEN_ACR_WORK_STEAL" "1") w4) 90 verbose))
               (t13 (run-a64-case t12 acr-comp qemu work-dir "t10_pool_fsgsbase_churn" "O1" o1
                      (list "--" "2000" "500") w2 90 verbose))
-              (t14 (run-a64-case t13 acr-comp qemu work-dir "t11_dirty_io_nonblocking" "O1" o1
-                     (list "--" "20" "100") w1 90 verbose))
+              (t14a (run-a64-case t13 acr-comp qemu work-dir "t11_dirty_io_nonblocking" "O1" o1
+                      (list "--" "20" "100") w1 90 verbose))
+              (t14 (run-a64-case t14a acr-comp qemu work-dir "t31_acr_shm_ring_dio" "O1" o1 nil w1 90 verbose))
               (t15 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t14 acr-comp alien-cli "t12_links_supervisor" "2" 90 verbose)
                      t14))
@@ -466,10 +467,36 @@
                        (list "--strict-types")
                        (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1"))
                        " env")
-                     t74)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t75 0))
-                     " FAIL=" (str (at t75 1)) " SKIP=" (str (at t75 2)) " ==="))
-         (if (fx= (at t75 1) 0) 0 1))))))
+                     t74))
+              (t76 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t75 acr-comp alien-cli "t_hunt_acr_libs_w2" "4" 180 verbose
+                       (list "--strict-types"))
+                     t75))
+              (t77 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t76 acr-comp alien-cli "t31_acr_slab_sim" "4" 180 verbose)
+                     (record-skip t76 "t31_acr_slab_sim [aarch64]: build/alien CLI not found")))
+              (t78 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t77 acr-comp alien-cli "t47_acr_grpc_h2_tls" "4" 180 verbose
+                       (list "--strict-types"))
+                     (record-skip t77 "t47_acr_grpc_h2_tls [aarch64]: build/alien CLI not found")))
+              (t79 (run-a64-case t78 acr-comp qemu work-dir "t_r13_acr_switch_par" "O1" o1 nil w4 120 verbose))
+              (t80 (run-a64-case t79 acr-comp qemu work-dir "t_r13_acr_switch_par" "O2" o2
+                     (list "--gc-size" "65536") (cons (cons "ALIEN_ACR_BUDGET" "1") w1) 120 verbose))
+              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t80 acr-comp alien-cli "t_r23_wss_ping_flood" "4" 180 verbose
+                       (list "--strict-types"))
+                     t80))
+              (t82 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t81 acr-comp alien-cli "t_r23_pubsub_monitor_churn" "4" 180 verbose
+                       (list "--strict-types"))
+                     t81))
+              (t83 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t82 acr-comp alien-cli "t43_acr_uring_sendfile" "4" 180 verbose
+                       (list "--strict-types"))
+                     (record-skip t82 "t43_acr_uring_sendfile [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t83 0))
+                     " FAIL=" (str (at t83 1)) " SKIP=" (str (at t83 2)) " ==="))
+         (if (fx= (at t83 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

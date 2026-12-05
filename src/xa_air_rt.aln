@@ -6446,7 +6446,8 @@
                  ("bytes_u64_at" 2) ("mmap_file" 1) ("f64_vec_axpy" 3)
                  ("xa_jit_sandbox_stats" -1) ("unix_listen" 1) ("unix_accept" 1)
                  ("unix_connect" 1) ("unix_read_line_bounded" 3) ("unix_read_line" 1)
-                 ("unix_write_bounded" 3) ("unix_write" 2) ("unix_close" 1) ("write_elf_raw" 2))
+                 ("unix_write_bounded" 3) ("unix_write" 2) ("unix_close" 1) ("write_elf_raw" 2)
+                 ("shm_ring_attach" 1) ("shm_ring_call" 3) ("shm_ring_close" 1))
                (map)))
          (m1 (xa-air-rt-bclo-add-specs
                '(("bytes_skip_ws" 2) ("bytes_scan_atom" 2) ("bytes_find_byte" 3)
@@ -6890,9 +6891,30 @@
             (if (null (xa-sb-get nm visited)) acc (cons f acc))))
         (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
 
-;; Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
-;; so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
-(def xa-air-rt-shaken-raw-from-refs (target u-refs extra-roots)
+;; Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
+(def xa-air-rt-static-target-p (target)
+  (not (null (xa-air-rt-in-list-p "static" (xa-air-rt-target-chain target)))))
+
+;; Maps every label declared by a PAL data form list to t.
+(def xa-air-rt-pal-data-label-set (ds m)
+  (if (null ds) m (xa-air-rt-pal-data-label-set (cdr ds) (xa-sb-put (nth 1 (car ds)) t m))))
+
+;; Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+;; strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+;; references them, so they never enter a static binary.
+(def xa-air-rt-drop-pal-data (forms pal-m acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (xa-air-rt-drop-pal-data (cdr forms) pal-m
+        (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "data") (pairp (cdr f)) (stringp (nth 1 f))
+                 (xa-sb-has-p (nth 1 f) pal-m))
+          acc
+          (cons f acc))))))
+
+;; Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+;; data on static targets), keeping complete signatures and function label map for lowering and lookup.
+(def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots trim-data index)
   (let* ((forms (xa-air-rt-full-merged-forms))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
@@ -6909,14 +6931,17 @@
                            "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
                            "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
                            "rt_alloc_clo"))
-         (wl0 (xa-rev-prepend err-roots
-                (xa-rev-prepend core-roots
-                  (xa-rev-prepend extra-roots u-refs))))
+         (wl0 (xa-rev-prepend err-roots (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs))))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl))
-         (kept-forms (xa-air-rt-raw-filter-forms forms visited nil))
+         (visited (if trim-data
+                    (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
+                    (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl)))
+         (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
+         (kept-forms (if (xa-air-rt-static-target-p target)
+                       (xa-air-rt-drop-pal-data kept-forms0 (xa-air-rt-pal-data-label-set (xa-air-rt-pal-data) (map)) nil)
+                       kept-forms0))
          (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
-    (list (car dr) (cdr dr) sigs lbl-map)))
+    (list (if trim-data (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map)))
 
 ;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
 (def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
@@ -7241,7 +7266,7 @@
                         "rt_peer_buckets" "rt_listen_fd" "rt_listen_port"
                         "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next"
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
-                        "rt_ux_fd_generation" "rt_unix_fd_tab"
+                        "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"
                         "rt_has_avx2_fma" "rt_has_sha_ni"))
          (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
@@ -7716,3 +7741,35 @@
 (def xa-air-rt-merge-routine-groups-indexed (groups)
   (let ((indexed (xa-air-rt-index-routine-groups groups nil (map) nil)))
     (xa-air-rt-emit-routine-groups (cdr indexed) (car indexed) nil)))
+
+;; Pre-shake raw merged runtime routines for backends that need all portable data records.
+(def xa-air-rt-shaken-raw-from-refs (target u-refs extra-roots)
+  (xa-air-rt-shaken-raw-from-refs-opts target u-refs extra-roots nil nil))
+
+;; Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
+(def xa-air-rt-raw-worklist-indexed (wl visited alias-m body-m target bclo-tbl index)
+  (if (null wl)
+    visited
+    (let* ((sym (car wl))
+           (rest (cdr wl))
+           (canon (if (stringp sym) (xa-sb-get-val sym alias-m) nil))
+           (key (if (null canon) sym canon)))
+      (if (or (not (stringp key)) (xa-sb-has-p key visited))
+        (xa-air-rt-raw-worklist-indexed rest visited alias-m body-m target bclo-tbl index)
+        (let* ((visited1 (xa-sb-put key t visited))
+               (deps (if (null canon) nil (xa-air-m4b-tmpl-deps index canon rest)))
+               (next (cond
+                       ((null canon)
+                        (let ((clo (if (and (fx>= (len key) 7) (equal (sub key 0 7) "rt_clo_"))
+                                     (xa-sb-get-val key bclo-tbl) nil)))
+                          (if (null clo) rest (cons (car clo) rest))))
+                       (deps (cdr deps))
+                       (t (xa-air-rt-raw-scan-body (xa-sb-get-val canon body-m) target bclo-tbl rest)))))
+          (xa-air-rt-raw-worklist-indexed next visited1 alias-m body-m target bclo-tbl index))))))
+
+;; Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
+(def xa-air-rt-raw-live-data (data visited acc)
+  (if (null data)
+    (reverse acc)
+    (let ((item (car data)))
+      (xa-air-rt-raw-live-data (cdr data) visited (if (xa-sb-has-p (car item) visited) (cons item acc) acc)))))

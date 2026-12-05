@@ -6255,7 +6255,8 @@
               (xa-mac-top-next rem stbl gid (xa-mac-expand-defstruct f stbl acc) acc lim cnt))
              ((equal hn "data")
               (xa-mac-top-next rem stbl gid (xa-mac-expand-data f stbl acc) acc lim cnt))
-             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta"))
+             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta")
+                (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta") (equal hn "__xa_type_meta"))
               (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
              ((equal hn "__xa_mod_top")
               (let ((inner (nth 2 f)))
@@ -14486,15 +14487,22 @@
 (def xa-caps-from-deny-mask (deny-mask)
   (xa-mask-to-caps (fxand 1023 (fxxor 1023 deny-mask))))
 
-;; Module-level static `--caps`, target-denied capability, and FFI validation gate.
+;; Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+;; not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+;; (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+(def xa-caps-eff-deny-mask (mod)
+  (let ((deny-mask (xa-tgt-caps-deny (xa-cmod-target-desc mod))))
+    (if (xa-cmod-out-obj-p mod) deny-mask (fxor deny-mask 512))))
+
+;; Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
+;; body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
+;; since a denied builtin passed as a value to a callee that never invokes it (an effect-polymorphic `!e` or typed
+;; `!ffi` callback parameter) adds no capability to the caller yet still links its runtime closure.
 (def xa-check-caps-mod (mod)
   (let* ((_fok (xa-ffi-validate-mod mod))
-         (td (xa-cmod-target-desc mod))
-         (deny-mask (xa-tgt-caps-deny td))
-         (out-obj-p (xa-cmod-out-obj-p mod))
+         (eff-deny (xa-caps-eff-deny-mask mod))
          (tt0 (xa-cmod-typtbl mod))
          (exts (if (null tt0) nil (car (cdr tt0))))
-         (eff-deny (if out-obj-p deny-mask (fxor deny-mask 512)))
          (_tok (if (fx= eff-deny 0)
                  t
                  (let* ((tallow (xa-caps-from-deny-mask eff-deny))

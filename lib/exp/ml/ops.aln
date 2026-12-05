@@ -20,6 +20,9 @@
           t-jagged-to-padded t-padded-to-jagged
           t-argsort t-bucketize
           t-hstu-attn t-hstu-attn-bwd
+          ;; CR1-W2 begin
+          t-dot-interact t-dot-interact-bwd t-tbe-fwd
+          ;; CR1-W2 end
           t-softmax t-log-softmax t-rmsnorm t-layernorm
           t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa)
 
@@ -956,4 +959,89 @@
                        (list dout q k v seq-offsets)
                        (list dout q k v seq-offsets rel-bias-opt))))
            (ten/make-op-tensor 'hstu-attn-bwd 'f32 (list total-out) ins
-                               (list scale norm-mode causal-p max-s bias-h))))))))
+                               (list scale norm-mode causal-p max-s bias-h)))))))
+
+  ;; CR1-W2 begin
+  ;; Fused DLRM dot interaction: dense (B, D) and sparse (B, T, D) -> (B, D + T*(T+1)/2) f32.
+  (def t-dot-interact ((dense ten/Tensor) (sparse ten/Tensor)) -> ten/Tensor
+    (let* ((dsh (ten/tensor-shape dense))
+           (ssh (ten/tensor-shape sparse))
+           (ddt (ten/tensor-dtype dense))
+           (sdt (ten/tensor-dtype sparse)))
+      (cond
+        ((or (not (fx= (ten/tensor-rank dense) 2)) (not (fx= (ten/tensor-rank sparse) 3)))
+         (error "t-dot-interact: expected dense (B, D) and sparse (B, T, D)"))
+        ((or (not (eq ddt 'f32)) (not (eq sdt 'f32)))
+         (error "t-dot-interact: requires f32 dense and sparse tensors"))
+        ((not (fx= (car dsh) (car ssh)))
+         (error "t-dot-interact: batch size mismatch between dense and sparse"))
+        ((not (fx= (nth-i64 dsh 1) (nth-i64 ssh 2)))
+         (error "t-dot-interact: embedding dim D mismatch between dense and sparse"))
+        (t
+         (let* ((b (car dsh))
+                (t-cnt (nth-i64 ssh 1))
+                (d (nth-i64 dsh 1))
+                (p (fx/ (fx* t-cnt (fx+ t-cnt 1)) 2))
+                (out-dim (fx+ d p)))
+           (ten/make-op-tensor 'dot-interact-fwd 'f32 (list b out-dim) (list dense sparse) '()))))))
+
+  ;; Fused DLRM dot-interaction backward returning packed 1D f32 [d_dense (B*D) | d_sparse (B*T*D)].
+  (def t-dot-interact-bwd ((dout ten/Tensor) (dense ten/Tensor) (sparse ten/Tensor)) -> ten/Tensor
+    (let* ((dsh (ten/tensor-shape dense))
+           (ssh (ten/tensor-shape sparse))
+           (gsh (ten/tensor-shape dout)))
+      (cond
+        ((or (not (fx= (ten/tensor-rank dense) 2))
+             (not (fx= (ten/tensor-rank sparse) 3))
+             (not (fx= (ten/tensor-rank dout) 2)))
+         (error "t-dot-interact-bwd: expected dout (B, D+P), dense (B, D), sparse (B, T, D)"))
+        ((or (not (eq (ten/tensor-dtype dout) 'f32))
+             (not (eq (ten/tensor-dtype dense) 'f32))
+             (not (eq (ten/tensor-dtype sparse) 'f32)))
+         (error "t-dot-interact-bwd: requires f32 tensors"))
+        ((or (not (fx= (car dsh) (car ssh)))
+             (not (fx= (car dsh) (car gsh)))
+             (not (fx= (nth-i64 dsh 1) (nth-i64 ssh 2))))
+         (error "t-dot-interact-bwd: shape mismatch"))
+        (t
+         (let* ((b (car dsh))
+                (t-cnt (nth-i64 ssh 1))
+                (d (nth-i64 dsh 1))
+                (p (fx/ (fx* t-cnt (fx+ t-cnt 1)) 2))
+                (exp-out (fx+ d p)))
+           (if (not (fx= (nth-i64 gsh 1) exp-out))
+             (error "t-dot-interact-bwd: dout width must equal D + T*(T+1)/2")
+             (let ((total-out (fx* (fx* b (fx+ t-cnt 1)) d)))
+               (ten/make-op-tensor 'dot-interact-bwd 'f32 (list total-out)
+                                   (list dout dense sparse) '()))))))))
+
+  ;; Fused multi-table batched embedding forward (f32/bf16/f16 weights -> [B, T, D] f32).
+  (def t-tbe-fwd ((weights ten/Tensor) (row-offs ten/Tensor) (indices ten/Tensor)
+                  (bag-offs ten/Tensor) (psw-opt (? ten/Tensor))
+                  (batch i64) (num-tables i64) (dim i64) (mode sym)) -> ten/Tensor
+    (let* ((wdt (ten/tensor-dtype weights))
+           (ro-dt (ten/tensor-dtype row-offs))
+           (idx-dt (ten/tensor-dtype indices))
+           (bo-dt (ten/tensor-dtype bag-offs)))
+      (cond
+        ((not (or (eq wdt 'f32) (eq wdt 'bf16) (eq wdt 'f16)))
+         (error "t-tbe-fwd: weights must have f32, bf16, or f16 dtype"))
+        ((or (not (int-index-dtype-p ro-dt)) (not (int-index-dtype-p idx-dt)) (not (int-index-dtype-p bo-dt)))
+         (error "t-tbe-fwd: row-offs, indices, and bag-offs must be i32 or i64"))
+        ((or (fx< batch 0) (fx< num-tables 0) (fx< dim 0))
+         (error "t-tbe-fwd: batch, num-tables, and dim must be non-negative"))
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (error "t-tbe-fwd: mode must be 'sum or 'mean"))
+        ((and (not (null psw-opt))
+              (or (not (eq (ten/tensor-dtype psw-opt) 'f32))
+                  (fx< (ten/tensor-numel psw-opt) (ten/tensor-numel indices))))
+         (error "t-tbe-fwd: per-sample weights must be f32 with numel >= indices numel"))
+        (t
+         (let* ((mode-code (if (eq mode 'sum) 0 1))
+                (ins (if (null psw-opt)
+                       (list weights row-offs indices bag-offs)
+                       (list weights row-offs indices bag-offs psw-opt))))
+           (ten/make-op-tensor 'tbe-fwd 'f32 (list batch num-tables dim) ins
+                               (list batch num-tables dim mode-code)))))))
+  ;; CR1-W2 end
+  )

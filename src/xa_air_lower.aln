@@ -7291,7 +7291,9 @@
      (let ((r1 (xa-air-l-emit1 "fd" "f64" "l.cvt.f64.f32" (list (list 'var raw-v)) st)))
        (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_box_f64") (list 'var (car r1))) (cdr r1))))
     ((equal rty "bool")
-     (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_bool_to_val") (list 'var raw-v)) st))
+     ;; C ABI bool lives in the low 8 bits (al / w0); the upper register bits are unspecified.
+     (let ((r1 (xa-air-l-emit1 "b8" "i64" "l.and" (list (list 'var raw-v) (list 'imm-i 255)) st)))
+       (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_bool_to_val") (list 'var (car r1))) (cdr r1))))
     (t (xa-air-l-emit-nil st))))
 
 ;; Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration.
@@ -10941,6 +10943,80 @@
       (xa-air-h2l-emit-pow2-divmod-body is-div wa-op p2k dst attrs st-body)
       (xa-air-h2l-emit-floored-divmod-body is-div wa-op wb-op a-const b-const dst attrs st-body))))
 
+;; Split a positive integer into `(s . q)` with `n = 2^s * q` and `q` odd.
+(def xa-air-h2l-odd-split (n (s i64))
+  (if (= (mod n 2) 0)
+    (xa-air-h2l-odd-split (/ n 2) (fx+ s 1))
+    (cons s n)))
+
+;; One Newton step `x * (2 - q*x) mod 2^64` per call (operands kept non-negative), doubling the correct low
+;; bits of the inverse of odd `q`; the seed `q` is right to 3 bits, so 5 steps reach 64.
+(def xa-air-h2l-u64-inv-loop (q x (k i64))
+  (if (fx<= k 0)
+    x
+    (let* ((w 18446744073709551616)
+           (qx (mod (* q x) w))
+           (f (mod (- (+ w 2) qx) w)))
+      (xa-air-h2l-u64-inv-loop q (mod (* x f) w) (fx- k 1)))))
+
+;; The inverse of odd `q` modulo 2^64, in signed i64 form for an `imm-i` operand.
+(def xa-air-h2l-u64-inv (q)
+  (let ((x (xa-air-h2l-u64-inv-loop q q 5)))
+    (if (>= x 9223372036854775808) (- x 18446744073709551616) x)))
+
+;; `(x . d)` when operand `m` (unsubstituted, so it still names the dividend's `h.fx.mod`) is the result of
+;; `(h.fx.mod x C)` for a variable dividend `x` (after substitution) and a constant C whose |C| = d has an odd
+;; factor of at least 3 (powers of two keep their cheaper mask lowering), else nil.
+(def xa-air-h2l-fxmod-def (m-orig m-op valtbl blocks subst)
+  (if (or (not (eq (xa-air-v-op-tag m-orig) 'var)) (not (equal m-orig m-op)))
+    nil
+    (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 m-orig) valtbl)))
+      (if (or (null ve) (not (equal (str (nth 5 ve)) "h.fx.mod")) (fx< (nth 3 ve) 0) (fx< (nth 4 ve) 0))
+        nil
+        (let ((iargs (xa-air-inst-args (xa-air-v-inst-at (xa-air-blk-insts (xa-air-v-blk-at blocks (nth 3 ve))) (nth 4 ve)))))
+          (if (not (and (pairp iargs) (pairp (cdr iargs))))
+            nil
+            (let* ((c (xa-air-h2l-const-fixnum (car (cdr iargs)) valtbl blocks))
+                   (cv (if (null c) 0 (cdr c)))
+                   (d (if (< cv 0) (- 0 cv) cv))
+                   (x (car (xa-air-h2l-subst-ops (list (car iargs)) subst))))
+              (if (and (> d 2) (eq (xa-air-v-op-tag x) 'var) (> (cdr (xa-air-h2l-odd-split d 0)) 1))
+                (cons x d)
+                nil))))))))
+
+;; `(x . d)` when an `h.fx.eq` compares a qualifying `(h.fx.mod x C)` result (xa-air-h2l-fxmod-def) with the
+;; constant 0, on either side, else nil.
+(def xa-air-h2l-fx-eq0-mod (orig-args args a-const b-const valtbl blocks subst)
+  (cond
+    ((not (and (pairp args) (pairp (cdr args)) (pairp orig-args) (pairp (cdr orig-args)))) nil)
+    ((and (not (null b-const)) (= (cdr b-const) 0) (null a-const))
+     (xa-air-h2l-fxmod-def (car orig-args) (car args) valtbl blocks subst))
+    ((and (not (null a-const)) (= (cdr a-const) 0) (null b-const))
+     (xa-air-h2l-fxmod-def (car (cdr orig-args)) (car (cdr args)) valtbl blocks subst))
+    (t nil)))
+
+;; Lower `(fx= (fxmod x C) 0)` to a multiply divisibility test on the dividend (the `h.fx.mod`, which dominates the
+;; compare, already checked x's fixnum tag; its value goes dead when the compare was its only use). With |C| = d =
+;; 2^s * q, q odd: x' = x + K*d (K*d = ceil(2^60/d)*d) is a non-negative u64 below 2^62 and d | x iff d | x', and
+;; d | x' iff rotr64(x' * q^-1 mod 2^64, s) <=u floor((2^64 - 1) / d).
+(def xa-air-h2l-emit-fx-divisible (x d dst st)
+  (let* ((sq (xa-air-h2l-odd-split d 0))
+         (s (car sq))
+         (kd (* (/ (+ 1152921504606846975 d) d) d))
+         (xb (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) st))
+         (xu (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xb)) (list 'imm-i 3)) (cdr xb)))
+         (xp (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car xu)) (list 'imm-i kd)) (cdr xu)))
+         (pr (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'var (car xp)) (list 'imm-i (xa-air-h2l-u64-inv (cdr sq))))
+               (cdr xp)))
+         (rr (if (fx= s 0)
+               pr
+               (let* ((lo (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car pr)) (list 'imm-i s)) (cdr pr)))
+                      (hi (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car pr)) (list 'imm-i (fx- 64 s)))
+                            (cdr lo))))
+                 (xa-air-h2l-emit-fresh "i64" "l.or" (list (list 'var (car lo)) (list 'var (car hi))) (cdr hi))))))
+    (xa-air-h2l-emit-dst dst "b1" "l.ule" (list (list 'var (car rr)) (list 'imm-i (/ 18446744073709551615 d))) nil
+      (cdr rr))))
+
 ;; Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
 ;; integer operations.
 (def xa-air-h2l-emit-fx (op a-op b-op dst attrs a-fix b-fix a-const b-const st)
@@ -12939,8 +13015,13 @@
             (let* ((a-const (if has-a0 (xa-air-h2l-const-fixnum (nth 0 args) valtbl blocks) nil))
                    (b-const (if has-a1 (xa-air-h2l-const-fixnum (nth 1 args) valtbl blocks) nil))
                    (kfix0 (or (not (null a-const)) (xa-air-h2l-arg-fix-p 0 ak0 orig-args args kmap valtbl blocks)))
-                   (kfix1 (or (not (null b-const)) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks))))
+                   (kfix1 (or (not (null b-const)) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)))
+                   (dvp (if (and (equal op "h.fx.eq") (not (null dst)))
+                          (xa-air-h2l-fx-eq0-mod orig-args args a-const b-const valtbl blocks (xa-air-h2l-st-subst st0))
+                          nil)))
               (cond
+                ((not (null dvp))
+                 (xa-air-h2l-emit-fx-divisible (car dvp) (cdr dvp) dst st0))
                 ((not (null gai))
                  (xa-air-h2l-emit-gen-arith gai (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const st0))
                 ((not (null gci))

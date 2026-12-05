@@ -118,6 +118,7 @@
           (let ((mlk i64 (+ target 64))
                 (w i64 0)
                 (need_wake i64 0)
+                (pushed i64 0)
                 (marked i64 0))
             (call-void "rt_spin_lock" mlk)
             (if (!= (load-acq i64 (i64->ptr target) 88) 0)
@@ -127,7 +128,8 @@
                 ;; in job.done. mbox_lock keeps that frame pinned while we read it (the dirty worker publishes
                 ;; under it too); SIGKILL to the direct child unblocks its pipe I/O, and the dirty worker abandons
                 ;; any pipe a surviving grandchild holds before reaping the child and handing the frame back.
-                (let ((tc i64 (load i64 (i64->ptr target) 32)))
+                ;; A detached receiver publishes an initialized replacement TC with store-rel, or remains null.
+                (let ((tc i64 (load-acq i64 (i64->ptr target) 32)))
                   (if (!= tc 0)
                     (let ((job i64 (load-acq i64 (i64->ptr (+ tc 122984)) 0)))
                       (if (!= job 0)
@@ -148,6 +150,7 @@
                               (store i64 (i64->ptr target) 16 0)
                               (store i64 (i64->ptr target) 128 0)
                               (call-void "rt_acr_runq_push_locked" w target)
+                              (set! pushed 1)
                               (set! need_wake (call "rt_acr_claim_worker_wake" w))))
                           (call-void "rt_spin_unlock" w)
                           (break))
@@ -157,7 +160,9 @@
                           (if (< widx 0) (break)))))))))
             (call-void "rt_spin_unlock" mlk)
             (if (!= need_wake 0)
-              (sys-void futex (+ w 32) 129 1 0 0 0))
+              (sys-void futex (+ w 32) 129 1 0 0 0)
+              (if (!= pushed 0)
+                (call-void "rt_acr_wake_sleeping_peer" w)))
             (if (!= marked 0)
               (call-void "rt_acr_reactor_cancel_actor" target))))))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 14 structs | 43 effectful]
+// [Alien pure view (rust) | 57 fns, 14 structs | 46 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9,7 +9,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_otp {
-    // export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop
+    // export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop, acr-otp-self-check
 
     use acr_supervisor as sup;
 
@@ -1190,37 +1190,99 @@ pub mod acr_otp {
         }
     }
 
-    /// Send a message to each subscriber pid for a topic.
+    /// Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+    /// (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
+    fn ps_try_send<Q>(sub: Pid<PubSubSubMsg<Q>>, msg: PubSubSubMsg<Q>) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                send(sub, msg);
+                true
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
+    }
+
+    /// Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
+    // local
+    // !caps: (!actors !try)
     fn ps_fanout<Q>(ks: Vec<Pid<PubSubSubMsg<Q>>>, topic: Symbol, payload: Q) -> bool {
         if ks.is_none() {
             true
         } else {
-            send(head(ks), acr_otp::PubSubSubMsg::PsEvent(topic, payload));
+            ps_try_send(head(ks), acr_otp::PubSubSubMsg::PsEvent(topic, payload));
             ps_fanout(tail(ks), topic, payload)
         }
     }
 
-    /// Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
+    /// Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+    /// cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+    /// instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
     // local
     // !caps: !actors
     fn ps_prune<Q>(topics: HashMap<Symbol, HashMap<Pid<PubSubSubMsg<Q>>, bool>>, monitored: HashMap<Pid<PubSubSubMsg<Q>>, i64>, who: Pid<PubSubSubMsg<Q>>) -> HashMap<Pid<PubSubSubMsg<Q>>, i64> {
-        if (monitored.contains_key(who) && (!(al_truthy(ps_subscribed_p(topics, map_keys(topics), who))))) {
-            let mref = monitored.get(who);
-            if (mref > 0) {
-                otp_demonitor(mref);
-            }
+        if (monitored.contains_key(who) &&
+            (monitored.get(who) > 0) &&
+            (!(al_truthy(ps_subscribed_p(topics, map_keys(topics), who))))) {
+            otp_demonitor(monitored.get(who));
             map_del(monitored, who)
         } else {
             monitored
         }
     }
 
-    /// Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps
-    /// each live subscriber to its remote monitor ref (0 for a local monitor) and is pruned on unsubscribe.
+    /// Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
     // local
+    // !caps: (!actors !try)
+    fn ps_ack_stop(to: Pid<PubSubReply>, reply: PubSubReply, retries: i64) -> bool {
+        let r = xa_try(
+            (|| {
+                send(to, reply)
+            })
+        );
+        if al_eq(al_at(r, 0), sym("ok")) {
+            true
+        } else if (retries <= 0) {
+            None
+        } else {
+            let __xar_msg = recv_timeout(10); // recv-match
+            match __xar_msg {
+                None => {
+                    ps_ack_stop(to, reply, al_wrap((retries - 1)))
+                }
+                Some(__xar_m) => {
+                                    None
+                }
+            }
+        }
+    }
+
+    /// Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+    /// monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+    /// per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
     // !caps: !actors
+    pub fn acr_otp_self_check() -> bool {
+        let who: Pid<PubSubSubMsg<String>> = self_();
+        let topics = map_put(HashMap::new(), sym("other"), map_put(HashMap::new(), who, true));
+        let local = map_put(HashMap::new(), who, 0);
+        let remote = map_put(HashMap::new(), who, 7);
+        (
+            (ps_prune(HashMap::new(), local, who)).contains_key(who) &&
+            (
+                (ps_prune(topics, local, who)).contains_key(who) &&
+                (ps_prune(topics, remote, who)).contains_key(who)
+            )
+        )
+    }
+
+    /// Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+    /// watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+    /// (kept until its 'down, since the runtime cannot cancel it).
+    ///   Runtime monitor delivery is best effort when the broker mailbox fills;
+    ///   an explicit unsubscribe does not depend on a monitor notice.
+    // local
+    // !caps: (!actors !try)
     fn ps_loop<Q>(topics: HashMap<Symbol, HashMap<Pid<PubSubSubMsg<Q>>, bool>>, monitored: HashMap<Pid<PubSubSubMsg<Q>>, i64>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         if matches!(__xar_msg, acr_otp::PubSubCmd::PsSubscribe(..)) {
@@ -1279,15 +1341,16 @@ pub mod acr_otp {
         } else if matches!(__xar_msg, acr_otp::PubSubCmd::PsStop(..)) {
             let ref_ = __xar_msg.ref_;
             let from = __xar_msg.reply_to;
-            send(from, acr_otp::PubSubReply::PubSubStopped(ref_));
+            ps_ack_stop(from, acr_otp::PubSubReply::PubSubStopped(ref_), 50);
             sym("stopped")
         } else {
             ps_loop(topics, monitored)
         }
     }
 
-    /// Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction.
-    // !caps: !actors
+    /// Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+    /// !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+    // !caps: (!actors !try)
     pub fn pubsub_start<Q>() -> Pid<PubSubCmd<Q>> {
         spawn(
             (|| {
@@ -1315,7 +1378,7 @@ pub mod acr_otp {
         send(ps, acr_otp::PubSubCmd::PsPublish(topic, msg))
     }
 
-    /// Cleanly stop the pub-sub actor.
+    /// Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
     // !caps: (!io !actors)
     pub fn pubsub_stop<Q>(ps: Pid<PubSubCmd<Q>>) -> bool {
         let me: Pid<PubSubReply> = self_();

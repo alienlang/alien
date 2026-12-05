@@ -237,6 +237,7 @@ function xaAcrLinksRoutines() {
               [sym("mlk"), sym("i64"), [sym("+"), sym("target"), 64n]],
               [sym("w"), sym("i64"), 0n],
               [sym("need_wake"), sym("i64"), 0n],
+              [sym("pushed"), sym("i64"), 0n],
               [sym("marked"), sym("i64"), 0n]
             ],
             [sym("call-void"), "rt_spin_lock", sym("mlk")],
@@ -248,7 +249,7 @@ function xaAcrLinksRoutines() {
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("target")], 192n, 2n],
                 [
                   sym("let"),
-                  [[sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 32n]]],
+                  [[sym("tc"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 32n]]],
                   [
                     sym("if"),
                     [sym("!="), sym("tc"), 0n],
@@ -299,6 +300,7 @@ function xaAcrLinksRoutines() {
                               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 16n, 0n],
                               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 128n, 0n],
                               [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
+                              [sym("set!"), sym("pushed"), 1n],
                               [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake", sym("w")]]
                             ]
                           ],
@@ -321,7 +323,12 @@ function xaAcrLinksRoutines() {
             [
               sym("if"),
               [sym("!="), sym("need_wake"), 0n],
-              [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n]
+              [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n],
+              [
+                sym("if"),
+                [sym("!="), sym("pushed"), 0n],
+                [sym("call-void"), "rt_acr_wake_sleeping_peer", sym("w")]
+              ]
             ],
             [
               sym("if"),

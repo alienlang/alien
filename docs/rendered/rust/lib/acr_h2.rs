@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 197 fns, 40 structs | 80 effectful]
+// [Alien pure view (rust) | 205 fns, 40 structs | 80 effectful]
 // effects: spawn=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9,7 +9,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h2 {
-    // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+    // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
 
     use acr_net as net;
 
@@ -459,10 +459,11 @@ pub mod acr_h2 {
         pub bits_in_sym: i64,
         pub all_ones: bool,
         pub out: Vec<String>,
+        pub count: i64,
     }
 
-    pub fn make_huffdecstep(ok: bool, node: i64, bits_in_sym: i64, all_ones: bool, out: Vec<String>) -> HuffDecStep {
-        HuffDecStep { ok, node, bits_in_sym, all_ones, out }
+    pub fn make_huffdecstep(ok: bool, node: i64, bits_in_sym: i64, all_ones: bool, out: Vec<String>, count: i64) -> HuffDecStep {
+        HuffDecStep { ok, node, bits_in_sym, all_ones, out, count }
     }
 
     /// Result of one round-robin pass draining pending outbound DATA frames.
@@ -1297,53 +1298,75 @@ pub mod acr_h2 {
         huff_encode_with_table(build_huff_table(), s)
     }
 
-    /// Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection.
+    /// Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
+    /// as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
     // local
-    fn huff_dec_byte_bits(oct: i64, bit_idx: i64, node: i64, bits_in_sym: i64, all_ones: bool, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, out: Vec<String>) -> HuffDecStep {
+    fn huff_dec_byte_bits(oct: i64, bit_idx: i64, node: i64, bits_in_sym: i64, all_ones: bool, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, out: Vec<String>, count: i64, limit: i64) -> HuffDecStep {
         if (bit_idx < 0) {
-            make_huffdecstep(true, node, bits_in_sym, all_ones, out)
+            make_huffdecstep(true, node, bits_in_sym, all_ones, out, count)
         } else {
             let b = ((oct >> (bit_idx & 63)) & 1);
             let next = (if (b == 0) { al_vec_ref(left, node) } else { al_vec_ref(right, node) });
             if (next < 0) {
-                make_huffdecstep(None, 0, 0, None, None)
+                make_huffdecstep(None, 0, 0, None, None, 0)
             } else {
                 let sym_2 = al_vec_ref(syms, next);
                 let ao1 = (if al_truthy(all_ones) { (b == 1) } else { None });
                 if (sym_2 == 256) {
-                    make_huffdecstep(None, 0, 0, None, None)
+                    make_huffdecstep(None, 0, 0, None, None, 0)
                 } else if (sym_2 >= 0) {
-                    huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), 0, 0, true, left, right, syms, cons(bytes_byte(sym_2), out))
+                    if (count >= limit) {
+                        make_huffdecstep(None, 0, 0, None, None, -1)
+                    } else {
+                        huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), 0, 0, true, left, right, syms, cons(bytes_byte(sym_2), out), al_wrap((count + 1)), limit)
+                    }
                 } else {
-                    huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), next, al_wrap((bits_in_sym + 1)), ao1, left, right, syms, out)
+                    huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), next, al_wrap((bits_in_sym + 1)), ao1, left, right, syms, out, count, limit)
                 }
             }
         }
     }
 
     /// Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
+    /// Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
+    /// so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
     // local
-    fn huff_decode_loop(s: String, i: i64, n: i64, node: i64, bits_in_sym: i64, all_ones: bool, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, out: Vec<String>) -> Option<String> {
+    fn huff_decode_loop(s: String, i: i64, n: i64, node: i64, bits_in_sym: i64, all_ones: bool, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, out: Vec<String>, count: i64, limit: i64) -> HpackStrRes {
         if (i >= n) {
             if ((bits_in_sym <= 7) && ((bits_in_sym == 0) || al_truthy(all_ones))) {
-                bytes_concat(reverse(out))
+                acr_h2::HpackStrRes::HpackStrOk(bytes_concat(reverse(out)), n)
             } else {
-                None
+                acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
             }
         } else {
-            let st = huff_dec_byte_bits(al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, out);
-            if (!al_truthy(huffdecstep_ok(st))) {
-                None
+            let st = huff_dec_byte_bits(al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, out, count, limit);
+            if al_truthy(huffdecstep_ok(st)) {
+                huff_decode_loop(s, al_wrap((i + 1)), n, huffdecstep_node(st), huffdecstep_bits_in_sym(st), huffdecstep_all_ones(st), left, right, syms, huffdecstep_out(st), huffdecstep_count(st), limit)
+            } else if (huffdecstep_count(st) < 0) {
+                acr_h2::HpackStrRes::HpackStrErr(hpack_list_err())
             } else {
-                huff_decode_loop(s, al_wrap((i + 1)), n, huffdecstep_node(st), huffdecstep_bits_in_sym(st), huffdecstep_all_ones(st), left, right, syms, huffdecstep_out(st))
+                acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
             }
         }
+    }
+
+    /// Decode directly from a checked input range, allowing at most limit decoded bytes.
+    // local
+    fn huff_decode_bounded(ht: H2HuffTable, s: String, start: i64, end: i64, limit: i64) -> HpackStrRes {
+        huff_decode_loop(s, start, end, 0, 0, true, h2hufftable_trie_left(ht), h2hufftable_trie_right(ht), h2hufftable_trie_sym(ht), None, 0, limit)
     }
 
     /// Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
     // local
     fn huff_decode_with_table(ht: H2HuffTable, s: String) -> Option<String> {
-        huff_decode_loop(s, 0, s.len(), 0, 0, true, h2hufftable_trie_left(ht), h2hufftable_trie_right(ht), h2hufftable_trie_sym(ht), None)
+        match huff_decode_bounded(ht, s, 0, s.len(), al_wrap((s.len() * 2))) {
+            acr_h2::HpackStrRes::HpackStrOk(v, np) => {
+                v
+            }
+            acr_h2::HpackStrRes::HpackStrErr(detail) => {
+                None
+            }
+        }
     }
 
     /// Decode an RFC 7541 Appendix B Huffman-encoded byte string, returning nil on invalid code or padding.
@@ -1696,12 +1719,21 @@ pub mod acr_h2 {
         }
     }
 
-    /// Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block.
+    /// Error detail for a decoded header list past acr-h2-max-header-list.
     // local
-    fn hpack_decode_str(ht: H2HuffTable, block: String, pos: i64) -> HpackStrRes {
+    fn hpack_list_err() -> String {
+        "HPACK decoded header list exceeds acr-h2-max-header-list"
+    }
+
+    /// Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block, failing closed
+    /// before slicing or decoding once its decoded length would exceed budget bytes.
+    // local
+    fn hpack_decode_str(ht: H2HuffTable, block: String, pos: i64, budget: i64) -> HpackStrRes {
         let blen = block.len();
         if (pos >= blen) {
             acr_h2::HpackStrRes::HpackStrErr("truncated HPACK string")
+        } else if (budget < 0) {
+            acr_h2::HpackStrRes::HpackStrErr(hpack_list_err())
         } else {
             let is_huff = (!((al_at(block, pos) & 128) == 0));
             match acr_h2_hpack_int_decode(block, pos, 7) {
@@ -1711,27 +1743,34 @@ pub mod acr_h2 {
                 acr_h2::HpackIntRes::HpackIntOk(slen, p1) => {
                     if (al_wrap((p1 + slen)) > blen) {
                         acr_h2::HpackStrRes::HpackStrErr("HPACK string exceeds header block")
-                    } else {
-                        let raw = (&block[p1..al_wrap((p1 + slen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        if (!al_truthy(is_huff)) {
-                            acr_h2::HpackStrRes::HpackStrOk(raw, al_wrap((p1 + slen)))
+                    } else if (!al_truthy(is_huff)) {
+                        if (slen > budget) {
+                            acr_h2::HpackStrRes::HpackStrErr(hpack_list_err())
                         } else {
-                            let dec = huff_decode_with_table(ht, raw);
-                            if dec.is_none() {
-                                acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
-                            } else {
-                                acr_h2::HpackStrRes::HpackStrOk(dec, al_wrap((p1 + slen)))
-                            }
+                            acr_h2::HpackStrRes::HpackStrOk(
+                                (&block[p1..al_wrap((p1 + slen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                al_wrap((p1 + slen))
+                            )
                         }
+                    } else if (al_wrap((slen * 8)) > al_wrap((al_wrap((budget * 30)) + 7))) {
+                        acr_h2::HpackStrRes::HpackStrErr(hpack_list_err())
+                    } else {
+                        huff_decode_bounded(ht, block, p1, al_wrap((p1 + slen)), budget)
                     }
                 }
             }
         }
     }
 
+    /// Remaining decoded bytes available to the next field's name and value under the list bound.
+    // local
+    fn hpack_field_budget(used: i64) -> i64 {
+        al_wrap((al_wrap((acr_h2_max_header_list() - used)) - 32))
+    }
+
     /// Decode literal header field name+value (incremental, without-indexing, or never-indexed).
     // local
-    fn hpack_decode_literal(ctx: HpackCtx, block: String, pos: i64, prefix_bits: i64, do_index: bool, acc: Vec<(String, String)>) -> HpackDecodeRes {
+    fn hpack_decode_literal(ctx: HpackCtx, block: String, pos: i64, prefix_bits: i64, do_index: bool, acc: Vec<(String, String)>, used: i64) -> HpackDecodeRes {
         let ht = hpackctx_huff(ctx);
         match acr_h2_hpack_int_decode(block, pos, prefix_bits) {
             acr_h2::HpackIntRes::HpackIntErr(detail) => {
@@ -1743,30 +1782,27 @@ pub mod acr_h2 {
                     if entry.is_none() {
                         acr_h2::HpackDecodeRes::HpackErr("HPACK literal name index out of bounds")
                     } else {
-                        match hpack_decode_str(ht, block, p1) {
+                        match hpack_decode_str(ht, block, p1, al_wrap((hpack_field_budget(used) - head(entry).len()))) {
                             acr_h2::HpackStrRes::HpackStrErr(detail) => {
                                 acr_h2::HpackDecodeRes::HpackErr(detail)
                             }
                             acr_h2::HpackStrRes::HpackStrOk(val, p2) => {
-                                let name = head(entry);
-                                let ctx1 = (if al_truthy(do_index) { hpack_insert(ctx, name, val) } else { ctx });
-                                hpack_decode_loop(ctx1, block, p2, block.len(), None, cons(cons(name, val), acc))
+                                hpack_decode_insert_emit(ctx, block, p2, head(entry), val, do_index, acc, used)
                             }
                         }
                     }
                 } else {
-                    match hpack_decode_str(ht, block, p1) {
+                    match hpack_decode_str(ht, block, p1, hpack_field_budget(used)) {
                         acr_h2::HpackStrRes::HpackStrErr(detail) => {
                             acr_h2::HpackDecodeRes::HpackErr(detail)
                         }
                         acr_h2::HpackStrRes::HpackStrOk(name, p2) => {
-                            match hpack_decode_str(ht, block, p2) {
+                            match hpack_decode_str(ht, block, p2, al_wrap((hpack_field_budget(used) - name.len()))) {
                                 acr_h2::HpackStrRes::HpackStrErr(detail) => {
                                     acr_h2::HpackDecodeRes::HpackErr(detail)
                                 }
                                 acr_h2::HpackStrRes::HpackStrOk(val, p3) => {
-                                    let ctx1 = (if al_truthy(do_index) { hpack_insert(ctx, name, val) } else { ctx });
-                                    hpack_decode_loop(ctx1, block, p3, block.len(), None, cons(cons(name, val), acc))
+                                    hpack_decode_insert_emit(ctx, block, p3, name, val, do_index, acc, used)
                                 }
                             }
                         }
@@ -1776,9 +1812,38 @@ pub mod acr_h2 {
         }
     }
 
+    /// Check one decoded literal against the header list bound before any dynamic table insertion,
+    /// then index it (when do-index) and append it.
+    // local
+    fn hpack_decode_insert_emit(ctx: HpackCtx, block: String, pos: i64, name: String, val: String, do_index: bool, acc: Vec<(String, String)>, used: i64) -> HpackDecodeRes {
+        if (al_wrap((used + hpack_entry_size(name, val))) > acr_h2_max_header_list()) {
+            acr_h2::HpackDecodeRes::HpackErr(hpack_list_err())
+        } else {
+            hpack_decode_emit((if al_truthy(do_index) { hpack_insert(ctx, name, val) } else { ctx }), block, pos, block.len(), name, val, acc, used)
+        }
+    }
+
+    /// Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
+    /// references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
+    /// repeated fields (an HPACK bomb), so decoding fails closed past this many bytes.
+    pub fn acr_h2_max_header_list() -> i64 {
+        65536
+    }
+
+    /// Append one decoded field, failing closed once the decoded header list exceeds its bound.
+    // local
+    fn hpack_decode_emit(ctx: HpackCtx, block: String, pos: i64, blen: i64, name: String, val: String, acc: Vec<(String, String)>, used: i64) -> HpackDecodeRes {
+        let used1 = al_wrap((used + hpack_entry_size(name, val)));
+        if (used1 > acr_h2_max_header_list()) {
+            acr_h2::HpackDecodeRes::HpackErr(hpack_list_err())
+        } else {
+            hpack_decode_loop(ctx, block, pos, blen, None, cons(cons(name, val), acc), used1)
+        }
+    }
+
     /// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
     // local
-    fn hpack_decode_loop(ctx: HpackCtx, block: String, pos: i64, blen: i64, allow_size_upd: bool, acc: Vec<(String, String)>) -> HpackDecodeRes {
+    fn hpack_decode_loop(ctx: HpackCtx, block: String, pos: i64, blen: i64, allow_size_upd: bool, acc: Vec<(String, String)>, used: i64) -> HpackDecodeRes {
         if (pos >= blen) {
             acr_h2::HpackDecodeRes::HpackOk(reverse(acc), ctx)
         } else {
@@ -1793,12 +1858,12 @@ pub mod acr_h2 {
                         if entry.is_none() {
                             acr_h2::HpackDecodeRes::HpackErr("HPACK indexed field out of bounds")
                         } else {
-                            hpack_decode_loop(ctx, block, p1, blen, None, cons(entry, acc))
+                            hpack_decode_emit(ctx, block, p1, blen, head(entry), tail(entry), acc, used)
                         }
                     }
                 }
             } else if (!((b & 64) == 0)) {
-                hpack_decode_literal(ctx, block, pos, 6, true, acc)
+                hpack_decode_literal(ctx, block, pos, 6, true, acc, used)
             } else if (!((b & 32) == 0)) {
                 if (!al_truthy(allow_size_upd)) {
                     acr_h2::HpackDecodeRes::HpackErr("HPACK dynamic table size update after header field")
@@ -1811,20 +1876,20 @@ pub mod acr_h2 {
                             if (nsz > hpackctx_proto_max_size(ctx)) {
                                 acr_h2::HpackDecodeRes::HpackErr("HPACK dynamic table size update exceeds protocol max")
                             } else {
-                                hpack_decode_loop(acr_h2_hpack_set_max_size(ctx, nsz), block, p1, blen, true, acc)
+                                hpack_decode_loop(acr_h2_hpack_set_max_size(ctx, nsz), block, p1, blen, true, acc, used)
                             }
                         }
                     }
                 }
             } else {
-                hpack_decode_literal(ctx, block, pos, 4, None, acc)
+                hpack_decode_literal(ctx, block, pos, 4, None, acc, used)
             }
         }
     }
 
     /// Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
     pub fn acr_h2_hpack_decode(ctx: HpackCtx, block: String) -> HpackDecodeRes {
-        hpack_decode_loop(ctx, block, 0, block.len(), true, None)
+        hpack_decode_loop(ctx, block, 0, block.len(), true, None, 0)
     }
 
     /// Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport.
@@ -2273,21 +2338,33 @@ pub mod acr_h2 {
         }
     }
 
-    /// Add a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie joins
-    /// with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+    /// Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+    /// joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
     // local
-    fn hdr_add(hdrs: HashMap<String, String>, k: String, v: String) -> HashMap<String, String> {
-        if (!hdrs.contains_key(k)) {
-            map_put(hdrs, k, v)
+    fn hdr_join_sep(k: String) -> String {
+        if (k == "cookie") {
+            "; "
+        } else if (k == "set-cookie") {
+            "\n"
         } else {
-            let old = hdrs.get(k);
-            if (k == "cookie") {
-                map_put(hdrs, k, concat(old, "; ", v))
-            } else if (k == "set-cookie") {
-                map_put(hdrs, k, concat(old, "\n", v))
-            } else {
-                map_put(hdrs, k, concat(old, ", ", v))
-            }
+            ", "
+        }
+    }
+
+    /// Record one regular field value, newest first, so repeated fields are joined once (linear time).
+    // local
+    fn hdr_frag_add(frags: HashMap<String, Vec<String>>, k: String, v: String) -> HashMap<String, Vec<String>> {
+        map_put(frags, k, cons(v, (if frags.contains_key(k) { frags.get(k) } else { None })))
+    }
+
+    /// Join each field's collected values once with its separator into the regular header map.
+    // local
+    fn hdr_join_frags(frags: HashMap<String, Vec<String>>, keys: Vec<String>, hdrs: HashMap<String, String>) -> HashMap<String, String> {
+        if keys.is_none() {
+            hdrs
+        } else {
+            let k = head(keys);
+            hdr_join_frags(frags, tail(keys), map_put(hdrs, k, string_join(reverse(frags.get(k)), hdr_join_sep(k))))
         }
     }
 
@@ -2334,11 +2411,14 @@ pub mod acr_h2 {
 
     /// Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
     // local
-    fn parse_hdr_loop(pairs: Vec<(String, String)>, mode: i64, seen_reg: bool, seen: HashMap<String, bool>, ph: H2ParsedHeaders) -> H2ParsedHeaders {
+    fn parse_hdr_loop(pairs: Vec<(String, String)>, mode: i64, seen_reg: bool, seen: HashMap<String, bool>, ph: H2ParsedHeaders, frags: HashMap<String, Vec<String>>) -> H2ParsedHeaders {
         if (!(h2parsedheaders_err(ph) == "")) {
             ph
         } else if pairs.is_none() {
-            finish_parsed_headers(ph, mode, seen)
+            finish_parsed_headers(h2parsedheaders_with_headers(
+                ph,
+                hdr_join_frags(frags, map_keys(frags), h2parsedheaders_headers(ph))
+            ), mode, seen)
         } else {
             let k = head(head(pairs));
             let v = tail(head(pairs));
@@ -2356,21 +2436,21 @@ pub mod acr_h2 {
                     ph_fail(ph, concat("duplicate pseudo-header ", k))
                 } else if (mode == 1) {
                     if (k == ":status") {
-                        parse_hdr_loop(rest, mode, None, map_put(seen, k, true), h2parsedheaders_with_status(ph, parse_status(v)))
+                        parse_hdr_loop(rest, mode, None, map_put(seen, k, true), h2parsedheaders_with_status(ph, parse_status(v)), frags)
                     } else {
                         ph_fail(ph, concat("unknown response pseudo-header ", k))
                     }
                 } else {
-                    parse_hdr_loop(rest, mode, None, map_put(seen, k, true), ph_set_req_pseudo(ph, k, v))
+                    parse_hdr_loop(rest, mode, None, map_put(seen, k, true), ph_set_req_pseudo(ph, k, v), frags)
                 }
             } else if al_truthy(conn_specific_hdr_p(k)) {
                 ph_fail(ph, concat("connection-specific header ", k))
             } else if ((k == "te") && (!(v == "trailers"))) {
                 ph_fail(ph, "TE other than trailers")
             } else if (k == "content-length") {
-                parse_hdr_loop(rest, mode, true, seen, ph_add_clen(ph, v))
+                parse_hdr_loop(rest, mode, true, seen, ph_add_clen(ph, v), frags)
             } else {
-                parse_hdr_loop(rest, mode, true, seen, h2parsedheaders_with_headers(ph, hdr_add(h2parsedheaders_headers(ph), k, v)))
+                parse_hdr_loop(rest, mode, true, seen, ph, hdr_frag_add(frags, k, v))
             }
         }
     }
@@ -2409,7 +2489,7 @@ pub mod acr_h2 {
     /// Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
     // local
     fn parse_header_block(pairs: Vec<(String, String)>, mode: i64) -> H2ParsedHeaders {
-        parse_hdr_loop(pairs, mode, None, HashMap::new(), make_h2parsedheaders("", "", "", "", "", -1, HashMap::new(), -1))
+        parse_hdr_loop(pairs, mode, None, HashMap::new(), make_h2parsedheaders("", "", "", "", "", -1, HashMap::new(), -1), HashMap::new())
     }
 
     /// Split s on LF bytes from i into a reversed list of pieces.
@@ -3737,11 +3817,12 @@ pub mod acr_h2 {
         }
     }
 
-    /// Complete stream sid with res, freeing its slot for queued requests.
+    /// Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot.
     // local
     // !caps: !actors
     fn cli_stream_done(cs: H2CliState, sid: i64, res: H2Result) -> H2CliState {
         let st = h2clistate_streams(cs).get(sid);
+        send(h2clistate_writer(cs), acr_h2::H2WriterCmd::H2WCancelStream(sid));
         send(h2clistream_reply_to(st), acr_h2::H2ClientReply::H2StreamDone(self_(), sid, res));
         cli_dispatch(h2clistate_with_streams(cs, map_del(h2clistate_streams(cs), sid)))
     }
@@ -3773,12 +3854,14 @@ pub mod acr_h2 {
     }
 
     /// Finish stream sid with H2Ok after verifying the received body against content-length.
+    /// Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
     // local
     // !caps: !actors
     fn cli_complete(cs: H2CliState, sid: i64, st: H2CliStream, trailers: HashMap<String, String>) -> H2CliState {
         if (al_truthy(cli_clen_enforced(st)) && (!(h2clistream_clen(st) == h2clistream_recv_bytes(st)))) {
             cli_stream_error(cs, sid, 1, "content-length mismatch")
         } else {
+            send(h2clistate_writer(cs), acr_h2::H2WriterCmd::H2WResetIfOpen(sid, 8));
             cli_stream_done(cs, sid, acr_h2::H2Result::H2Ok(
                 h2clistream_status(st),
                 h2clistream_headers(st),

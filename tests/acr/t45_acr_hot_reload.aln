@@ -830,7 +830,7 @@
                    (if (or (fx< (car r-ut) 0) (fx< (car r-st) 0))
                      -1
                      (fx+ (car r-ut) (car r-st))))))))))
-    (if (and (pairp r) (eq (car r) 'ok)) (cdr r) -1)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) -1)))
 
 ;; Verify an idle reload server blocks at ~0% CPU instead of spinning on a negative timeout.
 (def- regression-idle-cpu ((reg AppReg)) -> bool (!io !fs-ro !actors !try)

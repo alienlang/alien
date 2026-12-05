@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 71 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 76 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -194,6 +194,82 @@ pub fn xa_obj_sym_kind(s: Val) -> Val {
     nth(4, s)
 }
 
+/// Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
+/// jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
+pub fn xa_obj_lbl_name(lbl: Val) -> Val {
+    if stringp(lbl) {
+        lbl
+    } else {
+        concat(".Lxa_blk_", lbl.to_string())
+    }
+}
+
+/// Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs.
+pub fn xa_obj_lbl_off(m: Val, lbl: Val) -> Val {
+    let info = m.get(lbl);
+    if pairp(info) {
+        head(info)
+    } else {
+        info
+    }
+}
+
+/// Add one local def for numeric block label nm (text if text-m holds it, else data) unless seen already.
+pub fn xa_obj_num_lbl_def(nm: Val, text_m: Val, data_m: Val, seen: Val, defs: Val) -> Val {
+    if seen.contains_key(nm) {
+        defs
+    } else if text_m.contains_key(nm) {
+        cons(
+            xa_obj_mk_sym(xa_obj_lbl_name(nm), sym("text"), xa_obj_lbl_off(text_m, nm), 0, sym("func")),
+            defs
+        )
+    } else if data_m.contains_key(nm) {
+        cons(
+            xa_obj_mk_sym(xa_obj_lbl_name(nm), sym("data"), xa_obj_lbl_off(data_m, nm), 0, sym("obj")),
+            defs
+        )
+    } else {
+        panic!("{}", concat("xa-obj: relocation against undefined block label ", nm.to_string()));
+    }
+}
+
+/// Rename numeric block-label targets of text relocations to `.Lxa_blk_<n>`, collecting one local def per label.
+/// Returns (renamed-relocs new-defs seen).
+pub fn xa_obj_map_num_trelocs(rels: Val, text_m: Val, data_m: Val, seen: Val, defs: Val, acc: Val) -> Val {
+    if rels.is_none() {
+        vec![reverse(acc), defs, seen]
+    } else {
+        let r = head(rels);
+        let nm = xa_obj_tr_sname(r);
+        if stringp(nm) {
+            xa_obj_map_num_trelocs(tail(rels), text_m, data_m, seen, defs, cons(r, acc))
+        } else {
+            xa_obj_map_num_trelocs(tail(rels), text_m, data_m, map_put(seen, nm, true), xa_obj_num_lbl_def(nm, text_m, data_m, seen, defs), cons(
+                xa_obj_mk_treloc(xa_obj_tr_off(r), xa_obj_tr_kind(r), xa_obj_tr_skind(r), xa_obj_lbl_name(nm), xa_obj_tr_addend(r), xa_obj_tr_nextoff(r)),
+                acc
+            ))
+        }
+    }
+}
+
+/// Data-relocation twin of xa-obj-map-num-trelocs. Returns (renamed-relocs new-defs seen).
+pub fn xa_obj_map_num_drelocs(rels: Val, text_m: Val, data_m: Val, seen: Val, defs: Val, acc: Val) -> Val {
+    if rels.is_none() {
+        vec![reverse(acc), defs, seen]
+    } else {
+        let r = head(rels);
+        let nm = xa_obj_dr_sname(r);
+        if stringp(nm) {
+            xa_obj_map_num_drelocs(tail(rels), text_m, data_m, seen, defs, cons(r, acc))
+        } else {
+            xa_obj_map_num_drelocs(tail(rels), text_m, data_m, map_put(seen, nm, true), xa_obj_num_lbl_def(nm, text_m, data_m, seen, defs), cons(
+                xa_obj_mk_dreloc(xa_obj_dr_off(r), xa_obj_dr_skind(r), xa_obj_lbl_name(nm), xa_obj_dr_addend(r)),
+                acc
+            ))
+        }
+    }
+}
+
 /// Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator.
 pub fn xa_obj_elf_push_u16(v: Val, acc: Val) -> Val {
     cons(((v >> 8) & 255), cons((v & 255), acc))
@@ -201,10 +277,11 @@ pub fn xa_obj_elf_push_u16(v: Val, acc: Val) -> Val {
 
 /// Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
 pub fn xa_obj_elf_push_u32(v: Val, acc: Val) -> Val {
-    let a0 = cons((v & 255), acc);
-    let a1 = cons(((v >> 8) & 255), a0);
-    let a2 = cons(((v >> 16) & 255), a1);
-    cons(((v >> 24) & 255), a2)
+    let __th_1 = acc;
+    let __th_2 = cons((v & 255), __th_1);
+    let __th_3 = cons(((v >> 8) & 255), __th_2);
+    let __th_4 = cons(((v >> 16) & 255), __th_3);
+    cons(((v >> 24) & 255), __th_4)
 }
 
 /// Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
@@ -519,34 +596,32 @@ pub fn xa_obj_elf_emit_x64_treloc(r: Val, text_sz: Val, local_m: Val, ext_idx_m:
     let delta = (if (nextoff > off) { al_wrap((nextoff - off)) } else { 4 });
     if ((off < 0) || ((off + 4) > text_sz)) {
         panic!("{}", concat("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: ", off.to_string()));
-    } else {
-        if (al_eq(kind, sym("x64-plt32")) || (kind == "x64-plt32")) {
-            if (al_eq(skind, sym("ext")) || (skind == "ext")) {
-                let sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m);
-                let ra = al_wrap((addend - delta));
-                xa_obj_elf_chk_pic_addend(ra, sname);
-                xa_obj_elf_push_rela(off, sidx, 4, ra, acc)
-            } else {
-                let lr = xa_obj_elf_resolve_local(skind, sname, local_m);
-                let ra = al_wrap(((tail(lr) + addend) - delta));
-                xa_obj_elf_chk_pic_addend(ra, sname);
-                xa_obj_elf_push_rela(off, head(lr), 4, ra, acc)
-            }
-        } else if (al_eq(kind, sym("x64-pc32")) || (kind == "x64-pc32")) {
-            if (al_eq(skind, sym("ext")) || (skind == "ext")) {
-                let sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m);
-                let ra = al_wrap((addend - delta));
-                xa_obj_elf_chk_pic_addend(ra, sname);
-                xa_obj_elf_push_rela(off, sidx, 2, ra, acc)
-            } else {
-                let lr = xa_obj_elf_resolve_local(skind, sname, local_m);
-                let ra = al_wrap(((tail(lr) + addend) - delta));
-                xa_obj_elf_chk_pic_addend(ra, sname);
-                xa_obj_elf_push_rela(off, head(lr), 2, ra, acc)
-            }
+    } else if (al_eq(kind, sym("x64-plt32")) || (kind == "x64-plt32")) {
+        if (al_eq(skind, sym("ext")) || (skind == "ext")) {
+            let sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m);
+            let ra = al_wrap((addend - delta));
+            xa_obj_elf_chk_pic_addend(ra, sname);
+            xa_obj_elf_push_rela(off, sidx, 4, ra, acc)
         } else {
-            panic!("{}", concat("xa-obj-elf-emit: unsupported x86-64 text reloc kind: ", kind.to_string()));
+            let lr = xa_obj_elf_resolve_local(skind, sname, local_m);
+            let ra = al_wrap(((tail(lr) + addend) - delta));
+            xa_obj_elf_chk_pic_addend(ra, sname);
+            xa_obj_elf_push_rela(off, head(lr), 4, ra, acc)
         }
+    } else if (al_eq(kind, sym("x64-pc32")) || (kind == "x64-pc32")) {
+        if (al_eq(skind, sym("ext")) || (skind == "ext")) {
+            let sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m);
+            let ra = al_wrap((addend - delta));
+            xa_obj_elf_chk_pic_addend(ra, sname);
+            xa_obj_elf_push_rela(off, sidx, 2, ra, acc)
+        } else {
+            let lr = xa_obj_elf_resolve_local(skind, sname, local_m);
+            let ra = al_wrap(((tail(lr) + addend) - delta));
+            xa_obj_elf_chk_pic_addend(ra, sname);
+            xa_obj_elf_push_rela(off, head(lr), 2, ra, acc)
+        }
+    } else {
+        panic!("{}", concat("xa-obj-elf-emit: unsupported x86-64 text reloc kind: ", kind.to_string()));
     }
 }
 

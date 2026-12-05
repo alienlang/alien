@@ -723,14 +723,12 @@ xa_obj_macho_emit(Bundle) ->
         _Th5_5 = xa_macho_push_patched_bytes(DataBs, 0, DataPm, _Th4_5),
         xa_macho_push_zeros(RelPad, _Th5_5)
     end,
-    A7 = begin
-        _Th1_7 = A6,
-        _Th2_7 = xa_macho_push_relocs(TrelEnc, _Th1_7),
-        _Th3_7 = xa_macho_push_relocs(DrelEnc, _Th2_7),
-        xa_macho_push_nlists(Nlists, _Th3_7)
-    end,
-    OutRev = xa_append_fast(StrBytesRev, A7),
-    lists:reverse(OutRev).
+    _Th1_7 = A6,
+    _Th2_7 = xa_macho_push_relocs(TrelEnc, _Th1_7),
+    _Th3_7 = xa_macho_push_relocs(DrelEnc, _Th2_7),
+    _Th4_6 = xa_macho_push_nlists(Nlists, _Th3_7),
+    _Th5_6 = xa_append_fast(StrBytesRev, _Th4_6),
+    lists:reverse(_Th5_6).
 
 %% Alien semantics helpers
 

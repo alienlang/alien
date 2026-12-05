@@ -2345,33 +2345,52 @@ func xaAirRtW2pLockCodecRoutines() any {
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("node"), alSym("i64"), []any{alSym("call"), "rt_perm_alloc_try", 40}}},
-				[]any{alSym("if"), []any{alSym("=="), alSym("node"), 0}, []any{alSym("ret")}},
 				[]any{
-					alSym("let"),
+					alSym("if"),
+					[]any{alSym("!="), alSym("node"), 0},
 					[]any{
-						[]any{alSym("np"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("node")}},
-						[]any{alSym("lk"), alSym("i64"), []any{alSym("sym-addr"), "rt_dead_thr_lock"}},
+						alSym("let"),
 						[]any{
-							alSym("hd_addr"),
-							alSym("ptr"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_dead_thr_head"}},
+							[]any{alSym("np"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("node")}},
+							[]any{alSym("lk"), alSym("i64"), []any{alSym("sym-addr"), "rt_dead_thr_lock"}},
+							[]any{
+								alSym("hd_addr"),
+								alSym("ptr"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_dead_thr_head"}},
+							},
 						},
+						[]any{alSym("store"), alSym("i64"), alSym("np"), 0, alSym("sbase")},
+						[]any{alSym("store"), alSym("i64"), alSym("np"), 8, alSym("ssz")},
+						[]any{alSym("store"), alSym("i64"), alSym("np"), 16, alSym("tc")},
+						[]any{alSym("store"), alSym("i64"), alSym("np"), 24, alSym("tid")},
+						[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							alSym("np"),
+							32,
+							[]any{alSym("load"), alSym("i64"), alSym("hd_addr"), 0},
+						},
+						[]any{alSym("store"), alSym("i64"), alSym("hd_addr"), 0, alSym("node")},
+						[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
 					},
-					[]any{alSym("store"), alSym("i64"), alSym("np"), 0, alSym("sbase")},
-					[]any{alSym("store"), alSym("i64"), alSym("np"), 8, alSym("ssz")},
-					[]any{alSym("store"), alSym("i64"), alSym("np"), 16, alSym("tc")},
-					[]any{alSym("store"), alSym("i64"), alSym("np"), 24, alSym("tid")},
-					[]any{alSym("call-void"), "rt_spin_lock", alSym("lk")},
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						alSym("np"),
-						32,
-						[]any{alSym("load"), alSym("i64"), alSym("hd_addr"), 0},
-					},
-					[]any{alSym("store"), alSym("i64"), alSym("hd_addr"), 0, alSym("node")},
-					[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
 				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("static"), []any{alSym("ret")}},
+				[]any{
+					alSym("linux"),
+					[]any{
+						alSym("xadd"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_thr_live"}},
+						0,
+						-1,
+					},
+					[]any{alSym("ret")},
+				},
+				[]any{alSym("portable"), []any{alSym("ret")}},
 			},
 		},
 		[]any{
@@ -2381,7 +2400,15 @@ func xaAirRtW2pLockCodecRoutines() any {
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("if"), []any{alSym("<="), alSym("tid"), 0}, []any{alSym("ret"), 0}},
+			[]any{alSym("if"), []any{alSym("=="), alSym("tid"), 0}, []any{alSym("ret"), 0}},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("static"), []any{alSym("progn")}},
+				[]any{
+					alSym("linux"),
+					[]any{alSym("ret"), []any{alSym("call"), "rt_pal_thread_tryjoin", alSym("tid")}},
+				},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -2501,6 +2528,11 @@ func xaAirRtW2pLockCodecRoutines() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("static"), []any{alSym("progn")}},
+				[]any{alSym("portable"), []any{alSym("call-void"), "rt_lib_drain_orphans"}},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -19211,6 +19243,27 @@ func xaAirRtW2pPoolRoutines() any {
 					alSym("while"),
 					[]any{alSym("=="), 1, 1},
 					[]any{
+						alSym("impl"),
+						[]any{alSym("static"), []any{alSym("progn")}},
+						[]any{
+							alSym("linux"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("!="),
+									[]any{
+										alSym("load-acq"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_stop"}},
+										0,
+									},
+									0,
+								},
+								[]any{alSym("break")},
+							},
+						},
+					},
+					[]any{
 						alSym("let"),
 						[]any{
 							[]any{
@@ -19731,14 +19784,59 @@ func xaAirRtW2pPoolRoutines() any {
 														},
 													},
 													[]any{
-														alSym("sys-void"),
-														alSym("futex"),
-														[]any{alSym("sym-addr"), "rt_pool_wake_seq"},
-														128,
-														alSym("ws2"),
-														0,
-														0,
-														0,
+														alSym("impl"),
+														[]any{
+															alSym("static"),
+															[]any{
+																alSym("sys-void"),
+																alSym("futex"),
+																[]any{alSym("sym-addr"), "rt_pool_wake_seq"},
+																128,
+																alSym("ws2"),
+																0,
+																0,
+																0,
+															},
+														},
+														[]any{
+															alSym("linux"),
+															[]any{
+																alSym("if"),
+																[]any{
+																	alSym("=="),
+																	[]any{
+																		alSym("load-acq"),
+																		alSym("i64"),
+																		[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_stop"}},
+																		0,
+																	},
+																	0,
+																},
+																[]any{
+																	alSym("sys-void"),
+																	alSym("futex"),
+																	[]any{alSym("sym-addr"), "rt_pool_wake_seq"},
+																	128,
+																	alSym("ws2"),
+																	0,
+																	0,
+																	0,
+																},
+															},
+														},
+														[]any{
+															alSym("portable"),
+															[]any{
+																alSym("sys-void"),
+																alSym("futex"),
+																[]any{alSym("sym-addr"), "rt_pool_wake_seq"},
+																128,
+																alSym("ws2"),
+																0,
+																0,
+																0,
+															},
+														},
 													},
 												},
 											},
@@ -20127,17 +20225,49 @@ func xaAirRtW2pPoolRoutines() any {
 										alSym("i64"),
 										[]any{
 											alSym("call"),
-											"rt_clone_thread",
+											"rt_pal_spawn_thread",
 											[]any{alSym("sym-addr"), "rt_pool_worker_entry"},
 											0,
-											[]any{alSym("+"), alSym("blk"), 2097136},
+											alSym("blk"),
+											2097152,
 											alSym("tc"),
+											0,
+										},
+									},
+								},
+								[]any{
+									alSym("impl"),
+									[]any{alSym("static"), []any{alSym("progn")}},
+									[]any{
+										alSym("linux"),
+										[]any{
+											alSym("if"),
+											[]any{alSym("u<="), alSym("tid"), -4096},
+											[]any{
+												alSym("let"),
+												[]any{
+													[]any{
+														alSym("ep"),
+														alSym("ptr"),
+														[]any{
+															alSym("i64->ptr"),
+															[]any{
+																alSym("+"),
+																[]any{alSym("sym-addr"), "rt_lib_pool_thr"},
+																[]any{alSym("shl"), alSym("i"), 4},
+															},
+														},
+													},
+												},
+												[]any{alSym("store"), alSym("i64"), alSym("ep"), 0, alSym("tid")},
+												[]any{alSym("store"), alSym("i64"), alSym("ep"), 8, alSym("tc")},
+											},
 										},
 									},
 								},
 								[]any{
 									alSym("if"),
-									[]any{alSym("<"), alSym("tid"), 0},
+									[]any{alSym("u>"), alSym("tid"), -4096},
 									[]any{
 										alSym("let"),
 										[]any{[]any{alSym("k"), alSym("i64"), alSym("i")}},
@@ -23868,11 +23998,20 @@ func xaAirRtW2pActorRoutines() any {
 						[]any{alSym("=="), alSym("lid"), 0},
 						[]any{
 							alSym("progn"),
-							[]any{alSym("set!"), alSym("lid"), 1},
+							[]any{
+								alSym("set!"),
+								alSym("lid"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), []any{alSym("tc-load"), alSym("non-main")}, 0},
+									[]any{alSym("call"), "rt_w2p_alloc_local_id"},
+									1,
+								},
+							},
 							[]any{
 								alSym("tc-store"),
 								alSym("thread-kind"),
-								[]any{alSym("or"), []any{alSym("shl"), alSym("nid"), 32}, 1},
+								[]any{alSym("or"), []any{alSym("shl"), alSym("nid"), 32}, alSym("lid")},
 							},
 						},
 					},
@@ -25198,6 +25337,11 @@ func xaAirRtW2pActorRoutines() any {
 					alSym("act"),
 				},
 				[]any{
+					alSym("impl"),
+					[]any{alSym("static"), []any{alSym("progn")}},
+					[]any{alSym("linux"), []any{alSym("call-void"), "rt_lib_thr_key_set", alSym("tc")}},
+				},
+				[]any{
 					alSym("let*"),
 					[]any{
 						[]any{
@@ -25331,6 +25475,15 @@ func xaAirRtW2pActorRoutines() any {
 				},
 			},
 			[]any{
+				alSym("impl"),
+				[]any{alSym("static"), []any{alSym("progn")}},
+				[]any{
+					alSym("linux"),
+					[]any{alSym("call-void"), "rt_ffi_cleanup_unwind", 0},
+					[]any{alSym("call-void"), "rt_lib_thr_key_clear", []any{alSym("tc-load"), alSym("base")}},
+				},
+			},
+			[]any{
 				alSym("let"),
 				[]any{
 					[]any{
@@ -25344,7 +25497,7 @@ func xaAirRtW2pActorRoutines() any {
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 72},
 					},
 					[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
-					[]any{alSym("tid"), alSym("i64"), []any{alSym("sys"), alSym("gettid")}},
+					[]any{alSym("tid"), alSym("i64"), []any{alSym("call"), "rt_pal_thread_handle"}},
 				},
 				[]any{
 					alSym("call-void"),
@@ -25424,6 +25577,11 @@ func xaAirRtW2pActorRoutines() any {
 						[]any{alSym("ret"), []any{nil}},
 					},
 				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("static"), []any{alSym("progn")}},
+				[]any{alSym("linux"), []any{alSym("call-void"), "rt_lib_stop_check"}},
 			},
 			[]any{alSym("call-void"), "rt_w2p_reap_dead_threads"},
 			[]any{alSym("call-void"), "rt_w2p_enter_multicore"},
@@ -25632,17 +25790,19 @@ func xaAirRtW2pActorRoutines() any {
 											alSym("i64"),
 											[]any{
 												alSym("call"),
-												"rt_clone_thread",
+												"rt_pal_spawn_thread",
 												[]any{alSym("sym-addr"), "rt_w2p_actor_child_entry"},
 												alSym("act"),
-												[]any{alSym("+"), alSym("stk"), 2097136},
+												alSym("stk"),
+												2097152,
 												alSym("tc"),
+												1,
 											},
 										},
 									},
 									[]any{
 										alSym("if"),
-										[]any{alSym("<"), alSym("tid"), 0},
+										[]any{alSym("u>"), alSym("tid"), -4096},
 										[]any{
 											alSym("progn"),
 											[]any{alSym("call-void"), "rt_w2p_actor_unlink", alSym("act")},
@@ -26256,6 +26416,32 @@ func xaAirRtW2pActorRoutines() any {
 														alSym("progn"),
 														[]any{alSym("xadd"), alSym("i64"), alSym("ap"), 32, -1},
 														[]any{alSym("continue")},
+													},
+												},
+												[]any{
+													alSym("impl"),
+													[]any{alSym("static"), []any{alSym("progn")}},
+													[]any{
+														alSym("linux"),
+														[]any{
+															alSym("if"),
+															[]any{
+																alSym("!="),
+																[]any{
+																	alSym("load-acq"),
+																	alSym("i64"),
+																	[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_stopping"}},
+																	0,
+																},
+																0,
+															},
+															[]any{
+																alSym("progn"),
+																[]any{alSym("xadd"), alSym("i64"), alSym("ap"), 32, -1},
+																[]any{alSym("call-void"), "rt_lib_stop_check"},
+																[]any{alSym("ret"), []any{nil}, 0},
+															},
+														},
 													},
 												},
 												[]any{
@@ -27824,10 +28010,69 @@ func xaAirRtW2pTcpRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("off"), alSym("i64"), 0}},
+				[]any{
+					[]any{alSym("off"), alSym("i64"), 0},
+					[]any{alSym("pfd"), alSym("ptr"), []any{alSym("alloca"), 8}},
+					[]any{alSym("ts"), alSym("ptr"), []any{alSym("alloca"), 16}},
+				},
 				[]any{
 					alSym("while"),
 					[]any{alSym("<"), alSym("off"), alSym("n")},
+					[]any{
+						alSym("impl"),
+						[]any{alSym("static"), []any{alSym("progn")}},
+						[]any{
+							alSym("linux"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("!="),
+									[]any{
+										alSym("load-acq"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_stopping"}},
+										0,
+									},
+									0,
+								},
+								[]any{alSym("ret"), 0},
+							},
+							[]any{
+								alSym("store"),
+								alSym("i32"),
+								alSym("pfd"),
+								0,
+								[]any{alSym("trunc"), alSym("i32"), alSym("fd")},
+							},
+							[]any{alSym("store"), alSym("i16"), alSym("pfd"), 4, []any{alSym("trunc"), alSym("i16"), 1}},
+							[]any{alSym("store"), alSym("i16"), alSym("pfd"), 6, []any{alSym("trunc"), alSym("i16"), 0}},
+							[]any{alSym("store"), alSym("i64"), alSym("ts"), 0, 0},
+							[]any{alSym("store"), alSym("i64"), alSym("ts"), 8, 100000000},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("prc"),
+										alSym("i64"),
+										[]any{
+											alSym("sys"),
+											alSym("ppoll"),
+											[]any{alSym("ptr->i64"), alSym("pfd")},
+											1,
+											[]any{alSym("ptr->i64"), alSym("ts")},
+											0,
+											8,
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("or"), []any{alSym("=="), alSym("prc"), 0}, []any{alSym("=="), alSym("prc"), -4}},
+									[]any{alSym("continue")},
+								},
+							},
+						},
+					},
 					[]any{
 						alSym("let"),
 						[]any{
@@ -29823,19 +30068,15 @@ func xaAirRtW2pTcpRoutines() any {
 							alSym("i64"),
 							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 592},
 						},
-						[]any{alSym("tid"), alSym("i64"), []any{alSym("sys"), alSym("gettid")}},
+						[]any{alSym("tid"), alSym("i64"), []any{alSym("call"), "rt_pal_thread_handle"}},
 					},
 					[]any{
-						alSym("if"),
-						[]any{alSym("and"), []any{alSym("!="), alSym("sb"), 0}, []any{alSym(">"), alSym("tid"), 0}},
-						[]any{
-							alSym("call-void"),
-							"rt_w2p_dead_push",
-							alSym("sb"),
-							alSym("ssz"),
-							alSym("tc"),
-							alSym("tid"),
-						},
+						alSym("call-void"),
+						"rt_w2p_dead_push",
+						alSym("sb"),
+						alSym("ssz"),
+						alSym("tc"),
+						alSym("tid"),
 					},
 				},
 			},
@@ -29959,17 +30200,19 @@ func xaAirRtW2pTcpRoutines() any {
 											alSym("i64"),
 											[]any{
 												alSym("call"),
-												"rt_clone_thread",
+												"rt_pal_spawn_thread",
 												[]any{alSym("sym-addr"), "rt_w2p_tcp_conn_loop"},
 												alSym("cfd"),
-												[]any{alSym("+"), alSym("stk"), 2097136},
+												alSym("stk"),
+												2097152,
 												alSym("tc"),
+												1,
 											},
 										},
 									},
 									[]any{
 										alSym("if"),
-										[]any{alSym("<"), alSym("tid"), 0},
+										[]any{alSym("u>"), alSym("tid"), -4096},
 										[]any{
 											alSym("progn"),
 											[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},
@@ -29981,6 +30224,18 @@ func xaAirRtW2pTcpRoutines() any {
 								},
 							},
 						},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}}},
+					[]any{
+						alSym("call-void"),
+						"rt_w2p_dead_push",
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 584},
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 592},
+						alSym("tc"),
+						[]any{alSym("call"), "rt_pal_thread_handle"},
 					},
 				},
 			},
@@ -30224,6 +30479,8 @@ func xaAirRtW2pTcpRoutines() any {
 												[]any{alSym("ret"), []any{nil}},
 											},
 										},
+										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 584, alSym("stk")},
+										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 592, 2097152},
 										[]any{
 											alSym("let"),
 											[]any{
@@ -30232,17 +30489,19 @@ func xaAirRtW2pTcpRoutines() any {
 													alSym("i64"),
 													[]any{
 														alSym("call"),
-														"rt_clone_thread",
+														"rt_pal_spawn_thread",
 														[]any{alSym("sym-addr"), "rt_w2p_tcp_accept_loop"},
 														alSym("fd"),
-														[]any{alSym("+"), alSym("stk"), 2097136},
+														alSym("stk"),
+														2097152,
 														alSym("tc"),
+														1,
 													},
 												},
 											},
 											[]any{
 												alSym("if"),
-												[]any{alSym("<"), alSym("tid"), 0},
+												[]any{alSym("u>"), alSym("tid"), -4096},
 												[]any{
 													alSym("progn"),
 													[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 9 structs | 82 effectful]
+// [Alien pure view (rust) | 153 fns, 9 structs | 83 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http {
-    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
     use acr_net as net;
 
@@ -2075,6 +2075,110 @@ pub mod acr_http {
         }
     }
 
+    /// Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
+    /// hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
+    // local
+    fn strip_framing_loop<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>) -> HashMap<K, U> {
+        if keys.is_none() {
+            hdrs
+        } else {
+            let k0 = head(keys);
+            let name = trim_ows(k0.to_string());
+            let n = name.len();
+            let drop = al_or(
+                (if (n == 14) { eq_ci_slice_p(name, 0, 14, "content-length") } else { None }),
+                || al_or(
+                    (if (n == 17) { eq_ci_slice_p(name, 0, 17, "transfer-encoding") } else { None }),
+                    || (if (n == 10) { eq_ci_slice_p(name, 0, 10, "connection") } else { None })
+                )
+            );
+            strip_framing_loop((if al_truthy(drop) { map_del(hdrs, k0) } else { hdrs }), tail(keys))
+        }
+    }
+
+    /// Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+    // local
+    fn copy_str_headers<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        if keys.is_none() {
+            acc
+        } else {
+            let k0 = head(keys);
+            copy_str_headers(hdrs, tail(keys), map_put(acc, k0.to_string(), hdrs.get(k0).to_string()))
+        }
+    }
+
+    /// Serves regular file path as a complete response from inside a handler. Handler Content-Length,
+    /// Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
+    /// if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
+    /// non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
+    /// HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
+    /// path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+    // !caps: (!io !actors !fs-ro !try)
+    pub fn acr_http_send_file<K, U, V>(req: HashMap<Symbol, V>, status: i64, headers: Option<HashMap<K, U>>, path: String) -> HashMap<Symbol, V> {
+        let rq = (if (0 == 1) { sym("req") } else { req });
+        let st = sys_stat(path);
+        let hdrs0 = (if mapp(headers) { headers } else { HashMap::new() });
+        let closes = headers_closes_conn_p(hdrs0);
+        let hdrs = strip_framing_loop(hdrs0, map_keys(hdrs0));
+        if (st.is_none() || (!((nth(2, st) & 61440) == 32768))) {
+            acr_http_text(404, "Not Found")
+        } else if (head(st) > 1152921504606846975) {
+            acr_http_text(500, "Internal Server Error")
+        } else if (rq.contains_key(sym(":tls-conn")) || (!rq.contains_key(sym(":fd")))) {
+            let rd = xa_try(
+                (|| -> String {
+                    read_file(path)
+                })
+            );
+            let hdrs_tls = copy_str_headers(hdrs, map_keys(hdrs), (if al_truthy(closes) { HashMap::from([("connection", "close")]) } else { HashMap::new() }));
+            if (vecp(rd) && al_eq(al_at(rd, 0), sym("ok")) && stringp(al_at(rd, 1))) {
+                acr_http_response(status, hdrs_tls, al_at(rd, 1))
+            } else {
+                acr_http_text(404, "Not Found")
+            }
+        } else {
+            let size = head(st);
+            let fd = rq.get(sym(":fd"));
+            let bodyless = al_or(status_no_body_p(status), || (rq.get(sym(":method")) == "HEAD"));
+            let ka = if (rq.contains_key(sym(":keep-alive")) && (!al_truthy(status_interim_p(status)))) {
+                rq.get(sym(":keep-alive"))
+            } else {
+                None
+            };
+            let tmo = if rq.contains_key(sym(":write-timeout-ms")) {
+                rq.get(sym(":write-timeout-ms"))
+            } else {
+                15000
+            };
+            let ka_eff = (if al_truthy(ka) { (!al_truthy(closes)) } else { None });
+            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![format_status_line(status)], None, None, None, None, true, true);
+            let h1 = al_at(ft, 0);
+            let h2 = if al_truthy(status_no_body_p(status)) {
+                h1
+            } else {
+                cons(concat("content-length: ", size.to_string(), "\r\n"), h1)
+            };
+            let h3 = cons((if al_truthy(ka_eff) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }), h2);
+            let wire = bytes_concat(reverse(cons("\r\n", h3)));
+            let body_cnt = (if al_truthy(bodyless) { 0 } else { size });
+            if ((body_cnt + wire.len()) > 1152921504606846975) {
+                acr_http_text(500, "Internal Server Error")
+            } else {
+                let nw = net::acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo);
+                if ((!nw.is_none()) && (nw < 0)) {
+                    acr_http_text(404, "Not Found")
+                } else {
+                    let ok = ((!nw.is_none()) && (nw == al_wrap((wire.len() + body_cnt))));
+                    hrec(HashMap::from([
+                        (sym(":streamed"), true),
+                        (sym(":keep-alive"), (if al_truthy(ok) { ka_eff } else { None })),
+                        (sym(":ok"), ok)
+                    ]))
+                }
+            }
+        }
+    }
+
     /// Checks whether route method matches request method ("*" matches any method).
     // local
     fn route_method_ok_p(route_method: String, req_method: String) -> bool {
@@ -2548,25 +2652,30 @@ pub mod acr_http {
     }
 
     /// Builds supervisor specs for all listeners so shutdown covers the entire group.
-    /// The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+    /// Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
     // local
-    // !caps: (!io !actors !dyn)
-    fn http_listener_specs<E>(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64, acc: Vec<E>) -> Vec<E> {
-        if listeners.is_none() {
-            acc
+    // !caps: (!io !actors !e)
+    fn http_listener_specs(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64) -> Vec<Val> {
+        let result = if listeners.is_none() {
+            None
         } else {
-            let spec = if (0 == 1) {
-                sym("spec")
-            } else {
-                vec![sym("http-listener"), accept_loop_actor, vec![head(listeners), reaper, poll_ms]]
-            };
-            http_listener_specs(tail(listeners), reaper, poll_ms, cons(spec, acc))
-        }
+            cons(
+                sup::acr_child_spec(
+                    sym("http-listener"),
+                    (|| {
+                        accept_loop_actor(head(listeners), reaper, poll_ms)
+                    })
+                ),
+                http_listener_specs(tail(listeners), reaper, poll_ms)
+            )
+        };
+        debug_assert!(al_truthy(sup::childspec(sym, sym, _bange)));
+        result
     }
 
     /// Acquires all listeners before starting actors, returning nil if any bind fails.
     // local
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     fn http_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>, n: i64, reuseport: bool) -> Option<HashMap<Symbol, X>> {
         let lp = if al_truthy(reuseport) {
             net::acr_tcp_listen_reuseport_opt(port)
@@ -2601,8 +2710,8 @@ pub mod acr_http {
                     }),
                     None
                 );
-                let specs = http_listener_specs(accept_listeners, reaper, poll_ms, None);
-                let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+                let specs = http_listener_specs(accept_listeners, reaper, poll_ms);
+                let sup_pid = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
                 let handle = hrec(HashMap::from([
                     (sym(":lfd"), lfd),
                     (sym(":listeners"), listeners),
@@ -2632,7 +2741,7 @@ pub mod acr_http {
 
     /// Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
     /// :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_start<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, opts: Option<HashMap<Symbol, U>>) -> R {
         let n = opt_i64(opts, sym(":acceptors"), (if (port < 0) { 1 } else { 4 }));
         let reuseport = (
@@ -2648,13 +2757,13 @@ pub mod acr_http {
     }
 
     /// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_listen<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
         acr_http_start(port, handler, HashMap::new())
     }
 
     /// Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>) -> R {
         acr_http_start(port, handler, HashMap::new())
     }
@@ -3025,7 +3134,7 @@ pub mod acr_http {
 
     /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
     // local
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     fn https_start_impl<U, V, W, X>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> Option<HashMap<Symbol, X>> {
         let lp = net::acr_tcp_listen_opt(port);
         if lp.is_none() {
@@ -3048,8 +3157,15 @@ pub mod acr_http {
                 }),
                 None
             );
-            let specs = vec![vec![sym("https-listener"), https_accept_loop_actor, vec![lfd, cert_der, priv_seed, reaper, hs_tmo]]];
-            let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+            let specs = vec![
+                sup::acr_child_spec(
+                    sym("https-listener"),
+                    (|| {
+                        https_accept_loop_actor(lfd, cert_der, priv_seed, reaper, hs_tmo)
+                    })
+                )
+            ];
+            let sup_pid = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
             let _ready = {
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
@@ -3078,7 +3194,7 @@ pub mod acr_http {
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
     /// Returned server handle works with acr-http-port and acr-http-stop.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_https_serve_opts<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String, opts: Option<HashMap<Symbol, U>>) -> R {
         let srv = if (0 == 1) {
             sym("server")
@@ -3089,7 +3205,7 @@ pub mod acr_http {
     }
 
     /// Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-    // !caps: (!io !fs-ro !actors !dyn !e)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_https_serve<V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cert_der: String, priv_seed: String) -> R {
         acr_https_serve_opts(port, handler, cert_der, priv_seed, HashMap::new())
     }
@@ -3561,7 +3677,7 @@ pub mod acr_http {
     }
 
     /// Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-    // !caps: (!io !actors !dyn !e)
+    // !caps: (!io !actors !e)
     pub fn acr_http_serve_multi<U, V, W, R>(port: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, n_acceptors: i64, opts: Option<HashMap<Symbol, U>>) -> R {
         let srv = if (0 == 1) {
             sym("server")

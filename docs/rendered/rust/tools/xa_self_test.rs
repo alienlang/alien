@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 653 fns, 0 structs | 317 effectful]
+// [Alien pure view (rust) | 654 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -17556,6 +17556,24 @@ pub fn xat_p19_drop_jit(names: Val, acc: Val) -> Val {
     }
 }
 
+/// Drop the `!ffi` foreign-memory builtins (every `ffi-*` name except the pure `ffi-null-ptr` / `ffi-ptr-null?`): the
+/// ffi capability exists only in relocatable --out-obj builds, never in static ELF, --jit-aln or sandbox code.
+pub fn xat_p19_drop_ffi(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let nm = head(names);
+        xat_p19_drop_ffi(tail(names), if ((nm.len() >= 4) &&
+                ((&nm[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "ffi-") &&
+                (!(nm == "ffi-null-ptr")) &&
+                (!(nm == "ffi-ptr-null?"))) {
+            acc
+        } else {
+            cons(nm, acc)
+        })
+    }
+}
+
 /// Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox.
 // !caps: (!fs !exec)
 pub fn xat_p19_builtin_parity(cfg: Val, cli_bin: Val, comp: Val, td: Val) -> Val {
@@ -17564,7 +17582,7 @@ pub fn xat_p19_builtin_parity(cfg: Val, cli_bin: Val, comp: Val, td: Val) -> Val
     let emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"));
     let a = string_find(anal, "(def xa-builtin-info-a", 0);
     let z = string_find(anal, "(def xa-builtin-arity-range", 0);
-    let names = append(xat_p19_collect_names(anal, a, z, None), xat_p19_collect_std(emb, 0, None));
+    let names = xat_p19_drop_ffi(append(xat_p19_collect_names(anal, a, z, None), xat_p19_collect_std(emb, 0, None)), None);
     let n = names.len();
     let sbnames = xat_p19_drop_jit(names, None);
     let nsb = sbnames.len();

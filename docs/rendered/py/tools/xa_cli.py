@@ -2429,10 +2429,13 @@ def xac_daemon_client_endpoint(opts: XacOpts, compiler: Any) -> XacResult[Any]:
                                             lambda nl1:
                                                 (
                                                     lambda nl2:
-                                                        ((
-                                                            cons(None, "daemon not running")
-                                                            if ((nl1 < 0) and (xac_try_lstat(dir) is None))
-                                                            else cons(None, "untrusted or inaccessible daemon directory")
+                                                        (cons(
+                                                            None,
+                                                            (
+                                                                "daemon not running"
+                                                                if (xac_try_lstat(dir) is None)
+                                                                else "untrusted or inaccessible daemon directory"
+                                                            )
                                                         ) if ((nl1 < 0) or (not al_truthy(string_eq_at(out, 0, (uid + ":41c0:"))))) else (cons(
                                                             None,
                                                             (
@@ -2440,7 +2443,7 @@ def xac_daemon_client_endpoint(opts: XacOpts, compiler: Any) -> XacResult[Any]:
                                                                 if (xac_try_lstat(sock) is None)
                                                                 else "untrusted daemon socket ownership or symlink"
                                                             )
-                                                        ) if (nl2 < 0) else (cons(None, "untrusted daemon socket ownership or symlink") if (not al_truthy(string_eq_at(out, al_wrap((nl1 + 1)), (uid + ":c180:")))) else (cons(None, "could not fingerprint compiler") if (not al_num_eq(head(res), 0)) else (cons(True, cons(sock, None)) if (comp is None) else (
+                                                        ) if ((nl2 < 0) or (not al_truthy(string_eq_at(out, al_wrap((nl1 + 1)), (uid + ":c180:"))))) else (cons(None, "could not fingerprint compiler") if (not al_num_eq(head(res), 0)) else (cons(True, cons(sock, None)) if (comp is None) else (
                                                             lambda owner_end:
                                                                 (
                                                                     lambda mode_end:
@@ -2456,7 +2459,7 @@ def xac_daemon_client_endpoint(opts: XacOpts, compiler: Any) -> XacResult[Any]:
                                                                                 )
                                                                         )(al_wrap((al_len(out) - 1)))
                                                                 )((-1 if (owner_end < 0) else bytes_find_byte(out, al_wrap((owner_end + 1)), 58)))
-                                                        )(bytes_find_byte(out, al_wrap((nl2 + 1)), 58)))))))
+                                                        )(bytes_find_byte(out, al_wrap((nl2 + 1)), 58))))))
                                                 )((-1 if (nl1 < 0) else bytes_find_byte(out, al_wrap((nl1 + 1)), 10)))
                                         )(bytes_find_byte(out, 0, 10))
                                 )(head(tail(res)))
@@ -5283,15 +5286,27 @@ def xac_do_compile(opts: XacOpts, self_dir: str, t0: int) -> int:
 def xac_eval_limit_ok_p(s: Any) -> bool:
     return (al_bool((al_len(s) <= 18)) if al_truthy(xac_pos_uint_str(s)) else None)
 
-# Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+# Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
+# sending the eval request: a daemon left over from a replaced compiler would otherwise evaluate with the stale build
+# (`--fast` builds cold in that case).
 # local
 # !caps: (!fs-ro !exec !try)
-def xac_eval_rpc(opts: XacOpts, req: str) -> XacResult[str]:
-    return xac_let_ok((endpoint(xac_daemon_client_endpoint(opts, None)))(), xac_ux_rpc(head(endpoint), req, "7s", "7000"))
+def xac_eval_rpc(opts: XacOpts, compiler: str, req: str) -> XacResult[str]:
+    return xac_let_ok((endpoint(xac_daemon_client_endpoint(opts, compiler)))(), (
+        lambda sock:
+            (
+                lambda idr:
+                    (idr if (head(idr) is None) else (xac_ux_rpc(sock, req, "7s", "7000") if al_truthy(xac_daemon_identity_matches_p(idr, tail(endpoint))) else cons(
+                        None,
+                        "the daemon runs a different compiler build (restart it: --daemon-stop, then --daemon-start)"
+                    )))
+            )(xac_ux_rpc(sock, "(identity)", "7s", "7000"))
+    )(head(endpoint)))
 
-# Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
+# Handle --eval-fast: validate limits/syntax, check daemon socket trust and compiler identity, and run a sandboxed
+# eval RPC over AF_UNIX.
 # !caps: (!io !fs !net !exec !try)
-def xac_do_eval_fast(opts: XacOpts, t0: int) -> int:
+def xac_do_eval_fast(opts: XacOpts, self_dir: str, t0: int) -> int:
     fn_name = opts.get("run")
     if (fn_name is None):
         return xac_err_opts(opts, "eval-fast", "--eval-fast requires --run <fn>", 1, t0)
@@ -5323,7 +5338,7 @@ def xac_do_eval_fast(opts: XacOpts, t0: int) -> int:
                                     if al_equal(e, "daemon not running")
                                     else e
                                 ), 1, t0)
-                            ), (rep(xac_eval_rpc(opts, req)))(), ((
+                            ), (compiler(xac_resolve_compiler(opts, self_dir)))(rep(xac_eval_rpc(opts, compiler, req))), ((
                                 lambda val_s:
                                     (
                                         lambda ms:
@@ -5466,7 +5481,8 @@ def xac_lean_skip_char(s: str, i: int, n: int) -> int:
             else:
                 return i
 
-# Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide).
+# Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+# Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
 def xac_lean_forbidden_tok_p(tok: str) -> bool:
     return (
         al_equal(tok, "sorry") or
@@ -5477,10 +5493,13 @@ def xac_lean_forbidden_tok_p(tok: str) -> bool:
                 (
                     al_equal(tok, "axiom") or
                     (
-                        al_equal(tok, "unsafe") or
+                        al_equal(tok, "opaque") or
                         (
-                            al_equal(tok, "implemented_by") or
-                            (al_equal(tok, "extern") or (al_equal(tok, "partial") or al_equal(tok, "native_decide")))
+                            al_equal(tok, "unsafe") or
+                            (
+                                al_equal(tok, "implemented_by") or
+                                (al_equal(tok, "extern") or (al_equal(tok, "partial") or al_equal(tok, "native_decide")))
+                            )
                         )
                     )
                 )
@@ -8430,20 +8449,29 @@ def xac_prelude_thm_p(tname: str) -> bool:
                     (
                         al_equal(tname, "aMapGetOrList_remove_ne") or
                         (
-                            al_equal(tname, "aMapHasList_put_eq") or
+                            al_equal(tname, "aMapAnyDataTagCmp_sym") or
                             (
-                                al_equal(tname, "aMapHasList_put_ne") or
+                                al_equal(tname, "aMapAnyDataTagCmp_str") or
                                 (
-                                    al_equal(tname, "aMapHasList_remove_eq") or
+                                    al_equal(tname, "aMapAnyDataTagCmp_nil") or
                                     (
-                                        al_equal(tname, "aMapHasList_remove_ne") or
+                                        al_equal(tname, "aMapHasList_put_eq") or
                                         (
-                                            al_equal(tname, "aI64VecLenTyped_set") or
+                                            al_equal(tname, "aMapHasList_put_ne") or
                                             (
-                                                al_equal(tname, "aI32VecLenTyped_set") or
+                                                al_equal(tname, "aMapHasList_remove_eq") or
                                                 (
-                                                    al_equal(tname, "aU8VecLenTyped_set") or
-                                                    (al_equal(tname, "aF32VecLenTyped_set") or al_equal(tname, "aF32VecLenTyped_scale"))
+                                                    al_equal(tname, "aMapHasList_remove_ne") or
+                                                    (
+                                                        al_equal(tname, "aI64VecLenTyped_set") or
+                                                        (
+                                                            al_equal(tname, "aI32VecLenTyped_set") or
+                                                            (
+                                                                al_equal(tname, "aU8VecLenTyped_set") or
+                                                                (al_equal(tname, "aF32VecLenTyped_set") or al_equal(tname, "aF32VecLenTyped_scale"))
+                                                            )
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -8736,7 +8764,7 @@ def xac_verify_lean_kernel(opts: XacOpts, file_p: str, lean_bin: str, lean_exe: 
                                                                                                                             lambda mod_name:
                                                                                                                                 (
                                                                                                                                     lambda lean_lines:
-                                                                                                                                        ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0))[-1] if (not (forb is None)) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof count (" + str(spec_theorems) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0))[-1] if (spec_theorems < contracts_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean law proof count (" + str(law_theorems) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0))[-1] if (law_theorems < laws_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean spec+law proof count (" + str(spec_law_theorems) + ") < declared contracts + laws (" + str((contracts_cnt + laws_cnt)) + ")"), 1, t0))[-1] if (spec_law_theorems < (contracts_cnt + laws_cnt)) else ((
+                                                                                                                                        ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0))[-1] if (not (forb is None)) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof count (" + str(spec_theorems) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0))[-1] if (spec_theorems < contracts_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean law proof count (" + str(law_theorems) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0))[-1] if (law_theorems < laws_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean spec+law proof count (" + str(spec_law_theorems) + ") < declared contracts + laws (" + str((contracts_cnt + laws_cnt)) + ")"), 1, t0))[-1] if (spec_law_theorems < (contracts_cnt + laws_cnt)) else ((
                                                                                                                                             (
                                                                                                                                                 lambda ax_cmds:
                                                                                                                                                     write_file(tmp_lean, (lean_txt + "\n" + ax_cmds))
@@ -9533,7 +9561,7 @@ def xac_dispatch_build_st(opts: XacOpts, self_dir: str, t0: int, file_st: Any) -
     elif al_truthy(opts.get("daemon-status")):
         return xac_do_daemon_status(opts, t0)
     elif (not (opts.get("eval-fast") is None)):
-        return xac_do_eval_fast(opts, t0)
+        return xac_do_eval_fast(opts, self_dir, t0)
     elif (not (opts.get("setup-git-diff") is None)):
         return xac_do_setup_git_diff(opts, self_dir, t0)
     elif (not (opts.get("jit-aln") is None)):

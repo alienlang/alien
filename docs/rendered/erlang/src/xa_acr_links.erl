@@ -196,7 +196,13 @@ xa_acr_links_routines() ->
                     ['if', ['==', warr, 0], [ret]],
                     [
                         'let',
-                        [[mlk, i64, ['+', target, 64]], [w, i64, 0], [need_wake, i64, 0], [marked, i64, 0]],
+                        [
+                            [mlk, i64, ['+', target, 64]],
+                            [w, i64, 0],
+                            [need_wake, i64, 0],
+                            [pushed, i64, 0],
+                            [marked, i64, 0]
+                        ],
                         ['call-void', "rt_spin_lock", mlk],
                         [
                             'if',
@@ -206,7 +212,7 @@ xa_acr_links_routines() ->
                                 ['store-rel', i64, ['i64->ptr', target], 192, 2],
                                 [
                                     'let',
-                                    [[tc, i64, [load, i64, ['i64->ptr', target], 32]]],
+                                    [[tc, i64, ['load-acq', i64, ['i64->ptr', target], 32]]],
                                     [
                                         'if',
                                         ['!=', tc, 0],
@@ -251,6 +257,7 @@ xa_acr_links_routines() ->
                                                             [store, i64, ['i64->ptr', target], 16, 0],
                                                             [store, i64, ['i64->ptr', target], 128, 0],
                                                             ['call-void', "rt_acr_runq_push_locked", w, target],
+                                                            ['set!', pushed, 1],
                                                             ['set!', need_wake, [call, "rt_acr_claim_worker_wake", w]]
                                                         ]
                                                     ],
@@ -265,7 +272,12 @@ xa_acr_links_routines() ->
                             ]
                         ],
                         ['call-void', "rt_spin_unlock", mlk],
-                        ['if', ['!=', need_wake, 0], ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]],
+                        [
+                            'if',
+                            ['!=', need_wake, 0],
+                            ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0],
+                            ['if', ['!=', pushed, 0], ['call-void', "rt_acr_wake_sleeping_peer", w]]
+                        ],
                         ['if', ['!=', marked, 0], ['call-void', "rt_acr_reactor_cancel_actor", target]]
                     ]
                 ]

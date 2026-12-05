@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 143 fns, 21 structs | 70 effectful]
+% [Alien pure view (erlang) | 146 fns, 21 structs | 72 effectful]
 % effects: spawn=9
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
@@ -29,8 +29,9 @@
 -record(wsreadstep, {msg, next_buf, terminal}).
 
 %% WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
-%% count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
--record(wssrd, {buf, off, pend, pend_len, need, frag_op, frag_len, frag_parts, frag_count, eof, closed}).
+%% count, bytes needed for progress, fragmented-message reassembly, pump EOF / terminal flags, and the
+%% auto-Pong window: whether a Pong awaits the writer's acknowledgement, and the latest unanswered Ping.
+-record(wssrd, {buf, off, pend, pend_len, need, frag_op, frag_len, frag_parts, frag_count, eof, closed, pong_out, pong_pend}).
 
 %% One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
 -record(wssrdout, {st, msg}).
@@ -240,9 +241,8 @@ sha1_pad(Msg) ->
     LoBits = al_int(al_mod(MlBits, 4294967296)),
     (Msg ++ bytes_byte(128) ++ zero_bytes(ZerosNeeded) ++ bytes_u32_be(HiBits) ++ bytes_u32_be(LoBits)).
 
-%% Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
+%% Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
 % local
-% !unique: W: !i64-vec
 % -spec sha1_schedule(string(), integer(), integer(), list(integer())) -> list(integer()).
 sha1_schedule(Msg, Off, TIdx, W) ->
     case (TIdx >= 80) of
@@ -2110,7 +2110,7 @@ ws_accept_loop(Lfd, Reaper, PollMs) ->
     ws_accept_loop(Lfd, Reaper, PollMs).
 
 %% Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_ws_serve_opts(integer(), fun((wsconn()) -> R), wsopts()) -> wsserver() | nil.
 acr_ws_serve_opts(Port, Handler, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
@@ -2121,8 +2121,8 @@ acr_ws_serve_opts(Port, Handler, Opts) ->
             BoundPort = al_cdr(Lp),
             PollMs = wsopts_accept_poll_ms(Opts),
             Reaper = spawn(fun() -> al_apply(fun() -> ws_reaper_loop(Handler, Opts, self(), #{}) end, nil) end),
-            Specs = [['ws-listener', fun ws_accept_loop/3, [Lfd, Reaper, PollMs]]],
-            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+            Specs = [acr_supervisor:acr_child_spec('ws-listener', fun() -> ws_accept_loop(Lfd, Reaper, PollMs) end)],
+            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
             _Ready = receive
                 ['sup-ready', P, _] when (P =:= SupPid) -> ok
             after 5000 ->
@@ -2132,7 +2132,7 @@ acr_ws_serve_opts(Port, Handler, Opts) ->
     end.
 
 %% Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_ws_serve(integer(), fun((wsconn()) -> R)) -> wsserver() | nil.
 acr_ws_serve(Port, Handler) ->
     acr_ws_serve_opts(Port, Handler, acr_ws_default_opts()).
@@ -2165,7 +2165,7 @@ acr_ws_stop(Srv) ->
     end,
     true.
 
-make_wssrd(Buf, Off, Pend, PendLen, Need, FragOp, FragLen, FragParts, FragCount, Eof, Closed) -> #wssrd{buf = Buf, off = Off, pend = Pend, pend_len = PendLen, need = Need, frag_op = FragOp, frag_len = FragLen, frag_parts = FragParts, frag_count = FragCount, eof = Eof, closed = Closed}.
+make_wssrd(Buf, Off, Pend, PendLen, Need, FragOp, FragLen, FragParts, FragCount, Eof, Closed, PongOut, PongPend) -> #wssrd{buf = Buf, off = Off, pend = Pend, pend_len = PendLen, need = Need, frag_op = FragOp, frag_len = FragLen, frag_parts = FragParts, frag_count = FragCount, eof = Eof, closed = Closed, pong_out = PongOut, pong_pend = PongPend}.
 wssrd_p(X) -> is_record(X, wssrd).
 wssrd_buf(#wssrd{buf = Val}) -> Val.
 wssrd_with_buf(Rec, Val) -> Rec#wssrd{buf = Val}.
@@ -2189,6 +2189,10 @@ wssrd_eof(#wssrd{eof = Val}) -> Val.
 wssrd_with_eof(Rec, Val) -> Rec#wssrd{eof = Val}.
 wssrd_closed(#wssrd{closed = Val}) -> Val.
 wssrd_with_closed(Rec, Val) -> Rec#wssrd{closed = Val}.
+wssrd_pong_out(#wssrd{pong_out = Val}) -> Val.
+wssrd_with_pong_out(Rec, Val) -> Rec#wssrd{pong_out = Val}.
+wssrd_pong_pend(#wssrd{pong_pend = Val}) -> Val.
+wssrd_with_pong_pend(Rec, Val) -> Rec#wssrd{pong_pend = Val}.
 
 make_wssrdout(St, Msg) -> #wssrdout{st = St, msg = Msg}.
 wssrdout_p(X) -> is_record(X, wssrdout).
@@ -2421,7 +2425,7 @@ wss_pump_window() ->
 % local
 % -spec wss_rd_init(string()) -> wssrd().
 wss_rd_init(Leftover) ->
-    make_wssrd(Leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil).
+    make_wssrd(Leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil, nil, nil).
 
 %% Copy a reader state with new buffer position, need, and fragment state.
 % local
@@ -2438,14 +2442,16 @@ wss_rd_with(St, Buf, Off, Need, FragOp, FragLen, FragParts, FragCount) ->
         FragParts,
         FragCount,
         wssrd_eof(St),
-        wssrd_closed(St)
+        wssrd_closed(St),
+        wssrd_pong_out(St),
+        wssrd_pong_pend(St)
     ).
 
 %% Terminal reader state: every buffer released and further reads answered with nil.
 % local
 % -spec wss_rd_closed(wssrd()) -> wssrd().
 wss_rd_closed(St) ->
-    make_wssrd("", 0, nil, 0, 2, 0, 0, nil, 0, true, true).
+    make_wssrd("", 0, nil, 0, 2, 0, 0, nil, 0, true, true, nil, nil).
 
 %% Join pending chunks onto the unread tail of buf in one copy.
 % local
@@ -2464,7 +2470,9 @@ wss_rd_compact(St) ->
         wssrd_frag_parts(St),
         wssrd_frag_count(St),
         wssrd_eof(St),
-        wssrd_closed(St)
+        wssrd_closed(St),
+        wssrd_pong_out(St),
+        wssrd_pong_pend(St)
     ).
 
 %% Queue one plaintext chunk from the pump without copying the buffer.
@@ -2482,7 +2490,9 @@ wss_rd_add_chunk(St, Chunk) ->
         wssrd_frag_parts(St),
         wssrd_frag_count(St),
         wssrd_eof(St),
-        wssrd_closed(St)
+        wssrd_closed(St),
+        wssrd_pong_out(St),
+        wssrd_pong_pend(St)
     ).
 
 %% Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
@@ -2500,17 +2510,69 @@ wss_rd_set_eof(St) ->
         wssrd_frag_parts(St),
         wssrd_frag_count(St),
         true,
-        wssrd_closed(St)
+        wssrd_closed(St),
+        wssrd_pong_out(St),
+        wssrd_pong_pend(St)
     ).
 
-%% Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
-%% a backpressured writer cannot stretch a receive past its deadline.
+%% Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload).
+% local
+% -spec wss_rd_pong(wssrd(), boolean(), string() | nil) -> wssrd().
+wss_rd_pong(St, Out, Pending) ->
+    make_wssrd(
+        wssrd_buf(St),
+        wssrd_off(St),
+        wssrd_pend(St),
+        wssrd_pend_len(St),
+        wssrd_need(St),
+        wssrd_frag_op(St),
+        wssrd_frag_len(St),
+        wssrd_frag_parts(St),
+        wssrd_frag_count(St),
+        wssrd_eof(St),
+        wssrd_closed(St),
+        Out,
+        Pending
+    ).
+
+%% Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
+%% stretch a receive past its deadline; the acknowledgement comes back to this reader.
 % local
 % !caps: !actors
 % -spec wss_post_frame(pid(), integer(), string()) -> boolean().
 wss_post_frame(Writer, Opcode, Payload) ->
     Me = self(),
     (Writer ! {wswriteframe, Me, Opcode, true, Payload}).
+
+%% Answer a Ping. At most one Pong is in flight: while the writer has not acknowledged it, only the
+%% latest Ping payload is remembered (RFC 6455 5.5.3), so a Ping flood cannot queue unbounded Pong
+%% records on the writer or acknowledgements on this reader.
+% local
+% !caps: !actors
+% -spec wss_rd_queue_pong(wssrd(), pid(), string()) -> wssrd().
+wss_rd_queue_pong(St, Writer, Payload) ->
+    case al_truthy(wssrd_pong_out(St)) of
+        true -> wss_rd_pong(St, true, Payload);
+        false ->
+            wss_post_frame(Writer, 10, Payload),
+            wss_rd_pong(St, true, nil)
+    end.
+
+%% A writer acknowledgement retires the in-flight Pong: send the latest pending Ping's Pong, if any,
+%% or leave the window empty. Terminal states ignore it (only the Close acknowledgement remains).
+% local
+% !caps: !actors
+% -spec wss_rd_pong_acked(wssrd(), pid()) -> wssrd().
+wss_rd_pong_acked(St, Writer) ->
+    Pending = wssrd_pong_pend(St),
+    case al_truthy(wssrd_closed(St)) of
+        true -> St;
+        false -> case (Pending =:= nil orelse Pending =:= []) of
+            true -> wss_rd_pong(St, nil, nil);
+            false -> wss_post_frame(Writer, 10, Pending),
+            wss_rd_pong(St, true, nil)
+        end
+    end.
 
 %% Queue a Close frame (at most once per connection) on the writer, optionally closing the transport.
 % local
@@ -2557,7 +2619,8 @@ wss_rd_close_frame(Writer, Payload) ->
     end.
 
 %% Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-%% chunk consumed; on timeout the state is returned unchanged with a nil message.
+%% chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
+%% returned with a nil message.
 % local
 % !caps: (!io !actors)
 % -spec wss_rd_wait(wssrd(), boolean(), integer(), pid(), pid() | nil, integer()) -> wssrdout().
@@ -2575,7 +2638,8 @@ wss_rd_wait(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
                     false -> (Pump ! {wsspumpcredit, 1})
                 end,
                 wss_rd_next(wss_rd_add_chunk(St, Chunk), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
-                {wsreaderpumpeof} -> wss_rd_next(wss_rd_set_eof(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+                {wsreaderpumpeof} -> wss_rd_next(wss_rd_set_eof(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+                {wswriteack, _, _, _} -> wss_rd_wait(wss_rd_pong_acked(St, Writer), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
             end;
             false -> receive
                 {wsreaderpumpdata, Chunk_1} -> case (Pump =:= nil orelse Pump =:= []) of
@@ -2583,15 +2647,16 @@ wss_rd_wait(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
                     false -> (Pump ! {wsspumpcredit, 1})
                 end,
                 wss_rd_next(wss_rd_add_chunk(St, Chunk_1), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
-                {wsreaderpumpeof} -> wss_rd_next(wss_rd_set_eof(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+                {wsreaderpumpeof} -> wss_rd_next(wss_rd_set_eof(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+                {wswriteack, _, _, _} -> wss_rd_wait(wss_rd_pong_acked(St, Writer), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
             after Ms ->
                 make_wssrdout(St, nil)
             end
         end
     end.
 
-%% Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
-%% reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+%% Apply one parsed frame: answer Pings through the one-Pong window, deliver Pongs outside fragmentation,
+%% finish on Close, and reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
 % local
 % !caps: (!io !actors)
 % -spec wss_rd_frame(wssrd(), boolean(), integer(), string(), integer(), boolean(), integer(), pid(), pid() | nil, integer()) -> wssrdout().
@@ -2604,9 +2669,8 @@ wss_rd_frame(St, Fin, Opcode, Payload, Used, IsClient, MaxFrameBytes, Writer, Pu
     Off1 = al_wrap((wssrd_off(St) + Used)),
     Plen = al_len(Payload),
     case (Opcode =:= 9) of
-        true -> wss_post_frame(Writer, 10, Payload),
-        wss_rd_next(
-            wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount),
+        true -> wss_rd_next(
+            wss_rd_queue_pong(wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount), Writer, Payload),
             IsClient,
             MaxFrameBytes,
             Writer,
@@ -3003,7 +3067,7 @@ wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner) ->
         {wsreaderstop, ReplyTo_2} -> wss_stop_pump(Pump),
         (ReplyTo_2 ! {wsreadans, Rself, nil}),
         stopped;
-        {wswriteack, _, _, _} -> wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner);
+        {wswriteack, _, _, _} -> wss_reader_loop(wss_rd_pong_acked(St, Writer), IsClient, MaxFrameBytes, Writer, Pump, Owner);
         [down, _, _] -> wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner)
     end.
 
@@ -3304,7 +3368,7 @@ wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, Active) ->
 %% Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
 %% only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
 %% by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_wss_serve_opts(integer(), string(), string(), fun((wsconn()) -> R), wsopts()) -> wsserver() | nil.
 acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
@@ -3315,8 +3379,8 @@ acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
             BoundPort = al_cdr(Lp),
             PollMs = wsopts_accept_poll_ms(Opts),
             Reaper = spawn(fun() -> al_apply(fun() -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, self(), #{}) end, nil) end),
-            Specs = [['wss-listener', fun ws_accept_loop/3, [Lfd, Reaper, PollMs]]],
-            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+            Specs = [acr_supervisor:acr_child_spec('wss-listener', fun() -> ws_accept_loop(Lfd, Reaper, PollMs) end)],
+            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
             _Ready = receive
                 ['sup-ready', P, _] when (P =:= SupPid) -> ok
             after 5000 ->
@@ -3326,7 +3390,7 @@ acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
     end.
 
 %% Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_wss_serve(integer(), string(), string(), fun((wsconn()) -> R)) -> wsserver() | nil.
 acr_wss_serve(Port, CertDer, PrivSeed, Handler) ->
     acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, acr_ws_default_opts()).

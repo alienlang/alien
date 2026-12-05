@@ -180,9 +180,10 @@
       h
       (hash-tensor-list (num/hash120-mix-id h (tensor-id (car ts))) (cdr ts))))
 
-  ;; Computes an O(1) 120-bit content address from op-sym, input IDs, and canonical attrs.
+  ;; Computes a 120-bit content address from the operation, inputs, and canonical attrs.
   (def hash-op-id ((op-sym sym) (inputs (list Tensor)) (attrs any)) -> Id120
-    (let* ((h0 (num/hash120-mix-str (num/hash120-init) "op"))
+    ;; (num/hash120-mix-str (num/hash120-init) "op"), precomputed once for all nodes.
+    (let* ((h0 (cons 254461368352339318 276529672599032204))
            (h1 (num/hash120-mix-str h0 (str op-sym)))
            (h2 (num/hash120-mix-int h1 (length inputs)))
            (h3 (hash-tensor-list h2 inputs)))
@@ -1451,6 +1452,215 @@
                 (raw (eval-hstu-bwd-bh dopv qpv kpv vpv opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h scale norm-mode causal-p init)))
            (eval-hstu-round-f32 raw 0 total-out (pvec-empty)))))))
 
+  ;; CR1-W2 begin
+  ;; Computes f32 dot product of feature rows r and c for batch item b in pure dot-interact eval.
+  (def- eval-di-dot-loop ((dpv any) (spv any) (dbase i64) (sbase i64)
+                          (r i64) (c i64) (k i64) (d i64) (acc f64)) -> f64
+    (if (fx>= k d)
+      acc
+      (let* ((vr (if (fx= r 0) (to-f64 (pvec-ref dpv (fx+ dbase k)))
+                               (to-f64 (pvec-ref spv (fx+ sbase (fx+ (fx* (fx- r 1) d) k))))))
+             (vc (to-f64 (pvec-ref spv (fx+ sbase (fx+ (fx* (fx- c 1) d) k)))))
+             (prod (eval-cast-flt 'f32 (f64* vr vc)))
+             (next (eval-cast-flt 'f32 (f64+ acc prod))))
+        (eval-di-dot-loop dpv spv dbase sbase r c (fx+ k 1) d next))))
+
+  ;; Appends upper-triangular (r < c) pairwise dots for batch b onto dst pvec.
+  (def- eval-di-pairs-loop ((dpv any) (spv any) (dbase i64) (sbase i64)
+                            (r i64) (c i64) (m i64) (d i64) (dst any)) -> any
+    (cond
+      ((fx>= r (fx- m 1)) dst)
+      ((fx>= c m) (eval-di-pairs-loop dpv spv dbase sbase (fx+ r 1) (fx+ r 2) m d dst))
+      (t (let ((dot (eval-di-dot-loop dpv spv dbase sbase r c 0 d 0.0)))
+           (eval-di-pairs-loop dpv spv dbase sbase r (fx+ c 1) m d (pvec-push dst dot))))))
+
+  ;; Appends dense[b, 0..d-1] onto dst pvec for pure dot-interact forward.
+  (def- eval-di-copy-dense ((dpv any) (dbase i64) (k i64) (d i64) (dst any)) -> any
+    (if (fx>= k d)
+      dst
+      (eval-di-copy-dense dpv dbase (fx+ k 1) d (pvec-push dst (eval-cast-flt 'f32 (to-f64 (pvec-ref dpv (fx+ dbase k))))))))
+
+  ;; Loops over batch items [0, bsz) for pure dot-interact forward.
+  (def- eval-di-fwd-batch ((dpv any) (spv any) (b i64) (bsz i64) (t-cnt i64) (d i64) (dst any)) -> any
+    (if (fx>= b bsz)
+      dst
+      (let* ((dbase (fx* b d))
+             (sbase (fx* (fx* b t-cnt) d))
+             (dst1 (eval-di-copy-dense dpv dbase 0 d dst))
+             (dst2 (eval-di-pairs-loop dpv spv dbase sbase 0 1 (fx+ t-cnt 1) d dst1)))
+        (eval-di-fwd-batch dpv spv (fx+ b 1) bsz t-cnt d dst2))))
+
+  ;; Evaluates fused DLRM dot-interaction forward purely, returning flat f32 pvec [B, D + T*(T+1)/2].
+  (def- eval-dot-interact-fwd-pv ((dpv any) (spv any) (bsz i64) (t-cnt i64) (d i64)) -> any
+    (eval-di-fwd-batch dpv spv 0 bsz t-cnt d (pvec-empty)))
+
+  ;; Accumulates pair (r, c) cotangent g into packed [d_dense | d_sparse] pvec over k in [0, d).
+  (def- eval-di-bwd-vec ((dpv any) (spv any) (dbase i64) (sbase i64) (ndense i64)
+                         (r i64) (c i64) (g f64) (k i64) (d i64) (out any)) -> any
+    (if (fx>= k d)
+      out
+      (let* ((vr (if (fx= r 0) (to-f64 (pvec-ref dpv (fx+ dbase k)))
+                               (to-f64 (pvec-ref spv (fx+ sbase (fx+ (fx* (fx- r 1) d) k))))))
+             (vc (to-f64 (pvec-ref spv (fx+ sbase (fx+ (fx* (fx- c 1) d) k)))))
+             (r-off (if (fx= r 0) (fx+ dbase k) (fx+ ndense (fx+ sbase (fx+ (fx* (fx- r 1) d) k)))))
+             (c-off (fx+ ndense (fx+ sbase (fx+ (fx* (fx- c 1) d) k))))
+             (cur-r (to-f64 (pvec-ref out r-off)))
+             (cur-c (to-f64 (pvec-ref out c-off)))
+             (nr (eval-cast-flt 'f32 (f64+ cur-r (eval-cast-flt 'f32 (f64* g vc)))))
+             (nc (eval-cast-flt 'f32 (f64+ cur-c (eval-cast-flt 'f32 (f64* g vr))))))
+        (eval-di-bwd-vec dpv spv dbase sbase ndense r c g (fx+ k 1) d
+                         (pvec-set (pvec-set out r-off nr) c-off nc)))))
+
+  ;; Iterates all strictly upper-triangular pairs (r < c) for batch b in dot-interact backward.
+  (def- eval-di-bwd-pairs ((dopv any) (dpv any) (spv any) (dobase i64) (dbase i64) (sbase i64)
+                           (ndense i64) (r i64) (c i64) (p i64) (m i64) (d i64) (out any)) -> any
+    (cond
+      ((fx>= r (fx- m 1)) out)
+      ((fx>= c m) (eval-di-bwd-pairs dopv dpv spv dobase dbase sbase ndense (fx+ r 1) (fx+ r 2) p m d out))
+      (t (let* ((g (to-f64 (pvec-ref dopv (fx+ (fx+ dobase d) p))))
+                (out1 (eval-di-bwd-vec dpv spv dbase sbase ndense r c g 0 d out)))
+           (eval-di-bwd-pairs dopv dpv spv dobase dbase sbase ndense r (fx+ c 1) (fx+ p 1) m d out1)))))
+
+  ;; Copies pass-through dout[b, 0..d-1] into d_dense[b, 0..d-1] in packed output pvec.
+  (def- eval-di-bwd-copy-d ((dopv any) (dobase i64) (dbase i64) (k i64) (d i64) (out any)) -> any
+    (if (fx>= k d)
+      out
+      (eval-di-bwd-copy-d dopv dobase dbase (fx+ k 1) d
+                          (pvec-set out (fx+ dbase k) (eval-cast-flt 'f32 (to-f64 (pvec-ref dopv (fx+ dobase k))))))))
+
+  ;; Loops over batch items [0, bsz) for pure dot-interact backward.
+  (def- eval-di-bwd-batch ((dopv any) (dpv any) (spv any) (b i64) (bsz i64) (t-cnt i64) (d i64)
+                           (out-dim i64) (ndense i64) (out any)) -> any
+    (if (fx>= b bsz)
+      out
+      (let* ((dobase (fx* b out-dim))
+             (dbase (fx* b d))
+             (sbase (fx* (fx* b t-cnt) d))
+             (o1 (eval-di-bwd-copy-d dopv dobase dbase 0 d out))
+             (o2 (eval-di-bwd-pairs dopv dpv spv dobase dbase sbase ndense 0 1 0 (fx+ t-cnt 1) d o1)))
+        (eval-di-bwd-batch dopv dpv spv (fx+ b 1) bsz t-cnt d out-dim ndense o2))))
+
+  ;; Evaluates fused DLRM dot-interaction backward purely, returning packed f32 [d_dense | d_sparse].
+  (def- eval-dot-interact-bwd-pv ((dopv any) (dpv any) (spv any) (bsz i64) (t-cnt i64) (d i64)) -> any
+    (let* ((p (fx/ (fx* t-cnt (fx+ t-cnt 1)) 2))
+           (out-dim (fx+ d p))
+           (ndense (fx* bsz d))
+           (total (fx* (fx* bsz (fx+ t-cnt 1)) d))
+           (init (fill-pvec-loop total 0.0 (pvec-empty))))
+      (eval-di-bwd-batch dopv dpv spv 0 bsz t-cnt d out-dim ndense init)))
+
+  ;; Sums one bag [s0, s1) at column col for pure TBE forward.
+  (def- eval-tbe-col-sum ((wpv any) (ixpv any) (pswpv any) (row-base i64) (k i64) (s1 i64)
+                          (d i64) (col i64) (acc f64)) -> f64
+    (if (fx>= k s1)
+      acc
+      (let* ((row (fx+ row-base (pvec-ref ixpv k)))
+             (v (eval-cast-flt 'f32 (to-f64 (pvec-ref wpv (fx+ (fx* row d) col)))))
+             (term (if (null pswpv)
+                     v
+                     (eval-cast-flt 'f32 (f64* v (eval-cast-flt 'f32 (to-f64 (pvec-ref pswpv k))))))))
+        (eval-tbe-col-sum wpv ixpv pswpv row-base (fx+ k 1) s1 d col
+                          (eval-cast-flt 'f32 (f64+ acc term))))))
+
+  ;; Appends reduced [0, d) elements for bag (b, t) onto dst pvec for pure TBE forward.
+  (def- eval-tbe-bag-cols ((wpv any) (ixpv any) (pswpv any) (row-base i64) (s0 i64) (s1 i64)
+                           (col i64) (d i64) (mode-code i64) (dst any)) -> any
+    (if (fx>= col d)
+      dst
+      (let* ((s (eval-tbe-col-sum wpv ixpv pswpv row-base s0 s1 d col 0.0))
+             (cnt (fx- s1 s0))
+             (v (if (and (fx= mode-code 1) (fx> cnt 1))
+                  (eval-cast-flt 'f32 (f64* s (eval-cast-flt 'f32 (f64/ 1.0 (f64 cnt)))))
+                  s)))
+        (eval-tbe-bag-cols wpv ixpv pswpv row-base s0 s1 (fx+ col 1) d mode-code (pvec-push dst v)))))
+
+  ;; Iterates output bags (b, t) in [0, bsz * t-cnt) for pure TBE forward.
+  (def- eval-tbe-fwd-bags ((wpv any) (ropv any) (ixpv any) (bopv any) (pswpv any)
+                           (out-idx i64) (total-bags i64) (bsz i64) (t-cnt i64) (d i64) (mode-code i64)
+                           (dst any)) -> any
+    (if (fx>= out-idx total-bags)
+      dst
+      (let* ((b (fx/ out-idx t-cnt))
+             (t-idx (fxmod out-idx t-cnt))
+             (tb-idx (fx+ (fx* t-idx bsz) b))
+             (s0 (pvec-ref bopv tb-idx))
+             (s1 (pvec-ref bopv (fx+ tb-idx 1)))
+             (row-base (pvec-ref ropv t-idx))
+             (dst1 (eval-tbe-bag-cols wpv ixpv pswpv row-base s0 s1 0 d mode-code dst)))
+        (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv (fx+ out-idx 1) total-bags bsz t-cnt d mode-code dst1))))
+
+  ;; Validates table_row_offsets monotonicity in [1, t-cnt], returning table_row_offsets[t-cnt].
+  (def- eval-tbe-check-ro ((ropv any) (t-idx i64) (t-cnt i64) (prev i64)) -> i64
+    (if (fx> t-idx t-cnt)
+      prev
+      (let ((cur (pvec-ref ropv t-idx)))
+        (if (fx< cur prev)
+          (error "ml-eval-pure: tbe-fwd table_row_offsets not monotonic")
+          (eval-tbe-check-ro ropv (fx+ t-idx 1) t-cnt cur)))))
+
+  ;; Validates bag_offsets monotonicity and bounds [0, idx-len] over [1, tb].
+  (def- eval-tbe-check-bo ((bopv any) (i i64) (tb i64) (prev i64) (idx-len i64)) -> bool
+    (if (fx> i tb)
+      t
+      (let ((cur (pvec-ref bopv i)))
+        (if (or (fx< cur prev) (fx> cur idx-len))
+          (error "ml-eval-pure: tbe-fwd bag_offsets non-monotonic or out of range")
+          (eval-tbe-check-bo bopv (fx+ i 1) tb cur idx-len)))))
+
+  ;; Validates every index in [k, seg-end) falls within [0, local-v).
+  (def- eval-tbe-check-table-ix ((ixpv any) (k i64) (seg-end i64) (local-v i64)) -> bool
+    (if (fx>= k seg-end)
+      t
+      (let ((idx (pvec-ref ixpv k)))
+        (if (or (fx< idx 0) (fx>= idx local-v))
+          (error "ml-eval-pure: tbe-fwd index out of table bounds")
+          (eval-tbe-check-table-ix ixpv (fx+ k 1) seg-end local-v)))))
+
+  ;; Validates every table's active index slice against its local row count [0, V_t).
+  (def- eval-tbe-check-all-ix ((ropv any) (ixpv any) (bopv any) (t-idx i64) (t-cnt i64) (bsz i64)) -> bool
+    (if (fx>= t-idx t-cnt)
+      t
+      (let* ((local-v (fx- (pvec-ref ropv (fx+ t-idx 1)) (pvec-ref ropv t-idx)))
+             (seg-start (pvec-ref bopv (fx* t-idx bsz)))
+             (seg-end (pvec-ref bopv (fx* (fx+ t-idx 1) bsz))))
+        (eval-tbe-check-table-ix ixpv seg-start seg-end local-v)
+        (eval-tbe-check-all-ix ropv ixpv bopv (fx+ t-idx 1) t-cnt bsz))))
+
+  ;; Validates CSR structure and evaluates multi-table TBE forward purely, returning flat f32 pvec [B, T, D].
+  (def- eval-tbe-fwd-pv ((wpv any) (ropv any) (ixpv any) (bopv any) (pswpv any)
+                         (bsz i64) (t-cnt i64) (d i64) (mode-code i64)) -> any
+    (let* ((ro-len (pvec-len ropv))
+           (bo-len (pvec-len bopv))
+           (ix-len (pvec-len ixpv))
+           (w-len (pvec-len wpv)))
+      (cond
+        ((or (fx< bsz 0) (fx< t-cnt 0) (fx< d 0)
+             (and (not (fx= mode-code 0)) (not (fx= mode-code 1))))
+         (error "ml-eval-pure: tbe-fwd invalid dimensions or mode"))
+        ((and (not (null pswpv)) (fx< (pvec-len pswpv) ix-len))
+         (error "ml-eval-pure: tbe-fwd per_sample_weights shorter than indices"))
+        ((fx< ro-len (fx+ t-cnt 1))
+         (error "ml-eval-pure: tbe-fwd table_row_offsets shorter than T+1"))
+        ((or (fx< bo-len 1)
+             (and (fx> t-cnt 0) (fx> bsz (fx/ (fx- bo-len 1) t-cnt))))
+         (error "ml-eval-pure: tbe-fwd bag_offsets shorter than T*B+1"))
+        ((not (fx= (pvec-ref ropv 0) 0))
+         (error "ml-eval-pure: tbe-fwd table_row_offsets[0] must be 0"))
+        (t
+         (let* ((tb (fx* t-cnt bsz))
+                (total-rows (eval-tbe-check-ro ropv 1 t-cnt 0))
+                (b0 (pvec-ref bopv 0)))
+           (cond
+             ((or (fx< b0 0) (fx> b0 ix-len))
+              (error "ml-eval-pure: tbe-fwd bag_offsets[0] out of range"))
+             ((and (fx> d 0) (fx> total-rows (fx/ w-len d)))
+              (error "ml-eval-pure: tbe-fwd weights shorter than total_rows * D"))
+             (t
+              (eval-tbe-check-bo bopv 1 tb b0 ix-len)
+              (eval-tbe-check-all-ix ropv ixpv bopv 0 t-cnt bsz)
+              (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (pvec-empty)))))))))
+  ;; CR1-W2 end
+
   ;; ---------------------------------------------------------------------------
   ;; Pure DAG evaluator with 120-bit ID memoization
   ;; ---------------------------------------------------------------------------
@@ -1634,6 +1844,49 @@
                 (max-s (car (cdr (cdr (cdr attrs)))))
                 (bias-h (car (cdr (cdr (cdr (cdr attrs)))))))
            (realize-with-pvec x (eval-hstu-attn-bwd-pv dout q k v offs b-opt scale norm-mode causal-p max-s bias-h))))
+        ;; CR1-W2 begin
+        ((eq op 'dot-interact-fwd)
+         (let* ((dense (car ins))
+                (sparse (car (cdr ins)))
+                (dsh (tensor-shape dense))
+                (ssh (tensor-shape sparse))
+                (bsz (car dsh))
+                (t-cnt (car (cdr ssh)))
+                (d (car (cdr dsh))))
+           (realize-with-pvec x (eval-dot-interact-fwd-pv (ensure-pure-contiguous-vec dense)
+                                                          (ensure-pure-contiguous-vec sparse)
+                                                          bsz t-cnt d))))
+        ((eq op 'dot-interact-bwd)
+         (let* ((dout (car ins))
+                (dense (car (cdr ins)))
+                (sparse (car (cdr (cdr ins))))
+                (dsh (tensor-shape dense))
+                (ssh (tensor-shape sparse))
+                (bsz (car dsh))
+                (t-cnt (car (cdr ssh)))
+                (d (car (cdr dsh))))
+           (realize-with-pvec x (eval-dot-interact-bwd-pv (ensure-pure-contiguous-vec dout)
+                                                          (ensure-pure-contiguous-vec dense)
+                                                          (ensure-pure-contiguous-vec sparse)
+                                                          bsz t-cnt d))))
+        ((eq op 'tbe-fwd)
+         (let* ((w (car ins))
+                (ro (car (cdr ins)))
+                (ix (car (cdr (cdr ins))))
+                (bo (car (cdr (cdr (cdr ins)))))
+                (psw-opt (if (pairp (cdr (cdr (cdr (cdr ins)))))
+                           (ensure-pure-contiguous-vec (car (cdr (cdr (cdr (cdr ins))))))
+                           nil))
+                (bsz (car attrs))
+                (t-cnt (car (cdr attrs)))
+                (d (car (cdr (cdr attrs))))
+                (mode-code (car (cdr (cdr (cdr attrs))))))
+           (realize-with-pvec x (eval-tbe-fwd-pv (ensure-pure-contiguous-vec w)
+                                                 (ensure-pure-contiguous-vec ro)
+                                                 (ensure-pure-contiguous-vec ix)
+                                                 (ensure-pure-contiguous-vec bo)
+                                                 psw-opt bsz t-cnt d mode-code))))
+        ;; CR1-W2 end
         (t (error "ml-eval-pure: unsupported op")))))
 
   ;; Evaluates a single Tensor node with O(V+E) 120-bit ID memoization.

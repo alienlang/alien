@@ -383,24 +383,24 @@
   ;; ============================================================
 
   ;; Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
-  (type Field i64-vec)
+  (type Field (i64-vec 15))
 
   ;; Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
-  (def- fp-carry ((v !i64-vec) (i i64) (c i64)) -> !i64-vec
+  (def- fp-carry ((v (!i64-vec 15)) (i i64) (c i64)) -> (!i64-vec 15)
     (if (fx= i 15) (put v 0 (fx+ (i64-vec-ref v 0) (fx* c 19)))
-      (let* ((x (fx+ (i64-vec-ref v i) c)) ((v !i64-vec) (put v i (fxand x 131071))))
+      (let* ((x (fx+ (i64-vec-ref v i) c)) ((v (!i64-vec 15)) (put v i (fxand x 131071))))
         (fp-carry v (fx+ i 1) (fxshr x 17)))))
 
   ;; Normalize a convolution without any secret-dependent carry termination.
-  (def- fp-normalize ((v !i64-vec)) -> i64-vec
-    (let* (((v !i64-vec) (fp-carry v 0 0)) ((v !i64-vec) (fp-carry v 0 0)))
+  (def- fp-normalize ((v (!i64-vec 15))) -> Field
+    (let* (((v (!i64-vec 15)) (fp-carry v 0 0)) ((v (!i64-vec 15)) (fp-carry v 0 0)))
       (fp-carry v 0 0)))
 
   ;; Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
-  (def- fp-addsub ((a Field) (b Field) (sign i64) (v !i64-vec) (i i64)) -> Field
+  (def- fp-addsub ((a Field) (b Field) (sign i64) (v (!i64-vec 15)) (i i64)) -> Field
     (if (fx= i 15) (fp-normalize v)
       (let* ((x (fx+ (i64-vec-ref a i) (fx* sign (i64-vec-ref b i))))
-             ((v !i64-vec) (put v i x)))
+             ((v (!i64-vec 15)) (put v i x)))
         (fp-addsub a b sign v (fx+ i 1)))))
 
   ;; Add two field elements modulo p.
@@ -422,7 +422,7 @@
            (b6 (i64-vec-ref b 6)) (b7 (i64-vec-ref b 7)) (b8 (i64-vec-ref b 8))
            (b9 (i64-vec-ref b 9)) (b10 (i64-vec-ref b 10)) (b11 (i64-vec-ref b 11))
            (b12 (i64-vec-ref b 12)) (b13 (i64-vec-ref b 13)) (b14 (i64-vec-ref b 14))
-           ((v !i64-vec) (i64-vec-from-list (list
+           ((v (!i64-vec 15)) (i64-vec-from-list (list
              (fx+ (fx* a0 b0)
                       (fx* 19 (fx+ (fx+ (fx+ (fx* a1 b14) (fx+ (fx* a2 b13) (fx* a3 b12))) (fx+ (fx+ (fx* a4 b11) (fx* a5 b10)) (fx+ (fx* a6 b9) (fx* a7 b8)))) (fx+ (fx+ (fx* a8 b7) (fx+ (fx* a9 b6) (fx* a10 b5))) (fx+ (fx+ (fx* a11 b4) (fx* a12 b3)) (fx+ (fx* a13 b2) (fx* a14 b1)))))))
              (fx+ (fx+ (fx* a0 b1) (fx* a1 b0))
@@ -455,20 +455,20 @@
       (fp-normalize v)))
 
   ;; Multiply by the public Montgomery coefficient without a full convolution.
-  (def- fp-scale-loop ((a Field) (k i64) (v !i64-vec) (i i64)) -> Field
+  (def- fp-scale-loop ((a Field) (k i64) (v (!i64-vec 15)) (i i64)) -> Field
     (if (fx= i 15) (fp-normalize v)
-      (let (((v !i64-vec) (put v i (fx* k (i64-vec-ref a i)))))
+      (let (((v (!i64-vec 15)) (put v i (fx* k (i64-vec-ref a i)))))
         (fp-scale-loop a k v (fx+ i 1)))))
 
   ;; Build the public field constants smaller than one limb.
   (def- fp-small ((x i64)) -> Field (put (i64-vec-make 15 0) 0 x))
 
   ;; Load successive 17-bit little-endian digits, ignoring bit 255.
-  (def- fp-load ((s str) (i i64) (v !i64-vec)) -> Field
+  (def- fp-load ((s str) (i i64) (v (!i64-vec 15))) -> Field
     (if (fx= i 15) v
       (let* ((bit (fx* i 17)) (off (fxshr bit 3))
              (x (fxor (byte s off) (fxor (fxshl (byte s (fx+ off 1)) 8) (fxshl (byte s (fx+ off 2)) 16))))
-             ((v !i64-vec) (put v i (fxand (fxshr x (fxand bit 7)) 131071))))
+             ((v (!i64-vec 15)) (put v i (fxand (fxshr x (fxand bit 7)) 131071))))
         (fp-load s (fx+ i 1) v))))
 
   ;; Evaluate whether every limb above limb zero is all ones, without early exits.
@@ -495,10 +495,10 @@
   (def- fp-eq ((a Field) (b Field)) -> bool (equal (fp-to-bytes a) (fp-to-bytes b)))
 
   ;; Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
-  (def- fp-select-loop ((a Field) (b Field) (mask i64) (v !i64-vec) (i i64)) -> Field
+  (def- fp-select-loop ((a Field) (b Field) (mask i64) (v (!i64-vec 15)) (i i64)) -> Field
     (if (fx= i 15) v
       (let* ((x (i64-vec-ref a i)) (y (i64-vec-ref b i))
-             ((v !i64-vec) (put v i (fxxor x (fxand mask (fxxor x y))))))
+             ((v (!i64-vec 15)) (put v i (fxxor x (fxand mask (fxxor x y))))))
         (fp-select-loop a b mask v (fx+ i 1)))))
 
   ;; Keep the first coordinate for bit zero or the second for bit one.
@@ -513,7 +513,7 @@
            (a6 (i64-vec-ref a 6)) (a7 (i64-vec-ref a 7)) (a8 (i64-vec-ref a 8))
            (a9 (i64-vec-ref a 9)) (a10 (i64-vec-ref a 10)) (a11 (i64-vec-ref a 11))
            (a12 (i64-vec-ref a 12)) (a13 (i64-vec-ref a 13)) (a14 (i64-vec-ref a 14))
-           ((v !i64-vec) (i64-vec-from-list (list
+           ((v (!i64-vec 15)) (i64-vec-from-list (list
              (fx+ (fx* a0 a0) (fx* 38 (fx+ (fx+ (fx* a1 a14) (fx+ (fx* a2 a13) (fx* a3 a12))) (fx+ (fx+ (fx* a4 a11) (fx* a5 a10)) (fx+ (fx* a6 a9) (fx* a7 a8))))))
              (fx+ (fx* 2 (fx* a0 a1)) (fx+ (fx* 19 (fx* a8 a8)) (fx* 38 (fx+ (fx+ (fx* a2 a14) (fx+ (fx* a3 a13) (fx* a4 a12))) (fx+ (fx* a5 a11) (fx+ (fx* a6 a10) (fx* a7 a9)))))))
              (fx+ (fx* a1 a1) (fx+ (fx* 2 (fx* a0 a2)) (fx* 38 (fx+ (fx+ (fx* a3 a14) (fx+ (fx* a4 a13) (fx* a5 a12))) (fx+ (fx* a6 a11) (fx+ (fx* a7 a10) (fx* a8 a9)))))))
@@ -595,7 +595,7 @@
   ;; ============================================================
 
   ;; Update one ChaCha20 quarter-round in a uniquely owned, packed state.
-  (def- qr-state ((s !i64-vec) (a i64) (b i64) (c i64) (d i64)) -> !i64-vec
+  (def- qr-state ((s (!i64-vec 16)) (a i64) (b i64) (c i64) (d i64)) -> (!i64-vec 16)
     (let* ((x (i64-vec-ref s a)) (y (i64-vec-ref s b)) (z (i64-vec-ref s c)) (w (i64-vec-ref s d))
            (x (u32+ x y)) (w (u32-rotl (fxxor w x) 16))
            (z (u32+ z w)) (y (u32-rotl (fxxor y z) 12))
@@ -604,7 +604,7 @@
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s a x) b y) c z) d w)))
 
   ;; Pack constants, key, counter and nonce into the RFC 8439 layout.
-  (def- chacha20-init-state ((key str) (counter i64) (nonce str)) -> !i64-vec
+  (def- chacha20-init-state ((key str) (counter i64) (nonce str)) -> (!i64-vec 16)
     (i64-vec-from-list
       (list 1634760805 857760878 2036477234 1797285236
             (bytes-u32-at key 0) (bytes-u32-at key 4) (bytes-u32-at key 8) (bytes-u32-at key 12)
@@ -612,16 +612,16 @@
             counter (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8))))
 
   ;; Apply ten column/diagonal double rounds without allocating intermediate states.
-  (def- chacha20-rounds ((r i64) (s !i64-vec)) -> !i64-vec
+  (def- chacha20-rounds ((r i64) (s (!i64-vec 16))) -> (!i64-vec 16)
     (if (fx= r 10) s
-      (let* (((s !i64-vec) (qr-state s 0 4 8 12)) ((s !i64-vec) (qr-state s 1 5 9 13))
-             ((s !i64-vec) (qr-state s 2 6 10 14)) ((s !i64-vec) (qr-state s 3 7 11 15))
-             ((s !i64-vec) (qr-state s 0 5 10 15)) ((s !i64-vec) (qr-state s 1 6 11 12))
-             ((s !i64-vec) (qr-state s 2 7 8 13)) ((s !i64-vec) (qr-state s 3 4 9 14)))
+      (let* (((s (!i64-vec 16)) (qr-state s 0 4 8 12)) ((s (!i64-vec 16)) (qr-state s 1 5 9 13))
+             ((s (!i64-vec 16)) (qr-state s 2 6 10 14)) ((s (!i64-vec 16)) (qr-state s 3 7 11 15))
+             ((s (!i64-vec 16)) (qr-state s 0 5 10 15)) ((s (!i64-vec 16)) (qr-state s 1 6 11 12))
+             ((s (!i64-vec 16)) (qr-state s 2 7 8 13)) ((s (!i64-vec 16)) (qr-state s 3 4 9 14)))
         (chacha20-rounds (fx+ r 1) s))))
 
   ;; Add the initial state back into the mixed state and serialize little-endian.
-  (def- chacha20-serialize ((init i64-vec) (mixed i64-vec) (i i64) (acc (list str))) -> str
+  (def- chacha20-serialize ((init (i64-vec 16)) (mixed (i64-vec 16)) (i i64) (acc (list str))) -> str
     (if (fx= i 16) (bytes-concat (reverse acc))
       (chacha20-serialize init mixed (fx+ i 1)
         (cons (bytes-u32 (u32+ (i64-vec-ref init i) (i64-vec-ref mixed i))) acc))))
@@ -1086,7 +1086,7 @@
     (make-word64 (u32-be-at s i) (u32-be-at s (fx+ i 4))))
 
   ;; SHA-512 round constants.
-  (def- sha512-k () -> (vec Word64) (vec
+  (def- sha512-k () -> (vec Word64 80) (vec
     (make-word64 1116352408 3609767458) (make-word64 1899447441 602891725) (make-word64 3049323471 3964484399) (make-word64 3921009573 2173295548)
     (make-word64 961987163 4081628472) (make-word64 1508970993 3053834265) (make-word64 2453635748 2937671579) (make-word64 2870763221 3664609560)
     (make-word64 3624381080 2734883394) (make-word64 310598401 1164996542) (make-word64 607225278 1323610764) (make-word64 1426881987 3590304994)
@@ -1109,7 +1109,7 @@
     (make-word64 1288033470 3409855158) (make-word64 1501505948 4234509866) (make-word64 1607167915 987167468) (make-word64 1816402316 1246189591)))
 
   ;; SHA-512 initial hash values.
-  (def- sha512-h0 () -> (vec Word64) (vec
+  (def- sha512-h0 () -> (vec Word64 8) (vec
     (make-word64 1779033703 4089235720) (make-word64 3144134277 2227873595) (make-word64 1013904242 4271175723) (make-word64 2773480762 1595750129)
     (make-word64 1359893119 2917565137) (make-word64 2600822924 725511199) (make-word64 528734635 4215389547) (make-word64 1541459225 327033209)))
 
@@ -1126,7 +1126,7 @@
       padded))
 
   ;; Fill the 80-word message schedule, with the first 16 words loaded from the block.
-  (def- sha512-schedule ((msg str) (off i64) (i i64) (w (vec Word64))) -> (vec Word64)
+  (def- sha512-schedule ((msg str) (off i64) (i i64) (w (vec Word64 80))) -> (vec Word64 80)
     (if (fx= i 80) w
       (let ((x (if (fx< i 16) (get-u64-be msg (fx+ off (fx* i 8)))
                  (word64-add (word64-add (sha512-s1 (at w (fx- i 2))) (at w (fx- i 7)))
@@ -1134,8 +1134,8 @@
         (sha512-schedule msg off (fx+ i 1) (put w i x)))))
 
   ;; Compress 80 rounds, then add the chaining state modulo 2^64.
-  (def- sha512-rounds ((k (vec Word64)) (w (vec Word64)) (h (vec Word64)) (i i64)
-                       (a Word64) (b Word64) (c Word64) (d Word64) (e Word64) (f Word64) (g Word64) (hh Word64)) -> (vec Word64)
+  (def- sha512-rounds ((k (vec Word64 80)) (w (vec Word64 80)) (h (vec Word64 8)) (i i64)
+                       (a Word64) (b Word64) (c Word64) (d Word64) (e Word64) (f Word64) (g Word64) (hh Word64)) -> (vec Word64 8)
     (if (fx= i 80)
       (vec (word64-add (at h 0) a) (word64-add (at h 1) b) (word64-add (at h 2) c) (word64-add (at h 3) d)
            (word64-add (at h 4) e) (word64-add (at h 5) f) (word64-add (at h 6) g) (word64-add (at h 7) hh))
@@ -1145,7 +1145,7 @@
         (sha512-rounds k w h (fx+ i 1) (word64-add t1 t2) a b c (word64-add d t1) e f g))))
 
   ;; Walk SHA-512 blocks without copying a block or rebuilding round constants.
-  (def- sha512-loop ((msg str) (off i64) (k (vec Word64)) (h (vec Word64))) -> str
+  (def- sha512-loop ((msg str) (off i64) (k (vec Word64 80)) (h (vec Word64 8))) -> str
     (if (fx>= off (len msg))
       (cat (word64-be (at h 0)) (word64-be (at h 1)) (word64-be (at h 2)) (word64-be (at h 3))
            (word64-be (at h 4)) (word64-be (at h 5)) (word64-be (at h 6)) (word64-be (at h 7)))
@@ -1218,59 +1218,59 @@
       (list (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
 
   ;; Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
-  (def- ed-table-store ((tbl !i64-vec) (pt (list Field)) (base i64) (i i64)) -> !i64-vec
+  (def- ed-table-store ((tbl (!i64-vec 960)) (pt (list Field)) (base i64) (i i64)) -> (!i64-vec 960)
     (if (fx= i 60) tbl
-      (let (((tbl !i64-vec) (put tbl (fx+ base i) (i64-vec-ref (nth (fx/ i 15) pt) (fxmod i 15)))))
+      (let (((tbl (!i64-vec 960)) (put tbl (fx+ base i) (i64-vec-ref (nth (fx/ i 15) pt) (fxmod i 15)))))
         (ed-table-store tbl pt base (fx+ i 1)))))
 
   ;; Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
-  (def- ed-table-fill ((tbl !i64-vec) (p (list Field)) (prev (list Field)) (j i64)) -> i64-vec
+  (def- ed-table-fill ((tbl (!i64-vec 960)) (p (list Field)) (prev (list Field)) (j i64)) -> (i64-vec 960)
     (if (fx= j 16) tbl
       (let* ((cur (if (fx= j 2) (ed-point-double p) (ed-point-add prev p)))
-             ((tbl !i64-vec) (ed-table-store tbl cur (fx* j 60) 0)))
+             ((tbl (!i64-vec 960)) (ed-table-store tbl cur (fx* j 60) 0)))
         (ed-table-fill tbl p cur (fx+ j 1)))))
 
   ;; Precompute [0]P..[15]P as one 960-limb table for the radix-16 fixed-window multiplication.
-  (def- ed-table ((p (list Field))) -> i64-vec
-    (let* (((tbl !i64-vec) (ed-table-store (i64-vec-make 960 0) (ed-identity) 0 0))
-           ((tbl !i64-vec) (ed-table-store tbl p 60 0)))
+  (def- ed-table ((p (list Field))) -> (i64-vec 960)
+    (let* (((tbl (!i64-vec 960)) (ed-table-store (i64-vec-make 960 0) (ed-identity) 0 0))
+           ((tbl (!i64-vec 960)) (ed-table-store tbl p 60 0)))
       (ed-table-fill tbl p p 2)))
 
   ;; Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
-  (def- ed-digit-masks ((digit i64) (m !i64-vec) (j i64)) -> i64-vec
+  (def- ed-digit-masks ((digit i64) (m (!i64-vec 16)) (j i64)) -> (i64-vec 16)
     (if (fx= j 16) m
-      (let (((m !i64-vec) (put m j (fx- 0 (fxand (fxshr (fx- (fxxor j digit) 1) 8) 1)))))
+      (let (((m (!i64-vec 16)) (put m j (fx- 0 (fxand (fxshr (fx- (fxxor j digit) 1) 8) 1)))))
         (ed-digit-masks digit m (fx+ j 1)))))
 
   ;; OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
-  (def- ed-table-limb ((tbl i64-vec) (masks i64-vec) (off i64) (j i64) (acc i64)) -> i64
+  (def- ed-table-limb ((tbl (i64-vec 960)) (masks (i64-vec 16)) (off i64) (j i64) (acc i64)) -> i64
     (if (fx= j 16) acc
       (ed-table-limb tbl masks (fx+ off 60) (fx+ j 1)
         (fxor acc (fxand (i64-vec-ref masks j) (i64-vec-ref tbl off))))))
 
   ;; Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
-  (def- ed-table-coord ((tbl i64-vec) (masks (? i64-vec)) (digit i64) (c i64) (v !i64-vec) (i i64)) -> Field
+  (def- ed-table-coord ((tbl (i64-vec 960)) (masks (? (i64-vec 16))) (digit i64) (c i64) (v (!i64-vec 15)) (i i64)) -> Field
     (if (fx= i 15) v
       (let* ((off (fx+ (fx* c 15) i))
              (x (if (null masks) (i64-vec-ref tbl (fx+ (fx* digit 60) off)) (ed-table-limb tbl masks off 0 0)))
-             ((v !i64-vec) (put v i x)))
+             ((v (!i64-vec 15)) (put v i x)))
         (ed-table-coord tbl masks digit c v (fx+ i 1)))))
 
   ;; Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
-  (def- ed-table-entry ((tbl i64-vec) (digit i64) (secret bool)) -> (list Field)
+  (def- ed-table-entry ((tbl (i64-vec 960)) (digit i64) (secret bool)) -> (list Field)
     (let ((masks (if secret (ed-digit-masks digit (i64-vec-make 16 0) 0) nil)))
       (list (ed-table-coord tbl masks digit 0 (i64-vec-make 15 0) 0) (ed-table-coord tbl masks digit 1 (i64-vec-make 15 0) 0)
             (ed-table-coord tbl masks digit 2 (i64-vec-make 15 0) 0) (ed-table-coord tbl masks digit 3 (i64-vec-make 15 0) 0))))
 
   ;; Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
-  (def- ed-window-loop ((scalar str) (tbl i64-vec) (secret bool) (w i64) (acc (list Field))) -> (list Field)
+  (def- ed-window-loop ((scalar str) (tbl (i64-vec 960)) (secret bool) (w i64) (acc (list Field))) -> (list Field)
     (if (fx< w 0) acc
       (let* ((d (fxand (fxshr (byte scalar (fxshr w 1)) (fxshl (fxand w 1) 2)) 15))
              (acc (ed-point-double (ed-point-double (ed-point-double (ed-point-double acc))))))
         (ed-window-loop scalar tbl secret (fx- w 1) (ed-point-add acc (ed-table-entry tbl d secret))))))
 
   ;; Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
-  (def- ed-scalarmult ((scalar str) (tbl i64-vec) (secret bool)) -> (list Field)
+  (def- ed-scalarmult ((scalar str) (tbl (i64-vec 960)) (secret bool)) -> (list Field)
     (ed-window-loop scalar tbl secret 63 (ed-identity)))
 
   ;; The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
@@ -3643,8 +3643,8 @@
   (type TlsHttpsReaperMsg (or sym (list (or sym i64 (pid HttpsWorkerMsg)))))
 
   ;; Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
-  (def- (https-conn-actor r) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))
-                              (reaper (pid TlsHttpsReaperMsg))) -> bool (!io !fs-ro !actors !dyn)
+  (def- (https-conn-actor r !e) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))
+                                 (reaper (pid TlsHttpsReaperMsg))) -> bool (!io !fs-ro !actors !e)
     (acr-https-handle-conn fd cert-der priv-seed handler)
     (let (((me (pid HttpsWorkerMsg)) (self)))
       (send reaper (cons 'closed (cons me nil))))
@@ -3653,8 +3653,8 @@
   ;; Spawn and monitor one worker per accepted socket, closing the socket of any worker that crashes or is
   ;; killed (a stale handle close is a no-op), so handler failures never leak descriptors or hang clients.
   ;; After 'stop it exits once every worker has finished.
-  (def- (https-reaper r) ((cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))
-                          (active (map (pid HttpsWorkerMsg) i64)) (stopping bool)) -> bool (!io !fs-ro !actors !dyn)
+  (def- (https-reaper r !e) ((cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))
+                             (active (map (pid HttpsWorkerMsg) i64)) (stopping bool)) -> bool (!io !fs-ro !actors !e)
     (if (and stopping (fx= (len active) 0)) t
       (let ((msg (recv)))
         (cond
@@ -3682,7 +3682,7 @@
 
   ;; Start HTTPS with a handler receiving :method, :path, :query and :body strings.
   ;; The returned listener handle supplies the bound port and supports stop.
-  (def (acr-https-start r) ((port i64) (handler (fn ((map sym str)) (map sym r))) (cert-der str) (priv-seed str)) -> (map sym i64) (!io !fs-ro !actors !dyn)
+  (def (acr-https-start r !e) ((port i64) (handler (fn ((map sym str)) (map sym r) !e)) (cert-der str) (priv-seed str)) -> (map sym i64) (!io !fs-ro !actors !e)
     (let ((lr (acr-tcp-listen port)))
       (if (null lr) (error "acr-https-start: cannot listen")
         (let* ((lfd (car lr))
@@ -3772,7 +3772,7 @@
               (if (null next) nil (acr-https-read-req-loop (car rd) deadline next max-len 16)))))))))
 
   ;; Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response.
-  (def- (acr-https-handle-conn r) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))) -> bool (!io !fs-ro !actors !dyn)
+  (def- (acr-https-handle-conn r !e) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))) -> bool (!io !fs-ro !actors !e)
     (let ((conn (tls-server-hs fd (tls-server-cfg cert-der priv-seed) (tls-deadline 10000))))
       (if (null conn)
         nil
@@ -3787,7 +3787,7 @@
                 (acr-tls-close conn3))))))))
 
   ;; Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
-  (def- (call-http-handler r) ((handler (fn ((map sym str)) (map sym r))) (data str)) -> (map sym r) !dyn
+  (def- (call-http-handler r !e) ((handler (fn ((map sym str)) (map sym r) !e)) (data str)) -> (map sym r) !e
     (let* ((nl (string-find data "\r\n" 0))
            (line (if (fx< nl 0) "" (sub data 0 nl)))
            (sp1 (bytes-find-byte line 0 32))

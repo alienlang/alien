@@ -1,9 +1,21 @@
-// [Alien pure view (ts) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
   for (const ch of s) {
@@ -467,6 +479,51 @@ export function xaAirM4bTmplData(lut: unknown, s: unknown, i: unknown, end: unkn
   }
 }
 
+/** Locate the end of the optional dependency token at record offset i. */
+export function xaAirM4bTmplSkipDeps(s: unknown, i: unknown, end: unknown): unknown {
+  if (((i < end) && (al_at(s, i) === 94n))) {
+    return al_wrap((xaAirM4bTmplTokEnd(s, i, end) + 1n));
+  } else {
+    return i;
+  }
+}
+
+/** Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices. */
+export function xaAirM4bTmplPushDeps(lut: unknown, dict_2: unknown, s: unknown, i: unknown, end: unknown, wl: unknown): unknown {
+  if ((i === end)) {
+    return wl;
+  } else if ((al_wrap((i + 2n)) > end)) {
+    return xaAirM4bTmplCorrupt();
+  } else {
+    return xaAirM4bTmplPushDeps(lut, dict_2, s, al_wrap((i + 2n)), end, cons(al_at(dict_2, xaAirM4bTmplIdx(lut, s, i)), wl));
+  }
+}
+
+/**
+ * Read a routine's target-specific dependency prefix without decoding code, data, or events.
+ * A missing record/prefix (live bootstrap or an older table) requires the raw-body scanner.
+ */
+export function xaAirM4bTmplDeps(index: unknown, name: unknown, wl: unknown): unknown {
+  const start = ((index === null) ? null : xaSbGetVal(name, al_at(index, 3n)));
+  if ((start === null)) {
+    return null;
+  } else {
+    const sub = al_at(al_at(index, 0n), (start & 15n));
+    const s = al_at(sub, 0n);
+    const off = (start >> 4n);
+    const end = stringFind(s, "\n", off);
+    const i = al_wrap((xaAirM4bTmplTokEnd(s, al_wrap((off + 3n)), end) + 1n));
+    if (((i < end) && (al_at(s, i) === 94n))) {
+      return cons(
+        true,
+        xaAirM4bTmplPushDeps(al_at(index, 4n), al_at(sub, 1n), s, al_wrap((i + 1n)), xaAirM4bTmplTokEnd(s, i, end), wl)
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
  * Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
  * and pool of the record's own shard sub-index. Returns (pos . acc).
@@ -513,7 +570,7 @@ export function xaAirM4bTmplLink(index: unknown, start: unknown, mod: unknown, s
   const h = al_wrap((off + 3n));
   const hend = xaAirM4bTmplTokEnd(s, h, end);
   const kind = al_at(s, h);
-  const ev = xaAirM4bTmplEvents(lut, s, al_wrap((hend + 1n)), end, dict_2, 1n, mod, null);
+  const ev = xaAirM4bTmplEvents(lut, s, xaAirM4bTmplSkipDeps(s, al_wrap((hend + 1n)), end), end, dict_2, 1n, mod, null);
   const labels = nth(2n, ev);
   const bc = xaAirM4bTmplBclos(lut, s, head(ev), end, dict_2, null);
   const sst1 = ((kind === 65n) ? xaAirM4bTmplAlign(sst) : ((kind === 85n) ? sst : xaAirM4bTmplCorrupt()));
@@ -565,5 +622,57 @@ export function xaAirM4bTmplAnyTextP(texts: unknown): unknown {
 /** Test whether an air-m4b compile can link preassembled records instead of lowering the whole runtime. */
 export function xaAirM4bTmplHaveP(): unknown {
   return xaAirM4bTmplAnyTextP(xaAirM4bTmplTexts());
+}
+
+/**
+ * An xa-jit-call reference by itself does not make a standalone ELF a JIT host. It checks the
+ * immutable export table for xa-jit-compile BEFORE building or consuming the runtime symbol table.
+ * Keep the builtin itself (and its diagnostic) via normal reachability. Any compiler hook or other
+ * JIT/sandbox capability still takes the full-runtime path.
+ */
+export function xaAirM4bFullRuntimeRefP(ref: unknown): unknown {
+  return (
+    al_truthy(xaAirRtJitRefP(ref))
+      ? (
+        al_bool((!(al_equal(ref, "rt_b_xa_jit_call")))) &&
+        al_bool((!(al_equal(ref, "rt_clo_xa_jit_call"))))
+      )
+      : null
+  );
+}
+
+/** Detect runtime references that require the reflective export table, not just a JIT-related name. */
+export function xaAirM4bAnyFullRuntimeRefP(refs: unknown): unknown {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy(xaAirM4bFullRuntimeRefP(head(refs)))) {
+    return true;
+  } else {
+    return xaAirM4bAnyFullRuntimeRefP(tail(refs));
+  }
+}
+
+/** Use the same policy in unfused AIR-L compiles, retaining the full set for embedded compiler hooks. */
+export function xaAirM4bModUsesJitP(lmod: unknown, bclos: unknown): unknown {
+  return al_or(
+    xaAirRtAnyJitFnP(xaAirModFuncs(lmod)),
+    () => al_or(
+      xaAirM4bAnyFullRuntimeRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)),
+      () => xaAirM4bAnyFullRuntimeRefP(bclos)
+    )
+  );
+}
+
+/**
+ * Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
+ * linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+ */
+export function xaAirM4bUnbackedJitRoots(refs: unknown, bclos: unknown, roots: unknown): unknown {
+  if ((al_truthy(xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) ||
+    al_truthy(xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos)))) {
+    return cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", roots)));
+  } else {
+    return roots;
+  }
 }
 

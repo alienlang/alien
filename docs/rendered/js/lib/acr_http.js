@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 150 fns, 9 structs | 82 effectful]
+// [Alien pure view (js) | 153 fns, 9 structs | 83 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -68,7 +68,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http
 
-// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 // import acr_net as net
 
@@ -2267,6 +2267,112 @@ function acr_http__acrHttpStreamEnd(st0) {
   }
 }
 
+/**
+ * Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
+ * hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
+ */
+// local
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @returns {ReadonlyMap<K, U>} */
+function acr_http__stripFramingLoop(hdrs, keys) {
+  if ((keys === null)) {
+    return hdrs;
+  } else {
+    const k0 = head(keys);
+    const name = acr_http__trimOws(String(k0));
+    const n = al_len(name);
+    const drop = al_or(
+      ((n === 14n) ? acr_http__eqCiSliceP(name, 0n, 14n, "content-length") : null),
+      () => al_or(
+        ((n === 17n) ? acr_http__eqCiSliceP(name, 0n, 17n, "transfer-encoding") : null),
+        () => ((n === 10n) ? acr_http__eqCiSliceP(name, 0n, 10n, "connection") : null)
+      )
+    );
+    return acr_http__stripFramingLoop((al_truthy(drop) ? mapDel(hdrs, k0) : hdrs), tail(keys));
+  }
+}
+
+/** Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers. */
+// local
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @param {ReadonlyMap<string, string>} acc @returns {ReadonlyMap<string, string>} */
+function acr_http__copyStrHeaders(hdrs, keys, acc) {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const k0 = head(keys);
+    return acr_http__copyStrHeaders(hdrs, tail(keys), mapPut(acc, String(k0), String(hdrs.get(k0))));
+  }
+}
+
+/**
+ * Serves regular file path as a complete response from inside a handler. Handler Content-Length,
+ * Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
+ * if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
+ * non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
+ * HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
+ * path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+ */
+/** @template K, U, V @param {ReadonlyMap<string, V>} req @param {bigint} status @param {(ReadonlyMap<K, U> | null)} headers @param {string} path @caps (!io !actors !fs-ro !try) @returns {ReadonlyMap<string, V>} */
+function acr_http__acrHttpSendFile(req, status, headers, path) {
+  const rq = ((0n === 1n) ? sym("req") : req);
+  const st = sysStat(path);
+  const hdrs0 = (mapp(headers) ? headers : new Map());
+  const closes = acr_http__headersClosesConnP(hdrs0);
+  const hdrs = acr_http__stripFramingLoop(hdrs0, mapKeys(hdrs0));
+  if (((st === null) || (!((nth(2n, st) & 61440n) === 32768n)))) {
+    return acr_http__acrHttpText(404n, "Not Found");
+  } else if ((head(st) > 1152921504606846975n)) {
+    return acr_http__acrHttpText(500n, "Internal Server Error");
+  } else if ((rq.has(sym(":tls-conn")) || (!rq.has(sym(":fd"))))) {
+    const rd = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    const hdrsTls = acr_http__copyStrHeaders(hdrs, mapKeys(hdrs), (al_truthy(closes) ? new Map([["connection", "close"]]) : new Map()));
+    if ((vecp(rd) && al_eq(al_at(rd, 0n), sym("ok")) && stringp(al_at(rd, 1n)))) {
+      return acr_http__acrHttpResponse(status, hdrsTls, al_at(rd, 1n));
+    } else {
+      return acr_http__acrHttpText(404n, "Not Found");
+    }
+  } else {
+    const size = head(st);
+    const fd = rq.get(sym(":fd"));
+    const bodyless = al_or(acr_http__statusNoBodyP(status), () => al_equal(rq.get(sym(":method")), "HEAD"));
+    const ka = (
+      (rq.has(sym(":keep-alive")) && (!al_truthy(acr_http__statusInterimP(status))))
+        ? rq.get(sym(":keep-alive"))
+        : null
+    );
+    const tmo = (rq.has(sym(":write-timeout-ms")) ? rq.get(sym(":write-timeout-ms")) : 15000n);
+    const kaEff = (al_truthy(ka) ? al_bool((!al_truthy(closes))) : null);
+    const ft = acr_http__formatHeadersTracked(hdrs, mapKeys(hdrs), [acr_http__formatStatusLine(status)], null, null, null, null, true, true);
+    const h1 = al_at(ft, 0n);
+    const h2 = (
+      al_truthy(acr_http__statusNoBodyP(status))
+        ? h1
+        : cons(("content-length: " + String(size) + "\r\n"), h1)
+    );
+    const h3 = cons((al_truthy(kaEff) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2);
+    const wire = bytesConcat(reverse(cons("\r\n", h3)));
+    const bodyCnt = (al_truthy(bodyless) ? 0n : size);
+    if (((bodyCnt + al_len(wire)) > 1152921504606846975n)) {
+      return acr_http__acrHttpText(500n, "Internal Server Error");
+    } else {
+      const nw = net.acrNetSendfileStatus(fd, wire, path, 0n, bodyCnt, tmo);
+      if (((!(nw === null)) && (nw < 0n))) {
+        return acr_http__acrHttpText(404n, "Not Found");
+      } else {
+        const ok = (al_bool((!(nw === null))) && al_bool((nw === al_wrap((al_len(wire) + bodyCnt)))));
+        return acr_http__hrec(new Map([
+          [sym(":streamed"), true],
+          [sym(":keep-alive"), (al_truthy(ok) ? kaEff : null)],
+          [sym(":ok"), ok]
+        ]));
+      }
+    }
+  }
+}
+
 /** Checks whether route method matches request method ("*" matches any method). */
 // local
 /** @param {string} routeMethod @param {string} reqMethod @returns {boolean} */
@@ -2759,26 +2865,29 @@ function acr_http__httpSharedListeners(fd, n) {
 
 /**
  * Builds supervisor specs for all listeners so shutdown covers the entire group.
- * The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+ * Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
  */
 // local
-/** @template E @param {readonly bigint[]} listeners @param {Pid<AcrHttp__HttpReaperMsg>} reaper @param {bigint} pollMs @param {readonly E[]} acc @caps (!io !actors !dyn) @returns {readonly E[]} */
-function acr_http__httpListenerSpecs(listeners, reaper, pollMs, acc) {
+/** @param {readonly bigint[]} listeners @param {Pid<AcrHttp__HttpReaperMsg>} reaper @param {bigint} pollMs @caps (!io !actors !e) @ensures al_truthy(sup.childspec(sym, sym, Bange)) @returns {readonly unknown[]} */
+function acr_http__httpListenerSpecs(listeners, reaper, pollMs) {
   if ((listeners === null)) {
-    return acc;
+    return null;
   } else {
-    const spec = (
-      (0n === 1n)
-        ? sym("spec")
-        : [sym("http-listener"), acr_http__acceptLoopActor, [head(listeners), reaper, pollMs]]
+    return cons(
+      sup.acrChildSpec(
+        sym("http-listener"),
+        (() => {
+          return acr_http__acceptLoopActor(head(listeners), reaper, pollMs);
+        })
+      ),
+      acr_http__httpListenerSpecs(tail(listeners), reaper, pollMs)
     );
-    return acr_http__httpListenerSpecs(tail(listeners), reaper, pollMs, cons(spec, acc));
   }
 }
 
 /** Acquires all listeners before starting actors, returning nil if any bind fails. */
 // local
-/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @param {bigint} n @param {boolean} reuseport @caps (!io !actors !dyn !e) @returns {(ReadonlyMap<string, X> | null)} */
+/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @param {bigint} n @param {boolean} reuseport @caps (!io !actors !e) @returns {(ReadonlyMap<string, X> | null)} */
 function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
   const lp = (al_truthy(reuseport) ? net.acrTcpListenReuseportOpt(port) : net.acrTcpListenOpt(port));
   if ((lp === null)) {
@@ -2809,8 +2918,8 @@ function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
         }),
         null
       );
-      const specs = acr_http__httpListenerSpecs(acceptListeners, reaper, pollMs, null);
-      const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+      const specs = acr_http__httpListenerSpecs(acceptListeners, reaper, pollMs);
+      const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
       const handle = acr_http__hrec(new Map([
         [sym(":lfd"), lfd],
         [sym(":listeners"), listeners],
@@ -2840,7 +2949,7 @@ function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
  * Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
  * :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
  */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn !e) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpStart(port, handler, opts) {
   const n = acr_http__optI64(opts, sym(":acceptors"), ((port < 0n) ? 1n : 4n));
   const reuseport = (
@@ -2856,13 +2965,13 @@ function acr_http__acrHttpStart(port, handler, opts) {
 }
 
 /** Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn !e) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpListen(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
 
 /** Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn !e) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpServe(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
@@ -3248,7 +3357,7 @@ function acr_http__httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo) {
 
 /** Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil. */
 // local
-/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn !e) @returns {(ReadonlyMap<string, X> | null)} */
+/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !e) @returns {(ReadonlyMap<string, X> | null)} */
 function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
   const lp = net.acrTcpListenOpt(port);
   if ((lp === null)) {
@@ -3271,8 +3380,15 @@ function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
       }),
       null
     );
-    const specs = [[sym("https-listener"), acr_http__httpsAcceptLoopActor, [lfd, certDer, privSeed, reaper, hsTmo]]];
-    const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+    const specs = [
+      sup.acrChildSpec(
+        sym("https-listener"),
+        (() => {
+          return acr_http__httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo);
+        })
+      )
+    ];
+    const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
     const _ready = (() => {
       const __xar_msg = recvTimeout(5000n); // recv-match
       if (__xar_msg === null) {
@@ -3301,14 +3417,14 @@ function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
  * Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
  * Returned server handle works with acr-http-port and acr-http-stop.
  */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn !e) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !e) @returns {R} */
 function acr_http__acrHttpsServeOpts(port, handler, certDer, privSeed, opts) {
   const srv = ((0n === 1n) ? sym("server") : acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts));
   return srv;
 }
 
 /** Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn !e) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !e) @returns {R} */
 function acr_http__acrHttpsServe(port, handler, certDer, privSeed) {
   return acr_http__acrHttpsServeOpts(port, handler, certDer, privSeed, new Map());
 }
@@ -3805,7 +3921,7 @@ function acr_http__acrHttpsSessionClose(sess) {
 }
 
 /** Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address. */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {bigint} nAcceptors @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn !e) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {bigint} nAcceptors @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpServeMulti(port, handler, nAcceptors, opts) {
   const srv = (
     (0n === 1n)

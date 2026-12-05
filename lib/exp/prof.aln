@@ -18,7 +18,7 @@
           trim split-lines parse-uint fmt-num fmt-cent fmt-bytes mul-div
           parse-profile-json parse-profile-text parse-trace parse-gc-stats parse-folded parse-perf
           detect-format parse-format profile-total frame-count classify frame-color xml-escape xml-check
-          top-table gc-summary summary-json diff-table diff-json render-svg render-diff-svg
+          top-table gc-summary summary-json diff-mismatch diff-table diff-json render-svg render-diff-svg
           parse-cli usage-text ends-with-aln elf-symtab merge-gc folded-text profile-line-p)
 
   ;; ---------------------------------------------------------------------------
@@ -391,7 +391,8 @@
     (let ((n (len s)))
       (cat "\"" (if (plain-p s 0 n t) s (string-join (reverse (esc-loop s 0 n 0 t nil)) "")) "\"")))
 
-  ;; Replaces control bytes with '?' and invalid UTF-8 with U+FFFD, collecting reversed chunks.
+  ;; Replaces control characters (C0 bytes, DEL and the U+0080..U+009F C1 controls) with '?' and invalid UTF-8 with
+  ;; U+FFFD, collecting reversed chunks.
   (def- clean-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
     (if (fx>= i n)
       (cons (sub s seg n) acc)
@@ -401,19 +402,26 @@
           ((fx< b 128) (clean-loop s (fx+ i 1) n seg acc))
           (t
            (let ((k (utf8-len s i n)))
-             (if (fx= k 0)
-               (clean-loop s (fx+ i 1) n (fx+ i 1) (cons (utf8-enc 65533) (cons (sub s seg i) acc)))
-               (clean-loop s (fx+ i k) n seg acc))))))))
+             (cond
+               ((fx= k 0) (clean-loop s (fx+ i 1) n (fx+ i 1) (cons (utf8-enc 65533) (cons (sub s seg i) acc))))
+               ((and (fx= k 2) (c1-p s i)) (clean-loop s (fx+ i 2) n (fx+ i 2) (cons "?" (cons (sub s seg i) acc))))
+               (t (clean-loop s (fx+ i k) n seg acc)))))))))
 
-  ;; True when s holds only printable ASCII or valid UTF-8 without control bytes.
+  ;; True when the valid 2-byte UTF-8 sequence at s[i] is a C1 control (U+0080..U+009F): terminals that honour 8-bit
+  ;; controls treat U+009B and U+009D like ESC [ and ESC ], so a frame name could otherwise drive the user's terminal.
+  (def- c1-p ((s str) (i i64)) -> bool
+    (and (fx= (byte s i) 194) (fx< (byte s (fx+ i 1)) 160)))
+
+  ;; True when s holds only printable ASCII or valid UTF-8 without control characters (C0, DEL or C1).
   (def- clean-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) nil)
       ((fx< (byte s i) 128) (clean-p s (fx+ i 1) n))
-      (t (let ((k (utf8-len s i n))) (if (fx= k 0) nil (clean-p s (fx+ i k) n))))))
+      (t (let ((k (utf8-len s i n))) (if (or (fx= k 0) (and (fx= k 2) (c1-p s i))) nil (clean-p s (fx+ i k) n))))))
 
-  ;; Frame name made safe for every output (no control bytes, valid UTF-8, never empty, at most 1024 bytes).
+  ;; Frame name made safe for every output (no C0, DEL or C1 control characters, valid UTF-8, never empty, at most
+  ;; 1024 bytes).
   (def- clean-name ((s0 str)) -> str
     (let* ((s (if (fx> (len s0) 1024) (cat (sub s0 0 1021) "...") s0))
            (n (len s)))
@@ -894,14 +902,24 @@
            (r/Ok (flat-profile "alien-trace" "ns" (str-map-rows (map-keys (car p)) (car p) nil) (parse-gc-stats text)
                    (list "trace profile: exact call counts; trace builds keep every frame, so recursion and loops count each nested level"))))))))
 
-  ;; Adds one counter to an ordered association list (PEAK_* keep the maximum, other counters are summed).
+  ;; Most distinct GC counter names kept (the runtime prints six), so a crafted line with thousands of KEY=VALUE names
+  ;; can neither make counter merging quadratic nor grow the list without bound.
+  (def- gc-max-keys () -> i64
+    64)
+
+  ;; Adds one counter to an ordered association list (PEAK_* keep the maximum, other counters are summed); a name
+  ;; that is new once gc-max-keys names are present is dropped.
   (def- gc-add ((acc (list (pair str i64))) (k str) (v i64)) -> (list (pair str i64))
+    (gc-add-loop acc k v nil 0))
+
+  ;; gc-add's tail-recursive scan: pre holds the counters before xs (reversed) and seen their number.
+  (def- gc-add-loop ((xs (list (pair str i64))) (k str) (v i64) (pre (list (pair str i64))) (seen i64)) -> (list (pair str i64))
     (cond
-      ((null acc) (list (cons k v)))
-      ((equal (car (car acc)) k)
-       (let ((old (cdr (car acc))))
-         (cons (cons k (if (starts-p k "PEAK") (if (fx> v old) v old) (sat-add v old))) (cdr acc))))
-      (t (cons (car acc) (gc-add (cdr acc) k v)))))
+      ((null xs) (reverse (if (fx>= seen (gc-max-keys)) pre (cons (cons k v) pre))))
+      ((equal (car (car xs)) k)
+       (let ((old (cdr (car xs))))
+         (append (reverse pre) (cons (cons k (if (starts-p k "PEAK") (if (fx> v old) v old) (sat-add v old))) (cdr xs)))))
+      (t (gc-add-loop (cdr xs) k v (cons (car xs) pre) (fx+ seen 1)))))
 
   ;; Parses the KEY=VALUE tokens of one GC statistics line into acc.
   (def- gc-tokens ((toks (list str)) (acc (list (pair str i64)))) -> (list (pair str i64))
@@ -1131,19 +1149,26 @@
       ((perf-frame-line-p (car lines)) t)
       (t (perf-text-p (cdr lines) (fx+ k 1)))))
 
-  ;; Guesses the input format: profile-json, profile, trace, perf, else folded.
-  (def detect-format ((text str)) -> str
-    (cond
-      ((or (has-p text "{\"profile\"") (and (starts-p (trim text) "{") (has-p text "\"profile\""))) "profile-json")
-      ((has-p text "PROFILE_TOP:") "profile")
-      ((has-p text "TRACE {\"fn\"") "trace")
-      ((perf-text-p (split-lines text) 0) "perf")
-      (t "folded")))
+  ;; Text without a leading UTF-8 byte order mark (Windows editors and PowerShell write one), so a saved JSON document
+  ;; is still recognized and the first folded frame keeps its plain name.
+  (def- strip-bom ((s str)) -> str
+    (if (and (fx>= (len s) 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)) (sub s 3 (len s)) s))
 
-  ;; Parses text in fmt (auto detects it; perf frames of the profiled binary are named through syms); never raises
-  ;; on malformed input.
-  (def parse-format ((fmt str) (text str) (syms Symtab)) -> (r/Result Profile str)
-    (let ((f (if (equal fmt "auto") (detect-format text) fmt)))
+  ;; Guesses the input format (ignoring a leading byte order mark): profile-json, profile, trace, perf, else folded.
+  (def detect-format ((text0 str)) -> str
+    (let ((text (strip-bom text0)))
+      (cond
+        ((or (has-p text "{\"profile\"") (and (starts-p (trim text) "{") (has-p text "\"profile\""))) "profile-json")
+        ((has-p text "PROFILE_TOP:") "profile")
+        ((has-p text "TRACE {\"fn\"") "trace")
+        ((perf-text-p (split-lines text) 0) "perf")
+        (t "folded"))))
+
+  ;; Parses text in fmt (auto detects it; perf frames of the profiled binary are named through syms; a leading byte
+  ;; order mark is ignored); never raises on malformed input.
+  (def parse-format ((fmt str) (text0 str) (syms Symtab)) -> (r/Result Profile str)
+    (let* ((text (strip-bom text0))
+           (f (if (equal fmt "auto") (detect-format text) fmt)))
       (cond
         ((fx= (len (trim text)) 0) (r/Err "input is empty"))
         ((equal f "profile-json") (parse-profile-json text))
@@ -1407,6 +1432,14 @@
   (def- take-diffs ((xs (list (tuple str i64 i64))) (k i64) (acc (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
     (if (or (null xs) (fx<= k 0)) (reverse acc) (take-diffs (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
+  ;; Why two profiles cannot be diffed ("" when they can): deltas subtract weights, so both sides need the same unit
+  ;; (cycles, ns or samples); a flat profile's inclusive cycles never compare with a sampled flamegraph's samples.
+  (def diff-mismatch ((pa Profile) (pb Profile)) -> str
+    (if (equal (profile-unit pa) (profile-unit pb))
+      ""
+      (cat "cannot diff profiles with different weight units (before: " (profile-src pa) " in " (profile-unit pa)
+           ", after: " (profile-src pb) " in " (profile-unit pb) "); profile both runs the same way")))
+
   ;; Terminal table of the n largest per-function changes between two profiles (after minus before).
   (def diff-table ((pa Profile) (pb Profile) (n i64) (normalize bool)) -> str
     (let* ((use-self (and (profile-hier pa) (profile-hier pb)))
@@ -1656,15 +1689,18 @@
                      (if (fx> self 0) (cat "; self " (fmt-num self) " (" (pct self grand) "%)") ""))
                 (frame-color (classify name) name))))))
 
-  ;; Renders the boxes, skipping those narrower than 0.1 px (their children are narrower still).
+  ;; Renders the boxes, skipping those narrower than 0.1 px (their children are narrower still). Both edges of a box are
+  ;; scaled (x and x + w), never x and w separately, so rounding keeps every child inside its parent's rectangle and
+  ;; click-to-zoom never hides a child that overshoots its parent by one centipixel.
   (def- frames-svg ((boxes (list Box)) (c Fctx) (acc (list str))) -> (list str)
     (if (null boxes)
       acc
       (let* ((bx (car boxes))
-             (w-cp (mul-div (box-w bx) (fctx-usable-cp c) (fctx-grand c))))
+             (x0 (mul-div (box-x bx) (fctx-usable-cp c) (fctx-grand c)))
+             (w-cp (fx- (mul-div (sat-add (box-x bx) (box-w bx)) (fctx-usable-cp c) (fctx-grand c)) x0)))
         (if (fx< w-cp 10)
           (frames-svg (cdr boxes) c acc)
-          (let* ((x-cp (fx+ 1000 (mul-div (box-x bx) (fctx-usable-cp c) (fctx-grand c))))
+          (let* ((x-cp (fx+ 1000 x0))
                  (y (fx+ (fctx-top c) (fx* 16 (fx- (fctx-maxd c) (box-depth bx)))))
                  (st (box-style c bx)))
             (frames-svg (cdr boxes) c
@@ -1921,13 +1957,57 @@
   (def- xc-name-ok ((s str) (i i64) (e i64)) -> bool
     (and (fx> e i) (let ((b (byte s i))) (not (or (digit-p b) (fx= b 45) (fx= b 46))))))
 
-  ;; Parses the attributes of a start tag from i, returning (index after '>' . self-closing) or an error.
-  (def- xc-attrs ((s str) (i i64) (n i64) (seen (list str))) -> (r/Result (pair i64 bool) str)
+  ;; Text of the validated attribute value s[i..e) with its entity references decoded, collected as reversed chunks.
+  (def- xc-decode-loop ((s str) (i i64) (e i64) (seg i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i e) (cons (sub s seg e) acc))
+      ((fx= (byte s i) 38)
+       (let ((j (xc-entity s i e)))
+         (if (fx< j 0)
+           (xc-decode-loop s (fx+ i 1) e seg acc)
+           (let* ((nm (sub s (fx+ i 1) (fx- j 1)))
+                  (rep (cond
+                         ((equal nm "amp") "&")
+                         ((equal nm "lt") "<")
+                         ((equal nm "gt") ">")
+                         ((equal nm "quot") "\"")
+                         ((equal nm "apos") "'")
+                         ((string-eq-at nm 0 "#x") (utf8-enc (hex-loop nm 2 (len nm) 0)))
+                         (t (utf8-enc (parse-uint (sub nm 1 (len nm))))))))
+             (xc-decode-loop s j e j (cons rep (cons (sub s seg i) acc)))))))
+      (t (xc-decode-loop s (fx+ i 1) e seg acc))))
+
+  ;; True when the value s[a..e) of attribute ln (href, to, from or values: link targets and SVG animation values) holds a
+  ;; javascript: or vbscript: URL once entities are decoded and the tab/LF/CR bytes browsers drop from URLs are removed.
+  (def- script-url-p ((ln str) (s str) (a i64) (e i64)) -> bool
+    (and (or (equal ln "href") (equal ln "to") (equal ln "from") (equal ln "values"))
+         (let* ((v0 (string-join (reverse (xc-decode-loop s a e a nil)) ""))
+                (v (string-downcase (string-join (split-byte (string-join (split-byte (string-join (split-byte v0 9) "") 10) "") 13) ""))))
+           (or (has-p v "javascript:") (has-p v "vbscript:")))))
+
+  ;; True when s[i..) holds only ASCII letters.
+  (def- alpha-from-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (let ((b (byte s i))) (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
+                              (alpha-from-p s (fx+ i 1)))))
+
+  ;; True for an attribute that can run script: an event handler named on<letters> (onload, onclick, ...) or a
+  ;; script URL.
+  (def- script-attr-p ((nm str) (s str) (a i64) (e i64)) -> bool
+    (let ((ln (string-downcase (local-name nm))))
+      (or (and (fx> (len ln) 2) (starts-p ln "on") (alpha-from-p ln 2)) (script-url-p ln s a e))))
+
+  ;; (index after the start tag, self-closing, script-carrying attributes) of a finished start tag.
+  (def- xc-tag-end ((k i64) (self-closing bool) (acts i64)) -> (tuple i64 bool i64)
+    (vec k self-closing acts))
+
+  ;; Parses the attributes of a start tag from i, returning (index after '>', self-closing, script-carrying attributes)
+  ;; or an error; seen holds the names already used in the tag (a map, so thousands of attributes stay linear).
+  (def- xc-attrs ((s str) (i i64) (n i64) (seen (map str bool)) (acts i64)) -> (r/Result (tuple i64 bool i64) str)
     (let ((j (skip-ws s i n)))
       (cond
         ((fx>= j n) (r/Err "unterminated start tag"))
-        ((string-eq-at s j "/>") (r/Ok (cons (fx+ j 2) t)))
-        ((fx= (byte s j) 62) (r/Ok (cons (fx+ j 1) nil)))
+        ((string-eq-at s j "/>") (r/Ok (xc-tag-end (fx+ j 2) t acts)))
+        ((fx= (byte s j) 62) (r/Ok (xc-tag-end (fx+ j 1) nil acts)))
         ((fx= j i) (r/Err (cat "missing whitespace before an attribute at byte " (str j))))
         (t
          (let* ((ne (xc-name-end s j n))
@@ -1938,12 +2018,12 @@
                 (close (if (or (fx= qc 34) (fx= qc 39)) (bytes-find-byte s (fx+ q1 1) qc) -1)))
            (cond
              ((not (xc-name-ok s j ne)) (r/Err (cat "invalid attribute name at byte " (str j))))
-             ((member nm seen) (r/Err (cat "duplicate attribute " nm " at byte " (str j))))
+             ((has seen nm) (r/Err (cat "duplicate attribute " nm " at byte " (str j))))
              ((fx< close 0) (r/Err (cat "attribute " nm " needs a quoted value at byte " (str j))))
              ((not (xc-content-ok s (fx+ q1 1) close n)) (r/Err (cat "invalid character or entity in attribute " nm)))
-             (t (xc-attrs s (fx+ close 1) n (cons nm seen)))))))))
+             (t (xc-attrs s (fx+ close 1) n (put seen nm t) (if (script-attr-p nm s (fx+ q1 1) close) (fx+ acts 1) acts)))))))))
 
-  ;; Scans markup and text from i with the open-element stack; returns (elements . script elements) at the end.
+  ;; Scans markup and text from i with the open-element stack; returns (elements . script carriers) at the end.
   (def- xc-loop ((s str) (i i64) (n i64) (stack (list str)) (elems i64) (scripts i64)) -> (r/Result (pair i64 i64) str)
     (cond
       ((fx>= i n)
@@ -1990,13 +2070,13 @@
               ((and (null stack) (fx> elems 0)) (r/Err (cat "content after the root element at byte " (str i))))
               ((not (xc-name-ok s (fx+ i 1) ne)) (r/Err (cat "invalid element name at byte " (str i))))
               (t
-               (match (xc-attrs s ne n nil)
+               (match (let (((none (map str bool)) (map))) (xc-attrs s ne n none 0))
                  ((r/Err e) (r/Err (cat e " (in <" nm ">)")))
                  ((r/Ok p)
-                  (let ((sc (if (equal (string-downcase (local-name nm)) "script") (fx+ scripts 1) scripts)))
-                    (if (cdr p)
-                      (xc-loop s (car p) n stack (fx+ elems 1) sc)
-                      (xc-loop s (car p) n (cons nm stack) (fx+ elems 1) sc)))))))))))
+                  (let ((sc (fx+ (at p 2) (if (equal (string-downcase (local-name nm)) "script") (fx+ scripts 1) scripts))))
+                    (if (at p 1)
+                      (xc-loop s (at p 0) n stack (fx+ elems 1) sc)
+                      (xc-loop s (at p 0) n (cons nm stack) (fx+ elems 1) sc)))))))))))
       ((null stack)
        (if (ws-p (byte s i)) (xc-loop s (fx+ i 1) n stack elems scripts) (r/Err (cat "text outside the root element at byte " (str i)))))
       ((fx= (byte s i) 38)
@@ -2017,10 +2097,13 @@
       ((string-eq-at s i "]]>") (r/Err (cat "']]>' in text at byte " (str i))))
       (t (xc-text s (fx+ i 1) e n stack elems scripts))))
 
-  ;; Checks that s is a well-formed XML document (valid UTF-8 characters, one root element, balanced tags, unique
-  ;; quoted attributes, valid entities); returns (elements . script elements) so callers can assert no injection.
-  (def xml-check ((s str)) -> (r/Result (pair i64 i64) str)
-    (let ((n (len s)))
+  ;; Checks that s is a well-formed XML document (valid UTF-8 characters after an optional byte order mark, one root
+  ;; element, balanced tags, unique quoted attributes, valid entities); returns (elements . script carriers), counting
+  ;; script elements, on* event-handler attributes and javascript:/vbscript: URLs in href, to, from or values, so callers
+  ;; can assert that no symbol name became active content (a structural check, not a complete SVG sanitizer).
+  (def xml-check ((s0 str)) -> (r/Result (pair i64 i64) str)
+    (let* ((s (strip-bom s0))
+           (n (len s)))
       (if (not (xml-chars-ok s 0 n))
         (r/Err "document holds invalid UTF-8 or a character XML forbids")
         (xc-loop s 0 n nil 0 0))))
@@ -2042,7 +2125,8 @@
             "  --diff BEFORE AFTER  Differential flamegraph and delta table (red regressions, green speedups)"
             "  --run -- PROG ARGS   Build PROG.aln with --profile-json (or run an instrumented binary) under"
             "                       ALIEN_PROFILE_JSON=1 ALIEN_GC_STATS=1, then report hotspots and GC counters"
-            "  --check SVG          Verify that a file is well-formed XML and count its script elements"
+            "  --check SVG          Verify that a file is well-formed XML and count its scripts (script elements,"
+            "                       on* event handlers and javascript: URLs)"
             ""
             "'--in -' reads stdin (alien-run gives its scripts an empty stdin: pipe into the binary printed by"
             "'alien-run --build-only tools/scripts/alien-flamegraph.aln'). With '--out -' the SVG is the only stdout output."
@@ -2198,10 +2282,22 @@
       ((and (at (car segs) 3) (in-seg-p (car segs) va)) t)
       (t (exec-va-p (cdr segs) va))))
 
+  ;; Byte index of the NUL that ends a name starting at file offset o, searched within the next 4097 bytes (a 128-byte
+  ;; window first), so crafted name pointers into long NUL-free data cost O(4 KiB) each instead of a scan to the end
+  ;; of the image; -1 when there is none.
+  (def- name-end ((img str) (o i64)) -> i64
+    (let* ((room (fx- (len img) o))
+           (j0 (bytes-find-byte (sub img o (fx+ o (if (fx> room 128) 128 room))) 0 0))
+           (j (cond
+                ((fx>= j0 0) j0)
+                ((fx<= room 128) -1)
+                (t (bytes-find-byte (sub img o (fx+ o (if (fx> room 4097) 4097 room))) 0 0)))))
+      (if (fx< j 0) -1 (fx+ o j))))
+
   ;; NUL-terminated printable name at va (at most 4096 bytes), or "".
   (def- cstr-at ((img str) (segs (list (tuple i64 i64 i64 bool))) (va i64)) -> str
     (let* ((o (va-off segs va))
-           (e (if (fx< o 0) -1 (bytes-find-byte img o 0))))
+           (e (if (or (fx< o 0) (fx>= o (len img))) -1 (name-end img o))))
       (if (or (fx< e 0) (fx= e o) (fx> (fx- e o) 4096))
         ""
         (let ((nm (sub img o e))) (if (clean-p nm 0 (len nm)) nm "")))))

@@ -240,8 +240,15 @@
          (_13 (ws1-assert (not (null (string-find txt "rt_ffi_write_f64" 0))) "ffi-write-f64 call.rt emitted")))
     t))
 
-;; Group 5: Verify deterministic C99 header emission and write headers to `/tmp` for `gcc`/`g++` compilation.
-(def ws1-test-header-gen () !fs-rw
+;; Create and return a fresh time-suffixed scratch directory under /tmp, so concurrent runs never share artifacts.
+(def ws1-tmp-dir () (!io !fs-rw)
+  (let ((d (cat "/tmp/ws1_frontend_" (str (sys-time-ns)))))
+    (sys-mkdir d)
+    d))
+
+;; Group 5: Verify deterministic C99 header emission and write the headers into the per-run directory `dir` for
+;; `gcc`/`g++` compilation.
+(def ws1-test-header-gen (dir) !fs-rw
   (let* ((decls (xa-ffi-collect-decls
                   (parse-lisp
                     (cat "(export-c \"exact_add\" my-add ((a i64) (b u64)) -> i64)\n"
@@ -263,8 +270,8 @@
          (_10 (ws1-assert (not (null (string-find h1 "c-str is param-only in v1" 0))) "doc comment c-str"))
          (_11 (ws1-assert (not (null (string-find h1 "Undefined Behavior" 0))) "doc comment UB"))
          (_12 (ws1-assert (not (null (string-find h1 "dlclose()" 0))) "doc comment dlclose"))
-         (_w1 (write-file "/tmp/ws1_hdr_default.h" h1))
-         (_w2 (write-file "/tmp/ws1_hdr_pfx.h" h2)))
+         (_w1 (write-file (cat dir "/ws1_hdr_default.h") h1))
+         (_w2 (write-file (cat dir "/ws1_hdr_pfx.h") h2)))
     t))
 
 ;; Entry point executing all WS-1 frontend, validation, AIR lowering, and C99 header tests.
@@ -273,6 +280,6 @@
          (_2 (ws1-test-parsing))
          (_3 (ws1-test-validation))
          (_4 (ws1-test-air-lowering))
-         (_5 (ws1-test-header-gen)))
+         (_5 (ws1-test-header-gen (ws1-tmp-dir))))
     (print "WS-1 ALL TESTS PASSED!")
     0))

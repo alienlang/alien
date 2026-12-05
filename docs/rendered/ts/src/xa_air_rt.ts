@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 303 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 309 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -13912,7 +13912,10 @@ export function xaAirRtBcloTable(): unknown {
     ["unix_write_bounded", 3n],
     ["unix_write", 2n],
     ["unix_close", 1n],
-    ["write_elf_raw", 2n]
+    ["write_elf_raw", 2n],
+    ["shm_ring_attach", 1n],
+    ["shm_ring_call", 3n],
+    ["shm_ring_close", 1n]
   ], new Map());
   const m1 = xaAirRtBcloAddSpecs([
     ["bytes_skip_ws", 2n],
@@ -14554,11 +14557,47 @@ export function xaAirRtRawFilterForms(forms: unknown, visited: unknown, acc: unk
   }
 }
 
+/** Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds). */
+export function xaAirRtStaticTargetP(target: unknown): unknown {
+  return al_bool((!(xaAirRtInListP("static", xaAirRtTargetChain(target)) === null)));
+}
+
+/** Maps every label declared by a PAL data form list to t. */
+export function xaAirRtPalDataLabelSet(ds: unknown, m: unknown): unknown {
+  if ((ds === null)) {
+    return m;
+  } else {
+    return xaAirRtPalDataLabelSet(tail(ds), xaSbPut(nth(1n, head(ds)), true, m));
+  }
+}
+
 /**
- * Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
- * so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+ * Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+ * strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+ * references them, so they never enter a static binary.
  */
-export function xaAirRtShakenRawFromRefs(target: unknown, uRefs: unknown, extraRoots: unknown): unknown {
+export function xaAirRtDropPalData(forms: unknown, palM: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    return xaAirRtDropPalData(tail(forms), palM, (
+      (pairp(f) &&
+        al_equal(xaAirRtKwStr(head(f)), "data") &&
+        pairp(tail(f)) &&
+        stringp(nth(1n, f)) &&
+        al_truthy(xaSbHasP(nth(1n, f), palM)))
+        ? acc
+        : cons(f, acc)
+    ));
+  }
+}
+
+/**
+ * Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+ * data on static targets), keeping complete signatures and function label map for lowering and lookup.
+ */
+export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, extraRoots: unknown, trimData: unknown, index: unknown): unknown {
   const forms = xaAirRtFullMergedForms();
   const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
   const bodyM = nth(0n, maps);
@@ -14598,10 +14637,24 @@ export function xaAirRtShakenRawFromRefs(target: unknown, uRefs: unknown, extraR
   ];
   const wl0 = xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)));
   const bcloTbl = xaAirRtBcloTable();
-  const visited = xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl);
-  const keptForms = xaAirRtRawFilterForms(forms, visited, null);
+  const visited = (
+    al_truthy(trimData)
+      ? xaAirRtRawWorklistIndexed(wl0, new Map(), aliasM, bodyM, target, bcloTbl, index)
+      : xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl)
+  );
+  const keptForms0 = xaAirRtRawFilterForms(forms, visited, null);
+  const keptForms = (
+    al_truthy(xaAirRtStaticTargetP(target))
+      ? xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), new Map()), null)
+      : keptForms0
+  );
   const dr = xaAirRtSplitModItems(keptForms, null, null);
-  return [head(dr), tail(dr), sigs, lblMap];
+  return [
+    (al_truthy(trimData) ? xaAirRtRawLiveData(head(dr), visited, null) : head(dr)),
+    tail(dr),
+    sigs,
+    lblMap
+  ];
 }
 
 /** Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map). */
@@ -15119,6 +15172,8 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_ux_fd_lock",
     "rt_ux_fd_generation",
     "rt_unix_fd_tab",
+    "rt_shm_generation",
+    "rt_shm_tab",
     "rt_proc_lock",
     "rt_proc_generation",
     "rt_rl_stdin_poison",
@@ -15936,5 +15991,51 @@ export function xaAirRtEmitRoutineGroups(order: unknown, byName: unknown, acc: u
 export function xaAirRtMergeRoutineGroupsIndexed(groups: unknown): unknown {
   const indexed = xaAirRtIndexRoutineGroups(groups, null, new Map(), null);
   return xaAirRtEmitRoutineGroups(tail(indexed), head(indexed), null);
+}
+
+/** Pre-shake raw merged runtime routines for backends that need all portable data records. */
+export function xaAirRtShakenRawFromRefs(target: unknown, uRefs: unknown, extraRoots: unknown): unknown {
+  return xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, null, null);
+}
+
+/** Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness. */
+export function xaAirRtRawWorklistIndexed(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown): unknown {
+  if ((wl === null)) {
+    return visited;
+  } else {
+    const sym_2 = head(wl);
+    const rest = tail(wl);
+    const canon = (stringp(sym_2) ? xaSbGetVal(sym_2, aliasM) : null);
+    const key = ((canon === null) ? sym_2 : canon);
+    if (((!stringp(key)) || al_truthy(xaSbHasP(key, visited)))) {
+      return xaAirRtRawWorklistIndexed(rest, visited, aliasM, bodyM, target, bcloTbl, index);
+    } else {
+      const visited1 = xaSbPut(key, true, visited);
+      const deps = ((canon === null) ? null : xaAirM4bTmplDeps(index, canon, rest));
+      const next = ((canon === null) ? (() => {
+        const clo = (
+          ((al_len(key) >= 7n) && al_equal(al_sub(key, 0n, 7n), "rt_clo_"))
+            ? xaSbGetVal(key, bcloTbl)
+            : null
+        );
+        if ((clo === null)) {
+          return rest;
+        } else {
+          return cons(head(clo), rest);
+        }
+      })() : (al_truthy(deps) ? tail(deps) : xaAirRtRawScanBody(xaSbGetVal(canon, bodyM), target, bcloTbl, rest)));
+      return xaAirRtRawWorklistIndexed(next, visited1, aliasM, bodyM, target, bcloTbl, index);
+    }
+  }
+}
+
+/** Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF. */
+export function xaAirRtRawLiveData(data: unknown, visited: unknown, acc: unknown): unknown {
+  if ((data === null)) {
+    return reverse(acc);
+  } else {
+    const item = head(data);
+    return xaAirRtRawLiveData(tail(data), visited, (al_truthy(xaSbHasP(head(item), visited)) ? cons(item, acc) : acc));
+  }
 }
 

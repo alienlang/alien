@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 892 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 898 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9816,7 +9816,8 @@ export function xaAirLExtUnmarshalRet(rty: unknown, rawV: unknown, st: unknown):
     const r1 = xaAirLEmit1("fd", "f64", "l.cvt.f64.f32", [[sym("var"), rawV]], st);
     return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), head(r1)]], tail(r1));
   } else if (al_equal(rty, "bool")) {
-    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), rawV]], st);
+    const r1 = xaAirLEmit1("b8", "i64", "l.and", [[sym("var"), rawV], [sym("imm-i"), 255n]], st);
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), head(r1)]], tail(r1));
   } else {
     return xaAirLEmitNil(st);
   }
@@ -15546,6 +15547,116 @@ export function xaAirH2lEmitFxDivmod(isDiv: unknown, waOp: unknown, wbOp: unknow
   }
 }
 
+/** Split a positive integer into `(s . q)` with `n = 2^s * q` and `q` odd. */
+export function xaAirH2lOddSplit(n: unknown, s: bigint): unknown {
+  if ((al_mod(n, 2n) === 0n)) {
+    return xaAirH2lOddSplit(al_div(n, 2n), al_wrap((s + 1n)));
+  } else {
+    return cons(s, n);
+  }
+}
+
+/**
+ * One Newton step `x * (2 - q*x) mod 2^64` per call (operands kept non-negative), doubling the correct low
+ * bits of the inverse of odd `q`; the seed `q` is right to 3 bits, so 5 steps reach 64.
+ */
+export function xaAirH2lU64InvLoop(q: unknown, x: unknown, k: bigint): unknown {
+  if ((k <= 0n)) {
+    return x;
+  } else {
+    const w = 18446744073709551616n;
+    const qx = al_mod((q * x), w);
+    const f = al_mod(((w + 2n) - qx), w);
+    return xaAirH2lU64InvLoop(q, al_mod((x * f), w), al_wrap((k - 1n)));
+  }
+}
+
+/** The inverse of odd `q` modulo 2^64, in signed i64 form for an `imm-i` operand. */
+export function xaAirH2lU64Inv(q: unknown): unknown {
+  const x = xaAirH2lU64InvLoop(q, q, 5n);
+  if ((x >= 9223372036854775808n)) {
+    return (x - 18446744073709551616n);
+  } else {
+    return x;
+  }
+}
+
+/**
+ * `(x . d)` when operand `m` (unsubstituted, so it still names the dividend's `h.fx.mod`) is the result of
+ * `(h.fx.mod x C)` for a variable dividend `x` (after substitution) and a constant C whose |C| = d has an odd
+ * factor of at least 3 (powers of two keep their cheaper mask lowering), else nil.
+ */
+export function xaAirH2lFxmodDef(mOrig: unknown, mOp: unknown, valtbl: unknown, blocks: unknown, subst: unknown): unknown {
+  if (((!(al_eq(xaAirVOpTag(mOrig), sym("var")))) || (!(al_equal(mOrig, mOp))))) {
+    return null;
+  } else {
+    const ve = xaAirVValEntry(xaAirVOpArg1(mOrig), valtbl);
+    if (((ve === null) ||
+      (!(al_equal(String(nth(5n, ve)), "h.fx.mod"))) ||
+      (nth(3n, ve) < 0n) ||
+      (nth(4n, ve) < 0n))) {
+      return null;
+    } else {
+      const iargs = xaAirInstArgs(xaAirVInstAt(xaAirBlkInsts(xaAirVBlkAt(blocks, nth(3n, ve))), nth(4n, ve)));
+      if ((!(pairp(iargs) && pairp(tail(iargs))))) {
+        return null;
+      } else {
+        const c = xaAirH2lConstFixnum(head(tail(iargs)), valtbl, blocks);
+        const cv = ((c === null) ? 0n : tail(c));
+        const d = ((cv < 0n) ? (0n - cv) : cv);
+        const x = head(xaAirH2lSubstOps([head(iargs)], subst));
+        if (((d > 2n) && al_eq(xaAirVOpTag(x), sym("var")) && (tail(xaAirH2lOddSplit(d, 0n)) > 1n))) {
+          return cons(x, d);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * `(x . d)` when an `h.fx.eq` compares a qualifying `(h.fx.mod x C)` result (xa-air-h2l-fxmod-def) with the
+ * constant 0, on either side, else nil.
+ */
+export function xaAirH2lFxEq0Mod(origArgs: unknown, args: unknown, aConst: unknown, bConst: unknown, valtbl: unknown, blocks: unknown, subst: unknown): unknown {
+  if ((!(pairp(args) && pairp(tail(args)) && pairp(origArgs) && pairp(tail(origArgs))))) {
+    return null;
+  } else if (((!(bConst === null)) && (tail(bConst) === 0n) && (aConst === null))) {
+    return xaAirH2lFxmodDef(head(origArgs), head(args), valtbl, blocks, subst);
+  } else if (((!(aConst === null)) && (tail(aConst) === 0n) && (bConst === null))) {
+    return xaAirH2lFxmodDef(head(tail(origArgs)), head(tail(args)), valtbl, blocks, subst);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Lower `(fx= (fxmod x C) 0)` to a multiply divisibility test on the dividend (the `h.fx.mod`, which dominates the
+ * compare, already checked x's fixnum tag; its value goes dead when the compare was its only use). With |C| = d =
+ * 2^s * q, q odd: x' = x + K*d (K*d = ceil(2^60/d)*d) is a non-negative u64 below 2^62 and d | x iff d | x', and
+ * d | x' iff rotr64(x' * q^-1 mod 2^64, s) <=u floor((2^64 - 1) / d).
+ */
+export function xaAirH2lEmitFxDivisible(x: unknown, d: unknown, dst: unknown, st: unknown): unknown {
+  const sq = xaAirH2lOddSplit(d, 0n);
+  const s = head(sq);
+  const kd = (al_div((1152921504606846975n + d), d) * d);
+  const xb = xaAirH2lEmitFresh("i64", "l.val.bits", [x], st);
+  const xu = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(xb)], [sym("imm-i"), 3n]], tail(xb));
+  const xp = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(xu)], [sym("imm-i"), kd]], tail(xu));
+  const pr = xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(xp)], [sym("imm-i"), xaAirH2lU64Inv(tail(sq))]], tail(xp));
+  const rr = (
+    (s === 0n)
+      ? pr
+      : (() => {
+        const lo = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(pr)], [sym("imm-i"), s]], tail(pr));
+        const hi = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(pr)], [sym("imm-i"), al_wrap((64n - s))]], tail(lo));
+        return xaAirH2lEmitFresh("i64", "l.or", [[sym("var"), head(lo)], [sym("var"), head(hi)]], tail(hi));
+      })()
+  );
+  return xaAirH2lEmitDst(dst, "b1", "l.ule", [[sym("var"), head(rr)], [sym("imm-i"), al_div(18446744073709551615n, d)]], null, tail(rr));
+}
+
 /**
  * Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
  * integer operations.
@@ -18145,7 +18256,14 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
       const bConst = (al_truthy(hasA1) ? xaAirH2lConstFixnum(nth(1n, args), valtbl, blocks) : null);
       const kfix0 = ((!(aConst === null)) ? true : xaAirH2lArgFixP(0n, ak0, origArgs, args, kmap, valtbl, blocks));
       const kfix1 = ((!(bConst === null)) ? true : xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks));
-      if ((!(gai === null))) {
+      const dvp = (
+        (al_equal(op, "h.fx.eq") && (!(dst === null)))
+          ? xaAirH2lFxEq0Mod(origArgs, args, aConst, bConst, valtbl, blocks, xaAirH2lStSubst(st0))
+          : null
+      );
+      if ((!(dvp === null))) {
+        return xaAirH2lEmitFxDivisible(head(dvp), tail(dvp), dst, st0);
+      } else if ((!(gai === null))) {
         return xaAirH2lEmitGenArith(gai, nth(0n, args), nth(1n, args), dst, kfix0, kfix1, aConst, bConst, st0);
       } else if ((!(gci === null))) {
         return xaAirH2lEmitGenCmp(gci, nth(0n, args), nth(1n, args), dst, kfix0, kfix1, aConst, bConst, st0);

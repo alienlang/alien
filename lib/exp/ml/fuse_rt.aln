@@ -577,7 +577,8 @@
                            (final-kids (reverse (cdr opair))))
                       (cons 'ok (make-compiledgraph plan final-sk final-kids))))))))))))
 
-  ;; Returns daemon PLAN_INFO payload ("ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph, or nil when no daemon plan is attached.
+  ;; Returns (ok . PLAN_INFO payload "ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph's daemon plan,
+  ;; or (ok . "") when no daemon plan is attached (the BATCH_RUN fallback).
   (def ml-plan-info ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any) (!io !net !try)
     (let ((pid (map-get-or (compiledgraph-step-kids cg) "__plan:id" 0)))
       (if (fx> pid 0) (rt/rt-plan-info sess pid) (cons 'ok ""))))
@@ -1279,6 +1280,40 @@
                     (let ((right-p (car attrs)))
                       (cons 'ok (emit-op st (cat "BUCKETIZE " (car in-refs) " " (car (cdr in-refs)) " "
                                                  (if right-p "1" "0"))))))
+                   ;; CR1-W2 begin
+                   ((eq op 'dot-interact-fwd)
+                    (let* ((dense (car ins))
+                           (sparse (car (cdr ins)))
+                           (dsh (gr/mlnode-shape dense))
+                           (ssh (gr/mlnode-shape sparse))
+                           (b (car dsh))
+                           (t-cnt (list-nth-i64 ssh 1))
+                           (d (list-nth-i64 dsh 1)))
+                      (cons 'ok (emit-op st (cat "INTERACT_DOT_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                                 (str b) " " (str t-cnt) " " (str d))))))
+                   ((eq op 'dot-interact-bwd)
+                    (let* ((dense (car (cdr ins)))
+                           (sparse (car (cdr (cdr ins))))
+                           (dsh (gr/mlnode-shape dense))
+                           (ssh (gr/mlnode-shape sparse))
+                           (b (car dsh))
+                           (t-cnt (list-nth-i64 ssh 1))
+                           (d (list-nth-i64 dsh 1)))
+                      (cons 'ok (emit-op st (cat "INTERACT_DOT_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                                 (car (cdr (cdr in-refs))) " "
+                                                 (str b) " " (str t-cnt) " " (str d))))))
+                   ((eq op 'tbe-fwd)
+                    (let* ((b (car attrs))
+                           (t-cnt (car (cdr attrs)))
+                           (d (car (cdr (cdr attrs))))
+                           (mode-code (car (cdr (cdr (cdr attrs)))))
+                           (psw-ref (if (pairp (cdr (cdr (cdr (cdr in-refs)))))
+                                      (car (cdr (cdr (cdr (cdr in-refs)))))
+                                      "none")))
+                      (cons 'ok (emit-op st (cat "TBE_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                                 (car (cdr (cdr in-refs))) " " (car (cdr (cdr (cdr in-refs)))) " "
+                                                 psw-ref " " (str b) " " (str t-cnt) " " (str d) " " (str mode-code))))))
+                   ;; CR1-W2 end
                    ((eq op 'concat)
                     (let* ((axis (car attrs))
                            (first-sh (gr/mlnode-shape (car ins)))

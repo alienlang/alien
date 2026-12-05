@@ -16860,7 +16860,7 @@
 
 ;; List all `al_*` and `sexp` C++20 runtime helper functions emitted selectively on demand.
 (def xar-cpp-helper-names () -> xar-StrList
-  (list "sexp" "al_sym" "al_list" "al_is_null" "al_truthy" "al_and" "al_or" "al_if" "al_first_val" "al_unbox"
+  (list "sexp" "al_sym" "al_list" "al_is_null" "al_list_empty" "al_truthy" "al_and" "al_or" "al_if" "al_first_val" "al_unbox"
         "al_div" "al_mod" "al_shl" "al_shr"
         "al_fx_add" "al_fx_sub" "al_fx_mul" "al_fx_div" "al_fx_neg" "al_neg"
         "al_eq" "al_equal" "al_cons" "al_head" "al_tail" "al_list_head_or"
@@ -17646,6 +17646,60 @@
      (xar-cpp-all-static-bool-p (cdr xs) env stbl))
     (t nil)))
 
+;; Return true iff an Alien type expression resolves through aliases and optional `?` to a `list` type.
+(def xar-cpp-alien-ty-is-list-p (ty env stbl)
+  (let ((t1 (xar-canon-or-nil-ty (xar-expand-ty-alias ty env stbl 8))))
+    (cond
+      ((symbolp t1)
+       (bind (_b nm) (xar-strip-bang (string-downcase (str t1)))
+         (equal nm "list")))
+      ((and (pairp t1) (symbolp (car t1)))
+       (bind (_b hn) (xar-strip-bang (string-downcase (str (car t1))))
+         (cond
+           ((equal hn "list") t)
+           ((and (equal hn "?") (pairp (cdr t1)))
+            (xar-cpp-alien-ty-is-list-p (cadr t1) env stbl))
+           (t nil))))
+      (t nil))))
+
+;; Return true iff an Alien expression statically yields a `list`-typed value (distinct from `vec`/`pvec`).
+(def xar-cpp-expr-is-list-p (expr env stbl)
+  (cond
+    ((null stbl) nil)
+    ((null expr) nil)
+    ((symbolp expr)
+     (let ((nm (xar-cpp-env-lookup (str expr) env stbl)))
+       (not (null (get stbl (cat "__cpp_is_list_" nm))))))
+    ((and (pairp expr) (symbolp (car expr)))
+     (let* ((hn (str (car expr)))
+            (args (cdr expr))
+            (n (xar-proper-list-len args))
+            (local (not (null (get (xar-env-rmap env) hn)))))
+       (cond
+         ((and (not local) (equal hn "list")) t)
+         ((and (not local) (or (equal hn "map-keys") (equal hn "map-vals")) (fx= n 1)) t)
+         ((and (not local) (or (equal hn "cdr") (equal hn "cddr") (equal hn "cdar") (equal hn "reverse")) (fx= n 1))
+          (xar-cpp-expr-is-list-p (car args) env stbl))
+         ((and (not local) (equal hn "cons") (fx= n 2))
+          (xar-cpp-expr-is-list-p (cadr args) env stbl))
+         ((and (not local) (equal hn "append") (fx>= n 2))
+          (xar-cpp-expr-is-list-p (car args) env stbl))
+         ((and (not local) (equal hn "if") (fx>= n 2))
+          (let ((th (cadr args))
+                (el (if (fx>= n 3) (car (cddr args)) nil)))
+            (or (and (xar-cpp-expr-is-list-p th env stbl)
+                     (or (null el) (xar-cpp-expr-is-list-p el env stbl)))
+                (and (null th) (xar-cpp-expr-is-list-p el env stbl)))))
+         (t
+          (let ((lfns (get stbl "__cpp_fn_list")))
+            (if (null lfns)
+              nil
+              (let* ((cm (xar-env-curmod env))
+                     (low (string-downcase hn)))
+                (or (and (not (null cm)) (has lfns (cat cm "/" low)))
+                    (has lfns low)))))))))
+    (t nil)))
+
 ;; Render each operand of a boolean `and`/`or` condition into C++20 boolean expressions.
 (def xar-cpp-render-cond-list (xs env stbl acc)
   (if (null xs)
@@ -17672,11 +17726,14 @@
          (if (equal hn "and") "&&" "||") "  " 92))
       (t
        (let ((s (xar-cpp-render-expr expr env stbl)))
-         (if (or (xar-cpp-static-bool-p expr env stbl)
-                 (and (symbolp expr) (not (null stbl))
-                      (equal (get stbl (cat "__cpp_ltype_" s)) "bool")))
-           s
-           (cat "al_truthy(" s ")")))))))
+         (cond
+           ((or (xar-cpp-static-bool-p expr env stbl)
+                (and (symbolp expr) (not (null stbl))
+                     (equal (get stbl (cat "__cpp_ltype_" s)) "bool")))
+            s)
+           ((xar-cpp-expr-is-list-p expr env stbl)
+            (cat "(!al_list_empty(" s "))"))
+           (t (cat "al_truthy(" s ")"))))))))
 
 ;; Render value-producing `and`/`or` in C++20, using native `&&`/`||` when statically boolean and lazy `al_and`/`al_or` otherwise.
 (def xar-cpp-render-andor (hn args env stbl)
@@ -18166,7 +18223,8 @@
                           (xar-cpp-render-ret-type-tp ret-ty-expr kw env2 stbl nil)
                           "AlVal"))
                (ret-mode (if (or (equal ret-ann "AlVal") (fx= (len ret-ann) 0)) "ret" "ret-typed"))
-               (stbl-fn (xar-cpp-record-param-types pnames ptypes (xar-cpp-stbl-in-fn stbl)))
+               (stbl-fn0 (xar-cpp-record-param-types pnames ptypes (xar-cpp-stbl-in-fn stbl)))
+               (stbl-fn (xar-cpp-record-param-lists pnames params nil env2 stbl-fn0))
                (stbl-m (put stbl-fn "__cpp_muts" (if (fx= (len (map-keys lam-muts)) 0) nil lam-muts)))
                (stbl-body
                  (if (and (equal ret-mode "ret-typed") (not multi-ret))
@@ -18274,13 +18332,30 @@
             (null (get (xar-env-rmap env) (str expr)))
             (xar-adt-zero-field-in-p expr env stbl))
        (xar-cpp-render-adt-lit-ty (str expr) nil env stbl rty-res))
-      ((and (symbolp expr) (not is-opt) (stringp rty-res) (not (equal rty-res "AlVal")) (not (null stbl)))
+      ((and (symbolp expr) (stringp rty-res) (fx> (len rty-res) 0) (not (null stbl)))
        (let* ((v (xar-cpp-render-expr expr env stbl))
-              (lt0 (get stbl (cat "__cpp_ltype_" v)))
-              (lt (xar-cpp-resolve-alias lt0 env stbl)))
-         (if (and (stringp lt) (string-eq-at lt 0 "std::optional<"))
-           (cat "(*" v ")")
-           v)))
+              (lt0 (xar-cpp-binding-ty v stbl))
+              (lt (xar-cpp-resolve-alias lt0 env stbl))
+              (rty-c (xar-strip-blk-cmts rty-res))
+              (lt-c (if (stringp lt) (xar-strip-blk-cmts lt) nil)))
+         (cond
+           ((and (not is-opt) (not (equal rty-c "AlVal")) (stringp lt-c) (string-eq-at lt-c 0 "std::optional<"))
+            (if (or (equal lt-c "std::optional<>")
+                    (equal lt-c (cat "std::optional<" rty-c ">")))
+              (cat "(*" v ")")
+              (cat "al_narrow<" rty ">(" v ")")))
+           ((and is-vec (stringp lt-c) (string-eq-at lt-c 0 "std::vector<") (not (equal lt-c rty-c)))
+            (cat "al_narrow<" rty ">(" v ")"))
+           ((and is-opt (stringp lt-c)
+                 (or (and (string-eq-at lt-c 0 "std::optional<")
+                          (not (equal lt-c "std::optional<>"))
+                          (not (equal lt-c rty-c)))
+                     (equal lt-c "AlVal")
+                     (equal lt-c "auto")))
+            (cat "al_narrow<" rty ">(" v ")"))
+           ((and (equal lt-c "auto") (not (equal rty-c "auto")) (not (equal rty-c "void")) (not (equal rty-c "AlVal")))
+            (cat "al_narrow<" rty ">(" v ")"))
+           (t v))))
       (t (xar-cpp-render-expr expr env stbl)))))
 
 ;; Render a C++20 expression in tail return position, propagating the enclosing function's concrete return type.
@@ -18321,7 +18396,8 @@
        (equal s (xar-cpp-env-lookup (str expr) env stbl))
        (let ((lt (xar-cpp-binding-ty s stbl)))
          (and (stringp lt) (not (equal lt rty))
-              (or (string-eq-at lt 0 "AlVal")
+              (or (equal lt "auto")
+                  (string-eq-at lt 0 "AlVal")
                   (string-eq-at lt 0 "std::optional<")
                   (xar-cpp-dyn-alias-p lt stbl))))))
 
@@ -18408,7 +18484,9 @@
       ((and (equal hn "not") (fx= n 1))
        (xar-cpp-render-cond expr env stbl))
       ((and (equal hn "null") (fx= n 1))
-       (cat "al_is_null(" (xar-cpp-render-expr (car args) env stbl) ")"))
+       (let ((arg (car args)))
+         (cat (if (xar-cpp-expr-is-list-p arg env stbl) "al_list_empty(" "al_is_null(")
+              (xar-cpp-render-expr arg env stbl) ")")))
       ((and (equal hn "if") (fx>= n 2))
        (let* ((a-th (cadr args))
               (a-el (if (fx>= n 3) (car (cddr args)) nil))
@@ -18886,49 +18964,52 @@
 
 ;; Compile a single Alien `match` pattern into a C++20 boolean predicate expression over `scrut`, using `al_eq` for literal arms.
 (def xar-cpp-pat-cond (pat scrut env stbl)
-  (cond
-    ((null pat) (cat "al_is_null(" scrut ")"))
-    ((eq pat t) (cat "al_eq(" scrut ", true)"))
-    ((numberp pat) (cat "al_eq(" scrut ", " (xar-cpp-int-lit pat) ")"))
-    ((f64p pat)
-     (if (xar-finite-f64-p pat)
-       (cat "al_eq(" scrut ", " (xar-cpp-f64-lit pat) ")")
-       (cat "al_equal(" scrut ", " (xar-cpp-f64-lit pat) ")")))
-    ((stringp pat) (cat "al_equal(" scrut ", " (xar-cpp-escape-str pat) ")"))
-    ((symbolp pat)
-     (let ((nm (str pat)))
-       (cond
-         ((equal nm "nil") (cat "al_is_null(" scrut ")"))
-         ((equal nm "t") (cat "al_eq(" scrut ", true)"))
-         ((xar-cpp-keyword-sym-p nm)
-          (cat "al_eq(" scrut ", al_sym(" (xar-cpp-escape-str nm) "))"))
-         ((xar-adt-zero-field-in-p pat env stbl)
-          (xar-cpp-pat-struct nm nil nil scrut env stbl))
-         (t "true"))))
-    ((not (pairp pat)) "true")
-    ((and (symbolp (car pat)) (eq (car pat) 'quote))
-     (xar-cpp-pat-quote-eq (cadr pat) scrut))
-    ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
-     (cat "al_equal(" scrut ", " (xar-cpp-render-quote pat) ")"))
-    ((symbolp (car pat))
-     (let ((hn (str (car pat)))
-           (args (cdr pat)))
-       (cond
-         ((equal hn "or") (xar-cpp-pat-or args scrut env stbl nil))
-         ((equal hn "cons")
-          (if (fx= (xar-proper-list-len args) 2)
-            (cat "(al_is_pair(" scrut ") && "
-              (xar-cpp-pat-cond (car args) (cat "al_head(" scrut ")") env stbl)
-              " && "
-              (xar-cpp-pat-cond (cadr args) (cat "al_tail(" scrut ")") env stbl)
-              ")")
-            "false"))
-         ((equal hn "list") (xar-cpp-pat-list args scrut env stbl))
-         ((equal hn "vec") (xar-cpp-pat-vec args 0 (xar-proper-list-len args) scrut env stbl nil))
-         ((xar-stbl-has-in-p hn env stbl)
-          (xar-cpp-pat-struct hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl))
-         (t "false"))))
-    (t "false")))
+  (let ((null-fn (if (and (not (null stbl)) (get stbl (cat "__cpp_is_list_" scrut))) "al_list_empty(" "al_is_null(")))
+    (cond
+      ((null pat) (cat null-fn scrut ")"))
+      ((eq pat t) (cat "al_eq(" scrut ", true)"))
+      ((numberp pat) (cat "al_eq(" scrut ", " (xar-cpp-int-lit pat) ")"))
+      ((f64p pat)
+       (if (xar-finite-f64-p pat)
+         (cat "al_eq(" scrut ", " (xar-cpp-f64-lit pat) ")")
+         (cat "al_equal(" scrut ", " (xar-cpp-f64-lit pat) ")")))
+      ((stringp pat) (cat "al_equal(" scrut ", " (xar-cpp-escape-str pat) ")"))
+      ((symbolp pat)
+       (let ((nm (str pat)))
+         (cond
+           ((equal nm "nil") (cat null-fn scrut ")"))
+           ((equal nm "t") (cat "al_eq(" scrut ", true)"))
+           ((xar-cpp-keyword-sym-p nm)
+            (cat "al_eq(" scrut ", al_sym(" (xar-cpp-escape-str nm) "))"))
+           ((xar-adt-zero-field-in-p pat env stbl)
+            (xar-cpp-pat-struct nm nil nil scrut env stbl))
+           (t "true"))))
+      ((not (pairp pat)) "true")
+      ((and (symbolp (car pat)) (eq (car pat) 'quote))
+       (if (null (cadr pat))
+         (cat null-fn scrut ")")
+         (xar-cpp-pat-quote-eq (cadr pat) scrut)))
+      ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
+       (cat "al_equal(" scrut ", " (xar-cpp-render-quote pat) ")"))
+      ((symbolp (car pat))
+       (let ((hn (str (car pat)))
+             (args (cdr pat)))
+         (cond
+           ((equal hn "or") (xar-cpp-pat-or args scrut env stbl nil))
+           ((equal hn "cons")
+            (if (fx= (xar-proper-list-len args) 2)
+              (cat "(al_is_pair(" scrut ") && "
+                (xar-cpp-pat-cond (car args) (cat "al_head(" scrut ")") env stbl)
+                " && "
+                (xar-cpp-pat-cond (cadr args) (cat "al_tail(" scrut ")") env stbl)
+                ")")
+              "false"))
+           ((equal hn "list") (xar-cpp-pat-list args scrut env stbl))
+           ((equal hn "vec") (xar-cpp-pat-vec args 0 (xar-proper-list-len args) scrut env stbl nil))
+           ((xar-stbl-has-in-p hn env stbl)
+            (xar-cpp-pat-struct hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl))
+           (t "false"))))
+      (t "false"))))
 
 ;; Collect pattern variable bindings from a `(list ...)` pattern by walking nested `al_head`/`al_tail` accessors.
 (def xar-cpp-pat-collect-list-binds (pats access env stbl acc)
@@ -19335,16 +19416,22 @@
                (is-u (and has-ty (xar-ty-is-unique-p ty)))
                (is-unused (xar-cpp-under-prefixed-p sym))
                (is-bx (and (null ty-s) (xar-cpp-expr-is-boxed-p rhs outer-env stbl)))
-               (is-opt (and (null ty-s) (not is-bx) (xar-cpp-expr-is-opt-call-p rhs outer-env stbl))))
+               (is-opt (and (null ty-s) (not is-bx) (xar-cpp-expr-is-opt-call-p rhs outer-env stbl)))
+               (is-lst (if has-ty
+                         (xar-cpp-alien-ty-is-list-p ty outer-env stbl)
+                         (xar-cpp-expr-is-list-p rhs outer-env stbl))))
           (bind (nm env2) (xar-cpp-env-alloc-wild sym env)
-            (let ((stbl2 (cond
-                           ((and (not (equal nm "_")) (stringp ty-s) (not (null stbl)))
-                            (put stbl (cat "__cpp_ltype_" nm) ty-s))
-                           ((and (not (equal nm "_")) is-bx (not (null stbl)))
-                            (put stbl (cat "__cpp_ltype_" nm) "AlBox<>"))
-                           ((and (not (equal nm "_")) is-opt (not (null stbl)))
-                            (put stbl (cat "__cpp_ltype_" nm) "std::optional<>"))
-                           (t stbl))))
+            (let* ((stbl1 (cond
+                            ((and (not (equal nm "_")) (stringp ty-s) (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) ty-s))
+                            ((and (not (equal nm "_")) is-bx (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "AlBox<>"))
+                            ((and (not (equal nm "_")) is-opt (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "std::optional<>"))
+                            (t stbl)))
+                   (stbl2 (if (and (not (equal nm "_")) is-lst (not (null stbl1)))
+                            (put stbl1 (cat "__cpp_is_list_" nm) t)
+                            stbl1)))
               (xar-cpp-let-prep-loop (cdr bnds) _body outer-env env2 stbl2
                 (cons (vec nm rstr ty-s is-mut is-u is-unused) acc)))))))))
 
@@ -19372,17 +19459,23 @@
                (is-u (and has-ty (xar-ty-is-unique-p ty)))
                (is-unused (xar-cpp-under-prefixed-p sym))
                (is-bx (and (null ty-s) (xar-cpp-expr-is-boxed-p rhs env stbl)))
-               (is-opt (and (null ty-s) (not is-bx) (xar-cpp-expr-is-opt-call-p rhs env stbl))))
+               (is-opt (and (null ty-s) (not is-bx) (xar-cpp-expr-is-opt-call-p rhs env stbl)))
+               (is-lst (if has-ty
+                         (xar-cpp-alien-ty-is-list-p ty env stbl)
+                         (xar-cpp-expr-is-list-p rhs env stbl))))
           (bind (nm env2) (xar-cpp-env-alloc-wild sym env)
-            (let ((stbl2 (cond
-                           ((and (not (equal nm "_")) (stringp ty-s) (not (null stbl)))
-                            (put stbl (cat "__cpp_ltype_" nm) ty-s))
-                           ((and (not (equal nm "_")) is-bx (not (null stbl)))
-                            (put stbl (cat "__cpp_ltype_" nm) "AlBox<>"))
-                           ((and (not (equal nm "_")) is-opt (not (null stbl)))
-                            (put stbl (cat "__cpp_ltype_" nm) "std::optional<>"))
-                           (t stbl)))
-                  (line (xar-cpp-emit-let-line nm rstr ty-s is-mut is-u is-unused (xar-cpp-indent lvl))))
+            (let* ((stbl1 (cond
+                            ((and (not (equal nm "_")) (stringp ty-s) (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) ty-s))
+                            ((and (not (equal nm "_")) is-bx (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "AlBox<>"))
+                            ((and (not (equal nm "_")) is-opt (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "std::optional<>"))
+                            (t stbl)))
+                   (stbl2 (if (and (not (equal nm "_")) is-lst (not (null stbl1)))
+                            (put stbl1 (cat "__cpp_is_list_" nm) t)
+                            stbl1))
+                   (line (xar-cpp-emit-let-line nm rstr ty-s is-mut is-u is-unused (xar-cpp-indent lvl))))
               (xar-cpp-letstar-emit-loop (cdr bnds) _body lvl env2 stbl2 (cons line acc)))))))))
 
 ;; Allocate unique C++20 target variable names for `mv-let`/`bind` structured bindings, tracking mutability and discarded `_` slots.
@@ -19576,7 +19669,10 @@
             (no-body
              (bind (cv env2) (xar-cpp-env-alloc 'xar_cond env)
                (let* ((tstr (xar-indent-cont (xar-cpp-render-expr tst env stbl) pad))
-                      (hdr (cat pad (if is-first "if (" "} else if (") "const auto " cv " = " tstr "; al_truthy(" cv ")) {\n"))
+                      (tchk (if (xar-cpp-expr-is-list-p tst env stbl)
+                              (cat "!al_list_empty(" cv ")")
+                              (cat "al_truthy(" cv ")")))
+                      (hdr (cat pad (if is-first "if (" "} else if (") "const auto " cv " = " tstr "; " tchk ") {\n"))
                       (bstr (xar-cpp-emit-ret-str cv mode (fx+ lvl 1) multi-ret)))
                  (xar-cpp-render-cond-chain rem mode lvl env2 stbl nil multi-ret (cons bstr (cons hdr acc))))))
             (t
@@ -19778,7 +19874,10 @@
       (let* ((slt (if (and (symbolp scrut) (not (null stbl)))
                     (get stbl (cat "__cpp_ltype_" sstr))
                     nil))
-             (stbl2 (if (stringp slt) (put stbl (cat "__cpp_ltype_" mv) slt) stbl))
+             (stbl1 (if (stringp slt) (put stbl (cat "__cpp_ltype_" mv) slt) stbl))
+             (stbl2 (if (and (not (null stbl1)) (xar-cpp-expr-is-list-p scrut env stbl))
+                      (put stbl1 (cat "__cpp_is_list_" mv) t)
+                      stbl1))
              (mstr (xar-cpp-render-match-clauses mv clauses mode lvl env2 stbl2 is-adt multi-ret))
              (bind-s (if (not (xar-str-contains-p mstr mv))
                        (cat pad "(void)(" sstr ");\n")
@@ -20016,11 +20115,31 @@
     (let ((nm (car pnames))
           (ty (car ptypes)))
       (xar-cpp-record-param-types (cdr pnames) (cdr ptypes)
-        (if (and (stringp ty) (not (equal ty "auto")) (not (equal nm "_")))
-          (if (equal ty "AlVal")
+        (if (and (stringp ty) (not (equal nm "_")))
+          (if (or (equal ty "AlVal") (equal ty "auto"))
             (put stbl (cat "__cpp_vty_" nm) ty)
             (put (put stbl (cat "__cpp_ltype_" nm) ty) (cat "__cpp_vty_" nm) ty))
           stbl)))))
+
+;; Record which bound parameters have static Alien `list` types (including `&rest` tails) so `(null xs)` distinguishes empty lists from empty vectors.
+(def xar-cpp-record-param-lists (pnames raw-params is-macro env stbl)
+  (cond
+    ((or (null pnames) (null raw-params)) stbl)
+    ((and (pairp raw-params) (symbolp (car raw-params))
+          (equal (string-downcase (str (car raw-params))) "&rest"))
+     (let ((nm (car pnames)))
+       (if (equal nm "_") stbl (put stbl (cat "__cpp_is_list_" nm) t))))
+    ((pairp raw-params)
+     (bind (_sym has-ty ty _hp _pr) (xar-split-typed-param (car raw-params))
+       (let* ((nm (car pnames))
+              (st2 (if (and (not (equal nm "_")) has-ty (xar-cpp-alien-ty-is-list-p ty env stbl))
+                     (put stbl (cat "__cpp_is_list_" nm) t)
+                     stbl)))
+         (xar-cpp-record-param-lists (cdr pnames) (cdr raw-params) is-macro env st2))))
+    ((and (symbolp raw-params) is-macro)
+     (let ((nm (car pnames)))
+       (if (equal nm "_") stbl (put stbl (cat "__cpp_is_list_" nm) t))))
+    (t stbl)))
 
 ;; Format bound parameter names and C++20 types for forward prototypes, collecting a variadic `&rest`
 ;; tail into one `const std::vector<T>& nm` parameter (`T` is `AlVal` when the tail is untyped) and
@@ -20340,7 +20459,8 @@
                       (bind (muts0 used0) (xar-cpp-collect-muts-and-used body want-ps (map) (map))
                         (let* ((muts (if (fx= (len (map-keys muts0)) 0) nil muts0))
                                (stbl-in (put (put (xar-cpp-stbl-in-fn stbl-tp) "__cpp_muts" muts) "__cpp_cur_ret_ty" nil))
-                               (stbl-fn (xar-cpp-record-param-types pnames ptypes stbl-in))
+                               (stbl-fn0 (xar-cpp-record-param-types pnames ptypes stbl-in))
+                               (stbl-fn (xar-cpp-record-param-lists pnames params is-mac env1 stbl-fn0))
                                (inferred-mv (if has-ret 0 (xar-cpp-body-values-arity body)))
                                (multi-ret (or (and has-ret (xar-cpp-multi-ret-ty-p ret-ty-expr))
                                               (fx>= inferred-mv 2)))
@@ -21158,6 +21278,9 @@
            "  AlVal(T&& x) : kind(Kind::Other) {\n"
            "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n"
            "      kind = Kind::Sym; sv = x.name;\n"
+           "    } else if constexpr (requires { x.has_value(); *x; }) {\n"
+           "      if (x.has_value()) *this = AlVal(*x);\n"
+           "      else kind = Kind::Nil;\n"
            "    } else { (void)x; }\n"
            "  }\n"
            "  bool is_null() const { return kind == Kind::Nil; }\n"
@@ -21280,9 +21403,19 @@
            "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n"
            "  else if constexpr (std::is_same_v<D, bool>) return !x;\n"
            "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);\n"
            "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n"
            "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n"
            "  else { (void)x; return false; }\n"
+           "}\n")
+      "")
+    (if (has used "al_list_empty")
+      (cat "template <typename T> inline bool al_list_empty(const T& x) {\n"
+           "  using D = std::decay_t<T>;\n"
+           "  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);\n"
+           "  else if constexpr (!std::is_same_v<D, std::string> &&\n"
+           "                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();\n"
+           "  else return al_is_null(x);\n"
            "}\n")
       "")
     (if (has used "al_truthy")
@@ -21290,9 +21423,24 @@
       "")
     (if (has used "al_narrow")
       (cat "template <typename R, typename T> inline R al_narrow(T&& x) {\n"
-           "  if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n"
-           "  else if constexpr (requires { *x; }) return al_narrow<R>(*x);\n"
-           "  else return R{};\n"
+           "  using D = std::decay_t<T>;\n"
+           "  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);\n"
+           "  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }\n"
+           "  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {\n"
+           "    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n"
+           "    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};\n"
+           "    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n"
+           "  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};\n"
+           "  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};\n"
+           "  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&\n"
+           "                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&\n"
+           "                     requires { x.begin(); x.end(); x.size(); }) {\n"
+           "    R out;\n"
+           "    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());\n"
+           "    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));\n"
+           "    return out;\n"
+           "  } else { (void)x; return R{}; }\n"
            "}\n")
       "")
     (if (has used "al_and")
@@ -21485,6 +21633,8 @@
            "    using E = typename DT::value_type;\n"
            "    if constexpr (std::is_constructible_v<E, H>) {\n"
            "      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;\n"
+           "    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {\n"
+           "      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;\n"
            "    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n"
            "  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n"
            "}\n")
@@ -21494,7 +21644,7 @@
            "  using D = std::decay_t<C>;\n"
            "  if constexpr (requires { xs.first; xs.second; }) return xs.first;\n"
            "  else if constexpr (requires { xs.head; }) return xs.head;\n"
-           "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : xs.front();\n"
+           "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());\n"
            "  else { (void)xs; return AlVal{}; }\n"
            "}\n")
       "")
@@ -21524,6 +21674,7 @@
            "  using D = std::decay_t<T>;\n"
            "  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }\n"
            "  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);\n"
            "  else { (void)x; return false; }\n"
            "}\n")
       "")
@@ -21531,6 +21682,7 @@
       (cat "template <typename T> inline bool al_is_vec(const T& x) {\n"
            "  using D = std::decay_t<T>;\n"
            "  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);\n"
            "  else { (void)x; return false; }\n"
            "}\n")
       "")
@@ -21538,6 +21690,7 @@
       (cat "template <typename T> inline bool al_is_sym(const T& x) {\n"
            "  if constexpr (requires { x.is_sym(); }) return x.is_sym();\n"
            "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);\n"
            "  else { (void)x; return false; }\n"
            "}\n")
       "")
@@ -21546,6 +21699,7 @@
            "  using D = std::decay_t<T>;\n"
            "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }\n"
            "  else if constexpr (requires { x.is_str(); }) return x.is_str();\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);\n"
            "  else { (void)x; return false; }\n"
            "}\n")
       "")
@@ -21554,6 +21708,7 @@
            "  using D = std::decay_t<T>;\n"
            "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }\n"
            "  else if constexpr (requires { x.is_int(); }) return x.is_int();\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);\n"
            "  else { (void)x; return false; }\n"
            "}\n")
       "")
@@ -21562,12 +21717,14 @@
            "  using D = std::decay_t<T>;\n"
            "  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }\n"
            "  else if constexpr (requires { x.is_f64(); }) return x.is_f64();\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);\n"
            "  else { (void)x; return false; }\n"
            "}\n")
       "")
     (if (has used "al_is_map")
       (cat "template <typename T> inline bool al_is_map(const T& x) {\n"
            "  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);\n"
            "  else { (void)x; return false; }\n"
            "}\n")
       "")
@@ -21589,6 +21746,7 @@
            "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n"
            "  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n"
            "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;\n"
            "  else { (void)x; return 0; }\n"
            "}\n")
       "")
@@ -21597,6 +21755,7 @@
            "  using D = std::decay_t<T>;\n"
            "  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);\n"
            "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;\n"
            "  else { (void)x; return 0.0; }\n"
            "}\n")
       "")
@@ -21612,6 +21771,7 @@
            "  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n"
            "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n"
            "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n"
+           "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string(\"nil\");\n"
            "  else { (void)x; return {}; }\n"
            "}\n")
       "")
@@ -21767,6 +21927,7 @@
            "  using D = std::decay_t<C>;\n"
            "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n"
            "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n"
+           "  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};\n"
            "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n"
            "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n"
            "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n"
@@ -22141,7 +22302,7 @@
          (u0 (xar-cpp-scan-altypes-loop body 0 n tset u0b))
          (u1 (if (has u0 "al_is") (put u0 "al_get_if" t) u0))
          (u2 (if (or (has u1 "al_and") (has u1 "al_or")) (put u1 "al_truthy" t) u1))
-         (u3 (if (or (has u2 "al_truthy") (has u2 "al_is_list")) (put u2 "al_is_null" t) u2))
+         (u3 (if (or (has u2 "al_truthy") (has u2 "al_is_list") (has u2 "al_list_empty")) (put u2 "al_is_null" t) u2))
          (u3b (if (has u3 "al_is_list") (put u3 "al_is_pair" t) u3))
          (u3c (if (has u3b "al_is_pid") (put u3b "al_is_int" t) u3b))
          (u4 (if (or (has u3c "al_error") (has u3c "al_cat") (has u3c "al_string_join") (has u3c "al_bytes_concat"))
@@ -22417,6 +22578,10 @@
                                           (xar-str-eq2 (string-downcase (str raw-ret)) "bool" "boolean")))
                             (is-opt (and has-ret (pairp raw-ret) (symbolp (car raw-ret))
                                          (equal (string-downcase (str (car raw-ret))) "?")))
+                            (menv (if (null mod-pfx)
+                                    (xar-cpp-env-empty s1)
+                                    (xar-env-with-mod (xar-cpp-env-empty s1) mod-pfx (map) (map))))
+                            (is-lst (and has-ret (xar-cpp-alien-ty-is-list-p raw-ret menv s1)))
                             (s2 (if is-bool
                                   (let ((bm0 (get s1 "__cpp_fn_bool")))
                                     (put s1 "__cpp_fn_bool" (put (if (null bm0) (map) bm0) fkey t)))
@@ -22424,8 +22589,12 @@
                             (s3 (if is-opt
                                   (let ((om0 (get s2 "__cpp_fn_opt")))
                                     (put s2 "__cpp_fn_opt" (put (if (null om0) (map) om0) fkey t)))
-                                  s2)))
-                       (xar-cpp-prescan-extras-loop rem mod-pfx kw s3 cases scope-tys defined-tys)))))))
+                                  s2))
+                            (s4 (if is-lst
+                                  (let ((lm0 (get s3 "__cpp_fn_list")))
+                                    (put s3 "__cpp_fn_list" (put (if (null lm0) (map) lm0) fkey t)))
+                                  s3)))
+                       (xar-cpp-prescan-extras-loop rem mod-pfx kw s4 cases scope-tys defined-tys)))))))
             (t (xar-cpp-prescan-extras-loop rem mod-pfx kw stbl cases scope-tys defined-tys))))))))
 
 ;; Entrypoint for C++20 extra prescan collecting scope types, aliases, accessors, predicates, and function signatures.

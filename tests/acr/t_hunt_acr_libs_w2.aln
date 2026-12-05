@@ -1,0 +1,489 @@
+;;; tests/acr/t_hunt_acr_libs_w2.aln -- Wave-12 bug-hunt regressions for the Wave 1+2 ACR libraries:
+;;;   1. lib/acr_h2.aln HPACK bomb: indexed references to one large dynamic entry must not expand a
+;;;      small header block into a quadratic, unbounded decoded header list (GOAWAY COMPRESSION_ERROR).
+;;;   2. lib/acr_cluster.aln TLS listener: one idle TCP peer must not block other tunnels, and a burst of
+;;;      failed (non-TLS) handshakes must not permanently stop the listener.
+;;;   3. lib/acr_otp.aln pub-sub: a subscriber whose mailbox is full (ALIEN_ACR_MAX_MBOX) must not crash
+;;;      the broker shared by every other subscriber, and an overloaded subscriber that later drains its
+;;;      mailbox keeps receiving without resubscribing (re-executed child under ALIEN_ACR_MAX_MBOX=4).
+;;;   Review follow-ups: exact-limit / one-over header lists, budgeted raw and Huffman literals (a 250 KB
+;;;   Huffman literal is rejected before decoding), oversized responses to the client, the TLS handshake
+;;;   admission cap, and listener stop closing in-flight handshakes and live tunnels.
+
+(import acr_net :as net)
+(import acr_h2 :as h2)
+(import acr_tls :as tls)
+(import acr_cluster :as cluster)
+(import acr_otp :as otp)
+
+;; Name the failing invariant instead of reporting an anonymous failure.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_hunt_acr_libs_w2 FAIL: " label))))
+
+;; Unwrap an optional fixture value or fail with label.
+(def- (need v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "t_hunt_acr_libs_w2 FAIL (nil): " label)) val))
+
+;; Repeat s n times with a single final copy.
+(def- rep ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep s (fx- n 1) (cons s acc))))
+
+;; Block the calling actor for ms milliseconds without consuming mailbox messages.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Check a child-launch dependency without starting a process to probe it.
+(def- executable-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Resolve an explicit executable emulator override, otherwise search the host PATH.
+(def- find-qemu () -> (? str) (!io !fs-ro !exec)
+  (if (not (executable-p "/bin/sh"))
+    (progn (print "[SKIP] emulator discovery: /bin/sh not found") nil)
+    (let* ((script (cat "q=${QEMU_AARCH64-}; "
+                        "if ! { [ -f \"$q\" ] && [ -x \"$q\" ]; }; then q=$(command -v qemu-aarch64) || exit 1; fi; "
+                        "case $q in /*) printf '%s' \"$q\";; *) printf './%s' \"$q\";; esac"))
+           (r (sys-exec (list "/bin/sh" "-c" script) "")))
+      (if (fx= (car r) 0) (car (cdr r)) nil))))
+
+;; Re-execute the fixture as a child, including under qemu-user; nil means the emulator is missing.
+(def- exec-prefix ((exe str)) -> (list str) (!io !fs-ro !exec)
+  (let ((elf (read-file exe)))
+    (if (fx= (byte elf 18) 183)
+      (let ((q (find-qemu)))
+        (if (null q) nil (list q exe)))
+      (list exe))))
+
+;; ---------------------------------------------------------------------------
+;; 1. HTTP/2 HPACK bomb
+;; ---------------------------------------------------------------------------
+
+;; Header block: request pseudo-headers, one incrementally indexed cookie of vlen bytes (dynamic index
+;; 62), then nrefs one-byte indexed references (0xBE) to that entry.
+(def- bomb-block ((vlen i64) (nrefs i64)) -> str
+  (let ((hdrs (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                     (list (cons ":method" "GET") (cons ":path" "/") (cons ":scheme" "http") (cons ":authority" "x"))
+                     nil)))
+        (lit (cat (bytes-byte 96) (h2/acr-h2-hpack-int-encode vlen 0 7) (rep "a" vlen nil))))
+    (cat hdrs lit (rep (bytes-byte 190) nrefs nil))))
+
+;; Split a header block into HEADERS(END_STREAM) + CONTINUATION frames on stream 1.
+(def- hdr-frames ((b str) (off i64) (first bool) (acc (list str))) -> str
+  (let* ((n (len b))
+         (take (if (fx< (fx- n off) 16384) (fx- n off) 16384))
+         (last (fx>= (fx+ off take) n))
+         (f (h2/acr-h2-encode-frame (if first 1 9) (fxor (if first 1 0) (if last 4 0)) 1 (sub b off (fx+ off take)))))
+    (if last (bytes-concat (reverse (cons f acc))) (hdr-frames b (fx+ off take) nil (cons f acc)))))
+
+;; Read frames until GOAWAY (returning its code), a HEADERS on stream 1 (returning -2), or EOF (-1).
+(def- read-outcome ((fd i64) (buf str) (iters i64)) -> i64 !io
+  (if (fx<= iters 0)
+    -1
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest)
+       (cond
+         ((fx= (h2/h2frame-ftype f) 7)
+          (let ((p (h2/h2frame-payload f)))
+            (fxor (fxshl (byte p 4) 24) (fxor (fxshl (byte p 5) 16) (fxor (fxshl (byte p 6) 8) (byte p 7))))))
+         ((and (fx= (h2/h2frame-ftype f) 1) (fx= (h2/h2frame-stream-id f) 1)) -2)
+         (t (read-outcome fd rest (fx- iters 1)))))
+      ((h2/H2FrameNeedMore)
+       (let ((chunk (net/acr-tcp-read-opt fd 65536 10000)))
+         (if (or (null chunk) (fx= (len chunk) 0))
+           -1
+           (read-outcome fd (cat buf chunk) (fx- iters 1)))))
+      (_ -1))))
+
+;; Read frames until the first DATA payload on stream 1 (its body), or nil on GOAWAY, EOF, or junk.
+(def- read-body ((fd i64) (buf str) (iters i64)) -> (? str) !io
+  (if (fx<= iters 0)
+    nil
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest)
+       (cond
+         ((fx= (h2/h2frame-ftype f) 7) nil)
+         ((and (fx= (h2/h2frame-ftype f) 0) (fx= (h2/h2frame-stream-id f) 1)) (h2/h2frame-payload f))
+         (t (read-body fd rest (fx- iters 1)))))
+      ((h2/H2FrameNeedMore)
+       (let ((chunk (net/acr-tcp-read-opt fd 65536 10000)))
+         (if (or (null chunk) (fx= (len chunk) 0))
+           nil
+           (read-body fd (cat buf chunk) (fx- iters 1)))))
+      (_ nil))))
+
+;; Send one raw request header block and return the response body (nil when none arrives).
+(def- raw-request-body ((port i64) (block str)) -> (? str) !io
+  (let ((fd (need "raw h2 connect (body)" (net/acr-tcp-connect-opt "127.0.0.1" port 5000))))
+    (net/acr-tcp-write-opt fd (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) (hdr-frames block 0 t nil)) 10000)
+    (let ((r (read-body fd "" 64)))
+      (net/acr-tcp-close fd)
+      r)))
+
+;; HPACK string literal: raw bytes, or Huffman-coded when huff.
+(def- hstr ((s str) (huff bool)) -> str
+  (if huff
+    (let ((e (h2/acr-h2-huffman-encode s)))
+      (cat (h2/acr-h2-hpack-int-encode (len e) 128 7) e))
+    (cat (h2/acr-h2-hpack-int-encode (len s) 0 7) s)))
+
+;; Literal field with a new name: without indexing (0x00) or with incremental indexing (0x40).
+(def- lit-field ((name str) (val str) (huff bool) (index bool)) -> str
+  (cat (bytes-byte (if index 64 0)) (hstr name huff) (hstr val huff)))
+
+;; True when block decodes on a fresh 4 KiB HPACK context.
+(def- decodes-p ((block str)) -> bool
+  (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) block)
+    ((h2/HpackOk pairs _) t)
+    (_ nil)))
+
+;; Header lists exactly at the bound decode and one byte over fail, for raw, Huffman, indexed and
+;; multi-field blocks; oversized Huffman literals fail before (or while) decoding, never after.
+(def- test-hpack-boundaries () -> bool !io
+  (let* ((lim (h2/acr-h2-max-header-list))
+         (v-exact (fx- lim 33))
+         (first (lit-field "x" (rep "b" 100 nil) nil nil))
+         (v2 (fx- (fx- lim 133) 33)))
+    (check "raw literal exactly at the bound decodes" (decodes-p (lit-field "x" (rep "a" v-exact nil) nil nil)))
+    (check "raw literal one byte over is rejected" (not (decodes-p (lit-field "x" (rep "a" (fx+ v-exact 1) nil) nil nil))))
+    (check "indexed literal one byte over is rejected" (not (decodes-p (lit-field "x" (rep "a" (fx+ v-exact 1) nil) nil t))))
+    (check "indexed literal exactly at the bound decodes" (decodes-p (lit-field "x" (rep "a" v-exact nil) nil t)))
+    (check "second field exactly at the bound decodes" (decodes-p (cat first (lit-field "y" (rep "a" v2 nil) nil nil))))
+    (check "second field one byte over is rejected" (not (decodes-p (cat first (lit-field "y" (rep "a" (fx+ v2 1) nil) nil nil)))))
+    (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (lit-field "x" (rep "a" v-exact nil) t nil))
+      ((h2/HpackOk pairs _)
+       (check "Huffman literal exactly at the bound round-trips"
+         (and (fx= (len pairs) 1) (fx= (len (cdr (car pairs))) v-exact))))
+      (_ (check "Huffman literal exactly at the bound decodes" nil)))
+    (check "Huffman literal one byte over is rejected" (not (decodes-p (lit-field "x" (rep "a" (fx+ v-exact 1) nil) t nil))))
+    (let* ((big (lit-field "x" (rep "a" 400000 nil) t t))
+           (mid (lit-field "x" (rep "a" 70000 nil) t t))
+           (t0 (sys-time-ns))
+           (rb (decodes-p big))
+           (rm (decodes-p mid))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (check (cat "250 KB Huffman literal is not a header list (" (str (len big)) " B)") (and (fx> (len big) 240000) (not rb)))
+      (check "70 KB Huffman literal is cut off at the bound" (not rm))
+      (check (cat "oversized Huffman literals rejected promptly (" (str ms) " ms)") (fx< ms 2000)))))
+
+;; Send one raw request header block on a fresh connection and report its outcome and elapsed ms.
+(def- raw-request ((port i64) (block str)) -> (pair i64 i64) !io
+  (let* ((fd (need "raw h2 connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (t0 (sys-time-ns)))
+    (net/acr-tcp-write-opt fd (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) (hdr-frames block 0 t nil)) 10000)
+    (let ((r (read-outcome fd "" 64)))
+      (net/acr-tcp-close fd)
+      (cons r (fx/ (fx- (sys-time-ns) t0) 1000000)))))
+
+;; Echo the joined cookie so repeated-field merging and its separator stay observable.
+(def- h2-handler ((req h2/H2ReqMap)) -> h2/H2RespMap
+  (h2/acr-h2-response 200 (map) (get-or (h2/acr-h2-req-headers req) "cookie" "")))
+
+;; HPACK decoding is bounded by acr-h2-max-header-list, end to end and through the public decoder.
+(def- test-h2-hpack-bomb () -> bool (!io !actors !dyn)
+  (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (bomb-block 4000 4000))
+    ((h2/HpackErr _) t)
+    (_ (check "decoder rejects 4000 x 4 KiB indexed references" nil)))
+  (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (bomb-block 40 100))
+    ((h2/HpackOk pairs _) (check "moderate repeated header list still decodes" (fx= (len pairs) 105)))
+    (_ (check "moderate repeated header list decodes" nil)))
+  (check "bound is 64 KiB" (fx= (h2/acr-h2-max-header-list) 65536))
+  (let* ((srv (need "h2 server" (h2/acr-h2-serve 0 h2-handler)))
+         (port (h2/acr-h2-port srv))
+         (bomb (raw-request port (bomb-block 4000 4000)))
+         (ok (raw-request port (bomb-block 40 100))))
+    (check "HPACK bomb -> GOAWAY(COMPRESSION_ERROR=9)" (fx= (car bomb) 9))
+    (check (cat "HPACK bomb rejected promptly (" (str (cdr bomb)) " ms)") (fx< (cdr bomb) 5000))
+    (check "repeated cookies under the bound still answered" (fx= (car ok) -2))
+    (let ((cookie (rep "a" 40 nil)))
+      (check "101 repeated cookies are joined with \"; \""
+        (equal (raw-request-body port (bomb-block 40 100))
+               (cat (rep (cat cookie "; ") 100 nil) cookie))))
+    (let* ((pseudo (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                          (list (cons ":method" "GET") (cons ":path" "/") (cons ":scheme" "http") (cons ":authority" "x"))
+                          nil)))
+           (huge (raw-request port (cat pseudo (lit-field "cookie" (rep "a" 400000 nil) t t)))))
+      (check "250 KB Huffman cookie -> GOAWAY(COMPRESSION_ERROR=9)" (fx= (car huge) 9))
+      (check (cat "250 KB Huffman cookie rejected promptly (" (str (cdr huge)) " ms)") (fx< (cdr huge) 5000)))
+    (let ((cli (need "h2 client after bomb" (h2/acr-h2-connect "127.0.0.1" port))))
+      (match (h2/acr-h2-request cli "GET" "/" (map "cookie" "c=1") "")
+        ((h2/H2Ok status _ body _ _)
+         (check "server healthy after bomb" (and (fx= status 200) (equal body "c=1"))))
+        (_ (check "request after bomb" nil)))
+      (h2/acr-h2-close cli))
+    (check "h2 stop" (h2/acr-h2-stop srv))))
+
+;; Read until bytes after the client preface hold a frame of type ftype (or reads run out).
+(def- await-frame ((fd i64) (buf str) (ftype i64) (iters i64)) -> bool !io
+  (cond
+    ((fx<= iters 0) nil)
+    ((and (fx>= (len buf) 24) (frame-in-p (sub buf 24 (len buf)) ftype 32)) t)
+    (t
+     (let ((chunk (net/acr-tcp-read-opt fd 65536 5000)))
+       (if (or (null chunk) (fx= (len chunk) 0)) nil (await-frame fd (cat buf chunk) ftype (fx- iters 1)))))))
+
+;; True when the frame sequence buf contains a complete frame of type ftype.
+(def- frame-in-p ((buf str) (ftype i64) (iters i64)) -> bool
+  (if (fx<= iters 0)
+    nil
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest) (if (fx= (h2/h2frame-ftype f) ftype) t (frame-in-p rest ftype (fx- iters 1))))
+      (_ nil))))
+
+;; Raw h2c server answering the first request with an HPACK bomb response (:status 200, one 4 KiB
+;; dynamic entry, then 4000 indexed references), then waiting for the client to hang up.
+(def- bomb-server ((lfd i64)) -> bool !io
+  (let ((fd (net/acr-tcp-accept-opt lfd 10000)))
+    (if (null fd)
+      nil
+      (progn
+        (net/acr-tcp-write-opt fd (h2/acr-h2-frame-settings nil) 10000)
+        (check "raw response peer received the client request" (await-frame fd "" 1 32))
+        (net/acr-tcp-write-opt fd
+          (hdr-frames (cat (bytes-byte 136) (lit-field "x-big" (rep "a" 4000 nil) nil t) (rep (bytes-byte 190) 4000 nil))
+            0 t nil)
+          10000)
+        (net/acr-tcp-read-opt fd 65536 5000)
+        (net/acr-tcp-close fd)))))
+
+;; The client fails a request (instead of decoding megabytes) when the response header list is oversized.
+(def- test-h2-client-oversized-response () -> bool (!io !actors)
+  (let* ((lr (need "bomb server listen" (net/acr-tcp-listen-opt 0)))
+         (lfd (car lr))
+         (_srv (spawn (lambda () (bomb-server lfd)) nil))
+         (cli (need "client to bomb server" (h2/acr-h2-connect "127.0.0.1" (cdr lr))))
+         (t0 (sys-time-ns))
+         (r (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 10000))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (match r
+      ((h2/H2Err detail)
+       (check (cat "client rejects an oversized response header list promptly: " detail)
+         (and (fx>= (string-find detail "HPACK decoded header list" 0) 0) (fx< ms 5000))))
+      (_ (check "client rejects an oversized response header list" nil)))
+    (h2/acr-h2-close cli)
+    (net/acr-tcp-close lfd)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Cluster TLS listener head-of-line blocking and handshake-failure shutdown
+;; ---------------------------------------------------------------------------
+
+;; One pinned RPC with a 3 s budget, returning the reply or a failure tag.
+(def- tls-rpc ((port i64) (pin str)) -> str (!io !fs-ro)
+  (let ((c (cluster/cluster-tls-connect-pinned "127.0.0.1" port pin 3000)))
+    (if (null c)
+      "FAIL-CONNECT"
+      (let ((r (cluster/cluster-tls-send c "hi" 3000)))
+        (if (null r) "FAIL-SEND" (progn (cluster/cluster-tls-close (car r)) (cdr r)))))))
+
+;; Open n connections that send a non-TLS request line and close at once.
+(def- garbage-conns ((port i64) (n i64)) -> bool !io
+  (if (fx<= n 0)
+    t
+    (let* ((fd (need "non-TLS peer connected" (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+           (sent (net/acr-tcp-write-opt fd "GET / HTTP/1.1\r\n\r\n" 1000)))
+      (net/acr-tcp-close fd)
+      (and (equal sent 18) (garbage-conns port (fx- n 1))))))
+
+;; Open n silent TCP peers (newest first).
+(def- idle-conns ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (idle-conns port (fx- n 1) (cons (need "idle TCP peer" (net/acr-tcp-connect-opt "127.0.0.1" port 3000)) acc))))
+
+;; Close every listed socket.
+(def- close-all ((fds (list i64))) -> bool !io
+  (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; True when the peer closed fd (EOF or reset) within ms, as opposed to a read timeout.
+(def- closed-within-p ((fd i64) (ms i64)) -> bool !io
+  (let* ((t0 (sys-time-ns))
+         (r (net/acr-tcp-read-opt fd 16 ms))
+         (el (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (and (or (null r) (fx= (len r) 0)) (fx< el (fx- ms 200)))))
+
+;; A silent TCP peer and a burst of failed handshakes must leave the listener serving other tunnels;
+;; past the handshake cap new peers are closed at once; stop closes stalled handshakes and live tunnels.
+(def- test-cluster-tls-listener () -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (pin (need "cluster cert pin" (tls/acr-tls-cert-pubkey (car cp))))
+         (srv (cluster/cluster-tls-listen 0 (car cp) (cdr cp) (lambda ((req str)) -> str (cat "OK:" req))))
+         (port (cluster/cluster-tls-port srv)))
+    (check "baseline TLS RPC" (equal (tls-rpc port pin) "OK:hi"))
+    (let ((idle (need "idle TCP peer" (net/acr-tcp-connect-opt "127.0.0.1" port 3000))))
+      (sleep-ms 100)
+      (check "RPC served while another peer stalls its handshake" (equal (tls-rpc port pin) "OK:hi"))
+      (check "12 garbage connections opened" (garbage-conns port 12))
+      (sleep-ms 100)
+      (check "listener survives 12 failed handshakes" (equal (tls-rpc port pin) "OK:hi"))
+      (let* ((flood (idle-conns port 70 nil)))
+        (check "peer past the 64-handshake cap is closed at once" (closed-within-p (car flood) 3000))
+        (close-all flood)
+        (sleep-ms 300)
+        (check "listener serves again once stalled handshakes end" (equal (tls-rpc port pin) "OK:hi")))
+      (let* ((est (need "established tunnel" (cluster/cluster-tls-connect-pinned "127.0.0.1" port pin 3000)))
+             (r1 (need "established tunnel RPC" (cluster/cluster-tls-send est "pre" 3000)))
+             (_c (check "established tunnel RPC reply" (equal (cdr r1) "OK:pre")))
+             (t0 (sys-time-ns))
+             (stopped (cluster/cluster-tls-stop srv))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check (cat "stop with an idle peer connected returns promptly (" (str ms) " ms)") (and stopped (fx< ms 2000)))
+        (check "stop closed the stalled handshake socket" (closed-within-p idle 2000))
+        (check "stop closed the established tunnel" (null (cluster/cluster-tls-send (car r1) "post" 2000))))
+      (net/acr-tcp-close idle))
+    (check "listener closed after stop" (null (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))))
+
+;; Fill the worker budget with actors that do not exit until the parent releases them.
+(def- hold-worker-slots ((n i64) (acc (list (pid sym)))) -> (list (pid sym)) !actors
+  (if (fx= n 0)
+    acc
+    (let ((w (spawn (lambda () (recv) 'released) nil)))
+      (monitor w)
+      (hold-worker-slots (fx- n 1) (cons w acc)))))
+
+;; Release the reserved actors and wait for their slots to be freed.
+(def- release-worker-slots ((workers (list (pid sym)))) -> bool !actors
+  (if (null workers)
+    t
+    (let ((w (car workers)))
+      (send w 'release)
+      (recv-match
+        ((list 'down p _) :when (equal p w) (release-worker-slots (cdr workers)))
+        ((:after 3000) nil)))))
+
+;; Re-executed under MAX_LIVE=4: the acceptor survives a failed spawn and closes the unowned fd.
+(def- tls-spawn-failure-child () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (pin (need "spawn-failure cert pin" (tls/acr-tls-cert-pubkey (car cp))))
+         (srv (cluster/cluster-tls-listen 0 (car cp) (cdr cp) (lambda ((req str)) -> str req)))
+         (port (cluster/cluster-tls-port srv))
+         (workers (hold-worker-slots 3 nil))
+         (fd (need "peer at live-actor limit" (net/acr-tcp-connect-opt "127.0.0.1" port 3000))))
+    (check "failed spawn closes the accepted fd" (closed-within-p fd 3000))
+    (net/acr-tcp-close fd)
+    (check "reserved actor slots released" (release-worker-slots workers))
+    (check "TLS acceptor survives failed spawn" (equal (tls-rpc port pin) "hi"))
+    (check "TLS acceptor stopped after failed spawn" (cluster/cluster-tls-stop srv))
+    (print "TLS spawn failure cleaned up")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; 3. Pub-sub broker survives a subscriber with a full mailbox
+;; ---------------------------------------------------------------------------
+
+;; Count report from the healthy subscriber.
+(data PsCount
+  (PsCountMsg (count i64)))
+
+;; Healthy subscriber counting events and reporting on PsCtrl.
+(def- good-sub ((parent (pid PsCount)) (count i64)) -> sym !actors
+  (recv-match
+    ((otp/PsEvent _ _) (good-sub parent (fx+ count 1)))
+    ((otp/PsCtrl _) (send parent (PsCountMsg count)) (good-sub parent count))))
+
+;; Busy-wait without touching the mailbox until the monotonic clock passes deadline-ns.
+(def- spin-until ((deadline-ns i64)) -> bool !io
+  (if (fx>= (sys-time-ns) deadline-ns) t (spin-until deadline-ns)))
+
+;; Subscriber that ignores its mailbox for ms (so it overflows), then counts events by payload,
+;; reporting p2-count * 100 + p1-count.
+(def- slow-sub ((parent (pid PsCount)) (ms i64) (p1 i64) (p2 i64)) -> sym (!io !actors)
+  (if (fx> ms 0)
+    (progn (spin-until (fx+ (sys-time-ns) (fx* ms 1000000))) (slow-sub parent 0 p1 p2))
+    (recv-match
+      ((otp/PsEvent _ v) (if (equal v "p2") (slow-sub parent 0 p1 (fx+ p2 1)) (slow-sub parent 0 (fx+ p1 1) p2)))
+      ((otp/PsCtrl _) (send parent (PsCountMsg (fx+ (fx* p2 100) p1))) (slow-sub parent 0 p1 p2)))))
+
+;; Busy-wait n iterations without receiving.
+(def- spin ((n i64)) -> i64
+  (if (fx<= n 0) 0 (spin (fx- n 1))))
+
+;; Overloaded subscriber that never drains its mailbox.
+(def- stuck-sub () -> sym !actors
+  (progn (spin 1000000000) (stuck-sub)))
+
+;; Publish n events with a short pause so only overloaded subscribers' mailboxes can fill.
+(def- publish-n ((ps (pid (otp/PubSubCmd str))) (n i64) (payload str)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (progn
+      (otp/pubsub-publish ps 'news payload)
+      (sleep-ms 10)
+      (publish-n ps (fx- n 1) payload))))
+
+;; Verify that a stop caller starting with a full mailbox gets its ack without losing other messages.
+(def- stop-with-full-mailbox ((ps (pid (otp/PubSubCmd str))) (me (pid PsCount))) -> bool (!io !actors)
+  (send me (PsCountMsg 1))
+  (send me (PsCountMsg 2))
+  (send me (PsCountMsg 3))
+  (send me (PsCountMsg 4))
+  (and (otp/pubsub-stop ps)
+       (equal (recv-timeout 0) (cons 'ok (PsCountMsg 1)))
+       (equal (recv-timeout 0) (cons 'ok (PsCountMsg 2)))
+       (equal (recv-timeout 0) (cons 'ok (PsCountMsg 3)))
+       (equal (recv-timeout 0) (cons 'ok (PsCountMsg 4)))))
+
+;; Child body run under ALIEN_ACR_MAX_MBOX=4: the healthy subscriber must receive every event.
+(def- pubsub-child () -> i64 (!io !actors !try)
+  (let* (((me (pid PsCount)) (self))
+         (ps (otp/pubsub-start))
+         (good (spawn (lambda () (good-sub me 0)) nil))
+         ((stuck (pid (otp/PubSubSubMsg str))) (spawn (lambda () (stuck-sub)) nil))
+         (slow (spawn (lambda () (slow-sub me 600 0 0)) nil)))
+    (otp/pubsub-subscribe ps 'news stuck)
+    (otp/pubsub-subscribe ps 'news good)
+    (otp/pubsub-subscribe ps 'news slow)
+    (sleep-ms 50)
+    (publish-n ps 20 "p1")
+    (sleep-ms 800)
+    (publish-n ps 5 "p2")
+    (sleep-ms 200)
+    (send good (otp/PsCtrl 'get))
+    (let ((c (recv-match ((PsCountMsg c) c) ((:after 5000) -1))))
+      (send slow (otp/PsCtrl 'get))
+      (let* ((sc (recv-match ((PsCountMsg c) c) ((:after 5000) -1)))
+             (p2 (fx/ sc 100))
+             (p1 (fx- sc (fx* p2 100)))
+             (stopped (stop-with-full-mailbox ps me)))
+        (print (cat "PUBSUB count=" (str c) " stopped=" (if stopped "t" "nil")
+                 " slow-p1=" (str p1) " slow-p2=" (str p2)))
+        (if (and (fx= c 25) stopped (fx= p2 5) (fx>= p1 1) (fx< p1 20)) 0 1)))))
+
+;; Collect the child's stdout lines into one string.
+(def- relay ((h i64) (acc (list str))) -> str (!io !exec)
+  (let ((line (proc-read-line h)))
+    (if (null line) (bytes-concat (reverse acc)) (relay h (cons line acc)))))
+
+;; Run a child under a deliberately low resource cap and require its success marker.
+(def- run-child ((prefix (list str)) (setting str) (mode str) (marker str)) -> bool (!io !exec)
+  (let* ((h (proc-spawn (append (list "/usr/bin/env" setting) (append prefix (list mode)))))
+         (out (relay h nil))
+         (rc (proc-wait h)))
+    (check (cat mode " (" out ")") (and (fx= rc 0) (fx>= (string-find out marker 0) 0)))))
+
+;; Run the mailbox and actor exhaustion fixtures only with a working child launcher.
+(def- test-children ((exe str)) -> bool (!io !fs-ro !exec)
+  (if (not (executable-p "/usr/bin/env"))
+    (progn (print "[SKIP] pub-sub and TLS child checks: /usr/bin/env not found") nil)
+    (let ((prefix (exec-prefix exe)))
+      (if (null prefix)
+        (progn (print "[SKIP] pub-sub and TLS child checks: qemu-aarch64 not found") nil)
+        (and (run-child prefix "ALIEN_ACR_MAX_MBOX=4" "pubsub-child" "PUBSUB count=25 stopped=t")
+             (run-child prefix "ALIEN_ACR_MAX_LIVE=4" "tls-spawn-failure-child" "TLS spawn failure cleaned up"))))))
+
+;; Entry point: run the regressions, or one of the resource-limited children when re-executed.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !net !actors !try !dyn)
+  (let* ((args (sys-argv))
+         (exe (car args))
+         (mode (if (fx>= (len args) 2) (nth 1 args) "")))
+    (cond
+      ((equal mode "pubsub-child") (pubsub-child))
+      ((equal mode "tls-spawn-failure-child") (tls-spawn-failure-child))
+      (t
+       (test-hpack-boundaries)
+       (test-h2-hpack-bomb)
+       (test-h2-client-oversized-response)
+       (test-cluster-tls-listener)
+       (let ((children (test-children exe)))
+         (print (cat "PASS t_hunt_acr_libs_w2: hpack-bounds=exact,huff-budget h2-client=oversized-rejected tls=bounded,stop-closes"
+                  (if children " tls-spawn-failure=cleaned-up pubsub=full-mbox-safe,drain-resume" ""))))
+       0))))

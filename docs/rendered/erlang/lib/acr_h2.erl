@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 197 fns, 40 structs | 80 effectful]
+% [Alien pure view (erlang) | 205 fns, 40 structs | 80 effectful]
 % effects: spawn=12
 -module(acr_h2).
--export([acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_ping/3, acr_h2_close/1]).
+-export([acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_ping/3, acr_h2_close/1]).
 
 %% Decoded RFC 9113 HTTP/2 frame header and payload bytes.
 -record(h2frame, {ftype, flags, stream_id, payload}).
@@ -61,7 +61,7 @@
 -record(huffflushres, {acc, nbits, out}).
 
 %% Result of decoding 8 bits of one Huffman input octet.
--record(huffdecstep, {ok, node, bits_in_sym, all_ones, out}).
+-record(huffdecstep, {ok, node, bits_in_sym, all_ones, out, count}).
 
 %% Result of one round-robin pass draining pending outbound DATA frames.
 -record(drainpassres, {ws, progressed}).
@@ -436,7 +436,7 @@ huffflushres_with_nbits(Rec, Val) -> Rec#huffflushres{nbits = Val}.
 huffflushres_out(#huffflushres{out = Val}) -> Val.
 huffflushres_with_out(Rec, Val) -> Rec#huffflushres{out = Val}.
 
-make_huffdecstep(Ok, Node, BitsInSym, AllOnes, Out) -> #huffdecstep{ok = Ok, node = Node, bits_in_sym = BitsInSym, all_ones = AllOnes, out = Out}.
+make_huffdecstep(Ok, Node, BitsInSym, AllOnes, Out, Count) -> #huffdecstep{ok = Ok, node = Node, bits_in_sym = BitsInSym, all_ones = AllOnes, out = Out, count = Count}.
 huffdecstep_p(X) -> is_record(X, huffdecstep).
 huffdecstep_ok(#huffdecstep{ok = Val}) -> Val.
 huffdecstep_with_ok(Rec, Val) -> Rec#huffdecstep{ok = Val}.
@@ -448,6 +448,8 @@ huffdecstep_all_ones(#huffdecstep{all_ones = Val}) -> Val.
 huffdecstep_with_all_ones(Rec, Val) -> Rec#huffdecstep{all_ones = Val}.
 huffdecstep_out(#huffdecstep{out = Val}) -> Val.
 huffdecstep_with_out(Rec, Val) -> Rec#huffdecstep{out = Val}.
+huffdecstep_count(#huffdecstep{count = Val}) -> Val.
+huffdecstep_with_count(Rec, Val) -> Rec#huffdecstep{count = Val}.
 
 make_drainpassres(Ws, Progressed) -> #drainpassres{ws = Ws, progressed = Progressed}.
 drainpassres_p(X) -> is_record(X, drainpassres).
@@ -1359,12 +1361,13 @@ huff_encode_with_table(Ht, S) ->
 acr_h2_huffman_encode(S) ->
     huff_encode_with_table(build_huff_table(), S).
 
-%% Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection.
+%% Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
+%% as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
 % local
-% -spec huff_dec_byte_bits(integer(), integer(), integer(), integer(), boolean(), list(integer()), list(integer()), list(integer()), list(string())) -> huffdecstep().
-huff_dec_byte_bits(Oct, BitIdx, Node, BitsInSym, AllOnes, Left, Right, Syms, Out) ->
+% -spec huff_dec_byte_bits(integer(), integer(), integer(), integer(), boolean(), list(integer()), list(integer()), list(integer()), list(string()), integer(), integer()) -> huffdecstep().
+huff_dec_byte_bits(Oct, BitIdx, Node, BitsInSym, AllOnes, Left, Right, Syms, Out, Count, Limit) ->
     case (BitIdx < 0) of
-        true -> make_huffdecstep(true, Node, BitsInSym, AllOnes, Out);
+        true -> make_huffdecstep(true, Node, BitsInSym, AllOnes, Out, Count);
         false ->
             B = ((Oct bsr (BitIdx band 63)) band 1),
             Next = case (B =:= 0) of
@@ -1372,24 +1375,30 @@ huff_dec_byte_bits(Oct, BitIdx, Node, BitsInSym, AllOnes, Left, Right, Syms, Out
                 false -> al_at(Right, Node)
             end,
             case (Next < 0) of
-                true -> make_huffdecstep(nil, 0, 0, nil, nil);
+                true -> make_huffdecstep(nil, 0, 0, nil, nil, 0);
                 false ->
                     Sym = al_at(Syms, Next),
                     Ao1 = case al_truthy(AllOnes) of true -> (B =:= 1); false -> nil end,
                     case (Sym =:= 256) of
-                        true -> make_huffdecstep(nil, 0, 0, nil, nil);
+                        true -> make_huffdecstep(nil, 0, 0, nil, nil, 0);
                         false -> case (Sym >= 0) of
-                            true -> huff_dec_byte_bits(
-                                Oct,
-                                al_wrap((BitIdx - 1)),
-                                0,
-                                0,
-                                true,
-                                Left,
-                                Right,
-                                Syms,
-                                al_cons(bytes_byte(Sym), Out)
-                            );
+                            true -> case (Count >= Limit) of
+                                true -> make_huffdecstep(nil, 0, 0, nil, nil, -1);
+                                false ->
+                                    huff_dec_byte_bits(
+                                        Oct,
+                                        al_wrap((BitIdx - 1)),
+                                        0,
+                                        0,
+                                        true,
+                                        Left,
+                                        Right,
+                                        Syms,
+                                        al_cons(bytes_byte(Sym), Out),
+                                        al_wrap((Count + 1)),
+                                        Limit
+                                    )
+                            end;
                             false -> huff_dec_byte_bits(
                                 Oct,
                                 al_wrap((BitIdx - 1)),
@@ -1399,7 +1408,9 @@ huff_dec_byte_bits(Oct, BitIdx, Node, BitsInSym, AllOnes, Left, Right, Syms, Out
                                 Left,
                                 Right,
                                 Syms,
-                                Out
+                                Out,
+                                Count,
+                                Limit
                             )
                         end
                     end
@@ -1407,51 +1418,69 @@ huff_dec_byte_bits(Oct, BitIdx, Node, BitsInSym, AllOnes, Left, Right, Syms, Out
     end.
 
 %% Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
+%% Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
+%% so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
 % local
-% -spec huff_decode_loop(string(), integer(), integer(), integer(), integer(), boolean(), list(integer()), list(integer()), list(integer()), list(string())) -> string() | nil.
-huff_decode_loop(S, I, N, Node, BitsInSym, AllOnes, Left, Right, Syms, Out) ->
+% -spec huff_decode_loop(string(), integer(), integer(), integer(), integer(), boolean(), list(integer()), list(integer()), list(integer()), list(string()), integer(), integer()) -> hpackstrres().
+huff_decode_loop(S, I, N, Node, BitsInSym, AllOnes, Left, Right, Syms, Out, Count, Limit) ->
     case (I >= N) of
         true ->
             case ((BitsInSym =< 7) andalso ((BitsInSym =:= 0) orelse al_truthy(AllOnes))) of
-                true -> bytes_concat(lists:reverse(Out));
-                false -> nil
+                true -> {hpackstrok, bytes_concat(lists:reverse(Out)), N};
+                false -> {hpackstrerr, "invalid HPACK Huffman string"}
             end;
         false ->
-            St = huff_dec_byte_bits(al_at(S, I), 7, Node, BitsInSym, AllOnes, Left, Right, Syms, Out),
-            case (not al_truthy(huffdecstep_ok(St))) of
-                true -> nil;
-                false ->
-                    huff_decode_loop(
-                        S,
-                        al_wrap((I + 1)),
-                        N,
-                        huffdecstep_node(St),
-                        huffdecstep_bits_in_sym(St),
-                        huffdecstep_all_ones(St),
-                        Left,
-                        Right,
-                        Syms,
-                        huffdecstep_out(St)
-                    )
+            St = huff_dec_byte_bits(al_at(S, I), 7, Node, BitsInSym, AllOnes, Left, Right, Syms, Out, Count, Limit),
+            case al_truthy(huffdecstep_ok(St)) of
+                true -> huff_decode_loop(
+                    S,
+                    al_wrap((I + 1)),
+                    N,
+                    huffdecstep_node(St),
+                    huffdecstep_bits_in_sym(St),
+                    huffdecstep_all_ones(St),
+                    Left,
+                    Right,
+                    Syms,
+                    huffdecstep_out(St),
+                    huffdecstep_count(St),
+                    Limit
+                );
+                false -> case (huffdecstep_count(St) < 0) of
+                    true -> {hpackstrerr, hpack_list_err()};
+                    false -> {hpackstrerr, "invalid HPACK Huffman string"}
+                end
             end
     end.
 
-%% Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
+%% Decode directly from a checked input range, allowing at most limit decoded bytes.
 % local
-% -spec huff_decode_with_table(h2hufftable(), string()) -> string() | nil.
-huff_decode_with_table(Ht, S) ->
+% -spec huff_decode_bounded(h2hufftable(), string(), integer(), integer(), integer()) -> hpackstrres().
+huff_decode_bounded(Ht, S, Start, End, Limit) ->
     huff_decode_loop(
         S,
-        0,
-        al_len(S),
+        Start,
+        End,
         0,
         0,
         true,
         h2hufftable_trie_left(Ht),
         h2hufftable_trie_right(Ht),
         h2hufftable_trie_sym(Ht),
-        nil
+        nil,
+        0,
+        Limit
     ).
+
+%% Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
+% local
+% -spec huff_decode_with_table(h2hufftable(), string()) -> string() | nil.
+huff_decode_with_table(Ht, S) ->
+    case huff_decode_bounded(Ht, S, 0, al_len(S), al_wrap((al_len(S) * 2))) of
+        {hpackstrok, V, Np} -> V;
+        {hpackstrerr, Detail} -> nil;
+        _ -> nil
+    end.
 
 %% Decode an RFC 7541 Appendix B Huffman-encoded byte string, returning nil on invalid code or padding.
 % -spec acr_h2_huffman_decode(string()) -> string() | nil.
@@ -1880,39 +1909,53 @@ acr_h2_hpack_encode(Ctx, Headers, UseHuffman) ->
             hpack_encode_loop(Ctx1, Headers, UseHuffman, [acr_h2_hpack_int_encode(Pend, 32, 5)])
     end.
 
-%% Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block.
+%% Error detail for a decoded header list past acr-h2-max-header-list.
 % local
-% -spec hpack_decode_str(h2hufftable(), string(), integer()) -> hpackstrres().
-hpack_decode_str(Ht, Block, Pos) ->
+% -spec hpack_list_err() -> string().
+hpack_list_err() ->
+    "HPACK decoded header list exceeds acr-h2-max-header-list".
+
+%% Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block, failing closed
+%% before slicing or decoding once its decoded length would exceed budget bytes.
+% local
+% -spec hpack_decode_str(h2hufftable(), string(), integer(), integer()) -> hpackstrres().
+hpack_decode_str(Ht, Block, Pos, Budget) ->
     Blen = al_len(Block),
     case (Pos >= Blen) of
         true -> {hpackstrerr, "truncated HPACK string"};
-        false ->
-            IsHuff = (not ((al_at(Block, Pos) band 128) =:= 0)),
+        false -> case (Budget < 0) of
+            true -> {hpackstrerr, hpack_list_err()};
+            false -> IsHuff = (not ((al_at(Block, Pos) band 128) =:= 0)),
             case acr_h2_hpack_int_decode(Block, Pos, 7) of
                 {hpackinterr, Detail} -> {hpackstrerr, Detail};
                 {hpackintok, Slen, P1} -> case (al_wrap((P1 + Slen)) > Blen) of
                     true -> {hpackstrerr, "HPACK string exceeds header block"};
-                    false ->
-                        Raw = al_sub(Block, P1, al_wrap((P1 + Slen))),
-                        case (not al_truthy(IsHuff)) of
-                            true -> {hpackstrok, Raw, al_wrap((P1 + Slen))};
-                            false ->
-                                Dec = huff_decode_with_table(Ht, Raw),
-                                case (Dec =:= nil orelse Dec =:= []) of
-                                    true -> {hpackstrerr, "invalid HPACK Huffman string"};
-                                    false -> {hpackstrok, Dec, al_wrap((P1 + Slen))}
-                                end
+                    false -> case (not al_truthy(IsHuff)) of
+                        true -> case (Slen > Budget) of
+                            true -> {hpackstrerr, hpack_list_err()};
+                            false -> {hpackstrok, al_sub(Block, P1, al_wrap((P1 + Slen))), al_wrap((P1 + Slen))}
+                        end;
+                        false -> case (al_wrap((Slen * 8)) > al_wrap((al_wrap((Budget * 30)) + 7))) of
+                            true -> {hpackstrerr, hpack_list_err()};
+                            false -> huff_decode_bounded(Ht, Block, P1, al_wrap((P1 + Slen)), Budget)
                         end
+                    end
                 end;
                 _ -> nil
             end
+        end
     end.
+
+%% Remaining decoded bytes available to the next field's name and value under the list bound.
+% local
+% -spec hpack_field_budget(integer()) -> integer().
+hpack_field_budget(Used) ->
+    al_wrap((al_wrap((acr_h2_max_header_list() - Used)) - 32)).
 
 %% Decode literal header field name+value (incremental, without-indexing, or never-indexed).
 % local
-% -spec hpack_decode_literal(hpackctx(), string(), integer(), integer(), boolean(), list({string(), string()})) -> hpackdecoderes().
-hpack_decode_literal(Ctx, Block, Pos, PrefixBits, DoIndex, Acc) ->
+% -spec hpack_decode_literal(hpackctx(), string(), integer(), integer(), boolean(), list({string(), string()}), integer()) -> hpackdecoderes().
+hpack_decode_literal(Ctx, Block, Pos, PrefixBits, DoIndex, Acc, Used) ->
     Ht = hpackctx_huff(Ctx),
     case acr_h2_hpack_int_decode(Block, Pos, PrefixBits) of
         {hpackinterr, Detail} -> {hpackerr, Detail};
@@ -1922,27 +1965,18 @@ hpack_decode_literal(Ctx, Block, Pos, PrefixBits, DoIndex, Acc) ->
                 case (Entry =:= nil orelse Entry =:= []) of
                     true -> {hpackerr, "HPACK literal name index out of bounds"};
                     false ->
-                        case hpack_decode_str(Ht, Block, P1) of
+                        case hpack_decode_str(Ht, Block, P1, al_wrap((hpack_field_budget(Used) - al_len(al_car(Entry))))) of
                             {hpackstrerr, Detail_1} -> {hpackerr, Detail_1};
-                            {hpackstrok, Val, P2} -> Name = al_car(Entry),
-                            Ctx1 = case al_truthy(DoIndex) of
-                                true -> hpack_insert(Ctx, Name, Val);
-                                false -> Ctx
-                            end,
-                            hpack_decode_loop(Ctx1, Block, P2, al_len(Block), nil, al_cons(al_cons(Name, Val), Acc));
+                            {hpackstrok, Val, P2} -> hpack_decode_insert_emit(Ctx, Block, P2, al_car(Entry), Val, DoIndex, Acc, Used);
                             _ -> nil
                         end
                 end;
             false ->
-                case hpack_decode_str(Ht, Block, P1) of
+                case hpack_decode_str(Ht, Block, P1, hpack_field_budget(Used)) of
                     {hpackstrerr, Detail_2} -> {hpackerr, Detail_2};
-                    {hpackstrok, Name_1, P2_1} -> case hpack_decode_str(Ht, Block, P2_1) of
+                    {hpackstrok, Name, P2_1} -> case hpack_decode_str(Ht, Block, P2_1, al_wrap((hpack_field_budget(Used) - al_len(Name)))) of
                         {hpackstrerr, Detail_3} -> {hpackerr, Detail_3};
-                        {hpackstrok, Val_1, P3} -> Ctx1_1 = case al_truthy(DoIndex) of
-                            true -> hpack_insert(Ctx, Name_1, Val_1);
-                            false -> Ctx
-                        end,
-                        hpack_decode_loop(Ctx1_1, Block, P3, al_len(Block), nil, al_cons(al_cons(Name_1, Val_1), Acc));
+                        {hpackstrok, Val_1, P3} -> hpack_decode_insert_emit(Ctx, Block, P3, Name, Val_1, DoIndex, Acc, Used);
                         _ -> nil
                     end;
                     _ -> nil
@@ -1951,10 +1985,50 @@ hpack_decode_literal(Ctx, Block, Pos, PrefixBits, DoIndex, Acc) ->
         _ -> nil
     end.
 
+%% Check one decoded literal against the header list bound before any dynamic table insertion,
+%% then index it (when do-index) and append it.
+% local
+% -spec hpack_decode_insert_emit(hpackctx(), string(), integer(), string(), string(), boolean(), list({string(), string()}), integer()) -> hpackdecoderes().
+hpack_decode_insert_emit(Ctx, Block, Pos, Name, Val, DoIndex, Acc, Used) ->
+    case (al_wrap((Used + hpack_entry_size(Name, Val))) > acr_h2_max_header_list()) of
+        true -> {hpackerr, hpack_list_err()};
+        false ->
+            hpack_decode_emit(
+                case al_truthy(DoIndex) of
+                    true -> hpack_insert(Ctx, Name, Val);
+                    false -> Ctx
+                end,
+                Block,
+                Pos,
+                al_len(Block),
+                Name,
+                Val,
+                Acc,
+                Used
+            )
+    end.
+
+%% Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
+%% references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
+%% repeated fields (an HPACK bomb), so decoding fails closed past this many bytes.
+% -spec acr_h2_max_header_list() -> integer().
+acr_h2_max_header_list() ->
+    65536.
+
+%% Append one decoded field, failing closed once the decoded header list exceeds its bound.
+% local
+% -spec hpack_decode_emit(hpackctx(), string(), integer(), integer(), string(), string(), list({string(), string()}), integer()) -> hpackdecoderes().
+hpack_decode_emit(Ctx, Block, Pos, Blen, Name, Val, Acc, Used) ->
+    Used1 = al_wrap((Used + hpack_entry_size(Name, Val))),
+    case (Used1 > acr_h2_max_header_list()) of
+        true -> {hpackerr, hpack_list_err()};
+        false -> hpack_decode_loop(Ctx, Block, Pos, Blen, nil, al_cons(al_cons(Name, Val), Acc), Used1)
+    end.
+
 %% Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
 % local
-% -spec hpack_decode_loop(hpackctx(), string(), integer(), integer(), boolean(), list({string(), string()})) -> hpackdecoderes().
-hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc) ->
+% -spec hpack_decode_loop(hpackctx(), string(), integer(), integer(), boolean(), list({string(), string()}), integer()) -> hpackdecoderes().
+hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc, Used) ->
     case (Pos >= Blen) of
         true -> {hpackok, lists:reverse(Acc), Ctx};
         false ->
@@ -1965,12 +2039,12 @@ hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc) ->
                     {hpackintok, Idx, P1} -> Entry = hpack_table_get(Ctx, Idx),
                     case (Entry =:= nil orelse Entry =:= []) of
                         true -> {hpackerr, "HPACK indexed field out of bounds"};
-                        false -> hpack_decode_loop(Ctx, Block, P1, Blen, nil, al_cons(Entry, Acc))
+                        false -> hpack_decode_emit(Ctx, Block, P1, Blen, al_car(Entry), al_cdr(Entry), Acc, Used)
                     end;
                     _ -> nil
                 end;
                 false -> case (not ((B band 64) =:= 0)) of
-                    true -> hpack_decode_literal(Ctx, Block, Pos, 6, true, Acc);
+                    true -> hpack_decode_literal(Ctx, Block, Pos, 6, true, Acc, Used);
                     false -> case (not ((B band 32) =:= 0)) of
                         true -> case (not al_truthy(AllowSizeUpd)) of
                             true -> {hpackerr, "HPACK dynamic table size update after header field"};
@@ -1979,12 +2053,12 @@ hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc) ->
                                     {hpackinterr, Detail_1} -> {hpackerr, Detail_1};
                                     {hpackintok, Nsz, P1_1} -> case (Nsz > hpackctx_proto_max_size(Ctx)) of
                                         true -> {hpackerr, "HPACK dynamic table size update exceeds protocol max"};
-                                        false -> hpack_decode_loop(acr_h2_hpack_set_max_size(Ctx, Nsz), Block, P1_1, Blen, true, Acc)
+                                        false -> hpack_decode_loop(acr_h2_hpack_set_max_size(Ctx, Nsz), Block, P1_1, Blen, true, Acc, Used)
                                     end;
                                     _ -> nil
                                 end
                         end;
-                        false -> hpack_decode_literal(Ctx, Block, Pos, 4, nil, Acc)
+                        false -> hpack_decode_literal(Ctx, Block, Pos, 4, nil, Acc, Used)
                     end
                 end
             end
@@ -1993,7 +2067,7 @@ hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc) ->
 %% Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
 % -spec acr_h2_hpack_decode(hpackctx(), string()) -> hpackdecoderes().
 acr_h2_hpack_decode(Ctx, Block) ->
-    hpack_decode_loop(Ctx, Block, 0, al_len(Block), true, nil).
+    hpack_decode_loop(Ctx, Block, 0, al_len(Block), true, nil, 0).
 
 %% Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport.
 % -spec acr_h2_tcp_transport(integer()) -> h2transport().
@@ -2349,22 +2423,41 @@ parse_status(V) ->
             end
     end.
 
-%% Add a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie joins
-%% with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+%% Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+%% joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
 % local
-% -spec hdr_add(#{string() => string()}, string(), string()) -> #{string() => string()}.
-hdr_add(Hdrs, K, V) ->
-    case (not maps:is_key(K, Hdrs)) of
-        true -> al_put(Hdrs, K, V);
+% -spec hdr_join_sep(string()) -> string().
+hdr_join_sep(K) ->
+    case (K =:= "cookie") of
+        true -> "; ";
+        false -> case (K =:= "set-cookie") of
+            true -> "\n";
+            false -> ", "
+        end
+    end.
+
+%% Record one regular field value, newest first, so repeated fields are joined once (linear time).
+% local
+% -spec hdr_frag_add(#{string() => list(string())}, string(), string()) -> #{string() => list(string())}.
+hdr_frag_add(Frags, K, V) ->
+    al_put(Frags, K, al_cons(V, case maps:is_key(K, Frags) of
+    true -> maps:get(K, Frags, nil);
+    false -> nil
+end)).
+
+%% Join each field's collected values once with its separator into the regular header map.
+% local
+% -spec hdr_join_frags(#{string() => list(string())}, list(string()), #{string() => string()}) -> #{string() => string()}.
+hdr_join_frags(Frags, Keys, Hdrs) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Hdrs;
         false ->
-            Old = maps:get(K, Hdrs, nil),
-            case (K =:= "cookie") of
-                true -> al_put(Hdrs, K, (Old ++ "; " ++ V));
-                false -> case (K =:= "set-cookie") of
-                    true -> al_put(Hdrs, K, (Old ++ "\n" ++ V));
-                    false -> al_put(Hdrs, K, (Old ++ ", " ++ V))
-                end
-            end
+            K = al_car(Keys),
+            hdr_join_frags(
+                Frags,
+                al_cdr(Keys),
+                al_put(Hdrs, K, string_join(lists:reverse(maps:get(K, Frags, nil)), hdr_join_sep(K)))
+            )
     end.
 
 %% Return ph marked malformed with detail.
@@ -2413,12 +2506,19 @@ ph_add_clen(Ph, V) ->
 
 %% Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
 % local
-% -spec parse_hdr_loop(list({string(), string()}), integer(), boolean(), #{string() => boolean()}, h2parsedheaders()) -> h2parsedheaders().
-parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph) ->
+% -spec parse_hdr_loop(list({string(), string()}), integer(), boolean(), #{string() => boolean()}, h2parsedheaders(), #{string() => list(string())}) -> h2parsedheaders().
+parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph, Frags) ->
     case (not (h2parsedheaders_err(Ph) =:= "")) of
         true -> Ph;
         false -> case (Pairs =:= nil orelse Pairs =:= []) of
-            true -> finish_parsed_headers(Ph, Mode, Seen);
+            true -> finish_parsed_headers(
+                h2parsedheaders_with_headers(
+                    Ph,
+                    hdr_join_frags(Frags, maps:keys(Frags), h2parsedheaders_headers(Ph))
+                ),
+                Mode,
+                Seen
+            );
             false -> K = al_car(al_car(Pairs)),
             V = al_cdr(al_car(Pairs)),
             Rest = al_cdr(Pairs),
@@ -2441,11 +2541,12 @@ parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph) ->
                                                     Mode,
                                                     nil,
                                                     al_put(Seen, K, true),
-                                                    h2parsedheaders_with_status(Ph, parse_status(V))
+                                                    h2parsedheaders_with_status(Ph, parse_status(V)),
+                                                    Frags
                                                 );
                                             false -> ph_fail(Ph, ("unknown response pseudo-header " ++ K))
                                         end;
-                                        false -> parse_hdr_loop(Rest, Mode, nil, al_put(Seen, K, true), ph_set_req_pseudo(Ph, K, V))
+                                        false -> parse_hdr_loop(Rest, Mode, nil, al_put(Seen, K, true), ph_set_req_pseudo(Ph, K, V), Frags)
                                     end
                                 end
                             end
@@ -2455,14 +2556,8 @@ parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph) ->
                             false -> case ((K =:= "te") andalso (not (V =:= "trailers"))) of
                                 true -> ph_fail(Ph, "TE other than trailers");
                                 false -> case (K =:= "content-length") of
-                                    true -> parse_hdr_loop(Rest, Mode, true, Seen, ph_add_clen(Ph, V));
-                                    false -> parse_hdr_loop(
-                                        Rest,
-                                        Mode,
-                                        true,
-                                        Seen,
-                                        h2parsedheaders_with_headers(Ph, hdr_add(h2parsedheaders_headers(Ph), K, V))
-                                    )
+                                    true -> parse_hdr_loop(Rest, Mode, true, Seen, ph_add_clen(Ph, V), Frags);
+                                    false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
                                 end
                             end
                         end
@@ -2509,7 +2604,7 @@ finish_parsed_headers(Ph, Mode, Seen) ->
 % local
 % -spec parse_header_block(list({string(), string()}), integer()) -> h2parsedheaders().
 parse_header_block(Pairs, Mode) ->
-    parse_hdr_loop(Pairs, Mode, nil, #{}, make_h2parsedheaders("", "", "", "", "", -1, #{}, -1)).
+    parse_hdr_loop(Pairs, Mode, nil, #{}, make_h2parsedheaders("", "", "", "", "", -1, #{}, -1), #{}).
 
 %% Split s on LF bytes from i into a reversed list of pieces.
 % local
@@ -3787,12 +3882,13 @@ cli_dispatch(Cs) ->
             )
     end.
 
-%% Complete stream sid with res, freeing its slot for queued requests.
+%% Complete stream sid with res, dropping any unsent upload body in the writer and freeing its slot.
 % local
 % !caps: !actors
 % -spec cli_stream_done(h2clistate(), integer(), h2result()) -> h2clistate().
 cli_stream_done(Cs, Sid, Res) ->
     St = maps:get(Sid, h2clistate_streams(Cs), nil),
+    (h2clistate_writer(Cs) ! {h2wcancelstream, Sid}),
     (h2clistream_reply_to(St) ! {h2streamdone, self(), Sid, Res}),
     cli_dispatch(h2clistate_with_streams(Cs, maps:remove(Sid, h2clistate_streams(Cs)))).
 
@@ -3820,6 +3916,7 @@ cli_clen_enforced(St) ->
         (not (h2clistream_status(St) =:= 304))).
 
 %% Finish stream sid with H2Ok after verifying the received body against content-length.
+%% Cancel any still-open upload on sid (e.g. early trailers-only rejection) so the writer drops it.
 % local
 % !caps: !actors
 % -spec cli_complete(h2clistate(), integer(), h2clistream(), #{string() => string()}) -> h2clistate().
@@ -3828,6 +3925,7 @@ cli_complete(Cs, Sid, St, Trailers) ->
         (not (h2clistream_clen(St) =:= h2clistream_recv_bytes(St)))) of
         true -> cli_stream_error(Cs, Sid, 1, "content-length mismatch");
         false ->
+            (h2clistate_writer(Cs) ! {h2wresetifopen, Sid, 8}),
             cli_stream_done(
                 Cs,
                 Sid,

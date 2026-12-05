@@ -294,7 +294,14 @@
         "call.ext.raw missing bl pthread_getspecific")
       (list ir-d3 ir-raw))))
 
-;; End-to-end test: emit Mach-O .o files for macOS, iOS, iOS-sim, and empty-.data, verify in pure Alien, and write to /tmp.
+;; Create and return a fresh time-suffixed scratch directory under /tmp, so concurrent runs never share artifacts.
+(def xa-ws4-tmp-dir () (!io !fs)
+  (let ((d (cat "/tmp/ws4_macho_" (str (sys-time-ns)))))
+    (sys-mkdir d)
+    d))
+
+;; End-to-end test: emit Mach-O .o files for macOS, iOS, iOS-sim, and empty-.data, verify in pure Alien, and write
+;; them into a per-run /tmp directory.
 (def xa-ws4-macho-test () (!fs !io !try)
   (let* ((_fc (xa-ws4-test-fail-closed))
          (ext-irs (xa-ws4-test-call-ext-lowering))
@@ -331,6 +338,8 @@
              (list 'lbl "rt_ffi_cleanup_unwind") (list 'ret)
              (list 'lbl "rt_ffi_set_last_err_val") (list 'ret)
              (list 'lbl "rt_arena_unwind_to_depth") (list 'ret)
+             (list 'lbl "rt_err_catch_depth") (list 'ret)
+             (list 'lbl "rt_bad_ret") (list 'ret)
              (list 'lbl "rt_lib_init") (list 'ret)
              (list 'lbl "rt_lib_thread_detach") (list 'ret)
              (list 'lbl "rt_lib_shutdown") (list 'ret)
@@ -395,9 +404,10 @@
     (xa-ws4-verify-macho m-nodata 1 (xa-macho-pack-ver 14 0 0) 0)
     (xa-ws4-assert (equal (xa-obj-b-fmt b-linux) "elf64") "linux ObjBundle fmt != elf64")
     (xa-ws4-assert (equal (xa-obj-b-os b-linux) "linux") "linux ObjBundle os != linux")
-    ;; Write .o files to /tmp for llvm-readobj / llvm-objdump / llvm-ar / llvm-nm verification
-    (xa-ws4-write-bytes-file "/tmp/ws4_darwin.o" m-darwin)
-    (xa-ws4-write-bytes-file "/tmp/ws4_ios.o" m-ios)
-    (xa-ws4-write-bytes-file "/tmp/ws4_iossim.o" m-iossim)
-    (xa-ws4-write-bytes-file "/tmp/ws4_nodata.o" m-nodata)
+    ;; Write .o files to a per-run /tmp directory for llvm-readobj / llvm-objdump / llvm-ar / llvm-nm verification
+    (let ((dir (xa-ws4-tmp-dir)))
+      (xa-ws4-write-bytes-file (cat dir "/ws4_darwin.o") m-darwin)
+      (xa-ws4-write-bytes-file (cat dir "/ws4_ios.o") m-ios)
+      (xa-ws4-write-bytes-file (cat dir "/ws4_iossim.o") m-iossim)
+      (xa-ws4-write-bytes-file (cat dir "/ws4_nodata.o") m-nodata))
     "ws4_ok"))

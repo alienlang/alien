@@ -1666,7 +1666,7 @@
                        "lib/exp/sh.aln" "lib/exp/bench.aln" "lib/exp/testkit.aln"
                        "lib/exp/json.aln" "lib/exp/jsonl.aln"
                        "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"
-                       "lib/exp/fs_safe.aln" "lib/exp/path.aln"))
+                       "lib/exp/fs_safe.aln" "lib/exp/path.aln" "lib/exp/lsp.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1676,7 +1676,7 @@
                          "bench/verify/audit_verif.aln"
                          "bench/verify/run_verify.aln"))
          (script-fs (list "tools/scripts/render-src.aln" "tools/scripts/update-bench-docs.aln" "tools/scripts/sync-doc-links.aln"
-                          "tools/scripts/alien-flamegraph.aln"))
+                          "tools/scripts/alien-flamegraph.aln" "tools/scripts/alien-lsp.aln"))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
@@ -1692,7 +1692,7 @@
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
                         "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln"
                         "tests/exp_sse_regress_test.aln" "tests/exp_jsonrpc_regress_test.aln"
-                        "tests/exp_lib_fastpaths_test.aln")))
+                        "tests/exp_lib_fastpaths_test.aln" "tests/exp_lsp_test.aln" "tests/exp_lsp_e2e_test.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1783,6 +1783,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "os")) env-s wd nil)
       (xrt-cmd-job "exp-lib-fastpaths-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fastpaths")) env-s wd nil)
+      (xrt-cmd-job "exp-lsp-e2e-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "lsp")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""

@@ -645,39 +645,36 @@ pub mod acr_tls {
     }
 
     /// Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
-    pub type Field = Vec<i64>;
+    pub type Field = [i64; 15];
 
     /// Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
     // local
-    // !unique: v: !i64-vec, -> !i64-vec
-    fn fp_carry(v: Vec<i64>, i: i64, c: i64) -> Vec<i64> {
+    fn fp_carry(v: [i64; 15], i: i64, c: i64) -> [i64; 15] {
         if (i == 15) {
             map_put(v, 0, al_wrap((v[0] + al_wrap((c * 19)))))
         } else {
             let x = al_wrap((al_vec_ref(v, i) + c));
-            let v_2: Vec<i64> = map_put(v, i, (x & 131071)); // !unique
+            let v_2: [i64; 15] = map_put(v, i, (x & 131071));
             fp_carry(v_2, al_wrap((i + 1)), (x >> 17))
         }
     }
 
     /// Normalize a convolution without any secret-dependent carry termination.
     // local
-    // !unique: v: !i64-vec
-    fn fp_normalize(v: Vec<i64>) -> Vec<i64> {
-        let v_2: Vec<i64> = fp_carry(v, 0, 0); // !unique
-        let v_3: Vec<i64> = fp_carry(v_2, 0, 0); // !unique
+    fn fp_normalize(v: [i64; 15]) -> Field {
+        let v_2: [i64; 15] = fp_carry(v, 0, 0);
+        let v_3: [i64; 15] = fp_carry(v_2, 0, 0);
         fp_carry(v_3, 0, 0)
     }
 
     /// Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
     // local
-    // !unique: v: !i64-vec
-    fn fp_addsub(a: Field, b: Field, sign: i64, v: Vec<i64>, i: i64) -> Field {
+    fn fp_addsub(a: Field, b: Field, sign: i64, v: [i64; 15], i: i64) -> Field {
         if (i == 15) {
             fp_normalize(v)
         } else {
             let x = al_wrap((al_vec_ref(a, i) + al_wrap((sign * al_vec_ref(b, i)))));
-            let v_2: Vec<i64> = map_put(v, i, x); // !unique
+            let v_2: [i64; 15] = map_put(v, i, x);
             fp_addsub(a, b, sign, v_2, al_wrap((i + 1)))
         }
     }
@@ -728,7 +725,7 @@ pub mod acr_tls {
         let b12 = b[12];
         let b13 = b[13];
         let b14 = b[14];
-        let v: Vec<i64> = (vec![
+        let v: [i64; 15] = (vec![
             al_wrap((al_wrap((a0 * b0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))),
             al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))),
             al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))),
@@ -744,18 +741,17 @@ pub mod acr_tls {
             al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))),
             al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19 * al_wrap((a14 * b14)))))),
             al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0))))))))))
-        ]).clone(); // !unique
+        ]).clone();
         fp_normalize(v)
     }
 
     /// Multiply by the public Montgomery coefficient without a full convolution.
     // local
-    // !unique: v: !i64-vec
-    fn fp_scale_loop(a: Field, k: i64, v: Vec<i64>, i: i64) -> Field {
+    fn fp_scale_loop(a: Field, k: i64, v: [i64; 15], i: i64) -> Field {
         if (i == 15) {
             fp_normalize(v)
         } else {
-            let v_2: Vec<i64> = map_put(v, i, al_wrap((k * al_vec_ref(a, i)))); // !unique
+            let v_2: [i64; 15] = map_put(v, i, al_wrap((k * al_vec_ref(a, i))));
             fp_scale_loop(a, k, v_2, al_wrap((i + 1)))
         }
     }
@@ -768,15 +764,14 @@ pub mod acr_tls {
 
     /// Load successive 17-bit little-endian digits, ignoring bit 255.
     // local
-    // !unique: v: !i64-vec
-    fn fp_load(s: String, i: i64, v: Vec<i64>) -> Field {
+    fn fp_load(s: String, i: i64, v: [i64; 15]) -> Field {
         if (i == 15) {
             v
         } else {
             let bit = al_wrap((i * 17));
             let off = (bit >> 3);
             let x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1))) << 8)) | al_wrap((al_at(s, al_wrap((off + 2))) << 16))));
-            let v_2: Vec<i64> = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071)); // !unique
+            let v_2: [i64; 15] = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071));
             fp_load(s, al_wrap((i + 1)), v_2)
         }
     }
@@ -824,14 +819,13 @@ pub mod acr_tls {
 
     /// Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
     // local
-    // !unique: v: !i64-vec
-    fn fp_select_loop(a: Field, b: Field, mask: i64, v: Vec<i64>, i: i64) -> Field {
+    fn fp_select_loop(a: Field, b: Field, mask: i64, v: [i64; 15], i: i64) -> Field {
         if (i == 15) {
             v
         } else {
             let x = al_vec_ref(a, i);
             let y = al_vec_ref(b, i);
-            let v_2: Vec<i64> = map_put(v, i, (x ^ (mask & (x ^ y)))); // !unique
+            let v_2: [i64; 15] = map_put(v, i, (x ^ (mask & (x ^ y))));
             fp_select_loop(a, b, mask, v_2, al_wrap((i + 1)))
         }
     }
@@ -861,7 +855,7 @@ pub mod acr_tls {
         let a12 = a[12];
         let a13 = a[13];
         let a14 = a[14];
-        let v: Vec<i64> = (vec![
+        let v: [i64; 15] = (vec![
             al_wrap((al_wrap((a0 * a0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))),
             al_wrap((al_wrap((2 * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19 * al_wrap((a8 * a8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))),
             al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2 * al_wrap((a0 * a2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))),
@@ -877,7 +871,7 @@ pub mod acr_tls {
             al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38 * al_wrap((a13 * a14)))))))),
             al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19 * al_wrap((a14 * a14)))))),
             al_wrap((al_wrap((a7 * a7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
-        ]).clone(); // !unique
+        ]).clone();
         fp_normalize(v)
     }
 
@@ -976,8 +970,7 @@ pub mod acr_tls {
 
     /// Update one ChaCha20 quarter-round in a uniquely owned, packed state.
     // local
-    // !unique: s: !i64-vec, -> !i64-vec
-    fn qr_state(s: Vec<i64>, a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    fn qr_state(s: [i64; 16], a: i64, b: i64, c: i64, d: i64) -> [i64; 16] {
         let x = al_vec_ref(s, a);
         let y = al_vec_ref(s, b);
         let z = al_vec_ref(s, c);
@@ -995,8 +988,7 @@ pub mod acr_tls {
 
     /// Pack constants, key, counter and nonce into the RFC 8439 layout.
     // local
-    // !unique: -> !i64-vec
-    fn chacha20_init_state(key: String, counter: i64, nonce: String) -> Vec<i64> {
+    fn chacha20_init_state(key: String, counter: i64, nonce: String) -> [i64; 16] {
         (vec![
             1634760805,
             857760878,
@@ -1019,26 +1011,25 @@ pub mod acr_tls {
 
     /// Apply ten column/diagonal double rounds without allocating intermediate states.
     // local
-    // !unique: s: !i64-vec, -> !i64-vec
-    fn chacha20_rounds(r: i64, s: Vec<i64>) -> Vec<i64> {
+    fn chacha20_rounds(r: i64, s: [i64; 16]) -> [i64; 16] {
         if (r == 10) {
             s
         } else {
-            let s_2: Vec<i64> = qr_state(s, 0, 4, 8, 12); // !unique
-            let s_3: Vec<i64> = qr_state(s_2, 1, 5, 9, 13); // !unique
-            let s_4: Vec<i64> = qr_state(s_3, 2, 6, 10, 14); // !unique
-            let s_5: Vec<i64> = qr_state(s_4, 3, 7, 11, 15); // !unique
-            let s_6: Vec<i64> = qr_state(s_5, 0, 5, 10, 15); // !unique
-            let s_7: Vec<i64> = qr_state(s_6, 1, 6, 11, 12); // !unique
-            let s_8: Vec<i64> = qr_state(s_7, 2, 7, 8, 13); // !unique
-            let s_9: Vec<i64> = qr_state(s_8, 3, 4, 9, 14); // !unique
+            let s_2: [i64; 16] = qr_state(s, 0, 4, 8, 12);
+            let s_3: [i64; 16] = qr_state(s_2, 1, 5, 9, 13);
+            let s_4: [i64; 16] = qr_state(s_3, 2, 6, 10, 14);
+            let s_5: [i64; 16] = qr_state(s_4, 3, 7, 11, 15);
+            let s_6: [i64; 16] = qr_state(s_5, 0, 5, 10, 15);
+            let s_7: [i64; 16] = qr_state(s_6, 1, 6, 11, 12);
+            let s_8: [i64; 16] = qr_state(s_7, 2, 7, 8, 13);
+            let s_9: [i64; 16] = qr_state(s_8, 3, 4, 9, 14);
             chacha20_rounds(al_wrap((r + 1)), s_9)
         }
     }
 
     /// Add the initial state back into the mixed state and serialize little-endian.
     // local
-    fn chacha20_serialize(init: Vec<i64>, mixed: Vec<i64>, i: i64, acc: Vec<String>) -> String {
+    fn chacha20_serialize(init: [i64; 16], mixed: [i64; 16], i: i64, acc: Vec<String>) -> String {
         if (i == 16) {
             bytes_concat(reverse(acc))
         } else {
@@ -1699,7 +1690,7 @@ pub mod acr_tls {
 
     /// SHA-512 round constants.
     // local
-    fn sha512_k() -> Vec<Word64> {
+    fn sha512_k() -> [Word64; 80] {
         vec![
             make_word64(1116352408, 3609767458),
             make_word64(1899447441, 602891725),
@@ -1786,7 +1777,7 @@ pub mod acr_tls {
 
     /// SHA-512 initial hash values.
     // local
-    fn sha512_h0() -> Vec<Word64> {
+    fn sha512_h0() -> [Word64; 8] {
         vec![
             make_word64(1779033703, 4089235720),
             make_word64(3144134277, 2227873595),
@@ -1819,7 +1810,7 @@ pub mod acr_tls {
 
     /// Fill the 80-word message schedule, with the first 16 words loaded from the block.
     // local
-    fn sha512_schedule(msg: String, off: i64, i: i64, w: Vec<Word64>) -> Vec<Word64> {
+    fn sha512_schedule(msg: String, off: i64, i: i64, w: [Word64; 80]) -> [Word64; 80] {
         if (i == 80) {
             w
         } else {
@@ -1834,7 +1825,7 @@ pub mod acr_tls {
 
     /// Compress 80 rounds, then add the chaining state modulo 2^64.
     // local
-    fn sha512_rounds(k: Vec<Word64>, w: Vec<Word64>, h: Vec<Word64>, i: i64, a: Word64, b: Word64, c: Word64, d: Word64, e: Word64, f: Word64, g: Word64, hh: Word64) -> Vec<Word64> {
+    fn sha512_rounds(k: [Word64; 80], w: [Word64; 80], h: [Word64; 8], i: i64, a: Word64, b: Word64, c: Word64, d: Word64, e: Word64, f: Word64, g: Word64, hh: Word64) -> [Word64; 8] {
         if (i == 80) {
             vec![
                 word64_add(al_at(h, 0), a),
@@ -1855,7 +1846,7 @@ pub mod acr_tls {
 
     /// Walk SHA-512 blocks without copying a block or rebuilding round constants.
     // local
-    fn sha512_loop(msg: String, off: i64, k: Vec<Word64>, h: Vec<Word64>) -> String {
+    fn sha512_loop(msg: String, off: i64, k: [Word64; 80], h: [Word64; 8]) -> String {
         if (off >= msg.len()) {
             concat(word64_be(al_at(h, 0)), word64_be(al_at(h, 1)), word64_be(al_at(h, 2)), word64_be(al_at(h, 3)), word64_be(al_at(h, 4)), word64_be(al_at(h, 5)), word64_be(al_at(h, 6)), word64_be(al_at(h, 7)))
         } else {
@@ -2132,52 +2123,49 @@ pub mod acr_tls {
 
     /// Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
     // local
-    // !unique: tbl: !i64-vec, -> !i64-vec
-    fn ed_table_store(tbl: Vec<i64>, pt: Vec<Field>, base: i64, i: i64) -> Vec<i64> {
+    fn ed_table_store(tbl: [i64; 960], pt: Vec<Field>, base: i64, i: i64) -> [i64; 960] {
         if (i == 60) {
             tbl
         } else {
-            let tbl_2: Vec<i64> = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 15)), pt), al_mod(i, 15))); // !unique
+            let tbl_2: [i64; 960] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 15)), pt), al_mod(i, 15)));
             ed_table_store(tbl_2, pt, base, al_wrap((i + 1)))
         }
     }
 
     /// Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
     // local
-    // !unique: tbl: !i64-vec
-    fn ed_table_fill(tbl: Vec<i64>, p: Vec<Field>, prev: Vec<Field>, j: i64) -> Vec<i64> {
+    fn ed_table_fill(tbl: [i64; 960], p: Vec<Field>, prev: Vec<Field>, j: i64) -> [i64; 960] {
         if (j == 16) {
             tbl
         } else {
             let cur = (if (j == 2) { ed_point_double(p) } else { ed_point_add(prev, p) });
-            let tbl_2: Vec<i64> = ed_table_store(tbl, cur, al_wrap((j * 60)), 0); // !unique
+            let tbl_2: [i64; 960] = ed_table_store(tbl, cur, al_wrap((j * 60)), 0);
             ed_table_fill(tbl_2, p, cur, al_wrap((j + 1)))
         }
     }
 
     /// Precompute [0]P..[15]P as one 960-limb table for the radix-16 fixed-window multiplication.
     // local
-    fn ed_table(p: Vec<Field>) -> Vec<i64> {
-        let tbl: Vec<i64> = ed_table_store(vec![0; (960) as usize], ed_identity(), 0, 0); // !unique
-        let tbl_2: Vec<i64> = ed_table_store(tbl, p, 60, 0); // !unique
+    fn ed_table(p: Vec<Field>) -> [i64; 960] {
+        let tbl: [i64; 960] = ed_table_store(vec![0; (960) as usize], ed_identity(), 0, 0);
+        let tbl_2: [i64; 960] = ed_table_store(tbl, p, 60, 0);
         ed_table_fill(tbl_2, p, p, 2)
     }
 
     /// Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
     // local
-    // !unique: m: !i64-vec
-    fn ed_digit_masks(digit: i64, m: Vec<i64>, j: i64) -> Vec<i64> {
+    fn ed_digit_masks(digit: i64, m: [i64; 16], j: i64) -> [i64; 16] {
         if (j == 16) {
             m
         } else {
-            let m_2: Vec<i64> = map_put(m, j, al_wrap((0 - ((al_wrap(((j ^ digit) - 1)) >> 8) & 1)))); // !unique
+            let m_2: [i64; 16] = map_put(m, j, al_wrap((0 - ((al_wrap(((j ^ digit) - 1)) >> 8) & 1))));
             ed_digit_masks(digit, m_2, al_wrap((j + 1)))
         }
     }
 
     /// OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
     // local
-    fn ed_table_limb(tbl: Vec<i64>, masks: Vec<i64>, off: i64, j: i64, acc: i64) -> i64 {
+    fn ed_table_limb(tbl: [i64; 960], masks: [i64; 16], off: i64, j: i64, acc: i64) -> i64 {
         if (j == 16) {
             acc
         } else {
@@ -2187,8 +2175,7 @@ pub mod acr_tls {
 
     /// Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
     // local
-    // !unique: v: !i64-vec
-    fn ed_table_coord(tbl: Vec<i64>, masks: Option<Vec<i64>>, digit: i64, c: i64, v: Vec<i64>, i: i64) -> Field {
+    fn ed_table_coord(tbl: [i64; 960], masks: Option<[i64; 16]>, digit: i64, c: i64, v: [i64; 15], i: i64) -> Field {
         if (i == 15) {
             v
         } else {
@@ -2198,14 +2185,14 @@ pub mod acr_tls {
             } else {
                 ed_table_limb(tbl, masks, off, 0, 0)
             };
-            let v_2: Vec<i64> = map_put(v, i, x); // !unique
+            let v_2: [i64; 15] = map_put(v, i, x);
             ed_table_coord(tbl, masks, digit, c, v_2, al_wrap((i + 1)))
         }
     }
 
     /// Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
     // local
-    fn ed_table_entry(tbl: Vec<i64>, digit: i64, secret: bool) -> Vec<Field> {
+    fn ed_table_entry(tbl: [i64; 960], digit: i64, secret: bool) -> Vec<Field> {
         let masks = (if al_truthy(secret) { ed_digit_masks(digit, vec![0; (16) as usize], 0) } else { None });
         vec![
             ed_table_coord(tbl, masks, digit, 0, vec![0; (15) as usize], 0),
@@ -2217,7 +2204,7 @@ pub mod acr_tls {
 
     /// Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
     // local
-    fn ed_window_loop(scalar: String, tbl: Vec<i64>, secret: bool, w: i64, acc: Vec<Field>) -> Vec<Field> {
+    fn ed_window_loop(scalar: String, tbl: [i64; 960], secret: bool, w: i64, acc: Vec<Field>) -> Vec<Field> {
         if (w < 0) {
             acc
         } else {
@@ -2229,7 +2216,7 @@ pub mod acr_tls {
 
     /// Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
     // local
-    fn ed_scalarmult(scalar: String, tbl: Vec<i64>, secret: bool) -> Vec<Field> {
+    fn ed_scalarmult(scalar: String, tbl: [i64; 960], secret: bool) -> Vec<Field> {
         ed_window_loop(scalar, tbl, secret, 63, ed_identity())
     }
 
@@ -6696,7 +6683,7 @@ pub mod acr_tls {
 
     /// Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
     // local
-    // !caps: (!io !fs-ro !actors !dyn)
+    // !caps: (!io !fs-ro !actors !e)
     fn https_conn_actor<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, reaper: Pid<TlsHttpsReaperMsg>) -> bool {
         acr_https_handle_conn(fd, cert_der, priv_seed, handler);
         {
@@ -6710,7 +6697,7 @@ pub mod acr_tls {
     /// killed (a stale handle close is a no-op), so handler failures never leak descriptors or hang clients.
     /// After 'stop it exits once every worker has finished.
     // local
-    // !caps: (!io !fs-ro !actors !dyn)
+    // !caps: (!io !fs-ro !actors !e)
     fn https_reaper<R>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, active: HashMap<Pid<HttpsWorkerMsg>, i64>, stopping: bool) -> bool {
         if (al_truthy(stopping) && (active.len() == 0)) {
             true
@@ -6772,7 +6759,7 @@ pub mod acr_tls {
 
     /// Start HTTPS with a handler receiving :method, :path, :query and :body strings.
     /// The returned listener handle supplies the bound port and supports stop.
-    // !caps: (!io !fs-ro !actors !dyn)
+    // !caps: (!io !fs-ro !actors !e)
     pub fn acr_https_start<R>(port: i64, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, cert_der: String, priv_seed: String) -> HashMap<Symbol, i64> {
         let lr = acr_tcp_listen(port);
         if lr.is_none() {
@@ -6960,7 +6947,7 @@ pub mod acr_tls {
 
     /// Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response.
     // local
-    // !caps: (!io !fs-ro !actors !dyn)
+    // !caps: (!io !fs-ro !actors !e)
     fn acr_https_handle_conn<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>) -> bool {
         let conn = tls_server_hs(fd, tls_server_cfg(cert_der, priv_seed), tls_deadline(10000));
         if conn.is_none() {
@@ -6984,7 +6971,7 @@ pub mod acr_tls {
 
     /// Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
     // local
-    // !caps: !dyn
+    // !caps: !e
     fn call_http_handler<R>(handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, data: String) -> HashMap<Symbol, R> {
         let nl = string_find(data, "\r\n", 0);
         let line = if (nl < 0) {

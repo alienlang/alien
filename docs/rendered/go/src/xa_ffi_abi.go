@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -509,6 +509,154 @@ func xaFfiSigsEqualP(p1 any, r1 any, p2 any, r2 any) any {
 	return alAnd(alEqual(r1, r2), func() any { return xaFfiParamTypesEqP(p1, p2) })
 }
 
+// Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
+// the compiled object defines its runtime routines, trampolines and globals under these prefixes.
+func xaFfiInternalPrefix(s any) any {
+	if ((alLen(s) >= 3) && alEqual(alSub(s, 0, 3), "rt_")) {
+		return "rt_"
+	} else if ((alLen(s) >= 3) && alEqual(alSub(s, 0, 3), "xa_")) {
+		return "xa_"
+	} else if ((alLen(s) >= 4) && alEqual(alSub(s, 0, 4), "acr_")) {
+		return "acr_"
+	} else {
+		return nil
+	}
+}
+
+// Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
+func xaFfiLibcReservedP(s any) any {
+	return xaFfiStrInP(
+		s,
+		[]any{
+			"malloc",
+			"free",
+			"calloc",
+			"realloc",
+			"reallocarray",
+			"posix_memalign",
+			"aligned_alloc",
+			"memalign",
+			"valloc",
+			"pvalloc",
+			"malloc_usable_size",
+			"memcpy",
+			"memmove",
+			"memset",
+			"memcmp",
+			"memchr",
+			"strlen",
+			"strnlen",
+			"strcmp",
+			"strncmp",
+			"strcpy",
+			"strncpy",
+			"strcat",
+			"strdup",
+			"strndup",
+			"strchr",
+			"strrchr",
+			"strstr",
+			"abort",
+			"exit",
+			"_exit",
+			"_Exit",
+			"atexit",
+			"at_quick_exit",
+			"quick_exit",
+			"errno",
+			"environ",
+			"getauxval",
+			"dlopen",
+			"dlsym",
+			"dlclose",
+			"dlerror",
+			"dladdr",
+			"signal",
+			"sigaction",
+			"sigprocmask",
+			"raise",
+			"fork",
+			"vfork",
+			"execve",
+			"execvp",
+			"system",
+			"getpid",
+			"gettid",
+			"syscall",
+			"setjmp",
+			"longjmp",
+			"sigsetjmp",
+			"siglongjmp",
+			"printf",
+			"fprintf",
+			"sprintf",
+			"snprintf",
+			"puts",
+			"fputs",
+			"fwrite",
+			"fread",
+			"fflush",
+			"fopen",
+			"fclose",
+			"stdin",
+			"stdout",
+			"stderr",
+			"_init",
+			"_fini",
+		},
+	)
+}
+
+// Explain why an export-c C symbol is reserved (internal runtime namespace, C-reserved identifier, the pthread or
+// runtime-import namespace, or a core libc name whose global definition would interpose the host process), or nil.
+func xaFfiExportReservedWhy(s any, palImports any) any {
+	ip := xaFfiInternalPrefix(s)
+	if (!(ip == nil)) {
+		return alCat("the internal runtime namespace ", ip)
+	} else if ((alLen(s) >= 2) && alEqual(alSub(s, 0, 2), "__")) {
+		return "a reserved C identifier (leading __)"
+	} else if ((alLen(s) >= 2) && (alAt(s, 0) == 95) && (alAt(s, 1) >= 65) && (alAt(s, 1) <= 90)) {
+		return "a reserved C identifier (leading _ and an uppercase letter)"
+	} else if ((alLen(s) >= 8) && alEqual(alSub(s, 0, 8), "pthread_")) {
+		return "the pthread namespace the runtime imports"
+	} else if alTruthy(xaFfiStrInP(s, palImports)) {
+		return "a libc/libSystem symbol the Alien runtime imports"
+	} else if alTruthy(xaFfiLibcReservedP(s)) {
+		return "a core libc/loader symbol (a global definition would interpose it)"
+	} else {
+		return nil
+	}
+}
+
+// Return the first reserved-name explanation (`<symbol> is reserved: <why>`) among the generated lifecycle symbol
+// names, or nil.
+func xaFfiLifecycleReservedLoop(names any) any {
+	if (names == nil) {
+		return nil
+	} else {
+		why := xaFfiExportReservedWhy(alHead(names), nil)
+		if (why == nil) {
+			return xaFfiLifecycleReservedLoop(alTail(names))
+		} else {
+			return alCat(alHead(names), alCat(" is reserved: ", why))
+		}
+	}
+}
+
+// Explain why `--lib-prefix` pfx is reserved, or nil: a leading underscore is reserved for C file-scope identifiers
+// (and turns into a double underscore in Apple Mach-O names), and every generated lifecycle symbol (pfx +
+// alien_lib_init, ...) must pass the export-c reserved-name rules (runtime rt_/xa_/acr_ namespaces, __, _[A-Z],
+// pthread_).
+func xaFfiLibPrefixReservedWhy(pfx any) any {
+	if ((!stringp(pfx)) || (alLen(pfx) == 0)) {
+		return nil
+	} else if (alAt(pfx, 0) == 95) {
+		return "a leading underscore is reserved for C file-scope identifiers"
+	} else {
+		return xaFfiLifecycleReservedLoop(xaFfiLifecycleNames(pfx))
+	}
+}
+
 // Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names.
 func xaFfiSeedSymMap(names any, symPfx any, tag any, tbl any) any {
 	if (names == nil) {
@@ -524,8 +672,10 @@ func xaFfiSeedSymMap(names any, symPfx any, tag any, tbl any) any {
 	}
 }
 
-// Validate all `(extern-c ...)` declarations for ABI limits and linker symbol collisions.
-func xaFfiValidateExternsLoop(exts any, isa any, symPfx any, tbl any) any {
+// Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
+// would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
+// symbol collisions.
+func xaFfiValidateExternsLoop(exts any, isa any, symPfx any, funs any, tbl any) any {
 	if (exts == nil) {
 		return tbl
 	} else {
@@ -535,18 +685,35 @@ func xaFfiValidateExternsLoop(exts any, isa any, symPfx any, tbl any) any {
 		ps := xaFfiExtParams(d)
 		rty := xaFfiExtRet(d)
 		nsym := xaFfiNormSym(symPfx, csym)
+		akey := alCat(" ?extern-c-binding:", stringDowncase(anm))
+		ahit := xaSbGetVal(akey, tbl)
+		ip := xaFfiInternalPrefix(csym)
 		_rok := xaFfiCheckAbiRegs(ps, isa, alCat("extern-c ", anm))
 		hit := xaSbGetVal(nsym, tbl)
-		if (hit == nil) {
+		if (!(ip == nil)) {
+			panic(alCat("FFI error: extern-c symbol ", alCat(csym, alCat(" uses the internal runtime namespace ", ip))))
+		} else if ((!(ahit == nil)) &&
+			(!(alEqual(alHead(ahit), csym) && alTruthy(xaFfiSigsEqualP(ps, rty, nth(1, ahit), nth(2, ahit)))))) {
+			panic(alCat("FFI error: duplicate extern-c binding ", alCat(anm, " with a different C symbol or signature")))
+		} else if ((!(funs == nil)) && (!(xaSbGetVal(stringDowncase(anm), funs) == nil))) {
+			panic(alCat("FFI error: extern-c binding ", alCat(anm, " collides with a defined function")))
+		} else if (hit == nil) {
 			return xaFfiValidateExternsLoop(
 				alTail(exts),
 				isa,
 				symPfx,
-				xaSbPut(nsym, []any{alSym("extern-c"), ps, rty, anm}, tbl),
+				funs,
+				xaSbPut(akey, []any{csym, ps, rty}, xaSbPut(nsym, []any{alSym("extern-c"), ps, rty, anm}, tbl)),
 			)
 		} else if alEq(alHead(hit), alSym("extern-c")) {
 			if alTruthy(xaFfiSigsEqualP(ps, rty, nth(1, hit), nth(2, hit))) {
-				return xaFfiValidateExternsLoop(alTail(exts), isa, symPfx, tbl)
+				return xaFfiValidateExternsLoop(
+					alTail(exts),
+					isa,
+					symPfx,
+					funs,
+					xaSbPut(akey, []any{csym, ps, rty}, tbl),
+				)
 			} else {
 				panic(alCat("FFI error: conflicting extern-c signatures for C symbol ", csym))
 			}
@@ -579,8 +746,9 @@ func xaFfiCheckExpParamsLoop(ffiPs any, normPs any, rawPs any, idx any, csym any
 	}
 }
 
-// Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness.
-func xaFfiValidateExportsLoop(exps any, mod any, isa any, symPfx any, funs any, ftypes any, stypes any, utbl any, tbl any) any {
+// Validate all `(export-c ...)` declarations against target functions, ABI limits, reserved names (internal runtime
+// namespaces, C-reserved identifiers, pthread/runtime imports and core libc symbols), and linker symbol uniqueness.
+func xaFfiValidateExportsLoop(exps any, mod any, isa any, symPfx any, funs any, ftypes any, stypes any, utbl any, palImports any, tbl any) any {
 	if (exps == nil) {
 		return tbl
 	} else {
@@ -590,6 +758,8 @@ func xaFfiValidateExportsLoop(exps any, mod any, isa any, symPfx any, funs any, 
 		ps := xaFfiExpParams(d)
 		rty := xaFfiExpRet(d)
 		nsym := xaFfiNormSym(symPfx, csym)
+		why := xaFfiExportReservedWhy(csym, palImports)
+		_why := func() any { if (why == nil) { return true }; return func() any { panic(alCat("FFI error: export-c symbol ", alCat(csym, alCat(" is reserved: ", why)))) }() }()
 		_rok := xaFfiCheckAbiRegs(ps, isa, alCat("export-c ", csym))
 		hit := xaSbGetVal(nsym, tbl)
 		if (!(hit == nil)) {
@@ -630,6 +800,7 @@ func xaFfiValidateExportsLoop(exps any, mod any, isa any, symPfx any, funs any, 
 						ftypes,
 						stypes,
 						utbl,
+						palImports,
 						xaSbPut(nsym, []any{alSym("export-c"), ps, rty, afn}, tbl),
 					)
 				}
@@ -638,7 +809,8 @@ func xaFfiValidateExportsLoop(exps any, mod any, isa any, symPfx any, funs any, 
 	}
 }
 
-// Convert a bitmask of target-denied capabilities into a list of capability name strings.
+// Reject any function whose declared capabilities intersect deny-mask (the target's denied set, plus ffi on builds
+// that are not --out-obj); sound because functions are pure by default (declared caps cover every inferred use).
 func xaFfiCheckDeniedCapsLoop(names any, fncaps any, denyMask any) any {
 	if (names == nil) {
 		return true
@@ -661,7 +833,6 @@ func xaFfiValidateMod(mod any) any {
 	td := xaCmodTargetDesc(mod)
 	isa := xaTgtIsa(td)
 	symPfx := xaTgtSymPfx(td)
-	denyMask := xaTgtCapsDeny(td)
 	outObjP := xaCmodOutObjP(mod)
 	libP := xaCmodLibModeP(mod)
 	libPfx := xaCmodLibPrefix(mod)
@@ -670,24 +841,30 @@ func xaFfiValidateMod(mod any) any {
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
 	if (xaFfiLibPrefixValidP(libPfx) == nil) {
 		panic(alCat("FFI error: invalid --lib-prefix identifier: ", alStr(libPfx)))
+	} else if (alTruthy(libP) && (!(xaFfiLibPrefixReservedWhy(libPfx) == nil))) {
+		panic(alCat("FFI error: --lib-prefix ", alCat(libPfx, alCat(" is reserved: ", xaFfiLibPrefixReservedWhy(libPfx)))))
 	} else if (alTruthy(libP) && (!alTruthy(outObjP))) {
 		panic("Target error: --lib requires --out-obj <path.o>")
 	} else if (alTruthy(libP) && (!(xaCmodXcmglobord(mod) == nil))) {
 		panic("FFI error: --lib mode forbids mutable defvar globals")
 	} else if ((!alTruthy(outObjP)) && (!(exts == nil))) {
 		panic("FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)")
+	} else if ((!alTruthy(libP)) && (!(exps == nil))) {
+		panic("FFI error: export-c requires --lib (C-callable exports run on the library lifecycle; use --out-obj <path.o> --lib)")
 	} else {
-		_dok := func() any { if (denyMask == 0) { return true }; return xaFfiCheckDeniedCapsLoop(xaCmodXcmfunord(mod), xaCmodFncaps(mod), denyMask) }()
+		effDeny := xaCapsEffDenyMask(mod)
+		_dok := func() any { if (effDeny == 0) { return true }; return xaFfiCheckDeniedCapsLoop(xaCmodXcmfunord(mod), xaCmodFncaps(mod), effDeny) }()
 		hasFfi := alOr((!(exts == nil)), func() any { return alOr((!(exps == nil)), func() any { return libP }) })
 		if (hasFfi == nil) {
 			return mod
 		} else {
 			t0 := xaFfiSeedSymMap([]any{"main", "_start"}, symPfx, alSym("reserved"), map[any]any{})
 			t1 := xaFfiSeedSymMap(xaFfiLifecycleNames(libPfx), symPfx, alSym("lifecycle"), t0)
-			t2 := xaFfiValidateExternsLoop(exts, isa, symPfx, t1)
+			t2 := xaFfiValidateExternsLoop(exts, isa, symPfx, xaCmodXcmfuns(mod), t1)
 			tt := xaCmodTyptbl(mod)
 			ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
 			stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+			palImports := func() any { if (exps == nil) { return nil }; return xaAirRtPalImportNames() }()
 			_t3 := xaFfiValidateExportsLoop(
 				exps,
 				mod,
@@ -697,6 +874,7 @@ func xaFfiValidateMod(mod any) any {
 				ftypes,
 				stypes,
 				xaCmodUtbl(mod),
+				palImports,
 				t2,
 			)
 			return mod

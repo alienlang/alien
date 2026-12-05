@@ -7955,10 +7955,13 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
     let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
     let cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None);
     let text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None);
-    let trelocs = tail(cp2);
     let dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None);
     let data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None);
-    let drelocs = tail(dp2);
+    let tmap = xa_obj_map_num_trelocs(tail(cp2), text_m, data_m, HashMap::new(), None, None);
+    let dmap = xa_obj_map_num_drelocs(tail(dp2), text_m, data_m, nth(2, tmap), nth(1, tmap), None);
+    let trelocs = nth(0, tmap);
+    let drelocs = nth(0, dmap);
+    let local_defs_all = xa_append_fast(local_defs, reverse(nth(1, dmap)));
     let lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None);
     let lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "");
     vec![
@@ -7974,7 +7977,7 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
         bss_size,
         trelocs,
         drelocs,
-        local_defs,
+        local_defs_all,
         gdefs_resolved,
         ext_syms
     ]

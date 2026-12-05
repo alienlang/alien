@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 150 fns, 9 structs | 82 effectful]
+% [Alien pure view (erlang) | 153 fns, 9 structs | 83 effectful]
 % effects: spawn=7
 -module(acr_http).
--export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
+-export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
 -export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpreapermsg/0, httpresponsevalue/0, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
@@ -1954,6 +1954,142 @@ end}),
         end
     end.
 
+%% Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
+%% hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
+% local
+% -spec strip_framing_loop(#{K => U}, list(K)) -> #{K => U}.
+strip_framing_loop(Hdrs, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Hdrs;
+        false ->
+            K0 = al_car(Keys),
+            Name = trim_ows(al_str(K0)),
+            N = al_len(Name),
+            Drop = case case (N =:= 14) of true -> eq_ci_slice_p(Name, 0, 14, "content-length"); false -> nil end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case case (N =:= 17) of true -> eq_ci_slice_p(Name, 0, 17, "transfer-encoding"); false -> nil end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (N =:= 10) of true -> eq_ci_slice_p(Name, 0, 10, "connection"); false -> nil end
+                    end
+            end,
+            strip_framing_loop(
+                case al_truthy(Drop) of
+                    true -> maps:remove(K0, Hdrs);
+                    false -> Hdrs
+                end,
+                al_cdr(Keys)
+            )
+    end.
+
+%% Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+% local
+% -spec copy_str_headers(#{K => U}, list(K), #{string() => string()}) -> #{string() => string()}.
+copy_str_headers(Hdrs, Keys, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false ->
+            K0 = al_car(Keys),
+            copy_str_headers(Hdrs, al_cdr(Keys), al_put(Acc, al_str(K0), al_str(maps:get(K0, Hdrs, nil))))
+    end.
+
+%% Serves regular file path as a complete response from inside a handler. Handler Content-Length,
+%% Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
+%% if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
+%% non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
+%% HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
+%% path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+% !caps: (!io !actors !fs-ro !try)
+% -spec acr_http_send_file(#{atom() => V}, integer(), #{K => U} | nil, string()) -> #{atom() => V}.
+acr_http_send_file(Req, Status, Headers, Path) ->
+    Rq = case (0 =:= 1) of
+        true -> req;
+        false -> Req
+    end,
+    St = sys_stat(Path),
+    Hdrs0 = case is_map(Headers) of
+        true -> Headers;
+        false -> #{}
+    end,
+    Closes = headers_closes_conn_p(Hdrs0),
+    Hdrs = strip_framing_loop(Hdrs0, maps:keys(Hdrs0)),
+    case ((St =:= nil orelse St =:= []) orelse (not ((al_nth(2, St) band 61440) =:= 32768))) of
+        true -> acr_http_text(404, "Not Found");
+        false -> case (al_car(St) > 1152921504606846975) of
+            true -> acr_http_text(500, "Internal Server Error");
+            false -> case (maps:is_key(':tls-conn', Rq) orelse (not maps:is_key(':fd', Rq))) of
+                true -> Rd = al_try(fun() -> read_file(Path) end),
+                HdrsTls = copy_str_headers(
+                    Hdrs,
+                    maps:keys(Hdrs),
+                    case al_truthy(Closes) of
+                        true -> #{"connection" => "close"};
+                        false -> #{}
+                    end
+                ),
+                case ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso
+                    (al_at(Rd, 0) =:= ok) andalso
+                    is_list(al_at(Rd, 1))) of
+                    true -> acr_http_response(Status, HdrsTls, al_at(Rd, 1));
+                    false -> acr_http_text(404, "Not Found")
+                end;
+                false -> Size = al_car(St),
+                Fd = maps:get(':fd', Rq, nil),
+                Bodyless = case status_no_body_p(Status) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (maps:get(':method', Rq, nil) =:= "HEAD")
+                end,
+                Ka = case (maps:is_key(':keep-alive', Rq) andalso (not al_truthy(status_interim_p(Status)))) of
+                    true -> maps:get(':keep-alive', Rq, nil);
+                    false -> nil
+                end,
+                Tmo = case maps:is_key(':write-timeout-ms', Rq) of
+                    true -> maps:get(':write-timeout-ms', Rq, nil);
+                    false -> 15000
+                end,
+                KaEff = case al_truthy(Ka) of true -> (not al_truthy(Closes)); false -> nil end,
+                Ft = format_headers_tracked(
+                    Hdrs,
+                    maps:keys(Hdrs),
+                    [format_status_line(Status)],
+                    nil,
+                    nil,
+                    nil,
+                    nil,
+                    true,
+                    true
+                ),
+                H1 = al_at(Ft, 0),
+                H2 = case al_truthy(status_no_body_p(Status)) of
+                    true -> H1;
+                    false -> al_cons(("content-length: " ++ al_str(Size) ++ "\r\n"), H1)
+                end,
+                H3 = al_cons(case al_truthy(KaEff) of
+    true -> "connection: keep-alive\r\n";
+    false -> "connection: close\r\n"
+end, H2),
+                Wire = bytes_concat(lists:reverse(al_cons("\r\n", H3))),
+                BodyCnt = case al_truthy(Bodyless) of
+                    true -> 0;
+                    false -> Size
+                end,
+                case ((BodyCnt + al_len(Wire)) > 1152921504606846975) of
+                    true -> acr_http_text(500, "Internal Server Error");
+                    false ->
+                        Nw = acr_net:acr_net_sendfile_status(Fd, Wire, Path, 0, BodyCnt, Tmo),
+                        case ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw < 0)) of
+                            true -> acr_http_text(404, "Not Found");
+                            false ->
+                                Ok = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_wrap((al_len(Wire) + BodyCnt)))),
+                                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> KaEff; false -> nil end, ':ok' => Ok})
+                        end
+                end
+            end
+        end
+    end.
+
 %% Checks whether route method matches request method ("*" matches any method).
 % local
 % -spec route_method_ok_p(string(), string()) -> boolean().
@@ -2413,24 +2549,25 @@ http_shared_listeners(Fd, N) ->
     end.
 
 %% Builds supervisor specs for all listeners so shutdown covers the entire group.
-%% The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+%% Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
 % local
-% !caps: (!io !actors !dyn)
-% -spec http_listener_specs(list(integer()), pid(), integer(), list(E)) -> list(E).
-http_listener_specs(Listeners, Reaper, PollMs, Acc) ->
-    case (Listeners =:= nil orelse Listeners =:= []) of
-        true -> Acc;
+% !caps: (!io !actors !e)
+% -spec http_listener_specs(list(integer()), pid(), integer()) -> list().
+http_listener_specs(Listeners, Reaper, PollMs) ->
+    Result_1 = case (Listeners =:= nil orelse Listeners =:= []) of
+        true -> nil;
         false ->
-            Spec = case (0 =:= 1) of
-                true -> spec;
-                false -> ['http-listener', fun accept_loop_actor/3, [al_car(Listeners), Reaper, PollMs]]
-            end,
-            http_listener_specs(al_cdr(Listeners), Reaper, PollMs, al_cons(Spec, Acc))
-    end.
+            al_cons(acr_supervisor:acr_child_spec(
+    'http-listener',
+    fun() -> accept_loop_actor(al_car(Listeners), Reaper, PollMs) end
+), http_listener_specs(al_cdr(Listeners), Reaper, PollMs))
+    end,
+    al_assert(al_truthy(acr_supervisor:childspec(sym, sym, '!e')), "ensures"),
+    Result_1.
 
 %% Acquires all listeners before starting actors, returning nil if any bind fails.
 % local
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec http_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil, integer(), boolean()) -> #{atom() => X} | nil.
 http_start_impl(Port, Handler, Opts, N, Reuseport) ->
     Lp = case al_truthy(Reuseport) of
@@ -2464,8 +2601,8 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
                     Cfg = #{':read-timeout-ms' => opt_i64(Opts, ':read-timeout-ms', 15000), ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
                     PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
                     Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
-                    Specs = http_listener_specs(AcceptListeners, Reaper, PollMs, nil),
-                    SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+                    Specs = http_listener_specs(AcceptListeners, Reaper, PollMs),
+                    SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
                     Handle = hrec(#{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper}),
                     receive
                         ['sup-ready', P, _] when (P =:= SupPid) -> Handle
@@ -2478,7 +2615,7 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
 
 %% Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 %% :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_start(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil) -> R.
 acr_http_start(Port, Handler, Opts) ->
     N = opt_i64(
@@ -2513,13 +2650,13 @@ acr_http_start(Port, Handler, Opts) ->
     Srv.
 
 %% Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_listen(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
 acr_http_listen(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
 
 %% Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_serve(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
 acr_http_serve(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
@@ -2855,7 +2992,7 @@ https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) ->
 
 %% Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 % local
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec https_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> #{atom() => X} | nil.
 https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
@@ -2868,8 +3005,13 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
             Cfg = #{':read-timeout-ms' => RdTmo, ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
             HsTmo = opt_i64(Opts, ':handshake-timeout-ms', RdTmo),
             Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
-            Specs = [['https-listener', fun https_accept_loop_actor/5, [Lfd, CertDer, PrivSeed, Reaper, HsTmo]]],
-            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+            Specs = [
+                acr_supervisor:acr_child_spec(
+                    'https-listener',
+                    fun() -> https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) end
+                )
+            ],
+            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
             _Ready = receive
                 ['sup-ready', P, _] when (P =:= SupPid) -> ok
             after 5000 ->
@@ -2880,7 +3022,7 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 %% Returned server handle works with acr-http-port and acr-http-stop.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_https_serve_opts(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> R.
 acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
     Srv = case (0 =:= 1) of
@@ -2890,7 +3032,7 @@ acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
     Srv.
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_https_serve(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string()) -> R.
 acr_https_serve(Port, Handler, CertDer, PrivSeed) ->
     acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, #{}).
@@ -3347,7 +3489,7 @@ acr_https_session_close(Sess) ->
     acr_tls:acr_tls_close(httpssession_conn(Sess)).
 
 %% Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_serve_multi(integer(), fun((#{atom() => V}) -> #{atom() => W}), integer(), #{atom() => U} | nil) -> R.
 acr_http_serve_multi(Port, Handler, NAcceptors, Opts) ->
     Srv = case (0 =:= 1) of
@@ -3795,6 +3937,11 @@ al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_null(nil) -> true;
 al_null([]) -> true;

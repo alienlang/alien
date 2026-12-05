@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1008 fns, 0 structs | 74 effectful]
+# [Alien pure view (python) | 1010 fns, 0 structs | 74 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5448,7 +5448,8 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
             "Core",
             bytes_concat(
                 [
-                    "set_option linter.unusedVariables false\n\n",
+                    "set_option linter.unusedVariables false\n",
+                    "set_option linter.unusedSectionVars false\n\n",
                     "inductive AVal where\n",
                     "  | nil : AVal\n",
                     "  | int : Int -> AVal\n",
@@ -5535,14 +5536,14 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
             bytes_concat(
                 [
                     "instance : Inhabited AVal := ⟨AVal.nil⟩\n",
-                    "-- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a\n",
-                    "-- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem\n",
-                    "-- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat\n",
-                    "-- an #eval of an expression that reaches aUnmodelled as the program's value.\n",
-                    "opaque aUnmodelled (tag : String) (v : AVal) : AVal\n\n",
-                    "-- Typed-model result of + - * / mod over two UNVALIDATED ints (ADT payloads, container elements, generic\n",
-                    "-- fields): float op float does not trap at runtime (1.5 - 1.5 = 0.0, which no literal 0 matches), so no integer\n",
-                    "-- identity may hold. Built on the kernel-opaque aUnmodelled, the kernel cannot evaluate it.\n",
+                    "-- Unspecified operations take an explicit interpretation, with no global instance or default result.\n",
+                    "class AValModel where\n",
+                    "  unmodelled : String -> AVal -> AVal\n",
+                    "  isPid : AVal -> Bool\n",
+                    "  isUnmodelledTag : String -> AVal -> Bool\n\n",
+                    "variable [AValModel]\n\n",
+                    "def aUnmodelled (tag : String) (v : AVal) : AVal := AValModel.unmodelled tag v\n\n",
+                    "-- Arithmetic over two UNVALIDATED ints could operate on floats at runtime; leave its result unspecified.\n",
                     "def aUtdInt (op : String) (a b : Int) : Int :=\n",
                     "  match aUnmodelled op (AVal.pair (AVal.int a) (AVal.int b)) with\n",
                     "  | AVal.int n => n\n",
@@ -5761,7 +5762,7 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "  | some false, b => b\n",
                     "  | none, _ => none\n",
                     "-- Selects a `match` arm from its pattern test: a decided test picks the arm or the fallthrough outright, while\n",
-                    "-- an undecidable (none) test yields the kernel-opaque marker u, so BOTH the arm body and the fallthrough stay\n",
+                    "-- an undecidable (none) test yields the model-dependent marker u, so BOTH the arm body and the fallthrough stay\n",
                     "-- live under `if aTruth ...` and neither side's free variables can be discarded by the model.\n",
                     "@[simp] def aPatTake : Option Bool -> AVal -> AVal\n",
                     "  | some true, _ => aTrue\n",
@@ -5796,32 +5797,44 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "  | .nil, .nil => true\n",
                     "  | x, y => aValEq x y\n",
                     "@[simp] def aMapEmpty : AVal := AVal.map []\n",
+                    "@[simp] def aMapAnyDataTagCmp (k : AVal) : List (AVal × AVal) -> Bool\n",
+                    "  | [] => false\n",
+                    "  | (k', _) :: rest => aHasDataTagIntCmp k k' || aMapAnyDataTagCmp k rest\n",
+                    "@[simp] theorem aMapAnyDataTagCmp_sym (s : String) (kvs : List (AVal × AVal)) :\n",
+                    "    aMapAnyDataTagCmp (AVal.sym s) kvs = false := by\n",
+                    "  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n",
+                    "@[simp] theorem aMapAnyDataTagCmp_str (s : String) (kvs : List (AVal × AVal)) :\n",
+                    "    aMapAnyDataTagCmp (AVal.str s) kvs = false := by\n",
+                    "  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n",
+                    "@[simp] theorem aMapAnyDataTagCmp_nil (kvs : List (AVal × AVal)) :\n",
+                    "    aMapAnyDataTagCmp AVal.nil kvs = false := by\n",
+                    "  induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]\n",
                     "@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal\n",
                     "  | [] => AVal.nil\n",
                     "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest\n",
                     "@[simp] def aMapGet : AVal -> AVal -> AVal\n",
-                    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n",
+                    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-get-data-tag\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n",
                     "  | _, _ => AVal.nil\n",
                     "@[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal\n",
                     "  | [] => d\n",
                     "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest\n",
                     "@[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal\n",
-                    "  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled \"map-get-or-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs\n",
+                    "  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled \"map-get-or-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-get-or-data-tag\" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs\n",
                     "  | _, _, _ => AVal.err \"map-get-or\"\n",
                     "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n",
                     "  | [] => []\n",
                     "  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest\n",
                     "@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal\n",
-                    "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n",
+                    "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-put-data-tag\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n",
                     "  | m, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]\n",
                     "@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool\n",
                     "  | [] => false\n",
                     "  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest\n",
                     "@[simp] def aMapHas : AVal -> AVal -> AVal\n",
-                    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n",
+                    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-has-data-tag\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n",
                     "  | _, _ => AVal.nil\n",
                     "@[simp] def aMapDel : AVal -> AVal -> AVal\n",
-                    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n",
+                    "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-del-data-tag\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n",
                     "  | _, _ => AVal.map []\n",
                     "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n",
                     "-- Distinct key classes share no matching stored key.\n",
@@ -5863,7 +5876,7 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                 [
                     "-- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned\n",
                     "-- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore\n",
-                    "-- returns the kernel-opaque aUnmodelled for any err element (a data tag, or the product of a trap).\n",
+                    "-- returns the model-dependent aUnmodelled for any err element (a data tag, or the product of a trap).\n",
                     "@[simp] def aVecRaw : AVal -> AVal -> AVal\n",
                     "  | AVal.err e, _ => AVal.err e\n",
                     "  | AVal.vec xs, AVal.int i =>\n",
@@ -5910,7 +5923,7 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "  | _ => AVal.nil\n",
                     "-- Typed i64 range guards (runtime: a typed i64 parameter / return / struct or data field outside the 61-bit fixnum range\n",
                     "-- raises \"i64 overflow\"; all-i64 (raw) struct fields accept the full signed 64-bit range; a non-integer raises a type\n",
-                    "-- error).  A violated guard yields the unspecified-behaviour marker AVal.err or kernel-opaque aUnmodelled.\n",
+                    "-- error).  A violated guard yields the unspecified-behaviour marker AVal.err or model-dependent aUnmodelled.\n",
                     "@[simp] def aIn61 : AVal -> Bool\n",
                     "  | AVal.int n => decide (-1152921504606846976 <= n ∧ n <= 1152921504606846975)\n",
                     "  | _ => false\n",
@@ -5926,9 +5939,7 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "  match x with\n",
                     "  | AVal.nil => v\n",
                     "  | _ => aUnmodelled tag (AVal.pair x v)\n",
-                    "-- Keep unknown runtime predicates kernel-stuck through the same unmodelled primitive as unknown values.\n",
-                    "-- Distinct fixed tags keep predicate results independent of other unmodelled operations.\n",
-                    "def aIsPid (v : AVal) : Bool := aTruth (aUnmodelled \"__xal_pid_test\" v)\n"
+                    "def aIsPid (v : AVal) : Bool := AValModel.isPid v\n"
                 ]
             )
         ),
@@ -5940,8 +5951,7 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
             "Shape",
             bytes_concat(
                 [
-                    "def aIsUnmodelledTag (tag : String) (v : AVal) : Bool :=\n",
-                    "  aTruth (aUnmodelled \"__xal_tag_test\" (AVal.pair (AVal.str tag) v))\n",
+                    "def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledTag tag v\n",
                     "@[simp] def aIsBoolMember : AVal -> Bool\n",
                     "  | AVal.nil => true\n",
                     "  | AVal.sym \"t\" => true\n",
@@ -6014,8 +6024,9 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "@[simp] def aIsBoxedStruct (tag : String) (nf : Nat) : AVal -> Bool\n",
                     "  | AVal.vec (AVal.sym t :: fs) => decide (t = tag ∧ fs.length = nf)\n",
                     "  | _ => false\n",
-                    "@[simp] def aIsDataTag (tag : String) (arity : Nat) : AVal -> Bool\n",
-                    "  | AVal.vec (AVal.err t :: rest) => decide (t = tag ∧ rest.length = arity)\n",
+                    "@[simp] def aIsDataTag (tag : String) : AVal -> Bool\n",
+                    "  | AVal.vec (AVal.err t :: _) => if aIsDataTagStr t then decide (t = tag) else false\n",
+                    "  | AVal.vec (AVal.int k :: rest) => aIsUnmodelledTag (\"data:\" ++ tag) (AVal.vec (AVal.int k :: rest))\n",
                     "  | _ => false\n"
                 ]
             )
@@ -6278,13 +6289,17 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n",
                     "  | _, _ => AVal.nil\n",
                     "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n",
-                    "  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n",
+                    "  | AVal.pair (AVal.pair k' v') rest =>\n",
+                    "    if aHasDataTagIntCmp k k' then aUnmodelled \"assoc-data-tag\" (AVal.pair k (AVal.pair (AVal.pair k' v') rest))\n",
+                    "    else if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n",
                     "  | AVal.pair _ rest => aAssocList k rest\n",
                     "  | _ => AVal.nil\n",
                     "@[simp] def aAssoc (k xs : AVal) : AVal :=\n",
                     "  if aHasNaN k then aUnmodelled \"assoc-nan\" (AVal.pair k xs) else aAssocList k xs\n",
                     "@[simp] def aMemberList (x : AVal) : AVal -> AVal\n",
-                    "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t\n",
+                    "  | AVal.pair h t =>\n",
+                    "    if aHasDataTagIntCmp x h then aUnmodelled \"member-data-tag\" (AVal.pair x (AVal.pair h t))\n",
+                    "    else if aKeyEq x h then AVal.pair h t else aMemberList x t\n",
                     "  | _ => AVal.nil\n",
                     "@[simp] def aMember (x xs : AVal) : AVal :=\n",
                     "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n"
@@ -6357,7 +6372,7 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "  | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)\n",
                     "  | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)\n",
                     "  | AVal.nil, AVal.int _ => AVal.nil\n",
-                    "-- Map indexing differs across runtimes. Preserve both operands in the opaque result.\n",
+                    "-- Map indexing differs across runtimes. Preserve both operands in the model-dependent result.\n",
                     "  | AVal.map kvs, k => aUnmodelled \"at-map\" (AVal.pair (AVal.map kvs) k)\n",
                     "  | _, _ => AVal.err \"type\"\n",
                     "@[simp] def aPut : AVal -> AVal -> AVal -> AVal\n",
@@ -6378,13 +6393,13 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
             bytes_concat(
                 [
                     "-- Runtime printer (str of compound values). Escapes only \\t \\n \\r \" \\ inside strings; (quote x) prints as 'x;\n",
-                    "-- vectors nested deeper than 256 print as \"...\"; typed vectors / maps print as #<kind:N>.\n",
+                    "-- vectors print without a fixed depth cutoff (bounded by runtime stack trap); typed vectors / maps print as #<kind:N>.\n",
                     "@[simp] def aEscList : List Char -> List Char\n",
                     "  | [] => []\n",
                     "  | c :: t => (if c = '\\n' then ['\\\\', 'n'] else if c = '\\t' then ['\\\\', 't'] else if c = '\\r' then ['\\\\', 'r'] else if c = '\"' then ['\\\\', '\"'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aEscList t\n",
                     "@[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = \"quote\") | _ => false\n",
-                    "-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, \".\", leading #, or any of whitespace ( ) ; ' \" ` , | \\): then |name| with | and \\ escaped.\n",
-                    "@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\\t' || c = '\\n' || c = '\\r' || c = '(' || c = ')' || c = ';' || c = '\\'' || c = '\"' || c = '`' || c = ',' || c = '|' || c = '\\\\'\n",
+                    "-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, \".\", leading #, ASCII A-Z, or any of whitespace ( ) ; ' \" ` , | \\): then |name| with | and \\ escaped.\n",
+                    "@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\\t' || c = '\\n' || c = '\\r' || c = '(' || c = ')' || c = ';' || c = '\\'' || c = '\"' || c = '`' || c = ',' || c = '|' || c = '\\\\' || (decide ('A' ≤ c) && decide (c ≤ 'Z'))\n",
                     "@[simp] def aAllDigits : List Char -> Bool\n",
                     "  | [] => true\n",
                     "  | c :: t => decide ('0' ≤ c) && decide (c ≤ '9') && aAllDigits t\n",
@@ -6423,40 +6438,40 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
                     "  | x :: xs => aHasUnprintable x || aHasUnprintableList xs\n",
                     "end\n",
                     "mutual\n",
-                    "@[simp] def aPrint : AVal -> Nat -> String\n",
-                    "  | .nil, _ => \"nil\"\n",
-                    "  | .int n, _ => toString n\n",
-                    "  | .float _, _ => \"#<float>\"\n",
-                    "  | .str s, _ => \"\\\"\" ++ String.ofList (aEscList s.toList) ++ \"\\\"\"\n",
-                    "  | .sym s, _ => aSymRepr s\n",
-                    "  | .pair (.sym \"quote\") (.pair x .nil), d => \"'\" ++ aPrint x d\n",
-                    "  | .pair h t, d => \"(\" ++ aPrint h d ++ aPrintTail t d ++ \")\"\n",
-                    "  | .vec xs, d => if d >= 256 then \"...\" else \"#(\" ++ aPrintItems xs (d + 1) ++ \")\"\n",
-                    "  | .rawStruct _ tag xs, d => if d >= 256 then \"...\" else \"#(\" ++ aSymRepr tag ++ aPrintItemsTail xs (d + 1) ++ \")\"\n",
-                    "  | .i64vec xs, _ => \"#<i64-vec:\" ++ toString xs.length ++ \">\"\n",
-                    "  | .f64vec xs, _ => \"#<f64-vec:\" ++ toString xs.length ++ \">\"\n",
-                    "  | .f32vec xs, _ => \"#<f32-vec:\" ++ toString xs.length ++ \">\"\n",
-                    "  | .i32vec xs, _ => \"#<i32-vec:\" ++ toString xs.length ++ \">\"\n",
-                    "  | .u8vec xs, _ => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n",
-                    "  | .map kvs, _ => \"#<map:\" ++ toString kvs.length ++ \">\"\n",
-                    "  | .err _, _ => \"#<err>\"\n",
-                    "@[simp] def aPrintTail : AVal -> Nat -> String\n",
-                    "  | .nil, _ => \"\"\n",
-                    "  | .pair h t, d => \" \" ++ aPrint h d ++ aPrintTail t d\n",
-                    "  | x, d => \" . \" ++ aPrint x d\n",
-                    "@[simp] def aPrintItems : List AVal -> Nat -> String\n",
-                    "  | [], _ => \"\"\n",
-                    "  | x :: xs, d => aPrint x d ++ aPrintItemsTail xs d\n",
-                    "@[simp] def aPrintItemsTail : List AVal -> Nat -> String\n",
-                    "  | [], _ => \"\"\n",
-                    "  | x :: xs, d => \" \" ++ aPrint x d ++ aPrintItemsTail xs d\n",
+                    "@[simp] def aPrint : AVal -> String\n",
+                    "  | .nil => \"nil\"\n",
+                    "  | .int n => toString n\n",
+                    "  | .float _ => \"#<float>\"\n",
+                    "  | .str s => \"\\\"\" ++ String.ofList (aEscList s.toList) ++ \"\\\"\"\n",
+                    "  | .sym s => aSymRepr s\n",
+                    "  | .pair (.sym \"quote\") (.pair x .nil) => \"'\" ++ aPrint x\n",
+                    "  | .pair h t => \"(\" ++ aPrint h ++ aPrintTail t ++ \")\"\n",
+                    "  | .vec xs => \"#(\" ++ aPrintItems xs ++ \")\"\n",
+                    "  | .rawStruct _ tag xs => \"#(\" ++ aSymRepr tag ++ aPrintItemsTail xs ++ \")\"\n",
+                    "  | .i64vec xs => \"#<i64-vec:\" ++ toString xs.length ++ \">\"\n",
+                    "  | .f64vec xs => \"#<f64-vec:\" ++ toString xs.length ++ \">\"\n",
+                    "  | .f32vec xs => \"#<f32-vec:\" ++ toString xs.length ++ \">\"\n",
+                    "  | .i32vec xs => \"#<i32-vec:\" ++ toString xs.length ++ \">\"\n",
+                    "  | .u8vec xs => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n",
+                    "  | .map kvs => \"#<map:\" ++ toString kvs.length ++ \">\"\n",
+                    "  | .err _ => \"#<err>\"\n",
+                    "@[simp] def aPrintTail : AVal -> String\n",
+                    "  | .nil => \"\"\n",
+                    "  | .pair h t => \" \" ++ aPrint h ++ aPrintTail t\n",
+                    "  | x => \" . \" ++ aPrint x\n",
+                    "@[simp] def aPrintItems : List AVal -> String\n",
+                    "  | [] => \"\"\n",
+                    "  | x :: xs => aPrint x ++ aPrintItemsTail xs\n",
+                    "@[simp] def aPrintItemsTail : List AVal -> String\n",
+                    "  | [] => \"\"\n",
+                    "  | x :: xs => \" \" ++ aPrint x ++ aPrintItemsTail xs\n",
                     "end\n",
                     "@[simp] def aStr : AVal -> AVal\n",
                     "  | AVal.str s => AVal.str s\n",
                     "  | AVal.sym s => AVal.str s\n",
                     "  | AVal.int n => AVal.str (toString n)\n",
                     "  | AVal.nil => AVal.str \"nil\"\n",
-                    "  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aPrint v 0)\n",
+                    "  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aPrint v)\n",
                     "@[simp] def aSym : AVal -> AVal\n",
                     "  | AVal.sym s => AVal.sym s\n",
                     "  | AVal.str s => AVal.sym (aFoldSym s)\n",
@@ -6504,7 +6519,7 @@ def xal_emit_prelude(mod_name):
 def xal_emit_prelude_exports():
     return bytes_concat(
         [
-            "AVal decAVal decAValList decAValPairs aUnmodelled aUtdInt aTrue aBool aTruth aIsErr aTruth_aBool ",
+            "AVal AValModel decAVal decAValList decAValPairs aUnmodelled aUtdInt aTrue aBool aTruth aIsErr aTruth_aBool ",
             "aAdd aSub aMul aDiv aMod aFxModVal aFxHalf aIsFix aFxWrap aFxAddInt ",
             "aFxSubInt aFxMulInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd ",
             "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit ",
@@ -6513,7 +6528,7 @@ def xal_emit_prelude_exports():
             "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons ",
             "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot ",
             "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
-            "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
+            "aMapP aKeyEq aMapEmpty aMapAnyDataTagCmp aMapAnyDataTagCmp_sym aMapAnyDataTagCmp_str aMapAnyDataTagCmp_nil aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
             "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ",
             "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
             "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat ",
@@ -6547,7 +6562,9 @@ def xal_emit_prelude_import(mod_name):
             ")\n",
             "namespace AVal\n",
             "export AlienPrelude.AVal (nil int float str sym pair vec rawStruct i64vec f64vec f32vec i32vec u8vec map err)\n",
-            "end AVal\n\n"
+            "end AVal\n\n",
+            "set_option linter.unusedSectionVars false\n",
+            "variable [AValModel]\n\n"
         ]
     )
 
@@ -6982,7 +6999,7 @@ def xal_arm_digest(cstr, bstr, rstr):
     return (str(al_len(cstr)) + "-" + str(al_len(bstr)) + "-" + str(al_len(rstr)) + "-" + str(al_at(h2, 0)) + "-" + str(al_at(h2, 1)) + "-" + str(al_at(h2, 2)) + "-" + str(al_at(h2, 3)))
 
 # Builds one Lean `match` arm test: a decided pattern result picks the arm body or the fallthrough outright, while an
-# undecidable (`none`) result keeps BOTH branches live behind the kernel-opaque `aUnmodelled` marker. Collapsing the
+# undecidable (`none`) result keeps BOTH branches live behind the model-dependent `aUnmodelled` marker. Collapsing the
 # `none` case to the marker alone would discard every free variable of the arm body, guard and fallthrough, letting
 # the kernel prove unrelated calls equal. `dstr` is the fallthrough text folded into the digest (the emitted `rstr`
 # may be a thunk call), so arms differing only in body or fallthrough never share one opaque condition.
@@ -7231,10 +7248,9 @@ def xal_aval_data_tag_preds(tname, vs, acc):
     else:
         v = head(vs)
         tag = xal_data_tag(tname, al_at(v, 0))
-        ar = xal_proper_list_len(al_at(v, 1))
-        return xal_aval_data_tag_preds(tname, tail(vs), cons(("aIsDataTag " + xal_lean_str(tag) + " " + str(ar) + " __xal_v"), acc))
+        return xal_aval_data_tag_preds(tname, tail(vs), cons(("aIsDataTag " + xal_lean_str(tag) + " __xal_v"), acc))
 
-# Maps one union member type to a total `AVal -> Bool` Lean guard predicate, using opaque predicates for unmodeled tags.
+# Maps one union member type to a total `AVal -> Bool` Lean guard predicate, using model-dependent predicates for unmodeled tags.
 def xal_aval_union_member_pred(m, tenv):
     smap = xal_tenv_smap(tenv)
     dmap = xal_tenv_dmap(tenv)
@@ -7426,7 +7442,7 @@ def xal_aval_type_pred_fn(ty, tenv):
 
 # Wraps `body-expr` with an AOT-faithful runtime type guard on `val-expr` for type `ty`, using `aGuard` for
 # bare `i64` (preserving `"i64-range"`), `aGuardUnion` for unions, `aGuardTy` for boolean/pid/struct/ADT/tuple checks,
-# and kernel-opaque `aGuardUnmodelled` for unmodeled runtime tags.
+# and model-dependent `aGuardUnmodelled` for unmodeled runtime tags.
 def xal_aval_wrap_val_guard(ty, val_expr, body_expr, tenv, allow_big):
     smap = xal_tenv_smap(tenv)
     dmap = xal_tenv_dmap(tenv)
@@ -10482,7 +10498,7 @@ def xal_int_arith_kind(ks):
     else:
         return sym("int")
 
-# Left fold of the opaque aUtdInt over translated operands (runtime evaluation order).
+# Left fold of the model-dependent aUtdInt over translated operands (runtime evaluation order).
 def xal_utd_arith_fold(aop, items, acc):
     if (items is None):
         return acc
@@ -10490,7 +10506,7 @@ def xal_utd_arith_fold(aop, items, acc):
         return xal_utd_arith_fold(aop, tail(items), ("(aUtdInt " + xal_lean_str(aop) + " " + acc + " " + head(items) + ")"))
 
 # Lean term of an int arithmetic op over translated operands `rs` of kinds `ks`: exact Int arithmetic when any
-# operand is a validated int (a non-int operand traps there), else (F1) the opaque aUtdInt fold, since float op float
+# operand is a validated int (a non-int operand traps there), else (F1) the model-dependent aUtdInt fold, since float op float
 # does not trap and an exact identity such as v - v = 0 would let a literal pattern or a proof see a wrong value.
 def xal_int_arith_term(aop, ks, rs):
     if al_truthy(xal_utd_p(xal_int_arith_kind(ks))):
@@ -18827,71 +18843,60 @@ def xal_st_lean_bang_string_p(src: str, ed: int, n: int) -> bool:
         else None
     )
 
-# Allow the generated signature with either LF or CRLF, but no trailing declaration body.
-# local
-def xal_st_lean_aunmodelled_p(src: str, i: int) -> bool:
-    signature = "opaque aUnmodelled (tag : String) (v : AVal) : AVal"
-    ed = al_wrap((i + al_len(signature)))
-    return (
-        al_or(string_eq_at(src, ed, "\n"), lambda: string_eq_at(src, ed, "\r\n"))
-        if al_truthy(string_eq_at(src, i, signature))
-        else None
-    )
-
-# Count real `opaque` keyword tokens in the generated prelude, recording the exact allowed declaration.
+# Count real `opaque` keyword tokens in generated Lean, or -1 when the scanner cannot classify the syntax.
 # This scanner is for generated Lean, not arbitrary Lean macro syntax. Reject interpolation rather than hide its code.
 # local
-def xal_st_lean_opaques(src: str, i: int, n: int, count: int, allowed: bool) -> tuple[int, bool]:
+def xal_st_lean_opaques(src: str, i: int, n: int, count: int) -> int:
     if (i < 0):
-        return cons(-1, None)
+        return -1
     elif (i >= n):
-        return cons(count, allowed)
+        return count
     elif (al_truthy(string_eq_at(src, i, "--")) or al_truthy(string_eq_at(src, i, "/-"))):
-        return xal_st_lean_opaques(src, xal_st_lean_trivia_end(src, i, n), n, count, allowed)
+        return xal_st_lean_opaques(src, xal_st_lean_trivia_end(src, i, n), n, count)
     else:
         c = al_at(src, i)
         next = al_wrap((i + 1))
         raw = (xal_st_lean_raw_start(src, next, n) if al_num_eq(c, 114) else n)
         if (al_num_eq(c, 34) or al_num_eq(c, 39)):
-            return xal_st_lean_opaques(src, xal_st_lean_quote_end(src, next, n, c), n, count, allowed)
+            return xal_st_lean_opaques(src, xal_st_lean_quote_end(src, next, n, c), n, count)
         elif ((raw < n) and al_num_eq(al_at(src, raw), 34)):
             close = ("\"" + al_sub(src, next, raw))
             ed = string_find(src, close, al_wrap((raw + 1)))
-            return xal_st_lean_opaques(src, (-1 if (ed < 0) else al_wrap((ed + al_len(close)))), n, count, allowed)
+            return xal_st_lean_opaques(src, (-1 if (ed < 0) else al_wrap((ed + al_len(close)))), n, count)
         else:
             base = (next if (al_num_eq(c, 46) or al_num_eq(c, 96)) else i)
             ed = xal_st_lean_name_end(src, base, n)
             if (ed < 0):
-                return cons(-1, None)
+                return -1
             elif al_num_eq(ed, base):
-                return xal_st_lean_opaques(src, (next if (c < 128) else tail(xal_st_lean_scalar(src, i, n))), n, count, allowed)
+                return xal_st_lean_opaques(src, (next if (c < 128) else tail(xal_st_lean_scalar(src, i, n))), n, count)
             elif al_truthy(xal_st_lean_bang_string_p(src, ed, n)):
-                return cons(-1, None)
+                return -1
             elif (al_num_eq(base, i) and
                 al_num_eq(ed, al_wrap((i + 6))) and
                 al_truthy(string_eq_at(src, i, "opaque"))):
-                return xal_st_lean_opaques(src, ed, n, al_wrap((count + 1)), (allowed if al_truthy(allowed) else xal_st_lean_aunmodelled_p(src, i)))
+                return xal_st_lean_opaques(src, ed, n, al_wrap((count + 1)))
             else:
-                return xal_st_lean_opaques(src, ed, n, count, allowed)
+                return xal_st_lean_opaques(src, ed, n, count)
 
-# Allow exactly the one kernel-opaque result marker, even if no Lean binary is installed.
+# Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all.
 # local
 def xal_st_prelude_opaque_ok_p(src: str) -> bool:
-    tokens = xal_st_lean_opaques(src, 0, al_len(src), 0, None)
-    return (tail(tokens) if al_num_eq(head(tokens), 1) else None)
+    return al_bool(al_num_eq(xal_st_lean_opaques(src, 0, al_len(src), 0), 0))
 
 # Check how many tokens a fragment contributes; -1 means the scanner rejects the syntax.
 # local
 def xal_st_lean_opaque_count(src: str) -> int:
-    return head(xal_st_lean_opaques(src, 0, al_len(src), 0, None))
+    return xal_st_lean_opaques(src, 0, al_len(src), 0)
 
-# Exercise the real prelude, lexical boundaries, and the extra declaration Lean itself would accept.
+# Exercise the real prelude, lexical boundaries, the retired aUnmodelled marker, and extra declarations Lean accepts.
 # local
 # !caps: !io
 def xal_st_prelude_opaque() -> bool:
     src = xal_emit_prelude_body()
     decoys = ("\n-- opaque\n/- opaque /- opaque -/ -/\n" + "def opaqueSuffix := \"\\\"opaque\"\n" + "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n" + "def opaque? := Prefix.opaque\n" + "def βopaque := true\ndef opaque₁ := false\n" + "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n")
     extra = [
+        "\nopaque aUnmodelled (tag : String) (v : AVal) : AVal\n",
         "\nprivate opaque reviewExtra : Bool := false\n",
         "\np.1opaque reviewExtra : Bool := false\n",
         "\n1.0opaque reviewExtra : Bool := false\n",
@@ -18910,35 +18915,39 @@ def xal_st_prelude_opaque() -> bool:
                 (
                     (
                         (
-                            xal_list_all_p((lambda term: al_bool(al_num_eq(xal_st_lean_opaque_count(term), -1))), interpolated)
-                            if al_truthy(xal_list_all_p((lambda suffix: (
-                                lambda mutant:
-                                    (
-                                        al_bool(al_num_eq(xal_st_lean_opaque_count(mutant), 2)) and
-                                        al_bool((not al_truthy(xal_st_prelude_opaque_ok_p(mutant))))
-                                    )
-                            )((src + suffix))), extra))
+                            (
+                                xal_list_all_p((lambda term: al_bool(al_num_eq(xal_st_lean_opaque_count(term), -1))), interpolated)
+                                if al_truthy(xal_list_all_p((lambda suffix: (
+                                    lambda mutant:
+                                        (
+                                            al_bool(al_num_eq(xal_st_lean_opaque_count(mutant), 1)) and
+                                            al_bool((not al_truthy(xal_st_prelude_opaque_ok_p(mutant))))
+                                        )
+                                )((src + suffix))), extra))
+                                else None
+                            )
+                            if (not al_truthy(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n")))
                             else None
                         )
-                        if (not al_truthy(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n")))
+                        if (not al_truthy(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")))
                         else None
                     )
-                    if al_truthy(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n"))
+                    if al_num_eq(xal_st_lean_opaque_count(decoys), 0)
                     else None
                 )
-                if al_num_eq(xal_st_lean_opaque_count(decoys), 0)
+                if al_truthy(xal_st_prelude_opaque_ok_p((src + decoys)))
                 else None
             )
-            if al_truthy(xal_st_prelude_opaque_ok_p((src + decoys)))
+            if al_truthy(xal_str_contains_p(src, "class AValModel where"))
             else None
         )
         if al_truthy(xal_st_prelude_opaque_ok_p(src))
         else None
     )
-    return xal_st_report("prelude-single-opaque", ok, (
-        "only aUnmodelled; extra opaque and lexer edge cases checked"
+    return xal_st_report("prelude-zero-opaque", ok, (
+        "no opaque declarations (AValModel interpretation); retired aUnmodelled marker, extra opaque and lexer edge cases rejected"
         if al_truthy(ok)
-        else "expected one opaque keyword for aUnmodelled and rejection of extra declarations and interpolation"
+        else "expected zero opaque keywords and rejection of the old aUnmodelled marker, extra declarations and interpolation"
     ))
 
 # Run Lean with bounded threads and no caller-supplied package search path.
@@ -18969,7 +18978,12 @@ def xal_st_prelude_job(tmp_dir: str, suffix: str, imports: list[str], body: str)
     mod_name = ("AlienPrelude" + suffix)
     pre_lean = (tmp_dir + "/" + mod_name + ".lean")
     pre_olean = (tmp_dir + "/" + mod_name + ".olean")
-    src = (bytes_concat(xal_list_map((lambda dep: ("import AlienPrelude" + dep + "\n")), imports)) + "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" + body + "end AlienPrelude\n")
+    model_var = (
+        ""
+        if (imports is None)
+        else "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"
+    )
+    src = (bytes_concat(xal_list_map((lambda dep: ("import AlienPrelude" + dep + "\n")), imports)) + "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" + model_var + body + "end AlienPrelude\n")
     if al_truthy(xal_str_contains_p(src, "sorry")):
         raise RuntimeError((mod_name + ": forbidden sorry/sorryAx in prelude source"))
     write_file(pre_lean, src)
@@ -19404,6 +19418,11 @@ def xal_st_collect_jobs(preps, acc):
         else:
             return xal_st_collect_jobs(tail(preps), acc)
 
+# Places handwritten kernel checks under the same arbitrary interpretation as the extracted program.
+# local
+def xal_st_lean_model_scope(mod_name: str) -> str:
+    return ("\nset_option linter.unusedSectionVars false\n" + "variable [" + mod_name + ".AValModel]\n" + "local macro \"model_decide\" : tactic =>\n" + "  `(tactic| first | rfl | decide +kernel | (apply of_decide_eq_true; with_unfolding_all rfl))\n")
+
 # Prepares the core live-kernel self-test covering maps, pure-Int companions, mutual recursion, and algebraic laws.
 # !caps: !fs
 def xal_st_prep_live(lean_bin, tmp_dir, use_pre):
@@ -19421,7 +19440,7 @@ def xal_st_prep_live(lean_bin, tmp_dir, use_pre):
             else:
                 lpath = (tmp_dir + "/live.lean")
                 extra_checks = ("\n-- Live kernel theorem checks on extracted defs\n" + "theorem st_poly_eq (a b c : Int) : SelfTest.poly_expanded_int a b c = SelfTest.poly_factored_int a b c := by\n" + "  simp [SelfTest.poly_expanded_int, SelfTest.poly_factored_int, Int.mul_add]\n" + "theorem st_env_same (env v : SelfTest.AVal) (s : String) : SelfTest.env_get (SelfTest.env_put env (.sym s) v) (.sym s) = v := by\n" + "  cases env <;> simp [SelfTest.env_get, SelfTest.env_put]\n" + "theorem st_even_4 : SelfTest.even_p 10 (.int 4) = SelfTest.aTrue := by rfl\n" + "theorem st_rev_123 : SelfTest.list_rev 10 (SelfTest.aList [.int 1, .int 2, .int 3]) = SelfTest.aList [.int 3, .int 2, .int 1] := by rfl\n" + "#print axioms SelfTest.law_mul_distrib\n" + "#print axioms SelfTest.law_sub_add_cancel\n" + "#print axioms SelfTest.law_car_cons\n" + "#print axioms st_poly_eq\n" + "#print axioms st_env_same\n")
-                full_lean = (lean_code + extra_checks)
+                full_lean = (lean_code + xal_st_lean_model_scope("SelfTest") + extra_checks)
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
                 write_file(lpath, full_lean)
                 return [sym("run"), [["live", lpath]], [lpath, dcnt, lcnt, no_sorry_src]]
@@ -19472,8 +19491,8 @@ def xal_st_prep_typed(lean_bin, tmp_dir, use_pre):
                 has_struct = xal_str_contains_p(lean_code, "structure Tpoint where")
                 has_box = xal_str_contains_p(lean_code, "structure Tbox where")
                 has_pair = xal_str_contains_p(lean_code, "structure Tpair where")
-                extra_checks = ("\n-- Typed native Lean 4 kernel checks\n" + "example : TypedTest.Tpoint := { x := 3, y := 4 }\n" + "example : TypedTest.Tbox := { val := 42 }\n" + "example : TypedTest.Tpair := { fst := 1, snd := 2 }\n" + "theorem st_tadd_comm (x y : Int) : TypedTest.tadd_typed x y = TypedTest.tadd_typed y x := by\n" + "  simp [TypedTest.tadd_typed]; omega\n" + "theorem st_tclamp_bounds (x lo hi : Int) (h : lo <= hi) :\n" + "    lo <= TypedTest.tclamp_typed x lo hi ∧ TypedTest.tclamp_typed x lo hi <= hi := by\n" + "  simp [TypedTest.tclamp_typed]; split <;> (try split) <;> omega\n" + "theorem st_tin_range (x lo hi : Int) : TypedTest.tin_range_typed x lo hi = true <-> (lo <= x ∧ x <= hi) := by\n" + "  simp [TypedTest.tin_range_typed]\n" + "theorem st_tpoint_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpt_sum (TypedTest.make_tpoint (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpt_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_tpair_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpair_sum (TypedTest.make_tpair (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpair_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_short_demo :\n" + "    TypedTest.short_demo (.str \"ABC\") (.vec [.int 7]) =\n" + "      TypedTest.aList [.int 3, .int 7, .sym \"ab6\", .int 0, .vec [.int 99]] := by\n" + "  decide\n" + "theorem st_fdiv_neg : TypedTest.tdiv_typed 7 (-2) = -4 ∧ TypedTest.tmod_typed 7 (-2) = -1 := by decide\n" + "theorem st_safe_div : TypedTest.safe_div_typed 7 (-2) = -4 ∧ TypedTest.safe_div_typed 7 0 = 0 := by decide\n" + "theorem st_div0_err : TypedTest.aDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aMod (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxMod (.int 7) (.int 0) = .err \"div0\" := by decide\n" + "theorem st_i64vec_disjoint : TypedTest.aI64VecP (.vec [.str \"a\"]) = .nil ∧ TypedTest.aVecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = .nil ∧ TypedTest.aI64VecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = TypedTest.aTrue := by decide\n" + "theorem st_neg_idx_set : TypedTest.aVecSet (.vec [.int 1, .int 2]) (.int (-1)) (.int 9) = .vec [.int 1, .int 9] ∧ TypedTest.aI64VecRef (TypedTest.aI64VecSet (TypedTest.aI64VecMake (.int 3) (.int 1)) (.int (-1)) (.int 7)) (.int (-1)) = .int 7 := by decide\n" + "theorem st_i64vec_sum_exact : TypedTest.aI64VecSum (TypedTest.aI64VecFromList (TypedTest.aList [.int 1152921504606846975, .int 1])) = .int 1152921504606846976 := by decide\n" + "open TypedTest in\n" + "theorem st_f32_int_single_round :\n" + "    aValToF32Bits (.int 9007199791611904) = 1509949440 ∧\n" + "    aValToF32Bits (.int (-9007199791611905)) = 3657433089 ∧\n" + "    aPut (aF32VecMake (.int 1) (.int 0)) (.int 0) (.int 9007199791611905) = .f32vec [1509949441] := by decide\n" + "theorem st_utf8_bytes : TypedTest.aLen (.str \"\\u00e9\") = .int 2 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 0) = .int 195 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 1) = .int 169 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int (-1)) = .int 169 ∧ TypedTest.aSubstring (.str \"\\u00e9a\") (.int 0) (.int 2) = .str \"\\u00e9\" := by decide\n" + "theorem st_eq_heap_err : TypedTest.aEq (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = .err \"eq-heap\" ∧ TypedTest.aEq (.int 1152921504606846976) (.int 1152921504606846976) = .err \"eq-bigint\" ∧ TypedTest.aEqual (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = TypedTest.aTrue := by simp\n" + "theorem st_map_eq_order : TypedTest.aEqual (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"a\") (.int 1)) (.sym \"b\") (.int 2)) (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"b\") (.int 2)) (.sym \"a\") (.int 1)) = TypedTest.aTrue := by simp\n" + "open TypedTest in\n" + "theorem st_extracted_nested_keys : nested_keys = aList [.int 7, aTrue, .int 1, .int 8, .int 0, .int 1, .int 7] := by simp [nested_keys]\n" + "#print axioms st_extracted_nested_keys\n" + "theorem st_fx_bigint_err : TypedTest.aFxAdd (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" ∧ TypedTest.aFxLt (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" := by decide\n" + "theorem st_fx_wrap : TypedTest.tfxadd_typed 1152921504606846975 1 = -1152921504606846976 := by decide\n" + "theorem st_plet_par : TypedTest.tplet_int 10 = 11 := by rfl\n" + "theorem st_at_str_byte : TypedTest.aAt (.str \"ABC\") (.int 0) = .int 65 ∧ TypedTest.aAt (.str \"ABC\") (.int (-1)) = .int 67 := by decide\n" + "theorem st_map_overwrite_len : TypedTest.aMapLen (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.str \"k\") (.int 1)) (.str \"k\") (.int 2)) = .int 1 := by rfl\n" + "#print axioms st_tadd_comm\n" + "#print axioms st_tclamp_bounds\n" + "#print axioms st_tpoint_sum\n" + "#print axioms st_tpair_sum\n" + "#print axioms st_short_demo\n" + "#print axioms st_fdiv_neg\n" + "#print axioms st_safe_div\n" + "#print axioms st_div0_err\n" + "#print axioms st_i64vec_disjoint\n" + "#print axioms st_neg_idx_set\n" + "#print axioms st_i64vec_sum_exact\n" + "#print axioms st_f32_int_single_round\n" + "#print axioms st_utf8_bytes\n" + "#print axioms st_eq_heap_err\n" + "#print axioms st_map_eq_order\n" + "#print axioms st_fx_bigint_err\n" + "#print axioms st_fx_wrap\n" + "#print axioms st_plet_par\n" + "#print axioms st_at_str_byte\n" + "#print axioms st_map_overwrite_len\n")
-                full_lean = (lean_code + extra_checks)
+                extra_checks = ("\n-- Typed native Lean 4 kernel checks\n" + "example : TypedTest.Tpoint := { x := 3, y := 4 }\n" + "example : TypedTest.Tbox := { val := 42 }\n" + "example : TypedTest.Tpair := { fst := 1, snd := 2 }\n" + "theorem st_tadd_comm (x y : Int) : TypedTest.tadd_typed x y = TypedTest.tadd_typed y x := by\n" + "  simp [TypedTest.tadd_typed]; omega\n" + "theorem st_tclamp_bounds (x lo hi : Int) (h : lo <= hi) :\n" + "    lo <= TypedTest.tclamp_typed x lo hi ∧ TypedTest.tclamp_typed x lo hi <= hi := by\n" + "  simp [TypedTest.tclamp_typed]; split <;> (try split) <;> omega\n" + "theorem st_tin_range (x lo hi : Int) : TypedTest.tin_range_typed x lo hi = true <-> (lo <= x ∧ x <= hi) := by\n" + "  simp [TypedTest.tin_range_typed]\n" + "theorem st_tpoint_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpt_sum (TypedTest.make_tpoint (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpt_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_tpair_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpair_sum (TypedTest.make_tpair (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpair_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_short_demo :\n" + "    TypedTest.short_demo (.str \"ABC\") (.vec [.int 7]) =\n" + "      TypedTest.aList [.int 3, .int 7, .sym \"ab6\", .int 0, .vec [.int 99]] := by\n" + "  model_decide\n" + "theorem st_fdiv_neg : TypedTest.tdiv_typed 7 (-2) = -4 ∧ TypedTest.tmod_typed 7 (-2) = -1 := by model_decide\n" + "theorem st_safe_div : TypedTest.safe_div_typed 7 (-2) = -4 ∧ TypedTest.safe_div_typed 7 0 = 0 := by model_decide\n" + "theorem st_div0_err : TypedTest.aDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aMod (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxMod (.int 7) (.int 0) = .err \"div0\" := by model_decide\n" + "theorem st_i64vec_disjoint : TypedTest.aI64VecP (.vec [.str \"a\"]) = .nil ∧ TypedTest.aVecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = .nil ∧ TypedTest.aI64VecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = TypedTest.aTrue := by model_decide\n" + "theorem st_neg_idx_set : TypedTest.aVecSet (.vec [.int 1, .int 2]) (.int (-1)) (.int 9) = .vec [.int 1, .int 9] ∧ TypedTest.aI64VecRef (TypedTest.aI64VecSet (TypedTest.aI64VecMake (.int 3) (.int 1)) (.int (-1)) (.int 7)) (.int (-1)) = .int 7 := by model_decide\n" + "theorem st_i64vec_sum_exact : TypedTest.aI64VecSum (TypedTest.aI64VecFromList (TypedTest.aList [.int 1152921504606846975, .int 1])) = .int 1152921504606846976 := by model_decide\n" + "open TypedTest in\n" + "theorem st_f32_int_single_round :\n" + "    aValToF32Bits (.int 9007199791611904) = 1509949440 ∧\n" + "    aValToF32Bits (.int (-9007199791611905)) = 3657433089 ∧\n" + "    aPut (aF32VecMake (.int 1) (.int 0)) (.int 0) (.int 9007199791611905) = .f32vec [1509949441] := by model_decide\n" + "theorem st_utf8_bytes : TypedTest.aLen (.str \"\\u00e9\") = .int 2 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 0) = .int 195 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 1) = .int 169 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int (-1)) = .int 169 ∧ TypedTest.aSubstring (.str \"\\u00e9a\") (.int 0) (.int 2) = .str \"\\u00e9\" := by model_decide\n" + "theorem st_eq_heap_err : TypedTest.aEq (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = .err \"eq-heap\" ∧ TypedTest.aEq (.int 1152921504606846976) (.int 1152921504606846976) = .err \"eq-bigint\" ∧ TypedTest.aEqual (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = TypedTest.aTrue := by simp\n" + "theorem st_map_eq_order : TypedTest.aEqual (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"a\") (.int 1)) (.sym \"b\") (.int 2)) (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"b\") (.int 2)) (.sym \"a\") (.int 1)) = TypedTest.aTrue := by simp\n" + "open TypedTest in\n" + "theorem st_extracted_nested_keys : nested_keys = aList [.int 7, aTrue, .int 1, .int 8, .int 0, .int 1, .int 7] := by simp [nested_keys]\n" + "#print axioms st_extracted_nested_keys\n" + "theorem st_fx_bigint_err : TypedTest.aFxAdd (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" ∧ TypedTest.aFxLt (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" := by model_decide\n" + "theorem st_fx_wrap : TypedTest.tfxadd_typed 1152921504606846975 1 = -1152921504606846976 := by model_decide\n" + "theorem st_plet_par : TypedTest.tplet_int 10 = 11 := by rfl\n" + "theorem st_at_str_byte : TypedTest.aAt (.str \"ABC\") (.int 0) = .int 65 ∧ TypedTest.aAt (.str \"ABC\") (.int (-1)) = .int 67 := by model_decide\n" + "theorem st_map_overwrite_len : TypedTest.aMapLen (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.str \"k\") (.int 1)) (.str \"k\") (.int 2)) = .int 1 := by rfl\n" + "#print axioms st_tadd_comm\n" + "#print axioms st_tclamp_bounds\n" + "#print axioms st_tpoint_sum\n" + "#print axioms st_tpair_sum\n" + "#print axioms st_short_demo\n" + "#print axioms st_fdiv_neg\n" + "#print axioms st_safe_div\n" + "#print axioms st_div0_err\n" + "#print axioms st_i64vec_disjoint\n" + "#print axioms st_neg_idx_set\n" + "#print axioms st_i64vec_sum_exact\n" + "#print axioms st_f32_int_single_round\n" + "#print axioms st_utf8_bytes\n" + "#print axioms st_eq_heap_err\n" + "#print axioms st_map_eq_order\n" + "#print axioms st_fx_bigint_err\n" + "#print axioms st_fx_wrap\n" + "#print axioms st_plet_par\n" + "#print axioms st_at_str_byte\n" + "#print axioms st_map_overwrite_len\n")
+                full_lean = (lean_code + xal_st_lean_model_scope("TypedTest") + extra_checks)
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
                 write_file(lpath, full_lean)
                 return [
@@ -19557,7 +19576,7 @@ def xal_st_prep_contracts(lean_bin, tmp_dir, use_pre):
                 has_listemp = xal_str_contains_p(lean_code, "theorem list_empty_len_spec")
                 has_axioms = xal_str_contains_p(lean_code, "#print axioms clamp_spec")
                 extra_checks = ("\n-- Contract auto-proof axiom verification\n" + "#print axioms ContractsTest.clamp_spec\n" + "#print axioms ContractsTest.abs_val_spec\n" + "#print axioms ContractsTest.max2_spec\n" + "#print axioms ContractsTest.half_nonneg_spec\n" + "#print axioms ContractsTest.plet_contract_spec\n" + "#print axioms ContractsTest.sum_pos_spec\n" + "#print axioms ContractsTest.make_len_spec\n" + "#print axioms ContractsTest.set_len_spec\n" + "#print axioms ContractsTest.ref_set_same_spec\n" + "#print axioms ContractsTest.list_nonneg_spec\n" + "#print axioms ContractsTest.list_empty_len_spec\n" + "theorem st_vec_smoke : ContractsTest.vec_smoke (ContractsTest.aI64VecFromList (ContractsTest.aList [.int 1, .int 2, .int 3])) (.f64vec []) = .int 9 := by rfl\n")
-                full_lean = (lean_code + extra_checks)
+                full_lean = (lean_code + xal_st_lean_model_scope("ContractsTest") + extra_checks)
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
                 write_file(lpath, full_lean)
                 return [
@@ -19693,8 +19712,8 @@ def xal_st_prep_adt(lean_bin, tmp_dir, use_pre):
                 has_ind = xal_str_contains_p(lean_code, "inductive Expr")
                 has_eval = xal_str_contains_p(lean_code, "def eval_expr_typed")
                 has_spec = xal_str_contains_p(lean_code, "theorem size_expr_spec")
-                extra_checks = ("\n-- Live ADT inductive + structural induction kernel checks\n" + "theorem st_eval_expr_typed : AdtTest.eval_expr_typed AdtTest.sample_expr_typed = 5 := by rfl\n" + "theorem st_eval_expr_aval : AdtTest.eval_expr 10 AdtTest.sample_expr = .int 5 := by rfl\n" + "theorem st_size_expr_typed : AdtTest.size_expr_typed (.add (.lit 1) (.add (.lit 2) (.lit 3))) = 5 := by rfl\n" + "theorem st_wild_t : AdtTest.is_lit_typed AdtTest.sample_expr_typed = 0 ∧ AdtTest.is_lit AdtTest.sample_expr = .int 0 := by decide\n" + "theorem st_wild_else : AdtTest.is_add_typed (.lit 9) = 0 ∧ AdtTest.is_add (.vec [.err \"__data_4:expr:lit\", .int 9]) = .int 0 := by decide\n" + "#print axioms AdtTest.size_expr_spec\n" + "#print axioms st_eval_expr_typed\n" + "#print axioms st_eval_expr_aval\n" + "#print axioms st_wild_t\n" + "#print axioms st_wild_else\n")
-                full_lean = (lean_code + extra_checks)
+                extra_checks = ("\n-- Live ADT inductive + structural induction kernel checks\n" + "theorem st_eval_expr_typed : AdtTest.eval_expr_typed AdtTest.sample_expr_typed = 5 := by rfl\n" + "theorem st_eval_expr_aval : AdtTest.eval_expr 10 AdtTest.sample_expr = .int 5 := by rfl\n" + "theorem st_size_expr_typed : AdtTest.size_expr_typed (.add (.lit 1) (.add (.lit 2) (.lit 3))) = 5 := by rfl\n" + "theorem st_wild_t : AdtTest.is_lit_typed AdtTest.sample_expr_typed = 0 ∧ AdtTest.is_lit AdtTest.sample_expr = .int 0 := by model_decide\n" + "theorem st_wild_else : AdtTest.is_add_typed (.lit 9) = 0 ∧ AdtTest.is_add (.vec [.err \"__data_4:expr:lit\", .int 9]) = .int 0 := by model_decide\n" + "#print axioms AdtTest.size_expr_spec\n" + "#print axioms st_eval_expr_typed\n" + "#print axioms st_eval_expr_aval\n" + "#print axioms st_wild_t\n" + "#print axioms st_wild_else\n")
+                full_lean = (lean_code + xal_st_lean_model_scope("AdtTest") + extra_checks)
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
                 write_file(lpath, full_lean)
                 return [sym("run"), [["adt", lpath]], [lpath, dcnt, lcnt, has_ind, has_eval, has_spec, no_sorry_src]]
@@ -19768,7 +19787,7 @@ def xal_st_prep_decreases(lean_bin, tmp_dir, use_pre):
                     has_dbl = xal_str_contains_p(lean_code, "theorem double_down_spec")
                     has_fact = xal_str_contains_p(lean_code, "theorem fact_spec")
                     extra_checks = ("\n-- Live recursive termination_by + fun_induction kernel checks\n" + "theorem st_sum_to_5 : DecTest.sum_to_typed 5 = 15 := by simp [DecTest.sum_to_typed]\n" + "theorem st_double_down_4 : DecTest.double_down_typed 4 = 8 := by simp [DecTest.double_down_typed]\n" + "theorem st_fact_5 : DecTest.fact_typed 5 = 120 := by simp [DecTest.fact_typed]\n" + "#print axioms DecTest.sum_to_spec\n" + "#print axioms DecTest.double_down_spec\n" + "#print axioms DecTest.fact_spec\n")
-                    full_lean = (lean_code + extra_checks)
+                    full_lean = (lean_code + xal_st_lean_model_scope("DecTest") + extra_checks)
                     no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
                     write_file(lpath, full_lean)
                     write_file(bpath, blean_code)
@@ -19960,8 +19979,8 @@ def xal_st_prep_hardening(lean_bin, tmp_dir, use_pre):
                 has_opt = xal_str_contains_p(lean_code, "inductive OptionVal")
                 has_bool_true = xal_str_contains_p(lean_code, "| true => 1")
                 has_res_binder = xal_str_contains_p(lean_code, "let __xal_result := res_inc_typed __xal_var_result")
-                extra_checks = ("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n" + "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by decide\n" + "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by decide\n" + "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by decide\n" + "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by decide\n" + "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by decide\n" + "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by decide\n" + "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by decide\n" + "#print axioms HardTest.hy_contract_spec\n" + "#print axioms HardTest.string_identity_spec\n" + "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by decide\n" + "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by decide\n" + "#print axioms HardTest.else_pat_id_spec\n" + "#print axioms HardTest.else_top_spec\n" + "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by decide\n" + "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by decide\n" + "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by decide\n" + "#print axioms HardTest.cond_else_spec\n" + "#print axioms HardTest.nonrec_inc_spec\n" + "#print axioms HardTest.mb_spec\n" + "#print axioms HardTest.match_or_spec\n" + "#print axioms HardTest.f_kw_spec\n" + "#print axioms HardTest.res_inc_spec\n" + "#print axioms HardTest.proc_item_spec\n" + "#print axioms HardTest.ok_i32_quoted_spec\n" + "#print axioms HardTest.ok_u8_quoted_spec\n" + "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by decide\n")
-                full_lean = (lean_code + extra_checks)
+                extra_checks = ("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n" + "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by model_decide\n" + "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by model_decide\n" + "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by model_decide\n" + "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by model_decide\n" + "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by model_decide\n" + "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by model_decide\n" + "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by model_decide\n" + "#print axioms HardTest.hy_contract_spec\n" + "#print axioms HardTest.string_identity_spec\n" + "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by model_decide\n" + "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by model_decide\n" + "#print axioms HardTest.else_pat_id_spec\n" + "#print axioms HardTest.else_top_spec\n" + "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by model_decide\n" + "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by model_decide\n" + "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by model_decide\n" + "#print axioms HardTest.cond_else_spec\n" + "#print axioms HardTest.nonrec_inc_spec\n" + "#print axioms HardTest.mb_spec\n" + "#print axioms HardTest.match_or_spec\n" + "#print axioms HardTest.f_kw_spec\n" + "#print axioms HardTest.res_inc_spec\n" + "#print axioms HardTest.proc_item_spec\n" + "#print axioms HardTest.ok_i32_quoted_spec\n" + "#print axioms HardTest.ok_u8_quoted_spec\n" + "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by model_decide\n")
+                full_lean = (lean_code + xal_st_lean_model_scope("HardTest") + extra_checks)
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
                 write_file(lpath, full_lean)
                 return [
@@ -20142,8 +20161,8 @@ def xal_st_prep_sprint234(lean_bin, tmp_dir, use_pre):
                 has_opt_spec = xal_str_contains_p(lean_code, "theorem opt_positive_or_spec")
                 has_when_spec = xal_str_contains_p(lean_code, "theorem when_fallthrough_spec")
                 has_arena_spec = xal_str_contains_p(lean_code, "theorem arena_uniq_demo_spec")
-                extra_checks = ("\n-- Sprint 2-4 Parity Lean 4 Kernel Verification\n" + "#print axioms Sprint234Test.math_add_pos_spec\n" + "#print axioms Sprint234Test.app_bumped_spec\n" + "#print axioms Sprint234Test.caller_bumped_spec\n" + "#print axioms Sprint234Test.opt_positive_or_spec\n" + "#print axioms Sprint234Test.when_fallthrough_spec\n" + "#print axioms Sprint234Test.when_or_test_spec\n" + "#print axioms Sprint234Test.arena_uniq_demo_spec\n" + "#print axioms Sprint234Test.box_str_len_spec\n" + "#print axioms Sprint234Test.pt_pos_spec\n" + "#print axioms Sprint234Test.list_ne_spec\n" + "#print axioms Sprint234Test.i32_safe_add_len_spec\n" + "#print axioms Sprint234Test.f32_safe_add_len_spec\n" + "#print axioms Sprint234Test.req_pos_spec\n" + "#print axioms Sprint234Test.use_req_let_spec\n" + "#print axioms Sprint234Test.use_req_contract_spec\n" + "#print axioms Sprint234Test.par_let_shadow_spec\n" + "#print axioms Sprint234Test.law_math_add_zero\n" + "theorem st_nested_res : Sprint234Test.nested_res_typed true 42 = .math_some ⟨42⟩ ∧ Sprint234Test.nested_res_typed false 42 = .math_none := by decide\n" + "theorem st_when_fall : Sprint234Test.when_fallthrough_typed 12 = 24 ∧ Sprint234Test.when_fallthrough_typed 5 = 5 ∧ Sprint234Test.when_fallthrough_typed (-3) = 0 := by decide\n" + "theorem st_when_or : Sprint234Test.when_or_test_typed 2 = 12 ∧ Sprint234Test.when_or_test_typed 9 = 1 := by decide\n" + "theorem st_packed_smoke : Sprint234Test.packed_aval_smoke .nil = Sprint234Test.aList [.int 2, .int 32, .int 1, .int 160] := by decide\n" + "theorem st_box_str : Sprint234Test.box_str_len_typed ⟨\"abcd\"⟩ = 4 := by decide\n" + "theorem st_par_let_shadow : Sprint234Test.par_let_shadow_typed 5 3 = 23 ∧ Sprint234Test.par_let_shadow_int 5 3 = 23 := by decide\n" + "theorem st_par_let_aval : Sprint234Test.par_let_aval (.int 5) = Sprint234Test.aList [.int 10, .int 5] := by decide\n" + "#print axioms st_nested_res\n" + "#print axioms st_when_fall\n" + "#print axioms st_when_or\n" + "#print axioms st_packed_smoke\n" + "#print axioms st_box_str\n" + "#print axioms st_par_let_shadow\n" + "#print axioms st_par_let_aval\n")
-                full_lean = (lean_code + extra_checks)
+                extra_checks = ("\n-- Sprint 2-4 Parity Lean 4 Kernel Verification\n" + "#print axioms Sprint234Test.math_add_pos_spec\n" + "#print axioms Sprint234Test.app_bumped_spec\n" + "#print axioms Sprint234Test.caller_bumped_spec\n" + "#print axioms Sprint234Test.opt_positive_or_spec\n" + "#print axioms Sprint234Test.when_fallthrough_spec\n" + "#print axioms Sprint234Test.when_or_test_spec\n" + "#print axioms Sprint234Test.arena_uniq_demo_spec\n" + "#print axioms Sprint234Test.box_str_len_spec\n" + "#print axioms Sprint234Test.pt_pos_spec\n" + "#print axioms Sprint234Test.list_ne_spec\n" + "#print axioms Sprint234Test.i32_safe_add_len_spec\n" + "#print axioms Sprint234Test.f32_safe_add_len_spec\n" + "#print axioms Sprint234Test.req_pos_spec\n" + "#print axioms Sprint234Test.use_req_let_spec\n" + "#print axioms Sprint234Test.use_req_contract_spec\n" + "#print axioms Sprint234Test.par_let_shadow_spec\n" + "#print axioms Sprint234Test.law_math_add_zero\n" + "theorem st_nested_res : Sprint234Test.nested_res_typed true 42 = .math_some ⟨42⟩ ∧ Sprint234Test.nested_res_typed false 42 = .math_none := by model_decide\n" + "theorem st_when_fall : Sprint234Test.when_fallthrough_typed 12 = 24 ∧ Sprint234Test.when_fallthrough_typed 5 = 5 ∧ Sprint234Test.when_fallthrough_typed (-3) = 0 := by model_decide\n" + "theorem st_when_or : Sprint234Test.when_or_test_typed 2 = 12 ∧ Sprint234Test.when_or_test_typed 9 = 1 := by model_decide\n" + "theorem st_packed_smoke : Sprint234Test.packed_aval_smoke .nil = Sprint234Test.aList [.int 2, .int 32, .int 1, .int 160] := by model_decide\n" + "theorem st_box_str : Sprint234Test.box_str_len_typed ⟨\"abcd\"⟩ = 4 := by model_decide\n" + "theorem st_par_let_shadow : Sprint234Test.par_let_shadow_typed 5 3 = 23 ∧ Sprint234Test.par_let_shadow_int 5 3 = 23 := by model_decide\n" + "theorem st_par_let_aval : Sprint234Test.par_let_aval (.int 5) = Sprint234Test.aList [.int 10, .int 5] := by model_decide\n" + "#print axioms st_nested_res\n" + "#print axioms st_when_fall\n" + "#print axioms st_when_or\n" + "#print axioms st_packed_smoke\n" + "#print axioms st_box_str\n" + "#print axioms st_par_let_shadow\n" + "#print axioms st_par_let_aval\n")
+                full_lean = (lean_code + xal_st_lean_model_scope("Sprint234Test") + extra_checks)
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
                 write_file(lpath, full_lean)
                 return [
@@ -20273,7 +20292,7 @@ def xal_st_finish_sprint234(lean_bin, tmp_dir, prep, res_map, use_pre):
 # values; the kernel must reject every one of them (and the opaque non-UTF-8 sub result).
 # Returns Lean kernel theorems pinning runtime-observed `sym`, `int`, `str`, UTF-8 `sub`, and compound map-key semantics.
 def xal_st_fid_pos_checks():
-    return ("\n-- Model-fidelity theorems (values observed from the compiled runtime)\n" + "theorem st_fid_sym_fold : FidTest.aSym (.str \"Hello World\") = .sym \"hello world\" ∧ FidTest.aEqual (FidTest.aSym (.str \"ABC\")) (.sym \"abc\") = FidTest.aTrue ∧ FidTest.aSymToStr (FidTest.aSym (.str \"ABC\")) = .str \"abc\" ∧ FidTest.aStrToSym (.str \"Zz@[`{\") = .sym \"zz@[`{\" ∧ FidTest.aSym (.str \"\\u00c9\") = .sym \"\\u00c9\" ∧ FidTest.aSymToStr .nil = .str \"nil\" ∧ FidTest.aSymToStr FidTest.aTrue = .str \"t\" := by decide +kernel\n" + "theorem st_fid_int_parse : FidTest.aInt (.str \"abc\") = .int 0 ∧ FidTest.aInt (.str \"\") = .int 0 ∧ FidTest.aInt (.str \"12abc\") = .int 12 ∧ FidTest.aInt (.str \" 12\") = .int 12 ∧ FidTest.aInt (.str \"-\") = .int 0 ∧ FidTest.aInt (.str \"1.5\") = .int 1 ∧ FidTest.aInt (.str \"+5\") = .int 5 ∧ FidTest.aInt (.str \"1e3\") = .int 1 ∧ FidTest.aInt (.str \"-007\") = .int (-7) ∧ FidTest.aInt (.str \"\\t\\n\\r  9\") = .int 9 ∧ FidTest.aInt (.str \"\\x0b5\") = .int 0 ∧ FidTest.aInt (.str \"- 5\") = .int 0 ∧ FidTest.aInt (.str \"--5\") = .int 0 ∧ FidTest.aInt (.str \"5-\") = .int 5 ∧ FidTest.aInt (.str \"99999999999999999999999\") = .int 99999999999999999999999 ∧ FidTest.aInt (.str \"-99999999999999999999999\") = .int (-99999999999999999999999) ∧ FidTest.aInt (.str \"0x10\") = .int 0 := by decide\n" + "theorem st_fid_str_print : FidTest.aStr (FidTest.aList [.int 1, .int 2]) = .str \"(1 2)\" ∧ FidTest.aStr (.pair (.int 1) (.int 2)) = .str \"(1 . 2)\" ∧ FidTest.aStr (.pair (.int 1) (.pair (.int 2) (.int 3))) = .str \"(1 2 . 3)\" ∧ FidTest.aStr (FidTest.aList [.int 1, FidTest.aList [.int 2, .int 3], .nil]) = .str \"(1 (2 3) nil)\" ∧ FidTest.aStr (FidTest.aList [.str \"a\\nb\\\"c\\\\\", .sym \"q\", .int (-5)]) = .str \"(\\\"a\\\\nb\\\\\\\"c\\\\\\\\\\\" q -5)\" ∧ FidTest.aStr (.vec [.int 1, .str \"a\", .sym \"b\", .vec []]) = .str \"#(1 \\\"a\\\" b #())\" ∧ FidTest.aStr (FidTest.aList [.sym \"quote\", .sym \"a\"]) = .str \"'a\" ∧ FidTest.aStr (FidTest.aList [.sym \"quote\", .int 1, .int 2]) = .str \"(quote 1 2)\" ∧ FidTest.aStr (.map []) = .str \"#<map:0>\" ∧ FidTest.aStr (FidTest.aI64VecMake (.int 3) (.int 0)) = .str \"#<i64-vec:3>\" ∧ FidTest.aStr (FidTest.aList [FidTest.aTrue, .nil, .int 100000000000000000000]) = .str \"(t nil 100000000000000000000)\" ∧ FidTest.aStr (.str \"raw\") = .str \"raw\" ∧ FidTest.aNumToStr (.int (-12)) = .str \"-12\" := by first | decide +kernel | (simp <;> decide +kernel)\n" + "theorem st_fid_sub_valid : FidTest.aSubstring (.str \"h\\u00e9llo\") (.int 0) (.int 3) = .str \"h\\u00e9\" ∧ FidTest.aSubstring (.str \"h\\u00e9llo\") (.int 1) (.int 3) = .str \"\\u00e9\" := by decide\n" + "theorem st_fid_sym_bar : FidTest.aStr (FidTest.aList [.sym \"a b\", .sym \"nil\", .sym \"12\", .sym \"\", .sym \"x|y\", .sym \"plain\"]) = .str \"(|a b| |nil| |12| || |x\\\\|y| plain)\" ∧ FidTest.aStr (FidTest.aList [.sym \"-3\", .sym \"-\", .sym \"#t\", .sym \"a.b\", .sym \"1.5\", .sym \"q)\"]) = .str \"(|-3| - |#t| a.b |1.5| |q)|)\" ∧ FidTest.aStr (.sym \"a b\") = .str \"a b\" := by first | decide +kernel | (simp <;> decide +kernel)\n" + "theorem st_fid_sym_float : FidTest.aStr (FidTest.aList [.sym \"1.5\", .sym \"-0.0\", .sym \"1e5\", .sym \"2E-3\", .sym \"+1.25\", .sym \"1.0e+22\", .sym \"1.\", .sym \".5\", .sym \"1e\", .sym \"e5\", .sym \"1e+\", .sym \"1.2.3\", .sym \"0x1f\", .sym \"1/2\", .sym \"inf\", .sym \"nan\"]) = .str \"(|1.5| |-0.0| |1e5| |2E-3| |+1.25| |1.0e+22| 1. .5 1e e5 1e+ 1.2.3 0x1f 1/2 inf nan)\" := by first | decide +kernel | (simp <;> decide +kernel)\n" + "#print axioms st_fid_sym_fold\n" + "#print axioms st_fid_sym_float\n" + "#print axioms st_fid_sym_bar\n" + "#print axioms st_fid_int_parse\n" + "#print axioms st_fid_str_print\n" + "theorem st_fid_map_key_get : FidTest.mkey = .sym \"found\" := by simp [FidTest.mkey]\n" + "theorem st_fid_map_key_len : FidTest.mlen = .int 1 := by simp [FidTest.mlen]\n" + "theorem st_fid_map_key_assoc : FidTest.masc = .pair (.map [(.int 3, .int 4), (.int 1, .int 2)]) (.sym \"v\") := by simp [FidTest.masc]\n" + "theorem st_fid_map_key_has : FidTest.mhas = .sym \"yes\" := by simp [FidTest.mhas]\n" + "theorem st_fid_map_key_member : FidTest.mmem = .pair (.map [(.int 3, .int 4), (.int 1, .int 2)]) (.pair (.int 9) .nil) := by simp [FidTest.mmem]\n" + "theorem st_fid_map_key_del : FidTest.mdel = .int 0 := by simp [FidTest.mdel]\n" + "#print axioms st_fid_sub_valid\n" + "#print axioms st_fid_map_key_get\n" + "#print axioms st_fid_map_key_len\n" + "#print axioms st_fid_map_key_assoc\n" + "#print axioms st_fid_map_key_has\n" + "#print axioms st_fid_map_key_member\n" + "#print axioms st_fid_map_key_del\n")
+    return ("\n-- Model-fidelity theorems (values observed from the compiled runtime)\n" + "theorem st_fid_sym_fold : FidTest.aSym (.str \"Hello World\") = .sym \"hello world\" ∧ FidTest.aEqual (FidTest.aSym (.str \"ABC\")) (.sym \"abc\") = FidTest.aTrue ∧ FidTest.aSymToStr (FidTest.aSym (.str \"ABC\")) = .str \"abc\" ∧ FidTest.aStrToSym (.str \"Zz@[`{\") = .sym \"zz@[`{\" ∧ FidTest.aSym (.str \"\\u00c9\") = .sym \"\\u00c9\" ∧ FidTest.aSymToStr .nil = .str \"nil\" ∧ FidTest.aSymToStr FidTest.aTrue = .str \"t\" := by simp <;> model_decide\n" + "theorem st_fid_int_parse : FidTest.aInt (.str \"abc\") = .int 0 ∧ FidTest.aInt (.str \"\") = .int 0 ∧ FidTest.aInt (.str \"12abc\") = .int 12 ∧ FidTest.aInt (.str \" 12\") = .int 12 ∧ FidTest.aInt (.str \"-\") = .int 0 ∧ FidTest.aInt (.str \"1.5\") = .int 1 ∧ FidTest.aInt (.str \"+5\") = .int 5 ∧ FidTest.aInt (.str \"1e3\") = .int 1 ∧ FidTest.aInt (.str \"-007\") = .int (-7) ∧ FidTest.aInt (.str \"\\t\\n\\r  9\") = .int 9 ∧ FidTest.aInt (.str \"\\x0b5\") = .int 0 ∧ FidTest.aInt (.str \"- 5\") = .int 0 ∧ FidTest.aInt (.str \"--5\") = .int 0 ∧ FidTest.aInt (.str \"5-\") = .int 5 ∧ FidTest.aInt (.str \"99999999999999999999999\") = .int 99999999999999999999999 ∧ FidTest.aInt (.str \"-99999999999999999999999\") = .int (-99999999999999999999999) ∧ FidTest.aInt (.str \"0x10\") = .int 0 := by model_decide\n" + "theorem st_fid_str_print : FidTest.aStr (FidTest.aList [.int 1, .int 2]) = .str \"(1 2)\" ∧ FidTest.aStr (.pair (.int 1) (.int 2)) = .str \"(1 . 2)\" ∧ FidTest.aStr (.pair (.int 1) (.pair (.int 2) (.int 3))) = .str \"(1 2 . 3)\" ∧ FidTest.aStr (FidTest.aList [.int 1, FidTest.aList [.int 2, .int 3], .nil]) = .str \"(1 (2 3) nil)\" ∧ FidTest.aStr (FidTest.aList [.str \"a\\nb\\\"c\\\\\", .sym \"q\", .int (-5)]) = .str \"(\\\"a\\\\nb\\\\\\\"c\\\\\\\\\\\" q -5)\" ∧ FidTest.aStr (.vec [.int 1, .str \"a\", .sym \"b\", .vec []]) = .str \"#(1 \\\"a\\\" b #())\" ∧ FidTest.aStr (FidTest.aList [.sym \"quote\", .sym \"a\"]) = .str \"'a\" ∧ FidTest.aStr (FidTest.aList [.sym \"quote\", .int 1, .int 2]) = .str \"(quote 1 2)\" ∧ FidTest.aStr (.map []) = .str \"#<map:0>\" ∧ FidTest.aStr (FidTest.aI64VecMake (.int 3) (.int 0)) = .str \"#<i64-vec:3>\" ∧ FidTest.aStr (FidTest.aList [FidTest.aTrue, .nil, .int 100000000000000000000]) = .str \"(t nil 100000000000000000000)\" ∧ FidTest.aStr (.str \"raw\") = .str \"raw\" ∧ FidTest.aNumToStr (.int (-12)) = .str \"-12\" := by first | model_decide | (simp <;> model_decide)\n" + "theorem st_fid_sub_valid : FidTest.aSubstring (.str \"h\\u00e9llo\") (.int 0) (.int 3) = .str \"h\\u00e9\" ∧ FidTest.aSubstring (.str \"h\\u00e9llo\") (.int 1) (.int 3) = .str \"\\u00e9\" := by model_decide\n" + "theorem st_fid_sym_bar : FidTest.aStr (FidTest.aList [.sym \"a b\", .sym \"nil\", .sym \"12\", .sym \"\", .sym \"x|y\", .sym \"plain\"]) = .str \"(|a b| |nil| |12| || |x\\\\|y| plain)\" ∧ FidTest.aStr (FidTest.aList [.sym \"-3\", .sym \"-\", .sym \"#t\", .sym \"a.b\", .sym \"1.5\", .sym \"q)\"]) = .str \"(|-3| - |#t| a.b |1.5| |q)|)\" ∧ FidTest.aStr (.sym \"a b\") = .str \"a b\" := by first | model_decide | (simp <;> model_decide)\n" + "theorem st_fid_sym_float : FidTest.aStr (FidTest.aList [.sym \"1.5\", .sym \"-0.0\", .sym \"1e5\", .sym \"2E-3\", .sym \"+1.25\", .sym \"1.0e+22\", .sym \"1.\", .sym \".5\", .sym \"1e\", .sym \"e5\", .sym \"1e+\", .sym \"1.2.3\", .sym \"0x1f\", .sym \"1/2\", .sym \"inf\", .sym \"nan\"]) = .str \"(|1.5| |-0.0| |1e5| |2E-3| |+1.25| |1.0e+22| 1. .5 1e e5 1e+ 1.2.3 0x1f 1/2 inf nan)\" := by first | model_decide | (simp <;> model_decide)\n" + "#print axioms st_fid_sym_fold\n" + "#print axioms st_fid_sym_float\n" + "#print axioms st_fid_sym_bar\n" + "#print axioms st_fid_int_parse\n" + "#print axioms st_fid_str_print\n" + "theorem st_fid_map_key_get : FidTest.mkey = .sym \"found\" := by simp [FidTest.mkey]\n" + "theorem st_fid_map_key_len : FidTest.mlen = .int 1 := by simp [FidTest.mlen]\n" + "theorem st_fid_map_key_assoc : FidTest.masc = .pair (.map [(.int 3, .int 4), (.int 1, .int 2)]) (.sym \"v\") := by simp [FidTest.masc]\n" + "theorem st_fid_map_key_has : FidTest.mhas = .sym \"yes\" := by simp [FidTest.mhas]\n" + "theorem st_fid_map_key_member : FidTest.mmem = .pair (.map [(.int 3, .int 4), (.int 1, .int 2)]) (.pair (.int 9) .nil) := by simp [FidTest.mmem]\n" + "theorem st_fid_map_key_del : FidTest.mdel = .int 0 := by simp [FidTest.mdel]\n" + "#print axioms st_fid_sub_valid\n" + "#print axioms st_fid_map_key_get\n" + "#print axioms st_fid_map_key_len\n" + "#print axioms st_fid_map_key_assoc\n" + "#print axioms st_fid_map_key_has\n" + "#print axioms st_fid_map_key_member\n" + "#print axioms st_fid_map_key_del\n")
 
 # (The old `neg_f32_neg0_diff` -- aEqual of two f32 vectors = nil -- is intentionally NOT in the table: it needs Float.beq, which the
 # kernel cannot evaluate, so neither it nor its true counterpart can be decided; a negative that cannot be paired with a
@@ -20285,7 +20304,7 @@ def xal_st_fid_pos_checks():
 # because the statement is false, not because the tactic is too weak for the term.
 # Shared Lean decision tactic used identically on paired positive and negative model-fidelity theorems.
 def xal_st_fid_tac_decide():
-    return "first | rfl | decide +kernel | (simp <;> decide +kernel)"
+    return "first | model_decide | (try simp; try model_decide)"
 
 # Constructs a paired positive/negative model-fidelity test entry comparing an old wrong value against the true value.
 def xal_st_fid_entry(nm, lhs, wrong, right, tac):
@@ -20530,11 +20549,12 @@ def xal_st_prep_model_fidelity(lean_bin, tmp_dir, use_pre):
             if (ok is None):
                 return [sym("done"), None, lean_code]
             else:
+                scoped = (lean_code + xal_st_lean_model_scope("FidTest"))
                 tab = xal_st_fid_table()
                 pos_path = (tmp_dir + "/fid_pos.lean")
-                pos_lean = (lean_code + "\ntheorem st_fid_ext : FidTest.f_sym_eq = FidTest.aTrue ∧ FidTest.f_symstr = .str \"abc\" ∧ FidTest.f_pr = .str \"(1 2)\" := by first | decide +kernel | (simp [FidTest.f_sym_eq, FidTest.f_symstr, FidTest.f_pr] <;> decide +kernel)\n" + xal_st_fid_pos_checks() + "\n-- TRUE counterparts of every negative below (same tactic): the negatives fail only because they are false\n" + xal_join(xal_st_fid_pos_lines(tab), "\n") + "\n")
+                pos_lean = (scoped + "\ntheorem st_fid_ext : FidTest.f_sym_eq = FidTest.aTrue ∧ FidTest.f_symstr = .str \"abc\" ∧ FidTest.f_pr = .str \"(1 2)\" := by first | model_decide | (simp [FidTest.f_sym_eq, FidTest.f_symstr, FidTest.f_pr] <;> model_decide)\n" + xal_st_fid_pos_checks() + "\n-- TRUE counterparts of every negative below (same tactic): the negatives fail only because they are false\n" + xal_join(xal_st_fid_pos_lines(tab), "\n") + "\n")
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(pos_lean, "sorry"))))
-                neg_prep = xal_st_fid_prep_neg(tmp_dir, "fid", lean_code, xal_st_fid_neg_lines(tab))
+                neg_prep = xal_st_fid_prep_neg(tmp_dir, "fid", scoped, xal_st_fid_neg_lines(tab))
                 neg_path = al_at(neg_prep, 0)
                 want = al_at(neg_prep, 1)
                 write_file(pos_path, pos_lean)
@@ -20705,7 +20725,17 @@ def xal_st_sound2_entries():
         xal_st_fid_entry("map_has_nan", "(Fid2.aMapHas (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000))", ".nil", "(Fid2.aUnmodelled \"map-has-nan\" (.pair (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000)))", td),
         xal_st_fid_entry("assoc_nan", "(Fid2.aAssoc (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)]))", ".nil", "(Fid2.aUnmodelled \"assoc-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)])))", td),
         xal_st_fid_entry("member_nan", "(Fid2.aMember (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000]))", ".nil", "(Fid2.aUnmodelled \"member-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000])))", td),
-        xal_st_fid_entry("vec_lit_quoted", "(Fid2.veclit (.int 5))", ".vec [.int 6, .int 2]", ".vec [Fid2.aList [.sym \"+\", .sym \"x\", .int 1], .int 2]", td)
+        xal_st_fid_entry("vec_lit_quoted", "(Fid2.veclit (.int 5))", ".vec [.int 6, .int 2]", ".vec [Fid2.aList [.sym \"+\", .sym \"x\", .int 1], .int 2]", td),
+        xal_st_fid_entry("member_data_tag", "(Fid2.aMember (.vec [.int 402664, .int 5]) (Fid2.aList [.vec [.err \"__data_3:opt:some\", .int 5]]))", ".nil", "(Fid2.aUnmodelled \"member-data-tag\" (.pair (.vec [.int 402664, .int 5]) (Fid2.aList [.vec [.err \"__data_3:opt:some\", .int 5]])))", td),
+        xal_st_fid_entry("assoc_data_tag", "(Fid2.aAssoc (.vec [.int 402664, .int 5]) (Fid2.aList [.pair (.vec [.err \"__data_3:opt:some\", .int 5]) (.int 42)]))", ".nil", "(Fid2.aUnmodelled \"assoc-data-tag\" (.pair (.vec [.int 402664, .int 5]) (Fid2.aList [.pair (.vec [.err \"__data_3:opt:some\", .int 5]) (.int 42)])))", td),
+        xal_st_fid_entry("map_get_data_tag", "(Fid2.aMapGet (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5]))", ".nil", "(Fid2.aUnmodelled \"map-get-data-tag\" (.pair (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5])))", td),
+        xal_st_fid_entry("map_get_or_data_tag", "(Fid2.aMapGetOr (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5]) (.int 99))", ".int 99", "(Fid2.aUnmodelled \"map-get-or-data-tag\" (.pair (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5])))", td),
+        xal_st_fid_entry("map_has_data_tag", "(Fid2.aMapHas (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5]))", ".nil", "(Fid2.aUnmodelled \"map-has-data-tag\" (.pair (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5])))", td),
+        xal_st_fid_entry("map_put_data_tag", "(Fid2.aMapPut (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5]) (.int 2))", "(.map [(.vec [.int 402664, .int 5], .int 2), (.vec [.err \"__data_3:opt:some\", .int 5], .int 1)])", "(Fid2.aUnmodelled \"map-put-data-tag\" (.pair (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.pair (.vec [.int 402664, .int 5]) (.int 2))))", td),
+        xal_st_fid_entry("map_del_data_tag", "(Fid2.aMapDel (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5]))", "(.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)])", "(Fid2.aUnmodelled \"map-del-data-tag\" (.pair (.map [(.vec [.err \"__data_3:opt:some\", .int 5], .int 1)]) (.vec [.int 402664, .int 5])))", td),
+        xal_st_fid_entry("adt_guard_corrupt_arity", "(Fid2.aBool (Fid2.aIsDataTag \"__data_3:opt:some\" (.vec [.err \"__data_3:opt:some\"])))", ".nil", "Fid2.aTrue", td),
+        xal_st_fid_entry("adt_guard_forged_int", "(Fid2.aBool (Fid2.aIsDataTag \"__data_3:opt:some\" (.vec [.int 402664, .int 5])))", ".nil", "(Fid2.aBool (Fid2.aIsUnmodelledTag \"data:__data_3:opt:some\" (.vec [.int 402664, .int 5])))", td),
+        xal_st_fid_entry("sym_bar_upper", "(Fid2.aStr (Fid2.aList [.sym \"Foo\"]))", ".str \"(Foo)\"", ".str \"(|Foo|)\"", td)
     ]
 
 # Positive-only theorems confirming valid ADT equality/matching, in-range i64 values, raw structs, and `_` identifiers.
@@ -20753,11 +20783,12 @@ def xal_st_prep_soundness2(lean_bin, tmp_dir, use_pre):
             if (ok is None):
                 return [sym("done"), None, lean_code]
             else:
+                scoped = (lean_code + xal_st_lean_model_scope("Fid2"))
                 tab = xal_st_sound2_entries()
                 pos_path = (tmp_dir + "/sound2_pos.lean")
-                pos_lean = (lean_code + "\n-- TRUE statements (runtime-observed values), same tactic as the negatives\n" + xal_join(xal_st_sound2_plain_lines(xal_st_sound2_plain()), "\n") + "\n" + xal_join(xal_st_fid_pos_lines(tab), "\n") + "\n" + "#print axioms pos_data_str\n#print axioms pos_i64_ret_ovf\n#print axioms pos2_data_match\n")
+                pos_lean = (scoped + "\n-- TRUE statements (runtime-observed values), same tactic as the negatives\n" + xal_join(xal_st_sound2_plain_lines(xal_st_sound2_plain()), "\n") + "\n" + xal_join(xal_st_fid_pos_lines(tab), "\n") + "\n" + "-- R29: aPrint has no depth-256 vector truncation (length at depth 257 is 772, matching rt_b_format_sexp).\n" + "def mkNestR29 : Nat -> Fid2.AVal | 0 => .int 0 | n + 1 => .vec [mkNestR29 n]\n" + "theorem pos2_print_nest_len (n : Nat) : (Fid2.aPrint (mkNestR29 n)).utf8ByteSize = 3 * n + 1 := by\n" + "  induction n with\n" + "  | zero => simp [mkNestR29, Fid2.aPrint]; decide\n" + "  | succ k ih =>\n" + "    have h1 : \"#(\".utf8ByteSize = 2 := by decide\n" + "    have h2 : \")\".utf8ByteSize = 1 := by decide\n" + "    simp [mkNestR29, Fid2.aPrint, Fid2.aPrintItems, Fid2.aPrintItemsTail, String.utf8ByteSize_append, ih, h1, h2]; omega\n" + "theorem pos2_print_depth_257 : (Fid2.aPrint (mkNestR29 257)).utf8ByteSize = 772 := by\n" + "  simpa using pos2_print_nest_len 257\n" + "#print axioms pos_data_str\n#print axioms pos_i64_ret_ovf\n#print axioms pos2_data_match\n#print axioms pos2_print_depth_257\n")
                 no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(pos_lean, "sorry"))))
-                neg_prep = xal_st_fid_prep_neg(tmp_dir, "sound2", lean_code, xal_st_fid_neg_lines(tab))
+                neg_prep = xal_st_fid_prep_neg(tmp_dir, "sound2", scoped, xal_st_fid_neg_lines(tab))
                 neg_path = al_at(neg_prep, 0)
                 want = al_at(neg_prep, 1)
                 write_file(pos_path, pos_lean)
@@ -20857,7 +20888,7 @@ def xal_st_prep_thread(lean_bin, tmp_dir, use_pre):
             return [sym("done"), None, lean_code]
         else:
             p = (tmp_dir + "/thread_test.lean")
-            full = (lean_code + "\ntheorem st_thread_eval : ThreadTest.pipe_test_typed 5 = 28 ∧ ThreadTest.pipe_id_typed 42 = 42 ∧ ThreadTest.mt_run_typed 3 = 8 ∧ ThreadTest.cond_t_typed 2 = 20 ∧ ThreadTest.cond_shadow_else = .int 2 := by decide\n" + "#print axioms st_thread_eval\n")
+            full = (lean_code + xal_st_lean_model_scope("ThreadTest") + "\ntheorem st_thread_eval : ThreadTest.pipe_test_typed 5 = 28 ∧ ThreadTest.pipe_id_typed 42 = 42 ∧ ThreadTest.mt_run_typed 3 = 8 ∧ ThreadTest.cond_t_typed 2 = 20 ∧ ThreadTest.cond_shadow_else = .int 2 := by model_decide\n" + "#print axioms st_thread_eval\n")
             no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full, "sorry"))))
             write_file(p, full)
             return [sym("run"), [["thread_test", p]], [p, dcnt, no_sorry_src]]
@@ -21187,7 +21218,7 @@ def xal_st_prep_wave2(lean_bin, tmp_dir, use_pre):
             return [sym("done"), None, lean_code]
         else:
             p = (tmp_dir + "/wave2_test.lean")
-            full = (lean_code + "\ntheorem st_wave2_eval :\n" + "    Wave2Test.id (.int 7) = .int 7 ∧\n" + "    Wave2Test.swap (.pair (.int 1) (.str \"a\")) = .pair (.str \"a\") (.int 1) ∧\n" + "    Wave2Test.add_scores_typed 3 4 (by omega) (by omega) = 7 ∧\n" + "    Wave2Test.outcome_pts_typed (Wave2Test.Outcome.win 99) = 99 ∧\n" + "    Wave2Test.m_mbump_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.n_use_m_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.toprefmod_get_top_typed (Wave2Test.ToprefmodWraptop.mk 77) = 77 ∧\n" + "    Wave2Test.len_shadow_typed [.int 1, .str \"b\"] = 2 ∧\n" + "    Wave2Test.m_mswap (.pair (.int 2) (.int 3)) = .pair (.int 3) (.int 2) := by decide\n" + "#print axioms st_wave2_eval\n")
+            full = (lean_code + xal_st_lean_model_scope("Wave2Test") + "\ntheorem st_wave2_eval :\n" + "    Wave2Test.id (.int 7) = .int 7 ∧\n" + "    Wave2Test.swap (.pair (.int 1) (.str \"a\")) = .pair (.str \"a\") (.int 1) ∧\n" + "    Wave2Test.add_scores_typed 3 4 (by omega) (by omega) = 7 ∧\n" + "    Wave2Test.outcome_pts_typed (Wave2Test.Outcome.win 99) = 99 ∧\n" + "    Wave2Test.m_mbump_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.n_use_m_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.toprefmod_get_top_typed (Wave2Test.ToprefmodWraptop.mk 77) = 77 ∧\n" + "    Wave2Test.len_shadow_typed [.int 1, .str \"b\"] = 2 ∧\n" + "    Wave2Test.m_mswap (.pair (.int 2) (.int 3)) = .pair (.int 3) (.int 2) := by model_decide\n" + "#print axioms st_wave2_eval\n")
             no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full, "sorry"))))
             has_specs = (
                 (
@@ -21755,7 +21786,7 @@ def xal_st_prep_t7_types(lean_bin, tmp_dir, use_pre):
             return [sym("done"), None, ("T7 positive suite failed to extract: " + lean_code)]
         else:
             p = (tmp_dir + "/t7_parity.lean")
-            full = (lean_code + "\ntheorem st_t7_eval :\n" + "    T7ParityTest.opt_or .nil (.int 9) = .int 9 ∧\n" + "    T7ParityTest.opt_or (.int 5) (.int 9) = .int 5 ∧\n" + "    T7ParityTest.opt_collapse (.int 3) .nil = .pair (.int 3) .nil ∧\n" + "    T7ParityTest.opt_collapse .nil (.int 4) = .pair (.int 4) .nil ∧\n" + "    T7ParityTest.tup_first (T7ParityTest.mk_tup (.int 7) (.str \"hi\")) = .int 7 ∧\n" + "    T7ParityTest.tup_singleton (.int 11) = .vec [.int 11] ∧\n" + "    T7ParityTest.bump_e (.int 41) = .int 42 ∧\n" + "    T7ParityTest.lam_apply (.int 3) (.int 4) = .int 7 ∧\n" + "    T7ParityTest.lam_untyped_ret (.int 5) (.int 6) = .int 11 ∧\n" + "    T7ParityTest.use_bind (.int 10) (.int 20) = .int 30 ∧\n" + "    T7ParityTest.use_mvlet_mixed (.int 12) (.int 30) = .int 42 ∧\n" + "    T7ParityTest.use_mod_call (.int 8) = .vec [.int 8, .str \"ok\"] ∧\n" + "    T7ParityTest.c2_tup_len (.vec [.str \"not-an-int\", .int 99]) = .int 0 ∧\n" + "    T7ParityTest.c3_bind_noguard (.str \"bad\") = .int 42 ∧\n" + "    T7ParityTest.c4_opt_ret .nil = .nil ∧\n" + "    T7ParityTest.c4_opt_ret (.int 7) = .int 7 ∧\n" + "    T7ParityTest.make_rawpt (.int 1) (.int 2) = .rawStruct 0 \"__struct_rawpt\" [.int 1, .int 2] ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 1 ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.int 9)) = .int 9 ∧\n" + "    T7ParityTest.raw_pt_vec (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n" + "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n" + "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 0) = .sym \"__struct_rawpt\" ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int (-1)) = .int 2 ∧\n" + "    T7ParityTest.aAt (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) = .int 1 ∧\n" + "    T7ParityTest.aVecGetOr (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 5) (.int 99) = .int 99 ∧\n" + "    T7ParityTest.make_optwrap .nil (.vec [.int 1, .str \"a\"]) = .vec [.sym \"__struct_optwrap\", .nil, .vec [.int 1, .str \"a\"]] := by decide\n" + "theorem st_t7_raw_eq :\n" + "    T7ParityTest.aEqual (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aEqual (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aStr (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .str \"#(__struct_rawpt 1 2)\" := by simp <;> decide +kernel\n" + "#print axioms st_t7_eval\n" + "#print axioms st_t7_raw_eq\n")
+            full = (lean_code + xal_st_lean_model_scope("T7ParityTest") + "\ntheorem st_t7_eval :\n" + "    T7ParityTest.opt_or .nil (.int 9) = .int 9 ∧\n" + "    T7ParityTest.opt_or (.int 5) (.int 9) = .int 5 ∧\n" + "    T7ParityTest.opt_collapse (.int 3) .nil = .pair (.int 3) .nil ∧\n" + "    T7ParityTest.opt_collapse .nil (.int 4) = .pair (.int 4) .nil ∧\n" + "    T7ParityTest.tup_first (T7ParityTest.mk_tup (.int 7) (.str \"hi\")) = .int 7 ∧\n" + "    T7ParityTest.tup_singleton (.int 11) = .vec [.int 11] ∧\n" + "    T7ParityTest.bump_e (.int 41) = .int 42 ∧\n" + "    T7ParityTest.lam_apply (.int 3) (.int 4) = .int 7 ∧\n" + "    T7ParityTest.lam_untyped_ret (.int 5) (.int 6) = .int 11 ∧\n" + "    T7ParityTest.use_bind (.int 10) (.int 20) = .int 30 ∧\n" + "    T7ParityTest.use_mvlet_mixed (.int 12) (.int 30) = .int 42 ∧\n" + "    T7ParityTest.use_mod_call (.int 8) = .vec [.int 8, .str \"ok\"] ∧\n" + "    T7ParityTest.c2_tup_len (.vec [.str \"not-an-int\", .int 99]) = .int 0 ∧\n" + "    T7ParityTest.c3_bind_noguard (.str \"bad\") = .int 42 ∧\n" + "    T7ParityTest.c4_opt_ret .nil = .nil ∧\n" + "    T7ParityTest.c4_opt_ret (.int 7) = .int 7 ∧\n" + "    T7ParityTest.make_rawpt (.int 1) (.int 2) = .rawStruct 0 \"__struct_rawpt\" [.int 1, .int 2] ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 1 ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.int 9)) = .int 9 ∧\n" + "    T7ParityTest.raw_pt_vec (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n" + "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n" + "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 0) = .sym \"__struct_rawpt\" ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int (-1)) = .int 2 ∧\n" + "    T7ParityTest.aAt (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) = .int 1 ∧\n" + "    T7ParityTest.aVecGetOr (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 5) (.int 99) = .int 99 ∧\n" + "    T7ParityTest.make_optwrap .nil (.vec [.int 1, .str \"a\"]) = .vec [.sym \"__struct_optwrap\", .nil, .vec [.int 1, .str \"a\"]] := by model_decide\n" + "theorem st_t7_raw_eq :\n" + "    T7ParityTest.aEqual (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aEqual (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aStr (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .str \"#(__struct_rawpt 1 2)\" := by simp <;> model_decide\n" + "#print axioms st_t7_eval\n" + "#print axioms st_t7_raw_eq\n")
             no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full, "sorry"))))
             no_eff_io = al_bool((not al_truthy(xal_str_contains_p(lean_code, "def eff_io_e"))))
             no_spawn = al_bool((not al_truthy(xal_str_contains_p(lean_code, "def spawn_job"))))
@@ -22213,6 +22244,11 @@ def xal_st_t9a_kernel_negs():
         "(law bogus-pidp-no-struct-leak (p) (if (pidp p) (if (numberp p) 1 0) 0) 0)"
     ]
 
+# Checks that no interpretation is baked into extraction: concrete callers can supply distinct models.
+# local
+def xal_st_t9a_model_obligations() -> str:
+    return ("\nopen T9AParityTest\n" + "private abbrev testModel (b : Bool) : AValModel := ⟨fun _ _ => aBool b, fun _ => b, fun _ _ => b⟩\n" + "theorem st_pid_models : @pidp_check (testModel true) (.int 5) = .int 1 ∧\n" + "    @pidp_check (testModel false) (.int 5) = .int 0 := ⟨rfl, rfl⟩\n" + "theorem st_unknown_models : @aUnmodelled (testModel true) \"test\" .nil = aTrue ∧\n" + "    @aIsBoolMember (testModel false) (.str \"not a bool\") = false := ⟨rfl, rfl⟩\n" + "#print axioms st_pid_models\n#print axioms st_unknown_models\n")
+
 # Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives).
 # !caps: !fs
 def xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre):
@@ -22282,11 +22318,21 @@ def xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre):
                 )
             )
             no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(lean_code, "sorry"))))
-            nr = (write_file(p, lean_code), xal_st_prep_neg_batches(xal_st_t9a_kernel_negs(), tmp_dir, "T9ANeg", 0, None, None))[-1]
+            prelude = xal_emit_prelude_body()
+            no_escapes = al_bool((not al_truthy(xal_st_any_contains_p(prelude, ["\nopaque ", "\naxiom ", "sorry"]))))
+            nr = (write_file(p, (lean_code + xal_st_t9a_model_obligations())), xal_st_prep_neg_batches(xal_st_t9a_kernel_negs(), tmp_dir, "T9ANeg", 0, None, None))[-1]
             return [
                 sym("run"),
                 cons(["t9a_parity", p], head(nr)),
-                [p, dcnt, rej_cnt, no_sorry_src, has_model, no_eff_rest, tail(nr)]
+                [
+                    p,
+                    dcnt,
+                    rej_cnt,
+                    (no_escapes if al_truthy(no_sorry_src) else None),
+                    has_model,
+                    no_eff_rest,
+                    tail(nr)
+                ]
             ]
 
 # Checks live Lean 4.36.0 kernel results for the Wave-T9A suite (positive proofs + kernel negatives refuted, 0 sorry, 0 warnings).
@@ -22744,6 +22790,22 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
             else None
         )
 
+# Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+# local
+def xal_st_prioritize_jobs(jobs: list[list[str]], heavy: list[list[str]], rest: list[list[str]]) -> list[list[str]]:
+    if (jobs is None):
+        return xal_rev_append(heavy, reverse(rest))
+    else:
+        job = head(jobs)
+        key = head(job)
+        if (al_equal(key, "fid_pos") or
+            al_equal(key, "types_audit") or
+            al_equal(key, "w8_audit") or
+            al_equal(key, "t9b_parity")):
+            return xal_st_prioritize_jobs(tail(jobs), cons(job, heavy), rest)
+        else:
+            return xal_st_prioritize_jobs(tail(jobs), heavy, cons(job, rest))
+
 # Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
@@ -22769,7 +22831,8 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         p19 = xal_st_prep_w8(lean_bin, tmp_dir, True)
         p20 = xal_st_prep_t9a_types(lean_bin, tmp_dir, True)
         p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, True)
-        all_jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], None)
+        jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], None)
+        all_jobs = xal_st_prioritize_jobs(jobs, None, None)
         res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, True)
         k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, True)
         k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, True)
@@ -22893,8 +22956,9 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     t0 = sys_time_ns()
     lean_bin = xal_resolve_lean(al_map_get_or(opts, "lean", None))
     cpus = (1 if (lean_bin is None) else xal_st_cpus())
-    njobs = xal_min2(cpus, xal_min2(8, al_map_get_or(opts, "jobs", 8)))
-    threads = xal_min2(3, al_wrap((cpus // njobs)))
+    cap = (12 if (cpus >= 48) else 8)
+    njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)))
+    threads = xal_min2(3, al_wrap((xal_min2(24, cpus) // njobs)))
     all_ok = (
         (
             xal_run_self_test_serial(lean_bin, tmp_dir)
@@ -22957,15 +23021,15 @@ def xal_print_help():
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     print("  --lean <path>        Explicit lean4 binary path for --self-test")
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 and CPU affinity)")
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
     print("  --stats              Print LEAN stats line")
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
     print("  --help, -h           Show this help message")
     return 0
 
-# Build the default CLI options map with an affinity-bounded eight-worker request.
+# Default to a wide-host worker request; execution applies the affinity and thread caps.
 def xal_default_opts() -> dict[str, Any]:
-    return map_put(map_put({}, "module", "AlienExtracted"), "jobs", 8)
+    return map_put(map_put({}, "module", "AlienExtracted"), "jobs", 12)
 
 # Consumes a required string argument following a CLI flag and resumes argument parsing.
 def xal_take_str(flag: str, rest: XalStrList, opts: dict[str, Any], key: str) -> XalResPair:

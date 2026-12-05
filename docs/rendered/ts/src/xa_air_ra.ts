@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 757 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 763 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -738,31 +738,31 @@ function xaAirRaIvsortMerge(a: readonly unknown[], b: readonly unknown[], acc: r
  * Collects an ascending run of intervals (none ordered before its predecessor by (start, vreg ID), the order of
  * xa-air-ra-cmp-iv-start-lt) from `xs` after `prev`, reversed in `acc`; returns `(reversed-run . rest)`.
  */
-export function xaAirRaIvsortAsc(xs: unknown, prev: unknown, acc: unknown): unknown {
+// local
+function xaAirRaIvsortAsc(xs: unknown, prev: unknown, sp: bigint, acc: unknown): unknown {
   if ((xs === null)) {
     return cons(acc, xs);
   } else {
     const x = head(xs);
     const sx = al_vec_ref(x, 2n);
-    const sp = al_vec_ref(prev, 2n);
     if (((sx < sp) || ((sx === sp) && (al_vec_ref(x, 0n) < al_vec_ref(prev, 0n))))) {
       return cons(acc, xs);
     } else {
-      return xaAirRaIvsortAsc(tail(xs), x, cons(x, acc));
+      return xaAirRaIvsortAsc(tail(xs), x, sx, cons(x, acc));
     }
   }
 }
 
 /** Collects a strictly descending run of intervals by (start, vreg ID) (accumulated ascending); returns `(run . rest)`. */
-export function xaAirRaIvsortDesc(xs: unknown, prev: unknown, acc: unknown): unknown {
+// local
+function xaAirRaIvsortDesc(xs: unknown, prev: unknown, sp: bigint, acc: unknown): unknown {
   if ((xs === null)) {
     return cons(acc, xs);
   } else {
     const x = head(xs);
     const sx = al_vec_ref(x, 2n);
-    const sp = al_vec_ref(prev, 2n);
     if (((sx < sp) || ((sx === sp) && (al_vec_ref(x, 0n) < al_vec_ref(prev, 0n))))) {
-      return xaAirRaIvsortDesc(tail(xs), x, cons(x, acc));
+      return xaAirRaIvsortDesc(tail(xs), x, sx, cons(x, acc));
     } else {
       return cons(acc, xs);
     }
@@ -779,20 +779,20 @@ export function xaAirRaIvsortRuns(xs: unknown, acc: unknown): unknown {
   } else {
     const x0 = head(xs);
     const rest = tail(xs);
+    const s0 = al_vec_ref(x0, 2n);
     if ((pairp(rest) &&
       al_truthy((() => {
         const x1 = head(rest);
         const s1 = al_vec_ref(x1, 2n);
-        const s0 = al_vec_ref(x0, 2n);
         return (
           al_bool((s1 < s0)) ||
           (al_bool((s1 === s0)) && al_bool((al_vec_ref(x1, 0n) < al_vec_ref(x0, 0n))))
         );
       })()))) {
-      const r = xaAirRaIvsortDesc(rest, x0, [x0]);
+      const r = xaAirRaIvsortDesc(rest, x0, s0, [x0]);
       return xaAirRaIvsortRuns(tail(r), cons(head(r), acc));
     } else {
-      const r = xaAirRaIvsortAsc(rest, x0, [x0]);
+      const r = xaAirRaIvsortAsc(rest, x0, s0, [x0]);
       return xaAirRaIvsortRuns(tail(r), cons(reverse(head(r)), acc));
     }
   }
@@ -4891,7 +4891,8 @@ export function xaAirRaWalkSoftUses(uses: unknown, ipos: unknown, acc: unknown):
  * first), flag ranges/clobbers, safepoints, calls, arena exits, and (fused into the same pass) cold-safepoint positions
  * `csp-acc`, soft fixed-operand uses `soft-acc`, defined vregs `dlist` and the candidate pure copies `cand-l`.
  */
-export function xaAirRaIvWalkInsts(minsts: unknown, i: unknown, n: unknown, blkStart: unknown, bid: unknown, idMap: unknown, astk: unknown, stP: unknown, spans: unknown, fixedEv: unknown, tiedEv: unknown, arenaM: unknown, cand: unknown, flagOpen: unknown, frAcc: unknown, spAcc: unknown, callAcc: unknown, clobAcc: unknown, aeAcc: unknown, fclobAcc: unknown, cspAcc: unknown, softAcc: unknown, dlist: unknown, candL: unknown, x64P: unknown, coldP: unknown, tied2Ev: unknown): unknown {
+// local
+function xaAirRaIvWalkInsts(minsts: readonly unknown[], i: bigint, n: bigint, blkStart: bigint, bid: bigint, idMap: unknown, astk: unknown, stP: unknown, spans: unknown, fixedEv: unknown, tiedEv: unknown, arenaM: unknown, cand: unknown, flagOpen: unknown, frAcc: unknown, spAcc: unknown, callAcc: unknown, clobAcc: unknown, aeAcc: unknown, fclobAcc: unknown, cspAcc: unknown, softAcc: unknown, dlist: unknown, candL: unknown, x64P: unknown, coldP: unknown, tied2Ev: unknown): unknown {
   if ((i >= n)) {
     const blkEnd = al_wrap((blkStart + al_wrap((2n * al_wrap((n + 1n))))));
     const frAcc1 = ((flagOpen === null) ? frAcc : cons(cons(flagOpen, blkEnd), frAcc));
@@ -5630,7 +5631,8 @@ export function xaAirRaLmKeys(lm: unknown): unknown {
  * Backward walk over one block, closing defs before opening uses at each instruction. Keep both
  * operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
  */
-export function xaAirRaRnglInsts(minsts: unknown, i: unknown, defs: unknown, uses: unknown, ipos: unknown, rng: unknown, lm: unknown, nlm: unknown, lout: unknown): unknown {
+// local
+function xaAirRaRnglInsts(minsts: readonly unknown[], i: bigint, defs: unknown, uses: unknown, ipos: bigint, rng: unknown, lm: unknown, nlm: unknown, lout: unknown): unknown {
   if (pairp(defs)) {
     const d = head(defs);
     const vid = al_vec_ref(d, 1n);
@@ -6055,21 +6057,66 @@ function xaAirRaCcdCount(dlist: unknown, n: unknown, cnt: bigint[]): bigint[] {
   }
 }
 
+/** Materializes only the single-definition copy links. Subsequent walks need no map lookups or count checks. */
+// local
+/** @unique links: !i64-vec, -> !i64-vec */
+function xaAirRaCcdLinks(ds: unknown, cand: unknown, cnt: bigint[], links: bigint[]): bigint[] {
+  if ((ds === null)) {
+    return links;
+  } else {
+    const d = head(ds);
+    const u = cand.get(d);
+    return xaAirRaCcdLinks(tail(ds), cand, cnt, (((al_vec_ref(cnt, d) === 1n) && (al_vec_ref(cnt, u) === 1n)) ? i64VecSet(links, d, u) : links));
+  }
+}
+
+/** Same 64-hop cutoff as the checker, including cycles and exactly-64-hop paths to a terminal root. */
+// local
+function xaAirRaCcdFollow(v: bigint, links: bigint[], k: bigint): bigint {
+  const u = al_vec_ref(links, v);
+  if ((u < 0n)) {
+    return v;
+  } else if ((k <= 0n)) {
+    return -1n;
+  } else {
+    return xaAirRaCcdFollow(u, links, al_wrap((k - 1n)));
+  }
+}
+
+/** Looks up qualifying copy roots in the dense link table; emits events in the same order as the sparse walk. */
+// local
+function xaAirRaCcdRoots(ds: unknown, links: bigint[], acc: unknown): unknown {
+  if ((ds === null)) {
+    return acc;
+  } else {
+    const d = head(ds);
+    const u = al_vec_ref(links, d);
+    const r = ((u < 0n) ? -1n : xaAirRaCcdFollow(u, links, 63n));
+    return xaAirRaCcdRoots(tail(ds), links, ((r < 0n) ? acc : cons(cons(d, r), acc)));
+  }
+}
+
 /**
  * Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
- * def and one use, collected by the interval walk with their defs in `cand-l`); definitions are counted (over the
- * walk's `dlist`) only for vregs that take part in a candidate, in a dense vector over the `n` vreg ids when they fit
- * (at most 4000 slots, so the in-place vector stays in the nursery).
+ * def and one use, collected by the interval walk with their defs in `cand-l`). Use dense tables only for in-range IDs
+ * and sufficiently many candidates to amortize initialization; preserve the sparse walk for all other cases.
  */
 export function xaAirRaCcRoots(cand: unknown, candL: unknown, dlist: unknown, n: unknown): unknown {
   if ((candL === null)) {
     return null;
   } else {
-    return xaAirRaSortCar(xaAirRaCcRootsLoop(candL, cand, (
+    return xaAirRaSortCar((
       ((n <= 4000n) && al_truthy(xaAirRaCcdOkP(candL, cand, n)))
-        ? xaAirRaCcdCount(dlist, n, xaAirRaCcdWant(candL, cand, new Array(al_idx(n)).fill(-1n)))
-        : xaAirRaCcCountList(dlist, xaAirRaCcWant(candL, cand, new Map()))
-    ), null));
+        ? (() => {
+          const cnt = xaAirRaCcdCount(dlist, n, xaAirRaCcdWant(candL, cand, new Array(al_idx(n)).fill(-1n)));
+          if (pairp(tail(tail(tail(tail(candL)))))) {
+            return xaAirRaCcdRoots(candL, xaAirRaCcdLinks(candL, cand, cnt, new Array(al_idx(n)).fill(-1n)), null);
+          } else {
+            return xaAirRaCcRootsLoop(candL, cand, cnt, null);
+          }
+        })()
+        : xaAirRaCcRootsLoop(candL, cand, xaAirRaCcCountList(dlist, xaAirRaCcWant(candL, cand, new Map())), null)
+    ));
   }
 }
 
@@ -6325,7 +6372,8 @@ export function xaAirRaEvToMap(evs: unknown, kind: unknown, m: unknown): unknown
  * hints `fe te ie oe ce t2e` and the local range segments `le` are vid-sorted event lists zipped in vreg order while
  * `zip-p` (returning 'restart at the first vreg whose id is not its index), else maps of the folded hints.
  */
-export function xaAirRaIvBuildListLoop(vregs: unknown, i: unknown, n: unknown, spans: unknown, arenaM: unknown, mustSpillM: unknown, xpc: unknown, rng: unknown, hasArena: unknown, hasMs: unknown, xqMode: unknown, xq: unknown, zipP: unknown, fe: unknown, te: unknown, ie: unknown, oe: unknown, ce: unknown, le: unknown, t2e: unknown, acc: unknown): unknown {
+// local
+function xaAirRaIvBuildListLoop(vregs: readonly unknown[], i: bigint, n: bigint, spans: unknown, arenaM: unknown, mustSpillM: unknown, xpc: unknown, rng: unknown, hasArena: unknown, hasMs: unknown, xqMode: unknown, xq: unknown, zipP: unknown, fe: unknown, te: unknown, ie: unknown, oe: unknown, ce: unknown, le: unknown, t2e: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return reverse(acc);
   } else {
@@ -11871,6 +11919,37 @@ export function xaAirRaCcChainOkP(n: unknown, target: unknown): unknown {
   return al_bool((!(nth(0n, xaAirRaCheckResult(mfn, target, xaAirRaAllocate(mfn, target))) === null)));
 }
 
+/** Compare both root walkers directly so the test cannot take the sparse dispatch in both arms. */
+// local
+function xaAirRaCcdParityP(cand: unknown, ds: unknown, defs: unknown, n: unknown, expected: unknown): unknown {
+  const cnt = xaAirRaCcdCount(defs, n, xaAirRaCcdWant(ds, cand, new Array(al_idx(n)).fill(-1n)));
+  const links = xaAirRaCcdLinks(ds, cand, cnt, new Array(al_idx(n)).fill(-1n));
+  const dense = xaAirRaSortCar(xaAirRaCcdRoots(ds, links, null));
+  const sparseCnt = xaAirRaCcCountList(defs, xaAirRaCcWant(ds, cand, new Map()));
+  const sparse = xaAirRaSortCar(xaAirRaCcRootsLoop(ds, cand, sparseCnt, null));
+  return (al_equal(dense, sparse) && al_equal(dense, expected));
+}
+
+/** Build a chain rooted at 0. The 64th copy qualifies and the 65th must not get a root event. */
+// local
+function xaAirRaCcdTestChain(d: bigint, cand: unknown, ds: unknown, expected: unknown): unknown {
+  if ((d === 0n)) {
+    return xaAirRaCcdParityP(cand, ds, cons(0n, ds), 66n, expected);
+  } else {
+    return xaAirRaCcdTestChain(al_wrap((d - 1n)), mapPut(cand, d, al_wrap((d - 1n))), cons(d, ds), ((d <= 64n) ? cons(cons(d, 0n), expected) : expected));
+  }
+}
+
+/** Exercise the hop boundary, a cycle, and links with redefined or missing sources. */
+// local
+function xaAirRaCcdTestP(): unknown {
+  return (
+    al_truthy(xaAirRaCcdTestChain(65n, new Map(), null, null))
+      ? xaAirRaCcdParityP(new Map([[0n, 1n], [1n, 2n], [2n, 3n], [3n, 4n], [4n, 5n], [6n, 7n], [7n, 6n], [8n, 9n]]), [0n, 1n, 2n, 3n, 4n, 6n, 7n, 8n], [0n, 1n, 2n, 3n, 4n, 5n, 5n, 6n, 7n, 8n], 10n, [cons(0n, 4n), cons(1n, 4n), cons(2n, 4n), cons(3n, 4n)])
+      : null
+  );
+}
+
 /** Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics. */
 export function xaAirRaBenchRun(mfn: unknown, target: unknown): unknown {
   const rFull = xaAirRaAllocate(mfn, target);
@@ -13054,10 +13133,14 @@ export function xaAirRaBenchSuite(): unknown {
       : null
   );
   const ccChainOk = (
-    al_truthy(xaAirRaCcChainOkP(64n, tx64))
+    al_truthy(xaAirRaCcdTestP())
       ? (
-        al_truthy(xaAirRaCcChainOkP(65n, tx64))
-          ? (al_truthy(xaAirRaCcChainOkP(64n, ta64)) ? xaAirRaCcChainOkP(65n, ta64) : null)
+        al_truthy(xaAirRaCcChainOkP(64n, tx64))
+          ? (
+            al_truthy(xaAirRaCcChainOkP(65n, tx64))
+              ? (al_truthy(xaAirRaCcChainOkP(64n, ta64)) ? xaAirRaCcChainOkP(65n, ta64) : null)
+              : null
+          )
           : null
       )
       : null

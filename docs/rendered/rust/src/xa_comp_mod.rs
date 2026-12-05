@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 903 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 922 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -12896,7 +12896,7 @@ pub fn xa_comp_tmpl_link_fast(index: Val, start: Val, cur_id: Val, mod_: Val, po
     let h = al_wrap((off + 3));
     let hend = xa_comp_tmpl_skip_to_sp(s, h, end);
     let kind = al_at(s, h);
-    let i0 = al_wrap((hend + 1));
+    let i0 = xa_air_m4b_tmpl_skip_deps(s, al_wrap((hend + 1)), end);
     let c0 = (if (i0 < end) { al_at(s, i0) } else { 0 });
     let has_ev = ((c0 == 36) || ((c0 == 39) || (c0 == 38)));
     let ev = if al_truthy(has_ev) {
@@ -13082,14 +13082,13 @@ pub fn xa_comp_rt_build_tmpl_tasks(bmap: Val, k: Val, nworkers: Val, id0: Val, i
 /// Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
 /// preferring fast template-only workers when every routine hits the template table and falling back lazily otherwise.
 /// Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
-pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_tbl: Val, mod_data: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, sst0: Val) -> Val {
+pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_tbl: Val, mod_data: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, sst0: Val, tmpl: Val) -> Val {
     let n = xa_list_len(rforms);
     if ((n >= 48) && xa_cmod_sandbox_p(cmod).is_none()) {
         let cmodp = xa_air_preintern_data_loop(mod_data, cmod);
         let cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
         let nworkers = 8;
         let id0 = xa_cmod_xcmid(cmodp);
-        let tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
         let starts = xa_comp_rt_tmpl_starts(rforms, tmpl, cmodp, None);
         let res_vec = if (!starts.is_none()) {
             {
@@ -13429,84 +13428,76 @@ pub fn xa_air_m4b_rt_data_scalars(acc: Val) -> Val {
     let __th_7 = xa_rt_data_q("rt_perm_lock", 0, __th_6);
     let __th_8 = xa_rt_data_q("rt_perm_ptr", 0, __th_7);
     let __th_9 = xa_rt_data_q("rt_perm_end", 0, __th_8);
-    let __th_10 = xa_rt_data_q("rt_perm_chunk_head", 0, __th_9);
-    let __th_11 = xa_rt_data_q("rt_lib_lifecycle_lock", 0, __th_10);
-    let __th_12 = xa_rt_data_q("rt_lib_init_state", 0, __th_11);
-    let __th_13 = xa_rt_data_q("rt_lib_tc_count", 0, __th_12);
-    let __th_14 = xa_rt_data_q("rt_lib_tc_key", 0, __th_13);
-    let __th_15 = xa_rt_data_q("rt_has_fsgsbase", 0, __th_14);
-    let __th_16 = xa_air_m4b_data_z("rt_lib_init_errbuf", 256, __th_15);
-    let __th_17 = xa_air_m4b_data_z("rt_pal_futex_table", 8192, __th_16);
-    let __th_18 = xa_rt_data_q("rt_sym_lock", 0, __th_17);
-    let __th_19 = xa_rt_data_q("rt_hash_seed", 0, __th_18);
-    let __th_20 = xa_rt_data_q("rt_semi_size", 33554432, __th_19);
-    let __th_21 = xa_rt_data_q("rt_multicore_active", 0, __th_20);
-    let __th_22 = xa_rt_data_q("rt_weak_swept", 0, __th_21);
-    let __th_23 = xa_rt_data_q("rt_node_id", 0, __th_22);
-    let __th_24 = xa_rt_data_q("rt_next_local_id", 2, __th_23);
-    let __th_25 = xa_rt_data_q("rt_actor_lock", 0, __th_24);
-    let __th_26 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_25);
-    let __th_27 = xa_rt_data_q("rt_mon_freelist", 0, __th_26);
-    let __th_28 = xa_rt_data_q("rt_msg_slab_lock", 0, __th_27);
-    let __th_29 = xa_rt_data_q("rt_msg_slab_head", 0, __th_28);
-    let __th_30 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_29);
-    let __th_31 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_30);
-    let __th_32 = xa_air_m4b_data_z("rt_xf_blk_head", 40, __th_31);
-    let __th_33 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, __th_32);
-    let __th_34 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_33);
-    let __th_35 = xa_rt_data_q("rt_dead_thr_head", 0, __th_34);
-    let __th_36 = xa_rt_data_q("rt_pool_lock", 0, __th_35);
-    let __th_37 = xa_rt_data_q("rt_pool_inited", 0, __th_36);
-    let __th_38 = xa_rt_data_q("rt_pool_nworkers", 0, __th_37);
-    let __th_39 = xa_rt_data_q("rt_pool_wake_seq", 0, __th_38);
-    let __th_40 = xa_rt_data_q("rt_pool_l0_lock", 0, __th_39);
-    let __th_41 = xa_rt_data_q("rt_pool_l0_job", 0, __th_40);
-    let __th_42 = xa_rt_data_q("rt_pool_l0_gen", 0, __th_41);
-    let __th_43 = xa_rt_data_q("rt_pool_l0_done", 0, __th_42);
-    let __th_44 = xa_rt_data_q("rt_pool_l0_scratch", 0, __th_43);
-    let __th_45 = xa_rt_data_q("rt_pool_l1_lock", 0, __th_44);
-    let __th_46 = xa_rt_data_q("rt_pool_l1_job", 0, __th_45);
-    let __th_47 = xa_rt_data_q("rt_pool_l1_done", 0, __th_46);
-    let __th_48 = xa_rt_data_q("rt_pool_l1_helpers", 0, __th_47);
-    let __th_49 = xa_rt_data_q("rt_pool_fut_lock", 0, __th_48);
-    let __th_50 = xa_rt_data_q("rt_pool_fut_ring", 0, __th_49);
-    let __th_51 = xa_rt_data_q("rt_pool_fut_head", 0, __th_50);
-    let __th_52 = xa_rt_data_q("rt_pool_fut_tail", 0, __th_51);
-    let __th_53 = xa_rt_data_q("rt_peer_lock", 0, __th_52);
-    let __th_54 = xa_rt_data_q("rt_listen_fd", -1, __th_53);
-    let __th_55 = xa_rt_data_q("rt_listen_port", 0, __th_54);
-    let __th_56 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_55);
-    let __th_57 = xa_rt_data_q("rt_remote_pend", 0, __th_56);
-    let __th_58 = xa_rt_data_q("rt_cpend_next", 0, __th_57);
-    let __th_59 = xa_rt_data_q("rt_hs_next", 0, __th_58);
-    let __th_60 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_59);
-    let __th_61 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_60);
-    let __th_62 = xa_rt_data_q("rt_shm_generation", 0, __th_61);
-    let __th_63 = xa_rt_data_q("rt_proc_lock", 0, __th_62);
-    let __th_64 = xa_rt_data_q("rt_proc_generation", 0, __th_63);
-    let __th_65 = xa_rt_data_q("rt_rl_stdin_poison", 0, __th_64);
-    let __th_66 = xa_rt_data_q("rt_opt_sbworker", 0, __th_65);
-    let __th_67 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_66);
-    let __th_68 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_67);
-    let __th_69 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_68);
-    let __th_70 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_69);
-    let __th_71 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_70);
-    let __th_72 = xa_rt_data_q("m4b_opt_bench", 0, __th_71);
-    let __th_73 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_72);
-    let __th_74 = xa_rt_data_q("m4b_opt_raw", 0, __th_73);
-    let __th_75 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_74);
-    let __th_76 = xa_rt_data_q("m4b_opt_profile", 0, __th_75);
-    let __th_77 = xa_rt_data_q("m4b_opt_profjson", 0, __th_76);
-    let __th_78 = xa_rt_data_q("m4b_opt_compd", 0, __th_77);
-    let __th_79 = xa_rt_data_q("m4b_opt_rinit", 0, __th_78);
-    let __th_80 = xa_rt_data_q("m4b_opt_rstep", 0, __th_79);
-    let __th_81 = xa_rt_data_q("m4b_opt_rreply", 0, __th_80);
-    let __th_82 = xa_rt_data_q("m4b_opt_tsep", 0, __th_81);
-    let __th_83 = xa_rt_data_q("m4b_opt_sfile", 0, __th_82);
-    let __th_84 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_83);
-    let __th_85 = xa_rt_data_q("rt_has_sha_ni", 0, __th_84);
-    let __th_86 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_85);
-    xa_rt_data_q("rt_nur_rsv_end", 0, __th_86)
+    let __th_10 = xa_rt_data_q("rt_sym_lock", 0, __th_9);
+    let __th_11 = xa_rt_data_q("rt_hash_seed", 0, __th_10);
+    let __th_12 = xa_rt_data_q("rt_semi_size", 33554432, __th_11);
+    let __th_13 = xa_rt_data_q("rt_multicore_active", 0, __th_12);
+    let __th_14 = xa_rt_data_q("rt_weak_swept", 0, __th_13);
+    let __th_15 = xa_rt_data_q("rt_node_id", 0, __th_14);
+    let __th_16 = xa_rt_data_q("rt_next_local_id", 2, __th_15);
+    let __th_17 = xa_rt_data_q("rt_actor_lock", 0, __th_16);
+    let __th_18 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_17);
+    let __th_19 = xa_rt_data_q("rt_mon_freelist", 0, __th_18);
+    let __th_20 = xa_rt_data_q("rt_msg_slab_lock", 0, __th_19);
+    let __th_21 = xa_rt_data_q("rt_msg_slab_head", 0, __th_20);
+    let __th_22 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_21);
+    let __th_23 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_22);
+    let __th_24 = xa_air_m4b_data_z("rt_xf_blk_head", 40, __th_23);
+    let __th_25 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, __th_24);
+    let __th_26 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_25);
+    let __th_27 = xa_rt_data_q("rt_dead_thr_head", 0, __th_26);
+    let __th_28 = xa_rt_data_q("rt_pool_lock", 0, __th_27);
+    let __th_29 = xa_rt_data_q("rt_pool_inited", 0, __th_28);
+    let __th_30 = xa_rt_data_q("rt_pool_nworkers", 0, __th_29);
+    let __th_31 = xa_rt_data_q("rt_pool_wake_seq", 0, __th_30);
+    let __th_32 = xa_rt_data_q("rt_pool_l0_lock", 0, __th_31);
+    let __th_33 = xa_rt_data_q("rt_pool_l0_job", 0, __th_32);
+    let __th_34 = xa_rt_data_q("rt_pool_l0_gen", 0, __th_33);
+    let __th_35 = xa_rt_data_q("rt_pool_l0_done", 0, __th_34);
+    let __th_36 = xa_rt_data_q("rt_pool_l0_scratch", 0, __th_35);
+    let __th_37 = xa_rt_data_q("rt_pool_l1_lock", 0, __th_36);
+    let __th_38 = xa_rt_data_q("rt_pool_l1_job", 0, __th_37);
+    let __th_39 = xa_rt_data_q("rt_pool_l1_done", 0, __th_38);
+    let __th_40 = xa_rt_data_q("rt_pool_l1_helpers", 0, __th_39);
+    let __th_41 = xa_rt_data_q("rt_pool_fut_lock", 0, __th_40);
+    let __th_42 = xa_rt_data_q("rt_pool_fut_ring", 0, __th_41);
+    let __th_43 = xa_rt_data_q("rt_pool_fut_head", 0, __th_42);
+    let __th_44 = xa_rt_data_q("rt_pool_fut_tail", 0, __th_43);
+    let __th_45 = xa_rt_data_q("rt_peer_lock", 0, __th_44);
+    let __th_46 = xa_rt_data_q("rt_listen_fd", -1, __th_45);
+    let __th_47 = xa_rt_data_q("rt_listen_port", 0, __th_46);
+    let __th_48 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_47);
+    let __th_49 = xa_rt_data_q("rt_remote_pend", 0, __th_48);
+    let __th_50 = xa_rt_data_q("rt_cpend_next", 0, __th_49);
+    let __th_51 = xa_rt_data_q("rt_hs_next", 0, __th_50);
+    let __th_52 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_51);
+    let __th_53 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_52);
+    let __th_54 = xa_rt_data_q("rt_shm_generation", 0, __th_53);
+    let __th_55 = xa_rt_data_q("rt_proc_lock", 0, __th_54);
+    let __th_56 = xa_rt_data_q("rt_proc_generation", 0, __th_55);
+    let __th_57 = xa_rt_data_q("rt_rl_stdin_poison", 0, __th_56);
+    let __th_58 = xa_rt_data_q("rt_opt_sbworker", 0, __th_57);
+    let __th_59 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_58);
+    let __th_60 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_59);
+    let __th_61 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_60);
+    let __th_62 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_61);
+    let __th_63 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_62);
+    let __th_64 = xa_rt_data_q("m4b_opt_bench", 0, __th_63);
+    let __th_65 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_64);
+    let __th_66 = xa_rt_data_q("m4b_opt_raw", 0, __th_65);
+    let __th_67 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_66);
+    let __th_68 = xa_rt_data_q("m4b_opt_profile", 0, __th_67);
+    let __th_69 = xa_rt_data_q("m4b_opt_profjson", 0, __th_68);
+    let __th_70 = xa_rt_data_q("m4b_opt_compd", 0, __th_69);
+    let __th_71 = xa_rt_data_q("m4b_opt_rinit", 0, __th_70);
+    let __th_72 = xa_rt_data_q("m4b_opt_rstep", 0, __th_71);
+    let __th_73 = xa_rt_data_q("m4b_opt_rreply", 0, __th_72);
+    let __th_74 = xa_rt_data_q("m4b_opt_tsep", 0, __th_73);
+    let __th_75 = xa_rt_data_q("m4b_opt_sfile", 0, __th_74);
+    let __th_76 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_75);
+    let __th_77 = xa_rt_data_q("rt_has_sha_ni", 0, __th_76);
+    let __th_78 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_77);
+    xa_rt_data_q("rt_nur_rsv_end", 0, __th_78)
 }
 
 /// Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
@@ -13676,6 +13667,30 @@ pub fn xa_air_m4b_rt_data_opts(bclo_refs: Val, jit_syms: Val) -> Val {
     let __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3);
     let __th_5 = xa_air_m4b_rt_symtab_onto(jit_syms, __th_4);
     reverse(__th_5)
+}
+
+/// Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
+/// handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries
+/// never reference them, and the 8 KiB Darwin futex table is never needed on Linux.
+pub fn xa_air_m4b_rt_data_pal() -> Val {
+    reverse(
+        {
+            let __th_1 = xa_asm(None, align8());
+            let __th_2 = xa_rt_data_q("rt_perm_chunk_head", 0, __th_1);
+            let __th_3 = xa_rt_data_q("rt_lib_lifecycle_lock", 0, __th_2);
+            let __th_4 = xa_rt_data_q("rt_lib_init_state", 0, __th_3);
+            let __th_5 = xa_rt_data_q("rt_lib_init_owner", 0, __th_4);
+            let __th_6 = xa_rt_data_q("rt_lib_tc_count", 0, __th_5);
+            let __th_7 = xa_rt_data_q("rt_lib_tc_key", 0, __th_6);
+            let __th_8 = xa_rt_data_q("rt_lib_thr_live", 0, __th_7);
+            let __th_9 = xa_rt_data_q("rt_lib_stopping", 0, __th_8);
+            let __th_10 = xa_rt_data_q("rt_pool_stop", 0, __th_9);
+            let __th_11 = xa_rt_data_q("rt_lib_orphan_msgs", 0, __th_10);
+            let __th_12 = xa_rt_data_q("rt_has_fsgsbase", 0, __th_11);
+            let __th_13 = xa_air_m4b_data_z("rt_lib_pool_thr", 128, __th_12);
+            xa_air_m4b_data_z("rt_lib_init_errbuf", 256, __th_13)
+        }
+    )
 }
 
 /// Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
@@ -14958,6 +14973,29 @@ pub fn xa_air_m4b_tramp_clo_ir(acc: Val) -> Val {
 
 /// Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 pub fn xa_air_m4b_tramp_try_unwind_ir(acc: Val) -> Val {
+    xa_air_m4b_tramp_try_unwind_ir_opts(acc, None)
+}
+
+/// Argument-order adapter of xa-air-m4b-tramp-try-unwind-ir-opts for `->>` pipelines.
+pub fn xa_air_m4b_tramp_try_unwind_ir_opts_acc(ffi_p: Val, acc: Val) -> Val {
+    xa_air_m4b_tramp_try_unwind_ir_opts(acc, ffi_p)
+}
+
+/// Emit the M4b unwind and try trampolines. ffi-p (relocatable objects with C FFI or --lib) also saves TC[70064]
+/// (ffi-cleanup-top) at try entry and, when the try catches a trap, unwinds the c-str buffers marshaled inside the
+/// thunk back to that saved top (static builds never marshal C strings and keep the plain trampoline).
+pub fn xa_air_m4b_tramp_try_unwind_ir_opts(acc: Val, ffi_p: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = xa_air_m4b_tramp_try_ir_a(__th_1);
+    let __th_3 = xa_air_m4b_tramp_try_ffi_save(ffi_p, __th_2);
+    let __th_4 = xa_air_m4b_tramp_try_ir_b(__th_3);
+    let __th_5 = xa_air_m4b_tramp_try_ffi_unwind(ffi_p, __th_4);
+    xa_air_m4b_tramp_try_ir_c(__th_5)
+}
+
+/// Try trampoline segment A: rt_catch_barrier, rt_bad_ret, rt_unwind_return, and rt_b_xa_try entry through the
+/// TC state saves into its frame.
+pub fn xa_air_m4b_tramp_try_ir_a(acc: Val) -> Val {
     xa_asm(
         acc,
         label("rt_catch_barrier"),
@@ -15097,7 +15135,24 @@ pub fn xa_air_m4b_tramp_try_unwind_ir(acc: Val) -> Val {
         mov_rgs(8, 69680),
         mov_mr(5, -208, 8),
         mov_rgs(8, 69688),
-        mov_mr(5, -216, 8),
+        mov_mr(5, -216, 8)
+    )
+}
+
+/// Save TC[70064] (ffi-cleanup-top) into the free try-frame slot [rbp-224] when ffi-p.
+pub fn xa_air_m4b_tramp_try_ffi_save(ffi_p: Val, acc: Val) -> Val {
+    if al_truthy(ffi_p) {
+        xa_asm(acc, mov_rgs(8, 70064), mov_mr(5, -224, 8))
+    } else {
+        acc
+    }
+}
+
+/// Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
+/// rt_try_catch TC restore.
+pub fn xa_air_m4b_tramp_try_ir_b(acc: Val) -> Val {
+    xa_asm(
+        acc,
         call("rt_catch_barrier"),
         mov_gsr(344, 5),
         mov_gsr(352, 4),
@@ -15229,7 +15284,31 @@ pub fn xa_air_m4b_tramp_try_unwind_ir(acc: Val) -> Val {
         mov_rm(8, 5, -216),
         mov_gsr(69688, 8),
         mov_ri(8, 0),
-        mov_gsr(200, 8),
+        mov_gsr(200, 8)
+    )
+}
+
+/// On a caught trap, unwind the c-str cleanup list back to the top saved at try entry when ffi-p.
+pub fn xa_air_m4b_tramp_try_ffi_unwind(ffi_p: Val, acc: Val) -> Val {
+    if al_truthy(ffi_p) {
+        xa_asm(
+            acc,
+            mov_rgs(0, 70064),
+            mov_rm(7, 5, -224),
+            cmp_rr(0, 7),
+            jcc("e", ".Lm4b_try_noffi"),
+            call("rt_ffi_cleanup_unwind"),
+            label(".Lm4b_try_noffi")
+        )
+    } else {
+        acc
+    }
+}
+
+/// Try trampoline segment C: arena unwind, result vector build, epilogue, and the error entry stubs.
+pub fn xa_air_m4b_tramp_try_ir_c(acc: Val) -> Val {
+    xa_asm(
+        acc,
         mov_rgs(0, 65496),
         mov_rm(1, 5, -136),
         cmp_rr(0, 1),
@@ -16376,7 +16455,7 @@ pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map:
         } else {
             al_or(
                 xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
-                || al_or(xa_air_rt_any_jit_ref_p(fn_refs), || xa_air_rt_any_jit_ref_p(nb_acc))
+                || al_or(xa_air_m4b_any_full_runtime_ref_p(fn_refs), || xa_air_m4b_any_full_runtime_ref_p(nb_acc))
             )
         };
         let rr = if al_truthy(jit1) {
@@ -17213,7 +17292,7 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
             xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(mf), bclo_tbl, head(b2), tail(b2))
         };
         let bclos = (if al_truthy(jit0) { None } else { reverse(tail(b3)) });
-        let jit_f = (if al_truthy(jit0) { jit0 } else { xa_air_rt_any_jit_ref_p(bclos) });
+        let jit_f = (if al_truthy(jit0) { jit0 } else { xa_air_m4b_any_full_runtime_ref_p(bclos) });
         let cpos0 = head(csst);
         let cpad = xa_align16_pad(cpos0);
         let cpos = al_wrap((cpos0 + cpad));
@@ -17265,6 +17344,11 @@ pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: 
 /// Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
 /// runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
 pub fn xa_air_m4b_select_rt_raw(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val, bclo_tbl: Val) -> Val {
+    xa_air_m4b_select_rt_raw_indexed(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, None)
+}
+
+/// Use dependency prefixes from the same index used by the linker, falling back to the raw graph for missing records.
+pub fn xa_air_m4b_select_rt_raw_indexed(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val, bclo_tbl: Val, index: Val) -> Val {
     if al_truthy(uses_jit_p) {
         if al_truthy(xa_air_m4b_tmpl_have_p()) {
             xa_comp_rt_full_fast()
@@ -17278,11 +17362,18 @@ pub fn xa_air_m4b_select_rt_raw(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_
         } else {
             er0
         };
-        let r1 = xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, extra_roots);
+        let roots = xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, extra_roots);
+        let r1 = xa_air_rt_shaken_raw_from_refs_opts("x86-64", u_refs, roots, true, index);
         let nm1 = xa_air_rt_rform_names_map(nth(1, r1), HashMap::new());
         if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) &&
             (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1))))) {
-            let r2 = xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, cons("rt_sandbox_worker_main", extra_roots));
+            let r2 = xa_air_rt_shaken_raw_from_refs_opts(
+                "x86-64",
+                u_refs,
+                cons("rt_sandbox_worker_main", roots),
+                true,
+                index
+            );
             xa_append_fast(r2, vec![xa_air_rt_rform_names_map(nth(1, r2), HashMap::new())])
         } else {
             xa_append_fast(r1, vec![nm1])
@@ -17295,7 +17386,8 @@ pub fn xa_air_m4b_select_rt_raw(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_
 /// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
 pub fn xa_air_m4b_stage2_rt_from_refs(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo_refs0: Val, has_quos_p: Val, jit_note_p: Val) -> Val {
     let bclo_tbl = xa_air_rt_bclo_table();
-    let raw = xa_air_m4b_select_rt_raw(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl);
+    let index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
+    let raw = xa_air_m4b_select_rt_raw_indexed(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl, index);
     let rt_data = nth(0, raw);
     let rt_rforms = nth(1, raw);
     let rt_fn_lbl_map = nth(3, raw);
@@ -17313,7 +17405,7 @@ pub fn xa_air_m4b_stage2_rt_from_refs(u_refs: Val, cmod0b: Val, uses_jit_p: Val,
             }
         }
     };
-    let rpr = xa_air_par_lower_compile_rt(rt_rforms, "x86-64", nth(2, raw), (if al_truthy(uses_jit_p) { None } else { bclo_tbl }), rt_data, rt_fn_lbl_map, None, cmod0b, sst1);
+    let rpr = xa_air_par_lower_compile_rt(rt_rforms, "x86-64", nth(2, raw), (if al_truthy(uses_jit_p) { None } else { bclo_tbl }), rt_data, rt_fn_lbl_map, None, cmod0b, sst1, index);
     let cmod0d = nth(0, rpr);
     let sst2 = nth(1, rpr);
     let bclo_refs = if al_truthy(uses_jit_p) {
@@ -17406,8 +17498,8 @@ pub fn xa_air_m4b_stage1_user(forms: Val, caps_str: Val, shk: Val, pure: Val, o2
     let cmod0b = nth(1, res_pr);
     let data_map = nth(2, res_pr);
     let lmod = nth(3, res_pr);
-    let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
+    let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
     vec![top_fn, fn_lbl_map, cmod0b, data_map, lmod, uses_jit_p, bclo_refs0]
 }
 
@@ -17637,7 +17729,7 @@ pub fn xa_air_m4b_expr_jit_scan(stk: Val, found: Val) -> Val {
                 let hn = hd.to_string();
                 if (hn == "__xa_vec_lit") {
                     xa_air_m4b_expr_jit_scan(rem, found)
-                } else if al_truthy(xa_air_m4b_jit_bi_name_p(hn)) {
+                } else if ((!(hn == "xa-jit-call")) && al_truthy(xa_air_m4b_jit_bi_name_p(hn))) {
                     xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(tl, rem), true)
                 } else {
                     xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(tl, rem), found)
@@ -17691,7 +17783,7 @@ pub fn xa_air_m4b_ops_jit_p(ops: Val) -> Val {
         let o = head(ops);
         if (pairp(o) &&
             al_eq(head(o), sym("imm-sym")) &&
-            al_truthy(xa_air_rt_jit_ref_p((nth(1, o)).to_string()))) {
+            al_truthy(xa_air_m4b_full_runtime_ref_p((nth(1, o)).to_string()))) {
             true
         } else {
             xa_air_m4b_ops_jit_p(tail(ops))
@@ -17797,7 +17889,7 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
         xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(mf), bclo_tbl, head(b2), tail(b2))
     };
     let bclos = (if al_truthy(jit0) { None } else { reverse(tail(b3)) });
-    let jit_f = (if al_truthy(jit0) { jit0 } else { xa_air_rt_any_jit_ref_p(bclos) });
+    let jit_f = (if al_truthy(jit0) { jit0 } else { xa_air_m4b_any_full_runtime_ref_p(bclos) });
     let cpos0 = head(csst);
     let cpad = xa_align16_pad(cpos0);
     let cpos = al_wrap((cpos0 + cpad));
@@ -18066,7 +18158,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let top_hfns = tail(f_sp);
     let pre_jit_p = al_or(
         xa_air_m4b_hfuncs_jit_p(hfuncs),
-        || xa_air_rt_any_jit_ref_p(xa_air_rt_collect_bclo_refs(None, cmodp))
+        || xa_air_m4b_any_full_runtime_ref_p(xa_air_rt_collect_bclo_refs(None, cmodp))
     );
     let cmodw = xa_air_m4b_worker_cmod(cmodp, prof);
     let id0 = xa_cmod_xcmid(cmodp);
@@ -18150,7 +18242,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
         } else {
             xa_air_m4b_merge_bclos(chunk_bclos, xa_air_m4b_merge_bclos(md_bclos, cmod_bclos))
         };
-        let uses_jit_p = (if al_truthy(jit_chunks) { jit_chunks } else { xa_air_rt_any_jit_ref_p(bclo_refs0) });
+        let uses_jit_p = (if al_truthy(jit_chunks) { jit_chunks } else { xa_air_m4b_any_full_runtime_ref_p(bclo_refs0) });
         let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp);
         let cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + ((k_user + 3) * 10000000)));
         let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p);
@@ -18354,7 +18446,7 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 let has_quos_p = nth(4, unp);
                 let cmod_bclos = (if al_truthy(jit_chunks) { None } else { xa_air_rt_collect_bclo_refs(None, cmodp) });
                 let bclo_refs0 = (if al_truthy(jit_chunks) { None } else { xa_air_m4b_merge_bclos(chunk_bclos, cmod_bclos) });
-                let uses_jit_p = (if al_truthy(jit_chunks) { jit_chunks } else { xa_air_rt_any_jit_ref_p(bclo_refs0) });
+                let uses_jit_p = (if al_truthy(jit_chunks) { jit_chunks } else { xa_air_m4b_any_full_runtime_ref_p(bclo_refs0) });
                 let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp);
                 let cmod_rt0 = xa_cmod_upd(cmodp, _id, (id0 + ((k_user + 3) * 10000000)));
                 let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod_rt0, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p);
@@ -18428,9 +18520,9 @@ pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
             xa_air_mod_attrs(lmod0)
         )
     };
-    let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
-    let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
+    let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
+    let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
     let s2 = xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p);
     let cmod0d = nth(0, s2);
     let sst2 = nth(1, s2);
@@ -18616,6 +18708,7 @@ pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contrac
 }
 
 /// Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
+/// BigInt literals (xa_init_program decodes them with rt_cstr_to_num) add that root in xa-obj-rt-roots-for.
 pub fn xa_obj_rt_extra_roots(lib_p: Val, has_ffi_p: Val, bclo_flbls: Val) -> Val {
     let base = vec![
         "rt_gc_run",
@@ -18676,6 +18769,124 @@ pub fn xa_obj_rt_extra_roots(lib_p: Val, has_ffi_p: Val, bclo_flbls: Val) -> Val
         vec!["rt_init_main_tc"]
     };
     xa_append_fast(bclo_flbls, xa_append_fast(mode_roots, xa_append_fast(ffi_roots, base)))
+}
+
+/// Extend the --out-obj runtime roots with rt_cstr_to_num whenever cmod interned BigInt literals.
+pub fn xa_obj_rt_roots_for(cmod: Val, lib_p: Val, has_ffi_p: Val, bclo_flbls: Val) -> Val {
+    let roots = xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls);
+    if xa_cmod_xcmbigord(cmod).is_none() {
+        roots
+    } else {
+        cons("rt_cstr_to_num", roots)
+    }
+}
+
+/// Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
+/// imports (PAL call-ext targets) plus the user's extern-c C symbols.
+pub fn xa_obj_allowed_exts(exts: Val) -> Val {
+    let m0 = xa_obj_str_set_loop(xa_air_rt_pal_import_names(), HashMap::new());
+    xa_obj_str_set_loop(xa_obj_extern_c_syms(exts, None), m0)
+}
+
+/// Insert every string of xs into map m as a key mapped to t.
+pub fn xa_obj_str_set_loop(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        xa_obj_str_set_loop(tail(xs), map_put(m, head(xs), true))
+    }
+}
+
+/// Collect the C symbols of extern-c declarations.
+pub fn xa_obj_extern_c_syms(exts: Val, acc: Val) -> Val {
+    if exts.is_none() {
+        reverse(acc)
+    } else {
+        xa_obj_extern_c_syms(tail(exts), cons(xa_ffi_ext_c_sym(head(exts)), acc))
+    }
+}
+
+/// Fail closed at compile time when an undefined reference is not a runtime import or user extern-c symbol: a
+/// missing internal rt_*/xa_* routine or label must never become an undefined import resolved by the host link.
+pub fn xa_obj_check_exts(ext_syms: Val, allowed: Val) -> Val {
+    if ext_syms.is_none() {
+        true
+    } else if allowed.contains_key(head(ext_syms)) {
+        xa_obj_check_exts(tail(ext_syms), allowed)
+    } else {
+        panic!("{}", concat("xa-compile-air-obj: unresolved internal symbol ", concat(head(ext_syms).to_string(), " (not a runtime libc import or extern-c symbol)")));
+    }
+}
+
+/// Reject extern-c C symbols that name a label defined inside the object: the call would bind to the internal
+/// routine with the C ABI instead of the foreign function.
+pub fn xa_obj_check_extern_collisions(exts: Val, def_m: Val) -> Val {
+    if exts.is_none() {
+        true
+    } else if def_m.contains_key(xa_ffi_ext_c_sym(head(exts))) {
+        panic!("{}", concat("FFI error: extern-c symbol ", concat(xa_ffi_ext_c_sym(head(exts)), " collides with an internal symbol of the compiled object")));
+    } else {
+        xa_obj_check_extern_collisions(tail(exts), def_m)
+    }
+}
+
+/// Fail closed when an exported global name (export-c or lifecycle/main symbol, the keys of watch) is defined twice
+/// in a normalized x86-64 IR stream: an export colliding with an internal label would otherwise silently resolve to
+/// whichever definition the assembler saw last. Returns the updated seen map.
+pub fn xa_obj_x64_check_dup_labels(insts: Val, watch: Val, seen: Val) -> Val {
+    if insts.is_none() {
+        seen
+    } else {
+        let ins = head(insts);
+        if (pairp(ins) && (head(ins) == 0) && watch.contains_key(nth(1, ins))) {
+            let lbl = nth(1, ins);
+            if seen.contains_key(lbl) {
+                panic!("{}", concat("FFI error: exported symbol ", concat(lbl.to_string(), " collides with an internal symbol")));
+            } else {
+                xa_obj_x64_check_dup_labels(tail(insts), watch, map_put(seen, lbl, true))
+            }
+        } else {
+            xa_obj_x64_check_dup_labels(tail(insts), watch, seen)
+        }
+    }
+}
+
+/// AArch64 twin of xa-obj-x64-check-dup-labels over `(lbl NAME)` code/data forms.
+pub fn xa_obj_a64_check_dup_labels(forms: Val, watch: Val, seen: Val) -> Val {
+    if forms.is_none() {
+        seen
+    } else {
+        let f = head(forms);
+        if (pairp(f) && al_eq(head(f), sym("lbl")) && watch.contains_key(nth(1, f))) {
+            let lbl = nth(1, f);
+            if seen.contains_key(lbl) {
+                panic!("{}", concat("FFI error: exported symbol ", concat(lbl.to_string(), " collides with an internal symbol")));
+            } else {
+                xa_obj_a64_check_dup_labels(tail(forms), watch, map_put(seen, lbl, true))
+            }
+        } else {
+            xa_obj_a64_check_dup_labels(tail(forms), watch, seen)
+        }
+    }
+}
+
+/// Insert the car of every (label . offset) pair (relocated .bss buffers) into map m as a key mapped to t.
+pub fn xa_obj_pair_key_set(pairs: Val, m: Val) -> Val {
+    if pairs.is_none() {
+        m
+    } else {
+        xa_obj_pair_key_set(tail(pairs), map_put(m, head(head(pairs)), true))
+    }
+}
+
+/// Index every `(lbl NAME)` of an AArch64 code/data form list into map m.
+pub fn xa_obj_a64_label_set(forms: Val, m: Val) -> Val {
+    if forms.is_none() {
+        m
+    } else {
+        let f = head(forms);
+        xa_obj_a64_label_set(tail(forms), (if (pairp(f) && al_eq(head(f), sym("lbl"))) { map_put(m, nth(1, f), true) } else { m }))
+    }
 }
 
 /// Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
@@ -18849,14 +19060,15 @@ pub fn xa_obj_a64_strip_clone_loop(ir: Val, acc: Val) -> Val {
     }
 }
 
-/// Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets).
-pub fn xa_obj_a64_rt_tramps(apple_p: Val) -> Val {
+/// Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets); ffi-p selects the
+/// try trampoline that also unwinds c-str FFI buffers when a try catches a trap.
+pub fn xa_obj_a64_rt_tramps(apple_p: Val, ffi_p: Val) -> Val {
     let core = if al_truthy(apple_p) {
         xa_obj_a64_strip_clone_loop(xa_be_a64_tramp_core_ir(), None)
     } else {
         xa_be_a64_tramp_core_ir()
     };
-    xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir()))
+    xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir_opts(ffi_p), xa_be_a64_tramp_sb_ir()))
 }
 
 /// Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
@@ -18865,7 +19077,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
     let has_ffi = ((!exps.is_none()) || (!exts.is_none()));
-    let extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls);
+    let extra_roots = xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls);
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -18887,7 +19099,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         {
             let __th_1 = None;
             let __th_2 = xa_air_m4b_tramp_clo_ir(__th_1);
-            let __th_3 = xa_air_m4b_tramp_try_unwind_ir(__th_2);
+            let __th_3 = xa_air_m4b_tramp_try_unwind_ir_opts_acc((if al_truthy(lib_p) { lib_p } else { has_ffi }), __th_2);
             let __th_4 = xa_air_m4b_tramp_par_sb_ir(__th_3);
             xa_air_m4b_tramp_shani_ir(__th_4)
         }
@@ -18902,22 +19114,31 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         entry_ir,
         exp_ir,
         tramp_ir,
+        xa_be_x64_emit_pthread_start_tramp(),
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None);
-    let rt_split = xa_rt_bss_split(xa_air_m4b_rt_data_opts(bclo_refs, None), 0, 49);
+    let rt_split = xa_rt_bss_split(
+        xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), xa_air_m4b_rt_data_pal()),
+        0,
+        49
+    );
     let rt_bss_labels = tail(tail(rt_split));
     let udata = xa_build_user_data(modf);
     let ncode = xa_norm_insts(code_all);
     let ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata));
+    let watch = xa_obj_str_set_loop((if al_truthy(lib_p) { xa_ffi_lifecycle_names(lib_pfx) } else { vec!["main"] }), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new()));
+    let _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, HashMap::new()));
     let def_m = {
         let __th_1 = map_put(HashMap::new(), "xa_bss_base", true);
         let __th_2 = xa_rt_bss_bind_labels(rt_bss_labels, 0, __th_1);
         let __th_3 = xa_obj_x64_collect_defs(ncode, __th_2);
         xa_obj_x64_collect_defs(ndata, __th_3)
     };
+    let _xcol = xa_obj_check_extern_collisions(exts, def_m);
     let ext_syms = xa_obj_x64_collect_exts(ncode, def_m, HashMap::new(), None);
+    let _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts(exts));
     let exp_csyms = xa_obj_export_c_syms(exps, None);
     let gdefs = if al_truthy(lib_p) {
         xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
@@ -18940,7 +19161,7 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
     let has_ffi = ((!exps.is_none()) || (!exts.is_none()));
-    let extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls);
+    let extra_roots = xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls);
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -18959,19 +19180,24 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let modf = head(ipr);
     let init_ir = tail(ipr);
     let bclo_refs = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
-    let tramp_ir = xa_obj_a64_rt_tramps(apple_p);
+    let tramp_ir = xa_obj_a64_rt_tramps(apple_p, (if al_truthy(lib_p) { lib_p } else { has_ffi }));
     let exp_ir = xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, None);
     let entry_ir = (if al_truthy(lib_p) { xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map)) }) });
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         exp_ir,
         tramp_ir,
+        (if al_truthy(apple_p) { None } else { xa_be_a64_emit_pthread_start_tramp() }),
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None);
     let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
-    let rt_split = xa_rt_bss_split(xa_be_a64_rt_data_for_opts(bclo_refs, None), sym("lbl"), sym("zeros"));
+    let rt_split = xa_rt_bss_split(
+        xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), xa_be_a64_rt_data_pal(apple_p)),
+        sym("lbl"),
+        sym("zeros")
+    );
     let data_all = xa_append_fast(head(rt_split), udata);
     let exp_csyms = xa_obj_export_c_syms(exps, None);
     let gdefs = if al_truthy(lib_p) {
@@ -18979,6 +19205,9 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         cons("main", exp_csyms)
     };
+    let watch = xa_obj_str_set_loop(gdefs, HashMap::new());
+    let _dup = xa_obj_a64_check_dup_labels(data_all, watch, xa_obj_a64_check_dup_labels(code_all, watch, HashMap::new()));
+    let _xcol = xa_obj_check_extern_collisions(exts, xa_obj_a64_label_set(data_all, xa_obj_a64_label_set(code_all, xa_obj_pair_key_set(tail(tail(rt_split)), HashMap::new()))));
     let opts = vec![
         cons(sym("lib-p"), lib_p),
         cons(sym("lib-pfx"), (if stringp(lib_pfx) { lib_pfx } else { "" })),
@@ -18987,6 +19216,7 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         cons(sym("bss-lbls"), tail(tail(rt_split)))
     ];
     let bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, tgt_desc, opts);
+    let _xchk = xa_obj_check_exts(xa_obj_b_exts(bundle), xa_obj_allowed_exts(exts));
     if al_truthy(apple_p) {
         xa_obj_macho_emit(bundle)
     } else {

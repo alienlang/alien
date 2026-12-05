@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 90 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 94 fns, 0 structs | 6 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -66,8 +66,9 @@ def xa_acr_p_base_name(nm):
 # Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
 # that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
 # retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
-# declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
-# Every routine here takes and returns tagged vals only.
+# declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file
+# transfer hook, which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and
+# returns tagged vals only.
 # local
 def xa_acr_p_hook_info(nm):
     if (not stringp(nm)):
@@ -98,6 +99,8 @@ def xa_acr_p_hook_info(nm):
             return ["rt_acr_tcp_read", "io", 3]
         elif al_equal(b, "__acr_rt_tcp_write"):
             return ["rt_acr_tcp_write", "io", 3]
+        elif al_equal(b, "__acr_rt_tcp_sendfile"):
+            return ["rt_acr_tcp_sendfile", ["io", "fs-ro"], 3]
         elif al_equal(b, "__acr_rt_tcp_close"):
             return ["rt_acr_tcp_close", "io", 1]
         elif al_equal(b, "__acr_rt_tcp6_listen"):
@@ -194,11 +197,51 @@ def xa_acr_p_check_hook_site(hk, tgt, ops, dsts_ok_p, valtbl, fn_name, opstr):
     else:
         return True
 
-# Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
-# final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+# Fold the capability bits of hook capability names cs onto acc (tail-recursive).
+# local
+def xa_acr_p_hook_cap_mask_acc(cs, acc):
+    if pairp(cs):
+        return xa_acr_p_hook_cap_mask_acc(tail(cs), (acc | xa_air_cap_bit(head(cs))))
+    else:
+        return acc
+
+# Capability bitmask of a hook capability field: one capability name, or a list of names that must all hold.
+# local
+def xa_acr_p_hook_cap_mask(c):
+    if (c is None):
+        return 0
+    elif pairp(c):
+        return xa_acr_p_hook_cap_mask_acc(c, 0)
+    else:
+        return xa_air_cap_bit(c)
+
+# Append " !<name>" for every remaining hook capability name in cs onto acc (tail-recursive).
+# local
+def xa_acr_p_hook_cap_str_acc(cs, acc):
+    if pairp(cs):
+        return xa_acr_p_hook_cap_str_acc(tail(cs), xa_cat3(acc, " !", head(cs)))
+    else:
+        return acc
+
+# Display form ("io" or "io !fs-ro") of a hook capability field for diagnostics.
+# local
+def xa_acr_p_hook_cap_str(c):
+    if (c is None):
+        return ""
+    elif pairp(c):
+        return xa_acr_p_hook_cap_str_acc(tail(c), head(c))
+    else:
+        return c
+
+# Prefix the hook capability attribute ((cap <c>), or (caps <mask>) for a multi-capability hook) to a
+# rewritten call.rt/tailcall.rt attribute list, so the final AIR verification still requires the caller to
+# hold every capability the replaced stub call needed.
 # local
 def xa_acr_p_hook_attrs(attrs, hk):
-    return cons(["cap", nth(1, hk)], attrs)
+    if pairp(nth(1, hk)):
+        return cons(["caps", xa_acr_p_hook_cap_mask(nth(1, hk))], attrs)
+    else:
+        return cons(["cap", nth(1, hk)], attrs)
 
 # Strip the internal __xa_b_ builtin-alias prefix when present.
 # local
@@ -344,6 +387,8 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_node_listen"
     elif al_equal(nm, "rt_b_node_connect"):
         return "rt_acr_node_connect"
+    elif al_equal(nm, "rt_b_shm_ring_call"):
+        return "rt_acr_io_shm_ring_call"
     else:
         return None
 
@@ -534,6 +579,11 @@ def xa_acr_p_rewrite_actor_clo(nm):
         al_equal(s, "rt_b_node_connect") or
         al_equal(s, "rt_clo_node_connect")):
         return "__acr_b_node_connect"
+    elif (al_equal(s, "shm-ring-call") or
+        al_equal(s, "shm_ring_call") or
+        al_equal(s, "rt_b_shm_ring_call") or
+        al_equal(s, "rt_clo_shm_ring_call")):
+        return "__acr_b_shm_ring_call"
     else:
         return None
 
@@ -618,7 +668,10 @@ def xa_acr_p_actor_stock_clo_p(lbl):
                                                                                                                                                             al_equal(lbl, "rt_clo_pfold") or
                                                                                                                                                             (
                                                                                                                                                                 al_equal(lbl, "rt_clo_par_run") or
-                                                                                                                                                                (al_equal(lbl, "rt_clo_node_listen") or al_equal(lbl, "rt_clo_node_connect"))
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(lbl, "rt_clo_node_listen") or
+                                                                                                                                                                    (al_equal(lbl, "rt_clo_node_connect") or al_equal(lbl, "rt_clo_shm_ring_call"))
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )
@@ -731,12 +784,12 @@ def xa_acr_p_filter_bclo_refs(refs, acc):
         else:
             return xa_acr_p_filter_bclo_refs(tail(refs), cons(r, acc))
 
-# Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
-# source effect tags of every non-entry function, holds the capability's bit).
+# Return t iff AIR function fn declares capability cap, or every capability of a cap list (its caps mask,
+# which lowering takes from the source effect tags of every non-entry function, holds those bits).
 # local
 def xa_acr_p_fn_declares_cap_p(fn, cap):
     c = xa_air_fn_caps(fn)
-    b = xa_air_cap_bit(cap)
+    b = xa_acr_p_hook_cap_mask(cap)
     return ((xa_air_cap_allowed_p(b, c) if (b > 0) else None) if numberp(c) else None)
 
 # Return t iff a function attribute list attrs carries var-results (the function returns a variable number of values).
@@ -760,7 +813,7 @@ def xa_acr_p_check_hook_stub(fn, hk):
     nm = xa_air_fn_name(fn)
     params = xa_air_fn_params(fn)
     if (not al_truthy(xa_acr_p_fn_declares_cap_p(fn, nth(1, hk)))):
-        raise RuntimeError(xa_cat4("acr-pass: hook stub ", nm, " must declare !", nth(1, hk)))
+        raise RuntimeError(xa_cat4("acr-pass: hook stub ", nm, " must declare !", xa_acr_p_hook_cap_str(nth(1, hk))))
     elif (not al_num_eq(xa_list_len(params), nth(2, hk))):
         raise RuntimeError(("acr-pass: hook stub " + nm + " takes " + str(xa_list_len(params)) + " parameter(s), expected " + str(nth(2, hk))))
     elif (not al_truthy(xa_acr_p_all_val_params_p(params))):
@@ -1704,15 +1757,22 @@ def xa_acr_st_expect_site_msg(label, forms, fname, rets, insts, term, needle):
     r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(mut, nth(2, s1), nth(6, s1), True)))
     return xa_acr_st_expect_msg(label, r, needle)
 
-# Return t iff attribute list attrs carries (cap c).
+# Return t iff attribute list attrs carries (cap c), or (caps c) when c is a capability bitmask.
 # local
 def xa_acr_st_attrs_cap_p(attrs, c):
     if (attrs is None):
         return None
-    elif (pairp(head(attrs)) and
+    elif (stringp(c) and
+        pairp(head(attrs)) and
         al_equal(str(head(head(attrs))), "cap") and
         pairp(tail(head(attrs))) and
         al_equal(str(nth(1, head(attrs))), c)):
+        return True
+    elif (numberp(c) and
+        pairp(head(attrs)) and
+        al_equal(str(head(head(attrs))), "caps") and
+        pairp(tail(head(attrs))) and
+        al_equal(nth(1, head(attrs)), c)):
         return True
     else:
         return xa_acr_st_attrs_cap_p(tail(attrs), c)
@@ -1761,7 +1821,7 @@ def xa_acr_st_assert_hook_cap(fns, rt_name, c, acc):
         if (al_num_eq(head(acc), 0) and (tail(acc) > 0)):
             return True
         else:
-            raise RuntimeError(("acr-pass-selftest FAILED: hook sites of " + rt_name + " missing (cap " + c + "): " + format_sexp(acc)))
+            raise RuntimeError(("acr-pass-selftest FAILED: hook sites of " + rt_name + " missing (cap " + str(c) + "): " + format_sexp(acc)))
     else:
         blks = xa_air_fn_blocks(head(fns))
         return xa_acr_st_assert_hook_cap(tail(fns), rt_name, c, xa_acr_st_cap_blks(blks, 0, xa_air_v_nblks(blks), rt_name, c, acc))
@@ -2128,6 +2188,49 @@ def xa_acr_selftest_pass():
     xa_acr_st_assert_hook_cap(h_fns, "rt_acr_unlink", "actors", cons(0, 0))
     xa_acr_st_assert_hook_cap(a_fns, "rt_acr_exit_signal", "actors", cons(0, 0))
     xa_acr_st_assert_hook_cap(a_fns, "rt_acr_udp_send_to", "io", cons(0, 0))
+    xa_acr_st_expect_audit_msg("hook-stub-sendfile-io-only", [
+        [
+            sym("def"),
+            sym("__acr_rt_tcp_sendfile"),
+            [sym("fd"), sym("spec"), sym("tmo")],
+            sym("!io"),
+            [
+                sym("let"),
+                [[sym("_t"), [sym("sys-time-ns")]]],
+                [sym("if"), [sym("fx="), sym("_t"), 0], None, sym("fd")]
+            ]
+        ],
+        [sym("def"), sym("f"), [sym("fd")], sym("!io"), [sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0]]
+    ], None, "must declare !io !fs-ro")
+    s_f = xa_air_m4b_stage1_user(
+        [
+            [
+                sym("def"),
+                sym("__acr_rt_tcp_sendfile"),
+                [sym("fd"), sym("spec"), sym("tmo")],
+                [sym("!io"), sym("!fs-ro")],
+                [
+                    sym("let"),
+                    [[sym("_t"), [sym("sys-time-ns")]]],
+                    [sym("if"), [sym("fx="), sym("_t"), 0], None, sym("fd")]
+                ]
+            ],
+            [
+                sym("def"),
+                sym("do-sendfile"),
+                [sym("fd")],
+                [sym("!io"), sym("!fs-ro")],
+                [sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0]
+            ]
+        ],
+        "all",
+        True,
+        None,
+        None
+    )
+    f_r = xa_acr_audit_and_rewrite_mod(nth(4, s_f), nth(2, s_f), nth(6, s_f), True)
+    f_fns = xa_air_mod_funcs(nth(0, f_r))
+    xa_acr_st_assert_hook_cap(f_fns, "rt_acr_tcp_sendfile", 3, cons(0, 0))
     s_ok = xa_air_m4b_stage1_user([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", True, None, None)
     r_bclo = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), ["rt_clo_mmap_file"], True)))
     bad_lmod = xa_air_mk_mod(

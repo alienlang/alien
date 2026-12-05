@@ -1957,13 +1957,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (nl2 (if (fx< nl1 0) -1 (bytes-find-byte out (fx+ nl1 1) 10))))
           (cond
             ((or (fx< nl1 0) (not (string-eq-at out 0 (cat uid ":41c0:"))))
-             (if (and (fx< nl1 0) (null (xac-try-lstat dir)))
-               (cons nil "daemon not running")
-               (cons nil "untrusted or inaccessible daemon directory")))
-            ((fx< nl2 0)
+             (cons nil (if (null (xac-try-lstat dir)) "daemon not running" "untrusted or inaccessible daemon directory")))
+            ;; With a compiler the second line belongs to it when alien.sock is absent, so ask lstat which case it is.
+            ((or (fx< nl2 0) (not (string-eq-at out (fx+ nl1 1) (cat uid ":c180:"))))
              (cons nil (if (null (xac-try-lstat sock)) "daemon not running" "untrusted daemon socket ownership or symlink")))
-            ((not (string-eq-at out (fx+ nl1 1) (cat uid ":c180:")))
-             (cons nil "untrusted daemon socket ownership or symlink"))
             ((not (fx= (car res) 0)) (cons nil "could not fingerprint compiler"))
             ((null comp) (cons t (cons sock nil)))
             (t
@@ -4119,13 +4116,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-eval-limit-ok-p ((s any)) -> bool
   (and (xac-pos-uint-str s) (fx<= (len s) 18)))
 
-;; Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
-(def- xac-eval-rpc ((opts xac-Opts) (req str)) -> (xac-Result str) (!fs-ro !exec !try)
-  (xac-let-ok ((endpoint (xac-daemon-client-endpoint opts nil)))
-    (xac-ux-rpc (car endpoint) req "7s" "7000")))
+;; Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
+;; sending the eval request: a daemon left over from a replaced compiler would otherwise evaluate with the stale build
+;; (`--fast` builds cold in that case).
+(def- xac-eval-rpc ((opts xac-Opts) (compiler str) (req str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (xac-let-ok ((endpoint (xac-daemon-client-endpoint opts compiler)))
+    (let* ((sock (car endpoint))
+           (idr (xac-ux-rpc sock "(identity)" "7s" "7000")))
+      (cond
+        ((null (car idr)) idr)
+        ((xac-daemon-identity-matches-p idr (cdr endpoint)) (xac-ux-rpc sock req "7s" "7000"))
+        (t (cons nil "the daemon runs a different compiler build (restart it: --daemon-stop, then --daemon-start)"))))))
 
-;; Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
-(def xac-do-eval-fast ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+;; Handle --eval-fast: validate limits/syntax, check daemon socket trust and compiler identity, and run a sandboxed
+;; eval RPC over AF_UNIX.
+(def xac-do-eval-fast ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let ((fn-name (get opts "run")))
     (if (null fn-name)
       (xac-err-opts opts "eval-fast" "--eval-fast requires --run <fn>" 1 t0)
@@ -4167,7 +4172,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                                        "eval-fast requires a running daemon (run --daemon-start first)"
                                        e)
                                      1 t0))
-                 ((rep (xac-eval-rpc opts req)))
+                 ((compiler (xac-resolve-compiler opts self-dir))
+                  (rep (xac-eval-rpc opts compiler req)))
                  (cond
                    ((xac-starts-with-p rep "OK ")
                     (let* ((val-s (sub rep 3 (len rep)))
@@ -4278,12 +4284,14 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
              (fx+ close-pos 1)
              i)))))))
 
-;; Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide).
+;; Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+;; Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
 (def xac-lean-forbidden-tok-p ((tok str)) -> bool
   (or (equal tok "sorry")
     (equal tok "admit")
     (equal tok "sorryAx")
     (equal tok "axiom")
+    (equal tok "opaque")
     (equal tok "unsafe")
     (equal tok "implemented_by")
     (equal tok "extern")
@@ -6405,6 +6413,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (xac-str-starts-with-p tname "__xal_vlen_")
     (equal tname "aMapGetList_remove_ne")
     (equal tname "aMapGetOrList_remove_ne")
+    (equal tname "aMapAnyDataTagCmp_sym")
+    (equal tname "aMapAnyDataTagCmp_str")
+    (equal tname "aMapAnyDataTagCmp_nil")
     (equal tname "aMapHasList_put_eq")
     (equal tname "aMapHasList_put_ne")
     (equal tname "aMapHasList_remove_eq")
@@ -6660,7 +6671,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
             ((not (null forb))
              (xac-rm-temp-dir lean-dir)
              (xac-err-opts opts "verify"
-               (cat "Lean proof contains forbidden construct (" (car forb) "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed")
+               (cat "Lean proof contains forbidden construct (" (car forb) "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed")
                1 t0))
             ((< spec-theorems contracts-cnt)
              (xac-rm-temp-dir lean-dir)
@@ -7263,7 +7274,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     ((get opts "daemon-status")
      (xac-do-daemon-status opts t0))
     ((not (null (get opts "eval-fast")))
-     (xac-do-eval-fast opts t0))
+     (xac-do-eval-fast opts self-dir t0))
     ((not (null (get opts "setup-git-diff")))
      (xac-do-setup-git-diff opts self-dir t0))
     ((not (null (get opts "jit-aln")))

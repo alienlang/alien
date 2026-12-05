@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 54 fns, 14 structs | 43 effectful]
+% [Alien pure view (erlang) | 57 fns, 14 structs | 46 effectful]
 % effects: spawn=7
 -module(acr_otp).
--export([gen_start/3, gen_call/3, gen_cast/2, gen_stop/2, dyn_sup_start/3, dyn_sup_start_child/2, dyn_sup_terminate_child/2, dyn_sup_which_children/1, dyn_sup_stop/1, task_pool_start_opts/3, task_pool_start/2, task_pool_submit/3, task_pool_stop/1, pubsub_start/0, pubsub_subscribe/3, pubsub_unsubscribe/3, pubsub_publish/3, pubsub_stop/1]).
+-export([gen_start/3, gen_call/3, gen_cast/2, gen_stop/2, dyn_sup_start/3, dyn_sup_start_child/2, dyn_sup_terminate_child/2, dyn_sup_which_children/1, dyn_sup_stop/1, task_pool_start_opts/3, task_pool_start/2, task_pool_submit/3, task_pool_stop/1, acr_otp_self_check/0, pubsub_start/0, pubsub_subscribe/3, pubsub_unsubscribe/3, pubsub_publish/3, pubsub_stop/1]).
 
 %% Supervisor bookkeeping: live children by id, children whose kill was not yet confirmed, and
 %% the restart timestamps inside the sliding intensity window.
@@ -935,39 +935,82 @@ ps_subscribed_p(Topics, Ks, Who) ->
         end
     end.
 
-%% Send a message to each subscriber pid for a topic.
+%% Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+%% (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
+% -spec ps_try_send(pid(), pubsubsubmsg(Q)) -> boolean().
+ps_try_send(Sub, Msg) ->
+    R = al_try(fun() -> (Sub ! Msg),
+    true end),
+    ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)).
+
+%% Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
+% local
+% !caps: (!actors !try)
 % -spec ps_fanout(list(pid()), atom(), Q) -> boolean().
 ps_fanout(Ks, Topic, Payload) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
         false ->
-            (al_car(Ks) ! {psevent, Topic, Payload}),
+            ps_try_send(al_car(Ks), {psevent, Topic, Payload}),
             ps_fanout(al_cdr(Ks), Topic, Payload)
     end.
 
-%% Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
+%% Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+%% cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+%% instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
 % local
 % !caps: !actors
 % -spec ps_prune(#{atom() => #{pid() => boolean()}}, #{pid() => integer()}, pid()) -> #{pid() => integer()}.
 ps_prune(Topics, Monitored, Who) ->
     case (maps:is_key(Who, Monitored) andalso
+        (maps:get(Who, Monitored, nil) > 0) andalso
         (not al_truthy(ps_subscribed_p(Topics, maps:keys(Topics), Who)))) of
         true ->
-            Mref = maps:get(Who, Monitored, nil),
-            case (Mref > 0) of
-                true -> otp_demonitor(Mref);
-                false -> nil
-            end,
+            otp_demonitor(maps:get(Who, Monitored, nil)),
             maps:remove(Who, Monitored);
         false -> Monitored
     end.
 
-%% Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps
-%% each live subscriber to its remote monitor ref (0 for a local monitor) and is pruned on unsubscribe.
+%% Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
 % local
+% !caps: (!actors !try)
+% -spec ps_ack_stop(pid(), pubsubreply(), integer()) -> boolean().
+ps_ack_stop(To, Reply, Retries) ->
+    R = al_try(fun() -> (To ! Reply) end),
+    case (al_at(R, 0) =:= ok) of
+        true -> true;
+        false -> case (Retries =< 0) of
+            true -> nil;
+            false -> receive
+            after 10 ->
+                ps_ack_stop(To, Reply, al_wrap((Retries - 1)))
+            end
+        end
+    end.
+
+%% Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+%% monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+%% per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
 % !caps: !actors
+% -spec acr_otp_self_check() -> boolean().
+acr_otp_self_check() ->
+    Who = self(),
+    Topics = al_put(#{}, other, al_put(#{}, Who, true)),
+    Local = al_put(#{}, Who, 0),
+    Remote = al_put(#{}, Who, 7),
+    (maps:is_key(Who, ps_prune(#{}, Local, Who)) andalso
+        maps:is_key(Who, ps_prune(Topics, Local, Who)) andalso
+        maps:is_key(Who, ps_prune(Topics, Remote, Who))).
+
+%% Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+%% watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+%% (kept until its 'down, since the runtime cannot cancel it).
+%%   Runtime monitor delivery is best effort when the broker mailbox fills;
+%%   an explicit unsubscribe does not depend on a monitor notice.
+% local
+% !caps: (!actors !try)
 % -spec ps_loop(#{atom() => #{pid() => boolean()}}, #{pid() => integer()}) -> atom().
 ps_loop(Topics, Monitored) ->
     receive
@@ -1018,13 +1061,14 @@ end)
             true -> ps_loop(ps_evict_from_all(Topics, maps:keys(Topics), DeadPid_1), maps:remove(DeadPid_1, Monitored));
             false -> ps_loop(Topics, Monitored)
         end;
-        {psstop, Ref, From} -> (From ! {pubsubstopped, Ref}),
+        {psstop, Ref, From} -> ps_ack_stop(From, {pubsubstopped, Ref}, 50),
         stopped;
         _ -> ps_loop(Topics, Monitored)
     end.
 
-%% Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction.
-% !caps: !actors
+%% Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+%% !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+% !caps: (!actors !try)
 % -spec pubsub_start() -> pid().
 pubsub_start() ->
     spawn(fun() -> al_apply(fun() -> ps_loop(#{}, #{}) end, nil) end).
@@ -1047,7 +1091,7 @@ pubsub_unsubscribe(Ps, Topic, Subscriber) ->
 pubsub_publish(Ps, Topic, Msg) ->
     (Ps ! {pspublish, Topic, Msg}).
 
-%% Cleanly stop the pub-sub actor.
+%% Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
 % !caps: (!io !actors)
 % -spec pubsub_stop(pid()) -> boolean().
 pubsub_stop(Ps) ->
@@ -1078,6 +1122,16 @@ al_div(A, B) when is_float(A), is_float(B) ->
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
     Len = length(L),
@@ -1101,4 +1155,9 @@ al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 

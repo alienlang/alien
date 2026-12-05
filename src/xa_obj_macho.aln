@@ -559,11 +559,11 @@
                (xa-macho-push-byte-list text-bs)
                (xa-macho-push-zeros text-pad)
                (xa-macho-push-patched-bytes data-bs 0 data-pm)
-               (xa-macho-push-zeros rel-pad)))
-         ;; Relocations, nlist_64 symbol table, and string table
-         (a7 (->> a6
-               (xa-macho-push-relocs trel-enc)
-               (xa-macho-push-relocs drel-enc)
-               (xa-macho-push-nlists nlists)))
-         (out-rev (xa-append-fast str-bytes-rev a7)))
-    (reverse out-rev)))
+               (xa-macho-push-zeros rel-pad))))
+    ;; Relocations, nlist_64 symbol table, and string table
+    (->> a6
+      (xa-macho-push-relocs trel-enc)
+      (xa-macho-push-relocs drel-enc)
+      (xa-macho-push-nlists nlists)
+      (xa-append-fast str-bytes-rev)
+      reverse)))
