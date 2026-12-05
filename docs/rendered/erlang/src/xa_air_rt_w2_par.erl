@@ -5597,7 +5597,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                         progn,
                                         [
                                             'if',
-                                            ['>', need, 4096],
+                                            ['>', need, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
                                             [progn, [store, i64, ['i64->ptr', msg], 0, 0], [store, i64, ['i64->ptr', msg], 8, need]]
                                         ],
                                         [
@@ -14468,7 +14468,9 @@ xa_air_rt_w2p_tcp_routines() ->
             [
                 'let*',
                 [
-                    [ab, i64, ['and', ['+', plen, 4119], -4096]],
+                    [raw_ab, i64, ['and', ['+', plen, 4119], -4096]],
+                    [nsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                    [ab, i64, ['if', ['<=', raw_ab, nsz], nsz, raw_ab]],
                     [idx, i64, ['and', tok, 255]],
                     [gen, i64, [shr, tok, 8]],
                     [cslot, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_conn_pend"], [shl, idx, 3]]]],
@@ -14647,9 +14649,11 @@ xa_air_rt_w2p_tcp_routines() ->
                                             'if',
                                             ['==', msg, 0],
                                             [
-                                                'let',
+                                                'let*',
                                                 [
-                                                    [ab, i64, ['and', ['+', plen, 4119], -4096]],
+                                                    [raw_ab, i64, ['and', ['+', plen, 4119], -4096]],
+                                                    [nsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                                                    [ab, i64, ['if', ['<=', raw_ab, nsz], nsz, raw_ab]],
                                                     [cidx, i64, ['and', tok, 255]],
                                                     [cgen0, i64, [shr, tok, 8]]
                                                 ],

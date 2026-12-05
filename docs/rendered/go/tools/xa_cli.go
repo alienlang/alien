@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 607 fns, 0 structs | 243 effectful]
+// [Alien pure view (go) | 659 fns, 0 structs | 246 effectful]
 // effects: sys-exec=66, io=3
 package alien
 
@@ -87,6 +87,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -4717,7 +4718,12 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							out := nth(1, ex)
 							err := nth(2, ex)
 							xacRmTempDir(tmpDir)
-							if (!(rc == 0)) {
+							if ((!(rc == 0)) &&
+								alTruthy(alGet(opts, "xao-nan-fallback")) &&
+								(manOpt == nil) &&
+								(stringFind(alCat(out, err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) {
+								return -2
+							} else if (!(rc == 0)) {
 								return xacEmitBuildFail(opts, out, err, rc, "xao linker failed", t0)
 							} else if (!alTruthy(xacRegularFileP(binPath))) {
 								if alTruthy(alGet(opts, "json")) {
@@ -5690,24 +5696,41 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 				}()
 				brc := alHead(res)
 				usedBackend := alTail(res)
-				runPath := alOr(
-					destination,
-					func() any {
-						return func() any { if alEqual(usedBackend, "daemon") { return fastStaged }; return staged }()
-					},
-				)
-				rc := func() any { if (brc == 0) { return xacRunBuilt(opts, runPath, (destination == nil), usedBackend, t0) }; return brc }()
-				if (!(tmpDir == nil)) {
-					xacRmTempDir(tmpDir)
-				} else if ((!(stagedFile == nil)) && (!(brc == 0))) {
-					_ = xaTry(
+				if (brc == -2) {
+					xfiles := alGet(opts, "xao-files")
+					fbFile := func() any { if pairp(xfiles) { return alHead(xfiles) }; return alGet(opts, "file") }()
+					fbOpts := alPut(alDel(alDel(alDel(alDel(opts, "xao-cache"), "auto-xao"), "xao-files"), "xao-nan-fallback"), "file", fbFile)
+					if (!(tmpDir == nil)) {
+						xacRmTempDir(tmpDir)
+					} else if (!(stagedFile == nil)) {
+						_ = xaTry(
+							func() any {
+								return sysUnlink(stagedFile)
+							},
+						)
+						_ = nil
+					}
+					return xacDoCompileWith(fbOpts, compiler, selfDir, t0)
+				} else {
+					runPath := alOr(
+						destination,
 						func() any {
-							return sysUnlink(stagedFile)
+							return func() any { if alEqual(usedBackend, "daemon") { return fastStaged }; return staged }()
 						},
 					)
-					_ = nil
+					rc := func() any { if (brc == 0) { return xacRunBuilt(opts, runPath, (destination == nil), usedBackend, t0) }; return brc }()
+					if (!(tmpDir == nil)) {
+						xacRmTempDir(tmpDir)
+					} else if ((!(stagedFile == nil)) && (!(brc == 0))) {
+						_ = xaTry(
+							func() any {
+								return sysUnlink(stagedFile)
+							},
+						)
+						_ = nil
+					}
+					return rc
 				}
-				return rc
 			}(),
 		)
 	}
@@ -6259,13 +6282,23 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 			if alEq(alHead(dres), alSym("err")) {
 				return xacErrOpts(effOpts, "compile", alTail(dres), 1, t0)
 			} else if alEq(alHead(dres), alSym("direct")) {
-				return xacDoCompileWith(alPut(effOpts, "xao-files", []any{fileP}), compiler, selfDir, t0)
+				return xacDoCompileWith(
+					alPut(alPut(effOpts, "xao-files", []any{fileP}), "xao-nan-fallback", true),
+					compiler,
+					selfDir,
+					t0,
+				)
 			} else {
 				bsrc := xacConcatPairContentsLoop(alTail(dres), nil)
 				return xacLetOkWith(
 					e(xacErrOpts(effOpts, "compile", e, 1, t0)),
 					(cached(xacEnsureBundleCached(xaoDir, bsrc)))(),
-					xacDoCompileWith(alPut(effOpts, "xao-files", []any{cached}), compiler, selfDir, t0),
+					xacDoCompileWith(
+						alPut(alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", []any{cached}), "xao-nan-fallback", true),
+						compiler,
+						selfDir,
+						t0,
+					),
 				)
 			}
 		}
@@ -7646,53 +7679,146 @@ func xacMacroDigest(src string) string {
 	return xacMacroHexLoop(sha256(src), 0, nil)
 }
 
-// Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
-// GNU dd byte-offset flags on Linux; macOS (BSD dd has no iflag=skip_bytes) reads the span with tail -c | head -c.
+// Test whether `s` is exactly 64 lowercase hexadecimal digits (`0-9a-f`).
+// local
+func xacMacroHex64Loop(s string, i int64) bool {
+	if (i == 64) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102))) {
+			return xacMacroHex64Loop(s, alWrap((i + 1)))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
 // local
 // !caps: (!fs-ro !exec !try)
-func xacMacroCompilerSpan(path string, offset int64) any {
-	r := func() any {
-		if alTruthy(xacHostIsMacosP()) {
-			return sysExec(
-				[]any{
-					"/bin/sh",
-					"-c",
-					"PATH=/usr/bin:/bin; tail -c \"+$2\" -- \"$1\" | head -c 4096",
-					"_",
-					path,
-					alStr(alWrap((offset + 1))),
-				},
-				"",
-			)
-		} else {
-			return sysExec(
-				[]any{
-					"dd",
-					alCat("if=", path),
-					"bs=4096",
-					"iflag=skip_bytes,fullblock",
-					alCat("skip=", alStr(offset)),
-					"count=1",
-					"status=none",
-				},
-				"",
-			)
-		}
-	}()
-	if ((alHead(r) == 0) && (alLen(nth(1, r)) == 4096)) {
-		return nth(1, r)
+func xacMacroCompilerStatFp(path string) any {
+	ex := func() any { if alTruthy(xacHostIsMacosP()) { return sysExec([]any{"/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", path}, "") }; return sysExec([]any{"/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", path}, "") }()
+	fp := xacTrim(nth(1, ex))
+	if ((alHead(ex) == 0) && (alLen(fp) > 0)) {
+		return fp
 	} else {
 		return nil
 	}
 }
 
-// Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries.
+// Read a verified private 64-hex cached compiler SHA-256 sidecar, or nil on miss/corruption.
 // local
-// !caps: (!fs-ro !exec !try)
-func xacMacroCompilerDigest(path string, size int64) any {
+// !caps: (!fs-ro !try)
+func xacMacroReadCompSha(cf string) any {
+	st := xacTryLstat(cf)
+	if (alTruthy(st) && (nth(2, st) == 33152) && (alHead(st) == 64)) {
+		r := xaTry(
+			func() any {
+				return readFile(cf)
+			},
+		)
+		if (alEq(alAt(r, 0), alSym("ok")) &&
+			stringp(alAt(r, 1)) &&
+			(alLen(alAt(r, 1)) == 64) &&
+			alTruthy(xacMacroHex64Loop(alAt(r, 1), 0))) {
+			return alAt(r, 1)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Collect `comp_<64hex>.sha256` sidecar filenames in the macro cache dir for bounded pruning.
+// local
+func xacMacroCompFiles(names XacStrList, acc XacStrList) XacStrList {
+	if (names == nil) {
+		return acc
+	} else {
+		name := alHead(names)
+		ok := alAnd(
+			(alLen(name) == 76),
+			func() any {
+				return alAnd(
+					xacStartsWithP(name, "comp_"),
+					func() any {
+						return alAnd(
+							xacStrEndsWithP(name, ".sha256"),
+							func() any {
+								return xacMacroHex64Loop(alSub(name, 5, 69), 0)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xacMacroCompFiles(
+			alTail(names),
+			func() any { if alTruthy(ok) { return alCons(name, acc) }; return acc }(),
+		)
+	}
+}
+
+// Unlink excess `comp_*.sha256` sidecars beyond the small per-directory cap, never removing `keep`.
+// local
+// !caps: !fs
+func xacMacroPruneCompLoop(dir string, files XacStrList, keep string, excess int64) any {
+	if ((files == nil) || (excess <= 0)) {
+		return nil
+	} else {
+		p := xacPathJoin(dir, alHead(files))
+		rm := func() any {
+			if alEqual(p, keep) {
+				return 0
+			} else if alTruthy(sysUnlink(p)) {
+				return 1
+			} else {
+				return 0
+			}
+		}()
+		return xacMacroPruneCompLoop(dir, alTail(files), keep, alWrap((excess - rm)))
+	}
+}
+
+// Atomically publish a cached compiler SHA-256 sidecar (mode 0600) and cap total `comp_*.sha256` files at 16.
+// local
+// !caps: (!fs !try)
+func xacMacroPublishCompSha(dir string, cf string, digest string) any {
+	id := xacReadProcUuid()
+	if alTruthy(id) {
+		tmp := xacPathJoin(dir, alCat(".tmp.", id, ".sha256"))
+		_ = xaTry(
+			func() any {
+				if (alTruthy(bytesWriteFile(digest, tmp, 384)) && alTruthy(sysRename(tmp, cf))) {
+					cfs := xacMacroCompFiles(sysReaddir(dir), nil)
+					n := alLen(cfs)
+					if (n > 16) {
+						return xacMacroPruneCompLoop(dir, cfs, cf, alWrap((n - 16)))
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			},
+		)
+		sysUnlink(tmp)
+		return nil
+	} else {
+		return nil
+	}
+}
+
+// Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
+// binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroCompilerDigest(dir string, path string, size int64) any {
 	r := xaTry(
 		func() any {
-			if (size <= 65536) {
+			if (size <= 262144) {
 				body := readFile(path)
 				if (alLen(body) == size) {
 					return xacMacroDigest(body)
@@ -7700,13 +7826,29 @@ func xacMacroCompilerDigest(path string, size int64) any {
 					return nil
 				}
 			} else {
-				head := xacMacroCompilerSpan(path, 0)
-				mid := func() any { if alTruthy(head) { return xacMacroCompilerSpan(path, alWrap((alShr(size, 1) - 2048))) }; return nil }()
-				tail := func() any { if alTruthy(mid) { return xacMacroCompilerSpan(path, alWrap((size - 4096))) }; return nil }()
-				if alTruthy(tail) {
-					return xacMacroDigest(bytesConcat([]any{head, mid, tail}))
-				} else {
+				sfp := xacMacroCompilerStatFp(path)
+				if (sfp == nil) {
 					return nil
+				} else if (size > 67108864) {
+					return alCat("stat:", sfp)
+				} else {
+					cf := xacPathJoin(
+						dir,
+						alCat("comp_", xacMacroDigest(alCat("comp-sha-v1\n", path, "\n", sfp)), ".sha256"),
+					)
+					hit := xacMacroReadCompSha(cf)
+					if stringp(hit) {
+						return hit
+					} else {
+						body := readFile(path)
+						if ((alLen(body) == size) && alEqual(sfp, xacMacroCompilerStatFp(path))) {
+							h := xacMacroDigest(body)
+							xacMacroPublishCompSha(dir, cf, h)
+							return h
+						} else {
+							return nil
+						}
+					}
 				}
 			}
 		},
@@ -7718,14 +7860,14 @@ func xacMacroCompilerDigest(path string, size int64) any {
 	}
 }
 
-// Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching.
+// Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
 // local
-// !caps: (!fs-ro !exec !try)
+// !caps: (!fs !exec !try)
 func xacMacroContext(opts XacOpts, compiler string) any {
 	dir := xacMacroCacheDir(opts)
 	path := func() any { if alTruthy(dir) { return xacRealpath(compiler) }; return nil }()
 	st := func() any { if alTruthy(path) { return xacTryStat(path) }; return nil }()
-	digest := func() any { if alTruthy(xacStatRegularP(st)) { return xacMacroCompilerDigest(path, alHead(st)) }; return nil }()
+	digest := func() any { if alTruthy(xacStatRegularP(st)) { return xacMacroCompilerDigest(dir, path, alHead(st)) }; return nil }()
 	if (alTruthy(digest) && alEqual(st, xacTryStat(path))) {
 		return alCons(dir, formatSexp([]any{path, st, digest}))
 	} else {
@@ -7733,10 +7875,10 @@ func xacMacroContext(opts XacOpts, compiler string) any {
 	}
 }
 
-// Invalidate old module decisions without evicting compatible whole-program expansions.
+// Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 // local
 func xacMacroKey(ctx any, kind string, src string) string {
-	return xacMacroDigest(alCat(func() any { if alEqual(kind, "prog") { return "alien-macro-cache-v2\n" }; return "alien-macro-cache-v3\n" }(), kind, "\n", alTail(ctx), "\n", src))
+	return xacMacroDigest(alCat(func() any { if alEqual(kind, "prog") { return "alien-macro-cache-v4\n" }; return "alien-macro-cache-v5\n" }(), kind, "\n", alTail(ctx), "\n", src))
 }
 
 // Give an entry's payload and sidecar the same basename.
@@ -8016,6 +8158,39 @@ func xacCleanupMac(mpair any) any {
 	return xacCleanupSourceStage(mpair)
 }
 
+// Check whether any top-level form in `forms` is a surviving `(defmacro ...)`.
+// local
+func xacFormsHaveDefmacroP(forms any) bool {
+	if (!pairp(forms)) {
+		return nil
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "defmacro")) {
+			return true
+		} else {
+			return xacFormsHaveDefmacroP(alTail(forms))
+		}
+	}
+}
+
+// Detect surviving top-level `defmacro` forms in an expanded payload so compile/JIT never runs a spurious second pass.
+// local
+func xacExpandedHasDefmacroP(txt string) bool {
+	return alAnd(
+		xacMayHaveDefmacroP(txt),
+		func() any {
+			return func() any {
+				r := xacParseLisp(txt)
+				if alTruthy(alHead(r)) {
+					return xacFormsHaveDefmacroP(alTail(r))
+				} else {
+					return true
+				}
+			}()
+		},
+	)
+}
+
 // For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
 // local
 // !caps: (!fs !exec !try)
@@ -8024,11 +8199,15 @@ func xacExpandMacroInput(opts XacOpts, runner any, srcPath string, src string, b
 	if (alTruthy(ctx) || alTruthy(required)) {
 		r := xacMacroProgram(runner, ctx, srcPath, src)
 		if (nth(0, r) == 0) {
-			return xacLetOkWith(
-				e(func() any { if alTruthy(required) { return alCons(alSym("err"), e) }; return alCons(alSym("direct"), srcPath) }()),
-				(stage(xacStageSource(nth(1, r))))(),
-				alCons(alSym("expanded"), stage),
-			)
+			if ((!alTruthy(required)) && alTruthy(xacExpandedHasDefmacroP(nth(1, r)))) {
+				return alCons(alSym("direct"), srcPath)
+			} else {
+				return xacLetOkWith(
+					e(func() any { if alTruthy(required) { return alCons(alSym("err"), e) }; return alCons(alSym("direct"), srcPath) }()),
+					(stage(xacStageSource(nth(1, r))))(),
+					alCons(alSym("expanded"), stage),
+				)
+			}
 		} else if alTruthy(required) {
 			return alCons(alSym("err"), xacPickErrMsg(nth(1, r), nth(2, r), "macro expansion failed"))
 		} else {
@@ -9314,45 +9493,1268 @@ func xacMacroPairsP(pairs []XacStrPair) bool {
 	)
 }
 
-// Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
-// Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
+// Extract the lowercased declared name from a bare symbol or generic `(name ...)` header, or nil if invalid.
 // local
-func xacMacroDepsLoop(pending []any, cleanDeps map[string]any, seen XacStrSet, acc []XacStrPair) XacResult[[]XacStrPair] {
+func xacMacroHdrName(hdr any) any {
+	s := func() any { if pairp(hdr) { return alHead(hdr) }; return hdr }()
+	if (symbolp(s) && (!(s == nil))) {
+		return stringDowncase(alStr(s))
+	} else {
+		return nil
+	}
+}
+
+// Record a lowercased ambient top-level name unless it is missing or collides with reserved `__mg_` gensyms.
+// local
+func xacMacroAddName(nm any, names XacStrSet) any {
+	if (stringp(nm) && (alLen(nm) > 0) && (!(alTruthy(xacStartsWithP(nm, "__mg_"))))) {
+		return alPut(names, nm, true)
+	} else {
+		return nil
+	}
+}
+
+// Record conservative `<struct>-<sym>` and `<struct>-with-<sym>` names for every symbol in a struct's field specs.
+// local
+func xacMacroAddStructFields(sname string, stk []any, names XacStrSet) any {
+	if (stk == nil) {
+		return names
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xacMacroAddStructFields(sname, rem, names)
+		} else if symbolp(x) {
+			fn := stringDowncase(alStr(x))
+			a := xacMacroAddName(alCat(sname, "-", fn), names)
+			b := func() any { if alTruthy(a) { return xacMacroAddName(alCat(sname, "-with-", fn), a) }; return nil }()
+			if alTruthy(b) {
+				return xacMacroAddStructFields(sname, rem, b)
+			} else {
+				return nil
+			}
+		} else if pairp(x) {
+			return xacMacroAddStructFields(sname, alCons(alHead(x), alCons(alTail(x), rem)), names)
+		} else {
+			return xacMacroAddStructFields(sname, rem, names)
+		}
+	}
+}
+
+// Record `<variant>-<field>` accessor names for a top-level `data` variant's field list.
+// local
+func xacMacroAddDataFields(vname string, fields any, names XacStrSet) any {
+	if (fields == nil) {
+		return names
+	} else if (!pairp(fields)) {
+		return nil
+	} else {
+		fl := alHead(fields)
+		fs := func() any { if pairp(fl) { return alHead(fl) }; return fl }()
+		n1 := func() any { if (symbolp(fs) && (!(fs == nil))) { return xacMacroAddName(alCat(vname, "-", stringDowncase(alStr(fs))), names) }; return names }()
+		if alTruthy(n1) {
+			return xacMacroAddDataFields(vname, alTail(fields), n1)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Record constructor, predicate, field-accessor, and nullary variant names for every variant of a top-level `data` form.
+// local
+func xacMacroAddDataVarsEx(vars any, names XacStrSet, nulls XacStrSet) any {
+	if (vars == nil) {
+		return alCons(names, nulls)
+	} else if (!pairp(vars)) {
+		return nil
+	} else {
+		v := alHead(vars)
+		vs := func() any { if pairp(v) { return alHead(v) }; return v }()
+		vn := func() any { if (symbolp(vs) && (!(vs == nil))) { return stringDowncase(alStr(vs)) }; return nil }()
+		n1 := func() any { if alTruthy(vn) { return xacMacroAddName(vn, names) }; return nil }()
+		n2 := func() any { if alTruthy(n1) { return xacMacroAddName(alCat(vn, "-p"), n1) }; return nil }()
+		n3 := func() any { if (alTruthy(n2) && pairp(v)) { return xacMacroAddDataFields(vn, alTail(v), n2) }; return n2 }()
+		isNullary := (symbolp(v) || (pairp(v) && (alTail(v) == nil)))
+		nu1 := func() any { if (alTruthy(n3) && alTruthy(isNullary) && alTruthy(vn)) { return alPut(nulls, vn, true) }; return nulls }()
+		if alTruthy(n3) {
+			return xacMacroAddDataVarsEx(alTail(vars), n3, nu1)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Record method names declared by a top-level `trait` form.
+// local
+func xacMacroAddTraitMethods(ms any, names XacStrSet) any {
+	if (ms == nil) {
+		return names
+	} else if (!pairp(ms)) {
+		return nil
+	} else {
+		m := alHead(ms)
+		mn := func() any { if (pairp(m) && symbolp(alHead(m)) && (!(alHead(m) == nil))) { return stringDowncase(alStr(alHead(m))) }; return nil }()
+		n1 := func() any { if alTruthy(mn) { return xacMacroAddName(mn, names) }; return nil }()
+		if alTruthy(n1) {
+			return xacMacroAddTraitMethods(alTail(ms), n1)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Collect top-level `(vec all-names type-names nullary-variants)` outside `(module ...)` blocks; return nil on
+// top-level `defmacro`, `progn`, bare expressions, or malformed forms.
+// local
+func xacMacroAmbientForms(forms any, names XacStrSet, typs XacStrSet, nulls XacStrSet) any {
+	if (forms == nil) {
+		return []any{names, typs, nulls}
+	} else if (!pairp(forms)) {
+		return nil
+	} else {
+		f := alHead(forms)
+		if ((!pairp(f)) || (!symbolp(alHead(f))) || (alHead(f) == nil) || (xacProperListLenLoop(f, 0) < 2)) {
+			return nil
+		} else {
+			hn := stringDowncase(alStr(alHead(f)))
+			st := func() any {
+				if (alEqual(hn, "module") ||
+					alEqual(hn, "import") ||
+					alEqual(hn, "export") ||
+					alEqual(hn, "impl") ||
+					alEqual(hn, "export-c")) {
+					return []any{names, typs, nulls}
+				} else if (alEqual(hn, "def") ||
+					alEqual(hn, "def-") ||
+					alEqual(hn, "defun") ||
+					alEqual(hn, "defun-local") ||
+					alEqual(hn, "defvar") ||
+					alEqual(hn, "extern-c")) {
+					n1 := xacMacroAddName(xacMacroHdrName(alHead(alTail(f))), names)
+					if alTruthy(n1) {
+						return []any{n1, typs, nulls}
+					} else {
+						return nil
+					}
+				} else if alEqual(hn, "type") {
+					tn := xacMacroHdrName(alHead(alTail(f)))
+					n1 := func() any { if alTruthy(tn) { return xacMacroAddName(tn, names) }; return nil }()
+					if alTruthy(n1) {
+						return []any{n1, alPut(typs, tn, true), nulls}
+					} else {
+						return nil
+					}
+				} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
+					sn := xacMacroHdrName(alHead(alTail(f)))
+					a := func() any { if alTruthy(sn) { return xacMacroAddName(sn, names) }; return nil }()
+					b := func() any { if alTruthy(a) { return xacMacroAddName(alCat("make-", sn), a) }; return nil }()
+					c := func() any { if alTruthy(b) { return xacMacroAddName(alCat(sn, "-p"), b) }; return nil }()
+					d := func() any { if alTruthy(c) { return xacMacroAddStructFields(sn, alTail(alTail(f)), c) }; return nil }()
+					if alTruthy(d) {
+						return []any{d, alPut(typs, sn, true), nulls}
+					} else {
+						return nil
+					}
+				} else if alEqual(hn, "data") {
+					dn := xacMacroHdrName(alHead(alTail(f)))
+					a := func() any { if alTruthy(dn) { return xacMacroAddName(dn, names) }; return nil }()
+					b := func() any { if alTruthy(a) { return xacMacroAddName(alCat(dn, "-p"), a) }; return nil }()
+					pr := func() any { if alTruthy(b) { return xacMacroAddDataVarsEx(alTail(alTail(f)), b, nulls) }; return nil }()
+					if alTruthy(pr) {
+						return []any{alHead(pr), alPut(typs, dn, true), alTail(pr)}
+					} else {
+						return nil
+					}
+				} else if alEqual(hn, "trait") {
+					tn := xacMacroHdrName(alHead(alTail(f)))
+					a := func() any { if alTruthy(tn) { return xacMacroAddName(tn, names) }; return nil }()
+					b := func() any { if alTruthy(a) { return xacMacroAddTraitMethods(alTail(alTail(f)), a) }; return nil }()
+					if alTruthy(b) {
+						return []any{b, typs, nulls}
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			}()
+			if alTruthy(st) {
+				return xacMacroAmbientForms(alTail(forms), alAt(st, 0), alAt(st, 1), alAt(st, 2))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Scan all non-single-module bundle parts (entry file and multi-form files) for ambient top-level names;
+// return `(vec amb-all amb-types amb-nullaries)` or nil if any part is unparseable or holds a top-level macro/progn/expr.
+// local
+func xacMacroAmbientScope(parts []any, names XacStrSet, typs XacStrSet, nulls XacStrSet) any {
+	if (parts == nil) {
+		return []any{names, typs, nulls}
+	} else {
+		part := alHead(parts)
+		if alTruthy(alAt(part, 3)) {
+			return xacMacroAmbientScope(alTail(parts), names, typs, nulls)
+		} else {
+			r := xacParseLisp(alTail(alAt(part, 0)))
+			if alTruthy(alHead(r)) {
+				st := xacMacroAmbientForms(alTail(r), names, typs, nulls)
+				if alTruthy(st) {
+					return xacMacroAmbientScope(alTail(parts), alAt(st, 0), alAt(st, 1), alAt(st, 2))
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Push vector elements onto an iterative AST worklist.
+// local
+func xacMacroPushVec(v any, i int64, n int64, stk []any) []any {
+	if (i >= n) {
+		return stk
+	} else {
+		return xacMacroPushVec(v, alWrap((i + 1)), n, alCons(alVecRef(v, i), stk))
+	}
+}
+
+// Collect all lowercased symbol names appearing anywhere in an AST worklist.
+// local
+func xacMacAllSyms(stk []any, out XacStrList) XacStrList {
+	if (stk == nil) {
+		return out
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			return xacMacAllSyms(rem, alCons(stringDowncase(alStr(x)), out))
+		} else if pairp(x) {
+			return xacMacAllSyms(alCons(alHead(x), alCons(alTail(x), rem)), out)
+		} else if vecp(x) {
+			return xacMacAllSyms(xacMacroPushVec(x, 0, alLen(x), rem), out)
+		} else {
+			return xacMacAllSyms(rem, out)
+		}
+	}
+}
+
+// Add one parameter or binder name (ignoring `&rest`) into a lexical-shadowing set.
+// local
+func xacMacBindOne(p any, lex XacStrSet) XacStrSet {
+	s := func() any { if pairp(p) { return alHead(p) }; return p }()
+	if (symbolp(s) && (!(s == nil))) {
+		sn := stringDowncase(alStr(s))
+		if alEqual(sn, "&rest") {
+			return lex
+		} else {
+			return alPut(lex, sn, true)
+		}
+	} else {
+		return lex
+	}
+}
+
+// Add all parameter names from a proper or dotted parameter list into a lexical-shadowing set.
+// local
+func xacMacBindPs(ps any, lex XacStrSet) XacStrSet {
+	if (ps == nil) {
+		return lex
+	} else if pairp(ps) {
+		return xacMacBindPs(alTail(ps), xacMacBindOne(alHead(ps), lex))
+	} else {
+		return xacMacBindOne(ps, lex)
+	}
+}
+
+// Push proper or dotted list elements paired with lexical set `lex` onto the eval-symbol worklist.
+// local
+func xacMacPushLex(xs any, lex XacStrSet, stk []any) []any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xacMacPushLex(alTail(xs), lex, alCons(alCons(alHead(xs), lex), stk))
+	} else {
+		return alCons(alCons(xs, lex), stk)
+	}
+}
+
+// Push all elements (including dotted tail) onto a plain AST worklist.
+// local
+func xacMacPushAny(xs any, stk []any) []any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xacMacPushAny(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return alCons(xs, stk)
+	}
+}
+
+// Push vector elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack.
+// local
+func xacMacPushQqVec(v any, i int64, n int64, d int64, stk []any) []any {
+	if (i >= n) {
+		return stk
+	} else {
+		return xacMacPushQqVec(v, alWrap((i + 1)), n, d, alCons(alCons(alVecRef(v, i), d), stk))
+	}
+}
+
+// Push list elements paired with quasiquote depth `d` onto the quasiquote unquote-scanner stack.
+// local
+func xacMacPushQqList(xs any, d int64, stk []any) []any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xacMacPushQqList(alTail(xs), d, alCons(alCons(alHead(xs), d), stk))
+	} else {
+		return alCons(alCons(xs, d), stk)
+	}
+}
+
+// Walk a quasiquote template (including `#(...)` vectors) and enqueue only depth-0 `unquote`/`unquote-splicing` expressions.
+// local
+func xacMacPushQqUnq(stk []any, lex XacStrSet, out []any) []any {
+	if (stk == nil) {
+		return out
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		e := alHead(it)
+		d := alTail(it)
+		if vecp(e) {
+			return xacMacPushQqUnq(xacMacPushQqVec(e, 0, alLen(e), d, rem), lex, out)
+		} else if (!pairp(e)) {
+			return xacMacPushQqUnq(rem, lex, out)
+		} else {
+			hd := alHead(e)
+			tl := alTail(e)
+			if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "__xa_vec_lit")) {
+				return xacMacPushQqUnq(xacMacPushQqList(tl, d, rem), lex, out)
+			} else if (symbolp(hd) &&
+				(alEqual(stringDowncase(alStr(hd)), "unquote") ||
+					alEqual(stringDowncase(alStr(hd)), "unquote-splicing")) &&
+				pairp(tl) &&
+				(alTail(tl) == nil)) {
+				if (d == 0) {
+					return xacMacPushQqUnq(rem, lex, alCons(alCons(alHead(tl), lex), out))
+				} else {
+					return xacMacPushQqUnq(alCons(alCons(alHead(tl), alWrap((d - 1))), rem), lex, out)
+				}
+			} else if (symbolp(hd) &&
+				alEqual(stringDowncase(alStr(hd)), "quasiquote") &&
+				pairp(tl) &&
+				(alTail(tl) == nil)) {
+				return xacMacPushQqUnq(alCons(alCons(alHead(tl), alWrap((d + 1))), rem), lex, out)
+			} else {
+				return xacMacPushQqUnq(alCons(alCons(hd, d), alCons(alCons(tl, d), rem)), lex, out)
+			}
+		}
+	}
+}
+
+// Collect pattern-bound variable names (excluding `_`) from a `match`/`recv-match` pattern.
+// local
+func xacMacPatLex(stk []any, lex XacStrSet) XacStrSet {
+	if (stk == nil) {
+		return lex
+	} else {
+		p := alHead(stk)
+		rem := alTail(stk)
+		if ((p == nil) || alEq(p, true) || numberp(p) || f64p(p) || stringp(p)) {
+			return xacMacPatLex(rem, lex)
+		} else if symbolp(p) {
+			sn := stringDowncase(alStr(p))
+			if alEqual(sn, "_") {
+				return xacMacPatLex(rem, lex)
+			} else {
+				return xacMacPatLex(rem, alPut(lex, sn, true))
+			}
+		} else if pairp(p) {
+			if (symbolp(alHead(p)) &&
+				(alEqual(stringDowncase(alStr(alHead(p))), "quote") ||
+					alEqual(stringDowncase(alStr(alHead(p))), "__xa_vec_lit"))) {
+				return xacMacPatLex(rem, lex)
+			} else {
+				return xacMacPatLex(xacMacPushAny(alTail(p), rem), lex)
+			}
+		} else {
+			return xacMacPatLex(rem, lex)
+		}
+	}
+}
+
+// Shadowing set of one `match` clause pattern (bare top-level `else` binds nothing).
+// local
+func xacMacClausePatLex(pat any, lex XacStrSet) XacStrSet {
+	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+		return lex
+	} else {
+		return xacMacPatLex([]any{pat}, lex)
+	}
+}
+
+// Enqueue constructor heads appearing inside `match` patterns so top-level/module ADTs are tracked.
+// local
+func xacMacPushPatCtors(pstk []any, lex XacStrSet, stk []any) []any {
+	if (pstk == nil) {
+		return stk
+	} else {
+		p := alHead(pstk)
+		rem := alTail(pstk)
+		if (!pairp(p)) {
+			return xacMacPushPatCtors(rem, lex, stk)
+		} else {
+			hd := alHead(p)
+			if (!symbolp(hd)) {
+				return xacMacPushPatCtors(rem, lex, stk)
+			} else {
+				hn := stringDowncase(alStr(hd))
+				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+					return xacMacPushPatCtors(rem, lex, stk)
+				} else if (alEqual(hn, "or") ||
+					alEqual(hn, "cons") ||
+					alEqual(hn, "list") ||
+					alEqual(hn, "vec") ||
+					alEqual(hn, "and") ||
+					alEqual(hn, "as")) {
+					return xacMacPushPatCtors(xacMacPushAny(alTail(p), rem), lex, stk)
+				} else {
+					return xacMacPushPatCtors(xacMacPushAny(alTail(p), rem), lex, alCons(alCons(hd, lex), stk))
+				}
+			}
+		}
+	}
+}
+
+// Enqueue `let`/`let*`/`par-let` binding RHSs and typed-binder type annotations, returning `(vec stk blex out)`.
+// local
+func xacMacScanLetBnds(bnds any, lex XacStrSet, blex XacStrSet, isSt bool, stk []any, out XacStrList) any {
+	if (!pairp(bnds)) {
+		return []any{stk, blex, out}
+	} else {
+		b := alHead(bnds)
+		if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
+			lhs := alHead(b)
+			s1 := alCons(alCons(alHead(alTail(b)), func() any { if alTruthy(isSt) { return blex }; return lex }()), stk)
+			nb := xacMacBindOne(lhs, blex)
+			out1 := func() any { if (pairp(lhs) && pairp(alTail(lhs))) { return xacMacAllSyms([]any{alTail(lhs)}, out) }; return out }()
+			return xacMacScanLetBnds(alTail(bnds), lex, nb, isSt, s1, out1)
+		} else {
+			nb := xacMacBindOne(func() any { if pairp(b) { return alHead(b) }; return b }(), blex)
+			return xacMacScanLetBnds(alTail(bnds), lex, nb, isSt, stk, out)
+		}
+	}
+}
+
+// Enqueue parameter type annotations and refinement predicates of a `def*` or `lambda` parameter list.
+// local
+func xacMacScanParamMeta(ps any, lex XacStrSet, stk []any, out XacStrList) struct{ Head []any; Tail XacStrList } {
+	if (!pairp(ps)) {
+		return alCons(stk, out)
+	} else {
+		p := alHead(ps)
+		if (pairp(p) && pairp(alTail(p))) {
+			out1 := xacMacAllSyms([]any{alHead(alTail(p))}, out)
+			stk1 := func() any { if pairp(alTail(alTail(p))) { return alCons(alCons(nth(2, p), lex), stk) }; return stk }()
+			return xacMacScanParamMeta(alTail(ps), lex, stk1, out1)
+		} else {
+			return xacMacScanParamMeta(alTail(ps), lex, stk, out)
+		}
+	}
+}
+
+// Enqueue `case` clause bodies (skipping datum keys) for free-symbol scanning.
+// local
+func xacMacScanCaseCls(cls any, lex XacStrSet, stk []any) []any {
+	if (!pairp(cls)) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		if pairp(cl) {
+			return xacMacScanCaseCls(alTail(cls), lex, xacMacPushLex(alTail(cl), lex, stk))
+		} else {
+			return xacMacScanCaseCls(alTail(cls), lex, stk)
+		}
+	}
+}
+
+// Enqueue `match`/`recv-match` pattern constructors, `:after` timeouts, and arm bodies with pattern vars shadowed.
+// local
+func xacMacScanMatchCls(cls any, isrecv bool, lex XacStrSet, stk []any) []any {
+	if (!pairp(cls)) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		if (!pairp(cl)) {
+			return xacMacScanMatchCls(alTail(cls), isrecv, lex, stk)
+		} else {
+			pat := alHead(cl)
+			crem := alTail(cl)
+			if (alTruthy(isrecv) &&
+				pairp(pat) &&
+				symbolp(alHead(pat)) &&
+				alEqual(stringDowncase(alStr(alHead(pat))), ":after") &&
+				pairp(alTail(pat))) {
+				return xacMacScanMatchCls(
+					alTail(cls),
+					isrecv,
+					lex,
+					alCons(alCons(alHead(alTail(pat)), lex), xacMacPushLex(crem, lex, stk)),
+				)
+			} else {
+				nlex := xacMacClausePatLex(pat, lex)
+				stk1 := xacMacPushPatCtors([]any{pat}, lex, xacMacPushLex(crem, nlex, stk))
+				return xacMacScanMatchCls(alTail(cls), isrecv, lex, stk1)
+			}
+		}
+	}
+}
+
+// Collect free symbols referenced in evaluated positions (respecting quotes, quasiquotes, `let`, `lambda`, `match`, `case`).
+// local
+func xacMacScanEvalSyms(stk []any, out XacStrList) XacStrList {
+	if (stk == nil) {
+		return out
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		e := alHead(it)
+		lex := alTail(it)
+		if symbolp(e) {
+			sn := stringDowncase(alStr(e))
+			if alHas(lex, sn) {
+				return xacMacScanEvalSyms(rem, out)
+			} else {
+				return xacMacScanEvalSyms(rem, alCons(sn, out))
+			}
+		} else if (!pairp(e)) {
+			return xacMacScanEvalSyms(rem, out)
+		} else if (!symbolp(alHead(e))) {
+			return xacMacScanEvalSyms(xacMacPushLex(e, lex, rem), out)
+		} else {
+			hd := alHead(e)
+			args := alTail(e)
+			hn := stringDowncase(alStr(alHead(e)))
+			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+				return xacMacScanEvalSyms(rem, out)
+			} else if (alEqual(hn, "quasiquote") && pairp(args) && (alTail(args) == nil)) {
+				return xacMacScanEvalSyms(xacMacPushQqUnq([]any{alCons(alHead(args), 0)}, lex, rem), out)
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) && pairp(args)) {
+				pr := xacMacScanLetBnds(alHead(args), lex, lex, alEqual(hn, "let*"), rem, out)
+				return xacMacScanEvalSyms(xacMacPushLex(alTail(args), alAt(pr, 1), alAt(pr, 0)), alAt(pr, 2))
+			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) && pairp(args) && pairp(alTail(args))) {
+				nlex := xacMacBindPs(alHead(args), lex)
+				return xacMacScanEvalSyms(
+					alCons(alCons(alHead(alTail(args)), lex), xacMacPushLex(alTail(alTail(args)), nlex, rem)),
+					out,
+				)
+			} else if (alEqual(hn, "lambda") && pairp(args)) {
+				nlex := xacMacBindPs(alHead(args), lex)
+				pm := xacMacScanParamMeta(alHead(args), nlex, rem, out)
+				aft0 := alTail(args)
+				hasRet := alAnd(
+					pairp(aft0),
+					func() any {
+						return alAnd(xacArrowSymP(alHead(aft0)), func() any { return pairp(alTail(aft0)) })
+					},
+				)
+				out1 := func() any { if alTruthy(hasRet) { return xacMacAllSyms([]any{alHead(alTail(aft0))}, alTail(pm)) }; return alTail(pm) }()
+				stk1 := func() any { if (alTruthy(hasRet) && pairp(alHead(alTail(aft0))) && pairp(alTail(alHead(alTail(aft0))))) { return alCons(alCons(alHead(alTail(alHead(alTail(aft0)))), alPut(nlex, "result", true)), alHead(pm)) }; return alHead(pm) }()
+				aft1 := func() any { if alTruthy(hasRet) { return alTail(alTail(aft0)) }; return aft0 }()
+				body := xacSkipCapSpec(aft1)
+				return xacMacScanEvalSyms(xacMacPushLex(body, nlex, stk1), out1)
+			} else if (alEqual(hn, "case") && pairp(args)) {
+				return xacMacScanEvalSyms(
+					alCons(alCons(alHead(args), lex), xacMacScanCaseCls(alTail(args), lex, rem)),
+					out,
+				)
+			} else if (alEqual(hn, "match") && pairp(args)) {
+				return xacMacScanEvalSyms(
+					alCons(alCons(alHead(args), lex), xacMacScanMatchCls(alTail(args), nil, lex, rem)),
+					out,
+				)
+			} else if alEqual(hn, "recv-match") {
+				return xacMacScanEvalSyms(xacMacScanMatchCls(args, true, lex, rem), out)
+			} else {
+				return xacMacScanEvalSyms(alCons(alCons(hd, lex), xacMacPushLex(args, lex, rem)), out)
+			}
+		}
+	}
+}
+
+// Add lowercased symbols from an `(export ...)` or `:only (...)` list into an `xac-StrSet`.
+// local
+func xacMacAddSymList(xs any, acc XacStrSet) XacStrSet {
+	if (!pairp(xs)) {
+		return acc
+	} else {
+		s := alHead(xs)
+		return xacMacAddSymList(
+			alTail(xs),
+			func() any { if (symbolp(s) && (!(s == nil))) { return alPut(acc, stringDowncase(alStr(s)), true) }; return acc }(),
+		)
+	}
+}
+
+// Collect all names defined inside one module body (used for local def sets and `(export *)` resolution).
+// local
+func xacMacModDefSet(body any, defs XacStrSet, typs XacStrSet) struct{ Head XacStrSet; Tail XacStrSet } {
+	if (!pairp(body)) {
+		return alCons(defs, typs)
+	} else {
+		f := alHead(body)
+		if ((!pairp(f)) || (!symbolp(alHead(f))) || (!pairp(alTail(f)))) {
+			return xacMacModDefSet(alTail(body), defs, typs)
+		} else {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "def") ||
+				alEqual(hn, "def-") ||
+				alEqual(hn, "defun") ||
+				alEqual(hn, "defun-local") ||
+				alEqual(hn, "defmacro")) {
+				nm := xacMacroHdrName(alHead(alTail(f)))
+				return xacMacModDefSet(
+					alTail(body),
+					func() any { if alTruthy(nm) { return alPut(defs, nm, true) }; return defs }(),
+					typs,
+				)
+			} else if alEqual(hn, "type") {
+				tn := xacMacroHdrName(alHead(alTail(f)))
+				return xacMacModDefSet(
+					alTail(body),
+					func() any { if alTruthy(tn) { return alPut(defs, tn, true) }; return defs }(),
+					func() any { if alTruthy(tn) { return alPut(typs, tn, true) }; return typs }(),
+				)
+			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
+				sn := xacMacroHdrName(alHead(alTail(f)))
+				d1 := func() any { if alTruthy(sn) { return alPut(alPut(alPut(defs, sn, true), alCat("make-", sn), true), alCat(sn, "-p"), true) }; return defs }()
+				d2 := func() any { if alTruthy(sn) { return alOr(xacMacroAddStructFields(sn, alTail(alTail(f)), d1), func() any { return d1 }) }; return d1 }()
+				return xacMacModDefSet(
+					alTail(body),
+					d2,
+					func() any { if alTruthy(sn) { return alPut(typs, sn, true) }; return typs }(),
+				)
+			} else if alEqual(hn, "data") {
+				dn := xacMacroHdrName(alHead(alTail(f)))
+				d1 := func() any { if alTruthy(dn) { return alPut(alPut(defs, dn, true), alCat(dn, "-p"), true) }; return defs }()
+				pr := func() any { if alTruthy(dn) { return xacMacroAddDataVarsEx(alTail(alTail(f)), d1, map[any]any{}) }; return nil }()
+				d2 := func() any { if alTruthy(pr) { return alHead(pr) }; return d1 }()
+				return xacMacModDefSet(
+					alTail(body),
+					d2,
+					func() any { if alTruthy(dn) { return alPut(typs, dn, true) }; return typs }(),
+				)
+			} else if alEqual(hn, "trait") {
+				tn := xacMacroHdrName(alHead(alTail(f)))
+				d1 := func() any { if alTruthy(tn) { return alPut(defs, tn, true) }; return defs }()
+				d2 := func() any { if alTruthy(tn) { return alOr(xacMacroAddTraitMethods(alTail(alTail(f)), d1), func() any { return d1 }) }; return d1 }()
+				return xacMacModDefSet(alTail(body), d2, typs)
+			} else {
+				return xacMacModDefSet(alTail(body), defs, typs)
+			}
+		}
+	}
+}
+
+// Collect exported names of a dependency `(module dname ...)` form into an `xac-StrSet`.
+// local
+func xacMacModExports(body any, allDefs XacStrSet, exps XacStrSet) XacStrSet {
+	if (!pairp(body)) {
+		return exps
+	} else {
+		f := alHead(body)
+		if (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "export")) {
+			syms := alTail(f)
+			if (pairp(syms) && symbolp(alHead(syms)) && alEqual(alStr(alHead(syms)), "*")) {
+				return allDefs
+			} else {
+				return xacMacModExports(alTail(body), allDefs, xacMacAddSymList(syms, exps))
+			}
+		} else {
+			return xacMacModExports(alTail(body), allDefs, exps)
+		}
+	}
+}
+
+// Check whether an `(import mod ...)` clause is unqualified (no `:as`), returning `(cons t only-list-or-nil)` or `nil`.
+// local
+func xacMacUnqualImpOpts(opts any, only any) any {
+	if (opts == nil) {
+		return alCons(true, only)
+	} else if (!pairp(opts)) {
+		return nil
+	} else if (!symbolp(alHead(opts))) {
+		return nil
+	} else {
+		k := stringDowncase(alStr(alHead(opts)))
+		if alEqual(k, ":as") {
+			return nil
+		} else if (alEqual(k, ":only") && pairp(alTail(opts))) {
+			return xacMacUnqualImpOpts(alTail(alTail(opts)), alHead(alTail(opts)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Put every key from `src` into `dst`.
+// local
+func xacMacUnionSet(ks XacStrList, dst XacStrSet) XacStrSet {
+	if (ks == nil) {
+		return dst
+	} else {
+		return xacMacUnionSet(alTail(ks), alPut(dst, alHead(ks), true))
+	}
+}
+
+// Index struct generated accessors/updaters into `vmap` pointing to the defining `struct` form.
+// local
+func xacMacPutStructVmap(sname string, stk []any, f any, vmap map[string]any) map[string]any {
+	if (stk == nil) {
+		return vmap
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xacMacPutStructVmap(sname, rem, f, vmap)
+		} else if symbolp(x) {
+			fn := stringDowncase(alStr(x))
+			return xacMacPutStructVmap(
+				sname,
+				rem,
+				f,
+				alPut(alPut(vmap, alCat(sname, "-", fn), f), alCat(sname, "-with-", fn), f),
+			)
+		} else if pairp(x) {
+			return xacMacPutStructVmap(sname, alCons(alHead(x), alCons(alTail(x), rem)), f, vmap)
+		} else {
+			return xacMacPutStructVmap(sname, rem, f, vmap)
+		}
+	}
+}
+
+// Index data variant constructors/predicates into `vmap` pointing to the defining `data` form.
+// local
+func xacMacPutDataVmap(vars any, f any, vmap map[string]any) map[string]any {
+	if (!pairp(vars)) {
+		return vmap
+	} else {
+		v := alHead(vars)
+		vs := func() any { if pairp(v) { return alHead(v) }; return v }()
+		v1 := func() any {
+			if (symbolp(vs) && (!(vs == nil))) {
+				vn := stringDowncase(alStr(vs))
+				return alPut(alPut(vmap, vn, f), alCat(vn, "-p"), f)
+			} else {
+				return vmap
+			}
+		}()
+		return xacMacPutDataVmap(alTail(vars), f, v1)
+	}
+}
+
+// Index target module macros, local+imported defs, pure helper value map, and type map in one body pass.
+// local
+func xacMacIndexTarget(body any, depExps map[string]XacStrSet, macs []any, mset XacStrSet, defs XacStrSet, vmap map[string]any, tmap map[string]any) any {
+	if (!pairp(body)) {
+		return []any{reverse(macs), mset, defs, vmap, tmap}
+	} else {
+		f := alHead(body)
+		if ((!pairp(f)) || (!symbolp(alHead(f))) || (!pairp(alTail(f)))) {
+			return xacMacIndexTarget(alTail(body), depExps, macs, mset, defs, vmap, tmap)
+		} else {
+			hn := stringDowncase(alStr(alHead(f)))
+			if alEqual(hn, "defmacro") {
+				mn := xacMacroHdrName(alHead(alTail(f)))
+				return xacMacIndexTarget(
+					alTail(body),
+					depExps,
+					alCons(f, macs),
+					func() any { if alTruthy(mn) { return alPut(mset, mn, true) }; return mset }(),
+					func() any { if alTruthy(mn) { return alPut(defs, mn, true) }; return defs }(),
+					vmap,
+					tmap,
+				)
+			} else if alEqual(hn, "import") {
+				dn := func() any { if symbolp(alHead(alTail(f))) { return stringDowncase(alStr(alHead(alTail(f)))) }; return nil }()
+				uo := func() any { if alTruthy(dn) { return xacMacUnqualImpOpts(alTail(alTail(f)), nil) }; return nil }()
+				defs1 := func() any {
+					if (uo == nil) {
+						return defs
+					} else if (!(alTail(uo) == nil)) {
+						return xacMacAddSymList(alTail(uo), defs)
+					} else if (alTruthy(dn) && alHas(depExps, dn)) {
+						return xacMacUnionSet(mapKeys(alGet(depExps, dn)), defs)
+					} else {
+						return defs
+					}
+				}()
+				return xacMacIndexTarget(alTail(body), depExps, macs, mset, defs1, vmap, tmap)
+			} else if (alEqual(hn, "def") ||
+				alEqual(hn, "def-") ||
+				alEqual(hn, "defun") ||
+				alEqual(hn, "defun-local")) {
+				nm := xacMacroHdrName(alHead(alTail(f)))
+				return xacMacIndexTarget(
+					alTail(body),
+					depExps,
+					macs,
+					mset,
+					func() any { if alTruthy(nm) { return alPut(defs, nm, true) }; return defs }(),
+					func() any { if (alTruthy(nm) && (xacProperListLenLoop(f, 0) >= 4)) { return alPut(vmap, nm, f) }; return vmap }(),
+					tmap,
+				)
+			} else if alEqual(hn, "type") {
+				tn := xacMacroHdrName(alHead(alTail(f)))
+				return xacMacIndexTarget(
+					alTail(body),
+					depExps,
+					macs,
+					mset,
+					func() any { if alTruthy(tn) { return alPut(defs, tn, true) }; return defs }(),
+					vmap,
+					func() any { if alTruthy(tn) { return alPut(tmap, tn, f) }; return tmap }(),
+				)
+			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
+				sn := xacMacroHdrName(alHead(alTail(f)))
+				d1 := func() any { if alTruthy(sn) { return alPut(alPut(alPut(defs, sn, true), alCat("make-", sn), true), alCat(sn, "-p"), true) }; return defs }()
+				d2 := func() any { if alTruthy(sn) { return alOr(xacMacroAddStructFields(sn, alTail(alTail(f)), d1), func() any { return d1 }) }; return d1 }()
+				v1 := func() any {
+					if alTruthy(sn) {
+						return xacMacPutStructVmap(
+							sn,
+							alTail(alTail(f)),
+							f,
+							alPut(alPut(vmap, alCat("make-", sn), f), alCat(sn, "-p"), f),
+						)
+					} else {
+						return vmap
+					}
+				}()
+				return xacMacIndexTarget(
+					alTail(body),
+					depExps,
+					macs,
+					mset,
+					d2,
+					v1,
+					func() any { if alTruthy(sn) { return alPut(tmap, sn, f) }; return tmap }(),
+				)
+			} else if alEqual(hn, "data") {
+				dn := xacMacroHdrName(alHead(alTail(f)))
+				d1 := func() any { if alTruthy(dn) { return alPut(alPut(defs, dn, true), alCat(dn, "-p"), true) }; return defs }()
+				pr := func() any { if alTruthy(dn) { return xacMacroAddDataVarsEx(alTail(alTail(f)), d1, map[any]any{}) }; return nil }()
+				d2 := func() any { if alTruthy(pr) { return alHead(pr) }; return d1 }()
+				v1 := func() any { if alTruthy(dn) { return xacMacPutDataVmap(alTail(alTail(f)), f, alPut(vmap, alCat(dn, "-p"), f)) }; return vmap }()
+				return xacMacIndexTarget(
+					alTail(body),
+					depExps,
+					macs,
+					mset,
+					d2,
+					v1,
+					func() any { if alTruthy(dn) { return alPut(tmap, dn, f) }; return tmap }(),
+				)
+			} else if alEqual(hn, "trait") {
+				tn := xacMacroHdrName(alHead(alTail(f)))
+				d1 := func() any { if alTruthy(tn) { return alPut(defs, tn, true) }; return defs }()
+				d2 := func() any { if alTruthy(tn) { return alOr(xacMacroAddTraitMethods(alTail(alTail(f)), d1), func() any { return d1 }) }; return d1 }()
+				return xacMacIndexTarget(alTail(body), depExps, macs, mset, d2, vmap, tmap)
+			} else {
+				return xacMacIndexTarget(alTail(body), depExps, macs, mset, defs, vmap, tmap)
+			}
+		}
+	}
+}
+
+// Collect symbols from `all-s` that appear in `vmap` (ADT constructors) or `tmap` (local types).
+// local
+func xacMacFilterLocalRefs(allS XacStrList, vmap map[string]any, tmap map[string]any, acc XacStrList) XacStrList {
+	if (allS == nil) {
+		return acc
+	} else {
+		nm := alHead(allS)
+		if (alHas(tmap, nm) ||
+			(alHas(vmap, nm) &&
+				alTruthy(func() any {
+					hf := alGet(vmap, nm)
+					return (pairp(hf) && symbolp(alHead(hf)) && alEqual(stringDowncase(alStr(alHead(hf))), "data"))
+				}()))) {
+			return xacMacFilterLocalRefs(alTail(allS), vmap, tmap, alCons(nm, acc))
+		} else {
+			return xacMacFilterLocalRefs(alTail(allS), vmap, tmap, acc)
+		}
+	}
+}
+
+// Test whether any symbol in `xs` is present in `sset`.
+// local
+func xacMacAnyInSetP(xs XacStrList, sset XacStrSet) bool {
+	if (xs == nil) {
+		return nil
+	} else if alHas(sset, alHead(xs)) {
+		return true
+	} else {
+		return xacMacAnyInSetP(alTail(xs), sset)
+	}
+}
+
+// Check whether any `defmacro` in `macs` is multi-wave (evaluates another module macro or mentions `defmacro`).
+// local
+func xacMacAnyMultiWaveP(macs []any, mset XacStrSet) bool {
+	if (macs == nil) {
+		return nil
+	} else {
+		mf := alHead(macs)
+		if (xacProperListLenLoop(mf, 0) < 4) {
+			return true
+		} else {
+			ps := nth(2, mf)
+			body := alTail(alTail(alTail(mf)))
+			mlex := xacMacBindPs(ps, map[any]any{})
+			esyms := xacMacScanEvalSyms(xacMacPushLex(body, mlex, nil), nil)
+			allS := xacMacAllSyms([]any{body}, nil)
+			if (alTruthy(xacMacAnyInSetP(esyms, mset)) || alTruthy(xacStrListContainsP(allS, "defmacro"))) {
+				return true
+			} else {
+				return xacMacAnyMultiWaveP(alTail(macs), mset)
+			}
+		}
+	}
+}
+
+// Extract all compile-time referenced symbols (evaluated body, param/return types & refinements) of a module helper form.
+// When `multi-wave` is true, include all symbols in the helper body so quoted Wave-2 code cannot bypass conflict checks.
+// local
+func xacMacHelperSyms(hf any, vmap map[string]any, tmap map[string]any, multiWave bool) XacStrList {
+	hhd := stringDowncase(alStr(alHead(hf)))
+	if (alEqual(hhd, "struct") ||
+		alEqual(hhd, "defstruct") ||
+		alEqual(hhd, "data") ||
+		alEqual(hhd, "type")) {
+		return xacMacAllSyms([]any{alTail(alTail(hf))}, nil)
+	} else if ((alEqual(hhd, "def") ||
+			alEqual(hhd, "defun") ||
+			alEqual(hhd, "def-") ||
+			alEqual(hhd, "defun-local")) &&
+		(xacProperListLenLoop(hf, 0) >= 4)) {
+		ps := nth(2, hf)
+		hlex := xacMacBindPs(ps, map[any]any{})
+		pm := xacMacScanParamMeta(ps, hlex, nil, nil)
+		rest0 := alTail(alTail(alTail(hf)))
+		hasRet := alAnd(
+			pairp(rest0),
+			func() any {
+				return alAnd(xacArrowSymP(alHead(rest0)), func() any { return pairp(alTail(rest0)) })
+			},
+		)
+		out1 := func() any { if alTruthy(hasRet) { return xacMacAllSyms([]any{alHead(alTail(rest0))}, alTail(pm)) }; return alTail(pm) }()
+		stk1 := func() any { if (alTruthy(hasRet) && pairp(alHead(alTail(rest0))) && pairp(alTail(alHead(alTail(rest0))))) { return alCons(alCons(alHead(alTail(alHead(alTail(rest0)))), alPut(hlex, "result", true)), alHead(pm)) }; return alHead(pm) }()
+		rest1 := func() any { if alTruthy(hasRet) { return alTail(alTail(rest0)) }; return rest0 }()
+		hbody := xacSkipCapSpec(rest1)
+		es := xacMacScanEvalSyms(xacMacPushLex(hbody, hlex, stk1), out1)
+		allB := xacMacAllSyms([]any{hbody}, nil)
+		if alTruthy(multiWave) {
+			return append(allB, es)
+		} else {
+			return xacMacFilterLocalRefs(allB, vmap, tmap, es)
+		}
+	} else {
+		return nil
+	}
+}
+
+// Collect initial compile-time symbol roots from all `defmacro` bodies in `macs`.
+// local
+func xacMacMacroRoots(macs []any, vmap map[string]any, tmap map[string]any, multiWave bool, acc XacStrList) XacStrList {
+	if (macs == nil) {
+		return acc
+	} else {
+		mf := alHead(macs)
+		if (xacProperListLenLoop(mf, 0) < 4) {
+			return xacMacMacroRoots(alTail(macs), vmap, tmap, multiWave, xacMacAllSyms([]any{mf}, acc))
+		} else {
+			ps := nth(2, mf)
+			body := alTail(alTail(alTail(mf)))
+			mlex := xacMacBindPs(ps, map[any]any{})
+			esyms := xacMacScanEvalSyms(xacMacPushLex(body, mlex, nil), nil)
+			allS := xacMacAllSyms([]any{body}, nil)
+			acc1 := func() any { if alTruthy(multiWave) { return append(allS, acc) }; return xacMacFilterLocalRefs(allS, vmap, tmap, append(esyms, acc)) }()
+			return xacMacMacroRoots(alTail(macs), vmap, tmap, multiWave, acc1)
+		}
+	}
+}
+
+// Follow reachable module-internal macro helpers and return true iff any genuinely free compile-time symbol hits
+// `amb-all`; if a reachable helper calls another module macro (indirect multi-wave), restart conservatively.
+// local
+func xacMacReachConflictLoop(todo XacStrList, macs []any, mset XacStrSet, mDefs XacStrSet, vmap map[string]any, tmap map[string]any, ambAll XacStrSet, multiWave bool, seen XacStrSet) bool {
+	if (todo == nil) {
+		return nil
+	} else {
+		nm := alHead(todo)
+		rem := alTail(todo)
+		if ((stringFind(nm, "/", 0) >= 0) || alHas(seen, nm)) {
+			return xacMacReachConflictLoop(rem, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, seen)
+		} else if ((!alTruthy(multiWave)) && alHas(mset, nm)) {
+			return xacMacReachConflictLoop(
+				xacMacMacroRoots(macs, vmap, tmap, true, nil),
+				macs,
+				mset,
+				mDefs,
+				vmap,
+				tmap,
+				ambAll,
+				true,
+				map[any]any{},
+			)
+		} else if (!(alHas(mDefs, nm))) {
+			if alHas(ambAll, nm) {
+				return true
+			} else {
+				return xacMacReachConflictLoop(
+					rem,
+					macs,
+					mset,
+					mDefs,
+					vmap,
+					tmap,
+					ambAll,
+					multiWave,
+					alPut(seen, nm, true),
+				)
+			}
+		} else {
+			s1 := alPut(seen, nm, true)
+			t1 := func() any { if alHas(vmap, nm) { return append(xacMacHelperSyms(alGet(vmap, nm), vmap, tmap, multiWave), rem) }; return rem }()
+			t2 := func() any { if alHas(tmap, nm) { return append(xacMacHelperSyms(alGet(tmap, nm), vmap, tmap, multiWave), t1) }; return t1 }()
+			return xacMacReachConflictLoop(t2, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, s1)
+		}
+	}
+}
+
+// Check whether any `(struct ...)`/`(defstruct ...)` field spec in `body` references an ambient type not defined locally.
+// local
+func xacMacStructTypeConflictP(body any, localTyps XacStrSet, ambTyps XacStrSet) bool {
+	if (!pairp(body)) {
+		return nil
+	} else {
+		f := alHead(body)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alTruthy(func() any {
+				hn := stringDowncase(alStr(alHead(f)))
+				return (alEqual(hn, "struct") || alEqual(hn, "defstruct"))
+			}()) &&
+			pairp(alTail(f))) {
+			syms := xacMacAllSyms([]any{alTail(alTail(f))}, nil)
+			if alTruthy(xacMacAnyOutsideP(syms, localTyps, ambTyps)) {
+				return true
+			} else {
+				return xacMacStructTypeConflictP(alTail(body), localTyps, ambTyps)
+			}
+		} else {
+			return xacMacStructTypeConflictP(alTail(body), localTyps, ambTyps)
+		}
+	}
+}
+
+// Return true iff any symbol in `syms` is in `target` and NOT in `local`.
+// local
+func xacMacAnyOutsideP(syms XacStrList, local XacStrSet, target XacStrSet) bool {
+	if (syms == nil) {
+		return nil
+	} else {
+		s := alHead(syms)
+		if (alHas(target, s) && (!(alHas(local, s)))) {
+			return true
+		} else {
+			return xacMacAnyOutsideP(alTail(syms), local, target)
+		}
+	}
+}
+
+// Check whether any `match`/`recv-match` pattern in `stk` mentions an ambient nullary ADT variant not defined in `m-defs`.
+// local
+func xacMacMatchNullaryConflictP(stk []any, mDefs XacStrSet, ambNulls XacStrSet) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (!pairp(x)) {
+			return xacMacMatchNullaryConflictP(rem, mDefs, ambNulls)
+		} else {
+			hd := alHead(x)
+			if (symbolp(hd) &&
+				alTruthy(func() any {
+					hn := stringDowncase(alStr(hd))
+					return (alEqual(hn, "match") || alEqual(hn, "recv-match"))
+				}())) {
+				cls := func() any { if alEqual(stringDowncase(alStr(hd)), "match") { return func() any { if pairp(alTail(x)) { return alTail(alTail(x)) }; return nil }() }; return alTail(x) }()
+				if alTruthy(xacMacMatchClsNullaryP(cls, mDefs, ambNulls)) {
+					return true
+				} else {
+					return xacMacMatchNullaryConflictP(xacMacPushAny(alTail(x), rem), mDefs, ambNulls)
+				}
+			} else {
+				return xacMacMatchNullaryConflictP(alCons(hd, alCons(alTail(x), rem)), mDefs, ambNulls)
+			}
+		}
+	}
+}
+
+// Check clause heads of one `match`/`recv-match` against `amb-nulls` (ignoring local defs).
+// local
+func xacMacMatchClsNullaryP(cls any, mDefs XacStrSet, ambNulls XacStrSet) bool {
+	if (!pairp(cls)) {
+		return nil
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) &&
+			alTruthy(xacMacAnyOutsideP(xacMacAllSyms([]any{alHead(cl)}, nil), mDefs, ambNulls))) {
+			return true
+		} else {
+			return xacMacMatchClsNullaryP(alTail(cls), mDefs, ambNulls)
+		}
+	}
+}
+
+// Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`.
+// local
+func xacMacScanInputMods(forms any, ambTyps XacStrSet, depExps map[string]XacStrSet) any {
+	if (!pairp(forms)) {
+		return nil
+	} else {
+		m := alHead(forms)
+		rest := alTail(forms)
+		if ((!pairp(m)) ||
+			(!symbolp(alHead(m))) ||
+			(!(alEqual(stringDowncase(alStr(alHead(m))), "module"))) ||
+			(!pairp(alTail(m))) ||
+			(!symbolp(alHead(alTail(m))))) {
+			return nil
+		} else {
+			body := alTail(alTail(m))
+			dt := xacMacModDefSet(body, map[any]any{}, map[any]any{})
+			if ((alLen(ambTyps) > 0) && alTruthy(xacMacStructTypeConflictP(body, alTail(dt), ambTyps))) {
+				return nil
+			} else if (rest == nil) {
+				return alCons(m, depExps)
+			} else {
+				dname := stringDowncase(alStr(alHead(alTail(m))))
+				exps := xacMacModExports(body, alHead(dt), map[any]any{})
+				return xacMacScanInputMods(rest, ambTyps, alPut(depExps, dname, exps))
+			}
+		}
+	}
+}
+
+// Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
+// can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
+// local
+func xacMacroInputConflictsP(input string, amb any) bool {
+	ambAll := alAt(amb, 0)
+	ambTyps := alAt(amb, 1)
+	ambNulls := alAt(amb, 2)
+	if (alLen(ambAll) == 0) {
+		return nil
+	} else {
+		r := xacParseLisp(input)
+		if (!alTruthy(alHead(r))) {
+			return true
+		} else {
+			scanned := xacMacScanInputMods(alTail(r), ambTyps, map[any]any{})
+			if (scanned == nil) {
+				return true
+			} else {
+				target := alHead(scanned)
+				depExps := alTail(scanned)
+				body := alTail(alTail(target))
+				idx := xacMacIndexTarget(
+					body,
+					depExps,
+					nil,
+					map[any]any{},
+					map[any]any{},
+					map[any]any{},
+					map[any]any{},
+				)
+				macs := alAt(idx, 0)
+				mset := alAt(idx, 1)
+				mDefs := alAt(idx, 2)
+				vmap := alAt(idx, 3)
+				tmap := alAt(idx, 4)
+				return alOr(
+					alAnd(
+						(alLen(ambNulls) > 0),
+						func() any {
+							return xacMacMatchNullaryConflictP(body, mDefs, ambNulls)
+						},
+					),
+					func() any {
+						return func() any {
+							mw := xacMacAnyMultiWaveP(macs, mset)
+							roots := xacMacMacroRoots(macs, vmap, tmap, mw, nil)
+							return xacMacReachConflictLoop(roots, macs, mset, mDefs, vmap, tmap, ambAll, mw, map[any]any{})
+						}()
+					},
+				)
+			}
+		}
+	}
+}
+
+// Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+// Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
+// local
+func xacMacroDepsLoop(pending []any, cleanDeps map[string]any, conflictDeps XacStrSet, seen XacStrSet, acc []XacStrPair) XacTagged[any] {
 	if (pending == nil) {
-		return alCons(true, reverse(acc))
+		return alCons(alSym("ok"), reverse(acc))
 	} else {
 		item := alHead(pending)
 		rest := alTail(pending)
 		if pairp(item) {
-			return xacMacroDepsLoop(rest, cleanDeps, seen, alCons(item, acc))
+			return xacMacroDepsLoop(rest, cleanDeps, conflictDeps, seen, alCons(item, acc))
 		} else if alHas(seen, item) {
-			return xacMacroDepsLoop(rest, cleanDeps, seen, acc)
+			return xacMacroDepsLoop(rest, cleanDeps, conflictDeps, seen, acc)
+		} else if alHas(conflictDeps, item) {
+			return alCons(alSym("conflict"), nil)
 		} else if alHas(cleanDeps, item) {
 			dep := alGet(cleanDeps, item)
 			return xacMacroDepsLoop(
 				append(alAt(dep, 1), alCons(alAt(dep, 0), rest)),
 				cleanDeps,
+				conflictDeps,
 				alPut(seen, item, true),
 				acc,
 			)
 		} else {
-			return alCons(nil, nil)
+			return alCons(alSym("miss"), nil)
 		}
 	}
 }
 
-// Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module.
+// Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
 // local
-func xacMacroModuleInput(part any, cleanDeps map[string]any) any {
+func xacMacroModuleInput(part any, cleanDeps map[string]any, conflictDeps XacStrSet) any {
 	if alTruthy(alAt(part, 3)) {
 		imports := alAt(part, 2)
 		pair := alAt(part, 0)
 		if (imports == nil) {
 			return alTail(pair)
 		} else {
-			deps := xacMacroDepsLoop(imports, cleanDeps, map[any]any{}, nil)
-			if alTruthy(alHead(deps)) {
+			deps := xacMacroDepsLoop(imports, cleanDeps, conflictDeps, map[any]any{}, nil)
+			if alEq(alHead(deps), alSym("ok")) {
 				return xacConcatPairContentsLoop(append(alTail(deps), []any{pair}), nil)
+			} else if alEq(alHead(deps), alSym("conflict")) {
+				return alSym("conflict")
 			} else {
 				return nil
 			}
@@ -9428,19 +10830,42 @@ func xacMacroModule(runner any, ctx any, src string, input any, name string) str
 	}
 }
 
-// Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions.
+// Preserve bundle order and index preceding macro-free modules, bypassing Tier 1 without publishing `skip_` when
+// caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
 // local
 // !caps: (!fs !exec !try)
-func xacMacroModulesLoop(runner any, ctx any, parts []any, cleanDeps map[string]any, acc []XacStrPair) []XacStrPair {
+func xacMacroModulesLoop(runner any, ctx any, parts []any, amb any, cleanDeps map[string]any, conflictDeps XacStrSet, acc []XacStrPair) []XacStrPair {
 	part := alHead(parts)
 	item := alAt(part, 0)
 	if (alTail(parts) == nil) {
 		return reverse(alCons(item, acc))
 	} else {
 		src := alTail(item)
-		next := func() any { if alTruthy(xacMayHaveDefmacroP(src)) { return alCons(alHead(item), xacMacroModule(runner, ctx, src, xacMacroModuleInput(part, cleanDeps), alAt(part, 1))) }; return item }()
+		hasMac := xacMayHaveDefmacroP(src)
+		input := func() any { if alTruthy(hasMac) { return xacMacroModuleInput(part, cleanDeps, conflictDeps) }; return nil }()
+		conflict := alAnd(
+			hasMac,
+			func() any {
+				return alOr(
+					alEq(input, alSym("conflict")),
+					func() any {
+						return alAnd(stringp(input), func() any { return xacMacroInputConflictsP(input, amb) })
+					},
+				)
+			},
+		)
+		next := func() any {
+			if (!alTruthy(hasMac)) {
+				return item
+			} else if alTruthy(conflict) {
+				return item
+			} else {
+				return alCons(alHead(item), xacMacroModule(runner, ctx, src, input, alAt(part, 1)))
+			}
+		}()
+		cdeps := func() any { if (alTruthy(conflict) && stringp(alAt(part, 1))) { return alPut(conflictDeps, alAt(part, 1), true) }; return conflictDeps }()
 		clean := func() any { if (alTruthy(alAt(part, 3)) && (xacMayHaveDefmacroP(alTail(next)) == nil)) { return alPut(cleanDeps, alAt(part, 1), []any{next, alAt(part, 2)}) }; return cleanDeps }()
-		return xacMacroModulesLoop(runner, ctx, alTail(parts), clean, alCons(next, acc))
+		return xacMacroModulesLoop(runner, ctx, alTail(parts), amb, clean, cdeps, alCons(next, acc))
 	}
 }
 
@@ -9473,7 +10898,8 @@ func xacPrepareBundledFileEx(opts XacOpts, entryPath string, libOk bool, selfDir
 			}
 		}()
 		ctx := func() any { if alTruthy(macRunner) { return xacMacroContext(opts, alTail(macRunner)) }; return nil }()
-		parts := func() any { if alTruthy(ctx) { return xacMacroModulesLoop(macRunner, ctx, resolved, map[any]any{}, nil) }; return pairs }()
+		amb := func() any { if alTruthy(ctx) { return xacMacroAmbientScope(resolved, map[any]any{}, map[any]any{}, map[any]any{}) }; return nil }()
+		parts := func() any { if alTruthy(amb) { return xacMacroModulesLoop(macRunner, ctx, resolved, amb, map[any]any{}, map[any]any{}, nil) }; return pairs }()
 		src := xacConcatPairContentsLoop(parts, nil)
 		return xacLetOkWith(
 			e(alCons(alSym("err"), e)),

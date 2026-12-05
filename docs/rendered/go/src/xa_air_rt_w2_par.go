@@ -11912,7 +11912,11 @@ func xaAirRtW2pLockCodecRoutines() any {
 										alSym("progn"),
 										[]any{
 											alSym("if"),
-											[]any{alSym(">"), alSym("need"), 4096},
+											[]any{
+												alSym(">"),
+												alSym("need"),
+												[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+											},
 											[]any{
 												alSym("progn"),
 												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("msg")}, 0, 0},
@@ -30463,9 +30467,24 @@ func xaAirRtW2pTcpRoutines() any {
 				alSym("let*"),
 				[]any{
 					[]any{
-						alSym("ab"),
+						alSym("raw_ab"),
 						alSym("i64"),
 						[]any{alSym("and"), []any{alSym("+"), alSym("plen"), 4119}, -4096},
+					},
+					[]any{
+						alSym("nsz"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+					},
+					[]any{
+						alSym("ab"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("<="), alSym("raw_ab"), alSym("nsz")},
+							alSym("nsz"),
+							alSym("raw_ab"),
+						},
 					},
 					[]any{alSym("idx"), alSym("i64"), []any{alSym("and"), alSym("tok"), 255}},
 					[]any{alSym("gen"), alSym("i64"), []any{alSym("shr"), alSym("tok"), 8}},
@@ -30833,12 +30852,27 @@ func xaAirRtW2pTcpRoutines() any {
 											alSym("if"),
 											[]any{alSym("=="), alSym("msg"), 0},
 											[]any{
-												alSym("let"),
+												alSym("let*"),
 												[]any{
+													[]any{
+														alSym("raw_ab"),
+														alSym("i64"),
+														[]any{alSym("and"), []any{alSym("+"), alSym("plen"), 4119}, -4096},
+													},
+													[]any{
+														alSym("nsz"),
+														alSym("i64"),
+														[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+													},
 													[]any{
 														alSym("ab"),
 														alSym("i64"),
-														[]any{alSym("and"), []any{alSym("+"), alSym("plen"), 4119}, -4096},
+														[]any{
+															alSym("if"),
+															[]any{alSym("<="), alSym("raw_ab"), alSym("nsz")},
+															alSym("nsz"),
+															alSym("raw_ab"),
+														},
 													},
 													[]any{alSym("cidx"), alSym("i64"), []any{alSym("and"), alSym("tok"), 255}},
 													[]any{alSym("cgen0"), alSym("i64"), []any{alSym("shr"), alSym("tok"), 8}},
