@@ -59,11 +59,12 @@
  * long double for f64 inputs (on AArch64, where long double is binary128 in software,
  * f64 SDPA backward is correspondingly slower).
  *
- * Accumulation contract: CPU_LINEAR_BIAS delegates to rt_gemm_dispatch, so f32 products
- * accumulate in f32 exactly like the GEMM verb, PyTorch/MKL and cuBLAS (the pure
- * tensor.aln evaluator accumulates f32 matmuls in f64; expect ~K * 2^-24 relative
- * differences there). f32 SDPA scores and P @ V also accumulate in f32 lanes; all row
- * statistics (norms, softmax/CE sums, sum of squares, RMSNorm dW) accumulate in f64.
+ * Accumulation contract: CPU_LINEAR_BIAS delegates to rt_gemm2_f32_batched on covered
+ * AVX-512 f32 shapes and rt_gemm_dispatch elsewhere, so f32 products accumulate in f32
+ * exactly like the GEMM verb, PyTorch/MKL and cuBLAS (the pure tensor.aln evaluator
+ * accumulates f32 matmuls in f64; expect ~K * 2^-24 relative differences there). f32 SDPA
+ * scores and P @ V also accumulate in f32 lanes; all row statistics (norms, softmax/CE
+ * sums, sum of squares, RMSNorm dW) accumulate in f64.
  *
  * Nonfinite edge semantics (chosen to match the portable primitive compositions):
  *   - softmax rows (and SDPA score rows, CE log-softmax rows) containing NaN, or
@@ -110,7 +111,10 @@ typedef struct {
     void *scratch;
     int64_t spt;
     double *part;
-    long double *stats;  /* SDPA KV rows: max, 1/sum, dout . out */
+    long double *stats;  /* SDPA KV f64 rows: max, 1/sum, dout . out */
+    float *f32_m;        /* SDPA KV f32 rows: max (padded to 16) */
+    float *f32_inv;      /* SDPA KV f32 rows: 1/sum (padded to 16) */
+    double *f32_di;      /* SDPA KV f32 rows: dout . out */
     long double *lpart;  /* CE per-row losses */
     int64_t acc_off;     /* SDPA per-thread scratch: byte offset of the D-wide accumulator */
     const void *tgt;
@@ -619,6 +623,84 @@ static void rt_cfo_rms_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1
     }
 }
 
+/* Fused sum(x^2) and sum((dy * w) * x) in f64 (bit-identical to sumsq + ddot3). */
+static inline void rt_cfo_rms_bwd_stats_f32(const float *x, const float *dy, const float *w,
+                                            int64_t n, double *ss_out, double *dot_out) {
+#if defined(__AVX512F__)
+    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+    __m512d d0 = _mm512_setzero_pd(), d1 = _mm512_setzero_pd();
+    for (int64_t j = 0; j < n; j += 16) {
+        __mmask16 m = rt_cfo_m16(n - j);
+        __m512 vx = _mm512_maskz_loadu_ps(m, x + j);
+        __m512 vd = _mm512_maskz_loadu_ps(m, dy + j);
+        __m512 vw = _mm512_maskz_loadu_ps(m, w + j);
+        __m512d xlo = rt_cfo_lo_pd(vx), xhi = rt_cfo_hi_pd(vx);
+        s0 = _mm512_fmadd_pd(xlo, xlo, s0);
+        s1 = _mm512_fmadd_pd(xhi, xhi, s1);
+        d0 = _mm512_fmadd_pd(_mm512_mul_pd(rt_cfo_lo_pd(vd), rt_cfo_lo_pd(vw)), xlo, d0);
+        d1 = _mm512_fmadd_pd(_mm512_mul_pd(rt_cfo_hi_pd(vd), rt_cfo_hi_pd(vw)), xhi, d1);
+    }
+    *ss_out = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
+    *dot_out = _mm512_reduce_add_pd(_mm512_add_pd(d0, d1));
+#else
+    double ss = 0.0, dot = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+        double xv = (double)x[j];
+        ss += xv * xv;
+        dot += ((double)dy[j] * (double)w[j]) * xv;
+    }
+    *ss_out = ss;
+    *dot_out = dot;
+#endif
+}
+
+/* Fused sum((x - mean)^2), sum(g), and sum(g * (x - mean)) in f64 for LayerNorm dx. */
+static inline void rt_cfo_ln_bwd_stats_f32(const float *x, const float *dy, const float *w,
+                                           int64_t n, double mean,
+                                           double *var_sum_out, double *sg_out, double *sgdx_out) {
+#if defined(__AVX512F__)
+    __m512d v0 = _mm512_setzero_pd(), v1 = _mm512_setzero_pd();
+    __m512d g0 = _mm512_setzero_pd(), g1 = _mm512_setzero_pd();
+    __m512d gx0 = _mm512_setzero_pd(), gx1 = _mm512_setzero_pd();
+    __m512d vm = _mm512_set1_pd(mean);
+    for (int64_t j = 0; j < n; j += 16) {
+        __mmask16 m = rt_cfo_m16(n - j);
+        __mmask8 mlo = (__mmask8)(m & 0xFF), mhi = (__mmask8)(m >> 8);
+        __m512 vx = _mm512_maskz_loadu_ps(m, x + j);
+        __m512 vd = _mm512_maskz_loadu_ps(m, dy + j);
+        __m512d dlo = _mm512_maskz_sub_pd(mlo, rt_cfo_lo_pd(vx), vm);
+        __m512d dhi = _mm512_maskz_sub_pd(mhi, rt_cfo_hi_pd(vx), vm);
+        __m512d glo = rt_cfo_lo_pd(vd), ghi = rt_cfo_hi_pd(vd);
+        if (w) {
+            __m512 vw = _mm512_maskz_loadu_ps(m, w + j);
+            glo = _mm512_mul_pd(glo, rt_cfo_lo_pd(vw));
+            ghi = _mm512_mul_pd(ghi, rt_cfo_hi_pd(vw));
+        }
+        v0 = _mm512_fmadd_pd(dlo, dlo, v0);
+        v1 = _mm512_fmadd_pd(dhi, dhi, v1);
+        g0 = _mm512_add_pd(g0, glo);
+        g1 = _mm512_add_pd(g1, ghi);
+        gx0 = _mm512_fmadd_pd(glo, dlo, gx0);
+        gx1 = _mm512_fmadd_pd(ghi, dhi, gx1);
+    }
+    *var_sum_out = _mm512_reduce_add_pd(_mm512_add_pd(v0, v1));
+    *sg_out = _mm512_reduce_add_pd(_mm512_add_pd(g0, g1));
+    *sgdx_out = _mm512_reduce_add_pd(_mm512_add_pd(gx0, gx1));
+#else
+    double vs = 0.0, sg = 0.0, sgdx = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+        double d = (double)x[j] - mean;
+        double g = w ? (double)dy[j] * (double)w[j] : (double)dy[j];
+        vs += d * d;
+        sg += g;
+        sgdx += g * d;
+    }
+    *var_sum_out = vs;
+    *sg_out = sg;
+    *sgdx_out = sgdx;
+#endif
+}
+
 static void rt_cfo_rms_bwd_dx_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1) {
     (void)tid;
     int64_t C = a->cols;
@@ -627,9 +709,10 @@ static void rt_cfo_rms_bwd_dx_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t
             const float *dy = (const float *)a->y + r * C, *x = (const float *)a->x + r * C;
             const float *w = (const float *)a->w;
             float *dx = (float *)a->out + r * C;
-            double inv = 1.0 / sqrt(rt_cfo_sumsq_f32(x, C) / (double)C + a->eps);
-            double dot = rt_cfo_ddot3_f32(dy, w, x, C) / (double)C;
-            rt_cfo_rms_dx_row_f32(dx, dy, x, w, C, inv, inv * inv * dot);
+            double ss = 0.0, dot = 0.0;
+            rt_cfo_rms_bwd_stats_f32(x, dy, w, C, &ss, &dot);
+            double inv = 1.0 / sqrt(ss / (double)C + a->eps);
+            rt_cfo_rms_dx_row_f32(dx, dy, x, w, C, inv, inv * inv * (dot / (double)C));
         } else {
             const double *dy = (const double *)a->y + r * C, *x = (const double *)a->x + r * C;
             const double *w = (const double *)a->w;
@@ -727,15 +810,10 @@ static void rt_cfo_ln_bwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1)
             const float *w = (const float *)a->w;
             float *dx = (float *)a->out + r * C;
             double mean = rt_cfo_sum_f32(x, C) / (double)C;
-            double var = rt_cfo_csumsq_f32(x, C, mean) / (double)C;
-            double rstd = 1.0 / sqrt(var + a->eps);
-            double sg = 0.0, sgx = 0.0;
-            for (int64_t j = 0; j < C; ++j) {
-                double g = w ? (double)dy[j] * (double)w[j] : (double)dy[j];
-                sg += g;
-                sgx += g * (((double)x[j] - mean) * rstd);
-            }
-            rt_cfo_ln_dx_row_f32(dx, dy, x, w, C, mean, rstd, sg / (double)C, sgx / (double)C);
+            double var_sum = 0.0, sg = 0.0, sgdx = 0.0;
+            rt_cfo_ln_bwd_stats_f32(x, dy, w, C, mean, &var_sum, &sg, &sgdx);
+            double rstd = 1.0 / sqrt(var_sum / (double)C + a->eps);
+            rt_cfo_ln_dx_row_f32(dx, dy, x, w, C, mean, rstd, sg / (double)C, (sgdx * rstd) / (double)C);
         } else {
             const double *dy = (const double *)a->y + r * C, *x = (const double *)a->x + r * C;
             const double *w = (const double *)a->w;
@@ -1213,6 +1291,42 @@ static inline double rt_cfo_sdpa_probs_f32(const RtCfoArgs *a, const float *q, c
     return inv;
 }
 
+/* Computes (m, 1/sum) for one f32 query row without storing/scaling the discarded P vector
+ * when jn <= 64; matches rt_cfo_sdpa_probs_f32 bit for bit. */
+static inline double rt_cfo_sdpa_minv_f32(const RtCfoArgs *a, const float *q, const float *K,
+                                          int64_t jn, float *p, float *m_out) {
+#if defined(__AVX512F__)
+    if (jn <= 64) {
+        int64_t D = a->D;
+        const __m512 vsc = _mm512_set1_ps((float)a->f0), ninf = _mm512_set1_ps(-INFINITY);
+        __m512 s[4];
+        int nb = (int)((jn + 15) / 16);
+        __m512 vm = ninf;
+        unsigned nm = 0;
+        for (int b = 0; b < nb; ++b) {
+            int64_t nk = jn - 16 * b < 16 ? jn - 16 * b : 16;
+            s[b] = rt_cfo_sdpa_score16_f32(q, K + 16 * b * D, D, nk, vsc);
+            __m512 v = _mm512_mask_mov_ps(ninf, rt_cfo_m16(nk), s[b]);
+            nm |= (unsigned)_mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+            vm = _mm512_max_ps(vm, v);
+        }
+        float m = _mm512_reduce_max_ps(vm);
+        *m_out = m;
+        if (nm != 0 || isinf(m)) return (double)NAN;
+        __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+        __m512 vmb = _mm512_set1_ps(m);
+        for (int b = 0; b < nb; ++b) {
+            __mmask16 k = rt_cfo_m16(jn - 16 * b);
+            __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_mask_mov_ps(vmb, k, s[b]), vmb)));
+            a0 = _mm512_add_pd(a0, rt_cfo_lo_pd(ev));
+            a1 = _mm512_add_pd(a1, rt_cfo_hi_pd(ev));
+        }
+        return 1.0 / _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
+    }
+#endif
+    return rt_cfo_sdpa_probs_f32(a, q, K, jn, p, m_out);
+}
+
 static inline double rt_cfo_sdpa_probs_f64(const RtCfoArgs *a, const double *q, const double *K,
                                            int64_t jn, double *p, double *m_out) {
     int64_t D = a->D;
@@ -1503,6 +1617,172 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
     }
 }
 
+#if defined(__AVX512F__)
+/* Scalar-register f64 dot and axpy bodies for D <= 64 (NW = 1..4 16-float chunks). Using
+ * explicit scalar __m512d locals instead of indexed arrays guarantees zero stack spills. */
+#define RT_CFO_PRELOAD64(NW, SRC)                                              \
+    __m512d r0l = zd, r0h = zd, r1l = zd, r1h = zd, r2l = zd, r2h = zd, r3l = zd, r3h = zd; \
+    { __m512 vx_ = _mm512_maskz_loadu_ps(mk0, (SRC)); r0l = rt_cfo_lo_pd(vx_); r0h = rt_cfo_hi_pd(vx_); } \
+    if ((NW) >= 2) { __m512 vx_ = _mm512_maskz_loadu_ps(mk1, (SRC) + 16); r1l = rt_cfo_lo_pd(vx_); r1h = rt_cfo_hi_pd(vx_); } \
+    if ((NW) >= 3) { __m512 vx_ = _mm512_maskz_loadu_ps(mk2, (SRC) + 32); r2l = rt_cfo_lo_pd(vx_); r2h = rt_cfo_hi_pd(vx_); } \
+    if ((NW) >= 4) { __m512 vx_ = _mm512_maskz_loadu_ps(mk3, (SRC) + 48); r3l = rt_cfo_lo_pd(vx_); r3h = rt_cfo_hi_pd(vx_); } \
+    (void)r1l; (void)r1h; (void)r2l; (void)r2h; (void)r3l; (void)r3h
+
+#define RT_CFO_DDOT64(NW, XP, OUT_DP)                                          \
+    do {                                                                       \
+        const float *xp_ = (XP);                                               \
+        __m512 vx_ = _mm512_maskz_loadu_ps(mk0, xp_);                          \
+        __m512d s0_ = _mm512_mul_pd(r0l, rt_cfo_lo_pd(vx_));                   \
+        __m512d s1_ = _mm512_mul_pd(r0h, rt_cfo_hi_pd(vx_));                   \
+        if ((NW) >= 2) {                                                       \
+            vx_ = _mm512_maskz_loadu_ps(mk1, xp_ + 16);                        \
+            s0_ = _mm512_fmadd_pd(r1l, rt_cfo_lo_pd(vx_), s0_);                \
+            s1_ = _mm512_fmadd_pd(r1h, rt_cfo_hi_pd(vx_), s1_);                \
+        }                                                                      \
+        if ((NW) >= 3) {                                                       \
+            vx_ = _mm512_maskz_loadu_ps(mk2, xp_ + 32);                        \
+            s0_ = _mm512_fmadd_pd(r2l, rt_cfo_lo_pd(vx_), s0_);                \
+            s1_ = _mm512_fmadd_pd(r2h, rt_cfo_hi_pd(vx_), s1_);                \
+        }                                                                      \
+        if ((NW) >= 4) {                                                       \
+            vx_ = _mm512_maskz_loadu_ps(mk3, xp_ + 48);                        \
+            s0_ = _mm512_fmadd_pd(r3l, rt_cfo_lo_pd(vx_), s0_);                \
+            s1_ = _mm512_fmadd_pd(r3h, rt_cfo_hi_pd(vx_), s1_);                \
+        }                                                                      \
+        (OUT_DP) = _mm512_reduce_add_pd(_mm512_add_pd(s0_, s1_));              \
+    } while (0)
+
+/* Updates f64 accumulator pair (al, ah) with vw * widened(xp). Full 16-lane chunks use
+ * _mm512_fmadd_pd (matching rt_cfo_daxpy_f32's vector body); partial tail chunks use masked
+ * mul then masked add so inactive padding lanes never compute +-Inf * 0 (FE_INVALID) and
+ * active tail lanes match rt_cfo_daxpy_f32's unfused scalar tail bit-for-bit. */
+static inline void rt_cfo_daxpy_tail_f32(__m512d *al, __m512d *ah, __m512d vw,
+                                         const float *xp, __mmask16 mk) {
+    __m512 vx = _mm512_maskz_loadu_ps(mk, xp);
+    if (__builtin_expect(mk == (__mmask16)0xffffu, 1)) {
+        *al = _mm512_fmadd_pd(vw, rt_cfo_lo_pd(vx), *al);
+        *ah = _mm512_fmadd_pd(vw, rt_cfo_hi_pd(vx), *ah);
+    } else {
+        __mmask8 ml = (__mmask8)(mk & 0xffu);
+        __mmask8 mh = (__mmask8)(mk >> 8);
+        *al = _mm512_mask_add_pd(*al, ml, *al, _mm512_maskz_mul_pd(ml, vw, rt_cfo_lo_pd(vx)));
+        if (mh) *ah = _mm512_mask_add_pd(*ah, mh, *ah, _mm512_maskz_mul_pd(mh, vw, rt_cfo_hi_pd(vx)));
+    }
+}
+
+#define RT_CFO_DAXPY64(NW, WT, XP)                                             \
+    do {                                                                       \
+        const float *xp_ = (XP);                                               \
+        __m512d vw_ = _mm512_set1_pd((WT));                                    \
+        if ((NW) == 1) {                                                       \
+            rt_cfo_daxpy_tail_f32(&a0l, &a0h, vw_, xp_, mk0);                  \
+        } else {                                                               \
+            __m512 vx_ = _mm512_loadu_ps(xp_);                                 \
+            a0l = _mm512_fmadd_pd(vw_, rt_cfo_lo_pd(vx_), a0l);                \
+            a0h = _mm512_fmadd_pd(vw_, rt_cfo_hi_pd(vx_), a0h);                \
+        }                                                                      \
+        if ((NW) == 2) {                                                       \
+            rt_cfo_daxpy_tail_f32(&a1l, &a1h, vw_, xp_ + 16, mk1);             \
+        } else if ((NW) > 2) {                                                 \
+            __m512 vx_ = _mm512_loadu_ps(xp_ + 16);                            \
+            a1l = _mm512_fmadd_pd(vw_, rt_cfo_lo_pd(vx_), a1l);                \
+            a1h = _mm512_fmadd_pd(vw_, rt_cfo_hi_pd(vx_), a1h);                \
+        }                                                                      \
+        if ((NW) == 3) {                                                       \
+            rt_cfo_daxpy_tail_f32(&a2l, &a2h, vw_, xp_ + 32, mk2);             \
+        } else if ((NW) > 3) {                                                 \
+            __m512 vx_ = _mm512_loadu_ps(xp_ + 32);                            \
+            a2l = _mm512_fmadd_pd(vw_, rt_cfo_lo_pd(vx_), a2l);                \
+            a2h = _mm512_fmadd_pd(vw_, rt_cfo_hi_pd(vx_), a2h);                \
+        }                                                                      \
+        if ((NW) == 4) {                                                       \
+            rt_cfo_daxpy_tail_f32(&a3l, &a3h, vw_, xp_ + 48, mk3);             \
+        }                                                                      \
+    } while (0)
+
+#define RT_CFO_STORE64(NW, DST)                                                \
+    do {                                                                       \
+        float *dst_ = (DST);                                                   \
+        _mm512_mask_storeu_ps(dst_, mk0, rt_cfo_join_ps(a0l, a0h));            \
+        if ((NW) >= 2) _mm512_mask_storeu_ps(dst_ + 16, mk1, rt_cfo_join_ps(a1l, a1h)); \
+        if ((NW) >= 3) _mm512_mask_storeu_ps(dst_ + 32, mk2, rt_cfo_join_ps(a2l, a2h)); \
+        if ((NW) >= 4) _mm512_mask_storeu_ps(dst_ + 48, mk3, rt_cfo_join_ps(a3l, a3h)); \
+    } while (0)
+
+#define RT_CFO_SDPA_BWD_Q64_BODY(NW)                                           \
+    do {                                                                       \
+        const __m512d zd = _mm512_setzero_pd();                                \
+        __m512d a0l = zd, a0h = zd, a1l = zd, a1h = zd;                        \
+        __m512d a2l = zd, a2h = zd, a3l = zd, a3h = zd;                        \
+        (void)a1l; (void)a1h; (void)a2l; (void)a2h; (void)a3l; (void)a3h;      \
+        RT_CFO_PRELOAD64(NW, dout);                                            \
+        for (int64_t j = 0; j < jn; ++j) {                                     \
+            if (p[j] == 0.0f) continue;                                        \
+            double dp;                                                         \
+            RT_CFO_DDOT64(NW, V + j * D, dp);                                  \
+            double ds = (double)p[j] * (dp - Di) * scf;                        \
+            RT_CFO_DAXPY64(NW, ds, K + j * D);                                 \
+        }                                                                      \
+        RT_CFO_STORE64(NW, dq);                                                \
+    } while (0)
+
+#define RT_CFO_SDPA_BWD_KV64_BODY(NW)                                          \
+    do {                                                                       \
+        __m512d a0l = zd, a0h = zd, a1l = zd, a1h = zd;                        \
+        __m512d a2l = zd, a2h = zd, a3l = zd, a3h = zd;                        \
+        (void)a1l; (void)a1h; (void)a2l; (void)a2h; (void)a3l; (void)a3h;      \
+        __m512d r0l = zd, r0h = zd, r1l = zd, r1h = zd;                        \
+        __m512d r2l = zd, r2h = zd, r3l = zd, r3h = zd;                        \
+        (void)r0l; (void)r0h; (void)r1l; (void)r1h;                            \
+        (void)r2l; (void)r2h; (void)r3l; (void)r3h;                            \
+        if (!want_v) {                                                         \
+            __m512 vx_ = _mm512_maskz_loadu_ps(mk0, v); r0l = rt_cfo_lo_pd(vx_); r0h = rt_cfo_hi_pd(vx_); \
+            if ((NW) >= 2) { vx_ = _mm512_maskz_loadu_ps(mk1, v + 16); r1l = rt_cfo_lo_pd(vx_); r1h = rt_cfo_hi_pd(vx_); } \
+            if ((NW) >= 3) { vx_ = _mm512_maskz_loadu_ps(mk2, v + 32); r2l = rt_cfo_lo_pd(vx_); r2h = rt_cfo_hi_pd(vx_); } \
+            if ((NW) >= 4) { vx_ = _mm512_maskz_loadu_ps(mk3, v + 48); r3l = rt_cfo_lo_pd(vx_); r3h = rt_cfo_hi_pd(vx_); } \
+        }                                                                      \
+        for (int64_t i = i0; i < Sq; i += 16) {                                \
+            int64_t nq = Sq - i < 16 ? Sq - i : 16;                            \
+            __mmask16 qm = rt_cfo_m16(nq);                                     \
+            __m512 sv = rt_cfo_sdpa_score16_f32(k, Q + i * D, D, nq, vsc);     \
+            __m512 vm = _mm512_maskz_loadu_ps(qm, mb + i);                     \
+            __m512 vi = _mm512_maskz_loadu_ps(qm, ib + i);                     \
+            __m512 pv = _mm512_maskz_mul_ps(qm, rt_cfo_exp_neg_ps(_mm512_maskz_sub_ps(qm, sv, vm)), vi); \
+            __mmask16 nz = _mm512_mask_cmp_ps_mask(qm, pv, zf, _CMP_NEQ_UQ);   \
+            if (!nz) continue;                                                 \
+            _Alignas(64) float p16[16];                                        \
+            _mm512_store_ps(p16, pv);                                          \
+            while (nz) {                                                       \
+                int t = __builtin_ctz((unsigned)nz);                           \
+                nz = (__mmask16)(nz & (nz - 1u));                              \
+                int64_t ii = i + t;                                            \
+                if (want_v) {                                                  \
+                    RT_CFO_DAXPY64(NW, (double)p16[t], DO + ii * D);           \
+                } else {                                                       \
+                    if (!isnan(ib[ii]) && rt_cfo_sdpa_jn(a, ii) <= 1) continue; \
+                    double dp;                                                 \
+                    RT_CFO_DDOT64(NW, DO + ii * D, dp);                        \
+                    double ds = (double)p16[t] * (dp - dib[ii]) * scd;         \
+                    RT_CFO_DAXPY64(NW, ds, Q + ii * D);                        \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        RT_CFO_STORE64(NW, o);                                                 \
+    } while (0)
+
+/* Register-resident f64 axpy for 64 < D <= 128 (nw = 5..8). */
+static inline void rt_cfo_daxpy_reg128_f32(__m512d alo[8], __m512d ahi[8], double wt,
+                                           const float *x, int nw, const __mmask16 mk[8]) {
+    __m512d vw = _mm512_set1_pd(wt);
+    for (int c = 0; c < nw - 1; ++c) {
+        __m512 vx = _mm512_loadu_ps(x + 16 * c);
+        alo[c] = _mm512_fmadd_pd(vw, rt_cfo_lo_pd(vx), alo[c]);
+        ahi[c] = _mm512_fmadd_pd(vw, rt_cfo_hi_pd(vx), ahi[c]);
+    }
+    rt_cfo_daxpy_tail_f32(&alo[nw - 1], &ahi[nw - 1], vw, x + 16 * (nw - 1), mk[nw - 1]);
+}
+#endif
+
 /* dq rows: ds_j = P_j * (dout_i . v_j - dout_i . out_i) * scale; dq_i = sum_j ds_j k_j.
  * ds_j is exactly 0 when P_j == 0 (flushed or underflowed key) and for valid rows that see a
  * single key (out_i == v_0 does not depend on q or k), so 0 * Inf and the cancelling
@@ -1516,20 +1796,49 @@ static void rt_cfo_sdpa_bwd_q_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t
         double sacc[RT_CFO_STACK_D];
         float *p = a->scratch ? (float *)rt_cfo_tbuf(a, tid, 0) : sp;
         double *acc = a->scratch ? (double *)rt_cfo_tbuf(a, tid, a->acc_off) : sacc;
+        double scf = (double)(float)a->f0; /* the f32 scale the forward scores used */
+#if defined(__AVX512F__)
+        int nw = D <= 128 ? (int)((D + 15) / 16) : 0;
+        __mmask16 mk[8];
+        for (int c = 0; c < 8; ++c) mk[c] = D > 16 * c ? rt_cfo_m16(D - 16 * c) : (__mmask16)0;
+        __mmask16 mk0 = mk[0], mk1 = mk[1], mk2 = mk[2], mk3 = mk[3];
+#endif
         for (int64_t r = r0; r < r1; ++r) {
             int64_t bh = r / Sq, i = r % Sq, jn = rt_cfo_sdpa_jn(a, i);
             const float *q = (const float *)a->x + r * D;
             const float *K = (const float *)a->y + bh * Sk * D, *V = (const float *)a->z + bh * Sk * D;
             const float *dout = (const float *)a->w + r * D, *ov = (const float *)a->b + r * D;
             float *dq = (float *)a->out + r * D;
-            rt_cfo_fill_f32(dq, D, 0.0f);
-            if (jn == 0) continue;
+            if (jn == 0) { rt_cfo_fill_f32(dq, D, 0.0f); continue; }
             float m = 0.0f;
             double inv = rt_cfo_sdpa_probs_f32(a, q, K, jn, p, &m);
             if (isnan(inv)) { rt_cfo_fill_f32(dq, D, (float)NAN); continue; }
-            if (jn <= 1) continue;
+            if (jn <= 1) { rt_cfo_fill_f32(dq, D, 0.0f); continue; }
             double Di = rt_cfo_ddot_f32(dout, ov, D);
-            double scf = (double)(float)a->f0; /* the f32 scale the forward scores used */
+#if defined(__AVX512F__)
+            if (D <= 64) {
+                switch (nw) {
+                    case 1: RT_CFO_SDPA_BWD_Q64_BODY(1); break;
+                    case 2: RT_CFO_SDPA_BWD_Q64_BODY(2); break;
+                    case 3: RT_CFO_SDPA_BWD_Q64_BODY(3); break;
+                    default: RT_CFO_SDPA_BWD_Q64_BODY(4); break;
+                }
+                continue;
+            }
+            if (D <= 128) {
+                __m512d alo[8], ahi[8];
+                const __m512d zd = _mm512_setzero_pd();
+                for (int c = 0; c < nw; ++c) { alo[c] = zd; ahi[c] = zd; }
+                for (int64_t j = 0; j < jn; ++j) {
+                    if (p[j] == 0.0f) continue;
+                    double ds = (double)p[j] * (rt_cfo_ddot_f32(dout, V + j * D, D) - Di) * scf;
+                    rt_cfo_daxpy_reg128_f32(alo, ahi, ds, K + j * D, nw, mk);
+                }
+                for (int c = 0; c < nw; ++c)
+                    _mm512_mask_storeu_ps(dq + 16 * c, mk[c], rt_cfo_join_ps(alo[c], ahi[c]));
+                continue;
+            }
+#endif
             rt_cfo_fill_f64(acc, D, 0.0);
             for (int64_t j = 0; j < jn; ++j) {
                 if (p[j] == 0.0f) continue;
@@ -1571,26 +1880,36 @@ static void rt_cfo_sdpa_bwd_q_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t
     }
 }
 
-/* Row statistics for the KV backward: stats[3r] = max, [3r+1] = 1/sum (NaN for a nonfinite
- * row), [3r+2] = dout . out (f64 for f32 rows, long double for f64 rows). */
+/* Row statistics for the KV backward: f32 stores (max, 1/sum, dout . out) in native float/double
+ * arrays (avoiding x87 long double loads and enabling 16-wide AVX-512 loads); f64 keeps long double. */
 static void rt_cfo_sdpa_stats_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1) {
     int64_t D = a->D, Sq = a->Sq, Sk = a->Sk;
-    for (int64_t r = r0; r < r1; ++r) {
-        int64_t bh = r / Sq, i = r % Sq, jn = rt_cfo_sdpa_jn(a, i);
-        long double *st = a->stats + 3 * r;
-        st[0] = 0.0L; st[1] = 0.0L; st[2] = 0.0L;
-        if (jn == 0) continue;
-        if (a->dt == DT_F32) {
-            float sp[RT_CFO_STACK_SK];
-            float *p = a->scratch ? (float *)rt_cfo_tbuf(a, tid, 0) : sp;
+    if (a->dt == DT_F32) {
+        float sp[RT_CFO_STACK_SK];
+        float *p = a->scratch ? (float *)rt_cfo_tbuf(a, tid, 0) : sp;
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t bh = r / Sq, i = r % Sq, jn = rt_cfo_sdpa_jn(a, i);
+            if (jn == 0) {
+                a->f32_m[r] = 0.0f;
+                a->f32_inv[r] = 0.0f;
+                a->f32_di[r] = 0.0;
+                continue;
+            }
             float m = 0.0f;
-            st[1] = (long double)rt_cfo_sdpa_probs_f32(a, (const float *)a->x + r * D,
-                                                       (const float *)a->y + bh * Sk * D, jn, p, &m);
-            st[0] = (long double)m;
-            st[2] = (long double)rt_cfo_ddot_f32((const float *)a->w + r * D, (const float *)a->b + r * D, D);
-        } else {
-            double sp[RT_CFO_STACK_SK];
-            double *p = a->scratch ? (double *)rt_cfo_tbuf(a, tid, 0) : sp;
+            double inv = rt_cfo_sdpa_minv_f32(a, (const float *)a->x + r * D,
+                                              (const float *)a->y + bh * Sk * D, jn, p, &m);
+            a->f32_m[r] = m;
+            a->f32_inv[r] = (float)inv;
+            a->f32_di[r] = rt_cfo_ddot_f32((const float *)a->w + r * D, (const float *)a->b + r * D, D);
+        }
+    } else {
+        double sp[RT_CFO_STACK_SK];
+        double *p = a->scratch ? (double *)rt_cfo_tbuf(a, tid, 0) : sp;
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t bh = r / Sq, i = r % Sq, jn = rt_cfo_sdpa_jn(a, i);
+            long double *st = a->stats + 3 * r;
+            st[0] = 0.0L; st[1] = 0.0L; st[2] = 0.0L;
+            if (jn == 0) continue;
             double m = 0.0;
             st[1] = (long double)rt_cfo_sdpa_probs_f64(a, (const double *)a->x + r * D,
                                                        (const double *)a->y + bh * Sk * D, jn, p, &m);
@@ -1606,37 +1925,123 @@ static void rt_cfo_sdpa_stats_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t
 /* dk / dv rows (bh, j) in [r0, r1): dv_j = sum_i P_ij dout_i; dk_j = sum_i ds_ij q_i, with the
  * same exact-zero ds rules as dq (P == 0, or a valid row with one visible key; a NaN row
  * still propagates) and the same wide dp / D_i / ds accumulation; dK and dV both sum in
- * the wide accumulator and round once. f32 rows use the f32-rounded scale like the forward. */
+ * the wide accumulator and round once. On AVX-512, f32 scores and exponentials run 16 query
+ * rows at a time (bit-identical to per-row fdot + expn) with register-resident f64 accumulators. */
 static void rt_cfo_sdpa_bwd_kv_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1) {
     int64_t D = a->D, Sq = a->Sq, Sk = a->Sk;
     bool want_v = a->want_v != 0;
-    for (int64_t r = r0; r < r1; ++r) {
-        int64_t bh = r / Sk, j = r % Sk;
-        int64_t i0 = rt_cfo_sdpa_imin(a, j);
-        if (a->dt == DT_F32) {
+    if (a->dt == DT_F32) {
+        float sc = (float)a->f0;
+        double scd = (double)sc;
+        double sacc[RT_CFO_STACK_D];
+        double *acc = a->scratch ? (double *)rt_cfo_tbuf(a, tid, a->acc_off) : sacc;
+#if defined(__AVX512F__)
+        const __m512 vsc = _mm512_set1_ps(sc), zf = _mm512_setzero_ps();
+        const __m512d zd = _mm512_setzero_pd();
+        int nw = D <= 128 ? (int)((D + 15) / 16) : 0;
+        __mmask16 mk[8];
+        for (int c = 0; c < 8; ++c) mk[c] = D > 16 * c ? rt_cfo_m16(D - 16 * c) : (__mmask16)0;
+        __mmask16 mk0 = mk[0], mk1 = mk[1], mk2 = mk[2], mk3 = mk[3];
+#endif
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t bh = r / Sk, j = r % Sk;
+            int64_t i0 = rt_cfo_sdpa_imin(a, j);
             const float *Q = (const float *)a->x + bh * Sq * D, *k = (const float *)a->y + r * D;
             const float *v = (const float *)a->z + r * D, *DO = (const float *)a->w + bh * Sq * D;
             float *o = (float *)a->out + r * D;
-            float sc = (float)a->f0;
-            double sacc[RT_CFO_STACK_D];
-            double *acc = a->scratch ? (double *)rt_cfo_tbuf(a, tid, a->acc_off) : sacc;
+            const float *mb = a->f32_m + bh * Sq;
+            const float *ib = a->f32_inv + bh * Sq;
+            const double *dib = a->f32_di + bh * Sq;
+            if (i0 >= Sq) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
+#if defined(__AVX512F__)
+            if (D <= 64) {
+                switch (nw) {
+                    case 1: RT_CFO_SDPA_BWD_KV64_BODY(1); break;
+                    case 2: RT_CFO_SDPA_BWD_KV64_BODY(2); break;
+                    case 3: RT_CFO_SDPA_BWD_KV64_BODY(3); break;
+                    default: RT_CFO_SDPA_BWD_KV64_BODY(4); break;
+                }
+                continue;
+            }
+            if (D <= 128) {
+                __m512d alo[8], ahi[8];
+                for (int c = 0; c < nw; ++c) { alo[c] = zd; ahi[c] = zd; }
+                for (int64_t i = i0; i < Sq; i += 16) {
+                    int64_t nq = Sq - i < 16 ? Sq - i : 16;
+                    __mmask16 qm = rt_cfo_m16(nq);
+                    __m512 sv = rt_cfo_sdpa_score16_f32(k, Q + i * D, D, nq, vsc);
+                    __m512 vm = _mm512_maskz_loadu_ps(qm, mb + i);
+                    __m512 vi = _mm512_maskz_loadu_ps(qm, ib + i);
+                    __m512 pv = _mm512_maskz_mul_ps(qm, rt_cfo_exp_neg_ps(_mm512_maskz_sub_ps(qm, sv, vm)), vi);
+                    __mmask16 nz = _mm512_mask_cmp_ps_mask(qm, pv, zf, _CMP_NEQ_UQ);
+                    if (!nz) continue;
+                    _Alignas(64) float p16[16];
+                    _mm512_store_ps(p16, pv);
+                    while (nz) {
+                        int t = __builtin_ctz((unsigned)nz);
+                        nz = (__mmask16)(nz & (nz - 1u));
+                        int64_t ii = i + t;
+                        if (want_v) {
+                            rt_cfo_daxpy_reg128_f32(alo, ahi, (double)p16[t], DO + ii * D, nw, mk);
+                        } else {
+                            if (!isnan(ib[ii]) && rt_cfo_sdpa_jn(a, ii) <= 1) continue;
+                            double ds = (double)p16[t] * (rt_cfo_ddot_f32(DO + ii * D, v, D) - dib[ii]) * scd;
+                            rt_cfo_daxpy_reg128_f32(alo, ahi, ds, Q + ii * D, nw, mk);
+                        }
+                    }
+                }
+                for (int c = 0; c < nw; ++c)
+                    _mm512_mask_storeu_ps(o + 16 * c, mk[c], rt_cfo_join_ps(alo[c], ahi[c]));
+                continue;
+            }
+            rt_cfo_fill_f64(acc, D, 0.0);
+            for (int64_t i = i0; i < Sq; i += 16) {
+                int64_t nq = Sq - i < 16 ? Sq - i : 16;
+                __mmask16 qm = rt_cfo_m16(nq);
+                __m512 sv = rt_cfo_sdpa_score16_f32(k, Q + i * D, D, nq, vsc);
+                __m512 vm = _mm512_maskz_loadu_ps(qm, mb + i);
+                __m512 vi = _mm512_maskz_loadu_ps(qm, ib + i);
+                __m512 pv = _mm512_maskz_mul_ps(qm, rt_cfo_exp_neg_ps(_mm512_maskz_sub_ps(qm, sv, vm)), vi);
+                __mmask16 nz = _mm512_mask_cmp_ps_mask(qm, pv, zf, _CMP_NEQ_UQ);
+                if (!nz) continue;
+                _Alignas(64) float p16[16];
+                _mm512_store_ps(p16, pv);
+                while (nz) {
+                    int t = __builtin_ctz((unsigned)nz);
+                    nz = (__mmask16)(nz & (nz - 1u));
+                    int64_t ii = i + t;
+                    if (want_v) {
+                        rt_cfo_daxpy_f32(acc, (double)p16[t], DO + ii * D, D);
+                    } else {
+                        if (!isnan(ib[ii]) && rt_cfo_sdpa_jn(a, ii) <= 1) continue;
+                        double ds = (double)p16[t] * (rt_cfo_ddot_f32(DO + ii * D, v, D) - dib[ii]) * scd;
+                        rt_cfo_daxpy_f32(acc, ds, Q + ii * D, D);
+                    }
+                }
+            }
+            for (int64_t d = 0; d < D; ++d) o[d] = (float)acc[d];
+#else
             rt_cfo_fill_f64(acc, D, 0.0);
             for (int64_t i = i0; i < Sq; ++i) {
-                const long double *st = a->stats + 3 * (bh * Sq + i);
                 const float *q = Q + i * D, *dout = DO + i * D;
                 float s = rt_cfo_fdot_f32(q, k, D) * sc;
-                float P = rt_cfo_expn_f32(s - (float)st[0]) * (float)st[1];
+                float P = rt_cfo_expn_f32(s - mb[i]) * ib[i];
                 if (P == 0.0f) continue;
                 if (want_v) {
                     rt_cfo_daxpy_f32(acc, (double)P, dout, D);
                 } else {
-                    if (!isnan(st[1]) && rt_cfo_sdpa_jn(a, i) <= 1) continue;
-                    double ds = (double)P * (rt_cfo_ddot_f32(dout, v, D) - (double)st[2]) * (double)sc;
+                    if (!isnan(ib[i]) && rt_cfo_sdpa_jn(a, i) <= 1) continue;
+                    double ds = (double)P * (rt_cfo_ddot_f32(dout, v, D) - dib[i]) * scd;
                     rt_cfo_daxpy_f32(acc, ds, q, D);
                 }
             }
             for (int64_t d = 0; d < D; ++d) o[d] = (float)acc[d];
-        } else {
+#endif
+        }
+    } else {
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t bh = r / Sk, j = r % Sk;
+            int64_t i0 = rt_cfo_sdpa_imin(a, j);
             const double *Q = (const double *)a->x + bh * Sq * D, *k = (const double *)a->y + r * D;
             const double *v = (const double *)a->z + r * D, *DO = (const double *)a->w + bh * Sq * D;
             double *o = (double *)a->out + r * D;
@@ -1665,6 +2070,14 @@ static void rt_cfo_sdpa_bwd_kv_k(const RtCfoArgs *a, int tid, int64_t r0, int64_
         }
     }
 }
+#if defined(__AVX512F__)
+#undef RT_CFO_PRELOAD64
+#undef RT_CFO_DDOT64
+#undef RT_CFO_DAXPY64
+#undef RT_CFO_STORE64
+#undef RT_CFO_SDPA_BWD_Q64_BODY
+#undef RT_CFO_SDPA_BWD_KV64_BODY
+#endif
 
 /* -------------------------------------------------------------------------
  * Cross-entropy
@@ -2089,6 +2502,9 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
     void *heap = NULL;
     long double stack_stats[3 * 512];
     long double *stats = NULL;
+    float stack_m[528], stack_inv[528];
+    double stack_di[512];
+    void *f32_stats_heap = NULL;
     if (Sk > RT_CFO_STACK_SK || D > RT_CFO_STACK_D) {
         /* Per thread: Sk probabilities padded to a multiple of 16 keys (8-byte slots; the
          * forward's four padded f32 rows take 16 bytes per key), then D accumulators of up to
@@ -2109,20 +2525,49 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
         a.scratch = heap;
     }
     if (kind == 2) {
-        int64_t cnt = 0;
-        size_t bytes = 0;
-        if (__builtin_mul_overflow(rq, 3, &cnt) || __builtin_mul_overflow(cnt, sizeof(long double), &bytes)) {
-            free(heap);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
+        if (dt == DT_F32) {
+            if (rq <= 512) {
+                a.f32_m = stack_m;
+                a.f32_inv = stack_inv;
+                a.f32_di = stack_di;
+            } else {
+                int64_t rq_pad = 0, mb_bytes = 0, di_bytes = 0, total_b = 0;
+                if (__builtin_add_overflow(rq, 15, &rq_pad) ||
+                    __builtin_mul_overflow((rq_pad & ~(int64_t)15), (int64_t)sizeof(float), &mb_bytes) ||
+                    __builtin_add_overflow(mb_bytes, 63, &mb_bytes) ||
+                    __builtin_mul_overflow(rq, (int64_t)sizeof(double), &di_bytes)) {
+                    free(heap);
+                    return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
+                }
+                mb_bytes &= ~(int64_t)63;
+                if (__builtin_mul_overflow(mb_bytes, 2, &total_b) ||
+                    __builtin_add_overflow(total_b, di_bytes, &total_b)) {
+                    free(heap);
+                    return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
+                }
+                f32_stats_heap = malloc((size_t)total_b);
+                if (!f32_stats_heap) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
+                a.f32_m = (float *)f32_stats_heap;
+                a.f32_inv = (float *)((char *)f32_stats_heap + mb_bytes);
+                a.f32_di = (double *)((char *)f32_stats_heap + 2 * mb_bytes);
+            }
+        } else {
+            int64_t cnt = 0;
+            size_t bytes = 0;
+            if (__builtin_mul_overflow(rq, 3, &cnt) || __builtin_mul_overflow(cnt, sizeof(long double), &bytes)) {
+                free(heap);
+                return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
+            }
+            if (rq <= 512) stats = stack_stats;
+            else stats = (long double *)malloc(bytes);
+            if (!stats) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
+            a.stats = stats;
         }
-        if (rq <= 512) stats = stack_stats;
-        else stats = (long double *)malloc(bytes);
-        if (!stats) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
-        a.stats = stats;
     }
     RtSlot *o = NULL;
     if (!rt_cfo_alloc(c, dt, out_n, true, &o)) {
         free(heap);
+        free(f32_stats_heap);
         if (stats && stats != stack_stats) free(stats);
         return false;
     }
@@ -2134,6 +2579,7 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
         rt_cfo_par_run(pool, rt_cfo_sdpa_bwd_kv_k, &a, rk, 1, kv_threads);
     }
     free(heap);
+    free(f32_stats_heap);
     if (stats && stats != stack_stats) free(stats);
     return true;
 }
@@ -2223,6 +2669,14 @@ static bool rt_cfo_linear(RtCfoCtx *c) {
     RtSlot *o = NULL;
     if (!rt_cfo_alloc(c, dt, mn, zero, &o)) return false;
     if (mn == 0) return true;
+#if defined(__AVX512F__)
+    if (dt == DT_F32 && K > 0 && rt_gemm2_f32_covers(M, N, K, false, true)) {
+        rt_gemm2_f32_batched(c->st, (const float *)x->host_ptr, (const float *)w->host_ptr,
+                             b ? (const float *)b->host_ptr : NULL, (float *)o->host_ptr,
+                             1, M, N, K, mk, nk, mn, false, true);
+        return true;
+    }
+#endif
     if (K > 0) rt_gemm_dispatch(c->st, dt, x->host_ptr, w->host_ptr, o->host_ptr, M, N, K, false, true);
     if (b) {
         RtCfoArgs a;
