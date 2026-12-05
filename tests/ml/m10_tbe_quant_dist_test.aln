@@ -1606,7 +1606,7 @@
             (rank (strx/parse-int-strict (cli-flag-or argv "--rank" "0")))
             (world (strx/parse-int-strict (cli-flag-or argv "--world" "2")))
             (port (strx/parse-int-strict (cli-flag-or argv "--port" "25000")))
-            (rt-bin (cli-flag-or argv "--rt" "build/alien_ml_rt"))
+            (rt-bin (cli-flag-or argv "--rt" ""))
             (out-path (cli-flag-or argv "--out" "/tmp/m10_worker.sexp")))
         (run-worker! scenario rank world port rt-bin out-path))
       (let* ((rt-override (cli-flag-or argv "--rt" ""))
