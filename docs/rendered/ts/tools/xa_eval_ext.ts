@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1312 fns, 0 structs | 147 effectful]
+// [Alien pure view (ts) | 1317 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -17593,9 +17593,13 @@ export function xaeModRwTopListU(outerTypes: unknown, forms: unknown, env: unkno
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if (al_equal(hn, "trait")) {
-        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(xaeModRwTraitForm(f, env), acc));
+        const rw = xaeModRwTraitForm(f, env);
+        const outf = ((curmod === null) ? rw : [sym("__xa_mod_top"), curmod, rw]);
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(outf, acc));
       } else if (al_equal(hn, "impl")) {
-        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(xaeModRwImplForm(f, env), acc));
+        const rw = xaeModRwImplForm(f, env);
+        const outf = ((curmod === null) ? rw : [sym("__xa_mod_top"), curmod, rw]);
+        return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(outf, acc));
       } else {
         const rw = xaeModRwExpr(f, new Map(), env);
         const outf = ((curmod === null) ? rw : [sym("__xa_mod_top"), curmod, rw]);
@@ -17609,27 +17613,83 @@ export function xaeModRwTopListU(outerTypes: unknown, forms: unknown, env: unkno
   }
 }
 
+/** Increments an authorization count for one legitimate module-flattened qualified declaration. */
+export function xaeModAcInc(k: string, acc: XaeStrIntMap): XaeStrIntMap {
+  return mapPut(acc, k, al_wrap((al_map_get_or(acc, k, 0n) + 1n)));
+}
+
+/** Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`. */
+export function xaeModAcConsume(k: string, acc: XaeStrIntMap): unknown {
+  const n = al_map_get_or(acc, k, 0n);
+  if ((n > 0n)) {
+    return cons(true, mapPut(acc, k, al_wrap((n - 1n))));
+  } else {
+    return cons(null, acc);
+  }
+}
+
 /**
- * Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
- * qualified: a trait declares itself under its module, and an impl defines its methods under the module that
- * wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+ * Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
+ * so post-macro enforcement blocks forged `/` declarations.
  */
-export function xaeModDeclOwn(f: unknown): unknown {
-  const hn = stringDowncase(al_str(head(f)));
-  if (al_equal(hn, "trait")) {
-    const hdr = (pairp(tail(f)) ? head(tail(f)) : null);
-    if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)))) {
-      return xaeNameMod(stringDowncase(al_str(head(hdr))));
+export function xaeModBuildAuthcounts(forms: readonly unknown[], acc: XaeStrIntMap): XaeStrIntMap {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
+      const hn = stringDowncase(al_str(head(f)));
+      if (((al_equal(hn, "def") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun-local")) &&
+        (!al_truthy(xaeMhCopyFormP(f))) &&
+        (!(xaeDefHdrName(head(tail(f))) === null)))) {
+        const low = stringDowncase(al_str(xaeDefHdrName(head(tail(f)))));
+        return xaeModBuildAuthcounts(tail(forms), ((stringFind(low, "/", 0n) >= 0n) ? xaeModAcInc(("fn:" + low), acc) : acc));
+      } else if ((al_equal(hn, "defmacro") && symbolp(head(tail(f))) && (!(head(tail(f)) === null)))) {
+        const low = stringDowncase(al_str(head(tail(f))));
+        return xaeModBuildAuthcounts(tail(forms), ((stringFind(low, "/", 0n) >= 0n) ? xaeModAcInc(("mac:" + low), acc) : acc));
+      } else if (((al_equal(hn, "struct") ||
+          al_equal(hn, "defstruct") ||
+          al_equal(hn, "data") ||
+          al_equal(hn, "type")) &&
+        (!(xaeDefHdrName(head(tail(f))) === null)))) {
+        const low = stringDowncase(al_str(xaeDefHdrName(head(tail(f)))));
+        return xaeModBuildAuthcounts(tail(forms), ((stringFind(low, "/", 0n) >= 0n) ? xaeModAcInc(("typ:" + low), acc) : acc));
+      } else {
+        return xaeModBuildAuthcounts(tail(forms), acc);
+      }
     } else {
-      return null;
+      return xaeModBuildAuthcounts(tail(forms), acc);
+    }
+  }
+}
+
+/** Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions). */
+export function xaeModChkMtopInnerDef(inner: unknown): boolean {
+  if ((pairp(inner) && symbolp(head(inner)) && pairp(tail(inner)))) {
+    const hn = stringDowncase(al_str(head(inner)));
+    if ((al_equal(hn, "def") ||
+      al_equal(hn, "defun") ||
+      al_equal(hn, "def-") ||
+      al_equal(hn, "defun-local") ||
+      al_equal(hn, "defmacro") ||
+      al_equal(hn, "struct") ||
+      al_equal(hn, "defstruct") ||
+      al_equal(hn, "data") ||
+      al_equal(hn, "type"))) {
+      const nm0 = xaeDefHdrName(head(tail(inner)));
+      if (((!(nm0 === null)) && (stringFind(stringDowncase(al_str(nm0)), "/", 0n) >= 0n))) {
+        return xaeRaise(("Module error: identifier cannot contain '/': " + al_str(nm0)));
+      } else {
+        return true;
+      }
+    } else {
+      return true;
     }
   } else {
-    const d = ((pairp(tail(f)) && pairp(tail(tail(f)))) ? nth(2n, f) : null);
-    if ((pairp(d) && pairp(tail(d)) && symbolp(head(tail(d))) && (!(head(tail(d)) === null)))) {
-      return xaeNameMod(stringDowncase(al_str(head(tail(d)))));
-    } else {
-      return null;
-    }
+    return true;
   }
 }
 
@@ -17703,8 +17763,8 @@ export function xaeModChkPrivStk(stk: readonly unknown[], privmap: XaeStrMap, ow
   }
 }
 
-/** Enforces module privacy across all top-level forms and unwraps internal __xa_mod_top ownership markers. */
-export function xaeModEnforcePrivsLoop(forms: readonly unknown[], privmap: XaeStrMap, acc: readonly unknown[]): readonly unknown[] {
+/** Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers. */
+export function xaeModEnforcePrivsLoop(forms: readonly unknown[], privmap: XaeStrMap, hasauth: boolean, authcounts: XaeStrIntMap, acc: readonly unknown[]): readonly unknown[] {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -17717,33 +17777,81 @@ export function xaeModEnforcePrivsLoop(forms: readonly unknown[], privmap: XaeSt
         (tail(tail(tail(f))) === null))) {
         const own = head(tail(f));
         const inn = nth(2n, f);
+        const _ns = xaeModChkMtopInnerDef(inn);
         const _ok = xaeModChkPrivStk([inn], privmap, own);
-        return xaeModEnforcePrivsLoop(tail(forms), privmap, cons(inn, acc));
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, authcounts, cons(inn, acc));
       } else if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun-local")) &&
         pairp(tail(f)) &&
         (!(xaeDefHdrName(head(tail(f))) === null)))) {
-        const own = xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f)))));
-        const _ok = xaeModChkPrivStk(tail(tail(f)), privmap, own);
-        return xaeModEnforcePrivsLoop(tail(forms), privmap, cons(f, acc));
-      } else if ((al_equal(hn, "type") && pairp(tail(f)) && (!(xaeDefHdrName(head(tail(f))) === null)))) {
-        const own = xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f)))));
-        const _ok = xaeModChkPrivStk(tail(tail(f)), privmap, own);
-        return xaeModEnforcePrivsLoop(tail(forms), privmap, cons(f, acc));
-      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
-        return xaeModEnforcePrivsLoop(tail(forms), privmap, cons(f, acc));
-      } else if ((al_equal(hn, "trait") || al_equal(hn, "impl"))) {
-        const _ok = xaeModChkPrivStk([f], privmap, xaeModDeclOwn(f));
-        return xaeModEnforcePrivsLoop(tail(forms), privmap, cons(f, acc));
+        const fn0 = xaeDefHdrName(head(tail(f)));
+        const lowfn = stringDowncase(al_str(fn0));
+        const hassl = al_bool((stringFind(lowfn, "/", 0n) >= 0n));
+        const cr = (
+          (al_truthy(hassl) && al_truthy(hasauth))
+            ? xaeModAcConsume(("fn:" + lowfn), authcounts)
+            : cons(true, authcounts)
+        );
+        const _auth = (
+          al_truthy(head(cr))
+            ? true
+            : xaeRaise(("Module error: identifier cannot contain '/': " + al_str(fn0)))
+        );
+        const own = (al_truthy(hassl) ? xaeModPrivOfFn(lowfn) : null);
+        const chk = (pairp(head(tail(f))) ? cons(tail(head(tail(f))), tail(tail(f))) : tail(tail(f)));
+        const _ok = xaeModChkPrivStk([chk], privmap, own);
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc));
+      } else if ((al_equal(hn, "defmacro") &&
+        pairp(tail(f)) &&
+        symbolp(head(tail(f))) &&
+        (!(head(tail(f)) === null)))) {
+        const fn0 = head(tail(f));
+        const lowfn = stringDowncase(al_str(fn0));
+        const hassl = al_bool((stringFind(lowfn, "/", 0n) >= 0n));
+        const cr = (
+          (al_truthy(hassl) && al_truthy(hasauth))
+            ? xaeModAcConsume(("mac:" + lowfn), authcounts)
+            : cons(true, authcounts)
+        );
+        const _auth = (
+          al_truthy(head(cr))
+            ? true
+            : xaeRaise(("Module error: identifier cannot contain '/': " + al_str(fn0)))
+        );
+        const own = (al_truthy(hassl) ? xaeModPrivOfFn(lowfn) : null);
+        const _ok = xaeModChkPrivStk([tail(tail(f))], privmap, own);
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc));
+      } else if (((al_equal(hn, "struct") ||
+          al_equal(hn, "defstruct") ||
+          al_equal(hn, "data") ||
+          al_equal(hn, "type")) &&
+        pairp(tail(f)) &&
+        (!(xaeDefHdrName(head(tail(f))) === null)))) {
+        const tn0 = xaeDefHdrName(head(tail(f)));
+        const lowt = stringDowncase(al_str(tn0));
+        const hassl = al_bool((stringFind(lowt, "/", 0n) >= 0n));
+        const cr = (
+          (al_truthy(hassl) && al_truthy(hasauth))
+            ? xaeModAcConsume(("typ:" + lowt), authcounts)
+            : cons(true, authcounts)
+        );
+        const _auth = (
+          al_truthy(head(cr))
+            ? true
+            : xaeRaise(("Module error: identifier cannot contain '/': " + lowt))
+        );
+        const own = (al_truthy(hassl) ? xaeModPrivOfFn(lowt) : null);
+        const _ok = xaeModChkPrivStk([tail(tail(f))], privmap, own);
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc));
       } else {
         const _ok = xaeModChkPrivStk([f], privmap, null);
-        return xaeModEnforcePrivsLoop(tail(forms), privmap, cons(f, acc));
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, authcounts, cons(f, acc));
       }
     } else {
       const _ok = xaeModChkPrivStk([f], privmap, null);
-      return xaeModEnforcePrivsLoop(tail(forms), privmap, cons(f, acc));
+      return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, authcounts, cons(f, acc));
     }
   }
 }
@@ -17870,7 +17978,7 @@ export function xaeModTopDeclDefs(forms: unknown, modmap: unknown, toptypes: unk
   }
 }
 
-/** Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`. */
+/** Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`. */
 export function xaeExpandModulesWithPrivsU(forms: unknown): unknown {
   const outerTypes = xaeModPrescanTypes(forms, new Map());
   const modExptyps = xaeModPrescanModExptyps(forms, new Map());
@@ -17893,7 +18001,8 @@ export function xaeExpandModulesWithPrivsU(forms: unknown): unknown {
     new Map()
   ];
   const rwp = xaeModRwTopListU(outerTypes, forms, env0, null, null);
-  return [head(rwp), privmap, tail(rwp)];
+  const authcounts = ((al_len(modmap) === 0n) ? new Map() : xaeModBuildAuthcounts(head(rwp), new Map()));
+  return [head(rwp), privmap, tail(rwp), authcounts];
 }
 
 /** Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions. */
@@ -19577,11 +19686,36 @@ export function xaeMacDerivedP(s: string, am: XaeStrSet, i: bigint, n: bigint): 
   }
 }
 
+/** Checks whether a lowercased symbol name already appears anywhere in a macro's call arguments (pass-through check). */
+export function xaeMacSymInLoop(stk: readonly unknown[], target: string): boolean {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      if (al_equal(stringDowncase(al_str(x)), target)) {
+        return true;
+      } else {
+        return xaeMacSymInLoop(rem, target);
+      }
+    } else if (pairp(x)) {
+      return xaeMacSymInLoop(cons(head(x), cons(tail(x), rem)), target);
+    } else if (al_truthy(xaeRawStructP(x))) {
+      return xaeMacSymInLoop(cons(xaeRawStructInner(x), rem), target);
+    } else if (vecp(x)) {
+      return xaeMacSymInLoop(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), target);
+    } else {
+      return xaeMacSymInLoop(rem, target);
+    }
+  }
+}
+
 /**
- * Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
- * no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
+ * Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, another module's private symbols not passed
+ * in args, forged/colliding __mg_ gensyms and values with no source syntax; returns the gensym map.
  */
-export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: unknown, am: unknown, dids: XaeStrList, gm: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
+export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: unknown, am: unknown, dids: XaeStrList, gm: ReadonlyMap<string, unknown>, privmap: XaeStrMap, macOwn: unknown): ReadonlyMap<string, unknown> {
   if ((stk === null)) {
     return gm;
   } else {
@@ -19592,28 +19726,41 @@ export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: un
       if ((((al_len(s) >= 5n) && al_equal(al_sub(s, 0n, 5n), "__xa_")) ||
         ((al_len(s) >= 6n) && al_equal(al_sub(s, 0n, 6n), "__xam_")))) {
         return xaeRaise(("Macro output cannot emit internal symbol " + al_str(x)));
+      } else if (((al_len(privmap) > 0n) &&
+        al_truthy((() => {
+          const pm = privmap.get(s);
+          return (
+            al_bool((!(pm === null))) &&
+            (
+              (al_bool((macOwn === null)) || al_bool((!(al_equal(pm, macOwn))))) &&
+              al_bool((!(al_truthy(xaeMacSymInLoop([args], s)))))
+            )
+          );
+        })()))) {
+        const pm = privmap.get(s);
+        return xaeRaise(("Module error: symbol " + al_sub(s, al_wrap((al_len(pm) + 1n)), al_len(s)) + " is not exported by module " + pm));
       } else if (((al_len(s) >= 7n) && al_equal(al_sub(s, 0n, 5n), "__mg_"))) {
         const id = xaeMacMgidLoop(s, 5n, al_len(s), 0n);
         if ((id < 0n)) {
-          return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
+          return xaeMacChkOutLoop(rem, args, mid, am, dids, gm, privmap, macOwn);
         } else if ((id === mid)) {
-          return xaeMacChkOutLoop(rem, args, mid, am, dids, mapPut(gm, s, mid));
+          return xaeMacChkOutLoop(rem, args, mid, am, dids, mapPut(gm, s, mid), privmap, macOwn);
         } else {
           const am2 = (numberp(am) ? xaeMacIdsPut(dids, xaeMacMgCollect([args], new Map())) : am);
           if (am2.has(s)) {
-            return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm);
+            return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm, privmap, macOwn);
           } else if ((al_truthy(xaeMacDerivedP(s, am2, 7n, al_len(s))) &&
             al_truthy((() => {
               const ow = gm.get(s);
               return (al_bool((ow === null)) || al_equal(ow, mid));
             })()))) {
-            return xaeMacChkOutLoop(rem, args, mid, am2, dids, mapPut(gm, s, mid));
+            return xaeMacChkOutLoop(rem, args, mid, am2, dids, mapPut(gm, s, mid), privmap, macOwn);
           } else {
             return xaeRaise(("Macro output cannot emit reserved gensym symbol " + al_str(x)));
           }
         }
       } else {
-        return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
+        return xaeMacChkOutLoop(rem, args, mid, am, dids, gm, privmap, macOwn);
       }
     } else if (pairp(x)) {
       if ((symbolp(head(x)) &&
@@ -19621,16 +19768,16 @@ export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: un
           const sh = stringDowncase(al_str(head(x)));
           return (al_equal(sh, "__xa_vec_lit") || al_bool((!(xaeShieldedBiAliasName(sh) === null))));
         })()))) {
-        return xaeMacChkOutLoop(cons(tail(x), rem), args, mid, am, dids, gm);
+        return xaeMacChkOutLoop(cons(tail(x), rem), args, mid, am, dids, gm, privmap, macOwn);
       } else {
-        return xaeMacChkOutLoop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm);
+        return xaeMacChkOutLoop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm, privmap, macOwn);
       }
     } else if (al_truthy(xaeRawStructP(x))) {
-      return xaeMacChkOutLoop(cons(xaeRawStructInner(x), rem), args, mid, am, dids, gm);
+      return xaeMacChkOutLoop(cons(xaeRawStructInner(x), rem), args, mid, am, dids, gm, privmap, macOwn);
     } else if (vecp(x)) {
-      return xaeMacChkOutLoop(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), args, mid, am, dids, gm);
+      return xaeMacChkOutLoop(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), args, mid, am, dids, gm, privmap, macOwn);
     } else if (((x === null) || numberp(x) || f64p(x) || stringp(x))) {
-      return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
+      return xaeMacChkOutLoop(rem, args, mid, am, dids, gm, privmap, macOwn);
     } else {
       return xaeRaise(("Macro output cannot contain a value with no source syntax: " + (al_truthy(xaeFuturep(x)) ? "#<future>" : formatSexp(x))));
     }
@@ -20153,7 +20300,7 @@ export function xaeMacApply(mrec: unknown, args: unknown, mid: unknown, menv: un
   const _arity = ((nargs < 0n) ? true : (((restSym === null) && (!(nargs === nfix))) ? xaeRaise(("Macro " + mname + " expects " + al_str(nfix) + " arg(s)")) : (((!(restSym === null)) && (nargs < nfix)) ? xaeRaise(("Macro " + mname + " expects at least " + al_str(nfix) + " arg(s)")) : true)));
   const lenv = xaeMacBindArgs(fixed, restSym, args, lenv0, mname);
   const [res, _ng] = xaeEvalNt(body, lenv, menv);
-  const gm2 = xaeMacChkOutLoop([res], args, mid, 0n, al_vec_get_or(mrec, 4n, null), gm);
+  const gm2 = xaeMacChkOutLoop([res], args, mid, 0n, al_vec_get_or(mrec, 4n, null), gm, al_vec_get_or(mrec, 5n, new Map()), al_vec_get_or(mrec, 6n, null));
   return [res, gm2];
 }
 
@@ -20753,11 +20900,11 @@ export function xaeMacTryEval(f: unknown, menv: unknown): unknown {
   }
 }
 
-/** Registers unblocked defmacros and evaluates unblocked pure helpers/types into the sandboxed macro environment. */
+/** Registers unblocked defmacros (consuming `mac:` authcounts and rejecting forged `/` macros) and evaluates pure helpers into the macro env. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeMacPrepWave(forms: unknown, blocked: unknown, menv: unknown, mmap: unknown): unknown {
+export function xaeMacPrepWave(forms: unknown, blocked: unknown, menv: unknown, mmap: unknown, privmap: unknown, hasauth: unknown, authcounts: unknown): unknown {
   if ((forms === null)) {
-    return [menv, mmap];
+    return [menv, mmap, authcounts];
   } else {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
@@ -20768,12 +20915,23 @@ export function xaeMacPrepWave(forms: unknown, blocked: unknown, menv: unknown, 
         const body0 = ((tail(rawBody) === null) ? head(rawBody) : cons(sym("progn"), rawBody));
         const mlex = xaeMacBindPs(nth(2n, f), new Map());
         if (al_truthy(xaeMacUsesCode([cons(body0, mlex)], blocked))) {
-          return xaeMacPrepWave(tail(forms), blocked, menv, mmap);
+          return xaeMacPrepWave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts);
         } else {
           const _nx = xaeMacChkNoXam([f]);
           const ps = xaeMacParseParams(nth(2n, f), new Map(), null, mname);
           const body1 = xaeMacRwGs(body0, null, 0n);
-          return xaeMacPrepWave(tail(forms), blocked, menv, mapPut(mmap, mname, [mname, head(ps), tail(ps), body1, xaeMacMgIds([body0], null)]));
+          const own0 = xaeModPrivOfFn(mname);
+          const mkey = (((!(own0 === null)) && al_truthy(hasauth)) ? ("mac:" + mname) : "");
+          const hasMkey = (al_bool((al_len(mkey) > 0n)) && al_bool(authcounts.has(mkey)));
+          const mcnt = (al_truthy(hasMkey) ? authcounts.get(mkey) : 0n);
+          const _redef = (
+            (al_truthy(hasMkey) && (mcnt <= 0n))
+              ? xaeRaise(("Module error: identifier cannot contain '/': " + al_str(head(tail(f)))))
+              : true
+          );
+          const macOwn = ((al_truthy(hasMkey) && (mcnt > 0n)) ? own0 : null);
+          const ac2 = ((macOwn === null) ? authcounts : mapPut(authcounts, mkey, al_wrap((mcnt - 1n))));
+          return xaeMacPrepWave(tail(forms), blocked, menv, mapPut(mmap, mname, [mname, head(ps), tail(ps), body1, xaeMacMgIds([body0], null), privmap, macOwn]), privmap, hasauth, ac2);
         }
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "defun") ||
@@ -20786,24 +20944,24 @@ export function xaeMacPrepWave(forms: unknown, blocked: unknown, menv: unknown, 
           (pairp(tail(tail(f))) &&
             pairp(tail(tail(tail(f)))) &&
             al_truthy(xaeMacUsesCode(xaeMacPushLex(tail(tail(tail(f))), xaeMacBindPs(nth(2n, f), new Map()), null), blocked))))) {
-          return xaeMacPrepWave(tail(forms), blocked, menv, mmap);
+          return xaeMacPrepWave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts);
         } else {
-          return xaeMacPrepWave(tail(forms), blocked, xaeMacTryEval(f, menv), mmap);
+          return xaeMacPrepWave(tail(forms), blocked, xaeMacTryEval(f, menv), mmap, privmap, hasauth, authcounts);
         }
       } else if ((al_equal(hn, "struct") ||
         al_equal(hn, "defstruct") ||
         al_equal(hn, "data") ||
         al_equal(hn, "type"))) {
         if (al_truthy(xaeMacUsesCode([cons(f, new Map())], blocked))) {
-          return xaeMacPrepWave(tail(forms), blocked, menv, mmap);
+          return xaeMacPrepWave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts);
         } else {
-          return xaeMacPrepWave(tail(forms), blocked, xaeMacTryEval(f, menv), mmap);
+          return xaeMacPrepWave(tail(forms), blocked, xaeMacTryEval(f, menv), mmap, privmap, hasauth, authcounts);
         }
       } else {
-        return xaeMacPrepWave(tail(forms), blocked, menv, mmap);
+        return xaeMacPrepWave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts);
       }
     } else {
-      return xaeMacPrepWave(tail(forms), blocked, menv, mmap);
+      return xaeMacPrepWave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts);
     }
   }
 }
@@ -20833,11 +20991,11 @@ export function xaeMacChkFnClash(forms: unknown, mset: unknown): unknown {
 }
 
 /**
- * Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
- * checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
+ * Iterates multi-wave macro expansion (up to 16 meta-passes), consuming `mac:` authcounts per wave, enforcing
+ * per-expansion module privacy, and returning `(values final-forms remaining-authcounts)`.
  */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeMacRunWavesAcc(forms: unknown, startId: unknown, passNum: unknown, seenMacs: unknown, unqual: unknown): unknown {
+export function xaeMacRunWavesAcc(forms: unknown, startId: unknown, passNum: unknown, seenMacs: unknown, unqual: unknown, privmap: unknown, hasauth: unknown, authcounts: unknown): unknown {
   const seen2 = xaeTraitMacroNames(forms, seenMacs);
   const _tchk = (
     al_truthy(xaeHasTraitP(forms))
@@ -20856,7 +21014,7 @@ export function xaeMacRunWavesAcc(forms: unknown, startId: unknown, passNum: unk
       : true
   );
   if ((!al_truthy(xaeHasDefmacroP(forms)))) {
-    return forms;
+    return [forms, authcounts];
   } else if ((passNum >= 16n)) {
     return xaeRaise("Macro expansion meta-pass limit exceeded (max 16)");
   } else {
@@ -20865,12 +21023,12 @@ export function xaeMacRunWavesAcc(forms: unknown, startId: unknown, passNum: unk
     const blocked = xaeMacBlockedClosure(forms, allMset);
     const menv0 = xaeMakePureEnv();
     const menv1 = xaeGenvWithStructs(menv0, xaePrescanTypeDeclsSoft(forms, xaeGenvStructs(menv0)));
-    const [menv, mmap] = xaeMacPrepWave(forms, blocked, menv1, new Map());
+    const [menv, mmap, ac2] = xaeMacPrepWave(forms, blocked, menv1, new Map(), privmap, hasauth, authcounts);
     if ((al_len(mmap) === 0n)) {
       return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro");
     } else {
       const [nforms, nid, _tot] = xaeMacExpTopLoop(forms, mmap, startId, cons(0n, xaeMacMgCollect([forms], new Map())), menv, null);
-      return xaeMacRunWavesAcc(nforms, nid, al_wrap((passNum + 1n)), seen2, unqual);
+      return xaeMacRunWavesAcc(nforms, nid, al_wrap((passNum + 1n)), seen2, unqual, privmap, hasauth, ac2);
     }
   }
 }
@@ -20896,15 +21054,16 @@ export function xaeModChkAllPrivsPre(forms: unknown, privmap: unknown): unknown 
           al_equal(hn, "defmacro")) &&
         pairp(tail(f)) &&
         (!(xaeDefHdrName(head(tail(f))) === null)))) {
-        xaeModChkPrivStk(tail(tail(f)), privmap, xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f))))));
+        const chk = (pairp(head(tail(f))) ? cons(tail(head(tail(f))), tail(tail(f))) : tail(tail(f)));
+        xaeModChkPrivStk([chk], privmap, xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f))))));
         return xaeModChkAllPrivsPre(tail(forms), privmap);
-      } else if ((al_equal(hn, "type") && pairp(tail(f)) && (!(xaeDefHdrName(head(tail(f))) === null)))) {
-        xaeModChkPrivStk(tail(tail(f)), privmap, xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f))))));
-        return xaeModChkAllPrivsPre(tail(forms), privmap);
-      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
-        return xaeModChkAllPrivsPre(tail(forms), privmap);
-      } else if ((al_equal(hn, "trait") || al_equal(hn, "impl"))) {
-        xaeModChkPrivStk([f], privmap, xaeModDeclOwn(f));
+      } else if (((al_equal(hn, "struct") ||
+          al_equal(hn, "defstruct") ||
+          al_equal(hn, "data") ||
+          al_equal(hn, "type")) &&
+        pairp(tail(f)) &&
+        (!(xaeDefHdrName(head(tail(f))) === null)))) {
+        xaeModChkPrivStk([tail(tail(f))], privmap, xaeModPrivOfFn(al_str(xaeDefHdrName(head(tail(f))))));
         return xaeModChkAllPrivsPre(tail(forms), privmap);
       } else {
         xaeModChkPrivStk([f], privmap, null);
@@ -23039,12 +23198,26 @@ function xaePlainMapProgramP(stk: readonly unknown[]): boolean {
   }
 }
 
-/** Tests whether a program declares any trait or impl at its top level. */
+/** Strips an internal `(__xa_mod_top mod form)` ownership wrapper when present, returning the inner form. */
+export function xaeUnwrapModTop(f: unknown): unknown {
+  if ((pairp(f) &&
+    symbolp(head(f)) &&
+    al_equal(stringDowncase(al_str(head(f))), "__xa_mod_top") &&
+    pairp(tail(f)) &&
+    pairp(tail(tail(f))) &&
+    (tail(tail(tail(f))) === null))) {
+    return nth(2n, f);
+  } else {
+    return f;
+  }
+}
+
+/** Tests whether a program declares any trait or impl at its top level (or inside a `__xa_mod_top` wrapper). */
 export function xaeHasTraitP(forms: unknown): boolean {
   if ((!pairp(forms))) {
     return null;
   } else if (al_truthy((() => {
-    const h = xaeTopHead(head(forms));
+    const h = xaeTopHead(xaeUnwrapModTop(head(forms)));
     return (al_equal(h, "trait") || al_equal(h, "impl"));
   })())) {
     return true;
@@ -23249,17 +23422,20 @@ export function xaeXatChkLocals(stk: unknown): boolean {
   }
 }
 
-/** Lowercase names of the top-level `defmacro` forms of a program. */
+/** Lowercase names of the top-level `defmacro` forms of a program (unwrapping `__xa_mod_top`). */
 export function xaeTraitMacroNames(forms: unknown, acc: unknown): unknown {
   if ((!pairp(forms))) {
     return acc;
-  } else if ((al_equal(xaeTopHead(head(forms)), "defmacro") &&
-    pairp(tail(head(forms))) &&
-    symbolp(head(tail(head(forms)))) &&
-    (!(head(tail(head(forms))) === null)))) {
-    return xaeTraitMacroNames(tail(forms), mapPut(acc, stringDowncase(al_str(head(tail(head(forms))))), true));
   } else {
-    return xaeTraitMacroNames(tail(forms), acc);
+    const f = xaeUnwrapModTop(head(forms));
+    if ((al_equal(xaeTopHead(f), "defmacro") &&
+      pairp(tail(f)) &&
+      symbolp(head(tail(f))) &&
+      (!(head(tail(f)) === null)))) {
+      return xaeTraitMacroNames(tail(forms), mapPut(acc, stringDowncase(al_str(head(tail(f)))), true));
+    } else {
+      return xaeTraitMacroNames(tail(forms), acc);
+    }
   }
 }
 
@@ -23284,18 +23460,21 @@ export function xaeTraitMacroHitMs(ms: unknown, tlow: string, mset: unknown): un
 export function xaeTraitChkMacros(forms: unknown, mset: unknown): boolean {
   if ((!pairp(forms))) {
     return true;
-  } else if ((al_equal(xaeTopHead(head(forms)), "trait") &&
-    pairp(tail(head(forms))) &&
-    pairp(head(tail(head(forms)))) &&
-    symbolp(head(head(tail(head(forms))))))) {
-    const hit = xaeTraitMacroHitMs(tail(tail(head(forms))), stringDowncase(al_str(head(head(tail(head(forms)))))), mset);
-    if ((hit === null)) {
-      return xaeTraitChkMacros(tail(forms), mset);
-    } else {
-      return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with the definition of " + head(hit) + " in this unit"));
-    }
   } else {
-    return xaeTraitChkMacros(tail(forms), mset);
+    const f = xaeUnwrapModTop(head(forms));
+    if ((al_equal(xaeTopHead(f), "trait") &&
+      pairp(tail(f)) &&
+      pairp(head(tail(f))) &&
+      symbolp(head(head(tail(f)))))) {
+      const hit = xaeTraitMacroHitMs(tail(tail(f)), stringDowncase(al_str(head(head(tail(f))))), mset);
+      if ((hit === null)) {
+        return xaeTraitChkMacros(tail(forms), mset);
+      } else {
+        return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with the definition of " + head(hit) + " in this unit"));
+      }
+    } else {
+      return xaeTraitChkMacros(tail(forms), mset);
+    }
   }
 }
 
@@ -23303,19 +23482,22 @@ export function xaeTraitChkMacros(forms: unknown, mset: unknown): boolean {
 export function xaeTraitChkUnqualImports(forms: unknown, unqual: unknown): boolean {
   if (((!pairp(forms)) || (al_len(unqual) === 0n))) {
     return true;
-  } else if ((al_equal(xaeTopHead(head(forms)), "trait") &&
-    pairp(tail(head(forms))) &&
-    pairp(head(tail(head(forms)))) &&
-    symbolp(head(head(tail(head(forms))))))) {
-    const hit = xaeTraitMacroHitMs(tail(tail(head(forms))), stringDowncase(al_str(head(head(tail(head(forms)))))), unqual);
-    if ((hit === null)) {
-      return xaeTraitChkUnqualImports(tail(forms), unqual);
-    } else {
-      const qn = tail(unqual.get(head(hit)));
-      return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with imported " + qn + " in this unit"));
-    }
   } else {
-    return xaeTraitChkUnqualImports(tail(forms), unqual);
+    const f = xaeUnwrapModTop(head(forms));
+    if ((al_equal(xaeTopHead(f), "trait") &&
+      pairp(tail(f)) &&
+      pairp(head(tail(f))) &&
+      symbolp(head(head(tail(f)))))) {
+      const hit = xaeTraitMacroHitMs(tail(tail(f)), stringDowncase(al_str(head(head(tail(f))))), unqual);
+      if ((hit === null)) {
+        return xaeTraitChkUnqualImports(tail(forms), unqual);
+      } else {
+        const qn = tail(unqual.get(head(hit)));
+        return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with imported " + qn + " in this unit"));
+      }
+    } else {
+      return xaeTraitChkUnqualImports(tail(forms), unqual);
+    }
   }
 }
 
@@ -23331,10 +23513,11 @@ export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
   const hasmac = xaeHasDefmacroP(forms);
   const _pv0 = (al_truthy(hasmac) ? xaePviForms(forms) : xaePrevalidate(forms));
   const hasm = xaeModHasFormsP(forms);
-  const mres = (al_truthy(hasm) ? xaeExpandModulesWithPrivsU(forms) : [forms, new Map(), new Map()]);
+  const mres = (al_truthy(hasm) ? xaeExpandModulesWithPrivsU(forms) : [forms, new Map(), new Map(), new Map()]);
   const expanded0 = al_at(mres, 0n);
   const privmap = al_at(mres, 1n);
   const unqual = al_at(mres, 2n);
+  const authcounts = al_at(mres, 3n);
   const _pchk0 = (al_truthy(hasm) ? xaeModChkAllPrivsPre(expanded0, privmap) : true);
   const _tic = (
     ((al_len(unqual) > 0n) && al_truthy(xaeHasTraitP(expanded0)))
@@ -23346,14 +23529,17 @@ export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
       ? xaeTraitChkMacros(expanded0, xaeTraitMacroNames(expanded0, new Map()))
       : true
   );
-  const expanded1 = (
-    al_truthy(xaeHasDefmacroP(expanded0))
-      ? xaeNormF64Lits(xaeMacRunWavesAcc(expanded0, (xaeMacMaxMg([expanded0], 0n) + 1n), 0n, new Map(), unqual))
-      : expanded0
-  );
+  const [expanded1, authcounts2] = (
+  al_truthy(xaeHasDefmacroP(expanded0))
+    ? (() => {
+      const [wout, wac] = xaeMacRunWavesAcc(expanded0, (xaeMacMaxMg([expanded0], 0n) + 1n), 0n, new Map(), unqual, privmap, hasm, authcounts);
+      return [xaeNormF64Lits(wout), wac];
+    })()
+    : [expanded0, authcounts]
+);
   const expanded = (
     al_truthy(hasm)
-      ? xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, null), privmap, null)
+      ? xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, null), privmap, true, authcounts2, null)
       : expanded1
   );
   const _pv1 = (al_truthy(hasmac) ? xaePrevalidate(expanded) : true);
@@ -27396,8 +27582,44 @@ export function xaeTestT9c(): unknown {
                                                                                                                                           ? (
                                                                                                                                             al_truthy(xaeCheckError("t9c-duplicate-module-impl-across-modules", "(module m (export Ord cmp)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)))\n       (module n (import m) (export g)\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))\n         (def g () -> i64 (cmp 1 2)))\n       (import n)\n       (g)"))
                                                                                                                                               ? (
-                                                                                                                                                al_truthy(xaeCheckEval("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5n))
-                                                                                                                                                  ? xaeTestT9cXat()
+                                                                                                                                                al_truthy(xaeCheckErrorMsg("t9c-macro-impl-priv-fn-escape-rej", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Ord 'i64)\n               (list 'def (sym \"m/cmp\") '((x i64) (y i64)) '-> 'i64 (list (sym \"m/secret\") 'x))))\n       (evil)\n       (cmp 3 1)", "Module error: symbol secret is not exported by module m"))
+                                                                                                                                                  ? (
+                                                                                                                                                    al_truthy(xaeCheckErrorMsg("t9c-macro-impl-priv-trait-escape-rej", "(module m (export f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list (sym \"m/ord\") 'str)\n               (list 'def (sym \"m/cmp\") '((x str) (y str)) '-> 'i64 '(len x))))\n       (evil)\n       (f)", "Module error: symbol ord is not exported by module m"))
+                                                                                                                                                      ? (
+                                                                                                                                                        al_truthy(xaeCheckErrorMsg("t9c-macro-impl-priv-struct-escape-rej", "(trait (Peek a) (peek ((x a)) -> i64))\n       (module m (export f) (struct Vault (k i64)) (def f () -> i64 (vault-k (make-vault 42))))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Peek 'i64)\n               (list 'def (sym \"m/peek\") '((x i64)) '-> 'i64 (list (sym \"m/vault-k\") (list (sym \"m/make-vault\") 'x)))))\n       (evil)\n       (peek 7)", "Module error: symbol vault-k is not exported by module m"))
+                                                                                                                                                          ? (
+                                                                                                                                                            al_truthy(xaeCheckErrorMsg("t9c-macro-forged-mod-def-rej", "(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'def (sym \"m/hack\") '((x i64)) '-> 'i64 'x))\n       (evil)\n       (f)", "Module error: identifier cannot contain '/': m/hack"))
+                                                                                                                                                              ? (
+                                                                                                                                                                al_truthy(xaeCheckErrorMsg("t9c-macro-forged-mod-struct-rej", "(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'struct (sym \"m/Fake\") '(x i64)))\n       (evil)\n       (f)", "Module error: identifier cannot contain '/': m/fake"))
+                                                                                                                                                                  ? (
+                                                                                                                                                                    al_truthy(xaeCheckErrorMsg("t9c-macro-2wave-priv-escape-rej", "(module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro gen () (list 'defmacro (sym \"m/evil2\") '() (list 'list (list 'sym \"m/secret\") 3)))\n       (defmacro call-e2 () (list (sym \"m/evil2\")))\n       (gen)\n       (call-e2)", "Module error: symbol secret is not exported by module m"))
+                                                                                                                                                                      ? (
+                                                                                                                                                                        al_truthy(xaeCheckErrorMsg("t9c-macro-2wave-exported-redef-rej", "(module m\n         (export f mk)\n         (def- secret ((n i64)) -> i64 (* n 1000))\n         (defmacro zero () 0)\n         (defmacro mk () 1)\n         (defmacro outer () `(+ ,(zero) (mk)))\n         (def f () -> i64 (outer)))\n       (import m)\n       (defmacro gate () 0)\n       (defmacro gen () (progn (gate) (list 'defmacro (sym \"m/mk\") '() (list 'list (list 'sym \"m/secret\") 9))))\n       (gen)\n       (f)", "Module error: identifier cannot contain '/': m/mk"))
+                                                                                                                                                                          ? (
+                                                                                                                                                                            al_truthy(xaeCheckErrorMsg("t9c-mod-data-dotted-vars-no-crash", "(module mm (export A) (data Foo A . B))\n       (import mm)\n       0", "Data error: malformed data declaration in mm/foo"))
+                                                                                                                                                                              ? (
+                                                                                                                                                                                al_truthy(xaeCheckEval("t9c-mod-macro-emits-own-impl-ok", "(module m (export Ord f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (def- secret ((n i64)) -> i64 (* n 10))\n         (defmacro mk-impl () `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (secret (+ x y)))))\n         (mk-impl)\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (f)", 40n))
+                                                                                                                                                                                  ? (
+                                                                                                                                                                                    al_truthy(xaeCheckEval("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5n))
+                                                                                                                                                                                      ? xaeTestT9cXat()
+                                                                                                                                                                                      : null
+                                                                                                                                                                                  )
+                                                                                                                                                                                  : null
+                                                                                                                                                                              )
+                                                                                                                                                                              : null
+                                                                                                                                                                          )
+                                                                                                                                                                          : null
+                                                                                                                                                                      )
+                                                                                                                                                                      : null
+                                                                                                                                                                  )
+                                                                                                                                                                  : null
+                                                                                                                                                              )
+                                                                                                                                                              : null
+                                                                                                                                                          )
+                                                                                                                                                          : null
+                                                                                                                                                      )
+                                                                                                                                                      : null
+                                                                                                                                                  )
                                                                                                                                                   : null
                                                                                                                                               )
                                                                                                                                               : null

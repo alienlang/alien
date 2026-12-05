@@ -11242,9 +11242,13 @@
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             ((equal hn "trait")
-             (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (xae-mod-rw-trait-form f env) acc)))
+             (let* ((rw (xae-mod-rw-trait-form f env))
+                    (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons outf acc))))
             ((equal hn "impl")
-             (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (xae-mod-rw-impl-form f env) acc)))
+             (let* ((rw (xae-mod-rw-impl-form f env))
+                    (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons outf acc))))
             (t
              (let* ((rw (xae-mod-rw-expr f (map) env))
                     (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
@@ -11253,20 +11257,57 @@
                (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
           (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons outf acc)))))))
 
-;; Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-;; qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-;; wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-(def xae-mod-decl-own (f)
-  (let ((hn (string-downcase (str (car f)))))
-    (if (equal hn "trait")
-      (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
-        (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
-          (xae-name-mod (string-downcase (str (car hdr))))
-          nil))
-      (let ((d (if (and (pairp (cdr f)) (pairp (cddr f))) (nth 2 f) nil)))
-        (if (and (pairp d) (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d))))
-          (xae-name-mod (string-downcase (str (cadr d))))
-          nil)))))
+;; Increments an authorization count for one legitimate module-flattened qualified declaration.
+(def xae-mod-ac-inc ((k str) (acc xae-str-int-map)) -> xae-str-int-map
+  (put acc k (fx+ (get-or acc k 0) 1)))
+
+;; Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`.
+(def xae-mod-ac-consume ((k str) (acc xae-str-int-map))
+  (let ((n (get-or acc k 0)))
+    (if (fx> n 0)
+      (cons t (put acc k (fx- n 1)))
+      (cons nil acc))))
+
+;; Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
+;; so post-macro enforcement blocks forged `/` declarations.
+(def xae-mod-build-authcounts ((forms (list any)) (acc xae-str-int-map)) -> xae-str-int-map
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                  (not (xae-mh-copy-form-p f))
+                  (not (null (xae-def-hdr-name (cadr f)))))
+             (let ((low (string-downcase (str (xae-def-hdr-name (cadr f))))))
+               (xae-mod-build-authcounts (cdr forms)
+                 (if (fx>= (string-find low "/" 0) 0) (xae-mod-ac-inc (cat "fn:" low) acc) acc))))
+            ((and (equal hn "defmacro") (symbolp (cadr f)) (not (null (cadr f))))
+             (let ((low (string-downcase (str (cadr f)))))
+               (xae-mod-build-authcounts (cdr forms)
+                 (if (fx>= (string-find low "/" 0) 0) (xae-mod-ac-inc (cat "mac:" low) acc) acc))))
+            ((and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+                  (not (null (xae-def-hdr-name (cadr f)))))
+             (let ((low (string-downcase (str (xae-def-hdr-name (cadr f))))))
+               (xae-mod-build-authcounts (cdr forms)
+                 (if (fx>= (string-find low "/" 0) 0) (xae-mod-ac-inc (cat "typ:" low) acc) acc))))
+            (t (xae-mod-build-authcounts (cdr forms) acc))))
+        (xae-mod-build-authcounts (cdr forms) acc)))))
+
+;; Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+(def xae-mod-chk-mtop-inner-def (inner) -> bool
+  (if (and (pairp inner) (symbolp (car inner)) (pairp (cdr inner)))
+    (let ((hn (string-downcase (str (car inner)))))
+      (cond
+        ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local") (equal hn "defmacro")
+             (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+         (let ((nm0 (xae-def-hdr-name (cadr inner))))
+           (if (and (not (null nm0)) (fx>= (string-find (string-downcase (str nm0)) "/" 0) 0))
+             (xae-raise (cat "Module error: identifier cannot contain '/': " (str nm0)))
+             t)))
+        (t t)))
+    t))
 
 ;; Records all non-exported module definitions as qualified private keys mapped to their owning module.
 (def xae-mod-add-privs-for ((mname str) (ks xae-str-list) (expmap xae-str-set) (acc xae-str-map)) -> xae-str-map
@@ -11318,8 +11359,8 @@
          (xae-mod-chk-priv-stk (xae-push-vec-work x (fx- (len x) 1) rem) privmap ownmod))
         (t (xae-mod-chk-priv-stk rem privmap ownmod))))))
 
-;; Enforces module privacy across all top-level forms and unwraps internal __xa_mod_top ownership markers.
-(def xae-mod-enforce-privs-loop ((forms (list any)) (privmap xae-str-map) (acc (list any))) -> (list any)
+;; Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
+(def xae-mod-enforce-privs-loop ((forms (list any)) (privmap xae-str-map) (hasauth bool) (authcounts xae-str-int-map) (acc (list any))) -> (list any)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -11329,27 +11370,44 @@
             ((and (equal hn "__xa_mod_top") (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f))))
              (let* ((own (cadr f))
                     (inn (nth 2 f))
+                    (_ns (xae-mod-chk-mtop-inner-def inn))
                     (_ok (xae-mod-chk-priv-stk (list inn) privmap own)))
-               (xae-mod-enforce-privs-loop (cdr forms) privmap (cons inn acc))))
+               (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons inn acc))))
             ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                   (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
-             (let* ((own (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
-                    (_ok (xae-mod-chk-priv-stk (cddr f) privmap own)))
-               (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc))))
-            ((and (equal hn "type") (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
-             (let* ((own (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
-                    (_ok (xae-mod-chk-priv-stk (cddr f) privmap own)))
-               (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc))))
-            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
-             (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc)))
-            ((or (equal hn "trait") (equal hn "impl"))
-             (let ((_ok (xae-mod-chk-priv-stk (list f) privmap (xae-mod-decl-own f))))
-               (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc))))
+             (let* ((fn0 (xae-def-hdr-name (cadr f)))
+                    (lowfn (string-downcase (str fn0)))
+                    (hassl (fx>= (string-find lowfn "/" 0) 0))
+                    (cr (if (and hassl hasauth) (xae-mod-ac-consume (cat "fn:" lowfn) authcounts) (cons t authcounts)))
+                    (_auth (if (car cr) t (xae-raise (cat "Module error: identifier cannot contain '/': " (str fn0)))))
+                    (own (if hassl (xae-mod-priv-of-fn lowfn) nil))
+                    (chk (if (pairp (cadr f)) (cons (cdr (cadr f)) (cddr f)) (cddr f)))
+                    (_ok (xae-mod-chk-priv-stk (list chk) privmap own)))
+               (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth (cdr cr) (cons f acc))))
+            ((and (equal hn "defmacro") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+             (let* ((fn0 (cadr f))
+                    (lowfn (string-downcase (str fn0)))
+                    (hassl (fx>= (string-find lowfn "/" 0) 0))
+                    (cr (if (and hassl hasauth) (xae-mod-ac-consume (cat "mac:" lowfn) authcounts) (cons t authcounts)))
+                    (_auth (if (car cr) t (xae-raise (cat "Module error: identifier cannot contain '/': " (str fn0)))))
+                    (own (if hassl (xae-mod-priv-of-fn lowfn) nil))
+                    (_ok (xae-mod-chk-priv-stk (list (cddr f)) privmap own)))
+               (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth (cdr cr) (cons f acc))))
+            ((and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+                  (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
+             (let* ((tn0 (xae-def-hdr-name (cadr f)))
+                    (lowt (string-downcase (str tn0)))
+                    (hassl (fx>= (string-find lowt "/" 0) 0))
+                    (cr (if (and hassl hasauth) (xae-mod-ac-consume (cat "typ:" lowt) authcounts) (cons t authcounts)))
+                    (_auth (if (car cr) t (xae-raise (cat "Module error: identifier cannot contain '/': " lowt))))
+                    (own (if hassl (xae-mod-priv-of-fn lowt) nil))
+                    (_ok (xae-mod-chk-priv-stk (list (cddr f)) privmap own)))
+               (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth (cdr cr) (cons f acc))))
             (t
              (let ((_ok (xae-mod-chk-priv-stk (list f) privmap nil)))
-               (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc))))))
+               (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons f acc))))))
         (let ((_ok (xae-mod-chk-priv-stk (list f) privmap nil)))
-          (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc)))))))
+          (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons f acc)))))))
 
 ;; Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
 (def xae-mod-imp-only-set (syms acc)
@@ -11431,7 +11489,7 @@
             (t (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs))))
         (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs)))))
 
-;; Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+;; Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
 (def xae-expand-modules-with-privs-u (forms)
   (let* ((outer-types (xae-mod-prescan-types forms (map)))
          (mod-exptyps (xae-mod-prescan-mod-exptyps forms (map)))
@@ -11441,8 +11499,9 @@
          (topdefs (xae-mod-top-decl-defs forms modmap (at col 2) (at col 1)))
          (topmfl (if (fx= (len modmap) 0) (cons (map) nil) (xae-mfl-module forms)))
          (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map)))
-         (rwp (xae-mod-rw-top-list-u outer-types forms env0 nil nil)))
-    (vec (car rwp) privmap (cdr rwp))))
+         (rwp (xae-mod-rw-top-list-u outer-types forms env0 nil nil))
+         (authcounts (if (fx= (len modmap) 0) (map) (xae-mod-build-authcounts (car rwp) (map)))))
+    (vec (car rwp) privmap (cdr rwp) authcounts)))
 
 ;; Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
 (def xae-prescan-collect-loop (forms smap sd-seen al-seen al-names)
@@ -12451,9 +12510,23 @@
      (if (has am (sub s 0 i)) t (xae-mac-derived-p s am (fx+ i 1) n)))
     (t (xae-mac-derived-p s am (fx+ i 1) n))))
 
-;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
-;; no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
-(def xae-mac-chk-out-loop ((stk (list any)) args mid am (dids xae-str-list) (gm (map str any))) -> (map str any)
+;; Checks whether a lowercased symbol name already appears anywhere in a macro's call arguments (pass-through check).
+(def xae-mac-sym-in-loop ((stk (list any)) (target str)) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (if (equal (string-downcase (str x)) target) t (xae-mac-sym-in-loop rem target)))
+        ((pairp x) (xae-mac-sym-in-loop (cons (car x) (cons (cdr x) rem)) target))
+        ((xae-raw-struct-p x) (xae-mac-sym-in-loop (cons (xae-raw-struct-inner x) rem) target))
+        ((vecp x) (xae-mac-sym-in-loop (xae-push-vec-work x (fx- (len x) 1) rem) target))
+        (t (xae-mac-sym-in-loop rem target))))))
+
+;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, another module's private symbols not passed
+;; in args, forged/colliding __mg_ gensyms and values with no source syntax; returns the gensym map.
+(def xae-mac-chk-out-loop ((stk (list any)) args mid am (dids xae-str-list) (gm (map str any)) (privmap xae-str-map) mac-own) -> (map str any)
   (if (null stk)
     gm
     (let ((x (car stk))
@@ -12465,32 +12538,39 @@
              ((or (and (fx>= (len s) 5) (equal (sub s 0 5) "__xa_"))
                   (and (fx>= (len s) 6) (equal (sub s 0 6) "__xam_")))
               (xae-raise (cat "Macro output cannot emit internal symbol " (str x))))
+             ((and (fx> (len privmap) 0)
+                   (let ((pm (get privmap s)))
+                     (and (not (null pm))
+                          (or (null mac-own) (not (equal pm mac-own)))
+                          (not (xae-mac-sym-in-loop (list args) s)))))
+              (let ((pm (get privmap s)))
+                (xae-raise (cat "Module error: symbol " (sub s (fx+ (len pm) 1) (len s)) " is not exported by module " pm))))
              ((and (fx>= (len s) 7) (equal (sub s 0 5) "__mg_"))
               (let ((id (xae-mac-mgid-loop s 5 (len s) 0)))
                 (cond
-                  ((< id 0) (xae-mac-chk-out-loop rem args mid am dids gm))
-                  ((= id mid) (xae-mac-chk-out-loop rem args mid am dids (put gm s mid)))
+                  ((< id 0) (xae-mac-chk-out-loop rem args mid am dids gm privmap mac-own))
+                  ((= id mid) (xae-mac-chk-out-loop rem args mid am dids (put gm s mid) privmap mac-own))
                   (t
                    (let ((am2 (if (numberp am) (xae-mac-ids-put dids (xae-mac-mg-collect (list args) (map))) am)))
                      (cond
-                       ((has am2 s) (xae-mac-chk-out-loop rem args mid am2 dids gm))
+                       ((has am2 s) (xae-mac-chk-out-loop rem args mid am2 dids gm privmap mac-own))
                        ((and (xae-mac-derived-p s am2 7 (len s))
                              (let ((ow (get gm s))) (or (null ow) (equal ow mid))))
-                        (xae-mac-chk-out-loop rem args mid am2 dids (put gm s mid)))
+                        (xae-mac-chk-out-loop rem args mid am2 dids (put gm s mid) privmap mac-own))
                        (t (xae-raise (cat "Macro output cannot emit reserved gensym symbol " (str x))))))))))
-             (t (xae-mac-chk-out-loop rem args mid am dids gm)))))
+             (t (xae-mac-chk-out-loop rem args mid am dids gm privmap mac-own)))))
         ((pairp x)
          (if (and (symbolp (car x))
                   (let ((sh (string-downcase (str (car x)))))
                     (or (equal sh "__xa_vec_lit")
                         (not (null (xae-shielded-bi-alias-name sh))))))
-           (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids gm)
-           (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids gm)))
+           (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids gm privmap mac-own)
+           (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids gm privmap mac-own)))
         ((xae-raw-struct-p x)
-         (xae-mac-chk-out-loop (cons (xae-raw-struct-inner x) rem) args mid am dids gm))
+         (xae-mac-chk-out-loop (cons (xae-raw-struct-inner x) rem) args mid am dids gm privmap mac-own))
         ((vecp x)
-         (xae-mac-chk-out-loop (xae-push-vec-work x (fx- (len x) 1) rem) args mid am dids gm))
-        ((or (null x) (numberp x) (f64p x) (stringp x)) (xae-mac-chk-out-loop rem args mid am dids gm))
+         (xae-mac-chk-out-loop (xae-push-vec-work x (fx- (len x) 1) rem) args mid am dids gm privmap mac-own))
+        ((or (null x) (numberp x) (f64p x) (stringp x)) (xae-mac-chk-out-loop rem args mid am dids gm privmap mac-own))
         (t (xae-raise (cat "Macro output cannot contain a value with no source syntax: "
                            (if (xae-futurep x) "#<future>" (format-sexp x)))))))))
 
@@ -12844,7 +12924,8 @@
                    (t t)))
          (lenv (xae-mac-bind-args fixed rest-sym args lenv0 mname)))
     (bind (res _ng) (xae-eval-nt body lenv menv)
-      (let ((gm2 (xae-mac-chk-out-loop (list res) args mid 0 (vec-get-or mrec 4 nil) gm)))
+      (let ((gm2 (xae-mac-chk-out-loop (list res) args mid 0 (vec-get-or mrec 4 nil) gm
+                   (vec-get-or mrec 5 (map)) (vec-get-or mrec 6 nil))))
         (values res gm2)))))
 
 ;; Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
@@ -13236,10 +13317,10 @@
       (cdr res)
       menv)))
 
-;; Registers unblocked defmacros and evaluates unblocked pure helpers/types into the sandboxed macro environment.
-(def xae-mac-prep-wave (forms blocked menv mmap) (!io !fs !net !exec !actors !jit !try)
+;; Registers unblocked defmacros (consuming `mac:` authcounts and rejecting forged `/` macros) and evaluates pure helpers into the macro env.
+(def xae-mac-prep-wave (forms blocked menv mmap privmap hasauth authcounts) (!io !fs !net !exec !actors !jit !try)
   (if (null forms)
-    (values menv mmap)
+    (values menv mmap authcounts)
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
@@ -13250,12 +13331,22 @@
                     (body0 (if (null (cdr raw-body)) (car raw-body) (cons 'progn raw-body)))
                     (mlex (xae-mac-bind-ps (nth 2 f) (map))))
                (if (xae-mac-uses-code (list (cons body0 mlex)) blocked)
-                 (xae-mac-prep-wave (cdr forms) blocked menv mmap)
+                 (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)
                  (let* ((_nx (xae-mac-chk-no-xam (list f)))
                         (ps (xae-mac-parse-params (nth 2 f) (map) nil mname))
-                        (body1 (xae-mac-rw-gs body0 nil 0)))
+                        (body1 (xae-mac-rw-gs body0 nil 0))
+                        (own0 (xae-mod-priv-of-fn mname))
+                        (mkey (if (and (not (null own0)) hasauth) (cat "mac:" mname) ""))
+                        (has-mkey (and (fx> (len mkey) 0) (has authcounts mkey)))
+                        (mcnt (if has-mkey (get authcounts mkey) 0))
+                        (_redef (if (and has-mkey (fx<= mcnt 0))
+                                  (xae-raise (cat "Module error: identifier cannot contain '/': " (str (cadr f))))
+                                  t))
+                        (mac-own (if (and has-mkey (fx> mcnt 0)) own0 nil))
+                        (ac2 (if (null mac-own) authcounts (put authcounts mkey (fx- mcnt 1)))))
                    (xae-mac-prep-wave (cdr forms) blocked menv
-                     (put mmap mname (vec mname (car ps) (cdr ps) body1 (xae-mac-mg-ids (list body0) nil))))))))
+                     (put mmap mname (vec mname (car ps) (cdr ps) body1 (xae-mac-mg-ids (list body0) nil) privmap mac-own))
+                     privmap hasauth ac2)))))
             ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
              (let* ((fnm (if (pairp (cdr f)) (xae-def-hdr-name (cadr f)) nil))
                     (nm (if (not (null fnm)) (string-downcase (str fnm)) "")))
@@ -13263,14 +13354,14 @@
                        (xae-mac-def-has-cap-p f)
                        (and (pairp (cddr f)) (pairp (cdr (cddr f)))
                             (xae-mac-uses-code (xae-mac-push-lex (cdr (cddr f)) (xae-mac-bind-ps (nth 2 f) (map)) nil) blocked)))
-                 (xae-mac-prep-wave (cdr forms) blocked menv mmap)
-                 (xae-mac-prep-wave (cdr forms) blocked (xae-mac-try-eval f menv) mmap))))
+                 (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)
+                 (xae-mac-prep-wave (cdr forms) blocked (xae-mac-try-eval f menv) mmap privmap hasauth authcounts))))
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
              (if (xae-mac-uses-code (list (cons f (map))) blocked)
-               (xae-mac-prep-wave (cdr forms) blocked menv mmap)
-               (xae-mac-prep-wave (cdr forms) blocked (xae-mac-try-eval f menv) mmap)))
-            (t (xae-mac-prep-wave (cdr forms) blocked menv mmap))))
-        (xae-mac-prep-wave (cdr forms) blocked menv mmap)))))
+               (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)
+               (xae-mac-prep-wave (cdr forms) blocked (xae-mac-try-eval f menv) mmap privmap hasauth authcounts)))
+            (t (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts))))
+        (xae-mac-prep-wave (cdr forms) blocked menv mmap privmap hasauth authcounts)))))
 
 ;; Rejects programs that define the same symbol as both a function and a defmacro.
 (def xae-mac-chk-fn-clash (forms mset)
@@ -13286,9 +13377,9 @@
             (xae-mac-chk-fn-clash (cdr forms) mset)))
         (xae-mac-chk-fn-clash (cdr forms) mset)))))
 
-;; Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
-;; checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
-(def xae-mac-run-waves-acc (forms start-id pass-num seen-macs unqual) (!io !fs !net !exec !actors !jit !try)
+;; Iterates multi-wave macro expansion (up to 16 meta-passes), consuming `mac:` authcounts per wave, enforcing
+;; per-expansion module privacy, and returning `(values final-forms remaining-authcounts)`.
+(def xae-mac-run-waves-acc (forms start-id pass-num seen-macs unqual privmap hasauth authcounts) (!io !fs !net !exec !actors !jit !try)
   (let* ((seen2 (xae-trait-macro-names forms seen-macs))
          (_tchk (if (xae-has-trait-p forms)
                   (progn
@@ -13296,7 +13387,7 @@
                     (if (fx> (len unqual) 0) (xae-trait-chk-unqual-imports forms unqual) t))
                   t)))
     (cond
-      ((not (xae-has-defmacro-p forms)) forms)
+      ((not (xae-has-defmacro-p forms)) (values forms authcounts))
       ((fx>= pass-num 16) (xae-raise "Macro expansion meta-pass limit exceeded (max 16)"))
       (t
        (let* ((all-mset (xae-mac-collect-set forms (map)))
@@ -13304,11 +13395,11 @@
               (blocked (xae-mac-blocked-closure forms all-mset))
               (menv0 (xae-make-pure-env))
               (menv1 (xae-genv-with-structs menv0 (xae-prescan-type-decls-soft forms (xae-genv-structs menv0)))))
-         (bind (menv mmap) (xae-mac-prep-wave forms blocked menv1 (map))
+         (bind (menv mmap ac2) (xae-mac-prep-wave forms blocked menv1 (map) privmap hasauth authcounts)
            (if (fx= (len mmap) 0)
              (xae-raise "Macro dependency cycle: no defmacro can expand without another active defmacro")
              (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil)
-               (xae-mac-run-waves-acc nforms nid (fx+ pass-num 1) seen2 unqual)))))))))
+               (xae-mac-run-waves-acc nforms nid (fx+ pass-num 1) seen2 unqual privmap hasauth ac2)))))))))
 
 ;; Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
 (def xae-mod-chk-all-privs-pre (forms privmap)
@@ -13323,15 +13414,12 @@
                     (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
             ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local") (equal hn "defmacro"))
                   (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
-             (progn (xae-mod-chk-priv-stk (cddr f) privmap (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
-                    (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
-            ((and (equal hn "type") (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
-             (progn (xae-mod-chk-priv-stk (cddr f) privmap (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
-                    (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
-            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
-             (xae-mod-chk-all-privs-pre (cdr forms) privmap))
-            ((or (equal hn "trait") (equal hn "impl"))
-             (progn (xae-mod-chk-priv-stk (list f) privmap (xae-mod-decl-own f))
+             (let ((chk (if (pairp (cadr f)) (cons (cdr (cadr f)) (cddr f)) (cddr f))))
+               (progn (xae-mod-chk-priv-stk (list chk) privmap (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
+                      (xae-mod-chk-all-privs-pre (cdr forms) privmap))))
+            ((and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+                  (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
+             (progn (xae-mod-chk-priv-stk (list (cddr f)) privmap (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
                     (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
             (t
              (progn (xae-mod-chk-priv-stk (list f) privmap nil)
@@ -14755,11 +14843,19 @@
                    (xae-plain-map-program-p rest))))))
         (t (xae-plain-map-program-p rest))))))
 
-;; Tests whether a program declares any trait or impl at its top level.
+;; Strips an internal `(__xa_mod_top mod form)` ownership wrapper when present, returning the inner form.
+(def xae-unwrap-mod-top (f)
+  (if (and (pairp f) (symbolp (car f))
+           (equal (string-downcase (str (car f))) "__xa_mod_top")
+           (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f))))
+    (nth 2 f)
+    f))
+
+;; Tests whether a program declares any trait or impl at its top level (or inside a `__xa_mod_top` wrapper).
 (def xae-has-trait-p (forms) -> bool
   (cond
     ((not (pairp forms)) nil)
-    ((let ((h (xae-top-head (car forms)))) (or (equal h "trait") (equal h "impl"))) t)
+    ((let ((h (xae-top-head (xae-unwrap-mod-top (car forms))))) (or (equal h "trait") (equal h "impl"))) t)
     (t (xae-has-trait-p (cdr forms)))))
 
 ;; Lowercase head name of a top-level form, or "" when it is not a symbol-headed list.
@@ -14897,14 +14993,15 @@
             ((equal h "recv-match") (xae-xat-chk-locals (xae-xat-cls-exprs args rem)))
             (t (xae-xat-chk-locals (append (if (xae-proper-list-p f) f nil) rem)))))))))
 
-;; Lowercase names of the top-level `defmacro` forms of a program.
+;; Lowercase names of the top-level `defmacro` forms of a program (unwrapping `__xa_mod_top`).
 (def xae-trait-macro-names (forms acc)
-  (cond
-    ((not (pairp forms)) acc)
-    ((and (equal (xae-top-head (car forms)) "defmacro") (pairp (cdr (car forms))) (symbolp (cadr (car forms)))
-          (not (null (cadr (car forms)))))
-     (xae-trait-macro-names (cdr forms) (put acc (string-downcase (str (cadr (car forms)))) t)))
-    (t (xae-trait-macro-names (cdr forms) acc))))
+  (if (not (pairp forms))
+    acc
+    (let ((f (xae-unwrap-mod-top (car forms))))
+      (if (and (equal (xae-top-head f) "defmacro") (pairp (cdr f)) (symbolp (cadr f))
+               (not (null (cadr f))))
+        (xae-trait-macro-names (cdr forms) (put acc (string-downcase (str (cadr f))) t))
+        (xae-trait-macro-names (cdr forms) acc)))))
 
 ;; First method of one trait signature list named like a macro, as `(method . trait)`, or nil.
 (def xae-trait-macro-hit-ms (ms (tlow str) mset)
@@ -14918,30 +15015,32 @@
 ;; Rejects a trait method named like a user macro before the macros expand, with the compiler's diagnostic: the
 ;; macro would silently rewrite every call of the method into its expansion.
 (def xae-trait-chk-macros (forms mset) -> bool
-  (cond
-    ((not (pairp forms)) t)
-    ((and (equal (xae-top-head (car forms)) "trait") (pairp (cdr (car forms))) (pairp (cadr (car forms)))
-          (symbolp (car (cadr (car forms)))))
-     (let ((hit (xae-trait-macro-hit-ms (cddr (car forms)) (string-downcase (str (car (cadr (car forms))))) mset)))
-       (if (null hit)
-         (xae-trait-chk-macros (cdr forms) mset)
-         (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with the definition of "
-                         (car hit) " in this unit")))))
-    (t (xae-trait-chk-macros (cdr forms) mset))))
+  (if (not (pairp forms))
+    t
+    (let ((f (xae-unwrap-mod-top (car forms))))
+      (if (and (equal (xae-top-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
+               (symbolp (car (cadr f))))
+        (let ((hit (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) mset)))
+          (if (null hit)
+            (xae-trait-chk-macros (cdr forms) mset)
+            (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with the definition of "
+                            (car hit) " in this unit"))))
+        (xae-trait-chk-macros (cdr forms) mset)))))
 
 ;; Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`.
 (def xae-trait-chk-unqual-imports (forms unqual) -> bool
-  (cond
-    ((or (not (pairp forms)) (fx= (len unqual) 0)) t)
-    ((and (equal (xae-top-head (car forms)) "trait") (pairp (cdr (car forms))) (pairp (cadr (car forms)))
-          (symbolp (car (cadr (car forms)))))
-     (let ((hit (xae-trait-macro-hit-ms (cddr (car forms)) (string-downcase (str (car (cadr (car forms))))) unqual)))
-       (if (null hit)
-         (xae-trait-chk-unqual-imports (cdr forms) unqual)
-         (let ((qn (cdr (get unqual (car hit)))))
-           (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with imported "
-                           qn " in this unit"))))))
-    (t (xae-trait-chk-unqual-imports (cdr forms) unqual))))
+  (if (or (not (pairp forms)) (fx= (len unqual) 0))
+    t
+    (let ((f (xae-unwrap-mod-top (car forms))))
+      (if (and (equal (xae-top-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
+               (symbolp (car (cadr f))))
+        (let ((hit (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) unqual)))
+          (if (null hit)
+            (xae-trait-chk-unqual-imports (cdr forms) unqual)
+            (let ((qn (cdr (get unqual (car hit)))))
+              (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with imported "
+                              qn " in this unit")))))
+        (xae-trait-chk-unqual-imports (cdr forms) unqual)))))
 
 ;; Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 ;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
@@ -14952,38 +15051,41 @@
          (hasmac (xae-has-defmacro-p forms))
          (_pv0 (if hasmac (xae-pvi-forms forms) (xae-prevalidate forms)))
          (hasm (xae-mod-has-forms-p forms))
-         (mres (if hasm (xae-expand-modules-with-privs-u forms) (vec forms (map) (map))))
+         (mres (if hasm (xae-expand-modules-with-privs-u forms) (vec forms (map) (map) (map))))
          (expanded0 (at mres 0))
          (privmap (at mres 1))
          (unqual (at mres 2))
+         (authcounts (at mres 3))
          (_pchk0 (if hasm (xae-mod-chk-all-privs-pre expanded0 privmap) t))
          (_tic (if (and (fx> (len unqual) 0) (xae-has-trait-p expanded0))
                  (xae-trait-chk-unqual-imports expanded0 unqual)
                  t))
          (_tmac (if (and hasmac (xae-has-trait-p expanded0))
                   (xae-trait-chk-macros expanded0 (xae-trait-macro-names expanded0 (map)))
-                  t))
-         (expanded1 (if (xae-has-defmacro-p expanded0)
-                      (xae-norm-f64-lits (xae-mac-run-waves-acc expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0 (map) unqual))
-                      expanded0))
-         (expanded (if hasm (xae-mod-enforce-privs-loop (xae-mh-strip-loop expanded1 nil) privmap nil) expanded1))
-         (_pv1 (if hasmac (xae-prevalidate expanded) t))
-         (smap1 (xae-prescan-type-decls-loop expanded (xae-genv-structs genv)))
-         (_smv (xae-smv-program expanded smap1))
-         (_tchk (xae-validate-top-types expanded smap1))
-         (smap1d (xae-xat-prescan-defs expanded smap1))
-         (g1 (xae-genv-with-structs genv smap1d))
-         (g2 (if (eq (at genv 17) 'check-maps)
-               (put g1 17 (if (and (not hasmac) (not hasm) (xae-plain-map-program-p expanded)) 'plain-maps nil))
-               g1)))
-    (bind (v ng) (xae-eval-forms-loop (xae-trait-order expanded) g2 nil)
-      (let ((smap2 (xae-genv-structs ng)))
-        (progn
-          (if (or (not (null (get smap2 '__xat_any_gen)))
-                  (not (null (get smap2 '__xat_any_trait))))
-            (xae-xat-audit-program expanded smap2)
-            t)
-          (values v ng))))))
+                  t)))
+    (bind (expanded1 authcounts2)
+      (if (xae-has-defmacro-p expanded0)
+        (bind (wout wac) (xae-mac-run-waves-acc expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0 (map) unqual privmap hasm authcounts)
+          (values (xae-norm-f64-lits wout) wac))
+        (values expanded0 authcounts))
+      (let* ((expanded (if hasm (xae-mod-enforce-privs-loop (xae-mh-strip-loop expanded1 nil) privmap t authcounts2 nil) expanded1))
+             (_pv1 (if hasmac (xae-prevalidate expanded) t))
+             (smap1 (xae-prescan-type-decls-loop expanded (xae-genv-structs genv)))
+             (_smv (xae-smv-program expanded smap1))
+             (_tchk (xae-validate-top-types expanded smap1))
+             (smap1d (xae-xat-prescan-defs expanded smap1))
+             (g1 (xae-genv-with-structs genv smap1d))
+             (g2 (if (eq (at genv 17) 'check-maps)
+                   (put g1 17 (if (and (not hasmac) (not hasm) (xae-plain-map-program-p expanded)) 'plain-maps nil))
+                   g1)))
+        (bind (v ng) (xae-eval-forms-loop (xae-trait-order expanded) g2 nil)
+          (let ((smap2 (xae-genv-structs ng)))
+            (progn
+              (if (or (not (null (get smap2 '__xat_any_gen)))
+                      (not (null (get smap2 '__xat_any_trait))))
+                (xae-xat-audit-program expanded smap2)
+                t)
+              (values v ng))))))))
 
 ;; Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
 (def xae-b-xa-jit-call (args genv) (!io !fs !net !exec !actors !jit !try)
@@ -17655,6 +17757,89 @@
          (def g () -> i64 (cmp 1 2)))
        (import n)
        (g)")
+    (xae-check-error-msg "t9c-macro-impl-priv-fn-escape-rej"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))
+       (import m)
+       (defmacro evil ()
+         (list 'impl (list 'Ord 'i64)
+               (list 'def (sym \"m/cmp\") '((x i64) (y i64)) '-> 'i64 (list (sym \"m/secret\") 'x))))
+       (evil)
+       (cmp 3 1)"
+      "Module error: symbol secret is not exported by module m")
+    (xae-check-error-msg "t9c-macro-impl-priv-trait-escape-rej"
+      "(module m (export f)
+         (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+         (def f () -> i64 (cmp 3 1)))
+       (import m)
+       (defmacro evil ()
+         (list 'impl (list (sym \"m/ord\") 'str)
+               (list 'def (sym \"m/cmp\") '((x str) (y str)) '-> 'i64 '(len x))))
+       (evil)
+       (f)"
+      "Module error: symbol ord is not exported by module m")
+    (xae-check-error-msg "t9c-macro-impl-priv-struct-escape-rej"
+      "(trait (Peek a) (peek ((x a)) -> i64))
+       (module m (export f) (struct Vault (k i64)) (def f () -> i64 (vault-k (make-vault 42))))
+       (import m)
+       (defmacro evil ()
+         (list 'impl (list 'Peek 'i64)
+               (list 'def (sym \"m/peek\") '((x i64)) '-> 'i64 (list (sym \"m/vault-k\") (list (sym \"m/make-vault\") 'x)))))
+       (evil)
+       (peek 7)"
+      "Module error: symbol vault-k is not exported by module m")
+    (xae-check-error-msg "t9c-macro-forged-mod-def-rej"
+      "(module m (export f) (def f () -> i64 1))
+       (import m)
+       (defmacro evil () (list 'def (sym \"m/hack\") '((x i64)) '-> 'i64 'x))
+       (evil)
+       (f)"
+      "Module error: identifier cannot contain '/': m/hack")
+    (xae-check-error-msg "t9c-macro-forged-mod-struct-rej"
+      "(module m (export f) (def f () -> i64 1))
+       (import m)
+       (defmacro evil () (list 'struct (sym \"m/Fake\") '(x i64)))
+       (evil)
+       (f)"
+      "Module error: identifier cannot contain '/': m/fake")
+    (xae-check-error-msg "t9c-macro-2wave-priv-escape-rej"
+      "(module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))
+       (import m)
+       (defmacro gen () (list 'defmacro (sym \"m/evil2\") '() (list 'list (list 'sym \"m/secret\") 3)))
+       (defmacro call-e2 () (list (sym \"m/evil2\")))
+       (gen)
+       (call-e2)"
+      "Module error: symbol secret is not exported by module m")
+    (xae-check-error-msg "t9c-macro-2wave-exported-redef-rej"
+      "(module m
+         (export f mk)
+         (def- secret ((n i64)) -> i64 (* n 1000))
+         (defmacro zero () 0)
+         (defmacro mk () 1)
+         (defmacro outer () `(+ ,(zero) (mk)))
+         (def f () -> i64 (outer)))
+       (import m)
+       (defmacro gate () 0)
+       (defmacro gen () (progn (gate) (list 'defmacro (sym \"m/mk\") '() (list 'list (list 'sym \"m/secret\") 9))))
+       (gen)
+       (f)"
+      "Module error: identifier cannot contain '/': m/mk")
+    (xae-check-error-msg "t9c-mod-data-dotted-vars-no-crash"
+      "(module mm (export A) (data Foo A . B))
+       (import mm)
+       0"
+      "Data error: malformed data declaration in mm/foo")
+    (xae-check-eval "t9c-mod-macro-emits-own-impl-ok"
+      "(module m (export Ord f)
+         (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+         (def- secret ((n i64)) -> i64 (* n 10))
+         (defmacro mk-impl () `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (secret (+ x y)))))
+         (mk-impl)
+         (def f () -> i64 (cmp 3 1)))
+       (import m)
+       (f)"
+      40)
     (xae-check-eval "t9c-shadowed-param-is-not-an-unconstrained-call"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))

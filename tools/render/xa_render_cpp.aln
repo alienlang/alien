@@ -609,9 +609,20 @@
 
 ;; ---- Wave-T9C lightweight traits & impls (C++20 concepts) ----
 
-;; C++ name of a trait concept, honoring the declaration's own casing.
+;; C++ name of a trait concept resolved in `env`, qualifying cross-namespace traits as `m::Ord`.
+(def xar-cpp-trait-name-in ((traw str) env stbl kw) -> str
+  (let* ((tkey (xar-resolve-trait-key-env traw env stbl))
+         (tmod (xar-key-mod tkey))
+         (tbase (xar-key-base tkey))
+         (pbase (xar-pascal-ident (map-get-or stbl (cat "__trait_pascal_" tkey) tbase) kw))
+         (cm (if (null env) nil (xar-env-curmod env))))
+    (if (and (not (null tmod)) (not (equal cm tmod)))
+      (cat (xar-cpp-fmt-mod-path tmod kw) "::" pbase)
+      pbase)))
+
+;; C++ name of a trait concept without module scope.
 (def xar-cpp-trait-name ((traw str) stbl kw) -> str
-  (xar-pascal-ident (map-get-or stbl (cat "__trait_pascal_" (string-downcase traw)) traw) kw))
+  (xar-cpp-trait-name-in traw nil stbl kw))
 
 ;; Per-method parameter name of a concept requirement (`m2_y`), so two methods declaring the same
 ;; parameter name with different types never collapse into one unsatisfiable requirement.
@@ -637,10 +648,10 @@
         (xar-cpp-concept-params-one params mraw env stbl kw tpset acc)))))
 
 ;; Alien name a C++ impl method is rendered under: its own name, which the overload set keys on, or
-;; a trait-qualified name when an ordinary top-level function already owns that name.
-(def xar-cpp-method-raw ((tlow str) (mraw str) stbl) -> str
+;; a trait-qualified name when an ordinary function in that module already owns that name.
+(def xar-cpp-method-raw ((tkey str) (mraw str) stbl) -> str
   (let ((mlow (string-downcase mraw)))
-    (if (xar-trait-owns-method-p tlow mlow stbl) mraw (cat tlow "-" mlow))))
+    (if (xar-trait-owns-method-p tkey mlow stbl) mraw (cat (xar-slash-to-dash tkey) "-" mlow))))
 
 ;; Render one C++20 impl member's comment-stripped parameter-type list so overloads whose C++ types
 ;; collapse (zero-arg methods or different-length `std::vector<T>` impls) can be detected.
@@ -652,27 +663,39 @@
         (xar-cpp-member-ptys-loop (cdr params) kw env stbl (cons ts acc))))))
 
 ;; Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N */` stripped).
-(def xar-cpp-member-sig-key (d (tlow str) env stbl) -> str
-  (let ((base (xar-cpp-method-raw tlow (xar-impl-member-name d) stbl))
+(def xar-cpp-member-sig-key (d (tkey str) env stbl) -> str
+  (let ((base (xar-cpp-method-raw tkey (xar-impl-member-name d) stbl))
         (kw (xar-env-kw env)))
     (bind (params _hr _rt) (xar-def-sig-parts d)
       (cat (string-downcase base) "(" (xar-cpp-member-ptys-loop params kw env stbl nil) ")"))))
 
 ;; Check whether any member of one impl shares the given C++ overload signature key.
-(def xar-cpp-impl-has-sig-p (ds (sig str) (tlow str) env stbl) -> bool
+(def xar-cpp-impl-has-sig-p (ds (sig str) (tkey str) env stbl) -> bool
   (cond
     ((null ds) nil)
-    ((equal (xar-cpp-member-sig-key (car ds) tlow env stbl) sig) t)
-    (t (xar-cpp-impl-has-sig-p (cdr ds) sig tlow env stbl))))
+    ((equal (xar-cpp-member-sig-key (car ds) tkey env stbl) sig) t)
+    (t (xar-cpp-impl-has-sig-p (cdr ds) sig tkey env stbl))))
 
-;; True when an earlier impl of trait `tlow` (before `target`) already defines an overload with the
-;; same C++ parameter signature `sig`.
-(def xar-cpp-earlier-has-sig-p (impls target (sig str) (tlow str) env stbl) -> bool
-  (cond
-    ((null impls) nil)
-    ((equal (car impls) target) nil)
-    ((xar-cpp-impl-has-sig-p (xar-impl-members (car impls)) sig tlow env stbl) t)
-    (t (xar-cpp-earlier-has-sig-p (cdr impls) target sig tlow env stbl))))
+;; Effective C++ namespace module for an impl written in `imod` for trait `tkey`: top-level caller
+;; impls reopen the trait's module namespace so they share overload resolution with its own impls.
+(def xar-cpp-eff-impl-mod (imod (tkey str))
+  (let ((tmod (xar-key-mod tkey)))
+    (if (and (null imod) (not (null tmod))) tmod imod)))
+
+;; True when an earlier impl record of trait `tkey` in the same effective C++ namespace (before
+;; `(target, target-mod)`) already defines an overload with the same C++ parameter signature `sig`.
+(def xar-cpp-earlier-has-sig-p (recs target target-mod (sig str) (tkey str) env stbl) -> bool
+  (if (null recs)
+    nil
+    (let* ((rec (car recs))
+           (rf (xar-impl-rec-form rec))
+           (rm (xar-impl-rec-mod rec))
+           (renv (xar-impl-rec-env rec env))
+           (same-ns (equal (xar-cpp-eff-impl-mod rm tkey) (xar-cpp-eff-impl-mod target-mod tkey))))
+      (cond
+        ((and (equal rf target) (equal rm target-mod)) nil)
+        ((and same-ns (xar-cpp-impl-has-sig-p (xar-impl-members rf) sig tkey renv stbl)) t)
+        (t (xar-cpp-earlier-has-sig-p (cdr recs) target target-mod sig tkey env stbl))))))
 
 ;; Test whether a C++20 parameter-type list contains at least one plain `bool` parameter.
 (def xar-cpp-has-bool-pty-p (ptypes) -> bool
@@ -685,12 +708,13 @@
 ;; C++20 `std::same_as<bool> || std::same_as<std::nullptr_t>` forwarding template on the trait
 ;; method name, so string literals (`const char*`) bind to `std::string` instead of `bool` and
 ;; `nullptr` (`nil`) binds to `bool` instead of `std::string(nullptr)`.
-(def xar-cpp-bool-wrap-p (f d (tlow str) env stbl) -> bool
+(def xar-cpp-bool-wrap-p (f d (tkey str) env stbl) -> bool
   (bind (_traw ty) (xar-impl-hdr f)
     (if (not (equal (xar-ty-head-label ty) "bool"))
       nil
-      (let* ((sig (xar-cpp-member-sig-key d tlow env stbl))
-             (collides (xar-cpp-earlier-has-sig-p (xar-trait-impls tlow stbl) f sig tlow env stbl)))
+      (let* ((cm (xar-env-curmod env))
+             (sig (xar-cpp-member-sig-key d tkey env stbl))
+             (collides (xar-cpp-earlier-has-sig-p (xar-trait-impl-recs tkey stbl) f cm sig tkey env stbl)))
         (if collides
           nil
           (let ((params (car (cddr d))))
@@ -722,13 +746,13 @@
 
 ;; Emit the constrained inline forwarding template overload of one `bool` impl member so `const char*`
 ;; never beats `std::string` via pointer-to-bool conversion and `nullptr` dispatches to `bool`.
-(def xar-cpp-bool-wrap-decl (f d (tlow str) env stbl) -> str
-  (bind (traw ty) (xar-impl-hdr f)
+(def xar-cpp-bool-wrap-decl (f d (tkey str) env stbl) -> str
+  (bind (_traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (mraw (xar-impl-member-name d))
-           (ov-name (xar-cpp-fn-name-for (xar-cpp-method-raw tlow mraw stbl) cm kw))
-           (helper-name (xar-cpp-fn-name-for (cat (xar-impl-base-raw traw ty) "-" (string-downcase mraw)) cm kw))
+           (ov-name (xar-cpp-fn-name-for (xar-cpp-method-raw tkey mraw stbl) cm kw))
+           (helper-name (xar-cpp-fn-name-for (cat (xar-impl-base-raw-in tkey cm ty) "-" (string-downcase mraw)) cm kw))
            (params (car (cddr d)))
            (rest (cdr (cddr d)))
            (mod-ctx (xar-env-to-mod-ctx env)))
@@ -749,31 +773,34 @@
                   "}\n")))))))))
 
 ;; Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
-;; impl already claims the exact same C++ overload signature, or when a `bool` impl member is
-;; fronted by a constrained forwarding template.
-(def xar-cpp-impl-member-for (f d (tlow str) env stbl)
-  (let* ((mraw (xar-impl-member-name d))
-         (sig (xar-cpp-member-sig-key d tlow env stbl))
-         (collides (xar-cpp-earlier-has-sig-p (xar-trait-impls tlow stbl) f sig tlow env stbl)))
+;; impl in the same namespace claims the same overload signature, when a cross-namespace impl lives
+;; in another module's namespace, or when a `bool` impl member is fronted by a forwarding template.
+(def xar-cpp-impl-member-for (f d (tkey str) env stbl)
+  (let* ((cm (xar-env-curmod env))
+         (tmod (xar-key-mod tkey))
+         (cross-ns (and (not (null cm)) (not (null tmod)) (not (equal cm tmod))))
+         (mraw (xar-impl-member-name d))
+         (sig (xar-cpp-member-sig-key d tkey env stbl))
+         (collides (xar-cpp-earlier-has-sig-p (xar-trait-impl-recs tkey stbl) f cm sig tkey env stbl)))
     (cond
-      ((or collides (xar-cpp-bool-wrap-p f d tlow env stbl))
-       (bind (traw ty) (xar-impl-hdr f)
-         (xar-impl-member-rename (xar-impl-base-raw traw ty) d)))
-      ((xar-trait-owns-method-p tlow (string-downcase mraw) stbl) d)
-      (t (cons (car d) (cons (sym (xar-cpp-method-raw tlow mraw stbl)) (cddr d)))))))
+      ((or cross-ns collides (xar-cpp-bool-wrap-p f d tkey env stbl))
+       (bind (_traw ty) (xar-impl-hdr f)
+         (xar-impl-member-rename (xar-impl-base-raw-in tkey cm ty) d)))
+      ((xar-trait-owns-method-p tkey (string-downcase mraw) stbl) d)
+      (t (cons (car d) (cons (sym (xar-cpp-method-raw tkey mraw stbl)) (cddr d)))))))
 
 ;; Rename every member of an impl that needs a trait-qualified or collision-disambiguated C++ name.
-(def xar-cpp-impl-members-named (f (tlow str) env stbl)
-  (xar-map-list (xar-impl-members f) (lambda (d) (xar-cpp-impl-member-for f d tlow env stbl))))
+(def xar-cpp-impl-members-named (f (tkey str) env stbl)
+  (xar-map-list (xar-impl-members f) (lambda (d) (xar-cpp-impl-member-for f d tkey env stbl))))
 
 ;; Emit one `{ m(x, y) } -> std::convertible_to<R>;` requirement per trait method.
-(def xar-cpp-concept-reqs (ms (tlow str) env stbl kw tpset (acc xar-StrList)) -> str
+(def xar-cpp-concept-reqs (ms (tkey str) env stbl kw tpset (acc xar-StrList)) -> str
   (if (null ms)
     (bytes-concat (reverse acc))
     (bind (mraw params has-ret ret) (xar-trait-method-parts (car ms))
-      (let ((call (cat (xar-cpp-fn-name-for (xar-cpp-method-raw tlow mraw stbl) (xar-env-curmod env) kw)
+      (let ((call (cat (xar-cpp-fn-name-for (xar-cpp-method-raw tkey mraw stbl) (xar-env-curmod env) kw)
                     "(" (xar-cpp-concept-args params mraw kw nil) ")")))
-        (xar-cpp-concept-reqs (cdr ms) tlow env stbl kw tpset
+        (xar-cpp-concept-reqs (cdr ms) tkey env stbl kw tpset
           (cons (if has-ret
                   (cat "  { " call " } -> std::convertible_to<"
                     (xar-cpp-render-ret-type-tp ret kw env stbl tpset) ">;\n")
@@ -789,35 +816,42 @@
         (cons (xar-cpp-concept-pname mraw (str psym) kw) acc)))))
 
 ;; Emit prototypes (and constrained `bool` forwarding templates) for every member of one impl.
-(def xar-cpp-impl-protos-for (f ds (tlow str) env stbl (acc xar-StrList)) -> str
+(def xar-cpp-impl-protos-for (f ds (tkey str) env stbl (acc xar-StrList)) -> str
   (if (null ds)
     (bytes-concat (reverse acc))
     (let* ((d (car ds))
-           (named (xar-cpp-impl-member-for f d tlow env stbl))
+           (named (xar-cpp-impl-member-for f d tkey env stbl))
            (proto (xar-cpp-render-defun-proto named "pub" env stbl))
-           (wrap (if (xar-cpp-bool-wrap-p f d tlow env stbl)
-                   (xar-cpp-bool-wrap-decl f d tlow env stbl)
+           (wrap (if (xar-cpp-bool-wrap-p f d tkey env stbl)
+                   (xar-cpp-bool-wrap-decl f d tkey env stbl)
                    "")))
-      (xar-cpp-impl-protos-for f (cdr ds) tlow env stbl (cons (cat proto wrap) acc)))))
+      (xar-cpp-impl-protos-for f (cdr ds) tkey env stbl (cons (cat proto wrap) acc)))))
 
 ;; Emit constrained `bool` forwarding templates for an orphan impl whose trait was not declared here.
-(def xar-cpp-impl-bool-wraps (f ds (tlow str) env stbl (acc xar-StrList)) -> str
+(def xar-cpp-impl-bool-wraps (f ds (tkey str) env stbl (acc xar-StrList)) -> str
   (if (null ds)
     (bytes-concat (reverse acc))
     (let* ((d (car ds))
-           (wrap (if (xar-cpp-bool-wrap-p f d tlow env stbl)
-                   (cat (xar-cpp-bool-wrap-decl f d tlow env stbl) "\n")
+           (wrap (if (xar-cpp-bool-wrap-p f d tkey env stbl)
+                   (cat (xar-cpp-bool-wrap-decl f d tkey env stbl) "\n")
                    "")))
-      (xar-cpp-impl-bool-wraps f (cdr ds) tlow env stbl
+      (xar-cpp-impl-bool-wraps f (cdr ds) tkey env stbl
         (if (fx= (len wrap) 0) acc (cons wrap acc))))))
 
-;; Hoist the prototypes of every impl method of a trait above its concept, so unqualified lookup in
-;; the concept and in later constrained templates finds the whole overload set.
-(def xar-cpp-trait-impl-protos (impls (tlow str) env stbl (acc xar-StrList)) -> str
-  (if (null impls)
+;; Hoist prototypes of every impl record of a trait that lives in `want-mod` (including top-level
+;; caller-side impls that reopen `namespace want-mod`) above its concept so constrained generics
+;; inside the module see caller-side overloads during phase-1 lookup.
+(def xar-cpp-trait-impl-protos (recs (tkey str) want-mod env stbl (acc xar-StrList)) -> str
+  (if (null recs)
     (bytes-concat (reverse acc))
-    (xar-cpp-trait-impl-protos (cdr impls) tlow env stbl
-      (cons (xar-cpp-impl-protos-for (car impls) (xar-impl-members (car impls)) tlow env stbl nil) acc))))
+    (let* ((rec (car recs))
+           (rf (xar-impl-rec-form rec))
+           (rm (xar-impl-rec-mod rec))
+           (renv (xar-impl-rec-env rec env)))
+      (xar-cpp-trait-impl-protos (cdr recs) tkey want-mod env stbl
+        (if (or (equal rm want-mod) (and (null rm) (not (null want-mod))))
+          (cons (xar-cpp-impl-protos-for rf (xar-impl-members rf) tkey renv stbl nil) acc)
+          acc)))))
 
 ;; Prototypes of one impl's members.
 (def xar-cpp-impl-protos (ds env stbl (acc xar-StrList)) -> str
@@ -831,16 +865,17 @@
 (def xar-cpp-render-trait-env (f env stbl)
   (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
-           (tlow (string-downcase traw))
-           (cname (xar-cpp-trait-name traw stbl kw))
+           (cm (xar-env-curmod env))
+           (tkey (xar-resolve-trait-key-env traw env stbl))
+           (cname (xar-cpp-trait-name-in traw env stbl kw))
            (tvlow (if (equal tyvar "") "a" tyvar))
            (tv (xar-pascal-ident tvlow kw))
            (tpset (put (map) tvlow tv))
            (stbl-tp (xar-stbl-with-tpset stbl tpset))
            (ms (xar-trait-methods f))
-           (protos (xar-cpp-trait-impl-protos (xar-trait-impls tlow stbl) tlow env stbl nil))
+           (protos (xar-cpp-trait-impl-protos (xar-trait-impl-recs tkey stbl) tkey cm env stbl nil))
            (ps (xar-cpp-concept-params ms env stbl-tp kw tpset (map) nil))
-           (reqs (xar-cpp-concept-reqs ms tlow env stbl-tp kw tpset nil)))
+           (reqs (xar-cpp-concept-reqs ms tkey env stbl-tp kw tpset nil)))
       (cat (if (fx= (len protos) 0) "" (cat protos "\n"))
         "// " (xar-cpp-sanitize-comment (xar-trait-note cname) nil) "\n"
         "template <typename " tv ">\n"
@@ -849,19 +884,25 @@
           (cat "concept " cname " = requires"
             (if (fx= (len ps) 0) "" (cat "(" ps ")")) " {\n" reqs "};\n\n"))))))
 
-;; Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method, which
-;; is exactly the zero-overhead static dispatch the concept checks for.
+;; Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
+;; top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
 (def xar-cpp-render-impl-env (f env stbl)
   (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
-           (tlow (string-downcase traw))
-           (cname (xar-cpp-trait-name traw stbl kw))
-           (wraps (if (null (xar-trait-form-of tlow stbl))
-                    (xar-cpp-impl-bool-wraps f (xar-impl-members f) tlow env stbl nil)
-                    "")))
-      (cat "// " (xar-cpp-sanitize-comment (cat "Alien impl (" cname " " (xar-ty-expr-label ty) ")") nil) "\n"
-        (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tlow env stbl) env stbl nil)
-        wraps))))
+           (cm (xar-env-curmod env))
+           (tkey (xar-resolve-trait-key-env traw env stbl))
+           (tmod (xar-key-mod tkey))
+           (cname (xar-cpp-trait-name-in traw env stbl kw))
+           (wraps (if (null (xar-trait-form-of tkey stbl))
+                    (xar-cpp-impl-bool-wraps f (xar-impl-members f) tkey env stbl nil)
+                    ""))
+           (defs (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tkey env stbl) env stbl nil))
+           (body (cat "// " (xar-cpp-sanitize-comment (cat "Alien impl (" cname " " (xar-ty-expr-label ty) ")") nil) "\n"
+                   defs wraps)))
+      (if (and (null cm) (not (null tmod)))
+        (let ((ns (xar-cpp-fmt-mod-path tmod kw)))
+          (cat "namespace " ns " {\n\n" body "}  // namespace " ns "\n\n"))
+        body))))
 
 ;; Render the member definitions of a C++20 impl as overloads of the trait method name.
 (def xar-cpp-render-impl-defs (ds env stbl (acc xar-StrList)) -> str
@@ -885,40 +926,40 @@
 
 ;; Format one constrained C++20 template parameter: the terse `Ord A` form for a single constraint,
 ;; plain `typename A` when several constraints move to the trailing `requires` clause.
-(def xar-cpp-tparam-entry (tv cs stbl kw with-defaults multi) -> str
+(def xar-cpp-tparam-entry (tv cs env stbl kw with-defaults multi) -> str
   (let ((head (if (or multi (null cs))
                 (cat "typename " tv)
-                (cat (xar-cpp-trait-name (car cs) stbl kw) " " tv))))
+                (cat (xar-cpp-trait-name-in (car cs) env stbl kw) " " tv))))
     (if with-defaults (cat head " = AlVal") head)))
 
 ;; Build the trailing `requires (Ord<A> && Eq<A>)` clause for parameters carrying several constraints.
-(def xar-cpp-requires-terms (tvars bounds stbl kw (acc xar-StrList)) -> xar-StrList
+(def xar-cpp-requires-terms (tvars bounds env stbl kw (acc xar-StrList)) -> xar-StrList
   (if (null tvars)
     (reverse acc)
     (let ((cs (if (null bounds) nil (car bounds))))
-      (xar-cpp-requires-terms (cdr tvars) (if (null bounds) nil (cdr bounds)) stbl kw
-        (xar-rev-append (xar-map-list cs (lambda (c) (cat (xar-cpp-trait-name c stbl kw) "<" (car tvars) ">")))
+      (xar-cpp-requires-terms (cdr tvars) (if (null bounds) nil (cdr bounds)) env stbl kw
+        (xar-rev-append (xar-map-list cs (lambda (c) (cat (xar-cpp-trait-name-in c env stbl kw) "<" (car tvars) ">")))
           acc)))))
 
 ;; Format the C++20 template header of a Wave-T9C constrained declaration, keeping declaration and
 ;; definition textually identical so the two agree on their constraints.
-(def xar-cpp-tparams-decl-b (tvars bounds stbl kw with-defaults (acc xar-StrList)) -> str
+(def xar-cpp-tparams-decl-b (tvars bounds env stbl kw with-defaults (acc xar-StrList)) -> str
   (let ((multi (xar-multi-bound-p bounds)))
     (if (null tvars)
       ""
       (cat "template <"
-        (string-join (xar-cpp-tparam-entries tvars bounds stbl kw with-defaults multi nil) ", ")
+        (string-join (xar-cpp-tparam-entries tvars bounds env stbl kw with-defaults multi nil) ", ")
         ">\n"
         (if multi
-          (cat "requires (" (string-join (xar-cpp-requires-terms tvars bounds stbl kw nil) " && ") ")\n")
+          (cat "requires (" (string-join (xar-cpp-requires-terms tvars bounds env stbl kw nil) " && ") ")\n")
           "")))))
 
 ;; Format every constrained template parameter of a declaration in order.
-(def xar-cpp-tparam-entries (tvars bounds stbl kw with-defaults multi (acc xar-StrList)) -> xar-StrList
+(def xar-cpp-tparam-entries (tvars bounds env stbl kw with-defaults multi (acc xar-StrList)) -> xar-StrList
   (if (null tvars)
     (reverse acc)
-    (xar-cpp-tparam-entries (cdr tvars) (if (null bounds) nil (cdr bounds)) stbl kw with-defaults multi
-      (cons (xar-cpp-tparam-entry (car tvars) (if (null bounds) nil (car bounds)) stbl kw with-defaults multi) acc))))
+    (xar-cpp-tparam-entries (cdr tvars) (if (null bounds) nil (cdr bounds)) env stbl kw with-defaults multi
+      (cons (xar-cpp-tparam-entry (car tvars) (if (null bounds) nil (car bounds)) env stbl kw with-defaults multi) acc))))
 
 ;; Format C++20 template argument list `<A, B>` when type params are non-empty.
 (def xar-cpp-fmt-tparams-use (tvars)
@@ -3449,7 +3490,7 @@
           (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
             (let* ((bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
                    (tdecl (if (xar-any-bounds-p bounds)
-                            (xar-cpp-tparams-decl-b tvars bounds stbl kw nil nil)
+                            (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil)
                             (xar-cpp-fmt-tparams-decl-opts tvars t nil)))
                    (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                    (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
@@ -3628,7 +3669,7 @@
         (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
           (let* ((bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
                  (tdecl (if (xar-any-bounds-p bounds)
-                          (xar-cpp-tparams-decl-b tvars bounds stbl kw nil nil)
+                          (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil)
                           (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil)))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                  (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
@@ -4028,7 +4069,17 @@
              (and (equal hn "type") (fx>= flen 3)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))))))
 
-;; Identify sibling `struct`/`data` types referenced before their definition so they get forward declarations and `AlBox<T>` boxing.
+;; Collect type references from an impl's member parameter and return annotations for C++20 forward decls.
+(def xar-cpp-impl-ty-refs-loop (ds all-tys acc)
+  (if (null ds)
+    acc
+    (bind (params has-ret ret) (xar-def-sig-parts (car ds))
+      (let* ((a1 (xar-cpp-collect-fields-ty-refs params all-tys acc))
+             (a2 (if has-ret (xar-cpp-collect-ty-refs ret all-tys a1) a1)))
+        (xar-cpp-impl-ty-refs-loop (cdr ds) all-tys a2)))))
+
+;; Identify sibling `struct`/`data` types referenced before their definition (including top-level types
+;; used in caller-side impl prototypes hoisted into an earlier module namespace) so they get forward decls.
 (def xar-cpp-find-fwd-types (forms idx last-ty all-tys defined env stbl need-fwd)
   (if (null forms)
     need-fwd
@@ -4036,25 +4087,38 @@
           (rem (cdr forms))
           (kw (xar-env-kw env))
           (cm (xar-env-curmod env)))
-      (if (not (xar-cpp-type-decl-form-p f))
-        (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl need-fwd)
-        (let ((hn (str (car f))))
-          (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
-            (let ((cn (xar-cpp-decl-pascal traw cm stbl kw))
-                  (tlow (string-downcase traw)))
-              (if (not (equal (get last-ty cn) idx))
-                (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl need-fwd)
-                (let* ((refs (cond
-                               ((xar-str-eq2 hn "struct" "defstruct")
-                                (let ((fields (xar-struct-fields-ctx f stbl (map) (xar-env-to-mod-ctx env))))
-                                  (xar-cpp-collect-fields-ty-refs fields all-tys (map))))
-                               ((xar-str-eq2 hn "data" "deftype")
-                                (xar-cpp-collect-variants-ty-refs (cddr f) all-tys (map)))
-                               ((equal hn "type")
-                                (xar-cpp-collect-ty-refs (car (cddr f)) all-tys (map)))
-                               (t (map))))
-                       (nf2 (xar-cpp-mark-undef-refs (map-keys refs) defined tlow need-fwd)))
-                  (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys (put defined tlow t) env stbl nf2))))))))))
+      (cond
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "import"))
+         (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined (xar-cpp-env-apply-import env f stbl) stbl need-fwd))
+        ((and (null cm) (xar-impl-form-p f))
+         (bind (traw ty) (xar-impl-hdr f)
+           (let* ((tkey (xar-resolve-trait-key-env traw env stbl))
+                  (nf2 (if (not (null (xar-key-mod tkey)))
+                         (let ((refs (xar-cpp-impl-ty-refs-loop (xar-impl-members f) all-tys
+                                       (xar-cpp-collect-ty-refs ty all-tys (map)))))
+                           (xar-cpp-mark-undef-refs (map-keys refs) (map) "" need-fwd))
+                         need-fwd)))
+             (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl nf2))))
+        ((not (xar-cpp-type-decl-form-p f))
+         (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl need-fwd))
+        (t
+         (let ((hn (str (car f))))
+           (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
+             (let ((cn (xar-cpp-decl-pascal traw cm stbl kw))
+                   (tlow (string-downcase traw)))
+               (if (not (equal (get last-ty cn) idx))
+                 (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl need-fwd)
+                 (let* ((refs (cond
+                                ((xar-str-eq2 hn "struct" "defstruct")
+                                 (let ((fields (xar-struct-fields-ctx f stbl (map) (xar-env-to-mod-ctx env))))
+                                   (xar-cpp-collect-fields-ty-refs fields all-tys (map))))
+                                ((xar-str-eq2 hn "data" "deftype")
+                                 (xar-cpp-collect-variants-ty-refs (cddr f) all-tys (map)))
+                                ((equal hn "type")
+                                 (xar-cpp-collect-ty-refs (car (cddr f)) all-tys (map)))
+                                (t (map))))
+                        (nf2 (xar-cpp-mark-undef-refs (map-keys refs) defined tlow need-fwd)))
+                   (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys (put defined tlow t) env stbl nf2)))))))))))
 
 ;; Add any referenced type in `ks` that is neither already defined nor equal to `self-low` into `need-fwd`.
 (def xar-cpp-mark-undef-refs (ks defined self-low need-fwd)

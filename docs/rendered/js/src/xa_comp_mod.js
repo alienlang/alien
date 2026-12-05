@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1101 fns, 0 structs | 125 effectful]
+// [Alien pure view (js) | 1103 fns, 0 structs | 125 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9142,8 +9142,45 @@ function xaUmacPrivPack(ks, privmap, acc) {
   }
 }
 
-/** Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and `__xam_mac_mod` dispatchers. */
-function xaUmacCompileReady(ready, idx, fnsAcc, dispAcc, isAcc, idsAcc, privmap, authcounts, mmodAcc) {
+/** Collect lowercase names of `defmacro` forms appearing before `__xa_xao_unit_sep__` in an XAO prelude-prefixed wave. */
+function xaXaoBeforeSepMacs(forms, acc) {
+  if ((forms === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_equal(head(f), sym("__xa_xao_unit_sep__")))) {
+      return acc;
+    } else if ((al_truthy(xaUmacFormIsDefmacroP(f)) && pairp(tail(f)) && symbolp(nth(1n, f)))) {
+      return xaXaoBeforeSepMacs(tail(forms), xaAvlPut(stringDowncase(al_str(nth(1n, f))), true, acc));
+    } else {
+      return xaXaoBeforeSepMacs(tail(forms), acc);
+    }
+  }
+}
+
+/** Replace the `authcounts` slot of the first `__xa_mod_priv_meta` record in `forms` after ready macros consume their slots. */
+function xaModUpdatePrivmeta(forms, authcounts, acc) {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(al_str(head(f))), "__xa_mod_priv_meta") &&
+      pairp(tail(f)) &&
+      pairp(tail(tail(f))))) {
+      return xaAppendFast(reverse(cons([sym("__xa_mod_priv_meta"), nth(1n, f), authcounts], acc)), tail(forms));
+    } else {
+      return xaModUpdatePrivmeta(tail(forms), authcounts, cons(f, acc));
+    }
+  }
+}
+
+/**
+ * Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and
+ * `__xam_mac_mod` dispatchers, consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`.
+ */
+function xaUmacCompileReady(ready, idx, fnsAcc, dispAcc, isAcc, idsAcc, privmap, hasauth, authcounts, preMset, mmodAcc) {
   if ((ready === null)) {
     const isFn = [sym("def"), sym("__xam_is"), [sym("h")], cons(sym("or"), reverse(isAcc))];
     const dispFn = [
@@ -9176,7 +9213,7 @@ function xaUmacCompileReady(ready, idx, fnsAcc, dispAcc, isAcc, idsAcc, privmap,
       [sym("h")],
       (al_equal(al_len(mstr), 0n) ? null : [sym("__xam_tbl_get"), mstr, sym("h")])
     ];
-    return xaAppendFast(reverse(fnsAcc), [isFn, dispFn, idsFn, pmodFn, mmodFn]);
+    return cons(xaAppendFast(reverse(fnsAcc), [isFn, dispFn, idsFn, pmodFn, mmodFn]), authcounts);
   } else {
     const mf = head(ready);
     const mname = stringDowncase(al_str(nth(1n, mf)));
@@ -9186,15 +9223,20 @@ function xaUmacCompileReady(ready, idx, fnsAcc, dispAcc, isAcc, idsAcc, privmap,
     const icl = [sym("equal"), sym("h"), mname];
     const mids = xaUmacMgIdsLoop([tail(tail(tail(mf)))], null);
     const idcl = [[sym("equal"), sym("h"), mname], [sym("quote"), mids]];
-    const ownm0 = xaModPrivOfFn(mname);
-    const ownm = (
-      ((!(ownm0 === null)) &&
-        ((authcounts === null) || (!(xaAvlGet(("mac:" + mname), authcounts) === null))))
-        ? ownm0
-        : null
+    const isPre = (al_bool((!(preMset === null))) && al_bool((!(xaAvlGet(mname, preMset) === null))));
+    const isXamp = xaModXamMangledP(mname);
+    const ownm0 = ((al_truthy(isPre) || al_truthy(isXamp)) ? null : xaModPrivOfFn(mname));
+    const mkey = (((!(ownm0 === null)) && al_truthy(hasauth)) ? ("mac:" + mname) : null);
+    const mhit = ((mkey === null) ? null : xaAvlGet(mkey, authcounts));
+    const _redef = (
+      ((!(mhit === null)) && (tail(mhit) <= 0n))
+        ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + al_str(nth(1n, mf)))); })()
+        : true
     );
+    const ownm = (((!(mhit === null)) && (tail(mhit) > 0n)) ? ownm0 : null);
+    const ac2 = ((ownm === null) ? authcounts : xaAvlPut(mkey, (tail(mhit) - 1n), authcounts));
     const nmmod = ((ownm === null) ? mmodAcc : cons(ownm, cons("\t", cons(mname, cons("\n", mmodAcc)))));
-    return xaUmacCompileReady(tail(ready), (idx + 1n), cons(fdef, fnsAcc), cons(dcl, dispAcc), cons(icl, isAcc), cons(idcl, idsAcc), privmap, authcounts, nmmod);
+    return xaUmacCompileReady(tail(ready), (idx + 1n), cons(fdef, fnsAcc), cons(dcl, dispAcc), cons(icl, isAcc), cons(idcl, idsAcc), privmap, hasauth, ac2, preMset, nmmod);
   }
 }
 
@@ -10112,12 +10154,16 @@ function xaUmacPlanPassIf(forms, allowPre, ifm) {
     const _xchk2 = xaUmacChkNoXamIn(helpers, allowPre);
     const pmInfo = xaModFindPrivmeta(forms, null, null, null, null);
     const privmap = nth(1n, pmInfo);
-    const authcounts = (al_truthy(nth(2n, pmInfo)) ? nth(3n, pmInfo) : null);
-    const macFns = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, authcounts, null);
+    const hasauth = nth(2n, pmInfo);
+    const authcounts = (al_truthy(hasauth) ? nth(3n, pmInfo) : null);
+    const preMset = (al_truthy(allowPre) ? xaXaoBeforeSepMacs(forms, null) : null);
+    const crMacs = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, hasauth, authcounts, preMset, null);
+    const macFns = head(crMacs);
+    const forms2 = (al_truthy(hasauth) ? xaModUpdatePrivmeta(forms, tail(crMacs), null) : forms);
     const walker = xaStdParseLisp(xaUmacWalkerSrc());
     const bundle = xaAppendFast(helpers, xaAppendFast(macFns, walker));
     const rset = xaUmacReadySet(ready, null);
-    const part = xaUmacPartition(forms, rset, 0n, null, null);
+    const part = xaUmacPartition(forms2, rset, 0n, null, null);
     return cons(true, [bundle, head(part), tail(part), rset, helpers]);
   }
 }
@@ -11263,12 +11309,16 @@ function xaXaoRunBaseWaves(forms, baseMset, startId, passNum, allowPre, left) {
       const _xchk2 = xaUmacChkNoXamIn(helpers, allowPre);
       const pmInfo = xaModFindPrivmeta(forms, null, null, null, null);
       const privmap = nth(1n, pmInfo);
-      const authcounts = (al_truthy(nth(2n, pmInfo)) ? nth(3n, pmInfo) : null);
-      const macFns = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, authcounts, null);
+      const hasauth = nth(2n, pmInfo);
+      const authcounts = (al_truthy(hasauth) ? nth(3n, pmInfo) : null);
+      const preMset = (al_truthy(allowPre) ? xaXaoBeforeSepMacs(forms, null) : null);
+      const crMacs = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, hasauth, authcounts, preMset, null);
+      const macFns = head(crMacs);
+      const forms2 = (al_truthy(hasauth) ? xaModUpdatePrivmeta(forms, tail(crMacs), null) : forms);
       const walker = xaStdParseLisp(xaUmacWalkerSrc());
       const bundle = xaAppendFast(helpers, xaAppendFast(macFns, walker));
       const rset = xaUmacReadySet(ready, null);
-      const part = xaUmacPartition(forms, rset, 0n, null, null);
+      const part = xaUmacPartition(forms2, rset, 0n, null, null);
       const smgs = xaUmacMgUniqLoop([forms], null, null);
       const bres = xaUmacExecBatches(bundle, tail(part), startId, 0n, null, true, 512n, left, rset, smgs);
       if ((head(bres) === null)) {

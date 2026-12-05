@@ -1158,25 +1158,39 @@ export function xarErlRenderType(ty0: unknown, env: unknown, stbl: unknown, tpse
 }
 
 /** Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list. */
-export function xarErlCollectFunsLoop(forms: unknown, curmod: unknown, kw: unknown, stbl: unknown, funs: unknown, vars: unknown, exps: unknown, expSeen: unknown): unknown {
+export function xarErlCollectFunsLoop(forms: unknown, curmod: unknown, modCtx: unknown, kw: unknown, stbl: unknown, funs: unknown, vars: unknown, exps: unknown, expSeen: unknown): unknown {
   if ((forms === null)) {
     return [funs, vars, reverse(exps)];
   } else {
     const f = head(forms);
     const rem = tail(forms);
     if ((!(pairp(f) && symbolp(head(f))))) {
-      return xarErlCollectFunsLoop(rem, curmod, kw, stbl, funs, vars, exps, expSeen);
+      return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, funs, vars, exps, expSeen);
     } else {
       const hn = al_str(head(f));
       const flen = xarProperListLen(f);
-      if ((al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))) {
+      if (al_equal(hn, "import")) {
+        return xarErlCollectFunsLoop(rem, curmod, xarModCtxApplyImport(modCtx, f, stbl), kw, stbl, funs, vars, exps, expSeen);
+      } else if ((al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))) {
         const mlow = stringDowncase(al_str(head(tail(f))));
-        const [f1, v1, e1] = xarErlCollectFunsLoop(tail(tail(f)), mlow, kw, stbl, funs, vars, null, expSeen);
+        const [f1, v1, e1] = xarErlCollectFunsLoop(tail(tail(f)), mlow, xarModCtxEmpty(mlow), kw, stbl, funs, vars, null, expSeen);
         const exps2 = xarRevAppend(e1, exps);
         const seen2 = xarErlAddSeenList(e1, expSeen);
-        return xarErlCollectFunsLoop(rem, curmod, kw, stbl, f1, v1, exps2, seen2);
+        return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, f1, v1, exps2, seen2);
       } else if (al_truthy(xarImplFormP(f))) {
-        return xarErlCollectFunsLoop(xarAppendFast(xarImplExpansionDefs(f, stbl), rem), curmod, kw, stbl, funs, vars, exps, expSeen);
+        const [traw, _ty] = xarImplHdr(f);
+        const tkey = xarResolveTraitKeyCtx(traw, modCtx, stbl);
+        const tmod = xarKeyMod(tkey);
+        const [mems, fwds] = xarImplExpansionPartsIn(f, tkey, curmod, stbl);
+        const [f1, v1, e1] = xarErlCollectFunsLoop(mems, curmod, modCtx, kw, stbl, funs, vars, null, expSeen);
+        const exps1 = xarRevAppend(e1, exps);
+        const seen1 = xarErlAddSeenList(e1, expSeen);
+        if ((fwds === null)) {
+          return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, f1, v1, exps1, seen1);
+        } else {
+          const [f2, v2, e2] = xarErlCollectFunsLoop(fwds, tmod, xarModCtxEmpty(tmod), kw, stbl, f1, v1, null, seen1);
+          return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, f2, v2, xarRevAppend(e2, exps1), xarErlAddSeenList(e2, seen1));
+        }
       } else if (((flen >= 3n) &&
         (((al_equal(hn, "def") ||
               al_equal(hn, "defun") ||
@@ -1197,7 +1211,7 @@ export function xarErlCollectFunsLoop(forms: unknown, curmod: unknown, kw: unkno
         const funs1 = ((fixK >= 0n) ? mapPut(funs0, ("__var_macro_" + key), fixK) : funs0);
         const isPub = xarStrEq2(hn, "def", "defun");
         const addExp = (al_truthy(isPub) ? al_bool((!expSeen.has(eaKey))) : null);
-        return xarErlCollectFunsLoop(rem, curmod, kw, stbl, funs1, vars, (al_truthy(addExp) ? cons(eaKey, exps) : exps), (al_truthy(addExp) ? mapPut(expSeen, eaKey, true) : expSeen));
+        return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, funs1, vars, (al_truthy(addExp) ? cons(eaKey, exps) : exps), (al_truthy(addExp) ? mapPut(expSeen, eaKey, true) : expSeen));
       } else if ((al_equal(hn, "defvar") && (flen >= 2n) && symbolp(head(tail(f))))) {
         const raw = al_str(head(tail(f)));
         const low = stringDowncase(raw);
@@ -1206,9 +1220,9 @@ export function xarErlCollectFunsLoop(forms: unknown, curmod: unknown, kw: unkno
         const eaKey = (ename + "/0");
         const funs1 = mapPut(funs, ("__def_" + eaKey), true);
         const vars1 = mapPut(vars, key, ename);
-        return xarErlCollectFunsLoop(rem, curmod, kw, stbl, funs1, vars1, exps, expSeen);
+        return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, funs1, vars1, exps, expSeen);
       } else {
-        return xarErlCollectFunsLoop(rem, curmod, kw, stbl, funs, vars, exps, expSeen);
+        return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, funs, vars, exps, expSeen);
       }
     }
   }
@@ -3326,9 +3340,13 @@ export function xarErlRenderDefun(form: unknown, isLocal: unknown, isMacro: unkn
       : ""
   );
   const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
+  const benv = [new Map(), new Map(), kw, cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)];
   const reqCmt = (
     al_truthy(xarAnyBoundsP(bounds))
-      ? ("% requires: " + xarSanitizeComment(xarBoundsNote(xarPascalTparams(tparams, kw, null), bounds, stbl, kw, null), null) + "\n")
+      ? ("% requires: " + xarSanitizeComment(
+        xarBoundsNoteIn(xarPascalTparams(tparams, kw, null), bounds, benv, stbl, kw, "py", null),
+        null
+      ) + "\n")
       : ""
   );
   const locCmt = (al_truthy(isMacro) ? "% @macro\n" : (al_truthy(isLocal) ? "% local\n" : ""));
@@ -4267,7 +4285,7 @@ export function xarErlTraitCallbacks(ms: unknown, env: unknown, stbl: unknown, k
   } else {
     const [mraw, params, hasRet, ret] = xarTraitMethodParts(head(ms));
     return xarErlTraitCallbacks(tail(ms), env, stbl, kw, tpset, cons(
-      ("% -callback " + xarErlFlatFnName(mraw, null, kw, stbl) + "(" + xarErlTraitPtys(params, env, stbl, tpset, null) + ") -> " + (al_truthy(hasRet) ? xarErlRenderType(ret, env, stbl, tpset) : "any()") + ".\n"),
+      ("% -callback " + xarErlFlatFnName(mraw, xarErlEnvCurmod(env), kw, stbl) + "(" + xarErlTraitPtys(params, env, stbl, tpset, null) + ") -> " + (al_truthy(hasRet) ? xarErlRenderType(ret, env, stbl, tpset) : "any()") + ".\n"),
       acc
     ));
   }
@@ -4280,7 +4298,14 @@ export function xarErlTraitCallbacks(ms: unknown, env: unknown, stbl: unknown, k
 export function xarErlRenderTrait(f: unknown, env: unknown, stbl: unknown, doc: unknown, annotate: unknown): unknown {
   const [traw, tyvar] = xarTraitHdr(f);
   const kw = xarErlEnvKw(env);
-  const tname = al_map_get_or(stbl, ("__trait_pascal_" + stringDowncase(traw)), traw);
+  const cm = xarErlEnvCurmod(env);
+  const tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl);
+  const tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xarKeyBase(tkey));
+  const tname = (
+    ((!(cm === null)) && (!(al_truthy(xarErlIsSingleModP(cm, stbl)))))
+      ? (xarErlModAtom(cm, kw) + "__" + tbase)
+      : tbase
+  );
   const tpset = (al_equal(tyvar, "") ? null : xarTparamStrsToSet([tyvar], new Map()));
   const stblTp = xarStblWithTpset(stbl, tpset);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
@@ -4421,23 +4446,28 @@ export function xarErlTypeGuard(ty: unknown, vn: string, env: unknown, stbl: unk
   }
 }
 
-/** Split Erlang impls into those with a guard and those without, so the unguarded one lands last. */
-export function xarErlSplitGuarded(impls: unknown, vn: string, env: unknown, stbl: unknown, accG: unknown, accU: unknown): unknown {
-  if ((impls === null)) {
+/**
+ * Split Erlang impl records into those with a guard and those without, resolving each impl's target
+ * type in its own module scope so the unguarded catch-all lands last.
+ */
+export function xarErlSplitGuarded(recs: unknown, vn: string, env: unknown, stbl: unknown, accG: unknown, accU: unknown): unknown {
+  if ((recs === null)) {
     return [reverse(accG), reverse(accU)];
   } else {
-    const [_tr, ty] = xarImplHdr(head(impls));
-    if ((al_len(xarErlTypeGuard(ty, vn, env, stbl)) === 0n)) {
-      return xarErlSplitGuarded(tail(impls), vn, env, stbl, accG, cons(head(impls), accU));
+    const rec = head(recs);
+    const ienv = xarErlEnvWithMod(env, xarImplRecMod(rec), xarImplRecAl(rec), xarImplRecUq(rec));
+    const [_tr, ty] = xarImplHdr(xarImplRecForm(rec));
+    if ((al_len(xarErlTypeGuard(ty, vn, ienv, stbl)) === 0n)) {
+      return xarErlSplitGuarded(tail(recs), vn, env, stbl, accG, cons(rec, accU));
     } else {
-      return xarErlSplitGuarded(tail(impls), vn, env, stbl, cons(head(impls), accG), accU);
+      return xarErlSplitGuarded(tail(recs), vn, env, stbl, cons(rec, accG), accU);
     }
   }
 }
 
-/** Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause. */
-export function xarErlOrderImpls(impls: unknown, vn: string, env: unknown, stbl: unknown): unknown {
-  const [g, u] = xarErlSplitGuarded(impls, vn, env, stbl, null, null);
+/** Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause. */
+export function xarErlOrderImpls(recs: unknown, vn: string, env: unknown, stbl: unknown): unknown {
+  const [g, u] = xarErlSplitGuarded(recs, vn, env, stbl, null, null);
   if ((u === null)) {
     return g;
   } else {
@@ -4456,60 +4486,62 @@ export function xarErlParamVars(params: unknown, acc: XarStrlist): XarStrlist {
 }
 
 /**
- * Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
- * the function is total.
+ * Emit the guarded clauses of an Erlang trait-method dispatcher, resolving each impl record's guard
+ * and helper function in that impl's own module scope.
  */
-export function xarErlDispatchClauses(nm: string, mlow: string, impls: unknown, vars: XarStrlist, vn: string, env: unknown, kw: unknown, stbl: unknown, acc: XarStrlist): string {
-  if ((impls === null)) {
+export function xarErlDispatchClauses(nm: string, tkey: string, mlow: string, recs: unknown, vars: XarStrlist, vn: string, env: unknown, kw: unknown, stbl: unknown, acc: XarStrlist): string {
+  if ((recs === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    const [traw, ty] = xarImplHdr(head(impls));
-    const last = al_bool((tail(impls) === null));
-    const g = (al_truthy(last) ? "" : xarErlTypeGuard(ty, vn, env, stbl));
-    const call = (xarErlFlatFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), stbl.get("__erl_disp_mod"), kw, stbl) + "(" + stringJoin(vars, ", ") + ")");
+    const rec = head(recs);
+    const f = xarImplRecForm(rec);
+    const imod = xarImplRecMod(rec);
+    const ienv = xarErlEnvWithMod(env, imod, xarImplRecAl(rec), xarImplRecUq(rec));
+    const [_traw, ty] = xarImplHdr(f);
+    const last = al_bool((tail(recs) === null));
+    const g = (al_truthy(last) ? "" : xarErlTypeGuard(ty, vn, ienv, stbl));
+    const call = (xarErlFlatFnName((xarImplBaseRawIn(tkey, imod, ty) + "-" + mlow), imod, kw, stbl) + "(" + stringJoin(vars, ", ") + ")");
     const head_2 = (nm + "(" + stringJoin(vars, ", ") + ")" + ((al_len(g) === 0n) ? "" : (" when " + g)) + " ->\n    " + call + (al_truthy(last) ? ".\n\n" : ";\n"));
-    return xarErlDispatchClauses(nm, mlow, tail(impls), vars, vn, env, kw, stbl, cons(head_2, acc));
+    return xarErlDispatchClauses(nm, tkey, mlow, tail(recs), vars, vn, env, kw, stbl, cons(head_2, acc));
   }
 }
 
-/**
- * Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
- * function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
- */
-export function xarErlTraitDispatchers(mlows: unknown, tlow: unknown, impls: unknown, env: unknown, stbl: unknown, acc: XarStrlist): string {
+/** Render the Erlang dispatchers of a trait's multi-impl methods under the trait's declaring module. */
+export function xarErlTraitDispatchers(mlows: unknown, tkey: string, recs: unknown, env: unknown, stbl: unknown, acc: XarStrlist): string {
   if ((mlows === null)) {
     return bytesConcat(reverse(acc));
   } else {
     const mlow = head(mlows);
+    const tmod = xarKeyMod(tkey);
     const kw = xarErlEnvKw(env);
     const defs = xarFilter(
-      impls,
-      ((i) => {
-        return xarImplHasMemberP(i, mlow);
+      recs,
+      ((r) => {
+        return xarImplHasMemberP(xarImplRecForm(r), mlow);
       })
     );
-    return xarErlTraitDispatchers(tail(mlows), tlow, impls, env, stbl, (
+    return xarErlTraitDispatchers(tail(mlows), tkey, recs, env, stbl, (
       ((defs === null) ||
         (tail(defs) === null) ||
-        (!(al_truthy(xarTraitOwnsMethodP(tlow, mlow, stbl)))))
+        (!(al_truthy(xarTraitOwnsMethodP(tkey, mlow, stbl)))))
         ? acc
         : (() => {
           const d = head(xarFilter(
-            xarImplMembers(head(defs)),
+            xarImplMembers(xarImplRecForm(head(defs))),
             ((m) => {
               return al_equal(stringDowncase(xarImplMemberName(m)), mlow);
             })
           ));
           const [params, _hr, _rt] = xarDefSigParts(d);
           const vars = xarErlParamVars(params, null);
-          const didx = xarTraitDispatchIdx(mlow, xarTraitFormOf(tlow, stbl));
+          const didx = xarTraitDispatchIdx(mlow, xarTraitFormOf(tkey, stbl));
           const vn = (((didx < 0n) || (didx >= xarProperListLen(vars))) ? "" : nth(didx, vars));
           const ordered = (al_equal(vn, "") ? [head(defs)] : xarErlOrderImpls(defs, vn, env, stbl));
           return cons(
             ("% " + xarSanitizeComment(
               ("Alien resolves trait method " + mlow + " statically; this view dispatches on the implementing argument."),
               null
-            ) + "\n" + xarErlDispatchClauses(xarErlFlatFnName(mlow, xarErlEnvCurmod(env), kw, stbl), mlow, ordered, vars, (al_equal(vn, "") ? ((vars === null) ? "X" : head(vars)) : vn), env, kw, stbl, null)),
+            ) + "\n" + xarErlDispatchClauses(xarErlFlatFnName(mlow, tmod, kw, stbl), tkey, mlow, ordered, vars, (al_equal(vn, "") ? ((vars === null) ? "X" : head(vars)) : vn), env, kw, stbl, null)),
             acc
           );
         })()
@@ -4527,26 +4559,34 @@ export function xarErlRenderImplDefs(ds: unknown, env: unknown, stbl: unknown, a
 }
 
 /**
- * Render a Wave-T9C impl in Erlang: the per-impl functions plus, at the trait's last impl, the
- * monomorphic forwarders a bare trait-method call resolves through.
+ * Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
+ * last impl, the monomorphic forwarders under the trait's declaring module.
  */
 export function xarErlRenderImpl(f: unknown, env: unknown, stbl: unknown, doc: unknown, annotate: unknown): unknown {
   const [traw, ty] = xarImplHdr(f);
-  const tlow = stringDowncase(traw);
-  const tname = al_map_get_or(stbl, ("__trait_pascal_" + tlow), traw);
-  const impls = xarTraitImpls(tlow, stbl);
-  const isLast = xarImplIsLastP(f, impls);
-  const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
-  const defs = xarAppendFast(
-    xarImplRenamedMembers(f),
-    (al_truthy(isLast) ? xarTraitForwarderDefs(tlow, stbl) : null)
+  const cm = xarErlEnvCurmod(env);
+  const kw = xarErlEnvKw(env);
+  const tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl);
+  const tmod = xarKeyMod(tkey);
+  const tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xarKeyBase(tkey));
+  const tname = (
+    ((!(tmod === null)) && (!(al_truthy(xarErlIsSingleModP(tmod, stbl)))))
+      ? (xarErlModAtom(tmod, kw) + "__" + tbase)
+      : tbase
   );
+  const recs = xarTraitImplRecs(tkey, stbl);
+  const impls = xarTraitImpls(tkey, stbl);
+  const isLast = xarImplIsLastRecP(f, cm, recs);
+  const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
+  const mems = xarImplRenamedMembersIn(f, tkey, cm);
+  const fwds = (al_truthy(isLast) ? xarTraitForwarderDefs(tkey, stbl) : null);
+  const fwdEnv = xarErlEnvWithMod(env, tmod, xarErlEnvAliases(env), xarErlEnvUnqual(env));
   const disp = (
     al_truthy(isLast)
-      ? xarErlTraitDispatchers(xarTraitMethodLows(xarTraitFormOf(tlow, stbl), impls), tlow, impls, env, mapPut(stbl, "__erl_disp_mod", xarErlEnvCurmod(env)), null)
+      ? xarErlTraitDispatchers(xarTraitMethodLows(xarTraitFormOf(tkey, stbl), impls), tkey, recs, env, stbl, null)
       : ""
   );
-  return (doc + ann + "% " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarErlRenderImplDefs(defs, env, stbl, annotate, null) + disp);
+  return (doc + ann + "% " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarErlRenderImplDefs(mems, env, stbl, annotate, null) + xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, null) + disp);
 }
 
 /**
@@ -4566,7 +4606,7 @@ export function xarRenderErlProgramDocs(forms: unknown, annotate: unknown, cases
     const modName = ((smod === null) ? "alien_mod" : xarErlModAtom(smod, kw));
     const eff = xarFormatEffects(stats);
     const banner = ("% [Alien pure view (erlang) | " + al_str(df) + " fns, " + al_str(st) + " structs | " + al_str(ef) + " effectful]\n" + ((eff === null) ? "" : ("% effects: " + eff + "\n")));
-    const [funs, vars, exps] = xarErlCollectFunsLoop(forms, null, kw, stbl, new Map(), new Map(), null, new Map());
+    const [funs, vars, exps] = xarErlCollectFunsLoop(forms, null, xarModCtxEmpty(null), kw, stbl, new Map(), new Map(), null, new Map());
     const env0 = xarErlEnvMake(new Map(), new Map(), kw, null, new Map(), new Map(), funs, vars);
     const [taEntries, taSeen] = xarErlCollectTypeAliasesLoop(forms, env0, stbl, "t:", 0n, xarErlBuiltinTypeSet(), new Map(), null);
     const safeKeys = xarErlComputeSafeTypes(taEntries, stbl, taSeen);

@@ -1773,9 +1773,9 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
             return xar_fmt_delim((ctor + "("), ")", vals, xar_lang_unit(lang), None, 100)
     else:
         raw_hd = str(hd)
-        btv = (xar_rust_call_bound_tv(raw_hd, args, stbl) if al_equal(lang, "rust") else None)
+        btv = (xar_rust_call_bound_tv_in(raw_hd, args, env, stbl) if al_equal(lang, "rust") else None)
         fn = (
-            (btv + "::" + xar_sanitize_ident(raw_hd, "rust", xar_env_kw(env)))
+            (btv + "::" + xar_sanitize_ident(xar_key_base(raw_hd), "rust", xar_env_kw(env)))
             if (not (btv is None))
             else xar_env_lookup_in_opt(raw_hd, env, stbl, lang, None)
         )
@@ -1790,12 +1790,9 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
             ("__has_traits" in stbl) and
             (xar_env_rmap(env).get(raw_hd) is None) and
             al_truthy((
-                lambda mlow:
-                    (
-                        lambda tl:
-                            (xar_trait_owns_method_p(tl, mlow, stbl) if (not (tl is None)) else None)
-                    )(xar_method_trait(mlow, stbl))
-            )(string_downcase(raw_hd)))) else vals1))
+                lambda tl, mlow:
+                    (xar_trait_owns_method_p(tl, mlow, stbl) if (not (tl is None)) else None)
+            )(*(xar_method_trait_in(raw_hd, env, stbl))))) else vals1))
         return xar_fmt_delim((fn + "("), ")", vals, xar_lang_unit(lang), None, 100)
 
 # Resolve a call head to the fixed leading parameter count of a variadic `&rest` function in scope

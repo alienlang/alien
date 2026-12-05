@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 198 fns, 0 structs | 108 effectful]
-# effects: sys-exec=58, spawn=1
+# [Alien pure view (python) | 202 fns, 0 structs | 112 effectful]
+# effects: sys-exec=60, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8152,11 +8152,203 @@ def xar_st_t10_multi_impl_traits(td):
         if al_truthy(al_at(r1, 0))
         else None
     )
-    return xar_st_report("t10-multi-impl-traits", ok, (
+    ok_t10 = xar_st_report("t10-multi-impl-traits", ok, (
         "sym+bool, struct+struct, multi-ADT+i64, bool+str, module-ADT, and TS identical-field fail-closed dispatch verified across Py/JS/TS/Erl/C++20"
         if al_truthy(ok)
         else (al_at(r1, 1) + " " + al_at(r2, 1) + " " + al_at(r3, 1) + " " + al_at(r4, 1) + " " + al_at(r5, 1) + " " + al_at(r6, 1))
     ))
+    ok_mod = xar_st_t9c_mod_traits(td)
+    return (ok_mod if al_truthy(ok_t10) else None)
+
+# Validate and execute a rendered Go program with `go build` (printing `goCheck(7, 2)`), reporting `[SKIP]` if `go` is absent.
+# !caps: (!io !fs !exec)
+def xar_st_run_go_ex(td, tag: str, src: str, tail_2: str, want: str):
+    gob = xar_which_cached("go", (td + "/x"))
+    if al_equal(gob, ""):
+        xar_skip("go", (tag + " go build"), (td + "/x"))
+        return True
+    else:
+        pkg_line = "package alien\n"
+        pos = string_find(src, pkg_line, 0)
+        main_hdr = "package main\nimport \"fmt\"\nfunc main() { fmt.Println(goCheck(7, 2)) }\n"
+        full0 = (
+            (al_sub(src, 0, pos) + main_hdr + al_sub(src, al_wrap((pos + al_len(pkg_line))), al_len(src)))
+            if (pos >= 0)
+            else src
+        )
+        full = ((full0 + "\n" + tail_2 + "\n") if (al_len(tail_2) > 0) else full0)
+        gp = xar_path_join(td, (tag + "_main.go"))
+        bin = xar_path_join(td, (tag + "_bin"))
+        write_file(gp, full)
+        bres = sys_exec([gob, "build", "-o", bin, gp], "")
+        xar_safe_unlink(gp)
+        if (not al_num_eq(head(bres), 0)):
+            xar_safe_unlink(bin)
+            return None
+        else:
+            rres = sys_exec([bin], "")
+            xar_safe_unlink(bin)
+            return (al_bool(al_num_eq(head(rres), 0)) and al_equal(xar_trim(head(tail(rres))), want))
+
+# Validate and execute a rendered Go program without extra helper shims.
+# !caps: (!io !fs !exec)
+def xar_st_run_go(td, tag: str, src: str, want: str):
+    return xar_st_run_go_ex(td, tag, src, "", want)
+
+# Verify same-named struct impls across modules (`m/Pt` and `n/Pt` implementing `a/Show`) across
+# Python, JS, TS, Erlang, and Go with live execution and zero impl-record label collisions.
+# !caps: (!io !fs !exec)
+def xar_st_t9c_same_struct(td):
+    s_same_st = ("(module a\n" + "  (export Show show)\n" + "  (trait (Show a) (show ((x a)) -> i64)))\n" + "(module m\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (x i64))\n" + "  (def mk ((x i64)) -> Pt (make-pt x))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (pt-x p) 1000))))\n" + "(module n\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (u i64) (v i64))\n" + "  (def mk ((y i64)) -> Pt (make-pt y y))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (+ (pt-u p) (pt-v p)) 100))))\n" + "(import a)\n" + "(import m :as mm)\n" + "(import n :as nn)\n" + "(def main () -> (list i64) (list (show (mm/mk 3)) (show (nn/mk 4))))\n")
+    s_go_st = ("(module a\n" + "  (export Show show)\n" + "  (trait (Show a) (show ((x a)) -> i64)))\n" + "(module m\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (x i64))\n" + "  (def mk ((x i64)) -> Pt (make-pt x))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (pt-x p) 1000))))\n" + "(module n\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (u i64) (v i64))\n" + "  (def mk ((y i64)) -> Pt (make-pt y y))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (+ (pt-u p) (pt-v p)) 100))))\n" + "(import a)\n" + "(import m :as mm)\n" + "(import n :as nn)\n" + "(def go-check ((a i64) (b i64)) -> i64 (+ (* 1000 (show (mm/mk a))) (show (nn/mk b))))\n")
+    p_st = xar_parse_lisp(s_same_st)
+    p_go = xar_parse_lisp(s_go_st)
+    if ((head(p_st) is None) or (head(p_go) is None)):
+        return [None, "same_struct=parse-err"]
+    else:
+        return xar_st_m_render_src(s_same_st, tail(p_st), py("py")(js("js"), ts("ts"), erl("erl")), (
+            lambda go_src, _a, _b, _c, _d:
+                (
+                    lambda fg:
+                        (write_file(fg, go_src), (
+                            lambda ok_gf, _e_gf:
+                                (xar_safe_unlink(fg), (
+                                    lambda ok_py_txt:
+                                        (
+                                            lambda ok_py_run:
+                                                (
+                                                    lambda ok_js_txt:
+                                                        (
+                                                            lambda ok_js_run:
+                                                                (
+                                                                    lambda ok_ts_run:
+                                                                        (
+                                                                            lambda ok_erl_run:
+                                                                                (
+                                                                                    lambda ok_go_txt:
+                                                                                        (
+                                                                                            lambda ok_go_run:
+                                                                                                (
+                                                                                                    lambda ok:
+                                                                                                        [
+                                                                                                            ok,
+                                                                                                            ("same_struct=" + ("P" if (al_truthy(ok_py_txt) and al_truthy(ok_py_run)) else "p") + ("J" if (al_truthy(ok_js_txt) and al_truthy(ok_js_run)) else "j") + ("T" if al_truthy(ok_ts_run) else "t") + ("E" if al_truthy(ok_erl_run) else "e") + ("G" if (al_truthy(ok_gf) and al_truthy(ok_go_txt) and al_truthy(ok_go_run)) else "g"))
+                                                                                                        ]
+                                                                                                )((
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        (
+                                                                                                                            ((ok_go_run if al_truthy(ok_go_txt) else None) if al_truthy(ok_gf) else None)
+                                                                                                                            if al_truthy(ok_erl_run)
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if al_truthy(ok_ts_run)
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_truthy(ok_js_run)
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(ok_js_txt)
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if al_truthy(ok_py_run)
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_truthy(ok_py_txt)
+                                                                                                        else None
+                                                                                                    ))
+                                                                                        )(xar_st_run_go_ex(td, "t9c_st_go", go_src, "func m__ptX(p M__Pt) int64 { return p.X }\nfunc n__ptU(p N__Pt) int64 { return p.U }\nfunc n__ptV(p N__Pt) int64 { return p.V }", "1007104"))
+                                                                                )(xar_has_all(go_src, "type A__ShowMPt struct{}", "type A__ShowNPt struct{}"))
+                                                                        )(xar_st_run_erl(td, "t9c_st_erl", erl, "alien_mod:main()", "[1003,108]"))
+                                                                )(xar_st_run_ts(td, "t9c_st_ts", ts, "const makePt=(a:bigint,b?:bigint):any=>b===undefined?{x:a}:{u:a,v:b}, ptX=(p:any)=>p.x, ptU=(p:any)=>p.u, ptV=(p:any)=>p.v; console.log(main().map(String).join(','));", "1003,108"))
+                                                        )(xar_st_run_js(td, "t9c_st_js", js, "const m__makePt=x=>new M__Pt(x), n__makePt=(u,v)=>new N__Pt(u,v), m__ptX=p=>p.x, n__ptU=p=>p.u, n__ptV=p=>p.v; console.log(main().map(String).join(','));", "1003,108"))
+                                                )(xar_has_all(js, "const A__Show_m_pt =", "const A__Show_n_pt ="))
+                                        )(xar_st_run_py(td, "t9c_st_py", py, "m__make_pt = M__Pt\nn__make_pt = N__Pt\nm__pt_x = lambda p: p.x\nn__pt_u = lambda p: p.u\nn__pt_v = lambda p: p.v\nprint(main())", "[1003, 108]"))
+                                )(xar_has_all(py, "class A__Show_m_pt:", "class A__Show_n_pt:")))[-1]
+                        )(*(xar_validate_go(fg))))[-1]
+                )(xar_path_join(td, "t9c_same_struct.go"))
+        )(*(xar_render_go_program_src(s_go_st, tail(p_go), None))))
+
+# Self-test case 46: module-scoped traits, same-name traits across modules, cross-module caller impls
+# through constrained generics (C++20 prototype hoisting), and same-named struct impls across modules
+# across all 7 targets (Python, JS, TS, Rust, Go, C++20, and Erlang) with live execution checks.
+# !caps: (!io !fs !exec)
+def xar_st_t9c_mod_traits(td):
+    s_exp = ("(module m\n" + "  (export Ord)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "  (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y)))))\n" + "(import m)\n" + "(def main () -> (list i64) (list (cmp 7 2) (m/cmp 2 7) (cmp \"abc\" \"z\")))\n")
+    s_same = ("(module m\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))\n" + "(module n\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x y))))\n" + "(import m :as mm)\n" + "(import n :as nn)\n" + "(def main () -> (list i64) (list (mm/cmp 7 2) (nn/cmp 7 2)))\n")
+    s_cross = ("(module m\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))\n" + "(import m :only (Ord cmp))\n" + "(struct Box (w i64))\n" + "(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 (- (box-w x) (box-w y))))\n" + "(def main () -> (list i64) (list (cmp 9 4) (m/cmp 1 3) (cmp (make-box 7) (make-box 2))))\n")
+    s_caller_gen = ("(module m\n" + "  (export Ord twice)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "  (def (twice (a Ord)) ((x a) (y a)) -> i64 (+ (cmp x y) (cmp x y))))\n" + "(import m)\n" + "(struct Box (w i64))\n" + "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n" + "(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 (- (box-w x) (box-w y))))\n" + "(def main () -> (list i64) (list (twice 5 2) (twice \"abcd\" \"z\") (twice (make-box 7) (make-box 2))))\n")
+    s_go = ("(module m\n" + "  (export Ord)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "  (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y)))))\n" + "(module n\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x y))))\n" + "(import m)\n" + "(import n :as nn)\n" + "(def go-check ((a i64) (b i64)) -> i64 (+ (* 100 (cmp a b)) (+ (* 10 (m/cmp b a)) (+ (cmp \"abc\" \"z\") (nn/cmp a b)))))\n")
+    cpp_vec_i64 = ("#include <iostream>\n" + "int main() { auto v = main_(); for (size_t i = 0; i < v.size(); ++i) std::cout << (i ? \",\" : \"\") << v[i]; std::cout << \"\\n\"; return 0; }")
+    r1 = xar_st_t10_run5(td, "t9c_mod_exp", s_exp, "print(main())", "console.log(main().map(String).join(','));", "console.log(main().map(String).join(','));", cpp_vec_i64, "[5, -5, 2]", "5,-5,2", "[5,-5,2]", "5,-5,2")
+    r2 = xar_st_t10_run5(td, "t9c_mod_same", s_same, "print(main())", "console.log(main().map(String).join(','));", "console.log(main().map(String).join(','));", cpp_vec_i64, "[5, 9]", "5,9", "[5,9]", "5,9")
+    r3 = xar_st_t10_run5(td, "t9c_mod_cross", s_cross, "make_box = Box\nbox_w = lambda b: b.w\nprint(main())", "const makeBox=(w)=>new Box(w), boxW=b=>b.w; console.log(main().map(String).join(','));", "const makeBox=(w:bigint):Box=>({w}), boxW=(b:Box)=>b.w; console.log(main().map(String).join(','));", cpp_vec_i64, "[5, -2, 5]", "5,-2,5", "[5,-2,5]", "5,-2,5")
+    r4 = xar_st_t10_run5(td, "t9c_mod_caller_gen", s_caller_gen, "make_box = Box\nbox_w = lambda b: b.w\nprint(main())", "const makeBox=(w)=>new Box(w), boxW=b=>b.w; console.log(main().map(String).join(','));", "const makeBox=(w:bigint):Box=>({w}), boxW=(b:Box)=>b.w; console.log(main().map(String).join(','));", cpp_vec_i64, "[6, 6, 10]", "6,6,10", "[6,6,10]", "6,6,10")
+    r5 = xar_st_t9c_same_struct(td)
+    p_same = xar_parse_lisp(s_same)
+    p_cross = xar_parse_lisp(s_cross)
+    p_go = xar_parse_lisp(s_go)
+    if ((head(p_same) is None) or (head(p_cross) is None) or (head(p_go) is None)):
+        return xar_st_report("t9c-mod-traits", None, "parse error in t9c-mod-traits fixtures")
+    else:
+        rs_same, _a1, _b1, _c1, _d1 = xar_render_program_src(s_same, tail(p_same), "rust", None)
+        rs_cross, _a2, _b2, _c2, _d2 = xar_render_program_src(s_cross, tail(p_cross), "rust", None)
+        go_src, _a3, _b3, _c3, _d3 = xar_render_go_program_src(s_go, tail(p_go), None)
+        fr = xar_path_join(td, "t9c_mod_same.rs")
+        fg = xar_path_join(td, "t9c_mod_traits.go")
+        write_file(fr, rs_same)
+        write_file(fg, go_src)
+        ok_rs, e_rs = xar_validate_rust(fr, td)
+        ok_gf, e_gf = xar_validate_go(fg)
+        xar_safe_unlink(fr)
+        xar_safe_unlink(fg)
+        ok_go_run = xar_st_run_go(td, "t9c_mod_go", go_src, "461")
+        ok_rs_txt = xar_has_all(rs_cross, "use crate::m::{Ord, cmp};", "impl crate::m::Ord for Box {")
+        ok_go_txt = xar_has_all(
+            go_src,
+            "type M__Ord[A any] interface {",
+            "type N__Ord[A any] interface {",
+            "type M__OrdI64 struct{}",
+            "type N__OrdI64 struct{}",
+            "func m__cmp(",
+            "func n__cmp("
+        )
+        ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    ((ok_go_txt if al_truthy(ok_rs_txt) else None) if al_truthy(ok_go_run) else None)
+                                    if al_truthy(ok_gf)
+                                    else None
+                                )
+                                if al_truthy(ok_rs)
+                                else None
+                            )
+                            if al_truthy(al_at(r5, 0))
+                            else None
+                        )
+                        if al_truthy(al_at(r4, 0))
+                        else None
+                    )
+                    if al_truthy(al_at(r3, 0))
+                    else None
+                )
+                if al_truthy(al_at(r2, 0))
+                else None
+            )
+            if al_truthy(al_at(r1, 0))
+            else None
+        )
+        return xar_st_report("t9c-mod-traits", ok, (
+            "module-scoped traits (export, same-name m/n, cross-module impl, caller-side generic C++20, same-named struct impls) verified live across Py/JS/TS/Erl/C++20 + rustc + gofmt + go build"
+            if al_truthy(ok)
+            else (al_at(r1, 1) + " " + al_at(r2, 1) + " " + al_at(r3, 1) + " " + al_at(r4, 1) + " " + al_at(r5, 1) + " rs=" + xar_okstr(ok_rs, e_rs) + " gofmt=" + xar_okstr(ok_gf, e_gf) + " go-run=" + ("t" if al_truthy(ok_go_run) else "nil") + " rs-txt=" + ("t" if al_truthy(ok_rs_txt) else "nil") + " go-txt=" + ("t" if al_truthy(ok_go_txt) else "nil"))
+        ))
 
 # Dispatch one numbered self-test case (1..45) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 269 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1120,9 +1120,23 @@ pub fn xar_cpp_tuple_alval_loop(n: Val, acc: Val) -> Val {
     }
 }
 
-/// C++ name of a trait concept, honoring the declaration's own casing.
+/// C++ name of a trait concept resolved in `env`, qualifying cross-namespace traits as `m::Ord`.
+pub fn xar_cpp_trait_name_in(traw: String, env: Val, stbl: Val, kw: Val) -> String {
+    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+    let tmod = xar_key_mod(tkey);
+    let tbase = xar_key_base(tkey);
+    let pbase = xar_pascal_ident(al_map_get_or(stbl, concat("__trait_pascal_", tkey), tbase), kw);
+    let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
+    if ((!tmod.is_none()) && (!(cm == tmod))) {
+        concat(xar_cpp_fmt_mod_path(tmod, kw), "::", pbase)
+    } else {
+        pbase
+    }
+}
+
+/// C++ name of a trait concept without module scope.
 pub fn xar_cpp_trait_name(traw: String, stbl: Val, kw: Val) -> String {
-    xar_pascal_ident(al_map_get_or(stbl, concat("__trait_pascal_", string_downcase(traw)), traw), kw)
+    xar_cpp_trait_name_in(traw, None, stbl, kw)
 }
 
 /// Per-method parameter name of a concept requirement (`m2_y`), so two methods declaring the same
@@ -1155,13 +1169,13 @@ pub fn xar_cpp_concept_params(ms: Val, env: Val, stbl: Val, kw: Val, tpset: Val,
 }
 
 /// Alien name a C++ impl method is rendered under: its own name, which the overload set keys on, or
-/// a trait-qualified name when an ordinary top-level function already owns that name.
-pub fn xar_cpp_method_raw(tlow: String, mraw: String, stbl: Val) -> String {
+/// a trait-qualified name when an ordinary function in that module already owns that name.
+pub fn xar_cpp_method_raw(tkey: String, mraw: String, stbl: Val) -> String {
     let mlow = string_downcase(mraw);
-    if al_truthy(xar_trait_owns_method_p(tlow, mlow, stbl)) {
+    if al_truthy(xar_trait_owns_method_p(tkey, mlow, stbl)) {
         mraw
     } else {
-        concat(tlow, "-", mlow)
+        concat(xar_slash_to_dash(tkey), "-", mlow)
     }
 }
 
@@ -1182,35 +1196,54 @@ pub fn xar_cpp_member_ptys_loop(params: Val, kw: Val, env: Val, stbl: Val, acc: 
 }
 
 /// Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N */` stripped).
-pub fn xar_cpp_member_sig_key(d: Val, tlow: String, env: Val, stbl: Val) -> String {
-    let base = xar_cpp_method_raw(tlow, xar_impl_member_name(d), stbl);
+pub fn xar_cpp_member_sig_key(d: Val, tkey: String, env: Val, stbl: Val) -> String {
+    let base = xar_cpp_method_raw(tkey, xar_impl_member_name(d), stbl);
     let kw = xar_env_kw(env);
     let (params, _hr, _rt) = xar_def_sig_parts(d);
     concat(string_downcase(base), "(", xar_cpp_member_ptys_loop(params, kw, env, stbl, None), ")")
 }
 
 /// Check whether any member of one impl shares the given C++ overload signature key.
-pub fn xar_cpp_impl_has_sig_p(ds: Val, sig: String, tlow: String, env: Val, stbl: Val) -> bool {
+pub fn xar_cpp_impl_has_sig_p(ds: Val, sig: String, tkey: String, env: Val, stbl: Val) -> bool {
     if ds.is_none() {
         None
-    } else if (xar_cpp_member_sig_key(head(ds), tlow, env, stbl) == sig) {
+    } else if (xar_cpp_member_sig_key(head(ds), tkey, env, stbl) == sig) {
         true
     } else {
-        xar_cpp_impl_has_sig_p(tail(ds), sig, tlow, env, stbl)
+        xar_cpp_impl_has_sig_p(tail(ds), sig, tkey, env, stbl)
     }
 }
 
-/// True when an earlier impl of trait `tlow` (before `target`) already defines an overload with the
-/// same C++ parameter signature `sig`.
-pub fn xar_cpp_earlier_has_sig_p(impls: Val, target: Val, sig: String, tlow: String, env: Val, stbl: Val) -> bool {
-    if impls.is_none() {
-        None
-    } else if (head(impls) == target) {
-        None
-    } else if al_truthy(xar_cpp_impl_has_sig_p(xar_impl_members(head(impls)), sig, tlow, env, stbl)) {
-        true
+/// Effective C++ namespace module for an impl written in `imod` for trait `tkey`: top-level caller
+/// impls reopen the trait's module namespace so they share overload resolution with its own impls.
+pub fn xar_cpp_eff_impl_mod(imod: Val, tkey: String) -> Val {
+    let tmod = xar_key_mod(tkey);
+    if (imod.is_none() && (!tmod.is_none())) {
+        tmod
     } else {
-        xar_cpp_earlier_has_sig_p(tail(impls), target, sig, tlow, env, stbl)
+        imod
+    }
+}
+
+/// True when an earlier impl record of trait `tkey` in the same effective C++ namespace (before
+/// `(target, target-mod)`) already defines an overload with the same C++ parameter signature `sig`.
+pub fn xar_cpp_earlier_has_sig_p(recs: Val, target: Val, target_mod: Val, sig: String, tkey: String, env: Val, stbl: Val) -> bool {
+    if recs.is_none() {
+        None
+    } else {
+        let rec = head(recs);
+        let rf = xar_impl_rec_form(rec);
+        let rm = xar_impl_rec_mod(rec);
+        let renv = xar_impl_rec_env(rec, env);
+        let same_ns = (xar_cpp_eff_impl_mod(rm, tkey) == xar_cpp_eff_impl_mod(target_mod, tkey));
+        if ((rf == target) && (rm == target_mod)) {
+            None
+        } else if (al_truthy(same_ns) &&
+            al_truthy(xar_cpp_impl_has_sig_p(xar_impl_members(rf), sig, tkey, renv, stbl))) {
+            true
+        } else {
+            xar_cpp_earlier_has_sig_p(tail(recs), target, target_mod, sig, tkey, env, stbl)
+        }
     }
 }
 
@@ -1229,13 +1262,14 @@ pub fn xar_cpp_has_bool_pty_p(ptypes: Val) -> bool {
 /// C++20 `std::same_as<bool> || std::same_as<std::nullptr_t>` forwarding template on the trait
 /// method name, so string literals (`const char*`) bind to `std::string` instead of `bool` and
 /// `nullptr` (`nil`) binds to `bool` instead of `std::string(nullptr)`.
-pub fn xar_cpp_bool_wrap_p(f: Val, d: Val, tlow: String, env: Val, stbl: Val) -> bool {
+pub fn xar_cpp_bool_wrap_p(f: Val, d: Val, tkey: String, env: Val, stbl: Val) -> bool {
     let (_traw, ty) = xar_impl_hdr(f);
     if (!(xar_ty_head_label(ty) == "bool")) {
         None
     } else {
-        let sig = xar_cpp_member_sig_key(d, tlow, env, stbl);
-        let collides = xar_cpp_earlier_has_sig_p(xar_trait_impls(tlow, stbl), f, sig, tlow, env, stbl);
+        let cm = xar_env_curmod(env);
+        let sig = xar_cpp_member_sig_key(d, tkey, env, stbl);
+        let collides = xar_cpp_earlier_has_sig_p(xar_trait_impl_recs(tkey, stbl), f, cm, sig, tkey, env, stbl);
         if al_truthy(collides) {
             None
         } else {
@@ -1273,13 +1307,13 @@ pub fn xar_cpp_bool_wrap_parts(pnames: Val, ptypes: Val, idx: i64, acc_tp: Val, 
 
 /// Emit the constrained inline forwarding template overload of one `bool` impl member so `const char*`
 /// never beats `std::string` via pointer-to-bool conversion and `nullptr` dispatches to `bool`.
-pub fn xar_cpp_bool_wrap_decl(f: Val, d: Val, tlow: String, env: Val, stbl: Val) -> String {
-    let (traw, ty) = xar_impl_hdr(f);
+pub fn xar_cpp_bool_wrap_decl(f: Val, d: Val, tkey: String, env: Val, stbl: Val) -> String {
+    let (_traw, ty) = xar_impl_hdr(f);
     let kw = xar_env_kw(env);
     let cm = xar_env_curmod(env);
     let mraw = xar_impl_member_name(d);
-    let ov_name = xar_cpp_fn_name_for(xar_cpp_method_raw(tlow, mraw, stbl), cm, kw);
-    let helper_name = xar_cpp_fn_name_for(concat(xar_impl_base_raw(traw, ty), "-", string_downcase(mraw)), cm, kw);
+    let ov_name = xar_cpp_fn_name_for(xar_cpp_method_raw(tkey, mraw, stbl), cm, kw);
+    let helper_name = xar_cpp_fn_name_for(concat(xar_impl_base_raw_in(tkey, cm, ty), "-", string_downcase(mraw)), cm, kw);
     let params = head(tail(tail(d)));
     let rest = tail(tail(tail(d)));
     let mod_ctx = xar_env_to_mod_ctx(env);
@@ -1297,40 +1331,45 @@ pub fn xar_cpp_bool_wrap_decl(f: Val, d: Val, tlow: String, env: Val, stbl: Val)
 }
 
 /// Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
-/// impl already claims the exact same C++ overload signature, or when a `bool` impl member is
-/// fronted by a constrained forwarding template.
-pub fn xar_cpp_impl_member_for(f: Val, d: Val, tlow: String, env: Val, stbl: Val) -> Val {
+/// impl in the same namespace claims the same overload signature, when a cross-namespace impl lives
+/// in another module's namespace, or when a `bool` impl member is fronted by a forwarding template.
+pub fn xar_cpp_impl_member_for(f: Val, d: Val, tkey: String, env: Val, stbl: Val) -> Val {
+    let cm = xar_env_curmod(env);
+    let tmod = xar_key_mod(tkey);
+    let cross_ns = ((!cm.is_none()) && ((!tmod.is_none()) && (!(cm == tmod))));
     let mraw = xar_impl_member_name(d);
-    let sig = xar_cpp_member_sig_key(d, tlow, env, stbl);
-    let collides = xar_cpp_earlier_has_sig_p(xar_trait_impls(tlow, stbl), f, sig, tlow, env, stbl);
-    if (al_truthy(collides) || al_truthy(xar_cpp_bool_wrap_p(f, d, tlow, env, stbl))) {
-        let (traw, ty) = xar_impl_hdr(f);
-        xar_impl_member_rename(xar_impl_base_raw(traw, ty), d)
-    } else if al_truthy(xar_trait_owns_method_p(tlow, string_downcase(mraw), stbl)) {
+    let sig = xar_cpp_member_sig_key(d, tkey, env, stbl);
+    let collides = xar_cpp_earlier_has_sig_p(xar_trait_impl_recs(tkey, stbl), f, cm, sig, tkey, env, stbl);
+    if (al_truthy(cross_ns) ||
+        al_truthy(collides) ||
+        al_truthy(xar_cpp_bool_wrap_p(f, d, tkey, env, stbl))) {
+        let (_traw, ty) = xar_impl_hdr(f);
+        xar_impl_member_rename(xar_impl_base_raw_in(tkey, cm, ty), d)
+    } else if al_truthy(xar_trait_owns_method_p(tkey, string_downcase(mraw), stbl)) {
         d
     } else {
-        cons(head(d), cons(string_to_symbol(xar_cpp_method_raw(tlow, mraw, stbl)), tail(tail(d))))
+        cons(head(d), cons(string_to_symbol(xar_cpp_method_raw(tkey, mraw, stbl)), tail(tail(d))))
     }
 }
 
 /// Rename every member of an impl that needs a trait-qualified or collision-disambiguated C++ name.
-pub fn xar_cpp_impl_members_named(f: Val, tlow: String, env: Val, stbl: Val) -> Val {
+pub fn xar_cpp_impl_members_named(f: Val, tkey: String, env: Val, stbl: Val) -> Val {
     xar_map_list(
         xar_impl_members(f),
         (|d| {
-            xar_cpp_impl_member_for(f, d, tlow, env, stbl)
+            xar_cpp_impl_member_for(f, d, tkey, env, stbl)
         })
     )
 }
 
 /// Emit one `{ m(x, y) } -> std::convertible_to<R>;` requirement per trait method.
-pub fn xar_cpp_concept_reqs(ms: Val, tlow: String, env: Val, stbl: Val, kw: Val, tpset: Val, acc: XarStrlist) -> String {
+pub fn xar_cpp_concept_reqs(ms: Val, tkey: String, env: Val, stbl: Val, kw: Val, tpset: Val, acc: XarStrlist) -> String {
     if ms.is_none() {
         bytes_concat(reverse(acc))
     } else {
         let (mraw, params, has_ret, ret) = xar_trait_method_parts(head(ms));
-        let call = concat(xar_cpp_fn_name_for(xar_cpp_method_raw(tlow, mraw, stbl), xar_env_curmod(env), kw), "(", xar_cpp_concept_args(params, mraw, kw, None), ")");
-        xar_cpp_concept_reqs(tail(ms), tlow, env, stbl, kw, tpset, cons(
+        let call = concat(xar_cpp_fn_name_for(xar_cpp_method_raw(tkey, mraw, stbl), xar_env_curmod(env), kw), "(", xar_cpp_concept_args(params, mraw, kw, None), ")");
+        xar_cpp_concept_reqs(tail(ms), tkey, env, stbl, kw, tpset, cons(
             if al_truthy(has_ret) {
                 concat("  { ", call, " } -> std::convertible_to<", xar_cpp_render_ret_type_tp(ret, kw, env, stbl, tpset), ">;\n")
             } else {
@@ -1352,47 +1391,53 @@ pub fn xar_cpp_concept_args(params: Val, mraw: String, kw: Val, acc: XarStrlist)
 }
 
 /// Emit prototypes (and constrained `bool` forwarding templates) for every member of one impl.
-pub fn xar_cpp_impl_protos_for(f: Val, ds: Val, tlow: String, env: Val, stbl: Val, acc: XarStrlist) -> String {
+pub fn xar_cpp_impl_protos_for(f: Val, ds: Val, tkey: String, env: Val, stbl: Val, acc: XarStrlist) -> String {
     if ds.is_none() {
         bytes_concat(reverse(acc))
     } else {
         let d = head(ds);
-        let named = xar_cpp_impl_member_for(f, d, tlow, env, stbl);
+        let named = xar_cpp_impl_member_for(f, d, tkey, env, stbl);
         let proto = xar_cpp_render_defun_proto(named, "pub", env, stbl);
-        let wrap = if al_truthy(xar_cpp_bool_wrap_p(f, d, tlow, env, stbl)) {
-            xar_cpp_bool_wrap_decl(f, d, tlow, env, stbl)
+        let wrap = if al_truthy(xar_cpp_bool_wrap_p(f, d, tkey, env, stbl)) {
+            xar_cpp_bool_wrap_decl(f, d, tkey, env, stbl)
         } else {
             ""
         };
-        xar_cpp_impl_protos_for(f, tail(ds), tlow, env, stbl, cons(concat(proto, wrap), acc))
+        xar_cpp_impl_protos_for(f, tail(ds), tkey, env, stbl, cons(concat(proto, wrap), acc))
     }
 }
 
 /// Emit constrained `bool` forwarding templates for an orphan impl whose trait was not declared here.
-pub fn xar_cpp_impl_bool_wraps(f: Val, ds: Val, tlow: String, env: Val, stbl: Val, acc: XarStrlist) -> String {
+pub fn xar_cpp_impl_bool_wraps(f: Val, ds: Val, tkey: String, env: Val, stbl: Val, acc: XarStrlist) -> String {
     if ds.is_none() {
         bytes_concat(reverse(acc))
     } else {
         let d = head(ds);
-        let wrap = if al_truthy(xar_cpp_bool_wrap_p(f, d, tlow, env, stbl)) {
-            concat(xar_cpp_bool_wrap_decl(f, d, tlow, env, stbl), "\n")
+        let wrap = if al_truthy(xar_cpp_bool_wrap_p(f, d, tkey, env, stbl)) {
+            concat(xar_cpp_bool_wrap_decl(f, d, tkey, env, stbl), "\n")
         } else {
             ""
         };
-        xar_cpp_impl_bool_wraps(f, tail(ds), tlow, env, stbl, (if (wrap.len() == 0) { acc } else { cons(wrap, acc) }))
+        xar_cpp_impl_bool_wraps(f, tail(ds), tkey, env, stbl, (if (wrap.len() == 0) { acc } else { cons(wrap, acc) }))
     }
 }
 
-/// Hoist the prototypes of every impl method of a trait above its concept, so unqualified lookup in
-/// the concept and in later constrained templates finds the whole overload set.
-pub fn xar_cpp_trait_impl_protos(impls: Val, tlow: String, env: Val, stbl: Val, acc: XarStrlist) -> String {
-    if impls.is_none() {
+/// Hoist prototypes of every impl record of a trait that lives in `want-mod` (including top-level
+/// caller-side impls that reopen `namespace want-mod`) above its concept so constrained generics
+/// inside the module see caller-side overloads during phase-1 lookup.
+pub fn xar_cpp_trait_impl_protos(recs: Val, tkey: String, want_mod: Val, env: Val, stbl: Val, acc: XarStrlist) -> String {
+    if recs.is_none() {
         bytes_concat(reverse(acc))
     } else {
-        xar_cpp_trait_impl_protos(tail(impls), tlow, env, stbl, cons(
-            xar_cpp_impl_protos_for(head(impls), xar_impl_members(head(impls)), tlow, env, stbl, None),
+        let rec = head(recs);
+        let rf = xar_impl_rec_form(rec);
+        let rm = xar_impl_rec_mod(rec);
+        let renv = xar_impl_rec_env(rec, env);
+        xar_cpp_trait_impl_protos(tail(recs), tkey, want_mod, env, stbl, if ((rm == want_mod) || (rm.is_none() && (!want_mod.is_none()))) {
+            cons(xar_cpp_impl_protos_for(rf, xar_impl_members(rf), tkey, renv, stbl, None), acc)
+        } else {
             acc
-        ))
+        })
     }
 }
 
@@ -1410,16 +1455,17 @@ pub fn xar_cpp_impl_protos(ds: Val, env: Val, stbl: Val, acc: XarStrlist) -> Str
 pub fn xar_cpp_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
     let (traw, tyvar) = xar_trait_hdr(f);
     let kw = xar_env_kw(env);
-    let tlow = string_downcase(traw);
-    let cname = xar_cpp_trait_name(traw, stbl, kw);
+    let cm = xar_env_curmod(env);
+    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+    let cname = xar_cpp_trait_name_in(traw, env, stbl, kw);
     let tvlow = (if (tyvar == "") { "a" } else { tyvar });
     let tv = xar_pascal_ident(tvlow, kw);
     let tpset = map_put(HashMap::new(), tvlow, tv);
     let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
     let ms = xar_trait_methods(f);
-    let protos = xar_cpp_trait_impl_protos(xar_trait_impls(tlow, stbl), tlow, env, stbl, None);
+    let protos = xar_cpp_trait_impl_protos(xar_trait_impl_recs(tkey, stbl), tkey, cm, env, stbl, None);
     let ps = xar_cpp_concept_params(ms, env, stbl_tp, kw, tpset, HashMap::new(), None);
-    let reqs = xar_cpp_concept_reqs(ms, tlow, env, stbl_tp, kw, tpset, None);
+    let reqs = xar_cpp_concept_reqs(ms, tkey, env, stbl_tp, kw, tpset, None);
     concat((if (protos.len() == 0) { "" } else { concat(protos, "\n") }), "// ", xar_cpp_sanitize_comment(xar_trait_note(cname), None), "\n", "template <typename ", tv, ">\n", if (reqs.len() == 0) {
         concat("concept ", cname, " = true;\n\n")
     } else {
@@ -1427,19 +1473,28 @@ pub fn xar_cpp_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
     })
 }
 
-/// Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method, which
-/// is exactly the zero-overhead static dispatch the concept checks for.
+/// Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
+/// top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
 pub fn xar_cpp_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
     let (traw, ty) = xar_impl_hdr(f);
     let kw = xar_env_kw(env);
-    let tlow = string_downcase(traw);
-    let cname = xar_cpp_trait_name(traw, stbl, kw);
-    let wraps = if (xar_trait_form_of(tlow, stbl)).is_none() {
-        xar_cpp_impl_bool_wraps(f, xar_impl_members(f), tlow, env, stbl, None)
+    let cm = xar_env_curmod(env);
+    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+    let tmod = xar_key_mod(tkey);
+    let cname = xar_cpp_trait_name_in(traw, env, stbl, kw);
+    let wraps = if (xar_trait_form_of(tkey, stbl)).is_none() {
+        xar_cpp_impl_bool_wraps(f, xar_impl_members(f), tkey, env, stbl, None)
     } else {
         ""
     };
-    concat("// ", xar_cpp_sanitize_comment(concat("Alien impl (", cname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tlow, env, stbl), env, stbl, None), wraps)
+    let defs = xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tkey, env, stbl), env, stbl, None);
+    let body = concat("// ", xar_cpp_sanitize_comment(concat("Alien impl (", cname, " ", xar_ty_expr_label(ty), ")"), None), "\n", defs, wraps);
+    if (cm.is_none() && (!tmod.is_none())) {
+        let ns = xar_cpp_fmt_mod_path(tmod, kw);
+        concat("namespace ", ns, " {\n\n", body, "}  // namespace ", ns, "\n\n")
+    } else {
+        body
+    }
 }
 
 /// Render the member definitions of a C++20 impl as overloads of the trait method name.
@@ -1476,11 +1531,11 @@ pub fn xar_cpp_fmt_tparams_decl(tvars: Val, acc: Val) -> Val {
 
 /// Format one constrained C++20 template parameter: the terse `Ord A` form for a single constraint,
 /// plain `typename A` when several constraints move to the trailing `requires` clause.
-pub fn xar_cpp_tparam_entry(tv: Val, cs: Val, stbl: Val, kw: Val, with_defaults: Val, multi: Val) -> String {
+pub fn xar_cpp_tparam_entry(tv: Val, cs: Val, env: Val, stbl: Val, kw: Val, with_defaults: Val, multi: Val) -> String {
     let head_2 = if (al_truthy(multi) || cs.is_none()) {
         concat("typename ", tv)
     } else {
-        concat(xar_cpp_trait_name(head(cs), stbl, kw), " ", tv)
+        concat(xar_cpp_trait_name_in(head(cs), env, stbl, kw), " ", tv)
     };
     if al_truthy(with_defaults) {
         concat(head_2, " = AlVal")
@@ -1490,16 +1545,16 @@ pub fn xar_cpp_tparam_entry(tv: Val, cs: Val, stbl: Val, kw: Val, with_defaults:
 }
 
 /// Build the trailing `requires (Ord<A> && Eq<A>)` clause for parameters carrying several constraints.
-pub fn xar_cpp_requires_terms(tvars: Val, bounds: Val, stbl: Val, kw: Val, acc: XarStrlist) -> XarStrlist {
+pub fn xar_cpp_requires_terms(tvars: Val, bounds: Val, env: Val, stbl: Val, kw: Val, acc: XarStrlist) -> XarStrlist {
     if tvars.is_none() {
         reverse(acc)
     } else {
         let cs = (if bounds.is_none() { None } else { head(bounds) });
-        xar_cpp_requires_terms(tail(tvars), (if bounds.is_none() { None } else { tail(bounds) }), stbl, kw, xar_rev_append(
+        xar_cpp_requires_terms(tail(tvars), (if bounds.is_none() { None } else { tail(bounds) }), env, stbl, kw, xar_rev_append(
             xar_map_list(
                 cs,
                 (|c| {
-                    concat(xar_cpp_trait_name(c, stbl, kw), "<", head(tvars), ">")
+                    concat(xar_cpp_trait_name_in(c, env, stbl, kw), "<", head(tvars), ">")
                 })
             ),
             acc
@@ -1509,13 +1564,13 @@ pub fn xar_cpp_requires_terms(tvars: Val, bounds: Val, stbl: Val, kw: Val, acc: 
 
 /// Format the C++20 template header of a Wave-T9C constrained declaration, keeping declaration and
 /// definition textually identical so the two agree on their constraints.
-pub fn xar_cpp_tparams_decl_b(tvars: Val, bounds: Val, stbl: Val, kw: Val, with_defaults: Val, acc: XarStrlist) -> String {
+pub fn xar_cpp_tparams_decl_b(tvars: Val, bounds: Val, env: Val, stbl: Val, kw: Val, with_defaults: Val, acc: XarStrlist) -> String {
     let multi = xar_multi_bound_p(bounds);
     if tvars.is_none() {
         ""
     } else {
-        concat("template <", string_join(xar_cpp_tparam_entries(tvars, bounds, stbl, kw, with_defaults, multi, None), ", "), ">\n", if al_truthy(multi) {
-            concat("requires (", string_join(xar_cpp_requires_terms(tvars, bounds, stbl, kw, None), " && "), ")\n")
+        concat("template <", string_join(xar_cpp_tparam_entries(tvars, bounds, env, stbl, kw, with_defaults, multi, None), ", "), ">\n", if al_truthy(multi) {
+            concat("requires (", string_join(xar_cpp_requires_terms(tvars, bounds, env, stbl, kw, None), " && "), ")\n")
         } else {
             ""
         })
@@ -1523,12 +1578,12 @@ pub fn xar_cpp_tparams_decl_b(tvars: Val, bounds: Val, stbl: Val, kw: Val, with_
 }
 
 /// Format every constrained template parameter of a declaration in order.
-pub fn xar_cpp_tparam_entries(tvars: Val, bounds: Val, stbl: Val, kw: Val, with_defaults: Val, multi: Val, acc: XarStrlist) -> XarStrlist {
+pub fn xar_cpp_tparam_entries(tvars: Val, bounds: Val, env: Val, stbl: Val, kw: Val, with_defaults: Val, multi: Val, acc: XarStrlist) -> XarStrlist {
     if tvars.is_none() {
         reverse(acc)
     } else {
-        xar_cpp_tparam_entries(tail(tvars), (if bounds.is_none() { None } else { tail(bounds) }), stbl, kw, with_defaults, multi, cons(
-            xar_cpp_tparam_entry(head(tvars), (if bounds.is_none() { None } else { head(bounds) }), stbl, kw, with_defaults, multi),
+        xar_cpp_tparam_entries(tail(tvars), (if bounds.is_none() { None } else { tail(bounds) }), env, stbl, kw, with_defaults, multi, cons(
+            xar_cpp_tparam_entry(head(tvars), (if bounds.is_none() { None } else { head(bounds) }), env, stbl, kw, with_defaults, multi),
             acc
         ))
     }
@@ -5128,7 +5183,7 @@ pub fn xar_cpp_render_defun_proto(form: Val, kind_tag: Val, env0: Val, stbl: Val
         let (tvars, tpset) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
         let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
         let tdecl = if al_truthy(xar_any_bounds_p(bounds)) {
-            xar_cpp_tparams_decl_b(tvars, bounds, stbl, kw, None, None)
+            xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
         } else {
             xar_cpp_fmt_tparams_decl_opts(tvars, true, None)
         };
@@ -5396,7 +5451,7 @@ pub fn xar_cpp_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) 
     let (tvars, tpset) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
     let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
     let tdecl = if al_truthy(xar_any_bounds_p(bounds)) {
-        xar_cpp_tparams_decl_b(tvars, bounds, stbl, kw, None, None)
+        xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
     } else {
         xar_cpp_fmt_tparams_decl_opts(tvars, (!al_truthy(was_fwd)), None)
     };
@@ -5941,7 +5996,20 @@ pub fn xar_cpp_type_decl_form_p(f: Val) -> Val {
     }
 }
 
-/// Identify sibling `struct`/`data` types referenced before their definition so they get forward declarations and `AlBox<T>` boxing.
+/// Collect type references from an impl's member parameter and return annotations for C++20 forward decls.
+pub fn xar_cpp_impl_ty_refs_loop(ds: Val, all_tys: Val, acc: Val) -> Val {
+    if ds.is_none() {
+        acc
+    } else {
+        let (params, has_ret, ret) = xar_def_sig_parts(head(ds));
+        let a1 = xar_cpp_collect_fields_ty_refs(params, all_tys, acc);
+        let a2 = (if al_truthy(has_ret) { xar_cpp_collect_ty_refs(ret, all_tys, a1) } else { a1 });
+        xar_cpp_impl_ty_refs_loop(tail(ds), all_tys, a2)
+    }
+}
+
+/// Identify sibling `struct`/`data` types referenced before their definition (including top-level types
+/// used in caller-side impl prototypes hoisted into an earlier module namespace) so they get forward decls.
 pub fn xar_cpp_find_fwd_types(forms: Val, idx: Val, last_ty: Val, all_tys: Val, defined: Val, env: Val, stbl: Val, need_fwd: Val) -> Val {
     if forms.is_none() {
         need_fwd
@@ -5950,7 +6018,21 @@ pub fn xar_cpp_find_fwd_types(forms: Val, idx: Val, last_ty: Val, all_tys: Val, 
         let rem = tail(forms);
         let kw = xar_env_kw(env);
         let cm = xar_env_curmod(env);
-        if (!al_truthy(xar_cpp_type_decl_form_p(f))) {
+        if (pairp(f) && symbolp(head(f)) && (head(f).to_string() == "import")) {
+            xar_cpp_find_fwd_types(rem, al_wrap((idx + 1)), last_ty, all_tys, defined, xar_cpp_env_apply_import(env, f, stbl), stbl, need_fwd)
+        } else if (cm.is_none() && al_truthy(xar_impl_form_p(f))) {
+            let (traw, ty) = xar_impl_hdr(f);
+            let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+            let nf2 = if (!xar_key_mod(tkey).is_none()) {
+                {
+                    let refs = xar_cpp_impl_ty_refs_loop(xar_impl_members(f), all_tys, xar_cpp_collect_ty_refs(ty, all_tys, HashMap::new()));
+                    xar_cpp_mark_undef_refs(map_keys(refs), HashMap::new(), "", need_fwd)
+                }
+            } else {
+                need_fwd
+            };
+            xar_cpp_find_fwd_types(rem, al_wrap((idx + 1)), last_ty, all_tys, defined, env, stbl, nf2)
+        } else if (!al_truthy(xar_cpp_type_decl_form_p(f))) {
             xar_cpp_find_fwd_types(rem, al_wrap((idx + 1)), last_ty, all_tys, defined, env, stbl, need_fwd)
         } else {
             let hn = head(f).to_string();

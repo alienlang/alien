@@ -1076,25 +1076,39 @@ pub fn xar_erl_render_type(ty0: Val, env: Val, stbl: Val, tpset: Val) -> Val {
 }
 
 /// Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list.
-pub fn xar_erl_collect_funs_loop(forms: Val, curmod: Val, kw: Val, stbl: Val, funs: Val, vars: Val, exps: Val, exp_seen: Val) -> Val {
+pub fn xar_erl_collect_funs_loop(forms: Val, curmod: Val, mod_ctx: Val, kw: Val, stbl: Val, funs: Val, vars: Val, exps: Val, exp_seen: Val) -> Val {
     if forms.is_none() {
         (funs, vars, reverse(exps))
     } else {
         let f = head(forms);
         let rem = tail(forms);
         if (!(pairp(f) && symbolp(head(f)))) {
-            xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs, vars, exps, exp_seen)
+            xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs, vars, exps, exp_seen)
         } else {
             let hn = head(f).to_string();
             let flen = xar_proper_list_len(f);
-            if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
+            if (hn == "import") {
+                xar_erl_collect_funs_loop(rem, curmod, xar_mod_ctx_apply_import(mod_ctx, f, stbl), kw, stbl, funs, vars, exps, exp_seen)
+            } else if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
                 let mlow = string_downcase(head(tail(f)).to_string());
-                let (f1, v1, e1) = xar_erl_collect_funs_loop(tail(tail(f)), mlow, kw, stbl, funs, vars, None, exp_seen);
+                let (f1, v1, e1) = xar_erl_collect_funs_loop(tail(tail(f)), mlow, xar_mod_ctx_empty(mlow), kw, stbl, funs, vars, None, exp_seen);
                 let exps2 = xar_rev_append(e1, exps);
                 let seen2 = xar_erl_add_seen_list(e1, exp_seen);
-                xar_erl_collect_funs_loop(rem, curmod, kw, stbl, f1, v1, exps2, seen2)
+                xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, f1, v1, exps2, seen2)
             } else if al_truthy(xar_impl_form_p(f)) {
-                xar_erl_collect_funs_loop(xar_append_fast(xar_impl_expansion_defs(f, stbl), rem), curmod, kw, stbl, funs, vars, exps, exp_seen)
+                let (traw, _ty) = xar_impl_hdr(f);
+                let tkey = xar_resolve_trait_key_ctx(traw, mod_ctx, stbl);
+                let tmod = xar_key_mod(tkey);
+                let (mems, fwds) = xar_impl_expansion_parts_in(f, tkey, curmod, stbl);
+                let (f1, v1, e1) = xar_erl_collect_funs_loop(mems, curmod, mod_ctx, kw, stbl, funs, vars, None, exp_seen);
+                let exps1 = xar_rev_append(e1, exps);
+                let seen1 = xar_erl_add_seen_list(e1, exp_seen);
+                if fwds.is_none() {
+                    xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, f1, v1, exps1, seen1)
+                } else {
+                    let (f2, v2, e2) = xar_erl_collect_funs_loop(fwds, tmod, xar_mod_ctx_empty(tmod), kw, stbl, f1, v1, None, seen1);
+                    xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, f2, v2, xar_rev_append(e2, exps1), xar_erl_add_seen_list(e2, seen1))
+                }
             } else if ((flen >= 3) &&
                 ((((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                         al_truthy(xar_fn_hdr_p(head(tail(f))))) ||
@@ -1112,7 +1126,7 @@ pub fn xar_erl_collect_funs_loop(forms: Val, curmod: Val, kw: Val, stbl: Val, fu
                 let funs1 = (if (fix_k >= 0) { map_put(funs0, concat("__var_macro_", key), fix_k) } else { funs0 });
                 let is_pub = xar_str_eq2(hn, "def", "defun");
                 let add_exp = (if al_truthy(is_pub) { (!exp_seen.contains_key(ea_key)) } else { None });
-                xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs1, vars, (if al_truthy(add_exp) { cons(ea_key, exps) } else { exps }), (if al_truthy(add_exp) { map_put(exp_seen, ea_key, true) } else { exp_seen }))
+                xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs1, vars, (if al_truthy(add_exp) { cons(ea_key, exps) } else { exps }), (if al_truthy(add_exp) { map_put(exp_seen, ea_key, true) } else { exp_seen }))
             } else if ((hn == "defvar") && (flen >= 2) && symbolp(head(tail(f)))) {
                 let raw = head(tail(f)).to_string();
                 let low = string_downcase(raw);
@@ -1121,9 +1135,9 @@ pub fn xar_erl_collect_funs_loop(forms: Val, curmod: Val, kw: Val, stbl: Val, fu
                 let ea_key = concat(ename, "/0");
                 let funs1 = map_put(funs, concat("__def_", ea_key), true);
                 let vars1 = map_put(vars, key, ename);
-                xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs1, vars1, exps, exp_seen)
+                xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs1, vars1, exps, exp_seen)
             } else {
-                xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs, vars, exps, exp_seen)
+                xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs, vars, exps, exp_seen)
             }
         }
     }
@@ -3244,9 +3258,10 @@ pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, 
         ""
     };
     let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
+    let benv = vec![HashMap::new(), HashMap::new(), kw, cm, xar_erl_env_aliases(env0), xar_erl_env_unqual(env0)];
     let req_cmt = if al_truthy(xar_any_bounds_p(bounds)) {
         concat("% requires: ", xar_sanitize_comment(
-            xar_bounds_note(xar_pascal_tparams(tparams, kw, None), bounds, stbl, kw, None),
+            xar_bounds_note_in(xar_pascal_tparams(tparams, kw, None), bounds, benv, stbl, kw, "py", None),
             None
         ), "\n")
     } else {
@@ -4219,7 +4234,7 @@ pub fn xar_erl_trait_callbacks(ms: Val, env: Val, stbl: Val, kw: Val, tpset: Val
     } else {
         let (mraw, params, has_ret, ret) = xar_trait_method_parts(head(ms));
         xar_erl_trait_callbacks(tail(ms), env, stbl, kw, tpset, cons(
-            concat("% -callback ", xar_erl_flat_fn_name(mraw, None, kw, stbl), "(", xar_erl_trait_ptys(params, env, stbl, tpset, None), ") -> ", (if al_truthy(has_ret) { xar_erl_render_type(ret, env, stbl, tpset) } else { "any()" }), ".\n"),
+            concat("% -callback ", xar_erl_flat_fn_name(mraw, xar_erl_env_curmod(env), kw, stbl), "(", xar_erl_trait_ptys(params, env, stbl, tpset, None), ") -> ", (if al_truthy(has_ret) { xar_erl_render_type(ret, env, stbl, tpset) } else { "any()" }), ".\n"),
             acc
         ))
     }
@@ -4230,7 +4245,14 @@ pub fn xar_erl_trait_callbacks(ms: Val, env: Val, stbl: Val, kw: Val, tpset: Val
 pub fn xar_erl_render_trait(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val) -> Val {
     let (traw, tyvar) = xar_trait_hdr(f);
     let kw = xar_erl_env_kw(env);
-    let tname = al_map_get_or(stbl, concat("__trait_pascal_", string_downcase(traw)), traw);
+    let cm = xar_erl_env_curmod(env);
+    let tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl);
+    let tbase = al_map_get_or(stbl, concat("__trait_pascal_", tkey), xar_key_base(tkey));
+    let tname = if ((!cm.is_none()) && (!(al_truthy(xar_erl_is_single_mod_p(cm, stbl))))) {
+        concat(xar_erl_mod_atom(cm, kw), "__", tbase)
+    } else {
+        tbase
+    };
     let tpset = (if (tyvar == "") { None } else { xar_tparam_strs_to_set(vec![tyvar], HashMap::new()) });
     let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
     let ann = (if al_truthy(annotate) { xar_erl_annotate_line(f) } else { "" });
@@ -4372,23 +4394,26 @@ pub fn xar_erl_type_guard(ty: Val, vn: String, env: Val, stbl: Val) -> String {
     }
 }
 
-/// Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
-pub fn xar_erl_split_guarded(impls: Val, vn: String, env: Val, stbl: Val, acc_g: Val, acc_u: Val) -> Val {
-    if impls.is_none() {
+/// Split Erlang impl records into those with a guard and those without, resolving each impl's target
+/// type in its own module scope so the unguarded catch-all lands last.
+pub fn xar_erl_split_guarded(recs: Val, vn: String, env: Val, stbl: Val, acc_g: Val, acc_u: Val) -> Val {
+    if recs.is_none() {
         (reverse(acc_g), reverse(acc_u))
     } else {
-        let (_tr, ty) = xar_impl_hdr(head(impls));
-        if ((xar_erl_type_guard(ty, vn, env, stbl)).len() == 0) {
-            xar_erl_split_guarded(tail(impls), vn, env, stbl, acc_g, cons(head(impls), acc_u))
+        let rec = head(recs);
+        let ienv = xar_erl_env_with_mod(env, xar_impl_rec_mod(rec), xar_impl_rec_al(rec), xar_impl_rec_uq(rec));
+        let (_tr, ty) = xar_impl_hdr(xar_impl_rec_form(rec));
+        if ((xar_erl_type_guard(ty, vn, ienv, stbl)).len() == 0) {
+            xar_erl_split_guarded(tail(recs), vn, env, stbl, acc_g, cons(rec, acc_u))
         } else {
-            xar_erl_split_guarded(tail(impls), vn, env, stbl, cons(head(impls), acc_g), acc_u)
+            xar_erl_split_guarded(tail(recs), vn, env, stbl, cons(rec, acc_g), acc_u)
         }
     }
 }
 
-/// Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause.
-pub fn xar_erl_order_impls(impls: Val, vn: String, env: Val, stbl: Val) -> Val {
-    let (g, u) = xar_erl_split_guarded(impls, vn, env, stbl, None, None);
+/// Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+pub fn xar_erl_order_impls(recs: Val, vn: String, env: Val, stbl: Val) -> Val {
+    let (g, u) = xar_erl_split_guarded(recs, vn, env, stbl, None, None);
     if u.is_none() {
         g
     } else {
@@ -4406,57 +4431,61 @@ pub fn xar_erl_param_vars(params: Val, acc: XarStrlist) -> XarStrlist {
     }
 }
 
-/// Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
-/// the function is total.
-pub fn xar_erl_dispatch_clauses(nm: String, mlow: String, impls: Val, vars: XarStrlist, vn: String, env: Val, kw: Val, stbl: Val, acc: XarStrlist) -> String {
-    if impls.is_none() {
+/// Emit the guarded clauses of an Erlang trait-method dispatcher, resolving each impl record's guard
+/// and helper function in that impl's own module scope.
+pub fn xar_erl_dispatch_clauses(nm: String, tkey: String, mlow: String, recs: Val, vars: XarStrlist, vn: String, env: Val, kw: Val, stbl: Val, acc: XarStrlist) -> String {
+    if recs.is_none() {
         bytes_concat(reverse(acc))
     } else {
-        let (traw, ty) = xar_impl_hdr(head(impls));
-        let last = tail(impls).is_none();
-        let g = (if al_truthy(last) { "" } else { xar_erl_type_guard(ty, vn, env, stbl) });
-        let call = concat(xar_erl_flat_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), stbl.get("__erl_disp_mod"), kw, stbl), "(", string_join(vars, ", "), ")");
+        let rec = head(recs);
+        let f = xar_impl_rec_form(rec);
+        let imod = xar_impl_rec_mod(rec);
+        let ienv = xar_erl_env_with_mod(env, imod, xar_impl_rec_al(rec), xar_impl_rec_uq(rec));
+        let (_traw, ty) = xar_impl_hdr(f);
+        let last = tail(recs).is_none();
+        let g = (if al_truthy(last) { "" } else { xar_erl_type_guard(ty, vn, ienv, stbl) });
+        let call = concat(xar_erl_flat_fn_name(concat(xar_impl_base_raw_in(tkey, imod, ty), "-", mlow), imod, kw, stbl), "(", string_join(vars, ", "), ")");
         let head_2 = concat(nm, "(", string_join(vars, ", "), ")", (if (g.len() == 0) { "" } else { concat(" when ", g) }), " ->\n    ", call, (if al_truthy(last) { ".\n\n" } else { ";\n" }));
-        xar_erl_dispatch_clauses(nm, mlow, tail(impls), vars, vn, env, kw, stbl, cons(head_2, acc))
+        xar_erl_dispatch_clauses(nm, tkey, mlow, tail(recs), vars, vn, env, kw, stbl, cons(head_2, acc))
     }
 }
 
-/// Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
-/// function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
-pub fn xar_erl_trait_dispatchers(mlows: Val, tlow: Val, impls: Val, env: Val, stbl: Val, acc: XarStrlist) -> String {
+/// Render the Erlang dispatchers of a trait's multi-impl methods under the trait's declaring module.
+pub fn xar_erl_trait_dispatchers(mlows: Val, tkey: String, recs: Val, env: Val, stbl: Val, acc: XarStrlist) -> String {
     if mlows.is_none() {
         bytes_concat(reverse(acc))
     } else {
         let mlow = head(mlows);
+        let tmod = xar_key_mod(tkey);
         let kw = xar_erl_env_kw(env);
         let defs = xar_filter(
-            impls,
-            (|i| {
-                xar_impl_has_member_p(i, mlow)
+            recs,
+            (|r| {
+                xar_impl_has_member_p(xar_impl_rec_form(r), mlow)
             })
         );
-        xar_erl_trait_dispatchers(tail(mlows), tlow, impls, env, stbl, if (defs.is_none() ||
+        xar_erl_trait_dispatchers(tail(mlows), tkey, recs, env, stbl, if (defs.is_none() ||
                 tail(defs).is_none() ||
-                (!(al_truthy(xar_trait_owns_method_p(tlow, mlow, stbl))))) {
+                (!(al_truthy(xar_trait_owns_method_p(tkey, mlow, stbl))))) {
             acc
         } else {
             {
                 let d = head(xar_filter(
-                    xar_impl_members(head(defs)),
+                    xar_impl_members(xar_impl_rec_form(head(defs))),
                     (|m| {
                         (string_downcase(xar_impl_member_name(m)) == mlow)
                     })
                 ));
                 let (params, _hr, _rt) = xar_def_sig_parts(d);
                 let vars = xar_erl_param_vars(params, None);
-                let didx = xar_trait_dispatch_idx(mlow, xar_trait_form_of(tlow, stbl));
+                let didx = xar_trait_dispatch_idx(mlow, xar_trait_form_of(tkey, stbl));
                 let vn = (if ((didx < 0) || (didx >= xar_proper_list_len(vars))) { "" } else { nth(didx, vars) });
                 let ordered = (if (vn == "") { vec![head(defs)] } else { xar_erl_order_impls(defs, vn, env, stbl) });
                 cons(
                     concat("% ", xar_sanitize_comment(
                         concat("Alien resolves trait method ", mlow, " statically; this view dispatches on the implementing argument."),
                         None
-                    ), "\n", xar_erl_dispatch_clauses(xar_erl_flat_fn_name(mlow, xar_erl_env_curmod(env), kw, stbl), mlow, ordered, vars, (if (vn == "") { (if vars.is_none() { "X" } else { head(vars) }) } else { vn }), env, kw, stbl, None)),
+                    ), "\n", xar_erl_dispatch_clauses(xar_erl_flat_fn_name(mlow, tmod, kw, stbl), tkey, mlow, ordered, vars, (if (vn == "") { (if vars.is_none() { "X" } else { head(vars) }) } else { vn }), env, kw, stbl, None)),
                     acc
                 )
             }
@@ -4473,25 +4502,33 @@ pub fn xar_erl_render_impl_defs(ds: Val, env: Val, stbl: Val, annotate: Val, acc
     }
 }
 
-/// Render a Wave-T9C impl in Erlang: the per-impl functions plus, at the trait's last impl, the
-/// monomorphic forwarders a bare trait-method call resolves through.
+/// Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
+/// last impl, the monomorphic forwarders under the trait's declaring module.
 pub fn xar_erl_render_impl(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val) -> Val {
     let (traw, ty) = xar_impl_hdr(f);
-    let tlow = string_downcase(traw);
-    let tname = al_map_get_or(stbl, concat("__trait_pascal_", tlow), traw);
-    let impls = xar_trait_impls(tlow, stbl);
-    let is_last = xar_impl_is_last_p(f, impls);
+    let cm = xar_erl_env_curmod(env);
+    let kw = xar_erl_env_kw(env);
+    let tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl);
+    let tmod = xar_key_mod(tkey);
+    let tbase = al_map_get_or(stbl, concat("__trait_pascal_", tkey), xar_key_base(tkey));
+    let tname = if ((!tmod.is_none()) && (!(al_truthy(xar_erl_is_single_mod_p(tmod, stbl))))) {
+        concat(xar_erl_mod_atom(tmod, kw), "__", tbase)
+    } else {
+        tbase
+    };
+    let recs = xar_trait_impl_recs(tkey, stbl);
+    let impls = xar_trait_impls(tkey, stbl);
+    let is_last = xar_impl_is_last_rec_p(f, cm, recs);
     let ann = (if al_truthy(annotate) { xar_erl_annotate_line(f) } else { "" });
-    let defs = xar_append_fast(
-        xar_impl_renamed_members(f),
-        (if al_truthy(is_last) { xar_trait_forwarder_defs(tlow, stbl) } else { None })
-    );
+    let mems = xar_impl_renamed_members_in(f, tkey, cm);
+    let fwds = (if al_truthy(is_last) { xar_trait_forwarder_defs(tkey, stbl) } else { None });
+    let fwd_env = xar_erl_env_with_mod(env, tmod, xar_erl_env_aliases(env), xar_erl_env_unqual(env));
     let disp = if al_truthy(is_last) {
-        xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tlow, stbl), impls), tlow, impls, env, map_put(stbl, "__erl_disp_mod", xar_erl_env_curmod(env)), None)
+        xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tkey, stbl), impls), tkey, recs, env, stbl, None)
     } else {
         ""
     };
-    concat(doc, ann, "% ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_erl_render_impl_defs(defs, env, stbl, annotate, None), disp)
+    concat(doc, ann, "% ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_erl_render_impl_defs(mems, env, stbl, annotate, None), xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None), disp)
 }
 
 /// Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
@@ -4509,7 +4546,7 @@ pub fn xar_render_erl_program_docs(forms: Val, annotate: Val, cases: Val, docs: 
         let mod_name = (if smod.is_none() { "alien_mod" } else { xar_erl_mod_atom(smod, kw) });
         let eff = xar_format_effects(stats);
         let banner = concat("% [Alien pure view (erlang) | ", df.to_string(), " fns, ", st.to_string(), " structs | ", ef.to_string(), " effectful]\n", (if eff.is_none() { "" } else { concat("% effects: ", eff, "\n") }));
-        let (funs, vars, exps) = xar_erl_collect_funs_loop(forms, None, kw, stbl, HashMap::new(), HashMap::new(), None, HashMap::new());
+        let (funs, vars, exps) = xar_erl_collect_funs_loop(forms, None, xar_mod_ctx_empty(None), kw, stbl, HashMap::new(), HashMap::new(), None, HashMap::new());
         let env0 = xar_erl_env_make(HashMap::new(), HashMap::new(), kw, None, HashMap::new(), HashMap::new(), funs, vars);
         let (ta_entries, ta_seen) = xar_erl_collect_type_aliases_loop(forms, env0, stbl, "t:", 0, xar_erl_builtin_type_set(), HashMap::new(), None);
         let safe_keys = xar_erl_compute_safe_types(ta_entries, stbl, ta_seen);

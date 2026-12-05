@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 383 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 418 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1906,15 +1906,56 @@ pub fn xar_env_lookup_in_opt(raw: Val, env: Val, stbl: Val, lang: Val, qual_boun
             let kw = xar_env_kw(env);
             concat(tpfx, ".", xar_sanitize_ident(mem, "ts", kw))
         } else {
-            xar_sanitize_ident(raw, lang, xar_env_kw(env))
+            let kw = xar_env_kw(env);
+            let low = string_downcase(raw);
+            let cm = xar_env_curmod(env);
+            let uq = xar_env_unqual(env);
+            let has_tr = ((!stbl.is_none()) && stbl.contains_key("__has_traits"));
+            let tm = (if (uq.is_none() || (!al_truthy(has_tr))) { None } else { uq.get(low) });
+            let cm_tkey = if (al_truthy(has_tr) && (!cm.is_none())) {
+                xar_method_trait(concat(cm, "/", low), stbl)
+            } else {
+                None
+            };
+            let cm_ext_fwd = if (!cm_tkey.is_none()) {
+                {
+                    let recs = xar_trait_impl_recs(cm_tkey, stbl);
+                    ((!recs.is_none()) && (!(xar_impl_rec_mod(xar_list_last(recs)) == cm)))
+                }
+            } else {
+                None
+            };
+            if ((!tm.is_none()) && al_truthy(xar_inline_mod_p(tm, stbl))) {
+                concat(xar_fmt_mod_path(tm, "ts", kw), ".", xar_sanitize_ident(raw, "ts", kw))
+            } else if al_truthy(cm_ext_fwd) {
+                concat(xar_fmt_mod_path(cm, "ts", kw), ".", xar_sanitize_ident(raw, "ts", kw))
+            } else {
+                xar_sanitize_ident(raw, lang, kw)
+            }
         }
     } else if (lang == "rust") {
-        let id = xar_sanitize_ident(raw, lang, xar_env_kw(env));
-        let tv = (if al_truthy(qual_bound) { xar_cur_bound_tv(string_downcase(raw), stbl) } else { None });
+        let kw = xar_env_kw(env);
+        let id = xar_sanitize_ident(raw, lang, kw);
+        let tv = (if al_truthy(qual_bound) { xar_cur_bound_tv_in(raw, env, stbl) } else { None });
+        let cm = xar_env_curmod(env);
         if (!tv.is_none()) {
-            concat(tv, "::", id)
+            concat(tv, "::", xar_sanitize_ident(xar_key_base(raw), lang, kw))
         } else if (id == "_") {
             "_wild"
+        } else if ((!cm.is_none()) &&
+            (!stbl.is_none()) &&
+            stbl.contains_key("__has_traits") &&
+            (bytes_find_byte(raw, 0, 47) < 0) &&
+            (!(al_truthy(xar_mod_has_def_p(cm, string_downcase(raw), stbl)))) &&
+            al_truthy({
+                let (tl, mlow) = xar_method_trait_in(raw, env, stbl);
+                if (!tl.is_none()) {
+                    (if xar_key_mod(tl).is_none() { xar_trait_owns_method_p(tl, mlow, stbl) } else { None })
+                } else {
+                    None
+                }
+            })) {
+            concat("crate::", id)
         } else {
             id
         }
@@ -2621,14 +2662,14 @@ pub fn xar_str_in_list_p(s: String, xs: XarStrList) -> bool {
     }
 }
 
-/// Index one parameter's constraints by trait, preserving every parameter that carries the same trait
-/// in declaration order so multi-parameter Rust call sites can pick the matching bound.
-pub fn xar_bounds_add_traits(cs: Val, tvname: String, acc: Val) -> Val {
+/// Index one parameter's constraints by canonical trait key, preserving every parameter that carries
+/// the same trait in declaration order so multi-parameter Rust call sites can pick the matching bound.
+pub fn xar_bounds_add_traits(cs: Val, tvname: String, env: Val, stbl: Val, acc: Val) -> Val {
     if cs.is_none() {
         acc
     } else {
-        xar_bounds_add_traits(tail(cs), tvname, {
-            let k = string_downcase(head(cs));
+        xar_bounds_add_traits(tail(cs), tvname, env, stbl, {
+            let k = xar_resolve_trait_key_env(head(cs), env, stbl);
             let prev = al_map_get_or(acc, k, None);
             if al_truthy(xar_str_in_list_p(tvname, prev)) {
                 acc
@@ -2639,22 +2680,22 @@ pub fn xar_bounds_add_traits(cs: Val, tvname: String, acc: Val) -> Val {
     }
 }
 
-/// Walk a declaration's parameters and constraint lists in lockstep, building `trait -> rendered
+/// Walk a declaration's parameters and constraint lists in lockstep, building `trait-key -> rendered
 /// parameter list`.
-pub fn xar_stbl_bounds_map(tps: Val, bounds: Val, tpset: Val, acc: Val) -> Val {
+pub fn xar_stbl_bounds_map(tps: Val, bounds: Val, tpset: Val, env: Val, stbl: Val, acc: Val) -> Val {
     if tps.is_none() {
         acc
     } else {
         let tv = al_map_get_or(tpset, head(tps), head(tps));
         let cs = (if bounds.is_none() { None } else { head(bounds) });
-        xar_stbl_bounds_map(tail(tps), (if bounds.is_none() { None } else { tail(bounds) }), tpset, (if cs.is_none() { acc } else { xar_bounds_add_traits(cs, tv, acc) }))
+        xar_stbl_bounds_map(tail(tps), (if bounds.is_none() { None } else { tail(bounds) }), tpset, env, stbl, (if cs.is_none() { acc } else { xar_bounds_add_traits(cs, tv, env, stbl, acc) }))
     }
 }
 
-/// Attach the enclosing declaration's Wave-T9C bounds to a symbol-table copy, the lookup a Rust call
-/// site uses to qualify a trait method as `A::m(..)` instead of a free function.
-pub fn xar_stbl_with_bounds(stbl: Val, tps: Val, bounds: Val, tpset: Val) -> Val {
-    let m = xar_stbl_bounds_map(tps, bounds, tpset, HashMap::new());
+/// Attach the enclosing declaration's Wave-T9C bounds to a symbol-table copy, resolving each trait
+/// name in `env` so Rust call sites qualify module-scoped trait methods as `A::m(..)` too.
+pub fn xar_stbl_with_bounds_in(stbl: Val, env: Val, tps: Val, bounds: Val, tpset: Val) -> Val {
+    let m = xar_stbl_bounds_map(tps, bounds, tpset, env, stbl, HashMap::new());
     if (map_keys(m).len() == 0) {
         stbl
     } else {
@@ -2662,8 +2703,13 @@ pub fn xar_stbl_with_bounds(stbl: Val, tps: Val, bounds: Val, tpset: Val) -> Val
     }
 }
 
-/// All rendered type parameters in scope whose bound declares a trait method, in declaration order.
-pub fn xar_cur_bound_tvs(mlow: String, stbl: Val) -> Val {
+/// Attach top-level Wave-T9C bounds to a symbol-table copy when no module scope is active.
+pub fn xar_stbl_with_bounds(stbl: Val, tps: Val, bounds: Val, tpset: Val) -> Val {
+    xar_stbl_with_bounds_in(stbl, None, tps, bounds, tpset)
+}
+
+/// All rendered type parameters in scope whose bound declares a trait method resolved in `env`, in declaration order.
+pub fn xar_cur_bound_tvs_in(raw: String, env: Val, stbl: Val) -> Val {
     if stbl.is_none() {
         None
     } else {
@@ -2671,7 +2717,7 @@ pub fn xar_cur_bound_tvs(mlow: String, stbl: Val) -> Val {
         if bm.is_none() {
             None
         } else {
-            let tl = xar_method_trait(mlow, stbl);
+            let (tl, _mlow) = xar_method_trait_in(raw, env, stbl);
             if tl.is_none() {
                 None
             } else {
@@ -2681,15 +2727,24 @@ pub fn xar_cur_bound_tvs(mlow: String, stbl: Val) -> Val {
     }
 }
 
-/// Unambiguous rendered type parameter whose bound declares a trait method, or `nil` when zero or
-/// several type parameters share that trait.
-pub fn xar_cur_bound_tv(mlow: String, stbl: Val) -> Val {
-    let tvs = xar_cur_bound_tvs(mlow, stbl);
+/// All rendered type parameters in scope whose bound declares a bare trait method, in declaration order.
+pub fn xar_cur_bound_tvs(mlow: String, stbl: Val) -> Val {
+    xar_cur_bound_tvs_in(mlow, None, stbl)
+}
+
+/// Unambiguous rendered type parameter whose bound declares a trait method resolved in `env`, or `nil`.
+pub fn xar_cur_bound_tv_in(raw: String, env: Val, stbl: Val) -> Val {
+    let tvs = xar_cur_bound_tvs_in(raw, env, stbl);
     if (pairp(tvs) && tail(tvs).is_none()) {
         head(tvs)
     } else {
         None
     }
+}
+
+/// Unambiguous rendered type parameter whose bound declares a bare trait method, or `nil`.
+pub fn xar_cur_bound_tv(mlow: String, stbl: Val) -> Val {
+    xar_cur_bound_tv_in(mlow, None, stbl)
 }
 
 /// Record typed parameter raw type expressions into `acc`, clearing untyped names so shadowing stays
@@ -3155,16 +3210,15 @@ pub fn xar_rust_any_idx_concrete_p(idxs: Val, args: Val, nargs: i64, tpset: Val,
     }
 }
 
-/// Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
-/// actual dispatch arguments, or `nil` when the call should stay unqualified.
-pub fn xar_rust_call_bound_tv(raw: String, args: Val, stbl: Val) -> Val {
-    let mlow = string_downcase(raw);
-    let tvs = xar_cur_bound_tvs(mlow, stbl);
+/// Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site resolved in `env`
+/// from its actual dispatch arguments, or `nil` when the call should stay unqualified.
+pub fn xar_rust_call_bound_tv_in(raw: String, args: Val, env: Val, stbl: Val) -> Val {
+    let tvs = xar_cur_bound_tvs_in(raw, env, stbl);
     if tvs.is_none() {
         None
     } else {
+        let (tl, mlow) = xar_method_trait_in(raw, env, stbl);
         let tpset = xar_eff_tpset(None, stbl);
-        let tl = xar_method_trait(mlow, stbl);
         let tf = (if tl.is_none() { None } else { xar_trait_form_of(tl, stbl) });
         let idxs = xar_trait_dispatch_idxs(mlow, tf);
         let nargs = xar_proper_list_len(args);
@@ -3181,6 +3235,11 @@ pub fn xar_rust_call_bound_tv(raw: String, args: Val, stbl: Val) -> Val {
             xar_rust_pick_tv_from_args(args, tpset, tvs, stbl)
         }
     }
+}
+
+/// Pick the Rust type parameter qualifying a bare trait-method call site without module context.
+pub fn xar_rust_call_bound_tv(raw: String, args: Val, stbl: Val) -> Val {
+    xar_rust_call_bound_tv_in(raw, args, None, stbl)
 }
 
 /// Prepare arguments for a Rust bound-qualified trait call: borrow `(fn ...)`-typed identifiers with
@@ -3467,6 +3526,36 @@ pub fn xar_impl_members(f: Val) -> Val {
     }))
 }
 
+/// Flatten a type expression into a lowercase dashed label resolved in `env`/`stbl`, qualifying
+/// any inline-module type with its owning module (`Pt` inside `module m` -> `"m-pt"`, `geo/Color`
+/// -> `"geo-color"`) so impl-record labels never collide across modules defining same-named types.
+pub fn xar_ty_expr_label_in(ty: Val, env: Val, stbl: Val) -> String {
+    if symbolp(ty) {
+        let raw = ty.to_string();
+        if (env.is_none() || stbl.is_none()) {
+            string_downcase(raw)
+        } else {
+            let (tmod, mem) = xar_resolve_mod_sym(raw, true, env, stbl);
+            if tmod.is_none() {
+                string_downcase(raw)
+            } else {
+                concat(xar_slash_to_dash(tmod), "-", string_downcase(mem))
+            }
+        }
+    } else if ty.is_none() {
+        "nil"
+    } else if pairp(ty) {
+        string_join(
+            xar_map_list(ty, (|x| {
+                xar_ty_expr_label_in(x, env, stbl)
+            })),
+            "-"
+        )
+    } else {
+        string_downcase(ty.to_string())
+    }
+}
+
 /// Flatten a type expression into a lowercase dashed label (`i64`, `point`, `list-i64`) used to build
 /// per-impl function and type names that stay injective across impls of one trait.
 pub fn xar_ty_expr_label(ty: Val) -> String {
@@ -3509,8 +3598,59 @@ pub fn xar_label_ident(s: String) -> String {
     xar_label_ident_loop(s, 0, s.len(), None)
 }
 
-/// Dashed base name of one impl (`ord-i64`), the stem every target derives its impl function,
-/// object, class or dictionary names from.
+/// Module prefix of a canonical slash-qualified key (`"m/ord"` -> `"m"`), or `nil` for a bare key.
+pub fn xar_key_mod(k: String) -> Val {
+    let n = k.len();
+    let sl = xar_last_slash_loop(k, 0, n, -1);
+    if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+        (&k[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        None
+    }
+}
+
+/// Unqualified base segment of a canonical key (`"m/ord"` -> `"ord"`, `"ord"` -> `"ord"`).
+pub fn xar_key_base(k: String) -> String {
+    let n = k.len();
+    let sl = xar_last_slash_loop(k, 0, n, -1);
+    if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+        (&k[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        k
+    }
+}
+
+/// Replace `/` bytes with `-` in a canonical trait key so cross-module impl helper names stay bare identifiers.
+pub fn xar_slash_to_dash_loop(s: String, i: i64, n: i64, acc: XarStrList) -> String {
+    if (i >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        xar_slash_to_dash_loop(s, al_wrap((i + 1)), n, cons(
+            if (al_at(s, i) == 47) {
+                "-"
+            } else {
+                (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            },
+            acc
+        ))
+    }
+}
+
+/// Dash-separated spelling of a canonical trait key (`"m/ord"` -> `"m-ord"`).
+pub fn xar_slash_to_dash(s: String) -> String {
+    xar_slash_to_dash_loop(s, 0, s.len(), None)
+}
+
+/// Dashed base name of one impl (`ord-i64` in its declaring module, `m-ord-box` for cross-module impls),
+/// the stem every target derives its impl function names from.
+pub fn xar_impl_base_raw_in(tkey: String, impl_mod: Val, ty: Val) -> String {
+    let tmod = xar_key_mod(tkey);
+    let tbase = xar_key_base(tkey);
+    let tstem = (if (tmod.is_none() || (tmod == impl_mod)) { tbase } else { xar_slash_to_dash(tkey) });
+    concat(tstem, "-", xar_ty_expr_label(ty))
+}
+
+/// Dashed base name of one impl without module context (`ord-i64`).
 pub fn xar_impl_base_raw(trait_raw: Val, ty: Val) -> String {
     concat(string_downcase(trait_raw), "-", xar_ty_expr_label(ty))
 }
@@ -3535,8 +3675,16 @@ pub fn xar_impl_member_name(d: Val) -> String {
     }
 }
 
-/// All renamed member definitions of an impl, the form list every target renders in place of the
-/// `impl` block itself.
+/// All renamed member definitions of an impl using canonical trait key `tkey` and enclosing module `impl-mod`.
+pub fn xar_impl_renamed_members_in(f: Val, tkey: String, impl_mod: Val) -> Val {
+    let (_traw, ty) = xar_impl_hdr(f);
+    let base = xar_impl_base_raw_in(tkey, impl_mod, ty);
+    xar_map_list(xar_impl_members(f), (|d| {
+        xar_impl_member_rename(base, d)
+    }))
+}
+
+/// All renamed member definitions of an impl without module context.
 pub fn xar_impl_renamed_members(f: Val) -> Val {
     let (traw, ty) = xar_impl_hdr(f);
     let base = xar_impl_base_raw(traw, ty);
@@ -3557,13 +3705,17 @@ pub fn xar_param_syms(params: Val, acc: Val) -> Val {
 }
 
 /// Build the synthesized `(def cmp (params) -> R (ord-i64-cmp x y))` forwarder for one trait method
-/// with a single impl, so ordinary function renderers emit it with the right types and spec.
-pub fn xar_make_forwarder_def(mlow: String, impl_: Val) -> Val {
-    let (traw, ty) = xar_impl_hdr(impl_);
+/// with a single impl record, qualifying the callee with the impl's module when it differs from the trait's module.
+pub fn xar_make_forwarder_def_in(mlow: String, tkey: String, rec: Val) -> Val {
+    let impl_ = xar_impl_rec_form(rec);
+    let imod = xar_impl_rec_mod(rec);
+    let tmod = xar_key_mod(tkey);
+    let (_traw, ty) = xar_impl_hdr(impl_);
     let d = head(xar_filter(xar_impl_members(impl_), (|m| {
         (string_downcase(xar_impl_member_name(m)) == mlow)
     })));
-    let fn_ = string_to_symbol(concat(xar_impl_base_raw(traw, ty), "-", mlow));
+    let fn_base = concat(xar_impl_base_raw_in(tkey, imod, ty), "-", mlow);
+    let fn_ = string_to_symbol((if ((!imod.is_none()) && (!(imod == tmod))) { concat(imod, "/", fn_base) } else { fn_base }));
     let (params, has_ret, ret) = xar_def_sig_parts(d);
     let call = cons(fn_, xar_param_syms(params, None));
     if al_truthy(has_ret) {
@@ -3573,84 +3725,121 @@ pub fn xar_make_forwarder_def(mlow: String, impl_: Val) -> Val {
     }
 }
 
+/// Build a synthesized forwarder definition for a bare impl form without module context.
+pub fn xar_make_forwarder_def(mlow: String, impl_: Val) -> Val {
+    xar_make_forwarder_def_in(mlow, {
+        let (traw, _ty) = xar_impl_hdr(impl_);
+        string_downcase(traw)
+    }, vec![impl_, None, HashMap::new(), HashMap::new()])
+}
+
 /// Collect one synthesized forwarder per trait method that exactly one impl provides and that the
-/// program does not already define as an ordinary function.
-pub fn xar_trait_fwd_defs_loop(mlows: Val, tlow: Val, impls: Val, stbl: Val, acc: Val) -> Val {
+/// trait owns in its module.
+pub fn xar_trait_fwd_defs_loop(mlows: Val, tkey: Val, recs: Val, stbl: Val, acc: Val) -> Val {
     if mlows.is_none() {
         reverse(acc)
     } else {
         let mlow = head(mlows);
-        let defs = xar_filter(impls, (|i| {
-            xar_impl_has_member_p(i, mlow)
+        let defs = xar_filter(recs, (|r| {
+            xar_impl_has_member_p(xar_impl_rec_form(r), mlow)
         }));
-        xar_trait_fwd_defs_loop(tail(mlows), tlow, impls, stbl, if (defs.is_none() ||
+        xar_trait_fwd_defs_loop(tail(mlows), tkey, recs, stbl, if (defs.is_none() ||
                 (!tail(defs).is_none()) ||
-                (!(al_truthy(xar_trait_owns_method_p(tlow, mlow, stbl))))) {
+                (!(al_truthy(xar_trait_owns_method_p(tkey, mlow, stbl))))) {
             acc
         } else {
-            cons(xar_make_forwarder_def(mlow, head(defs)), acc)
+            cons(xar_make_forwarder_def_in(mlow, tkey, head(defs)), acc)
         })
     }
 }
 
 /// Synthesized monomorphic forwarder definitions of a trait.
-pub fn xar_trait_forwarder_defs(tlow: String, stbl: Val) -> Val {
-    let tf = xar_trait_form_of(tlow, stbl);
-    let impls = xar_trait_impls(tlow, stbl);
-    xar_trait_fwd_defs_loop(xar_trait_method_lows(tf, impls), tlow, impls, stbl, None)
+pub fn xar_trait_forwarder_defs(tkey: String, stbl: Val) -> Val {
+    let tf = xar_trait_form_of(tkey, stbl);
+    let recs = xar_trait_impl_recs(tkey, stbl);
+    xar_trait_fwd_defs_loop(xar_trait_method_lows(tf, xar_trait_impls(tkey, stbl)), tkey, recs, stbl, None)
 }
 
 /// Collect one synthesized definition per trait method that several impls provide, so the name and
 /// arity of a dispatching forwarder are registered even where its clauses are emitted by hand.
-pub fn xar_trait_disp_defs_loop(mlows: Val, tlow: Val, impls: Val, stbl: Val, acc: Val) -> Val {
+pub fn xar_trait_disp_defs_loop(mlows: Val, tkey: Val, recs: Val, stbl: Val, acc: Val) -> Val {
     if mlows.is_none() {
         reverse(acc)
     } else {
         let mlow = head(mlows);
-        let defs = xar_filter(impls, (|i| {
-            xar_impl_has_member_p(i, mlow)
+        let defs = xar_filter(recs, (|r| {
+            xar_impl_has_member_p(xar_impl_rec_form(r), mlow)
         }));
-        xar_trait_disp_defs_loop(tail(mlows), tlow, impls, stbl, if (defs.is_none() ||
+        xar_trait_disp_defs_loop(tail(mlows), tkey, recs, stbl, if (defs.is_none() ||
                 tail(defs).is_none() ||
-                (!(al_truthy(xar_trait_owns_method_p(tlow, mlow, stbl))))) {
+                (!(al_truthy(xar_trait_owns_method_p(tkey, mlow, stbl))))) {
             acc
         } else {
-            cons(xar_make_forwarder_def(mlow, head(defs)), acc)
+            cons(xar_make_forwarder_def_in(mlow, tkey, head(defs)), acc)
         })
     }
 }
 
 /// Synthesized definitions standing in for a trait's multi-impl dispatchers.
-pub fn xar_trait_dispatch_defs(tlow: String, stbl: Val) -> Val {
-    let tf = xar_trait_form_of(tlow, stbl);
-    let impls = xar_trait_impls(tlow, stbl);
-    xar_trait_disp_defs_loop(xar_trait_method_lows(tf, impls), tlow, impls, stbl, None)
+pub fn xar_trait_dispatch_defs(tkey: String, stbl: Val) -> Val {
+    let tf = xar_trait_form_of(tkey, stbl);
+    let recs = xar_trait_impl_recs(tkey, stbl);
+    xar_trait_disp_defs_loop(xar_trait_method_lows(tf, xar_trait_impls(tkey, stbl)), tkey, recs, stbl, None)
 }
 
-/// Definitions one impl contributes to a target: its per-impl members plus, at the last impl of the
-/// trait, the monomorphic forwarders covering every impl.
-pub fn xar_impl_expansion_defs(f: Val, stbl: Val) -> Val {
-    let (traw, _ty) = xar_impl_hdr(f);
-    let tlow = string_downcase(traw);
-    xar_append_fast(xar_impl_renamed_members(f), if al_truthy(xar_impl_is_last_p(f, xar_trait_impls(tlow, stbl))) {
-        xar_append_fast(xar_trait_forwarder_defs(tlow, stbl), xar_trait_dispatch_defs(tlow, stbl))
+/// Return `(values impl-member-defs forwarder-defs)` for an impl resolved under canonical trait key `tkey`
+/// and enclosing module `impl-mod`, so callers register impl helpers in `impl-mod` and forwarders in `tmod`.
+pub fn xar_impl_expansion_parts_in(f: Val, tkey: String, impl_mod: Val, stbl: Val) -> Val {
+    let mems = xar_impl_renamed_members_in(f, tkey, impl_mod);
+    let recs = xar_trait_impl_recs(tkey, stbl);
+    let fwds = if al_truthy(xar_impl_is_last_rec_p(f, impl_mod, recs)) {
+        xar_append_fast(xar_trait_forwarder_defs(tkey, stbl), xar_trait_dispatch_defs(tkey, stbl))
     } else {
         None
-    })
+    };
+    (mems, fwds)
 }
 
-/// Replace every `impl` block by the per-impl definitions it expands to, for the name-collection
-/// passes that only need to know which top-level functions a program defines.
-pub fn xar_expand_impl_forms(forms: Val, acc: Val) -> Val {
+/// Definitions one impl contributes to a target without module context.
+pub fn xar_impl_expansion_defs(f: Val, stbl: Val) -> Val {
+    let (traw, _ty) = xar_impl_hdr(f);
+    let (mems, fwds) = xar_impl_expansion_parts_in(f, string_downcase(traw), None, stbl);
+    xar_append_fast(mems, fwds)
+}
+
+/// Replace every `impl` block by its canonical per-impl member definitions in `mod-ctx`/`stbl`,
+/// tracking `(import ...)` forms in source order so aliased or unqualified trait impls resolve cleanly.
+pub fn xar_expand_impl_forms_ctx(forms: Val, mod_ctx: Val, stbl: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
-        xar_expand_impl_forms(tail(forms), if al_truthy(xar_impl_form_p(head(forms))) {
-            xar_rev_append(xar_impl_renamed_members(head(forms)), acc)
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && (head(f).to_string() == "import") && (!stbl.is_none())) {
+            xar_expand_impl_forms_ctx(tail(forms), xar_mod_ctx_apply_import(mod_ctx, f, stbl), stbl, cons(f, acc))
+        } else if al_truthy(xar_impl_form_p(f)) {
+            let (traw, _ty) = xar_impl_hdr(f);
+            let cm = (if mod_ctx.is_none() { None } else { mod_ctx.get("__curmod") });
+            let tkey = if stbl.is_none() {
+                string_downcase(traw)
+            } else {
+                xar_resolve_trait_key_ctx(traw, mod_ctx, stbl)
+            };
+            xar_expand_impl_forms_ctx(tail(forms), mod_ctx, stbl, xar_rev_append(xar_impl_renamed_members_in(f, tkey, cm), acc))
         } else {
-            cons(head(forms), acc)
-        })
+            xar_expand_impl_forms_ctx(tail(forms), mod_ctx, stbl, cons(f, acc))
+        }
     }
+}
+
+/// Replace every `impl` block by its canonical per-impl member definitions in scope `env`/`stbl` for name collection.
+pub fn xar_expand_impl_forms_in(forms: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    let mctx = (if env.is_none() { xar_mod_ctx_empty(None) } else { xar_env_to_mod_ctx(env) });
+    xar_expand_impl_forms_ctx(forms, mctx, stbl, acc)
+}
+
+/// Replace every `impl` block by the per-impl definitions it expands to without module context.
+pub fn xar_expand_impl_forms(forms: Val, acc: Val) -> Val {
+    xar_expand_impl_forms_in(forms, None, None, acc)
 }
 
 /// Parameter list, return marker and return type of a definition, the pieces a generated forwarder or
@@ -5654,24 +5843,246 @@ pub fn xar_prescan_data_variants(tlow: Val, variants: Val, stbl: Val, cases: Val
     }
 }
 
-/// Index every method header of a trait to its owning trait so a bare call or a constrained generic
-/// can be resolved back to the declaration that names it.
-pub fn xar_prescan_trait_methods(tlow: Val, ms: Val, stbl: Val) -> Val {
-    if ms.is_none() {
-        stbl
+/// Extract the `(impl ...)` form from a prescanned impl record vector `#(form impl-mod aliases unqual)`.
+pub fn xar_impl_rec_form(r: Val) -> Val {
+    if vecp(r) {
+        al_at(r, 0)
     } else {
-        let k = concat("__trait_of_", string_downcase(head(head(ms)).to_string()));
-        xar_prescan_trait_methods(tlow, tail(ms), (if stbl.contains_key(k) { stbl } else { map_put(stbl, k, tlow) }))
+        r
     }
 }
 
-/// Register a Wave-T9C `trait` declaration: the form itself (so renderers read its method headers),
-/// its PascalCase base and its method index.
-pub fn xar_prescan_trait(f: Val, stbl: Val, cases: Val) -> Val {
+/// Extract the enclosing inline module name (or `nil`) from a prescanned impl record.
+pub fn xar_impl_rec_mod(r: Val) -> Val {
+    if vecp(r) {
+        al_at(r, 1)
+    } else {
+        None
+    }
+}
+
+/// Extract the import-alias map from a prescanned impl record.
+pub fn xar_impl_rec_al(r: Val) -> Val {
+    if vecp(r) {
+        al_at(r, 2)
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Extract the unqualified-import map from a prescanned impl record.
+pub fn xar_impl_rec_uq(r: Val) -> Val {
+    if vecp(r) {
+        al_at(r, 3)
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Rebuild a scope env matching the module and import scope where impl record `r` was written.
+pub fn xar_impl_rec_env(r: Val, env: Val) -> Val {
+    vec![
+        HashMap::new(),
+        HashMap::new(),
+        xar_env_kw(env),
+        xar_impl_rec_mod(r),
+        xar_impl_rec_al(r),
+        xar_impl_rec_uq(r)
+    ]
+}
+
+/// Extract alias (`__al_*`) or unqualified-import (`__uq_*`) submaps from a prescan `mod-ctx` map.
+pub fn xar_ctx_extract_pfx_loop(ks: Val, mod_ctx: Val, pfx: String, plen: i64, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        xar_ctx_extract_pfx_loop(tail(ks), mod_ctx, pfx, plen, if ((k.len() > plen) &&
+                ((&k[0..plen] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)) {
+            map_put(acc, (&k[plen..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), mod_ctx.get(k))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Extract the alias map (`alias -> mod`) from a prescan `mod-ctx`.
+pub fn xar_ctx_aliases(mod_ctx: Val) -> Val {
+    if mod_ctx.is_none() {
+        HashMap::new()
+    } else {
+        xar_ctx_extract_pfx_loop(map_keys(mod_ctx), mod_ctx, "__al_", 5, HashMap::new())
+    }
+}
+
+/// Extract the unqualified-import map (`sym -> mod`) from a prescan `mod-ctx`.
+pub fn xar_ctx_unqual(mod_ctx: Val) -> Val {
+    if mod_ctx.is_none() {
+        HashMap::new()
+    } else {
+        xar_ctx_extract_pfx_loop(map_keys(mod_ctx), mod_ctx, "__uq_", 5, HashMap::new())
+    }
+}
+
+/// Resolve a surface trait name (`Ord`, `m/Ord`, `o/Ord`) to its canonical key (`"ord"` or `"m/ord"`).
+pub fn xar_resolve_trait_key_raw(traw: String, curmod: Val, aliases: Val, unqual: Val, stbl: Val) -> String {
+    let n = traw.len();
+    let sl = xar_last_slash_loop(traw, 0, n, -1);
+    if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+        let pfx = string_downcase((&traw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        let mem = string_downcase((&traw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        let tm = (if aliases.is_none() { pfx } else { al_map_get_or(aliases, pfx, pfx) });
+        concat(tm, "/", mem)
+    } else {
+        let low = string_downcase(traw);
+        let uq_m = (if unqual.is_none() { None } else { unqual.get(low) });
+        if ((!curmod.is_none()) &&
+            (!stbl.is_none()) &&
+            stbl.contains_key(concat("__trait_", curmod, "/", low))) {
+            concat(curmod, "/", low)
+        } else if ((!uq_m.is_none()) &&
+            (!stbl.is_none()) &&
+            stbl.contains_key(concat("__trait_", uq_m, "/", low))) {
+            concat(uq_m, "/", low)
+        } else if ((!stbl.is_none()) && stbl.contains_key(concat("__trait_", low))) {
+            low
+        } else if ((!uq_m.is_none()) && (!stbl.is_none()) && al_truthy(xar_inline_mod_p(uq_m, stbl))) {
+            concat(uq_m, "/", low)
+        } else {
+            low
+        }
+    }
+}
+
+/// Resolve a surface trait name in a rendering scope `env` to its canonical trait key.
+pub fn xar_resolve_trait_key_env(traw: String, env: Val, stbl: Val) -> String {
+    if env.is_none() {
+        xar_resolve_trait_key_raw(traw, None, None, None, stbl)
+    } else {
+        xar_resolve_trait_key_raw(traw, xar_env_curmod(env), xar_env_aliases(env), xar_env_unqual(env), stbl)
+    }
+}
+
+/// Resolve a surface trait name in a prescan `mod-ctx` to its canonical trait key.
+pub fn xar_resolve_trait_key_ctx(traw: String, mod_ctx: Val, stbl: Val) -> String {
+    if mod_ctx.is_none() {
+        xar_resolve_trait_key_raw(traw, None, None, None, stbl)
+    } else {
+        let n = traw.len();
+        let sl = xar_last_slash_loop(traw, 0, n, -1);
+        if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+            let pfx = string_downcase((&traw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let mem = string_downcase((&traw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let tm = al_map_get_or(mod_ctx, concat("__al_", pfx), pfx);
+            concat(tm, "/", mem)
+        } else {
+            let low = string_downcase(traw);
+            let cm = mod_ctx.get("__curmod");
+            let uq_m = mod_ctx.get(concat("__uq_", low));
+            if ((!cm.is_none()) && (!stbl.is_none()) && stbl.contains_key(concat("__trait_", cm, "/", low))) {
+                concat(cm, "/", low)
+            } else if ((!uq_m.is_none()) &&
+                (!stbl.is_none()) &&
+                stbl.contains_key(concat("__trait_", uq_m, "/", low))) {
+                concat(uq_m, "/", low)
+            } else if ((!stbl.is_none()) && stbl.contains_key(concat("__trait_", low))) {
+                low
+            } else if ((!uq_m.is_none()) && (!stbl.is_none()) && al_truthy(xar_inline_mod_p(uq_m, stbl))) {
+                concat(uq_m, "/", low)
+            } else {
+                low
+            }
+        }
+    }
+}
+
+/// Resolve a surface method call head (`cmp`, `m/cmp`, `o/cmp`) in `env` to `(values canonical-trait-key bare-method-low)`.
+pub fn xar_method_trait_in(raw: String, env: Val, stbl: Val) -> Val {
+    if stbl.is_none() {
+        (None, string_downcase(raw))
+    } else {
+        let n = raw.len();
+        let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
+            -1
+        } else {
+            xar_last_slash_loop(raw, 0, n, -1)
+        };
+        if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+            let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let mem = string_downcase((&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let al = (if env.is_none() { None } else { xar_env_aliases(env) });
+            let tm = (if al.is_none() { pfx } else { al_map_get_or(al, pfx, pfx) });
+            (stbl.get(concat("__trait_of_", tm, "/", mem)), mem)
+        } else {
+            let low = string_downcase(raw);
+            let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
+            let uq = (if env.is_none() { None } else { xar_env_unqual(env) });
+            let tm = (if uq.is_none() { None } else { uq.get(low) });
+            let hit_cm = (if cm.is_none() { None } else { stbl.get(concat("__trait_of_", cm, "/", low)) });
+            let hit_uq = (if tm.is_none() { None } else { stbl.get(concat("__trait_of_", tm, "/", low)) });
+            if (!hit_cm.is_none()) {
+                (hit_cm, low)
+            } else if (!hit_uq.is_none()) {
+                (hit_uq, low)
+            } else {
+                (stbl.get(concat("__trait_of_", low)), low)
+            }
+        }
+    }
+}
+
+/// Record each trait method's owning canonical trait key, module def entry, and lowercased name list.
+pub fn xar_prescan_trait_methods(tkey: String, mod_pfx: Val, ms: Val, stbl: Val, macc: Val) -> Val {
+    if ms.is_none() {
+        map_put(stbl, concat("__trait_methods_", tkey), reverse(macc))
+    } else {
+        let mlow = string_downcase(head(head(ms)).to_string());
+        let mkey = (if mod_pfx.is_none() { mlow } else { concat(mod_pfx, "/", mlow) });
+        let k = concat("__trait_of_", mkey);
+        let s1 = (if stbl.contains_key(k) { stbl } else { map_put(stbl, k, tkey) });
+        let s2 = xar_mod_put_def(s1, mod_pfx, mlow);
+        xar_prescan_trait_methods(tkey, mod_pfx, tail(ms), s2, cons(mlow, macc))
+    }
+}
+
+/// Register a Wave-T9C `trait` declaration under its canonical key (`ord` or `m/ord`), its PascalCase
+/// base, its method index, and its enclosing module's definition table.
+pub fn xar_prescan_trait(f: Val, stbl: Val, cases: Val, mod_pfx: Val) -> Val {
     let (traw, _tv) = xar_trait_hdr(f);
     let tlow = string_downcase(traw);
-    let s0 = map_put(map_put(map_put(map_put(stbl, concat("__trait_", tlow), f), concat("__trait_pascal_", tlow), xar_pascal_base_for(traw, cases)), "__has_traits", true), "__has_trait_decl", true);
-    xar_prescan_trait_methods(tlow, xar_trait_methods(f), s0)
+    let tkey = (if mod_pfx.is_none() { tlow } else { concat(mod_pfx, "/", tlow) });
+    let s0 = map_put(map_put(map_put(map_put(xar_mod_put_def(stbl, mod_pfx, tlow), concat("__trait_", tkey), f), concat("__trait_pascal_", tkey), xar_pascal_base_for(traw, cases)), "__has_traits", true), "__has_trait_decl", true);
+    xar_prescan_trait_methods(tkey, mod_pfx, xar_trait_methods(f), s0, None)
+}
+
+/// Add a list of lowercased method names into an inline module's export map `exps`.
+pub fn xar_put_exp_list(ms: Val, exps: Val) -> Val {
+    if ms.is_none() {
+        exps
+    } else {
+        xar_put_exp_list(tail(ms), map_put(exps, head(ms), true))
+    }
+}
+
+/// Extend `__mod_exps_<mpfx>` with the methods of every exported trait declared in `mpfx`, matching
+/// the compiler rule that `(export Ord)` exports `Ord`'s methods with it.
+pub fn xar_prescan_expand_trait_exps_loop(ks: Val, mpfx: String, stbl: Val, exps: Val) -> Val {
+    if ks.is_none() {
+        exps
+    } else {
+        let ms = stbl.get(concat("__trait_methods_", mpfx, "/", head(ks)));
+        xar_prescan_expand_trait_exps_loop(tail(ks), mpfx, stbl, (if ms.is_none() { exps } else { xar_put_exp_list(ms, exps) }))
+    }
+}
+
+/// Apply trait-method export expansion to `__mod_exps_<mpfx>` after a module body finishes Pass 1.
+pub fn xar_prescan_expand_trait_exps(stbl: Val, mpfx: String) -> Val {
+    let exps = stbl.get(concat("__mod_exps_", mpfx));
+    if exps.is_none() {
+        stbl
+    } else {
+        map_put(stbl, concat("__mod_exps_", mpfx), xar_prescan_expand_trait_exps_loop(map_keys(exps), mpfx, stbl, exps))
+    }
 }
 
 /// Register the per-impl function names an impl expands into, so module-scope resolution and name
@@ -5685,53 +6096,51 @@ pub fn xar_prescan_impl_names(ds: Val, stbl: Val, mod_pfx: Val) -> Val {
     }
 }
 
-/// Append one `impl` form to its trait's implementation list and register its expanded member names.
-pub fn xar_prescan_impl(f: Val, stbl: Val, mod_pfx: Val) -> Val {
+/// Append one `impl` record (carrying its source module and import context) to its canonical trait's
+/// implementation list and register its expanded member names in `mod-pfx`.
+pub fn xar_prescan_impl_ctx(f: Val, stbl: Val, mod_ctx: Val, mod_pfx: Val) -> Val {
     let (traw, _ty) = xar_impl_hdr(f);
-    let tlow = string_downcase(traw);
-    let k = concat("__impls_", tlow);
+    let tkey = xar_resolve_trait_key_ctx(traw, mod_ctx, stbl);
+    let k = concat("__impls_", tkey);
     let prev = al_map_get_or(stbl, k, None);
-    let s0 = map_put(map_put(stbl, k, xar_append_fast(prev, vec![f])), "__has_traits", true);
-    xar_prescan_impl_names(xar_impl_renamed_members(f), s0, mod_pfx)
+    let rec = vec![f, mod_pfx, xar_ctx_aliases(mod_ctx), xar_ctx_unqual(mod_ctx)];
+    let s0 = map_put(map_put(stbl, k, xar_append_fast(prev, vec![rec])), "__has_traits", true);
+    xar_prescan_impl_names(xar_impl_renamed_members_in(f, tkey, mod_pfx), s0, mod_pfx)
 }
 
-/// Trait declaration form registered under a lowercased trait name, or `nil`.
-pub fn xar_trait_form_of(tlow: Val, stbl: Val) -> Val {
+/// Trait declaration form registered under a canonical trait key (`"ord"` or `"m/ord"`), or `nil`.
+pub fn xar_trait_form_of(tkey: Val, stbl: Val) -> Val {
     if stbl.is_none() {
         None
     } else {
-        stbl.get(concat("__trait_", tlow))
+        stbl.get(concat("__trait_", tkey))
     }
 }
 
-/// Impl forms registered for a trait, in source order.
-pub fn xar_trait_impls(tlow: Val, stbl: Val) -> Val {
+/// Impl records `#(form impl-mod aliases unqual)` registered for a canonical trait key, in source order.
+pub fn xar_trait_impl_recs(tkey: Val, stbl: Val) -> Val {
     if stbl.is_none() {
         None
     } else {
-        al_map_get_or(stbl, concat("__impls_", tlow), None)
+        al_map_get_or(stbl, concat("__impls_", tkey), None)
     }
 }
 
-/// Lowercased name of the trait declaring a method, or `nil` when the call names an ordinary function.
-pub fn xar_method_trait(mlow: Val, stbl: Val) -> Val {
-    if stbl.is_none() {
-        None
-    } else {
-        stbl.get(concat("__trait_of_", mlow))
-    }
+/// Impl AST forms registered for a canonical trait key, in source order.
+pub fn xar_trait_impls(tkey: Val, stbl: Val) -> Val {
+    xar_map_list(xar_trait_impl_recs(tkey, stbl), (|r| {
+        xar_impl_rec_form(r)
+    }))
 }
 
-/// True when a trait may own the monomorphic forwarder of a method name: the program must not define
-/// that name as an ordinary function, and no earlier trait may declare the same method.
-pub fn xar_trait_owns_method_p(tlow: String, mlow: String, stbl: Val) -> bool {
-    if (!(stbl.contains_key(concat("__def_name_", mlow)))) {
-        {
-            let owner = xar_method_trait(mlow, stbl);
-            (owner.is_none() || (owner == tlow))
-        }
+/// True when `(f, impl-mod)` is the last registered impl record in `recs`.
+pub fn xar_impl_is_last_rec_p(f: Val, impl_mod: Val, recs: Val) -> bool {
+    if recs.is_none() {
+        true
+    } else if tail(recs).is_none() {
+        ((f == xar_impl_rec_form(head(recs))) && (impl_mod == xar_impl_rec_mod(head(recs))))
     } else {
-        None
+        xar_impl_is_last_rec_p(f, impl_mod, tail(recs))
     }
 }
 
@@ -5741,8 +6150,79 @@ fn xar_core_m_type_hdr_p(hdr: Val) -> bool {
     (symbolp(hdr) || (pairp(hdr) && symbolp(head(hdr))))
 }
 
-/// Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
-/// trait is declared in another compilation unit.
+/// True when `(f, impl-mod)` is the last impl record in `recs` that belongs to module `want-mod`.
+pub fn xar_impl_is_last_in_mod_p(f: Val, impl_mod: Val, want_mod: Val, recs: Val) -> bool {
+    let in_mod = xar_filter(recs, (|r| {
+        (xar_impl_rec_mod(r) == want_mod)
+    }));
+    (if (!in_mod.is_none()) { xar_impl_is_last_rec_p(f, impl_mod, in_mod) } else { None })
+}
+
+/// True when `recs` contains at least one impl record written inside `want-mod`.
+pub fn xar_trait_has_impl_in_mod_p(want_mod: Val, recs: Val) -> bool {
+    (!(xar_filter(recs, (|r| {
+        (xar_impl_rec_mod(r) == want_mod)
+    }))).is_none())
+}
+
+/// Lowercased canonical trait key declaring a method key (`"cmp"` or `"m/cmp"`), or `nil`.
+pub fn xar_method_trait(mkey: Val, stbl: Val) -> Val {
+    if stbl.is_none() {
+        None
+    } else {
+        stbl.get(concat("__trait_of_", mkey))
+    }
+}
+
+/// True when a trait `tkey` may own the monomorphic forwarder of method `mlow` in its declaring module:
+/// that module must not define `mlow` as an ordinary function, and no earlier trait in that module
+/// may declare the same method.
+pub fn xar_trait_owns_method_p(tkey: String, mlow: String, stbl: Val) -> bool {
+    let tmod = xar_key_mod(tkey);
+    let mkey = (if tmod.is_none() { mlow } else { concat(tmod, "/", mlow) });
+    if (!(stbl.contains_key(concat("__def_name_", mkey)))) {
+        {
+            let owner = xar_method_trait(mkey, stbl);
+            (owner.is_none() || (owner == tkey))
+        }
+    } else {
+        None
+    }
+}
+
+/// Rendered trait name for a target identifier namespace, honoring module qualification in Py/JS
+/// (`M__Ord`), TS (`Ord` / `m.Ord`), and Rust (`Ord` / `crate::m::Ord` / `crate::Ord`).
+pub fn xar_trait_pascal_in(traw: String, env: Val, stbl: Val, kw: Val, lang: String) -> String {
+    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+    let tmod = xar_key_mod(tkey);
+    let tbase = xar_key_base(tkey);
+    let hit = (if stbl.is_none() { None } else { stbl.get(concat("__trait_pascal_", tkey)) });
+    let pbase = xar_fix_ident_head((if hit.is_none() { xar_pascal_loop(tbase, 0, tbase.len(), true, None) } else { hit }), kw);
+    let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
+    if (tmod.is_none() && (lang == "rust") && (!cm.is_none())) {
+        concat("crate::", pbase)
+    } else if tmod.is_none() {
+        pbase
+    } else if al_truthy(xar_str_eq2(lang, "py", "js")) {
+        xar_fix_ident_head(concat(xar_mod_pascal_pfx(tmod, kw), "__", pbase), kw)
+    } else if (lang == "ts") {
+        if (cm == tmod) {
+            pbase
+        } else {
+            concat(xar_fmt_mod_path(tmod, "ts", kw), ".", pbase)
+        }
+    } else if (lang == "rust") {
+        if (cm == tmod) {
+            pbase
+        } else {
+            concat("crate::", xar_fmt_mod_path(tmod, "rust", kw), "::", pbase)
+        }
+    } else {
+        pbase
+    }
+}
+
+/// Rendered trait name without module scope (falls back to raw spelling for external traits).
 pub fn xar_trait_pascal(traw: Val, stbl: Val, kw: Val) -> String {
     let tlow = string_downcase(traw);
     let hit = (if stbl.is_none() { None } else { stbl.get(concat("__trait_pascal_", tlow)) });
@@ -5766,18 +6246,21 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
                 let mroot = head(xar_split_dot_loop(mpfx, 0, mpfx.len(), 0, None));
                 let s0 = map_put(map_put(stbl, concat("__inline_mod_", mpfx), true), concat("__inline_mod_root_", mroot), true);
                 let s1 = xar_prescan_type_hdrs_loop(tail(tail(f)), s0, cases, mpfx);
-                xar_prescan_type_hdrs_loop(rem, s1, cases, mod_pfx)
+                let s2 = xar_prescan_expand_trait_exps(s1, mpfx);
+                xar_prescan_type_hdrs_loop(rem, s2, cases, mod_pfx)
             } else if ((hn == "export") && (!mod_pfx.is_none())) {
                 xar_prescan_type_hdrs_loop(rem, xar_prescan_mod_exps(tail(f), stbl, mod_pfx), cases, mod_pfx)
             } else if al_truthy(xar_trait_form_p(f)) {
-                xar_prescan_type_hdrs_loop(rem, xar_prescan_trait(f, stbl, cases), cases, mod_pfx)
+                xar_prescan_type_hdrs_loop(rem, xar_prescan_trait(f, stbl, cases, mod_pfx), cases, mod_pfx)
             } else if al_truthy(xar_impl_form_p(f)) {
-                xar_prescan_type_hdrs_loop(rem, xar_prescan_impl(f, stbl, mod_pfx), cases, mod_pfx)
+                xar_prescan_type_hdrs_loop(rem, map_put(stbl, "__has_traits", true), cases, mod_pfx)
             } else if (((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) &&
                 pairp(tail(f)) &&
                 al_truthy(xar_fn_hdr_p(head(tail(f))))) {
                 let (_fsym, fraw, _tps) = xar_split_fn_hdr(head(tail(f)));
-                xar_prescan_type_hdrs_loop(rem, map_put(xar_mod_put_def(stbl, mod_pfx, string_downcase(fraw)), concat("__def_name_", string_downcase(fraw)), true), cases, mod_pfx)
+                let low = string_downcase(fraw);
+                let dkey = (if mod_pfx.is_none() { low } else { concat(mod_pfx, "/", low) });
+                xar_prescan_type_hdrs_loop(rem, map_put(xar_mod_put_def(stbl, mod_pfx, low), concat("__def_name_", dkey), true), cases, mod_pfx)
             } else if ((hn == "type") &&
                 pairp(tail(f)) &&
                 pairp(tail(tail(f))) &&
@@ -5926,6 +6409,8 @@ pub fn xar_prescan_type_fields_loop(forms: Val, stbl: Val, mod_ctx: Val, mod_pfx
                 xar_prescan_type_fields_loop(rem, s1, mod_ctx, mod_pfx)
             } else if (hn == "import") {
                 xar_prescan_type_fields_loop(rem, stbl, xar_mod_ctx_apply_import(mod_ctx, f, stbl), mod_pfx)
+            } else if al_truthy(xar_impl_form_p(f)) {
+                xar_prescan_type_fields_loop(rem, xar_prescan_impl_ctx(f, stbl, mod_ctx, mod_pfx), mod_ctx, mod_pfx)
             } else if (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) &&
                 pairp(tail(f)) &&
                 al_truthy(xar_core_m_type_hdr_p(head(tail(f))))) {
@@ -5993,7 +6478,9 @@ pub fn xar_prescan_top_loop_mod(forms: Val, df: Val, st: Val, ef: Val, sx: Val, 
                 } else if al_truthy(xar_trait_form_p(f)) {
                     xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 } else if al_truthy(xar_impl_form_p(f)) {
-                    let mres = xar_prescan_top_loop_mod(xar_impl_renamed_members(f), df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx);
+                    let (traw, _ty) = xar_impl_hdr(f);
+                    let tkey = xar_resolve_trait_key_ctx(traw, mod_ctx, stbl);
+                    let mres = xar_prescan_top_loop_mod(xar_impl_renamed_members_in(f, tkey, mod_pfx), df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx);
                     xar_core_m_prescan_resume(rem, mres, cases, mod_ctx, mod_pfx)
                 } else if ((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) {
                     let tps0 = if (pairp(tail(f)) && al_truthy(xar_fn_hdr_p(head(tail(f))))) {

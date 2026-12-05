@@ -1617,7 +1617,7 @@
                        (stbl (if (equal lang "ts") (xar-ts-prescan-imports forms stbl0) stbl0))
                        (banner0 (xar-render-banner stats lang))
                        (body (xar-render-top-loop-env forms stbl lang annotate
-                               (xar-env-seed-top-defs forms (xar-env-empty-s lang stbl) lang)
+                               (xar-env-seed-top-defs-in forms (xar-env-empty-s lang stbl) stbl lang)
                                docmap "t:" 0 nil))
                        (banner (if (and (equal lang "py")
                                         (not (xar-str-contains-p banner0 "from __future__ import annotations"))

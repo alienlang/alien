@@ -1,0 +1,1 @@
+COMPILE-ERROR: Module error: symbol vault-k is not exported by module m
