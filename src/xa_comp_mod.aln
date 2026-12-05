@@ -13403,16 +13403,68 @@
          (xa-obj-sanitize-modname-loop s (fx+ i 1) n (cat acc (sub s i (fx+ i 1)))))
         (t (xa-obj-sanitize-modname-loop s (fx+ i 1) n (cat acc "_")))))))
 
-;; Derive a Clang/Swift modulemap module name from lib-pfx or the header filename.
+;; Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
+(def xa-obj-path-comps-loop (p i seg acc)
+  (cond
+    ((fx>= i (len p))
+     (let ((c (sub p seg i)))
+       (reverse (if (or (fx= (len c) 0) (equal c ".")) acc (cons c acc)))))
+    ((fx= (char-code-at p i) 47)
+     (let ((c (sub p seg i)))
+       (xa-obj-path-comps-loop p (fx+ i 1) (fx+ i 1) (if (or (fx= (len c) 0) (equal c ".")) acc (cons c acc)))))
+    (t (xa-obj-path-comps-loop p (fx+ i 1) seg acc))))
+
+;; Drop the common leading components of two component lists, returning (rest-a . rest-b).
+(def xa-obj-drop-common (a b)
+  (if (and (pairp a) (pairp b) (equal (car a) (car b)))
+    (xa-obj-drop-common (cdr a) (cdr b))
+    (cons a b)))
+
+;; Prepend one "../" per remaining modulemap-directory component onto the header suffix.
+(def xa-obj-dotdot-loop (n acc)
+  (if (fx<= n 0) acc (xa-obj-dotdot-loop (fx- n 1) (cat "../" acc))))
+
+;; Join path components with "/".
+(def xa-obj-join-comps (cs acc)
+  (cond
+    ((null cs) acc)
+    ((fx= (len acc) 0) (xa-obj-join-comps (cdr cs) (car cs)))
+    (t (xa-obj-join-comps (cdr cs) (cat acc (cat "/" (car cs)))))))
+
+;; Return t when string s starts with "/".
+(def xa-obj-abs-path-p (s)
+  (and (fx> (len s) 0) (fx= (char-code-at s 0) 47)))
+
+;; Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
+;; paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
+(def xa-obj-modmap-hdr-ref (modmap-path hdr-path)
+  (let* ((mm-dir (xa-obj-path-comps-loop modmap-path 0 0 nil))
+         (mm-dir1 (if (pairp mm-dir) (reverse (cdr (reverse mm-dir))) nil))
+         (hc (xa-obj-path-comps-loop hdr-path 0 0 nil))
+         (same-anchor (eq (xa-obj-abs-path-p modmap-path) (xa-obj-abs-path-p hdr-path)))
+         (pr (xa-obj-drop-common mm-dir1 hc))
+         (up (car pr)))
+    (if (and same-anchor (not (xa-sb-has-p ".." (xa-obj-list-to-set up (map)))) (pairp (cdr pr)))
+      (xa-obj-dotdot-loop (xa-list-len up) (xa-obj-join-comps (cdr pr) ""))
+      hdr-path)))
+
+;; Build a membership set from a string list.
+(def xa-obj-list-to-set (xs acc)
+  (if (null xs) acc (xa-obj-list-to-set (cdr xs) (xa-sb-put (car xs) t acc))))
+
+;; Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
+(def xa-obj-modname-ok-p (s)
+  (and (fx> (len s) 0) (not (and (fx>= (char-code-at s 0) 48) (fx<= (char-code-at s 0) 57)))))
+
+;; Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
 (def xa-obj-modmap-name (lib-pfx hdr-path)
-  (let ((p0 (if (stringp lib-pfx) (xa-obj-strip-trail-us lib-pfx) "")))
-    (if (fx> (len p0) 0)
-      p0
-      (let* ((b (xa-obj-path-basename hdr-path))
-             (s0 (xa-obj-sanitize-modname-loop b 0 (len b) "")))
-        (if (and (fx> (len s0) 0) (not (and (fx>= (char-code-at s0 0) 48) (fx<= (char-code-at s0 0) 57))))
-          s0
-          "AlienModule")))))
+  (let* ((b (xa-obj-path-basename hdr-path))
+         (s0 (xa-obj-sanitize-modname-loop b 0 (len b) ""))
+         (p0 (if (stringp lib-pfx) (xa-obj-strip-trail-us lib-pfx) "")))
+    (cond
+      ((xa-obj-modname-ok-p s0) s0)
+      ((xa-obj-modname-ok-p p0) p0)
+      (t "AlienModule"))))
 
 ;; End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 (def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !try !jit)
@@ -13436,7 +13488,7 @@
                  (write-file hdr-path (xa-ffi-emit-header exps pfx))
                  nil))
          (_mm (if has-mm
-                (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-path-basename hdr-path)))
+                (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-modmap-hdr-ref modmap-path hdr-path)))
                 nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
