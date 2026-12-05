@@ -3,7 +3,7 @@
 ;;;   1. 12 concurrent slow sys-exec (/bin/sleep 0.4) actors never HOL-block 200 fast sys-stat + read-file ops (< 80 ms)
 ;;;   2. 10,000 small read-file + sys-stat ops (plus 0 B, 4096 B, 4097 B, 16 KiB, /proc/self/stat) with zero fd leaks
 ;;;   3. Kill cancellation on a blocked sys-exec actor exits promptly
-;;;   4. Non-blocking FIFO read-file fails fast without stalling the fast lane
+;;;   4. Writerless FIFO read-file parks in the slow lane without stalling fast-lane reads and cancels on kill
 
 (import acr_supervisor :as sup)
 
@@ -107,21 +107,39 @@
     (assert-ok (cat "kill-cancel-fast (" (str kill-ms) " ms)") (< kill-ms 1000))
     kill-ms))
 
-;; Verify reading a writerless FIFO fails fast without stalling the fast lane.
-(def- check-fifo-nonblock ((dir str)) -> i64 (!io !fs !exec !try)
+;; Actor blocked in read-file on a writerless FIFO used to verify slow-lane handoff and kill cancellation.
+(def- fifo-victim-actor ((parent pid) (fifo str)) (!fs-ro !actors)
+  (send parent 'fifo-started)
+  (let ((s (read-file fifo)))
+    (send parent (list 'fifo-unexpected (len s)))))
+
+;; Verify a writerless FIFO moves off the fast lane, never stalls fast read-file, and cancels on kill.
+(def- check-fifo-nonblock ((dir str) (small-path str) (small-body str)) -> i64 (!io !fs !exec !actors)
   (if (null (sys-stat "/usr/bin/mkfifo"))
     (progn (print "  [SKIP] t54 fifo: /usr/bin/mkfifo not found") 0)
-    (let* ((fifo (cat dir "/test.fifo"))
+    (let* ((me (self))
+           (fifo (cat dir "/test.fifo"))
            (mk (sys-exec (list "/usr/bin/mkfifo" fifo) ""))
            (_chk-mk (assert-ok "mkfifo-ok" (fx= (car mk) 0)))
+           (victim (spawn fifo-victim-actor (list me fifo)))
+           (_mon (monitor victim))
+           (started (recv-match
+                      ('fifo-started t)
+                      ((:after 5000) nil)))
+           (_chk-start (assert-ok "fifo-victim-started" started))
+           (_settle (recv-timeout 60))
+           (sib (read-file small-path))
+           (_chk-sib (assert-ok "fifo-fast-lane-unblocked" (equal sib small-body)))
            (t0 (sys-time-ns))
-           (res (xa-try (lambda () (read-file fifo))))
+           (_k (sup/exit-actor victim 'kill))
+           (why (recv-match
+                  ((list 'down who r) :when (equal who victim) r)
+                  ((:after 5000) 'timeout)))
            (t1 (sys-time-ns))
            (fifo-ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
            (_un (sys-unlink fifo)))
-      (assert-ok "fifo-ok-empty-or-err"
-        (or (eq (at res 0) 'err) (and (eq (at res 0) 'ok) (equal (at res 1) ""))))
-      (assert-ok (cat "fifo-fast-fail (" (str fifo-ms) " ms)") (< fifo-ms 1000))
+      (assert-ok (cat "fifo-kill-error why=" (format-sexp why)) (eq why 'error))
+      (assert-ok (cat "fifo-kill-fast (" (str fifo-ms) " ms)") (< fifo-ms 1000))
       fifo-ms)))
 
 ;; Verify boundary file sizes (0 B, 4095 B, 4096 B, 4097 B, 16384 B) and /proc/self/stat + /proc/self/smaps.
@@ -189,7 +207,7 @@
                     (fx<= fds-after (fx+ fds-before 4))))
          ;; Phase 3: Kill cancellation & FIFO non-blocking safety.
          (kill-ms (check-kill-cancel))
-         (fifo-ms (check-fifo-nonblock dir))
+         (fifo-ms (check-fifo-nonblock dir small-path small-body))
          (_un (sys-unlink small-path))
          (_rm (sys-exec (list "/bin/rmdir" dir) "")))
     (print (cat "PASS t54_acr_dio_hol_isolation: fast_200ops_ms=" (str fast-ms)
