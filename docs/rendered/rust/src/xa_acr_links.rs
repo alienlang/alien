@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 12 fns, 0 structs | 0 effectful]
 
 /// Return static AIR (data ...) forms for supervision exit symbols and error diagnostics.
 pub fn xa_acr_links_data_forms() -> Val {
@@ -10,9 +10,9 @@ pub fn xa_acr_links_data_forms() -> Val {
     ]
 }
 
-/// Return Alien-S v2 runtime routines implementing actor links, trap-exit, exit signals,
-/// and reap-time link propagation.
-pub fn xa_acr_links_routines() -> Val {
+/// Collect the locked link-list operations that manage peer pins and in-flight nodes.
+// local
+fn xa_acr_links_link_nodes() -> Val {
     vec![
         vec![
             sym("routine"),
@@ -209,7 +209,14 @@ pub fn xa_acr_links_routines() -> Val {
                 ],
                 vec![sym("ret"), 0]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect helpers to force a local exit or deliver a detached exit message.
+// local
+fn xa_acr_links_exit_delivery() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_otp_force_exit",
@@ -469,7 +476,14 @@ pub fn xa_acr_links_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect local link, unlink, liveness and trap-exit entry points.
+// local
+fn xa_acr_links_link_api() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_link",
@@ -891,7 +905,14 @@ pub fn xa_acr_links_routines() -> Val {
                 vec![sym("call-void"), "rt_spin_unlock", sym("mlk")],
                 vec![sym("ret"), vec![sym("if"), vec![sym("!="), sym("prev"), 0], vec![sym("true")], vec![None]]]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect the explicit exit-signal entry point and the reaper propagation hook.
+// local
+fn xa_acr_links_exit_propagation() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_exit_signal",
@@ -1265,7 +1286,14 @@ pub fn xa_acr_links_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect connection lifecycle and outgoing remote-monitor bookkeeping routines.
+// local
+fn xa_acr_links_remote_monitor_nodes() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_conn_alloc",
@@ -1551,7 +1579,14 @@ pub fn xa_acr_links_routines() -> Val {
                 vec![sym("call-void"), "rt_spin_unlock", sym("lk")],
                 vec![sym("ret"), sym("node")]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect the encoding and authenticated delivery routines for remote DOWN messages.
+// local
+fn xa_acr_links_remote_monitor_delivery() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_deliver_rmon_down",
@@ -1769,7 +1804,14 @@ pub fn xa_acr_links_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect generation-scoped remote-monitor cleanup and incoming watcher allocation.
+// local
+fn xa_acr_links_remote_monitor_cleanup() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_rmon_flush_node_gen",
@@ -2020,7 +2062,14 @@ pub fn xa_acr_links_routines() -> Val {
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("fl")], 0, sym("n")],
                 vec![sym("call-void"), "rt_spin_unlock", sym("lk")]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect the operations that attach, remove and purge incoming watchers.
+// local
+fn xa_acr_links_remote_watcher_registry() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_rwatch_attach",
@@ -2357,7 +2406,14 @@ pub fn xa_acr_links_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Collect the reaper notification and outgoing demonitor routines.
+// local
+fn xa_acr_links_remote_watch_exit() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_rwatch_on_exit",
@@ -2535,6 +2591,32 @@ pub fn xa_acr_links_routines() -> Val {
             ]
         ]
     ]
+}
+
+/// Return the ACR supervision and remote-monitor runtime routines in manifest order.
+pub fn xa_acr_links_routines() -> Val {
+    xa_append_fast(
+        xa_acr_links_link_nodes(),
+        xa_append_fast(
+            xa_acr_links_exit_delivery(),
+            xa_append_fast(
+                xa_acr_links_link_api(),
+                xa_append_fast(
+                    xa_acr_links_exit_propagation(),
+                    xa_append_fast(
+                        xa_acr_links_remote_monitor_nodes(),
+                        xa_append_fast(
+                            xa_acr_links_remote_monitor_delivery(),
+                            xa_append_fast(
+                                xa_acr_links_remote_monitor_cleanup(),
+                                xa_append_fast(xa_acr_links_remote_watcher_registry(), xa_acr_links_remote_watch_exit())
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.
