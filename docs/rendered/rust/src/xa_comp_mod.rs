@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 922 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 941 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3987,7 +3987,14 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                             (if (mh == "__xa_data_base") { xa_xao_dbase_pin_ok_p(m) } else { None }),
                                             || al_or(
                                                 (if (mh == "__xa_type_meta") { xa_ta_valid_meta_p(m) } else { None }),
-                                                || (if (mh == "__xa_mod_meta") { xa_mod_valid_meta_p(m) } else { None })
+                                                || al_or(
+                                                    (if (mh == "__xa_mod_meta") { xa_mod_valid_meta_p(m) } else { None }),
+                                                    || if al_truthy(xa_str_in(mh, "__xa_trait_meta", "__xa_impl_meta")) {
+                                                        xa_tr_valid_meta_p(m)
+                                                    } else {
+                                                        None
+                                                    }
+                                                )
                                             )
                                         )
                                     }
@@ -4264,7 +4271,7 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
         }
     );
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
-    let mod1s0 = xa_shake_mod(mod1u, None);
+    let mod1s0 = xa_shake_mod(xa_trm_keep_impls(mod1u), None);
     let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
         mod1s0
     } else {
@@ -4662,7 +4669,7 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
         }
     );
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
-    let mod1s0 = xa_shake_mod(mod1u, None);
+    let mod1s0 = xa_shake_mod(xa_trm_keep_impls(mod1u), None);
     let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
         mod1s0
     } else {
@@ -4853,6 +4860,230 @@ pub fn xa_compile_xao7_air_x64(forms: Val, objid: Val, extforms: Val) -> Val {
     xa_compile_xao7_air_x64_core(forms, objid, head(u), None, tail(u))
 }
 
+/// Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
+/// `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
+pub fn xa_trm_hdr_tp(p: Val) -> Val {
+    if (pairp(p) && symbolp(head(p)) && (!head(p).is_none())) {
+        head(p)
+    } else {
+        p
+    }
+}
+
+/// Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
+pub fn xa_trm_hdr_bare_tail(ps: Val, acc: Val) -> Val {
+    if pairp(ps).is_none() {
+        reverse(acc)
+    } else {
+        xa_trm_hdr_bare_tail(tail(ps), cons(xa_trm_hdr_tp(head(ps)), acc))
+    }
+}
+
+/// Rebuild a `def` header without its trait constraints, so a walker that only needs `(name a b !e)` reads the
+/// same shape whether or not the source constrained the parameters.
+pub fn xa_trm_hdr_bare(hdr: Val) -> Val {
+    if (pairp(hdr) && symbolp(head(hdr)) && al_truthy(xa_proper_list_p(hdr))) {
+        cons(head(hdr), xa_trm_hdr_bare_tail(tail(hdr), None))
+    } else {
+        hdr
+    }
+}
+
+/// Test whether a top-level form head names a function definition that can appear as an impl method.
+pub fn xa_trm_def_head_p(hn: Val) -> Val {
+    ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
+}
+
+/// Test whether a top-level form is a `(trait ...)` declaration.
+pub fn xa_trm_trait_form_p(f: Val) -> Val {
+    (pairp(f) && (symbolp(head(f)) && (string_downcase(head(f).to_string()) == "trait")))
+}
+
+/// Test whether a top-level form is an `(impl ...)` block.
+pub fn xa_trm_impl_form_p(f: Val) -> Val {
+    (pairp(f) && (symbolp(head(f)) && (string_downcase(head(f).to_string()) == "impl")))
+}
+
+/// Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`.
+pub fn xa_trm_sanitize_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        let okp = (((c >= 97) && (c <= 122)) || (((c >= 48) && (c <= 57)) || (c == 95)));
+        xa_trm_sanitize_loop(s, al_wrap((i + 1)), n, concat(acc, if al_truthy(okp) {
+            (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            "_"
+        }))
+    }
+}
+
+/// Lowercase and sanitize one component of a lowered impl function name.
+pub fn xa_trm_sanitize(s0: Val) -> Val {
+    let s = string_downcase(s0);
+    xa_trm_sanitize_loop(s, 0, s.len(), "")
+}
+
+/// Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method.
+pub fn xa_trm_impl_fn_name(trait_: Val, type_: Val, method: Val) -> Val {
+    concat("__xat_impl_", concat(xa_trm_sanitize(trait_), concat("_", concat(xa_trm_sanitize(type_), concat("_", xa_trm_sanitize(method))))))
+}
+
+/// Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
+/// generics and trait calls even when only a dispatch site names it.
+pub fn xa_trm_impl_fn_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm.len() >= 11) &&
+            ((&nm[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_impl_")
+        )
+    )
+}
+
+/// Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
+/// a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it.
+pub fn xa_trm_impl_head(f: Val) -> Val {
+    if (pairp(f) && pairp(tail(f)) && pairp(nth(1, f)) && pairp(tail(nth(1, f)))) {
+        let h = nth(1, f);
+        let tr = head(h);
+        let ty0 = nth(1, h);
+        let ty = (if pairp(ty0) { head(ty0) } else { ty0 });
+        if (symbolp(tr) && (!tr.is_none()) && symbolp(ty) && (!ty.is_none())) {
+            cons(string_downcase(tr.to_string()), string_downcase(ty.to_string()))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
+/// (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
+/// body; a malformed method yields nil so the unit's own compile diagnoses it.
+pub fn xa_trm_lower_method(m: Val, trait_: Val, type_: Val) -> Val {
+    if (pairp(m) &&
+        symbolp(head(m)) &&
+        al_truthy(xa_proper_list_p(m)) &&
+        pairp(tail(m)) &&
+        pairp(tail(tail(m))) &&
+        al_truthy(xa_trm_def_head_p(string_downcase(head(m).to_string())))) {
+        let hdr = nth(1, m);
+        let nm = xa_def_hdr_name(hdr);
+        if nm.is_none() {
+            None
+        } else {
+            let lname = string_to_symbol(xa_trm_impl_fn_name(trait_, type_, string_downcase(nm.to_string())));
+            let nhdr = (if pairp(hdr) { cons(lname, tail(hdr)) } else { lname });
+            cons(head(m), cons(nhdr, tail(tail(m))))
+        }
+    } else {
+        None
+    }
+}
+
+/// Lower every method of one `(impl ...)` block.
+pub fn xa_trm_lower_impl_methods(ms: Val, trait_: Val, type_: Val, acc: Val) -> Val {
+    if pairp(ms).is_none() {
+        reverse(acc)
+    } else {
+        let lw = xa_trm_lower_method(head(ms), trait_, type_);
+        xa_trm_lower_impl_methods(tail(ms), trait_, type_, (if lw.is_none() { acc } else { cons(lw, acc) }))
+    }
+}
+
+/// Lower every `(impl ...)` block of a top-level form list to its `def` methods, in source order.
+pub fn xa_trm_lower_impls(forms: Val, acc: Val) -> Val {
+    if pairp(forms).is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        xa_trm_lower_impls(tail(forms), if al_truthy(xa_trm_impl_form_p(f)) {
+            {
+                let hd = xa_trm_impl_head(f);
+                if hd.is_none() {
+                    acc
+                } else {
+                    xa_rev_prepend(xa_trm_lower_impl_methods(tail(tail(f)), head(hd), tail(hd), None), acc)
+                }
+            }
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers.
+pub fn xa_trm_trait_method_names(ms: Val, acc: Val) -> Val {
+    if pairp(ms).is_none() {
+        acc
+    } else {
+        let m = head(ms);
+        let mh = (if pairp(m) { head(m) } else { None });
+        let nm = (if (symbolp(mh) && (!mh.is_none())) { mh } else { (if (pairp(mh) && symbolp(head(mh)) && (!head(mh).is_none())) { head(mh) } else { None }) });
+        xa_trm_trait_method_names(tail(ms), (if nm.is_none() { acc } else { cons(string_downcase(nm.to_string()), acc) }))
+    }
+}
+
+/// Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each trait
+/// method name and each impl's trait and type name, so a sibling unit that mentions any of them pulls this
+/// module's interface and its lowered impl signatures.
+pub fn xa_trm_form_triggers(forms: Val, acc: Val) -> Val {
+    if pairp(forms).is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        if al_truthy(xa_trm_trait_form_p(f)) {
+            let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
+            let tn = (if (symbolp(hdr) && (!hdr.is_none())) { hdr } else { (if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) { head(hdr) } else { None }) });
+            let acc1 = (if tn.is_none() { acc } else { cons(string_downcase(tn.to_string()), acc) });
+            xa_trm_form_triggers(tail(forms), xa_trm_trait_method_names(tail(tail(f)), acc1))
+        } else if al_truthy(xa_trm_impl_form_p(f)) {
+            let hd = xa_trm_impl_head(f);
+            xa_trm_form_triggers(tail(forms), (if hd.is_none() { acc } else { cons(head(hd), cons(tail(hd), acc)) }))
+        } else {
+            xa_trm_form_triggers(tail(forms), acc)
+        }
+    }
+}
+
+/// Keep only the lowered impl methods of a name list, the tree-shaking roots a trait call or constrained generic
+/// can reach through a dispatch site no reachability scan can name.
+pub fn xa_trm_impl_roots(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        xa_trm_impl_roots(tail(names), (if al_truthy(xa_trm_impl_fn_p(head(names))) { cons(head(names), acc) } else { acc }))
+    }
+}
+
+/// Extend a module's explicit `(export ...)` roots with its lowered impl methods, so `--shake` with an export list
+/// never drops an impl a constrained generic or trait call still selects. A module without an explicit export list
+/// is left alone: its roots are computed from the public (or user) functions, which already cover the impls.
+pub fn xa_trm_keep_impls(mod_: Val) -> Val {
+    let exps = xa_cmod_xcmexports(mod_);
+    if exps.is_none() {
+        mod_
+    } else {
+        let impls = xa_trm_impl_roots(xa_cmod_xcmfunord(mod_), None);
+        if impls.is_none() {
+            mod_
+        } else {
+            xa_cmod_with_v(mod_, map_put(tail(tail(tail(mod_))), 16, xa_append_fast(exps, impls)))
+        }
+    }
+}
+
+/// Public shake roots of a module plus every lowered impl method it defines, private (`def-`) impls included.
+pub fn xa_trm_pub_impl_roots(mod_: Val) -> Val {
+    xa_append_fast(
+        xa_shake_collect_pub(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None),
+        xa_trm_impl_roots(xa_cmod_xcmfunord(mod_), None)
+    )
+}
+
 /// Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
 pub fn xa_xif_head_in_p(f: Val, names: Val) -> Val {
     if (pairp(f) && symbolp(head(f))) {
@@ -5002,12 +5233,13 @@ pub fn xa_xif_union_type_arg_p(p0: Val, ment_res: Val) -> Val {
     )
 }
 
-/// Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
+/// Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
+/// vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
 pub fn xa_xif_hdr_tpset(ps: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         acc
     } else {
-        let p = head(ps);
+        let p = xa_trm_hdr_tp(head(ps));
         if (symbolp(p) && xa_sym_bang_p(p).is_none()) {
             xa_xif_hdr_tpset(tail(ps), xa_avl_put(string_downcase(p.to_string()), true, acc))
         } else {
@@ -5016,11 +5248,12 @@ pub fn xa_xif_hdr_tpset(ps: Val, acc: Val) -> Val {
     }
 }
 
-/// Test whether a generic function header tail declares any `!e` effect variable.
+/// Test whether a generic function header tail declares any `!e` effect variable (a constrained `(a Ord)` pair
+/// never is one: effect parameters carry no trait constraints).
 pub fn xa_xif_hdr_has_effvar_p(ps: Val) -> Val {
     if pairp(ps).is_none() {
         None
-    } else if al_truthy(xa_sym_bang_p(head(ps))) {
+    } else if al_truthy(xa_sym_bang_p(xa_trm_hdr_tp(head(ps)))) {
         true
     } else {
         xa_xif_hdr_has_effvar_p(tail(ps))
@@ -5162,10 +5395,14 @@ pub fn xa_xif_body_mv_count(body: Val) -> Val {
 /// without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 /// A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
 /// has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
+/// A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
+/// stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
+/// generic is defined, and the interface stays the plain symbol-tail header the linker validates.
 pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
     let hdn = xa_def_hdr_name(hdr);
+    let sthdr = xa_trm_hdr_bare(hdr);
     let fname = (if symbolp(hdn) { string_downcase(hdn.to_string()) } else { string_downcase(hdr.to_string()) });
     let fntpset = (if al_truthy(isgenfn) { xa_xif_hdr_tpset(tail(hdr), None) } else { None });
     let params = nth(2, f);
@@ -5191,15 +5428,15 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
         } else {
             None
         };
-        let stub = (if (al_truthy(hasret) && al_truthy(keep_cap)) { vec![sym("def"), hdr, sp, sym("->"), rawret, rawcap, None] } else { (if al_truthy(hasret) { vec![sym("def"), hdr, sp, sym("->"), rawret, None] } else { (if ((mv_cnt > 1) && al_truthy(keep_cap)) { vec![
+        let stub = (if (al_truthy(hasret) && al_truthy(keep_cap)) { vec![sym("def"), sthdr, sp, sym("->"), rawret, rawcap, None] } else { (if al_truthy(hasret) { vec![sym("def"), sthdr, sp, sym("->"), rawret, None] } else { (if ((mv_cnt > 1) && al_truthy(keep_cap)) { vec![
             sym("def"),
-            hdr,
+            sthdr,
             sp,
             sym("->"),
             cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)),
             rawcap,
             None
-        ] } else { (if (mv_cnt > 1) { vec![sym("def"), hdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None] } else { (if al_truthy(keep_cap) { vec![sym("def"), hdr, sp, rawcap, None] } else { vec![sym("def"), hdr, sp, None] }) }) }) }) });
+        ] } else { (if (mv_cnt > 1) { vec![sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None] } else { (if al_truthy(keep_cap) { vec![sym("def"), sthdr, sp, rawcap, None] } else { vec![sym("def"), sthdr, sp, None] }) }) }) }) });
         xa_cat5(
             "S ",
             xa_xao_esc(fname),
@@ -5209,7 +5446,7 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
         )
     } else if (mv_cnt > 1) {
         let sp = xa_xif_strip_params(params, None);
-        let stub = vec![sym("def"), hdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None];
+        let stub = vec![sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None];
         xa_cat5(
             "S ",
             xa_xao_esc(fname),
@@ -5386,6 +5623,8 @@ pub fn xa_xif_strip_def(f: Val) -> Val {
             }
         } else if ((hn == "module") && pairp(tail(f))) {
             cons(head(f), cons(nth(1, f), xa_xif_strip_forms(tail(tail(f)), None)))
+        } else if ((hn == "impl") && pairp(tail(f))) {
+            cons(head(f), cons(nth(1, f), xa_xif_strip_forms(tail(tail(f)), None)))
         } else {
             f
         }
@@ -5489,7 +5728,9 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val) -> Val 
     let gdefs = head(gpub);
     let gpub_set = tail(gpub);
     let gpub_keys = (if privmap.is_none() { None } else { xa_avl_keys_stk(vec![gpub_set], None) });
-    let udefs = xa_xif_pick(mforms, vec!["def", "defun"], None);
+    let udefs0 = xa_xif_pick(mforms, vec!["def", "defun"], None);
+    let impl_defs = xa_xif_pick(xa_trm_lower_impls(mforms, None), vec!["def", "defun"], None);
+    let udefs = (if impl_defs.is_none() { udefs0 } else { xa_append_fast(udefs0, impl_defs) });
     let sig_types = (if privmap.is_none() { None } else { xa_xif_udefs_sig_types(udefs, None) });
     let pub_metas = xa_mod_filter_pub_metas(
         xa_append_fast(tmetas, sdmetas),
@@ -5499,10 +5740,10 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val) -> Val 
         sig_types,
         None
     );
-    let metas = xa_append_fast(mod_metas, pub_metas);
+    let metas = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_tr_metas(mforms)));
     let r1 = xa_xif_sig_lines(reverse(udefs), stypes, None, None, None);
     let r2 = xa_xif_sig_lines(reverse(gdefs), stypes, true, tail(r1), head(r1));
-    let trigs0 = xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None));
+    let trigs0 = xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)));
     let mtrig = xa_xif_mod_triggers(forms0, None, trigs0);
     let trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig));
     let tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, vec!["T"])));
@@ -7088,61 +7329,67 @@ pub fn xa_umac_reserved_p(hn: Val) -> Val {
                                                                                                                     (
                                                                                                                         (hn == "type") ||
                                                                                                                         (
-                                                                                                                            (hn == "module") ||
+                                                                                                                            (hn == "trait") ||
                                                                                                                             (
-                                                                                                                                (hn == "import") ||
+                                                                                                                                (hn == "impl") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "export") ||
+                                                                                                                                    (hn == "module") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "law") ||
+                                                                                                                                        (hn == "import") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "bidi-law") ||
+                                                                                                                                            (hn == "export") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "verify-theorem") ||
+                                                                                                                                                (hn == "law") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "requires") ||
+                                                                                                                                                    (hn == "bidi-law") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "ensures") ||
+                                                                                                                                                        (hn == "verify-theorem") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "decreases") ||
+                                                                                                                                                            (hn == "requires") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "setq") ||
+                                                                                                                                                                (hn == "ensures") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "defvar") ||
+                                                                                                                                                                    (hn == "decreases") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "while") ||
+                                                                                                                                                                        (hn == "setq") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "with-arena") ||
+                                                                                                                                                                            (hn == "defvar") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (hn == "catch-return") ||
+                                                                                                                                                                                (hn == "while") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (hn == "return-val") ||
+                                                                                                                                                                                    (hn == "with-arena") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (hn == "values") ||
+                                                                                                                                                                                        (hn == "catch-return") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (hn == "future") ||
+                                                                                                                                                                                            (hn == "return-val") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (hn == "map") ||
+                                                                                                                                                                                                (hn == "values") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (hn == "->>") ||
+                                                                                                                                                                                                    (hn == "future") ||
                                                                                                                                                                                                     (
+                                                                                                                                                                                                        (hn == "map") ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (hn.len() >= 5) &&
-                                                                                                                                                                                                            ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
-                                                                                                                                                                                                        ) ||
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                (hn.len() >= 6) &&
-                                                                                                                                                                                                                ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
-                                                                                                                                                                                                            ) ||
+                                                                                                                                                                                                            (hn == "->>") ||
                                                                                                                                                                                                             (
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    (hn.len() >= 7) &&
-                                                                                                                                                                                                                    ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                    (hn.len() >= 5) &&
+                                                                                                                                                                                                                    ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
                                                                                                                                                                                                                 ) ||
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    (hn.len() >= 8) &&
-                                                                                                                                                                                                                    ((&hn[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        (hn.len() >= 6) &&
+                                                                                                                                                                                                                        ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+                                                                                                                                                                                                                    ) ||
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            (hn.len() >= 7) &&
+                                                                                                                                                                                                                            ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                        ) ||
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            (hn.len() >= 8) &&
+                                                                                                                                                                                                                            ((&hn[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                    )
                                                                                                                                                                                                                 )
                                                                                                                                                                                                             )
                                                                                                                                                                                                         )
@@ -8445,7 +8692,7 @@ pub fn xa_umac_walker_src() -> Val {
                 __th_41
             );
             let __th_43 = cons(
-                "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n",
+                "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"trait\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (equal hn \"impl\") (fx>= (__xam_len f 0) 2)) (let* ((r (__xam_top_loop (cdr (cdr f)) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (car r))) acc)))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n",
                 __th_42
             );
             let __th_44 = cons(
@@ -11582,7 +11829,10 @@ pub fn xa_air_shake_all_loop(work: Val, funs: Val, vis: Val, remaining: Val) -> 
 pub fn xa_air_shake_all_std(mod_: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
-    let pubs = xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod_), None);
+    let pubs = xa_append_fast(
+        xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod_), None),
+        xa_trm_impl_roots(names, None)
+    );
     let stds = vec![
         "xa-std-parse-lisp",
         "xa-std-format-sexp",
@@ -11605,28 +11855,30 @@ pub fn xa_air_shake_all_std(mod_: Val) -> Val {
     }
 }
 
-/// Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required stdlib hook roots.
+/// Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
+/// stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
 pub fn xa_air_shake_mod(mod_: Val, force_2: Val, std_roots: Val, keep_all_std_p: Val) -> Val {
+    let mod1 = xa_trm_keep_impls(mod_);
     if al_truthy(keep_all_std_p) {
-        if (al_truthy(force_2) && xa_cmod_xcmexports(mod_).is_none() && (!xa_cmod_xcmfuns(mod_).is_none())) {
-            xa_air_shake_all_std(mod_)
+        if (al_truthy(force_2) && xa_cmod_xcmexports(mod1).is_none() && (!xa_cmod_xcmfuns(mod1).is_none())) {
+            xa_air_shake_all_std(mod1)
         } else {
-            xa_shake_mod_opts(mod_, force_2, true)
+            xa_shake_mod_opts(mod1, force_2, true)
         }
     } else {
-        let exps = xa_cmod_xcmexports(mod_);
-        let funs = xa_cmod_xcmfuns(mod_);
+        let exps = xa_cmod_xcmexports(mod1);
+        let funs = xa_cmod_xcmfuns(mod1);
         let r0 = xa_shake_seed_names(std_roots, funs, None, None);
         if (exps.is_none() && force_2.is_none()) {
             xa_shake_mod_finish(
-                mod_,
-                xa_air_collect_user_roots(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None),
+                mod1,
+                xa_air_collect_user_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), None),
                 r0
             )
         } else if exps.is_none() {
-            xa_shake_mod_pub(mod_, r0)
+            xa_shake_mod_finish(mod1, xa_trm_pub_impl_roots(mod1), r0)
         } else {
-            xa_shake_mod_finish(mod_, exps, r0)
+            xa_shake_mod_finish(mod1, exps, r0)
         }
     }
 }
