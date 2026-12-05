@@ -82,14 +82,6 @@
 (def- ident-byte-p ((b i64)) -> bool
   (or (upper-byte-p b) (lower-byte-p b) (digit-byte-p b) (fx= b 95)))
 
-;; Tests whether an ASCII byte is legal in a Lean declaration name ([A-Za-z0-9_.']).
-(def- lean-ident-byte-p ((b i64)) -> bool
-  (or (ident-byte-p b) (fx= b 46) (fx= b 39)))
-
-;; Tests whether an ASCII byte stops an unquoted Alien symbol token.
-(def- alien-sym-stop-p ((b i64)) -> bool
-  (or (ws-byte-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 96) (fx= b 59)))
-
 ;; Advances past consecutive ASCII whitespace bytes in txt[i..n) using SIMD bytes-skip-ws plus VT/FF.
 (def- skip-ws ((txt str) (i i64) (n i64)) -> i64
   (if (fx>= i n)
@@ -160,16 +152,6 @@
         (scan-digits-end txt (fx+ i 1) n)
         i))))
 
-;; Converts ASCII uppercase letters to lowercase while keeping all other bytes unchanged.
-(def- ascii-lower-loop ((txt str) (i i64) (n i64) (acc StrList)) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (ascii-lower-loop txt (fx+ i 1) n (cons (bytes-byte (lower-byte (byte txt i))) acc))))
-
-;; Returns an ASCII-lowercased copy of a string.
-(def- ascii-lower ((txt str)) -> str
-  (ascii-lower-loop txt 0 (len txt) nil))
-
 ;; Replaces every '-' byte with '_' so Alien names map to runtime rt_b_* identifiers.
 (def- underscored ((txt str)) -> str
   (s/replace-all txt "-" "_"))
@@ -218,14 +200,6 @@
             (s/blank-p (cdr (cdr fm))))
        (cons t nil))
       (t (cons t fence-state)))))
-
-;; Returns t iff line contains a generated BENCH:*:START marker comment.
-(def- has-bench-start-p ((line str)) -> bool
-  (and (s/contains line "<!-- BENCH:") (s/contains line ":START -->")))
-
-;; Returns t iff line contains a generated BENCH:*:END marker comment.
-(def- has-bench-end-p ((line str)) -> bool
-  (and (s/contains line "<!-- BENCH:") (s/contains line ":END -->")))
 
 ;; Computes #(line-in-bench next-in-bench) for a line, supporting single-line BENCH blocks with fast '<' guard.
 (def- step-bench ((line str) (in-bench bool)) -> (vec bool)
@@ -1296,27 +1270,47 @@
                 (cons nil idx)
                 (index-aln-q-nosemi buf nxt end q0 ln idx)))))))))
 
+;; Returns cached byte offset cur if still valid (>= pos or absent), else searches forward from pos.
+(def- next-byte-cached ((buf str) (pos i64) (cur i64) (b i64)) -> i64
+  (if (or (fx< cur 0) (fx>= cur pos)) cur (bytes-find-byte buf pos b)))
+
+;; Indexes a top-level Alien definition after skipping leading whitespace in buf[start..end).
+(def- index-aln-def-after-ws ((buf str) (start i64) (end i64) (ln i64) (idx SymIndex)) -> SymIndex
+  (let ((i0 (skip-ws buf start end)))
+    (if (fx>= i0 end)
+      idx
+      (let ((bi (byte buf i0)))
+        (if (or (fx= bi 39) (and (fx<= (fx- i0 start) 2) (fx= bi 40)))
+          (index-alien-def-at buf i0 end (fx- i0 start) ln idx)
+          idx)))))
+
+;; Computes effective code-end offset for a quote-free Alien line, returning #(cend ns1 nbar1).
+(def- aln-qfree-cend ((buf str) (pos i64) (end i64) (ns i64) (nbar i64)) -> (vec i64)
+  (let* ((ns1 (next-byte-cached buf pos ns 59))
+         (has-s (and (fx>= ns1 0) (fx< ns1 end)))
+         (nbar1 (if has-s (next-byte-cached buf pos nbar 124) nbar))
+         (cend (cond
+                 ((not has-s) end)
+                 ((or (fx< nbar1 0) (fx>= nbar1 ns1)) ns1)
+                 (t (car (aln-strip-range buf pos end nil))))))
+    (vec cend ns1 nbar1)))
+
 ;; Indexes one Alien code slice buf[cstart..cend) without allocating line substrings.
 (def- index-aln-line-range ((buf str) (cstart i64) (cend i64) (started-in-str bool)
                             (ln i64) (tmpl-mode sym) (nb i64) (nq i64) (nbar i64)
                             (idx SymIndex)) -> SymIndex
   (if (fx>= cstart cend)
     idx
-    (let* ((j0 (bytes-skip-ws buf cstart))
-           (j1 (if (fx> j0 cend) cend j0))
-           (i0 (if (and (fx< j1 cend) (let ((b (byte buf j1))) (or (fx= b 11) (fx= b 12))))
-                 (skip-ws buf (fx+ j1 1) cend)
-                 j1)))
+    (let ((i0 (skip-ws buf cstart cend)))
       (if (fx>= i0 cend)
         idx
         (let* ((indent (fx- i0 cstart))
                (b0 (byte buf i0))
-               (idx1
-                 (cond
-                   ((and started-in-str (not (eq tmpl-mode 'embed))) idx)
-                   ((or (fx= b0 39) (and (fx<= indent 2) (fx= b0 40)))
-                    (index-alien-def-at buf i0 cend indent ln idx))
-                   (t idx)))
+               (idx1 (cond
+                       ((and started-in-str (not (eq tmpl-mode 'embed))) idx)
+                       ((or (fx= b0 39) (and (fx<= indent 2) (fx= b0 40)))
+                        (index-alien-def-at buf i0 cend indent ln idx))
+                       (t idx)))
                (idx2 (if (and (fx>= nb 0) (fx< nb cend))
                        (let ((bpos (if (fx< nb i0) (bytes-find-byte buf i0 96) nb)))
                          (if (and (fx>= bpos 0) (fx< bpos cend))
@@ -1350,34 +1344,28 @@
                   (fx- raw-end 1)
                   raw-end))
            (nxt (if (fx< nl 0) n (fx+ nl 1)))
-           (nq1 (if (or (fx< nq 0) (fx>= nq pos)) nq (bytes-find-byte buf pos 34)))
+           (nq1 (next-byte-cached buf pos nq 34))
            (has-q (and (fx>= nq1 0) (fx< nq1 end))))
       (cond
         (in-str
-         (if (not has-q)
-           (if (eq tmpl-mode 'embed)
-             (let* ((nb1 (if (or (fx< nb 0) (fx>= nb pos)) nb (bytes-find-byte buf pos 96)))
-                    (idx1 (index-aln-line-range buf pos end t ln tmpl-mode nb1 nq1 nbar idx)))
-               (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr t nq1 ns nb1 nsq nbar idx1))
-             (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr t nq1 ns nb nsq nbar idx))
-           (let ((qend (scan-str-lit-end-loop buf pos pos end)))
-             (if (fx< qend 0)
-               (if (eq tmpl-mode 'embed)
-                 (let* ((nb1 (if (or (fx< nb 0) (fx>= nb pos)) nb (bytes-find-byte buf pos 96)))
-                        (idx1 (index-aln-line-range buf pos end t ln tmpl-mode nb1 nq1 nbar idx)))
-                   (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr t nq1 ns nb1 nsq nbar idx1))
-                 (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr t nq1 ns nb nsq nbar idx))
-               (let* ((nb1 (if (or (fx< nb 0) (fx>= nb pos)) nb (bytes-find-byte buf pos 96)))
-                      (nbar1 (if (or (fx< nbar 0) (fx>= nbar pos)) nbar (bytes-find-byte buf pos 124)))
-                      (after-q (fx+ qend 1))
-                      (st (aln-strip-range buf after-q end nil))
-                      (cstart (if (eq tmpl-mode 'embed) pos after-q))
-                      (cend (if (eq tmpl-mode 'embed) end (car st)))
-                      (idx1 (index-aln-line-range buf cstart cend t ln tmpl-mode nb1 nq1 nbar1 idx)))
-                 (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr (cdr st) nq1 ns nb1 nsq nbar1 idx1))))))
+         (let ((qend (if has-q (scan-str-lit-end-loop buf pos pos end) -1)))
+           (if (fx< qend 0)
+             (if (eq tmpl-mode 'embed)
+               (let* ((nb1 (next-byte-cached buf pos nb 96))
+                      (idx1 (index-aln-line-range buf pos end t ln tmpl-mode nb1 nq1 nbar idx)))
+                 (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr t nq1 ns nb1 nsq nbar idx1))
+               (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr t nq1 ns nb nsq nbar idx))
+             (let* ((nb1 (next-byte-cached buf pos nb 96))
+                    (nbar1 (next-byte-cached buf pos nbar 124))
+                    (after-q (fx+ qend 1))
+                    (st (aln-strip-range buf after-q end nil))
+                    (cstart (if (eq tmpl-mode 'embed) pos after-q))
+                    (cend (if (eq tmpl-mode 'embed) end (car st)))
+                    (idx1 (index-aln-line-range buf cstart cend t ln tmpl-mode nb1 nq1 nbar1 idx)))
+               (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr (cdr st) nq1 ns nb1 nsq nbar1 idx1)))))
         ((not has-q)
          ;; Quote-free line: cannot change in-str or contain quoted forms.
-         (let ((nb1 (if (or (fx< nb 0) (fx>= nb pos)) nb (bytes-find-byte buf pos 96))))
+         (let ((nb1 (next-byte-cached buf pos nb 96)))
            (if (or (fx>= pos end) (fx= (byte buf pos) 59))
              (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr nil nq1 ns nb1 nsq nbar idx)
              (let ((b0 (byte buf pos)))
@@ -1386,18 +1374,11 @@
                         (fx= (byte buf (fx+ pos 1)) 32)
                         (fx= (byte buf (fx+ pos 2)) 32)
                         (or (fx< nb1 0) (fx>= nb1 end)))
-                 (let ((nsq1 (if (or (fx< nsq 0) (fx>= nsq pos)) nsq (bytes-find-byte buf pos 39))))
+                 (let ((nsq1 (next-byte-cached buf pos nsq 39)))
                    (if (or (fx< nsq1 0) (fx>= nsq1 end))
                      (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr nil nq1 ns nb1 nsq1 nbar idx)
-                     (let* ((ns1 (if (or (fx< ns 0) (fx>= ns pos)) ns (bytes-find-byte buf pos 59)))
-                            (has-s (and (fx>= ns1 0) (fx< ns1 end)))
-                            (nbar1 (if has-s
-                                     (if (or (fx< nbar 0) (fx>= nbar pos)) nbar (bytes-find-byte buf pos 124))
-                                     nbar))
-                            (cend (cond
-                                    ((not has-s) end)
-                                    ((or (fx< nbar1 0) (fx>= nbar1 ns1)) ns1)
-                                    (t (car (aln-strip-range buf pos end nil)))))
+                     (let* ((qc (aln-qfree-cend buf pos end ns nbar))
+                            (cend (at qc 0))
                             (idx1 (if (fx< nsq1 cend)
                                     (let* ((j0 (bytes-skip-ws buf pos))
                                            (j1 (if (fx> j0 cend) cend j0)))
@@ -1405,16 +1386,12 @@
                                         (index-alien-def-at buf j1 cend (fx- j1 pos) ln idx)
                                         idx))
                                     idx)))
-                       (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr nil nq1 ns1 nb1 nsq1 nbar1 idx1))))
-                 (let* ((ns1 (if (or (fx< ns 0) (fx>= ns pos)) ns (bytes-find-byte buf pos 59)))
-                        (has-s (and (fx>= ns1 0) (fx< ns1 end)))
-                        (nbar1 (if has-s
-                                 (if (or (fx< nbar 0) (fx>= nbar pos)) nbar (bytes-find-byte buf pos 124))
-                                 nbar))
-                        (cend (cond
-                                ((not has-s) end)
-                                ((or (fx< nbar1 0) (fx>= nbar1 ns1)) ns1)
-                                (t (car (aln-strip-range buf pos end nil))))))
+                       (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr nil
+                         nq1 (at qc 1) nb1 nsq1 (at qc 2) idx1))))
+                 (let* ((qc (aln-qfree-cend buf pos end ns nbar))
+                        (cend (at qc 0))
+                        (ns1 (at qc 1))
+                        (nbar1 (at qc 2)))
                    (cond
                      ((fx>= pos cend)
                       (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr nil nq1 ns1 nb1 nsq nbar1 idx))
@@ -1426,34 +1403,20 @@
                                     ((or (fx= b0 40) (fx= b0 39))
                                      (index-alien-def-at buf pos cend 0 ln idx))
                                     ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13)))
-                                     (let* ((j0 (bytes-skip-ws buf pos))
-                                            (j1 (if (fx> j0 cend) cend j0))
-                                            (i0 (if (and (fx< j1 cend) (let ((b (byte buf j1))) (or (fx= b 11) (fx= b 12))))
-                                                  (skip-ws buf (fx+ j1 1) cend)
-                                                  j1)))
-                                       (if (fx>= i0 cend)
-                                         idx
-                                         (let ((bi (byte buf i0)))
-                                           (if (or (fx= bi 39) (and (fx<= (fx- i0 pos) 2) (fx= bi 40)))
-                                             (index-alien-def-at buf i0 cend (fx- i0 pos) ln idx)
-                                             idx)))))
+                                     (index-aln-def-after-ws buf pos cend ln idx))
                                     (t idx))))
                         (index-aln-file-loop buf nxt n (fx+ ln 1) tmpl-mode has-cr nil nq1 ns1 nb1 nsq nbar1 idx1))))))))))
         (t
          ;; Line contains '"': use fused single-pass scanner when ';', '|', '`' are absent and tmpl-mode is 'none.
-         (let* ((ns1 (if (or (fx< ns 0) (fx>= ns pos)) ns (bytes-find-byte buf pos 59)))
-                (nb1 (if (or (fx< nb 0) (fx>= nb pos)) nb (bytes-find-byte buf pos 96)))
-                (nbar1 (if (or (fx< nbar 0) (fx>= nbar pos)) nbar (bytes-find-byte buf pos 124)))
+         (let* ((ns1 (next-byte-cached buf pos ns 59))
+                (nb1 (next-byte-cached buf pos nb 96))
+                (nbar1 (next-byte-cached buf pos nbar 124))
                 (has-s (and (fx>= ns1 0) (fx< ns1 end)))
                 (has-b (and (fx>= nb1 0) (fx< nb1 end)))
                 (has-bar (and (fx>= nbar1 0) (fx< nbar1 end))))
            (cond
              ((and (not has-s) (not has-bar) (not has-b) (eq tmpl-mode 'none))
-              (let* ((j0 (bytes-skip-ws buf pos))
-                     (j1 (if (fx> j0 end) end j0))
-                     (i0 (if (and (fx< j1 end) (let ((b (byte buf j1))) (or (fx= b 11) (fx= b 12))))
-                           (skip-ws buf (fx+ j1 1) end)
-                           j1))
+              (let* ((i0 (skip-ws buf pos end))
                      (idx1 (if (fx>= i0 end)
                              idx
                              (let ((bi (byte buf i0)))
@@ -1531,25 +1494,16 @@
 
 ;; Returns the builtin-to-runtime alias map for operators and 1-token defaults.
 (def- builtin-alias-map () -> AliasMap
-  (let* ((m0 (map))
-         (m1 (put (put (put (put (put (put (put (put m0 "+" "rt_b_add") "-" "rt_b_sub") "*" "rt_b_mul") "/" "rt_div2")
-                          "mod" "rt_mod2") "<" "rt_b_lt") ">" "rt_b_gt") "<=" "rt_b_le"))
-         (m2 (put (put (put (put (put (put (put (put m1 ">=" "rt_b_ge") "=" "rt_b_num_eq")
-                          "cat" "rt_b_string_append") "byte" "rt_b_char_code_at")
-                          "sub" "rt_b_substring") "get" "rt_b_map_get")
-                          "has" "rt_b_map_has") "del" "rt_b_map_del"))
-         (m3 (put (put (put (put (put (put (put (put m2 "fx+" "rt_b_fx_add") "fx-" "rt_b_fx_sub")
-                          "fx*" "rt_b_fx_mul") "fx/" "rt_b_fx_div")
-                          "fxmod" "rt_b_fx_mod") "fx<" "rt_b_fx_lt")
-                          "fx>" "rt_b_fx_gt") "fx<=" "rt_b_fx_le"))
-         (m4 (put (put (put (put (put (put (put (put m3 "fx>=" "rt_b_fx_ge") "fx=" "rt_b_fx_eq")
-                          "f64+" "rt_b_f64_add") "f64-" "rt_b_f64_sub")
-                          "f64*" "rt_b_f64_mul") "f64/" "rt_b_f64_div")
-                          "f64<" "rt_b_f64_lt") "f64>" "rt_b_f64_gt"))
-         (m5 (put (put (put (put (put m4 "f64=" "rt_b_f64_eq") "f64sqrt" "rt_b_f64_sqrt")
-                          "f64->int" "rt_b_f64_to_int") "f64->str" "rt_b_f64_to_str")
-                          "xa-write-elf-raw" "rt_b_write_elf_raw")))
-    m5))
+  (map "+" "rt_b_add" "-" "rt_b_sub" "*" "rt_b_mul" "/" "rt_div2"
+       "mod" "rt_mod2" "<" "rt_b_lt" ">" "rt_b_gt" "<=" "rt_b_le"
+       ">=" "rt_b_ge" "=" "rt_b_num_eq" "cat" "rt_b_string_append" "byte" "rt_b_char_code_at"
+       "sub" "rt_b_substring" "get" "rt_b_map_get" "has" "rt_b_map_has" "del" "rt_b_map_del"
+       "fx+" "rt_b_fx_add" "fx-" "rt_b_fx_sub" "fx*" "rt_b_fx_mul" "fx/" "rt_b_fx_div"
+       "fxmod" "rt_b_fx_mod" "fx<" "rt_b_fx_lt" "fx>" "rt_b_fx_gt" "fx<=" "rt_b_fx_le"
+       "fx>=" "rt_b_fx_ge" "fx=" "rt_b_fx_eq" "f64+" "rt_b_f64_add" "f64-" "rt_b_f64_sub"
+       "f64*" "rt_b_f64_mul" "f64/" "rt_b_f64_div" "f64<" "rt_b_f64_lt" "f64>" "rt_b_f64_gt"
+       "f64=" "rt_b_f64_eq" "f64sqrt" "rt_b_f64_sqrt" "f64->int" "rt_b_f64_to_int"
+       "f64->str" "rt_b_f64_to_str" "xa-write-elf-raw" "rt_b_write_elf_raw"))
 
 ;; Strips balanced wrapping backticks and surrounding whitespace from a Markdown link label.
 (def- strip-backticks ((txt str)) -> str
@@ -1588,23 +1542,14 @@
 
 ;; Looks up candidate line numbers for sym in idx using the 5-tier priority cascade.
 (def- lookup-symbol-lines ((idx SymIndex) (aliases AliasMap) (sym str)) -> IntList
-  (let ((c1 (map-get-or idx sym nil)))
-    (if (not (null c1))
-      c1
-      (let* ((al (map-get-or aliases sym nil))
-             (c2 (if (null al) nil (map-get-or idx al nil))))
-        (if (not (null c2))
-          c2
-          (let ((c3 (map-get-or idx (cat "rt_b_" (underscored sym)) nil)))
-            (if (not (null c3))
-              c3
-              (let ((c4 (map-get-or idx (cat "form:" sym) nil)))
-                (cond
-                  ((not (null c4)) c4)
-                  ((and (fx> (len sym) 2)
-                        (or (s/ends-with sym "_*") (s/ends-with sym "-*")))
-                   (collect-prefix-lines (map-keys idx) idx (sub sym 0 (fx- (len sym) 1)) nil))
-                  (t nil))))))))))
+  (or (map-get-or idx sym nil)
+      (let ((al (map-get-or aliases sym nil)))
+        (if (null al) nil (map-get-or idx al nil)))
+      (map-get-or idx (cat "rt_b_" (underscored sym)) nil)
+      (map-get-or idx (cat "form:" sym) nil)
+      (if (and (fx> (len sym) 2) (or (s/ends-with sym "_*") (s/ends-with sym "-*")))
+        (collect-prefix-lines (map-keys idx) idx (sub sym 0 (fx- (len sym) 1)) nil)
+        nil)))
 
 ;; Returns t iff sym looks like a path-labeled source link (contains '/' and a source extension).
 (def- path-labeled-sym-p ((sym str)) -> bool
@@ -2318,18 +2263,18 @@
                   (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
                   (list "check" 'flag nil nil "Verify all doc links without writing files (exit 1 on drift or errors)")
                   (list "quiet" 'flag "-q" nil "Suppress routine [OK] status output")))
+         (usage (cli/format-usage "sync-doc-links.aln"
+                  "Verify and synchronize source-code #L<line>, #anchor, and file links across Alien docs." specs))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (if (not (cli/ok-p parsed))
       (progn
         (print-err (cat "ERROR: " (cdr parsed)))
-        (print-err (cli/format-usage "sync-doc-links.aln"
-                     "Verify and synchronize source-code #L<line>, #anchor, and file links across Alien docs." specs))
+        (print-err usage)
         2)
       (let ((opts (cdr parsed)))
         (cond
           ((get opts "help")
-           (print (cli/format-usage "sync-doc-links.aln"
-                    "Verify and synchronize source-code #L<line>, #anchor, and file links across Alien docs." specs))
+           (print usage)
            0)
           ((not (null (get opts "_pos")))
            (print-err (cat "ERROR: unexpected positional arguments: "
