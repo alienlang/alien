@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2283 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2284 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -890,6 +890,14 @@ pub fn xa_builtin_info_b(name: Val) -> Val {
         vec![2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"]
     } else if (name == "bytes-find-byte") {
         vec![3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
+    } else if (name == "bytes-find-byte-in") {
+        vec![4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
+    } else if (name == "bytes-find-json-special") {
+        vec![3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"]
+    } else if (name == "bytes-skip-json-ws") {
+        vec![3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"]
+    } else if (name == "bytes-span-eq") {
+        vec![3, "rt_b_string_eq_at", "rt_clo_string_eq_at"]
     } else if (name == "bytes-i64-at") {
         vec![2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     } else {
@@ -1246,7 +1254,25 @@ pub fn xa_builtin_info_r(name: Val) -> Val {
 
 /// Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 pub fn xa_builtin_info_st(name: Val) -> Val {
-    if (name == "str") {
+    if (name == "strbuf-new") {
+        vec![1, "rt_b_strbuf_new", "rt_clo_strbuf_new"]
+    } else if (name == "strbufp") {
+        vec![1, "rt_b_strbufp", "rt_clo_strbufp"]
+    } else if (name == "strbuf-len") {
+        vec![1, "rt_b_strbuf_len", "rt_clo_strbuf_len"]
+    } else if (name == "strbuf-push-byte!") {
+        vec![2, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"]
+    } else if (name == "strbuf-push-str!") {
+        vec![2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
+    } else if (name == "strbuf-push-slice!") {
+        vec![4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
+    } else if (name == "strbuf-push-i64!") {
+        vec![2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
+    } else if (name == "strbuf-to-str") {
+        vec![1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"]
+    } else if (name == "strbuf-clear!") {
+        vec![1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"]
+    } else if (name == "str") {
         vec![1, "rt_b_str", "rt_clo_str"]
     } else if (name == "stringp") {
         vec![1, "rt_b_stringp", "rt_clo_stringp"]
@@ -1728,12 +1754,15 @@ pub fn xa_arity_check(name: Val, rng: Val, argc: Val) -> Val {
 /// Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates.
 pub fn xa_type_fbip_base_p(s: Val) -> Val {
     (
-        (s == "vec") ||
+        (s == "strbuf") ||
         (
-            (s == "map") ||
+            (s == "vec") ||
             (
-                (s == "i64-vec") ||
-                ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                (s == "map") ||
+                (
+                    (s == "i64-vec") ||
+                    ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                )
             )
         )
     )
@@ -1989,7 +2018,7 @@ pub fn xa_builtin_type_ctor_p(s: Val) -> Val {
 
 /// Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 pub fn xa_builtin_type_name_p(s: Val) -> Val {
-    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
+    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or")
 }
 
 /// Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
@@ -3005,6 +3034,8 @@ pub fn xa_norm_sym_type(s: Val) -> Val {
         "sym"
     } else if (s == "slice") {
         "slice"
+    } else if (s == "strbuf") {
+        "strbuf"
     } else if ((s == "f64-vec") ||
         (s == "i64-vec") ||
         (s == "f32-vec") ||
@@ -3373,7 +3404,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")) {
+        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len")) {
             1
         } else {
             0
@@ -3385,11 +3416,13 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws")) {
             1
         } else {
             0
         }
+    } else if ((argc == 4) && (hname == "bytes-find-byte-in")) {
+        1
     } else {
         0
     }
@@ -3397,8 +3430,10 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
 
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
-    if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")) {
+    if ((argc == 3) && (hname == "bytes-span-eq")) {
+        "bool"
+    } else if (argc == 1) {
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")) {
             "bool"
         } else {
             0
@@ -3419,7 +3454,7 @@ pub fn xa_typ_builtin_ret_str(hname: Val, argc: Val) -> Val {
     if al_truthy(xa_str_in(hname, "string-append", "cat")) {
         "str"
     } else if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file")) {
+        if al_truthy(xa_str_in(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str")) {
             "str"
         } else {
             0
@@ -3454,6 +3489,9 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
             let sr = xa_typ_builtin_ret_str(hname, argc);
             if (!(sr == 0)) {
                 sr
+            } else if (((argc == 1) && al_truthy(xa_str_in(hname, "strbuf-new", "strbuf-clear!"))) ||
+                al_truthy(xa_strbuf_update_p(hname, argc))) {
+                "strbuf"
             } else if (((argc == 1) && al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
                 ((argc == 2) &&
                     al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))) {
@@ -22964,6 +23002,18 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
     }
 }
 
+/// Recognize the arity of each strbuf append for typing and ownership transfer.
+pub fn xa_strbuf_update_p(hn: Val, argc: Val) -> Val {
+    al_or(
+        if (argc == 2) {
+            xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+        } else {
+            None
+        },
+        || ((argc == 4) && (hn == "strbuf-push-slice!"))
+    )
+}
+
 /// Filters builtin signatures by initial byte before checking arity and argument position.
 pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     if (hn.len() == 0) {
@@ -23042,7 +23092,34 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                 }
             }
             98 | 99 | 104 | 110 | 115 | 116 => {
-                if (al_truthy(xa_str_in(hn, "string-append", "cat")) ||
+                if ((argc == 1) && (hn == "strbuf-new")) {
+                    1
+                } else if ((argc == 1) && al_truthy(xa_str_in(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!"))) {
+                    "strbuf"
+                } else if al_truthy(xa_strbuf_update_p(hn, argc)) {
+                    if (idx == 0) {
+                        "strbuf"
+                    } else if (hn == "strbuf-push-i64!") {
+                        0
+                    } else if ((idx == 1) && al_truthy(xa_str_in(hn, "strbuf-push-str!", "strbuf-push-slice!"))) {
+                        "str"
+                    } else {
+                        1
+                    }
+                } else if (((argc == 4) && (hn == "bytes-find-byte-in")) ||
+                    ((argc == 3) && al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) {
+                    if (idx == 0) {
+                        "str"
+                    } else {
+                        1
+                    }
+                } else if ((argc == 3) && (hn == "bytes-span-eq")) {
+                    if (idx == 1) {
+                        1
+                    } else {
+                        "str"
+                    }
+                } else if (al_truthy(xa_str_in(hn, "string-append", "cat")) ||
                     ((argc == 2) && (hn == "hmac-sha256")) ||
                     ((argc == 1) &&
                         al_truthy(xa_str_in(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp")))) {
@@ -26581,6 +26658,8 @@ pub fn xa_gtyp_pred_kind_must_p(bn: Val, k: Val) -> Val {
         (k == "sym")
     } else if (bn == "slicep") {
         (k == "slice")
+    } else if (bn == "strbufp") {
+        (k == "strbuf")
     } else if (bn == "pidp") {
         (k == "pid")
     } else if (bn == "pairp") {
@@ -26805,16 +26884,20 @@ pub fn xa_gtyp_vn_pred_match_p(bn: Val, inner: Val) -> Val {
 /// (`len`, `f64-vec-len`, `vec-len`, ...) only reads its argument, so a truthy result says nothing about
 /// the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 pub fn xa_gtyp_narrow_pred_bn_p(bn: Val) -> Val {
-    al_or(
-        xa_str_in(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
-        || al_or(
-            xa_str_in(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+    if (bn == "strbufp") {
+        true
+    } else {
+        al_or(
+            xa_str_in(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
             || al_or(
-                xa_str_in(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-                || xa_str_in(bn, "vecp", "__xa_plain_vec_p")
+                xa_str_in(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+                || al_or(
+                    xa_str_in(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+                    || xa_str_in(bn, "vecp", "__xa_plain_vec_p")
+                )
             )
         )
-    )
+    }
 }
 
 /// Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`
@@ -26840,6 +26923,7 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val) -> Val {
                 ((bn == "numberp") && (inner == "i64")) ||
                 ((bn == "symbolp") && (inner == "sym")) ||
                 ((bn == "slicep") && (inner == "slice")) ||
+                ((bn == "strbufp") && (inner == "strbuf")) ||
                 ((bn == "pidp") &&
                     ((inner == "pid") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pid")))) ||
                 al_truthy(xa_gtyp_vn_pred_match_p(bn, inner)) ||
@@ -26904,6 +26988,12 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val) -> Val {
     } else if (bn == "slicep") {
         if al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "slice")) {
             cons(true, "slice")
+        } else {
+            cons(true, "__err__")
+        }
+    } else if (bn == "strbufp") {
+        if al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "strbuf")) {
+            cons(true, "strbuf")
         } else {
             cons(true, "__err__")
         }
@@ -34067,6 +34157,8 @@ pub fn xa_inline_type_guard_base(vsym: Val, pt: Val, st0: Val) -> Val {
         vec![sym("__xa_b_mapp"), vsym]
     } else if (pt == "slice") {
         vec![sym("__xa_b_slicep"), vsym]
+    } else if (pt == "strbuf") {
+        vec![sym("__xa_b_strbufp"), vsym]
     } else if (pt == "pid") {
         vec![sym("__xa_b_pidp"), vsym]
     } else if (pt == "future") {
@@ -50886,7 +50978,7 @@ pub fn xa_uq_join_vals(v1: Val, v2: Val) -> Val {
 
 /// Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
 pub fn xa_uq_ro_1arg_p(hn: Val) -> Val {
-    xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
+    xa_str_in(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "strbuf-len", "strbuf-to-str", "strbufp", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")
 }
 
 /// Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
@@ -50898,7 +50990,9 @@ pub fn xa_uq_ro_2arg_p(hn: Val) -> Val {
 /// Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
 /// to their `!T` base type.
 pub fn xa_uq_fresh_prod_type(hn: Val, argc: Val) -> Val {
-    if al_truthy(xa_str_in(hn, "vec", "__xa_par_vec")) {
+    if ((argc == 1) && (hn == "strbuf-new")) {
+        "strbuf"
+    } else if al_truthy(xa_str_in(hn, "vec", "__xa_par_vec")) {
         "vec"
     } else if (al_truthy(xa_str_in(hn, "make-map", "map")) && (argc == 0)) {
         "map"
@@ -50954,7 +51048,9 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
 /// Returns the argument index of the consumed container target for an in-place updater (`2` for
 /// `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
-    if ((argc == 3) && (hn == "f64-vec-axpy")) {
+    if (al_truthy(xa_strbuf_update_p(hn, argc)) || ((argc == 1) && (hn == "strbuf-clear!"))) {
+        0
+    } else if ((argc == 3) && (hn == "f64-vec-axpy")) {
         2
     } else if (((argc == 3) &&
             ((hn == "put") ||

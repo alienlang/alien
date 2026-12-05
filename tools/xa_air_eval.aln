@@ -4008,6 +4008,9 @@
     (("bytes-skip-ws" "rt_b_bytes_skip_ws") '("rt_b_bytes_skip_ws" 2 ws))
     (("bytes-scan-atom" "rt_b_bytes_scan_atom") '("rt_b_bytes_scan_atom" 2 atom))
     (("bytes-find-byte" "rt_b_bytes_find_byte") '("rt_b_bytes_find_byte" 3 find))
+    (("bytes-find-byte-in" "rt_b_bytes_find_byte_in") '("rt_b_bytes_find_byte_in" 4 find-in))
+    (("bytes-find-json-special" "rt_b_bytes_find_json_special") '("rt_b_bytes_find_json_special" 3 special))
+    (("bytes-skip-json-ws" "rt_b_bytes_skip_json_ws") '("rt_b_bytes_skip_json_ws" 3 json-ws))
     (("bytes-write-file" "rt_b_bytes_write_file") '("rt_b_bytes_write_file" 3 write))
     (else nil)))
 
@@ -4043,6 +4046,19 @@
            ((null ok-value) (values nil n))
            ((not (numberp n)) (values nil (list 'trap "type" "Expected integer")))
            (t (values t (list (xaire-wrap-arena (bytes-patch-u32 text i (mod n 4294967296)) astk)))))))
+      ((or (eq op 'find-in) (eq op 'special) (eq op 'json-ws))
+       (bind (ok-end end) (xaire-deref-mem (cadr args) dgen mem)
+         (cond
+           ((null ok-end) (values nil end))
+           ((not (xaire-fixnum-p end)) (values nil (list 'trap "bounds" "Index out of bounds")))
+           ((eq op 'special) (values t (list (bytes-find-json-special text i end))))
+           ((eq op 'json-ws) (values t (list (bytes-skip-json-ws text i end))))
+           (t
+            (bind (ok-byte n) (xaire-deref-mem (nth 2 args) dgen mem)
+              (cond
+                ((null ok-byte) (values nil n))
+                ((not (xaire-fixnum-p n)) (values nil (list 'trap "bounds" "Index out of bounds")))
+                (t (values t (list (bytes-find-byte-in text i end n))))))))))
       ((eq op 'find)
        (bind (ok-byte n) (xaire-deref-mem (cadr args) dgen mem)
          (cond
@@ -6895,7 +6911,8 @@
       ((equal bname "length") (xaire-call-rt "rt_b_length" vals st))
       ((equal bname "vec-ref") (xaire-call-rt "rt_b_vec_ref" vals st))
       ((equal bname "vec-set") (xaire-call-rt "rt_b_vec_set" vals st))
-      ((equal bname "string-eq-at") (xaire-call-rt "rt_b_string_eq_at" vals st))
+      ((or (equal bname "string-eq-at") (equal bname "bytes-span-eq"))
+       (xaire-call-rt "rt_b_string_eq_at" vals st))
       ((equal bname "string-join") (xaire-call-rt "rt_b_string_join" vals st))
       ((equal bname "string-length") (xaire-call-rt "rt_b_string_length" vals st))
       ((equal bname "string-find") (xaire-call-rt "rt_b_string_find" vals st))
