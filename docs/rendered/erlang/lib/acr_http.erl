@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 190 fns, 9 structs | 105 effectful]
+% [Alien pure view (erlang) | 191 fns, 9 structs | 106 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
@@ -59,13 +59,13 @@
 %% -type httpreapermsg() :: integer() | list(atom() | integer() | pid() | acr_supervisor:suppid()).
 
 %% The manager transfers idle sockets; callers perform all connect/write/read operations.
-%% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
+%% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid(), integer()} | {httppoolrelease, pid(), integer()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
 
 %% A client response has textual fields, a numeric status, and normalized response headers.
 -type httpresponsevalue() :: string() | integer() | #{string() => string() | list(string())}.
 
 %% Replies are correlated with the pool PID so independent pools can share a caller mailbox.
-%% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
+%% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
 
 %% The rank lets earlier prefix and wildcard routes retain precedence over an exact hit.
 -type exactroutes() :: #{string() => #{string() => integer()}}.
@@ -84,8 +84,9 @@
 %% Each origin has a bounded list of truly idle sockets with monotonic expiries.
 -type httppoolidle() :: #{string() => list({integer(), integer()})}.
 
-%% Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
--type httppoolpending() :: #{pid() => {integer(), integer()}}.
+%% Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
+%% Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
+-type httppoolpending() :: #{pid() => {integer(), integer(), integer()}}.
 
 % module acr_http
 
@@ -4659,7 +4660,8 @@ pool_expire_entries(Entries, Now, Stop) ->
         end
     end.
 
-%% Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+%% Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+%% Checkout reconciliation, explicit release and graceful stop still close immediately.
 % local
 % !caps: !io
 % -spec pool_expire_pending(httppoolpending(), list(pid()), integer(), boolean()) -> httppoolpending().
@@ -4668,9 +4670,9 @@ pool_expire_pending(Pending, Keys, Now, Stop) ->
         true -> Pending;
         false ->
             Entry = maps:get(al_car(Keys), Pending, nil),
-            case (al_truthy(Stop) orelse (al_cdr(Entry) =< Now)) of
+            case (al_truthy(Stop) orelse (al_wrap((al_at(Entry, 1) + 30000000000)) =< Now)) of
                 true ->
-                    acr_net:acr_tcp_close(al_car(Entry)),
+                    acr_net:acr_tcp_close(al_at(Entry, 0)),
                     pool_expire_pending(maps:remove(al_car(Keys), Pending), al_cdr(Keys), Now, Stop);
                 false -> pool_expire_pending(Pending, al_cdr(Keys), Now, Stop)
             end
@@ -4722,58 +4724,125 @@ pool_exchange(Fd, Wire, Method, TimeoutMs) ->
         false -> al_vec([nil, nil, nil])
     end.
 
+%% Pops the first non-expired idle socket for an origin, closing any expired entries found.
+% local
+% !caps: !io
+% -spec pool_pop_live(list({integer(), integer()}), integer()) -> {integer() | nil, list({integer(), integer()})}.
+pool_pop_live(Entries, Now) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> [nil];
+        false -> case (al_cdr(al_car(Entries)) =< Now) of
+            true -> acr_net:acr_tcp_close(al_car(al_car(Entries))),
+            pool_pop_live(al_cdr(Entries), Now);
+            false -> al_cons(al_car(al_car(Entries)), al_cdr(Entries))
+        end
+    end.
+
 %% Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+%% Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+%% full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
 % local
 % !caps: (!io !actors)
-% -spec pool_actor_loop(integer(), integer(), httppoolidle(), httppoolpending(), integer(), integer()) -> atom().
-pool_actor_loop(Limit, IdleNs, OldIdle, OldPending, Hits, Misses) ->
+% -spec pool_actor_loop(integer(), integer(), httppoolidle(), httppoolpending(), integer(), integer(), integer(), integer()) -> atom().
+pool_actor_loop(Limit, IdleNs, OldIdle, OldPending, Hits, Misses, SweepCnt, Seq) ->
     Got = receive AlMsg_1 -> AlMsg_1 after 1000 -> nil end,
     Now = acr_net:acr_monotonic_ns(),
-    Idle = pool_expire_idle(OldIdle, maps:keys(OldIdle), Now, nil),
-    Pending = pool_expire_pending(OldPending, maps:keys(OldPending), Now, nil),
+    SweepDue = ((Got =:= nil orelse Got =:= []) orelse (SweepCnt >= 63)),
+    NextSweep = case al_truthy(SweepDue) of
+        true -> 0;
+        false -> al_wrap((SweepCnt + 1))
+    end,
+    Idle = case (al_truthy(SweepDue) andalso (al_len(OldIdle) > 0)) of
+        true -> pool_expire_idle(OldIdle, maps:keys(OldIdle), Now, nil);
+        false -> OldIdle
+    end,
+    Pending = case (al_truthy(SweepDue) andalso (al_len(OldPending) > 0)) of
+        true -> pool_expire_pending(OldPending, maps:keys(OldPending), Now, nil);
+        false -> OldPending
+    end,
     case case (Got =:= nil orelse Got =:= []) of
     true -> nil;
     false -> al_cdr(Got)
 end of
         {httppoolcheckout, ReplyTo, Nonce, Key, Deadline} -> Entries = al_map_get_or(Idle, Key, nil),
-        Cached = case ((Entries =:= nil orelse Entries =:= []) orelse (Now >= Deadline)) of
-            true -> nil;
-            false -> al_car(Entries)
+        Popped = case ((Entries =:= nil orelse Entries =:= []) orelse (Now >= Deadline)) of
+            true -> al_cons(nil, Entries);
+            false -> pool_pop_live(Entries, Now)
         end,
-        Rest = case (Cached =:= nil orelse Cached =:= []) of
+        Cached = al_car(Popped),
+        RemEntries = al_cdr(Popped),
+        Rest = case (Entries =:= nil orelse Entries =:= []) of
             true -> Idle;
-            false -> case al_null(al_cdr(Entries)) of
+            false -> case (RemEntries =:= nil orelse RemEntries =:= []) of
                 true -> maps:remove(Key, Idle);
-                false -> al_put(Idle, Key, al_cdr(Entries))
+                false -> case ((Cached =:= nil orelse Cached =:= []) andalso (Now >= Deadline)) of
+                    true -> Idle;
+                    false -> al_put(Idle, Key, RemEntries)
+                end
             end
         end,
+        PrevPend = al_map_get_or(Pending, ReplyTo, nil),
+        Pending1 = case (PrevPend =:= nil orelse PrevPend =:= []) of
+            true -> Pending;
+            false ->
+                acr_net:acr_tcp_close(al_at(PrevPend, 0)),
+                maps:remove(ReplyTo, Pending)
+        end,
+        NextSeq = case (Cached =:= nil orelse Cached =:= []) of
+            true -> Seq;
+            false -> al_wrap((Seq + 1))
+        end,
+        NextPending = case (Cached =:= nil orelse Cached =:= []) of
+            true -> Pending1;
+            false -> al_put(Pending1, ReplyTo, al_vec([Cached, Deadline, NextSeq]))
+        end,
         (ReplyTo ! {httppoolsocket, self(), Nonce, case (Cached =:= nil orelse Cached =:= []) of
-    true -> nil;
-    false -> al_car(Cached)
-end}),
+    true -> 0;
+    false -> NextSeq
+end, Cached}),
+        pool_actor_loop(Limit, IdleNs, Rest, NextPending, Hits, Misses, NextSweep, NextSeq);
+        {httppoolclaim, ReplyTo_1, ClaimNonce} -> Cur = al_map_get_or(Pending, ReplyTo_1, nil),
         pool_actor_loop(
             Limit,
             IdleNs,
-            Rest,
-            case (Cached =:= nil orelse Cached =:= []) of
-                true -> Pending;
-                false -> al_put(Pending, ReplyTo, al_cons(al_car(Cached), Deadline))
+            Idle,
+            case ((not (Cur =:= nil orelse Cur =:= [])) andalso (al_at(Cur, 2) =:= ClaimNonce)) of
+                true -> maps:remove(ReplyTo_1, Pending);
+                false -> Pending
             end,
             Hits,
-            Misses
+            Misses,
+            NextSweep,
+            Seq
         );
-        {httppoolclaim, ReplyTo_1} -> pool_actor_loop(Limit, IdleNs, Idle, maps:remove(ReplyTo_1, Pending), Hits, Misses);
-        {httppoolcheckin, ReplyTo_2, Nonce_1, Key_1, Fd, Hit, Miss} -> Entries_1 = al_map_get_or(Idle, Key_1, nil),
-        Retain = ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Entries_1) < Limit)),
+        {httppoolrelease, ReplyTo_2, ClaimNonce_1} -> Cur_1 = al_map_get_or(Pending, ReplyTo_2, nil),
+        case ((not (Cur_1 =:= nil orelse Cur_1 =:= [])) andalso (al_at(Cur_1, 2) =:= ClaimNonce_1)) of
+            true ->
+                acr_net:acr_tcp_close(al_at(Cur_1, 0)),
+                pool_actor_loop(Limit, IdleNs, Idle, maps:remove(ReplyTo_2, Pending), Hits, Misses, NextSweep, Seq);
+            false -> pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses, NextSweep, Seq)
+        end;
+        {httppoolcheckin, ReplyTo_3, Nonce_1, Key_1, Fd, Hit, Miss} -> Entries_1 = al_map_get_or(Idle, Key_1, nil),
+        Live = case ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Entries_1) >= Limit)) of
+            true -> pool_expire_entries(Entries_1, Now, nil);
+            false -> Entries_1
+        end,
+        Retain = ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Live) < Limit)),
         NextIdle = case al_truthy(Retain) of
-            true -> al_put(Idle, Key_1, al_cons(al_cons(Fd, al_wrap((Now + IdleNs))), Entries_1));
-            false -> Idle
+            true -> al_put(Idle, Key_1, al_cons(al_cons(Fd, al_wrap((Now + IdleNs))), Live));
+            false -> case ((not (Entries_1 =:= nil orelse Entries_1 =:= [])) andalso (Live =:= nil orelse Live =:= [])) of
+                true -> maps:remove(Key_1, Idle);
+                false -> case ((not (Entries_1 =:= nil orelse Entries_1 =:= [])) andalso (al_len(Live) < al_len(Entries_1))) of
+                    true -> al_put(Idle, Key_1, Live);
+                    false -> Idle
+                end
+            end
         end,
         case ((not (Fd =:= nil orelse Fd =:= [])) andalso (not al_truthy(Retain))) of
             true -> acr_net:acr_tcp_close(Fd);
             false -> nil
         end,
-        (ReplyTo_2 ! {httppoolreturned, self(), Nonce_1}),
+        (ReplyTo_3 ! {httppoolreturned, self(), Nonce_1}),
         pool_actor_loop(
             Limit,
             IdleNs,
@@ -4786,15 +4855,25 @@ end}),
             case al_truthy(Miss) of
                 true -> al_wrap((Misses + 1));
                 false -> Misses
-            end
+            end,
+            NextSweep,
+            Seq
         );
-        {httppoolstats, ReplyTo_3, Nonce_2} -> (ReplyTo_3 ! {httppoolcounts, self(), Nonce_2, #{hits => Hits, misses => Misses, idle => pool_idle_count(Idle, maps:keys(Idle))}}),
-        pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses);
-        {httppoolstop, ReplyTo_4, Nonce_3} -> pool_expire_idle(Idle, maps:keys(Idle), Now, true),
+        {httppoolstats, ReplyTo_4, Nonce_2} -> SIdle = case ((not al_truthy(SweepDue)) andalso (al_len(Idle) > 0)) of
+            true -> pool_expire_idle(Idle, maps:keys(Idle), Now, nil);
+            false -> Idle
+        end,
+        SPending = case ((not al_truthy(SweepDue)) andalso (al_len(Pending) > 0)) of
+            true -> pool_expire_pending(Pending, maps:keys(Pending), Now, nil);
+            false -> Pending
+        end,
+        (ReplyTo_4 ! {httppoolcounts, self(), Nonce_2, #{hits => Hits, misses => Misses, idle => pool_idle_count(SIdle, maps:keys(SIdle))}}),
+        pool_actor_loop(Limit, IdleNs, SIdle, SPending, Hits, Misses, 0, Seq);
+        {httppoolstop, ReplyTo_5, Nonce_3} -> pool_expire_idle(Idle, maps:keys(Idle), Now, true),
         pool_expire_pending(Pending, maps:keys(Pending), Now, true),
-        (ReplyTo_4 ! {httppoolstopped, self(), Nonce_3}),
+        (ReplyTo_5 ! {httppoolstopped, self(), Nonce_3}),
         stopped;
-        _ -> pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses)
+        _ -> pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses, NextSweep, Seq)
     end.
 
 %% Rejects caller-controlled framing and connection headers, including case aliases and lists.
@@ -4900,7 +4979,7 @@ acr_http_pool_start(MaxIdlePerHost, IdleTimeoutMs) ->
             false -> IdleTimeoutMs
         end
     end,
-    spawn(fun() -> al_apply(fun() -> pool_actor_loop(MaxIdlePerHost, al_wrap((IdleMs * 1000000)), #{}, #{}, 0, 0) end, nil) end).
+    spawn(fun() -> al_apply(fun() -> pool_actor_loop(MaxIdlePerHost, al_wrap((IdleMs * 1000000)), #{}, #{}, 0, 0, 0, 0) end, nil) end).
 
 %% Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
 % local
@@ -4931,15 +5010,18 @@ pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
             Deadline = al_wrap((Nonce + 2000000000)),
             (Pool ! {httppoolcheckout, self(), Nonce, Key, Deadline}),
             receive
-                {httppoolsocket, From, Tag, Fd} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> case (acr_net:acr_monotonic_ns() >= Deadline) of
+                {httppoolsocket, From, Tag, ClaimNonce, Fd} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> case (acr_net:acr_monotonic_ns() >= al_wrap((Deadline - 50000000))) of
                     true ->
                         case (not (Fd =:= nil orelse Fd =:= [])) of
-                            true -> acr_net:acr_tcp_close(Fd);
+                            true -> (Pool ! {httppoolrelease, self(), ClaimNonce});
                             false -> nil
                         end,
                         nil;
                     false ->
-                        (Pool ! {httppoolclaim, self()}),
+                        case (not (Fd =:= nil orelse Fd =:= [])) of
+                            true -> (Pool ! {httppoolclaim, self(), ClaimNonce});
+                            false -> nil
+                        end,
                         pool_caller_exchange(Pool, Key, Fd, Host, Port, Method, Wire, IoMs)
                 end
             after 2000 ->

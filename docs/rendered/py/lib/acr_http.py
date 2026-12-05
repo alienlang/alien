@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 190 fns, 9 structs | 105 effectful]
+# [Alien pure view (python) | 191 fns, 9 structs | 106 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -187,6 +187,12 @@ class AcrHttp__HttpPoolCheckout:
 @dataclass(frozen=True)
 class AcrHttp__HttpPoolClaim:
     reply_to: Pid[AcrHttp__HttpPoolReply]
+    claim_nonce: int
+
+@dataclass(frozen=True)
+class AcrHttp__HttpPoolRelease:
+    reply_to: Pid[AcrHttp__HttpPoolReply]
+    claim_nonce: int
 
 @dataclass(frozen=True)
 class AcrHttp__HttpPoolCheckin:
@@ -207,7 +213,7 @@ class AcrHttp__HttpPoolStop:
     reply_to: Pid[AcrHttp__HttpPoolReply]
     nonce: int
 
-AcrHttp__HttpPoolCmd = AcrHttp__HttpPoolCheckout | AcrHttp__HttpPoolClaim | AcrHttp__HttpPoolCheckin | AcrHttp__HttpPoolStats | AcrHttp__HttpPoolStop
+AcrHttp__HttpPoolCmd = AcrHttp__HttpPoolCheckout | AcrHttp__HttpPoolClaim | AcrHttp__HttpPoolRelease | AcrHttp__HttpPoolCheckin | AcrHttp__HttpPoolStats | AcrHttp__HttpPoolStop
 
 # A client response has textual fields, a numeric status, and normalized response headers.
 type AcrHttp__HttpResponseValue = str | int | dict[str, str | list[str]]
@@ -217,6 +223,7 @@ type AcrHttp__HttpResponseValue = str | int | dict[str, str | list[str]]
 class AcrHttp__HttpPoolSocket:
     from_: Pid[AcrHttp__HttpPoolCmd]
     nonce: int
+    claim_nonce: int
     fd: int | None
 
 @dataclass(frozen=True)
@@ -3910,10 +3917,12 @@ def acr_http__pool_expire_entries(entries: list[tuple[int, int]], now: int, stop
     else:
         return cons(head(entries), acr_http__pool_expire_entries(tail(entries), now, stop))
 
-# Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
-type AcrHttp__HttpPoolPending = dict[Pid[AcrHttp__HttpPoolReply], tuple[int, int]]
+# Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
+# Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
+type AcrHttp__HttpPoolPending = dict[Pid[AcrHttp__HttpPoolReply], tuple[int, int, int]]
 
-# Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+# Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+# Checkout reconciliation, explicit release and graceful stop still close immediately.
 # local
 # !caps: !io
 def acr_http__pool_expire_pending(pending: AcrHttp__HttpPoolPending, keys: list[Pid[AcrHttp__HttpPoolReply]], now: int, stop: bool) -> AcrHttp__HttpPoolPending:
@@ -3921,8 +3930,8 @@ def acr_http__pool_expire_pending(pending: AcrHttp__HttpPoolPending, keys: list[
         return pending
     else:
         entry = pending.get(head(keys))
-        if (al_truthy(stop) or (tail(entry) <= now)):
-            net.acr_tcp_close(head(entry))
+        if (al_truthy(stop) or (al_wrap((al_at(entry, 1) + 30000000000)) <= now)):
+            net.acr_tcp_close(al_at(entry, 0))
             return acr_http__pool_expire_pending(map_del(pending, head(keys)), tail(keys), now, stop)
         else:
             return acr_http__pool_expire_pending(pending, tail(keys), now, stop)
@@ -3961,39 +3970,100 @@ def acr_http__pool_exchange(fd: int, wire: str, method: str, timeout_ms: int) ->
     else:
         return [None, None, None]
 
+# Pops the first non-expired idle socket for an origin, closing any expired entries found.
+# local
+# !caps: !io
+def acr_http__pool_pop_live(entries: list[tuple[int, int]], now: int) -> tuple[int | None, list[tuple[int, int]]]:
+    if (entries is None):
+        return cons(None, None)
+    elif (tail(head(entries)) <= now):
+        net.acr_tcp_close(head(head(entries)))
+        return acr_http__pool_pop_live(tail(entries), now)
+    else:
+        return cons(head(head(entries)), tail(entries))
+
 # Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+# Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+# full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
 # local
 # !caps: (!io !actors)
-def acr_http__pool_actor_loop(limit: int, idle_ns: int, old_idle: AcrHttp__HttpPoolIdle, old_pending: AcrHttp__HttpPoolPending, hits: int, misses: int) -> str:
+def acr_http__pool_actor_loop(limit: int, idle_ns: int, old_idle: AcrHttp__HttpPoolIdle, old_pending: AcrHttp__HttpPoolPending, hits: int, misses: int, sweep_cnt: int, seq: int) -> str:
     got = recv_timeout(1000)
     now = net.acr_monotonic_ns()
-    idle = acr_http__pool_expire_idle(old_idle, map_keys(old_idle), now, None)
-    pending = acr_http__pool_expire_pending(old_pending, map_keys(old_pending), now, None)
+    sweep_due = (al_bool((got is None)) or al_bool((sweep_cnt >= 63)))
+    next_sweep = (0 if al_truthy(sweep_due) else al_wrap((sweep_cnt + 1)))
+    idle = (
+        acr_http__pool_expire_idle(old_idle, map_keys(old_idle), now, None)
+        if (al_truthy(sweep_due) and (al_len(old_idle) > 0))
+        else old_idle
+    )
+    pending = (
+        acr_http__pool_expire_pending(old_pending, map_keys(old_pending), now, None)
+        if (al_truthy(sweep_due) and (al_len(old_pending) > 0))
+        else old_pending
+    )
     match (None if (got is None) else tail(got)):
         case AcrHttp__HttpPoolCheckout(reply_to, nonce, key, deadline):
             entries = al_map_get_or(idle, key, None)
-            cached = (None if ((entries is None) or (now >= deadline)) else head(entries))
-            rest = (idle if (cached is None) else (map_del(idle, key) if (tail(entries) is None) else map_put(idle, key, tail(entries))))
-            send(reply_to, AcrHttp__HttpPoolSocket(self(), nonce, (None if (cached is None) else head(cached))))
-            return acr_http__pool_actor_loop(limit, idle_ns, rest, (pending if (cached is None) else map_put(pending, reply_to, cons(head(cached), deadline))), hits, misses)
-        case AcrHttp__HttpPoolClaim(reply_to):
-            return acr_http__pool_actor_loop(limit, idle_ns, idle, map_del(pending, reply_to), hits, misses)
+            popped = (
+                cons(None, entries)
+                if ((entries is None) or (now >= deadline))
+                else acr_http__pool_pop_live(entries, now)
+            )
+            cached = head(popped)
+            rem_entries = tail(popped)
+            rest = (idle if (entries is None) else (map_del(idle, key) if (rem_entries is None) else (idle if ((cached is None) and (now >= deadline)) else map_put(idle, key, rem_entries))))
+            prev_pend = al_map_get_or(pending, reply_to, None)
+            pending1 = (
+                pending
+                if (prev_pend is None)
+                else (net.acr_tcp_close(al_at(prev_pend, 0)), map_del(pending, reply_to))[-1]
+            )
+            next_seq = (seq if (cached is None) else al_wrap((seq + 1)))
+            next_pending = (pending1 if (cached is None) else map_put(pending1, reply_to, [cached, deadline, next_seq]))
+            send(
+                reply_to,
+                AcrHttp__HttpPoolSocket(self(), nonce, (0 if (cached is None) else next_seq), cached)
+            )
+            return acr_http__pool_actor_loop(limit, idle_ns, rest, next_pending, hits, misses, next_sweep, next_seq)
+        case AcrHttp__HttpPoolClaim(reply_to, claim_nonce):
+            cur = al_map_get_or(pending, reply_to, None)
+            return acr_http__pool_actor_loop(limit, idle_ns, idle, (
+                map_del(pending, reply_to)
+                if ((not (cur is None)) and al_num_eq(al_at(cur, 2), claim_nonce))
+                else pending
+            ), hits, misses, next_sweep, seq)
+        case AcrHttp__HttpPoolRelease(reply_to, claim_nonce):
+            cur = al_map_get_or(pending, reply_to, None)
+            if ((not (cur is None)) and al_num_eq(al_at(cur, 2), claim_nonce)):
+                net.acr_tcp_close(al_at(cur, 0))
+                return acr_http__pool_actor_loop(limit, idle_ns, idle, map_del(pending, reply_to), hits, misses, next_sweep, seq)
+            else:
+                return acr_http__pool_actor_loop(limit, idle_ns, idle, pending, hits, misses, next_sweep, seq)
         case AcrHttp__HttpPoolCheckin(reply_to, nonce, key, fd, hit, miss):
             entries = al_map_get_or(idle, key, None)
-            retain = (
-                al_bool((not (fd is None))) and
-                (al_bool((idle_ns > 0)) and al_bool((al_len(entries) < limit)))
+            live = (
+                acr_http__pool_expire_entries(entries, now, None)
+                if ((not (fd is None)) and (idle_ns > 0) and (al_len(entries) >= limit))
+                else entries
             )
-            next_idle = (
-                map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), entries))
-                if al_truthy(retain)
-                else idle
-            )
+            retain = (al_bool((not (fd is None))) and (al_bool((idle_ns > 0)) and al_bool((al_len(live) < limit))))
+            next_idle = (map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), live)) if al_truthy(retain) else (map_del(idle, key) if ((not (entries is None)) and (live is None)) else (map_put(idle, key, live) if ((not (entries is None)) and (al_len(live) < al_len(entries))) else idle)))
             if ((not (fd is None)) and (not al_truthy(retain))):
                 net.acr_tcp_close(fd)
             send(reply_to, AcrHttp__HttpPoolReturned(self(), nonce))
-            return acr_http__pool_actor_loop(limit, idle_ns, next_idle, pending, (al_wrap((hits + 1)) if al_truthy(hit) else hits), (al_wrap((misses + 1)) if al_truthy(miss) else misses))
+            return acr_http__pool_actor_loop(limit, idle_ns, next_idle, pending, (al_wrap((hits + 1)) if al_truthy(hit) else hits), (al_wrap((misses + 1)) if al_truthy(miss) else misses), next_sweep, seq)
         case AcrHttp__HttpPoolStats(reply_to, nonce):
+            s_idle = (
+                acr_http__pool_expire_idle(idle, map_keys(idle), now, None)
+                if ((not al_truthy(sweep_due)) and (al_len(idle) > 0))
+                else idle
+            )
+            s_pending = (
+                acr_http__pool_expire_pending(pending, map_keys(pending), now, None)
+                if ((not al_truthy(sweep_due)) and (al_len(pending) > 0))
+                else pending
+            )
             send(
                 reply_to,
                 AcrHttp__HttpPoolCounts(
@@ -4002,18 +4072,18 @@ def acr_http__pool_actor_loop(limit: int, idle_ns: int, old_idle: AcrHttp__HttpP
                     {
                         sym("hits"): hits,
                         sym("misses"): misses,
-                        sym("idle"): acr_http__pool_idle_count(idle, map_keys(idle))
+                        sym("idle"): acr_http__pool_idle_count(s_idle, map_keys(s_idle))
                     }
                 )
             )
-            return acr_http__pool_actor_loop(limit, idle_ns, idle, pending, hits, misses)
+            return acr_http__pool_actor_loop(limit, idle_ns, s_idle, s_pending, hits, misses, 0, seq)
         case AcrHttp__HttpPoolStop(reply_to, nonce):
             acr_http__pool_expire_idle(idle, map_keys(idle), now, True)
             acr_http__pool_expire_pending(pending, map_keys(pending), now, True)
             send(reply_to, AcrHttp__HttpPoolStopped(self(), nonce))
             return sym("stopped")
         case _:
-            return acr_http__pool_actor_loop(limit, idle_ns, idle, pending, hits, misses)
+            return acr_http__pool_actor_loop(limit, idle_ns, idle, pending, hits, misses, next_sweep, seq)
 
 # Rejects caller-controlled framing and connection headers, including case aliases and lists.
 # local
@@ -4100,7 +4170,7 @@ def acr_http__pool_caller_exchange(pool: Pid[AcrHttp__HttpPoolCmd], key: str, ca
 def acr_http__acr_http_pool_start(max_idle_per_host: int, idle_timeout_ms: int) -> Pid[AcrHttp__HttpPoolCmd]:
     idle_ms = (0 if ((max_idle_per_host <= 0) or (idle_timeout_ms < 0)) else (86400000 if (idle_timeout_ms > 86400000) else idle_timeout_ms))
     return spawn(
-        (lambda : acr_http__pool_actor_loop(max_idle_per_host, al_wrap((idle_ms * 1000000)), {}, {}, 0, 0)),
+        (lambda : acr_http__pool_actor_loop(max_idle_per_host, al_wrap((idle_ms * 1000000)), {}, {}, 0, 0, 0, 0)),
         None
     )
 
@@ -4127,13 +4197,14 @@ def acr_http__pool_request_impl[K, U](pool: Pid[AcrHttp__HttpPoolCmd], host: str
         else:
             __xar_m = __xar_msg[1]
             match __xar_m:
-                case AcrHttp__HttpPoolSocket(from_, tag, fd) if (al_equal(from_, pool) and al_num_eq(tag, nonce)):
-                    if (net.acr_monotonic_ns() >= deadline):
+                case AcrHttp__HttpPoolSocket(from_, tag, claim_nonce, fd) if (al_equal(from_, pool) and al_num_eq(tag, nonce)):
+                    if (net.acr_monotonic_ns() >= al_wrap((deadline - 50000000))):
                         if (not (fd is None)):
-                            net.acr_tcp_close(fd)
+                            send(pool, AcrHttp__HttpPoolRelease(self(), claim_nonce))
                         return None
                     else:
-                        send(pool, AcrHttp__HttpPoolClaim(self()))
+                        if (not (fd is None)):
+                            send(pool, AcrHttp__HttpPoolClaim(self(), claim_nonce))
                         return acr_http__pool_caller_exchange(pool, key, fd, host, port, method, wire, io_ms)
 
 # Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers.

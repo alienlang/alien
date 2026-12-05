@@ -9182,8 +9182,7 @@ def xa_chk_internal_form_b(hd, hn, args, istop, rem, allow_stash):
     elif al_truthy(xa_chk_bad_op_head_opts(hn, allow_stash)):
         raise RuntimeError(("Forbidden internal compiler op in user code: " + str(hd)))
     elif (al_truthy(istop) and al_equal(hn, "trait")):
-        _dok = xa_chk_decl_loop(xa_chk_push_list(args, None))
-        return xa_check_internal_loop(rem, allow_stash)
+        return xa_check_internal_loop(xa_chk_trait_args(args, rem), allow_stash)
     elif (al_truthy(istop) and al_equal(hn, "impl")):
         if pairp(args):
             _dok = xa_chk_decl_loop([head(args)])

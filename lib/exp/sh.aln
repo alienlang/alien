@@ -10,7 +10,7 @@
           files-equal-p read-file-or write-atomic
           mkdir-p rm-rf cp-file copy-tree chmod hardlink
           mktemp-dir mktemp-file with-temp-dir
-          sys-which which nproc find-qemu-aarch64 find-lean find-gnu-time rand-hex
+          sys-which which nproc find-qemu-aarch64 find-lean safe-exe-p find-gnu-time rand-hex
           norm-rc exec-cmd exec-env exec-in-dir exec-timeout
           exec-timed exec-timed-rss exec-ulimit-v run-parallel)
 
@@ -956,6 +956,15 @@
       (gradual (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
                  out
                  nil))))
+
+  ;; Report whether path is an absolute executable file passing the checks sys-which, which and find-lean apply to
+  ;; their hits, so an explicitly named tool (such as a `--lean FILE` flag) cannot be one other users could replace.
+  (def safe-exe-p ((path (? str))) -> bool (!fs-ro !exec)
+    (and (stringp path) (valid-nonempty-str-p path) (fx= (at path 0) 47)
+         (fx= (car (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
+                                   (cat (safe-home-chk-sh) "; " (safe-hit-chk-sh) "; chk_hit \"$1\"") "_" path)
+                             ""))
+              0)))
 
   ;; Return "/usr/bin/time" if GNU time is present and supports `-q -f "%M"`, else nil; the probe runs a resolved
   ;; absolute true (time itself would search $PATH, where an empty entry selects ./true).

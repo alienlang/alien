@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 314 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 315 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7039,6 +7039,31 @@ function xaRstlLowerCmod(cmod) {
       return cmod;
     } else {
       return xaCmodSetTyptbl(cmod, [ft, xaSbPut(" ?rest_none", true, st0)]);
+    }
+  }
+}
+
+/**
+ * Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
+ * and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`
+ * members onto `rem` as top-level forms so quoted literals (`'ok`) and expressions in their bodies are checked
+ * as code rather than rejected as declaration binders.
+ */
+function xaChkTraitArgs(args, rem) {
+  if ((pairp(args) === null)) {
+    return rem;
+  } else {
+    const it = head(args);
+    if ((pairp(it) &&
+      symbolp(head(it)) &&
+      al_truthy((() => {
+        const h = stringDowncase(al_str(head(it)));
+        return (al_equal(h, "def") || al_equal(h, "defun"));
+      })()))) {
+      return xaChkTraitArgs(tail(args), cons(cons(it, true), rem));
+    } else {
+      const _dok = xaChkDeclLoop([it]);
+      return xaChkTraitArgs(tail(args), rem);
     }
   }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 58 fns, 0 structs | 10 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8,6 +8,7 @@ type AlPair struct {
 }
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -50,6 +51,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1091,9 +1093,57 @@ func xavRunCheckSizesOnlyQuiet(comp string, td string) (any, any, any) {
 	}
 }
 
-// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+// Compare exact bytes at a fixed ELF offset without depending on a host disassembler.
+// local
+func xavEncHexAtP(raw string, off int64, hex string, i int64) bool {
+	return ((i == alLen(hex)) ||
+		alTruthy(func() any {
+			want := alWrap((alWrap(alShl(xavHexVal(alAt(hex, i)), 4)) + xavHexVal(alAt(hex, alWrap((i + 1))))))
+			return alAnd(
+				(alAt(raw, off) == want),
+				func() any {
+					return xavEncHexAtP(raw, alWrap((off + 1)), hex, alWrap((i + 2)))
+				},
+			)
+		}()))
+}
+
+// Pin the compact encodings, including the rel8 cutoffs and the label that blocks TC-store reuse.
+// local
 // !caps: (!fs !exec)
-func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
+func xavCheckCompactEncoding(comp string, td string) (bool, string) {
+	path := xavPathJoin(td, "enc_compact.elf")
+	args := alCat("(((0 \"_start\") (10 0 127) (10 0 128) (34 13 1) (163 0 0) (150 224 0) (0 42) (150 224 0) ", "(7 1) (49 127) (0 1) (5 \"e\" 2) (49 128) (0 2) (49 126) (7 2) ", "(0 3) (49 127) (5 \"ne\" 3) (21)) ((46 1)) 0)")
+	ok, msg := xavRunCmd(
+	[]any{comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path},
+	"compact x86 encoder fixture",
+)
+	if (ok == nil) {
+		return nil, msg
+	} else {
+		raw := readFile(path)
+		if ((alLen(raw) >= 738) &&
+			(bytesU64At(raw, 96) == 738) &&
+			alTruthy(xavEncHexAtP(
+				raw,
+				176,
+				alCat("4883f87f483d8000000049d1e531c0", "6548890425e0000000", "6548c70425e000000000000000eb7f"),
+				0,
+			)) &&
+			alTruthy(xavEncHexAtP(raw, 342, "0f8480000000", 0)) &&
+			alTruthy(xavEncHexAtP(raw, 602, "eb80", 0)) &&
+			alTruthy(xavEncHexAtP(raw, 731, "0f857bffffffc3", 0))) {
+			return true, "compact_bytes=OK"
+		} else {
+			return nil, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ"
+		}
+	}
+}
+
+// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+// local
+// !caps: (!fs !exec)
+func xavRunCheckEncVsGasQuiet(comp string, td string) (any, any, any) {
 	objdump := xavResolveTool("objdump")
 	gas := xavResolveTool("as")
 	if (objdump == nil) {
@@ -1169,6 +1219,22 @@ func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// Check code size before the disassembly comparison, even on hosts without assembler tools.
+// !caps: (!fs !exec)
+func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
+	ok, msg := xavCheckCompactEncoding(comp, td)
+	if (ok == nil) {
+		return nil, msg, nil
+	} else {
+		okG, gasMsg, skipMsg := xavRunCheckEncVsGasQuiet(comp, td)
+		if alTruthy(okG) {
+			return true, alCat(msg, " ", gasMsg), skipMsg
+		} else {
+			return nil, gasMsg, skipMsg
 		}
 	}
 }
