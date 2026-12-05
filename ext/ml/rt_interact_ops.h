@@ -62,7 +62,27 @@ typedef struct {
     int64_t out_dim;
 } RtInteractFwdCtx;
 
+static inline int rt_interact_choose_threads(RtState *st, int64_t B, int64_t out_dim, int64_t D) {
+    if (B < 4) return 1;
+    int64_t work = 0;
+    bool large = __builtin_mul_overflow(B, out_dim, &work) ||
+                 (D > 0 && __builtin_mul_overflow(work, D, &work)) ||
+                 work >= 8192;
+    if (!large) return 1;
+    if (!st->pool.initialized) {
+        rt_pool_init(&st->pool);
+    }
+    int nt = st->pool.nthreads;
+    if (nt <= 1) return 1;
+    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
+    if ((int64_t)nt > B) nt = (int)B;
+    return nt;
+}
+
 static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     const RtInteractFwdCtx *c = (const RtInteractFwdCtx *)vctx;
     int64_t B = c->B, T = c->T, D = c->D, P = c->P, out_dim = c->out_dim;
     int64_t M = T + 1;
@@ -207,12 +227,7 @@ static bool rt_op_interact_dot_fwd(RtState *st, const RtSlot *dense, const RtSlo
     ctx.P = P;
     ctx.out_dim = out_dim;
 
-    int64_t work = 0;
-    bool large = __builtin_mul_overflow(B, out_dim, &work) ||
-                 (D > 0 && __builtin_mul_overflow(work, D, &work)) ||
-                 work >= 8192;
-    int nt = (B >= 4 && large) ? st->pool.nthreads : 1;
-    if (nt <= 0) nt = 1;
+    int nt = rt_interact_choose_threads(st, B, out_dim, D);
     rt_pool_run(&st->pool, nt, rt_interact_dot_fwd_worker, &ctx);
     return true;
 }
@@ -238,6 +253,9 @@ typedef struct {
 } RtInteractBwdCtx;
 
 static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     const RtInteractBwdCtx *c = (const RtInteractBwdCtx *)vctx;
     int64_t B = c->B, T = c->T, D = c->D, out_dim = c->out_dim;
     int64_t M = T + 1;
@@ -361,12 +379,7 @@ static bool rt_op_interact_dot_bwd(RtState *st, const RtSlot *dout,
     ctx.out_dim = out_dim;
     ctx.dense_n = dense_n;
 
-    int64_t work = 0;
-    bool large = __builtin_mul_overflow(B, out_dim, &work) ||
-                 (D > 0 && __builtin_mul_overflow(work, D, &work)) ||
-                 work >= 8192;
-    int nt = (B >= 4 && large) ? st->pool.nthreads : 1;
-    if (nt <= 0) nt = 1;
+    int nt = rt_interact_choose_threads(st, B, out_dim, D);
     rt_pool_run(&st->pool, nt, rt_interact_dot_bwd_worker, &ctx);
     return true;
 }

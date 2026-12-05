@@ -2455,7 +2455,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
-                 "cpu_threads=%d session_dir=%s cache_dir=%s",
+                 /* CR1-W2 begin */
+                 "cpu_threads=%d pool_threads=%d session_dir=%s cache_dir=%s",
+                 /* CR1-W2 end */
                  st->is_cuda ? "cuda" : "cpu",
                  st->is_cuda ? st->device_id : 0,
                  (st->is_cuda && st->device_name[0]) ? st->device_name : "cpu",
@@ -2471,7 +2473,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cublas_calls, st->last_batch_ms,
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
-                 rt_pool_default_threads(), st->session_dir, st->cache_dir);
+                 /* CR1-W2 begin */
+                 rt_pool_default_threads(), st->pool.initialized ? st->pool.nthreads : 0, st->session_dir, st->cache_dir);
+                 /* CR1-W2 end */
         send_ok(fd, req_id, payload);
         return true;
     }
