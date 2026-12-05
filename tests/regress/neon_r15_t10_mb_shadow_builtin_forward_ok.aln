@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T10 (M-B): a forward user definition shadowing a builtin name (`sub`) must be prescanned
+;; before load-time trait auditing so it never inherits the builtin's `str` return type.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+;; Calls trait method cmp with the result of forward-defined sub.
+(def main () -> i64 (cmp 1 (sub 5 3)))
+
+;; Forward user-defined arithmetic subtraction shadowing the builtin string slice `sub`.
+(def sub (a b) (- a b))

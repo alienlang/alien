@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -12491,7 +12492,7 @@ export function xaAcrSelftestRuntime(): unknown {
       if ((nth(0n, ver) === null)) {
         throw new Error(("acr-runtime-selftest: AIR verify failed: " + xaBeX64JoinErrs(nth(1n, ver))));
       } else {
-        return ("acr-runtime-selftest ok (" + String(xaListLen(optFns)) + " routines, " + String(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, " + String(xaListLen(xaAcrManDataLabels(man))) + " data labels, AIR verified)");
+        return ("acr-runtime-selftest ok (" + al_str(xaListLen(optFns)) + " routines, " + al_str(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, " + al_str(xaListLen(xaAcrManDataLabels(man))) + " data labels, AIR verified)");
       }
     }
   }

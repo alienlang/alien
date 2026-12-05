@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -366,7 +367,7 @@ function xaObjCoffSecSymIdx(sec) {
   } else if ((al_eq(sec, sym("bss")) || al_equal(sec, "bss"))) {
     return 6n;
   } else {
-    throw new Error(("xa-obj-coff-emit: unknown section kind: " + String(sec)));
+    throw new Error(("xa-obj-coff-emit: unknown section kind: " + al_str(sec)));
   }
 }
 
@@ -452,9 +453,9 @@ function xaObjCoffProcTrelocs(trelocs, textSz, localM, extM, patchM, acc) {
     const delta = ((nextoff > off) ? al_wrap((nextoff - off)) : 4n);
     const trailing = al_wrap((delta - 4n));
     if (((off < 0n) || ((off + 4n) > textSz))) {
-      throw new Error(("xa-obj-coff-emit: .text reloc offset out of bounds: " + String(off)));
+      throw new Error(("xa-obj-coff-emit: .text reloc offset out of bounds: " + al_str(off)));
     } else if (((trailing < 0n) || (trailing > 5n))) {
-      throw new Error(("xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: " + String(trailing)));
+      throw new Error(("xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: " + al_str(trailing)));
     } else {
       const rtype = al_wrap((4n + trailing));
       if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
@@ -491,7 +492,7 @@ function xaObjCoffProcDrelocs(drelocs, dataSz, localM, extM, patchM, acc) {
     const sname = xaObjDrSname(r);
     const addend = xaObjDrAddend(r);
     if (((off < 0n) || ((off + 8n) > dataSz))) {
-      throw new Error(("xa-obj-coff-emit: .data reloc offset out of bounds: " + String(off)));
+      throw new Error(("xa-obj-coff-emit: .data reloc offset out of bounds: " + al_str(off)));
     } else if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
       const sidx = extM.get(sname);
       if ((sidx === null)) {

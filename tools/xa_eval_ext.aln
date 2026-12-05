@@ -5287,7 +5287,7 @@
           (xae-raise (cat "Trait error: trait " tname " declares no methods"))
           (let* ((ms (xae-parse-trait-methods (cdr args) tname tp (map) smap nil))
                  (g1 (xae-genv-with-structs genv
-                       (put smap (xae-trait-key tname) (vec tname tp ms)))))
+                       (put (put smap '__xat_any_trait t) (xae-trait-key tname) (vec tname tp ms)))))
             (values (sym tname) (xae-trait-register-methods ms tname g1))))))))
 
 ;; Substitutes a trait's type parameter with the impl's concrete type inside a surface type expression.
@@ -5434,7 +5434,10 @@
                   (_bv (xae-validate-exprs-types body smap (map) (map)))
                   (_qv (xae-validate-exprs-types reqs smap (map) (map)))
                   (_ev (xae-validate-exprs-types ens smap (map) (map)))
-                  (_dv (xae-validate-exprs-types decs smap (map) (map))))
+                  (_dv (xae-validate-exprs-types decs smap (map) (map)))
+                  (sh0 (xae-xat-shadow-params params (map) (map) smap))
+                  (_au (xae-xat-audit-def-parts body reqs ens decs sh0
+                         (xae-xat-decl-tyname ret (map) smap) smap nil)))
              (xae-make-clo-tr (at pinfo 0) body nil genv mlow reqs ens decs
                (xae-opt-pts (xae-params-ptypes params (map) smap))
                (xae-ret-marker ret (map) smap) -1))))))))
@@ -5656,8 +5659,26 @@
       (xae-tcall-walk-one (car forms) pmap smap)
       (xae-tcall-walk (cdr forms) pmap smap))))
 
-;; Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope and
-;; leaving quoted data and pattern-binding forms alone (a shadowed name must never be reported).
+;; Walks `let` / `par-let` binding RHS forms under outer `pmap`, then returns `pmap` with bound names dropped.
+(def xae-tcall-walk-let-bnds (bnds pmap bmap is-star smap)
+  (if (not (pairp bnds))
+    bmap
+    (let* ((b (car bnds))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cdr b) nil))
+           (_r (if (null rhs) t (xae-tcall-walk rhs (if is-star bmap pmap) smap)))
+           (nbmap (xae-tcall-drop-let (list b) bmap)))
+      (xae-tcall-walk-let-bnds (cdr bnds) pmap nbmap is-star smap))))
+
+;; Walks `cond` clauses as expression lists rather than calls.
+(def xae-tcall-walk-cond (cls pmap smap)
+  (if (not (pairp cls))
+    t
+    (progn
+      (if (pairp (car cls)) (xae-tcall-walk (car cls) pmap smap) t)
+      (xae-tcall-walk-cond (cdr cls) pmap smap))))
+
+;; Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope after
+;; auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
 (def xae-tcall-walk-one (f pmap smap)
   (cond
     ((fx= (len pmap) 0) t)
@@ -5665,17 +5686,30 @@
     ((not (xae-proper-list-p f)) t)
     ((not (and (symbolp (car f)) (not (null (car f))))) (xae-tcall-walk f pmap smap))
     (t
-     (let ((hn (string-downcase (str (car f)))))
+     (let ((hn (string-downcase (str (car f))))
+           (rest (cdr f)))
        (cond
          ((or (equal hn "quote") (equal hn "quasiquote") (equal hn "match") (equal hn "recv-match")) t)
+         ((equal hn "cond") (xae-tcall-walk-cond rest pmap smap))
          ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
-          (xae-tcall-walk (cdr f) (xae-tcall-drop-let (if (pairp (cdr f)) (cadr f) nil) pmap) smap))
-         ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
-          (xae-tcall-walk (cdr f) (xae-tcall-drop-params (if (pairp (cdr f)) (cadr f) nil) pmap) smap))
+          (if (pairp rest)
+            (let ((bmap (xae-tcall-walk-let-bnds (car rest) pmap pmap (equal hn "let*") smap)))
+              (xae-tcall-walk (cdr rest) bmap smap))
+            t))
+         ((or (equal hn "bind") (equal hn "mv-let"))
+          (if (and (pairp rest) (pairp (cdr rest)))
+            (progn
+              (xae-tcall-walk-one (cadr rest) pmap smap)
+              (xae-tcall-walk (cddr rest) (xae-tcall-drop-params (car rest) pmap) smap))
+            t))
+         ((equal hn "lambda")
+          (if (pairp rest)
+            (xae-tcall-walk (cdr rest) (xae-tcall-drop-params (car rest) pmap) smap)
+            t))
          (t
           (progn
-            (xae-tcall-chk-call hn (cdr f) pmap smap)
-            (xae-tcall-walk (cdr f) pmap smap))))))))
+            (xae-tcall-chk-call hn rest pmap smap)
+            (xae-tcall-walk rest pmap smap))))))))
 
 ;; Audits a generic def body for trait calls on unconstrained type parameters (a no-op without type parameters).
 (def xae-tcall-chk-body (body params tpset cs smap)
@@ -5818,125 +5852,478 @@
          (xae-raise (cat "Type error: cannot infer type argument " tp
                          " of constrained generic " hn)))))))
 
-;; Adds the names a let/let*/par-let binding list introduces to the shadow set, so a lexical rebinding of a
-;; constrained generic's name is never audited as a call to it.
-(def xae-xat-shadow-let (bnds sh)
-  (if (not (pairp bnds))
-    sh
-    (let ((b (car bnds)))
-      (xae-xat-shadow-let (cdr bnds)
-        (cond
-          ((not (pairp b)) sh)
-          ((and (symbolp (car b)) (not (null (car b)))) (put sh (string-downcase (str (car b))) t))
-          ((and (pairp (car b)) (symbolp (car (car b))) (not (null (car (car b)))))
-           (put sh (string-downcase (str (car (car b)))) t))
-          (t sh))))))
+;; Resolves a declared type expression to a concrete impl target type name (expanding aliases and ignoring active
+;; type parameters), or "" when the type is generic, container-shaped, or unknown.
+(def xae-xat-decl-tyname (texpr tpset smap) -> str
+  (if (null texpr)
+    ""
+    (let ((typ (xae-expand-type texpr smap tpset (map) (map))))
+      (if (and (symbolp typ) (not (null typ)))
+        (let ((nm (string-downcase (str typ))))
+          (cond
+            ((has tpset nm) "")
+            ((or (equal nm "int") (equal nm "fixnum")) "i64")
+            ((equal nm "float") "f64")
+            ((equal nm "string") "str")
+            ((equal nm "symbol") "sym")
+            ((equal nm "boolean") "bool")
+            ((xae-impl-target-ok-p nm smap) nm)
+            ((and (null (xae-lookup-alias nm smap))
+                  (equal (get smap (sym (cat "__typ_decl:" nm))) 0))
+             nm)
+            (t "")))
+        ""))))
 
-;; Adds the names a lambda/bind/mv-let parameter list introduces to the shadow set, plain and typed alike.
-(def xae-xat-shadow-params (ps sh)
+;; Returns the owning ADT type name of a registered variant symbol, or "" when `s` is not an ADT variant.
+(def xae-xat-dvar-owner ((s sym) smap) -> str
+  (let ((hit (xae-dvar-lookup s smap)))
+    (if (null hit)
+      ""
+      (let* ((tg (car hit))
+             (base (if (and (numberp tg) (not (f64p tg)) (xae-fix61p tg) (>= tg 1000))
+                     (- tg (mod (- tg 1000) 64))
+                     -1))
+             (nm (if (fx>= base 0) (get smap (sym (cat "__data_base:" (str base)))) nil)))
+        (if (stringp nm) nm "")))))
+
+;; Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+(def xae-xat-quote-ty (args) -> str
+  (if (not (pairp args))
+    ""
+    (let ((q (car args)))
+      (cond
+        ((null q) "")
+        ((stringp q) "str")
+        ((f64p q) "f64")
+        ((numberp q) (if (xae-fix61p q) "i64" ""))
+        ((symbolp q) "sym")
+        (t "")))))
+
+;; Tests whether every inferred type in a non-empty list equals `want`.
+(def xae-xat-all-ty-p (tys (want str)) -> bool
+  (cond
+    ((not (pairp tys)) t)
+    ((equal (car tys) want) (xae-xat-all-ty-p (cdr tys) want))
+    (t nil)))
+
+;; Conservative static return type of an ordinary call: checks user-defined functions first (including
+;; untyped/forward definitions that shadow builtins), then constructors, ADT variants, and core builtins.
+(def xae-xat-call-ret-ty ((hn str) atys smap) -> str
+  (let ((fk (sym (cat "__xat_fn:" hn))))
+    (cond
+      ((has smap fk)
+       (let ((ret (get smap fk)))
+         (if (stringp ret) ret "")))
+      ((and (fx> (len hn) 5) (equal (sub hn 0 5) "make-")
+            (not (null (get smap (sym (cat "__stype:" (sub hn 5 (len hn))))))))
+       (sub hn 5 (len hn)))
+      (t
+       (let ((own (xae-xat-dvar-owner (sym hn) smap)))
+         (cond
+           ((not (equal own "")) own)
+           ((or (equal hn "len") (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fx/")
+                (equal hn "string-find") (equal hn "int") (equal hn "byte"))
+            "i64")
+           ((or (equal hn "cat") (equal hn "str") (equal hn "sub") (equal hn "string-downcase")
+                (equal hn "string-upcase") (equal hn "format-sexp"))
+            "str")
+           ((equal hn "sym") "sym")
+           ((or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/") (equal hn "float"))
+            "f64")
+           ((or (equal hn "null") (equal hn "pairp") (equal hn "vecp") (equal hn "mapp") (equal hn "numberp")
+                (equal hn "stringp") (equal hn "symbolp") (equal hn "f64p") (equal hn "not")
+                (equal hn "equal") (equal hn "eq") (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=")
+                (equal hn "=") (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>=")
+                (equal hn "fx=") (equal hn "f64<") (equal hn "f64>") (equal hn "f64="))
+            "bool")
+           ((and (or (equal hn "+") (equal hn "-") (equal hn "*")) (pairp atys))
+            (cond
+              ((xae-xat-all-ty-p atys "i64") "i64")
+              ((xae-xat-all-ty-p atys "f64") "f64")
+              (t "")))
+           (t "")))))))
+
+;; Adds the names a def/lambda/bind/mv-let parameter list introduces to the shadow/type map (skipping &rest).
+(def xae-xat-shadow-params (ps sh tpset smap)
   (if (not (pairp ps))
     sh
     (let ((p (car ps)))
       (xae-xat-shadow-params (cdr ps)
         (cond
-          ((and (symbolp p) (not (null p))) (put sh (string-downcase (str p)) t))
+          ((xae-rest-marker-p p) sh)
+          ((and (symbolp p) (not (null p))) (put sh (string-downcase (str p)) ""))
           ((and (pairp p) (symbolp (car p)) (not (null (car p))))
-           (put sh (string-downcase (str (car p))) t))
-          (t sh))))))
+           (let ((ty (if (pairp (cdr p)) (xae-xat-decl-tyname (cadr p) tpset smap) "")))
+             (put sh (string-downcase (str (car p))) ty)))
+          (t sh))
+        tpset smap))))
 
-;; Audits one call head: only a registered, unshadowed constrained generic constrains its arguments. `adj` is the
-;; count a surrounding `->>` supplies later, so a threaded step is measured against its remaining arity.
-(def xae-xat-audit-call ((hn str) args (adj i64) sh smap)
-  (if (has sh hn)
-    t
-    (let ((cns (get smap (sym (cat "__xat_gcons:" hn)))))
-      (if (null cns)
-        t
-        (let* ((ps (get smap (sym (cat "__xat_gparams:" hn))))
-               (declared (xae-proper-list-len-loop ps 0))
-               (got (xae-proper-list-len-loop args 0)))
-          (cond
-            ((not (fx= (fx- declared adj) got))
-             (xae-raise (cat "Type error: constrained generic " hn " expects "
-                             (str declared) " arguments")))
-            ((fx= adj 0) (xae-xat-chk-cons cns ps args hn smap))
-            (t t)))))))
+;; Pushes every element (and dotted tail) of a sub-pattern list onto the pattern-binder extraction stack.
+(def xae-xat-pat-push (xs stk)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xae-xat-pat-push (cdr xs) (cons (car xs) stk)))
+    (t (cons xs stk))))
 
-;; Audits the steps of a `->>` pipeline, each of which receives the threaded value as one extra trailing argument.
-(def xae-xat-audit-thread (steps sh smap)
-  (if (not (pairp steps))
+;; Extracts pattern-bound variable names into `sh` (mapped to unknown type "") so match/recv-match binders
+;; shadow generics, trait methods, and outer typed bindings without treating constructors or literals as binders.
+(def xae-xat-shadow-pat-loop (stk sh smap)
+  (if (null stk)
+    sh
+    (let ((p (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null p) (eq p t) (numberp p) (stringp p)) (xae-xat-shadow-pat-loop rem sh smap))
+        ((symbolp p)
+         (let ((s (string-downcase (str p))))
+           (if (or (equal s "_") (equal s "nil") (equal s "t") (not (null (xae-dvar-lookup p smap))))
+             (xae-xat-shadow-pat-loop rem sh smap)
+             (xae-xat-shadow-pat-loop rem (put sh s "") smap))))
+        ((pairp p)
+         (if (and (symbolp (car p))
+                  (let ((hn (string-downcase (str (car p)))))
+                    (or (equal hn "quote") (equal hn "__xa_vec_lit"))))
+           (xae-xat-shadow-pat-loop rem sh smap)
+           (xae-xat-shadow-pat-loop (xae-xat-pat-push (cdr p) rem) sh smap)))
+        (t (xae-xat-shadow-pat-loop rem sh smap))))))
+
+;; Shadowing scope of one match/recv-match arm pattern: a bare top-level `else` catch-all binds nothing.
+(def xae-xat-shadow-pat (pat sh smap)
+  (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
+    sh
+    (xae-xat-shadow-pat-loop (list pat) sh smap)))
+
+;; Concrete type one trait parameter or return demands at a statically known dispatch type `dty`, or "".
+(def xae-xat-trait-param-want (pty (tp str) (dty str) smap) -> str
+  (if (and (symbolp pty) (not (null pty)) (equal (string-downcase (str pty)) tp))
+    dty
+    (xae-xat-decl-tyname pty (map) smap)))
+
+;; Rejects a trait-method call whose statically known arguments disagree with the trait signature at `dty`.
+(def xae-xat-chk-trait-args (ps atys (tp str) (dty str) (hn str) (i i64) smap)
+  (if (or (not (pairp ps)) (not (pairp atys)))
     t
-    (let ((s (car steps)))
+    (let* ((p (car ps))
+           (want (if (and (pairp p) (pairp (cdr p)))
+                   (xae-xat-trait-param-want (cadr p) tp dty smap)
+                   ""))
+           (got (car atys)))
+      (if (and (not (equal want "")) (not (equal got "")) (not (equal want got)))
+        (xae-raise (cat "Type error: argument " (str i) " of trait method " hn
+                        " expects " want " but got " got))
+        (xae-xat-chk-trait-args (cdr ps) (cdr atys) tp dty hn (fx+ i 1) smap)))))
+
+;; Resolves the unique concrete type a constrained generic type parameter is bound to by statically typed args.
+(def xae-xat-chk-gen-tp-ty (ps atys (tp str) (found str)) -> str
+  (if (or (not (pairp ps)) (not (pairp atys)))
+    found
+    (let* ((p (car ps))
+           (matches (and (pairp p) (pairp (cdr p)) (symbolp (cadr p)) (not (null (cadr p)))
+                         (equal (string-downcase (str (cadr p))) tp)))
+           (got (if matches (car atys) "")))
+      (cond
+        ((equal got "") (xae-xat-chk-gen-tp-ty (cdr ps) (cdr atys) tp found))
+        ((equal found "") (xae-xat-chk-gen-tp-ty (cdr ps) (cdr atys) tp got))
+        ((equal found got) (xae-xat-chk-gen-tp-ty (cdr ps) (cdr atys) tp found))
+        (t (xae-raise (cat "Type error: type parameter " tp " is bound to both " found
+                           " and " got " in the same call")))))))
+
+;; Checks statically known type-parameter bindings of a constrained generic call for conflicts and missing impls.
+(def xae-xat-chk-gen-impls (cns ps atys smap (chk-impls bool))
+  (if (not (pairp cns))
+    t
+    (let* ((tp (car (car cns)))
+           (ty (xae-xat-chk-gen-tp-ty ps atys tp "")))
       (progn
-        (if (and (pairp s) (xae-proper-list-p s) (symbolp (car s)) (not (null (car s))))
-          (let ((hn (string-downcase (str (car s)))))
-            (if (or (equal hn "quote") (equal hn "quasiquote"))
-              t
-              (progn
-                (xae-xat-audit-call hn (cdr s) 1 sh smap)
-                (xae-xat-audit-l (cdr s) sh smap))))
-          (xae-xat-audit-form s sh smap))
-        (xae-xat-audit-thread (cdr steps) sh smap)))))
+        (if (and chk-impls (not (equal ty "")))
+          (xae-tcon-chk-traits (cdr (car cns)) tp ty smap)
+          t)
+        (xae-xat-chk-gen-impls (cdr cns) ps atys smap chk-impls)))))
 
-;; Audits the bodies of `case`/`match` style clauses while leaving each clause head (a datum list or a pattern)
-;; alone, so literal data is never mistaken for a call.
-(def xae-xat-audit-clauses (cls sh smap)
+;; Audits one call head: checks unshadowed trait methods (arity, missing impl when `chk-impls`, arg types) and
+;; constrained generics (arity, inferability, conflicting/missing impls), returning the inferred concrete type.
+(def xae-xat-audit-call ((hn str) args atys sh smap (chk-impls bool)) -> str
+  (if (has sh hn)
+    ""
+    (let ((tr (xae-trait-of-method hn smap)))
+      (if (not (null tr))
+        (let* ((trec (xae-lookup-trait tr smap))
+               (mrec (if (null trec) nil (xae-trait-method-rec (at trec 2) hn))))
+          (if (null mrec)
+            ""
+            (let* ((ps (at mrec 1))
+                   (ret (at mrec 2))
+                   (self (at mrec 4))
+                   (ar (at mrec 5))
+                   (tp (at trec 1))
+                   (got (xae-proper-list-len-loop args 0)))
+              (if (not (fx= got ar))
+                (xae-raise (cat "Type error: trait method " hn " expects " (str ar) " arguments"))
+                (let ((dty (if (and (fx>= self 0) (fx< self got)) (nth self atys) "")))
+                  (progn
+                    (if (and chk-impls (not (equal dty "")) (null (xae-lookup-impl tr dty smap)))
+                      (xae-raise (cat "Type error: type " dty " does not implement trait " tr
+                                      " (calling trait method " hn ")"))
+                      t)
+                    (xae-xat-chk-trait-args ps atys tp dty hn 1 smap)
+                    (xae-xat-trait-param-want ret tp dty smap)))))))
+        (let ((cns (get smap (sym (cat "__xat_gcons:" hn)))))
+          (if (null cns)
+            (xae-xat-call-ret-ty hn atys smap)
+            (let* ((ps (get smap (sym (cat "__xat_gparams:" hn))))
+                   (declared (xae-proper-list-len-loop ps 0))
+                   (got (xae-proper-list-len-loop args 0)))
+              (if (not (fx= declared got))
+                (xae-raise (cat "Type error: constrained generic " hn " expects "
+                                (str declared) " arguments"))
+                (progn
+                  (xae-xat-chk-cons cns ps args hn smap)
+                  (xae-xat-chk-gen-impls cns ps atys smap chk-impls)
+                  (let ((ret (get smap (sym (cat "__xat_fn:" hn)))))
+                    (if (stringp ret) ret "")))))))))))
+
+;; Audits a list of call arguments in order, returning their inferred static type names.
+(def xae-xat-audit-args (fs sh smap (chk-impls bool) acc)
+  (if (not (pairp fs))
+    (reverse acc)
+    (let ((ty (xae-xat-audit-form (car fs) sh smap chk-impls)))
+      (xae-xat-audit-args (cdr fs) sh smap chk-impls (cons ty acc)))))
+
+;; Audits the steps of a `->>` pipeline, including bare-symbol steps, threading the prior expression and type as
+;; each step's trailing argument.
+(def xae-xat-audit-thread (steps cur-expr (cur-ty str) sh smap (chk-impls bool)) -> str
+  (if (not (pairp steps))
+    cur-ty
+    (let ((s (car steps)))
+      (cond
+        ((and (symbolp s) (not (null s)))
+         (let* ((hn (string-downcase (str s)))
+                (nt (xae-xat-audit-call hn (list cur-expr) (list cur-ty) sh smap chk-impls)))
+           (xae-xat-audit-thread (cdr steps) (list s cur-expr) nt sh smap chk-impls)))
+        ((and (pairp s) (xae-proper-list-p s) (symbolp (car s)) (not (null (car s))))
+         (let ((hn (string-downcase (str (car s)))))
+           (if (or (equal hn "quote") (equal hn "quasiquote"))
+             (xae-xat-audit-thread (cdr steps) s "" sh smap chk-impls)
+             (let* ((atys0 (xae-xat-audit-args (cdr s) sh smap chk-impls nil))
+                    (args (append (cdr s) (list cur-expr)))
+                    (atys (append atys0 (list cur-ty)))
+                    (nt (xae-xat-audit-call hn args atys sh smap chk-impls)))
+               (xae-xat-audit-thread (cdr steps) (cons (car s) args) nt sh smap chk-impls)))))
+        (t
+         (progn
+           (xae-xat-audit-form s sh smap chk-impls)
+           (xae-xat-audit-thread (cdr steps) s "" sh smap chk-impls)))))))
+
+;; Audits `case` clause bodies while leaving each clause's literal datum key list alone.
+(def xae-xat-audit-case-cls (cls sh smap (chk-impls bool))
   (if (not (pairp cls))
     t
     (progn
-      (if (pairp (car cls)) (xae-xat-audit-l (cdr (car cls)) sh smap) t)
-      (xae-xat-audit-clauses (cdr cls) sh smap))))
+      (if (pairp (car cls)) (xae-xat-audit-seq (cdr (car cls)) sh smap chk-impls) "")
+      (xae-xat-audit-case-cls (cdr cls) sh smap chk-impls))))
 
-;; Walks one body form for calls to constrained generics. Binder lists, clause heads and quoted data are not
-;; expression positions, so they are skipped rather than audited as calls.
-(def xae-xat-audit-form (f sh smap)
+;; Audits `cond` clauses as expression lists rather than calls, returning the common type if all arms agree.
+(def xae-xat-audit-cond-cls (cls sh smap (chk-impls bool) (cur str) (first bool)) -> str
+  (if (not (pairp cls))
+    (if first "" cur)
+    (let* ((cl (car cls))
+           (ty (if (pairp cl) (xae-xat-audit-seq cl sh smap chk-impls) ""))
+           (next
+             (cond
+               (first ty)
+               ((and (not (equal cur "")) (equal cur ty)) cur)
+               (t ""))))
+      (xae-xat-audit-cond-cls (cdr cls) sh smap chk-impls next nil))))
+
+;; Audits `match` / `recv-match` arms (including `:when` guards and `recv-match` `(:after ms)` timeouts) with
+;; per-arm pattern-bound variables shadowing outer generics, trait methods, and typed locals.
+(def xae-xat-audit-match-cls (cls (is-recv bool) sh smap (chk-impls bool))
+  (if (not (pairp cls))
+    t
+    (let ((cl (car cls)))
+      (progn
+        (if (pairp cl)
+          (let ((pat (car cl))
+                (crem (cdr cl)))
+            (if (and is-recv (pairp pat) (symbolp (car pat))
+                     (equal (string-downcase (str (car pat))) ":after") (pairp (cdr pat)))
+              (progn
+                (xae-xat-audit-form (cadr pat) sh smap chk-impls)
+                (xae-xat-audit-seq crem sh smap chk-impls))
+              (let ((sh2 (xae-xat-shadow-pat pat sh smap)))
+                (if (and (pairp crem) (symbolp (car crem))
+                         (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)))
+                  (progn
+                    (xae-xat-audit-form (cadr crem) sh2 smap chk-impls)
+                    (xae-xat-audit-seq (cddr crem) sh2 smap chk-impls))
+                  (xae-xat-audit-seq crem sh2 smap chk-impls)))))
+          "")
+        (xae-xat-audit-match-cls (cdr cls) is-recv sh smap chk-impls)))))
+
+;; Audits `let` / `par-let` / `let*` bindings: `let` and `par-let` audit every RHS under `outer-sh` before adding
+;; any new name, while `let*` adds each name sequentially after auditing its own RHS.
+(def xae-xat-audit-let-bnds (bnds outer-sh cur-sh (is-star bool) smap (chk-impls bool))
+  (if (not (pairp bnds))
+    cur-sh
+    (let ((b (car bnds)))
+      (if (not (pairp b))
+        (xae-xat-audit-let-bnds (cdr bnds) outer-sh cur-sh is-star smap chk-impls)
+        (let* ((lhs (car b))
+               (nm (cond
+                     ((and (symbolp lhs) (not (null lhs))) (string-downcase (str lhs)))
+                     ((and (pairp lhs) (symbolp (car lhs)) (not (null (car lhs))))
+                      (string-downcase (str (car lhs))))
+                     (t "")))
+               (dty (if (and (pairp lhs) (pairp (cdr lhs)))
+                      (xae-xat-decl-tyname (cadr lhs) (map) smap)
+                      ""))
+               (rhs-sh (if is-star cur-sh outer-sh))
+               (rhs-ty (if (pairp (cdr b))
+                         (xae-xat-audit-seq (cdr b) rhs-sh smap chk-impls)
+                         ""))
+               (vty (if (not (equal dty "")) dty rhs-ty))
+               (next-sh (if (equal nm "") cur-sh (put cur-sh nm vty))))
+          (xae-xat-audit-let-bnds (cdr bnds) outer-sh next-sh is-star smap chk-impls))))))
+
+;; Walks depth-0 unquote holes inside a quasiquote template for static trait/generic checks.
+(def xae-xat-audit-qq (q (depth i64) sh smap (chk-impls bool))
   (cond
-    ((not (pairp f)) t)
-    ((not (xae-proper-list-p f)) t)
-    ((not (and (symbolp (car f)) (not (null (car f))))) (xae-xat-audit-l f sh smap))
+    ((not (pairp q)) t)
+    ((and (symbolp (car q)) (pairp (cdr q)) (null (cddr q)))
+     (let ((hn (string-downcase (str (car q)))))
+       (cond
+         ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+          (if (fx= depth 0)
+            (progn (xae-xat-audit-form (cadr q) sh smap chk-impls) t)
+            (xae-xat-audit-qq (cadr q) (fx- depth 1) sh smap chk-impls)))
+         ((equal hn "quasiquote")
+          (xae-xat-audit-qq (cadr q) (fx+ depth 1) sh smap chk-impls))
+         (t
+          (progn
+            (xae-xat-audit-qq (car q) depth sh smap chk-impls)
+            (xae-xat-audit-qq (cdr q) depth sh smap chk-impls))))))
+    (t
+     (progn
+       (xae-xat-audit-qq (car q) depth sh smap chk-impls)
+       (xae-xat-audit-qq (cdr q) depth sh smap chk-impls)))))
+
+;; Walks one body form for static trait/generic checks (bare trait/generic values, wrong arity, arg-type
+;; mismatches, uninferable generics, and missing impls) while respecting every lexical binding scope.
+(def xae-xat-audit-form (f sh smap (chk-impls bool)) -> str
+  (cond
+    ((null f) "")
+    ((eq f t) "bool")
+    ((stringp f) "str")
+    ((f64p f) "f64")
+    ((numberp f) (if (xae-fix61p f) "i64" ""))
+    ((symbolp f)
+     (let ((s (string-downcase (str f))))
+       (cond
+         ((has sh s) (get-or sh s ""))
+         ((not (null (xae-trait-of-method s smap)))
+          (xae-raise (cat "Unbound variable: " (str f))))
+         ((not (null (get smap (sym (cat "__xat_gcons:" s)))))
+          (xae-raise (cat "Unbound variable: " (str f))))
+         (t ""))))
+    ((not (pairp f)) "")
+    ((not (xae-proper-list-p f)) "")
+    ((not (and (symbolp (car f)) (not (null (car f)))))
+     (progn (xae-xat-audit-seq f sh smap chk-impls) ""))
     (t
      (let ((hn (string-downcase (str (car f))))
            (rest (cdr f)))
        (cond
-         ((or (equal hn "quote") (equal hn "quasiquote")) t)
-         ((or (equal hn "match") (equal hn "recv-match"))
-          (if (pairp rest)
-            (progn
-              (xae-xat-audit-form (car rest) sh smap)
-              (xae-xat-audit-clauses (cdr rest) sh smap))
-            t))
+         ((equal hn "quote") (xae-xat-quote-ty rest))
+         ((or (equal hn "__xa_vec_lit") (equal hn "ffi-callback")) "")
+         ((equal hn "quasiquote")
+          (progn
+            (if (pairp rest) (xae-xat-audit-qq (car rest) 0 sh smap chk-impls) t)
+            ""))
+         ((equal hn "match")
+          (progn
+            (if (pairp rest)
+              (progn
+                (xae-xat-audit-form (car rest) sh smap chk-impls)
+                (xae-xat-audit-match-cls (cdr rest) nil sh smap chk-impls))
+              t)
+            ""))
+         ((equal hn "recv-match")
+          (progn
+            (xae-xat-audit-match-cls rest t sh smap chk-impls)
+            ""))
          ((equal hn "case")
-          (if (pairp rest)
-            (progn
-              (xae-xat-audit-form (car rest) sh smap)
-              (xae-xat-audit-clauses (cdr rest) sh smap))
-            t))
+          (progn
+            (if (pairp rest)
+              (progn
+                (xae-xat-audit-form (car rest) sh smap chk-impls)
+                (xae-xat-audit-case-cls (cdr rest) sh smap chk-impls))
+              t)
+            ""))
+         ((equal hn "cond")
+          (xae-xat-audit-cond-cls rest sh smap chk-impls "" t))
          ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
-          (let ((sh2 (xae-xat-shadow-let (if (pairp rest) (car rest) nil) sh)))
+          (if (pairp rest)
+            (let ((sh2 (xae-xat-audit-let-bnds (car rest) sh sh (equal hn "let*") smap chk-impls)))
+              (xae-xat-audit-seq (cdr rest) sh2 smap chk-impls))
+            ""))
+         ((or (equal hn "bind") (equal hn "mv-let"))
+          (if (and (pairp rest) (pairp (cdr rest)))
             (progn
-              (xae-xat-audit-clauses (if (pairp rest) (car rest) nil) sh2 smap)
-              (xae-xat-audit-l (cdr rest) sh2 smap))))
-         ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
-          (xae-xat-audit-l (cdr rest)
-            (xae-xat-shadow-params (if (pairp rest) (car rest) nil) sh) smap))
+              (xae-xat-audit-form (cadr rest) sh smap chk-impls)
+              (xae-xat-audit-seq (cddr rest)
+                (xae-xat-shadow-params (car rest) sh (map) smap) smap chk-impls))
+            ""))
+         ((equal hn "lambda")
+          (progn
+            (if (pairp rest)
+              (let* ((after (cdr rest))
+                     (body (if (and (pairp after) (symbolp (car after))
+                                    (equal (string-downcase (str (car after))) "->")
+                                    (pairp (cdr after)))
+                             (cddr after)
+                             after)))
+                (xae-xat-audit-seq body (xae-xat-shadow-params (car rest) sh (map) smap) smap chk-impls))
+              "")
+            ""))
          ((equal hn "->>")
           (if (pairp rest)
-            (progn
-              (xae-xat-audit-form (car rest) sh smap)
-              (xae-xat-audit-thread (cdr rest) sh smap))
-            t))
+            (let ((t0 (xae-xat-audit-form (car rest) sh smap chk-impls)))
+              (xae-xat-audit-thread (cdr rest) (car rest) t0 sh smap chk-impls))
+            ""))
+         ((equal hn "if")
+          (let ((atys (xae-xat-audit-args rest sh smap chk-impls nil)))
+            (if (and (fx= (xae-proper-list-len-loop atys 0) 3)
+                     (not (equal (cadr atys) ""))
+                     (equal (cadr atys) (nth 2 atys)))
+              (cadr atys)
+              "")))
+         ((or (equal hn "progn") (equal hn "with-arena") (equal hn "catch-return"))
+          (xae-xat-audit-seq rest sh smap chk-impls))
+         ((or (equal hn "and") (equal hn "or"))
+          (progn (xae-xat-audit-seq rest sh smap chk-impls) ""))
          (t
-          (progn
-            (xae-xat-audit-call hn rest 0 sh smap)
-            (xae-xat-audit-l rest sh smap))))))))
+          (let ((atys (xae-xat-audit-args rest sh smap chk-impls nil)))
+            (xae-xat-audit-call hn rest atys sh smap chk-impls))))))))
 
-;; Walks a list of expression forms for constrained generic calls.
-(def xae-xat-audit-l (fs sh smap)
+;; Walks a sequence of expression forms, returning the inferred static type of the last expression (or "").
+(def xae-xat-audit-seq (fs sh smap (chk-impls bool)) -> str
   (if (not (pairp fs))
-    t
-    (progn
-      (xae-xat-audit-form (car fs) sh smap)
-      (xae-xat-audit-l (cdr fs) sh smap))))
+    ""
+    (let ((ty (xae-xat-audit-form (car fs) sh smap chk-impls)))
+      (if (pairp (cdr fs))
+        (xae-xat-audit-seq (cdr fs) sh smap chk-impls)
+        ty))))
+
+;; Audits the body and contract clauses of one def or impl method under its parameter shadow/type map.
+(def xae-xat-audit-def-parts (body reqs ens decs sh (rty str) smap (chk-impls bool))
+  (progn
+    (xae-xat-audit-seq reqs sh smap chk-impls)
+    (xae-xat-audit-seq decs sh smap chk-impls)
+    (xae-xat-audit-seq body sh smap chk-impls)
+    (if (pairp ens)
+      (xae-xat-audit-seq ens (put sh "result" rty) smap chk-impls)
+      "")
+    t))
 
 ;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
 (def xae-xat-depth-cap () 16)
@@ -5980,20 +6367,106 @@
 ;; Stores one `__xat_` registry entry in the type metadata map.
 (def xae-xat-put (smap (k str) v) (put smap (sym k) v))
 
-;; Records the metadata both audits read (which defs are untyped, and the constraints, parameters and call edges
-;; of each constrained generic) and runs them over the def just added. A program with no constrained generic pays
-;; for neither walk.
-(def xae-xat-register-def ((fname sym) cns params (has-ret bool) body genv)
+;; Recognizes top-level declaration and progn forms that are audited by their own handlers rather than as bare expressions.
+(def xae-xat-decl-head-p (f) -> bool
+  (and (pairp f) (symbolp (car f))
+       (let ((hn (string-downcase (str (car f)))))
+         (or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-")
+             (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
+             (equal hn "trait") (equal hn "impl") (equal hn "export") (equal hn "extern-c")
+             (equal hn "export-c") (equal hn "defmacro") (equal hn "progn")
+             (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta")))))
+
+;; Collects optional refinement predicates from a parameter list so load-time trait audits check them too.
+(def xae-xat-param-preds (ps acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xae-xat-param-preds (cdr ps)
+        (if (and (pairp p) (pairp (cdr p)) (pairp (cddr p))) (cons (nth 2 p) acc) acc)))))
+
+;; Collects type-parameter names from a raw `(name a (b Trait) !e ...)` def header into a lowercase set.
+(def xae-xat-hdr-tpset-loop (xs acc)
+  (if (not (pairp xs))
+    acc
+    (let ((x (car xs)))
+      (xae-xat-hdr-tpset-loop (cdr xs)
+        (cond
+          ((and (symbolp x) (not (null x)) (not (xae-sym-bang-p x)))
+           (put acc (string-downcase (str x)) t))
+          ((and (pairp x) (symbolp (car x)) (not (null (car x))) (not (xae-sym-bang-p (car x))))
+           (put acc (string-downcase (str (car x))) t))
+          (t acc))))))
+
+;; Prescans one top-level `def`/`def-`/`defun`/`defun-local` signature into `smap` before evaluation,
+;; recording every user-defined function under `__xat_fn:<name>` (and `__xat_noret:<name>` when untyped)
+;; so user defs shadowing builtins (including forward defs) never fall back to builtin return types.
+(def xae-xat-prescan-def (f smap)
+  (if (or (not (pairp (cdr f))) (not (pairp (cddr f))) (not (pairp (cdr (cddr f)))))
+    smap
+    (let* ((hdr (cadr f))
+           (fname (cond
+                    ((and (symbolp hdr) (not (null hdr))) hdr)
+                    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (car hdr))
+                    (t nil))))
+      (if (null fname)
+        smap
+        (let* ((low (string-downcase (str fname)))
+               (tpset (if (pairp hdr)
+                        (xae-xat-hdr-tpset-loop (cdr hdr) (map))
+                        (get-or smap '__all_tparams (map))))
+               (after (cdr (cddr f)))
+               (has-ret (and (pairp after) (symbolp (car after))
+                             (equal (string-downcase (str (car after))) "->")
+                             (pairp (cdr after)) (pairp (cddr after))))
+               (rty (if has-ret
+                      (let ((rpair (xae-split-ret-refinement (cadr after) smap tpset)))
+                        (xae-xat-decl-tyname (car rpair) tpset smap))
+                      ""))
+               (s0 (xae-xat-put smap (cat "__xat_fn:" low) rty)))
+          (if has-ret s0 (xae-xat-put s0 (cat "__xat_noret:" low) t)))))))
+
+;; Prescans all top-level user definitions (unwrapping `progn` and `__xa_mod_top`) before evaluation,
+;; matching the compiler's `xa-tr-collect-sigs` pre-pass.
+(def xae-xat-prescan-defs (forms smap)
+  (if (not (pairp forms))
+    smap
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (symbolp (car f))))
+        (xae-xat-prescan-defs (cdr forms) smap)
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
+             (xae-xat-prescan-defs (cdr forms) (xae-xat-prescan-def f smap)))
+            ((and (equal hn "extern-c") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+             (xae-xat-prescan-defs (cdr forms)
+               (xae-xat-put smap (cat "__xat_fn:" (string-downcase (str (cadr f)))) "")))
+            ((and (equal hn "progn") (xae-proper-list-p f))
+             (xae-xat-prescan-defs (cdr forms) (xae-xat-prescan-defs (cdr f) smap)))
+            ((and (equal hn "__xa_mod_top") (pairp (cdr f)) (pairp (cddr f)))
+             (xae-xat-prescan-defs (cdr forms) (xae-xat-prescan-defs (list (nth 2 f)) smap)))
+            (t (xae-xat-prescan-defs (cdr forms) smap))))))))
+
+;; Records the metadata both audits read (which defs are untyped, concrete return types, and the constraints,
+;; parameters and call edges of each constrained generic) and runs static trait/generic audits over the def just added.
+(def xae-xat-register-def ((fname sym) cns params tpset (has-ret bool) rawret reqs ens decs body genv)
   (let* ((low (string-downcase (str fname)))
          (smap (xae-genv-structs genv))
          (gen (not (null cns)))
-         (need (or gen (not (null (get smap '__xat_any_gen)))))
+         (any-gen (not (null (get smap '__xat_any_gen))))
+         (any-tr (not (null (get smap '__xat_any_trait))))
+         (need (or gen any-gen))
+         (rty (if has-ret (xae-xat-decl-tyname rawret tpset smap) ""))
          (heads (if need (xae-xat-heads-all body) nil))
-         (_au (if (null (get smap '__xat_any_gen))
-                t
-                (xae-xat-audit-l body (xae-xat-shadow-params params (map)) smap)))
+         (_au (if (or any-gen any-tr)
+                (xae-xat-audit-def-parts body reqs ens decs
+                  (xae-xat-shadow-params params (map) tpset smap) rty smap nil)
+                t))
          (_dc (if need (xae-xat-roots heads (map) smap nil) t))
-         (s1 (if has-ret smap (xae-xat-put smap (cat "__xat_noret:" low) t)))
+         (s0 (xae-xat-put smap (cat "__xat_fn:" low) rty))
+         (s1 (if has-ret
+               (del s0 (sym (cat "__xat_noret:" low)))
+               (xae-xat-put s0 (cat "__xat_noret:" low) t)))
          (s2 (if (not gen)
                s1
                (xae-xat-put
@@ -6002,6 +6475,77 @@
                    (cat "__xat_gparams:" low) params)
                  (cat "__xat_gcalls:" low) heads))))
     (if (eq s2 smap) genv (xae-genv-with-structs genv s2))))
+
+;; Audits one top-level `def`/`defun`/`def-`/`defun-local` form during the post-load whole-program pass.
+(def xae-xat-audit-top-def (f smap)
+  (if (or (not (pairp (cdr f))) (not (pairp (cddr f))) (not (pairp (cdr (cddr f)))))
+    t
+    (let* ((args (cdr f))
+           (hinfo (xae-parse-fn-hdr (car args)))
+           (tpset (if (pairp (car args)) (at hinfo 2) (get-or smap '__all_tparams (map))))
+           (effset (at hinfo 4))
+           (params (cadr args))
+           (after (cddr args))
+           (has-ret (and (pairp after) (symbolp (car after))
+                         (equal (string-downcase (str (car after))) "->")
+                         (pairp (cdr after)) (pairp (cddr after))))
+           (rpair (if has-ret (xae-split-ret-refinement (cadr after) smap tpset) (cons nil nil)))
+           (rty (if has-ret (xae-xat-decl-tyname (car rpair) tpset smap) ""))
+           (rpred (cdr rpair))
+           (after1 (if has-ret (cddr after) after))
+           (rem (xae-split-defun-cap after1 effset))
+           (cinfo (xae-split-contracts-loop rem nil nil nil))
+           (reqs (append (xae-xat-param-preds params nil) (at cinfo 0)))
+           (ens0 (at cinfo 1))
+           (ens (if (null rpred) ens0 (cons rpred ens0)))
+           (decs (at cinfo 2))
+           (body (at cinfo 3))
+           (sh0 (xae-xat-shadow-params params (map) tpset smap)))
+      (progn
+        (xae-tcall-chk-body body params tpset (at hinfo 5) smap)
+        (xae-xat-audit-def-parts body reqs ens decs sh0 rty smap t)
+        (if (not (null (get smap '__xat_any_gen)))
+          (xae-xat-roots (xae-xat-heads-all body) (map) smap nil)
+          t)))))
+
+;; Audits the method bodies of one top-level `impl` form during the post-load whole-program pass.
+(def xae-xat-audit-top-impl (dfs smap)
+  (if (not (pairp dfs))
+    t
+    (progn
+      (let ((d (car dfs)))
+        (if (and (pairp d) (xae-impl-def-head-p (car d)))
+          (xae-xat-audit-top-def d smap)
+          t))
+      (xae-xat-audit-top-impl (cdr dfs) smap))))
+
+;; Audits one top-level expanded form after all traits, impls, and constrained generics are registered.
+(def xae-xat-audit-top-form (f smap)
+  (if (not (and (pairp f) (symbolp (car f))))
+    (progn (xae-xat-audit-form f (map) smap t) t)
+    (let ((hn (string-downcase (str (car f)))))
+      (cond
+        ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
+         (xae-xat-audit-top-def f smap))
+        ((equal hn "impl")
+         (if (pairp (cdr f)) (xae-xat-audit-top-impl (cddr f) smap) t))
+        ((equal hn "progn")
+         (xae-xat-audit-program (cdr f) smap))
+        ((equal hn "__xa_mod_top")
+         (if (and (pairp (cdr f)) (pairp (cddr f))) (xae-xat-audit-top-form (nth 2 f) smap) t))
+        ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
+             (equal hn "trait") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
+             (equal hn "defmacro") (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta"))
+         t)
+        (t (progn (xae-xat-audit-form f (map) smap t) t))))))
+
+;; Post-load static trait/generic audit over all top-level forms once every trait, impl, and generic is registered.
+(def xae-xat-audit-program (forms smap)
+  (if (not (pairp forms))
+    t
+    (progn
+      (xae-xat-audit-top-form (car forms) smap)
+      (xae-xat-audit-program (cdr forms) smap))))
 
 ;; Prepends the constraint check to a constrained generic's body so every call verifies its traits first.
 (def xae-tcon-wrap-body (body tspec)
@@ -6692,7 +7236,7 @@
                      (if has-ret (xae-ret-marker (car rpair) tpset smap) nil)
                      rest-idx))
               (ng0 (xae-env-define-global fname clo genv))
-              (ng (xae-xat-register-def fname cns (cadr args) has-ret body ng0)))
+              (ng (xae-xat-register-def fname cns (cadr args) tpset has-ret (car rpair) reqs ens decs body ng0)))
          (values fname ng))))
     (export
      (xae-check-sym-list args "export")
@@ -7014,7 +7558,15 @@
      (xae-eval-type (cdr expr) genv))
     ((and (pairp expr) (symbolp (car expr)) (eq (car expr) 'progn) (xae-proper-list-p expr))
      (xae-eval-top-progn (cdr expr) genv nil))
-    (t (xae-eval-nt expr nil genv))))
+    (t
+     (let ((smap (xae-genv-structs genv)))
+       (progn
+         (if (and (not (xae-xat-decl-head-p expr))
+                  (or (not (null (get smap '__xat_any_gen)))
+                      (not (null (get smap '__xat_any_trait)))))
+           (xae-xat-audit-form expr (map) smap nil)
+           "")
+         (xae-eval-nt expr nil genv))))))
 
 ;;; ============================================================================
 ;;; 8. All 115 Builtin Handlers (113 Native Pass-6 + parse-lisp + print-err)
@@ -13825,11 +14377,19 @@
          (smap1 (xae-prescan-type-decls-loop expanded (xae-genv-structs genv)))
          (_smv (xae-smv-program expanded smap1))
          (_tchk (xae-validate-top-types expanded smap1))
-         (g1 (xae-genv-with-structs genv smap1))
+         (smap1d (xae-xat-prescan-defs expanded smap1))
+         (g1 (xae-genv-with-structs genv smap1d))
          (g2 (if (eq (at genv 17) 'check-maps)
                (put g1 17 (if (and (not hasmac) (not hasm) (xae-plain-map-program-p expanded)) 'plain-maps nil))
                g1)))
-    (xae-eval-forms-loop expanded g2 nil)))
+    (bind (v ng) (xae-eval-forms-loop expanded g2 nil)
+      (let ((smap2 (xae-genv-structs ng)))
+        (progn
+          (if (or (not (null (get smap2 '__xat_any_gen)))
+                  (not (null (get smap2 '__xat_any_trait))))
+            (xae-xat-audit-program expanded smap2)
+            t)
+          (values v ng))))))
 
 ;; Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
 (def xae-b-xa-jit-call (args genv) (!io !fs !net !exec !actors !jit !try)
@@ -16714,7 +17274,108 @@
        (data (BoxOf a) (BoxOf (v a)))
        (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))
        (unbox (BoxOf 7) 2)"
-      5 (xae-make-env))))
+      5 (xae-make-env))
+    (xae-assert-run "t10-m1-match-pat-shadows-generic"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64
+         (match (lambda (x) (* x 10))
+           (max-of (max-of 4))))
+       (go)"
+      40 (xae-make-env))
+    (xae-assert-run "t10-m1-match-guard-and-recv-match-shadow"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> (list i64) !actors
+         (let ((me (self)))
+           (progn
+             (send me 39)
+             (list
+               (match (lambda (x) (* x 10))
+                 (max-of :when (= (max-of 1) 10) (max-of 4))
+                 (_ 0))
+               (recv-match
+                 (max-of :when (> max-of 0) (+ max-of 1))
+                 ((:after 100) 0))))))
+       (go)"
+      (list 40 40) (xae-make-env))
+    (xae-assert-err-msg "t10-m2-let-rhs-checked-before-shadow"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def dead () -> i64 (let ((max-of (max-of 1))) 0))
+       42"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t10-m2-parlet-rhs-checked-before-shadow"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def dead () -> i64 (par-let ((max-of (max-of 1))) 0))
+       42"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-run "t10-m2-letstar-sequential-shadow-ok"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (let* ((max-of (lambda (x) (+ x 1))) (r (max-of 5))) r))
+       (go)"
+      6 (xae-make-env))
+    (xae-assert-err-msg "t10-m2-bind-rhs-checked-before-shadow"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def dead () -> i64 (bind (max-of) (max-of 1) 0))
+       42"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t10-m2-thread-bare-symbol-arity"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def dead () -> i64 (->> 5 max-of))
+       42"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t10-m2-dead-bare-trait-method-value"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def dead () -> i64 (funcall cmp 1 2))
+       42"
+      "Unbound variable: cmp" (xae-make-env))
+    (xae-assert-err-msg "t10-m2-dead-trait-arity-mismatch"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def dead () -> i64 (cmp 1))
+       42"
+      "Type error: trait method cmp expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t10-m2-dead-trait-arg-type-mismatch"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))
+       (def dead () -> i64 (if nil (cmp 1 \"a\") 7))
+       42"
+      "Type error: argument 2 of trait method cmp expects i64 but got str" (xae-make-env))
+    (xae-assert-run "t10-ma-bare-adt-variant-is-ctor-not-value"
+      "(data Shape Zero (Circle (r i64)))
+       (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def unused () -> i64 (cmp 5 Zero))
+       42"
+      42 (xae-make-env))
+    (xae-assert-run "t10-mb-user-def-shadows-builtin-before"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def sub (a b) (- a b))
+       (def go () -> i64 (cmp 1 (sub 5 3)))
+       (go)"
+      -1 (xae-make-env))
+    (xae-assert-run "t10-mb-user-def-shadows-builtin-forward"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def go () -> i64 (cmp 1 (sub 5 3)))
+       (def sub (a b) (- a b))
+       (go)"
+      -1 (xae-make-env))))
 
 ;; Dispatches a single built-in self-test suite by short name across all 16 verification suites.
 (def xae-run-suite-by-name (nm) (!io !fs !net !exec !actors !jit !try)
