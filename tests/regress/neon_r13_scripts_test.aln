@@ -332,9 +332,12 @@
          (_rch (r13-exec (list "chmod" "755" racy-wrap)))
          (r-race1
            (r13-sh
-             (cat "cd \"$1\" && REAL_RENDER=\"$4\" RACY_FLAG=\"$7\" RACY_SRC=\"$1/src/xa_race.aln\" "
-                  "\"$2\" \"$3\" --render-bin \"$8\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1")
-             (list racy-dir runner script rbin racy-out racy-st racy-flag racy-wrap)))
+             (cat "cd \"$1\" && rsbin=$(unset ALIEN_SCRIPT_NO_CACHE; \"$2\" --cache-dir \"$9\" --build-only \"$3\") && "
+                  "t0=$(date +%s); while [ \"$(date +%s)\" = \"$t0\" ]; do sleep 0.02; done; "
+                  "touch -- \"$1/src/xa_race.aln\" && "
+                  "REAL_RENDER=\"$4\" RACY_FLAG=\"$7\" RACY_SRC=\"$1/src/xa_race.aln\" "
+                  "\"$rsbin\" --render-bin \"$8\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1")
+             (list racy-dir runner script rbin racy-out racy-st racy-flag racy-wrap (cat racy-dir "/rcache"))))
          (_6 (r13-assert (and (fx= (nth 0 r-race1) 0)
                               (r13-contains (nth 1 r-race1) "updated=1 skipped=0 total=1 (1 lang)"))
                "render-src racy mid-render first pass"

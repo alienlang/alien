@@ -2701,7 +2701,7 @@
                               (if ok17 "file/ -> nil, dir/ -> dir" "trailing-slash mismatch")
                               st16))
          ;; Tool discovery (F3): Untrusted CWD ./build/ tool hijack & ./lib/ auto-detection blocked
-         (f3-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; "
+         (f3-sh (cat "set -eu; unset ALIEN_SCRIPT_NO_CACHE; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; "
                      "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; "
                      "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; "
                      "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; "
@@ -2722,7 +2722,7 @@
                               (if ok18 "CWD hijack & lib injection blocked" (cat "rc=" (str (vec-get-or r18 0 -1)) " " (vec-get-or r18 2 "")))
                               st17))
          ;; Tool fingerprints (F4): Same-size same-mtime compiler swap invalidates cache (dev:ino:ctime fingerprint)
-         (f4-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; "
+         (f4-sh (cat "set -eu; unset ALIEN_SCRIPT_NO_CACHE; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; "
                      "mkdir -p \"$w/fp/build\"; "
                      "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; "
                      "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; "
@@ -2749,7 +2749,7 @@
                               (if ok20 "ALIEN_SCRIPT_PATH=UNSET" (cat "rc=" (str (vec-get-or r20 0 -1)) " " (vec-get-or r20 2 "")))
                               st19))
          ;; Shell environment: BASH_FUNC_* and SHELLOPTS=noexec cannot hijack mktemp-dir, cache 0700 enforcement, or [ -x ] checks
-         (bf-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
+         (bf-sh (cat "set -eu; unset ALIEN_SCRIPT_NO_CACHE; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
                      "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; "
                      "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; "
                      "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; "
@@ -2771,7 +2771,7 @@
                               (if ok21 "mktemp/0700/exec-ok hardened" (cat "rc=" (str (vec-get-or r21 0 -1)) " " (vec-get-or r21 2 "")))
                               st20))
          ;; Shell diagnostics: SHELLOPTS=xtrace does not leak wrapper shell trace to stderr when cache path contains '='
-         (eq-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
+         (eq-sh (cat "set -eu; unset ALIEN_SCRIPT_NO_CACHE; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
                      "ceq=\"$w/cache=eq\"; errf=\"$w/eq.err\"; "
                      "out=$(env SHELLOPTS=xtrace \"$self\" --cache-dir \"$ceq\" --cli \"$cli\" --compiler \"$comp\" \"$scr\" 2>\"$errf\"); "
                      "[ \"$out\" = \"fast-ok\" ]; [ ! -s \"$errf\" ]"))

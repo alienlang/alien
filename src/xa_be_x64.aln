@@ -4654,10 +4654,10 @@
          (nf (cdr cnts)))
     (if (or (fx> ng 6) (fx> nf 8))
       (error (cat "x64 call.ext.raw exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " c-name))
-      (let* ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st))
-             (st2 (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st1) st1))
-             (st3 (xa-be-x64-emit (list 9 c-name) st2)))
-        (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st3)))))
+      (let ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
+        (->> (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st1) st1)
+          (xa-be-x64-emit (list 9 c-name))
+          (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr))))))
 
 ;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
 ;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
@@ -7664,11 +7664,11 @@
 ;; Check whether an AIR-L function is a host-ABI no-TC routine (explicit `no-tc` attr or `noguard` containing `call.ext.raw`),
 ;; so `ret` omits the `gs:[224] = 0` multi-value marker clear that would fault on host `gs:`.
 (def xa-be-x64-insts-has-ext-raw-p (insts i n)
-  (if (fx>= i n)
-    nil
-    (if (equal (str (xa-air-inst-op (xa-air-v-inst-at insts i))) "call.ext.raw")
-      t
-      (xa-be-x64-insts-has-ext-raw-p insts (fx+ i 1) n))))
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-inst-op (xa-air-v-inst-at insts i))) "call.ext.raw")
+     t)
+    (t (xa-be-x64-insts-has-ext-raw-p insts (fx+ i 1) n))))
 
 ;; Scan blocks of air-fn for any call.ext.raw instruction.
 (def xa-be-x64-blks-has-ext-raw-p (blks i n)
@@ -17868,36 +17868,44 @@
   (if (null offs)
     acc
     (let* ((tc-off (car offs))
-           (slot-off (fx- base-off (fx* idx 8)))
-           (a1 (cons (list 70 11 tc-off) acc))
-           (a2 (cons (list 3 5 slot-off 11) a1)))
-      (xa-be-x64-tramp-save-tc (cdr offs) (fx+ idx 1) base-off a2))))
+           (slot-off (fx- base-off (fx* idx 8))))
+      (->> acc
+        (cons (list 70 11 tc-off))
+        (cons (list 3 5 slot-off 11))
+        (xa-be-x64-tramp-save-tc (cdr offs) (fx+ idx 1) base-off)))))
 
 ;; Restore a list of TC offsets from [rbp + base-off - idx*8] onto reversed IR accumulator.
 (def xa-be-x64-tramp-restore-tc (offs idx base-off acc)
   (if (null offs)
     acc
     (let* ((tc-off (car offs))
-           (slot-off (fx- base-off (fx* idx 8)))
-           (a1 (cons (list 2 11 5 slot-off) acc))
-           (a2 (cons (list 71 tc-off 11) a1)))
-      (xa-be-x64-tramp-restore-tc (cdr offs) (fx+ idx 1) base-off a2))))
+           (slot-off (fx- base-off (fx* idx 8))))
+      (->> acc
+        (cons (list 2 11 5 slot-off))
+        (cons (list 71 tc-off 11))
+        (xa-be-x64-tramp-restore-tc (cdr offs) (fx+ idx 1) base-off)))))
 
 ;; Emit host gs: restoration sequence (restoring previous TC[70032] and host old_gs) using r10 = outer_c_rsp.
 (def xa-be-x64-tramp-emit-gs-restore (lprctl ldone acc)
-  (let* ((a0 (cons (list 2 11 10 128) acc))
-         (a1 (cons (list 71 70032 11) a0))
-         (a2 (cons (list 2 6 10 112) a1)) ;; rsi = old_gs
-         (a3 (cons (list 16 11 "rt_has_fsgsbase") a2))
-         (a4 (cons (list 10 11 0) a3))
-         (a5 (cons (list 5 "e" lprctl) a4))
-         (a6 (cons (list 178 6) a5))       ;; wrgsbase rsi
-         (a7 (cons (list 7 ldone) a6))
-         (a8 (cons (list 0 lprctl) a7))
-         (a9 (cons (list 4 0 158) a8))     ;; SYS_arch_prctl
-         (a10 (cons (list 4 7 4097) a9))   ;; ARCH_SET_GS
-         (a11 (cons (list 53) a10)))       ;; syscall (preserves r10, xmm0..7)
-    (cons (list 0 ldone) a11)))
+  (->> acc
+    (cons (list 2 11 10 128))
+    (cons (list 71 70032 11))
+    (cons (list 2 6 10 112))
+    ;; rsi = old_gs
+    (cons (list 16 11 "rt_has_fsgsbase"))
+    (cons (list 10 11 0))
+    (cons (list 5 "e" lprctl))
+    (cons (list 178 6))
+    ;; wrgsbase rsi
+    (cons (list 7 ldone))
+    (cons (list 0 lprctl))
+    (cons (list 4 0 158))
+    ;; SYS_arch_prctl
+    (cons (list 4 7 4097))
+    ;; ARCH_SET_GS
+    (cons (list 53))
+    ;; syscall (preserves r10, xmm0..7)
+    (cons (list 0 ldone))))
 
 ;; Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8].
 (def xa-be-x64-tramp-marshal-args (params idx gi fi outer-off acc)
@@ -17909,51 +17917,91 @@
            (a0 (cons (list 2 10 5 outer-off) acc))) ;; r10 = outer_c_rsp
       (cond
         ((equal fty "i64")
-         (let* ((a1 (cons (list 2 7 10 (fx* gi 8)) a0))
-                (a2 (cons (list 9 "rt_ffi_i64_to_val") a1))
-                (a3 (cons (list 3 5 gc-off 0) a2)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off a3)))
+         (->> a0
+           (cons (list 2 7 10 (fx* gi 8)))
+           (cons (list 9 "rt_ffi_i64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gi 1)
+             fi
+             outer-off)))
         ((or (equal fty "u64") (equal fty "c-ptr"))
-         (let* ((a1 (cons (list 2 7 10 (fx* gi 8)) a0))
-                (a2 (cons (list 9 "rt_ffi_u64_to_val") a1))
-                (a3 (cons (list 3 5 gc-off 0) a2)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off a3)))
+         (->> a0
+           (cons (list 2 7 10 (fx* gi 8)))
+           (cons (list 9 "rt_ffi_u64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gi 1)
+             fi
+             outer-off)))
         ((equal fty "i32")
-         (let* ((a1 (cons (list 2 0 10 (fx* gi 8)) a0))
-                (a2 (cons (list 145 32 0 0) a1))
-                (a3 (cons (list 34 0 3) a2))
-                (a4 (cons (list 3 5 gc-off 0) a3)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off a4)))
+         (->> a0
+           (cons (list 2 0 10 (fx* gi 8)))
+           (cons (list 145 32 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gi 1)
+             fi
+             outer-off)))
         ((equal fty "u32")
-         (let* ((a1 (cons (list 2 0 10 (fx* gi 8)) a0))
-                (a2 (cons (list 56 0 0) a1))
-                (a3 (cons (list 34 0 3) a2))
-                (a4 (cons (list 3 5 gc-off 0) a3)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off a4)))
+         (->> a0
+           (cons (list 2 0 10 (fx* gi 8)))
+           (cons (list 56 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gi 1)
+             fi
+             outer-off)))
         ((equal fty "bool")
-         (let* ((a1 (cons (list 38 0 10 (fx* gi 8)) a0))
-                (a2 (cons (list 10 0 0) a1))
-                (a3 (cons (list 4 11 7) a2))
-                (a4 (cons (list 16 10 "rt_val_t") a3))
-                (a5 (cons (list 76 "ne" 11 10) a4))
-                (a6 (cons (list 3 5 gc-off 11) a5)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off a6)))
+         (->> a0
+           (cons (list 38 0 10 (fx* gi 8)))
+           (cons (list 10 0 0))
+           (cons (list 4 11 7))
+           (cons (list 16 10 "rt_val_t"))
+           (cons (list 76 "ne" 11 10))
+           (cons (list 3 5 gc-off 11))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gi 1)
+             fi
+             outer-off)))
         ((equal fty "f64")
-         (let* ((a1 (cons (list 95 0 10 (fx+ 48 (fx* fi 8))) a0))
-                (a2 (cons (list 9 "rt_ffi_box_f64") a1))
-                (a3 (cons (list 3 5 gc-off 0) a2)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) gi (fx+ fi 1) outer-off a3)))
+         (->> a0
+           (cons (list 95 0 10 (fx+ 48 (fx* fi 8))))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             gi
+             (fx+ fi 1)
+             outer-off)))
         ((equal fty "f32")
-         (let* ((a1 (cons (list 114 0 10 (fx+ 48 (fx* fi 8))) a0))
-                (a2 (cons (list 116 0 0) a1))
-                (a3 (cons (list 9 "rt_ffi_box_f64") a2))
-                (a4 (cons (list 3 5 gc-off 0) a3)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) gi (fx+ fi 1) outer-off a4)))
+         (->> a0
+           (cons (list 114 0 10 (fx+ 48 (fx* fi 8))))
+           (cons (list 116 0 0))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             gi
+             (fx+ fi 1)
+             outer-off)))
         ((equal fty "c-str")
-         (let* ((a1 (cons (list 2 7 10 (fx* gi 8)) a0))
-                (a2 (cons (list 9 "rt_ffi_cstr_to_val") a1))
-                (a3 (cons (list 3 5 gc-off 0) a2)))
-           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off a3)))
+         (->> a0
+           (cons (list 2 7 10 (fx* gi 8)))
+           (cons (list 9 "rt_ffi_cstr_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gi 1)
+             fi
+             outer-off)))
         (t (error (cat "xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " fty)))))))
 
 ;; Load marshaled Alien val arguments from GC slots [rbp - 16 - idx*8] into Alien SysV GPR arg registers (and gs:[512..] if >6 args).
@@ -17967,53 +18015,61 @@
         (let ((reg (nth idx '(7 6 2 1 8 9))))
           (xa-be-x64-tramp-load-alien-args (fx+ idx 1) n
             (cons (list 2 reg 5 slot-off) acc)))
-        (let* ((ex-off (fx+ 512 (fx* (fx- idx 6) 8)))
-               (a1 (cons (list 2 11 5 slot-off) acc))
-               (a2 (cons (list 71 ex-off 11) a1)))
-          (xa-be-x64-tramp-load-alien-args (fx+ idx 1) n a2))))))
+        (let ((ex-off (fx+ 512 (fx* (fx- idx 6) 8))))
+          (->> acc
+            (cons (list 2 11 5 slot-off))
+            (cons (list 71 ex-off 11))
+            (xa-be-x64-tramp-load-alien-args (fx+ idx 1) n)))))))
 
 ;; Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0].
 (def xa-be-x64-tramp-unmarshal-ret (ret-ty outer-off acc)
   (cond
     ((equal ret-ty "void") acc)
     ((equal ret-ty "i64")
-     (let* ((a1 (cons (list 2 7 5 -16) acc))
-            (a2 (cons (list 9 "rt_ffi_val_to_i64") a1))
-            (a3 (cons (list 2 10 5 outer-off) a2)))
-       (cons (list 3 10 0 0) a3)))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_i64"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 0 0))))
     ((or (equal ret-ty "u64") (equal ret-ty "c-ptr"))
-     (let* ((a1 (cons (list 2 7 5 -16) acc))
-            (a2 (cons (list 9 "rt_ffi_val_to_u64") a1))
-            (a3 (cons (list 2 10 5 outer-off) a2)))
-       (cons (list 3 10 0 0) a3)))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_u64"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 0 0))))
     ((equal ret-ty "i32")
-     (let* ((a1 (cons (list 2 7 5 -16) acc))
-            (a2 (cons (list 9 "rt_ffi_val_to_i32") a1))
-            (a3 (cons (list 2 10 5 outer-off) a2)))
-       (cons (list 3 10 0 0) a3)))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_i32"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 0 0))))
     ((equal ret-ty "u32")
-     (let* ((a1 (cons (list 2 7 5 -16) acc))
-            (a2 (cons (list 9 "rt_ffi_val_to_u32") a1))
-            (a3 (cons (list 2 10 5 outer-off) a2)))
-       (cons (list 3 10 0 0) a3)))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_u32"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 0 0))))
     ((equal ret-ty "bool")
-     (let* ((a1 (cons (list 2 11 5 -16) acc))
-            (a2 (cons (list 10 11 7) a1))
-            (a3 (cons (list 140 "ne" 0) a2))
-            (a4 (cons (list 141 0) a3))
-            (a5 (cons (list 2 10 5 outer-off) a4)))
-       (cons (list 3 10 0 0) a5)))
+     (->> acc
+       (cons (list 2 11 5 -16))
+       (cons (list 10 11 7))
+       (cons (list 140 "ne" 0))
+       (cons (list 141 0))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 0 0))))
     ((equal ret-ty "f64")
-     (let* ((a1 (cons (list 2 7 5 -16) acc))
-            (a2 (cons (list 9 "rt_ffi_val_to_f64") a1))
-            (a3 (cons (list 2 10 5 outer-off) a2)))
-       (cons (list 96 10 0 0) a3)))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_f64"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 96 10 0 0))))
     ((equal ret-ty "f32")
-     (let* ((a1 (cons (list 2 7 5 -16) acc))
-            (a2 (cons (list 9 "rt_ffi_val_to_f64") a1))
-            (a3 (cons (list 117 0 0) a2))
-            (a4 (cons (list 2 10 5 outer-off) a3)))
-       (cons (list 115 10 0 0) a4)))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_f64"))
+       (cons (list 117 0 0))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 115 10 0 0))))
     (t (error (cat "xa-be-x64-emit-export-c-tramp: unsupported FFI return type: " ret-ty)))))
 
 ;; Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.

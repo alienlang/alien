@@ -1,0 +1,29 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Neon-1 R27: verify first-class builtin closures for pure FFI pointer helpers (`ffi-null-ptr`,
+;; `ffi-ptr-null?`) and `shm-ring-{attach,call,close}` compile, link, and enforce exact arity
+;; across x86-64 (-O1/-O2/GC64K) and AArch64.
+
+;; Opaque identity preventing direct-call lowering so builtin closures are exercised via funcall/apply.
+(def- id (x) x)
+
+;; Verify first-class invocation, predicate semantics, and shm-ring-call arity-3 enforcement.
+(def main () (!net !try !dyn)
+  (let* ((f-null (id ffi-null-ptr))
+         (f-nullp (id ffi-ptr-null?))
+         (f-att (id shm-ring-attach))
+         (f-call (id shm-ring-call))
+         (f-cls (id shm-ring-close))
+         (bad-arity (xa-try (lambda () (apply f-call (list 0 0))))))
+    (list
+      (functionp f-null)
+      (functionp f-nullp)
+      (functionp f-att)
+      (functionp f-call)
+      (functionp f-cls)
+      (funcall f-null)
+      (apply f-null nil)
+      (funcall f-nullp 0)
+      (funcall f-nullp 1)
+      (funcall f-nullp nil)
+      (funcall f-nullp 0.0)
+      (eq (at bad-arity 0) 'err))))

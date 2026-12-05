@@ -673,16 +673,39 @@
     (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
     msg))
 
-;; Zero-allocation check: does parsed AST contain any vector literal #( ... )?
-(def xar-has-vec-loop (x)
+;; Explicit-stack fallback for `xar-has-vec-loop` on deeply left-nested ASTs (depth >= 512).
+(def- xar-has-vec-stk (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((vecp x) t)
+        ((pairp x)
+         (let ((a (car x))
+               (d (cdr x)))
+           (cond
+             ((vecp a) t)
+             ((pairp a) (xar-has-vec-stk (cons a (if (or (pairp d) (vecp d)) (cons d rem) rem))))
+             (t (xar-has-vec-stk (if (or (pairp d) (vecp d)) (cons d rem) rem))))))
+        (t (xar-has-vec-stk rem))))))
+
+;; Depth-bounded zero-allocation vector-literal probe spilling to an explicit stack past depth 512.
+(def- xar-has-vec-d (x (d i64))
   (cond
     ((pairp x)
-     (let ((a (car x)))
-       (if (or (vecp a) (and (pairp a) (xar-has-vec-loop a)))
-         t
-         (xar-has-vec-loop (cdr x)))))
+     (if (fx>= d 512)
+       (xar-has-vec-stk (list x))
+       (let ((a (car x)))
+         (if (or (vecp a) (and (pairp a) (xar-has-vec-d a (fx+ d 1))))
+           t
+           (xar-has-vec-d (cdr x) d)))))
     ((vecp x) t)
     (t nil)))
+
+;; Zero-allocation check: does parsed AST contain any vector literal #( ... )?
+(def xar-has-vec-loop (x)
+  (xar-has-vec-d x 0))
 
 ;; Parse Alien source via pure `try-parse-lisp`, normalizing vector literals and
 ;; lower-casing error text.
@@ -10190,22 +10213,30 @@
     ((pairp (cdr e)) (cons (car e) (cons (cadr e) (xar-mnorm-clauses (cddr e) vars lang nil))))
     (t e)))
 
-;; Walk proper lists in depth-first order, retaining the original spine unless a descendant changed.
-(def- xar-mnorm-eval (e (vars map) (lang str) (kstk (list vec)))
+;; Walk proper lists in depth-first order with quasiquote depth tracking, retaining the original spine unless a descendant changed.
+(def- xar-mnorm-eval (e (vars map) (lang str) (qq i64) (kstk (list vec)))
   (if (or (not (pairp e)) (not (xar-proper-list-p e))
-          (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) 'quasiquote))
+          (and (fx= qq 0) (eq (car e) 'quote)))
     (xar-mnorm-cont e vars lang kstk)
-    (let ((forms (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xar-mnorm-match-form e vars lang) e)))
-      (xar-mnorm-items forms forms nil vars lang kstk))))
+    (let ((h (car e)))
+      (cond
+        ((eq h 'quasiquote)
+         (xar-mnorm-items e (cdr e) nil vars lang (fx+ qq 1) kstk))
+        ((and (fx> qq 0) (or (eq h 'unquote) (eq h 'unquote-splicing)))
+         (xar-mnorm-items e (cdr e) nil vars lang (fx- qq 1) kstk))
+        ((and (fx= qq 0) (or (eq h 'match) (eq h 'recv-match)))
+         (let ((forms (xar-mnorm-match-form e vars lang)))
+           (xar-mnorm-items forms forms nil vars lang 0 kstk)))
+        (t (xar-mnorm-items e e nil vars lang qq kstk))))))
 
 ;; Visit only compound children; atoms never need match normalization or a continuation frame.
-(def- xar-mnorm-items (forms rest (edits (list pair)) (vars map) (lang str) (kstk (list vec)))
+(def- xar-mnorm-items (forms rest (edits (list pair)) (vars map) (lang str) (qq i64) (kstk (list vec)))
   (cond
     ((null rest)
      (xar-mnorm-cont (if (null edits) forms (xar-mnorm-patch forms (reverse edits) nil)) vars lang kstk))
     ((pairp (car rest))
-     (xar-mnorm-eval (car rest) vars lang (cons (vec forms rest edits) kstk)))
-    (t (xar-mnorm-items forms (cdr rest) edits vars lang kstk))))
+     (xar-mnorm-eval (car rest) vars lang qq (cons (vec forms rest edits qq) kstk)))
+    (t (xar-mnorm-items forms (cdr rest) edits vars lang qq kstk))))
 
 ;; Record just the changed child and the identity of its original list cell.
 (def- xar-mnorm-cont (val (vars map) (lang str) (kstk (list vec)))
@@ -10215,7 +10246,7 @@
            (cell (at fr 1))
            (edits (at fr 2))
            (next (if (eq val (car cell)) edits (cons (cons cell val) edits))))
-      (xar-mnorm-items (at fr 0) (cdr cell) next vars lang (cdr kstk)))))
+      (xar-mnorm-items (at fr 0) (cdr cell) next vars lang (at fr 3) (cdr kstk)))))
 
 ;; Rebuild through the last edited cell, sharing the untouched suffix with the input.
 (def- xar-mnorm-patch (forms (edits (list pair)) (acc (list any)))
@@ -10225,23 +10256,67 @@
      (xar-mnorm-patch (cdr forms) (cdr edits) (cons (cdar edits) acc)))
     (t (xar-mnorm-patch (cdr forms) edits (cons (car forms) acc)))))
 
-;; Zero-allocation check whether an AST subtree contains any unquoted `match` or `recv-match` form.
-(def- xar-mnorm-has-match-p (x) -> bool
-  (if (not (pairp x))
+;; Push compound elements of list `xs` onto explicit worklist `stk` with shared quasiquote depth `qq`.
+(def- xar-mnorm-push-list (xs (qq i64) stk)
+  (if (not (pairp xs))
+    stk
+    (let ((a (car xs)))
+      (xar-mnorm-push-list (cdr xs) qq (if (pairp a) (cons (cons qq a) stk) stk)))))
+
+;; Explicit-stack fallback checking whether any entry in `stk` contains an unquoted `match` or `recv-match` form.
+(def- xar-mnorm-has-match-stk (stk) -> bool
+  (if (null stk)
     nil
-    (let ((a (car x)))
-      (cond
-        ((or (eq a 'quote) (eq a '__xa_vec_lit) (eq a 'quasiquote)) nil)
-        ((or (eq a 'match) (eq a 'recv-match)) t)
-        ((and (pairp a) (xar-mnorm-has-match-p a)) t)
-        (t (xar-mnorm-has-match-p (cdr x)))))))
+    (let* ((fr (car stk))
+           (qq (car fr))
+           (x (cdr fr))
+           (rem (cdr stk)))
+      (if (not (pairp x))
+        (xar-mnorm-has-match-stk rem)
+        (let ((a (car x)))
+          (cond
+            ((and (fx= qq 0) (eq a 'quote)) (xar-mnorm-has-match-stk rem))
+            ((eq a 'quasiquote) (xar-mnorm-has-match-stk (xar-mnorm-push-list (cdr x) (fx+ qq 1) rem)))
+            ((and (fx> qq 0) (or (eq a 'unquote) (eq a 'unquote-splicing)))
+             (xar-mnorm-has-match-stk (xar-mnorm-push-list (cdr x) (fx- qq 1) rem)))
+            ((and (fx= qq 0) (or (eq a 'match) (eq a 'recv-match))) t)
+            (t (xar-mnorm-has-match-stk (xar-mnorm-push-list x qq rem)))))))))
+
+;; Walk sibling elements of a list without reinterpreting `cdr` elements as form heads.
+(def- xar-mnorm-has-match-list (xs (qq i64) (d i64)) -> bool
+  (if (not (pairp xs))
+    nil
+    (let ((a (car xs)))
+      (if (and (pairp a) (xar-mnorm-has-match-form a qq (fx+ d 1)))
+        t
+        (xar-mnorm-has-match-list (cdr xs) qq d)))))
+
+;; Zero-allocation check whether one AST form contains an unquoted `match` or `recv-match`, tracking quasiquote depth
+;; and spilling to an explicit stack past depth 512.
+(def- xar-mnorm-has-match-form (x (qq i64) (d i64)) -> bool
+  (cond
+    ((not (pairp x)) nil)
+    ((fx>= d 512) (xar-mnorm-has-match-stk (list (cons qq x))))
+    (t
+     (let ((a (car x)))
+       (cond
+         ((and (fx= qq 0) (eq a 'quote)) nil)
+         ((eq a 'quasiquote) (xar-mnorm-has-match-list (cdr x) (fx+ qq 1) d))
+         ((and (fx> qq 0) (or (eq a 'unquote) (eq a 'unquote-splicing)))
+          (xar-mnorm-has-match-list (cdr x) (fx- qq 1) d))
+         ((and (fx= qq 0) (or (eq a 'match) (eq a 'recv-match))) t)
+         (t (xar-mnorm-has-match-list x qq d)))))))
+
+;; Zero-allocation check whether a top-level form list contains any unquoted `match` or `recv-match` form.
+(def- xar-mnorm-has-match-p (forms) -> bool
+  (xar-mnorm-has-match-list forms 0 0))
 
 ;; Normalize top-level forms, running the continuation-passing rewriter only on forms containing `match`/`recv-match`.
 (def- xar-mnorm-top-loop (forms vars lang acc chg)
   (if (null forms)
     (if chg (reverse acc) nil)
     (let* ((f (car forms))
-           (nf (if (xar-mnorm-has-match-p f) (xar-mnorm-eval f vars lang nil) f)))
+           (nf (if (xar-mnorm-has-match-form f 0 0) (xar-mnorm-eval f vars lang 0 nil) f)))
       (xar-mnorm-top-loop (cdr forms) vars lang (cons nf acc) (or chg (not (eq nf f)))))))
 
 ;; Normalizes every match clause pattern of a program before rendering it in `lang`.
@@ -27024,7 +27099,66 @@
                        " g++=" (xar-okstr g-ok g-err) " clang++=" (xar-okstr c-ok c-err)
                        " ge=" g-err " ce=" c-err))))))))))
 
-;; Dispatch one numbered self-test case (1..41) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Build a nested left-leaning S-expression of depth `d` to verify stack-safe AST scanning.
+(def- xar-st-left-nest-str ((d i64) (inner str) (pre (list str)) (suf (list str))) -> str
+  (if (fx<= d 0)
+    (bytes-concat (append (reverse pre) (cons inner suf)))
+    (xar-st-left-nest-str (fx- d 1) inner (cons "(" pre) (cons ")" suf))))
+
+;; Verify match normalization reaches `#(...)`, quasiquote unquotes, and forms after a `quote` parameter,
+;; rejects guarded overlapping binding `or`-patterns inside them on Rust/Erlang, and handles deep left-nested ASTs.
+(def xar-st-mnorm-qq-and-depth (td) (!io !try)
+  (let* ((src-ok
+           (cat "(def f (x) #((match x (1 10) (else 99))))\n"
+                "(def g (x) `(tag ,(match x (1 10) (else 99))))\n"
+                "(def h (quote) (match quote (1 10) (else 99)))\n"
+                "(def q1 () '(match x (1 10) (else 99)))\n"
+                "(def q2 () `(match x (1 10) (else 99)))\n"))
+         (src-bad-vec
+           "(def f (x) #((match x ((or (cons a _) (cons _ a)) :when (> a 0) a) (_ 0))))\n")
+         (src-bad-qq
+           "(def f (x) `(tag ,(match x ((or (cons a _) (cons _ a)) :when (> a 0) a) (_ 0))))\n")
+         (src-deep
+           (cat "(def d1 () '" (xar-st-left-nest-str 2500 "1" nil nil) ")\n(def d2 () #(1 2))\n"))
+         (p-ok (xar-parse-lisp src-ok))
+         (p-bv (xar-parse-lisp src-bad-vec))
+         (p-bq (xar-parse-lisp src-bad-qq))
+         (p-dp (xar-parse-lisp src-deep))
+         (p-dp-raw (try-parse-lisp src-deep))
+         (norm-ok
+           (and (car p-ok)
+                (bind (py _1 _2 _3 _4) (xar-render-program (cdr p-ok) "py" nil)
+                  (and (not (xar-str-contains-p py "else_")) (xar-str-contains-p py "sym(\"else\")")))
+                (bind (rs _1 _2 _3 _4) (xar-render-program (cdr p-ok) "rust" nil)
+                  (and (not (xar-str-contains-p rs "else_")) (xar-str-contains-p rs "sym(\"else\")")))
+                (bind (el _1 _2 _3 _4) (xar-render-program (cdr p-ok) "erl" nil)
+                  (and (not (xar-str-contains-p el "Else")) (xar-str-contains-p el "else")))))
+         (bad-vec-rs (and (car p-bv)
+                          (let ((r (xa-try (lambda () (xar-render-program (cdr p-bv) "rust" nil)))))
+                            (and (eq (at r 0) 'err) (xar-str-contains-p (str (at r 1)) "Match error")))))
+         (bad-vec-el (and (car p-bv)
+                          (let ((r (xa-try (lambda () (xar-render-program (cdr p-bv) "erl" nil)))))
+                            (and (eq (at r 0) 'err) (xar-str-contains-p (str (at r 1)) "Match error")))))
+         (bad-qq-rs (and (car p-bq)
+                         (let ((r (xa-try (lambda () (xar-render-program (cdr p-bq) "rust" nil)))))
+                           (and (eq (at r 0) 'err) (xar-str-contains-p (str (at r 1)) "Match error")))))
+         (bad-qq-el (and (car p-bq)
+                         (let ((r (xa-try (lambda () (xar-render-program (cdr p-bq) "erl" nil)))))
+                           (and (eq (at r 0) 'err) (xar-str-contains-p (str (at r 1)) "Match error")))))
+         (deep-ok (and (car p-dp)
+                       (eq (at p-dp-raw 0) 'ok)
+                       (xar-has-vec-loop (at p-dp-raw 1))
+                       (not (xar-mnorm-has-match-p (cdr p-dp)))))
+         (all-ok (and norm-ok bad-vec-rs bad-vec-el bad-qq-rs bad-qq-el deep-ok)))
+    (xar-st-report "mnorm-qq-and-depth" all-ok
+      (if all-ok
+        "vec/quasiquote/quote-param mnorm + Rust/Erl bad-or rejection + depth-2500 stack safety ok"
+        (cat "norm=" (if norm-ok "t" "nil")
+             " bv=" (if bad-vec-rs "t" "nil") "/" (if bad-vec-el "t" "nil")
+             " bq=" (if bad-qq-rs "t" "nil") "/" (if bad-qq-el "t" "nil")
+             " deep=" (if deep-ok "t" "nil"))))))
+
+;; Dispatch one numbered self-test case (1..42) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -27068,6 +27202,7 @@
     (39 (xar-st-t9a-types-all-langs td))
     (40 (xar-st-t9a-fixes td))
     (41 (xar-st-cpp-regress td))
+    (42 (xar-st-mnorm-qq-and-depth td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -27154,7 +27289,7 @@
             nil)
           (xar-st-collect (fx+ i 1) n td rmap (and all-ok (fx= rc 0)) (fx+ nskip skp)))))))
 
-;; Orchestrate all 41 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+;; Orchestrate all 42 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 ;; time, clean up the temp dir, and return exit code 0 or 1.
 (def xar-run-self-test () (!io !fs !exec !actors !try)
   (let ((td (xar-make-temp-dir)))
@@ -27168,11 +27303,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests
-             (order (list 15 41 40 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 41 40 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11 42))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 41 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 42 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -27344,8 +27479,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 41))
-                (xar-err (cat "invalid --st-case index (expected 1..41): " sidx)))
+               ((or (fx< idx 1) (fx> idx 42))
+                (xar-err (cat "invalid --st-case index (expected 1..42): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

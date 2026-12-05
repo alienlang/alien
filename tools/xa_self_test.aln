@@ -1991,7 +1991,7 @@
                           (print (cat "  [PASS] Phase 0 (" (str ms) " ms): "
                                                 (str ndefs) " defuns ("
                                                 (str (len assembled)) " B), "
-                                                "29-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
+                                                "33-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                 (str (len sib-map)) " tool defuns ("
                                                 (str fcnt) " tools/*.aln files)"))
                           nil))))))))))))))))))
@@ -13656,18 +13656,23 @@
 
 ;; Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`).
 (def xat-p19-collect-std (txt pos acc)
-  (let ((p (string-find txt "`defun " pos)))
+  (let ((p (string-find txt "(defun " pos)))
     (if (fx< p 0)
       (reverse acc)
-      (let* ((s (fx+ p 7))
-             (q (string-find txt " " s))
-             (nm (sub txt s q)))
-        ;; the embed is chunked into string literals, so a chunk boundary can truncate a name ("xa\"", "x\""):
-        ;; a candidate that contains the closing quote of its chunk is not a real name.
-        (xat-p19-collect-std txt q
-          (if (or (fx>= (string-find nm "\"" 0) 0)
-                  (and (fx>= (len nm) 3) (equal (sub nm 0 3) "xa-")))
-            acc (cons nm acc)))))))
+      (let* ((prev (if (fx> p 0) (at txt (fx- p 1)) 10))
+             (ok-start (or (fx= prev 10) (fx= prev 34)))
+             (s (fx+ p 7))
+             (q (string-find txt " " s)))
+        (if (or (not ok-start) (fx< q 0))
+          (xat-p19-collect-std txt s acc)
+          (let ((nm (sub txt s q)))
+            ;; the embed is chunked into string literals, so a chunk boundary can truncate a name ("xa\"", "x\""):
+            ;; a candidate that contains the closing quote of its chunk is not a real name.
+            (xat-p19-collect-std txt q
+              (if (or (fx>= (string-find nm "\"" 0) 0)
+                      (fx>= (string-find nm "(" 0) 0)
+                      (and (fx>= (len nm) 3) (equal (sub nm 0 3) "xa-")))
+                acc (cons nm acc)))))))))
 
 ;; Generate a program referencing every discovered builtin and embedded stdlib function to check availability.
 (def xat-p19-builtin-defs (names caps i acc)
@@ -13691,6 +13696,18 @@
     (cat "(def pb-all () " caps " (+ " (string-join (reverse acc) " ") "))")
     (xat-p19-builtin-sum n caps (fx+ i 1) (cons (cat "(pb" (str i) ")") acc))))
 
+;; Filter out `!ffi`-gated builtins for AOT ELF / `--jit-aln` / Tier-1 sandbox parity (`!ffi` is only permitted under `--out-obj`).
+;; Pure FFI pointer helpers (`ffi-null-ptr`, `ffi-ptr-null?`) need no `!ffi` capability and stay in all three parity checks.
+(def xat-p19-drop-ffi-only (names acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((nm (car names))
+           (is-ffi-only (and (fx>= (len nm) 4)
+                             (equal (sub nm 0 4) "ffi-")
+                             (not (equal nm "ffi-null-ptr"))
+                             (not (equal nm "ffi-ptr-null?")))))
+      (xat-p19-drop-ffi-only (cdr names) (if is-ffi-only acc (cons nm acc))))))
+
 ;; Filter out `xa-jit-*` names for the Tier-1 sandbox parity check (since sandboxes can never hold `!jit`).
 (def xat-p19-drop-jit (names acc)
   (if (null names)
@@ -13705,7 +13722,9 @@
          (emb (read-file (xat-path-join dir "xa_stdlib_embed.aln")))
          (a (string-find anal "(def xa-builtin-info-a" 0))
          (z (string-find anal "(def xa-builtin-arity-range" 0))
-         (names (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)))
+         (all-names (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)))
+         ;; `!ffi`-gated raw memory builtins are statically restricted to `--out-obj` C-ABI builds (see MULTI-TARGET-DESIGN.md).
+         (names (xat-p19-drop-ffi-only all-names nil))
          (n (len names))
          ;; the Tier-1 sandbox can never be granted the jit capability, so xa-jit-* is checked on AOT / --jit-aln only
          (sbnames (xat-p19-drop-jit names nil))

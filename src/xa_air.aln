@@ -4836,18 +4836,20 @@
          (e1 (if nf-ok
                e0
                (xa-air-v-push-err e0 fn-name blk-name src (cat opstr " arg1 must be non-negative (i nfixed)"))))
-         (e2 (if (and (pairp dsts) (pairp (cdr dsts)))
-               (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " supports at most 1 return value"))
-               (if (pairp dsts)
-                 (let ((rty (xa-air-v-dst-type (car dsts))))
-                   (if (or (xa-air-v-type-is-p rty "i64")
-                           (xa-air-v-type-is-p rty "ptr")
-                           (xa-air-v-type-is-p rty "f64")
-                           (xa-air-v-type-is-p rty "f32"))
-                     e1
-                     (xa-air-v-push-err e1 fn-name blk-name src
-                       (cat opstr " return must be raw i64/ptr/f64/f32 (never val)"))))
-                 e1)))
+         (e2
+           (cond
+             ((and (pairp dsts) (pairp (cdr dsts)))
+              (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " supports at most 1 return value")))
+             ((pairp dsts)
+              (let ((rty (xa-air-v-dst-type (car dsts))))
+                (if (or (xa-air-v-type-is-p rty "i64")
+                        (xa-air-v-type-is-p rty "ptr")
+                        (xa-air-v-type-is-p rty "f64")
+                        (xa-air-v-type-is-p rty "f32"))
+                  e1
+                  (xa-air-v-push-err e1 fn-name blk-name src
+                    (cat opstr " return must be raw i64/ptr/f64/f32 (never val)")))))
+             (t e1)))
          (cargs (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)))
     (xa-air-v-check-ext-args cargs 0 nfixed valtbl fn-name blk-name src opstr e2)))
 

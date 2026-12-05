@@ -6444,7 +6444,14 @@
                  ("u8_vec_len" 1) ("u8_vec_ref" 2) ("u8_vec_set" 3) ("u8_vec_find" 3)
                  ("u8_vec_sum" 1) ("pmap_vec" 2) ("pfold" 4) ("par_run" 1) ("future" 1)
                  ("force" 1) ("futurep" 1) ("sha256" 1) ("hmac_sha256" 2)
-                 ("xa_jit_sandbox_isolated" -1))
+                 ("xa_jit_sandbox_isolated" -1)
+                 ("shm_ring_attach" 1) ("shm_ring_call" 3) ("shm_ring_close" 1)
+                 ("ffi_null_ptr" 0 "rt_ffi_null_ptr") ("ffi_ptr_null_p" 1 "rt_ffi_ptr_null_p")
+                 ("ffi_ptr_add" 2 "rt_ffi_ptr_add") ("ffi_read_bytes" 2 "rt_ffi_read_bytes")
+                 ("ffi_write_bytes" 3 "rt_ffi_write_bytes") ("ffi_read_str" 2 "rt_ffi_read_str")
+                 ("ffi_read_cstr" 2 "rt_ffi_read_cstr") ("ffi_read_i64" 2 "rt_ffi_read_i64")
+                 ("ffi_write_i64" 3 "rt_ffi_write_i64") ("ffi_read_f64" 2 "rt_ffi_read_f64")
+                 ("ffi_write_f64" 3 "rt_ffi_write_f64"))
                m0)))
     m1))
 
@@ -7165,13 +7172,20 @@
     (label ".Lrt_tg_ok")
     (ret)))
 
-;; Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
+;; Predicate excluding --lib/PAL/!ffi-only routines and closures from the static zero-libc ELF64 JIT symbol table.
+;; Pure FFI pointer helpers (ffi-null-ptr, ffi-ptr-null?) require no !ffi capability and remain exported to JIT/sandbox code.
 (def xa-air-rt-jit-skip-key-p (s)
   (and (stringp s)
+       (not (equal s "rt_ffi_null_ptr"))
+       (not (equal s "rt_ffi_ptr_null_p"))
+       (not (equal s "rt_clo_ffi_null_ptr"))
+       (not (equal s "rt_clo_ffi_ptr_null_p"))
        (or (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_lib_"))
            (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_pal_"))
            (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_ffi_"))
-           (equal s "rt_init_main_tc"))))
+           (and (fx>= (len s) 11) (equal (sub s 0 11) "rt_clo_ffi_"))
+           (equal s "rt_init_main_tc")
+           (equal s "xa_init_program"))))
 
 ;; Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
 (def xa-air-rt-jit-filter-keys (xs acc)
@@ -7221,7 +7235,7 @@
                         "rt_has_avx2_fma" "rt_has_sha_ni"))
          (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
                 (xa-append-fast tramps
-                  (xa-append-fast globals (map-keys bclo))))))
+                  (xa-append-fast globals (xa-air-rt-jit-filter-keys (map-keys bclo) nil))))))
     (xa-air-rt-jit-syms-dedup all (map) nil)))
 
 ;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
@@ -7357,17 +7371,7 @@
          (e0 (if (car vx64) nil (cons (cat "x64 full verify failed: " (str (nth 1 vx64))) nil)))
          (e1 (if (car va64) e0 (cons (cat "a64 full verify failed: " (str (nth 1 va64))) e0)))
          (lmap (xa-air-rt-full-fn-lbl-map))
-         (lowered-lmap
-           (->> (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs m-x64) (map))
-             (xa-sb-put "rt_gc_entry" (list "rt_gc_entry" nil 0))
-             (xa-sb-put "rt_call_clo" (list "rt_call_clo" nil 3))
-             (xa-sb-put "rt_call_clo_vec" (list "rt_call_clo_vec" nil 2))
-             (xa-sb-put "rt_b_xa_try" (list "rt_b_xa_try" nil 1))
-             (xa-sb-put "rt_unwind_return" (list "rt_unwind_return" nil 1))
-             (xa-sb-put "rt_clone_thread" (list "rt_clone_thread" nil 4))
-             (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
-             (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
-             (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
+         (lowered-lmap (xa-air-rt-add-tramp-lbls (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs m-x64) (map))))
          (e2 (if (and (equal lmap lowered-lmap)
                       (equal (cdr (xa-sb-get "rt_b_sha256" lmap)) (list "rt_b_sha256" nil 1))
                       (equal (cdr (xa-sb-get "rt_b_hmac_sha256" lmap)) (list "rt_b_hmac_sha256" nil 2))
@@ -7376,7 +7380,9 @@
                       (equal (cdr (xa-sb-get "rt_b_xa_jit_sandbox" lmap)) (list "rt_b_xa_jit_sandbox" nil -1))
                       (equal (cdr (xa-sb-get "rt_clone_thread" lmap)) (list "rt_clone_thread" nil 4))
                       (equal (cdr (xa-sb-get "rt_jit_invoke_tramp" lmap)) (list "rt_jit_invoke_tramp" nil 7))
-                      (equal (cdr (xa-sb-get "rt_call_clo_vec" lmap)) (list "rt_call_clo_vec" nil 2)))
+                      (equal (cdr (xa-sb-get "rt_call_clo_vec" lmap)) (list "rt_call_clo_vec" nil 2))
+                      (equal (cdr (xa-sb-get "rt_lib_run_init_on_tc" lmap)) (list "rt_lib_run_init_on_tc" nil 1))
+                      (equal (cdr (xa-sb-get "xa_init_program" lmap)) (list "xa_init_program" nil 0)))
                e1
                (cons "full fn-lbl-map check failed" e1)))
          (shk-x64 (xa-air-rt-shake-mod nil m-x64 nil))

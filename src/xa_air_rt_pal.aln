@@ -1301,6 +1301,18 @@
                (fblen i64 (load i64 (i64->ptr fb) 8)))
           (call-void "rt_ffi_set_last_err" (+ fb 16) fblen))))
 
+    ;; Builtin (ffi-null-ptr): return foreign null pointer value 0 (first-class closure target).
+    (routine "rt_ffi_null_ptr" () -> (val)
+      (attrs noguard)
+      (ret (fix-word 0)))
+
+    ;; Builtin (ffi-ptr-null? p): return t iff p is integer 0 (tagged fixnum 0), nil otherwise.
+    (routine "rt_ffi_ptr_null_p" ((pv val)) -> (val)
+      (attrs noguard)
+      (if (== (val->i64 pv) 0)
+        (ret (true))
+        (ret (nil))))
+
     ;; Internal checked raw foreign pointer addition: rejects p == 0 and 64-bit unsigned wraparound.
     (routine "rt_ffi_ptr_add_raw" ((p i64) (off i64)) -> (i64)
       (attrs noguard)
