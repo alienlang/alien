@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 394 fns, 0 structs | 49 effectful]
+// [Alien pure view (ts) | 400 fns, 0 structs | 51 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -8607,10 +8607,12 @@ export function xavVkFxMaskLoop(vk: bigint, mask: bigint, r: bigint): bigint {
 
 /**
  * Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
- * frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+ * frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), and untagged heap-object
+ * pointers (`aux >> 32`, field 8) of state `st`.
  */
 export function xavFxVkMask(mask: bigint, st: readonly unknown[]): bigint {
-  return xavFxVkMaskLoop((mask & ((12336n ^ 65535n) & ((nth(3n, st) & 65535n) ^ 65535n))), nth(10n, st), 0n);
+  const deny = (12336n | ((nth(3n, st) & 65535n) | ((nth(8n, st) >> 32n) & 65535n)));
+  return xavFxVkMaskLoop((mask & (deny ^ 65535n)), nth(10n, st), 0n);
 }
 
 /** Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`. */
@@ -10398,7 +10400,9 @@ export function xavAirNegativeTests(): unknown {
     xavAmirNeg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2n, true, [0n, "xfn_aneg145"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [28n, 0n, 0n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146", 2n, true, [0n, "xfn_aneg146"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2n, true, [0n, "xfn_aneg147"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 64n], [5n, "e", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2n, true, [0n, "xfn_aneg148"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [4n, 0n, 7n], [28n, 7n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 7n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+    xavAmirNeg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2n, true, [0n, "xfn_aneg148"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [4n, 0n, 7n], [28n, 7n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 7n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149", 2n, true, [0n, "xfn_aneg149"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [14n, 1n, 0n, -1n], [13n, 1n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [2n, 1n, 5n, -24n], [2n, 2n, 1n, 8n], [3n, 5n, -24n, 2n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2n, true, [0n, "xfn_aneg150"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [14n, 1n, 0n, -1n], [13n, 1n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 1n, 11n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
   ];
 }
 
@@ -10913,6 +10917,14 @@ export function xavAirNegExpected(): XaiStrPairList {
     cons(
       "air-mir-neg-zero-guard-copy-clobbered",
       "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-fx-guard-untag-ptr",
+      "xfn_aneg149@12: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-fx-guard-untag-imul-launder",
+      "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot"
     )
   ];
 }
@@ -10967,6 +10979,14 @@ export function xavAirFuncallMvPath(): string {
   return "tests/regress/sol1_r5_funcall_mv.aln";
 }
 
+/**
+ * Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
+ * results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
+ */
+export function xavAirMulfxPath(): string {
+  return "tests/regress/sol4_r28_mul_const_trusted_ok.aln";
+}
+
 /** Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression. */
 export function xavAirSelfTestTargets(): XaiStrPairList {
   return [
@@ -10980,7 +11000,7 @@ export function xavAirSelfTestTargets(): XaiStrPairList {
 
 /** Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job. */
 export function xavStCrashRes(kind: unknown, msg: string): unknown {
-  if ((al_eq(kind, sym("neg-air")) || al_eq(kind, sym("gcd")))) {
+  if ((al_eq(kind, sym("neg-air")) || al_eq(kind, sym("gcd")) || al_eq(kind, sym("sh")))) {
     return [null, 0n, 0n, null, msg];
   } else if (al_eq(kind, sym("enc"))) {
     return [null, msg, null];
@@ -11023,8 +11043,8 @@ function xavStShapeErrors(rtTbls: readonly unknown[]): string | null {
 }
 
 /**
- * Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
- * the positive MIR fixtures and module-shape checks) using shared runtime tables.
+ * Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
+ * injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
  */
 /** @caps (!fs !exec !try) */
 export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: readonly unknown[], verbose: unknown): unknown {
@@ -11051,6 +11071,10 @@ export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: r
   } else if (al_eq(kind, sym("gcd"))) {
     const cases = xavGcdUnitCases();
     const [ok, ncnt, logs, err] = xavRunGcdUnitsRtLoop(cases, comp, 0n, verbose, null);
+    return [ok, ncnt, xavListLen(cases), logs, err];
+  } else if (al_eq(kind, sym("sh"))) {
+    const cases = xavShUnitCases();
+    const [ok, ncnt, logs, err] = xavRunShUnitsRtLoop(cases, comp, rtTbls, 0n, verbose, null);
     return [ok, ncnt, xavListLen(cases), logs, err];
   } else if (al_eq(kind, sym("enc"))) {
     const [ok, msg, skipMsg] = xavRunCheckEncoderQuiet(comp, td);
@@ -11304,21 +11328,28 @@ export function xavCollectAirO2Loop(targets: XaiStrPairList, rmap: unknown, totA
 }
 
 /**
- * Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
- * AIR part HEAD, the gcd unit count and the encoder part REST.
+ * Final self-test summary: fail when the xa-gcd-run unit job `rg` or the stub-hoist pass unit job `rs` failed
+ * (printing their logs), else join the AIR part HEAD, both unit counts and the encoder part REST.
  */
 /** @caps !io */
-export function xavStGcdSummary(rg: unknown, head_2: string, rest: string): unknown {
+export function xavStGcdSummary(rg: unknown, rs: unknown, head_2: string, rest: string): unknown {
   if ((rg === null)) {
     return [null, "xa-gcd-run unit checks: missing worker result"];
+  } else if ((rs === null)) {
+    return [null, "stub-hoist unit checks: missing worker result"];
   } else {
     if (pairp(al_at(rg, 3n))) {
       xavPrintLines(al_at(rg, 3n));
     }
+    if (pairp(al_at(rs, 3n))) {
+      xavPrintLines(al_at(rs, 3n));
+    }
     if ((al_at(rg, 0n) === null)) {
       return [null, al_str(al_at(rg, 4n))];
+    } else if ((al_at(rs, 0n) === null)) {
+      return [null, al_str(al_at(rs, 4n))];
     } else {
-      return [true, (head_2 + " gcd_units=" + al_str(al_at(rg, 1n)) + "/" + al_str(al_at(rg, 2n)) + " " + rest)];
+      return [true, (head_2 + " gcd_units=" + al_str(al_at(rg, 1n)) + "/" + al_str(al_at(rg, 2n)) + " sh_units=" + al_str(al_at(rs, 1n)) + "/" + al_str(al_at(rs, 2n)) + " " + rest)];
     }
   }
 }
@@ -11366,7 +11397,7 @@ export function xavCollectAirRegTailfall(rmap: unknown, af: bigint, mf: bigint, 
   }
 }
 
-/** Collect all positive AIR regression sources (reg_n22, reg_r3, reg_tailfall) into the running AIR totals. */
+/** Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals. */
 /** @caps !io */
 export function xavCollectAirRegs(rmap: unknown, af: bigint, mf: bigint, mi: bigint, verbose: unknown): unknown {
   const [ok1, af1, mf1, mi1, err1] = xavCollectAirReg(rmap, "reg_n22", af, mf, mi, verbose);
@@ -11377,7 +11408,12 @@ export function xavCollectAirRegs(rmap: unknown, af: bigint, mf: bigint, mi: big
     if ((ok2 === null)) {
       return [null, af2, mf2, mi2, err2];
     } else {
-      return xavCollectAirRegTailfall(rmap, af2, mf2, mi2, verbose);
+      const [ok3, af3, mf3, mi3, err3] = xavCollectAirReg(rmap, "reg_mulfx", af2, mf2, mi2, verbose);
+      if ((ok3 === null)) {
+        return [null, af3, mf3, mi3, err3];
+      } else {
+        return xavCollectAirRegTailfall(rmap, af3, mf3, mi3, verbose);
+      }
     }
   }
 }
@@ -11458,9 +11494,336 @@ export function xavRunGcdUnitsRtLoop(cases: unknown, comp: string, cnt: bigint, 
   }
 }
 
+/** Counted two-slot frame prologue shared by the stub-hoist pass units: `push-i 2` and two nil-initialized GC slots. */
+export function xavShPro2(): readonly unknown[] {
+  return [[0n, "xfn_p"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [12n, 4n, 16n]];
+}
+
 /**
- * Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/tailfall regressions), the AIR
- * fault-injection negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+ * Stub-hoist pass units `(name gc-count mir hoisted-p)` over verifier-clean functions. The six fixnum-guard hazards
+ * (a GC-root or raw-area store above `test r, 7`, an `or`/`and`/reload guard split, a copy across an implied
+ * `test f, f` guard) must stay unrewritten, and two `sete`-function copies whose implied proof an in-block write
+ * kills (a `cmov` of the flag, a reload of the copied register) must still hoist.
+ */
+export function xavShUnitCases(): readonly unknown[] {
+  return [
+    [
+      "sh-fx-groot",
+      2n,
+      xavAppendFast(xavShPro2(), [
+        [0n, ".L1"],
+        [1n, 0n, 7n],
+        [4n, 11n, 3n],
+        [37n, 0n, 11n],
+        [13n, 0n, 7n],
+        [5n, "e", ".Ls"],
+        [142n, 5n, -24n, 7n],
+        [9n, "rt_b_cons"],
+        [7n, ".Lt"],
+        [0n, ".Ls"],
+        [3n, 5n, -24n, 0n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [9n, "rt_b_cons"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      null
+    ],
+    [
+      "sh-fx-or",
+      2n,
+      xavAppendFast(xavShPro2(), [
+        [0n, ".L1"],
+        [1n, 6n, 7n],
+        [4n, 11n, 3n],
+        [37n, 6n, 11n],
+        [1n, 0n, 7n],
+        [25n, 0n, 6n],
+        [13n, 0n, 7n],
+        [5n, "e", ".Ls"],
+        [4n, 8n, 7n],
+        [9n, "rt_b_cons"],
+        [7n, ".Lend"],
+        [0n, ".Ls"],
+        [4n, 8n, 16n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [3n, 5n, -24n, 6n],
+        [9n, "rt_b_cons"],
+        [0n, ".Lend"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      null
+    ],
+    [
+      "sh-fx-and",
+      2n,
+      xavAppendFast(xavShPro2(), [
+        [0n, ".L1"],
+        [1n, 6n, 7n],
+        [4n, 11n, 3n],
+        [37n, 6n, 11n],
+        [1n, 0n, 6n],
+        [31n, 0n, 7n],
+        [28n, 0n, 0n],
+        [5n, "ne", ".Ls"],
+        [3n, 5n, -24n, 6n],
+        [9n, "rt_b_cons"],
+        [7n, ".Lend"],
+        [0n, ".Ls"],
+        [4n, 8n, 16n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [9n, "rt_b_cons"],
+        [7n, ".Lend"],
+        [0n, ".Lend"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      null
+    ],
+    [
+      "sh-fx-rld",
+      2n,
+      xavAppendFast(xavShPro2(), [
+        [0n, ".L1"],
+        [3n, 5n, -24n, 7n],
+        [2n, 1n, 5n, -24n],
+        [13n, 1n, 7n],
+        [5n, "e", ".Ls"],
+        [4n, 8n, 7n],
+        [9n, "rt_b_cons"],
+        [7n, ".Lend"],
+        [0n, ".Ls"],
+        [4n, 8n, 16n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [2n, 0n, 5n, -24n],
+        [4n, 11n, 3n],
+        [37n, 0n, 11n],
+        [3n, 5n, -16n, 0n],
+        [9n, "rt_b_cons"],
+        [0n, ".Lend"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      null
+    ],
+    [
+      "sh-fx-impl2",
+      2n,
+      xavAppendFast(xavShPro2(), [
+        [0n, ".L1"],
+        [1n, 6n, 7n],
+        [4n, 11n, 3n],
+        [37n, 6n, 11n],
+        [1n, 1n, 6n],
+        [31n, 1n, 7n],
+        [140n, "e", 2n],
+        [141n, 2n],
+        [7n, ".L2"],
+        [0n, ".L2"],
+        [28n, 2n, 2n],
+        [5n, "ne", ".Ls"],
+        [4n, 8n, 7n],
+        [7n, ".Lend"],
+        [0n, ".Ls"],
+        [1n, 8n, 6n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [3n, 5n, -24n, 8n],
+        [9n, "rt_b_cons"],
+        [0n, ".Lend"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      null
+    ],
+    [
+      "sh-fx-rawslot",
+      4n,
+      [
+        [0n, "xfn_p"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 4n],
+        [20n, 7n],
+        [20n, 7n],
+        [20n, 7n],
+        [20n, 7n],
+        [12n, 4n, 16n],
+        [0n, ".L1"],
+        [1n, 0n, 7n],
+        [4n, 11n, 3n],
+        [37n, 0n, 11n],
+        [13n, 0n, 7n],
+        [5n, "e", ".Ls"],
+        [3n, 5n, -56n, 6n],
+        [9n, "rt_b_cons"],
+        [7n, ".Lend"],
+        [0n, ".Ls"],
+        [3n, 5n, -56n, 0n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [4n, 2n, 8n],
+        [2n, 1n, 5n, -56n],
+        [3n, 5n, -40n, 1n],
+        [9n, "rt_b_cons"],
+        [0n, ".Lend"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ],
+      null
+    ],
+    [
+      "sh-sete-cmov",
+      2n,
+      xavAppendFast(xavShPro2(), [
+        [0n, ".L1"],
+        [1n, 6n, 7n],
+        [4n, 11n, 3n],
+        [37n, 6n, 11n],
+        [1n, 1n, 6n],
+        [31n, 1n, 7n],
+        [140n, "e", 2n],
+        [141n, 2n],
+        [7n, ".L2"],
+        [0n, ".L2"],
+        [76n, "ne", 2n, 7n],
+        [28n, 2n, 2n],
+        [5n, "ne", ".Ls"],
+        [4n, 8n, 7n],
+        [7n, ".Lend"],
+        [0n, ".Ls"],
+        [1n, 8n, 7n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [3n, 5n, -24n, 8n],
+        [9n, "rt_b_cons"],
+        [0n, ".Lend"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      true
+    ],
+    [
+      "sh-sete-reload",
+      2n,
+      xavAppendFast(xavShPro2(), [
+        [0n, ".L1"],
+        [1n, 6n, 7n],
+        [4n, 11n, 3n],
+        [37n, 6n, 11n],
+        [1n, 1n, 6n],
+        [31n, 1n, 7n],
+        [140n, "e", 2n],
+        [141n, 2n],
+        [7n, ".L2"],
+        [0n, ".L2"],
+        [2n, 6n, 5n, -16n],
+        [28n, 2n, 2n],
+        [5n, "ne", ".Ls"],
+        [4n, 8n, 7n],
+        [7n, ".Lend"],
+        [0n, ".Ls"],
+        [1n, 8n, 6n],
+        [7n, ".Lt"],
+        [0n, ".Lt"],
+        [3n, 5n, -24n, 8n],
+        [9n, "rt_b_cons"],
+        [0n, ".Lend"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      true
+    ]
+  ];
+}
+
+/** One MIR function wrapped as the xa-air-mir-dump form the verifier checks (frame metadata `gc-count`, 80, guarded). */
+export function xavShDump(mir: readonly unknown[], ngc: bigint): readonly unknown[] {
+  return [sym("xa-air-mir-dump"), "sh", null, null, [["xfn_p", ngc, 80n, true, mir, null]]];
+}
+
+/**
+ * Check one stub-hoist pass unit end to end: the fixture verifies, the live compiler's `xa-be-x64-stub-hoist` output
+ * still verifies, and the pass rewrote the fixture exactly when expected. Returns nil or an error message.
+ */
+/** @caps (!exec !try) */
+export function xavShUnitErr(c: unknown, comp: string, rtTbls: readonly unknown[]): string | null {
+  const name = nth(0n, c);
+  const ngc = nth(1n, c);
+  const mir = nth(2n, c);
+  const [ok0, msg0, _a0, _f0, _i0] = xavVerifyAirFormRt(xavShDump(mir, ngc), rtTbls);
+  if ((ok0 === null)) {
+    return (name + ": fixture is not verifier-clean (" + msg0 + ")");
+  } else {
+    const [okc, out] = xavRunCmd([comp, "--call", "xa-be-x64-stub-hoist", "--args", ("(" + al_str(mir) + " nil nil -1000000000)")], name);
+    if ((okc === null)) {
+      return (name + ": " + out);
+    } else {
+      const pr = xaTry(
+        (() => {
+          return parseLisp(out);
+        })
+      );
+      if ((!(vecp(pr) &&
+        al_eq(al_at(pr, 0n), sym("ok")) &&
+        pairp(al_at(pr, 1n)) &&
+        pairp(head(al_at(pr, 1n)))))) {
+        return (name + ": unreadable stub-hoist output " + xavTrunc(out, 120n));
+      } else {
+        const res = head(al_at(pr, 1n));
+        const hoisted = al_bool((!(al_equal(res, mir))));
+        const [ok1, msg1, _a1, _f1, _i1] = xavVerifyAirFormRt(xavShDump(res, ngc), rtTbls);
+        if ((ok1 === null)) {
+          return (name + ": stub-hoist output fails verification: " + msg1);
+        } else if ((!(al_eq(hoisted, nth(3n, c))))) {
+          return (name + ": stub-hoist " + (al_truthy(hoisted) ? "rewrote" : "refused") + " the fixture (expected " + (al_truthy(nth(3n, c)) ? "a hoist" : "no rewrite") + ")");
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Run every stub-hoist pass unit against the compiler, collecting log lines instead of printing (worker-safe):
+ * (values ok-p passed logs err), failing on the first mismatch.
+ */
+/** @caps (!exec !try) */
+export function xavRunShUnitsRtLoop(cases: unknown, comp: string, rtTbls: readonly unknown[], cnt: bigint, verbose: unknown, logsRev: unknown): unknown {
+  if ((cases === null)) {
+    return [true, cnt, reverse(logsRev), null];
+  } else {
+    const e = xavShUnitErr(head(cases), comp, rtTbls);
+    if ((!(e === null))) {
+      return [null, cnt, reverse(logsRev), ("stub-hoist unit " + e)];
+    } else {
+      return xavRunShUnitsRtLoop(tail(cases), comp, rtTbls, al_wrap((cnt + 1n)), verbose, (
+        al_truthy(verbose)
+          ? cons(("  [OK] " + nth(0n, head(cases)) + " -> output verifies"), logsRev)
+          : logsRev
+      ));
+    }
+  }
+}
+
+/**
+ * Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
+ * AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
+ * cross-check in parallel LPT order.
  */
 /** @caps (!io !fs !exec !actors !try) */
 export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs: bigint): unknown {
@@ -11506,10 +11869,14 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
     [sym("air-o2"), "air:reg_r3:o2", r3Lp, "reg_r3_air_o2"],
     [sym("air"), "air:reg_tailfall:air", tfLp, "reg_tailfall_air", null],
     [sym("air"), "air:reg_tailfall:m4b", tfLp, "reg_tailfall_m4b", true],
+    [sym("air"), "air:reg_mulfx:air", xavAirMulfxPath(), "reg_mulfx_air", null],
+    [sym("air"), "air:reg_mulfx:m4b", xavAirMulfxPath(), "reg_mulfx_m4b", true],
+    [sym("air-o2"), "air:reg_mulfx:o2", xavAirMulfxPath(), "reg_mulfx_air_o2"],
     [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
     [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
     [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
     [sym("gcd"), "gcd"],
+    [sym("sh"), "sh"],
     [sym("neg-air"), "neg:air"]
   ];
   const rmap = xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs);
@@ -11541,7 +11908,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
             if ((al_at(renc, 0n) === null)) {
               return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
             } else {
-              return xavStGcdSummary(rmap.get("gcd"), ("targets=5x2+4xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n))), al_at(renc, 1n));
+              return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+4xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n))), al_at(renc, 1n));
             }
           }
         }
@@ -11552,10 +11919,11 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
 
 /**
  * The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
- * the AIR regress jobs (reg_n22 air/m4b/-O2, reg_r3 air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, and gcd units.
+ * the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, gcd units
+ * and stub-hoist pass units.
  */
 export function xavSelfTestUsage(): string {
-  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + 8 regress + " + al_str(xavListLen(xavAirNegativeTests())) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd units & encoder cross-check");
+  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + 11 regress + " + al_str(xavListLen(xavAirNegativeTests())) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd + " + al_str(xavListLen(xavShUnitCases())) + " stub-hoist units & encoder cross-check");
 }
 
 /** Print CLI usage and option descriptions for alien-ir-verify. */

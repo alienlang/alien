@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2465 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2473 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -24467,14 +24467,151 @@ def xa_gtyp_or_set_eq_p(as_, bs):
 def xa_gtyp_open_uv_p(d):
     return (pairp(d) and al_equal(head(d), "uv"))
 
+# Initial `(subst . next-uid)` state for one generic-checker run, seeding `subst` with `st0` under `" ?st0"` so
+# unifier guards (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading.
+def xa_gtyp_init_dyn(st0, wlim, w):
+    return cons((None if (st0 is None) else xa_avl_put(" ?st0", st0, None)), (1 if (wlim is None) else w))
+
+# True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
+# function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
+def xa_gtyp_eff_opaque_atom_ok_p(s):
+    return al_or(
+        xa_str_in(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+        lambda: al_or(
+            xa_str_in(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
+            lambda: xa_str_in(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")
+        )
+    )
+
+# Builtin generic container constructors whose type arguments alone determine effect opacity.
+def xa_gtyp_eff_opaque_builtin_g_p(nm):
+    return xa_str_in(nm, "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future")
+
+# True when a nominal type's formal parameter list `tps` declares any effect parameter (leading `!`).
+def xa_gtyp_tparams_has_eff_p(tps):
+    if (tps is None):
+        return None
+    elif (stringp(head(tps)) and (al_len(head(tps)) > 0) and al_equal(al_at(head(tps), 0), 33)):
+        return True
+    else:
+        return xa_gtyp_tparams_has_eff_p(tail(tps))
+
+# Maps every non-effect formal type parameter in `tps` to the effect-free scalar `"i64"` so expanding a generic
+# nominal type's body checks only concrete types introduced by its declaration (its actual type arguments are
+# checked directly on the worklist).
+def xa_gtyp_eff_opaque_tmap(tps, acc):
+    if (tps is None):
+        return acc
+    else:
+        return xa_gtyp_eff_opaque_tmap(tail(tps), xa_avl_put(head(tps), "i64", acc))
+
+# Resolves nominal struct/ADT `nm` through `st0`'s `" ?typmeta:"` table for `xa-gtyp-eff-opaque-p`, skipping
+# already-visited names (`seen`) to terminate on recursive declarations, failing closed on missing metadata,
+# effect-parameterized headers, or unapplied generics, and returning `(opaque . (rem . seen))`.
+def xa_gtyp_eff_opaque_nom_expand(nm, targs, has_args, rem, st0, seen):
+    if al_truthy(xa_sb_has_p(nm, seen)):
+        return cons(None, cons(rem, seen))
+    else:
+        tm = (None if (st0 is None) else xa_sb_get_val((" ?typmeta:" + nm), st0))
+        if (tm is None):
+            return cons(True, None)
+        elif ((has_args is None) and (nth(0, tm) > 0)):
+            return cons(True, None)
+        elif al_truthy(xa_gtyp_tparams_has_eff_p(nth(1, tm))):
+            return cons(True, None)
+        elif (al_truthy(has_args) and (xa_list_len(targs) < nth(0, tm))):
+            return cons(True, None)
+        else:
+            tmap = (xa_gtyp_eff_opaque_tmap(nth(1, tm), None) if al_truthy(has_args) else None)
+            rawts = (xa_data_vars_raw_types(nth(2, tm), None) if al_truthy(nth(3, tm)) else nth(2, tm))
+            ftys = xa_gtyp_raw_list(rawts, tmap, st0, None)
+            seen1 = xa_sb_put(nm, True, seen)
+            return cons(None, cons(xa_rev_prepend(ftys, rem), seen1))
+
+# Explicit-stack structural test whether a type term may carry an effect that runtime guards cannot see: a
+# function type (bare `"fn"` or `("fn" ...)`), an effect argument (`(Router !io)` and `(Router !pure)` share one
+# runtime layout), a type/unification variable, or a nominal `struct`/`data` type whose declared fields/payloads
+# transitively reach one (resolved via `st0` with cycle detection `seen`). Walks type-AST constructors explicitly
+# (never raw cons tails) and fails closed on unknown forms or budget exhaustion, so closed-union checking stays
+# member-order-independent and blocks monomorphic struct/ADT wrappers holding effect-parameterized values.
+def xa_gtyp_eff_opaque_p(stk, subst, st0, seen, n):
+    if (stk is None):
+        return None
+    else:
+        t0 = xa_gtyp_deref(head(stk), subst)
+        rem = tail(stk)
+        if (n > (4 * xa_gtyp_size_lim())):
+            return True
+        elif (t0 is None):
+            return xa_gtyp_eff_opaque_p(rem, subst, st0, seen, (n + 1))
+        elif stringp(t0):
+            if al_truthy(xa_gtyp_eff_opaque_atom_ok_p(t0)):
+                return xa_gtyp_eff_opaque_p(rem, subst, st0, seen, (n + 1))
+            elif al_truthy(xa_typ_is_struct_p(t0)):
+                er = xa_gtyp_eff_opaque_nom_expand(al_sub(t0, 7, al_len(t0)), None, None, rem, st0, seen)
+                if al_truthy(head(er)):
+                    return True
+                else:
+                    return xa_gtyp_eff_opaque_p(head(tail(er)), subst, st0, tail(tail(er)), (n + 1))
+            else:
+                return True
+        elif (pairp(t0) is None):
+            return True
+        elif al_truthy(xa_str_in(head(t0), "eff", "tp", "uv", "fn", "poly")):
+            return True
+        elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
+            nm = nth(1, t0)
+            targs = nth(2, t0)
+            lits = xa_nth_safe(3, t0)
+            s1 = xa_rev_prepend(targs, (xa_rev_prepend(lits, rem) if pairp(lits) else rem))
+            if al_truthy(xa_gtyp_eff_opaque_builtin_g_p(nm)):
+                return xa_gtyp_eff_opaque_p(s1, subst, st0, seen, (n + 1))
+            else:
+                er = xa_gtyp_eff_opaque_nom_expand(nm, targs, True, s1, st0, seen)
+                if al_truthy(head(er)):
+                    return True
+                else:
+                    return xa_gtyp_eff_opaque_p(head(tail(er)), subst, st0, tail(tail(er)), (n + 1))
+        elif al_equal(head(t0), "h"):
+            lits = xa_nth_safe(2, t0)
+            if pairp(lits):
+                return xa_gtyp_eff_opaque_p(xa_rev_prepend(lits, rem), subst, st0, seen, (n + 1))
+            else:
+                return True
+        elif (al_equal(head(t0), "or") or al_equal(head(t0), "values")):
+            return xa_gtyp_eff_opaque_p(xa_rev_prepend(nth(1, t0), rem), subst, st0, seen, (n + 1))
+        elif al_equal(head(t0), "?"):
+            return xa_gtyp_eff_opaque_p(cons(nth(1, t0), rem), subst, st0, seen, (n + 1))
+        elif al_equal(head(t0), "u"):
+            return xa_gtyp_eff_opaque_p(cons(nth(1, t0), cons(nth(2, t0), rem)), subst, st0, seen, (n + 1))
+        elif al_equal(head(t0), "vn"):
+            return xa_gtyp_eff_opaque_p(cons(nth(2, t0), rem), subst, st0, seen, (n + 1))
+        else:
+            return True
+
+# Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
+# is consistent with every type, a union included, exactly as `(pair sym i64)` meets `(pair sym any)`, unless the
+# union holds an effect-opaque member (`xa-gtyp-eff-opaque-p`), which keeps the closed-union guard.
+def xa_gtyp_gradual_union_ok_p(da, db, subst):
+    st0 = xa_sb_get_val(" ?st0", subst)
+    if (((da is None) or al_equal(da, "__err__")) and al_truthy(xa_gtyp_or_p(db))):
+        return al_bool((xa_gtyp_eff_opaque_p([db], subst, st0, None, 0) is None))
+    elif (((db is None) or al_equal(db, "__err__")) and al_truthy(xa_gtyp_or_p(da))):
+        return al_bool((xa_gtyp_eff_opaque_p([da], subst, st0, None, 0) is None))
+    else:
+        return None
+
 # Invariance guard for a container's type argument: a closed union may only meet an identical union
 # there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
 # is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
-# sides identical, so union-keyed containers reach every generic builtin and user generic.
+# sides identical, so union-keyed containers reach every generic builtin and user generic. Gradual `any`
+# meets an effect-free union in either direction (`xa-gtyp-gradual-union-ok-p`).
 def xa_gtyp_inv_arg_ok_p(a, b, subst):
     da = xa_gtyp_deref(a, subst)
     db = xa_gtyp_deref(b, subst)
     if (al_truthy(xa_gtyp_open_uv_p(da)) or al_truthy(xa_gtyp_open_uv_p(db))):
+        return True
+    elif al_truthy(xa_gtyp_gradual_union_ok_p(da, db, subst)):
         return True
     elif (al_truthy(xa_gtyp_or_p(da)) and al_truthy(xa_gtyp_or_p(db))):
         return xa_gtyp_or_set_eq_p(nth(1, da), nth(1, db))
@@ -24488,11 +24625,14 @@ def xa_gtyp_inv_arg_ok_p(a, b, subst):
 # Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
 # may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
 # variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-# narrower expected element stays rejected.
+# narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
+# (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
 def xa_gtyp_cov_arg_ok_p(a, b, subst):
     da = xa_gtyp_deref(a, subst)
     db = xa_gtyp_deref(b, subst)
-    if (al_truthy(xa_gtyp_or_p(da)) and al_truthy(xa_gtyp_or_p(db))):
+    if al_truthy(xa_gtyp_gradual_union_ok_p(da, db, subst)):
+        return True
+    elif (al_truthy(xa_gtyp_or_p(da)) and al_truthy(xa_gtyp_or_p(db))):
         return xa_gtyp_or_subset_p(nth(1, da), nth(1, db))
     elif (al_truthy(xa_gtyp_or_p(da)) and (xa_gtyp_open_uv_p(db) is None)):
         return None
@@ -30397,7 +30537,7 @@ def xa_gtyp_probe_body(fn, funs, ft2, st0, msets, grtbl, tmap, wlim, w):
     ptypes = xa_gtyp_raw_list(rawps, ptmap, st0, None)
     env0 = xa_gtyp_env_bind_params(nth(2, frec), ptypes, cons(None, None))
     state = xa_gtyp_make_state(fn, funs, ft2, st0, msets.get(fn), grtbl, True, sktmap, wlim)
-    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, (1 if (wlim is None) else w)))
+    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_gtyp_init_dyn(st0, wlim, w))
     return cons(
         xa_gtyp_resolve_eval(head(er), head(tail(er)), None),
         (w if (wlim is None) else tail(tail(er)))
@@ -31916,7 +32056,7 @@ def xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, selfs, grtbl, wli
 def xa_gtyp_infer_one(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w):
     env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
     state = xa_gtyp_make_state(fn, funs, ft2, st0, mset, grtbl, True, sktmap, wlim)
-    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, (1 if (wlim is None) else w)))
+    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_gtyp_init_dyn(st0, wlim, w))
     w1 = (w if (wlim is None) else tail(tail(er)))
     inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None)
     inf = ("fn" if (pairp(inf0) and
@@ -32079,7 +32219,7 @@ def xa_gtyp_chk_defuns(names, funs, ft2, st0, has_gen, msets, grtbl, wlim, w):
             mset = msets.get(fn)
             env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
             state = xa_gtyp_make_state(fn, funs, ft2, st0, mset, grtbl, None, sktmap, wlim)
-            dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, cons(None, (1 if (wlim is None) else w)))
+            dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_gtyp_init_dyn(st0, wlim, w))
             return xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, (w if (wlim is None) else tail(dyn)))
 
 # Pre-indexes raw signatures once for this checker invocation, including cross-module signatures.
@@ -32123,7 +32263,7 @@ def xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, msets, wlim):
         return True
     else:
         tmset = xa_typ_scan_mset_loop(tops, None)
-        _dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, None, None, wlim), cons(None, (1 if (wlim is None) else w3)))
+        _dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, None, None, wlim), xa_gtyp_init_dyn(st0_2, wlim, w3))
         return True
 
 # Inference keeps the postorder of the full dependency graph, even through non-inferred definitions. Fixpoint rounds
