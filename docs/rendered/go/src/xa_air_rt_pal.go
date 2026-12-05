@@ -8319,9 +8319,22 @@ func xaAirRtPalCompatRoutines() any {
 	}
 }
 
-// Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2).
+// Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
+// reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
+// Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
+// past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
 func xaAirRtPalFfiRoutines() any {
 	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_sb_cap_val",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_sb_cap_err"},
+			[]any{alSym("ret"), []any{nil}},
+		},
 		[]any{
 			alSym("routine"),
 			"rt_ffi_trap_msg",
@@ -9227,6 +9240,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
@@ -9303,6 +9321,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -9445,6 +9468,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
@@ -9504,6 +9532,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -9608,6 +9641,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
@@ -9706,6 +9744,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
@@ -9793,6 +9836,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
@@ -9879,6 +9927,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
@@ -9957,6 +10010,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -10055,6 +10113,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -10166,6 +10229,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{alSym("d"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("dstv")}},
@@ -10219,6 +10287,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -10285,7 +10358,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 512},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -10355,7 +10432,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 512},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("wd"), alSym("i64"), []any{alSym("val->i64"), alSym("dstv")}}},
@@ -10418,7 +10499,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 512},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("wd"), alSym("i64"), []any{alSym("val->i64"), alSym("dstv")}}},
@@ -10572,6 +10657,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
@@ -10659,6 +10749,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
@@ -10686,15 +10781,6 @@ func xaAirRtPalFfiRoutines() any {
 					alSym("if"),
 					[]any{alSym(">"), alSym("n"), 0},
 					[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), []any{alSym("shl"), alSym("n"), 3}},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
-					[]any{
-						alSym("call-void"),
-						"rt_w1d_sb_charge",
-						[]any{alSym("+"), []any{alSym("shr"), alSym("n"), 6}, 1},
-					},
 				},
 				[]any{
 					alSym("let*"),
@@ -10736,6 +10822,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -10824,6 +10915,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}}},
 				[]any{
@@ -10861,6 +10957,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -10911,7 +11012,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 513},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -10979,7 +11084,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 513},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -11075,7 +11184,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 513},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{
