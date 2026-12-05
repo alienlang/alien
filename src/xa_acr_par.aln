@@ -19,7 +19,7 @@
 ;;;   +8   lock        (i64: spinlock 0/1)
 ;;;   +16  waiters     (i64: singly-linked stack-pinned WaiterNode {act, next, done}; the worker
 ;;;                     publishes done with release after reading the node, then wakes and unpins act)
-;;;   +24  owner_tc    (i64: creating thread/actor TC for single-owner caching)
+;;;   +24  owner_key   (i64: odd tagged local actor id, or aligned native TC, for single-owner caching)
 ;;;   +32  reserved    (i64: 0)
 ;;;   +40  enc_res     (i64: rt_w2p_pool_try_enc word; freed on refcount 1->0)
 ;;;   +48  reserved    (i64: 0)
@@ -145,22 +145,33 @@
                     (set! tc atc)
                     (set! ns0 ans)
                     (set! rb0 arb)
-                    (if (== tc 0)
+                    (if (== stk 0)
                       (progn
                         (call-void "rt_acr_desc_release" act)
                         (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                         (ret 0)))))
-                ;; Slab slots and legacy regions (fresh or pooled) always own their canonical nursery and remset at
-                ;; TC+123008, which no GC munmap can remove (never page aligned).
-                (set! ns0 (+ tc 123008))
-                (set! rb0 (+ ns0 nur_bytes))
+                ;; Static closures do not need a TC until the scheduler builds their first frame.
+                (if (== slab 0)
+                  (progn (set! ns0 (+ tc 123008)) (set! rb0 (+ ns0 nur_bytes)))
+                  (if (!= (call "rt_acr_fn_needs_tc" fn_keep) 0)
+                    (progn
+                      (set! tc (call "rt_acr_tc_fresh"))
+                      (if (== tc 0)
+                        (progn
+                          (call-void "rt_acr_free_actor_region" stk 0 ns0 rb0 stk_bytes)
+                          (call-void "rt_acr_desc_release" act)
+                          (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
+                          (ret 0))))))
                 (let-mv ((c_fn val) (cap_b i64) (cap_bump i64) (cap_e i64)) (call "rt_w2p_copy_capture" fn_keep tc)
                   (if (< cap_b 0)
                     (progn
-                      (call-void "rt_w2p_sbin_release_all_tc" tc 1)
-                      (call-void "rt_w1s_fut_weak_release_all" tc 0)
-                      (call-void "rt_w2p_fut_drain_dead" tc)
-                      (call-void "rt_w1s_fut_weak_unmap_tab" tc)
+                      (if (!= tc 0)
+                        (progn
+                          (call-void "rt_w2p_sbin_release_all_tc" tc 1)
+                          (call-void "rt_w1s_fut_weak_release_all" tc 0)
+                          (call-void "rt_w2p_fut_drain_dead" tc)
+                          (call-void "rt_w1s_fut_weak_unmap_tab" tc)
+                          (if (!= slab 0) (call-void "rt_acr_tc_put" tc))))
                       (call-void "rt_acr_free_actor_region" stk tc ns0 rb0 stk_bytes)
                       (call-void "rt_acr_desc_release" act)
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
@@ -242,13 +253,20 @@
             (call-void "rt_w2p_fut_release_blk" cell)
             (ret (nil))))))
 
-    ;; Return 1 iff fobj is owned exclusively by the current TC and can cache its result in-place.
+    ;; Green actors retain their id across TC detachment; native callers keep their unique, aligned TC.
+    (routine "rt_acr_par_owner_key" () -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (act i64 (load i64 (i64->ptr (+ tc 122888)) 0)))
+        (ret (if (== act 0) tc (or (shl (load i64 (i64->ptr act) 0) 1) 1)))))
+
+    ;; Return 1 iff the current actor owns the object exclusively and can cache its result in-place.
     (routine "rt_acr_par_can_cache" ((fobj i64) (cell i64)) -> (i64)
       (attrs noguard)
-      (let ((tc i64 (tc-load base)))
+      (progn
         (if (!= (tc-load arena-depth) 0) (ret 0))
         (if (and (!= cell 0)
-                 (or (!= (load i64 (i64->ptr cell) 24) tc)
+                 (or (!= (load i64 (i64->ptr cell) 24) (call "rt_acr_par_owner_key"))
                      (!= (load-acq i64 (i64->ptr (+ cell 64)) 0) 0)))
           (ret 0))
         (let ((ns i64 (tc-load nursery-start))
@@ -260,7 +278,7 @@
             (ret 1)))
         (ret 0)))
 
-    ;; Cache decoded result/error in fut+8 and release AcrFutCell when unshared and owned by this TC.
+    ;; Cache decoded result/error in fut+8 and release an unshared AcrFutCell owned by this actor.
     (routine "rt_acr_par_cache_and_free" ((fut val) (res val) (cell i64) (is_err i64)) -> (val)
       (let ((fobj0 i64 (- (val->i64 fut) 5)))
         (if (== (call "rt_acr_par_can_cache" fobj0 cell) 0)
@@ -333,11 +351,12 @@
         (let ((cell i64 (call "rt_w2p_msg_alloc" 0)))
           (if (== cell 0)
             (progn (call-void "rt_gc_oom") (ret (nil))))
-          (let ((cp ptr (i64->ptr cell)))
+          (let* ((owner i64 (call "rt_acr_par_owner_key"))
+                 (cp ptr (i64->ptr cell)))
             (store i64 cp 0 0)
             (store i64 cp 8 0)
             (store i64 cp 16 0)
-            (store i64 cp 24 (tc-load base))
+            (store i64 cp 24 owner)
             (store i64 cp 32 0)
             (store i64 cp 40 0)
             (store i64 cp 48 0)
@@ -776,6 +795,7 @@
   (list
     (list "rt_acr_par_spawn_green" (list "val") (list "i64"))
     (list "rt_acr_par_fut_worker" nil (list "val"))
+    (list "rt_acr_par_owner_key" nil (list "i64"))
     (list "rt_acr_par_can_cache" (list "i64" "i64") (list "i64"))
     (list "rt_acr_par_cache_and_free" (list "val" "val" "i64" "i64") (list "val"))
     (list "rt_acr_par_run_chunk_entry" nil (list "val"))
