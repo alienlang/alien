@@ -10104,6 +10104,8 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 				alEqual(hn, "extern-c") ||
 				alEqual(hn, "export-c") ||
 				alEqual(hn, "__xa_mod_priv_meta") ||
+				alEqual(hn, "__xa_struct_meta") ||
+				alEqual(hn, "__xa_data_meta") ||
 				alEqual(hn, "__xa_type_meta")) {
 				return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 			} else if alEqual(hn, "__xa_mod_top") {
