@@ -21,7 +21,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln); [`bench/acr/conc_bench/`](../bench/acr/conc_bench/README.md) compares Alien ACR against Go, Erlang, C, and Rust with zero external dependencies.
-- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4148) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
+- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4156) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
 ## 2. Architecture and runtime design
@@ -103,7 +103,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3543). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3556). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -173,3 +173,65 @@ These single-run Linux x86-64 measurements were recorded on Linux x86-64 (AMD EP
 | `hog 200` | p50 / p99 / max us | 13 / 22 / 49 | `W=1`: **6 / 12 / 25**; `W=4`: **1 / 17 / 27** |
 | HTTP/1.1 keep-alive (64 x 100) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **301,151** (149 / 695; 21) |
 | HTTP/1.1 fresh connection (32 x 50) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **23,310** (1,288 / 2,507; 68) |
+
+### Embedding ACR in a host process (`--acr --lib`)
+
+`--acr --lib` builds a relocatable library object for `x86-64-linux`, `aarch64-linux`, `aarch64-linux-android`, `x86-64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim` (iOS objects are always libraries). Linux libraries use the same pthread runtime as Android (Bionic-compatible `pthread_create`, raw `epoll`, no raw `clone`, `%gs` or `TPIDR_EL0` writes; `!exec` and `!jit` are denied as on Android), and Apple libraries use the `kqueue` reactor with an `EVFILT_USER` wakeup and libSystem pthreads. `--lib-prefix`, `--emit-header` and `--emit-modulemap` work exactly as for stock objects:
+
+```bash
+build/alien --acr --lib --lib-dir lib --lib-prefix m4_ --target aarch64-apple-ios --file app.aln \
+  --out-obj app.o --emit-header app.h --emit-modulemap module.modulemap
+```
+
+In a library every scheduler worker, reactor, dirty-I/O and control thread is a joinable pthread recorded in a bounded thread table, and the never-unmapped allocator chunks are recorded in a ledger. `<pfx>alien_lib_shutdown()` then:
+
+1. fails closed with `-1` (`EBUSY`) while a host thread is still attached (call `<pfx>alien_lib_thread_detach()` first), while a `node-listen` listener or a node peer exists, or while green actors are still alive after a ~2 s drain;
+2. raises the stop flag, wakes every idle thread (futex bumps, eventfd writes or `NOTE_TRIGGER`), waits for each one to leave the runtime and `pthread_join`s it;
+3. closes the reactor and wakeup fds and every socket still in the ACR handle table, unmaps the shards, fd tables, worker array, timer heaps, actor table and every ledger chunk, and resets the ACR globals;
+4. runs the stock teardown (library threads, pool, TLS key, permanent slabs) and returns `0`, so the host may `dlclose()` the library. Reloading it starts from a fresh image; without unloading, a later `<pfx>alien_lib_init()` fails closed as for every stock library. A runtime thread that does not stop within ~5 s makes shutdown return `-1` and leaves the library refusing new attaches.
+
+Executables and non-library objects never reference this machinery: its runtime routines are tree-shaken out and the stop checks sit in `(impl (acr-lib ...))` arms that only library builds select, so their code and data bytes are unchanged. [`tests/multi_target/acr_lib_mobile_test.aln`](../tests/multi_target/acr_lib_mobile_test.aln) runs 3 `dlopen` / workload / shutdown / `dlclose` cycles on x86-64 Linux (thread and fd counts restored, 0 leaked bytes under `strace`), static Bionic runs for both Android ISAs, and Mach-O audits for the three Apple targets.
+
+`--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace`, and `--profile`/`--profile-json`. Without this, an `--acr --caps none` build could still perform I/O. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
+
+If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and make sure `build/alien` can also find it on `PATH` for the module-importing examples:
+
+```bash
+build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command -v qemu-aarch64)"
+```
+
+### `ALIEN_ACR_*` runtime environment variables
+
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3556). The dirty pool reads its own setting when the pool starts.
+
+| Environment variable | Range | Default | Purpose |
+|---|---|---|---|
+| `ALIEN_ACR_WORKERS` | `1..64` | `max(1, min(online CPUs, 4))` | Scheduler OS worker threads |
+| `ALIEN_ACR_BUDGET` | `1..100000000` | `2000` | Reductions per preemptive time slice |
+| `ALIEN_ACR_STACK_KB` | `64..2048` | `256` | Usable demand-paged stack (KiB) per green actor above the overflow trap (the guard margin is mapped below it) |
+| `ALIEN_ACR_MAX_LIVE` | `1..1000000` | `100000` | Maximum simultaneous live green actors |
+| `ALIEN_ACR_MAX_MBOX` | `1..100000000` | `1000000` | Maximum queued messages per actor mailbox |
+| `ALIEN_ACR_FSGSBASE` | `0..1` | `1` (auto) | Enable `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present |
+| `ALIEN_ACR_POOL_CAP` | `0..256` | `256` | Legacy per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`ALIEN_ACR_SLAB=0` / `ALIEN_ACR_GUARD_PAGES=1`) |
+| `ALIEN_ACR_SLAB` | `0..1` | `1` | Enable 256-slot slab actor regions and per-worker magazines (`0` selects per-actor mappings) |
+| `ALIEN_ACR_GUARD_PAGES` | `0..1` | `0` | Force per-actor mappings with a `PROT_NONE` guard page below every actor stack |
+| `ALIEN_ACR_NURSERY_KB` | `16..256` | `16` | Initial per-actor nursery size in KiB |
+| `ALIEN_ACR_TC_CACHE` | `0..1000000` | `1024` | Max attached pooled TCs retained across `recv` parks (`0` detaches every clean `recv`-parked slab actor) |
+| `ALIEN_ACR_SIM_SEED` | `0..2^60` | `0` (off) | Deterministic single-worker seeded scheduling for repeatable actor-batch simulation |
+| `ALIEN_ACR_SIM_TC_OOM` | `0..1` | `0` | Test-only (active when `ALIEN_ACR_SIM_SEED!=0`): inject TC re-attach OOM to verify force-kill teardown |
+| `ALIEN_ACR_WORK_STEAL` | `0..1` | `1` | Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup |
+| `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O worker pool size |
+| `ALIEN_ACR_REACTOR_SPIN` | `0..4096` | `0` | Opt-in non-blocking `epoll_pwait(0)` busy-poll rounds before reactor sleep |
+| `ALIEN_ACR_IO_URING` | `0..1` | `0` | Opt in to the native Linux `io_uring` readiness reactor; fall back to epoll if ring initialization fails |
+| `ALIEN_ACR_TEST_URING_GEN` | `0..2147483646` | `0` | Test-only: seed the `io_uring` token generation counter near its 31-bit wrap boundary |
+| `ALIEN_ACR_TEST_URING_FAIL_AFTER` | `0..N` | `0` | Test-only: force mid-flight `io_uring` -> `epoll` waiter migration after `N` polls |
+| `ALIEN_ACR_RT_QOS` | `0..1` | `0` | Opt-in runtime enable for soft-real-time QoS (`lib/acr_qos.aln`, alternative to `--acr-rt-qos`) |
+| `ALIEN_ACR_PIN_WORKERS` | `0..1` | `0` | Pin QoS scheduler worker threads to distinct allowed CPUs (requires rt-qos) |
+| `ALIEN_ACR_HEAP_QUOTA_KB` | `1..1048576` | unset | Default per-actor heap quota in KiB for `qos-spawn-quoted` (requires rt-qos) |
+| `ALIEN_ACR_MBOX_WATERMARK` | `1..1048576` | `1024` | Default high watermark for bounded QoS mailboxes (requires rt-qos) |
+
+Global slab reclamation retains up to 64 warm spilled slots at slab pool caps above 16. At caps of 16 or below it retains none; idle reclaim discards the pages while keeping the slab addresses available for reuse.
+
+On Linux x86-64 and AArch64, `ALIEN_ACR_IO_URING=1` tries a 256-entry multishot ring per worker. Owned TCP and UDP sockets reuse their existing descriptor borrow and keep a read watch across waits; the runtime adds write interest only while a writer is blocked. Workers drain ready completions directly from the mapped ring, even with no parked actors, and batch submissions with timed waits. There are no SQPOLL kernel threads. Raw descriptor readiness and scheduler nudges still go through epoll, which the ring watches.
+
+If multishot is unavailable, or `ALIEN_ACR_REACTORS` explicitly requests dedicated reactors, the runtime tries dedicated one-shot rings before falling back to epoll. Rings require `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`, plus `ASYNC_CANCEL` for multishot or `POLL_REMOVE` for one-shot. A failed running ring migrates live waits to epoll with their original deadlines. `acr-net-uring-probe` checks setup only; `acr-net-uring-shards` counts active rings without starting the reactor. Epoll remains the default.

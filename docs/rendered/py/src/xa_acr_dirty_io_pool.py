@@ -5346,6 +5346,21 @@ def xa_acr_dio_pool_worker():
                             [
                                 sym("progn"),
                                 [
+                                    sym("impl"),
+                                    [
+                                        sym("acr-lib"),
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("!="),
+                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0],
+                                                0
+                                            ],
+                                            [sym("break")]
+                                        ]
+                                    ]
+                                ],
+                                [
                                     sym("if"),
                                     [sym("!="), sym("skipped"), 0],
                                     [
