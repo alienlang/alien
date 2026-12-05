@@ -343,7 +343,7 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
     };
 
     if (M == 1) {
-        int max_t = rt_f32_gemv_workers(N, K);
+        int max_t = rt_f32_gemv_workers(&st->pool, N, K);
         if (max_t > 1) {
             rt_pool_run(&st->pool, max_t, rt_gemm_epi_gemv_pool_task, &gctx);
         } else {

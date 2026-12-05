@@ -147,6 +147,7 @@ struct RtPool {
     int cpu_budget; /* Effective CPU capacity, cached on first use by the dispatch thread. */
     int nthreads;
     int nworkers;
+    uint32_t plan_entry_parked; /* Dispatch-thread snapshot scoped to multi-op CPU plans. */
     RtPoolCore *core; /* 64-byte aligned dispatch/barrier state, allocated in rt_pool_init. */
 };
 
@@ -1504,6 +1505,24 @@ static void rt_pool_init(RtPool *p) {
     p->core = c;
     p->nworkers = created;
     p->nthreads = created + 1;
+}
+
+/* Read an advisory snapshot; rt_pool_run still owns wakeup synchronization. */
+static inline uint32_t rt_pool_parked_snapshot(const RtPool *p) {
+    return p->core ? atomic_load_explicit(&p->core->parked_mask, memory_order_relaxed) : UINT32_MAX;
+}
+
+/* Keep full fanout for a spinning pool. A partially warm pool can expand on
+ * the next request, but avoid a second futex wake in the middle of a cold plan. */
+static inline int rt_pool_gemv_workers(const RtPool *p, int cap, double work,
+                                      double parked_macs_per_thread) {
+    if (p->initialized && p->nthreads < cap) cap = p->nthreads;
+    if (cap <= 1 || work >= parked_macs_per_thread * cap) return cap;
+    uint32_t candidates = ((1u << (unsigned)cap) - 1u) & ~1u;
+    uint32_t parked = rt_pool_parked_snapshot(p) & candidates;
+    if (parked == 0u || ((parked | p->plan_entry_parked) & candidates) != candidates) return cap;
+    if (work < 2.0 * parked_macs_per_thread) return 1;
+    return (int)(work / parked_macs_per_thread);
 }
 
 static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) {
