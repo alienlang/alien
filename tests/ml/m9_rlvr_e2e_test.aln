@@ -735,7 +735,23 @@
            (r-bindn (mdl/infer-bind-lora! sess (lora/make-loraconfig -1 4.0 suffixes) adapter t))
            (r-bind-nan (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 (num/f64-nan) suffixes) adapter t))
            (r-bind-inf (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 (num/f64-inf) suffixes) adapter t))
-           (r-bind-neg (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 -1.0 suffixes) adapter t)))
+           (r-bind-neg (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 -1.0 suffixes) adapter t))
+           (r-pub-ovf (eng/infer-publish-lora! eng1 "rovf" (lora/make-loraconfig 1 1.0e40 suffixes) adapter t))
+           (r-bind-ovf (mdl/infer-bind-lora! sess (lora/make-loraconfig 1 1.0e40 suffixes) adapter t))
+           (r-pure-ovf (xa-try (lambda () (lora/lora-merge-into-base base-params adapter (lora/make-loraconfig 1 1.0e40 suffixes)))))
+           (r-bind-1d (mdl/infer-bind-lora! sess lora-cfg
+                        (put (put (map) "x.lora_A" (ten/tensor-zeros (list 4) 'f32))
+                             "x.lora_B" (ten/tensor-zeros (list 4 16) 'f32)) t))
+           (r-bind-rk (mdl/infer-bind-lora! sess lora-cfg
+                        (put (put (map) "x.lora_A" (ten/tensor-zeros (list 16 2) 'f32))
+                             "x.lora_B" (ten/tensor-zeros (list 2 16) 'f32)) t))
+           (r-bind-nanw (mdl/infer-bind-lora! sess lora-cfg
+                          (put (put (map) "x.lora_A" (ten/tensor-full (list 16 4) 'f32 (num/f64-nan)))
+                               "x.lora_B" (ten/tensor-zeros (list 4 16) 'f32)) t))
+           ;; Mid-loop failure after uploading x.lora_A must free the newly uploaded handle (Gate 5 checks 0 leaks).
+           (r-bind-rb (mdl/infer-bind-lora! sess lora-cfg
+                        (put (put (map) "x.lora_A" (ten/tensor-zeros (list 16 4) 'f32))
+                             "x.lora_B" (ten/make-tensor 999 0 'f32 (list 4 16) (list 16 1) 0 (list 'rt-handle 99999999) nil)) t)))
       (assert-ok "guards teardown" (eng/infer-engine-teardown! eng1))
       (assert-true "fork rejects an unknown adapter" (err-has-p r-unk "unknown adapter"))
       (assert-true "fork rejects an out-of-vocabulary prompt ID" (err-has-p r-oov "out of vocabulary"))
@@ -750,7 +766,14 @@
       (assert-true "bind rejects a NaN alpha" (err-has-p r-bind-nan "infer-bind-lora!: lora alpha must be finite"))
       (assert-true "bind rejects a +Inf alpha" (err-has-p r-bind-inf "infer-bind-lora!: lora alpha must be finite"))
       (assert-true "bind rejects a negative alpha" (err-has-p r-bind-neg "infer-bind-lora!: lora alpha must be finite"))
-      (print "  [OK] Gate 8: Fork admission (unknown adapter, OOV/negative IDs, context limit) + LoRA rank/alpha guards")
+      (assert-true "publish rejects f32-overflowing alpha/rank" (err-has-p r-pub-ovf "alpha must be finite"))
+      (assert-true "bind rejects f32-overflowing alpha/rank" (err-has-p r-bind-ovf "alpha must be finite"))
+      (assert-true "pure lora rejects f32-overflowing alpha/rank" (eq (at r-pure-ovf 0) 'err))
+      (assert-true "bind rejects 1D adapter tensor" (err-has-p r-bind-1d "expected positive 2D"))
+      (assert-true "bind rejects rank-mismatched 2D adapter" (err-has-p r-bind-rk "do not match lora rank"))
+      (assert-true "bind rejects NaN adapter weights" (err-has-p r-bind-nanw "non-finite"))
+      (assert-true "bind rolls back uploaded handles on mid-loop failure" (and (pairp r-bind-rb) (eq (car r-bind-rb) 'err)))
+      (print "  [OK] Gate 8: Fork admission (unknown adapter, OOV/negative IDs, context limit) + LoRA rank/alpha/shape/rollback guards")
       t)))
 
 ;; ---------------------------------------------------------------------------

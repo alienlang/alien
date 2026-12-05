@@ -510,12 +510,16 @@
                             (adapter-params (map str ten/Tensor))
                             (owns-handles bool))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((alpha (lora/loraconfig-alpha lora-cfg)))
+    (let ((rank (lora/loraconfig-rank lora-cfg))
+          (alpha (lora/loraconfig-alpha lora-cfg)))
       (cond
         ((not (valid-adapter-id-p adapter-id))
          (err "adapter id must be 1..128 chars in [A-Za-z0-9._-] and not . or .."))
-        ((fx< (lora/loraconfig-rank lora-cfg) 1) (err "lora rank must be >= 1"))
-        ((or (not (num/f64-finite-p alpha)) (f64< alpha 0.0)) (err "lora alpha must be finite and >= 0"))
+        ((fx< rank 1) (err "lora rank must be >= 1"))
+        ((or (not (num/f64-finite-p alpha)) (f64< alpha 0.0)
+             (not (num/f64-finite-p (f64/ alpha (f64 rank))))
+             (f64> (f64/ alpha (f64 rank)) 3.4028234663852886e38))
+         (err "lora alpha must be finite and >= 0 (with alpha/rank finite in f32)"))
         ((fx= (len adapter-params) 0) (err "adapter has no tensors"))
         (t
          (let ((vr (validate-lora-params (inferengine-cfg eng) lora-cfg adapter-params

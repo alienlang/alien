@@ -585,9 +585,63 @@
   ;; LoRA adapter binding
   ;; ---------------------------------------------------------------------------
 
-  ;; Binds LoRA adapter A/B tensors to runtime handles with epoch pinning. Like infer-publish-lora!, it rejects a
-  ;; rank below 1 and a non-finite or negative alpha before uploading anything: every serving projection scales its
-  ;; delta by alpha / rank, which would otherwise be +/-Inf or NaN (rank 0) or flip the update's sign.
+  ;; Returns t iff every element in xs is finite and fits in IEEE f32 without overflowing to +-Inf.
+  (def- all-f32-finite-p ((xs (list f64))) -> bool
+    (cond
+      ((null xs) t)
+      ((let ((v (car xs)))
+         (or (not (num/f64-finite-p v)) (f64> (num/f64-abs v) 3.4028234663852886e38)))
+       nil)
+      (t (all-f32-finite-p (cdr xs)))))
+
+  ;; Returns t iff alpha / rank is finite, non-negative, and fits in IEEE f32 (prevents 0 * +Inf = NaN).
+  (def- lora-scale-ok-p ((alpha f64) (rank i64)) -> bool
+    (and (num/f64-finite-p alpha)
+         (not (f64< alpha 0.0))
+         (let ((sc (f64/ alpha (f64 rank))))
+           (and (num/f64-finite-p sc) (not (f64> sc 3.4028234663852886e38))))))
+
+  ;; Validates LoRA adapter keys, 2D shapes, pairing and rank compatibility before uploading any handles.
+  (def- validate-bind-lora-params ((ks (list str)) (params (map str ten/Tensor)) (rank i64)) -> (pair sym any)
+    (if (null ks) (ok t)
+      (let* ((k (car ks))
+             (is-a (s/ends-with k ".lora_A"))
+             (is-b (s/ends-with k ".lora_B"))
+             (base (if (or is-a is-b) (sub k 0 (fx- (len k) 7)) ""))
+             (other (cat base (if is-a ".lora_B" ".lora_A")))
+             (t0 (get params k))
+             (sh (ten/tensor-shape t0)))
+        (cond
+          ((not (or is-a is-b))
+           (err (cat "infer-bind-lora!: key is not a .lora_A/.lora_B tensor: " k)))
+          ((not (has params other))
+           (err (cat "infer-bind-lora!: missing paired tensor for " base)))
+          ((or (not (fx= (len sh) 2)) (fx<= (car sh) 0) (fx<= (cadr sh) 0))
+           (err (cat "infer-bind-lora!: expected positive 2D tensor for " k)))
+          (is-a
+           (let* ((tb (get params other))
+                  (shb (ten/tensor-shape tb))
+                  (b2d (and (fx= (len shb) 2) (fx> (car shb) 0) (fx> (cadr shb) 0)))
+                  (canon (and b2d (fx= (cadr sh) rank) (fx= (car shb) rank)))
+                  (peft (and b2d (fx= (car sh) rank) (fx= (cadr shb) rank))))
+             (if (or canon peft)
+               (validate-bind-lora-params (cdr ks) params rank)
+               (err (cat "infer-bind-lora!: tensor shapes do not match lora rank " (str rank) " for " base)))))
+          (t (validate-bind-lora-params (cdr ks) params rank))))))
+
+  ;; Uploads a host tensor as f32 after checking every element is finite in f32, or returns an existing rt handle.
+  (def- ensure-finite-f32-handle! ((sess rt/RtSession) (k str) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (if (ten/tensor-is-rt-p t)
+      (ok (ten/tensor-rt-handle t))
+      (let* ((realized (if (ten/tensor-is-pure-p t) t (ten/ml-eval-pure t)))
+             (vals (ten/tensor-to-list realized)))
+        (if (not (all-f32-finite-p vals))
+          (err (cat "infer-bind-lora!: non-finite or f32-overflowing weight in " k))
+          (rt/rt-upload-f32 sess (f32-vec-from-list vals))))))
+
+  ;; Binds LoRA adapter A/B tensors to runtime handles with epoch pinning. Rejects rank < 1, non-finite/negative
+  ;; or f32-overflowing alpha / rank, malformed/unpaired/rank-mismatched 2D shapes, and non-finite host weights
+  ;; before uploading; frees any newly uploaded handles if a later upload or epoch-keep fails.
   (def infer-bind-lora! ((sess rt/RtSession) (lora-cfg lora/LoraConfig)
                          (adapter-params (map str ten/Tensor))
                          (owns-handles bool)) -> (pair sym any) (!io !fs !net !try)
@@ -595,24 +649,31 @@
           (alpha (lora/loraconfig-alpha lora-cfg)))
       (cond
         ((fx< rank 1) (err (cat "infer-bind-lora!: lora rank must be >= 1, got " (str rank))))
-        ((or (not (num/f64-finite-p alpha)) (f64< alpha 0.0))
-         (err "infer-bind-lora!: lora alpha must be finite and >= 0"))
-        (t (bind-lora-loop sess (map-keys adapter-params) adapter-params (map) owns-handles lora-cfg)))))
+        ((not (lora-scale-ok-p alpha rank))
+         (err "infer-bind-lora!: lora alpha must be finite and >= 0 (with alpha/rank finite in f32)"))
+        (t
+         (let ((vr (validate-bind-lora-params (map-keys adapter-params) adapter-params rank)))
+           (if (not (ok-p vr)) vr
+             (bind-lora-loop sess (map-keys adapter-params) adapter-params (map) (map) owns-handles lora-cfg)))))))
 
-  ;; Iterates LoRA adapter keys to upload/keep handles.
+  ;; Iterates LoRA adapter keys to upload/keep handles, freeing any uploaded handles on partial failure.
   (def- bind-lora-loop ((sess rt/RtSession) (ks (list str))
-                        (params (map str ten/Tensor)) (acc (map str i64))
+                        (params (map str ten/Tensor)) (acc (map str i64)) (uploaded (map i64 bool))
                         (owns-handles bool) (lora-cfg lora/LoraConfig)) -> (pair sym any) (!io !fs !net !try)
     (if (null ks)
-      (ok (make-loraadapterweights lora-cfg acc owns-handles
-                                   (uploaded-handles (map-keys params) params acc (map))))
+      (ok (make-loraadapterweights lora-cfg acc owns-handles uploaded))
       (let* ((k (car ks))
-             (t (get params k))
-             (rh (ensure-f32-handle! sess t)))
-        (if (not (ok-p rh)) rh
-          (let ((rk (rt/rt-epoch-keep! sess (cdr rh))))
-            (if (not (ok-p rk)) rk
-              (bind-lora-loop sess (cdr ks) params (put acc k (cdr rh)) owns-handles lora-cfg)))))))
+             (t0 (get params k))
+             (is-rt (ten/tensor-is-rt-p t0))
+             (rh (ensure-finite-f32-handle! sess k t0)))
+        (if (not (ok-p rh))
+          (let ((_fr (free-handle-set! sess (map-keys uploaded)))) rh)
+          (let* ((h (cdr rh))
+                 (up2 (if is-rt uploaded (put uploaded h t)))
+                 (rk (rt/rt-epoch-keep! sess h)))
+            (if (not (ok-p rk))
+              (let ((_fr (free-handle-set! sess (map-keys up2)))) rk)
+              (bind-lora-loop sess (cdr ks) params (put acc k h) up2 owns-handles lora-cfg)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Deduplicated handle freeing

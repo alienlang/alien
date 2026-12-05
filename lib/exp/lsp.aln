@@ -222,11 +222,11 @@
 
   ;; At most k bytes of s (never splitting a UTF-8 sequence), marking a cut with "...".
   (def- clip ((s str) (k i64)) -> str
-    (if (fx<= (len s) k) s (cat (sub s 0 (utf8-floor s k)) "...")))
+    (if (fx<= (len s) k) s (cat (sub s 0 (utf8-floor s 0 k)) "...")))
 
-  ;; Largest offset <= i that does not fall inside a UTF-8 sequence.
-  (def- utf8-floor ((s str) (i i64)) -> i64
-    (if (and (fx> i 0) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)) (utf8-floor s (fx- i 1)) i))
+  ;; Largest offset in [lo, i] that does not fall inside a UTF-8 sequence.
+  (def- utf8-floor ((s str) (lo i64) (i i64)) -> i64
+    (if (and (fx> i lo) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)) (utf8-floor s lo (fx- i 1)) i))
 
   ;; Collapses whitespace runs of s[b..e) to single spaces, trimming both ends.
   (def- collapse-ws ((s str) (b i64) (e i64)) -> str
@@ -620,12 +620,28 @@
         ((fx> n 9) -2)
         (t (let ((x (uint-val v 0 n 0))) (if (fx> x (max-body-bytes)) -2 x))))))
 
+  ;; True when one lowercased Content-Type parameter is not a non-UTF-8 charset.
+  (def- ct-param-ok-p ((seg str)) -> bool
+    (let ((eqi (string-find seg "=" 0)))
+      (if (or (fx< eqi 0) (not (equal (trim (sub seg 0 eqi)) "charset")))
+        t
+        (let* ((raw (trim (sub seg (fx+ eqi 1) (len seg))))
+               (rn (len raw))
+               (val (if (and (fx>= rn 2) (fx= (byte raw 0) 34) (fx= (byte raw (fx- rn 1)) 34))
+                      (sub raw 1 (fx- rn 1))
+                      raw)))
+          (or (equal val "utf-8") (equal val "utf8"))))))
+
+  ;; True when every Content-Type parameter passes ct-param-ok-p.
+  (def- ct-params-ok-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) t)
+      ((ct-param-ok-p (car segs)) (ct-params-ok-p (cdr segs)))
+      (t nil)))
+
   ;; True unless a Content-Type names a charset other than UTF-8.
   (def- charset-ok-p ((v str)) -> bool
-    (or (not (has-sub v "charset"))
-        (has-sub v "charset=utf-8")
-        (has-sub v "charset=utf8")
-        (has-sub v "charset=\"utf-8\"")))
+    (ct-params-ok-p (split-on v ";" 0 nil)))
 
   ;; Applies one header line (terminator removed; a trailing CR is tolerated) to the block state. Header names must
   ;; be RFC 9110 tokens directly followed by ':'; control bytes, duplicate or conflicting Content-Length headers and
@@ -633,24 +649,33 @@
   (def hdr-feed ((st HdrSt) (line0 str)) -> HdrStep
     (let* ((line (strip-cr line0))
            (n (len line))
-           (used (fx+ (hdrst-used st) (fx+ (len line0) 1)))
-           (clen (hdrst-clen st))
-           (clend (hdrst-clend st)))
+           (used0 (hdrst-used st))
+           (used (fx+ used0 (fx+ (len line0) 1)))
+           (clen (hdrst-clen st)))
       (cond
-        ((fx> used (max-header-bytes)) (HsBad "LSP header block exceeds 8192 bytes" (max-i 1 clend)))
-        ((fx= n 0) (if (hdrst-seen st) (hdr-end st) (HsMore (make-hdrst clen nil used "" clend))))
-        ((ctl-in-p line 0 n) (HsMore (hdr-next st clen used "control character in LSP header line" clend)))
+        ((fx> used (max-header-bytes))
+         (let* ((c (string-find line ":" 0))
+                (valid-nm (and (fx> c 0) (tchars-p line 0 c)))
+                (k (if (or valid-nm (ctl-in-p line 0 n)) -1 (find-clen line 0)))
+                (res (if (fx>= k 0) (fx+ used0 k) used)))
+           (HsBad "LSP header block exceeds 8192 bytes" (max-i 1 res))))
+        ((fx= n 0) (if (hdrst-seen st) (hdr-end st) (HsMore (make-hdrst clen nil used "" used))))
+        ((ctl-in-p line 0 n) (HsMore (hdr-next st clen used "control character in LSP header line" used)))
         (t
          (let ((c (string-find line ":" 0)))
            (if (or (fx<= c 0) (not (tchars-p line 0 c)))
-             (HsMore (hdr-next st clen used (cat "malformed LSP header line: " (clip line 60)) clend))
+             (let ((k (find-clen line 0))
+                   (msg (cat "malformed LSP header line: " (clip line 60))))
+               (if (and (fx< clen 0) (fx>= k 0))
+                 (HsBad msg (max-i 1 (fx+ used0 k)))
+                 (HsMore (hdr-next st clen used msg used))))
              (let ((name (string-downcase (sub line 0 c)))
                    (val (trim (sub line (fx+ c 1) n))))
                (cond
                  ((equal name "content-length") (HsMore (hdr-clen st val used)))
                  ((and (equal name "content-type") (not (charset-ok-p (string-downcase val))))
-                  (HsMore (hdr-next st clen used (cat "unsupported Content-Type charset: " (clip val 60)) clend)))
-                 (t (HsMore (hdr-next st clen used "" clend)))))))))))
+                  (HsMore (hdr-next st clen used (cat "unsupported Content-Type charset: " (clip val 60)) used)))
+                 (t (HsMore (hdr-next st clen used "" used)))))))))))
 
   ;; Index of the first "content-length:" (any case) starting at or after i, or -1.
   (def- find-clen ((buf str) (i i64)) -> i64
@@ -811,7 +836,7 @@
   (def- walk-units ((s str) (i i64) (e i64) (enc i64) (want i64)) -> i64
     (cond
       ((or (fx<= want 0) (fx>= i e)) i)
-      ((fx= enc 8) (utf8-floor s (min-i (fx+ i want) e)))
+      ((fx= enc 8) (utf8-floor s i (min-i (fx+ i want) e)))
       ((fx< (byte s i) 128) (walk-units s (fx+ i 1) e enc (fx- want 1)))
       (t
        (let* ((k0 (scan/utf8-len s i (len s)))
@@ -1808,8 +1833,83 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                best))
             (_ best))))))
 
+  ;; True when nm names a known ADT constructor in names.
+  (def- ctor-name-p ((names (map str Def)) (nm str)) -> bool
+    (match (r/map-get-opt names nm)
+      ((r/Some d) (equal (def-kind d) "ctor"))
+      (_ nil)))
+
+  ;; True when pattern atom x introduces a local variable (not wildcard, bool/nil, keyword, number or constructor).
+  (def- pat-var-p ((names (map str Def)) (x Sx)) -> bool
+    (match x
+      ((SAtom _ _ t0)
+       (and (fx> (len t0) 0)
+            (not (equal t0 "_")) (not (equal t0 "t")) (not (equal t0 "nil"))
+            (let ((b (byte t0 0)))
+              (and (not (digit-p b)) (not (fx= b 58)) (not (fx= b 46))
+                   (not (and (or (fx= b 45) (fx= b 43)) (fx> (len t0) 1) (digit-p (byte t0 1))))))
+            (not (ctor-name-p names t0))))
+      ((SBar _ _ nm)
+       (and (fx> (len nm) 0) (not (equal nm "_")) (not (ctor-name-p names nm))))
+      (_ nil)))
+
+  ;; Match clause spanning off, if any.
+  (def- match-clause-at ((cls (list Sx)) (off i64)) -> (r/Option Sx)
+    (cond
+      ((null cls) (r/None))
+      ((and (sx-list-p (car cls)) (not (null (sx-kids (car cls)))) (inside-p (car cls) off)) (r/Some (car cls)))
+      (t (match-clause-at (cdr cls) off))))
+
+  ;; Pattern binder named name in match pattern pat (scope is the enclosing clause).
+  (def- pat-bind ((pat Sx) (names (map str Def)) (name str) (scope Sx) (best LB)) -> LB
+    (match pat
+      ((SAtom s e t0)
+       (if (and (equal t0 name) (pat-var-p names pat))
+         (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+         best))
+      ((SBar s e nm)
+       (if (and (equal nm name) (pat-var-p names pat))
+         (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+         best))
+      ((SVec _ _ ks) (pat-bind-list ks names name scope best))
+      ((SList _ _ ks)
+       (if (null ks)
+         best
+         (let ((hd (sx-sym (car ks))))
+           (cond
+             ((equal hd "quote") best)
+             ((and (equal hd "as") (not (null (cdr ks))))
+              (pat-bind-list (cdr (cdr ks)) names name scope (pat-bind (car (cdr ks)) names name scope best)))
+             (t (pat-bind-list (cdr ks) names name scope best))))))
+      (_ best)))
+
+  ;; Pattern binder named name across sub-patterns.
+  (def- pat-bind-list ((ps (list Sx)) (names (map str Def)) (name str) (scope Sx) (best LB)) -> LB
+    (if (null ps) best (pat-bind-list (cdr ps) names name scope (pat-bind (car ps) names name scope best))))
+
+  ;; Names bound by a match pattern.
+  (def- pat-names ((pat Sx) (names (map str Def)) (acc (list str))) -> (list str)
+    (match pat
+      ((SAtom _ _ t0) (if (pat-var-p names pat) (cons t0 acc) acc))
+      ((SBar _ _ nm) (if (pat-var-p names pat) (cons nm acc) acc))
+      ((SVec _ _ ks) (pat-names-list ks names acc))
+      ((SList _ _ ks)
+       (if (null ks)
+         acc
+         (let ((hd (sx-sym (car ks))))
+           (cond
+             ((equal hd "quote") acc)
+             ((and (equal hd "as") (not (null (cdr ks))))
+              (pat-names-list (cdr (cdr ks)) names (pat-names (car (cdr ks)) names acc)))
+             (t (pat-names-list (cdr ks) names acc))))))
+      (_ acc)))
+
+  ;; Names bound across sub-patterns.
+  (def- pat-names-list ((ps (list Sx)) (names (map str Def)) (acc (list str))) -> (list str)
+    (if (null ps) acc (pat-names-list (cdr ps) names (pat-names (car ps) names acc))))
+
   ;; Binder of name introduced by list node x (kids ks) and visible at off, else best.
-  (def- binder-here ((x Sx) (ks (list Sx)) (name str) (off i64) (best LB)) -> LB
+  (def- binder-here ((x Sx) (ks (list Sx)) (names (map str Def)) (name str) (off i64) (best LB)) -> LB
     (let ((head (if (null ks) "" (sx-sym (car ks))))
           (n (length ks)))
       (cond
@@ -1817,34 +1917,39 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                              (equal head "defmacro"))
               (fx>= off (sx-start (car (cdr (cdr ks))))))
          (params-bind (sx-kids (car (cdr (cdr ks)))) name x "parameter" best))
-        ((and (fx>= n 2) (equal head "lambda")) (params-bind (sx-kids (car (cdr ks))) name x "parameter" best))
+        ((and (fx>= n 2) (equal head "lambda") (fx>= off (sx-start (car (cdr ks)))))
+         (params-bind (sx-kids (car (cdr ks))) name x "parameter" best))
         ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
          (let ((bs (car (cdr ks))))
            (let-bind (sx-kids bs) (sx-end bs) name x off (equal head "let*") best)))
         ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let"))
               (or (fx>= off (sx-end (car (cdr (cdr ks))))) (inside-p (car (cdr ks)) off)))
          (params-bind (sx-kids (car (cdr ks))) name x "multiple-value binding" best))
+        ((and (fx>= n 3) (equal head "match"))
+         (match (match-clause-at (cdr (cdr ks)) off)
+           ((r/Some cl) (pat-bind (car (sx-kids cl)) names name cl best))
+           (_ best)))
         (t best))))
 
   ;; Innermost binder of name visible at off inside x (nesting walk capped at 256 levels).
-  (def- local-binder ((x Sx) (name str) (off i64) (depth i64) (best LB)) -> LB
+  (def- local-binder ((x Sx) (names (map str Def)) (name str) (off i64) (depth i64) (best LB)) -> LB
     (if (or (fx> depth 256) (not (inside-p x off)))
       best
       (match x
-        ((SList _ _ ks) (local-kids ks name off depth (binder-here x ks name off best)))
-        ((SVec _ _ ks) (local-kids ks name off depth best))
-        ((SQuote _ _ _ y) (local-binder y name off (fx+ depth 1) best))
+        ((SList _ _ ks) (local-kids ks names name off depth (binder-here x ks names name off best)))
+        ((SVec _ _ ks) (local-kids ks names name off depth best))
+        ((SQuote _ _ _ y) (local-binder y names name off (fx+ depth 1) best))
         (_ best))))
 
   ;; Descends into the child spanning off.
-  (def- local-kids ((ks (list Sx)) (name str) (off i64) (depth i64) (best LB)) -> LB
+  (def- local-kids ((ks (list Sx)) (names (map str Def)) (name str) (off i64) (depth i64) (best LB)) -> LB
     (cond
       ((null ks) best)
-      ((inside-p (car ks) off) (local-binder (car ks) name off (fx+ depth 1) best))
-      (t (local-kids (cdr ks) name off depth best))))
+      ((inside-p (car ks) off) (local-binder (car ks) names name off (fx+ depth 1) best))
+      (t (local-kids (cdr ks) names name off depth best))))
 
   ;; Names bound by list node x that are visible at off.
-  (def- binders-here ((x Sx) (ks (list Sx)) (off i64) (acc (list str))) -> (list str)
+  (def- binders-here ((x Sx) (ks (list Sx)) (names (map str Def)) (off i64) (acc (list str))) -> (list str)
     (let ((head (if (null ks) "" (sx-sym (car ks))))
           (n (length ks)))
       (cond
@@ -1852,12 +1957,17 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                              (equal head "defmacro"))
               (fx>= off (sx-start (car (cdr (cdr ks))))))
          (binder-names (sx-kids (car (cdr (cdr ks)))) acc))
-        ((and (fx>= n 2) (equal head "lambda")) (binder-names (sx-kids (car (cdr ks))) acc))
+        ((and (fx>= n 2) (equal head "lambda") (fx>= off (sx-start (car (cdr ks)))))
+         (binder-names (sx-kids (car (cdr ks))) acc))
         ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
          (let ((bs (car (cdr ks))))
            (let-names (sx-kids bs) (sx-end bs) off (equal head "let*") acc)))
         ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let")) (fx>= off (sx-end (car (cdr (cdr ks))))))
          (binder-names (sx-kids (car (cdr ks))) acc))
+        ((and (fx>= n 3) (equal head "match"))
+         (match (match-clause-at (cdr (cdr ks)) off)
+           ((r/Some cl) (pat-names (car (sx-kids cl)) names acc))
+           (_ acc)))
         (t acc))))
 
   ;; Names of a parameter list.
@@ -1878,21 +1988,21 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
             acc)))))
 
   ;; Every local name visible at off inside x.
-  (def- locals-at ((x Sx) (off i64) (depth i64) (acc (list str))) -> (list str)
+  (def- locals-at ((x Sx) (names (map str Def)) (off i64) (depth i64) (acc (list str))) -> (list str)
     (if (or (fx> depth 256) (not (inside-p x off)))
       acc
       (match x
-        ((SList _ _ ks) (locals-kids ks off depth (binders-here x ks off acc)))
-        ((SVec _ _ ks) (locals-kids ks off depth acc))
-        ((SQuote _ _ _ y) (locals-at y off (fx+ depth 1) acc))
+        ((SList _ _ ks) (locals-kids ks names off depth (binders-here x ks names off acc)))
+        ((SVec _ _ ks) (locals-kids ks names off depth acc))
+        ((SQuote _ _ _ y) (locals-at y names off (fx+ depth 1) acc))
         (_ acc))))
 
   ;; Descends into the child spanning off, collecting locals.
-  (def- locals-kids ((ks (list Sx)) (off i64) (depth i64) (acc (list str))) -> (list str)
+  (def- locals-kids ((ks (list Sx)) (names (map str Def)) (off i64) (depth i64) (acc (list str))) -> (list str)
     (cond
       ((null ks) acc)
-      ((inside-p (car ks) off) (locals-at (car ks) off (fx+ depth 1) acc))
-      (t (locals-kids (cdr ks) off depth acc))))
+      ((inside-p (car ks) off) (locals-at (car ks) names off (fx+ depth 1) acc))
+      (t (locals-kids (cdr ks) names off depth acc))))
 
   ;; Import of a document whose alias is a.
   (def- imp-by-alias ((imps (list Imp)) (a str)) -> (r/Option Imp)
@@ -1942,7 +2052,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
       (if (and (fx> slash 0) (fx< slash (fx- (len name) 1)))
         (resolve-qualified srv d name slash)
         (let ((lb (match (form-at (index-forms idx) off)
-                    ((r/Some f) (local-binder f name off 0 (lb-none)))
+                    ((r/Some f) (local-binder f (index-names idx) name off 0 (lb-none)))
                     (_ (lb-none)))))
           (if (lb-found lb)
             (RLocal lb name)
@@ -2139,12 +2249,14 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
               (load-cmds srv d (cdr imps) (put seen m t) acc)
               (load-cmds srv d (cdr imps) (put seen m t) (cons (CLoad m rel (dir-of (doc-path d))) acc))))))))
 
-  ;; Stores a (re)indexed document, publishes its reader diagnostics and queues module loads and a compiler check.
+  ;; Stores a (re)indexed document, publishes its reader diagnostics and queues module loads and a compiler check
+  ;; (skipping the compiler check while reader syntax errors are present to avoid duplicate diagnostics).
   (def- doc-updated ((srv Server) (d Doc) (check bool)) -> Step
     (let* ((srv2 (server-with-docs srv (put (server-docs srv) (doc-uri d) d)))
-           (loads (load-cmds srv2 d (index-imps (doc-idx d)) (map) nil)))
+           (loads (load-cmds srv2 d (index-imps (doc-idx d)) (map) nil))
+           (run-chk (and check (fx= (len (index-err (doc-idx d))) 0))))
       (make-step srv2 "" (list (publish srv2 d))
-                 (if check (append loads (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))) loads))))
+                 (if run-chk (append loads (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))) loads))))
 
   ;; Step without output.
   (def- st-none ((srv Server)) -> Step
@@ -2258,7 +2370,8 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   (def- pos-of ((text str) (ls (vec i64)) (p Json) (enc i64)) -> i64
     (pos-to-offset text ls (jget-int p "line" 0) (jget-int p "character" 0) enc))
 
-  ;; Applies contentChanges in order: a change with a range edits that span, one without replaces the text.
+  ;; Applies contentChanges in order: a change with a range object edits that span, one without (or range: null)
+  ;; replaces the full document text.
   (def- apply-changes ((enc i64) (text str) (xs (list Json))) -> str
     (if (null xs)
       text
@@ -2266,12 +2379,15 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
         (match (jget c "text")
           ((r/Some (JStr nt))
            (match (jget c "range")
-             ((r/Some rg)
-              (let* ((ls (line-starts text))
+             ((r/Some (JObj kvs))
+              (let* ((rg (JObj kvs))
+                     (ls (line-starts text))
                      (a (pos-of text ls (jmember rg "start") enc))
                      (b (pos-of text ls (jmember rg "end") enc)))
                 (apply-changes enc (cat (sub text 0 (min-i a b)) nt (sub text (max-i a b) (len text))) (cdr xs))))
-             (_ (apply-changes enc nt (cdr xs)))))
+             ((r/None) (apply-changes enc nt (cdr xs)))
+             ((r/Some (JNull)) (apply-changes enc nt (cdr xs)))
+             (_ (apply-changes enc text (cdr xs)))))
           (_ (apply-changes enc text (cdr xs)))))))
 
   ;; textDocument/didChange (full or incremental changes).
@@ -2288,15 +2404,20 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   ;; textDocument/didClose: forgets the document and clears its diagnostics.
   (def- on-did-close ((srv Server) (p Json)) -> Step
     (let ((uri (jget-str (jmember p "textDocument") "uri" "")))
-      (make-step (server-with-docs srv (del (server-docs srv) uri)) ""
-                 (list (notification "textDocument/publishDiagnostics"
-                         (jo (list (kv "uri" (JStr uri)) (kv "diagnostics" (JArr nil))))))
-                 nil)))
+      (if (fx= (len uri) 0)
+        (st-none srv)
+        (make-step (server-with-docs srv (del (server-docs srv) uri)) ""
+                   (list (notification "textDocument/publishDiagnostics"
+                           (jo (list (kv "uri" (JStr uri)) (kv "diagnostics" (JArr nil))))))
+                   nil))))
 
-  ;; textDocument/didSave: re-runs the compiler check.
+  ;; textDocument/didSave: re-runs the compiler check when the document has no syntax errors.
   (def- on-did-save ((srv Server) (p Json)) -> Step
     (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
-      ((r/Some d) (make-step srv "" nil (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))))
+      ((r/Some d)
+       (if (fx= (len (index-err (doc-idx d))) 0)
+         (make-step srv "" nil (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d))))
+         (st-none srv)))
       (_ (st-none srv))))
 
   ;; ---------------------------------------------------------------------------
@@ -2541,7 +2662,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                 (ps (prefix-start text off))
                 (pfx (string-downcase (sub text ps off)))
                 (idx (doc-idx d))
-                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f off 0 nil)) (_ nil)))
+                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (index-names idx) off 0 nil)) (_ nil)))
                 (acc0 (cons (map) nil))
                 (acc1 (cands-locals locals pfx acc0))
                 (acc2 (cands-defs (names-defs (index-names idx) (map-keys (index-names idx)) nil) "" "1" pfx acc1))
@@ -2690,16 +2811,23 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   (def- (rev-onto a) ((xs (list a)) (acc (list a))) -> (list a)
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
-  ;; Processes batch items in order: responses are gathered into one array, notifications and commands kept.
+  ;; Processes batch items in order: responses are gathered into one array, notifications and commands kept,
+  ;; stopping immediately once an exit notification is processed.
   (def- handle-batch ((srv Server) (xs (list Json)) (resps (list str)) (notes (list str)) (cmds (list Cmd))) -> Out
     (if (null xs)
       (make-out srv (if (null resps) (reverse notes) (cons (cat "[" (string-join (reverse resps) ",") "]") (reverse notes)))
                 (reverse cmds))
-      (let ((st (match (car xs)
-                  ((JObj _) (handle-obj srv (car xs) t))
-                  (_ (st-err srv (JNull) -32600 "Invalid Request: batch item must be an object")))))
-        (handle-batch (step-srv st) (cdr xs) (if (fx= (len (step-resp st)) 0) resps (cons (step-resp st) resps))
-                      (rev-onto (step-notes st) notes) (rev-onto (step-cmds st) cmds)))))
+      (let* ((st (match (car xs)
+                   ((JObj _) (handle-obj srv (car xs) t))
+                   (_ (st-err srv (JNull) -32600 "Invalid Request: batch item must be an object"))))
+             (resps2 (if (fx= (len (step-resp st)) 0) resps (cons (step-resp st) resps)))
+             (notes2 (rev-onto (step-notes st) notes))
+             (cmds2 (rev-onto (step-cmds st) cmds)))
+        (if (has-exit-p (step-cmds st))
+          (make-out (step-srv st)
+                    (if (null resps2) (reverse notes2) (cons (cat "[" (string-join (reverse resps2) ",") "]") (reverse notes2)))
+                    (reverse cmds2))
+          (handle-batch (step-srv st) (cdr xs) resps2 notes2 cmds2)))))
 
   ;; Handles one framed message body: decodes it, validates JSON-RPC 2.0 and runs the LSP handler.
   (def server-handle ((srv Server) (body str)) -> Out

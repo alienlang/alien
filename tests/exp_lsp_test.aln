@@ -502,12 +502,75 @@
       ((null chunks) (reverse acc))
       (t (frames-feed (lsp/framer-feed (step-fr st) (car chunks)) (cdr chunks) acc)))))
 
+;; Regressions from Round 33 adversarial audit: header smuggling, strict Content-Type charset parsing,
+;; didChange range:null replacement, didClose missing URI, batch stopping on exit, UTF-8 line-start floor,
+;; lambda keyword shadowing, Wave-T9B match pattern bindings, and no redundant CCheck on syntax errors.
+(def- test-audit-r33 () -> bool
+  (let* ((u "file:///w/r33.aln")
+         (o-null (lsp/session-run (lsp/server-new)
+                   (cat (init "{}") (open-doc u "(def a () 1)\n")
+                        (note "textDocument/didChange"
+                          "{\"textDocument\":{\"uri\":\"file:///w/r33.aln\",\"version\":2},\"contentChanges\":[{\"range\":null,\"text\":\"(def b () 2)\\n\"}]}"))))
+         (o-bad-rg (lsp/session-run (lsp/out-srv o-null)
+                     (note "textDocument/didChange"
+                       "{\"textDocument\":{\"uri\":\"file:///w/r33.aln\",\"version\":3},\"contentChanges\":[{\"range\":5,\"text\":\"(def c () 3)\"}]}")))
+         (o-batch (lsp/session-run (lsp/server-new)
+                    (cat (init "{}")
+                         (lsp/frame-encode
+                           (cat "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null},"
+                                "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}},"
+                                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{}}]")))))
+         (o-close (lsp/session-run (lsp/server-new) (cat (init "{}") (note "textDocument/didClose" "{}"))))
+         (bad-utf8 (cat "abc\n" (bytes-byte 128) (bytes-byte 128) "x"))
+         (bad-ls (lsp/line-starts bad-utf8))
+         (lam-srv (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc "file:///w/lam.aln" "(lambda (lambda) lambda)\n")))))
+         (m-src "(data (Res a e) (Ok (val a)) (Err (msg e)) Empty)\n(def run ((r (Res i64 str))) -> i64\n  (match r\n    ((Ok n) :when (> n 0) (+ n 1))\n    (Empty 0)\n    ((Err e) (len e))))\n")
+         (mu "file:///w/m.aln")
+         (m-srv (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc mu m-src)))))
+         (syn-o (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc "file:///w/s.aln" "(def f () 1))\n")))))
+    (and
+      (check-eq "smuggle in valid header value blocked" (format-sexp (list "BAD missing Content-Length header"))
+                (format-sexp (frames "X-Note: Content-Length: 2\r\n\r\n{}")))
+      (check-eq "smuggle past NUL blocked" (format-sexp (list "BAD control character in LSP header line"))
+                (format-sexp (frames (cat "X-Bad: " (bytes-byte 0) " Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "smuggle after bad Content-Length blocked" (format-sexp (list "BAD invalid Content-Length: bad"))
+                (format-sexp (frames "Content-Length: bad\r\nX-Foo: Content-Length: 2\r\n\r\n{}")))
+      (check-eq "no double error on rejected block" (format-sexp (list "BAD missing Content-Length header"))
+                (format-sexp (frames "X-Note: Content-Length: bad\r\n\r\n")))
+      (check-eq "oversized valid header smuggling blocked" (format-sexp (list "BAD LSP header block exceeds 8192 bytes"))
+                (format-sexp (frames (cat "X-Pad: " (string-join (make-list-of 1000 "aaaaaaaaaa") "") " Content-Length: 2\r\n\r\n{}"))))
+      (check-eq "charset quoted utf8 accepted" (format-sexp (list "{}"))
+                (format-sexp (frames "Content-Type: application/vscode-jsonrpc; charset=\"utf8\"\r\nContent-Length: 2\r\n\r\n{}")))
+      (check-eq "charset spaced utf-8 accepted" (format-sexp (list "{}"))
+                (format-sexp (frames "Content-Type: application/vscode-jsonrpc; charset = utf-8\r\nContent-Length: 2\r\n\r\n{}")))
+      (check-eq "non-charset param accepted" (format-sexp (list "{}"))
+                (format-sexp (frames "Content-Type: application/vscode-jsonrpc; x-charset=latin1\r\nContent-Length: 2\r\n\r\n{}")))
+      (check-has "charset utf-80 rejected" (car (frames "Content-Type: text/plain; charset=utf-80\r\nContent-Length: 2\r\n\r\n{}"))
+                 "unsupported Content-Type charset")
+      (check-has "charset utf-8 plus latin1 rejected" (car (frames "Content-Type: text/plain; charset=utf-8; charset=latin1\r\nContent-Length: 2\r\n\r\n{}"))
+                 "unsupported Content-Type charset")
+      (check-eq "didChange range:null replaces full doc" "(def b () 2)\n"
+                (let ((t0 (lsp/server-doc-text (lsp/out-srv o-null) u))) (if (null t0) "" t0)))
+      (check-eq "didChange scalar range ignored" "(def b () 2)\n"
+                (let ((t0 (lsp/server-doc-text (lsp/out-srv o-bad-rg) u))) (if (null t0) "" t0)))
+      (check "batch stops after exit" (not (has-text (string-join (lsp/out-msgs o-batch) "\n") "\"id\":3")))
+      (check-int "didClose empty uri emits no diagnostics" 1 (length (lsp/out-msgs o-close)))
+      (check-int "utf-8 pos-to-offset never crosses line start" 4 (lsp/pos-to-offset bad-utf8 bad-ls 1 1 8))
+      (check-has "lambda keyword not shadowed by parameter" (ask lam-srv (req 2 "textDocument/hover" (tdp "file:///w/lam.aln" 0 2))) "Special form.")
+      (check-has "match pattern binder hover" (ask m-srv (req 2 "textDocument/hover" (tdp mu 3 21))) "Local match pattern")
+      (check-has "match pattern binder def" (ask m-srv (req 3 "textDocument/definition" (tdp mu 3 29))) "\"line\":3,\"character\":9")
+      (check-has "match pattern binder completion" (ask m-srv (req 4 "textDocument/completion" (tdp mu 3 29))) "\"label\":\"n\"")
+      (check-has "match ctor head still resolves to ctor" (ask m-srv (req 5 "textDocument/hover" (tdp mu 3 7))) "(Ok (val a))")
+      (check-has "match 0-arg ctor not treated as binder" (ask m-srv (req 6 "textDocument/hover" (tdp mu 4 7))) "Empty")
+      (check "syntax error suppresses redundant CCheck" (null (lsp/out-cmds syn-o))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
-           (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (check-eq "check argv"
-                                                                          "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
-                                                                          (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
+           (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33)
+           (check-eq "check argv"
+                     "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
+                     (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
     "ALL_TESTS_PASSED"
     "FAILED"))
 
