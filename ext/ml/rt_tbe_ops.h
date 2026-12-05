@@ -3151,8 +3151,10 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
     s->arena_owned = false;
     s->is_mmap = true;
     s->mmap_writable = writable;
+    s->mmap_base = ptr;
     s->host_ptr = ptr;
     s->dev_ptr = 0;
+    st->mmap_slot_count++;
     st->active_handles++;
     st->active_bytes += nbytes;
     if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;

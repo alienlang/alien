@@ -967,6 +967,7 @@ typedef struct {
     const AlienArg *args;
     int32_t nargs;
     _Atomic uint32_t *err_flag;
+    _Atomic bool *sigbus_hit;
 } RtCpuLaunchPoolCtx;
 
 static void rt_cpu_launch_pool_task(void *ctx, int tid, int nthreads) {
@@ -991,6 +992,16 @@ static void rt_cpu_launch_pool_task(void *ctx, int tid, int nthreads) {
         uint32_t bx_i = (uint32_t)(r % (uint64_t)gx);
         c->fn(bx_i, by_i, bz_i, gx, gy, gz, c->args, c->nargs, c->err_flag);
     }
+}
+
+static void rt_cpu_launch_pool_task_guarded(void *ctx, int tid, int nthreads) {
+    RtCpuLaunchPoolCtx *c = (RtCpuLaunchPoolCtx *)ctx;
+    if (RT_SIGBUS_TRY()) {
+        atomic_store_explicit(c->sigbus_hit, true, memory_order_relaxed);
+        return;
+    }
+    rt_cpu_launch_pool_task(ctx, tid, nthreads);
+    RT_SIGBUS_END();
 }
 
 static bool rt_kernel_launch(RtState *st, int kid,
@@ -1183,6 +1194,19 @@ static bool rt_kernel_launch(RtState *st, int kid,
         return false;
     }
 
+    bool has_mmap = false;
+    if (arg_slots && st->mmap_slot_count > 0) {
+        for (int i = 0; i < nargs; ++i) {
+            if ((args[i].kind == 1 || args[i].kind == 2) && arg_slots[i] > 0 &&
+                st->slots[arg_slots[i]].is_mmap) {
+                has_mmap = true;
+                break;
+            }
+        }
+    }
+    _Atomic bool sigbus_hit = false;
+    if (has_mmap) rt_sigbus_init();
+
     uint64_t bdim = (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
     uint64_t work = total * (bdim > 0 ? bdim : 1ULL);
     /* A medium checked plan can amortize a four-thread launch, but leave
@@ -1190,7 +1214,28 @@ static bool rt_kernel_launch(RtState *st, int kid,
     bool small_plan_grid = plan_launch && checked && gy == 1u && gz == 1u &&
                            total >= 16 && work >= 8192 && rt_pool_cpu_budget(&st->pool) >= 8;
     if (total < 4 || (work <= 131072ULL && !small_plan_grid)) {
-        if (gy == 1u && gz == 1u && k->cpu_grid_fn) {
+        if (has_mmap) {
+            if (RT_SIGBUS_TRY()) {
+                atomic_store_explicit(&sigbus_hit, true, memory_order_relaxed);
+            } else {
+                if (gy == 1u && gz == 1u && k->cpu_grid_fn) {
+                    k->cpu_grid_fn(0u, gx, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
+                } else if (gy == 1u && gz == 1u) {
+                    for (uint32_t bx_i = 0u; bx_i < gx; ++bx_i) {
+                        k->cpu_fn(bx_i, 0u, 0u, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
+                    }
+                } else {
+                    for (uint64_t idx = 0; idx < total; ++idx) {
+                        uint32_t bz_i = (uint32_t)(idx / gxy);
+                        uint64_t r = idx % gxy;
+                        uint32_t by_i = (uint32_t)(r / (uint64_t)gx);
+                        uint32_t bx_i = (uint32_t)(r % (uint64_t)gx);
+                        k->cpu_fn(bx_i, by_i, bz_i, gx, gy, gz, args, (int32_t)nargs, &err_flag);
+                    }
+                }
+                RT_SIGBUS_END();
+            }
+        } else if (gy == 1u && gz == 1u && k->cpu_grid_fn) {
             k->cpu_grid_fn(0u, gx, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
         } else if (gy == 1u && gz == 1u) {
             for (uint32_t bx_i = 0u; bx_i < gx; ++bx_i) {
@@ -1217,9 +1262,18 @@ static bool rt_kernel_launch(RtState *st, int kid,
         lctx.args = args;
         lctx.nargs = (int32_t)nargs;
         lctx.err_flag = &err_flag;
+        lctx.sigbus_hit = &sigbus_hit;
         int cap = (work >= 262144ULL) ? RT_POOL_MAX_THREADS : (small_plan_grid ? 4 : 2);
         int max_t = total < (uint64_t)cap ? (int)total : cap;
-        rt_pool_run(&st->pool, max_t, rt_cpu_launch_pool_task, &lctx);
+        rt_pool_run(&st->pool, max_t, has_mmap ? rt_cpu_launch_pool_task_guarded : rt_cpu_launch_pool_task, &lctx);
+    }
+
+    if (has_mmap && atomic_load_explicit(&sigbus_hit, memory_order_relaxed)) {
+        if (errcode) strcpy(errcode, "ERR_IO");
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "KERNEL_LAUNCH mmap I/O error (SIGBUS: backing file truncated)");
+        }
+        return false;
     }
 
     if (submitted) *submitted = true;

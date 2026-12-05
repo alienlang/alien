@@ -1866,10 +1866,10 @@ static bool rt_plan_cpu_fused(RtState *st, const RtCpuFused *p, RtSlot *const *i
     return true;
 }
 
-static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
-                            const uint64_t *reg_h, RtSlot *const *in_slots,
-                            uint64_t *out_h, bool *mutated_ext,
-                            char *errcode, char *errbuf, size_t errsz) {
+static bool rt_plan_exec_op_inner(RtState *st, const RtPlanOp *op,
+                                  const uint64_t *reg_h, RtSlot *const *in_slots,
+                                  uint64_t *out_h, bool *mutated_ext,
+                                  char *errcode, char *errbuf, size_t errsz) {
     switch (op->kind) {
         case POP_CPU_FUSED:
             return rt_plan_cpu_fused(st, op->cpu_fused, in_slots, out_h, errcode, errbuf, errsz);
@@ -2329,6 +2329,46 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
     strcpy(errcode, "ERR_INTERNAL");
     snprintf(errbuf, errsz, "unknown plan op kind");
     return false;
+}
+
+static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
+                            const uint64_t *reg_h, RtSlot *const *in_slots,
+                            uint64_t *out_h, bool *mutated_ext,
+                            char *errcode, char *errbuf, size_t errsz) {
+    if (__builtin_expect(st->mmap_slot_count == 0, 1) ||
+        op->kind == POP_TBE_FWD || op->kind == POP_TBE_BWD_ADAGRAD ||
+        op->kind == POP_TBE_QUANT_FWD || op->kind == POP_KERNEL_LAUNCH ||
+        op->kind == POP_FILL || op->kind == POP_ARANGE) {
+        return rt_plan_exec_op_inner(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
+    }
+    RtMmapSnapGuard snap;
+    rt_mmap_snap_init(&snap);
+    if (op->kind == POP_CPU_FUSED && op->cpu_fused) {
+        for (int i = 0; i < op->cpu_fused->count; ++i) {
+            if (op->cpu_fused->insns[i].code == CF_INPUT) {
+                RtSlot *s = in_slots[op->cpu_fused->insns[i].input];
+                if (s && s->is_mmap &&
+                    !rt_mmap_snap_slot(&snap, s, "PLAN_RUN", errcode, errbuf, errsz)) {
+                    rt_mmap_snap_release(&snap);
+                    return false;
+                }
+            }
+        }
+    } else {
+        for (int r = 0; r < 8; ++r) {
+            if (op->refs[r].kind != REF_NONE) {
+                RtSlot *s = rt_plan_resolve_slot(st, &op->refs[r], reg_h, in_slots);
+                if (s && s->is_mmap &&
+                    !rt_mmap_snap_slot(&snap, s, "PLAN_RUN", errcode, errbuf, errsz)) {
+                    rt_mmap_snap_release(&snap);
+                    return false;
+                }
+            }
+        }
+    }
+    bool ok = rt_plan_exec_op_inner(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
+    rt_mmap_snap_release(&snap);
+    return ok;
 }
 
 /* Emits the PLAN_RUN OK response with the output handle list. */

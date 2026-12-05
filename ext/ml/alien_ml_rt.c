@@ -327,6 +327,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     /* CR1-W3 end */
     s->is_mmap = false;
     s->mmap_writable = false;
+    s->mmap_base = NULL;
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
     st->active_handles++;
@@ -349,15 +350,18 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     else st->active_bytes = 0;
     /* CR1-W3 begin */
     if (s->is_mmap) {
-        if (s->host_ptr && s->alloc_bytes > 0) {
+        void *mp = s->mmap_base ? s->mmap_base : s->host_ptr;
+        if (mp && s->alloc_bytes > 0) {
             if (s->mmap_writable) {
-                (void)msync(s->host_ptr, s->alloc_bytes, MS_SYNC);
+                (void)msync(mp, s->alloc_bytes, MS_SYNC);
             }
-            munmap(s->host_ptr, s->alloc_bytes);
+            munmap(mp, s->alloc_bytes);
         }
         s->host_ptr = NULL;
+        s->mmap_base = NULL;
         s->is_mmap = false;
         s->mmap_writable = false;
+        if (st->mmap_slot_count > 0) st->mmap_slot_count--;
     } else if (s->arena_owned) {
         if (s->host_ptr && s->nbytes > 0) {
             RT_ASAN_POISON(s->host_ptr, s->nbytes);
@@ -1135,9 +1139,9 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
 /* Fused CPU_* Transformer/optimizer verbs (needs resolve_ref above). */
 #include "rt_cpu_fused_verbs.h"
 
-static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
-                            const uint64_t *reg_h, int cur_op,
-                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+static bool exec_compute_op_inner(RtState *st, char **toks, int ntoks, bool in_batch,
+                                  const uint64_t *reg_h, int cur_op,
+                                  uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     const char *verb = toks[0];
     /* Fused inference batches use CPU_* frequently. Skip the generic verb chain. */
     if (strncmp(verb, "CPU_", 4) == 0) {
@@ -2034,6 +2038,27 @@ unknown_verb:
     return false;
 }
 
+static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
+                            const uint64_t *reg_h, int cur_op,
+                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (__builtin_expect(st->mmap_slot_count == 0, 1)) {
+        return exec_compute_op_inner(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
+    }
+    const char *verb = toks[0];
+    if (strcmp(verb, "TBE_FWD") == 0 || strcmp(verb, "TBE_QUANT_FWD") == 0 ||
+        strcmp(verb, "ALLOC") == 0 || strcmp(verb, "FILL") == 0 || strcmp(verb, "ARANGE") == 0) {
+        return exec_compute_op_inner(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
+    }
+    RtMmapSnapGuard snap;
+    rt_mmap_snap_init(&snap);
+    if (!rt_mmap_snap_tokens(&snap, st, toks, 1, ntoks, in_batch, verb, errcode, errbuf, errsz)) {
+        return false;
+    }
+    bool ok = exec_compute_op_inner(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
+    rt_mmap_snap_release(&snap);
+    return ok;
+}
+
 static bool is_compute_verb(const char *v) {
     switch (v[0]) {
         case 'A':
@@ -2894,16 +2919,28 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
         }
         char errcode[64] = {0}, errbuf[256] = {0};
+        RtSlot *in_slot = (st->mmap_slot_count > 0) ? rt_lookup_handle(st, in_h) : NULL;
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (in_slot && in_slot->is_mmap &&
+            !rt_mmap_snap_slot(&snap, in_slot, "DIST_ALL_TO_ALL_V", errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+            return true;
+        }
         RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, sizeof(errbuf));
         if (!pg) {
+            rt_mmap_snap_release(&snap);
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INVALID_ARG", errbuf);
             return true;
         }
         if (W != pg->world_size) {
+            rt_mmap_snap_release(&snap);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALL_TO_ALL_V split count does not match world_size");
             return true;
         }
-        if (!rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, W, ss, rs, &out_h, errcode, errbuf, sizeof(errbuf))) {
+        bool ok = rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, W, ss, rs, &out_h, errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -2933,18 +2970,30 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
         }
         char errcode[64] = {0}, errbuf[256] = {0};
+        RtSlot *in_slot = (st->mmap_slot_count > 0) ? rt_lookup_handle(st, in_h) : NULL;
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (in_slot && in_slot->is_mmap &&
+            !rt_mmap_snap_slot(&snap, in_slot, "DIST_ALLTOALLV_QUANT", errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+            return true;
+        }
         RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, sizeof(errbuf));
         if (!pg) {
+            rt_mmap_snap_release(&snap);
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INVALID_ARG", errbuf);
             return true;
         }
         if (W != pg->world_size) {
+            rt_mmap_snap_release(&snap);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALLTOALLV_QUANT split count does not match world_size");
             return true;
         }
-        if (!rt_dist_all_to_all_v_quant(st, pg_id, seq_num, in_h, qmode, row_dim,
-                                        W, ss, rs, &out_h, &wire_bytes,
-                                        errcode, errbuf, sizeof(errbuf))) {
+        bool ok = rt_dist_all_to_all_v_quant(st, pg_id, seq_num, in_h, qmode, row_dim,
+                                             W, ss, rs, &out_h, &wire_bytes,
+                                             errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -3190,9 +3239,23 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_op_kv_pool_apply(st, k_pool_h, v_pool_h, copy_ops_h, num_copies,
-                                 k_new_h, v_new_h, slot_map_h, num_tokens,
-                                 errcode, errbuf, sizeof(errbuf))) {
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (st->mmap_slot_count > 0) {
+            RtSlot *skn = k_new_h ? rt_lookup_handle(st, k_new_h) : NULL;
+            RtSlot *svn = v_new_h ? rt_lookup_handle(st, v_new_h) : NULL;
+            if ((skn && skn->is_mmap && !rt_mmap_snap_slot(&snap, skn, "KV_POOL_APPLY", errcode, errbuf, sizeof(errbuf))) ||
+                (svn && svn->is_mmap && !rt_mmap_snap_slot(&snap, svn, "KV_POOL_APPLY", errcode, errbuf, sizeof(errbuf)))) {
+                rt_mmap_snap_release(&snap);
+                send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+                return true;
+            }
+        }
+        bool kv_ok = rt_op_kv_pool_apply(st, k_pool_h, v_pool_h, copy_ops_h, num_copies,
+                                         k_new_h, v_new_h, slot_map_h, num_tokens,
+                                         errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!kv_ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -3802,7 +3865,17 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_all_to_all(st, pg_id, seq_num, in_h, &out_h, errcode, errbuf, sizeof(errbuf))) {
+        RtSlot *in_slot = (st->mmap_slot_count > 0) ? rt_lookup_handle(st, in_h) : NULL;
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (in_slot && in_slot->is_mmap &&
+            !rt_mmap_snap_slot(&snap, in_slot, "DIST_ALL_TO_ALL", errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+            return true;
+        }
+        bool ok = rt_dist_all_to_all(st, pg_id, seq_num, in_h, &out_h, errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -3849,8 +3922,18 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_allreduce(st, pg_id, seq_num, toks[5], in_h, &out_h,
-                               errcode, errbuf, sizeof(errbuf))) {
+        RtSlot *in_slot = (st->mmap_slot_count > 0) ? rt_lookup_handle(st, in_h) : NULL;
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (in_slot && in_slot->is_mmap &&
+            !rt_mmap_snap_slot(&snap, in_slot, "DIST_ALLREDUCE", errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+            return true;
+        }
+        bool ok = rt_dist_allreduce(st, pg_id, seq_num, toks[5], in_h, &out_h,
+                                    errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -3873,8 +3956,18 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_allgather(st, pg_id, seq_num, in_h, &out_h,
-                               errcode, errbuf, sizeof(errbuf))) {
+        RtSlot *in_slot = (st->mmap_slot_count > 0) ? rt_lookup_handle(st, in_h) : NULL;
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (in_slot && in_slot->is_mmap &&
+            !rt_mmap_snap_slot(&snap, in_slot, "DIST_ALLGATHER", errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+            return true;
+        }
+        bool ok = rt_dist_allgather(st, pg_id, seq_num, in_h, &out_h,
+                                    errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -3897,8 +3990,18 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_reducescatter(st, pg_id, seq_num, toks[5], in_h, &out_h,
-                                   errcode, errbuf, sizeof(errbuf))) {
+        RtSlot *in_slot = (st->mmap_slot_count > 0) ? rt_lookup_handle(st, in_h) : NULL;
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (in_slot && in_slot->is_mmap &&
+            !rt_mmap_snap_slot(&snap, in_slot, "DIST_REDUCESCATTER", errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+            return true;
+        }
+        bool ok = rt_dist_reducescatter(st, pg_id, seq_num, toks[5], in_h, &out_h,
+                                        errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -3921,8 +4024,18 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_dist_broadcast(st, pg_id, seq_num, src_rank, in_h, &out_h,
-                               errcode, errbuf, sizeof(errbuf))) {
+        RtSlot *in_slot = (st->mmap_slot_count > 0) ? rt_lookup_handle(st, in_h) : NULL;
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (in_slot && in_slot->is_mmap &&
+            !rt_mmap_snap_slot(&snap, in_slot, "DIST_BROADCAST", errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+            return true;
+        }
+        bool ok = rt_dist_broadcast(st, pg_id, seq_num, src_rank, in_h, &out_h,
+                                    errcode, errbuf, sizeof(errbuf));
+        rt_mmap_snap_release(&snap);
+        if (!ok) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
@@ -4186,12 +4299,22 @@ static bool handle_line(RtState *st, int fd, char *line) {
     /* CR1-W4 begin */
     {
         char ann_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+        RtMmapSnapGuard snap;
+        rt_mmap_snap_init(&snap);
+        if (__builtin_expect(st->mmap_slot_count > 0, 0) &&
+            (strncmp(verb, "ANN_", 4) == 0 || strncmp(verb, "DYN_EMB_", 8) == 0)) {
+            if (!rt_mmap_snap_tokens(&snap, st, toks, 3, ntoks, false, verb, errcode, errbuf, sizeof(errbuf))) {
+                send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_IO", errbuf);
+                return true;
+            }
+        }
         int ar = rt_ann_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
                                      errcode, errbuf, sizeof(errbuf));
         if (ar == 0) {
             ar = rt_dyn_emb_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
                                          errcode, errbuf, sizeof(errbuf));
         }
+        rt_mmap_snap_release(&snap);
         if (ar != 0) {
             if (ar > 0) {
                 send_ok(fd, req_id, ann_payload[0] ? ann_payload : NULL);

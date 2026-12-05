@@ -542,7 +542,22 @@
     (free-all! s1 (list hq1 hk1 hv1 hdo1 ho1))
     (free-all! st (list hqt hkt hvt hdot hot))))
 
-;; Verifies odd-D (1, 15, 17, 65) v[0]=+Inf raises no FE_INVALID in SDPA_BWD_Q / SDPA_BWD_KV.
+;; Verifies odd-N (N=65) GEMM with A=+Inf and B=1.0 raises no FE_INVALID on padding lanes in any transpose mode.
+(def- check-gemm2-inf-odd-n! ((s1 rt/RtSession) (st rt/RtSession) (ta i64) (tb i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 16) (n 65) (k 16)
+         (ha1 (rpc-handle! s1 (cat "FILL f32 " (str (fx* m k)) " inf")))
+         (hb1 (rpc-handle! s1 (cat "FILL f32 " (str (fx* k n)) " 1.0")))
+         (hat (rpc-handle! st (cat "FILL f32 " (str (fx* m k)) " inf")))
+         (hbt (rpc-handle! st (cat "FILL f32 " (str (fx* k n)) " 1.0")))
+         (dims (cat (str m) " " (str n) " " (str k) " " (str ta) " " (str tb)))
+         (c1 (run1-bytes! s1 (cat "GEMM " (hr ha1) " " (hr hb1) " " dims)))
+         (ct (run1-bytes! st (cat "GEMM " (hr hat) " " (hr hbt) " " dims))))
+    (assert-bytes-eq! (cat "GEMM A=+Inf N=65 ta=" (str ta) " tb=" (str tb) " trap == normal") c1 ct)
+    (free-all! s1 (list ha1 hb1))
+    (free-all! st (list hat hbt))))
+
+;; Verifies odd-D (1, 15, 17, 65) v[0]=+Inf raises no FE_INVALID in SDPA_BWD_Q / SDPA_BWD_KV,
+;; and odd-N (65) A=+Inf GEMM across all 4 transpose modes raises no FE_INVALID on padding lanes.
 (def- check-sdpa-bwd-inf-trap! ((tmpdir str) (s1 rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((tbin (build-fe-invalid-daemon! tmpdir)))
     (if (null tbin)
@@ -554,12 +569,16 @@
                     (check-sdpa-inf-odd-d! s1 st 15)
                     (check-sdpa-inf-odd-d! s1 st 17)
                     (check-sdpa-inf-odd-d! s1 st 65)
+                    (check-gemm2-inf-odd-n! s1 st 0 0)
+                    (check-gemm2-inf-odd-n! s1 st 0 1)
+                    (check-gemm2-inf-odd-n! s1 st 1 0)
+                    (check-gemm2-inf-odd-n! s1 st 1 1)
                     (assert-true "trap daemon active_handles == 0" (fx= (info-int! st "active_handles") 0))
                     t)))
              (_stop (rt/rt-stop st)))
         (if (eq (at r 0) 'ok)
           (progn
-            (print "[PASS] Gate 2b: odd-D (1/15/17/65) v[0]=+Inf SDPA_BWD_Q/KV raises 0 FE_INVALID under SIGFPE trap")
+            (print "[PASS] Gate 2b: odd-D SDPA_BWD_Q/KV & odd-N GEMM (4 transposes) raise 0 FE_INVALID under SIGFPE trap")
             t)
           (error (cat "M12_OPT7 FAIL [Gate 2b FE_INVALID trap]: " (format-sexp (at r 1)))))))))
 

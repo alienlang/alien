@@ -1,0 +1,74 @@
+;; regress: modes=o1,noa64
+;; Regression for Round 53 (Neon-Rev4) T9C trait soundness fixes in alien-lean and alien-verify:
+;; 1. alien-lean: unknown-typed operands to fx=/<</cat/plain defs/struct constructors & updaters inside
+;;    constrained generics fail closed instead of inferring a concrete receiver type; concrete non-receiver
+;;    trait/generic parameters and incompatible generic return types reject caller type variables; bare nil
+;;    at a bool receiver matches the compiler and alien-verify.
+;; 2. alien-verify: concrete non-receiver trait/generic parameters, direct plain-def calls, direct typed
+;;    let relabeling, and incompatible generic return types reject caller type variables before monomorphization.
+
+;; Shared prefix: Ord on i64/bool/str and Sh on i64 only.
+(def- pre () -> str
+  (cat "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) "
+       "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) "
+       "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0))) "
+       "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 0)) "
+       "(trait (Sh b) (shw ((x b)) -> i64)) "
+       "(impl (Sh i64) (def shw ((x i64)) -> i64 1)) "))
+
+;; Compiler-rejected programs that both alien-lean and alien-verify must refuse.
+(def- both-negs () -> (list str)
+  (list
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx= (car (list x)) 0) t)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (cmp (cat (car (list x)) \"a\") \"a\")) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (cmp (< (car (list x)) 1) t)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (cmp (h (car (list x))) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(struct Box (v i64)) (def (bad (b Sh)) ((x b)) -> i64 (cmp (Box-v (make-Box (car (list x)))) 0)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(struct Box (v i64)) (def (bad (b Sh)) ((x b) (bx Box)) -> i64 (cmp (Box-v (Box-with-v bx (car (list x)))) 0)) (def top ((bx Box)) -> i64 (bad 5 bx))")
+    (cat (pre) "(trait (Ord2 a) (cmp2 ((x a) (k i64)) -> i64)) (impl (Ord2 i64) (def cmp2 ((x i64) (k i64)) -> i64 k)) (def (bad (b Sh)) ((x b)) -> i64 (cmp2 1 x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (gk (a Ord)) ((x a) (k i64)) -> i64 (cmp x x)) (def (bad (b Sh)) ((x b)) -> i64 (gk 1 x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h x)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 (let (((u i64) x)) u)) (def top () -> i64 (bad 5))")
+    (cat (pre) "(def (bad (b Sh)) ((x b)) -> i64 x) (def top () -> i64 (bad 5))")))
+
+;; Well-typed controls that both alien-lean and alien-verify must accept.
+(def- both-poss () -> (list str)
+  (list
+    (cat (pre) "(def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil)) (def top ((w (list i64))) -> i64 (good w))")
+    (cat (pre) "(def (good (b Ord)) ((x b)) -> i64 (let (((u b) x)) (cmp u u))) (def top () -> i64 (good 5))")
+    (cat (pre) "(trait (Ord2 a) (cmp2 ((x a) (k i64)) -> i64)) (impl (Ord2 i64) (def cmp2 ((x i64) (k i64)) -> i64 k)) (def (good (b Sh)) ((x b) (k i64)) -> i64 (cmp2 1 k)) (def top () -> i64 (good 5 3))")))
+
+;; Runs alien-lean on one source and returns its exit code.
+(def- run-lean ((stem str) (src str)) -> i64 (!fs !exec)
+  (let* ((p (cat stem ".aln"))
+         (_w (write-file p (cat src "\n")))
+         (r (sys-exec (list "./build/alien-lean" "--file" p "--out" (cat stem ".lean")) "")))
+    (car r)))
+
+;; Runs alien-verify on one source and returns its exit code.
+(def- run-verify ((stem str) (src str)) -> i64 (!fs !exec)
+  (let* ((p (cat stem ".aln"))
+         (_w (write-file p (cat src "\n")))
+         (r (sys-exec (list "./build/alien-verify" "--file" p) "")))
+    (car r)))
+
+;; Counts rejections across a source list for tool runner `want-zero` (nil = expect reject, t = expect pass).
+(def- count-tool ((stem str) (xs (list str)) (use-lean bool) (want-zero bool) (n i64)) -> i64 (!fs !exec)
+  (if (null xs)
+    n
+    (let* ((rc (if use-lean (run-lean stem (car xs)) (run-verify stem (car xs))))
+           (ok (if want-zero (fx= rc 0) (not (fx= rc 0)))))
+      (count-tool stem (cdr xs) use-lean want-zero (if ok (fx+ n 1) n)))))
+
+;; Prints (lean-neg verify-neg total-neg lean-pos verify-pos total-pos).
+(def main () (!io !fs !exec)
+  (let* ((stem (cat "/tmp/alien_r53_t9c_" (str (sys-time-ns))))
+         (negs (both-negs))
+         (poss (both-poss))
+         (ln (count-tool stem negs t nil 0))
+         (vn (count-tool stem negs nil nil 0))
+         (lp (count-tool stem poss t t 0))
+         (vp (count-tool stem poss nil t 0))
+         (_u1 (sys-unlink (cat stem ".aln")))
+         (_u2 (sys-unlink (cat stem ".lean"))))
+    (list ln vn (len negs) lp vp (len poss))))

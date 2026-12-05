@@ -116,16 +116,8 @@ static inline void rt_sigbus_init(void) {
     pthread_once(&g_rt_sigbus_once, rt_sigbus_install_impl);
 }
 
-static inline int rt_sigbus_arm_after_setjmp(int jmp_ret) {
-    if (jmp_ret == 0) {
-        g_rt_sigbus_armed = 1;
-        return 0;
-    }
-    g_rt_sigbus_armed = 0;
-    return 1;
-}
-
-#define RT_SIGBUS_TRY() (rt_sigbus_arm_after_setjmp(sigsetjmp(g_rt_sigbus_jmp, 1)))
+/* C11 7.13.1.1-compliant controlling expression for sigsetjmp (no function-argument use). */
+#define RT_SIGBUS_TRY() (sigsetjmp(g_rt_sigbus_jmp, 1) == 0 ? ((g_rt_sigbus_armed = 1), 0) : ((g_rt_sigbus_armed = 0), 1))
 #define RT_SIGBUS_END() do { g_rt_sigbus_armed = 0; } while (0)
 
 static inline bool rt_memcpy_sigbus_guarded(void *dst, const void *src, size_t nbytes) {
@@ -490,6 +482,7 @@ typedef struct {
     /* CR1-W3 end */
     bool is_mmap;
     bool mmap_writable;
+    void *mmap_base;
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
@@ -543,6 +536,7 @@ typedef struct {
     bool deterministic;
     int epoch_depth;
     int active_handles;
+    int mmap_slot_count;
     int free_slot_head;  /* 0 when the recycled slot list is empty */
     int last_new_slot;   /* slot 0 is reserved and the table starts zeroed */
     int active_blobs;
@@ -694,6 +688,146 @@ static inline bool rt_parse_u64(const char *s, uint64_t *out) {
         v = v * 10u + d;
     } while (*++s);
     *out = v;
+    return true;
+}
+
+/* Probe one byte per 4 KiB page of an mmap region under RT_SIGBUS_TRY so a
+ * large truncated mapping fails fast with ERR_IO before allocating a snapshot. */
+static inline bool rt_mmap_probe_pages_sigbus(const void *ptr, size_t nbytes) {
+    if (nbytes == 0) return true;
+    rt_sigbus_init();
+    if (RT_SIGBUS_TRY()) return false;
+    const volatile uint8_t *p = (const volatile uint8_t *)ptr;
+    uint8_t sink = 0;
+    for (size_t off = 0; off < nbytes; off += 4096) sink ^= p[off];
+    sink ^= p[nbytes - 1];
+    (void)sink;
+    RT_SIGBUS_END();
+    return true;
+}
+
+/* Scoped snapshot guard for read-only CPU compute/plan/batch/collective verbs
+ * that receive an out-of-core TBE_MMAP_OPEN slot: copies the mmap bytes once
+ * under rt_memcpy_sigbus_guarded into anonymous RAM so single- and multi-threaded
+ * kernels never suffer SIGBUS (even under concurrent external ftruncate races)
+ * and never leak allocations or output slots on fault. Zero cost when no mmap
+ * slots are open in the session (st->mmap_slot_count == 0). */
+#define RT_MMAP_SNAP_INLINE 16
+
+typedef struct {
+    RtSlot *inline_slots[RT_MMAP_SNAP_INLINE];
+    void *inline_orig[RT_MMAP_SNAP_INLINE];
+    void *inline_snaps[RT_MMAP_SNAP_INLINE];
+    RtSlot **slots;
+    void **orig;
+    void **snaps;
+    int count;
+    int cap;
+} RtMmapSnapGuard;
+
+static inline void rt_mmap_snap_init(RtMmapSnapGuard *g) {
+    g->slots = g->inline_slots;
+    g->orig = g->inline_orig;
+    g->snaps = g->inline_snaps;
+    g->count = 0;
+    g->cap = RT_MMAP_SNAP_INLINE;
+}
+
+static inline void rt_mmap_snap_release(RtMmapSnapGuard *g) {
+    for (int i = g->count - 1; i >= 0; --i) {
+        RtSlot *s = g->slots[i];
+        if (s && s->in_use && s->host_ptr == g->snaps[i]) {
+            s->host_ptr = g->orig[i];
+        }
+        free(g->snaps[i]);
+    }
+    if (g->slots != g->inline_slots) {
+        free(g->slots);
+        free(g->orig);
+        free(g->snaps);
+    }
+    g->slots = g->inline_slots;
+    g->orig = g->inline_orig;
+    g->snaps = g->inline_snaps;
+    g->count = 0;
+    g->cap = RT_MMAP_SNAP_INLINE;
+}
+
+static inline bool rt_mmap_snap_slot(RtMmapSnapGuard *g, RtSlot *s, const char *verb,
+                                     char *errcode, char *errbuf, size_t errsz) {
+    if (!s || !s->is_mmap || s->is_cuda || s->nbytes == 0 || !s->host_ptr) return true;
+    for (int i = 0; i < g->count; ++i) {
+        if (g->slots[i] == s) return true;
+    }
+    if (g->count == g->cap) {
+        int ncap = g->cap * 2;
+        RtSlot **ns = (RtSlot **)malloc((size_t)ncap * sizeof(RtSlot *));
+        void **no = (void **)malloc((size_t)ncap * sizeof(void *));
+        void **np = (void **)malloc((size_t)ncap * sizeof(void *));
+        if (!ns || !no || !np) {
+            free(ns); free(no); free(np);
+            if (errcode) strcpy(errcode, "ERR_OOM");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s OOM snapshotting mmap slot", verb);
+            return false;
+        }
+        memcpy(ns, g->slots, (size_t)g->count * sizeof(RtSlot *));
+        memcpy(no, g->orig, (size_t)g->count * sizeof(void *));
+        memcpy(np, g->snaps, (size_t)g->count * sizeof(void *));
+        if (g->slots != g->inline_slots) {
+            free(g->slots); free(g->orig); free(g->snaps);
+        }
+        g->slots = ns; g->orig = no; g->snaps = np; g->cap = ncap;
+    }
+    if (s->nbytes > (16ULL << 20) && !rt_mmap_probe_pages_sigbus(s->host_ptr, s->nbytes)) {
+        if (errcode) strcpy(errcode, "ERR_IO");
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "%s mmap I/O error (SIGBUS: backing file truncated)", verb);
+        }
+        return false;
+    }
+    void *buf = malloc(s->nbytes);
+    if (!buf) {
+        if (errcode) strcpy(errcode, "ERR_OOM");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s OOM snapshotting mmap slot", verb);
+        return false;
+    }
+    if (!rt_memcpy_sigbus_guarded(buf, s->host_ptr, s->nbytes)) {
+        free(buf);
+        if (errcode) strcpy(errcode, "ERR_IO");
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "%s mmap I/O error (SIGBUS: backing file truncated)", verb);
+        }
+        return false;
+    }
+    g->slots[g->count] = s;
+    g->orig[g->count] = s->host_ptr;
+    g->snaps[g->count] = buf;
+    g->count++;
+    s->host_ptr = buf;
+    return true;
+}
+
+static inline bool rt_mmap_snap_tokens(RtMmapSnapGuard *g, RtState *st, char **toks,
+                                       int start_idx, int ntoks, bool in_batch, const char *verb,
+                                       char *errcode, char *errbuf, size_t errsz) {
+    if (__builtin_expect(st->mmap_slot_count == 0, 1)) return true;
+    for (int i = start_idx; i < ntoks; ++i) {
+        const char *tok = toks[i];
+        if (!tok) continue;
+        uint64_t h = 0;
+        if (in_batch && tok[0] == 'h' && tok[1] == ':') {
+            if (!rt_parse_u64(tok + 2, &h)) continue;
+        } else if (!rt_parse_u64(tok, &h)) {
+            continue;
+        }
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (s && s->is_mmap) {
+            if (!rt_mmap_snap_slot(g, s, verb, errcode, errbuf, errsz)) {
+                rt_mmap_snap_release(g);
+                return false;
+            }
+        }
+    }
     return true;
 }
 
