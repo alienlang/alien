@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 918 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 917 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1523,6 +1523,8 @@ def xa_air_l_infer_call_retcnt(hn, env, fn_ret_map):
     )
     if (not (rc is None)):
         return rc
+    elif ((not al_truthy(lexical_p)) and al_equal(name, "ffi-f64-dot-norm-ptr")):
+        return 2
     elif ((name is None) or al_truthy(lexical_p) or al_equal(name, "funcall") or al_equal(name, "apply")):
         return -1
     else:
@@ -1544,6 +1546,8 @@ def xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map):
     )
     if (not (rc is None)):
         return rc
+    elif ((not al_truthy(lexical_p)) and al_equal(name, "ffi-f64-dot-norm-ptr")):
+        return 2
     elif ((not al_truthy(lexical_p)) and (al_equal(name, "funcall") or al_equal(name, "apply"))):
         if (pairp(args) and
             symbolp(head(args)) and
@@ -1558,6 +1562,8 @@ def xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map):
                 return -1
             elif ((not al_truthy(t_alias)) and al_truthy(xa_air_l_retcnt_has_p(t_base, fn_ret_map))):
                 return xa_air_l_retcnt_get(t_base, fn_ret_map)
+            elif al_equal(t_base, "ffi-f64-dot-norm-ptr"):
+                return 2
             elif al_truthy(xa_air_l_builtin_sym_p(t_base)):
                 return 1
             else:
@@ -2589,6 +2595,10 @@ def xa_air_l_rt_builtin_lo(hn):
         return [2, 2, "rt_ffi_read_i64_vec", "ffi"]
     elif al_equal(hn, "ffi-write-i64-vec"):
         return [3, 3, "rt_ffi_write_i64_vec", "ffi"]
+    elif al_equal(hn, "ffi-f64-dot-ptr"):
+        return [3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
+    elif al_equal(hn, "ffi-f64-dot-norm-ptr"):
+        return [3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
     elif al_equal(hn, "cli-args"):
         return [0, 0, "rt_b_cli_args", "io"]
     elif al_equal(hn, "append-file"):
@@ -4045,13 +4055,17 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         xattrs = xa_air_l_nth_or_nil(data, 4)
         attrs = (xattrs if (cap is None) else cons(["cap", cap], xattrs))
         st1 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
-        mv_rt_p = (al_equal(rt_name, "rt_b_apply") or al_equal(rt_name, "rt_b_funcall"))
+        mv_rt_p = (
+            al_equal(rt_name, "rt_b_apply") or
+            (al_equal(rt_name, "rt_b_funcall") or al_equal(rt_name, "rt_ffi_f64_dot_norm_ptr"))
+        )
         rcnt = xa_air_l_st_retcnt(st1)
-        eff_mv = (
+        eff_mv0 = (
             xa_air_l_retcnt_capacity(rcnt)
             if (al_truthy(in_tail) and (xa_air_l_retcnt_capacity(rcnt) > want_mv))
             else want_mv
         )
+        eff_mv = (2 if (al_equal(rt_name, "rt_ffi_f64_dot_norm_ptr") and (eff_mv0 < 2)) else eff_mv0)
         call_args = cons([sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None))
         tg = xa_air_l_tail_retguard_kind(st1)
         tg_ok = (al_bool((tg is None)) or stringp(tg))
@@ -14711,46 +14725,6 @@ def xa_air_h2l_emit_packed_set(rtn, args, dst, st):
     s10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
     return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s10)
 
-# Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
-# Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
-# local
-def xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st):
-    sb_op = nth(1, args)
-    b_op = nth(2, args)
-    src = xa_air_h2l_st_src(st)
-    slow = xa_air_h2l_fresh_blk(st)
-    fail = head(slow)
-    join = xa_air_h2l_fresh_blk(tail(slow))
-    sbm = xa_air_h2l_emit_fresh("i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], tail(join))
-    s0 = xa_air_h2l_guard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], fail, src, tail(sbm))
-    s1 = xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0)
-    s2 = (s1 if al_truthy(kf) else xa_air_h2l_emit_fix_guard(b_op, fail, src, s1))
-    vw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [sb_op], s2)
-    obj = xa_air_h2l_emit_fresh("i64", "l.sub", [[sym("var"), head(vw)], [sym("imm-i"), 5]], tail(vw))
-    owner = xa_air_h2l_emit_fresh("i64", "call.rt", [[sym("imm-sym"), "rt_w1d_in_nursery"], [sym("var"), head(obj)]], tail(obj))
-    s3 = xa_air_h2l_guard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0]], fail, src, tail(owner))
-    nr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3]], s3)
-    capr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 11]], tail(nr))
-    s4 = xa_air_h2l_guard("l.ult", [[sym("var"), head(nr)], [sym("var"), head(capr)]], fail, src, tail(capr))
-    bw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [b_op], s4)
-    raw = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(bw)], [sym("imm-i"), 3]], tail(bw))
-    b8 = xa_air_h2l_emit_fresh("i8", "l.trunc", [[sym("imm-type"), "i8"], [sym("var"), head(raw)]], tail(raw))
-    s5 = xa_air_h2l_emit_facts(None, "l.storex", [
-        [sym("imm-type"), "i8"],
-        sb_op,
-        [sym("var"), head(nr)],
-        [sym("imm-i"), 1],
-        [sym("imm-i"), 19],
-        [sym("var"), head(b8)]
-    ], None, None, tail(b8))
-    n1 = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), 1]], s5)
-    s6 = xa_air_h2l_emit_facts(None, "l.store", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3], [sym("var"), head(n1)]], None, None, tail(n1))
-    s7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [xa_air_v_op_arg1(sb_op)], src), s6)
-    s8 = xa_air_h2l_open_blk(fail, None, ["cold"], s7)
-    ret = xa_air_h2l_emit_fresh("val", "call.rt", args, s8)
-    s9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
-    return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s9)
-
 # Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
 # `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
 # length, so the fact holds for every later read of the same value.
@@ -16784,22 +16758,6 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
             al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val") and
             al_equal(xa_air_v_op_type(nth(3, args), valtbl), "val")):
             return xa_air_h2l_emit_packed_set(cname, args, dst, st0)
-        elif (al_equal(cname, "rt_fbip_strbuf_push_byte") and
-            (not (dst is None)) and
-            al_num_eq(xa_list_len(args), 3) and
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
-            al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
-            al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")):
-            b_op = nth(2, args)
-            kf = (
-                True
-                if al_equal(ak2, "fix")
-                else al_or(
-                    xa_air_h2l_op_is_kind_p(b_op, kmap, "fix"),
-                    lambda: xa_air_h2l_op_known_fix_p(b_op, valtbl, blocks)
-                )
-            )
-            return xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st0)
         elif (al_equal(cname, "rt_b_bytes_u32_at") and
             al_num_eq(xa_list_len(args), 3) and
             al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
