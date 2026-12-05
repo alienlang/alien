@@ -157101,18 +157101,70 @@ kC U2 !kC0 xA8w
         env))
     env))
 
-;; Unifies actual call argument types against expected parameter types during generic checking, raising capability
-;; errors on function sub-effect mismatches and type errors on all other mismatches.
+;; Unifies actual call argument types against expected parameter types during generic checking. Arguments unify left
+;; to right; when one whose expected type is an invariant container does not fit, the call is retried once with that
+;; argument unified first, since unification never widens a variable an earlier argument bound: `(tell 5 p)` for
+;; `(def (tell m) ((x m) (p (pid m))) ...)` binds `m` to `i64` from `5` and then rejects `p : (pid (or i64 str))`,
+;; while `p` first pins `m` to the union `5` fits. Any other failure raises the left-to-right diagnostic of
+;; `xa-gtyp-chk-arg-pairs-raise`, as does a call that fails both ways.
 (def xa-gtyp-chk-arg-pairs (hn args exps state dyn)
+  (let ((r (xa-gtyp-arg-pairs-fit args exps dyn 0)))
+    (if (< (car r) 0)
+      (cdr r)
+      (let ((r2 (if (and (> (car r) 0) (xa-gtyp-inv-container-p (nth (car r) exps) (car (cdr r))))
+                  (xa-gtyp-arg-pairs-fit (xa-gtyp-nth-front (car r) args) (xa-gtyp-nth-front (car r) exps) dyn 0)
+                  r)))
+        (if (< (car r2) 0)
+          (cdr r2)
+          (xa-gtyp-chk-arg-pairs-raise hn args exps state dyn))))))
+
+;; Tests whether an expected type is an invariant container (`(pid M)`, `(map K V)`, `(pair A B)`, a generic user
+;; type), whose type arguments a call argument pins exactly rather than up to the covariance of `list` and `vec`.
+(def xa-gtyp-inv-container-p (tk subst)
+  (let ((d (xa-gtyp-deref tk subst)))
+    (and (pairp d)
+      (or (equal (car d) "g") (equal (car d) "m"))
+      (stringp (nth 1 d))
+      (not (eq (xa-gtyp-inv-mode (nth 1 d)) 'cov)))))
+
+;; Non-raising pass of `xa-gtyp-chk-arg-pairs`: `(-1 . dyn)` when every argument fits its expected type, else the
+;; 0-based index `i` of the first argument that does not, paired with the substitution reached before it.
+(def xa-gtyp-arg-pairs-fit (args exps dyn i)
+  (if (or (null args) (null exps))
+    (cons -1 dyn)
+    (let ((ta (car args))
+          (tk (car exps)))
+      (if (or (null ta) (null tk))
+        (xa-gtyp-arg-pairs-fit (cdr args) (cdr exps) dyn (+ i 1))
+        (let ((ur (xa-gtyp-compat-one ta tk dyn)))
+          (if (car ur)
+            (xa-gtyp-arg-pairs-fit (cdr args) (cdr exps) (cdr ur) (+ i 1))
+            (cons i dyn)))))))
+
+;; A list with its 0-based element `i` moved to the front and the others kept in order (unchanged when `i` is past
+;; the end).
+(def xa-gtyp-nth-front (i xs)
+  (xa-gtyp-nth-front-loop i xs nil))
+
+;; Walks `i` elements of `xs` into the reversed prefix `acc`, then rebuilds the list with element `i` first.
+(def xa-gtyp-nth-front-loop (i xs acc)
+  (cond
+    ((null (pairp xs)) (xa-rev-prepend acc xs))
+    ((<= i 0) (cons (car xs) (xa-rev-prepend acc (cdr xs))))
+    (t (xa-gtyp-nth-front-loop (- i 1) (cdr xs) (cons (car xs) acc)))))
+
+;; Left-to-right unification of call arguments against expected parameter types that raises the call's diagnostic:
+;; capability errors on function sub-effect mismatches and type errors on all other mismatches.
+(def xa-gtyp-chk-arg-pairs-raise (hn args exps state dyn)
   (if (or (null args) (null exps))
     dyn
     (let* ((ta (car args))
            (tk (car exps)))
       (if (or (null ta) (null tk))
-        (xa-gtyp-chk-arg-pairs hn (cdr args) (cdr exps) state dyn)
+        (xa-gtyp-chk-arg-pairs-raise hn (cdr args) (cdr exps) state dyn)
         (let ((ur (xa-gtyp-compat-one ta tk dyn)))
           (if (car ur)
-            (xa-gtyp-chk-arg-pairs hn (cdr args) (cdr exps) state (cdr ur))
+            (xa-gtyp-chk-arg-pairs-raise hn (cdr args) (cdr exps) state (cdr ur))
             (let ((da (xa-gtyp-deref ta (car dyn)))
                   (dk (xa-gtyp-deref tk (car dyn))))
               (if (and (pairp da) (equal (car da) "fn")

@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T9A follow-up: unification never widens a type variable an earlier argument bound, so checking a generic
+;; call strictly left to right rejected valid calls whose later argument fixes the variable through an invariant
+;; container. `(first-is 5 p)` bound `a` to `i64` from `5` and then refused `p : (pair (or i64 str) i64)`, and
+;; `(tell 5 p)` refused `p : (pid (or i64 str))`, although `a`/`m` = `(or i64 str)` types both calls (swapping the
+;; parameters was accepted). A call that fails now retries once with the failing argument unified first.
+(def (first-is a) ((x a) (p (pair a i64))) -> i64 (if (equal (car p) x) (cdr p) 0))
+
+;; A union-typed value, so the pair below is a `(pair (or i64 str) i64)`.
+(def u ((c bool)) -> (or i64 str) (if c 5 "s"))
+
+;; `a` must be the union: `5` fits it, the pair pins it.
+(def paired ((c bool)) -> i64 (first-is 5 (cons (u c) 7)))
+
+;; Sends `x` to an actor whose protocol is the message type `m`.
+(def (tell m) ((x m) (p (pid m))) -> i64 !actors (progn (send p x) 0))
+
+;; `m` must be the union protocol of `p`.
+(def tell-union ((p (pid (or i64 str)))) -> i64 !actors (tell 5 p))
+
+(def main () -> (list i64) !actors
+  (list (paired t) (paired nil) (tell-union (self)) (let ((r (recv))) (if (equal r 5) 1 0))))
