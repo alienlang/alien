@@ -1,0 +1,65 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Sound uses stay accepted next to the Sol-4 R32 closures: `apply` of generics over pure routers and plain values
+;; (literal, positional, `(list E)` and heterogeneous spreads), generics without a declared result type instantiated
+;; with routers (list, nominal, `values`, consumer-only results), `let`-polymorphic lambdas wrapping their argument for
+;; a generic (list and length-indexed vector), and branch joins of functions whose list and pair parameters meet.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct (Box A) (v A))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (id A) ((x A)) -> A x)
+
+(def (pick-fst A B) ((x A) (y B)) -> A x)
+
+(def (wrap A) ((x A)) (list x))
+
+(def (pick-or A) ((xs (list A)) (d A)) (if (null xs) d (car xs)))
+
+(def (box-of A) ((x A)) (make-Box x))
+
+(def (with-n A) ((x A)) (values x 7))
+
+(def (count-them A) ((xs (list A))) (len xs))
+
+(def sum-list ((xs (list i64))) -> i64 (if (null xs) 0 (+ (car xs) (sum-list (cdr xs)))))
+
+(def head-pair ((p (pair i64 (list i64)))) -> i64 (car p))
+
+(def first-r ((rs (list (Router !pure)))) -> (Router !pure) (car rs))
+
+(def head-r ((p (pair (Router !pure) (list (Router !pure))))) -> (Router !pure) (car p))
+
+(def via-apply ((r (Router !pure)) (rs (list (Router !pure)))) -> (list i64)
+  (let ((xs (list 1 "a")))
+    (list (pure-call (apply id (list r)) 0)
+          (pure-call (apply id r (list)) 1)
+          (pure-call (apply pick-fst (list r 0)) 2)
+          (pure-call (apply id rs) 3)
+          (+ 1 (apply id (list 41)))
+          (apply pick-fst xs))))
+
+(def unannotated ((r (Router !pure))) -> (list i64)
+  (list (pure-call (car (wrap r)) 4)
+        (pure-call (pick-or (list r) r) 5)
+        (pure-call (Box-v (box-of r)) 6)
+        (mv-let ((a (Router !pure)) (n i64)) (with-n r) (pure-call a n))
+        (count-them (list r r))))
+
+(def let-poly ((r (Router !pure))) -> (list i64)
+  (let* ((f (lambda (x) (id (list x))))
+         (g (lambda (x) (id (vec x x))))
+         (n (len (funcall f 1))))
+    (list n (pure-call (car (funcall f r)) 8) (pure-call (vec-ref (funcall g r) 1) 9))))
+
+(def meets ((c bool) (r (Router !pure))) -> (list i64)
+  (list (funcall (if c sum-list head-pair) (list 1 2))
+        (funcall (if c head-pair sum-list) (list 3 4))
+        (pure-call (funcall (if c first-r head-r) (list r r)) 10)))
+
+(def main () -> (list (list i64))
+  (let ((r (make-Router inc)))
+    (list (via-apply r (list r)) (unannotated r) (let-poly r) (meets t r) (meets nil r))))
