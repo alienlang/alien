@@ -1152,29 +1152,45 @@
   (def- diff-max-bytes () -> i64
     67108864)
 
-  ;; Operations of a diff under construction (reversed) and the pointer bytes still available.
-  (struct DAcc (ops (list JPatchOp)) (room i64))
+  ;; Hash-consing table of one diff: strings, JBig digits and structural keys map to dense ids, so identical values
+  ;; share an id and no value's text is ever built (a container key lists only the ids of its children).
+  (struct Intern (strs (map str i64)) (bigs (map str i64)) (keys (map str i64)) (next i64))
+
+  ;; Interned id tree of a value: its id and, for an array or object, the trees of its elements or members (IdNone: not
+  ;; interned yet). An array diff builds the trees of the element pairs it diffs and hands them down, so the arrays
+  ;; nested below a changed element never re-intern their values level after level.
+  (data IdT
+    (IdNone)
+    (IdLeaf (id i64))
+    (IdArr (id i64) (kids (vec IdT)))
+    (IdObj (id i64) (kids (map str IdT))))
+
+  ;; Operations of a diff under construction (reversed), the pointer bytes still available and the interning table
+  ;; shared by the whole diff, so ids taken anywhere in it compare.
+  (struct DAcc (ops (list JPatchOp)) (room i64) (tab Intern))
 
   ;; Computes an RFC 6902 patch turning old into new. Equal subtrees emit nothing; object members are removed, added,
   ;; renamed (move) or diffed recursively; arrays follow a longest-common-subsequence edit script with paired changes.
-  ;; Applying the result reproduces new exactly (integer versus float and the sign of zero included).
+  ;; Applying the result reproduces new exactly (integer versus float and the sign of zero included). No value is
+  ;; interned more than twice and added members are indexed in linear time, so outside the LCS tables the work is linear.
   (def jpatch-diff ((old JVal) (new JVal)) -> (res/Result (list JPatchOp) str)
-    (match (diff-val old new nil 0 (make-dacc nil (diff-max-bytes)))
+    (match (diff-val old new (IdNone) (IdNone) nil 0 (make-dacc nil (diff-max-bytes) (intern-new)))
       ((res/Err e) (res/Err e))
       ((res/Ok acc) (res/Ok (reverse (dacc-ops acc))))))
 
-  ;; Diffs a against b at the location named by the reversed raw tokens loc.
-  (def- diff-val ((a JVal) (b JVal) (loc (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
+  ;; Diffs a against b at the location named by the reversed raw tokens loc; ia and ib are their id trees when an
+  ;; enclosing array diff already built them, else IdNone.
+  (def- diff-val ((a JVal) (b JVal) (ia IdT) (ib IdT) (loc (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
     (if (fx>= depth (max-nesting))
       (res/Err (diff-nest-msg))
       (match a
         ((JObj ma)
          (match b
-           ((JObj mb) (diff-obj ma mb loc depth acc))
+           ((JObj mb) (diff-obj ma mb ia ib loc depth acc))
            (_ (emit-op acc 2 loc b))))
         ((JArr xa)
          (match b
-           ((JArr xb) (diff-arr xa xb loc depth acc))
+           ((JArr xb) (diff-arr xa xb ia ib loc depth acc))
            (_ (emit-op acc 2 loc b))))
         (_ (if (and (not (jval-container? b)) (scalar-eq? a b t)) (res/Ok acc) (emit-op acc 2 loc b))))))
 
@@ -1216,7 +1232,7 @@
                                    ((fx= kind 1) (PRemove p))
                                    (t (PReplace p v)))
                                  (dacc-ops acc))
-                           room)))))
+                           room (dacc-tab acc))))))
 
   ;; Adds a move from floc to tloc.
   (def- emit-move ((acc DAcc) (floc (list str)) (tloc (list str))) -> (res/Result DAcc str)
@@ -1224,11 +1240,7 @@
       (if (fx< r1 0)
         (res/Err (diff-bytes-msg))
         (bind ((p str) (r2 i64)) (loc-ptr tloc r1)
-          (if (fx< r2 0) (res/Err (diff-bytes-msg)) (res/Ok (make-dacc (cons (PMove f p) (dacc-ops acc)) r2)))))))
-
-  ;; Hash-consing table of one diff step: strings, JBig digits and structural keys map to dense ids, so identical values
-  ;; share an id and no value's text is ever built (a container key lists only the ids of its children).
-  (struct Intern (strs (map str i64)) (bigs (map str i64)) (keys (map str i64)) (next i64))
+          (if (fx< r2 0) (res/Err (diff-bytes-msg)) (res/Ok (make-dacc (cons (PMove f p) (dacc-ops acc)) r2 (dacc-tab acc))))))))
 
   ;; Empty interning table.
   (def- intern-new () -> Intern
@@ -1305,20 +1317,78 @@
             (values -1 t2)
             (intern-mems m (cdr ks) depth t2 (cons "," (cons (str id) (cons ":" (cons (str kid) acc))))))))))
 
+  ;; Id of an id tree (-1 for IdNone).
+  (def- idt-id ((it IdT)) -> i64
+    (match it
+      ((IdNone) -1)
+      ((IdLeaf i) i)
+      ((IdArr i _) i)
+      ((IdObj i _) i)))
+
+  ;; Id tree of v in tab, keyed exactly as intern-id keys v (so ids of both kinds compare); its id is -1 past 1024
+  ;; nested containers.
+  (def- intern-tree ((v JVal) (tab Intern) (depth i64)) -> (values IdT Intern)
+    (match v
+      ((JArr xs) (if (fx>= depth (max-nesting)) (values (IdLeaf -1) tab) (tree-elems xs 0 (len xs) (fx+ depth 1) tab nil (list "["))))
+      ((JObj m) (if (fx>= depth (max-nesting)) (values (IdLeaf -1) tab) (tree-mems m (map-keys m) (fx+ depth 1) tab (map) (list "{"))))
+      (_ (bind ((id i64) (t2 Intern)) (intern-id v tab depth) (values (IdLeaf id) t2)))))
+
+  ;; Interns the elements xs[i, n) onto the reversed trees kids and their ids into the array key pieces acc (an array of
+  ;; more than 65,536 elements takes a fresh id instead of a key).
+  (def- tree-elems ((xs (vec JVal)) (i i64) (n i64) (depth i64) (tab Intern) (kids (list IdT)) (acc (list str)))
+                    -> (values IdT Intern)
+    (if (fx>= i n)
+      (bind ((id i64) (t2 Intern)) (if (fx> n 65536) (fresh-id tab) (intern-key (bytes-concat (reverse acc)) tab))
+        (values (IdArr id (apply vec (reverse kids))) t2))
+      (bind ((kt IdT) (t2 Intern)) (intern-tree (at xs i) tab depth)
+        (if (fx< (idt-id kt) 0)
+          (values kt t2)
+          (tree-elems xs (fx+ i 1) n depth t2 (cons kt kids) (if (fx> n 65536) acc (cons "," (cons (str (idt-id kt)) acc))))))))
+
+  ;; Interns the members named by ks into the trees kids and their name and value ids into the object key pieces acc (an
+  ;; object of more than 65,536 members takes a fresh id instead of a key).
+  (def- tree-mems ((m (map str JVal)) (ks (list str)) (depth i64) (tab Intern) (kids (map str IdT)) (acc (list str)))
+                   -> (values IdT Intern)
+    (if (null ks)
+      (bind ((id i64) (t2 Intern)) (if (fx> (len m) 65536) (fresh-id tab) (intern-key (bytes-concat (reverse acc)) tab))
+        (values (IdObj id kids) t2))
+      (bind ((kid i64) (t1 Intern)) (intern-str (car ks) tab)
+        (bind ((vt IdT) (t2 Intern)) (intern-tree (get m (car ks)) t1 depth)
+          (if (fx< (idt-id vt) 0)
+            (values vt t2)
+            (tree-mems m (cdr ks) depth t2 (put kids (car ks) vt)
+                       (if (fx> (len m) 65536) acc (cons "," (cons (str (idt-id vt)) (cons ":" (cons (str kid) acc)))))))))))
+
+  ;; Tree of member k of an interned object, or IdNone.
+  (def- kid-tree ((it IdT) (k str)) -> IdT
+    (match it
+      ((IdObj _ kids) (get-or kids k (IdNone)))
+      (_ (IdNone))))
+
+  ;; Id of member k of m: read from the object's tree it when that is interned, else interned now (from level 0).
+  (def- member-id ((m (map str JVal)) (it IdT) (k str) (acc DAcc)) -> (res/Result (pair i64 DAcc) str)
+    (let ((kt (kid-tree it k)))
+      (match kt
+        ((IdNone)
+         (bind ((id i64) (t2 Intern)) (intern-id (get m k) (dacc-tab acc) 0)
+           (if (fx< id 0) (res/Err (diff-nest-msg)) (res/Ok (cons id (dacc-with-tab acc t2))))))
+        (_ (res/Ok (cons (idt-id kt) acc))))))
+
   ;; Diffs two objects: renames (move), removals, recursive member diffs and additions, each in name order.
-  (def- diff-obj ((ma (map str JVal)) (mb (map str JVal)) (loc (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
+  (def- diff-obj ((ma (map str JVal)) (mb (map str JVal)) (ia IdT) (ib IdT) (loc (list str)) (depth i64) (acc DAcc))
+                  -> (res/Result DAcc str)
     (let ((removed (keys-missing (map-keys ma) mb nil))
           (added (keys-missing (map-keys mb) ma nil)))
-      (match (fp-index mb added (intern-new) (map))
+      (match (fp-index mb ib (reverse added) acc (map))
         ((res/Err e) (res/Err e))
         ((res/Ok ti)
-         (match (diff-renames ma removed (car ti) (cdr ti) loc acc nil (map))
+         (match (diff-renames ma ia removed (cdr ti) loc (car ti) nil (map))
            ((res/Err e) (res/Err e))
            ((res/Ok st)
             (match (emit-removes (cdr (car st)) loc (car (car st)))
               ((res/Err e) (res/Err e))
               ((res/Ok acc3)
-               (match (diff-common ma mb (map-keys ma) loc depth acc3)
+               (match (diff-common ma mb ia ib (map-keys ma) loc depth acc3)
                  ((res/Err e) (res/Err e))
                  ((res/Ok acc4) (emit-adds mb added (cdr st) loc acc4)))))))))))
 
@@ -1329,30 +1399,34 @@
       ((has m (car ks)) (keys-missing (cdr ks) m acc))
       (t (keys-missing (cdr ks) m (cons (car ks) acc)))))
 
-  ;; Maps the interned id of each added member value to the added names carrying it (in name order).
-  (def- fp-index ((mb (map str JVal)) (ks (list str)) (tab Intern) (idx (map i64 (list str))))
-                  -> (res/Result (pair Intern (map i64 (list str))) str)
+  ;; Maps the interned id of each added member value to the added names carrying it, in name order: ks lists the names
+  ;; in reverse name order, so consing each one in front keeps the work linear however many names share an id.
+  (def- fp-index ((mb (map str JVal)) (ib IdT) (ks (list str)) (acc DAcc) (idx (map i64 (list str))))
+                  -> (res/Result (pair DAcc (map i64 (list str))) str)
     (if (null ks)
-      (res/Ok (cons tab idx))
-      (bind ((id i64) (t2 Intern)) (intern-id (get mb (car ks)) tab 0)
-        (if (fx< id 0) (res/Err (diff-nest-msg)) (fp-index mb (cdr ks) t2 (put idx id (append (get-or idx id nil) (list (car ks)))))))))
+      (res/Ok (cons acc idx))
+      (match (member-id mb ib (car ks) acc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok r) (fp-index mb ib (cdr ks) (cdr r) (put idx (car r) (cons (car ks) (get-or idx (car r) nil))))))))
 
   ;; Emits a move for each removed member whose value is identical to an unused added member; returns
   ;; ((acc . unmatched-removed) . used-added-names).
-  (def- diff-renames ((ma (map str JVal)) (removed (list str)) (tab Intern) (idx (map i64 (list str))) (loc (list str))
+  (def- diff-renames ((ma (map str JVal)) (ia IdT) (removed (list str)) (idx (map i64 (list str))) (loc (list str))
                       (acc DAcc) (gone (list str)) (used (map str bool))) -> (res/Result (pair (pair DAcc (list str)) (map str bool)) str)
     (if (null removed)
       (res/Ok (cons (cons acc (reverse gone)) used))
       (let ((r (car removed)))
-        (bind ((id i64) (t2 Intern)) (intern-id (get ma r) tab 0)
-          (if (fx< id 0)
-            (res/Err (diff-nest-msg))
-            (let ((cands (get-or idx id nil)))
-              (if (null cands)
-                (diff-renames ma (cdr removed) t2 idx loc acc (cons r gone) used)
-                (match (emit-move acc (cons r loc) (cons (car cands) loc))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok a2) (diff-renames ma (cdr removed) t2 (put idx id (cdr cands)) loc a2 gone (put used (car cands) t)))))))))))
+        (match (member-id ma ia r acc)
+          ((res/Err e) (res/Err e))
+          ((res/Ok mi)
+           (let* ((id (car mi))
+                  (a1 (cdr mi))
+                  (cands (get-or idx id nil)))
+             (if (null cands)
+               (diff-renames ma ia (cdr removed) idx loc a1 (cons r gone) used)
+               (match (emit-move a1 (cons r loc) (cons (car cands) loc))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok a2) (diff-renames ma ia (cdr removed) (put idx id (cdr cands)) loc a2 gone (put used (car cands) t)))))))))))
 
   ;; Emits a remove for each name.
   (def- emit-removes ((ks (list str)) (loc (list str)) (acc DAcc)) -> (res/Result DAcc str)
@@ -1372,45 +1446,65 @@
          ((res/Err e) (res/Err e))
          ((res/Ok a2) (emit-adds mb (cdr ks) used loc a2))))))
 
-  ;; Recursively diffs the members of ma (names ks) that are also members of mb.
-  (def- diff-common ((ma (map str JVal)) (mb (map str JVal)) (ks (list str)) (loc (list str)) (depth i64) (acc DAcc))
-                     -> (res/Result DAcc str)
+  ;; Recursively diffs the members of ma (names ks) that are also members of mb, handing down their id trees.
+  (def- diff-common ((ma (map str JVal)) (mb (map str JVal)) (ia IdT) (ib IdT) (ks (list str)) (loc (list str)) (depth i64)
+                     (acc DAcc)) -> (res/Result DAcc str)
     (cond
       ((null ks) (res/Ok acc))
-      ((not (has mb (car ks))) (diff-common ma mb (cdr ks) loc depth acc))
+      ((not (has mb (car ks))) (diff-common ma mb ia ib (cdr ks) loc depth acc))
       (t
-       (match (diff-val (get ma (car ks)) (get mb (car ks)) (cons (car ks) loc) (fx+ depth 1) acc)
-         ((res/Err e) (res/Err e))
-         ((res/Ok a2) (diff-common ma mb (cdr ks) loc depth a2))))))
+       (let ((k (car ks)))
+         (match (diff-val (get ma k) (get mb k) (kid-tree ia k) (kid-tree ib k) (cons k loc) (fx+ depth 1) acc)
+           ((res/Err e) (res/Err e))
+           ((res/Ok a2) (diff-common ma mb ia ib (cdr ks) loc depth a2)))))))
 
-  ;; Interns the elements xs[i, n) as ids written into out, sharing the table.
-  (def- intern-fps ((xs (vec JVal)) (i i64) (n i64) (tab Intern) (out !i64-vec)) -> (res/Result (pair Intern i64-vec) str)
+  ;; Ids of the elements of xs: read from the array's tree it when that is built, else interned now (each element from
+  ;; level 0, without building trees).
+  (def- elem-ids ((xs (vec JVal)) (it IdT) (acc DAcc)) -> (res/Result (pair i64-vec DAcc) str)
+    (match it
+      ((IdArr _ kids) (res/Ok (cons (ids-vec kids 0 (len kids) (i64-vec-make (len kids) 0)) acc)))
+      (_ (id-list xs 0 (len xs) (dacc-tab acc) (i64-vec-make (len xs) 0) acc))))
+
+  ;; Writes the ids of the trees kids[i, n) into out.
+  (def- ids-vec ((kids (vec IdT)) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out (ids-vec kids (fx+ i 1) n (i64-vec-set out i (idt-id (at kids i))))))
+
+  ;; Interns the elements xs[i, n) as ids written into out.
+  (def- id-list ((xs (vec JVal)) (i i64) (n i64) (tab Intern) (out !i64-vec) (acc DAcc)) -> (res/Result (pair i64-vec DAcc) str)
     (if (fx>= i n)
-      (res/Ok (cons tab out))
+      (res/Ok (cons out (dacc-with-tab acc tab)))
       (bind ((id i64) (t2 Intern)) (intern-id (at xs i) tab 0)
-        (if (fx< id 0) (res/Err (diff-nest-msg)) (intern-fps xs (fx+ i 1) n t2 (i64-vec-set out i id))))))
+        (if (fx< id 0) (res/Err (diff-nest-msg)) (id-list xs (fx+ i 1) n t2 (i64-vec-set out i id) acc)))))
+
+  ;; Id tree of element i of xs: read from the array's tree it when that is built, else built now (from level 0).
+  (def- elem-tree ((xs (vec JVal)) (it IdT) (i i64) (acc DAcc)) -> (res/Result (pair IdT DAcc) str)
+    (match it
+      ((IdArr _ kids) (res/Ok (cons (at kids i) acc)))
+      (_ (bind ((kt IdT) (t2 Intern)) (intern-tree (at xs i) (dacc-tab acc) 0)
+           (if (fx< (idt-id kt) 0) (res/Err (diff-nest-msg)) (res/Ok (cons kt (dacc-with-tab acc t2))))))))
 
   ;; Diffs two arrays: common prefix and suffix are kept, the middle follows an LCS edit script when its table fits
   ;; lcs-max-cells (otherwise it is one changed region), and changed regions pair removals with additions.
-  (def- diff-arr ((xa (vec JVal)) (xb (vec JVal)) (loc (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
-    (let ((n (len xa))
-          (m (len xb)))
-      (match (intern-fps xa 0 n (intern-new) (i64-vec-make n 0))
-        ((res/Err e) (res/Err e))
-        ((res/Ok pa)
-         (match (intern-fps xb 0 m (car pa) (i64-vec-make m 0))
-           ((res/Err e) (res/Err e))
-           ((res/Ok pb)
-            (let* ((ia (cdr pa))
-                   (ib (cdr pb))
-                   (pre (common-prefix ia ib 0 n m))
-                   (suf (common-suffix ia ib 0 (fx- n pre) (fx- m pre) n m))
-                   (n2 (fx- (fx- n pre) suf))
-                   (m2 (fx- (fx- m pre) suf))
-                   (codes (if (and (fx> n2 0) (fx> m2 0) (fx<= (fx* (fx+ n2 1) (fx+ m2 1)) (lcs-max-cells)))
-                            (lcs-codes ia ib pre n2 m2)
-                            (append (repeat-code 1 n2 nil) (repeat-code 2 m2 nil)))))
-              (gen-edits codes xa xb pre pre pre nil nil loc depth acc))))))))
+  (def- diff-arr ((xa (vec JVal)) (xb (vec JVal)) (ia IdT) (ib IdT) (loc (list str)) (depth i64) (acc DAcc))
+                  -> (res/Result DAcc str)
+    (match (elem-ids xa ia acc)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ra)
+       (match (elem-ids xb ib (cdr ra))
+         ((res/Err e) (res/Err e))
+         ((res/Ok rb)
+          (let* ((va (car ra))
+                 (vb (car rb))
+                 (n (len xa))
+                 (m (len xb))
+                 (pre (common-prefix va vb 0 n m))
+                 (suf (common-suffix va vb 0 (fx- n pre) (fx- m pre) n m))
+                 (n2 (fx- (fx- n pre) suf))
+                 (m2 (fx- (fx- m pre) suf))
+                 (codes (if (and (fx> n2 0) (fx> m2 0) (fx<= (fx* (fx+ n2 1) (fx+ m2 1)) (lcs-max-cells)))
+                          (lcs-codes va vb pre n2 m2)
+                          (append (repeat-code 1 n2 nil) (repeat-code 2 m2 nil)))))
+            (gen-edits codes (EdArrs xa xb va vb ia ib) pre pre pre nil nil loc depth (cdr rb))))))))
 
   ;; Length of the common prefix of a[0, n) and b[0, m) starting at i.
   (def- common-prefix ((a i64-vec) (b i64-vec) (i i64) (n i64) (m i64)) -> i64
@@ -1457,42 +1551,56 @@
        (lcs-walk a b off n m tab (fx+ i 1) j (cons 1 acc)))
       (t (lcs-walk a b off n m tab i (fx+ j 1) (cons 2 acc)))))
 
-  ;; Turns edit codes into operations. ia and ib index the next unconsumed elements of xa and xb, pos is the index in
-  ;; the partially patched array, and dels/adds collect the current changed region in reverse.
-  (def- gen-edits ((codes (list i64)) (xa (vec JVal)) (xb (vec JVal)) (ia i64) (ib i64) (pos i64) (dels (list JVal))
-                   (adds (list JVal)) (loc (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
+  ;; The two arrays of one array diff: their elements, element ids and id trees (or IdNone).
+  (data EdArrs
+    (EdArrs (xa (vec JVal)) (xb (vec JVal)) (va i64-vec) (vb i64-vec) (ta IdT) (tb IdT)))
+
+  ;; Turns edit codes into operations. i and j index the next unconsumed elements of the two arrays, pos is the index
+  ;; in the partially patched array, and dels/adds collect the element indices of the current changed region in
+  ;; reverse.
+  (def- gen-edits ((codes (list i64)) (ar EdArrs) (i i64) (j i64) (pos i64) (dels (list i64)) (adds (list i64))
+                   (loc (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
     (cond
       ((or (null codes) (fx= (car codes) 0))
-       (match (gen-region (reverse dels) (reverse adds) pos loc depth acc)
+       (match (gen-region (reverse dels) (reverse adds) ar pos loc depth acc)
          ((res/Err e) (res/Err e))
          ((res/Ok r)
           (if (null codes)
             (res/Ok (car r))
-            (gen-edits (cdr codes) xa xb (fx+ ia 1) (fx+ ib 1) (fx+ (cdr r) 1) nil nil loc depth (car r))))))
-      ((fx= (car codes) 1)
-       (gen-edits (cdr codes) xa xb (fx+ ia 1) ib pos (cons (at xa ia) dels) adds loc depth acc))
-      (t
-       (gen-edits (cdr codes) xa xb ia (fx+ ib 1) pos dels (cons (at xb ib) adds) loc depth acc))))
+            (gen-edits (cdr codes) ar (fx+ i 1) (fx+ j 1) (fx+ (cdr r) 1) nil nil loc depth (car r))))))
+      ((fx= (car codes) 1) (gen-edits (cdr codes) ar (fx+ i 1) j pos (cons i dels) adds loc depth acc))
+      (t (gen-edits (cdr codes) ar i (fx+ j 1) pos dels (cons j adds) loc depth acc))))
 
-  ;; Emits one changed region at index pos: paired elements are diffed in place, extra old elements removed and extra
-  ;; new elements added; returns the operations and the index after the region.
-  (def- gen-region ((dels (list JVal)) (adds (list JVal)) (pos i64) (loc (list str)) (depth i64) (acc DAcc))
+  ;; Emits one changed region at index pos: paired elements (by index) with equal ids are identical and kept, other
+  ;; pairs are diffed in place with their id trees (built here once when the arrays have none), extra old elements are
+  ;; removed and extra new elements added; returns the operations and the index after the region.
+  (def- gen-region ((dels (list i64)) (adds (list i64)) (ar EdArrs) (pos i64) (loc (list str)) (depth i64) (acc DAcc))
                     -> (res/Result (pair DAcc i64) str)
-    (let ((here (cons (str pos) loc)))
-      (cond
-        ((and (pairp dels) (pairp adds))
-         (match (diff-val (car dels) (car adds) here (fx+ depth 1) acc)
-           ((res/Err e) (res/Err e))
-           ((res/Ok a2) (gen-region (cdr dels) (cdr adds) (fx+ pos 1) loc depth a2))))
-        ((pairp dels)
-         (match (emit-op acc 1 here (JNull))
-           ((res/Err e) (res/Err e))
-           ((res/Ok a2) (gen-region (cdr dels) nil pos loc depth a2))))
-        ((pairp adds)
-         (match (emit-op acc 0 here (car adds))
-           ((res/Err e) (res/Err e))
-           ((res/Ok a2) (gen-region nil (cdr adds) (fx+ pos 1) loc depth a2))))
-        (t (res/Ok (cons acc pos))))))
+    (match ar
+      ((EdArrs xa xb va vb ta tb)
+       (let ((here (cons (str pos) loc)))
+         (cond
+           ((and (pairp dels) (pairp adds) (fx= (i64-vec-ref va (car dels)) (i64-vec-ref vb (car adds))))
+            (gen-region (cdr dels) (cdr adds) ar (fx+ pos 1) loc depth acc))
+           ((and (pairp dels) (pairp adds))
+            (match (elem-tree xa ta (car dels) acc)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ra)
+               (match (elem-tree xb tb (car adds) (cdr ra))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok rb)
+                  (match (diff-val (at xa (car dels)) (at xb (car adds)) (car ra) (car rb) here (fx+ depth 1) (cdr rb))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok a2) (gen-region (cdr dels) (cdr adds) ar (fx+ pos 1) loc depth a2))))))))
+           ((pairp dels)
+            (match (emit-op acc 1 here (JNull))
+              ((res/Err e) (res/Err e))
+              ((res/Ok a2) (gen-region (cdr dels) nil ar pos loc depth a2))))
+           ((pairp adds)
+            (match (emit-op acc 0 here (at xb (car adds)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok a2) (gen-region nil (cdr adds) ar (fx+ pos 1) loc depth a2))))
+           (t (res/Ok (cons acc pos))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; RFC 9535 JSONPath: options and syntax tree
