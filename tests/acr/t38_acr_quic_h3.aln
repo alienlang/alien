@@ -9,6 +9,10 @@
 ;;;      streams, RESET_STREAM, junk datagram resilience and graceful CONNECTION_CLOSE.
 ;;;   3. HTTP/3 + QPACK units and a live HTTP/3 server/client exchanging concurrent GET/POST requests
 ;;;      with > 32 KiB bodies, followed by GOAWAY and an H3_NO_ERROR CONNECTION_CLOSE.
+;;;   5. Round 15 (Neon audit 9326119c): wrapped long header Length (live 1-datagram spin), live clock
+;;;      after blocking receives (API timeouts, idle timer, RTT through a delaying relay), empty
+;;;      STREAM/CRYPTO frames, wrapped ACK ranges, offset+length overflow, QPACK N bit/Base sign/field
+;;;      section limits, 8-byte varint framing, RFC 9114 framing/stream/value rules and RFC 9000 edge cases.
 ;;;   4. Adversarial regressions: QPACK integer overflow, overlapping STREAM/CRYPTO reassembly bounds,
 ;;;      RESET_STREAM flow control and cleanup, pre-auth Initial checks, the 3x anti-amplification limit
 ;;;      and handshake timeout, RFC 9114 header/trailer validation, the replay floor, control and
@@ -744,7 +748,8 @@
     (check "uni unknown stream ignored" (and (fx= (h3/h3-uni-check (list 0 2 3) 33) 0) (fx= (h3/h3-uni-check (list 0) 2) 0)))
     21))
 
-;; Test server handler: /hello, /echo (POST), /big (40 000 bytes) and 404 for everything else.
+;; Test server handler: /hello, /echo (POST), /big (40 000 bytes), /nocontent (204 whose body must be
+;; dropped) and 404 for everything else.
 (def- h3-handler ((r h3/H3Request)) -> h3/H3Response
   (let ((m (h3/h3request-method r))
         (p (h3/h3request-path r))
@@ -758,6 +763,7 @@
                                      (cons "x-authority" (h3/h3request-authority r)))
          body))
       ((and (equal m "GET") (equal p "/big")) (h3/make-h3response 200 (list (cons "content-type" "application/octet-stream")) (pattern 42 40000)))
+      ((and (equal m "GET") (equal p "/nocontent")) (h3/make-h3response 204 (list (cons "x-n" "1")) "dropped body"))
       (t (h3/make-h3response 404 (list (cons "content-type" "text/plain")) "not found")))))
 
 ;; One concurrent HTTP/3 request; kind 0 GET /hello, 1 POST /echo (36 KiB), 2 GET /big, 3 GET /missing.
@@ -853,6 +859,10 @@
             (check "h3 client helper notices a dead QUIC actor" (await-not-polling cl 40))
             (check "h3 stop with a dead client" (h3/acr-h3-stop srv))))))))
 
+;; Number of headers named name.
+(def- count-hdr ((hs (list (pair str str))) (name str) (acc i64)) -> i64
+  (if (null hs) acc (count-hdr (cdr hs) name (if (equal (car (car hs)) name) (fx+ acc 1) acc))))
+
 ;; Run the live HTTP/3 phase and return (requests-ok goaway-id close-code).
 (def- run-h3-live () -> (list i64) (!io !actors !fs-ro !dyn)
   (let* ((me (self))
@@ -872,6 +882,11 @@
                  (rh (h3/acr-h3-request cl "HEAD" "/hello" nil "" 20000))
                  (_rh (check "h3 HEAD /hello" (and (not (null rh)) (fx= (h3/h3response-status rh) 200) (equal (h3/h3response-body rh) "")
                                                    (equal (h3/h3-header-get (h3/h3response-headers rh) "content-length") "8"))))
+                 (r204 (h3/acr-h3-request cl "GET" "/nocontent" nil "" 20000))
+                 (_r204 (check "h3 204 without content-length or DATA"
+                          (and (not (null r204)) (fx= (h3/h3response-status r204) 204) (equal (h3/h3response-body r204) "")
+                               (equal (h3/h3-header-get (h3/h3response-headers r204) "x-n") "1")
+                               (fx= (count-hdr (h3/h3response-headers r204) "content-length" 0) 0))))
                  (qc (h3/h3client-conn cl))
                  (bad (q/quic-open-stream qc t))
                  (_bs (check "h3 malformed request sent"
@@ -894,13 +909,430 @@
                  (_dq (check-dead-quic-client scfg ccfg)))
             (list (fx+ oks 2) g (if (null cst) -1 (q/quicstats-peer-code cst)))))))))
 
+;; ============================================================================
+;; Phase 4: round 15 hardening regressions (Neon audit 9326119c)
+;; ============================================================================
+
+;; Largest varint value the QUIC codec represents (2^60 - 1).
+(def- ceil60 () -> i64 1152921504606846975)
+
+;; XOR equal-length byte strings from offset i (test-side nonce and mask arithmetic).
+(def- t-xor ((a str) (b str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len a)) (bytes-concat (reverse acc))
+    (t-xor a b (fx+ i 1) (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
+
+;; Big-endian bytes of v over n bytes.
+(def- t-be ((v i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (t-be (fxshr v 8) (fx- n 1) (cons (bytes-byte (fxand v 255)) acc))))
+
+;; Independently protect a packet with an arbitrary unmasked first byte b0 and a 4-byte packet number:
+;; mid is the header between the first byte and the packet number (RFC 9001 Section 5 with ChaCha20).
+(def- t-seal ((b0 i64) (mid str) (pn i64) (payload str) (k q/QKeys) (long bool)) -> str
+  (let* ((pnb (t-be pn 4 nil))
+         (hdr (cat (bytes-byte b0) mid pnb))
+         (nonce (t-xor (q/qkeys-iv k) (cat (t-be 0 4 nil) (t-be pn 8 nil)) 0 nil))
+         (ct (tls/aead-encrypt (q/qkeys-key k) nonce hdr payload))
+         (mask (sub (tls/chacha20-block (q/qkeys-hp k) (bytes-u32-at ct 0) (sub ct 4 16)) 0 5)))
+    (cat (bytes-byte (fxxor b0 (fxand (byte mask 0) (if long 15 31)))) mid (t-xor pnb (sub mask 1 5) 0 nil) ct)))
+
+;; Long header bytes after the first byte of a token-less Initial (0) or Handshake (2) packet whose
+;; payload is n bytes, up to the 4-byte packet number.
+(def- t-long-mid ((ptype i64) (dcid str) (scid str) (n i64)) -> str
+  (cat (t-be 1 4 nil) (bytes-byte (len dcid)) dcid (bytes-byte (len scid)) scid
+       (if (fx= ptype 0) (bytes-byte 0) "") (vlq-bytes (fx+ n 20))))
+
+;; Client Initial keys of the debug connections' original DCID.
+(def- dbg-ck () -> q/QKeys (q/quic-derive-keys (car (q/quic-initial-secrets "origdcid"))))
+
+;; A client Initial to the debug server connection with packet number pn and the given frames.
+(def- dbg-initial ((pn i64) (fs (list q/QFrame))) -> str
+  (q/quic-protect-long 0 "origdcid" "peerscid" "" pn -1 (q/quic-encode-frames fs) (dbg-ck)))
+
+;; The C1 packet: a Handshake long header whose Length is 2^60 - 1 (pnoff + Length wraps negative).
+(def- c1-packet ((dcid str)) -> str
+  (cat (hx "e000000001") (bytes-byte (len dcid)) dcid (hx "08") "attacker" (hx "cfffffffffffffff") (pattern 6 24)))
+
+;; Report rows of q/quic-debug-dgrams on a fresh server (or client) connection in space 0.
+(def- dgrams ((client bool) (ds (list str))) -> (list (list i64)) (q/quic-debug-dgrams (dbg-cfg 1048576 262144) client 0 ds))
+
+;; Field k of the last report row.
+(def- last-row ((rows (list (list i64))) (k i64)) -> i64 (nth k (nth (fx- (len rows) 1) rows)))
+
+;; Field k of every report row.
+(def- col ((rows (list (list i64))) (k i64) (acc (list i64))) -> (list i64)
+  (if (null rows) (reverse acc) (col (cdr rows) k (cons (nth k (car rows)) acc))))
+
+;; PADDING-only Initials with packet numbers from, from+2, ... to (non-eliciting, raising the floor).
+(def- pad-initials ((pn i64) (to i64) (acc (list str))) -> (list str)
+  (if (fx> pn to) (reverse acc) (pad-initials (fx+ pn 2) to (cons (dbg-initial pn (list (q/FPadding 30))) acc))))
+
+;; n copies of frame f.
+(def- frames-n ((f q/QFrame) (n i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx<= n 0) acc (frames-n f (fx- n 1) (cons f acc))))
+
+;; n empty CRYPTO frames at offsets from, from+1, ...
+(def- empty-cryptos ((from i64) (n i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx<= n 0) acc (empty-cryptos (fx+ from 1) (fx- n 1) (cons (q/FCrypto from "") acc))))
+
+;; One byte-string transport parameter.
+(def- tpb ((id i64) (b str)) -> str (cat (vlq-bytes id) (vlq-bytes (len b)) b))
+
+;; STREAM frame (OFF and LEN bits) on stream 0 carrying n bytes of src at offset off.
+(def- t-stream-hex ((src str) (off i64) (n i64)) -> str (cat (hx "0e00") (vlq-bytes off) (vlq-bytes n) (sub src 0 n)))
+
+;; CRYPTO frame carrying n bytes of src at offset off.
+(def- t-crypto-hex ((src str) (off i64) (n i64)) -> str (cat (hx "06") (vlq-bytes off) (vlq-bytes n) (sub src 0 n)))
+
+;; Error code after a ClientHello whose transport parameters are a valid initial_source_connection_id
+;; plus tp, on a debug server whose signing seed is set so the full server flight can run.
+(def- ch-tp ((tp str)) -> i64
+  (nth 0 (q/quic-debug-frames (q/make-quicconfig (pattern 4 32) "" "t38" 0 30000 1048576 262144 100) nil 0
+           (list (q/FCrypto 0 (client-hello "t38" (cat (tpb 15 "peerscid") tp)))))))
+
+;; QUIC regressions C1, H2-H4 and M5 (codec and connection level).
+(def- test-r15-quic () -> i64
+  (let* ((ok-init (dbg-initial 0 (list (q/FPing) (q/FPadding 40))))
+         (big (pattern 23 64))
+         (ck (dbg-ck))
+         (sk (q/quic-derive-keys (cdr (q/quic-initial-secrets "origdcid"))))
+         (k1 (q/quic-derive-keys (sha256 "t38 1-RTT")))
+         (kp1 (t-seal 71 "conn-id8" 7 (q/quic-encode-frames (list (q/FPing) (q/FPadding 30))) k1 nil))
+         (kp0 (t-seal 67 "conn-id8" 7 (q/quic-encode-frames (list (q/FPing) (q/FPadding 30))) k1 nil))
+         (pl (q/quic-encode-frames (list (q/FPing) (q/FPadding 30))))
+         (rsv (t-seal 207 (t-long-mid 0 "origdcid" "peerscid" (len pl)) 0 pl ck t)))
+    (check "C1 wrapped long header Length rejected" (null (q/quic-parse-header (c1-packet "origdcid") 8)))
+    (check "C1 coalesced wrap datagram terminates"
+      (let ((rows (dgrams nil (list (cat ok-init (c1-packet "origdcid")) ok-init))))
+        (and (fx= (len rows) 2) (fx= (last-row rows 0) -1) (fx= (last-row rows 2) 1))))
+    (check "H2 empty STREAM keeps buffered chunk"
+      (let ((r (dbg 2 (list (q/FStream 0 10 "abcde" nil) (q/FStream 0 10 "" nil))))
+            (r2 (dbg 2 (list (q/FStream 0 10 "abcde" nil) (q/FStream 0 10 "" nil) (q/FStream 0 0 (pattern 3 10) nil)))))
+        (and (fx= (nth 0 r) -1) (fx= (nth 4 r) 5) (fx= (nth 5 r) 1) (fx= (nth 0 r2) -1) (fx= (nth 6 r2) 15) (fx= (nth 4 r2) 0))))
+    (check "H2 empty CRYPTO keeps data and spends no chunk cap"
+      (let ((r (dbg 0 (list (q/FCrypto 10 "abcde") (q/FCrypto 10 ""))))
+            (r2 (dbg 0 (empty-cryptos 1000 300 nil))))
+        (and (fx= (nth 0 r) -1) (fx= (nth 4 r) 5) (fx= (nth 5 r) 1) (fx= (nth 0 r2) -1) (fx= (nth 5 r2) 0))))
+    (check "H3 wrapped ACK range rejected" (null (q/quic-decode-frames (hx "0205000100cfffffffffffffffcfffffffffffffff"))))
+    (check "H3 ACK gap and range bounds"
+      (and (equal (q/quic-decode-frames (hx "020a0001000203")) (list (q/FAck 0 (list (cons 10 10) (cons 6 3)))))
+           (equal (q/quic-decode-frames (hx "020a0001000206")) (list (q/FAck 0 (list (cons 10 10) (cons 6 0)))))
+           (null (q/quic-decode-frames (hx "020a0001000207")))
+           (null (q/quic-decode-frames (hx "0201000100000000")))))
+    (check "H4 STREAM offset+length overflow rejected"
+      (and (null (q/quic-decode-frames (t-stream-hex big (fx- (ceil60) 2) 5)))
+           (equal (q/quic-decode-frames (t-stream-hex big (fx- (ceil60) 5) 5)) (list (q/FStream 0 (fx- (ceil60) 5) (sub big 0 5) nil)))))
+    (check "H4 CRYPTO offset+length overflow rejected"
+      (and (null (q/quic-decode-frames (t-crypto-hex big (fx- (ceil60) 2) 5)))
+           (equal (q/quic-decode-frames (t-crypto-hex big (fx- (ceil60) 5) 5)) (list (q/FCrypto (fx- (ceil60) 5) (sub big 0 5))))))
+    (check "H4 huge offsets fail flow control and CRYPTO limits"
+      (and (fx= (nth 0 (dbg 2 (list (q/FStream 0 (fx- (ceil60) 2) "abcde" nil)))) 3)
+           (fx= (nth 0 (dbg 0 (list (q/FCrypto (fx- (ceil60) 2) "abcde")))) 13)
+           (fx= (nth 0 (dbg 2 (list (q/FStream 0 -3 "abcde" nil)))) 7)))
+    (check "M5 pn-decode near the ceiling"
+      (and (fx= (q/quic-pn-decode (fx- (ceil60) 10) (fxand (fx- (ceil60) 9) 4294967295) 32) (fx- (ceil60) 9))
+           (fx= (q/quic-pn-decode (ceil60) 0 8) (fx+ (fx- (ceil60) 255) 0))
+           (fx= (q/quic-pn-decode -7 5 8) 5)))
+    (check "M5 negative PADDING encodes nothing"
+      (and (equal (q/quic-encode-frame (q/FPadding -1)) "") (equal (q/quic-encode-frame (q/FPadding -9)) "")
+           (fx= (len (q/quic-encode-frame (q/FPadding 9))) 9)))
+    (check "M5 short header Key Phase 1 rejected"
+      (and (equal (open-pkt kp0 8 k1 6) pl) (equal (open-pkt kp1 8 k1 6) "")))
+    (check "M5 reserved bits after AEAD are PROTOCOL_VIOLATION"
+      (and (equal (open-pkt rsv 8 ck -1) "") (fx= (last-row (dgrams nil (list rsv)) 0) 10)
+           (fx= (last-row (dgrams nil (list ok-init)) 0) -1)))
+    (check "M5 replays re-ack only eliciting packets above the floor"
+      (let ((pad0 (dbg-initial 0 (list (q/FPadding 30))))
+            (ping1 (dbg-initial 1 (list (q/FPing))))
+            (ping0 (dbg-initial 0 (list (q/FPing)))))
+        (and (equal (col (dgrams nil (list pad0 pad0)) 1 nil) (list 0 0))
+             (equal (col (dgrams nil (list ping1 ping1)) 1 nil) (list 1 1))
+             (fx= (last-row (dgrams nil (cons ping0 (append (pad-initials 2 66 nil) (list ping0)))) 1) 0)
+             (fx= (last-row (dgrams nil (cons ping0 (append (pad-initials 2 62 nil) (list ping0)))) 1) 1))))
+    (check "M5 FINAL_SIZE_ERROR after RESET_STREAM"
+      (and (fx= (nth 0 (dbg 2 (list (q/FStream 0 0 "abc" nil) (q/FResetStream 0 0 10) (q/FResetStream 0 0 12)))) 6)
+           (fx= (nth 0 (dbg 2 (list (q/FStream 0 0 "abc" nil) (q/FResetStream 0 0 10) (q/FResetStream 0 0 10)))) -1)
+           (fx= (nth 0 (dbg 2 (list (q/FStream 0 0 "abc" nil) (q/FResetStream 0 0 10) (q/FStream 0 8 "xyz" nil)))) 6)
+           (fx= (nth 0 (dbg 2 (list (q/FStream 0 0 "abc" nil) (q/FResetStream 0 0 10) (q/FStream 0 2 "xyz" t)))) 6)
+           (fx= (nth 0 (dbg 2 (list (q/FStream 0 0 "abc" nil) (q/FResetStream 0 0 10) (q/FStream 0 5 "xyz" nil)))) -1)))
+    (check "M5 STREAM_STATE_ERROR for STOP_SENDING and MAX_STREAM_DATA"
+      (and (fx= (nth 0 (dbg 2 (list (q/FStopSending 2 0)))) 5) (fx= (nth 0 (dbg 2 (list (q/FStopSending 1 0)))) 5)
+           (fx= (nth 0 (dbg 2 (list (q/FMaxStreamData 2 100)))) 5) (fx= (nth 0 (dbg 2 (list (q/FMaxStreamData 5 100)))) 5)
+           (let ((r (dbg 2 (list (q/FMaxStreamData 4 100) (q/FMaxStreamData 0 7))))
+                 (r2 (dbg 2 (list (q/FStopSending 0 9)))))
+             (and (fx= (nth 0 r) -1) (fx= (nth 2 r) 2) (fx= (nth 7 r) 2) (fx= (nth 0 r2) -1) (fx= (nth 2 r2) 1)))))
+    (check "M5 PATH_CHALLENGE responses bounded"
+      (let ((r (dbg 2 (frames-n (q/FPathChallenge "abcdefgh") 300 nil))))
+        (and (fx= (nth 0 r) -1) (fx= (nth 8 r) 8) (fx= (nth 8 (dbg 2 (frames-n (q/FPathChallenge "abcdefgh") 3 nil))) 3))))
+    (check "M5 client-sent server-only transport parameters"
+      (and (fx= (ch-tp "") -1) (fx= (ch-tp (tpb 0 "origdcid")) 8) (fx= (ch-tp (tpb 2 (pattern 1 16))) 8)
+           (fx= (ch-tp (tpb 13 (pattern 2 41))) 8) (fx= (ch-tp (tpb 16 "retrysc1")) 8)))
+    (check "M5 client drops server Initials with a token"
+      (let ((tok (q/quic-protect-long 0 "ourscid1" "srvscid1" "tok" 0 -1 (q/quic-encode-frames (list (q/FPing))) sk))
+            (none (q/quic-protect-long 0 "ourscid1" "srvscid1" "" 0 -1 (q/quic-encode-frames (list (q/FPing))) sk)))
+        (and (fx= (last-row (dgrams t (list tok)) 2) 0) (fx= (last-row (dgrams t (list none)) 2) 1))))
+    19))
+
+;; n copies of the hex byte string h.
+(def- rep-hex ((h str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep-hex h (fx- n 1) (cons (hx h) acc))))
+
+;; True when a request with header x-v: v parses.
+(def- req-v ((v str)) -> bool
+  (not (null (h3/h3-parse-request (msg-wire (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/") (cons "x-v" v)) nil)))))
+
+;; True when a response of fields and extra frames parses (head: response to HEAD).
+(def- resp-ok ((fields (list (pair str str))) (rest (list h3/H3Frame)) (head bool)) -> bool
+  (not (null (h3/h3-parse-response (msg-wire fields rest) head))))
+
+;; HTTP/3 and QPACK regressions M1-M4 (codec and message level).
+(def- test-r15-h3 () -> i64
+  (let* ((settings (h3/h3-encode-frame (h3/H3Settings (list (cons 1 0)))))
+         (base (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "a.test") (cons ":path" "/p")))
+         (big-v (rep-hex "61" 65536 nil)))
+    (check "M1 never-index name reference decodes"
+      (and (equal (h3/qpack-decode-field-section (hx "0000710b2f696e6465782e68746d6c")) (list (cons ":path" "/index.html")))
+           (equal (h3/qpack-decode-field-section (hx "0000337864780161")) (list (cons "xdx" "a")))))
+    (check "M1 dynamic name reference still rejected" (null (h3/qpack-decode-field-section (hx "0000610161"))))
+    (check "M1 negative Base rejected, positive Delta Base allowed"
+      (and (null (h3/qpack-decode-field-section (hx "0080d1"))) (null (h3/qpack-decode-field-section (hx "00ffd1")))
+           (equal (h3/qpack-decode-field-section (hx "0005d1")) (list (cons ":method" "GET")))))
+    (check "M2 field section size limit"
+      (and (fx= (len (h3/qpack-decode-field-section (cat (hx "0000") (rep-hex "f4" 963 nil)))) 963)
+           (null (h3/qpack-decode-field-section (cat (hx "0000") (rep-hex "f4" 964 nil))))
+           (null (h3/h3-parse-request (msg-wire (append base (list (cons "x-big" big-v))) nil)))))
+    (check "M2 field line count limit"
+      (and (fx= (len (h3/qpack-decode-field-section (cat (hx "0000") (rep-hex "2000" 1024 nil)))) 1024)
+           (null (h3/qpack-decode-field-section (cat (hx "0000") (rep-hex "2000" 1025 nil))))))
+    (check "M3 8-byte overflowing varints are malformed"
+      (and (fx= (h3/h3-control-check (cat settings (hx "d000000000000000"))) 262)
+           (fx= (h3/h3-control-check (cat settings (hx "21d000000000000000"))) 262)
+           (fx= (h3/h3-control-check (cat settings (hx "c0000000000000"))) 0)))
+    (check "M4 client control stream rules"
+      (and (fx= (h3/h3-control-check-client (cat settings (h3/h3-encode-frame (h3/H3MaxPushId 4)))) 261)
+           (fx= (h3/h3-control-check (cat settings (h3/h3-encode-frame (h3/H3MaxPushId 4)))) 0)
+           (fx= (h3/h3-control-check-client (cat settings (h3/h3-encode-frame (h3/H3Goaway 5)))) 264)
+           (fx= (h3/h3-control-check-client (cat settings (h3/h3-encode-frame (h3/H3Goaway 8)))) 0)
+           (fx= (h3/h3-control-check (cat settings (h3/h3-encode-frame (h3/H3Goaway 5)))) 0)))
+    (check "M4 GOAWAY ids never increase"
+      (and (fx= (h3/h3-control-check-client (cat settings (h3/h3-encode-frame (h3/H3Goaway 8)) (h3/h3-encode-frame (h3/H3Goaway 12)))) 264)
+           (fx= (h3/h3-control-check (cat settings (h3/h3-encode-frame (h3/H3Goaway 3)) (h3/h3-encode-frame (h3/H3Goaway 4)))) 264)
+           (fx= (h3/h3-control-check-client (cat settings (h3/h3-encode-frame (h3/H3Goaway 8)) (h3/h3-encode-frame (h3/H3Goaway 4)))) 0)))
+    (check "M4 frames forbidden on request streams"
+      (let ((ok (msg-wire base (list (h3/H3Data "x") (h3/H3Unknown 33 "g")))))
+        (and (fx= (h3/h3-request-frame-check ok nil) 0)
+             (fx= (h3/h3-request-frame-check (cat ok settings) nil) 261)
+             (fx= (h3/h3-request-frame-check (cat ok (h3/h3-encode-frame (h3/H3Goaway 0))) t) 261)
+             (fx= (h3/h3-request-frame-check (cat ok (h3/h3-encode-frame (h3/H3MaxPushId 1))) nil) 261)
+             (fx= (h3/h3-request-frame-check (cat ok (h3/h3-encode-frame (h3/H3CancelPush 1))) nil) 261)
+             (fx= (h3/h3-request-frame-check (cat ok (hx "020100")) nil) 261)
+             (fx= (h3/h3-request-frame-check (cat ok (hx "0800")) t) 261)
+             (fx= (h3/h3-request-frame-check (cat ok (hx "050100")) nil) 261)
+             (fx= (h3/h3-request-frame-check (cat ok (hx "050100")) t) 264)
+             (fx= (h3/h3-request-frame-check (cat ok (hx "0005616263")) nil) 262))))
+    (check "M4 no-content responses"
+      (and (not (resp-ok (list (cons ":status" "204")) (list (h3/H3Data "x")) nil))
+           (resp-ok (list (cons ":status" "204")) nil nil)
+           (resp-ok (list (cons ":status" "304") (cons "content-length" "100")) nil nil)
+           (not (resp-ok (list (cons ":status" "304")) (list (h3/H3Data "abc")) nil))
+           (not (resp-ok (list (cons ":status" "200") (cons "content-length" "9")) (list (h3/H3Data "abc")) t))
+           (resp-ok (list (cons ":status" "200") (cons "content-length" "3")) (list (h3/H3Data "abc")) nil)))
+    (check "M4 field value characters"
+      (and (req-v (cat "a b" (bytes-byte 9) "c")) (req-v "") (req-v (cat "caf" (bytes-byte 233)))
+           (not (req-v (cat "a" (bytes-byte 1) "b"))) (not (req-v (cat "a" (bytes-byte 127))))
+           (not (req-v (cat "a" (bytes-byte 11)))) (not (req-v (cat "a" (bytes-byte 31) "b")))
+           (not (req-v " lead")) (not (req-v (cat "trail" (bytes-byte 9)))) (not (req-v (cat "a" (bytes-byte 0))))))
+    11))
+
+;; Control messages of the delaying UDP relay used by the RTT check.
+(data PMsg
+  (PPeer (ip str) (port i64))
+  (PStop))
+
+;; Report of one concurrent round 15 live check.
+(data RMsg (RDone (name str) (ok bool) (detail str)))
+
+;; Sleep ms milliseconds in the calling actor.
+(def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; Milliseconds elapsed since t0 (ns).
+(def- ms-since ((t0 i64)) -> i64 !io (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Send d to ip:port on fd after ms milliseconds (one relay hop).
+(def- relay-send ((fd i64) (ip str) (port i64) (d str) (ms i64)) -> sym (!io !actors)
+  (progn (nap ms) (net/acr-udp-send-to-opt fd ip port d 0) 'sent))
+
+;; Relay client datagrams from cfd to the server port through sfd with an ms delay, telling the
+;; reverse relay where the client lives.
+(def- relay-c2s ((cfd i64) (sfd i64) (sport i64) (back (pid PMsg)) (known str) (ms i64)) -> sym (!io !actors)
+  (let* ((r (net/acr-udp-recv-from-opt cfd 4096 50))
+         (who (if (null r) known (cat (car (cdr r)) ":" (str (car (cdr (cdr r))))))))
+    (if (null r) nil
+      (progn
+        (if (equal who known) nil (send back (PPeer (car (cdr r)) (car (cdr (cdr r))))))
+        (spawn (lambda () (relay-send sfd "127.0.0.1" sport (car r) ms)) nil)))
+    (recv-match ((PStop) 'stopped) ((:after 0) (relay-c2s cfd sfd sport back who ms)))))
+
+;; Relay server datagrams arriving on sfd back to the client through cfd with an ms delay.
+(def- relay-s2c ((sfd i64) (cfd i64) (cip str) (cport i64) (ms i64)) -> sym (!io !actors)
+  (let ((r (net/acr-udp-recv-from-opt sfd 4096 50)))
+    (if (and (not (null r)) (fx> cport 0)) (spawn (lambda () (relay-send cfd cip cport (car r) ms)) nil) nil)
+    (recv-match
+      ((PPeer ip port) (relay-s2c sfd cfd ip port ms))
+      ((PStop) 'stopped)
+      ((:after 0) (relay-s2c sfd cfd cip cport ms)))))
+
+;; H1: through a relay adding 50 ms each way, both ends must measure an RTT near 100 ms (a clock read
+;; before the blocking receive made every sample collapse to the 1 us floor).
+(def- r15-rtt ((parent (pid RMsg))) -> sym (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "t38")))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0))
+         (sb (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null l) (null cb) (null sb)) (progn (send parent (RDone "rtt" nil "setup")) 'fail)
+      (let* ((cfd (car cb))
+             (sfd (car sb))
+             (back (spawn (lambda () (relay-s2c sfd cfd "" 0 50)) nil))
+             (fwd (spawn (lambda () (relay-c2s cfd sfd (q/quic-listener-port l) back "" 50)) nil))
+             (c (q/quic-connect "127.0.0.1" (cdr cb) (q/quic-client-config (q/quicidentity-pub id) "t38") 15000))
+             (sc (q/quic-accept l 15000))
+             (cs (if (null c) nil (q/quic-stats c)))
+             (ss (if (null sc) nil (q/quic-stats sc)))
+             (ok (and (not (null cs)) (not (null ss)) (fx>= (q/quicstats-srtt-us cs) 60000) (fx>= (q/quicstats-srtt-us ss) 60000)))
+             (detail (cat "srtt-us client=" (if (null cs) "-" (str (q/quicstats-srtt-us cs)))
+                          " server=" (if (null ss) "-" (str (q/quicstats-srtt-us ss))))))
+        (if (null c) nil (q/quic-close c 0 "rtt done"))
+        (q/quic-listener-close l)
+        (send fwd (PStop))
+        (send back (PStop))
+        (nap 300)
+        (net/acr-udp-close cfd)
+        (net/acr-udp-close sfd)
+        (send parent (RDone "rtt" ok detail))
+        'done))))
+
+;; H1: API timeouts start when the call arrives and the idle timer restarts at the real receive time.
+;; The server idles out 3 s after its last packet; a packet arriving 2.5 s after the handshake must keep
+;; the connection open at 3.8 s, and the idle timeout must still fire afterwards.
+(def- r15-idle ((parent (pid RMsg))) -> sym (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (scfg (q/make-quicconfig (q/quicidentity-seed id) (q/quicidentity-pub id) "t38" 0 3000 1048576 262144 100))
+         (l (q/quic-listen "127.0.0.1" 0 scfg)))
+    (if (null l) (progn (send parent (RDone "idle" nil "listen")) 'fail)
+      (r15-idle-run parent l (q/quic-connect "127.0.0.1" (q/quic-listener-port l) (q/quic-client-config (q/quicidentity-pub id) "t38") 10000)))))
+
+;; Body of r15-idle once the listener exists.
+(def- r15-idle-run ((parent (pid RMsg)) (l q/QuicListener) (c0 (? q/QuicConn))) -> sym (!io !actors)
+  (let ((c c0)
+        (sc (q/quic-accept l 10000)))
+    (if (or (null c) (null sc)) (progn (q/quic-listener-close l) (send parent (RDone "idle" nil "setup")) 'fail)
+      (let* ((t0 (sys-time-ns))
+             (s (q/quic-open-stream c t))
+             (_n (nap 1500))
+             (t1 (sys-time-ns))
+             (r1 (q/quic-stream-recv c s 1000))
+             (el1 (ms-since t1))
+             (t2 (sys-time-ns))
+             (r0 (q/quic-stream-recv c s 0))
+             (el0 (ms-since t2))
+             (_p (q/quic-stream-send c s "ping" nil))
+             (_w (nap (imax 0 (fx- 3800 (ms-since t0)))))
+             (st (q/quic-stats sc))
+             (alive (and (not (null st)) (fx= (q/quicstats-state st) 1)))
+             (gone (await-closed sc 80))
+             (ok (and (equal r1 (cons "" nil)) (fx>= el1 700) (equal r0 (cons "" nil)) (fx< el0 500) alive
+                      (or (null gone) (fx>= (q/quicstats-state gone) 2)))))
+        (q/quic-close c 0 "idle done")
+        (q/quic-listener-close l)
+        (send parent (RDone "idle" ok (cat "recv-1000ms=" (str el1) " recv-0ms=" (str el0) " alive=" (if alive "t" "nil"))))
+        'done))))
+
+;; Larger of two fixnums.
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; H1: a listener idle for 1.5 s must still give quic-accept its full 1000 ms.
+(def- r15-accept ((parent (pid RMsg))) -> sym (!io !actors !fs-ro)
+  (let ((l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config (q/quic-new-identity) "t38"))))
+    (if (null l) (progn (send parent (RDone "accept" nil "setup")) 'fail)
+      (let* ((_n (nap 1500))
+             (t1 (sys-time-ns))
+             (r (q/quic-accept l 1000))
+             (el (ms-since t1)))
+        (q/quic-listener-close l)
+        (send parent (RDone "accept" (and (null r) (fx>= el 700)) (cat "accept-1000ms=" (str el))))
+        'done))))
+
+;; M4: a server-initiated bidirectional stream makes the HTTP/3 client close with
+;; H3_STREAM_CREATION_ERROR (259).
+(def- r15-bidi ((parent (pid RMsg))) -> sym (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "h3"))))
+    (if (null l) (progn (send parent (RDone "bidi" nil "listen")) 'fail)
+      (r15-bidi-run parent l (h3/acr-h3-connect "127.0.0.1" (q/quic-listener-port l) (q/quic-client-config (q/quicidentity-pub id) "h3") 10000)))))
+
+;; Body of r15-bidi once the listener exists.
+(def- r15-bidi-run ((parent (pid RMsg)) (l q/QuicListener) (cl0 (? h3/H3Client))) -> sym (!io !actors !fs-ro)
+  (let ((cl cl0)
+        (sc (q/quic-accept l 10000)))
+    (if (or (null cl) (null sc)) (progn (q/quic-listener-close l) (send parent (RDone "bidi" nil "setup")) 'fail)
+      (let* ((b (q/quic-open-stream sc t))
+             (_s (q/quic-stream-send sc b "x" nil))
+             (st (await-closed sc 100))
+             (code (if (null st) -2 (q/quicstats-peer-code st))))
+        (h3/acr-h3-close cl)
+        (q/quic-listener-close l)
+        (send parent (RDone "bidi" (fx= code 259) (cat "peer-code=" (str code))))
+        'done))))
+
+;; Collect n round 15 live reports, failing on the first bad one.
+(def- await-r15 ((n i64) (names (list str))) -> (list str) !actors
+  (if (fx<= n 0) names
+    (recv-match
+      ((RDone name ok detail)
+       (if ok (await-r15 (fx- n 1) (cons (cat name ":" detail) names)) (error (cat "t38_acr_quic_h3 FAIL: r15 " name " " detail))))
+      ((:after 40000) (error "t38_acr_quic_h3 FAIL: r15 live checks timed out")))))
+
+;; C1 live: one datagram coalescing a valid client Initial with a Handshake packet whose Length wraps
+;; must neither spin the new server connection nor wedge the listener.
+(def- r15-c1-live () -> i64 (!io !actors !fs-ro)
+  (let* ((l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config (q/quic-new-identity) "t38")))
+         (b (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null l) (null b)) (error "t38_acr_quic_h3 FAIL: C1 live setup")
+      (let* ((fd (car b))
+             (dcid "c1dcid01")
+             (k (q/quic-derive-keys (car (q/quic-initial-secrets dcid))))
+             (ch (q/FCrypto 0 (client-hello "t38" (cat (hx "0f08") "c1scid01"))))
+             (n (len (q/quic-encode-frame ch)))
+             (init (q/quic-protect-long 0 dcid "c1scid01" "" 0 -1 (q/quic-encode-frames (list ch (q/FPadding (fx- 1162 n)))) k))
+             (_s (net/acr-udp-send-to-opt fd "127.0.0.1" (q/quic-listener-port l) (cat init (c1-packet dcid)) 0))
+             (_w (nap 300))
+             (conns (q/quic-listener-conns l))
+             (busy (cpu-busy-ms 1000))
+             (closed (q/quic-listener-close l)))
+        (net/acr-udp-close fd)
+        (check "C1 live wrap datagram allocates one connection" (fx= conns 1))
+        (check "C1 live wrap datagram does not spin" (fx< busy 500))
+        (check "C1 live listener still stops" closed)
+        busy))))
+
+;; Run the round 15 live checks: four concurrent H1/M4 scenarios, then the C1 datagram.
+(def- run-r15-live () -> (list str) (!io !actors !fs-ro !dyn)
+  (let* ((me (self))
+         (_a (spawn (lambda () (r15-rtt me)) nil))
+         (_b (spawn (lambda () (r15-idle me)) nil))
+         (_c (spawn (lambda () (r15-accept me)) nil))
+         (_d (spawn (lambda () (r15-bidi me)) nil))
+         (rs (await-r15 4 nil))
+         (busy (r15-c1-live)))
+    (cons (cat "c1-busy-ms:" (str busy)) rs)))
+
 ;; Entry point running all phases and printing the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !dyn)
   (let* ((t0 (sys-time-ns))
-         (units (fx+ (test-vlq) (fx+ (test-pn) (fx+ (test-frames) (fx+ (test-rfc9001) (fx+ (test-protection) (test-conn-rules)))))))
-         (h3units (fx+ (test-qpack) (fx+ (test-h3-frames) (fx+ (test-h3-messages) (test-h3-control)))))
+         (units (fx+ (test-vlq) (fx+ (test-pn) (fx+ (test-frames) (fx+ (test-rfc9001) (fx+ (test-protection) (fx+ (test-conn-rules) (test-r15-quic))))))))
+         (h3units (fx+ (test-qpack) (fx+ (test-h3-frames) (fx+ (test-h3-messages) (fx+ (test-h3-control) (test-r15-h3))))))
          (live (run-quic-live))
+         (r15 (run-r15-live))
          (h3live (run-h3-live)))
     (print (cat "PASS t38_acr_quic_h3: units=" (str (fx+ units h3units)) " quic=" (format-sexp live)
-                " h3=" (format-sexp h3live) " ms=" (str (fx/ (fx- (sys-time-ns) t0) 1000000))))
+                " r15=" (format-sexp r15) " h3=" (format-sexp h3live) " ms=" (str (fx/ (fx- (sys-time-ns) t0) 1000000))))
     0))
