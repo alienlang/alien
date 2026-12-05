@@ -24,9 +24,10 @@
 
 ;; Responder entry waiting for its peer pid before entering the hot echo loop.
 (def- hot-pong-actor ((parent pid)) !actors
-  (let* ((peer (recv))
-         (n (hot-pong-loop peer 0)))
-    (send parent (cons 'pong-done n))))
+  (let ((peer (recv)))
+    (send peer 'go)
+    (let ((n (hot-pong-loop peer 0)))
+      (send parent (cons 'pong-done n)))))
 
 ;; Hot initiator running rounds of immediate fixnum handoffs against pong.
 (def- hot-ping-loop ((pong pid) (rem i64) (tok i64)) -> i64 !actors
@@ -43,7 +44,8 @@
 
 ;; Initiator actor driving the hot ping-pong pair while fairness probes run.
 (def- hot-ping-actor ((parent pid) (pong pid) (rounds i64)) !actors
-  (let ((final-tok (hot-ping-loop pong rounds 0)))
+  (let* ((_go (recv))
+         (final-tok (hot-ping-loop pong rounds 0)))
     (send parent (cons 'ping-done final-tok))))
 
 ;; Timer probe verifying recv-timeout wakes promptly despite continuous handoffs.
@@ -196,12 +198,16 @@
 ;; Entry for killable relay actor.
 (def- kill-relay-actor () !actors
   (let ((peer (recv)))
+    (send peer 'go)
     (kill-relay-loop peer)))
 
 ;; Survivor actor bouncing tokens against victim until victim dies or timeout expires.
 (def- kill-survivor-loop ((parent pid) (victim pid) (hops i64)) !actors
+  (if (fx= hops 8)
+    (send parent 'bouncing)
+    nil)
   (send victim hops)
-  (let ((r (recv-timeout 50)))
+  (let ((r (recv-timeout 100)))
     (if (null r)
       (progn
         ;; Victim died; sending a few more messages to the stale cached pid must be a safe no-op.
@@ -210,10 +216,10 @@
         (send parent (cons 'survivor-ok hops)))
       (kill-survivor-loop parent victim (fx+ hops 1)))))
 
-;; Entry for survivor actor that starts bouncing once handed its victim pid.
+;; Entry for survivor actor that waits for victim's peer-bind handshake before bouncing.
 (def- kill-survivor-actor ((parent pid) (victim pid)) !actors
-  (send parent 'pair-started)
-  (kill-survivor-loop parent victim 1))
+  (let ((_go (recv)))
+    (kill-survivor-loop parent victim 1)))
 
 ;; Wait until both the monitor down notice for victim and survivor-ok arrive.
 (def- wait-kill-wave ((victim pid) got-down got-surv) !actors
@@ -237,10 +243,9 @@
            (surv (spawn kill-survivor-actor (list me victim))))
       (monitor victim)
       (send victim surv)
+      ;; Wait until victim has bound surv and the pair is actively bouncing, then force-exit victim mid-handoff.
       (let ((st (recv-timeout 5000)))
-        (assert-ok "p3-started" (and (not (null st)) (eq (cdr st) 'pair-started))))
-      ;; Let the pair bounce briefly, then force-exit victim mid-handoff.
-      (recv-timeout 1)
+        (assert-ok "p3-bouncing" (and (not (null st)) (eq (cdr st) 'bouncing))))
       (acr_supervisor/exit-actor victim 'kill)
       (wait-kill-wave victim nil nil)
       (run-kill-waves me (fx+ w 1) n))))
