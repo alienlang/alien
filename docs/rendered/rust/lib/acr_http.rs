@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 184 fns, 9 structs | 100 effectful]
+// [Alien pure view (rust) | 188 fns, 9 structs | 104 effectful]
 // effects: spawn=10
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -85,14 +85,16 @@ pub mod acr_http {
     pub type HttpsTracked = AlienVal<(HttpConnMsg, TlsStreamCmd)>;
 
     /// Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
-    /// (list 'closed conn-pid) and (list 'stop reply-to). The accept loop hands over a raw accepted
-    /// socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
-    pub type HttpsReaperMsg = Vec<AlienVal<(Symbol, i64, Pid<HttpsTracked>, Pid<TlsStreamCmd>, Pid<sup::Supnotice>)>>;
+    /// (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
+    /// The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
+    /// the reaper spawns.
+    pub type HttpsReaperMsg = Vec<AlienVal<(Symbol, i64, Pid<HttpsTracked>, Pid<TlsStreamCmd>, Pid<sup::Supnotice>, sup::Suppid)>>;
 
     /// Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
-    /// list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
-    /// build those commands with cons so the wire list keeps one closed-union element type.
-    pub type HttpReaperMsg = AlienVal<(i64, Vec<AlienVal<(Symbol, i64, Pid<HttpConnMsg>, Pid<sup::Supnotice>)>>)>;
+    /// list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
+    /// and (list 'stop reply-to). Typed senders build those commands with cons so the wire list keeps one
+    /// closed-union element type.
+    pub type HttpReaperMsg = AlienVal<(i64, Vec<AlienVal<(Symbol, i64, Pid<HttpConnMsg>, Pid<sup::Supnotice>, sup::Suppid)>>)>;
 
     /// The manager transfers idle sockets; callers perform all connect/write/read operations.
     #[derive(Debug, Clone, PartialEq)]
@@ -2925,9 +2927,11 @@ pub mod acr_http {
             let method = route_method(r);
             let path = route_path(r);
             let action = route_handler(r);
+            let any_method = (method == "*");
             (|req: HashMap<Symbol, V>| -> HashMap<Symbol, W> {
                 let rq = (if (0 == 1) { sym("req") } else { req });
-                if (al_truthy(route_method_ok_p(method, rq.get(sym(":method")))) && (path == rq.get(sym(":path")))) {
+                if ((al_truthy(any_method) || (method == rq.get(sym(":method")))) &&
+                    (path == rq.get(sym(":path")))) {
                     action(req)
                 } else {
                     acr_http_text(404, "Not Found")
@@ -3370,6 +3374,81 @@ pub mod acr_http {
         }
     }
 
+    /// Ends a reaper drain: in their original order, every request set aside while draining is re-queued, except
+    /// that a concurrent stop's own drain request is answered at once (this drain has just covered it).
+    // local
+    // !caps: !actors
+    fn reaper_drain_finish<H>(held: Vec<H>) -> bool {
+        if held.is_none() {
+            true
+        } else {
+            let msg = (if (0 == 1) { sym("held") } else { head(held) });
+            if (pairp(msg) && al_eq(head(msg), sym("drain"))) {
+                send(nth(2, msg), vec![sym("reaper-drained"), self_()]);
+            } else {
+                send(self_(), msg);
+            }
+            reaper_drain_finish(tail(held))
+        }
+    }
+
+    /// Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
+    /// 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
+    /// twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
+    /// exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+    /// Returns the updated active map.
+    // local
+    // !caps: (!io !actors)
+    fn reaper_drain<M, A, H>(active: HashMap<Pid<M>, i64>, pending: i64, acked: Vec<A>, deadline_ns: i64, held: Vec<H>) -> HashMap<Pid<M>, i64> {
+        let rem_ms = al_div((deadline_ns - sys_time_ns()), 1000000);
+        if ((pending <= 0) || (rem_ms <= 0)) {
+            reaper_drain_finish(reverse(held));
+            active
+        } else {
+            let got = recv_timeout(rem_ms);
+            if got.is_none() {
+                reaper_drain_finish(reverse(held));
+                active
+            } else {
+                let msg = tail(got);
+                if (numberp(msg) && (!f64p(msg))) {
+                    net::acr_tcp_close(msg);
+                    reaper_drain(active, pending, acked, deadline_ns, held)
+                } else if (pairp(msg) && (al_eq(head(msg), sym("accept")) || al_eq(head(msg), sym("accept-fd")))) {
+                    net::acr_tcp_close(nth(1, msg));
+                    reaper_drain(active, pending, acked, deadline_ns, held)
+                } else if (pairp(msg) && al_eq(head(msg), sym("drained"))) {
+                    let from = nth(1, msg);
+                    if al_truthy(member(from, acked)) {
+                        reaper_drain(active, pending, acked, deadline_ns, held)
+                    } else {
+                        reaper_drain(active, al_wrap((pending - 1)), cons(from, acked), deadline_ns, held)
+                    }
+                } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
+                    let cpid = nth(1, msg);
+                    reaper_drain((if active.contains_key(cpid) { map_del(active, cpid) } else { active }), pending, acked, deadline_ns, held)
+                } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
+                    let cpid = nth(1, msg);
+                    if active.contains_key(cpid) {
+                        let cfd = active.get(cpid);
+                        if ((!(al_eq(nth(2, msg), sym("normal")))) && (cfd >= 0)) {
+                            net::acr_tcp_close(cfd);
+                        }
+                        reaper_drain(map_del(active, cpid), pending, acked, deadline_ns, held)
+                    } else {
+                        reaper_drain(active, pending, acked, deadline_ns, held)
+                    }
+                } else if (pairp(msg) && al_eq(head(msg), sym("track-writer"))) {
+                    let wpid = nth(1, msg);
+                    monitor(wpid);
+                    reaper_drain(map_put(active, wpid, -1), pending, acked, deadline_ns, held)
+                } else {
+                    reaper_drain(active, pending, acked, deadline_ns, cons(msg, held))
+                }
+            }
+        }
+    }
+
     /// Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
     /// and immediately closes any client fd whose connection actor crashed before normal cleanup.
     // local
@@ -3411,6 +3490,10 @@ pub mod acr_http {
             } else {
                 conn_reaper_loop(handler, cfg, reaper_self, active)
             }
+        } else if (pairp(msg) && al_eq(head(msg), sym("drain"))) {
+            let next_active = reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None);
+            send(nth(2, msg), vec![sym("reaper-drained"), reaper_self]);
+            conn_reaper_loop(handler, cfg, reaper_self, next_active)
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
             reaper_kill_all(active, map_keys(active));
             reaper_await_downs(active, (sys_time_ns() + 2000000000));
@@ -3421,15 +3504,38 @@ pub mod acr_http {
         }
     }
 
-    /// Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
+    /// True once listener handle lfd has been closed (acr-http-stop closes every listener before its acceptors drain).
+    /// A zero-byte read only borrows the handle, never touching the socket: "" while it is open, nil once closed.
+    // local
+    // !caps: !io
+    fn listener_closed_p(lfd: i64) -> bool {
+        (net::acr_tcp_read_opt(lfd, 0, 0)).is_none()
+    }
+
+    /// A drained acceptor holds no socket and only waits for the supervisor to terminate it.
+    // local
+    // !caps: !actors
+    fn acceptor_park() -> Symbol {
+        let _m = recv();
+        acceptor_park()
+    }
+
+    /// Supervised TCP accept loop forwarding each accepted client fd to the connection reaper. It drains on its own
+    /// once its listener is closed: every fd it accepted has then been handed over, so it reports (drained self) to
+    /// the reaper behind its last fd and parks, and the supervisor's stop never kills it while it holds a socket.
     // local
     // !caps: (!io !actors)
     fn accept_loop_actor(lfd: i64, reaper: Pid<HttpReaperMsg>, poll_ms: i64) -> Symbol {
         let cfd = net::acr_tcp_accept_opt(lfd, poll_ms);
         if (!cfd.is_none()) {
             send(reaper, cfd);
+            accept_loop_actor(lfd, reaper, poll_ms)
+        } else if al_truthy(listener_closed_p(lfd)) {
+            send(reaper, cons(sym("drained"), cons(self_(), None)));
+            acceptor_park()
+        } else {
+            accept_loop_actor(lfd, reaper, poll_ms)
         }
-        accept_loop_actor(lfd, reaper, poll_ms)
     }
 
     /// Closes every listener acquired by this server, including partial groups on bind failure.
@@ -3538,7 +3644,8 @@ pub mod acr_http {
                     (sym(":listeners"), listeners),
                     (sym(":port"), bound_port),
                     (sym(":sup"), sup_pid),
-                    (sym(":reaper"), reaper)
+                    (sym(":reaper"), reaper),
+                    (sym(":acceptors"), accept_listeners.len())
                 ]));
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
@@ -3595,7 +3702,10 @@ pub mod acr_http {
         h.get(sym(":port"))
     }
 
-    /// Closes listeners and requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+    /// Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+    /// Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
+    /// learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
+    /// accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
     // !caps: (!io !actors)
     pub fn acr_http_stop<V>(handle0: HashMap<Symbol, V>) -> bool {
         let handle = (if (0 == 1) { sym("handle") } else { handle0 });
@@ -3603,12 +3713,35 @@ pub mod acr_http {
         let lfd = handle.get(sym(":lfd"));
         let reaper = handle.get(sym(":reaper"));
         let me = self_();
-        send(sup_pid, vec![sym("stop"), me]);
+        send(
+            reaper,
+            vec![
+                sym("drain"),
+                (if handle.contains_key(sym(":acceptors")) { handle.get(sym(":acceptors")) } else { 1 }),
+                me
+            ]
+        );
         if handle.contains_key(sym(":listeners")) {
             close_http_listeners(handle.get(sym(":listeners")));
         } else {
             net::acr_tcp_close(lfd);
         }
+        {
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    None;
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-drained")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                        (|p| (p == reaper))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        true;
+                    }
+                }
+            }
+        }
+        send(sup_pid, vec![sym("stop"), me]);
         let acceptors_stopped = {
             let __xar_msg = recv_timeout(5000); // recv-match
             match __xar_msg {
@@ -3989,6 +4122,10 @@ pub mod acr_http {
             } else {
                 https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, active)
             }
+        } else if (pairp(msg) && al_eq(head(msg), sym("drain"))) {
+            let next_active = reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None);
+            send(nth(2, msg), vec![sym("reaper-drained"), reaper_self]);
+            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, next_active)
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
             reaper_kill_all(active, map_keys(active));
             https_reaper_await_downs(active, (sys_time_ns() + 2000000000));
@@ -4001,15 +4138,20 @@ pub mod acr_http {
 
     /// Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
     /// happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
-    /// cannot hold up every other connection for the handshake timeout.
+    /// cannot hold up every other connection for the handshake timeout. Drains like accept-loop-actor.
     // local
     // !caps: (!io !actors)
     fn https_accept_loop_actor(lfd: i64, reaper: Pid<HttpsReaperMsg>, poll_ms: i64) -> Symbol {
         let cfd = net::acr_tcp_accept_opt(lfd, poll_ms);
         if (!cfd.is_none()) {
             send(reaper, cons(sym("accept-fd"), cons(cfd, None)));
+            https_accept_loop_actor(lfd, reaper, poll_ms)
+        } else if al_truthy(listener_closed_p(lfd)) {
+            send(reaper, cons(sym("drained"), cons(self_(), None)));
+            acceptor_park()
+        } else {
+            https_accept_loop_actor(lfd, reaper, poll_ms)
         }
-        https_accept_loop_actor(lfd, reaper, poll_ms)
     }
 
     /// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
@@ -4068,7 +4210,8 @@ pub mod acr_http {
                 (sym(":lfd"), lfd),
                 (sym(":port"), bound_port),
                 (sym(":sup"), sup_pid),
-                (sym(":reaper"), reaper)
+                (sym(":reaper"), reaper),
+                (sym(":acceptors"), 1)
             ]))
         }
     }
