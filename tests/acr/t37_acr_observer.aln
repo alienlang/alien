@@ -1,7 +1,8 @@
 ;;; tests/acr/t37_acr_observer.aln -- Comprehensive test suite for lib/acr_observer.aln
 ;;; Verifies pure-Alien actor registry, automatic :DOWN crash/exit detection, supervisor topology,
 ;;; bounded ring-buffer cap, JSON & HTML XSS escaping, live HTTP dashboard & JSON APIs,
-;;; live WebSocket push stream, fail-closed :allow-kill default, opt-in :allow-kill, and clean stop.
+;;; live WebSocket push stream, fail-closed :allow-kill default, opt-in :allow-kill, clean stop, and
+;;; deep (1200-level chain) plus rootless cyclic supervisor topologies that must never kill the engine.
 ;;; Run: build/alien --acr --strict-types --lib-dir lib --file tests/acr/t37_acr_observer.aln --bin /tmp/t37 && /tmp/t37
 
 (import acr_net :as net)
@@ -648,6 +649,237 @@
     (assert-ok "life-obs-stop" (obs/observer-stop o))
     t))
 
+;; Send a raw HTTP request string over TCP to 127.0.0.1:port and read the full response.
+(def- raw-http-req ((port i64) (req str)) -> str !io
+  (let ((fd (require-some "raw-http-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+    (net/acr-tcp-write-opt fd req 2000)
+    (let ((resp (tcp-read-until fd "" "___never_match___" 12)))
+      (net/acr-tcp-close fd)
+      resp)))
+
+;; Attach n stalled dummy WS subscribers via ObsWsAttach and return their pids.
+(def- attach-n-ws-subs ((eng (pid obs/ObsCmd)) (i i64) (n i64)
+                        (acc (list (pid obs/WsSubCmd)))) -> (list (pid obs/WsSubCmd)) !actors
+  (if (fx> i n)
+    acc
+    (let ((s (spawn stalled-sub-loop nil))
+          (ref (fx+ 90000 i)))
+      (send eng (obs/ObsWsAttach (self) ref s))
+      (let ((ok (recv-match ((obs/ObsAck r v) :when (fx= r ref) v) ((:after 2000) nil))))
+        (assert-ok (cat "ws-sub-cap-attach-" (str i)) ok))
+      (attach-n-ws-subs eng (fx+ i 1) n (cons s acc)))))
+
+;; Detach and kill a list of dummy WS subscribers.
+(def- cleanup-ws-subs ((eng (pid obs/ObsCmd)) (subs (list (pid obs/WsSubCmd)))) -> bool !actors
+  (if (null subs)
+    t
+    (progn
+      (send eng (obs/ObsWsDetach (car subs)))
+      (sup/exit-actor (car subs) 'kill)
+      (cleanup-ws-subs eng (cdr subs)))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 6: Wave-2B Bug-Hunt Regressions (XSS token, empty Origin, tree orphans/cycles,
+;;          WS subscriber cap, live re-register metrics, read-timeout clamp)
+;; ---------------------------------------------------------------------------
+
+;; Verify all Wave-2B adversarial hunt fixes for lib/acr_observer.aln.
+(def- test-wave2b-hunt-regressions () -> bool (!io !fs-ro !actors !dyn !try)
+  (let* ((evil-tok "tok</script><script>alert(1)</script>&x")
+         (opts (obs/make-obsopts 64 t "hunt-node" t -1))
+         (o (require-some "hunt-obs-start" (obs/observer-start-opts-with-token 0 opts evil-tok)))
+         (port (obs/observer-port o))
+         (wport (obs/observer-ws-port o))
+         (eng (obs/observer-pid o)))
+
+    ;; 1. XSS via kill-token </script> escaped in dashboard HTML + nosniff & X-Frame-Options headers.
+    (let ((raw-html (raw-http-req port
+                      (cat "GET / HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "hunt-xss-no-raw-script-close" (not (str-contains-p raw-html "</script><script>alert")))
+      (assert-ok "hunt-xss-escaped-token" (str-contains-p raw-html "\\u003c\\/script\\u003e"))
+      (assert-ok "hunt-hdr-nosniff" (str-contains-p raw-html "x-content-type-options: nosniff"))
+      (assert-ok "hunt-hdr-xfo" (str-contains-p raw-html "x-frame-options: DENY")))
+
+    ;; 2. Present-but-empty Origin: header rejected on BOTH POST /api/kill and WS /ws.
+    (let* ((v (spawn worker-loop nil))
+           (vid (obs/observer-register o v "empty-orig-victim" "worker" nil))
+           (kresp (raw-http-req port
+                    (cat "POST /api/kill?pid=" (str vid) " HTTP/1.1\r\n"
+                         "Host: 127.0.0.1:" (str port) "\r\n"
+                         "Origin:\r\n"
+                         "X-Observer-Token: " evil-tok "\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "hunt-empty-origin-kill-403" (str-contains-p kresp " 403 "))
+      (assert-ok "hunt-empty-origin-kill-err" (str-contains-p kresp "forbidden_origin"))
+      ;; Victim must still be alive.
+      (send v (WorkerPing (self) 10))
+      (assert-ok "hunt-empty-origin-victim-alive"
+        (fx= (recv-match ((WorkerPong x) x) ((:after 2000) -1)) 11))
+      (send v (WorkerStop)))
+    (let* ((fd (require-some "empty-orig-ws-conn" (net/acr-tcp-connect-opt "127.0.0.1" wport 2000)))
+           (ws-key (ws/acr-ws-base64-encode (ws/acr-ws-rand-bytes 16)))
+           (wreq (cat "GET /ws HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:" (str wport) "\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: " ws-key "\r\n"
+                      "Sec-WebSocket-Version: 13\r\n"
+                      "Origin:\r\n\r\n"))
+           (_w (net/acr-tcp-write-opt fd wreq 2000))
+           (wresp (tcp-read-until fd "" "\"type\":\"snapshot\"" 6)))
+      (net/acr-tcp-close fd)
+      (assert-ok "hunt-empty-origin-ws-rejected" (not (str-contains-p wresp "\"type\":\"snapshot\"")))
+      (assert-ok "hunt-empty-origin-ws-clients-0" (fx= (wait-ws-clients o 0 40) 0)))
+
+    ;; 3. Orphaned sub-supervisor + mutual parent cycle + self-parent all appear in GET /api/tree.
+    (let* ((s1 (spawn worker-loop nil))
+           (s2 (spawn worker-loop nil))
+           (s3 (spawn worker-loop nil))
+           (s4 (spawn worker-loop nil))
+           (s5 (spawn worker-loop nil))
+           (sid1 (obs/observer-register-supervisor o s1 "root-gone" "one-for-one" 0 nil 0 "healthy"))
+           (_sid2 (obs/observer-register-supervisor o s2 "orphan-child" "one-for-one" sid1 nil 0 "healthy"))
+           (sid3 (obs/observer-register-supervisor o s3 "cyc-a" "one-for-one" 0 nil 0 "healthy"))
+           (sid4 (obs/observer-register-supervisor o s4 "cyc-b" "one-for-one" sid3 nil 0 "healthy"))
+           (sid5 (obs/observer-register-supervisor o s5 "self-par" "one-for-one" 0 nil 0 "healthy")))
+      (obs/observer-unregister-supervisor o s1)
+      ;; Create 2-cycle (cyc-a <-> cyc-b) and self-parent (self-par -> self-par).
+      (obs/observer-register-supervisor o s3 "cyc-a" "one-for-one" sid4 nil 0 "healthy")
+      (obs/observer-register-supervisor o s5 "self-par" "one-for-one" sid5 nil 0 "healthy")
+      (let ((r-tree (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/tree"))))
+        (assert-ok "hunt-tree-200" (fx= (car r-tree) 200))
+        (assert-ok "hunt-tree-has-orphan" (str-contains-p (cdr r-tree) "\"name\":\"orphan-child\""))
+        (assert-ok "hunt-tree-has-cyc-a" (str-contains-p (cdr r-tree) "\"name\":\"cyc-a\""))
+        (assert-ok "hunt-tree-has-cyc-b" (str-contains-p (cdr r-tree) "\"name\":\"cyc-b\""))
+        (assert-ok "hunt-tree-has-self-par" (str-contains-p (cdr r-tree) "\"name\":\"self-par\"")))
+      (send s1 (WorkerStop))
+      (send s2 (WorkerStop))
+      (send s3 (WorkerStop))
+      (send s4 (WorkerStop))
+      (send s5 (WorkerStop)))
+
+    ;; 4. Bounded WS subscriber cap (64): 65th attach returns (ObsAck ref nil).
+    (let* ((subs (attach-n-ws-subs eng 1 64 nil))
+           (extra (spawn stalled-sub-loop nil)))
+      (assert-ok "hunt-ws-cap-at-64" (fx= (obs/obssummary-ws-clients (obs/observer-summary o)) 64))
+      (send eng (obs/ObsWsAttach (self) 99901 extra))
+      (let ((ack65 (recv-match ((obs/ObsAck r v) :when (fx= r 99901) v) ((:after 2000) t))))
+        (assert-ok "hunt-ws-cap-65th-rejected" (not ack65)))
+      (assert-ok "hunt-ws-cap-stays-64" (fx= (obs/obssummary-ws-clients (obs/observer-summary o)) 64))
+      ;; Detaching one slot allows extra to attach.
+      (send eng (obs/ObsWsDetach (car subs)))
+      (sup/exit-actor (car subs) 'kill)
+      (send eng (obs/ObsWsAttach (self) 99902 extra))
+      (let ((ack-re (recv-match ((obs/ObsAck r v) :when (fx= r 99902) v) ((:after 2000) nil))))
+        (assert-ok "hunt-ws-cap-slot-freed" ack-re))
+      (send eng (obs/ObsWsDetach extra))
+      (sup/exit-actor extra 'kill)
+      (cleanup-ws-subs eng (cdr subs))
+      (assert-ok "hunt-ws-cap-cleaned-0" (fx= (wait-ws-clients o 0 40) 0)))
+
+    ;; 5. Live re-registration preserves msg-count and latency-us.
+    (let* ((w (spawn worker-loop nil))
+           (_id (obs/observer-register o w "live-metric" "worker" nil)))
+      (obs/observer-record-metric o w 33 77)
+      (obs/observer-register o w "live-metric-renamed" "worker" (list "v2"))
+      (let ((info (require-some "hunt-rereg-info" (obs/observer-process-info o w))))
+        (assert-ok "hunt-rereg-keeps-msgs" (fx= (obs/obsprocess-msg-count info) 33))
+        (assert-ok "hunt-rereg-keeps-lat" (fx= (obs/obsprocess-latency-us info) 77))
+        (assert-ok "hunt-rereg-updated-name" (equal (obs/obsprocess-name info) "live-metric-renamed")))
+      (send w (WorkerStop)))
+
+    (assert-ok "hunt-obs-stop" (obs/observer-stop o))
+    t))
+
+;; Register n supervisors named prefix<i> (i from i0) as a parent chain under parent, each parented to the
+;; previous one, and return (last-sid . worker-pids) so the caller can close cycles and stop the workers.
+(def- reg-sup-chain ((o obs/Observer) (prefix str) (i i64) (n i64) (parent i64)
+                     (pids (list (pid WorkerMsg)))) -> (pair i64 (list (pid WorkerMsg))) (!io !actors)
+  (if (fx>= i n)
+    (cons parent pids)
+    (let* ((w (spawn worker-loop nil))
+           (sid (obs/observer-register-supervisor o w (cat prefix (str i)) "one-for-one" parent nil 0 "healthy")))
+      (reg-sup-chain o prefix (fx+ i 1) n sid (cons w pids)))))
+
+;; Ask every worker in pids to exit normally.
+(def- stop-workers ((pids (list (pid WorkerMsg)))) -> bool !actors
+  (if (null pids)
+    t
+    (progn
+      (send (car pids) (WorkerStop))
+      (stop-workers (cdr pids)))))
+
+;; Count the non-overlapping occurrences of needle in haystack at or after index i.
+(def- count-substr ((haystack str) (needle str) (i i64) (n i64)) -> i64
+  (let ((k (string-find haystack needle i)))
+    (if (fx< k 0) n (count-substr haystack needle (fx+ k (len needle)) (fx+ n 1)))))
+
+;; Read from TCP fd until needle appears, the peer closes, or deadline-ns (monotonic) passes; idle read
+;; timeouts are retried, so a slow producer (e.g. under GC64K) is never mistaken for a finished one.
+(def- tcp-read-until-deadline ((fd i64) (buf str) (needle str) (deadline-ns i64)) -> str !io
+  (if (or (str-contains-p buf needle) (fx>= (sys-time-ns) deadline-ns))
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 200)))
+      (cond
+        ((null chunk) (tcp-read-until-deadline fd buf needle deadline-ns))
+        ((fx= (len chunk) 0) buf)
+        (t (tcp-read-until-deadline fd (cat buf chunk) needle deadline-ns))))))
+
+;; Deepest {...} nesting in a JSON text whose string values contain no braces.
+(def- max-brace-depth ((s str) (i i64) (n i64) (d i64) (mx i64)) -> i64
+  (if (fx>= i n)
+    mx
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 123) (max-brace-depth s (fx+ i 1) n (fx+ d 1) (if (fx> (fx+ d 1) mx) (fx+ d 1) mx)))
+        ((fx= b 125) (max-brace-depth s (fx+ i 1) n (fx- d 1) mx))
+        (t (max-brace-depth s (fx+ i 1) n d mx))))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 7: Deep Supervisor Topology Regression (rev-3 R34 MEDIUM-1)
+;; ---------------------------------------------------------------------------
+
+;; A 1200-deep supervisor chain plus an 800-member parent cycle with no root must never kill the observer
+;; engine: GET /api/tree, GET /api/summary and a WebSocket snapshot stay up, every supervisor appears exactly
+;; once, and tree nesting stops at the 64-level cap (the recursive serializer died at about 750 levels).
+(def- test-deep-tree-regression () -> bool (!io !fs-ro !actors !dyn !try)
+  (let* ((opts (obs/make-obsopts 64 nil "deep-node" t -1))
+         (o (require-some "deep-obs-start" (obs/observer-start-opts 0 opts)))
+         (port (obs/observer-port o))
+         (wport (obs/observer-ws-port o))
+         (chain (reg-sup-chain o "chain-" 0 1200 0 nil))
+         (c0 (spawn worker-loop nil))
+         (c0-sid (obs/observer-register-supervisor o c0 "cyc-0" "one-for-one" 0 nil 0 "healthy"))
+         (cyc (reg-sup-chain o "cyc-" 1 800 c0-sid nil)))
+    ;; Close the cycle: cyc-0 is re-parented to cyc-799, so none of the 800 members is a root.
+    (assert-ok "deep-cycle-closed"
+      (fx= (obs/observer-register-supervisor o c0 "cyc-0" "one-for-one" (car cyc) nil 0 "healthy") c0-sid))
+    (let* ((r-tree (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/tree")))
+           (body (cdr r-tree)))
+      (assert-ok "deep-tree-200" (fx= (car r-tree) 200))
+      (assert-ok "deep-tree-every-sup-once" (fx= (count-substr body "\"pid\":\"sup#" 0 0) 2000))
+      (assert-ok "deep-tree-chain-tail" (str-contains-p body "\"name\":\"chain-1199\""))
+      (assert-ok "deep-tree-cycle-members" (and (str-contains-p body "\"name\":\"cyc-0\"")
+                                                (str-contains-p body "\"name\":\"cyc-799\"")))
+      (assert-ok "deep-tree-nesting-capped-64" (fx= (max-brace-depth body 0 (len body) 0 0) 64)))
+    (let ((r-sum (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/summary"))))
+      (assert-ok "deep-summary-200" (fx= (car r-sum) 200))
+      (assert-ok "deep-summary-sups" (str-contains-p (cdr r-sum) "\"supervisors\":2000")))
+    ;; Every WebSocket connect serializes the same tree inside its initial snapshot.
+    (let ((ws (raw-ws-upgrade wport "/ws" (cat "http://127.0.0.1:" (str port)))))
+      (assert-ok "deep-ws-upgraded" (fx>= (car ws) 0))
+      (let ((snap (tcp-read-until-deadline (car ws) (cdr ws) "\"events\":" (fx+ (sys-time-ns) 15000000000))))
+        (net/acr-tcp-close (car ws))
+        (assert-ok "deep-ws-snapshot-tree" (and (str-contains-p snap "\"type\":\"snapshot\"")
+                                                (fx= (count-substr snap "\"pid\":\"sup#" 0 0) 2000)))))
+    ;; The engine is still alive: the RPC API answers and a second tree request succeeds.
+    (assert-ok "deep-engine-alive" (fx= (obs/obssummary-supervisors (obs/observer-summary o)) 2000))
+    (assert-ok "deep-tree-again-200"
+      (fx= (car (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/tree"))) 200))
+    (stop-workers (cdr chain))
+    (stop-workers (cons c0 (cdr cyc)))
+    (assert-ok "deep-obs-stop" (obs/observer-stop o))
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry Point
 ;; ---------------------------------------------------------------------------
@@ -659,5 +891,7 @@
   (test-opt-in-kill-and-security)
   (test-resilience-regressions)
   (test-lifetime-bounds)
-  (print "PASS t37_acr_observer: escaping=ok http=ok ws=ok down=ok ring=256/256 kill=auth+csrf+overflow+main stop=ok resilience=ok lifetime=ok")
+  (test-wave2b-hunt-regressions)
+  (test-deep-tree-regression)
+  (print "PASS t37_acr_observer: escaping=ok http=ok ws=ok down=ok ring=256/256 kill=auth+csrf+overflow+main stop=ok resilience=ok lifetime=ok hunt=ok deep-tree=ok")
   0)

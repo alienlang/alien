@@ -1044,6 +1044,9 @@
               (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200"))) (hfr 1 4 (list (cons "x-t" "1")))
                               (dfr 1 1 "abc"))))
              ((eq kind 'ping-first) (fake-write fd (h2/acr-h2-frame-ping "PINGPING" nil)))
+             ((eq kind 'enable-push) (fake-write fd (h2/acr-h2-frame-settings (list (cons 2 1)))))
+             ((eq kind 'goaway-inc)
+              (fake-write fd (cat s (h2/acr-h2-frame-goaway 1 0 "first") (h2/acr-h2-frame-goaway 3 0 "inc"))))
              ((eq kind 'push)
               (fake-write fd (cat s (h2/acr-h2-encode-frame 5 4 1 (cat (raw-be32 2) (hblk (rq "GET" "/pushed")))))))
              ((eq kind 'clen-mismatch)
@@ -1263,6 +1266,238 @@
           (if (null fd) nil (net/acr-tcp-close fd)))
         t))))
 
+;; Build n END_STREAM HEADERS frames starting at odd stream ID sid.
+(def- many-req-frames ((sid i64) (n i64) (blk str) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat (reverse acc))
+    (many-req-frames (fx+ sid 2) (fx- n 1) blk (cons (h2/acr-h2-encode-frame 1 5 sid blk) acc))))
+
+;; Read raw frames on fd until a PING ACK matching opaque8 arrives or deadline expires.
+(def- raw-await-ping-ack ((fd i64) (buf str) (opaque8 str) (deadline i64)) -> bool !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest)
+     (if (and (fx= (h2/h2frame-ftype f) 6)
+              (not (fx= (fxand (h2/h2frame-flags f) 1) 0))
+              (equal (h2/h2frame-payload f) opaque8))
+       t
+       (raw-await-ping-ack fd rest opaque8 deadline)))
+    ((h2/H2FrameNeedMore)
+     (let ((rem (fx- deadline (now-ms))))
+       (if (fx<= rem 0)
+         nil
+         (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem 2000) rem 2000))))
+           (if (or (null chunk) (fx= (len chunk) 0))
+             nil
+             (raw-await-ping-ack fd (cat buf chunk) opaque8 deadline))))))
+    (_ nil)))
+
+;; Build n duplicate (name . val) header pairs.
+(def- dup-hdr-pairs ((name str) (val str) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0)
+    acc
+    (dup-hdr-pairs name val (fx- n 1) (cons (cons name val) acc))))
+
+;; Read frames from fd until HEADERS on sid arrives, verifying it decodes with a fresh empty HPACK context.
+(def- raw-await-hdrs-fresh ((fd i64) (buf str) (sid i64) (deadline i64)) -> bool !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest)
+     (if (and (fx= (h2/h2frame-ftype f) 1) (fx= (h2/h2frame-stream-id f) sid))
+       (let ((p (h2/h2frame-payload f)))
+         (and (fx> (len p) 0)
+              (fx= (byte p 0) 32)
+              (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) p)
+                ((h2/HpackOk _ _) t)
+                (_ nil))))
+       (raw-await-hdrs-fresh fd rest sid deadline)))
+    ((h2/H2FrameNeedMore)
+     (let ((rem (fx- deadline (now-ms))))
+       (if (fx<= rem 0)
+         nil
+         (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem 2000) rem 2000))))
+           (if (or (null chunk) (fx= (len chunk) 0))
+             nil
+             (raw-await-hdrs-fresh fd (cat buf chunk) sid deadline))))))
+    (_ nil)))
+
+;; Bug-hunt regressions: HPACK bomb, O(N) dup headers, slot-refusal freeze, pre-preface stop,
+;; SETTINGS_ENABLE_PUSH=1, duplicate HEADER_TABLE_SIZE shrink+grow, RFC 9110/9113 token/pseudo
+;; validation, increasing GOAWAY last-stream-id, server GOAWAY graceful drain, and closed-client timeout.
+(def- test-wave2b-hunt-regressions ((port i64) (port2 i64)) -> bool (!io !actors !dyn)
+  (let ((me (self)))
+    ;; 1. HPACK decompression bomb (16 KiB wire -> 48 MiB uncompressed) rejected locally and on live server.
+    (let* ((big4k (repeat-str-loop "A" 4000 nil))
+           (lit (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) (list (cons "x-bomb" big4k)) nil)))
+           (bomb (cat lit (repeat-str-loop (bytes-byte 190) 12000 nil)))
+           (cnt-bomb (repeat-str-loop (bytes-byte 130) 2500 nil)))
+      (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) bomb)
+        ((h2/HpackErr _) (check "H2-1 HPACK size bomb rejected" t))
+        (_ (check "H2-1 HPACK size bomb rejected" nil)))
+      (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) cnt-bomb)
+        ((h2/HpackErr _) (check "H2-1 HPACK field-count bomb rejected" t))
+        (_ (check "H2-1 HPACK field-count bomb rejected" nil)))
+      (srv-expect-goaway-raw port "H2-1 live HPACK bomb -> GOAWAY(COMPRESSION_ERROR=9)"
+        (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 1 5 1 bomb)) 9))
+
+    ;; O(N) duplicate header joining (300 repeated x-dup headers complete swiftly).
+    (let* ((dups (append (rq "GET" "/echo-hdrs") (dup-hdr-pairs "x-dup" "1" 300 nil)))
+           (fd (raw-open port (hfr 1 5 dups)))
+           (ev (raw-await fd 1 0 3000)))
+      (net/acr-tcp-close fd)
+      (check (cat "H2-1 O(N) 300 dup headers accepted" (ev-desc ev))
+        (and (eq (rawev-kind ev) 'done) (fx> (len (rawev-body ev)) 800))))
+
+    ;; 2. srv-await-slot non-blocking refusal: 30 excess streams must not freeze the connection for 3 s.
+    (let* ((blk (hblk (rq "POST" "/echo")))
+           (slow (hblk (rq "GET" "/slow")))
+           (fd1 (raw-open port2 (cat (open-streams-frames 1 7 blk nil)
+                                     (many-req-frames 9 30 blk nil)
+                                     (h2/acr-h2-frame-ping "FASTP123" nil))))
+           (t0 (now-ms))
+           (ok1 (raw-await-ping-ack fd1 "" "FASTP123" (fx+ t0 2000)))
+           (dt1 (fx- (now-ms) t0)))
+      (net/acr-tcp-close fd1)
+      (check (cat "H2-2 30 refused streams over idle slots did not freeze PING (" (str dt1) " ms)")
+        (and ok1 (fx< dt1 1000)))
+      (let* ((fd2 (raw-open port2 (cat (req-reset-frames 1 7 slow nil)
+                                       (many-req-frames 9 30 blk nil)
+                                       (h2/acr-h2-frame-ping "FASTR123" nil))))
+             (t1 (now-ms))
+             (ok2 (raw-await-ping-ack fd2 "" "FASTR123" (fx+ t1 2000)))
+             (dt2 (fx- (now-ms) t1)))
+        (net/acr-tcp-close fd2)
+        (check (cat "H2-2 30 refused streams over reset slow handlers did not freeze PING (" (str dt2) " ms)")
+          (and ok2 (fx< dt2 1000)))))
+
+    ;; 3. Pre-preface idle socket is closed immediately on acr-h2-stop.
+    (let ((srv4 (h2/acr-h2-serve 0 test-h2-handler)))
+      (check "H2-3 srv4 started" (not (null srv4)))
+      (if (null srv4)
+        nil
+        (let* ((p4 (h2/acr-h2-port srv4))
+               (fd-idle (raw-connect p4 "PRI")))
+          (sleep-ms 40)
+          (check "H2-3 srv4 stop" (h2/acr-h2-stop srv4))
+          (let* ((ts0 (now-ms))
+                 (r (net/acr-tcp-read-opt fd-idle 1024 1500))
+                 (dt (fx- (now-ms) ts0)))
+            (net/acr-tcp-close fd-idle)
+            (check (cat "H2-3 pre-preface socket closed promptly on stop (" (str dt) " ms)")
+              (and (fx< dt 1200) (or (null r) (fx= (len r) 0))))))))
+
+    ;; 4a & 4d. Client rejects SETTINGS_ENABLE_PUSH=1 and increasing GOAWAY last-stream-id.
+    (expect-cli-err 'enable-push "H2-4a server SETTINGS_ENABLE_PUSH=1 -> GOAWAY(PROTOCOL_ERROR)" 701 me)
+    (expect-cli-err 'goaway-inc "H2-4d increasing GOAWAY last-stream-id -> GOAWAY(PROTOCOL_ERROR)" 701 me)
+
+    ;; 4b. Duplicate SETTINGS_HEADER_TABLE_SIZE [(1,0),(1,4096)] triggers eviction + 0x20 update.
+    (let* ((fd (raw-open port (hfr 1 5 (rq "GET" "/fast/dt1"))))
+           (ev1 (raw-await fd 1 0 3000)))
+      (check (cat "H2-4b initial request ok" (ev-desc ev1)) (eq (rawev-kind ev1) 'done))
+      (net/acr-tcp-write-opt fd
+        (cat (h2/acr-h2-frame-settings (list (cons 1 0) (cons 1 4096)))
+             (hfr 3 5 (rq "GET" "/fast/dt2")))
+        3000)
+      (check "H2-4b duplicate HEADER_TABLE_SIZE shrink+grow emits 0x20 size update"
+        (raw-await-hdrs-fresh fd (rawev-rest ev1) 3 (fx+ (now-ms) 3000)))
+      (net/acr-tcp-close fd))
+
+    ;; 4c. Strict RFC 9110/9113 header token, CTL value, and pseudo-header validation.
+    (srv-expect-rst port "H2-4c delimiter '/' in header name rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x/bad" "1")))) 1 1)
+    (srv-expect-rst port "H2-4c delimiter ';' in header name rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x;bad" "1")))) 1 1)
+    (srv-expect-rst port "H2-4c CTL 0x01 in header value rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-ctl" (cat "a" (bytes-byte 1) "b"))))) 1 1)
+    (srv-expect-rst port "H2-4c DEL 0x7f in header value rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-del" (cat "a" (bytes-byte 127) "b"))))) 1 1)
+    (srv-expect-rst port "H2-4c space in :method rejected"
+      (hfr 1 5 (rq "GET /evil" "/")) 1 1)
+    (srv-expect-rst port "H2-4c :path without leading / rejected"
+      (hfr 1 5 (rq "GET" "no-slash")) 1 1)
+    (srv-expect-rst port "H2-4c space in :path rejected"
+      (hfr 1 5 (rq "GET" "/a b")) 1 1)
+    (srv-expect-rst port "H2-4c invalid :scheme rejected"
+      (hfr 1 5 (list (cons ":method" "GET") (cons ":path" "/") (cons ":scheme" "1http") (cons ":authority" "x"))) 1 1)
+    (srv-expect-body port "H2-4c OPTIONS * accepted"
+      (hfr 1 5 (rq "OPTIONS" "*")) 1 "fast:*")
+
+    ;; 4e. Server gracefully drains in-flight /slow stream when client sends GOAWAY(NO_ERROR).
+    (let* ((fd (raw-open port (cat (hfr 1 5 (rq "GET" "/slow")) (h2/acr-h2-frame-goaway 0 0 "drain"))))
+           (ev (raw-await fd 1 0 3000)))
+      (net/acr-tcp-close fd)
+      (check (cat "H2-4e GOAWAY(NO_ERROR) drains active response" (ev-desc ev))
+        (and (eq (rawev-kind ev) 'done) (equal (rawev-body ev) "slow-done"))))
+
+    ;; 5. Closed-client ping & request-timeout honor short timeout-ms (never stall 5 s / 10 s).
+    (let ((cli (h2/acr-h2-connect "127.0.0.1" port)))
+      (check "H2-5 client connected" (not (null cli)))
+      (if (null cli)
+        nil
+        (progn
+          (h2/acr-h2-close cli)
+          (let* ((tp0 (now-ms))
+                 (pr (h2/acr-h2-ping cli "DEADPING" 100))
+                 (dp (fx- (now-ms) tp0))
+                 (tr0 (now-ms))
+                 (rr (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 100))
+                 (dr (fx- (now-ms) tr0)))
+            (check (cat "H2-5 ping 100ms on closed client bounded (" (str dp) " ms)") (and (null pr) (fx< dp 1000)))
+            (check (cat "H2-5 request-timeout 100ms on closed client bounded (" (str dr) " ms)")
+              (and (match rr ((h2/H2Err _) t) (_ nil)) (fx< dr 1000)))))))
+    t))
+
+;; Count the messages left in this actor's mailbox (stash included), waiting up to settle-ms for each late one.
+(def- drain-mailbox ((settle-ms i64) (n i64)) -> i64 !actors
+  (if (null (recv-timeout settle-ms))
+    n
+    (drain-mailbox settle-ms (fx+ n 1))))
+
+;; Issue n sequential requests with deadline tmo, tallying #(timeouts oks others): "request timeout", a 200
+;; whose reply already arrived when the deadline was checked (possible only under heavy load), or anything else.
+(def- tally-timeouts ((cli h2/H2Client) (method str) (path str) (body str) (tmo i64) (n i64) (acc (vec i64)))
+                     -> (vec i64) !actors
+  (if (fx<= n 0)
+    acc
+    (tally-timeouts cli method path body tmo (fx- n 1)
+      (match (h2/acr-h2-request-timeout cli method path (map) body tmo)
+        ((h2/H2Err d) (if (equal d "request timeout")
+                        (vec (fx+ (at acc 0) 1) (at acc 1) (at acc 2))
+                        (vec (at acc 0) (at acc 1) (fx+ (at acc 2) 1))))
+        ((h2/H2Ok status _hdrs _body _sid _trl) (if (fx= status 200)
+                                                  (vec (at acc 0) (fx+ (at acc 1) 1) (at acc 2))
+                                                  (vec (at acc 0) (at acc 1) (fx+ (at acc 2) 1))))
+        (_ (vec (at acc 0) (at acc 1) (fx+ (at acc 2) 1)))))))
+
+;; Render a #(timeouts oks others) tally for check labels.
+(def- tally-desc ((t3 (vec i64))) -> str
+  (cat "timeout=" (str (at t3 0)) " ok=" (str (at t3 1)) " other=" (str (at t3 2))))
+
+;; rev-3 R34 MEDIUM-2: requests with timeout-ms=0 were reported as "stream failed to start" although the
+;; coordinator started (and the server ran) them, skipped the cancel, and left two replies per call in the
+;; caller's mailbox. Each must report "request timeout" (or its reply), be cancelled, and leave no stray.
+(def- test-request-timeout-zero ((port i64)) -> bool (!io !actors !dyn)
+  (let ((cli (h2/acr-h2-connect "127.0.0.1" port)))
+    (check "R34 timeout-0 client connected" (not (null cli)))
+    (if (null cli)
+      nil
+      (let* ((_pre (drain-mailbox 0 0))
+             (posts (tally-timeouts cli "POST" "/count" "x" 0 20 (vec 0 0 0)))
+             ;; /slow answers after 400 ms, so a stream left uncancelled would reply inside the settle window.
+             (slows (tally-timeouts cli "GET" "/slow" "" 0 4 (vec 0 0 0)))
+             (after (h2/acr-h2-request-timeout cli "GET" "/fast/after-timeouts" (map) "" 5000))
+             (strays (drain-mailbox 700 0)))
+        (check (cat "R34 20 x POST timeout-ms=0 never 'stream failed to start' (" (tally-desc posts) ")")
+          (and (fx= (at posts 2) 0) (fx= (fx+ (at posts 0) (at posts 1)) 20)))
+        (check (cat "R34 4 x GET /slow timeout-ms=0 never 'stream failed to start' (" (tally-desc slows) ")")
+          (and (fx= (at slows 2) 0) (fx= (fx+ (at slows 0) (at slows 1)) 4)))
+        (check "R34 timeout-ms=0 reports request timeout" (fx> (fx+ (at posts 0) (at slows 0)) 0))
+        (check "R34 connection still serves after 24 cancelled streams"
+          (match after
+            ((h2/H2Ok status _hdrs body _sid _trl) (and (fx= status 200) (equal body "fast:/fast/after-timeouts")))
+            (_ nil)))
+        (check (cat "R34 zero stray messages after timeouts (" (str strays) ")") (fx= strays 0))
+        (h2/acr-h2-close cli)
+        (check "R34 zero stray messages after close" (fx= (drain-mailbox 300 0) 0))))))
+
 ;; Run every adversarial-review regression against the main server (default bounds) and srv2
 ;; (max-body 1000, max-streams 4).
 (def- test-review-regressions ((port i64)) -> bool (!io !actors !dyn)
@@ -1280,6 +1515,8 @@
         (test-m16-server port)
         (test-client-fake-peers)
         (test-m15-listener-stop)
+        (test-wave2b-hunt-regressions port port2)
+        (test-request-timeout-zero port)
         (check "srv2 stop" (h2/acr-h2-stop srv2))))))
 
 ;; Entry point: run HPACK, framing, and multiplexed HTTP/2 client/server tests.
@@ -1287,5 +1524,5 @@
   (test-hpack)
   (test-framing)
   (test-multiplexed-e2e)
-  (print "PASS t36_acr_h2: hpack=rfc7541 framing=rfc9113 mux16=ooo flow>128KiB ping=ok rst=ok goaway=ok review=H1-H8,M9-M16")
+  (print "PASS t36_acr_h2: hpack=rfc7541 framing=rfc9113 mux16=ooo flow>128KiB ping=ok rst=ok goaway=ok review=H1-H8,M9-M16 hunt=ok timeout0=ok")
   0)

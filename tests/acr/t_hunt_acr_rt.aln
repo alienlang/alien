@@ -8,6 +8,15 @@
 ;;;   3. A forced exit never reached an actor blocked in read-line on an idle blocking stdin, so the killed
 ;;;      actor (and a supervisor 'stop waiting for it) hung until a line arrived; the same must hold when a
 ;;;      competing reader (another actor or an external process) steals the byte poll reported as ready.
+;;;   4. proc-wait on children that closed stdout blocked inside waitid without growing the dirty pool,
+;;;      deadlocking any dirty I/O job (e.g. write-file) needed for those children to exit.
+;;;   5. sys-exec did not count as slow/blocking in the dirty pool, deadlocking unblocking dirty jobs both
+;;;      on the default 2-worker pool and at the 64-worker cap (60 waiters, native runs only).
+;;; Phases 1, 4 and 5 each run in a fresh child process (default 2-worker dirty pool), so no phase hides a
+;;; deadlock behind a pool that an earlier phase already grew. Phases 4 and 5 keep their flag files in a private
+;;; $TMPDIR scratch directory and fail fast on unfixed code: a write still queued after 10 s is reported at
+;;; once and ends that phase's process instead of queueing cleanup behind the wedged workers. A watchdog kills
+;;; a phase process that hangs outright (a qemu-user fork deadlock under qemu-aarch64, retried once there).
 
 (import acr_supervisor :as sup)
 
@@ -268,6 +277,125 @@
           ((eq e 'ok) 'ok)
           (t 'partial))))))
 
+;; Wait for proc-wait on h and report its exit status to parent.
+(def- pw-waiter ((parent (pid any)) (h i64)) (!exec !actors)
+  (send parent (list 'pw (proc-wait h))))
+
+;; Shell loop of every flag waiter ($1 = flag path): exit 0 once the flag exists, or after about 30 s with
+;; status 3, removing the then-empty scratch directory, so a wedged or killed run leaks no process or file.
+(def- flag-wait-script ((close-stdout bool)) -> str
+  (cat (if close-stdout "exec 1>&-; " "")
+       "i=0; while [ ! -f \"$1\" ]; do i=$((i+1)); "
+       "if [ \"$i\" -gt 600 ]; then rmdir -- \"${1%/*}\" 2>/dev/null; exit 3; fi; sleep 0.05; done"))
+
+;; Run sys-exec waiting on flag file and report exit status to parent.
+(def- se-waiter ((parent (pid any)) (flag str)) (!exec !actors)
+  (let ((r (sys-exec (list "/bin/sh" "-c" (flag-wait-script nil) "sh" flag) "")))
+    (send parent (list 'se (car r)))))
+
+;; Create flag file via dirty write-file so parked proc-wait/sys-exec children can exit.
+(def- flag-writer ((parent (pid any)) (flag str)) (!fs !actors)
+  (write-file flag "go\n")
+  (send parent 'wrote))
+
+;; Spawn k shell children that close stdout immediately and wait for flag file, returning handles.
+(def- spawn-closed-stdout-waiters ((k i64) (flag str) (acc (list i64))) -> (list i64) !exec
+  (if (fx<= k 0)
+    acc
+    (spawn-closed-stdout-waiters (fx- k 1) flag
+      (cons (proc-spawn (list "/bin/sh" "-c" (flag-wait-script t) "sh" flag)) acc))))
+
+;; Spawn one pw-waiter actor per handle in hs.
+(def- spawn-pw-waiters ((parent (pid any)) (hs (list i64))) -> bool (!exec !actors)
+  (if (null hs)
+    t
+    (progn
+      (spawn pw-waiter (list parent (car hs)))
+      (spawn-pw-waiters parent (cdr hs)))))
+
+;; Spawn k se-waiter actors waiting for flag file.
+(def- spawn-se-waiters ((parent (pid any)) (k i64) (flag str)) -> bool (!exec !actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn se-waiter (list parent flag))
+      (spawn-se-waiters parent (fx- k 1) flag))))
+
+;; Collect k tagged zero-exit replies within a 10 s budget per reply.
+(def- collect-zero-exits ((tag sym) (k i64) (ok i64)) -> i64 !actors
+  (if (fx<= k 0)
+    ok
+    (let ((r (recv-match
+               ((list tg st) :when (eq tg tag) (if (equal st 0) 1 0))
+               ((:after 10000) -1))))
+      (if (fx< r 0) ok (collect-zero-exits tag (fx- k 1) (fx+ ok r))))))
+
+;; Create a private scratch directory for the flag files under $TMPDIR (else /tmp), returning its path or nil.
+(def- make-scratch-dir () -> any !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                       (cat "umask 077; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/t_hunt_acr_rt.XXXXXX\" 2>/dev/null) || "
+                            "d=$(mktemp -d -- /tmp/t_hunt_acr_rt.XXXXXX) && printf '%s' \"$d\""))
+                     "")))
+    (if (and (equal (car r) 0) (fx> (len (nth 1 r)) 0)) (nth 1 r) nil)))
+
+;; Remove the scratch directory together with the flag files left in it.
+(def- remove-scratch-dir ((dir str)) -> bool !exec
+  (equal (car (sys-exec (list "/bin/sh" "-c" "rm -rf -- \"$1\"" "sh" dir) "")) 0))
+
+;; Run one flag phase: let the parked waiters settle, queue the dirty write-file that releases them, and expect
+;; k zero exits. A write still queued after 10 s means the dirty pool is wedged (the regression): report it at
+;; once as 'wedged so the run fails fast instead of queueing cleanup and later phases behind the wedged workers.
+(def- run-flag-phase ((tag str) (tag-sym sym) (what str) (flag str) (k i64) (settle-ms i64)) -> sym (!io !fs !actors)
+  (let ((me (self)))
+    (recv-match ((list 'never-sent) nil) ((:after settle-ms) nil))
+    (spawn flag-writer (list me flag))
+    (if (not (recv-match ('wrote t) ((:after 10000) nil)))
+      (progn
+        (print (cat "FAIL " tag ": write-file still queued after 10 s behind " (str k) " " what " jobs (dirty pool wedged)"))
+        'wedged)
+      (let ((got (collect-zero-exits tag-sym k 0)))
+        (if (fx= got k)
+          'ok
+          (progn
+            (print (cat "FAIL " tag ": zero exits=" (str got) "/" (str k)))
+            'fail))))))
+
+;; Bug 4: proc-wait on children that closed stdout must still count as slow and grow the dirty pool
+;; so a write-file that lets those children exit never deadlocks behind them.
+(def- test-dio-proc-wait-hol ((dir str)) -> sym (!io !fs !exec !actors)
+  (let ((flag (cat dir "/dio_pw_hol.flag")))
+    (sys-unlink flag)
+    (spawn-pw-waiters (self) (spawn-closed-stdout-waiters 4 flag nil))
+    (run-flag-phase "dio_pw_hol" 'pw "proc-wait" flag 4 250)))
+
+;; Bug 5: sys-exec must count as slow, grow the dirty pool, and respect the 56 blocking-job cap
+;; so a write-file unblocking parked sys-exec children never deadlocks.
+(def- run-dio-sysexec-hol ((dir str) (tag str) (k i64) (settle-ms i64)) -> sym (!io !fs !exec !actors)
+  (let ((flag (cat dir "/" tag ".flag")))
+    (sys-unlink flag)
+    (spawn-se-waiters (self) k flag)
+    (run-flag-phase tag 'se "sys-exec" flag k settle-ms)))
+
+;; True when this binary is an AArch64 ELF (e_machine 183 at offset 18), which on this x86-64 host means
+;; it runs under qemu-aarch64.
+(def- a64-self-p () -> bool (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file (car (sys-argv)))))))
+    (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+         (fx> (len (at r 1)) 18) (fx= (byte (at r 1) 18) 183))))
+
+;; Saturation width of the sys-exec phase: 60 (past the 56 blocking-job cap) natively, 0 (no saturation
+;; phase) on AArch64, where dirty workers forking while the pool grows can deadlock qemu-user itself (its
+;; exclusive-section and fork locking); the cap logic is shared code that the native run covers.
+(def- dio-sat-width () -> i64 (!io !fs-ro !try)
+  (if (a64-self-p) 0 60))
+
+;; Run Bug 5 at small concurrency (4), then at the saturation width k (none when k is 0).
+(def- test-dio-sysexec-hol ((dir str) (k i64)) -> sym (!io !fs !exec !actors)
+  (let ((r4 (run-dio-sysexec-hol dir "dio_se_4" 4 250)))
+    (if (and (eq r4 'ok) (fx> k 0))
+      (run-dio-sysexec-hol dir (cat "dio_se_sat" (str k)) k 1200)
+      r4)))
+
 ;; Bug 1: three readers, then 64 readers (every proc slot) parked before the writer is queued.
 (def- test-dio-hol () -> sym (!io !fs-ro !exec !actors)
   (cond
@@ -276,18 +404,141 @@
      'ok)
     (t 'fail)))
 
-;; Run every parent-mode regression phase and print one PASS or FAIL line.
-(def- parent-main () -> i64 (!io !fs-ro !exec !actors !dyn)
-  (let* ((hol (test-dio-hol))
-         (unl (test-unlink-race))
+;; Fail at once on a wedged dirty pool: every later phase, and even scratch cleanup, would queue behind the
+;; wedged workers, while the bounded flag waiters exit by themselves and remove the scratch directory.
+(def- wedged-exit ((summary str)) -> i64 !io
+  (print-err (cat "FAIL t_hunt_acr_rt: " summary " (dirty pool wedged; remaining phases skipped)"))
+  1)
+
+;; True for a dirty-pool phase verdict that lets the run pass.
+(def- dio-ok-p ((v sym)) -> bool
+  (or (eq v 'ok) (eq v 'skip)))
+
+;; Run the unlink and read-line phases after the dirty-pool phases, then print one PASS or FAIL line.
+(def- finish-main ((hol sym) (pwh sym) (seh sym) (k i64) (how str)) -> i64 (!io !fs-ro !exec !actors !dyn)
+  (let* ((unl (test-unlink-race))
          (rlk (test-read-line-kill))
-         (summary (cat "dio_hol=" (str hol) " unlink_race=" (str unl) " read_line_kill=" (str rlk))))
-    (if (and (not (eq hol 'fail)) unl (not (eq rlk 'fail)))
+         (summary (cat "dio_hol=" (str hol) " dio_pw_hol=" (str pwh) " dio_se_hol=" (str seh)
+                       " (" (if (fx> k 0) (cat "sat" (str k)) "no sat under qemu") ", " how
+                       ") unlink_race=" (str unl) " read_line_kill=" (str rlk))))
+    (if (and (dio-ok-p hol) (dio-ok-p pwh) (dio-ok-p seh) unl (not (eq rlk 'fail)))
       (progn (print (cat "PASS t_hunt_acr_rt: " summary)) 0)
       (progn (print-err (cat "FAIL t_hunt_acr_rt: " summary)) 1))))
 
-;; Entry point: dispatch child modes (ping, rl-child, rl-race, rl-ext) or run the parent regression.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !dyn)
+;; True when this binary can re-execute itself (its "ping" child mode answers PONG with status 0).
+(def- self-exec-ok-p ((exe str)) -> bool (!io !fs-ro !exec)
+  (and (not (null (sys-stat exe)))
+       (let* ((h (proc-spawn (list exe "ping")))
+              (ln (proc-read-line h))
+              (st (proc-wait h)))
+         (and (equal ln "PONG") (equal st 0)))))
+
+;; The --gc-size runtime flag of this run (as a two-element argv tail), forwarded to phase children.
+(def- gc-size-args ((args (list str))) -> (list str)
+  (cond
+    ((or (null args) (null (cdr args))) nil)
+    ((equal (car args) "--gc-size") (list (car args) (car (cdr args))))
+    (t (gc-size-args (cdr args)))))
+
+;; Echo a phase child's output lines until its "DIO <verdict>" line, returning the verdict or nil at EOF.
+(def- read-dio-verdict ((h i64)) -> any (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (cond
+      ((null ln) nil)
+      ((and (fx>= (len ln) 4) (equal (sub ln 0 4) "DIO ")) (sub ln 4 (len ln)))
+      (t (progn (print ln) (read-dio-verdict h))))))
+
+;; Run one dirty-pool phase in a fresh child process, so it starts on the default 2-worker dirty pool rather
+;; than on a pool that earlier phases already grew (which would hide the deadlocks under test).
+(def- run-dio-child ((tag str) (argv (list str))) -> sym (!io !exec)
+  (let* ((h (proc-spawn argv))
+         (v (read-dio-verdict h))
+         (st (proc-wait h)))
+    (cond
+      ((and (equal v "ok") (equal st 0)) 'ok)
+      ((and (equal v "skip") (equal st 0)) 'skip)
+      ((equal v "wedged") 'wedged)
+      ((equal v "fail") 'fail)
+      (t (progn (print (cat "FAIL " tag ": phase child ended with status " (str st) " and no verdict")) 'fail)))))
+
+;; Runner actor: run one phase child and send its verdict, tagged with this runner's pid, to parent.
+(def- dio-runner ((parent (pid any)) (tag str) (argv (list str))) (!io !exec !actors)
+  (send parent (list 'dio-verdict (self) (run-dio-child tag argv))))
+
+;; Phase watchdog (ms): far longer than a phase normally takes (seconds, even under qemu-aarch64) and than
+;; its 10 s wedge check, so it fires only when a whole phase process hangs.
+(def- dio-watchdog-ms () -> i64 45000)
+
+;; Run a phase child under the watchdog. On a hang the runner is killed, and its forced exit SIGKILLs the
+;; child. Under qemu-aarch64 a whole-process hang (timers included, so no wedge report) is the emulator's own
+;; fork/exclusive-section deadlock, so the phase is retried once there; a native hang fails the phase.
+(def- run-dio-phase ((tag str) (argv (list str)) (retry bool)) -> sym (!io !fs-ro !exec !actors !try)
+  (let ((r (spawn dio-runner (list (self) tag argv))))
+    (monitor r)
+    (let ((v (recv-match
+               ((list 'dio-verdict p v) :when (equal p r) v)
+               ((:after (dio-watchdog-ms)) 'hung))))
+      (if (not (eq v 'hung))
+        (progn (await-down-of r) v)
+        (progn
+          (sup/exit-actor r 'kill)
+          (await-down-of r)
+          (recv-match ((list 'dio-verdict p _) :when (equal p r) nil) ((:after 0) nil))
+          (if (and retry (a64-self-p))
+            (progn
+              (print (cat "NOTE " tag ": phase process hung " (str (/ (dio-watchdog-ms) 1000))
+                          " s under qemu-aarch64 (emulator deadlock); retrying once"))
+              (run-dio-phase tag argv nil))
+            (progn
+              (print (cat "FAIL " tag ": phase process hung " (str (/ (dio-watchdog-ms) 1000)) " s and was killed"))
+              'fail)))))))
+
+;; Child mode "dio-hol" / "dio-pw DIR" / "dio-se DIR": run one dirty-pool phase on this process's fresh pool and
+;; report it as one "DIO <verdict>" line; a wedged pool reports at once and the process exits with it.
+(def- dio-child-main ((mode str) (dir str)) -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (let ((v (cond
+             ((equal mode "dio-hol") (test-dio-hol))
+             ((equal mode "dio-pw") (test-dio-proc-wait-hol dir))
+             (t (test-dio-sysexec-hol dir (dio-sat-width))))))
+    (print (cat "DIO " (str v)))
+    0))
+
+;; Run the dirty-pool phases in this process when it cannot re-execute itself, proc-wait first so at least that
+;; phase starts on the default pool; a wedge fails the run at once.
+(def- in-process-main ((dir any) (k i64)) -> i64 (!io !fs-ro !fs !exec !actors !dyn !try)
+  (if (null dir)
+    (finish-main (test-dio-hol) 'skip 'skip k "in-process")
+    (let ((pwh (test-dio-proc-wait-hol dir)))
+      (if (eq pwh 'wedged)
+        (wedged-exit "dio_pw_hol=wedged")
+        (let ((seh (test-dio-sysexec-hol dir k)))
+          (if (eq seh 'wedged)
+            (wedged-exit (cat "dio_pw_hol=" (str pwh) " dio_se_hol=wedged"))
+            (progn
+              (remove-scratch-dir dir)
+              (finish-main (test-dio-hol) pwh seh k "in-process"))))))))
+
+;; Run every parent-mode regression phase. The dirty-pool phases each get a fresh child process when this
+;; binary can re-execute itself, and the flag phases share one private scratch directory.
+(def- parent-main () -> i64 (!io !fs-ro !fs !exec !actors !dyn !try)
+  (let* ((argv (sys-argv))
+         (exe (car argv))
+         (k (dio-sat-width))
+         (dir (if (have-exe "dirty pool flag waiters" "/bin/sh") (make-scratch-dir) nil)))
+    (if (and (null dir) (not (null (sys-stat "/bin/sh"))))
+      (print "[SKIP] dirty pool flag waiters: cannot create a scratch directory under $TMPDIR or /tmp")
+      nil)
+    (if (not (self-exec-ok-p exe))
+      (in-process-main dir k)
+      (let* ((gc (gc-size-args (cdr argv)))
+             (hol (run-dio-phase "dio_hol" (cons exe (cons "dio-hol" gc)) t))
+             (pwh (if (null dir) 'skip (run-dio-phase "dio_pw_hol" (cons exe (cons "dio-pw" (cons dir gc))) t)))
+             (seh (if (null dir) 'skip (run-dio-phase "dio_se_hol" (cons exe (cons "dio-se" (cons dir gc))) t))))
+        (if (null dir) nil (remove-scratch-dir dir))
+        (finish-main hol pwh seh k "fresh pools")))))
+
+;; Entry point: dispatch child modes (ping, rl-child, rl-race, rl-ext, dio-*) or run the parent regression.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !dyn !try)
   (let* ((argv (sys-argv))
          (mode (if (pairp (cdr argv)) (car (cdr argv)) "")))
     (cond
@@ -295,4 +546,6 @@
       ((equal mode "rl-child") (rl-child-main))
       ((equal mode "rl-race") (rl-race-main))
       ((equal mode "rl-ext") (rl-ext-main))
+      ((or (equal mode "dio-hol") (equal mode "dio-pw") (equal mode "dio-se"))
+       (dio-child-main mode (if (pairp (cdr (cdr argv))) (car (cdr (cdr argv))) "")))
       (t (parent-main)))))
