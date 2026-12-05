@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 27 fns, 3 structs | 17 effectful]
+// [Alien pure view (rust) | 38 fns, 3 structs | 24 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_ets {
-    // export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-update-counter, ets-size, ets-keys, ets-delete-table
+    // export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
 
     /// Reply messages sent from a shard actor back to the calling actor.
     #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +20,7 @@ pub mod acr_ets {
         EtsReplyBool(i64, bool),
         EtsReplyInt(i64, i64),
         EtsReplyKeys(i64, Vec<String>),
+        EtsReplyMany(i64, Vec<(String, String)>),
         EtsReplyErr(i64, Symbol),
     }
 
@@ -33,6 +34,8 @@ pub mod acr_ets {
         EtsCmdUpdateCounter(String, i64, Pid<EtsShardReply>, i64, i64),
         EtsCmdSize(Pid<EtsShardReply>, i64, i64),
         EtsCmdKeys(Pid<EtsShardReply>, i64, i64),
+        EtsCmdGetMany(Vec<String>, Pid<EtsShardReply>, i64, i64),
+        EtsCmdPutMany(Vec<(String, String)>, Pid<EtsShardReply>, i64, i64),
         EtsCmdStop,
     }
 
@@ -141,6 +144,29 @@ pub mod acr_ets {
         ((deadline > 0) && (sys_time_ns() > deadline))
     }
 
+    /// Collect only present keys without a separate membership probe.
+    // local
+    fn ets_read_entries(data: HashMap<String, String>, keys: Vec<String>, acc: Vec<(String, String)>) -> Vec<(String, String)> {
+        if keys.is_none() {
+            acc
+        } else {
+            let key = head(keys);
+            let value = al_map_get_or(data, key, None);
+            ets_read_entries(data, tail(keys), (if value.is_none() { acc } else { cons(cons(key, value), acc) }))
+        }
+    }
+
+    /// Apply writes in list order so later duplicate keys win.
+    // local
+    fn ets_write_entries(data: HashMap<String, String>, entries: Vec<(String, String)>) -> HashMap<String, String> {
+        if entries.is_none() {
+            data
+        } else {
+            let entry = head(entries);
+            ets_write_entries(map_put(data, head(entry), tail(entry)), tail(entries))
+        }
+    }
+
     /// Shard actor recv-match TCO loop managing one partition of the key-value table.
     // local
     // !caps: (!io !actors)
@@ -159,13 +185,7 @@ pub mod acr_ets {
                 if al_truthy(ets_expired_p(dl)) {
                     None;
                 } else {
-                    send(
-                        from,
-                        acr_ets::EtsShardReply::EtsReplyVal(
-                            ref_,
-                            (if data.contains_key(key) { data.get(key) } else { None })
-                        )
-                    );
+                    send(from, acr_ets::EtsShardReply::EtsReplyVal(ref_, al_map_get_or(data, key, None)));
                 }
                 ets_shard_loop(data)
             }
@@ -190,7 +210,7 @@ pub mod acr_ets {
                 if al_truthy(ets_expired_p(dl)) {
                     ets_shard_loop(data)
                 } else {
-                    let res = ets_counter_add((if data.contains_key(key) { data.get(key) } else { None }), delta);
+                    let res = ets_counter_add(al_map_get_or(data, key, None), delta);
                     if symbolp(res) {
                         send(from, acr_ets::EtsShardReply::EtsReplyErr(ref_, res));
                         ets_shard_loop(data)
@@ -216,6 +236,23 @@ pub mod acr_ets {
                     send(from, acr_ets::EtsShardReply::EtsReplyKeys(ref_, map_keys(data)));
                 }
                 ets_shard_loop(data)
+            }
+            acr_ets::EtsShardCmd::EtsCmdGetMany(keys, from, ref_, dl) => {
+                if al_truthy(ets_expired_p(dl)) {
+                    None;
+                } else {
+                    send(from, acr_ets::EtsShardReply::EtsReplyMany(ref_, ets_read_entries(data, keys, None)));
+                }
+                ets_shard_loop(data)
+            }
+            acr_ets::EtsShardCmd::EtsCmdPutMany(entries, from, ref_, dl) => {
+                if al_truthy(ets_expired_p(dl)) {
+                    ets_shard_loop(data)
+                } else {
+                    let data1 = ets_write_entries(data, entries);
+                    send(from, acr_ets::EtsShardReply::EtsReplyOk(ref_));
+                    ets_shard_loop(data1)
+                }
             }
             acr_ets::EtsShardCmd::EtsCmdStop => {
                 sym("stopped")
@@ -300,6 +337,9 @@ pub mod acr_ets {
                         ets_flush_stale()
                     }
                     acr_ets::EtsShardReply::EtsReplyKeys(_, _) => {
+                        ets_flush_stale()
+                    }
+                    acr_ets::EtsShardReply::EtsReplyMany(_, _) => {
                         ets_flush_stale()
                     }
                     acr_ets::EtsShardReply::EtsReplyErr(_, _) => {
@@ -429,6 +469,154 @@ pub mod acr_ets {
                     _ => None
                 }
             }
+        }
+    }
+
+    /// Group keys by shard; a read does not need to preserve input order.
+    // local
+    fn ets_group_keys(keys: Vec<String>, n: i64, groups: HashMap<i64, Vec<String>>) -> HashMap<i64, Vec<String>> {
+        if keys.is_none() {
+            groups
+        } else {
+            let key = head(keys);
+            let idx = ets_hash_key(key, n);
+            ets_group_keys(tail(keys), n, map_put(groups, idx, cons(key, al_map_get_or(groups, idx, None))))
+        }
+    }
+
+    /// Accumulate writes in reverse input order. Reverse each group before sending.
+    // local
+    fn ets_group_entries(entries: Vec<(String, String)>, n: i64, groups: HashMap<i64, Vec<(String, String)>>) -> HashMap<i64, Vec<(String, String)>> {
+        if entries.is_none() {
+            groups
+        } else {
+            let entry = head(entries);
+            let idx = ets_hash_key(head(entry), n);
+            ets_group_entries(tail(entries), n, map_put(groups, idx, cons(entry, al_map_get_or(groups, idx, None))))
+        }
+    }
+
+    /// Bound each wait against the same batch deadline with the scalar reply grace period.
+    // local
+    // !caps: !io
+    fn ets_batch_wait(deadline: i64) -> i64 {
+        let left = al_wrap((al_wrap((deadline + 2000000000)) - sys_time_ns()));
+        if (left <= 0) {
+            0
+        } else {
+            al_wrap((al_wrap(al_div(left, 1000000)) + 1))
+        }
+    }
+
+    /// Send one read batch per populated shard before awaiting any responses.
+    // local
+    // !caps: !actors
+    fn ets_send_reads(shards: Vec<Pid<EtsShardCmd>>, idx: i64, groups: HashMap<i64, Vec<String>>, me: Pid<EtsShardReply>, ref_: i64, deadline: i64) -> bool {
+        if shards.is_none() {
+            true
+        } else {
+            let keys = al_map_get_or(groups, idx, None);
+            if keys.is_none() {
+                None;
+            } else {
+                send(head(shards), acr_ets::EtsShardCmd::EtsCmdGetMany(keys, me, ref_, deadline));
+            }
+            ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
+        }
+    }
+
+    /// Send each populated shard one ordered write batch.
+    // local
+    // !caps: !actors
+    fn ets_send_writes(shards: Vec<Pid<EtsShardCmd>>, idx: i64, groups: HashMap<i64, Vec<(String, String)>>, me: Pid<EtsShardReply>, ref_: i64, deadline: i64) -> bool {
+        if shards.is_none() {
+            true
+        } else {
+            let entries = al_map_get_or(groups, idx, None);
+            if entries.is_none() {
+                None;
+            } else {
+                send(head(shards), acr_ets::EtsShardCmd::EtsCmdPutMany(reverse(entries), me, ref_, deadline));
+            }
+            ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
+        }
+    }
+
+    /// Merge shard replies as they arrive, discarding partial read results on timeout.
+    // local
+    // !caps: (!io !actors)
+    fn ets_await_reads(n: i64, ref_: i64, deadline: i64, acc: HashMap<String, String>) -> Option<HashMap<String, String>> {
+        if (n == 0) {
+            acc
+        } else {
+            let __xar_msg = recv_timeout(ets_batch_wait(deadline)); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_ets::EtsShardReply::EtsReplyMany(r2, entries) if (r2 == ref_) => {
+                            ets_await_reads(al_wrap((n - 1)), ref_, deadline, ets_write_entries(acc, entries))
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acknowledge success only after every destination shard completes its batch.
+    // local
+    // !caps: (!io !actors)
+    fn ets_await_writes(n: i64, ref_: i64, deadline: i64) -> bool {
+        if (n == 0) {
+            true
+        } else {
+            let __xar_msg = recv_timeout(ets_batch_wait(deadline)); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_ets::EtsShardReply::EtsReplyOk(r2) if (r2 == ref_) => {
+                            ets_await_writes(al_wrap((n - 1)), ref_, deadline)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+    // !caps: (!io !actors)
+    pub fn ets_get_many(tbl: EtsTable, keys: Vec<String>) -> Option<HashMap<String, String>> {
+        if keys.is_none() {
+            HashMap::new()
+        } else {
+            let groups = ets_group_keys(keys, etstable_n_shards(tbl), HashMap::new());
+            let _flushed = ets_flush_stale();
+            let ref_ = sys_time_ns();
+            let deadline = al_wrap((ref_ + al_wrap((ets_timeout_ms() * 1000000))));
+            ets_send_reads(etstable_shards(tbl), 0, groups, self_(), ref_, deadline);
+            ets_await_reads(groups.len(), ref_, deadline, HashMap::new())
+        }
+    }
+
+    /// Write independently across shards; last duplicate wins. Failure may leave partial writes.
+    // !caps: (!io !actors)
+    pub fn ets_put_many(tbl: EtsTable, entries: Vec<(String, String)>) -> bool {
+        if entries.is_none() {
+            true
+        } else {
+            let groups = ets_group_entries(entries, etstable_n_shards(tbl), HashMap::new());
+            let _flushed = ets_flush_stale();
+            let ref_ = sys_time_ns();
+            let deadline = al_wrap((ref_ + al_wrap((ets_timeout_ms() * 1000000))));
+            ets_send_writes(etstable_shards(tbl), 0, groups, self_(), ref_, deadline);
+            ets_await_writes(groups.len(), ref_, deadline)
         }
     }
 
