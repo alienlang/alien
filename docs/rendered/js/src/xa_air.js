@@ -12021,8 +12021,16 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
   const hasAttrEff = head(aeres);
   const attrEff = tail(aeres);
   const extraCap = xaAirVOpExtraCap(info);
+  const ffiI2pP = (
+    al_equal(opstr, "l.i64.to.ptr")
+      ? (() => {
+        const ca = xaAirVGetAttr(attrs, "cap");
+        return (al_bool((!(ca === null))) && al_equal(al_str(tail(ca)), "ffi"));
+      })()
+      : null
+  );
   const e0 = (
-    ((privP === null) && (!((opFlags & 1024n) === 0n)))
+    ((privP === null) && (ffiI2pP === null) && (!((opFlags & 1024n) === 0n)))
       ? xaAirVPushErr(errs, fnName, blkName, src, ("Privileged op " + (opstr + " requires privileged module")))
       : errs
   );
