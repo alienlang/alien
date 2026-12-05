@@ -502,13 +502,23 @@
     (xa-obj-elf-push-u64 sh-align)
     (xa-obj-elf-push-u64 sh-entsz)))
 
-;; Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries.
+;; Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
+;; (keeping .Lxa_blk_* catch-return block symbols visible).
+(def xa-obj-elf-private-lbl-p (nm)
+  (and (fx>= (len nm) 2)
+       (fx= (char-code-at nm 0) 46)
+       (fx= (char-code-at nm 1) 76)
+       (not (and (fx>= (len nm) 9) (equal (sub nm 0 9) ".Lxa_blk_")))))
+
+;; Filter out local-defs whose internal names are already exported in global-defs, plus private .L* labels,
+;; so .symtab has no duplicate LOCAL+GLOBAL entries or trampoline label bloat.
 (def xa-obj-elf-filter-locals (defs gseen acc)
   (if (null defs)
     (reverse acc)
-    (let ((d (car defs)))
+    (let* ((d (car defs))
+           (nm (xa-obj-sym-name d)))
       (xa-obj-elf-filter-locals (cdr defs) gseen
-        (if (or (has gseen (xa-obj-sym-name d)) (has gseen (xa-obj-sym-display-name d))) acc (cons d acc))))))
+        (if (or (has gseen nm) (xa-obj-elf-private-lbl-p nm)) acc (cons d acc))))))
 
 ;; Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
 (def xa-obj-elf-emit (bundle)
