@@ -7,9 +7,7 @@
 ;;; management of WeightSnapshot/AdapterSnapshot/KvPagerState/KV pools.
 
 (module exp.ml.infer_engine
-  (import exp.str :as s)
   (import exp.sjson :as sjson)
-  (import exp.ml.num :as num)
   (import exp.ml.math_pure :as mp)
   (import exp.ml.runtime :as rt)
   (import exp.ml.tensor :as ten)
@@ -20,6 +18,7 @@
   (import exp.ml.sampling :as samp)
   (import exp.ml.philox :as philox)
   (import exp.ml.infer_model :as mdl)
+  (import exp.ml.infer_engine_publish :as pub)
   (export RolloutResult make-rolloutresult rolloutresult-p
           rolloutresult-prompt-ids rolloutresult-gen-ids
           rolloutresult-finish-reason rolloutresult-cached-prefix-tokens
@@ -477,36 +476,24 @@
   ;; Weight and adapter publishing
   ;; ---------------------------------------------------------------------------
 
-  ;; Collects only caller-supplied runtime handle IDs; host tensors will get fresh handles at binding.
-  (def- resident-param-handles ((params (map str ten/Tensor)) (ks (list str)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (null ks) acc
-      (let ((tv (get params (car ks))))
-        (resident-param-handles params (cdr ks)
-          (if (ten/tensor-is-rt-p tv) (put acc (ten/tensor-rt-handle tv) t) acc)))))
-
-  ;; Finds overlap with named bindings when a publish would take ownership from existing borrowers.
-  (def- bound-handle-in-set-p ((handles (map str i64)) (ks (list str)) (ids (map i64 bool))) -> bool
-    (and (not (null ks))
-         (or (has ids (get handles (car ks))) (bound-handle-in-set-p handles (cdr ks) ids))))
-
   ;; Checks bindings in current and retired-but-pinned weight snapshots.
   (def- weight-binding-conflict-p ((snaps (list WeightSnapshot)) (incoming (map i64 bool))) -> bool
     (and (not (null snaps))
          (let ((hs (mdl/modelweights-fp-handles (weightsnapshot-weights (car snaps)))))
-           (or (bound-handle-in-set-p hs (map-keys hs) incoming)
+           (or (pub/bound-handle-in-set-p hs incoming)
                (weight-binding-conflict-p (cdr snaps) incoming)))))
 
   ;; Checks every adapter ID and revision, since handle ownership is independent of the namespace.
   (def- adapter-binding-conflict-p ((snaps (list AdapterSnapshot)) (incoming (map i64 bool))) -> bool
     (and (not (null snaps))
          (let ((hs (mdl/loraadapterweights-handles (adaptersnapshot-weights (car snaps)))))
-           (or (bound-handle-in-set-p hs (map-keys hs) incoming)
+           (or (pub/bound-handle-in-set-p hs incoming)
                (adapter-binding-conflict-p (cdr snaps) incoming)))))
 
   ;; Allows shared caller-owned borrows, but rejects every engine-owned resource and any attempt to
   ;; take ownership of a handle a live snapshot borrows.
   (def- snapshot-binding-conflict-p ((eng InferEngine) (params (map str ten/Tensor)) (owns bool)) -> bool
-    (let ((hs (resident-param-handles params (map-keys params) (map))))
+    (let ((hs (pub/resident-param-handles params)))
       (and (fx> (len hs) 0)
            (or (any-handle-in-set-p (map-keys hs) (engine-owned-handle-set eng))
                (and owns
@@ -555,41 +542,6 @@
                 (cdr snaps))
           (cons s (retire-weight-snap (cdr snaps) ver))))))
 
-  ;; Checks every adapter tensor is one half of a complete A/B pair for a real model projection with
-  ;; exact shapes, in the canonical exp.ml.lora layout (<w-key>.lora_A [out, rank], .lora_B [rank, in])
-  ;; or the PEFT layout (<module>.lora_A [rank, in], .lora_B [out, rank], w-key = <module>.weight), and
-  ;; never both for one projection (one pair would go unapplied), so a bad publish cannot wedge forwards.
-  (def- validate-lora-params ((cfg mdl/InferModelConfig) (lora-cfg lora/LoraConfig)
-                              (params (map str ten/Tensor)) (ks (list str))) -> (pair sym any)
-    (if (null ks) (ok t)
-      (let* ((k (car ks))
-             (is-a (s/ends-with k ".lora_A"))
-             (is-b (s/ends-with k ".lora_B"))
-             (base (if (or is-a is-b) (sub k 0 (fx- (len k) 7)) ""))
-             (canon-dims (if (or is-a is-b) (mdl/infer-proj-dims cfg base) nil))
-             (peft (null canon-dims))
-             (w-key (if peft (cat base ".weight") base))
-             (dims (cond ((not (or is-a is-b)) nil)
-                         (peft (mdl/infer-proj-dims cfg w-key))
-                         (t canon-dims)))
-             (rank (lora/loraconfig-rank lora-cfg))
-             (other (cat base (if is-a ".lora_B" ".lora_A")))
-             ;; [rank, in] is canonical lora_B or PEFT lora_A; [out, rank] is canonical lora_A or PEFT lora_B.
-             (want (cond ((null dims) nil)
-                         ((if peft is-a is-b) (list rank (cdr dims)))
-                         (t (list (car dims) rank)))))
-        (cond
-          ((not (or is-a is-b)) (err (cat "adapter key is not a .lora_A/.lora_B tensor: " k)))
-          ((null dims) (err (cat "adapter targets no model projection: " base)))
-          ((not (lora/lora-target-key-p w-key lora-cfg))
-           (err (cat "adapter tensor for a key outside lora target-suffixes: " w-key)))
-          ((not (has params other)) (err (cat "adapter is missing the paired tensor for " base)))
-          ((and peft (or (has params (cat w-key ".lora_A")) (has params (cat w-key ".lora_B"))))
-           (err (cat "adapter mixes canonical and PEFT tensors for " w-key)))
-          ((not (equal (ten/tensor-shape (get params k)) want))
-           (err (cat "adapter tensor shape mismatch for " k)))
-          (t (validate-lora-params cfg lora-cfg params (cdr ks)))))))
-
   ;; Publishes a new LoRA adapter, retiring any existing version with drain-ordered cleanup.
   ;; The id must be non-empty: "" is the base-model namespace every adapter-less request pins.
   (def infer-publish-lora! ((eng InferEngine) (adapter-id str)
@@ -597,22 +549,9 @@
                             (adapter-params (map str ten/Tensor))
                             (owns-handles bool))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((rank (lora/loraconfig-rank lora-cfg))
-          (alpha (lora/loraconfig-alpha lora-cfg)))
-      (cond
-        ((not (valid-adapter-id-p adapter-id))
-         (err "adapter id must be 1..128 chars in [A-Za-z0-9._-] and not . or .."))
-        ((fx< rank 1) (err "lora rank must be >= 1"))
-        ((or (not (num/f64-finite-p alpha)) (f64< alpha 0.0)
-             (not (num/f64-finite-p (f64/ alpha (f64 rank))))
-             (f64> (f64/ alpha (f64 rank)) 3.4028234663852886e38))
-         (err "lora alpha must be finite and >= 0 (with alpha/rank finite in f32)"))
-        ((fx= (len adapter-params) 0) (err "adapter has no tensors"))
-        (t
-         (let ((vr (validate-lora-params (inferengine-cfg eng) lora-cfg adapter-params
-                                         (map-keys adapter-params))))
-           (if (not (ok-p vr)) vr
-             (publish-lora-checked! eng adapter-id lora-cfg adapter-params owns-handles)))))))
+    (let ((vr (pub/validate-lora-publish (inferengine-cfg eng) adapter-id lora-cfg adapter-params)))
+      (if (not (ok-p vr)) vr
+        (publish-lora-checked! eng adapter-id lora-cfg adapter-params owns-handles))))
 
   ;; Binds a validated adapter as version + 1, retiring and draining any previous version.
   (def- publish-lora-checked! ((eng InferEngine) (adapter-id str)
@@ -670,22 +609,6 @@
       ((null ids) t)
       ((or (fx< (car ids) 0) (fx>= (car ids) vocab)) nil)
       (t (ids-in-vocab-p (cdr ids) vocab))))
-
-  ;; Returns t iff s[i..n) uses only the adapter id alphabet [A-Za-z0-9._-].
-  (def- adapter-id-chars-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
-                (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 46) (fx= b 95))
-          (adapter-id-chars-p s (fx+ i 1) n)
-          nil))))
-
-  ;; Returns t iff id is a publishable adapter id: 1..128 safe chars and never "." or "..".
-  (def- valid-adapter-id-p ((id str)) -> bool
-    (let ((n (len id)))
-      (and (fx> n 0) (fx<= n 128) (not (equal id ".")) (not (equal id ".."))
-           (adapter-id-chars-p id 0 n))))
 
   ;; Rejects requests the scheduler could never finish: bad sizes, ids, sampling, or unknown adapters.
   (def- validate-submit ((eng InferEngine) (prompt-ids (list i64)) (adapter-id str)
@@ -1047,55 +970,57 @@
         ((and (not (ok-p rprep)) (equal (cdr rprep) "OOM"))
          (preempt-and-retry! eng rids types))
         ((not (ok-p rprep)) rprep)
+        (t (run-prepared-batch! eng rids types write-reqs (cdr rprep))))))
+
+  ;; Builds the ragged forward inputs using the prepared pager, then dispatches the pinned revision.
+  (def- run-prepared-batch! ((eng InferEngine) (rids (list i64)) (types (list sym))
+                             (write-reqs (list (pair i64 i64)))
+                             (prep-res (pair kp/KvPagerState kp/KvApplyPlan)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((pager2 (car prep-res))
+           (plan (cdr prep-res))
+           (eng-prep (eng-with-pager eng pager2))
+           ;; A tight block-table width (not max-blocks) bounds the attention read per row.
+           (width (batch-block-width pager2 write-reqs (inferengine-block-size eng) 1))
+           (batch-data (build-batch-tokens eng-prep rids types width))
+           (token-ids (list-nth batch-data 0))
+           (pos-ids (list-nth batch-data 1))
+           (q-lens (list-nth batch-data 2))
+           (seq-lens (list-nth batch-data 3))
+           (bt-flat (list-nth batch-data 4))
+           (copy-ops (kp/kvapplyplan-copy-ops plan))
+           (write-slots (kp/kvapplyplan-write-slots plan))
+           (copy-i32 (flatten-copy-ops copy-ops nil))
+           (slot-i32 (flatten-write-slots write-slots nil))
+           (num-copies (length copy-ops))
+           ;; select-batch guarantees every request shares the lead's weight/adapter pin.
+           (lead (get (inferengine-requests eng) (car rids)))
+           (ws (find-weight-snap (inferengine-weight-snaps eng) (inferrequest-weight-ver lead)))
+           (aver (inferrequest-adapter-ver lead))
+           (as (if (fx> aver 0)
+                 (find-adapter-snap (inferengine-adapter-snaps eng) (inferrequest-adapter-id lead) aver)
+                 nil)))
+      (cond
+        ((null ws) (err "no weight snapshot found"))
+        ((and (fx> aver 0) (null as)) (err "no adapter snapshot found"))
         (t
-         (let* ((prep-res (cdr rprep))
-                (pager2 (car prep-res))
-                (plan (cdr prep-res))
-                ;; Build batch tokens using prepared pager (has blocks allocated)
-                (eng-prep (eng-with-pager eng pager2))
-                ;; A tight block-table width (not max-blocks) bounds the attention read per row.
-                (width (batch-block-width pager2 write-reqs (inferengine-block-size eng) 1))
-                (batch-data (build-batch-tokens eng-prep rids types width))
-                (token-ids (list-nth batch-data 0))
-                (pos-ids (list-nth batch-data 1))
-                (q-lens (list-nth batch-data 2))
-                (seq-lens (list-nth batch-data 3))
-                (bt-flat (list-nth batch-data 4))
-                (copy-ops (kp/kvapplyplan-copy-ops plan))
-                (write-slots (kp/kvapplyplan-write-slots plan))
-                (copy-i32 (flatten-copy-ops copy-ops nil))
-                (slot-i32 (flatten-write-slots write-slots nil))
-                (num-copies (length copy-ops))
-                ;; select-batch guarantees every request shares the lead's weight/adapter pin.
-                (lead (get (inferengine-requests eng) (car rids)))
-                (ws (find-weight-snap (inferengine-weight-snaps eng) (inferrequest-weight-ver lead)))
-                (aver (inferrequest-adapter-ver lead))
-                (as (if (fx> aver 0)
-                      (find-adapter-snap (inferengine-adapter-snaps eng) (inferrequest-adapter-id lead) aver)
-                      nil)))
-           (cond
-             ((null ws) (err "no weight snapshot found"))
-             ((and (fx> aver 0) (null as)) (err "no adapter snapshot found"))
-             (t
-              (let* ((mw (weightsnapshot-weights ws))
-                     (slices (if (null as) nil (list (adaptersnapshot-weights as))))
-                     ;; Run ragged forward with the batch adapter and the tight block width
-                     (rfwd (mdl/infer-ragged-forward-plan! (inferengine-sess eng) mw (weightsnapshot-plan ws)
-                             (inferengine-k-pools eng) (inferengine-v-pools eng)
-                             copy-i32 num-copies slot-i32
-                             token-ids pos-ids q-lens seq-lens bt-flat
-                             width slices (all-greedy-p (inferengine-requests eng) rids) nil)))
-                (if (not (ok-p rfwd))
-                  ;; The forward may already have written KV into blocks pager2 took from the Radix
-                  ;; cache or from a preempted request, which eng's pager still maps: never return eng.
-                  (fail-batch! eng-prep rids)
-                  (let* ((logits-list (cdr rfwd))
-                         ;; Commit writes
-                         (commit-pairs (build-commit-pairs eng rids types))
-                         (rcommit (kp/pager-commit-writes pager2 commit-pairs)))
-                    (if (not (ok-p rcommit)) (fail-batch! eng-prep rids)
-                      ;; The engine carries the committed pager into every sampling transition.
-                      (sample-and-update (eng-with-pager eng (cdr rcommit)) rids types logits-list 0))))))))))))
+         (let* ((slices (if (null as) nil (list (adaptersnapshot-weights as))))
+                (rfwd (mdl/infer-ragged-forward-plan! (inferengine-sess eng) (weightsnapshot-weights ws)
+                        (weightsnapshot-plan ws) (inferengine-k-pools eng) (inferengine-v-pools eng)
+                        copy-i32 num-copies slot-i32
+                        token-ids pos-ids q-lens seq-lens bt-flat
+                        width slices (all-greedy-p (inferengine-requests eng) rids) nil)))
+           (commit-batch-forward! eng eng-prep rids types rfwd))))))
+
+  ;; Advances sampling only on committed KV. On failure, discard the prepared sequences, not the
+  ;; prepared pager: the forward may have overwritten physical blocks still mapped by the old pager.
+  (def- commit-batch-forward! ((eng InferEngine) (eng-prep InferEngine) (rids (list i64))
+                               (types (list sym)) (rfwd (pair sym any)))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (not (ok-p rfwd)) (fail-batch! eng-prep rids)
+      (let ((rcommit (kp/pager-commit-writes (inferengine-pager eng-prep) (build-commit-pairs eng rids types))))
+        (if (not (ok-p rcommit)) (fail-batch! eng-prep rids)
+          (sample-and-update (eng-with-pager eng (cdr rcommit)) rids types (cdr rfwd))))))
 
   ;; Finishes every request of a failed forward 'error on eng, whose pager is the step's prepared one:
   ;; freeing each sequence also drops its open write, and the blocks the prepare evicted stay evicted.
@@ -1200,72 +1125,69 @@
   ;; is lost. A per-request sampling failure finishes only that request ('error), so one poisoned
   ;; request can never wedge every later step.
   (def- sample-and-update ((eng InferEngine) (rids (list i64)) (types (list sym))
-                           (logits-list (list any)) (bi i64))
-    -> (pair sym any) (!io !fs !net !try)
+                           (logits-list (list any))) -> (pair sym any) (!io !fs !net !try)
     (if (null rids)
       (ok eng)
       (let* ((rid (car rids))
-             (typ (car types))
              (reqs (inferengine-requests eng))
              (req (get reqs rid))
              ;; Counted from emitted-count, so a decode row never walks its prompt or generated IDs.
-             (prefill-more (and (eq typ 'prefill)
+             (prefill-more (and (eq (car types) 'prefill)
                                 (fx< (kp/pager-seq-len (inferengine-pager eng) (inferrequest-seq-id req))
                                      (fx+ (length (inferrequest-prompt-ids req))
                                           (inferrequest-emitted-count req))))))
         (cond
-          ;; Still prefilling: the next chunk continues on a later step
-          (prefill-more
-           (sample-and-update eng (cdr rids) (cdr types) (cdr logits-list) (fx+ bi 1)))
-          ;; Prefill-only fork parent (max-new 0): park with its KV intact and never sample
+          (prefill-more (sample-and-update eng (cdr rids) (cdr types) (cdr logits-list)))
+          ;; Prefill-only fork parents keep their KV intact and never sample.
           ((fx<= (inferrequest-max-new req) 0)
            (sample-and-update (eng-with-reqs eng (put reqs rid (req-with-state req 'parked)))
-             (cdr rids) (cdr types) (cdr logits-list) (fx+ bi 1)))
-          (t
-           (let* ((logits (car logits-list))
-                  (cfg-s (inferrequest-sampling-cfg req))
-                  (gram (inferrequest-grammar req))
-                  ;; The mask call returns the grammar with its memoized masks; advancing that state keeps the cache.
-                  (gm (if (null gram) nil
-                        (samp/grammar-valid-mask gram (fx- (inferrequest-max-new req)
-                                                          (inferrequest-emitted-count req)))))
-                  (mask (if (null gm) nil (cdr gm)))
-                  (step (inferrequest-philox-step req))
-                  ;; A greedy forward already returned this row's argmax, the token sample-token would pick.
-                  (rs (if (numberp logits) (ok logits)
-                        (samp/sample-token logits cfg-s (inferrequest-seen req) mask rid step))))
-             (if (not (ok-p rs))
-               (let ((rf (finish-request! eng rid 'error 'error)))
-                 (if (not (ok-p rf)) rf
-                   (sample-and-update (cdr rf) (cdr rids) (cdr types) (cdr logits-list) (fx+ bi 1))))
-               (let* ((tok (cdr rs))
-                      (eos-ids (effective-eos-ids cfg-s (inferengine-cfg eng)))
-                      (gen2 (list-append (inferrequest-gen-ids req) (list tok)))
-                      (is-eos (member-i64 tok eos-ids))
-                      (at-max (fx>= (fx+ (inferrequest-emitted-count req) 1) (inferrequest-max-new req)))
-                      (finished (or is-eos at-max))
-                      (reason (if is-eos 'stop 'length))
-                      ;; A finishing request drops its repetition counts and grammar (finish-request! too).
-                      (seen2 (if finished (map) (seen-inc (inferrequest-seen req) tok)))
-                      (gram2 (if (or finished (null gm)) nil
-                               (let ((rg (samp/grammar-advance (car gm) tok)))
-                                 (if (ok-p rg) (cdr rg) (car gm)))))
-                      (req2 (make-inferrequest rid (inferrequest-prompt-ids req)
-                              (inferrequest-adapter-id req) cfg-s gram2
-                              (inferrequest-max-new req)
-                              (inferrequest-weight-ver req) (inferrequest-adapter-ver req)
-                              'decode gen2 seen2
-                              (fx+ step 1)
-                              (fx+ (inferrequest-emitted-count req) 1)
-                              nil 'none
-                              (inferrequest-seq-id req) (inferrequest-cached-prefix req)))
-                      (eng2 (eng-with-reqs eng (put reqs rid req2))))
-                 (if finished
-                   ;; Frees the sequence, unpins snapshots, and drains retired ones exactly once.
-                   (let ((rf (finish-request! eng2 rid 'done reason)))
-                     (if (not (ok-p rf)) rf
-                       (sample-and-update (cdr rf) (cdr rids) (cdr types) (cdr logits-list) (fx+ bi 1))))
-                   (sample-and-update eng2 (cdr rids) (cdr types) (cdr logits-list) (fx+ bi 1)))))))))))
+             (cdr rids) (cdr types) (cdr logits-list)))
+          (t (sample-batch-row! eng req rid rids types logits-list))))))
+
+  ;; Samples and records one eligible row using its memoized grammar mask and request-local RNG.
+  (def- sample-batch-row! ((eng InferEngine) (req InferRequest) (rid i64) (rids (list i64))
+                          (types (list sym)) (logits-list (list any))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((logits (car logits-list))
+           (cfg (inferrequest-sampling-cfg req))
+           (gram (inferrequest-grammar req))
+           (gm (if (null gram) nil
+                 (samp/grammar-valid-mask gram (fx- (inferrequest-max-new req) (inferrequest-emitted-count req)))))
+           (mask (if (null gm) nil (cdr gm)))
+           (step (inferrequest-philox-step req))
+           ;; A greedy forward already returned this row's argmax, so it needs no sampling pass.
+           (rs (if (numberp logits) (ok logits)
+                 (samp/sample-token logits cfg (inferrequest-seen req) mask rid step))))
+      (if (not (ok-p rs))
+        (continue-finished-row! (finish-request! eng rid 'error 'error) rids types logits-list)
+        (let* ((tok (cdr rs))
+               (eos-ids (effective-eos-ids cfg (inferengine-cfg eng)))
+               (gen2 (list-append (inferrequest-gen-ids req) (list tok)))
+               (is-eos (member-i64 tok eos-ids))
+               (emitted (fx+ (inferrequest-emitted-count req) 1))
+               (at-max (fx>= emitted (inferrequest-max-new req)))
+               (finished (or is-eos at-max))
+               (seen2 (if finished (map) (seen-inc (inferrequest-seen req) tok)))
+               ;; Advance the grammar returned by the mask call, retaining its memoized masks.
+               (gram2 (if (or finished (null gm)) nil
+                        (let ((rg (samp/grammar-advance (car gm) tok)))
+                          (if (ok-p rg) (cdr rg) (car gm)))))
+               (req2 (make-inferrequest rid (inferrequest-prompt-ids req)
+                       (inferrequest-adapter-id req) cfg gram2
+                       (inferrequest-max-new req)
+                       (inferrequest-weight-ver req) (inferrequest-adapter-ver req)
+                       'decode gen2 seen2
+                       (fx+ step 1) emitted nil 'none
+                       (inferrequest-seq-id req) (inferrequest-cached-prefix req)))
+               (eng2 (eng-with-reqs eng (put (inferengine-requests eng) rid req2))))
+          (if finished
+            (continue-finished-row! (finish-request! eng2 rid 'done (if is-eos 'stop 'length)) rids types logits-list)
+            (sample-and-update eng2 (cdr rids) (cdr types) (cdr logits-list)))))))
+
+  ;; Continues after freeing a finished row and unpinning its snapshots, or propagates a cleanup error.
+  (def- continue-finished-row! ((rf (pair sym any)) (rids (list i64))
+                                (types (list sym)) (logits-list (list any))) -> (pair sym any) (!io !fs !net !try)
+    (if (not (ok-p rf)) rf
+      (sample-and-update (cdr rf) (cdr rids) (cdr types) (cdr logits-list))))
 
   ;; ---------------------------------------------------------------------------
   ;; Synchronous batch generation (convenience wrapper)
