@@ -14469,7 +14469,13 @@ def xa_air_rt_m4b_selftest():
                                                                 lambda __th_8:
                                                                     (
                                                                         lambda __th_9:
-                                                                            xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_9)
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11)
+                                                                                    )(xa_sb_put("xa_init_program", ["xa_init_program", None, 0], __th_10))
+                                                                            )(xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", None, 1], __th_9))
                                                                     )(xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8))
                                                             )(xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", None, 7], __th_7))
                                                     )(xa_sb_put("rt_clone_thread", ["rt_clone_thread", None, 4], __th_6))
@@ -14489,7 +14495,9 @@ def xa_air_rt_m4b_selftest():
             al_equal(tail(xa_sb_get("rt_b_xa_jit_sandbox", lmap)), ["rt_b_xa_jit_sandbox", None, -1]) and
             al_equal(tail(xa_sb_get("rt_clone_thread", lmap)), ["rt_clone_thread", None, 4]) and
             al_equal(tail(xa_sb_get("rt_jit_invoke_tramp", lmap)), ["rt_jit_invoke_tramp", None, 7]) and
-            al_equal(tail(xa_sb_get("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", None, 2]))
+            al_equal(tail(xa_sb_get("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", None, 2]) and
+            al_equal(tail(xa_sb_get("rt_lib_run_init_on_tc", lmap)), ["rt_lib_run_init_on_tc", None, 1]) and
+            al_equal(tail(xa_sb_get("xa_init_program", lmap)), ["xa_init_program", None, 0]))
         else cons("full fn-lbl-map check failed", e1)
     )
     shk_x64 = xa_air_rt_shake_mod(None, m_x64, None)
