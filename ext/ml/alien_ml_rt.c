@@ -2670,9 +2670,11 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                     if (args_ok) {
                         uint32_t eflag = 0;
                         bool submitted = false;
+                        RtSlot *kptrs[48];
+                        rt_kernel_slot_ptrs(st, (int)nargs, kslots, kptrs);
                         step_ok = rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                                                    (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
-                                                   false, false, (int)nargs, kargs, kslots, &eflag, &submitted,
+                                                   false, false, (int)nargs, kargs, kptrs, &eflag, &submitted,
                                                    errcode, errbuf, sizeof(errbuf));
                         if (submitted && writes_ext) mutated_external = true;
                         if (step_ok && (reg_is_out[i] || last_use[i] != (int)i)) {
@@ -3984,9 +3986,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
         }
         uint32_t eflag = 0;
+        RtSlot *kptrs[RT_MAX_KERNEL_ARGS];
+        rt_kernel_slot_ptrs(st, (int)nargs, kslots, kptrs);
         if (!rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
                               (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
-                              !st->cu.is_capturing, false, (int)nargs, kargs, kslots, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
+                              !st->cu.is_capturing, false, (int)nargs, kargs, kptrs, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
             return true;
         }
