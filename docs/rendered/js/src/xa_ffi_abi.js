@@ -2253,10 +2253,11 @@ function xaFfiParamTyOf(p) {
     return p;
   } else if (pairp(p)) {
     const d = tail(p);
-    if ((pairp(d) && (tail(d) === null) && (xaFfiCFnTyP(d) === null))) {
-      return head(d);
+    const ty = ((pairp(d) && (tail(d) === null) && (xaFfiCFnTyP(d) === null)) ? head(d) : d);
+    if (symbolp(ty)) {
+      return String(ty);
     } else {
-      return d;
+      return ty;
     }
   } else {
     return String(p);

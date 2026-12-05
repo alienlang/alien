@@ -4719,7 +4719,8 @@ pub fn xac_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: String) -
     let r3 = xac_push_opt_kv(r3a, "--emit-modulemap", opts.get("emit-modulemap"));
     let r4 = xac_push_opt_kv(r3, "--minos", opts.get("minos"));
     let r5 = xac_push_opt_kv(r4, "--sdk-version", opts.get("sdk-version"));
-    let r6 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r5);
+    let r5a = xac_push_opt_kv(r5, "--gc-size", opts.get("gc-size"));
+    let r6 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r5a);
     let r7 = xac_push_opt_kv(r6, "--caps", opts.get("caps"));
     let r8 = (if al_truthy(opts.get("no-typecheck")) { cons("--no-typecheck", r7) } else { (if al_truthy(opts.get("strict-types")) { cons("--strict-types", r7) } else { r7 }) });
     let r9 = cons((if al_truthy(opts.get("no-shake")) { "--no-shake" } else { "--shake" }), r8);

@@ -31953,12 +31953,13 @@ export function xaBeX64TrampMarshalArgs(params: unknown, idx: unknown, gi: unkno
     } else if (al_equal(fty, "bool")) {
       const __th_1 = a0;
       const __th_2 = cons([38n, 0n, 10n, al_wrap((gi * 8n))], __th_1);
-      const __th_3 = cons([10n, 0n, 0n], __th_2);
-      const __th_4 = cons([4n, 11n, 7n], __th_3);
-      const __th_5 = cons([16n, 10n, "rt_val_t"], __th_4);
-      const __th_6 = cons([76n, "ne", 11n, 10n], __th_5);
-      const __th_7 = cons([3n, 5n, gcOff, 11n], __th_6);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_7);
+      const __th_3 = cons([141n, 0n], __th_2);
+      const __th_4 = cons([10n, 0n, 0n], __th_3);
+      const __th_5 = cons([4n, 11n, 7n], __th_4);
+      const __th_6 = cons([16n, 10n, "rt_val_t"], __th_5);
+      const __th_7 = cons([76n, "ne", 11n, 10n], __th_6);
+      const __th_8 = cons([3n, 5n, gcOff, 11n], __th_7);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_8);
     } else if (al_equal(fty, "f64")) {
       const __th_1 = a0;
       const __th_2 = cons([95n, 0n, 10n, al_wrap((48n + al_wrap((fi * 8n))))], __th_1);
@@ -32692,7 +32693,7 @@ export function xaBeX64EmitPthreadStartTramp(): unknown {
 }
 
 /** Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables. */
-export function xaBeX64EmitX64CMain(entryFnLbl: unknown): unknown {
+export function xaBeX64EmitX64CMain(entryFnLbl: unknown, nurseryBytes: unknown): unknown {
   const a0 = [
     [0n, "main"],
     [18n, 3n],
@@ -32734,6 +32735,7 @@ export function xaBeX64EmitX64CMain(entryFnLbl: unknown): unknown {
     [71n, 504n, 0n],
     [2n, 7n, 4n, 0n],
     [2n, 6n, 4n, 8n],
+    [4n, 2n, nurseryBytes],
     [9n, "rt_init_main_tc"],
     [70n, 12n, 70016n],
     [70n, 13n, 70024n],
@@ -32860,12 +32862,13 @@ export function xaBeX64TrampMarshalArgsSysv(params: unknown, idx: unknown, gi: u
     } else if (al_equal(fty, "bool")) {
       const __th_1 = a0;
       const __th_2 = cons([38n, 0n, 10n, srcOff], __th_1);
-      const __th_3 = cons([10n, 0n, 0n], __th_2);
-      const __th_4 = cons([4n, 11n, 7n], __th_3);
-      const __th_5 = cons([16n, 10n, "rt_val_t"], __th_4);
-      const __th_6 = cons([76n, "ne", 11n, 10n], __th_5);
-      const __th_7 = cons([3n, 5n, gcOff, 11n], __th_6);
-      return xaBeX64TrampMarshalArgsSysv(tail(params), al_wrap((idx + 1n)), ngi, nfi, nso, outerOff, __th_7);
+      const __th_3 = cons([141n, 0n], __th_2);
+      const __th_4 = cons([10n, 0n, 0n], __th_3);
+      const __th_5 = cons([4n, 11n, 7n], __th_4);
+      const __th_6 = cons([16n, 10n, "rt_val_t"], __th_5);
+      const __th_7 = cons([76n, "ne", 11n, 10n], __th_6);
+      const __th_8 = cons([3n, 5n, gcOff, 11n], __th_7);
+      return xaBeX64TrampMarshalArgsSysv(tail(params), al_wrap((idx + 1n)), ngi, nfi, nso, outerOff, __th_8);
     } else if (al_equal(fty, "f64")) {
       const __th_1 = a0;
       const __th_2 = cons([95n, 0n, 10n, srcOff], __th_1);
@@ -32934,12 +32937,13 @@ export function xaBeX64TrampMarshalArgsWin64(params: unknown, idx: unknown, oute
     } else if (al_equal(fty, "bool")) {
       const __th_1 = a0;
       const __th_2 = cons([38n, 0n, 10n, srcOff], __th_1);
-      const __th_3 = cons([10n, 0n, 0n], __th_2);
-      const __th_4 = cons([4n, 11n, 7n], __th_3);
-      const __th_5 = cons([16n, 10n, "rt_val_t"], __th_4);
-      const __th_6 = cons([76n, "ne", 11n, 10n], __th_5);
-      const __th_7 = cons([3n, 5n, gcOff, 11n], __th_6);
-      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_7);
+      const __th_3 = cons([141n, 0n], __th_2);
+      const __th_4 = cons([10n, 0n, 0n], __th_3);
+      const __th_5 = cons([4n, 11n, 7n], __th_4);
+      const __th_6 = cons([16n, 10n, "rt_val_t"], __th_5);
+      const __th_7 = cons([76n, "ne", 11n, 10n], __th_6);
+      const __th_8 = cons([3n, 5n, gcOff, 11n], __th_7);
+      return xaBeX64TrampMarshalArgsWin64(tail(params), al_wrap((idx + 1n)), outerOff, __th_8);
     } else if (al_equal(fty, "f64")) {
       const __th_1 = a0;
       const __th_2 = cons([95n, 0n, 10n, srcOff], __th_1);
@@ -33644,7 +33648,7 @@ export function xaBeX64EmitLibLifecycleWrappersTd(libPfx: unknown, td: unknown):
 }
 
 /** Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64). */
-export function xaBeX64EmitX64CMainTd(entryFnLbl: unknown, td: unknown): unknown {
+export function xaBeX64EmitX64CMainTd(entryFnLbl: unknown, td: unknown, nurseryBytes: unknown): unknown {
   const win64P = ((!(td === null)) ? xaTgtWin64AbiP(td) : null);
   const tcR15P = ((!(td === null)) ? xaTgtTcR15P(td) : null);
   if (al_truthy(win64P)) {
@@ -33676,6 +33680,7 @@ export function xaBeX64EmitX64CMainTd(entryFnLbl: unknown, td: unknown): unknown
         [71n, 504n, 0n],
         [2n, 7n, 4n, 192n],
         [2n, 6n, 4n, 200n],
+        [4n, 2n, nurseryBytes],
         [9n, "rt_init_main_tc"],
         [70n, 12n, 70016n],
         [70n, 13n, 70024n],
@@ -33767,6 +33772,7 @@ export function xaBeX64EmitX64CMainTd(entryFnLbl: unknown, td: unknown): unknown
       [71n, 504n, 0n],
       [2n, 7n, 4n, 0n],
       [2n, 6n, 4n, 8n],
+      [4n, 2n, nurseryBytes],
       [9n, "rt_init_main_tc"],
       [70n, 12n, 70016n],
       [70n, 13n, 70024n],
@@ -33813,7 +33819,7 @@ export function xaBeX64EmitX64CMainTd(entryFnLbl: unknown, td: unknown): unknown
     ];
     return xaAppendFast(a1, a2);
   } else {
-    return xaBeX64EmitX64CMain(entryFnLbl);
+    return xaBeX64EmitX64CMain(entryFnLbl, nurseryBytes);
   }
 }
 

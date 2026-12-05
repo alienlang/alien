@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1003 fns, 0 structs | 111 effectful]
+// [Alien pure view (rust) | 1004 fns, 0 structs | 111 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -20042,7 +20042,7 @@ pub fn xa_obj_a64_sa_anchor_main(main_ir: Val) -> Val {
 }
 
 /// Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
-pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val) -> Val {
+pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let tc_r15_p = (if (!tgt_desc.is_none()) { xa_tgt_tc_r15_p(tgt_desc) } else { None });
     let win64_p = (if (!tgt_desc.is_none()) { xa_tgt_win64_abi_p(tgt_desc) } else { None });
     let ra_tgt = xa_air_ra_target_for_x64_td(tgt_desc);
@@ -20085,7 +20085,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let main_ir0 = if al_truthy(lib_p) {
         None
     } else {
-        xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc)
+        xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes)
     };
     let entry_ir = (if al_truthy(lib_p) { xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) } else { (if al_truthy(sa_slots_p) { xa_obj_x64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
     let code_all = xa_obj_flatten_irs_rev(vec![
@@ -20151,7 +20151,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
 }
 
 /// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val) -> Val {
+pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let apple_p = xa_tgt_apple_p(tgt_desc);
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0);
@@ -20181,7 +20181,7 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None);
     let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map);
     let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
-    let main_ir0 = (if al_truthy(lib_p) { None } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map)) }) });
+    let main_ir0 = (if al_truthy(lib_p) { None } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes) }) });
     let entry_ir = (if al_truthy(lib_p) { xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) } else { (if al_truthy(sa_p) { xa_obj_a64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
@@ -20395,7 +20395,7 @@ pub fn xa_obj_modmap_name(lib_pfx: Val, hdr_path: Val) -> Val {
 
 /// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
-pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val) -> Val {
+pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val) -> Val {
     let td = (if stringp(tgt_desc) { xa_tgt_lookup(tgt_desc) } else { tgt_desc });
     let _tchk = if td.is_none() {
         panic!("{}", concat("Target error: unknown target: ", tgt_desc.to_string()))
@@ -20449,7 +20449,7 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod = xa_air_opt_compile_hmod_opts(None, hmod, None);
     let isa = xa_tgt_isa(td);
-    let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td) } else { (if (isa == "wasm32") { xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) }) });
+    let obj_bytes = (if (isa == "x86-64") { xa_obj_finish_x64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td, nursery_bytes) } else { (if (isa == "aarch64") { xa_obj_finish_a64(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, minos, sdk, exps, exts, td, nursery_bytes) } else { (if (isa == "wasm32") { xa_be_wasm_compile_mod(cmod0p, lmod, top_fn, fn_lbl_map, data_map, lib_p, pfx, exps, exts, td) } else { panic!("{}", concat("xa-compile-air-obj: unsupported target ISA: ", isa.to_string())) }) }) });
     xa_obj_write_file(out_obj_path, obj_bytes);
     out_obj_path
 }
@@ -20457,7 +20457,7 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
 /// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
 // !caps: (!io !fs !try !jit)
 pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val) -> Val {
-    xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode)
+    xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode, 4194304)
 }
 
 /// Skip argv tokens up to and including the first "--" delimiter.
@@ -20508,6 +20508,12 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(tail(rest), map_put(opts, "target", head(rest)))
         } else if (a == "--out-obj") {
             xa_obj_cli_parse(tail(rest), map_put(opts, "out-obj", head(rest)))
+        } else if (a == "--gc-size") {
+            if rest.is_none() {
+                panic!("{}", "xa-compile-air-obj-cli: missing --gc-size value");
+            } else {
+                xa_obj_cli_parse(tail(rest), map_put(opts, "gc-size", head(rest)))
+            }
         } else if (a == "--lib") {
             xa_obj_cli_parse(rest, map_put(opts, "lib", true))
         } else if (a == "--lib-prefix") {
@@ -20546,6 +20552,23 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
     }
 }
 
+/// Validate the decimal size and apply the native startup minimum and page rounding.
+pub fn xa_obj_main_nursery_bytes(raw: Val) -> Val {
+    if raw.is_none() {
+        4194304
+    } else {
+        let n = raw.len();
+        let s = (if (n <= 18) { concat(raw, ":") } else { ":" });
+        let v = xa_parse_uint_until(s, 0, s.len(), 58, 0, None);
+        if (v.is_none() || (v > 4294967296) || (!(string_find(raw, ":", 0) == -1))) {
+            panic!("{}", "--gc-size expects a decimal integer from 0 to 4294967296");
+        } else {
+            let bounded = (if (v < 65536) { 65536 } else { (if (v > 1073741824) { 1073741824 } else { v }) });
+            (al_wrap((bounded + 4095)) & -4096)
+        }
+    }
+}
+
 /// 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 // !caps: (!io !fs !try !jit)
 pub fn xa_compile_air_obj_cli() -> Val {
@@ -20574,7 +20597,8 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let o2 = (!opts.get("o2").is_none());
     let contracts = (!opts.get("contracts").is_none());
     let tc_mode = opts.get("tc");
-    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode);
+    let nursery_bytes = xa_obj_main_nursery_bytes(opts.get("gc-size"));
+    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes);
     0
 }
 

@@ -4948,7 +4948,8 @@ func xacObjCompileArgv(opts XacOpts, compiler string, objPath string) XacStrList
 	r3 := xacPushOptKv(r3a, "--emit-modulemap", alGet(opts, "emit-modulemap"))
 	r4 := xacPushOptKv(r3, "--minos", alGet(opts, "minos"))
 	r5 := xacPushOptKv(r4, "--sdk-version", alGet(opts, "sdk-version"))
-	r6 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r5)
+	r5a := xacPushOptKv(r5, "--gc-size", alGet(opts, "gc-size"))
+	r6 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r5a)
 	r7 := xacPushOptKv(r6, "--caps", alGet(opts, "caps"))
 	r8 := func() any {
 		if alTruthy(alGet(opts, "no-typecheck")) {

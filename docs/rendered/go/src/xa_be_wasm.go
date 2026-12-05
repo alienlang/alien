@@ -6137,15 +6137,16 @@ func xaBeWasmGenRtInit(mc any) any {
 		__th_39 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_38)
 		__th_40 := xaObjWasmI64Const(0, __th_39)
 		__th_41 := xaObjWasmI64Const(0, __th_40)
-		__th_42 := xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_41)
-		__th_43 := xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_42)
-		__th_44 := xaObjWasmI32Const(2, __th_43)
-		__th_45 := xaObjWasmGlobalSet(xaBeWasmGInited(), __th_44)
-		__th_46 := xaObjWasmCatchAll(__th_45)
-		__th_47 := xaObjWasmI32Const(-1, __th_46)
-		__th_48 := xaObjWasmGlobalSet(xaBeWasmGInited(), __th_47)
-		__th_49 := xaObjWasmRethrow(0, __th_48)
-		return xaObjWasmEnd(__th_49)
+		__th_42 := xaObjWasmI64Const(4194304, __th_41)
+		__th_43 := xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_42)
+		__th_44 := xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_43)
+		__th_45 := xaObjWasmI32Const(2, __th_44)
+		__th_46 := xaObjWasmGlobalSet(xaBeWasmGInited(), __th_45)
+		__th_47 := xaObjWasmCatchAll(__th_46)
+		__th_48 := xaObjWasmI32Const(-1, __th_47)
+		__th_49 := xaObjWasmGlobalSet(xaBeWasmGInited(), __th_48)
+		__th_50 := xaObjWasmRethrow(0, __th_49)
+		return xaObjWasmEnd(__th_50)
 	}()
 	return []any{"__wasm_rt_init", nil, nil, nil, a}
 }
@@ -6219,7 +6220,11 @@ func xaBeWasmFfiIn(ty any, mc any, acc any) any {
 	} else if (alEqual(s, "u32") || alEqual(s, "c-ptr")) {
 		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_u64_to_val", mc), alCons(173, acc))
 	} else if alEqual(s, "bool") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_bool_to_val", mc), alCons(173, acc))
+		__th_1 := acc
+		__th_2 := xaObjWasmI32Const(255, __th_1)
+		__th_3 := alCons(113, __th_2)
+		__th_4 := alCons(173, __th_3)
+		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_bool_to_val", mc), __th_4)
 	} else if alEqual(s, "f64") {
 		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_box_f64", mc), acc)
 	} else if alEqual(s, "f32") {

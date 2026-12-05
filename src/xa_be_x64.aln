@@ -19520,7 +19520,8 @@
            (xa-be-x64-tramp-leaf-tag-args (cdr params) (fx+ gi 1))))
         ((equal fty "bool")
          (->> acc
-           (cons (list 141 reg))
+           (cons (list 141 reg)) ;; movzx from the C _Bool byte
+
            (cons (list 28 reg reg))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -19584,6 +19585,7 @@
         ((equal fty "bool")
          (->> a0
            (cons (list 38 0 10 (fx* gi 8)))
+           (cons (list 141 0))
            (cons (list 10 0 0))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -20248,7 +20250,7 @@
     (list 21)))
 
 ;; Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
-(def xa-be-x64-emit-x64-c-main (entry-fn-lbl)
+(def xa-be-x64-emit-x64-c-main (entry-fn-lbl nursery-bytes)
   (let* ((a0 (list
                (list 0 "main")
                (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
@@ -20285,6 +20287,7 @@
                (list 71 504 0)
                (list 2 7 4 0)
                (list 2 6 4 8)
+               (list 4 2 nursery-bytes)
                (list 9 "rt_init_main_tc")
                (list 70 12 70016)
                (list 70 13 70024)
@@ -20412,6 +20415,7 @@
         ((equal fty "bool")
          (->> a0
            (cons (list 38 0 10 src-off))
+           (cons (list 141 0))
            (cons (list 10 0 0))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -20508,6 +20512,7 @@
         ((equal fty "bool")
          (->> a0
            (cons (list 38 0 10 src-off))
+           (cons (list 141 0))
            (cons (list 10 0 0))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -21052,7 +21057,7 @@
       (t (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)))))
 
 ;; Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-(def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td)
+(def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td nursery-bytes)
   (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
     (cond
@@ -21078,6 +21083,7 @@
                       (list 71 504 0)
                       (list 2 7 4 192)
                       (list 2 6 4 200)
+                      (list 4 2 nursery-bytes)
                       (list 9 "rt_init_main_tc")
                       (list 70 12 70016)
                       (list 70 13 70024)
@@ -21138,6 +21144,7 @@
                     (list 71 504 0)
                     (list 2 7 4 0)
                     (list 2 6 4 8)
+                    (list 4 2 nursery-bytes)
                     (list 9 "rt_init_main_tc")
                     (list 70 12 70016)
                     (list 70 13 70024)
@@ -21168,7 +21175,7 @@
                     (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
                     (list 21))))
          (xa-append-fast a1 a2)))
-      (t (xa-be-x64-emit-x64-c-main entry-fn-lbl)))))
+      (t (xa-be-x64-emit-x64-c-main entry-fn-lbl nursery-bytes)))))
 
 ;; Resolve an Alien function name to its AIR label string using fn-lbl-map (with xfn_ fallback).
 (def xa-be-x64-resolve-cb-lbl (fn-name fn-lbl-map)
