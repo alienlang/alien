@@ -53,6 +53,23 @@
       (xa-ffi-c-ident-loop s 1 (len s))
       nil)))
 
+;; Return the first internal linker namespace matched by a C symbol spelling, or nil.
+(def xa-ffi-internal-sym-prefix (s prefixes)
+  (if (null prefixes)
+    nil
+    (let ((p (car prefixes)))
+      (if (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p))
+        p
+        (xa-ffi-internal-sym-prefix s (cdr prefixes))))))
+
+;; Keep foreign declarations distinct from backend/runtime symbols, including after target mangling.
+(def xa-ffi-check-c-symbol-namespace (s)
+  (let ((p (xa-ffi-internal-sym-prefix s
+             (list "__alien_" "__xa_" "rt_" "xfn_" "xclo_" "xstr_" "xsym_" "xsymn_" "xbig_" "xbign_" "xen_" "xq_"))))
+    (if p
+      (error (cat "FFI error: C symbol uses reserved internal prefix " (cat p (cat ": " s))))
+      t)))
+
 ;; Return true when `--lib-prefix` is empty or a valid C identifier.
 (def xa-ffi-lib-prefix-valid-p (pfx)
   (and (stringp pfx)
@@ -257,7 +274,8 @@
         ((xa-ffi-raw-c-fn-form-p raw-ret)
          (error (cat "FFI error in extern-c " (cat (str aname-sym) ": c-fn is not allowed as a return type in v2.0"))))
         (t
-         (let* ((ctx (cat "extern-c " (str aname-sym)))
+         (let* ((_ns (xa-ffi-check-c-symbol-namespace c-sym))
+                (ctx (cat "extern-c " (str aname-sym)))
                 (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx t nil))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
@@ -291,7 +309,8 @@
         ((xa-ffi-raw-c-fn-form-p raw-ret)
          (error (cat "FFI error in export-c " (cat c-sym ": c-fn is not allowed as a return type in v2.0"))))
         (t
-         (let* ((ctx (cat "export-c " c-sym))
+         (let* ((_ns (xa-ffi-check-c-symbol-namespace c-sym))
+                (ctx (cat "export-c " c-sym))
                 (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil nil))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
@@ -404,6 +423,7 @@
            (ps (xa-ffi-ext-params d))
            (rty (xa-ffi-ext-ret d))
            (nsym (xa-ffi-norm-sym sym-pfx csym))
+           (_ns (xa-ffi-check-c-symbol-namespace nsym))
            (_rok (xa-ffi-check-abi-regs ps isa (cat "extern-c " anm)))
            (hit (xa-sb-get-val nsym tbl)))
       (cond
@@ -442,6 +462,7 @@
            (ps (xa-ffi-exp-params d))
            (rty (xa-ffi-exp-ret d))
            (nsym (xa-ffi-norm-sym sym-pfx csym))
+           (_ns (xa-ffi-check-c-symbol-namespace nsym))
            (_rok (xa-ffi-check-abi-regs ps isa (cat "export-c " csym)))
            (hit (xa-sb-get-val nsym tbl)))
       (if (not (null hit))
