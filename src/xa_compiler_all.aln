@@ -21166,9 +21166,10 @@
 ;;; 4. Builtin, Primitive & Refinement Tables
 ;;; ============================================================================
 
-;; Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
-;; `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
-;; deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+;; Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+;; direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+;; a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+;; Phase 19 builtin parity work without adding a runtime template entry.
 (def xa-air-l-inline-only-builtin-p (bnm)
   (equal bnm "fixnump"))
 
@@ -25420,9 +25421,10 @@
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          ((and (xa-air-l-builtin-sym-p bnm) (xa-air-l-inline-only-builtin-p bnm))
-          (xa-air-l-cont
-            (list 'err (cat "Builtin " (cat bnm (cat " has no first-class value; call it directly, as ("
-                          (cat bnm " x)"))))) kstk st))
+          (let ((lr (xa-air-l-lower-lambda (list '__xa_fp_x) (list (list (sym (cat "__xa_b_" bnm)) '__xa_fp_x)) nil st)))
+            (if (xa-air-err-p (car lr))
+              (xa-air-l-cont (list 'err (cdr (car lr))) kstk (cdr lr))
+              (xa-air-l-return (list 'ok (cdr (car lr))) in-tail want-mv kstk (cdr lr)))))
          ((xa-air-l-builtin-sym-p bnm)
           ;; A first-class funcall/apply closure needs no `dyn` where indirect calls are already verified pure, exactly
           ;; like a direct (funcall f ...) on an unknown f (xa-air-l-plan-builtin-opts).
