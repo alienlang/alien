@@ -308,6 +308,20 @@
     (fv2-expect-ok s7 "let* initializers see aliases before later bindings shadow them"
       (lambda () (fv2-analyze (cat src "(def run () !ffi (let* ((cb " good ") (r (c-apply cb 1 2)) (cb 0)) r))") nil "x86-64-linux" t)))))
 
+;; Reject dynamic arity at both kinds of C entry points, even if the lowered arity matches.
+(def fv2-test-target-arity (st) (!io !try !dyn)
+  (let* ((rest "(def vr (a &rest r) (+ a (car r)))\n")
+         (opt "(def opt (a &optional b) a)\n")
+         (want "target must have fixed arity")
+         (s1 (fv2-expect-err st "ffi-callback rejects &rest targets"
+               (lambda () (fv2-analyze (cat rest "(def run () !ffi (ffi-callback vr ((a i64) (b i64)) -> i64))") nil "x86-64-linux" t)) want))
+         (s2 (fv2-expect-err s1 "export-c rejects &rest targets"
+               (lambda () (fv2-analyze (cat rest "(export-c \"al_vr\" vr ((a i64) (b i64)) -> i64)") nil "x86-64-linux" t)) want))
+         (s3 (fv2-expect-err s2 "ffi-callback rejects &optional-marked targets"
+               (lambda () (fv2-analyze (cat opt "(def run () !ffi (ffi-callback opt ((a i64) (marker i64) (b i64)) -> i64))") nil "x86-64-linux" t)) want)))
+    (fv2-expect-err s3 "export-c rejects &optional-marked targets"
+      (lambda () (fv2-analyze (cat opt "(export-c \"al_opt\" opt ((a i64) (marker i64) (b i64)) -> i64)") nil "x86-64-linux" t)) want)))
+
 ;; Group 4: AIR lowering emits `l.sym.addr` of the callback label boxed as c-ptr and passes the privileged verifier.
 (def fv2-test-lowering (st) (!io !try !dyn)
   (let* ((src (cat (fv2-cb-prelude)
@@ -546,7 +560,7 @@
          (_p (print "=== FFI v2 frontend / classifier / lowering / header / tools suite ==="))
          (s1 (fv2-test-classify (fv2-st0)))
          (s2 (fv2-test-parse s1))
-         (s3 (fv2-test-callback-flow (fv2-test-analysis s2)))
+         (s3 (fv2-test-target-arity (fv2-test-callback-flow (fv2-test-analysis s2))))
          (s4 (fv2-test-lowering s3))
          (s5 (fv2-test-header s4 tmp))
          (s6 (fv2-test-fmt s5 tmp))
