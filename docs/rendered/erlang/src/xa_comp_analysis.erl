@@ -22117,7 +22117,7 @@ xa_tr_rw_lambda(Hd, Args, Env, Tps, Ctx, St) ->
     [xa_append_fast(Pfx, al_nth(0, R)), nil, al_nth(2, R)].
 
 %% Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
-%% binder in scope at its declared type (instantiated inside a specialization).
+%% binder in scope at its declared type (instantiated inside a specialization); the form takes the body's type.
 xa_tr_rw_bind(Hd, Args, E, Env, Tps, Ctx, St) ->
     case al_null(((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
         true -> [E, nil, St];
@@ -22129,7 +22129,7 @@ xa_tr_rw_bind(Hd, Args, E, Env, Tps, Ctx, St) ->
                 false -> xa_tr_pat_env([Bnds], Env)
             end,
             R = xa_tr_rw_body(al_cdr(al_cdr(Args)), Benv, Tps, Ctx, al_nth(2, Rp), nil),
-            [[Hd | [Bnds | al_cons(al_nth(0, Rp), al_nth(0, R))]], nil, al_nth(2, R)]
+            [[Hd | [Bnds | al_cons(al_nth(0, Rp), al_nth(0, R))]], al_nth(1, R), al_nth(2, R)]
     end.
 
 %% Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization.

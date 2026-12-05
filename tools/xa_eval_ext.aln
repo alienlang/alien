@@ -5772,8 +5772,85 @@
       (if (pairp (car cls)) (xae-tcall-walk (car cls) pmap smap) t)
       (xae-tcall-walk-cond (cdr cls) pmap smap))))
 
-;; Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope after
-;; auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
+;; Walks `case` clause bodies without mistaking datum keys for calls.
+(def xae-tcall-walk-case (cls pmap smap)
+  (if (not (pairp cls))
+    t
+    (progn
+      (if (pairp (car cls)) (xae-tcall-walk (cdr (car cls)) pmap smap) t)
+      (xae-tcall-walk-case (cdr cls) pmap smap))))
+
+;; Removes every pattern-bound variable (skipping quoted data, wildcards, and ADT constructors) from `pmap`.
+(def xae-tcall-drop-pat-loop (pat pmap smap)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) pmap)
+    ((symbolp pat)
+     (let ((s (string-downcase (str pat))))
+       (if (or (equal s "_") (equal s "nil") (equal s "t") (not (null (xae-dvar-lookup pat smap))))
+         pmap
+         (del pmap s))))
+    ((pairp pat)
+     (if (and (symbolp (car pat)) (not (null (car pat)))
+              (let ((h (string-downcase (str (car pat)))))
+                (or (equal h "quote") (equal h "quasiquote") (equal h "__xa_vec_lit"))))
+       pmap
+       (xae-tcall-drop-pat-loop (cdr pat) (xae-tcall-drop-pat-loop (car pat) pmap smap) smap)))
+    (t pmap)))
+
+;; Drops pattern-bound names of a match/recv-match arm (`else` catch-all binds nothing).
+(def xae-tcall-drop-pat (pat pmap smap)
+  (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
+    pmap
+    (xae-tcall-drop-pat-loop pat pmap smap)))
+
+;; Audits `match` / `recv-match` arms, dropping each clause's pattern binders for its guard and body.
+(def xae-tcall-walk-match-cls (cls (is-recv bool) pmap smap)
+  (if (not (pairp cls))
+    t
+    (let ((c (car cls)))
+      (progn
+        (if (pairp c)
+          (let ((pat (car c))
+                (crem (cdr c)))
+            (if (and is-recv (pairp pat) (symbolp (car pat)) (not (null (car pat)))
+                     (equal (string-downcase (str (car pat))) ":after"))
+              (progn
+                (xae-tcall-walk (cdr pat) pmap smap)
+                (xae-tcall-walk crem pmap smap))
+              (let ((pm2 (xae-tcall-drop-pat pat pmap smap)))
+                (if (and (pairp crem) (symbolp (car crem)) (not (null (car crem)))
+                         (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)))
+                  (progn
+                    (xae-tcall-walk-one (cadr crem) pm2 smap)
+                    (xae-tcall-walk (cddr crem) pm2 smap))
+                  (xae-tcall-walk crem pm2 smap)))))
+          t)
+        (xae-tcall-walk-match-cls (cdr cls) is-recv pmap smap)))))
+
+;; Audits depth-0 unquote holes inside a quasiquote template for unconstrained trait-method calls.
+(def xae-tcall-walk-qq (q (depth i64) pmap smap)
+  (cond
+    ((not (pairp q)) t)
+    ((and (symbolp (car q)) (not (null (car q))) (pairp (cdr q)) (null (cddr q)))
+     (let ((hn (string-downcase (str (car q)))))
+       (cond
+         ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+          (if (fx= depth 0)
+            (xae-tcall-walk-one (cadr q) pmap smap)
+            (xae-tcall-walk-qq (cadr q) (fx- depth 1) pmap smap)))
+         ((equal hn "quasiquote")
+          (xae-tcall-walk-qq (cadr q) (fx+ depth 1) pmap smap))
+         (t
+          (progn
+            (xae-tcall-walk-qq (car q) depth pmap smap)
+            (xae-tcall-walk-qq (cdr q) depth pmap smap))))))
+    (t
+     (progn
+       (xae-tcall-walk-qq (car q) depth pmap smap)
+       (xae-tcall-walk-qq (cdr q) depth pmap smap)))))
+
+;; Walks one body form, auditing initializers, RHSes, scrutinees, and unquoted quasiquote holes in their true
+;; lexical scope and dropping names rebound by let/let*/par-let/lambda/bind/mv-let/match/recv-match.
 (def xae-tcall-walk-one (f pmap smap)
   (cond
     ((fx= (len pmap) 0) t)
@@ -5784,7 +5861,22 @@
      (let ((hn (string-downcase (str (car f))))
            (rest (cdr f)))
        (cond
-         ((or (equal hn "quote") (equal hn "quasiquote") (equal hn "match") (equal hn "recv-match")) t)
+         ((equal hn "quote") t)
+         ((equal hn "quasiquote")
+          (if (pairp rest) (xae-tcall-walk-qq (car rest) 0 pmap smap) t))
+         ((equal hn "match")
+          (if (pairp rest)
+            (progn
+              (xae-tcall-walk-one (car rest) pmap smap)
+              (xae-tcall-walk-match-cls (cdr rest) nil pmap smap))
+            t))
+         ((equal hn "recv-match") (xae-tcall-walk-match-cls rest t pmap smap))
+         ((equal hn "case")
+          (if (pairp rest)
+            (progn
+              (xae-tcall-walk-one (car rest) pmap smap)
+              (xae-tcall-walk-case (cdr rest) pmap smap))
+            t))
          ((equal hn "cond") (xae-tcall-walk-cond rest pmap smap))
          ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
           (if (pairp rest)
@@ -17708,7 +17800,56 @@
        (def go () -> i64 (cmp 1 (sub 5 3)))
        (def sub (a b) (- a b))
        (go)"
-      -1 (xae-make-env))))
+      -1 (xae-make-env))
+    (xae-assert-err-msg "t9c-tcall-let-init-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (f (a Ord) b) ((x a) (y b)) -> i64 (let ((y (cmp y y))) 0))
+       (f 1 2)"
+      "Type error: type parameter b lacks required trait constraint ord" (xae-make-env))
+    (xae-assert-err-msg "t9c-tcall-bind-rhs-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (f (a Ord) b) ((x a) (y b)) -> i64 (bind (y z) (values (cmp y y) 1) z))
+       (f 1 2)"
+      "Type error: type parameter b lacks required trait constraint ord" (xae-make-env))
+    (xae-assert-err-msg "t9c-tcall-match-body-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match x (_ (cmp y y))))
+       (f 1 2)"
+      "Type error: type parameter b lacks required trait constraint ord" (xae-make-env))
+    (xae-assert-err-msg "t9c-tcall-match-scrut-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match (cmp y y) (_ 0)))
+       (f 1 2)"
+      "Type error: type parameter b lacks required trait constraint ord" (xae-make-env))
+    (xae-assert-err-msg "t9c-tcall-recv-after-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (f (a Ord) b) ((x a) (y b)) -> i64 !actors (recv-match ((cons (quote go) n) n) ((:after 1) (cmp y y))))
+       (f 1 2)"
+      "Type error: type parameter b lacks required trait constraint ord" (xae-make-env))
+    (xae-assert-err-msg "t9c-tcall-quasiquote-unquote-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (f (a Ord) b) ((x a) (y b)) -> i64 (if nil (car `(,(cmp y y))) 0))
+       (f 1 2)"
+      "Type error: type parameter b lacks required trait constraint ord" (xae-make-env))
+    (xae-assert-err-msg "t9c-quasiquote-unquote-arity-rejected"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (if nil (car `(,(max-of 1))) 5))
+       (go)"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-run "t9c-bind-typed-receiver-ok"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))"
+      1 (xae-make-env))))
 
 ;; Dispatches a single built-in self-test suite by short name across all 16 verification suites.
 (def xae-run-suite-by-name (nm) (!io !fs !net !exec !actors !jit !try)
