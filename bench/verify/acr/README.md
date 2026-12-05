@@ -132,6 +132,16 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 - `DirtyIO.retired_blocks_new_refs`: after retirement, no step increases the ref count.
 - `DirtyIO.force_exit_requests_kill`: a mark implies that the actor was live (`target+88 != 0`). A mark together with an attached TC, an attached job, and a published child implies that `SIGKILL` was requested, under either lock order.
 
+## Slab TC detachment, park/wake and linear send (`SlabDetachment.lean`)
+
+[`SlabDetachment.lean`](SlabDetachment.lean) adds three core-only models (no imports) for the Wave 3E/3F runtime. Each has an inductive invariant (`reachable_inv`) and a non-vacuity trace.
+
+- `TC` models `act+16` states, `act+32` (`Some tc` or `None` after a yield-kind-6 detach), the TC pool, chunk allocation, and the per-worker reserve TC (`sched TC+124104`) for any number of actors, TCs and workers. `tc_single_owner`, `tc_pool_disjoint` and `tc_conservation`: every chunk TC is pooled or owned by exactly one actor. `detach_returns_tc` and `pool_gain_from_owner`: a TC enters the pool exactly when its owner's `act+32` goes `Some -> None`. `attach_source`, `reserve_only_for_teardown` and `reserve_returned_on_reap`: re-attachment claims a pooled or fresh TC, or the reserve, which only a killed actor running on its own worker holds and which the reap never pools. Witness: `detach_oom_teardown_reachable`. Source: `rt_acr_tc_get`/`rt_acr_tc_put` (`src/xa_acr_runtime.aln:536-576`), re-attach (`:1737-1754`), detach (`:1800-1849`), reap (`:1478-1481`).
+- `Wake` models a receiver that publishes `ST_WAITING`, fences and rechecks mailbox and kill flag, producers (`rt_acr_deliver_msg`, `rt_acr_otp_force_exit`) that publish and then load the state, and a single-use wake token. `no_lost_wakeup` and `missed_check_observes_waiting`: a committed park with pending work always has a producer whose load observes `ST_WAITING` and wakes it. `single_use_token` and `wakes_bounded`: at most one wake per park epoch. `no_fence_loses_wakeup` is a negative control showing the lost wakeup when the recheck may read pre-store values.
+- `Linear` models affine `!T` buffers across isolated heaps (`OwnedBy -> InTransit -> OwnedBy | Reclaimed`). `single_owner`, `dead_owns_nothing`, `dead_pid_send_reclaims`, `crash_reclaims` (the `rt_acr_reap_actor` mailbox drain) and `reclaimed_final`. Witness: `linear_transfer_reachable`.
+
+The same assumptions apply as below. In addition, `Wake` lets a producer's publish and state load interleave freely, which over-approximates the `mbox_lock`-serialized source, and the `acr_tc_attached` counter and snapshot contents are not modeled.
+
 ## Model assumptions
 
 - **Sequential consistency.** Every step is atomic, and steps interleave in one total order. The source's acquire/release loads, full-barrier CAS/`xchg`/`xadd`, and spinlocks are assumed to provide this. Weak-memory behavior is not modeled.
@@ -145,7 +155,7 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 - **Single slot, single job.** `DirtyIO` models one process-table slot. The kill model treats the TC and job attachments as fixed per trace.
 - **Progress, not fairness.** Liveness results show that an enabled step exists. They do not prove that a fair scheduler eventually takes it.
 - **One reactor shard per waiter.** The reactor is sharded by fd number. A waiter is linked only in its fd's shard, and `rt_acr_reactor_cancel_where` visits every shard under that shard's lock, so cancelling one waiter is still the single atomic `cancelReactor` step.
-- **Gate wiring.** `make verify` depends on `make verify-acr`, which rejects `sorry`, `sorryAx`, `axiom`, `admit` and `native_decide` and checks every `bench/verify/acr/*.lean` with `lean -DwarningAsError=true`. `bench/verify/run_verify.aln` does not run these files.
+- **Gate wiring.** `make verify` depends on `make verify-acr`, which rejects `sorry`, `sorryAx`, `axiom`, `admit` and `native_decide` and checks every `bench/verify/acr/*.lean` with `lean -DwarningAsError=true` (it also fails if any of the five proof files is missing). `bench/verify/run_verify.aln` does not run these files.
 
 ## Reproduce
 
