@@ -405,15 +405,21 @@
                             (cons (cod/BpSetPropI32 nid cpid (ui/propi32-val c)) acc))))))))
 
   ;; Diff two sorted PropStr lists in ascending prop-id order (never unsetting TEXT on TEXT_FIELD).
+  ;; A TEXT_FIELD's TEXT is emitted only when force-text says the host-visible
+  ;; text must change, never because it differs from the stale committed
+  ;; snapshot (am_reconcile.c emit_props treats it as special; R15 M-3).
   (def- diff-props-str ((nid i64) (is-tf bool) (force-text bool)
                         (old (list ui/PropStr)) (cur (list ui/PropStr))
                         (acc (list cod/BpOp))) -> (list cod/BpOp)
     (cond
       ((and (null old) (null cur)) (reverse acc))
       ((null old)
-       (let ((c (car cur)))
+       (let* ((c (car cur))
+              (hold (and is-tf (= (ui/propstr-prop-id c) (p/AM-PROP-TEXT)) (not force-text))))
          (diff-props-str nid is-tf force-text nil (cdr cur)
-                         (cons (cod/BpSetPropStr nid (ui/propstr-prop-id c) (ui/propstr-val c)) acc))))
+                         (if hold
+                           acc
+                           (cons (cod/BpSetPropStr nid (ui/propstr-prop-id c) (ui/propstr-val c)) acc)))))
       ((null cur)
        (let* ((o (car old))
               (pid (ui/propstr-prop-id o))
@@ -428,7 +434,9 @@
          (cond
            ((= opid cpid)
             (let* ((same (equal (ui/propstr-val o) (ui/propstr-val c)))
-                   (emit (or (not same) (and force-text (= cpid (p/AM-PROP-TEXT)))))
+                   (emit (if (and is-tf (= cpid (p/AM-PROP-TEXT)))
+                           force-text
+                           (not same)))
                    (nacc (if emit
                            (cons (cod/BpSetPropStr nid cpid (ui/propstr-val c)) acc)
                            acc)))
@@ -438,8 +446,11 @@
               (diff-props-str nid is-tf force-text (cdr old) cur
                               (if skip acc (cons (cod/BpUnsetProp nid opid) acc)))))
            (t
-            (diff-props-str nid is-tf force-text old (cdr cur)
-                            (cons (cod/BpSetPropStr nid cpid (ui/propstr-val c)) acc))))))))
+            (let ((hold (and is-tf (= cpid (p/AM-PROP-TEXT)) (not force-text))))
+              (diff-props-str nid is-tf force-text old (cdr cur)
+                              (if hold
+                                acc
+                                (cons (cod/BpSetPropStr nid cpid (ui/propstr-val c)) acc))))))))))
 
   ;; Diff two sorted EventBind lists in strictly ascending ev-kind order.
   (def- diff-binds ((nid i64) (old (list ui/EventBind)) (cur (list ui/EventBind))
@@ -759,11 +770,15 @@
            (host-rev (match edit-opt
                        ((res/None) (mountednode-last-host-rev old))
                        ((res/Some pr) (car pr))))
-           (force-text (and is-tf
-                            (or (not (equal cur-text old-text))
-                                (match edit-opt
-                                  ((res/None) nil)
-                                  ((res/Some pr) (not (equal cur-text (cdr pr))))))))
+           ;; The host shows the text it last submitted: its staged edit when one
+           ;; is pending, else the committed text. Re-emit only when the view's
+           ;; text differs from that submitted text, exactly like
+           ;; am_reconcile.c; comparing against the stale committed text too
+           ;; re-emitted (and re-revved) text the host already shows (R15 M-3).
+           (submitted-text (match edit-opt
+                             ((res/None) old-text)
+                             ((res/Some pr) (cdr pr))))
+           (force-text (and is-tf (not (equal cur-text submitted-text))))
            (next-core-rev (if force-text
                             (fxor (+ (max2 host-rev (mountednode-last-core-rev old)) 1) 1)
                             (mountednode-last-core-rev old)))
@@ -1021,9 +1036,12 @@
            (old-rid (match old-root ((res/None) 0) ((res/Some r) (mountednode-node-id r))))
            (new-rid (match mroot ((res/None) 0) ((res/Some r) (mountednode-node-id r))))
            (step1 (reverse (diffacc-creates acc-f)))
-           (root-op (if (or is-reset (not (= old-rid new-rid)))
-                      (list (cod/BpSetRoot new-rid))
-                      nil))
+           ;; FULL_RESET starts from an empty host, so an empty main root needs
+           ;; no OP_SET_ROOT(0); incremental frames emit it only on a change
+           ;; (am_reconcile.c rec_emit, R15 M-3).
+           (root-op (if (if is-reset (= new-rid 0) (= old-rid new-rid))
+                      nil
+                      (list (cod/BpSetRoot new-rid))))
            (pres-op (if (or is-reset (not (pres-stack-eq? old-pres mpres)))
                       (list (cod/BpPresentStack (mounted-pres-to-bp mpres nil)))
                       nil))
