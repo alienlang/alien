@@ -776,7 +776,7 @@
   (def- (eval-hstu-batch! !e) ((link (RtLink !e)) (mdl ServeModel) (items (list rs/PredictItem)) (max-batch i64))
     -> (pair sym any) !e
     (let* ((schema (servemodel-schema mdl))
-           (pk (rs/pack-hstu-batch items max-batch))
+           (pk (rs/pack-hstu-batch items max-batch (rs/serveschema-max-seq-len schema)))
            (b (len items))
            (b-bkt (nth 6 pk))
            (l-bkt (nth 7 pk))
