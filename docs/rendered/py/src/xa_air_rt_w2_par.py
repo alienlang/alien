@@ -1696,23 +1696,36 @@ def xa_air_rt_w2p_lock_codec_routines():
             [
                 sym("let"),
                 [[sym("node"), sym("i64"), [sym("call"), "rt_perm_alloc_try", 40]]],
-                [sym("if"), [sym("=="), sym("node"), 0], [sym("ret")]],
                 [
-                    sym("let"),
+                    sym("if"),
+                    [sym("!="), sym("node"), 0],
                     [
-                        [sym("np"), sym("ptr"), [sym("i64->ptr"), sym("node")]],
-                        [sym("lk"), sym("i64"), [sym("sym-addr"), "rt_dead_thr_lock"]],
-                        [sym("hd_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_dead_thr_head"]]]
-                    ],
-                    [sym("store"), sym("i64"), sym("np"), 0, sym("sbase")],
-                    [sym("store"), sym("i64"), sym("np"), 8, sym("ssz")],
-                    [sym("store"), sym("i64"), sym("np"), 16, sym("tc")],
-                    [sym("store"), sym("i64"), sym("np"), 24, sym("tid")],
-                    [sym("call-void"), "rt_spin_lock", sym("lk")],
-                    [sym("store"), sym("i64"), sym("np"), 32, [sym("load"), sym("i64"), sym("hd_addr"), 0]],
-                    [sym("store"), sym("i64"), sym("hd_addr"), 0, sym("node")],
-                    [sym("call-void"), "rt_spin_unlock", sym("lk")]
+                        sym("let"),
+                        [
+                            [sym("np"), sym("ptr"), [sym("i64->ptr"), sym("node")]],
+                            [sym("lk"), sym("i64"), [sym("sym-addr"), "rt_dead_thr_lock"]],
+                            [sym("hd_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_dead_thr_head"]]]
+                        ],
+                        [sym("store"), sym("i64"), sym("np"), 0, sym("sbase")],
+                        [sym("store"), sym("i64"), sym("np"), 8, sym("ssz")],
+                        [sym("store"), sym("i64"), sym("np"), 16, sym("tc")],
+                        [sym("store"), sym("i64"), sym("np"), 24, sym("tid")],
+                        [sym("call-void"), "rt_spin_lock", sym("lk")],
+                        [sym("store"), sym("i64"), sym("np"), 32, [sym("load"), sym("i64"), sym("hd_addr"), 0]],
+                        [sym("store"), sym("i64"), sym("hd_addr"), 0, sym("node")],
+                        [sym("call-void"), "rt_spin_unlock", sym("lk")]
+                    ]
                 ]
+            ],
+            [
+                sym("impl"),
+                [sym("static"), [sym("ret")]],
+                [
+                    sym("linux"),
+                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_thr_live"]], 0, -1],
+                    [sym("ret")]
+                ],
+                [sym("portable"), [sym("ret")]]
             ]
         ],
         [
@@ -1722,7 +1735,12 @@ def xa_air_rt_w2p_lock_codec_routines():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
-            [sym("if"), [sym("<="), sym("tid"), 0], [sym("ret"), 0]],
+            [sym("if"), [sym("=="), sym("tid"), 0], [sym("ret"), 0]],
+            [
+                sym("impl"),
+                [sym("static"), [sym("progn")]],
+                [sym("linux"), [sym("ret"), [sym("call"), "rt_pal_thread_tryjoin", sym("tid")]]]
+            ],
             [
                 sym("let"),
                 [
@@ -1806,6 +1824,11 @@ def xa_air_rt_w2p_lock_codec_routines():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [sym("static"), [sym("progn")]],
+                [sym("portable"), [sym("call-void"), "rt_lib_drain_orphans"]]
+            ],
             [
                 sym("let"),
                 [
@@ -13071,6 +13094,22 @@ def xa_air_rt_w2p_pool_routines():
                     sym("while"),
                     [sym("=="), 1, 1],
                     [
+                        sym("impl"),
+                        [sym("static"), [sym("progn")]],
+                        [
+                            sym("linux"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("!="),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0],
+                                    0
+                                ],
+                                [sym("break")]
+                            ]
+                        ]
+                    ],
+                    [
                         sym("let"),
                         [
                             [
@@ -13402,7 +13441,29 @@ def xa_air_rt_w2p_pool_routines():
                                                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_fut_tail"]], 0]
                                                         ]
                                                     ],
-                                                    [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128, sym("ws2"), 0, 0, 0]
+                                                    [
+                                                        sym("impl"),
+                                                        [
+                                                            sym("static"),
+                                                            [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128, sym("ws2"), 0, 0, 0]
+                                                        ],
+                                                        [
+                                                            sym("linux"),
+                                                            [
+                                                                sym("if"),
+                                                                [
+                                                                    sym("=="),
+                                                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0],
+                                                                    0
+                                                                ],
+                                                                [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128, sym("ws2"), 0, 0, 0]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            sym("portable"),
+                                                            [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128, sym("ws2"), 0, 0, 0]
+                                                        ]
+                                                    ]
                                                 ]
                                             ]
                                         ]
@@ -13696,17 +13757,42 @@ def xa_air_rt_w2p_pool_routines():
                                         sym("i64"),
                                         [
                                             sym("call"),
-                                            "rt_clone_thread",
+                                            "rt_pal_spawn_thread",
                                             [sym("sym-addr"), "rt_pool_worker_entry"],
                                             0,
-                                            [sym("+"), sym("blk"), 2097136],
-                                            sym("tc")
+                                            sym("blk"),
+                                            2097152,
+                                            sym("tc"),
+                                            0
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("impl"),
+                                    [sym("static"), [sym("progn")]],
+                                    [
+                                        sym("linux"),
+                                        [
+                                            sym("if"),
+                                            [sym("u<="), sym("tid"), -4096],
+                                            [
+                                                sym("let"),
+                                                [
+                                                    [
+                                                        sym("ep"),
+                                                        sym("ptr"),
+                                                        [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_lib_pool_thr"], [sym("shl"), sym("i"), 4]]]
+                                                    ]
+                                                ],
+                                                [sym("store"), sym("i64"), sym("ep"), 0, sym("tid")],
+                                                [sym("store"), sym("i64"), sym("ep"), 8, sym("tc")]
+                                            ]
                                         ]
                                     ]
                                 ],
                                 [
                                     sym("if"),
-                                    [sym("<"), sym("tid"), 0],
+                                    [sym("u>"), sym("tid"), -4096],
                                     [
                                         sym("let"),
                                         [[sym("k"), sym("i64"), sym("i")]],
@@ -16180,8 +16266,17 @@ def xa_air_rt_w2p_actor_routines():
                         [sym("=="), sym("lid"), 0],
                         [
                             sym("progn"),
-                            [sym("set!"), sym("lid"), 1],
-                            [sym("tc-store"), sym("thread-kind"), [sym("or"), [sym("shl"), sym("nid"), 32], 1]]
+                            [
+                                sym("set!"),
+                                sym("lid"),
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("tc-load"), sym("non-main")], 0],
+                                    [sym("call"), "rt_w2p_alloc_local_id"],
+                                    1
+                                ]
+                            ],
+                            [sym("tc-store"), sym("thread-kind"), [sym("or"), [sym("shl"), sym("nid"), 32], sym("lid")]]
                         ]
                     ],
                     [
@@ -17153,6 +17248,11 @@ def xa_air_rt_w2p_actor_routines():
                 [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 264]], 0, sym("act")],
                 [
+                    sym("impl"),
+                    [sym("static"), [sym("progn")]],
+                    [sym("linux"), [sym("call-void"), "rt_lib_thr_key_set", sym("tc")]]
+                ],
+                [
                     sym("let*"),
                     [
                         [
@@ -17246,12 +17346,21 @@ def xa_air_rt_w2p_actor_routines():
                 ]
             ],
             [
+                sym("impl"),
+                [sym("static"), [sym("progn")]],
+                [
+                    sym("linux"),
+                    [sym("call-void"), "rt_ffi_cleanup_unwind", 0],
+                    [sym("call-void"), "rt_lib_thr_key_clear", [sym("tc-load"), sym("base")]]
+                ]
+            ],
+            [
                 sym("let"),
                 [
                     [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 64]],
                     [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 72]],
                     [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
-                    [sym("tid"), sym("i64"), [sym("sys"), sym("gettid")]]
+                    [sym("tid"), sym("i64"), [sym("call"), "rt_pal_thread_handle"]]
                 ],
                 [sym("call-void"), "rt_w2p_dead_push", sym("sb"), sym("ssz"), sym("tc"), sym("tid")]
             ]
@@ -17307,6 +17416,11 @@ def xa_air_rt_w2p_actor_routines():
                         [sym("ret"), [None]]
                     ]
                 ]
+            ],
+            [
+                sym("impl"),
+                [sym("static"), [sym("progn")]],
+                [sym("linux"), [sym("call-void"), "rt_lib_stop_check"]]
             ],
             [sym("call-void"), "rt_w2p_reap_dead_threads"],
             [sym("call-void"), "rt_w2p_enter_multicore"],
@@ -17488,17 +17602,19 @@ def xa_air_rt_w2p_actor_routines():
                                             sym("i64"),
                                             [
                                                 sym("call"),
-                                                "rt_clone_thread",
+                                                "rt_pal_spawn_thread",
                                                 [sym("sym-addr"), "rt_w2p_actor_child_entry"],
                                                 sym("act"),
-                                                [sym("+"), sym("stk"), 2097136],
-                                                sym("tc")
+                                                sym("stk"),
+                                                2097152,
+                                                sym("tc"),
+                                                1
                                             ]
                                         ]
                                     ],
                                     [
                                         sym("if"),
-                                        [sym("<"), sym("tid"), 0],
+                                        [sym("u>"), sym("tid"), -4096],
                                         [
                                             sym("progn"),
                                             [sym("call-void"), "rt_w2p_actor_unlink", sym("act")],
@@ -17942,6 +18058,27 @@ def xa_air_rt_w2p_actor_routines():
                                                     sym("if"),
                                                     [sym("!="), [sym("load-acq"), sym("i64"), sym("ap"), 16], 0],
                                                     [sym("progn"), [sym("xadd"), sym("i64"), sym("ap"), 32, -1], [sym("continue")]]
+                                                ],
+                                                [
+                                                    sym("impl"),
+                                                    [sym("static"), [sym("progn")]],
+                                                    [
+                                                        sym("linux"),
+                                                        [
+                                                            sym("if"),
+                                                            [
+                                                                sym("!="),
+                                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0],
+                                                                0
+                                                            ],
+                                                            [
+                                                                sym("progn"),
+                                                                [sym("xadd"), sym("i64"), sym("ap"), 32, -1],
+                                                                [sym("call-void"), "rt_lib_stop_check"],
+                                                                [sym("ret"), [None], 0]
+                                                            ]
+                                                        ]
+                                                    ]
                                                 ],
                                                 [
                                                     sym("if"),
@@ -19104,10 +19241,46 @@ def xa_air_rt_w2p_tcp_routines():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
-                [[sym("off"), sym("i64"), 0]],
+                [
+                    [sym("off"), sym("i64"), 0],
+                    [sym("pfd"), sym("ptr"), [sym("alloca"), 8]],
+                    [sym("ts"), sym("ptr"), [sym("alloca"), 16]]
+                ],
                 [
                     sym("while"),
                     [sym("<"), sym("off"), sym("n")],
+                    [
+                        sym("impl"),
+                        [sym("static"), [sym("progn")]],
+                        [
+                            sym("linux"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("!="),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0],
+                                    0
+                                ],
+                                [sym("ret"), 0]
+                            ],
+                            [sym("store"), sym("i32"), sym("pfd"), 0, [sym("trunc"), sym("i32"), sym("fd")]],
+                            [sym("store"), sym("i16"), sym("pfd"), 4, [sym("trunc"), sym("i16"), 1]],
+                            [sym("store"), sym("i16"), sym("pfd"), 6, [sym("trunc"), sym("i16"), 0]],
+                            [sym("store"), sym("i64"), sym("ts"), 0, 0],
+                            [sym("store"), sym("i64"), sym("ts"), 8, 100000000],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("prc"),
+                                        sym("i64"),
+                                        [sym("sys"), sym("ppoll"), [sym("ptr->i64"), sym("pfd")], 1, [sym("ptr->i64"), sym("ts")], 0, 8]
+                                    ]
+                                ],
+                                [sym("if"), [sym("or"), [sym("=="), sym("prc"), 0], [sym("=="), sym("prc"), -4]], [sym("continue")]]
+                            ]
+                        ]
+                    ],
                     [
                         sym("let"),
                         [
@@ -20532,13 +20705,9 @@ def xa_air_rt_w2p_tcp_routines():
                         [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
                         [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 584]],
                         [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 592]],
-                        [sym("tid"), sym("i64"), [sym("sys"), sym("gettid")]]
+                        [sym("tid"), sym("i64"), [sym("call"), "rt_pal_thread_handle"]]
                     ],
-                    [
-                        sym("if"),
-                        [sym("and"), [sym("!="), sym("sb"), 0], [sym(">"), sym("tid"), 0]],
-                        [sym("call-void"), "rt_w2p_dead_push", sym("sb"), sym("ssz"), sym("tc"), sym("tid")]
-                    ]
+                    [sym("call-void"), "rt_w2p_dead_push", sym("sb"), sym("ssz"), sym("tc"), sym("tid")]
                 ]
             ]
         ],
@@ -20630,17 +20799,19 @@ def xa_air_rt_w2p_tcp_routines():
                                             sym("i64"),
                                             [
                                                 sym("call"),
-                                                "rt_clone_thread",
+                                                "rt_pal_spawn_thread",
                                                 [sym("sym-addr"), "rt_w2p_tcp_conn_loop"],
                                                 sym("cfd"),
-                                                [sym("+"), sym("stk"), 2097136],
-                                                sym("tc")
+                                                sym("stk"),
+                                                2097152,
+                                                sym("tc"),
+                                                1
                                             ]
                                         ]
                                     ],
                                     [
                                         sym("if"),
-                                        [sym("<"), sym("tid"), 0],
+                                        [sym("u>"), sym("tid"), -4096],
                                         [
                                             sym("progn"),
                                             [sym("sys-void"), sym("munmap"), sym("tc"), 131072],
@@ -20652,6 +20823,18 @@ def xa_air_rt_w2p_tcp_routines():
                                 ]
                             ]
                         ]
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                    [
+                        sym("call-void"),
+                        "rt_w2p_dead_push",
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 584],
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 592],
+                        sym("tc"),
+                        [sym("call"), "rt_pal_thread_handle"]
                     ]
                 ]
             ]
@@ -20812,6 +20995,8 @@ def xa_air_rt_w2p_tcp_routines():
                                                 [sym("ret"), [None]]
                                             ]
                                         ],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 584, sym("stk")],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 592, 2097152],
                                         [
                                             sym("let"),
                                             [
@@ -20820,17 +21005,19 @@ def xa_air_rt_w2p_tcp_routines():
                                                     sym("i64"),
                                                     [
                                                         sym("call"),
-                                                        "rt_clone_thread",
+                                                        "rt_pal_spawn_thread",
                                                         [sym("sym-addr"), "rt_w2p_tcp_accept_loop"],
                                                         sym("fd"),
-                                                        [sym("+"), sym("stk"), 2097136],
-                                                        sym("tc")
+                                                        sym("stk"),
+                                                        2097152,
+                                                        sym("tc"),
+                                                        1
                                                     ]
                                                 ]
                                             ],
                                             [
                                                 sym("if"),
-                                                [sym("<"), sym("tid"), 0],
+                                                [sym("u>"), sym("tid"), -4096],
                                                 [
                                                     sym("progn"),
                                                     [sym("sys-void"), sym("munmap"), sym("tc"), 131072],

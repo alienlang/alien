@@ -706,13 +706,11 @@ pub fn xa_obj_macho_emit(bundle: Val) -> Val {
         let __th_5 = xa_macho_push_patched_bytes(data_bs, 0, data_pm, __th_4);
         xa_macho_push_zeros(rel_pad, __th_5)
     };
-    let a7 = {
-        let __th_1 = a6;
-        let __th_2 = xa_macho_push_relocs(trel_enc, __th_1);
-        let __th_3 = xa_macho_push_relocs(drel_enc, __th_2);
-        xa_macho_push_nlists(nlists, __th_3)
-    };
-    let out_rev = xa_append_fast(str_bytes_rev, a7);
-    reverse(out_rev)
+    let __th_1 = a6;
+    let __th_2 = xa_macho_push_relocs(trel_enc, __th_1);
+    let __th_3 = xa_macho_push_relocs(drel_enc, __th_2);
+    let __th_4 = xa_macho_push_nlists(nlists, __th_3);
+    let __th_5 = xa_append_fast(str_bytes_rev, __th_4);
+    reverse(__th_5)
 }
 

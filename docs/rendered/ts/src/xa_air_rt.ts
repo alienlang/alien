@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 303 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 306 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14554,9 +14554,46 @@ export function xaAirRtRawFilterForms(forms: unknown, visited: unknown, acc: unk
   }
 }
 
+/** Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds). */
+export function xaAirRtStaticTargetP(target: unknown): unknown {
+  return al_bool((!(xaAirRtInListP("static", xaAirRtTargetChain(target)) === null)));
+}
+
+/** Maps every label declared by a PAL data form list to t. */
+export function xaAirRtPalDataLabelSet(ds: unknown, m: unknown): unknown {
+  if ((ds === null)) {
+    return m;
+  } else {
+    return xaAirRtPalDataLabelSet(tail(ds), xaSbPut(nth(1n, head(ds)), true, m));
+  }
+}
+
+/**
+ * Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+ * strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+ * references them, so they never enter a static binary.
+ */
+export function xaAirRtDropPalData(forms: unknown, palM: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    return xaAirRtDropPalData(tail(forms), palM, (
+      (pairp(f) &&
+        al_equal(xaAirRtKwStr(head(f)), "data") &&
+        pairp(tail(f)) &&
+        stringp(nth(1n, f)) &&
+        al_truthy(xaSbHasP(nth(1n, f), palM)))
+        ? acc
+        : cons(f, acc)
+    ));
+  }
+}
+
 /**
  * Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
- * so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+ * so callers can lower the kept routines lazily (e.g. inside parallel codegen workers). Static targets also drop
+ * the PAL-only data forms.
  */
 export function xaAirRtShakenRawFromRefs(target: unknown, uRefs: unknown, extraRoots: unknown): unknown {
   const forms = xaAirRtFullMergedForms();
@@ -14599,7 +14636,12 @@ export function xaAirRtShakenRawFromRefs(target: unknown, uRefs: unknown, extraR
   const wl0 = xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)));
   const bcloTbl = xaAirRtBcloTable();
   const visited = xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl);
-  const keptForms = xaAirRtRawFilterForms(forms, visited, null);
+  const keptForms0 = xaAirRtRawFilterForms(forms, visited, null);
+  const keptForms = (
+    al_truthy(xaAirRtStaticTargetP(target))
+      ? xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), new Map()), null)
+      : keptForms0
+  );
   const dr = xaAirRtSplitModItems(keptForms, null, null);
   return [head(dr), tail(dr), sigs, lblMap];
 }

@@ -752,13 +752,11 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
     const __th_5 = xaMachoPushPatchedBytes(dataBs, 0n, dataPm, __th_4);
     return xaMachoPushZeros(relPad, __th_5);
   })();
-  const a7 = (() => {
-    const __th_1 = a6;
-    const __th_2 = xaMachoPushRelocs(trelEnc, __th_1);
-    const __th_3 = xaMachoPushRelocs(drelEnc, __th_2);
-    return xaMachoPushNlists(nlists, __th_3);
-  })();
-  const outRev = xaAppendFast(strBytesRev, a7);
-  return reverse(outRev);
+  const __th_1 = a6;
+  const __th_2 = xaMachoPushRelocs(trelEnc, __th_1);
+  const __th_3 = xaMachoPushRelocs(drelEnc, __th_2);
+  const __th_4 = xaMachoPushNlists(nlists, __th_3);
+  const __th_5 = xaAppendFast(strBytesRev, __th_4);
+  return reverse(__th_5);
 }
 

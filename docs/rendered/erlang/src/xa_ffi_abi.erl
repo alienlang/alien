@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_params_loop/4, xa_ffi_parse_extern/1, xa_ffi_parse_export/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names/1, xa_ffi_norm_sym/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/4, xa_ffi_check_exp_params_loop/6, xa_ffi_validate_exports_loop/9, xa_ffi_check_denied_caps_loop/3, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_c99_params_loop/4, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_emit_header/2]).
+-export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_params_loop/4, xa_ffi_parse_extern/1, xa_ffi_parse_export/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names/1, xa_ffi_norm_sym/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_internal_prefix/1, xa_ffi_libc_reserved_p/1, xa_ffi_export_reserved_why/2, xa_ffi_lifecycle_reserved_loop/1, xa_ffi_lib_prefix_reserved_why/1, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/5, xa_ffi_check_exp_params_loop/6, xa_ffi_validate_exports_loop/10, xa_ffi_check_denied_caps_loop/3, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_c99_params_loop/4, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_emit_header/2]).
 
 %% Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
 xa_ffi_mk_extern(AlienName, CSym, ParamsTyped, RetType) ->
@@ -68,11 +68,10 @@ xa_ffi_c_ident_loop(S, I, N) ->
 xa_ffi_c_ident_p(S) ->
     case (al_null(is_list(S)) orelse (al_len(S) =:= 0)) of
         true -> nil;
-        false ->
-            case al_truthy(xa_ffi_c_ident_start_p(al_at(S, 0))) of
-                true -> xa_ffi_c_ident_loop(S, 1, al_len(S));
-                false -> nil
-            end
+        false -> case al_truthy(xa_ffi_c_ident_start_p(al_at(S, 0))) of
+            true -> xa_ffi_c_ident_loop(S, 1, al_len(S));
+            false -> nil
+        end
     end.
 
 %% Return true when `--lib-prefix` is empty or a valid C identifier.
@@ -383,6 +382,156 @@ xa_ffi_param_types_eq_p(P1, P2) ->
 xa_ffi_sigs_equal_p(P1, R1, P2, R2) ->
     case (R1 =:= R2) of true -> xa_ffi_param_types_eq_p(P1, P2); false -> nil end.
 
+%% Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
+%% the compiled object defines its runtime routines, trampolines and globals under these prefixes.
+xa_ffi_internal_prefix(S) ->
+    case ((al_len(S) >= 3) andalso (al_sub(S, 0, 3) =:= "rt_")) of
+        true -> "rt_";
+        false -> case ((al_len(S) >= 3) andalso (al_sub(S, 0, 3) =:= "xa_")) of
+            true -> "xa_";
+            false -> case ((al_len(S) >= 4) andalso (al_sub(S, 0, 4) =:= "acr_")) of
+                true -> "acr_";
+                false -> nil
+            end
+        end
+    end.
+
+%% Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
+xa_ffi_libc_reserved_p(S) ->
+    xa_ffi_str_in_p(
+        S,
+        [
+            "malloc",
+            "free",
+            "calloc",
+            "realloc",
+            "reallocarray",
+            "posix_memalign",
+            "aligned_alloc",
+            "memalign",
+            "valloc",
+            "pvalloc",
+            "malloc_usable_size",
+            "memcpy",
+            "memmove",
+            "memset",
+            "memcmp",
+            "memchr",
+            "strlen",
+            "strnlen",
+            "strcmp",
+            "strncmp",
+            "strcpy",
+            "strncpy",
+            "strcat",
+            "strdup",
+            "strndup",
+            "strchr",
+            "strrchr",
+            "strstr",
+            "abort",
+            "exit",
+            "_exit",
+            "_Exit",
+            "atexit",
+            "at_quick_exit",
+            "quick_exit",
+            "errno",
+            "environ",
+            "getauxval",
+            "dlopen",
+            "dlsym",
+            "dlclose",
+            "dlerror",
+            "dladdr",
+            "signal",
+            "sigaction",
+            "sigprocmask",
+            "raise",
+            "fork",
+            "vfork",
+            "execve",
+            "execvp",
+            "system",
+            "getpid",
+            "gettid",
+            "syscall",
+            "setjmp",
+            "longjmp",
+            "sigsetjmp",
+            "siglongjmp",
+            "printf",
+            "fprintf",
+            "sprintf",
+            "snprintf",
+            "puts",
+            "fputs",
+            "fwrite",
+            "fread",
+            "fflush",
+            "fopen",
+            "fclose",
+            "stdin",
+            "stdout",
+            "stderr",
+            "_init",
+            "_fini"
+        ]
+    ).
+
+%% Explain why an export-c C symbol is reserved (internal runtime namespace, C-reserved identifier, the pthread or
+%% runtime-import namespace, or a core libc name whose global definition would interpose the host process), or nil.
+xa_ffi_export_reserved_why(S, PalImports) ->
+    Ip = xa_ffi_internal_prefix(S),
+    case (not (Ip =:= nil orelse Ip =:= [])) of
+        true -> ("the internal runtime namespace " ++ Ip);
+        false -> case ((al_len(S) >= 2) andalso (al_sub(S, 0, 2) =:= "__")) of
+            true -> "a reserved C identifier (leading __)";
+            false -> case ((al_len(S) >= 2) andalso
+                (al_at(S, 0) =:= 95) andalso
+                (al_at(S, 1) >= 65) andalso
+                (al_at(S, 1) =< 90)) of
+                true -> "a reserved C identifier (leading _ and an uppercase letter)";
+                false -> case ((al_len(S) >= 8) andalso (al_sub(S, 0, 8) =:= "pthread_")) of
+                    true -> "the pthread namespace the runtime imports";
+                    false -> case al_truthy(xa_ffi_str_in_p(S, PalImports)) of
+                        true -> "a libc/libSystem symbol the Alien runtime imports";
+                        false -> case al_truthy(xa_ffi_libc_reserved_p(S)) of
+                            true -> "a core libc/loader symbol (a global definition would interpose it)";
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Return the first reserved-name explanation (`<symbol> is reserved: <why>`) among the generated lifecycle symbol
+%% names, or nil.
+xa_ffi_lifecycle_reserved_loop(Names) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false ->
+            Why = xa_ffi_export_reserved_why(al_car(Names), nil),
+            case (Why =:= nil orelse Why =:= []) of
+                true -> xa_ffi_lifecycle_reserved_loop(al_cdr(Names));
+                false -> (al_car(Names) ++ (" is reserved: " ++ Why))
+            end
+    end.
+
+%% Explain why `--lib-prefix` pfx is reserved, or nil: a leading underscore is reserved for C file-scope identifiers
+%% (and turns into a double underscore in Apple Mach-O names), and every generated lifecycle symbol (pfx +
+%% alien_lib_init, ...) must pass the export-c reserved-name rules (runtime rt_/xa_/acr_ namespaces, __, _[A-Z],
+%% pthread_).
+xa_ffi_lib_prefix_reserved_why(Pfx) ->
+    case ((not is_list(Pfx)) orelse (al_len(Pfx) =:= 0)) of
+        true -> nil;
+        false -> case (al_at(Pfx, 0) =:= 95) of
+            true -> "a leading underscore is reserved for C file-scope identifiers";
+            false -> xa_ffi_lifecycle_reserved_loop(xa_ffi_lifecycle_names(Pfx))
+        end
+    end.
+
 %% Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names.
 xa_ffi_seed_sym_map(Names, SymPfx, Tag, Tbl) ->
     case (Names =:= nil orelse Names =:= []) of
@@ -396,8 +545,10 @@ xa_ffi_seed_sym_map(Names, SymPfx, Tag, Tbl) ->
             end
     end.
 
-%% Validate all `(extern-c ...)` declarations for ABI limits and linker symbol collisions.
-xa_ffi_validate_externs_loop(Exts, Isa, SymPfx, Tbl) ->
+%% Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
+%% would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
+%% symbol collisions.
+xa_ffi_validate_externs_loop(Exts, Isa, SymPfx, Funs, Tbl) ->
     case (Exts =:= nil orelse Exts =:= []) of
         true -> Tbl;
         false ->
@@ -407,21 +558,37 @@ xa_ffi_validate_externs_loop(Exts, Isa, SymPfx, Tbl) ->
             Ps = xa_ffi_ext_params(D),
             Rty = xa_ffi_ext_ret(D),
             Nsym = xa_ffi_norm_sym(SymPfx, Csym),
+            Akey = (" ?extern-c-binding:" ++ string:lowercase(Anm)),
+            Ahit = xa_sb_get_val(Akey, Tbl),
+            Ip = xa_ffi_internal_prefix(Csym),
             _Rok = xa_ffi_check_abi_regs(Ps, Isa, ("extern-c " ++ Anm)),
             Hit = xa_sb_get_val(Nsym, Tbl),
-            case (Hit =:= nil orelse Hit =:= []) of
-                true -> xa_ffi_validate_externs_loop(
-                    al_cdr(Exts),
-                    Isa,
-                    SymPfx,
-                    xa_sb_put(Nsym, ['extern-c', Ps, Rty, Anm], Tbl)
-                );
-                false -> case (al_car(Hit) =:= 'extern-c') of
-                    true -> case al_truthy(xa_ffi_sigs_equal_p(Ps, Rty, al_nth(1, Hit), al_nth(2, Hit))) of
-                        true -> xa_ffi_validate_externs_loop(al_cdr(Exts), Isa, SymPfx, Tbl);
-                        false -> error(("FFI error: conflicting extern-c signatures for C symbol " ++ Csym))
-                    end;
-                    false -> error(("FFI error: extern-c symbol collides with " ++ (al_str(al_car(Hit)) ++ (" symbol " ++ Nsym))))
+            case (not (Ip =:= nil orelse Ip =:= [])) of
+                true -> error(("FFI error: extern-c symbol " ++ (Csym ++ (" uses the internal runtime namespace " ++ Ip))));
+                false -> case ((not (Ahit =:= nil orelse Ahit =:= [])) andalso
+                    (not ((al_car(Ahit) =:= Csym) andalso
+                        al_truthy(xa_ffi_sigs_equal_p(Ps, Rty, al_nth(1, Ahit), al_nth(2, Ahit)))))) of
+                    true -> error(("FFI error: duplicate extern-c binding " ++ (Anm ++ " with a different C symbol or signature")));
+                    false -> case ((not (Funs =:= nil orelse Funs =:= [])) andalso
+                        (not al_null(xa_sb_get_val(string:lowercase(Anm), Funs)))) of
+                        true -> error(("FFI error: extern-c binding " ++ (Anm ++ " collides with a defined function")));
+                        false -> case (Hit =:= nil orelse Hit =:= []) of
+                            true -> xa_ffi_validate_externs_loop(
+                                al_cdr(Exts),
+                                Isa,
+                                SymPfx,
+                                Funs,
+                                xa_sb_put(Akey, [Csym, Ps, Rty], xa_sb_put(Nsym, ['extern-c', Ps, Rty, Anm], Tbl))
+                            );
+                            false -> case (al_car(Hit) =:= 'extern-c') of
+                                true -> case al_truthy(xa_ffi_sigs_equal_p(Ps, Rty, al_nth(1, Hit), al_nth(2, Hit))) of
+                                    true -> xa_ffi_validate_externs_loop(al_cdr(Exts), Isa, SymPfx, Funs, xa_sb_put(Akey, [Csym, Ps, Rty], Tbl));
+                                    false -> error(("FFI error: conflicting extern-c signatures for C symbol " ++ Csym))
+                                end;
+                                false -> error(("FFI error: extern-c symbol collides with " ++ (al_str(al_car(Hit)) ++ (" symbol " ++ Nsym))))
+                            end
+                        end
+                    end
                 end
             end
     end.
@@ -460,8 +627,9 @@ xa_ffi_check_exp_params_loop(FfiPs, NormPs, RawPs, Idx, Csym, Afn) ->
             end
     end.
 
-%% Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness.
-xa_ffi_validate_exports_loop(Exps, Mod, Isa, SymPfx, Funs, Ftypes, Stypes, Utbl, Tbl) ->
+%% Validate all `(export-c ...)` declarations against target functions, ABI limits, reserved names (internal runtime
+%% namespaces, C-reserved identifiers, pthread/runtime imports and core libc symbols), and linker symbol uniqueness.
+xa_ffi_validate_exports_loop(Exps, Mod, Isa, SymPfx, Funs, Ftypes, Stypes, Utbl, PalImports, Tbl) ->
     case (Exps =:= nil orelse Exps =:= []) of
         true -> Tbl;
         false ->
@@ -471,6 +639,11 @@ xa_ffi_validate_exports_loop(Exps, Mod, Isa, SymPfx, Funs, Ftypes, Stypes, Utbl,
             Ps = xa_ffi_exp_params(D),
             Rty = xa_ffi_exp_ret(D),
             Nsym = xa_ffi_norm_sym(SymPfx, Csym),
+            Why = xa_ffi_export_reserved_why(Csym, PalImports),
+            _Why = case (Why =:= nil orelse Why =:= []) of
+                true -> true;
+                false -> error(("FFI error: export-c symbol " ++ (Csym ++ (" is reserved: " ++ Why))))
+            end,
             _Rok = xa_ffi_check_abi_regs(Ps, Isa, ("export-c " ++ Csym)),
             Hit = xa_sb_get_val(Nsym, Tbl),
             case (not (Hit =:= nil orelse Hit =:= [])) of
@@ -528,6 +701,7 @@ xa_ffi_validate_exports_loop(Exps, Mod, Isa, SymPfx, Funs, Ftypes, Stypes, Utbl,
                                                     Ftypes,
                                                     Stypes,
                                                     Utbl,
+                                                    PalImports,
                                                     xa_sb_put(Nsym, ['export-c', Ps, Rty, Afn], Tbl)
                                                 )
                                         end
@@ -539,7 +713,8 @@ xa_ffi_validate_exports_loop(Exps, Mod, Isa, SymPfx, Funs, Ftypes, Stypes, Utbl,
             end
     end.
 
-%% Convert a bitmask of target-denied capabilities into a list of capability name strings.
+%% Reject any function whose declared capabilities intersect deny-mask (the target's denied set, plus ffi on builds
+%% that are not --out-obj); sound because functions are pure by default (declared caps cover every inferred use).
 xa_ffi_check_denied_caps_loop(Names, Fncaps, DenyMask) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> true;
@@ -563,7 +738,6 @@ xa_ffi_validate_mod(Mod) ->
     Td = xa_cmod_target_desc(Mod),
     Isa = xa_tgt_isa(Td),
     SymPfx = xa_tgt_sym_pfx(Td),
-    DenyMask = xa_tgt_caps_deny(Td),
     OutObjP = xa_cmod_out_obj_p(Mod),
     LibP = xa_cmod_lib_mode_p(Mod),
     LibPfx = xa_cmod_lib_prefix(Mod),
@@ -578,52 +752,64 @@ xa_ffi_validate_mod(Mod) ->
     end,
     case al_null(xa_ffi_lib_prefix_valid_p(LibPfx)) of
         true -> error(("FFI error: invalid --lib-prefix identifier: " ++ al_str(LibPfx)));
-        false -> case (al_truthy(LibP) andalso (not al_truthy(OutObjP))) of
-            true -> error("Target error: --lib requires --out-obj <path.o>");
-            false -> case (al_truthy(LibP) andalso (not al_null(xa_cmod_xcmglobord(Mod)))) of
-                true -> error("FFI error: --lib mode forbids mutable defvar globals");
-                false -> case ((not al_truthy(OutObjP)) andalso (not (Exts =:= nil orelse Exts =:= []))) of
-                    true -> error("FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)");
-                    false -> _Dok = case (DenyMask =:= 0) of
-                        true -> true;
-                        false -> xa_ffi_check_denied_caps_loop(xa_cmod_xcmfunord(Mod), xa_cmod_fncaps(Mod), DenyMask)
-                    end,
-                    HasFfi = case (not (Exts =:= nil orelse Exts =:= [])) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case (not (Exps =:= nil orelse Exps =:= [])) of
-                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        false -> case (al_truthy(LibP) andalso (not al_null(xa_ffi_lib_prefix_reserved_why(LibPfx)))) of
+            true -> error(("FFI error: --lib-prefix " ++ (LibPfx ++ (" is reserved: " ++ xa_ffi_lib_prefix_reserved_why(LibPfx)))));
+            false -> case (al_truthy(LibP) andalso (not al_truthy(OutObjP))) of
+                true -> error("Target error: --lib requires --out-obj <path.o>");
+                false -> case (al_truthy(LibP) andalso (not al_null(xa_cmod_xcmglobord(Mod)))) of
+                    true -> error("FFI error: --lib mode forbids mutable defvar globals");
+                    false -> case ((not al_truthy(OutObjP)) andalso (not (Exts =:= nil orelse Exts =:= []))) of
+                        true -> error("FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)");
+                        false -> case ((not al_truthy(LibP)) andalso (not (Exps =:= nil orelse Exps =:= []))) of
+                            true -> error("FFI error: export-c requires --lib (C-callable exports run on the library lifecycle; use --out-obj <path.o> --lib)");
+                            false -> EffDeny = xa_caps_eff_deny_mask(Mod),
+                            _Dok = case (EffDeny =:= 0) of
+                                true -> true;
+                                false -> xa_ffi_check_denied_caps_loop(xa_cmod_xcmfunord(Mod), xa_cmod_fncaps(Mod), EffDeny)
+                            end,
+                            HasFfi = case (not (Exts =:= nil orelse Exts =:= [])) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                 _ ->
-                                    LibP
+                                    case (not (Exps =:= nil orelse Exps =:= [])) of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            LibP
+                                    end
+                            end,
+                            case (HasFfi =:= nil orelse HasFfi =:= []) of
+                                true -> Mod;
+                                false ->
+                                    T0 = xa_ffi_seed_sym_map(["main", "_start"], SymPfx, reserved, #{}),
+                                    T1 = xa_ffi_seed_sym_map(xa_ffi_lifecycle_names(LibPfx), SymPfx, lifecycle, T0),
+                                    T2 = xa_ffi_validate_externs_loop(Exts, Isa, SymPfx, xa_cmod_xcmfuns(Mod), T1),
+                                    Tt = xa_cmod_typtbl(Mod),
+                                    Ftypes = case (Tt =:= nil orelse Tt =:= []) of
+                                        true -> nil;
+                                        false -> al_car(Tt)
+                                    end,
+                                    Stypes = case (Tt =:= nil orelse Tt =:= []) of
+                                        true -> nil;
+                                        false -> al_car(al_cdr(Tt))
+                                    end,
+                                    PalImports = case (Exps =:= nil orelse Exps =:= []) of
+                                        true -> nil;
+                                        false -> xa_air_rt_pal_import_names()
+                                    end,
+                                    _T3 = xa_ffi_validate_exports_loop(
+                                        Exps,
+                                        Mod,
+                                        Isa,
+                                        SymPfx,
+                                        xa_cmod_xcmfuns(Mod),
+                                        Ftypes,
+                                        Stypes,
+                                        xa_cmod_utbl(Mod),
+                                        PalImports,
+                                        T2
+                                    ),
+                                    Mod
                             end
-                    end,
-                    case (HasFfi =:= nil orelse HasFfi =:= []) of
-                        true -> Mod;
-                        false ->
-                            T0 = xa_ffi_seed_sym_map(["main", "_start"], SymPfx, reserved, #{}),
-                            T1 = xa_ffi_seed_sym_map(xa_ffi_lifecycle_names(LibPfx), SymPfx, lifecycle, T0),
-                            T2 = xa_ffi_validate_externs_loop(Exts, Isa, SymPfx, T1),
-                            Tt = xa_cmod_typtbl(Mod),
-                            Ftypes = case (Tt =:= nil orelse Tt =:= []) of
-                                true -> nil;
-                                false -> al_car(Tt)
-                            end,
-                            Stypes = case (Tt =:= nil orelse Tt =:= []) of
-                                true -> nil;
-                                false -> al_car(al_cdr(Tt))
-                            end,
-                            _T3 = xa_ffi_validate_exports_loop(
-                                Exps,
-                                Mod,
-                                Isa,
-                                SymPfx,
-                                xa_cmod_xcmfuns(Mod),
-                                Ftypes,
-                                Stypes,
-                                xa_cmod_utbl(Mod),
-                                T2
-                            ),
-                            Mod
+                        end
                     end
                 end
             end

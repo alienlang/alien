@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 71 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 76 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -194,16 +194,81 @@ def xa_obj_sym_size(s):
 def xa_obj_sym_kind(s):
     return nth(4, s)
 
+# Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
+# jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
+def xa_obj_lbl_name(lbl):
+    if stringp(lbl):
+        return lbl
+    else:
+        return (".Lxa_blk_" + str(lbl))
+
+# Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs.
+def xa_obj_lbl_off(m, lbl):
+    info = m.get(lbl)
+    if pairp(info):
+        return head(info)
+    else:
+        return info
+
+# Add one local def for numeric block label nm (text if text-m holds it, else data) unless seen already.
+def xa_obj_num_lbl_def(nm, text_m, data_m, seen, defs):
+    if (nm in seen):
+        return defs
+    elif (nm in text_m):
+        return cons(
+            xa_obj_mk_sym(xa_obj_lbl_name(nm), sym("text"), xa_obj_lbl_off(text_m, nm), 0, sym("func")),
+            defs
+        )
+    elif (nm in data_m):
+        return cons(
+            xa_obj_mk_sym(xa_obj_lbl_name(nm), sym("data"), xa_obj_lbl_off(data_m, nm), 0, sym("obj")),
+            defs
+        )
+    else:
+        raise RuntimeError(("xa-obj: relocation against undefined block label " + str(nm)))
+
+# Rename numeric block-label targets of text relocations to `.Lxa_blk_<n>`, collecting one local def per label.
+# Returns (renamed-relocs new-defs seen).
+def xa_obj_map_num_trelocs(rels, text_m, data_m, seen, defs, acc):
+    if (rels is None):
+        return [reverse(acc), defs, seen]
+    else:
+        r = head(rels)
+        nm = xa_obj_tr_sname(r)
+        if stringp(nm):
+            return xa_obj_map_num_trelocs(tail(rels), text_m, data_m, seen, defs, cons(r, acc))
+        else:
+            return xa_obj_map_num_trelocs(tail(rels), text_m, data_m, map_put(seen, nm, True), xa_obj_num_lbl_def(nm, text_m, data_m, seen, defs), cons(
+                xa_obj_mk_treloc(xa_obj_tr_off(r), xa_obj_tr_kind(r), xa_obj_tr_skind(r), xa_obj_lbl_name(nm), xa_obj_tr_addend(r), xa_obj_tr_nextoff(r)),
+                acc
+            ))
+
+# Data-relocation twin of xa-obj-map-num-trelocs. Returns (renamed-relocs new-defs seen).
+def xa_obj_map_num_drelocs(rels, text_m, data_m, seen, defs, acc):
+    if (rels is None):
+        return [reverse(acc), defs, seen]
+    else:
+        r = head(rels)
+        nm = xa_obj_dr_sname(r)
+        if stringp(nm):
+            return xa_obj_map_num_drelocs(tail(rels), text_m, data_m, seen, defs, cons(r, acc))
+        else:
+            return xa_obj_map_num_drelocs(tail(rels), text_m, data_m, map_put(seen, nm, True), xa_obj_num_lbl_def(nm, text_m, data_m, seen, defs), cons(
+                xa_obj_mk_dreloc(xa_obj_dr_off(r), xa_obj_dr_skind(r), xa_obj_lbl_name(nm), xa_obj_dr_addend(r)),
+                acc
+            ))
+
 # Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator.
 def xa_obj_elf_push_u16(v, acc):
     return cons(((v >> 8) & 255), cons((v & 255), acc))
 
 # Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
 def xa_obj_elf_push_u32(v, acc):
-    a0 = cons((v & 255), acc)
-    a1 = cons(((v >> 8) & 255), a0)
-    a2 = cons(((v >> 16) & 255), a1)
-    return cons(((v >> 24) & 255), a2)
+    __th_1 = acc
+    __th_2 = cons((v & 255), __th_1)
+    __th_3 = cons(((v >> 8) & 255), __th_2)
+    __th_4 = cons(((v >> 16) & 255), __th_3)
+    return cons(((v >> 24) & 255), __th_4)
 
 # Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
 def xa_obj_elf_push_u64(v, acc):
@@ -468,31 +533,30 @@ def xa_obj_elf_emit_x64_treloc(r, text_sz, local_m, ext_idx_m, acc):
     delta = (al_wrap((nextoff - off)) if (nextoff > off) else 4)
     if ((off < 0) or ((off + 4) > text_sz)):
         raise RuntimeError(("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " + str(off)))
-    else:
-        if (al_eq(kind, sym("x64-plt32")) or al_equal(kind, "x64-plt32")):
-            if (al_eq(skind, sym("ext")) or al_equal(skind, "ext")):
-                sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m)
-                ra = al_wrap((addend - delta))
-                xa_obj_elf_chk_pic_addend(ra, sname)
-                return xa_obj_elf_push_rela(off, sidx, 4, ra, acc)
-            else:
-                lr = xa_obj_elf_resolve_local(skind, sname, local_m)
-                ra = al_wrap(((tail(lr) + addend) - delta))
-                xa_obj_elf_chk_pic_addend(ra, sname)
-                return xa_obj_elf_push_rela(off, head(lr), 4, ra, acc)
-        elif (al_eq(kind, sym("x64-pc32")) or al_equal(kind, "x64-pc32")):
-            if (al_eq(skind, sym("ext")) or al_equal(skind, "ext")):
-                sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m)
-                ra = al_wrap((addend - delta))
-                xa_obj_elf_chk_pic_addend(ra, sname)
-                return xa_obj_elf_push_rela(off, sidx, 2, ra, acc)
-            else:
-                lr = xa_obj_elf_resolve_local(skind, sname, local_m)
-                ra = al_wrap(((tail(lr) + addend) - delta))
-                xa_obj_elf_chk_pic_addend(ra, sname)
-                return xa_obj_elf_push_rela(off, head(lr), 2, ra, acc)
+    elif (al_eq(kind, sym("x64-plt32")) or al_equal(kind, "x64-plt32")):
+        if (al_eq(skind, sym("ext")) or al_equal(skind, "ext")):
+            sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m)
+            ra = al_wrap((addend - delta))
+            xa_obj_elf_chk_pic_addend(ra, sname)
+            return xa_obj_elf_push_rela(off, sidx, 4, ra, acc)
         else:
-            raise RuntimeError(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + str(kind)))
+            lr = xa_obj_elf_resolve_local(skind, sname, local_m)
+            ra = al_wrap(((tail(lr) + addend) - delta))
+            xa_obj_elf_chk_pic_addend(ra, sname)
+            return xa_obj_elf_push_rela(off, head(lr), 4, ra, acc)
+    elif (al_eq(kind, sym("x64-pc32")) or al_equal(kind, "x64-pc32")):
+        if (al_eq(skind, sym("ext")) or al_equal(skind, "ext")):
+            sidx = xa_obj_elf_resolve_ext(sname, ext_idx_m)
+            ra = al_wrap((addend - delta))
+            xa_obj_elf_chk_pic_addend(ra, sname)
+            return xa_obj_elf_push_rela(off, sidx, 2, ra, acc)
+        else:
+            lr = xa_obj_elf_resolve_local(skind, sname, local_m)
+            ra = al_wrap(((tail(lr) + addend) - delta))
+            xa_obj_elf_chk_pic_addend(ra, sname)
+            return xa_obj_elf_push_rela(off, head(lr), 2, ra, acc)
+    else:
+        raise RuntimeError(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + str(kind)))
 
 # Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
 def xa_obj_elf_emit_a64_treloc(r, text_sz, local_m, ext_idx_m, acc):

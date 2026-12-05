@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 831 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 832 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31037,6 +31037,9 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   const lDnOk = (".Ltramp_dnok_" + cSym);
   const lPrEr = (".Ltramp_prer_" + cSym);
   const lDnEr = (".Ltramp_dner_" + cSym);
+  const lCbZero = (".Ltramp_cbz_" + cSym);
+  const lCbChk = (".Ltramp_cbc_" + cSym);
+  const lCbPush = (".Ltramp_cbp_" + cSym);
   const a0 = [
     [9n, "rt_lib_enter"],
     [96n, 4n, 104n, 7n],
@@ -31090,16 +31093,42 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   const a3 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, a2);
   const a4 = (() => {
     const __th_1 = a3;
-    const __th_2 = cons([150n, 208n, 0n], __th_1);
-    const __th_3 = cons([150n, 63392n, 0n], __th_2);
-    const __th_4 = cons([150n, 320n, 3n], __th_3);
-    const __th_5 = cons([150n, 200n, 0n], __th_4);
-    const __th_6 = cons([150n, 224n, 0n], __th_5);
-    const __th_7 = cons([150n, 70048n, 0n], __th_6);
-    const __th_8 = cons([71n, 344n, 5n], __th_7);
-    const __th_9 = cons([71n, 352n, 4n], __th_8);
-    const __th_10 = cons([15n, 11n, lCatch], __th_9);
-    return cons([71n, 360n, 11n], __th_10);
+    const __th_2 = cons([150n, 63392n, 0n], __th_1);
+    const __th_3 = cons([150n, 320n, 3n], __th_2);
+    const __th_4 = cons([150n, 200n, 0n], __th_3);
+    const __th_5 = cons([150n, 224n, 0n], __th_4);
+    const __th_6 = cons([150n, 70048n, 0n], __th_5);
+    const __th_7 = cons([71n, 344n, 5n], __th_6);
+    const __th_8 = cons([71n, 352n, 4n], __th_7);
+    const __th_9 = cons([15n, 11n, lCatch], __th_8);
+    const __th_10 = cons([71n, 360n, 11n], __th_9);
+    const __th_11 = cons([70n, 1n, 208n], __th_10);
+    const __th_12 = cons([10n, 1n, 0n], __th_11);
+    const __th_13 = cons([5n, "e", lCbZero], __th_12);
+    const __th_14 = cons([14n, 2n, 1n, 32n], __th_13);
+    const __th_15 = cons([70n, 0n, 0n], __th_14);
+    const __th_16 = cons([11n, 0n, 63392n], __th_15);
+    const __th_17 = cons([22n, 2n, 0n], __th_16);
+    const __th_18 = cons([5n, "ne", lCbChk], __th_17);
+    const __th_19 = cons([70n, 2n, 0n], __th_18);
+    const __th_20 = cons([11n, 2n, 66624n], __th_19);
+    const __th_21 = cons([7n, lCbPush], __th_20);
+    const __th_22 = cons([0n, lCbChk], __th_21);
+    const __th_23 = cons([70n, 0n, 0n], __th_22);
+    const __th_24 = cons([11n, 0n, 69632n], __th_23);
+    const __th_25 = cons([22n, 2n, 0n], __th_24);
+    const __th_26 = cons([5n, "ae", "rt_err_catch_depth"], __th_25);
+    const __th_27 = cons([7n, lCbPush], __th_26);
+    const __th_28 = cons([0n, lCbZero], __th_27);
+    const __th_29 = cons([70n, 2n, 0n], __th_28);
+    const __th_30 = cons([11n, 2n, 8704n], __th_29);
+    const __th_31 = cons([0n, lCbPush], __th_30);
+    const __th_32 = cons([3n, 2n, 0n, 1n], __th_31);
+    const __th_33 = cons([3n, 2n, 8n, 5n], __th_32);
+    const __th_34 = cons([3n, 2n, 16n, 4n], __th_33);
+    const __th_35 = cons([15n, 0n, "rt_bad_ret"], __th_34);
+    const __th_36 = cons([3n, 2n, 24n, 0n], __th_35);
+    return cons([71n, 208n, 2n], __th_36);
   })();
   const a5 = xaBeX64TrampMarshalArgs(params, 0n, 0n, 0n, outerOff, a4);
   const a6 = xaBeX64TrampLoadAlienArgs(0n, nparams, a5);
@@ -31243,7 +31272,7 @@ function xaBeX64EmitLibLifecycleWrappers(libPfx) {
     [21n],
     [0n, ".Lrt_lib_enter_prctl"],
     [4n, 0n, 158n],
-    [4n, 7n, 4099n],
+    [4n, 7n, 4100n],
     [1n, 6n, 4n],
     [11n, 6n, 8n],
     [53n],
@@ -31280,7 +31309,7 @@ function xaBeX64EmitLibLifecycleWrappers(libPfx) {
     [7n, ".Lrt_init_gs_done"],
     [0n, ".Lrt_init_gs_prctl"],
     [4n, 0n, 158n],
-    [4n, 7n, 4099n],
+    [4n, 7n, 4100n],
     [1n, 6n, 4n],
     [53n],
     [4n, 0n, 158n],
@@ -31288,6 +31317,8 @@ function xaBeX64EmitLibLifecycleWrappers(libPfx) {
     [2n, 6n, 4n, 8n],
     [53n],
     [0n, ".Lrt_init_gs_done"],
+    [2n, 2n, 4n, 0n],
+    [71n, 70032n, 2n],
     [70n, 12n, 70016n],
     [70n, 13n, 70024n],
     [4n, 3n, 7n],
@@ -31348,6 +31379,82 @@ function xaBeX64EmitLibLifecycleWrappers(libPfx) {
   ];
 }
 
+/**
+ * Emit the C-ABI `rt_thr_pthread_start(desc)` start routine that Linux --lib/.o runtime threads (pool workers,
+ * actors, node readers) enter from pthread_create. desc is the {entry, arg, tc, host_gs} block rt_pal_spawn_thread
+ * wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
+ * host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
+ * restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
+ * scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
+ * through glibc (TLS destructors, stack accounting) and stays joinable.
+ */
+function xaBeX64EmitPthreadStartTramp() {
+  return [
+    [0n, "rt_thr_pthread_start"],
+    [18n, 3n],
+    [18n, 5n],
+    [18n, 12n],
+    [18n, 13n],
+    [18n, 14n],
+    [18n, 15n],
+    [12n, 4n, 24n],
+    [3n, 4n, 8n, 7n],
+    [2n, 3n, 7n, 16n],
+    [3n, 3n, 0n, 3n],
+    [2n, 0n, 7n, 24n],
+    [3n, 3n, 70032n, 0n],
+    [16n, 11n, "rt_has_fsgsbase"],
+    [10n, 11n, 0n],
+    [5n, "e", ".Lrt_thr_start_prctl"],
+    [178n, 3n],
+    [7n, ".Lrt_thr_start_gs"],
+    [0n, ".Lrt_thr_start_prctl"],
+    [4n, 0n, 158n],
+    [4n, 7n, 4097n],
+    [1n, 6n, 3n],
+    [53n],
+    [0n, ".Lrt_thr_start_gs"],
+    [70n, 12n, 16n],
+    [70n, 13n, 24n],
+    [70n, 0n, 504n],
+    [10n, 0n, 0n],
+    [5n, "ne", ".Lrt_thr_start_slok"],
+    [1n, 0n, 4n],
+    [12n, 0n, 262144n],
+    [71n, 504n, 0n],
+    [0n, ".Lrt_thr_start_slok"],
+    [2n, 10n, 4n, 8n],
+    [2n, 0n, 10n, 0n],
+    [2n, 7n, 10n, 8n],
+    [4n, 5n, 0n],
+    [4n, 3n, 7n],
+    [4n, 14n, 7n],
+    [4n, 15n, 7n],
+    [59n, 0n],
+    [70n, 3n, 0n],
+    [2n, 6n, 3n, 70032n],
+    [16n, 11n, "rt_has_fsgsbase"],
+    [10n, 11n, 0n],
+    [5n, "e", ".Lrt_thr_end_prctl"],
+    [178n, 6n],
+    [7n, ".Lrt_thr_end_gs"],
+    [0n, ".Lrt_thr_end_prctl"],
+    [4n, 0n, 158n],
+    [4n, 7n, 4097n],
+    [53n],
+    [0n, ".Lrt_thr_end_gs"],
+    [11n, 4n, 24n],
+    [19n, 15n],
+    [19n, 14n],
+    [19n, 13n],
+    [19n, 12n],
+    [19n, 5n],
+    [19n, 3n],
+    [163n, 0n, 0n],
+    [21n]
+  ];
+}
+
 /** Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables. */
 function xaBeX64EmitX64CMain(entryFnLbl) {
   const a0 = [
@@ -31377,7 +31484,7 @@ function xaBeX64EmitX64CMain(entryFnLbl) {
     [7n, ".Lx64_cmain_gs_ok"],
     [0n, ".Lx64_cmain_prctl"],
     [4n, 0n, 158n],
-    [4n, 7n, 4099n],
+    [4n, 7n, 4100n],
     [1n, 6n, 4n],
     [11n, 6n, 16n],
     [53n],
