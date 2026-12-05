@@ -1626,7 +1626,7 @@ def xa_acr_rt_core_routines():
                                     8,
                                     [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8], 1]
                                 ],
-                                [sym("call"), "rt_acr_madvise", sym("s0"), sym("slot_sz"), 4],
+                                [sym("call-void"), "rt_acr_madvise_inward", sym("s0"), [sym("+"), sym("s0"), sym("slot_sz")]],
                                 [sym("call-void"), "rt_spin_lock", sym("lk")],
                                 [sym("call-void"), "rt_acr_slab_cold_push_locked", sym("s0")],
                                 [sym("call-void"), "rt_spin_unlock", sym("lk")]
@@ -1676,7 +1676,7 @@ def xa_acr_rt_core_routines():
                                         [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112]],
                                         [sym("s0"), sym("i64"), [sym("-"), [sym("-"), sym("cur"), sym("ssz")], 2560]]
                                     ],
-                                    [sym("call"), "rt_acr_madvise", sym("s0"), sym("slot_sz"), 4],
+                                    [sym("call-void"), "rt_acr_madvise_inward", sym("s0"), [sym("+"), sym("s0"), sym("slot_sz")]],
                                     [
                                         sym("if"),
                                         [sym("<"), sym("cnt"), 32],
@@ -2005,6 +2005,48 @@ def xa_acr_rt_core_routines():
                     [sym("u<"), sym("a"), sym("b")],
                     [sym("call"), "rt_acr_madvise", sym("a"), [sym("-"), sym("b"), sym("a")], 4]
                 ],
+                [sym("ret")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_madvise_inward",
+            [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("pg"), sym("i64"), 0]],
+                [
+                    sym("impl"),
+                    [sym("apple"), [sym("set!"), sym("pg"), 16384]],
+                    [
+                        sym("portable"),
+                        [
+                            sym("progn"),
+                            [
+                                sym("set!"),
+                                sym("pg"),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("pg"), 0],
+                                [
+                                    sym("progn"),
+                                    [sym("set!"), sym("pg"), [sym("call"), "rt_acr_probe_pagesz"]],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("pg"), 0],
+                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0, sym("pg")]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("call-void"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")],
                 [sym("ret")]
             ]
         ],
@@ -13057,7 +13099,7 @@ def xa_acr_rt_abi_routines():
                                         [sym("progn"), [sym("call-void"), "rt_w2p_msg_free", sym("tok")], [sym("ret"), 0]]
                                     ],
                                     [sym("memcpy"), [sym("i64->ptr"), sym("pg")], [sym("i64->ptr"), sym("a")], sym("len")],
-                                    [sym("call"), "rt_acr_madvise", sym("a"), sym("len"), 4]
+                                    [sym("call-void"), "rt_acr_madvise_inward", sym("a"), sym("b")]
                                 ]
                             ],
                             [
@@ -14611,6 +14653,7 @@ def xa_acr_rt_expected_sigs():
             ["rt_acr_tc_get", None, ["i64"]],
             ["rt_acr_tc_alloc", None, ["i64"]],
             ["rt_acr_madvise_pages", ["i64", "i64", "i64"], None],
+            ["rt_acr_madvise_inward", ["i64", "i64"], None],
             ["rt_acr_tc_drop_cold_pages", ["i64"], None],
             ["rt_acr_tc_put", ["i64"], None],
             ["rt_acr_tc_fresh", None, ["i64"]],
