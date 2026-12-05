@@ -380,6 +380,12 @@
                            "ERR_IO")
       (assert-err-contains "mmap-bad-dtype" (rt/rt-tbe-mmap-open sess p-f32 "i64" 16 nil)
                            "ERR_INVALID_ARG")
+      (assert-err-contains "mmap-dtype-wire-inj"
+                           (rt/rt-tbe-mmap-open sess p-f32 "f32 16\nV1 999 PING" 16 nil)
+                           "dtype must be a non-empty token")
+      (assert-err-contains "mmap-dtype-space"
+                           (rt/rt-tbe-mmap-open sess p-f32 "f32 extra" 16 nil)
+                           "dtype must be a non-empty token")
       (assert-err-contains "mmap-zero-numel" (rt/rt-tbe-mmap-open sess p-f32 "f32" 0 nil)
                            "ERR_INVALID_ARG")
       (assert-err-contains "mmap-overflow" (rt/rt-tbe-mmap-open sess p-f32 "f32" 100000000000000000 nil)
@@ -411,6 +417,17 @@
                            (rt/rt-tbe-bwd-adagrad sess hm-tr h-tacc h-tdout h-ro h-idx h-bo nil
                                                   batch num-t dim 0.05 1.0e-5 0.0 0 nil)
                            "ERR_IO")
+      ;; Download paths (SHM binary download + text DOWNLOAD_INLINE) must also recover SIGBUS cleanly.
+      (assert-err-contains "trunc-mmap-shm-dl-sigbus" (rt/rt-download-bytes sess hm-tr) "ERR_IO")
+      (let* ((p-sm (sh/path-join tmpdir "tbe_trunc_small.bin"))
+             (_ws (write-file p-sm (sub b-f32 0 64)))
+             (hm-sm (assert-ok "mmap-trunc-sm" (rt/rt-tbe-mmap-open sess p-sm "f32" 16 nil))))
+        (write-file p-sm "")
+        (let ((dl-resp (assert-ok "trunc-mmap-dl-inline-raw"
+                                  (rt/rt-raw-rpc sess (cat "V1 778 DOWNLOAD_INLINE " (str hm-sm))))))
+          (assert-true "trunc-mmap-dl-inline-sigbus"
+                       (and (s/starts-with dl-resp "ERR 778 ") (s/contains dl-resp "ERR_IO"))))
+        (rt/rt-free sess hm-sm))
       (assert-ok "ping-after-sigbus" (rt/rt-ping sess))
       (rt/rt-free sess h-tdout)
       (rt/rt-free sess h-tacc)
@@ -649,6 +666,11 @@
     (rt/rt-free sess h-po)
     (rt/rt-free sess h-pi)
     (rt/rt-free sess h))
+
+  ;; Pure config validation must reject init-scale > FLT_MAX matching C rt_op_dyn_emb_create.
+  (assert-err-contains "dyn-emb-scale-gt-fltmax"
+                       (de/dyn-emb-config-validate (de/dyn-emb-config 8 8 'f32 'lru 1.0e300 7))
+                       "FLT_MAX")
 
   ;; LOW-4 regression: INFO accounts active_dyn_tables, active_handles, and dyn_emb_bytes,
   ;; and excessive metadata bytes (max_rows=2^29) are rejected with ERR_RANGE before allocation.
@@ -1145,6 +1167,14 @@
       (assert-err-contains "qcomms-tiny-rowdim-rt"
                            (rt/rt-dist-all-to-all-v-quant sess 1 1 ht1 "int8" 2 '(10) '(10))
                            "ERR_INVALID_ARG")
+      ;; Wire-injection guard: reject embedded LF/whitespace in quant-dtype before sending.
+      (assert-err-contains "qcomms-wire-inj"
+                           (rt/rt-dist-all-to-all-v-quant sess 1 1 ht1
+                                                          (cat "bf16 1 1 0 0\nV1 99999 FREE " (str ht1))
+                                                          5 '(10) '(10))
+                           "quant-dtype must be a non-empty token")
+      (assert-ok "qcomms-ping-after-wire-inj" (rt/rt-ping sess))
+      (assert-ok "qcomms-handle-intact-after-wire-inj" (rt/rt-download-f32 sess ht1))
       (rt/rt-free sess ht1))
     (dist/dist-destroy! pg1))
 

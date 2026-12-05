@@ -747,38 +747,40 @@
 
   ;; Dispatches a setp.<cmp>.<ty> instruction.
   (def- eval-setp ((op str) (ctx any) (tid i64) (regs any) (a-op any) (b-op any)) -> (pair sym any)
-    (let* ((dot2 (str-last-dot op (fx- (len op) 1)))
-           (ty-str (sub op (fx+ dot2 1) (len op)))
-           (cmp (sub op 5 dot2)))
-      (cond
-        ((or (equal ty-str "f32") (equal ty-str "f64"))
-         (eval-setp-float cmp
-                          (eval-op ctx tid regs a-op (if (equal ty-str "f32") 'f32 'f64))
-                          (eval-op ctx tid regs b-op (if (equal ty-str "f32") 'f32 'f64))))
-        ((and (or (equal ty-str "b16") (equal ty-str "b32") (equal ty-str "b64"))
-              (not (or (equal cmp "eq") (equal cmp "ne"))))
-         (cons 'err (cat "PTX setp on bit type supports only eq/ne: " op)))
-        ((or (equal ty-str "u16") (equal ty-str "b16") (equal ty-str "s16"))
-         (let* ((a (fxand (op-to-b32 ctx tid regs a-op) 65535))
-                (b (fxand (op-to-b32 ctx tid regs b-op) 65535)))
-           (if (equal ty-str "s16")
-             (eval-setp-int cmp "s32" (sext16 a) (sext16 b))
-             (eval-setp-int cmp "u32" a b))))
-        ((equal ty-str "b32")
-         (eval-setp-int cmp "u32" (op-to-b32 ctx tid regs a-op) (op-to-b32 ctx tid regs b-op)))
-        ((equal ty-str "b64")
-         (eval-setp-int cmp "u64" (op-to-b64 ctx tid regs a-op) (op-to-b64 ctx tid regs b-op)))
-        ((or (equal ty-str "s32") (equal ty-str "u32"))
-         (let ((ty-sym (if (equal ty-str "s32") 's32 'u32)))
-           (eval-setp-int cmp ty-str
-                          (eval-op ctx tid regs a-op ty-sym)
-                          (eval-op ctx tid regs b-op ty-sym))))
-        ((or (equal ty-str "s64") (equal ty-str "u64"))
-         (let ((ty-sym (if (equal ty-str "s64") 's64 'u64)))
-           (eval-setp-int cmp ty-str
-                          (eval-op ctx tid regs a-op ty-sym)
-                          (eval-op ctx tid regs b-op ty-sym))))
-        (t (cons 'err (cat "PTX unsupported setp type: " op))))))
+    (let ((dot2 (str-last-dot op (fx- (len op) 1))))
+      (if (fx<= dot2 5)
+        (cons 'err (cat "PTX unsupported setp op: " op))
+        (let ((ty-str (sub op (fx+ dot2 1) (len op)))
+              (cmp (sub op 5 dot2)))
+          (cond
+            ((or (equal ty-str "f32") (equal ty-str "f64"))
+             (eval-setp-float cmp
+                              (eval-op ctx tid regs a-op (if (equal ty-str "f32") 'f32 'f64))
+                              (eval-op ctx tid regs b-op (if (equal ty-str "f32") 'f32 'f64))))
+            ((and (or (equal ty-str "b16") (equal ty-str "b32") (equal ty-str "b64"))
+                  (not (or (equal cmp "eq") (equal cmp "ne"))))
+             (cons 'err (cat "PTX setp on bit type supports only eq/ne: " op)))
+            ((or (equal ty-str "u16") (equal ty-str "b16") (equal ty-str "s16"))
+             (let* ((a (fxand (op-to-b32 ctx tid regs a-op) 65535))
+                    (b (fxand (op-to-b32 ctx tid regs b-op) 65535)))
+               (if (equal ty-str "s16")
+                 (eval-setp-int cmp "s32" (sext16 a) (sext16 b))
+                 (eval-setp-int cmp "u32" a b))))
+            ((equal ty-str "b32")
+             (eval-setp-int cmp "u32" (op-to-b32 ctx tid regs a-op) (op-to-b32 ctx tid regs b-op)))
+            ((equal ty-str "b64")
+             (eval-setp-int cmp "u64" (op-to-b64 ctx tid regs a-op) (op-to-b64 ctx tid regs b-op)))
+            ((or (equal ty-str "s32") (equal ty-str "u32"))
+             (let ((ty-sym (if (equal ty-str "s32") 's32 'u32)))
+               (eval-setp-int cmp ty-str
+                              (eval-op ctx tid regs a-op ty-sym)
+                              (eval-op ctx tid regs b-op ty-sym))))
+            ((or (equal ty-str "s64") (equal ty-str "u64"))
+             (let ((ty-sym (if (equal ty-str "s64") 's64 'u64)))
+               (eval-setp-int cmp ty-str
+                              (eval-op ctx tid regs a-op ty-sym)
+                              (eval-op ctx tid regs b-op ty-sym))))
+            (t (cons 'err (cat "PTX unsupported setp type: " op))))))))
 
   ;; Sign-extends a 16-bit pattern to a signed fixnum.
   (def- sext16 ((v i64)) -> i64

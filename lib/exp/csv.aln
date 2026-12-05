@@ -320,21 +320,25 @@
   (def- write-cell ((s str) (o CsvOpts) (sep i64) (q i64) (out !strbuf)) -> !strbuf
     (bind (_width quoted prefix) (cell-layout s o sep q)
       (if quoted
-        (write-quoted s 0 (len s) q (write-prefix prefix q (strbuf-push-byte! out q)))
-        (strbuf-push-str! (write-prefix prefix q out) s))))
+        (let (((o1 !strbuf) (write-prefix prefix q (strbuf-push-byte! out q))))
+          (write-quoted s 0 (len s) q o1))
+        (let (((o1 !strbuf) (write-prefix prefix q out)))
+          (strbuf-push-str! o1 s)))))
 
   ;; Place delimiters only between fields and append exactly one record break.
   (def- write-row ((row Row) (i i64) (n i64) (o CsvOpts) (sep i64) (q i64) (eol str) (out !strbuf)) -> !strbuf
     (if (fx= i n) (strbuf-push-str! out eol)
-      (write-row row (fx+ i 1) n o sep q eol
-        (write-cell (at row i) o sep q (if (fx= i 0) out (strbuf-push-byte! out sep))))))
+      (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out sep)))
+             ((o2 !strbuf) (write-cell (at row i) o sep q o1)))
+        (write-row row (fx+ i 1) n o sep q eol o2))))
 
   ;; Append output in source order into the single buffer whose capacity was preflighted.
   (def- write-rows ((rows Rows) (hdr (? Row)) (i i64) (n i64) (o CsvOpts) (sep i64) (q i64)
                     (eol str) (out !strbuf)) -> str
     (if (fx= i n) (strbuf-to-str out)
-      (let ((row (row-at rows hdr i)))
-        (write-rows rows hdr (fx+ i 1) n o sep q eol (write-row row 0 (len row) o sep q eol out)))))
+      (let* ((row (row-at rows hdr i))
+             ((o1 !strbuf) (write-row row 0 (len row) o sep q eol out)))
+        (write-rows rows hdr (fx+ i 1) n o sep q eol o1))))
 
   ;; Validate shape, dialect and total encoded size before assembling any output strings.
   (def- format-doc ((rows Rows) (hdr (? Row)) (opts CsvOpts)) -> (res/Result str str)
