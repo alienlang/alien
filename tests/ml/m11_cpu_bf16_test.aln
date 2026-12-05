@@ -5,9 +5,11 @@
 ;;; Optional env vars:
 ;;;   ALIEN_ML_RT_BIN : override alien_ml_rt binary (e.g. ASan+UBSan or portable build)
 ;;;   ALIEN_M11_EXPECT_NATIVE : 1 requires native BF16, 0 requires the portable GEMM path
+;;;   ALIEN_M11_DLRM_REF_PY : optional absolute Python with PyTorch (set ALIEN_ML_THREADS too)
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
+(import exp.sjson :as json)
 (import exp.ml.num :as num)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.philox :as ph)
@@ -706,18 +708,43 @@
 ;; Extracts a scalar loss value from a runtime tensor.
 (def scalar-loss! ((sess rt/RtSession) (t-val ten/Tensor)) -> f64 (!io !fs-ro !net !try)
   (let ((xs (assert-ok "dl loss" (ex/ml-to-host-list! sess t-val))))
+    (assert-ok "free realized loss" (rt/rt-free sess (ten/tensor-rt-handle t-val)))
     (num-to-f64 (car xs))))
 
-;; Trains DLRM for steps iterations in either FP32 or BF16 AMP mode, returning list of losses.
+;; Collects realized state for transactional donation after the training step.
+(def- dlrm-state-leaves ((params (map str (map str ten/Tensor))) (opt-st opt/AdamState)
+                         (sparse-ks (list str)) (dense-ks (list str))) -> (list ten/Tensor)
+  (append (flatten-dlrm-params params sparse-ks dense-ks)
+          (append (flatten-dlrm-params (opt/adamstate-m opt-st) sparse-ks dense-ks)
+                  (flatten-dlrm-params (opt/adamstate-v opt-st) sparse-ks dense-ks))))
+
+;; Polls live allocations to catch undisposed optimizer or graph state between steps.
+(def- dlrm-live-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (int (get (assert-ok "DLRM INFO" (rt/rt-info sess)) "active_handles")))
+
+;; Downloads final parameters and optimizer moments in fixture order before checking and freeing them.
+(def- snapshot-final-state! ((sess rt/RtSession) (ts (list ten/Tensor))
+                            (acc (list any))) -> (vec any) (!io !fs-ro !net !try)
+  (if (null ts)
+    (apply vec (reverse acc))
+    (let* ((x (car ts))
+           (values (assert-ok "download final DLRM state" (ex/ml-to-host-list! sess x))))
+      (assert-ok "free final DLRM tensor" (rt/rt-free sess (ten/tensor-rt-handle x)))
+      (snapshot-final-state! sess (cdr ts) (cons (apply vec values) acc)))))
+
+;; Trains DLRM in f32 or AMP and returns the loss curve and complete post-update AdamW state.
 (def train-dlrm-loop! ((sess rt/RtSession) (cfg rec/DlrmCfg) (bf16-p bool)
                        (policy mp/AutocastPolicy) (sparse-ks (list str)) (dense-ks (list str))
                        (params (map str (map str ten/Tensor))) (opt-st opt/AdamState)
                        (dense-x ten/Tensor) (bags (map str rec/JaggedBag))
                        (labels ten/Tensor) (triu ten/Tensor)
-                       (step i64) (total-steps i64) (losses (list f64))) -> (list f64) (!io !fs !fs-ro !net !try)
-  (if (fx>= step total-steps)
-    (reverse losses)
-    (let* ((vg (ag/value-and-grad
+                       (baseline i64) (step i64) (total-steps i64) (losses (list f64))) -> (pair (list f64) (vec any)) (!io !fs !fs-ro !net !try)
+  (let ((old-ts (if (fx> step 0) (dlrm-state-leaves params opt-st sparse-ks dense-ks) nil)))
+    (if (fx>= step total-steps)
+      (let ((final (snapshot-final-state! sess old-ts nil)))
+        (assert-eq "DLRM restores the original active handle count" baseline (dlrm-live-handles! sess))
+        (cons (reverse losses) final))
+      (let* ((vg (ag/value-and-grad
                  (lambda ((p any)) -> ten/Tensor
                    (if bf16-p
                      (autocast-dlrm-loss policy cfg p dense-x bags labels triu)
@@ -730,13 +757,10 @@
                       (opt/adamw-step params grads opt-st 2.0e-2 0.9 0.999 1.0e-8 0.0)))
            (next-p (car stepped))
            (next-opt (cdr stepped))
-           (p-leaves (flatten-dlrm-params next-p sparse-ks dense-ks))
-           (m-leaves (flatten-dlrm-params (opt/adamstate-m next-opt) sparse-ks dense-ks))
-           (v-leaves (flatten-dlrm-params (opt/adamstate-v next-opt) sparse-ks dense-ks))
-           (all-ts (cons loss-t (append p-leaves (append m-leaves v-leaves))))
-           (outs (assert-ok (cat "dlrm step " (str step)) (ex/ml-run! sess all-ts nil)))
+           (all-ts (cons loss-t (dlrm-state-leaves next-p next-opt sparse-ks dense-ks)))
+           (outs (assert-ok (cat "dlrm step " (str step)) (ex/ml-run! sess all-ts old-ts)))
            (lval (scalar-loss! sess (car outs)))
-           (n-p (len p-leaves))
+           (n-p (fx+ (len sparse-ks) (len dense-ks)))
            (rest1 (cdr outs))
            (real-p (take rest1 n-p))
            (rest2 (drop rest1 n-p))
@@ -746,8 +770,10 @@
            (next-opt-tree (opt/make-adamstate (opt/adamstate-step next-opt)
                                               (rebuild-dlrm-params sparse-ks dense-ks real-m)
                                               (rebuild-dlrm-params sparse-ks dense-ks real-v))))
-      (train-dlrm-loop! sess cfg bf16-p policy sparse-ks dense-ks next-p-tree next-opt-tree
-                        dense-x bags labels triu (fx+ step 1) total-steps (cons lval losses)))))
+        (assert-eq "DLRM step leaves only the current parameter and moment handles"
+                   (fx+ baseline (fx* 3 n-p)) (dlrm-live-handles! sess))
+        (train-dlrm-loop! sess cfg bf16-p policy sparse-ks dense-ks next-p-tree next-opt-tree
+                          dense-x bags labels triu baseline (fx+ step 1) total-steps (cons lval losses))))))
 
 ;; Takes the first n elements of xs.
 (def- take ((xs (list any)) (n i64)) -> (list any)
@@ -764,6 +790,45 @@
   (if (or (fx<= n 0) (null xs))
     xs
     (drop (cdr xs) (fx- n 1))))
+
+;; Serializes pure tensor fixtures without losing shape or row-major ordering.
+(def- fixture-tensor ((x ten/Tensor)) -> (map str any)
+  (put (put (map) "shape" (apply vec (ten/tensor-shape x)))
+       "values" (apply vec (ten/tensor-to-list x))))
+
+;; Pairs each initial parameter with its name so the reference starts at the same weights.
+(def- fixture-params ((keys (list str)) (values (list ten/Tensor))
+                       (acc (map str any))) -> (map str any)
+  (if (null keys)
+    acc
+    (fixture-params (cdr keys) (cdr values) (put acc (car keys) (fixture-tensor (car values))))))
+
+;; Checks PyTorch CPU autocast loss curves when a reference executable is provided.
+(def- check-torch-dlrm! ((p (map str any)) (keys (list str)) (x ten/Tensor) (labels ten/Tensor) (triu ten/Tensor)
+                        (lens (list i64)) (uids (list i64)) (iids (list i64))
+                        (f32-run (pair (list f64) (vec any))) (bf16-run (pair (list f64) (vec any)))) -> bool (!io !fs-ro !exec)
+  (let ((py (sh/getenv "ALIEN_M11_DLRM_REF_PY")))
+    (if (or (null py) (equal py ""))
+      (progn (print "  [SKIP] PyTorch DLRM curves: ALIEN_M11_DLRM_REF_PY not set") t)
+      (let* ((thread-env (sh/getenv "ALIEN_ML_THREADS"))
+             (nt (if (stringp thread-env) (int thread-env) 0))
+             (_ (assert-true "PyTorch DLRM requires ALIEN_ML_THREADS in 1..16" (and (fx> nt 0) (fx<= nt 16))))
+             (_py (assert-true "PyTorch DLRM executable is missing" (sh/exec-p py)))
+             (req (map "params" p "dense_x" (fixture-tensor x) "labels" (fixture-tensor labels)
+                       "triu" (apply vec (ten/tensor-to-list triu)) "lengths" (apply vec lens)
+                       "u_ids" (apply vec uids) "i_ids" (apply vec iids)
+                       "f32_losses" (apply vec (car f32-run)) "bf16_losses" (apply vec (car bf16-run))
+                       "f32_state" (cdr f32-run) "bf16_state" (cdr bf16-run)
+                       "param_order" (apply vec keys) "threads" nt))
+             (res (sh/exec-cmd (list py "bench/ml/cpu_recsys/bench_bf16_ref_pt.py" "--dlrm") (json/encode req)))
+             (_ok (assert-eq (cat "PyTorch DLRM: " (at res 2)) 0 (at res 0)))
+             (out (assert-ok "decode PyTorch curves" (json/decode (at res 1)))))
+        (print (cat "  Matched PyTorch DLRM curves: " (json/encode out)))
+        (assert-true "Alien vs PyTorch f32 curves (< 1e-5)" (f64< (get out "alien_pt_f32_diff") 1.0e-5))
+        (assert-true "Alien vs PyTorch bf16 curves (< 1e-2)" (f64< (get out "alien_pt_bf16_diff") 1.0e-2))
+        (assert-true "Alien vs PyTorch f32 final state (< 5e-4)" (f64< (get out "alien_pt_f32_state_diff") 5.0e-4))
+        (assert-true "Alien vs PyTorch bf16 final state (< 5e-4)" (f64< (get out "alien_pt_bf16_state_diff") 5.0e-4))
+        (assert-true "PyTorch bf16 vs f32 curves (< 5e-2)" (f64< (get out "torch_amp_drift") 5.0e-2))))))
 
 ;; Runs Gate 5: 20-step DLRM training FP32 vs CPU BF16 AMP + --caps none purity check.
 (def test-gate-5-dlrm-amp! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -799,10 +864,13 @@
                                              1.0 0.0 1.0 0.0 0.0 1.0 0.0 1.0)))
          (triu (rec/dlrm-triu-indices 2))
          (policy (mp/make-bf16-policy))
-         (f32-losses (train-dlrm-loop! sess cfg nil policy sparse-ks dense-ks
-                                       init-p opt0 dense-x bags labels triu 0 20 nil))
-         (bf16-losses (train-dlrm-loop! sess cfg t policy sparse-ks dense-ks
-                                        init-p opt0 dense-x bags labels triu 0 20 nil))
+         (baseline (dlrm-live-handles! sess))
+         (f32-run (train-dlrm-loop! sess cfg nil policy sparse-ks dense-ks
+                                    init-p opt0 dense-x bags labels triu baseline 0 20 nil))
+         (bf16-run (train-dlrm-loop! sess cfg t policy sparse-ks dense-ks
+                                     init-p opt0 dense-x bags labels triu baseline 0 20 nil))
+         (f32-losses (car f32-run))
+         (bf16-losses (car bf16-run))
          (f32-first (car f32-losses))
          (f32-last (at (f32-vec-from-list f32-losses) 19))
          (bf16-first (car bf16-losses))
@@ -813,7 +881,10 @@
                 " | max_curve_drift=" (str max-curve-drift)))
     (assert-true "DLRM FP32 loss decreased" (f64< f32-last (f64* f32-first 0.5)))
     (assert-true "DLRM BF16 loss decreased" (f64< bf16-last (f64* bf16-first 0.5)))
-    (assert-true "DLRM BF16 vs FP32 curve drift bounded (< 5e-2)" (f64< max-curve-drift 5.0e-2)))
+    (assert-true "DLRM BF16 vs FP32 curve drift bounded (< 5e-2)" (f64< max-curve-drift 5.0e-2))
+    (check-torch-dlrm! (fixture-params (append sparse-ks dense-ks)
+                                        (flatten-dlrm-params init-p sparse-ks dense-ks) (map))
+                       (append sparse-ks dense-ks) dense-x labels triu lens u-ids i-ids f32-run bf16-run))
   (print "  [OK] Gate 5 passed")
   t)
 
