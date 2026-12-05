@@ -1203,6 +1203,16 @@ static void test_pool_and_errors(void) {
         check_arr("gemm K=0 zero fill", c, zref, NULL, 6, 0.0, 0.0);
         expect_status("swiglu n=UINT32_MAX", rt_metal_swiglu_f32(g_ctx, hc, hc, hc, UINT32_MAX),
                       RT_METAL_ERR_OVERFLOW);
+        /* V * D = 2^62 elements: the table byte size (2^64) must report overflow, never wrap to 0. */
+        uint64_t he = gnew(c, sizeof(c)), hid = gnew(NULL, 8u);
+        expect_status("embed V=D=2^31 T=1 byte-size overflow",
+                      rt_metal_embed_f32(g_ctx, he, hid, hc, 1u, 0x80000000u, 0x80000000u, RT_METAL_ID_U32),
+                      RT_METAL_ERR_OVERFLOW);
+        expect_status("embed V=D=2^31 T=1 i64 ids byte-size overflow",
+                      rt_metal_embed_f32(g_ctx, he, hid, hc, 1u, 0x80000000u, 0x80000000u, RT_METAL_ID_I64),
+                      RT_METAL_ERR_OVERFLOW);
+        gfree(he);
+        gfree(hid);
         gfree(hc);
     }
 

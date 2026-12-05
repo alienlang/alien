@@ -17,17 +17,39 @@
     t
     (error (cat "Missing expected marker in " label ": " needle))))
 
+;; Compiles ext/ml/rt_metal_ops.m (ARC, -Werror) into dir and returns the extra Darwin link arguments.
+(def- darwin-metal-link! ((dir str) (cc str) (tag str) (timer str)) -> (list str) (!io !exec)
+  (let ((obj (sh/path-join dir (cat "rt_metal_ops_" tag ".o"))))
+    (checked! timer "120"
+      (list cc "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+        "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj))
+    (list obj "-framework" "Metal" "-framework" "Foundation")))
+
 ;; Compiles and executes the standalone C11 NEON parity, guard-page, and MSL structure driver.
-(def- run-native-driver! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
-  (let ((exe (sh/path-join dir "m13-neon-parity")))
+;; Darwin links the real Metal backend (rt_metal_ops.m), since rt_metal_ops.h has no inline stubs there.
+(def- run-native-driver! ((dir str) (cc str) (timer str) (darwin bool)) -> bool (!io !exec)
+  (let ((exe (sh/path-join dir "m13-neon-parity"))
+        (mtl (if darwin (darwin-metal-link! dir cc "driver" timer) nil)))
     (checked! timer "60"
-      (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-        "-Wall" "-Wextra" "-Werror" "-I."
-        "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe "-lm"))
+      (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                "-Wall" "-Wextra" "-Werror" "-I."
+                "tests/ml/fixtures/m13_neon_parity_driver.c")
+              mtl (list "-o" exe "-lm")))
     (let ((out (checked! timer "60" (list exe))))
       (expect-contains! "native driver output" out "M13_NEON_PARITY_DRIVER_PASSED")
       (print "[PASS] Native C11 NEON parity + guard-page + MSL source structure check")
       t)))
+
+;; Darwin daemon builds: alien_ml_rt.c (-O2, and UBSan traps) linked against rt_metal_ops.m and Metal.
+(def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
+  (let* ((mtl (darwin-metal-link! dir cc "daemon" timer))
+         (tail (append (list "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c") mtl (list "-pthread" "-ldl" "-lm"))))
+    (checked! timer "300" (append (list cc "-std=c11" "-O2") tail (list "-o" (sh/path-join dir "alien_ml_rt_darwin"))))
+    (print "[PASS] Darwin cc -std=c11 -O2 -Werror ext/ml/alien_ml_rt.c + rt_metal_ops.m -framework Metal")
+    (checked! timer "300" (append (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail
+                                  (list "-o" (sh/path-join dir "alien_ml_rt_darwin_ubsan"))))
+    (print "[PASS] Darwin cc -std=c11 -fsanitize=undefined -fsanitize-trap=undefined -Werror ext/ml/alien_ml_rt.c")
+    t))
 
 ;; Compiles ext/ml/alien_ml_rt.c under strict warning flags to verify zero regressions.
 (def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (timer str)) -> bool (!io !exec)
@@ -296,11 +318,14 @@
       (t
        (sh/with-temp-dir "m13-neon-metal"
          (lambda ((dir str))
-           (run-native-driver! dir cc timer)
-           (if (darwin-host? timer)
-             (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
-             (run-metal-full-host! dir cc timer))
-           (verify-daemon-builds! dir gcc clang timer)
+           (let ((darwin (darwin-host? timer)))
+             (run-native-driver! dir cc timer darwin)
+             (if darwin
+               (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
+               (run-metal-full-host! dir cc timer))
+             (if darwin
+               (verify-daemon-builds-darwin! dir cc timer)
+               (verify-daemon-builds! dir gcc clang timer)))
            (verify-metal-live! dir clang timer)
            (verify-aarch64-cross! dir arm-gcc clang qemu timer)))
        (print "M13_AARCH64_NEON_METAL_PASSED")))
