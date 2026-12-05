@@ -36,12 +36,15 @@
 (def exe-path-p (p) !fs-ro
   (and (stringp p) (fx> (len p) 0) (sh/file-p p)))
 
-;; Parses a CLI flag value (--flag val) from args, returning default-val if absent.
-(def cli-get (args flag default-val)
+;; Launch arguments default only when the option is absent, not when its value is missing.
+(def- cli-get ((args (list str)) (flag str)) -> (? str)
   (cond
-    ((or (null args) (null (cdr args))) default-val)
-    ((equal (car args) flag) (car (cdr args)))
-    (t (cli-get (cdr args) flag default-val))))
+    ((null args) nil)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "Missing value for " flag))
+       (car (cdr args))))
+    (t (cli-get (cdr args) flag))))
 
 ;; Returns t if flag is present anywhere in args.
 (def cli-has-p (args flag)
@@ -357,22 +360,22 @@
 ;; Entry point supporting coordinator mode (default) and --worker rank mode.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (backend (cli-get args "--backend" "cpu"))
+         (backend (or (cli-get args "--backend") "cpu"))
          (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)
                            (valid-backend-p backend)))
-         (transport (cli-get args "--transport" "tcp"))
+         (transport (or (cli-get args "--transport") "tcp"))
          (_vt (assert-true (cat "valid --transport (tcp|nccl), got " transport)
                            (valid-transport-p transport)))
-         (world (parse-int-flag "--world" (cli-get args "--world" "2") 1)))
+         (world (parse-int-flag "--world" (or (cli-get args "--world") "2") 1)))
     (if (cli-has-p args "--worker")
-      (let* ((rank (parse-int-flag "--rank" (cli-get args "--rank" "0") 0))
-             (port (parse-int-flag "--port" (cli-get args "--port" "29100") 1))
-             (rt-bin (cli-get args "--rt" ""))
-             (out-path (cli-get args "--out" ""))
-             (raw-device (cli-get args "--device" nil))
+      (let* ((rank (parse-int-flag "--rank" (or (cli-get args "--rank") "0") 0))
+             (port (parse-int-flag "--port" (or (cli-get args "--port") "29100") 1))
+             (rt-bin (or (cli-get args "--rt") ""))
+             (out-path (or (cli-get args "--out") ""))
+             (raw-device (cli-get args "--device"))
              (device (cond
                        ((not (null raw-device)) (parse-int-flag "--device" raw-device 0))
                        ((not (equal backend "cpu")) rank)
                        (t -1))))
         (run-worker! rank world port rt-bin out-path backend transport device))
-      (run-coordinator! (cli-get args "--rt" "") backend transport world))))
+      (run-coordinator! (or (cli-get args "--rt") "") backend transport world))))

@@ -1,0 +1,91 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R17 alien-verify --equiv-orig trap model: each orig/opt pair below proved equal values on every returning path, and the
+;; old checker accepted it, yet a guard-passing forged input makes exactly one side trap. Pairs: dropped mixed arithmetic,
+;; an added guarded call, dropped boxed accessor, ADT match, trapping call, two-unvalidated add, ADT ctor, make, updater,
+;; a wildcard arm skipping an arity check, and a generic-field vs i64-field updater; the last pair performs the same
+;; checks in both bodies, so both trap.
+(data Sm (S0) (S1 (v i64)))
+(struct bx (a i64) (s str))
+(struct (G a) (v a) (n i64))
+;; Identity behind an opaque call so the forged inputs below reach the typed entry guards unchanged.
+(def- id (q) q)
+;; Guarded i64 identity: its parameter guard traps on a BigInt the original never range-checks.
+(def id64 ((x i64)) -> i64 x)
+;; Reads an unvalidated vector element and traps unless it is an integer.
+(def h ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))
+;; Original with mixed arithmetic on an unvalidated element.
+(def o1 ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))
+;; Optimized form of o1 that folded the arithmetic away.
+(def n1 ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) 1))
+;; Original that only compares the element against fix61 max.
+(def o2 ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (> e 1152921504606846975) 1 0)))
+;; Optimized form of o2 with an added guarded call.
+(def n2 ((v (vec i64))) -> i64
+  (let* ((e (vec-get-or v 0 0))
+         (z (id64 e)))
+    (if (> e 1152921504606846975) 1 0)))
+;; Original with a dead boxed accessor (it re-checks the i64 field).
+(def o3 ((p bx)) -> i64 (let ((d (bx-a p))) 0))
+;; Optimized form of o3 without the accessor.
+(def n3 ((p bx)) -> i64 0)
+;; Original with a dead ADT match (it checks the variant arity).
+(def o4 ((m Sm)) -> i64 (match m ((S0) 0) ((S1 q) 0)))
+;; Optimized form of o4 without the match.
+(def n4 ((m Sm)) -> i64 0)
+;; Original with a dead trapping call.
+(def o5 ((v (vec i64))) -> i64 (let ((d (h v))) 1))
+;; Optimized form of o5 without the call.
+(def n5 ((v (vec i64))) -> i64 1)
+;; Original adding two unvalidated elements.
+(def o7 ((v (vec i64))) -> i64 (let ((z (+ (vec-get-or v 0 0) (vec-get-or v 1 0)))) 0))
+;; Optimized form of o7 without the addition.
+(def n7 ((v (vec i64))) -> i64 0)
+;; Original building an ADT value from an unvalidated element.
+(def o8 ((v (vec i64))) -> i64 (let ((w (S1 (vec-get-or v 0 0)))) 0))
+;; Optimized form of o8 without the constructor.
+(def n8 ((v (vec i64))) -> i64 0)
+;; Original building a struct from an unvalidated element.
+(def o9 ((v (vec i64))) -> i64 (let ((w (make-bx (vec-get-or v 0 0) "s"))) 0))
+;; Optimized form of o9 without the constructor.
+(def n9 ((v (vec i64))) -> i64 0)
+;; Original updating a struct field with an unvalidated element.
+(def o11 ((p bx) (v (vec i64))) -> i64 (let ((q (bx-with-a p (vec-get-or v 0 0)))) 0))
+;; Optimized form of o11 without the updater.
+(def n11 ((p bx) (v (vec i64))) -> i64 0)
+;; Original matching every variant explicitly.
+(def o12 ((m Sm)) -> i64 (match m ((S0) 0) ((S1 q) 1)))
+;; Optimized form of o12 whose wildcard arm skips the S1 arity check.
+(def n12 ((m Sm)) -> i64 (match m ((S0) 0) (_ 1)))
+;; Original updating the unchecked type-parameter field with an unvalidated element.
+(def o13 ((g (G i64)) (w (vec i64))) -> i64 (let ((q (G-with-v g (vec-get-or w 0 0)))) 0))
+;; Optimized form of o13 that updates the range-checked i64 field instead.
+(def n13 ((g (G i64)) (w (vec i64))) -> i64 (let ((q (G-with-n g (vec-get-or w 0 0)))) 0))
+;; Accepted pair: the same element, accessor and match checks in both bodies.
+(def p1o ((v (vec i64)) (p bx) (m Sm)) -> i64
+  (mod (+ (+ (vec-get-or v 0 0) 1) (+ (bx-a p) (match m ((S0) 0) ((S1 q) 1)))) 100))
+;; Optimized form of p1o (reassociated, binder renamed).
+(def p1n ((v (vec i64)) (p bx) (m Sm)) -> i64
+  (mod (+ (+ 1 (vec-get-or v 0 0)) (+ (+ (bx-a p) 0) (match m ((S0) 0) ((S1 r) 1)))) 100))
+;; Run a thunk and keep only its outcome tag (ok or err), since trap messages differ between backends.
+(def tag ((f (fn () any))) !try (at (xa-try f) 0))
+;; Each pair on its forged input: (o1 n1 o2 n2 ...); exactly one side of each pair traps, the last pair traps on both.
+(def main () !try
+  (let ((fv (id (vec (id 1.5))))
+        (bv (id (vec (id 4611686018427387904))))
+        (fv2 (id (vec (id 1.5) 2)))
+        (fp (id (vec '__struct_bx (id 1.5) "k")))
+        (gp (make-bx 1 "k"))
+        (gg (make-G 1 2))
+        (fm (id (vec (at (S1 5) 0)))))
+    (list (tag (lambda () (o1 fv))) (tag (lambda () (n1 fv)))
+          (tag (lambda () (o2 bv))) (tag (lambda () (n2 bv)))
+          (tag (lambda () (o3 fp))) (tag (lambda () (n3 fp)))
+          (tag (lambda () (o4 fm))) (tag (lambda () (n4 fm)))
+          (tag (lambda () (o5 fv))) (tag (lambda () (n5 fv)))
+          (tag (lambda () (o7 fv2))) (tag (lambda () (n7 fv2)))
+          (tag (lambda () (o8 fv))) (tag (lambda () (n8 fv)))
+          (tag (lambda () (o9 fv))) (tag (lambda () (n9 fv)))
+          (tag (lambda () (o11 gp fv))) (tag (lambda () (n11 gp fv)))
+          (tag (lambda () (o12 fm))) (tag (lambda () (n12 fm)))
+          (tag (lambda () (o13 gg fv))) (tag (lambda () (n13 gg fv)))
+          (tag (lambda () (p1o fv gp (S0)))) (tag (lambda () (p1n fv gp (S0)))))))

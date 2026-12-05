@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1093 fns, 0 structs | 145 effectful]
+# [Alien pure view (python) | 1096 fns, 0 structs | 145 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -8026,21 +8026,55 @@ def xae_map_del_eq(m, k, plain: bool):
     else:
         return xae_host_map_del_eq(m, k, plain)
 
-# Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
-def xae_push_eq_map(ma: dict[Any, Any], mb: dict[Any, Any], ks: list[Any], nd: int, stk: list[Any], plain: bool):
+# Matches key k of a map entry in host map mb for map equality: (v) when found, nil when absent. In plain mode
+# (no raw structs in the program), uses a direct native HAMT lookup without scanning for NaN or raw structs.
+def xae_equal_map_get(mb: dict[Any, Any], k, plain: bool):
+    v = (
+        al_map_get_or(mb, k, xae_unbound_sentinel)
+        if al_truthy(plain)
+        else xae_map_get_eq(mb, k, xae_unbound_sentinel, None)
+    )
+    if al_eq(v, xae_unbound_sentinel):
+        return None
+    else:
+        return [v]
+
+# Orders map keys scalar-first (their lookups never reach the depth cap), then compound, so xae-equal-map-entries
+# settles every scalar-keyed entry before a compound key lookup that might raise.
+def xae_equal_map_key_order(ks: list[Any], sc: list[Any], cp: list[Any]) -> list[Any]:
     if (ks is None):
-        return cons(True, stk)
+        return append(reverse(sc), reverse(cp))
+    elif (pairp(head(ks)) or vecp(head(ks)) or mapp(head(ks))):
+        return xae_equal_map_key_order(tail(ks), sc, cons(head(ks), cp))
+    else:
+        return xae_equal_map_key_order(tail(ks), cons(head(ks), sc), cp)
+
+# Decides the entries of two non-identical equal-size host maps like AOT rt_w1d_hnode_subset, whatever the entry order:
+# nil as soon as a key is absent or a value pair is unequal, else 'undec when a value comparison (probe mode at depth
+# nd) hit the depth cap, else t; threads ok-self/ok-cnt so shared NaN-free DAG values are not rescanned per entry.
+def xae_equal_map_entries(ma: dict[Any, Any], mb: dict[Any, Any], ks: list[Any], nd: int, undec: bool, ok_self: list[Any], ok_cnt: int, plain: bool):
+    if (ks is None):
+        return ((sym("undec") if al_truthy(undec) else True), ok_self, ok_cnt)
     else:
         k = head(ks)
-        vb = (
-            al_map_get_or(mb, k, xae_unbound_sentinel)
-            if al_truthy(plain)
-            else xae_map_get_eq(mb, k, xae_unbound_sentinel, None)
-        )
-        if al_eq(vb, xae_unbound_sentinel):
-            return None
+        hit = xae_equal_map_get(mb, k, plain)
+        if (hit is None):
+            return (None, ok_self, ok_cnt)
         else:
-            return xae_push_eq_map(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk), plain)
+            r, ok2, cnt2 = xae_equal_loop([cons(nd, cons(ma.get(k), head(hit)))], ok_self, ok_cnt, True, plain)
+            if (r is None):
+                return (None, ok2, cnt2)
+            elif al_eq(r, True):
+                return xae_equal_map_entries(ma, mb, tail(ks), nd, undec, ok2, cnt2, plain)
+            else:
+                return xae_equal_map_entries(ma, mb, tail(ks), nd, True, ok2, cnt2, plain)
+
+# Resolves a depth-cap hit while expanding a container in xae-equal-loop: 'undec in probe mode, else the AOT error.
+def xae_equal_depth_hit(probe: bool):
+    if al_truthy(probe):
+        return sym("undec")
+    else:
+        return xae_raise("Maximum recursion depth exceeded")
 
 # Checks pointer identity membership (eq) in a list without triggering structural hashing or equality.
 def xae_memq(x, xs: list[Any]) -> bool:
@@ -8051,67 +8085,92 @@ def xae_memq(x, xs: list[Any]) -> bool:
     else:
         return xae_memq(x, tail(xs))
 
-# Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
-# IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
-def xae_equal_loop(stk: list[Any], ok_self: list[Any], ok_cnt: int, plain: bool) -> bool:
+# Iteratively compares depth-tagged pairs on stk like AOT rt_w1d_eq_rec (IEEE NaN != NaN, raw-struct vs boxed-vec
+# equality): identical operands are equal iff NaN-free (depth-unlimited DAG-safe xae-has-nan-p, memoized for up to
+# 1024 objects in ok-self), and only expanding a non-identical container (pair, non-empty vec or map, raw struct) at
+# depth 512 or deeper hits the cap. Returns (values res ok-self ok-cnt) with res t, nil, or 'undec in probe mode.
+def xae_equal_loop(stk: list[Any], ok_self: list[Any], ok_cnt: int, probe: bool, plain: bool):
     if (stk is None):
-        return True
+        return (True, ok_self, ok_cnt)
     else:
         ent = head(stk)
         rem = tail(stk)
         d = head(ent)
         p = tail(ent)
-        if (d < 0):
-            if (ok_cnt < 1024):
-                return xae_equal_loop(rem, cons(p, ok_self), al_wrap((ok_cnt + 1)), plain)
+        a = head(p)
+        b = tail(p)
+        if (al_eq(a, b) and ((a is None) or symbolp(a) or stringp(a) or (numberp(a) and (not f64p(a))))):
+            return xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+        elif al_eq(a, b):
+            if al_truthy(xae_memq(a, ok_self)):
+                return xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+            elif al_truthy(xae_has_nan_p(a)):
+                return (None, ok_self, ok_cnt)
+            elif (ok_cnt < 1024):
+                return xae_equal_loop(rem, cons(a, ok_self), al_wrap((ok_cnt + 1)), probe, plain)
             else:
-                return xae_equal_loop(rem, ok_self, ok_cnt, plain)
-        elif (d > 512):
-            return xae_raise("Maximum recursion depth exceeded")
+                return xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+        elif (al_truthy(xae_nan_map_p(a)) or al_truthy(xae_nan_map_p(b))):
+            if ((d >= 512) and
+                al_truthy(xae_mapp(a)) and
+                al_truthy(xae_mapp(b)) and
+                al_num_eq(xae_map_len_val(a), xae_map_len_val(b))):
+                return (xae_equal_depth_hit(probe), ok_self, ok_cnt)
+            else:
+                return (None, ok_self, ok_cnt)
         else:
-            a = head(p)
-            b = tail(p)
-            if (al_eq(a, b) and ((a is None) or symbolp(a) or stringp(a) or (numberp(a) and (not f64p(a))))):
-                return xae_equal_loop(rem, ok_self, ok_cnt, plain)
-            elif (al_eq(a, b) and al_truthy(xae_memq(a, ok_self))):
-                return xae_equal_loop(rem, ok_self, ok_cnt, plain)
-            else:
-                aa = (xae_raw_struct_inner(a) if al_truthy(xae_raw_struct_p(a)) else a)
-                bb = (xae_raw_struct_inner(b) if al_truthy(xae_raw_struct_p(b)) else b)
-                rem2 = (cons(cons(-1, a), rem) if al_eq(a, b) else rem)
-                if (al_truthy(xae_nan_map_p(a)) or al_truthy(xae_nan_map_p(b))):
-                    return None
-                elif (pairp(aa) and pairp(bb)):
-                    nd = al_wrap((d + 1))
-                    return xae_equal_loop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), ok_self, ok_cnt, plain)
-                elif (vecp(aa) and vecp(bb)):
-                    if al_num_eq(al_len(aa), al_len(bb)):
-                        return xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((al_len(aa) - 1)), al_wrap((d + 1)), rem2), ok_self, ok_cnt, plain)
-                    else:
-                        return None
-                elif (mapp(aa) and mapp(bb)):
-                    if al_num_eq(al_len(aa), al_len(bb)):
-                        pushed = xae_push_eq_map(aa, bb, map_keys(aa), al_wrap((d + 1)), rem2, plain)
-                        if al_truthy(pushed):
-                            return xae_equal_loop(tail(pushed), ok_self, ok_cnt, plain)
-                        else:
-                            return None
-                    else:
-                        return None
-                elif al_equal(aa, bb):
-                    return xae_equal_loop(rem, ok_self, ok_cnt, plain)
+            aa = (xae_raw_struct_inner(a) if al_truthy(xae_raw_struct_p(a)) else a)
+            bb = (xae_raw_struct_inner(b) if al_truthy(xae_raw_struct_p(b)) else b)
+            if (al_truthy(xae_raw_struct_p(a)) and
+                al_truthy(xae_raw_struct_p(b)) and
+                (not al_eq(xae_raw_struct_rkind(a), xae_raw_struct_rkind(b)))):
+                return (None, ok_self, ok_cnt)
+            elif (pairp(aa) and pairp(bb)):
+                if (d >= 512):
+                    return (xae_equal_depth_hit(probe), ok_self, ok_cnt)
                 else:
-                    return None
+                    return xae_equal_loop(cons(cons(al_wrap((d + 1)), cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem)), ok_self, ok_cnt, probe, plain)
+            elif (vecp(aa) and vecp(bb)):
+                if (not al_num_eq(al_len(aa), al_len(bb))):
+                    return (None, ok_self, ok_cnt)
+                elif al_num_eq(al_len(aa), 0):
+                    return xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+                elif (d >= 512):
+                    return (xae_equal_depth_hit(probe), ok_self, ok_cnt)
+                else:
+                    return xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((al_len(aa) - 1)), al_wrap((d + 1)), rem), ok_self, ok_cnt, probe, plain)
+            elif (mapp(aa) and mapp(bb)):
+                if (not al_num_eq(al_len(aa), al_len(bb))):
+                    return (None, ok_self, ok_cnt)
+                elif al_num_eq(al_len(aa), 0):
+                    return xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+                elif (d >= 512):
+                    return (xae_equal_depth_hit(probe), ok_self, ok_cnt)
+                else:
+                    r, ok2, cnt2 = xae_equal_map_entries(aa, bb, xae_equal_map_key_order(map_keys(aa), None, None), al_wrap((d + 1)), None, ok_self, ok_cnt, plain)
+                    if (r is None):
+                        return (None, ok2, cnt2)
+                    elif al_eq(r, True):
+                        return xae_equal_loop(rem, ok2, cnt2, probe, plain)
+                    else:
+                        return (xae_equal_depth_hit(probe), ok2, cnt2)
+            elif al_equal(aa, bb):
+                return xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+            else:
+                return (None, ok_self, ok_cnt)
 
 # Avoids setting up an equality worklist for atoms, keeping the depth and NaN rules for compound values.
 # local
 def xae_equal_mode(a, b, plain: bool) -> bool:
     if (pairp(a) or vecp(a) or mapp(a) or pairp(b) or vecp(b) or mapp(b)):
-        return xae_equal_loop([cons(0, cons(a, b))], None, 0, plain)
+        r, _ok, _cnt = xae_equal_loop([cons(0, cons(a, b))], None, 0, None, plain)
+        return al_eq(r, True)
     else:
         return al_equal(a, b)
 
-# Structural equality uses the conservative raw-struct path when no program provenance is available.
+# Structural equality matching AOT semantics (512-level container cap, identical operands NaN-checked at any depth,
+# order-independent map entries, raw-struct vs boxed-vec parity); uses the conservative raw-struct path when no
+# program provenance is available.
 def xae_equal(a, b) -> bool:
     return xae_equal_mode(a, b, None)
 

@@ -10801,7 +10801,8 @@ def xa_be_a64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         hcase_refs = xa_air_ra_bridge_hcase_refs_insts(insts, 0, ni, bmap, bpvids, vmap, None, None)
         trefs = xa_air_ra_bridge_blk_refs_loop(tm_args, bmap, bpvids, vmap, None, None)
         abn_succs = abn_edges_m.get(i)
-        succs = xa_air_ra_iset_from_list(xa_append_fast(abn_succs, xa_append_fast(head(hcase_refs), head(trefs))))
+        norm_succs = xa_air_ra_iset_from_list(xa_append_fast(head(hcase_refs), head(trefs)))
+        succs = (norm_succs if (abn_succs is None) else xa_air_ra_iset_union(abn_succs, norm_succs))
         ecs = xa_append_fast(tail(hcase_refs), tail(trefs))
         ce_targets = (
             xa_air_ra_bridge_catch_enters_insts(insts, 0, ni, bmap, None)
@@ -10814,7 +10815,22 @@ def xa_be_a64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
             else (True if (not al_num_eq((all_fmask & 192), 0)) else cret_p)
         )
         blk_sp = (blk_catch if al_truthy(blk_catch) else al_bool((not al_num_eq((all_fmask & 1), 0))))
-        mblk = xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets)
+        mblk = (
+            xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets)
+            if (abn_succs is None)
+            else xa_air_ra_mk_mblk_hca(
+                i,
+                bname,
+                cold_p,
+                handler_p,
+                params,
+                minsts,
+                succs,
+                ecs,
+                ce_targets,
+                norm_succs
+            )
+        )
         return xa_be_a64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch))
 
 # Fast pre-check for any `handler` block so catch-reachability worklist is skipped in non-catching functions.

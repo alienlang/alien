@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|verify [--cert <path>]|cuda] (default: all)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|cli|verify [--cert <path>]|cuda] (default: all)
 ;;;   m0..m9  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
@@ -1180,6 +1180,37 @@
            (print "[PASS] cuda live silicon certification (--require-gpu)")
            (tally-pass tally)))))))
 
+;; Verifies value-taking showcase flags fail before they silently run a default workload.
+(def- check-showcase-cli ((repo str) (alien str) (tmp-dir str) (cases (list (pair str str)))
+                          (tally (list i64))) -> (list i64) (!io !exec)
+  (if (null cases)
+    tally
+    (let* ((file (car (car cases)))
+           (flag (cdr (car cases)))
+           (bin (sh/path-join tmp-dir "showcase-cli"))
+           (comp (sh/exec-in-dir repo nil (list alien "--lib-dir" "lib" "--file" file "--out-elf" bin) ""))
+           (next (if (not (fx= (at comp 0) 0))
+                   (progn
+                     (print (cat "[FAIL] " file " build: " (at comp 2)))
+                     (tally-fail tally))
+                   (let* ((res (sh/exec-in-dir repo nil (list bin "--call" "main" "--" flag) ""))
+                          (label (cat file " " flag)))
+                     (if (and (fx= (at res 0) 1) (s/contains (at res 2) (cat "Missing value for " flag)))
+                       (progn (print (cat "[PASS] " label " rejects missing value")) (tally-pass tally))
+                       (progn (print (cat "[FAIL] " label ": " (format-sexp res))) (tally-fail tally)))))))
+      (check-showcase-cli repo alien tmp-dir (cdr cases) next))))
+
+;; Exercises missing values that used to select a successful default path, plus benchmark CLI reporting.
+(def- run-cli ((repo str) (alien str) (tmp-dir str) (tally (list i64))) -> (list i64) (!io !exec)
+  (let ((checked (check-showcase-cli repo alien tmp-dir
+                   '(("examples/ml/train_minigpt.aln" . "--steps")
+                     ("examples/ml/train_ddp_minigpt.aln" . "--world")
+                     ("examples/ml/gpt2_lora_demo.aln" . "--backend")
+                     ("examples/ml/guide/guide_05_distributed.aln" . "--rank")
+                     ("examples/ml/guide/guide_06_cuda_gpu.aln" . "--backend")) tally)))
+    (run-marker-check repo "ML benchmark CLI" (list "build/alien-run" "tests/ml/run_bench_test.aln") nil
+      "ML_BENCH_CLI_ALL_PASSED" checked)))
+
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
   (cond
@@ -1210,18 +1241,21 @@
                    t10))
             (t12 (if (or all-p (equal section "m8"))
                    (run-m8 repo-dir alien tmp-dir t11)
-                   t11)))
-       (if (or all-p (equal section "m9"))
-         (run-m9 repo-dir alien tmp-dir t12)
-         t12)))))
+                   t11))
+            (t13 (if (or all-p (equal section "m9"))
+                   (run-m9 repo-dir alien tmp-dir t12)
+                   t12)))
+       (if (or all-p (equal section "cli"))
+         (run-cli repo-dir alien tmp-dir t13)
+         t13)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|cli|verify [--cert <path>]|cuda]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "cli" "cuda")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))

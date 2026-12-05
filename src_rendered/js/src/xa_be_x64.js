@@ -4069,7 +4069,8 @@ function xaBeX64MirBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdgesM
     );
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
     const abnSuccs = abnEdgesM.get(i);
-    const succs = xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(head(hcaseRefs), head(trefs))));
+    const normSuccs = xaAirRaIsetFromList(xaAppendFast(head(hcaseRefs), head(trefs)));
+    const succs = ((abnSuccs === null) ? normSuccs : xaAirRaIsetUnion(abnSuccs, normSuccs));
     const ecs = xaAppendFast(tail(hcaseRefs), tail(trefs));
     const ceTargets = (
       (!((bodyFmask & 64n) === 0n))
@@ -4078,7 +4079,11 @@ function xaBeX64MirBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdgesM
     );
     const blkCatch = (al_truthy(handlerP) ? handlerP : ((!((allFmask & 192n) === 0n)) ? true : cretP));
     const blkSp = (al_truthy(blkCatch) ? blkCatch : al_bool((!((allFmask & 1n) === 0n))));
-    const mblk = xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets);
+    const mblk = (
+      (abnSuccs === null)
+        ? xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets)
+        : xaAirRaMkMblkHca(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets, normSuccs)
+    );
     return xaBeX64MirBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, cloSelfVids, cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch));
   }
 }
@@ -19517,7 +19522,7 @@ function xaBeX64DdbIndex(xs, afterTerm, allM, addrM, dead, tramps) {
               : tramps
           ));
         } else {
-          return xaBeX64DdbIndex(rest, afterTerm, allM, addrM, dead, tramps);
+          return xaBeX64DdbIndex(rest, null, allM, addrM, dead, tramps);
         }
       }
       case 5n:
@@ -19534,8 +19539,10 @@ function xaBeX64DdbIndex(xs, afterTerm, allM, addrM, dead, tramps) {
       }
       case 15n:
       case 16n:
+      case 17n:
+      case 47n:
       {
-        const l = nth(2n, ins);
+        const l = ((op <= 16n) ? nth(2n, ins) : nth(1n, ins));
         return xaBeX64DdbIndex(rest, null, (allM.has(l) ? allM : mapPut(allM, l, true)), (addrM.has(l) ? addrM : mapPut(addrM, l, true)), dead, tramps);
       }
       case 21n:
@@ -19632,7 +19639,10 @@ function xaBeX64DdbBfs(blks, nb, l2b, work, reach) {
   }
 }
 
-/** Emit only blocks present in `reach` back into a flat x86-64 IR list. */
+/**
+ * Emit reachable blocks back into a flat x86-64 IR list, keeping any bare `(51)` alignment directive
+ * that `lv-split` separated immediately before a reachable block header.
+ */
 function xaBeX64DdbEmit(blks, i, nb, reach, acc) {
   if ((i >= nb)) {
     return reverse(acc);
@@ -19642,6 +19652,13 @@ function xaBeX64DdbEmit(blks, i, nb, reach, acc) {
     const __th_2 = xaRevPrepend(al_at(b, 1n), __th_1);
     const __th_3 = xaRevPrepend(reverse(al_at(b, 2n)), __th_2);
     return xaBeX64DdbEmit(blks, al_wrap((i + 1n)), nb, reach, __th_3);
+  } else if (((al_wrap((i + 1n)) < nb) &&
+    reach.has(al_wrap((i + 1n))) &&
+    al_truthy((() => {
+      const b = al_vec_ref(blks, i);
+      return (al_bool((al_at(b, 1n) === null)) && al_equal(al_at(b, 2n), [[51n]]));
+    })()))) {
+    return xaBeX64DdbEmit(blks, al_wrap((i + 1n)), nb, reach, cons([51n], acc));
   } else {
     return xaBeX64DdbEmit(blks, al_wrap((i + 1n)), nb, reach, acc);
   }
@@ -19714,8 +19731,7 @@ function xaBeX64DropDeadBlks(ir, ref0) {
     const tm = ((al_len(tm0) === 0n) ? tm0 : xaBeX64DdbPruneTramps(mapKeys(tm0), nth(1n, idx), tm0));
     const tr = ((al_len(tm) === 0n) ? cons(ir, null) : xaBeX64DdbApplyTramps(ir, tm, null, null));
     const ir1 = head(tr);
-    const rr = (al_truthy(tail(tr)) ? xaBeX64DdbIndex(ir1, null, r0, r0, null, new Map()) : idx);
-    if ((!(al_truthy(xaBeX64DdbUnreferencedP(nth(2n, rr), nth(0n, rr)))))) {
+    if ((!(al_truthy(tail(tr)) || al_truthy(xaBeX64DdbUnreferencedP(nth(2n, idx), nth(0n, idx)))))) {
       return ir1;
     } else {
       const sp = xaBeX64LvSplit(ir1, null, null, 0n, null, null, null, null, null, new Map());
@@ -19726,7 +19742,7 @@ function xaBeX64DropDeadBlks(ir, ref0) {
       } else {
         const blks = xaAirListToVec(blksRaw);
         const nb = al_len(blks);
-        const sd = xaBeX64DdbSeed(blks, 0n, nb, nth(1n, rr), null, new Map());
+        const sd = xaBeX64DdbSeed(blks, 0n, nb, nth(1n, idx), null, new Map());
         const reach = xaBeX64DdbBfs(blks, nb, l2b, head(sd), tail(sd));
         if ((al_len(reach) === nb)) {
           return ir1;
@@ -28247,6 +28263,39 @@ function xaBeX64Selftest() {
     [15n, 0n, 99n],
     [21n]
   ];
+  const p2DdbRip17 = [
+    [0n, "xfn_ddb_r17"],
+    [5n, "e", 99n],
+    [21n],
+    [0n, 99n],
+    [7n, 100n],
+    [0n, 100n],
+    [17n, 99n, 0n],
+    [21n]
+  ];
+  const p2DdbQuad47 = [[0n, "xfn_ddb_q47"], [5n, "e", 99n], [21n], [0n, 99n], [7n, 100n], [0n, 100n], [47n, 99n], [21n]];
+  const p2DdbCyc3 = xaBeX64DropDeadBlks([
+    [0n, "xfn_ddb_c3"],
+    [5n, "e", 10n],
+    [21n],
+    [0n, 10n],
+    [7n, 20n],
+    [0n, 20n],
+    [7n, 30n],
+    [0n, 30n],
+    [7n, 10n]
+  ], null);
+  const p2DdbAlign = xaBeX64DropDeadBlks([
+    [0n, "xfn_ddb_al"],
+    [7n, 10n],
+    [0n, 99n],
+    [4n, 0n, 1n],
+    [21n],
+    [51n],
+    [0n, 10n],
+    [4n, 0n, 2n],
+    [21n]
+  ], null);
   const p2JtblNostatic = xaBeX64PeepRunEx([
     [0n, "xfn_jtbl_ns"],
     [4n, 7n, 0n],
@@ -28291,86 +28340,122 @@ function xaBeX64Selftest() {
                                                           ? (
                                                             al_equal(xaBeX64DropDeadBlks(p2DdbAddr, null), p2DdbAddr)
                                                               ? (
-                                                                al_truthy(xaBeX64IrHasExactOpP(p2JtblNostatic, [5n, "e", 10n]))
+                                                                al_equal(xaBeX64DropDeadBlks(p2DdbRip17, null), p2DdbRip17)
                                                                   ? (
-                                                                    (!(p2CcwRax === null))
+                                                                    al_equal(xaBeX64DropDeadBlks(p2DdbQuad47, null), p2DdbQuad47)
                                                                       ? (
-                                                                        (!((nth(0n, p2CcwRax) & 1n) === 0n))
+                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 10n]))))
                                                                           ? (
-                                                                            (!p2ExtTg.has(10n))
+                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 20n]))))
                                                                               ? (
-                                                                                p2ExtTg.has(20n)
+                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [0n, 30n]))
                                                                                   ? (
-                                                                                    al_truthy(xaBeX64IrHasOpP(p2Cs, 76n))
+                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2DdbCyc3, [7n, 30n]))
                                                                                       ? (
-                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 140n))))
+                                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [0n, 99n]))))
                                                                                           ? (
-                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 141n))))
+                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [51n]))
                                                                                               ? (
-                                                                                                al_truthy(xaBeX64IrHasOpP(p2Sl, 44n))
+                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DdbAlign, [0n, 10n]))
                                                                                                   ? (
-                                                                                                    (!(al_truthy(xaBeX64IrHasOpP(p2Sl, 34n))))
+                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2JtblNostatic, [5n, "e", 10n]))
                                                                                                       ? (
-                                                                                                        al_truthy(xaBeX64IrHasOpP(p2Ng, 61n))
+                                                                                                        (!(p2CcwRax === null))
                                                                                                           ? (
-                                                                                                            (xaBeX64IrCountOp(p2DupCmp, 10n, 0n) === 1n)
+                                                                                                            (!((nth(0n, p2CcwRax) & 1n) === 0n))
                                                                                                               ? (
-                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lr, [16n, 0n, "g_sym"]))
+                                                                                                                (!p2ExtTg.has(10n))
                                                                                                                   ? (
-                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lr, [44n, 1n, 2n, 3n, 8n]))
+                                                                                                                    p2ExtTg.has(20n)
                                                                                                                       ? (
-                                                                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2Lv, [1n, 8n, 7n]))))
+                                                                                                                        al_truthy(xaBeX64IrHasOpP(p2Cs, 76n))
                                                                                                                           ? (
-                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2Lv, 140n))))
+                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 140n))))
                                                                                                                               ? (
-                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2Lv, [5n, "b", 1n]))
+                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2Cs, 141n))))
                                                                                                                                   ? (
-                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lv, [14n, 0n, 7n, 8n]))
+                                                                                                                                    al_truthy(xaBeX64IrHasOpP(p2Sl, 44n))
                                                                                                                                       ? (
-                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Lv, [163n, 0n, 0n]))
+                                                                                                                                        (!(al_truthy(xaBeX64IrHasOpP(p2Sl, 34n))))
                                                                                                                                           ? (
-                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [10n, 7n, 7n]))
+                                                                                                                                            al_truthy(xaBeX64IrHasOpP(p2Ng, 61n))
                                                                                                                                               ? (
-                                                                                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [1n, 1n, 7n]))))
+                                                                                                                                                (xaBeX64IrCountOp(p2DupCmp, 10n, 0n) === 1n)
                                                                                                                                                   ? (
-                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [10n, 1n, 0n]))
+                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lr, [16n, 0n, "g_sym"]))
                                                                                                                                                       ? (
-                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [1n, 1n, 7n]))
+                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Lr, [44n, 1n, 2n, 3n, 8n]))
                                                                                                                                                           ? (
-                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2DblMov, [148n, 0n, 8n, 7n, 0n, 0n]))
+                                                                                                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2Lv, [1n, 8n, 7n]))))
                                                                                                                                                               ? (
-                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DblLea, [148n, 0n, 8n, 8n, 0n, 0n]))
+                                                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2Lv, 140n))))
                                                                                                                                                                   ? (
-                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Boom5, [148n, 0n, 8n, 8n, 0n, 0n]))
+                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2Lv, [5n, "b", 1n]))
                                                                                                                                                                       ? (
-                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Jmps, [1n, 0n, 1n]))
+                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Lv, [14n, 0n, 7n, 8n]))
                                                                                                                                                                           ? (
-                                                                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2RiprR11, 17n))))
+                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Lv, [163n, 0n, 0n]))
                                                                                                                                                                               ? (
-                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprMv11, [17n, "ext_g", 11n]))))
+                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [10n, 7n, 7n]))
                                                                                                                                                                                   ? (
-                                                                                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprChain11, [17n, "ext_g", 11n]))))
+                                                                                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2FwdIr, [1n, 1n, 7n]))))
                                                                                                                                                                                       ? (
-                                                                                                                                                                                        pairp(nth(0n, p2RiprJitMv))
+                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [10n, 1n, 0n]))
                                                                                                                                                                                           ? (
-                                                                                                                                                                                            pairp(nth(0n, p2RiprJitCh))
+                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2LoopIr, [1n, 1n, 7n]))
                                                                                                                                                                                               ? (
-                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [140n, "l", 8n]))
+                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2DblMov, [148n, 0n, 8n, 7n, 0n, 0n]))
                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [141n, 8n]))
+                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2DblLea, [148n, 0n, 8n, 8n, 0n, 0n]))
                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [6n, "ge", 10n]))
+                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2Boom5, [148n, 0n, 8n, 8n, 0n, 0n]))
                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                            (!(al_truthy(xaBeX64IrHasOpP(p2SetccLive, 10n))))
+                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2Jmps, [1n, 0n, 1n]))
                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2RiprR11, 17n))))
                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                    (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprMv11, [17n, "ext_g", 11n]))))
                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprChain11, [17n, "ext_g", 11n]))))
                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                            (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
-                                                                                                                                                                                                                              ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                                                                                                                            pairp(nth(0n, p2RiprJitMv))
+                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                pairp(nth(0n, p2RiprJitCh))
+                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [140n, "l", 8n]))
+                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [141n, 8n]))
+                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [6n, "ge", 10n]))
+                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                (!(al_truthy(xaBeX64IrHasOpP(p2SetccLive, 10n))))
+                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
+                                                                                                                                                                                                                                                                  ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                              )
                                                                                                                                                                                                                               : null
                                                                                                                                                                                                                           )
                                                                                                                                                                                                                           : null

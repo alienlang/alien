@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1093 fns, 0 structs | 145 effectful]
+// [Alien pure view (ts) | 1096 fns, 0 structs | 145 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9746,22 +9746,69 @@ export function xaeMapDelEq(m: unknown, k: unknown, plain: boolean): unknown {
   }
 }
 
-/** Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key. */
-export function xaePushEqMap(ma: ReadonlyMap<unknown, unknown>, mb: ReadonlyMap<unknown, unknown>, ks: readonly unknown[], nd: bigint, stk: readonly unknown[], plain: boolean): unknown {
+/**
+ * Matches key k of a map entry in host map mb for map equality: (v) when found, nil when absent. In plain mode
+ * (no raw structs in the program), uses a direct native HAMT lookup without scanning for NaN or raw structs.
+ */
+export function xaeEqualMapGet(mb: ReadonlyMap<unknown, unknown>, k: unknown, plain: boolean): unknown {
+  const v = (
+    al_truthy(plain)
+      ? al_map_get_or(mb, k, xaeUnboundSentinel)
+      : xaeMapGetEq(mb, k, xaeUnboundSentinel, null)
+  );
+  if (al_eq(v, xaeUnboundSentinel)) {
+    return null;
+  } else {
+    return [v];
+  }
+}
+
+/**
+ * Orders map keys scalar-first (their lookups never reach the depth cap), then compound, so xae-equal-map-entries
+ * settles every scalar-keyed entry before a compound key lookup that might raise.
+ */
+export function xaeEqualMapKeyOrder(ks: readonly unknown[], sc: readonly unknown[], cp: readonly unknown[]): readonly unknown[] {
   if ((ks === null)) {
-    return cons(true, stk);
+    return append(reverse(sc), reverse(cp));
+  } else if ((pairp(head(ks)) || vecp(head(ks)) || mapp(head(ks)))) {
+    return xaeEqualMapKeyOrder(tail(ks), sc, cons(head(ks), cp));
+  } else {
+    return xaeEqualMapKeyOrder(tail(ks), cons(head(ks), sc), cp);
+  }
+}
+
+/**
+ * Decides the entries of two non-identical equal-size host maps like AOT rt_w1d_hnode_subset, whatever the entry order:
+ * nil as soon as a key is absent or a value pair is unequal, else 'undec when a value comparison (probe mode at depth
+ * nd) hit the depth cap, else t; threads ok-self/ok-cnt so shared NaN-free DAG values are not rescanned per entry.
+ */
+export function xaeEqualMapEntries(ma: ReadonlyMap<unknown, unknown>, mb: ReadonlyMap<unknown, unknown>, ks: readonly unknown[], nd: bigint, undec: boolean, okSelf: readonly unknown[], okCnt: bigint, plain: boolean): unknown {
+  if ((ks === null)) {
+    return [(al_truthy(undec) ? sym("undec") : true), okSelf, okCnt];
   } else {
     const k = head(ks);
-    const vb = (
-      al_truthy(plain)
-        ? al_map_get_or(mb, k, xaeUnboundSentinel)
-        : xaeMapGetEq(mb, k, xaeUnboundSentinel, null)
-    );
-    if (al_eq(vb, xaeUnboundSentinel)) {
-      return null;
+    const hit = xaeEqualMapGet(mb, k, plain);
+    if ((hit === null)) {
+      return [null, okSelf, okCnt];
     } else {
-      return xaePushEqMap(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk), plain);
+      const [r, ok2, cnt2] = xaeEqualLoop([cons(nd, cons(ma.get(k), head(hit)))], okSelf, okCnt, true, plain);
+      if ((r === null)) {
+        return [null, ok2, cnt2];
+      } else if (al_eq(r, true)) {
+        return xaeEqualMapEntries(ma, mb, tail(ks), nd, undec, ok2, cnt2, plain);
+      } else {
+        return xaeEqualMapEntries(ma, mb, tail(ks), nd, true, ok2, cnt2, plain);
+      }
     }
+  }
+}
+
+/** Resolves a depth-cap hit while expanding a container in xae-equal-loop: 'undec in probe mode, else the AOT error. */
+export function xaeEqualDepthHit(probe: boolean): unknown {
+  if (al_truthy(probe)) {
+    return sym("undec");
+  } else {
+    return xaeRaise("Maximum recursion depth exceeded");
   }
 }
 
@@ -9777,63 +9824,89 @@ export function xaeMemq(x: unknown, xs: readonly unknown[]): boolean {
 }
 
 /**
- * Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
- * IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
+ * Iteratively compares depth-tagged pairs on stk like AOT rt_w1d_eq_rec (IEEE NaN != NaN, raw-struct vs boxed-vec
+ * equality): identical operands are equal iff NaN-free (depth-unlimited DAG-safe xae-has-nan-p, memoized for up to
+ * 1024 objects in ok-self), and only expanding a non-identical container (pair, non-empty vec or map, raw struct) at
+ * depth 512 or deeper hits the cap. Returns (values res ok-self ok-cnt) with res t, nil, or 'undec in probe mode.
  */
-export function xaeEqualLoop(stk: readonly unknown[], okSelf: readonly unknown[], okCnt: bigint, plain: boolean): boolean {
+export function xaeEqualLoop(stk: readonly unknown[], okSelf: readonly unknown[], okCnt: bigint, probe: boolean, plain: boolean): unknown {
   if ((stk === null)) {
-    return true;
+    return [true, okSelf, okCnt];
   } else {
     const ent = head(stk);
     const rem = tail(stk);
     const d = head(ent);
     const p = tail(ent);
-    if ((d < 0n)) {
-      if ((okCnt < 1024n)) {
-        return xaeEqualLoop(rem, cons(p, okSelf), al_wrap((okCnt + 1n)), plain);
+    const a = head(p);
+    const b = tail(p);
+    if ((al_eq(a, b) && ((a === null) || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a)))))) {
+      return xaeEqualLoop(rem, okSelf, okCnt, probe, plain);
+    } else if (al_eq(a, b)) {
+      if (al_truthy(xaeMemq(a, okSelf))) {
+        return xaeEqualLoop(rem, okSelf, okCnt, probe, plain);
+      } else if (al_truthy(xaeHasNanP(a))) {
+        return [null, okSelf, okCnt];
+      } else if ((okCnt < 1024n)) {
+        return xaeEqualLoop(rem, cons(a, okSelf), al_wrap((okCnt + 1n)), probe, plain);
       } else {
-        return xaeEqualLoop(rem, okSelf, okCnt, plain);
+        return xaeEqualLoop(rem, okSelf, okCnt, probe, plain);
       }
-    } else if ((d > 512n)) {
-      return xaeRaise("Maximum recursion depth exceeded");
-    } else {
-      const a = head(p);
-      const b = tail(p);
-      if ((al_eq(a, b) && ((a === null) || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a)))))) {
-        return xaeEqualLoop(rem, okSelf, okCnt, plain);
-      } else if ((al_eq(a, b) && al_truthy(xaeMemq(a, okSelf)))) {
-        return xaeEqualLoop(rem, okSelf, okCnt, plain);
+    } else if ((al_truthy(xaeNanMapP(a)) || al_truthy(xaeNanMapP(b)))) {
+      if (((d >= 512n) &&
+        al_truthy(xaeMapp(a)) &&
+        al_truthy(xaeMapp(b)) &&
+        (xaeMapLenVal(a) === xaeMapLenVal(b)))) {
+        return [xaeEqualDepthHit(probe), okSelf, okCnt];
       } else {
-        const aa = (al_truthy(xaeRawStructP(a)) ? xaeRawStructInner(a) : a);
-        const bb = (al_truthy(xaeRawStructP(b)) ? xaeRawStructInner(b) : b);
-        const rem2 = (al_eq(a, b) ? cons(cons(-1n, a), rem) : rem);
-        if ((al_truthy(xaeNanMapP(a)) || al_truthy(xaeNanMapP(b)))) {
-          return null;
-        } else if ((pairp(aa) && pairp(bb))) {
-          const nd = al_wrap((d + 1n));
-          return xaeEqualLoop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), okSelf, okCnt, plain);
-        } else if ((vecp(aa) && vecp(bb))) {
-          if ((al_len(aa) === al_len(bb))) {
-            return xaeEqualLoop(xaePushEqVec(aa, bb, al_wrap((al_len(aa) - 1n)), al_wrap((d + 1n)), rem2), okSelf, okCnt, plain);
-          } else {
-            return null;
-          }
-        } else if ((mapp(aa) && mapp(bb))) {
-          if ((al_len(aa) === al_len(bb))) {
-            const pushed = xaePushEqMap(aa, bb, mapKeys(aa), al_wrap((d + 1n)), rem2, plain);
-            if (al_truthy(pushed)) {
-              return xaeEqualLoop(tail(pushed), okSelf, okCnt, plain);
-            } else {
-              return null;
-            }
-          } else {
-            return null;
-          }
-        } else if (al_equal(aa, bb)) {
-          return xaeEqualLoop(rem, okSelf, okCnt, plain);
+        return [null, okSelf, okCnt];
+      }
+    } else {
+      const aa = (al_truthy(xaeRawStructP(a)) ? xaeRawStructInner(a) : a);
+      const bb = (al_truthy(xaeRawStructP(b)) ? xaeRawStructInner(b) : b);
+      if ((al_truthy(xaeRawStructP(a)) &&
+        al_truthy(xaeRawStructP(b)) &&
+        (!(al_eq(xaeRawStructRkind(a), xaeRawStructRkind(b)))))) {
+        return [null, okSelf, okCnt];
+      } else if ((pairp(aa) && pairp(bb))) {
+        if ((d >= 512n)) {
+          return [xaeEqualDepthHit(probe), okSelf, okCnt];
         } else {
-          return null;
+          return xaeEqualLoop(cons(
+            cons(al_wrap((d + 1n)), cons(head(aa), head(bb))),
+            cons(cons(d, cons(tail(aa), tail(bb))), rem)
+          ), okSelf, okCnt, probe, plain);
         }
+      } else if ((vecp(aa) && vecp(bb))) {
+        if ((!(al_len(aa) === al_len(bb)))) {
+          return [null, okSelf, okCnt];
+        } else if ((al_len(aa) === 0n)) {
+          return xaeEqualLoop(rem, okSelf, okCnt, probe, plain);
+        } else if ((d >= 512n)) {
+          return [xaeEqualDepthHit(probe), okSelf, okCnt];
+        } else {
+          return xaeEqualLoop(xaePushEqVec(aa, bb, al_wrap((al_len(aa) - 1n)), al_wrap((d + 1n)), rem), okSelf, okCnt, probe, plain);
+        }
+      } else if ((mapp(aa) && mapp(bb))) {
+        if ((!(al_len(aa) === al_len(bb)))) {
+          return [null, okSelf, okCnt];
+        } else if ((al_len(aa) === 0n)) {
+          return xaeEqualLoop(rem, okSelf, okCnt, probe, plain);
+        } else if ((d >= 512n)) {
+          return [xaeEqualDepthHit(probe), okSelf, okCnt];
+        } else {
+          const [r, ok2, cnt2] = xaeEqualMapEntries(aa, bb, xaeEqualMapKeyOrder(mapKeys(aa), null, null), al_wrap((d + 1n)), null, okSelf, okCnt, plain);
+          if ((r === null)) {
+            return [null, ok2, cnt2];
+          } else if (al_eq(r, true)) {
+            return xaeEqualLoop(rem, ok2, cnt2, probe, plain);
+          } else {
+            return [xaeEqualDepthHit(probe), ok2, cnt2];
+          }
+        }
+      } else if (al_equal(aa, bb)) {
+        return xaeEqualLoop(rem, okSelf, okCnt, probe, plain);
+      } else {
+        return [null, okSelf, okCnt];
       }
     }
   }
@@ -9843,13 +9916,18 @@ export function xaeEqualLoop(stk: readonly unknown[], okSelf: readonly unknown[]
 // local
 function xaeEqualMode(a: unknown, b: unknown, plain: boolean): boolean {
   if ((pairp(a) || vecp(a) || mapp(a) || pairp(b) || vecp(b) || mapp(b))) {
-    return xaeEqualLoop([cons(0n, cons(a, b))], null, 0n, plain);
+    const [r, _ok, _cnt] = xaeEqualLoop([cons(0n, cons(a, b))], null, 0n, null, plain);
+    return al_eq(r, true);
   } else {
     return al_equal(a, b);
   }
 }
 
-/** Structural equality uses the conservative raw-struct path when no program provenance is available. */
+/**
+ * Structural equality matching AOT semantics (512-level container cap, identical operands NaN-checked at any depth,
+ * order-independent map entries, raw-struct vs boxed-vec parity); uses the conservative raw-struct path when no
+ * program provenance is available.
+ */
 export function xaeEqual(a: unknown, b: unknown): boolean {
   return xaeEqualMode(a, b, null);
 }

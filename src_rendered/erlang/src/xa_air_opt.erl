@@ -1215,28 +1215,32 @@ xa_air_opt_dense_cap() ->
 %% Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 % local
 xa_air_opt_rpo_dense(Blocks, Blkidx, ScanInstsP, Succs) ->
-    S0 = xa_air_opt_succs_at(Succs, 0, Blocks, Blkidx, ScanInstsP),
     Nb = al_len(Blocks),
-    case (S0 =:= nil orelse S0 =:= []) of
-        true -> [0];
-        false -> case (Nb =< xa_air_opt_dense_cap()) of
-            true -> xa_air_opt_rpo_dfs_dense(
-                0,
-                S0,
-                nil,
-                i64_vec_set(al_vec(lists:duplicate(Nb, 0)), 0, 1),
-                nil,
-                Blocks,
-                Blkidx,
-                ScanInstsP,
-                Succs
-            );
-            false -> Sm = case (Succs =:= nil orelse Succs =:= []) of
-                true -> xa_air_opt_rpo_succs(Blocks, 1, Nb, Blkidx, ScanInstsP, al_put(#{}, 0, S0));
-                false -> Succs
-            end,
-            xa_air_v_dfs_rpo_loop([al_cons(0, S0)], al_put(#{}, 0, true), nil, Sm)
-        end
+    case (Nb =< 0) of
+        true -> nil;
+        false ->
+            S0 = xa_air_opt_succs_at(Succs, 0, Blocks, Blkidx, ScanInstsP),
+            case (S0 =:= nil orelse S0 =:= []) of
+                true -> [0];
+                false -> case (Nb =< xa_air_opt_dense_cap()) of
+                    true -> xa_air_opt_rpo_dfs_dense(
+                        0,
+                        S0,
+                        nil,
+                        i64_vec_set(al_vec(lists:duplicate(Nb, 0)), 0, 1),
+                        nil,
+                        Blocks,
+                        Blkidx,
+                        ScanInstsP,
+                        Succs
+                    );
+                    false -> Sm = case (Succs =:= nil orelse Succs =:= []) of
+                        true -> xa_air_opt_rpo_succs(Blocks, 1, Nb, Blkidx, ScanInstsP, al_put(#{}, 0, S0));
+                        false -> Succs
+                    end,
+                    xa_air_v_dfs_rpo_loop([al_cons(0, S0)], al_put(#{}, 0, true), nil, Sm)
+                end
+            end
     end.
 
 %% Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
@@ -17260,6 +17264,13 @@ xa_air_opt_selftest() ->
                 (not (FnEffUnpriv =:= nil orelse FnEffUnpriv =:= [])) andalso
                 (xa_air_fn_effects(FnEffUnpriv) =:= 127)),
             "l-unpriv-callrt-no-eff-forge"
+        ),
+        xa_air_opt_st_check(
+            begin
+                Er = xa_air_opt_blks_rpo_opt(al_vec([]), nil, nil),
+                (al_null(al_car(Er)) andalso (al_len(al_cdr(Er)) =:= 0))
+            end,
+            "rpo-empty-blocks"
         )
     ],
     Fails = xa_air_opt_st_collect_fails(Checks, nil),

@@ -103,6 +103,13 @@
     ((pred (car xs)) (xan-list-all-p pred (cdr xs)))
     (t nil)))
 
+;; Tail-recursively check whether some element of a list satisfies a predicate function.
+(def (xan-list-any-p a) ((pred (xan-Pred a)) (xs (list a))) -> bool
+  (cond
+    ((null xs) nil)
+    ((pred (car xs)) t)
+    (t (xan-list-any-p pred (cdr xs)))))
+
 ;; Tail-recursively transform each list element through a pure function into a reversed accumulator.
 (def (xan-list-map-rev a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
   (if (null xs)
@@ -4176,7 +4183,9 @@
         ((eq hd 'cond)
          (xan-audit-eff-cond (cdr expr) bnd tctx ctx))
         ((and (eq hd 'case) (fx>= (xan-proper-list-len expr) 2))
-         (xan-let-ok ((_sr (xan-audit-eff-expr (cadr expr) bnd tctx ctx)))
+         ;; Duplicate case keys are a compile error everywhere, dead code included: reject them statically.
+         (xan-let-ok ((_dk (xan-case-validate-clauses (cddr expr) nil nil))
+                      (_sr (xan-audit-eff-expr (cadr expr) bnd tctx ctx)))
            (xan-audit-eff-case (cddr expr) bnd tctx ctx)))
         ((and (eq hd 'match) (fx>= (xan-proper-list-len expr) 2))
          (xan-let-ok ((_sr (xan-audit-eff-expr (cadr expr) bnd tctx ctx)))
@@ -4340,7 +4349,10 @@
          ((eq hd 'case)
           (if (fx< (xan-proper-list-len expr) 2)
             (xan-err-cat "Malformed case in " ctx)
-            (xan-let-ok ((sr (xan-audit-expr (cadr expr) bnd ctx allowed effects dmap smap vmap tctx)))
+            ;; Duplicate case keys are a compile error everywhere (contracts and dead branches included): reject them
+            ;; statically, not only where symbolic evaluation reaches the case.
+            (xan-let-ok ((dk (xan-case-validate-clauses (cddr expr) nil nil))
+                         (sr (xan-audit-expr (cadr expr) bnd ctx allowed effects dmap smap vmap tctx)))
               (xan-audit-case-clauses (cddr expr) bnd ctx allowed effects dmap smap vmap tctx))))
          ((eq hd 'match)
           (if (fx< (xan-proper-list-len expr) 2)
@@ -6846,25 +6858,32 @@
 ;;; Section 5: Symbolic VC Generator (Contracts, Safety, Termination & Laws)
 ;;; ============================================================================
 
-;; Symbolic State: (vec next-id terms tcache hyps-le hyps-teq hyps-tne vc-cnt cert-cnt)
+;; Symbolic State: (vec next-id terms tcache hyps-le hyps-teq hyps-tne vc-cnt cert-cnt evs check-mode)
+;; `evs` logs the runtime checks (trap events) this path definitely executed; `check-mode` makes event sites
+;; demand a justification from that log instead of extending it (used only by the --equiv-orig trap model).
 
 ;; Create the initial symbolic state with canonical boolean literal terms t (id 0), nil (id 1), and t != nil.
 (def xan-st-init ()
   (let* ((t0 (put (put (map) 0 (vec 'app (cons 'bool-lit t) nil 'bool))
                   1 (vec 'app (cons 'bool-lit nil) nil 'bool)))
          (c0 (put (put (map) "bool:t" 0) "bool:nil" 1)))
-    (vec 2 t0 c0 nil nil (list (cons 0 1)) 0 0)))
+    (vec 2 t0 c0 nil nil (list (cons 0 1)) 0 0 nil nil)))
 
 ;; Return the reserved symbolic term ID (0) representing boolean true.
 (def xan-st-true-id () 0)
 ;; Return the reserved symbolic term ID (1) representing boolean false/nil.
 (def xan-st-false-id () 1)
 
+;; Return the path's trap-event log: (vec kind term-ids) entries for runtime checks that definitely executed.
+(def xan-st-evs (st) (vec-get-or st 8 nil))
+;; Return the equivalence check-mode flag (non-nil: event sites must be justified by the log, never extend it).
+(def xan-st-mode (st) (vec-get-or st 9 nil))
+
 ;; Allocate a new uncached symbolic term ID with the given descriptor in the state.
 (def xan-st-alloc-fresh (st desc)
   (let ((id (at st 0)))
     (cons id (vec (fx+ id 1) (put (at st 1) id desc) (at st 2)
-                  (at st 3) (at st 4) (at st 5) (at st 6) (at st 7)))))
+                  (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (xan-st-evs st) (xan-st-mode st)))))
 
 ;; Hash-cons a deterministic symbolic term by string key so identical expressions share one term ID.
 (def xan-st-alloc-cached (st key desc)
@@ -6873,12 +6892,12 @@
       (cons (get tc key) st)
       (let ((id (at st 0)))
         (cons id (vec (fx+ id 1) (put (at st 1) id desc) (put tc key id)
-                      (at st 3) (at st 4) (at st 5) (at st 6) (at st 7)))))))
+                      (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (xan-st-evs st) (xan-st-mode st)))))))
 
 ;; Conjoin a canonical linear inequality hypothesis (lin <= 0) onto a symbolic path state.
 (def xan-st-add-le (st lin)
   (vec (at st 0) (at st 1) (at st 2) (cons lin (at st 3))
-       (at st 4) (at st 5) (at st 6) (at st 7)))
+       (at st 4) (at st 5) (at st 6) (at st 7) (xan-st-evs st) (xan-st-mode st)))
 
 ;; Conjoin an exact integer equality (lin = 0) as both lin <= 0 and -lin <= 0.
 (def xan-st-add-eq-int (st lin)
@@ -6890,7 +6909,7 @@
   (if (fx= t1 t2)
     st
     (let* ((s1 (vec (at st 0) (at st 1) (at st 2) (at st 3)
-                    (cons (cons t1 t2) (at st 4)) (at st 5) (at st 6) (at st 7)))
+                    (cons (cons t1 t2) (at st 4)) (at st 5) (at st 6) (at st 7) (xan-st-evs st) (xan-st-mode st)))
            (terms (at s1 1)))
       (if (and (xan-term-is-int-p t1 terms) (xan-term-is-int-p t2 terms))
         (xan-st-add-eq-int s1 (xan-lin-sub (xan-lin-var t1) (xan-lin-var t2)))
@@ -6899,12 +6918,17 @@
 ;; Record a term disequality hypothesis (t1 != t2) onto a symbolic path state.
 (def xan-st-add-tne (st t1 t2)
   (vec (at st 0) (at st 1) (at st 2) (at st 3)
-       (at st 4) (cons (cons t1 t2) (at st 5)) (at st 6) (at st 7)))
+       (at st 4) (cons (cons t1 t2) (at st 5)) (at st 6) (at st 7) (xan-st-evs st) (xan-st-mode st)))
 
 ;; Increment the state's verified VC and kernel-checked certificate counters.
 (def xan-st-bump-vc (st n-vc n-cert)
   (vec (at st 0) (at st 1) (at st 2) (at st 3)
-       (at st 4) (at st 5) (fx+ (at st 6) n-vc) (fx+ (at st 7) n-cert)))
+       (at st 4) (at st 5) (fx+ (at st 6) n-vc) (fx+ (at st 7) n-cert) (xan-st-evs st) (xan-st-mode st)))
+
+;; Return the state with a replaced trap-event log and check-mode flag (all path facts and counters kept).
+(def xan-st-with-evs (st evs mode)
+  (vec (at st 0) (at st 1) (at st 2) (at st 3)
+       (at st 4) (at st 5) (at st 6) (at st 7) evs mode))
 
 ;; Intern a cached symbolic term constrained to equal a specific exact BigInt constant.
 (def xan-st-int-const (st n)
@@ -7033,6 +7057,236 @@
         ((eq (car dr) 'kernel-err) (cons nil (cdr dr)))
         ((eq (car dr) 'dead) (xan-vc-prune-branches (cdr brs) acc))
         (t (xan-vc-prune-branches (cdr brs) (cons (vec (at br 0) (at br 1) (cdr dr)) acc)))))))
+
+;; ---- --equiv-orig trap-event model ----
+;; Every runtime check the verifier does not prove away (an unvalidated value meeting a type guard, a re-checked
+;; accessor, an ADT arity check, an opaque call) can trap on inputs that pass the entry guards. Normal evaluation logs
+;; each such check as an event `(vec kind term-ids)`; in check mode (st slot 9 = t) an event must instead be justified
+;; by a logged event of the same kind on provably equal terms, so an optimized body never traps where the original
+;; returns (and, run in the other direction, never returns where it traps). Mode 'off silences contract evaluation.
+
+;; Does kind k occur in the kind list ks (exact `equal`, kinds may carry pattern or type text)?
+(def xan-ev-kind-in-p (k ks)
+  (cond
+    ((null ks) nil)
+    ((equal k (car ks)) t)
+    (t (xan-ev-kind-in-p k (cdr ks)))))
+
+;; Are terms a and b provably equal on this path (identical ids, or a kernel-certified refutation of a != b)?
+(def xan-ev-term-eq-p (st a b)
+  (cond
+    ((fx= a b) t)
+    ((not (equal (xan-term-kind a (at st 1)) (xan-term-kind b (at st 1)))) nil)
+    (t (eq (car (xan-st-check-dead (xan-st-add-tne st a b))) 'dead))))
+
+;; Are two term-id lists of equal length pairwise provably equal on this path?
+(def xan-ev-terms-eq-p (st as bs)
+  (cond
+    ((and (null as) (null bs)) t)
+    ((or (null as) (null bs)) nil)
+    ((xan-ev-term-eq-p st (car as) (car bs)) (xan-ev-terms-eq-p st (cdr as) (cdr bs)))
+    (t nil)))
+
+;; Does the event log hold an event whose kind is in ks and whose terms are provably equal to tids?
+(def xan-ev-logged-p (st ks tids evs)
+  (cond
+    ((null evs) nil)
+    ((and (xan-ev-kind-in-p (at (car evs) 0) ks) (xan-ev-terms-eq-p st (at (car evs) 1) tids)) t)
+    (t (xan-ev-logged-p st ks tids (cdr evs)))))
+
+;; Append a path fact (never a runtime check) to the trap-event log in every mode, e.g. a `deriv` (r a b) entry.
+(def xan-st-add-ev-fact (st kind tids)
+  (xan-st-with-evs st (cons (vec kind tids) (xan-st-evs st)) (xan-st-mode st)))
+
+;; Record an `int-ok` fact for every validated i64 constructor argument: a payload or generic field read back from the
+;; freshly built value is bound unvalidated, yet is that same integer term. The fact only ever justifies such an exact
+;; read-back (xan-ev-int-ok-rb-p), never a term that is merely provably equal to the argument.
+(def xan-st-add-int-facts (st aids aks)
+  (cond
+    ((or (null aids) (null aks)) st)
+    ((eq (car aks) 'int) (xan-st-add-int-facts (xan-st-add-ev-fact st 'int-ok (list (car aids))) (cdr aids) (cdr aks)))
+    (t (xan-st-add-int-facts st (cdr aids) (cdr aks)))))
+
+;; Is term id x in the id list xs?
+(def xan-ev-id-in-p (x xs)
+  (cond
+    ((null xs) nil)
+    ((fx= x (car xs)) t)
+    (t (xan-ev-id-in-p x (cdr xs)))))
+
+;; Seed the integer-known id set with the terms of logged int/fix61/raw64 checks (runtime checks that executed).
+(def xan-ev-int-seed (evs acc)
+  (cond
+    ((null evs) acc)
+    ((xan-ev-kind-in-p (at (car evs) 0) (list 'int 'fix 'raw))
+     (xan-ev-int-seed (cdr evs) (cons (car (at (car evs) 1)) acc)))
+    (t (xan-ev-int-seed (cdr evs) acc))))
+
+;; Collect the argument term ids of the `int-ok` facts on this path (validated i64 constructor arguments).
+(def xan-ev-int-ok-ids (evs acc)
+  (cond
+    ((null evs) acc)
+    ((eq (at (car evs) 0) 'int-ok) (xan-ev-int-ok-ids (cdr evs) (cons (car (at (car evs) 1)) acc)))
+    (t (xan-ev-int-ok-ids (cdr evs) acc))))
+
+;; Is term tid an exact read-back of a validated i64 constructor argument (an `int-ok` id in oks)? Either that argument's
+;; own term (a match binder on a constructor term binds the payload term itself) or a struct accessor applied directly to
+;; an `smake` term whose accessed argument is one. Structural only: a term that is merely provably equal to such an
+;; argument (through a requires equality that never ran, say) is not a read-back, so an unrelated constructor call on a
+;; validated x can never stand in for an integer check on an unvalidated element (rev-1 R34 HIGH-2).
+(def xan-ev-int-ok-rb-p (st tid oks)
+  (or (xan-ev-id-in-p tid oks)
+      (let ((d (get (at st 1) tid)))
+        (and (not (null d)) (eq (at d 0) 'app) (pairp (at d 1)) (eq (car (at d 1)) 'sget)
+             (pairp (at d 2))
+             (let ((sd (get (at st 1) (car (at d 2)))))
+               (and (not (null sd)) (eq (at sd 0) 'app) (pairp (at sd 1)) (eq (car (at sd 1)) 'smake)
+                    (eq (cdr (at sd 1)) (cadr (at d 1)))
+                    (let ((aid (nth (cddr (at d 1)) (at sd 2))))
+                      (and (not (null aid)) (xan-ev-id-in-p aid oks)))))))))
+
+;; Add every derivation operand that is an exact int-ok read-back to an integer-known id set.
+(def xan-ev-int-rb-seed (st evs oks acc)
+  (cond
+    ((null evs) acc)
+    ((eq (at (car evs) 0) 'deriv)
+     (let* ((ids (at (car evs) 1))
+            (a1 (if (and (not (xan-ev-id-in-p (nth 1 ids) acc)) (xan-ev-int-ok-rb-p st (nth 1 ids) oks))
+                  (cons (nth 1 ids) acc)
+                  acc))
+            (a2 (if (and (not (xan-ev-id-in-p (nth 2 ids) a1)) (xan-ev-int-ok-rb-p st (nth 2 ids) oks))
+                  (cons (nth 2 ids) a1)
+                  a1)))
+       (xan-ev-int-rb-seed st (cdr evs) oks a2)))
+    (t (xan-ev-int-rb-seed st (cdr evs) oks acc))))
+
+;; One closure step over `deriv` (r a b) facts: r known gives a and b; a and b known give r.
+(def xan-ev-int-step (k evs)
+  (if (null evs)
+    k
+    (let ((e (car evs)))
+      (if (not (eq (at e 0) 'deriv))
+        (xan-ev-int-step k (cdr evs))
+        (let* ((ids (at e 1))
+               (r (nth 0 ids)) (a (nth 1 ids)) (b (nth 2 ids))
+               (k1 (cond
+                     ((xan-ev-id-in-p r k)
+                      (let ((ka (if (xan-ev-id-in-p a k) k (cons a k))))
+                        (if (xan-ev-id-in-p b ka) ka (cons b ka))))
+                     ((and (xan-ev-id-in-p a k) (xan-ev-id-in-p b k)) (cons r k))
+                     (t k))))
+          (xan-ev-int-step k1 (cdr evs)))))))
+
+;; Saturate the integer-known id set (each step only grows it; the ids are finite).
+(def xan-ev-int-close (k evs)
+  (let ((k2 (xan-ev-int-step k evs)))
+    (if (fx= (xan-proper-list-len k2) (xan-proper-list-len k)) k (xan-ev-int-close k2 evs))))
+
+;; Does some id of k provably equal term tid on this path?
+(def xan-ev-any-eq-p (st tid k)
+  (cond
+    ((null k) nil)
+    ((xan-ev-term-eq-p st tid (car k)) t)
+    (t (xan-ev-any-eq-p st tid (cdr k)))))
+
+;; Is "term tid is an exact integer" established on this path? Either by a logged int, fix61 or raw64 check (on tid or a
+;; provably equal term), closed under derivations, or by an exact read-back of a validated constructor argument (the
+;; read-back term itself, or a derivation closed over such read-backs and checks). int-ok facts never close through
+;; provable equality: an argument x that some constructor received is not an integer check on any term equal to x.
+(def xan-ev-int-known-p (st tid)
+  (let* ((evs (xan-st-evs st))
+         (kc (xan-ev-int-close (xan-ev-int-seed evs nil) evs)))
+    (cond
+      ((xan-ev-id-in-p tid kc) t)
+      (t
+       (let ((oks (xan-ev-int-ok-ids evs nil)))
+         (cond
+           ((and (not (null oks)) (xan-ev-int-ok-rb-p st tid oks)) t)
+           ((and (not (null oks))
+                 (xan-ev-id-in-p tid (xan-ev-int-close (xan-ev-int-rb-seed st evs oks kc) evs)))
+            t)
+           (t (xan-ev-any-eq-p st tid kc))))))))
+
+;; Is term tid integer-known from exact read-backs alone (an int-ok read-back, or a derivation closed over such
+;; read-backs only), with no logged check and no provable equality involved?
+(def xan-ev-int-rb-known-p (st tid oks)
+  (or (xan-ev-int-ok-rb-p st tid oks)
+      (xan-ev-id-in-p tid (xan-ev-int-close (xan-ev-int-rb-seed st (xan-st-evs st) oks nil) (xan-st-evs st)))))
+
+;; Can this runtime check never trap? An integer check on an exact read-back of a validated constructor argument (or on a
+;; derivation over such read-backs), a two-operand numeric check on two of them, or a fix61/raw64 check on one whose range
+;; is provable. Such a vacuous check is no trap event, so normal mode never logs it: re-reading x out of a constructor of x
+;; tests nothing, and must never stand in for a real check on another term that a requires equality equates with x
+;; (rev-1 R34 HIGH-2). In check mode the same check is still justified through xan-ev-int-known-p.
+(def xan-ev-vacuous-p (st kind tids)
+  (let ((oks (xan-ev-int-ok-ids (xan-st-evs st) nil)))
+    (cond
+      ((null oks) nil)
+      ((eq kind 'int) (xan-ev-int-rb-known-p st (car tids) oks))
+      ((or (eq kind 'num2) (eq kind 'num2d) (eq kind 'num2i))
+       (and (xan-ev-int-rb-known-p st (car tids) oks) (xan-ev-int-rb-known-p st (cadr tids) oks)))
+      ((or (eq kind 'fix) (eq kind 'raw))
+       (and (xan-ev-int-rb-known-p st (car tids) oks)
+            (car (if (eq kind 'fix)
+                   (xan-vc-prove-range st (car tids) (xan-fx-min) (xan-fx-max) "vacuous fix61 check")
+                   (xan-vc-prove-range st (car tids) (xan-i64-raw-min) (xan-i64-raw-max) "vacuous raw64 check")))))
+      (t nil))))
+
+;; Error for a runtime check that the other body never performed (so one body may trap where the other returns); the
+;; equivalence driver prefixes the function name.
+(def xan-ev-fail (kind)
+  (cons nil (cat "runtime check (" (format-sexp kind)
+                 ") performed by one body is missing from the other, so one may trap where the other returns")))
+
+;; Justify one check-mode event: an identical-kind logged event on provably equal terms, an integer check implied
+;; by a logged integer/range check (two known-integer operands never trap: a divisor was proved nonzero on this path),
+;; or a fix61/raw64 range provable from the path once integrality is known.
+(def xan-ev-justify (st kind tids)
+  (cond
+    ((xan-ev-logged-p st (if (eq kind 'raw) (list 'raw 'fix) (list kind)) tids (xan-st-evs st)) (cons t st))
+    ((and (eq kind 'int) (xan-ev-int-known-p st (car tids))) (cons t st))
+    ((and (or (eq kind 'num2) (eq kind 'num2d) (eq kind 'num2i))
+          (xan-ev-int-known-p st (car tids)) (xan-ev-int-known-p st (cadr tids)))
+     (cons t st))
+    ((and (or (eq kind 'fix) (eq kind 'raw)) (xan-ev-int-known-p st (car tids)))
+     (let ((r (if (eq kind 'fix)
+                (xan-vc-prove-range st (car tids) (xan-fx-min) (xan-fx-max) "equivalence fix61 check")
+                (xan-vc-prove-range st (car tids) (xan-i64-raw-min) (xan-i64-raw-max) "equivalence raw64 check"))))
+       (if (car r) r (xan-ev-fail kind))))
+    (t (xan-ev-fail kind))))
+
+;; Record (normal mode), justify (check mode) or ignore (mode 'off) one runtime-check event on a path state; a check that
+;; can never trap (xan-ev-vacuous-p) is not recorded.
+(def xan-st-event (st kind tids)
+  (let ((m (xan-st-mode st)))
+    (cond
+      ((null m)
+       (if (xan-ev-vacuous-p st kind tids)
+         (cons t st)
+         (cons t (xan-st-with-evs st (cons (vec kind tids) (xan-st-evs st)) nil))))
+      ((eq m 'off) (cons t st))
+      (t (xan-ev-justify st kind tids)))))
+
+;; Silence event logging/checking on a state (contract evaluation is never executed by compiled code).
+(def xan-st-ev-off (st) (xan-st-with-evs st (xan-st-evs st) 'off))
+
+;; True only in equivalence check mode, where trap-based assumptions are skipped until their event is justified.
+(def xan-st-checking-p (st) (eq (xan-st-mode st) t))
+
+;; Restore the trap-event log and mode of `from` onto `st` after a silenced contract evaluation.
+(def xan-st-ev-restore (st from) (xan-st-with-evs st (xan-st-evs from) (xan-st-mode from)))
+
+;; Restore the trap-event log and mode of `from` onto every state in a list.
+(def xan-st-ev-restore-list (sts from acc)
+  (if (null sts)
+    (reverse acc)
+    (xan-st-ev-restore-list (cdr sts) from (cons (xan-st-ev-restore (car sts) from) acc))))
+
+;; Reset each (env . state) pair to an empty trap-event log in normal mode (the entry state after a silenced requires).
+(def xan-st-ev-reset-ests (ests acc)
+  (if (null ests)
+    (reverse acc)
+    (xan-st-ev-reset-ests (cdr ests) (cons (cons (car (car ests)) (xan-st-with-evs (cdr (car ests)) nil nil)) acc))))
 
 ;; Global VC Environment accessors
 ;; genv = (vec smap dmap vmap fnmap tsigs cg cur-fn cur-p-ids cur-decs cur-adt-ps inline-depth sopmap tctx)
@@ -7519,10 +7773,14 @@
            (st0 (at b 2)))
       (if (not (xan-int-operands-ok-p ka kb is-fx))
         (cons nil (cat "Numeric comparison '" (str op) "' requires int operands, got " (str ka) " and " (str kb)))
-        (xan-let-ok ((sr (if is-fx
-                           (xan-let-ok ((r1 (xan-vc-prove-range st0 a (xan-fx-min) (xan-fx-max) (cat (str op) " lhs fixnum"))))
-                             (xan-vc-prove-range r1 v2 (xan-fx-min) (xan-fx-max) (cat (str op) " rhs fixnum")))
-                           (cons t st0))))
+        (xan-let-ok ((sr (cond
+                           (is-fx
+                            (xan-let-ok ((r1 (xan-vc-prove-range st0 a (xan-fx-min) (xan-fx-max) (cat (str op) " lhs fixnum"))))
+                              (xan-vc-prove-range r1 v2 (xan-fx-min) (xan-fx-max) (cat (str op) " rhs fixnum"))))
+                           ;; The integer type check on the one unvalidated operand is a runtime trap event.
+                           ((xan-utd-p ka) (xan-st-event st0 'int (list a)))
+                           ((xan-utd-p kb) (xan-st-event st0 'int (list v2)))
+                           (t (cons t st0)))))
           (let ((st sr)
                 (d-ab (xan-lin-sub (xan-lin-var a) (xan-lin-var v2)))
                 (d-ba (xan-lin-sub (xan-lin-var v2) (xan-lin-var a))))
@@ -8050,8 +8308,10 @@
         ((not (eq k 'int))
          (xan-vc-guard-int-args (cdr aids) (cdr aks) (cdr ks) (cdr gs) lo hi st desc))
         ((xan-utd-int-p ak)
+         ;; The runtime guard justifies the range, so it is assumed only in normal mode: in equivalence check mode the
+         ;; enclosing call/constructor event is justified first, and in a contract (mode 'off) no guard ever runs.
          (xan-vc-guard-int-args (cdr aids) (cdr aks) (cdr ks) (cdr gs) lo hi
-           (if g (xan-st-assume-range st aid lo hi) st) desc))
+           (if (and g (null (xan-st-mode st))) (xan-st-assume-range st aid lo hi) st) desc))
         (t
          (xan-let-ok ((r (xan-vc-prove-range st aid lo hi desc)))
            (xan-vc-guard-int-args (cdr aids) (cdr aks) (cdr ks) (cdr gs) lo hi r desc)))))))
@@ -8067,17 +8327,29 @@
            (rk (xan-arith-result-kind ka kb is-fx)))
       (if (null rk)
         (cons nil (cat "Arithmetic op '" (str op) "' requires int operands, got " (str ka) " and " (str kb)))
-        (xan-let-ok ((st (if is-fx
-                           (xan-let-ok ((r1 (xan-vc-prove-range st0 a (xan-fx-min) (xan-fx-max) (cat (str op) " lhs fixnum"))))
-                             (xan-vc-prove-range r1 v2 (xan-fx-min) (xan-fx-max) (cat (str op) " rhs fixnum")))
-                           (cons t st0))))
+        (xan-let-ok ((st (cond
+                           (is-fx
+                            (xan-let-ok ((r1 (xan-vc-prove-range st0 a (xan-fx-min) (xan-fx-max) (cat (str op) " lhs fixnum"))))
+                              (xan-vc-prove-range r1 v2 (xan-fx-min) (xan-fx-max) (cat (str op) " rhs fixnum"))))
+                           ;; Runtime numeric type checks on unvalidated operands are trap events. Two unvalidated
+                           ;; operands: + - * accept two floats, / too (a float 0.0 divisor gives inf), mod traps on
+                           ;; floats, so each class gets its own event kind.
+                           ((xan-utd-p rk)
+                            (xan-st-event st0 (cond ((eq op 'mod) 'num2i) ((eq op '/) 'num2d) (t 'num2)) (list a v2)))
+                           ((xan-utd-p ka) (xan-st-event st0 'int (list a)))
+                           ((xan-utd-p kb) (xan-st-event st0 'int (list v2)))
+                           (t (cons t st0)))))
           (cond
             ;; F1: two unvalidated operands: float op float does not trap (1.5 - 1.5 = 0.0), so no integer equation is
             ;; recorded and the result is a fresh unconstrained (utd . int) term; a divisor must still be nonzero.
+            ;; The result term is hash-consed per (op, ordered operands): evaluation is deterministic, but operands are
+            ;; never swapped (float op order can change NaN payloads). A derivation fact records that, once the num2
+            ;; check passed, the result is an integer exactly when both operands are.
             ((xan-utd-p rk)
              (xan-let-ok ((s1 (if (or (eq op '/) (eq op 'mod)) (xan-vc-prove-nz st v2 (cat (str op) " divisor != 0")) (cons t st))))
-               (let ((ar (xan-st-alloc-fresh s1 (vec 'var "__utd_arith" 'int))))
-                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec (car ar) rk (cdr ar)) acc)))))
+               (let* ((ar (xan-st-alloc-cached s1 (cat "utdarith:" (str op) ":" (str a) ":" (str v2)) (vec 'var "__utd_arith" 'int)))
+                      (s2 (xan-st-add-ev-fact (cdr ar) 'deriv (list (car ar) a v2))))
+                 (xan-vc-eval-arith-op op is-fx (cdr brs) (cons (vec (car ar) rk s2) acc)))))
             ((or (eq op '+) (eq op 'fx+))
              (let* ((ar (xan-st-alloc-fresh st (vec 'var "__add" 'int)))
                     (rid (car ar))
@@ -8899,12 +9171,63 @@
 ;; Match arm dispatcher across all clauses (pre-scans all arms for V-05 soundness, then expands ADT scrutinee!)
 (def xan-vc-eval-match-clauses (cls sv sk env sts cov-adts genv exp-k acc-brs)
   (let* ((bk (xan-strip-utd sk))
-         (utd-adt-p (and (xan-utd-p sk) (pairp bk) (or (eq (car bk) 'data) (eq (car bk) 'struct)))))
-    (xan-let-ok ((_chk (xan-vc-prescan-match-utd cls bk utd-adt-p (xan-ge-vmap genv) (xan-ge-smap genv) (map))))
-      (xan-let-ok ((er (if (and (pairp bk) (eq (car bk) 'data))
-                         (xan-vc-expand-adt-sts sv bk sts genv nil)
+         (utd-adt-p (and (xan-utd-p sk) (pairp bk) (or (eq (car bk) 'data) (eq (car bk) 'struct))))
+         (is-adt (and (pairp bk) (eq (car bk) 'data))))
+    (xan-let-ok ((_chk (xan-vc-prescan-match-utd cls bk utd-adt-p (xan-ge-vmap genv) (xan-ge-smap genv) (map)))
+                 ;; The runtime tag/arity checks of an ADT match are a trap event, justified before the expansion; a value
+                 ;; this path just built with a constructor is well-formed, so flat patterns on it cannot trap.
+                 (ests (if (and is-adt (not (and (xan-ev-ctor-term-p sv (car sts)) (xan-ev-pats-flat-p cls (xan-ge-vmap genv)))))
+                         (xan-st-event-list sts (xan-ev-match-kind cls (xan-ge-vmap genv) (car sts)) (list sv) nil)
                          (cons t sts))))
+      (xan-let-ok ((er (if is-adt
+                         (xan-vc-expand-adt-sts sv bk ests genv nil)
+                         (cons t ests))))
         (xan-vc-eval-match-clauses-loop cls sv sk env er cov-adts genv exp-k acc-brs)))))
+
+;; Record or justify one trap event on every state of a list.
+(def xan-st-event-list (sts kind tids acc)
+  (if (null sts)
+    (cons t (reverse acc))
+    (xan-let-ok ((s1 (xan-st-event (car sts) kind tids)))
+      (xan-st-event-list (cdr sts) kind tids (cons s1 acc)))))
+
+;; Canonical arity-check shape of a match pattern: binders become `_` (they never trap), constructor heads and
+;; literals stay, so matches differing only in binder names share one trap-event kind.
+(def xan-ev-pat-shape (pat vmap)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)))
+     (if (and (has vmap pat) (null (at (get vmap pat) 2))) pat '_))
+    ((and (pairp pat) (xan-proper-list-p pat) (not (eq (car pat) 'quote)))
+     (cons (car pat) (xan-list-map (lambda (p) (xan-ev-pat-shape p vmap)) (cdr pat))))
+    (t pat)))
+
+;; Is term sv an ADT constructor application built on this path (a freshly constructed, well-formed value)?
+(def xan-ev-ctor-term-p (sv st)
+  (let ((d (get (at st 1) sv)))
+    (and (not (null d)) (eq (at d 0) 'app) (pairp (at d 1)) (eq (car (at d 1)) 'ctor))))
+
+;; Is a canonical pattern shape flat: a top-level constructor (or `_`) whose arguments are only `_` or literals, so
+;; matching it checks just the scrutinee's own tag/arity and never inspects a payload?
+(def xan-ev-pat-flat-p (sh top)
+  (cond
+    ((eq sh '_) t)
+    ((or (null sh) (eq sh t) (numberp sh) (stringp sh)) t)
+    ((symbolp sh) top)
+    ((and top (pairp sh) (eq (car sh) 'or)) (xan-list-all-p (lambda (x) (xan-ev-pat-flat-p x t)) (cdr sh)))
+    ((and top (pairp sh) (symbolp (car sh)) (not (eq (car sh) 'quote)))
+     (xan-list-all-p (lambda (x) (xan-ev-pat-flat-p x nil)) (cdr sh)))
+    (t nil)))
+
+;; Are all clause patterns flat (see xan-ev-pat-flat-p)?
+(def xan-ev-pats-flat-p (cls vmap)
+  (xan-list-all-p (lambda (cl) (xan-ev-pat-flat-p (xan-ev-pat-shape (at (xan-split-match-clause cl) 1) vmap) t)) cls))
+
+;; Trap-event kind of an ADT match: the clause pattern shapes; a `:when` guard decides which later arm runs its checks,
+;; so a guarded match gets a site-unique kind that no other evaluation can justify (fail closed).
+(def xan-ev-match-kind (cls vmap st)
+  (if (xan-list-any-p (lambda (cl) (at (xan-split-match-clause cl) 2)) cls)
+    (cons 'match-guarded (at st 0))
+    (cons 'match (format-sexp (xan-list-map (lambda (cl) (xan-ev-pat-shape (at (xan-split-match-clause cl) 1) vmap)) cls)))))
 
 ;; Retype a matched-ADT branch returning a known constructor `vn` from `(data D s1..sn)` to `exp-k = (data D t1..tn)`
 ;; when `vn`'s instantiated field kinds are identical under both parameter lists (e.g. `(Err e)` / `(None)` short-circuit).
@@ -9042,7 +9365,7 @@
 ;; Preserve updated VC and certificate counters from a sub-proof without leaking temporary path hypotheses.
 (def xan-st-with-counts (st n-vc n-cert)
   (vec (at st 0) (at st 1) (at st 2) (at st 3)
-       (at st 4) (at st 5) n-vc n-cert))
+       (at st 4) (at st 5) n-vc n-cert (xan-st-evs st) (xan-st-mode st)))
 
 ;; Lex decrease check: cur-ids and arg-ids (non-empty same length).
 ;; To prove (a0 < c0 \/ (a0 = c0 /\ rest)):
@@ -9174,7 +9497,8 @@
       (xan-vc-bind-call-env (cdr pnames) (cdr aids) (cdr aks) (cdr pks) (cdr gs)
         (put env (car pnames) (cons (car aids) bk))))))
 
-;; Per-parameter runtime-guard flags of a signature: any parameter mentioning a function type parameter is unguarded.
+;; Per-parameter validation flags of a signature (xan-vc-bind-call-env, xan-vc-guard-int-args): a parameter mentioning a
+;; function type parameter is never trusted as its formal kind, since its guard checks only the outer shape.
 (def xan-sig-param-guards (sig)
   (let ((tps (at sig 8))
         (ptys (at sig 9)))
@@ -9182,30 +9506,48 @@
       (xan-repeat-kind (xan-proper-list-len (at sig 0)) t nil)
       (xan-list-map (lambda (pt) (not (xan-type-has-tparam-p pt tps))) ptys))))
 
+;; Per-parameter runtime-guard flags of a signature for xan-vc-contract-guard-check: the compiler emits an entry guard for
+;; every parameter whose declared type has a checked code (xan-field-type-guarded-p mirrors xa-norm-type-in), so a
+;; polymorphic `(list a)`, `(vec a)`, `(G a)`, `(tuple a i64)`, `(map k v)`, `(pair a b)` or `(fn (a) b)` parameter is
+;; guarded too; only a bare type parameter, `any`, `bool` and their `(? T)` forms are not.
+(def xan-sig-param-guarded-p (sig)
+  (let ((tps (at sig 8))
+        (ptys (at sig 9)))
+    (if (null tps)
+      (xan-repeat-kind (xan-proper-list-len (at sig 0)) t nil)
+      (xan-list-map (lambda (pt) (xan-field-type-guarded-p pt tps)) ptys))))
+
 ;; Does a signature's return type mention any function type parameter (unguarded polymorphic return, C6)?
 (def xan-sig-ret-bare-tparam-p (sig)
   (xan-type-has-tparam-p (at sig 10) (at sig 8)))
 
+;; Trap-event kind of a runtime return/field guard check: fix61 for i64, else the guarded kind's printed form.
+(def xan-ev-guard-kind (k)
+  (if (eq k 'int) 'fix (cons 'ret (format-sexp k))))
+
 ;; Apply an inlined callee's runtime return guard to its result branches: an unvalidated result of a guarded concrete
-;; non-values/non-bool/non-opt/non-tuple kind is validated by the return guard; unguarded, values, bool, (? T), and tuple results stay utd.
+;; non-values/non-bool/non-opt/non-tuple kind is validated by the return guard (a trap event); unguarded, values, bool,
+;; (? T) and tuple results, and every result inside a contract (mode 'off, where no guard runs), stay utd.
 (def xan-vc-guard-ret-brs (brs ret-k guarded acc)
   (if (null brs)
-    (reverse acc)
+    (cons t (reverse acc))
     (let* ((b (car brs))
            (k (at b 1))
            (eff-ret (xan-unwrap-single-val ret-k)))
       (if (and guarded (not (xan-values-kind-p ret-k)) (xan-utd-p k)
+               (not (eq (xan-st-mode (at b 2)) 'off))
                (not (xan-bool-or-opt-bool-p eff-ret))
                (not (xan-opt-kind-p eff-ret))
                (not (xan-union-kind-p eff-ret))
                (not (xan-tuple-kind-p eff-ret))
                (xan-kind-compat-p (cdr k) eff-ret))
-        (xan-vc-guard-ret-brs (cdr brs) ret-k guarded
-          (cons (vec (at b 0) eff-ret
-                     (if (eq eff-ret 'int)
-                       (xan-st-assume-range (at b 2) (at b 0) (xan-fx-min) (xan-fx-max))
-                       (at b 2)))
-                acc))
+        (xan-let-ok ((se (xan-st-event (at b 2) (xan-ev-guard-kind eff-ret) (list (at b 0)))))
+          (xan-vc-guard-ret-brs (cdr brs) ret-k guarded
+            (cons (vec (at b 0) eff-ret
+                       (if (eq eff-ret 'int)
+                         (xan-st-assume-range se (at b 0) (xan-fx-min) (xan-fx-max))
+                         se))
+                  acc)))
         (xan-vc-guard-ret-brs (cdr brs) ret-k guarded (cons b acc))))))
 
 ;; Verify call argument count and kind compatibility against a function or constructor signature; the callee's
@@ -9559,19 +9901,25 @@
     (t (xan-vc-all-nonnull-p (cdr xs)))))
 
 ;; Project opaque multi-value return slots into deterministic (val-slot i) symbolic terms, preserving utd/bool/opt-bool.
+;; Inside a contract (mode 'off) the producing call never runs, so no slot inherits the callee's verified fix61/tuple
+;; facts: each slot is an unvalidated term (an actual bind of the same call in a body hash-conses to that term and adds
+;; its facts there).
 (def xan-vc-project-val-slots (vid slot-ks idx st ids-acc ks-acc)
   (if (null slot-ks)
     (vec (reverse ids-acc) (reverse ks-acc) st)
     (let* ((sk (car slot-ks))
            (base-sk (xan-strip-utd sk))
+           (in-contract (eq (xan-st-mode st) 'off))
            (bk (cond
                  ((xan-utd-p sk) sk)
+                 (in-contract (xan-utd-kind base-sk))
                  ((xan-bool-or-opt-bool-p sk) (xan-utd-kind sk))
                  (t sk)))
            (ar (xan-st-app st (cat "val-slot:" (str idx)) (cons 'val-slot idx) (list vid) base-sk))
            (sid (car ar))
            (s1 (cdr ar))
            (s2 (cond
+                 (in-contract s1)
                  ((eq bk 'int) (xan-st-assume-range s1 sid (xan-fx-min) (xan-fx-max)))
                  ((xan-tuple-kind-p bk) (xan-st-assume-tuple-len s1 sid bk))
                  (t s1))))
@@ -9701,6 +10049,12 @@
             (xan-vc-check-values-ret-ranges (at rd 2) (cdr eff-rk) (cdr eff-ret) guarded-ret-p st nm))
            ((and (null guarded-ret-p) (xan-any-utd-p (cdr eff-rk)))
             (cons nil (cat "Unvalidated value cannot be returned in unguarded (values ...) in " nm)))
+           ;; A guarded lambda forwarding another producer's (values ...) (an opaque call, say) re-checks every slot just
+           ;; as for an explicit (values ...): project the slots onto the same (val-slot i) terms a bind/mv-let of the
+           ;; producer would bind, so each slot's guard on an unvalidated value is the same trap event either way.
+           (guarded-ret-p
+            (let ((pv (xan-vc-project-val-slots rid (cdr eff-rk) 0 st nil nil)))
+              (xan-vc-check-values-ret-ranges (at pv 0) (at pv 1) (cdr eff-ret) guarded-ret-p (at pv 2) nm)))
            (t (cons t st)))))
       ((xan-kind-opt-or-union-has-int-p eff-ret)
        (cond
@@ -9711,10 +10065,15 @@
          (t (cons t st))))
       ((and (null guarded-ret-p) (xan-utd-p eff-rk) (not (xan-bool-or-opt-bool-p eff-ret)))
        (cons nil (cat "Unvalidated value cannot be returned without runtime return guard in " nm)))
-      ((not (eq eff-ret 'int)) (cons t st))
+      ;; The return guard re-checking an unvalidated result is a runtime trap event (justified before any assumption).
+      ((not (eq eff-ret 'int))
+       (if (and guarded-ret-p (xan-utd-p eff-rk) (not (xan-bool-or-opt-bool-p eff-ret)))
+         (xan-st-event st (xan-ev-guard-kind eff-ret) (list rid))
+         (cons t st)))
       ((xan-utd-p eff-rk)
        (if guarded-ret-p
-         (cons t (xan-st-assume-range st rid (xan-fx-min) (xan-fx-max)))
+         (xan-let-ok ((se (xan-st-event st 'fix (list rid))))
+           (cons t (xan-st-assume-range se rid (xan-fx-min) (xan-fx-max))))
          (cons nil (cat "Unvalidated value cannot be returned across unguarded i64 return in " nm))))
       (t (xan-vc-prove-range st rid (xan-fx-min) (xan-fx-max) (cat "return i64 fix61 in " nm))))))
 
@@ -9780,7 +10139,8 @@
                  (env-pkinds (cdr pk-pair))
                  (base-vc (at st 6))
                  (base-cert (at st 7))
-                 (st-in (xan-st-with-counts st 0 0))
+                 ;; The body only runs when the closure is called, so its trap events go to a scratch log (normal mode).
+                 (st-in (xan-st-with-evs (xan-st-with-counts st 0 0) nil nil))
                  (pv (xan-vc-alloc-params-g pnames env-pkinds pguards 0 st-in env nil nil t))
                  (st1 (at pv 0))
                  (lam-env (at pv 1))
@@ -9989,7 +10349,7 @@
          ((eq hd 'cond)
           (xan-vc-eval-cond-clauses args (list (cons env st)) genv exp-k nil))
          ((and (eq hd 'case) (fx>= alen 2))
-          (xan-let-ok ((ccr (xan-case-validate-clauses (cdr args) nil))
+          (xan-let-ok ((ccr (xan-case-validate-clauses (cdr args) nil nil))
                        (sr (xan-vc-eval (car args) env st genv nil)))
             (xan-vc-eval-case-brs (cdr args) sr env genv exp-k nil)))
          ((and (eq hd 'match) (fx>= alen 2))
@@ -10141,7 +10501,7 @@
                (xan-rev-append tr acc)))))))))
 
 ;; Validate case clause structure and reject duplicate default (t/else) branches or improper datum lists.
-(def xan-case-validate-clauses (cls seen-def)
+(def xan-case-validate-clauses (cls seen-def seen-keys)
   (if (null cls)
     (cons t nil)
     (let ((cl (car cls)))
@@ -10152,10 +10512,30 @@
             ((or (eq keys 'else) (eq keys t))
              (if seen-def
                (cons nil "Duplicate else clause in case")
-               (xan-case-validate-clauses (cdr cls) t)))
+               (xan-case-validate-clauses (cdr cls) t seen-keys)))
             ((and (pairp keys) (not (xan-proper-list-p keys)))
              (cons nil "Malformed case datum list"))
-            (t (xan-case-validate-clauses (cdr cls) seen-def))))))))
+            (t
+             (xan-let-ok ((sk2 (xan-case-add-keys (cond ((pairp keys) keys) ((null keys) nil) (t (list keys))) seen-keys)))
+               (xan-case-validate-clauses (cdr cls) seen-def sk2)))))))))
+
+;; Type-prefixed tag of a case datum (compiler parity with xa-chk-case-key-tag: distinct types never collide).
+(def xan-case-key-tag (k)
+  (cond
+    ((null k) "o:nil")
+    ((symbolp k) (cat "y:" (string-downcase (str k))))
+    ((numberp k) (cat "n:" (str k)))
+    ((stringp k) (cat "s:" k))
+    (t (cat "o:" (format-sexp k)))))
+
+;; Add a clause's datums to the seen tags, failing like the compiler on any key repeated across or within arms.
+(def xan-case-add-keys (ks seen)
+  (if (not (pairp ks))
+    (cons t seen)
+    (let ((tag (xan-case-key-tag (car ks))))
+      (if (member tag seen)
+        (cons nil (cat "Duplicate case key " (if (null (car ks)) "nil" (str (car ks)))))
+        (xan-case-add-keys (cdr ks) (cons tag seen))))))
 
 ;; Split a state across a case clause's default marker, single datum, or datum list.
 (def xan-vc-case-match-keys (keys sv sk st)
@@ -10302,6 +10682,29 @@
                           (xan-lin-sub (xan-lin-var (car l2)) (xan-lin-add (xan-lin-var (car l1)) (xan-lin-const 1))))))
                (xan-vc-eval-cons-brs (cdr brs) exp-k (cons (vec cid lk s3) acc))))))))))
 
+;; Does the compiler emit a runtime check for a declared struct/ADT field type (on the generated accessor's return, the
+;; constructor's parameter and the updater's new value)? Mirrors `xa-norm-type-in`: only a type parameter of the
+;; declaration, `any`/`val`, `bool` and their `(? T)` forms erase to an unchecked code; every other field type is checked,
+;; in generic declarations too (a concrete `i64`, `str`, `(list a)`, `(? i64)` or `(tuple ...)` field of `(G a)`).
+(def xan-field-type-guarded-p (ty tps)
+  (cond
+    ((symbolp ty)
+     (let ((s (string-downcase (str ty))))
+       (not (or (not (null (member ty tps)))
+                (equal s "any") (equal s "val") (equal s "t") (equal s "nil")
+                (equal s "bool") (equal s "boolean")))))
+    ((and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty)) (fx= (xan-proper-list-len ty) 2)
+          (equal (string-downcase (str (car ty))) "?"))
+     (xan-field-type-guarded-p (cadr ty) tps))
+    (t t)))
+
+;; Per-field runtime-guard flags (`xan-field-type-guarded-p`) of a struct's or ADT variant's `(name . type)` field specs,
+;; used for constructor/updater range assumptions, contract fail-closed checks and accessor trap events.
+(def xan-field-guards (fspecs tps acc)
+  (if (null fspecs)
+    (reverse acc)
+    (xan-field-guards (cdr fspecs) tps (cons (xan-field-type-guarded-p (cdr (car fspecs)) tps) acc))))
+
 ;; ADT constructor call (C a1 ... ak)
 (def xan-vc-eval-adt-ctor (cname brs genv exp-k acc)
   (if (null brs)
@@ -10340,17 +10743,22 @@
                    (if (or (null (car fkr)) (null (car (xan-vc-check-arg-kinds aks (cdr fkr) cname))))
                      (xan-err-cat "Field type mismatch in ADT constructor "
                        (str cname))
-                     ;; A monomorphic constructor range-checks i64 fields at runtime; generic payloads are unchecked.
-                     (xan-let-ok ((brng (xan-vc-guard-int-args aids aks (cdr fkr)
-                                          (xan-repeat-kind (xan-proper-list-len aids) (null tps) nil)
-                                          (xan-fx-min) (xan-fx-max) st
-                                          (cat "ADT " (str cname) " i64 field fix61"))))
-                       (let* ((rk (cons 'data (cons dname targs)))
-                              (ar (xan-st-app brng (cat "ctor:" (str cname)) (cons 'ctor cname) aids rk))
-                              (cid (car ar))
-                              (sr (xan-st-sizeof (cdr ar) cid))
-                              (s2 (xan-vc-add-adt-sizeof-eq (car sr) aids (xan-list-map (lambda (k) (xan-strip-utd k)) aks) (cdr sr))))
-                         (xan-vc-eval-adt-ctor cname (cdr brs) genv exp-k (cons (vec cid rk s2) acc)))))))))))))))
+                     (let* ((rk (cons 'data (cons dname targs)))
+                            (gs (xan-field-guards fspecs tps nil))
+                            (ar (xan-st-app st (cat "ctor:" (str cname)) (cons 'ctor cname) aids rk))
+                            (cid (car ar)))
+                       ;; Constructor field guards on unvalidated arguments are a runtime trap event; every field whose
+                       ;; declared type is checked (`xan-field-guards`, concrete fields of a generic ADT included) is
+                       ;; guarded at runtime, type-parameter payloads are unchecked. Inside a contract (mode 'off) no guard
+                       ;; runs, so an unvalidated argument for a guarded field fails closed.
+                       (xan-let-ok ((cchk (if (eq (xan-st-mode st) 'off) (xan-vc-contract-guard-check aks (cdr fkr) gs cname) (cons t nil)))
+                                    (se (if (xan-any-utd-p aks) (xan-st-event (cdr ar) 'ctor (list cid)) (cons t (cdr ar))))
+                                    (brng (xan-vc-guard-int-args aids aks (cdr fkr) gs
+                                            (xan-fx-min) (xan-fx-max) (xan-st-add-int-facts se aids aks)
+                                            (cat "ADT " (str cname) " i64 field fix61"))))
+                         (let* ((sr (xan-st-sizeof brng cid))
+                                (s2 (xan-vc-add-adt-sizeof-eq (car sr) aids (xan-list-map (lambda (k) (xan-strip-utd k)) aks) (cdr sr))))
+                           (xan-vc-eval-adt-ctor cname (cdr brs) genv exp-k (cons (vec cid rk s2) acc))))))))))))))))
 
 ;; Struct ops: make-S, S-f, S-with-f
 ;; Populate the struct-op lookup map with accessor ('get) and updater ('with) descriptors for a struct's fields.
@@ -10433,14 +10841,21 @@
                           (fkr (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind nil)))
                      (if (or (null (car fkr)) (null (car (xan-vc-check-arg-kinds aks (cdr fkr) sn))))
                        (xan-err-cat "Field type mismatch in make-" (str sn))
-                       ;; A monomorphic constructor range-checks i64 fields at runtime; generic fields are unchecked.
-                       (xan-let-ok ((brng (xan-vc-guard-int-args aids aks (cdr fkr)
-                                            (xan-repeat-kind (xan-proper-list-len aids) (null tps) nil)
-                                            int-lo int-hi st
-                                            (cat "make-" (str sn) (if is-raw " i64 raw64" " i64 fix61")))))
-                         (let* ((rk (cons 'struct (cons sn targs)))
-                                (ar (xan-st-app brng (cat "smake:" (str sn)) (cons 'smake sn) aids rk)))
-                           (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) rk (cdr ar)) acc))))))))))))
+                       (let* ((rk (cons 'struct (cons sn targs)))
+                              (gs (xan-field-guards fspecs tps nil))
+                              (ar (xan-st-app st (cat "smake:" (str sn)) (cons 'smake sn) aids rk)))
+                         ;; Field guards on unvalidated arguments are a runtime trap event; every field whose declared type
+                         ;; is checked (`xan-field-guards`, concrete fields of a generic struct included) is guarded at
+                         ;; runtime, type-parameter fields are unchecked. Inside a contract (mode 'off) no guard runs, so an
+                         ;; unvalidated argument for a guarded field fails closed.
+                         (xan-let-ok ((cchk (if (eq (xan-st-mode st) 'off)
+                                              (xan-vc-contract-guard-check aks (cdr fkr) gs (cat "make-" (str sn)))
+                                              (cons t nil)))
+                                      (se (if (xan-any-utd-p aks) (xan-st-event (cdr ar) 'make (list (car ar))) (cons t (cdr ar))))
+                                      (brng (xan-vc-guard-int-args aids aks (cdr fkr) gs
+                                              int-lo int-hi (xan-st-add-int-facts se aids aks)
+                                              (cat "make-" (str sn) (if is-raw " i64 raw64" " i64 fix61")))))
+                           (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) rk brng) acc))))))))))))
         ((eq kind 'get)
          (if (not (fx= (xan-proper-list-len aids) 1))
            (xan-err-cat "Struct accessor expects 1 arg for " (str sn))
@@ -10455,22 +10870,40 @@
                       (fk (xan-type-kind fty (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind)))
                  (if (null fk)
                    (cons nil "Could not resolve struct field type")
-                   ;; Monomorphic accessors re-check scalar top-level types (never bool, (? T), unions, or tuples);
-                   ;; generic/bool/nullable/union/tuple struct fields are never deeply checked and return utd.
-                   (let* ((checked (and (null tps) (not (xan-bool-or-opt-bool-p fk))
+                   ;; `checked`: only a monomorphic non-bool, non-(? T), non-union, non-tuple field's result kind is trusted; every
+                   ;; other field is read back unvalidated (utd). Inside a contract (mode 'off) the re-check never runs,
+                   ;; and the field term is observable without any accessor (it is linked to make-S/S-with-f arguments
+                   ;; below, and a contract can equate it with any term), so there the field stays unvalidated and no
+                   ;; range is assumed. `field-guarded` is separate: the accessor's runtime return guard re-checks every
+                   ;; field whose declared type is checked (`xan-field-type-guarded-p`: concrete fields of a generic
+                   ;; struct, (? T) and tuple fields included), so reading a forged field can trap even where its result
+                   ;; stays unvalidated.
+                   (let* ((in-contract (eq (xan-st-mode st) 'off))
+                          (checked (and (null tps) (not (xan-bool-or-opt-bool-p fk))
                                         (not (xan-opt-kind-p fk)) (not (xan-union-kind-p fk))
                                         (not (xan-tuple-kind-p fk))))
-                          (rk (if checked fk (xan-utd-kind fk)))
+                          (field-guarded (xan-field-type-guarded-p fty tps))
+                          (rk (if (and checked (not in-contract)) fk (xan-utd-kind fk)))
                           (ar (xan-st-app st (cat "sget:" (str sn) ":" (str fidx)) (cons 'sget (cons sn fidx)) (list sid) fk))
                           (gid (car ar)) (s1 (cdr ar))
-                          (s1b (if (and checked (eq fk 'int)) (xan-st-assume-range s1 gid int-lo int-hi) s1))
-                          ;; If sid is directly smake, also link teq immediately
-                          (sd (get (at s1b 1) sid))
-                          (s2 (if (and (eq (at sd 0) 'app) (pairp (at sd 1)) (eq (car (at sd 1)) 'smake)
-                                       (eq (cdr (at sd 1)) sn))
-                                (xan-st-add-teq s1b gid (nth fidx (at sd 2)))
-                                s1b)))
-                     (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec gid rk s2) acc)))))))))
+                          ;; Trap event: the receiver's tag check (unvalidated receiver) or a boxed field's return guard
+                          ;; (a raw-i64 accessor reads its 64-bit slot without one).
+                          (may-trap (or (xan-utd-p (nth 0 aks)) (and field-guarded (not is-raw)))))
+                     ;; The event names the accessor (struct and field) and its receiver: its checks are a function
+                     ;; of exactly those.
+                     (xan-let-ok ((s1e (if may-trap
+                                         (xan-st-event s1 (cons 'acc (cat (str sn) ":" (str fidx))) (list sid))
+                                         (cons t s1))))
+                       (let* ((s1b (if (and checked (eq fk 'int) (not in-contract))
+                                     (xan-st-assume-range s1e gid int-lo int-hi)
+                                     s1e))
+                              ;; If sid is directly smake, also link teq immediately
+                              (sd (get (at s1b 1) sid))
+                              (s2 (if (and (eq (at sd 0) 'app) (pairp (at sd 1)) (eq (car (at sd 1)) 'smake)
+                                           (eq (cdr (at sd 1)) sn))
+                                    (xan-st-add-teq s1b gid (nth fidx (at sd 2)))
+                                    s1b)))
+                         (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec gid rk s2) acc)))))))))))
         ((eq kind 'with)
          (if (not (fx= (xan-proper-list-len aids) 2))
            (xan-err-cat "Struct updater expects 2 args for " (str sn))
@@ -10483,12 +10916,24 @@
              (if (not (and (pairp sk) (eq (car sk) 'struct) (eq (cadr sk) sn)))
                (xan-err-cat "Struct updater type mismatch for " (str sn))
                (let* ((tp-bind (xan-bind-tparams tps (cddr sk) (map)))
-                      (fk (xan-type-kind fty (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind)))
+                      (fk (xan-type-kind fty (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind))
+                      (fg (xan-field-type-guarded-p fty tps)))
                  (if (or (null fk) (not (xan-kind-guard-compat-p vk fk t)))
                    (xan-err-cat "Struct updater value type mismatch for "
                      (str sn))
-                   (xan-let-ok ((brng (xan-vc-guard-int-args (list vid) (list vk) (list fk) (list (null tps))
-                                        int-lo int-hi st
+                   ;; Trap event: the updater's guards on an unvalidated receiver or new value. Inside a contract
+                   ;; (mode 'off) neither the receiver's tag check nor a guarded field check runs: an unvalidated
+                   ;; receiver, or an unvalidated new value for a guarded field (`fg`, concrete fields of a generic
+                   ;; struct included), fails closed.
+                   (xan-let-ok ((cchk (if (eq (xan-st-mode st) 'off)
+                                        (xan-vc-contract-guard-check (list (nth 0 aks) vk) (list sk fk) (list t fg)
+                                          (cat (string-downcase (str sn)) "-with-" (str (car (nth fidx fspecs)))))
+                                        (cons t nil)))
+                                (se (if (or (xan-utd-p (nth 0 aks)) (xan-utd-p vk))
+                                      (xan-st-event st (cons 'with (cat (str sn) ":" (str fidx))) (list sid vid))
+                                      (cons t st)))
+                                (brng (xan-vc-guard-int-args (list vid) (list vk) (list fk) (list fg)
+                                        int-lo int-hi se
                                         (cat (str sn) "-with i64" (if is-raw " raw64" " fix61"))))
                                 (fr (xan-vc-build-updated-fields sn fspecs tp-bind sid fidx vid 0 brng genv nil)))
                      ;; Lower S-with-f(s, v) to make-S(s.f0, ..., v, ..., s.fk) so all projections work automatically!
@@ -10536,6 +10981,16 @@
                       (xan-err-cat "Could not instantiate polymorphic signature of " (str fname))
                       (cons t (vec (cdr pkr) rk tp-bind)))))))))))))
 
+;; Contracts never run, so a call inside a requires/ensures/decreases/law predicate must not lean on its parameter guards:
+;; an unvalidated argument for a runtime-guarded (non-bool, non-any) parameter fails closed instead of being assumed.
+(def xan-vc-contract-guard-check (aks pkinds gs fname)
+  (cond
+    ((or (null aks) (null pkinds) (null gs)) (cons t nil))
+    ((and (car gs) (xan-utd-p (car aks)) (not (eq (car pkinds) 'any)) (not (xan-bool-or-opt-bool-p (car pkinds))))
+     (cons nil (cat "Contract calls " (str fname) " with an unvalidated argument for a runtime-guarded parameter; "
+                    "contracts never run that guard, so the call is unmodeled (validate the value first)")))
+    (t (xan-vc-contract-guard-check (cdr aks) (cdr pkinds) (cdr gs) fname))))
+
 ;; User Function Call Evaluator (Preconditions, Termination, IH / Non-Rec Inlining)
 (def xan-vc-eval-fn-call (fname brs genv exp-k acc)
   (if (null brs)
@@ -10566,59 +11021,76 @@
                (ret-guarded (and (not (xan-sig-ret-bare-tparam-p sig))
                                  (not (xan-values-kind-p formal-ret-k))))
                ;; Any return type (or (values ...) slot) mentioning a type parameter has no concrete runtime guard (C6).
-               (res-k (xan-unwrap-single-val (xan-mark-poly-ret-kind (at sig 10) raw-ret-k (at sig 8)))))
+               (res-k (xan-unwrap-single-val (xan-mark-poly-ret-kind (at sig 10) raw-ret-k (at sig 8))))
+               ;; Inside a contract (mode 'off) the call never runs: its return guard never checks the result and its
+               ;; ensures (proved only for runs that pass every runtime check of the callee) say nothing about a call
+               ;; that may trap, so an opaque or IH call there is an uninterpreted deterministic term (an actual call
+               ;; in a body, which hash-conses to the same term, still contributes both).
+               (in-contract (eq (xan-st-mode st0) 'off))
+               ;; ... and its result is unvalidated there: a validated kind would let a downstream (? i64) narrowing
+               ;; assume fix61, a tuple vec-len/len/vec-ref assume the length, or a guarded callee skip
+               ;; xan-vc-contract-guard-check, all on a value no guard ever checked. (values ...) slots are wrapped
+               ;; per slot by xan-vc-project-val-slots.
+               (out-k (if (and in-contract (not (xan-values-kind-p res-k))) (xan-utd-kind res-k) res-k)))
           (xan-let-ok ((tchk (xan-vc-check-arg-kinds aks pkinds fname))
+                       (cchk (if in-contract (xan-vc-contract-guard-check aks pkinds (xan-sig-param-guarded-p sig) fname) (cons t nil)))
                        (st-a (xan-vc-guard-int-args aids aks pkinds gs (xan-fx-min) (xan-fx-max) st0
                                (cat "call to " (str fname) " i64 arg fix61"))))
             (let ((cenv (xan-vc-bind-call-env pnames aids aks pkinds gs (map))))
-              ;; 1. ALWAYS prove callee preconditions at call site!
-              (xan-let-ok ((st1 (xan-vc-prove-preds-on-st reqs cenv st-a g-call (cat "requires of " (str fname)))))
-                (cond
-                  ;; Self-recursive call: verify termination + assume Inductive Hypothesis!
-                  ((eq fname (xan-ge-cur-fn genv))
-                   (xan-let-ok ((s3 (if (not (null (xan-ge-cur-decs genv)))
-                                      (xan-let-ok ((mr (xan-vc-eval-measures decs cenv st1 g-call nil)))
-                                        (let* ((arg-decs (car mr))
-                                               (s2 (cdr mr)))
-                                          (xan-let-ok ((nn1 (xan-vc-prove-all-nonneg (xan-ge-cur-decs genv) s2 "decreases current"))
-                                                       (nn2 (xan-vc-prove-all-nonneg arg-decs nn1 "decreases recursive")))
-                                            (xan-vc-prove-lex-dec (xan-ge-cur-decs genv) arg-decs nn2))))
-                                      (xan-vc-prove-adt-dec (xan-ge-cur-adts genv) aids st1))))
-                     (let* ((ar (xan-st-app s3 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
-                            (rid (car ar)) (s4a (cdr ar))
-                            (s4 (cond
-                                  ((eq (xan-unwrap-single-val formal-ret-k) 'int)
-                                   (xan-st-assume-range s4a rid (xan-fx-min) (xan-fx-max)))
-                                  ((and ret-guarded (xan-tuple-kind-p res-k))
-                                   (xan-st-assume-tuple-len s4a rid res-k))
-                                  (t s4a)))
-                            (ih-env (put cenv 'result (cons rid res-k))))
-                       (xan-let-ok ((ihr (xan-vc-assume-preds ens ih-env (list s4) g-call)))
-                         (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
-                           (xan-rev-append (xan-vc-sts-to-brs ihr rid res-k nil) acc))))))
-                  ;; Non-recursive callee: inline up to depth 4 for exact semantics!
-                  ((and (not is-rec) (fx< (xan-ge-idepth genv) 4) (has (xan-ge-fnmap genv) fname))
-                   (let* ((d (get (xan-ge-fnmap genv) fname))
-                          (genv-in (xan-ge-with-inline g-call (fx+ (xan-ge-idepth genv) 1) (xan-ge-tctx g-call))))
-                     (xan-let-ok ((ir (xan-vc-eval-progn (at d 9) cenv st1 genv-in ret-k)))
-                       (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
-                         (xan-rev-append
-                           (xan-vc-guard-ret-brs ir ret-k ret-guarded nil)
-                           acc)))))
-                  ;; Other recursive callee (or deep non-rec): opaque deterministic term + proved ensures!
-                  (t
-                   (let* ((ar (xan-st-app st1 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
-                          (rid (car ar)) (s2a (cdr ar))
-                          (s2 (cond
-                                ((eq (xan-unwrap-single-val formal-ret-k) 'int)
-                                 (xan-st-assume-range s2a rid (xan-fx-min) (xan-fx-max)))
-                                ((and ret-guarded (xan-tuple-kind-p res-k))
-                                 (xan-st-assume-tuple-len s2a rid res-k))
-                                (t s2a)))
-                          (e-env (put cenv 'result (cons rid res-k))))
-                     (xan-let-ok ((er (xan-vc-assume-preds ens e-env (list s2) g-call)))
-                       (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
-                         (xan-rev-append (xan-vc-sts-to-brs er rid res-k nil) acc))))))))))))))
+              ;; 1. ALWAYS prove callee preconditions at call site! (a proof, never executed: no trap events)
+              (xan-let-ok ((st1r (xan-vc-prove-preds-on-st reqs cenv (xan-st-ev-off st-a) g-call (cat "requires of " (str fname)))))
+                (let ((st1 (xan-st-ev-restore st1r st-a)))
+                  (cond
+                    ;; Self-recursive call: verify termination + assume Inductive Hypothesis!
+                    ((eq fname (xan-ge-cur-fn genv))
+                     (xan-let-ok ((s3r (if (not (null (xan-ge-cur-decs genv)))
+                                         (xan-let-ok ((mr (xan-vc-eval-measures decs cenv (xan-st-ev-off st1) g-call nil)))
+                                           (let* ((arg-decs (car mr))
+                                                  (s2 (cdr mr)))
+                                             (xan-let-ok ((nn1 (xan-vc-prove-all-nonneg (xan-ge-cur-decs genv) s2 "decreases current"))
+                                                          (nn2 (xan-vc-prove-all-nonneg arg-decs nn1 "decreases recursive")))
+                                               (xan-vc-prove-lex-dec (xan-ge-cur-decs genv) arg-decs nn2))))
+                                         (xan-vc-prove-adt-dec (xan-ge-cur-adts genv) aids st1))))
+                       (let* ((s3 (xan-st-ev-restore s3r st1))
+                              (ar (xan-st-app s3 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
+                              (rid (car ar)))
+                         ;; The call (guards, body traps, return guard) is a runtime trap event keyed by callee and
+                         ;; arguments (equal results never imply equal calls), justified before its result assumptions.
+                         (xan-let-ok ((s4e (xan-st-event (cdr ar) (cons 'call (str fname)) aids)))
+                           (let* ((s4 (cond
+                                        (in-contract s4e)
+                                        ((eq (xan-unwrap-single-val formal-ret-k) 'int)
+                                         (xan-st-assume-range s4e rid (xan-fx-min) (xan-fx-max)))
+                                        ((and ret-guarded (xan-tuple-kind-p res-k))
+                                         (xan-st-assume-tuple-len s4e rid res-k))
+                                        (t s4e)))
+                                  (ih-env (put cenv 'result (cons rid res-k))))
+                             (xan-let-ok ((ihr (xan-vc-assume-preds (if in-contract nil ens) ih-env (list (xan-st-ev-off s4)) g-call)))
+                               (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
+                                 (xan-rev-append (xan-vc-sts-to-brs (xan-st-ev-restore-list ihr s4 nil) rid out-k nil) acc))))))))
+                    ;; Non-recursive callee: inline up to depth 4 for exact semantics!
+                    ((and (not is-rec) (fx< (xan-ge-idepth genv) 4) (has (xan-ge-fnmap genv) fname))
+                     (let* ((d (get (xan-ge-fnmap genv) fname))
+                            (genv-in (xan-ge-with-inline g-call (fx+ (xan-ge-idepth genv) 1) (xan-ge-tctx g-call))))
+                       (xan-let-ok ((ir (xan-vc-eval-progn (at d 9) cenv st1 genv-in ret-k))
+                                    (gr (xan-vc-guard-ret-brs ir ret-k ret-guarded nil)))
+                         (xan-vc-eval-fn-call fname (cdr brs) genv exp-k (xan-rev-append gr acc)))))
+                    ;; Other recursive callee (or deep non-rec): opaque deterministic term + proved ensures!
+                    (t
+                     (let* ((ar (xan-st-app st1 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
+                            (rid (car ar)))
+                       (xan-let-ok ((s2e (xan-st-event (cdr ar) (cons 'call (str fname)) aids)))
+                         (let* ((s2 (cond
+                                      (in-contract s2e)
+                                      ((eq (xan-unwrap-single-val formal-ret-k) 'int)
+                                       (xan-st-assume-range s2e rid (xan-fx-min) (xan-fx-max)))
+                                      ((and ret-guarded (xan-tuple-kind-p res-k))
+                                       (xan-st-assume-tuple-len s2e rid res-k))
+                                      (t s2e)))
+                                (e-env (put cenv 'result (cons rid res-k))))
+                           (xan-let-ok ((er (xan-vc-assume-preds (if in-contract nil ens) e-env (list (xan-st-ev-off s2)) g-call)))
+                             (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
+                               (xan-rev-append (xan-vc-sts-to-brs (xan-st-ev-restore-list er s2 nil) rid out-k nil) acc)))))))))))))))))
 
 ;; Allocate fresh symbolic variables for a function's or lambda's parameters with per-param runtime-guard flags;
 ;; unguarded (bare lambda) and bool/(? bool) parameters are bound as unvalidated (utd) without fix61/tuple assumptions.
@@ -10651,7 +11123,9 @@
   (xan-vc-alloc-params-g pnames pkinds nil idx st env pids adt-ps bound-i64-p))
 
 ;; Discharge return compatibility and fix61 bounds across all slots of a multi-value (values T1 ... TN) return.
-;; Only guarded lambda `-> (values ...)` may promote `(utd . int)` via its runtime slot guard; unguarded `def -> (values ...)` rejects unvalidated slots.
+;; Only guarded lambda `-> (values ...)` may promote `(utd . int)` via its runtime slot guard (a logged or justified 'fix
+;; trap event; any other checked slot's guard on an unvalidated value is a trap event too); unguarded
+;; `def -> (values ...)` rejects unvalidated slots.
 (def xan-vc-check-values-ret-ranges (aids aks rks guarded-ret-p st nm)
   (cond
     ((and (null aids) (null rks)) (cons t st))
@@ -10670,8 +11144,14 @@
           (cons nil (cat "Unvalidated value cannot be returned in unguarded (values ...) slot in " nm)))
          (t
           (xan-let-ok ((s1 (cond
+                             ;; The guarded slot's fix61 re-check is a runtime trap event, justified before the range.
                              ((and guarded-ret-p (eq rk 'int) (xan-utd-p ak))
-                              (cons t (xan-st-assume-range st aid (xan-fx-min) (xan-fx-max))))
+                              (xan-let-ok ((se (xan-st-event st 'fix (list aid))))
+                                (cons t (xan-st-assume-range se aid (xan-fx-min) (xan-fx-max)))))
+                             ;; Every other checked slot's re-check of an unvalidated value is a runtime trap event too
+                             ;; (as for a single-value return); bool, (? bool) and any slots are never checked.
+                             ((and guarded-ret-p (xan-utd-p ak) (not (eq rk 'any)) (not (xan-bool-or-opt-bool-p rk)))
+                              (xan-st-event st (xan-ev-guard-kind rk) (list aid)))
                              ((and (eq ak 'int) (or (eq rk 'int) (xan-kind-opt-or-union-has-int-p rk)))
                               (xan-vc-prove-range st aid (xan-fx-min) (xan-fx-max) (cat "return values i64 fix61 in " nm)))
                              (t (cons t st)))))
@@ -10701,7 +11181,7 @@
                                  rk)
                                 (t eff-ret)))
                    (eenv (put base-env 'result (cons rid res-env-k))))
-              (xan-let-ok ((sf (xan-vc-prove-preds-on-st ens eenv st-r genv (cat "ensures in " (str nm)))))
+              (xan-let-ok ((sf (xan-vc-prove-preds-on-st ens eenv (xan-st-ev-off st-r) genv (cat "ensures in " (str nm)))))
                 (xan-vc-check-ensures-on-brs (cdr brs) ret-k ens base-env genv nm
                   (fx+ vc-acc (at sf 6)) (fx+ cert-acc (at sf 7)))))))))))
 
@@ -10711,6 +11191,13 @@
     (cons t ests)
     (xan-let-ok ((r (xan-vc-cond-map-ests (car preds) ests genv nil nil)))
       (xan-vc-assume-preds-ests (cdr preds) (car r) genv))))
+
+;; Evaluate a function's own `requires` clauses as a contract (mode 'off: no guard is assumed and no trap event is
+;; logged, since compiled code never runs them), then reset every resulting (env . state) pair to an empty trap-event log
+;; in normal mode, so the body (or each --equiv-orig pass) starts from the facts alone and never from a requires event.
+(def xan-vc-assume-requires-ests (reqs env0 st genv)
+  (xan-let-ok ((ests (xan-vc-assume-preds-ests reqs (list (cons env0 (xan-st-ev-off st))) genv)))
+    (cons t (xan-st-ev-reset-ests ests nil))))
 
 ;; Verify a single typed defun -> (cons t (vec has-spec vc-cnt cert-cnt)) | (cons nil err)
 (def xan-vc-verify-typed-defun (d sig smap dmap vmap fnmap tsigs cg sopmap tmap norm-amap)
@@ -10752,8 +11239,9 @@
               (g-ct (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 0 sopmap tctx))
               ;; Body genv carries cur-fn = nm for termination + IH on body calls
               (g0 (vec smap dmap vmap fnmap tsigs cg nm pids nil adt-ps 0 sopmap tctx)))
-         ;; Assume requires progressively (checking safety and narrowing non-null vars across clauses!)
-         (xan-let-ok ((req-ests (xan-vc-assume-preds-ests reqs (list (cons env0 st1)) g-ct)))
+         ;; Assume requires progressively (checking safety and narrowing non-null vars across clauses!) as a contract:
+         ;; requires never runs, so its guards are never assumed and its trap events never reach the body.
+         (xan-let-ok ((req-ests (xan-vc-assume-requires-ests reqs env0 st1 g-ct)))
            (if (null req-ests)
              (cons nil (cat "Verification error in " (str nm) ": requires precondition is unsatisfiable (vacuous contract rejected)"))
              (xan-vc-verify-defun-on-req-sts d sig req-ests g0 g-ct decs ens ret-k 0 0))))))))
@@ -10773,8 +11261,10 @@
            (es (car req-ests))
            (env0 (car es))
            (st (cdr es)))
-      (xan-let-ok ((mr (if (not (null decs)) (xan-vc-eval-measures decs env0 st g-ct nil) (cons t (cons nil st))))
-                   (st-m (if (null decs) (cons t (cdr mr)) (xan-vc-prove-entry-measures decs env0 (cdr mr) g-ct nm))))
+      ;; decreases measures are never executed: evaluate them as a contract (mode 'off), then restore the body's mode.
+      (xan-let-ok ((mr (if (not (null decs)) (xan-vc-eval-measures decs env0 (xan-st-ev-off st) g-ct nil) (cons t (cons nil st))))
+                   (st-m0 (if (null decs) (cons t (cdr mr)) (xan-vc-prove-entry-measures decs env0 (cdr mr) g-ct nm)))
+                   (st-m (cons t (xan-st-ev-restore st-m0 st))))
         (let* ((cur-decs (car mr))
                (g1 (vec (at g0 0) (at g0 1) (at g0 2) (at g0 3) (at g0 4) (at g0 5)
                         (at g0 6) (at g0 7) cur-decs (at g0 9) 0 (at g0 11) (at g0 12))))
@@ -11024,7 +11514,7 @@
          ((eq hd 'cond)
           (xan-untyped-safety-cond args bvars env tsigs vmap sopmap fnmap ctx))
          ((and (eq hd 'case) (fx>= alen 2))
-          (xan-let-ok ((ccr (xan-case-validate-clauses (cdr args) nil))
+          (xan-let-ok ((ccr (xan-case-validate-clauses (cdr args) nil nil))
                        (sr (xan-untyped-safety-expr (car args) bvars env tsigs vmap sopmap fnmap ctx)))
             (xan-untyped-safety-case (cdr args) bvars env tsigs vmap sopmap fnmap ctx)))
          ((and (eq hd 'match) (fx>= alen 2))
@@ -11214,7 +11704,8 @@
              (tctx (vec tmap norm-amap nil (map) (map)))
              ;; cur-fn = nil so a law named after a recursive function NEVER spoofs self-recursion!
              (g0 (vec smap dmap vmap fnmap tsigs cg nil (at pv 2) nil nil 0 sopmap tctx)))
-        (xan-let-ok ((sf (xan-vc-prove-pred (list 'equal lhs rhs) env0 st1 g0 (cat "law " (str lnm)))))
+        ;; A law is never executed either: evaluate it as a contract (mode 'off, no guard is assumed).
+        (xan-let-ok ((sf (xan-vc-prove-pred (list 'equal lhs rhs) env0 (xan-st-ev-off st1) g0 (cat "law " (str lnm)))))
           (cons t (cons (at sf 6) (at sf 7))))))))
 
 ;; Build a list repeating a single semantic kind n times (for universally quantified law variables).
@@ -11588,16 +12079,22 @@
                            (eq has-ret1 has-ret2)
                            (equal final-rk1 final-rk2)))
                (cons nil (cat "Equivalence failed in " (str nm) ": lambda signature or guard mismatch"))
-               (let* ((st-in (xan-st-with-counts st 0 0))
+               ;; Both bodies run only when the closures are called: start from the outer path's trap-event log (its
+               ;; checks already passed on these values) in normal mode, whatever mode the comparison runs in.
+               (let* ((st-in (xan-st-with-evs (xan-st-with-counts st 0 0) (xan-st-evs st) nil))
                       (pv (xan-vc-alloc-params-g pnames1 pkinds1 pguards1 0 st-in env1 nil nil t))
                       (st-l (at pv 0))
                       (lam-env1 (at pv 1))
                       (lam-env2 (xan-vc-bind-alpha-params pnames1 pnames2 lam-env1 env2))
-                      (g-lam (xan-ge-for-lambda g-eq)))
+                      (g-lam (xan-ge-for-lambda g-eq))
+                      (lnm (cat "lambda in " (str nm))))
+                 ;; Forward: equal results and body2 never traps where body1 returns (body2 in check mode); reverse
+                 ;; trap pass: body1 never traps where body2 returns. Both use the lambda's own return guard flag.
                  (xan-let-ok ((brs1 (xan-vc-eval-progn body1 lam-env1 st-l g-lam final-rk1))
                               (er (xan-vc-check-equiv-brs1 brs1 body2 lam-env2 g-lam final-rk1 has-ret1 smap dmap
-                                    (cat "lambda in " (str nm)) nil (fx+ lam-depth 1) 0 0)))
-                   (cons t (xan-st-bump-vc st (fx+ (car er) 1) (fx+ (cdr er) 1))))))))))
+                                    lnm nil (fx+ lam-depth 1) 0 0))
+                              (tr (xan-vc-equiv-trap-from body2 lam-env2 body1 lam-env1 st-l g-lam final-rk1 has-ret1 lnm)))
+                   (cons t (xan-st-bump-vc st (fx+ (fx+ (car er) (car tr)) 1) (fx+ (fx+ (cdr er) (cdr tr)) 1))))))))))
       ((xan-kind-decidable-eq-p sk1 smap dmap (map))
        (let ((dr (xan-st-check-dead (xan-st-add-tne st id1 id2))))
          (cond
@@ -11632,8 +12129,9 @@
     (cons t (cons vc-acc cert-acc))
     (let* ((b1 (car brs1))
            (id1 (at b1 0)) (k1 (at b1 1)) (st1 (at b1 2)))
+      ;; The optimized body runs in check mode: each of its runtime trap events must be justified by the original's.
       (xan-let-ok ((rrng (xan-vc-check-ret-value id1 k1 ret-k ret-guarded-p st1 (cat "orig " (str nm))))
-                   (br2 (xan-vc-eval-progn body2 env0 rrng g-eq ret-k))
+                   (br2 (xan-vc-eval-progn body2 env0 (xan-st-with-evs rrng (xan-st-evs rrng) t) g-eq ret-k))
                    (er (xan-vc-check-equiv-brs2 id1 k1 br2 g-eq ret-k ret-guarded-p smap dmap nm poly-ok lam-depth 0 0)))
         (xan-vc-check-equiv-brs1 (cdr brs1) body2 env0 g-eq ret-k ret-guarded-p smap dmap nm poly-ok lam-depth
           (fx+ vc-acc (car er)) (fx+ cert-acc (cdr er)))))))
@@ -11649,6 +12147,44 @@
                    (er (xan-vc-check-equiv-brs1 br1 body2 env1 g-eq ret-k ret-guarded-p smap dmap nm poly-ok 0 0 0)))
         (xan-vc-prove-equiv-on-sts body1 body2 (cdr req-ests) g-eq ret-k ret-guarded-p smap dmap nm poly-ok
           (fx+ vc-acc (car er)) (fx+ cert-acc (cdr er)))))))
+
+;; Trap-equivalence reverse pass: run body-a in normal mode and re-run body-b in check mode from every exit, so every
+;; runtime check body-b performs is justified by body-a (body-b never traps on an input where body-a returns).
+(def xan-vc-equiv-trap-pass (body-a body-b req-ests g-eq ret-k ret-guarded-p nm vc-acc cert-acc)
+  (if (null req-ests)
+    (cons t (cons vc-acc cert-acc))
+    (let* ((es (car req-ests))
+           (env1 (car es))
+           (st1 (cdr es)))
+      (xan-let-ok ((er (xan-vc-equiv-trap-from body-a env1 body-b env1 st1 g-eq ret-k ret-guarded-p nm)))
+        (xan-vc-equiv-trap-pass body-a body-b (cdr req-ests) g-eq ret-k ret-guarded-p nm
+          (fx+ vc-acc (car er)) (fx+ cert-acc (cdr er)))))))
+
+;; One reverse trap pass from one entry state: body-a runs in normal mode under env-a, then body-b re-runs in check mode
+;; under env-b from each of its exits (top-level bodies share one env; alpha-renamed lambda bodies keep their own).
+(def xan-vc-equiv-trap-from (body-a env-a body-b env-b st g-eq ret-k ret-guarded-p nm)
+  (xan-let-ok ((bra (xan-vc-eval-progn body-a env-a st g-eq ret-k)))
+    (xan-vc-equiv-trap-brs bra body-b env-b g-eq ret-k ret-guarded-p nm 0 0)))
+
+;; Log body-a's return guard on each exit branch, then re-run body-b from it in check mode (its return guards included);
+;; `ret-guarded-p` says whether that return guard exists at all (never for `def -> (values ...)` or unannotated lambdas).
+(def xan-vc-equiv-trap-brs (bra body-b env0 g-eq ret-k ret-guarded-p nm vc-acc cert-acc)
+  (if (null bra)
+    (cons t (cons vc-acc cert-acc))
+    (let ((b (car bra)))
+      (xan-let-ok ((rr (xan-vc-check-ret-value (at b 0) (at b 1) ret-k ret-guarded-p (at b 2) (cat "trap pass " (str nm))))
+                   (brb (xan-vc-eval-progn body-b env0 (xan-st-with-evs rr (xan-st-evs rr) t) g-eq ret-k))
+                   (cr (xan-vc-equiv-trap-rets brb ret-k ret-guarded-p nm 0 0)))
+        (xan-vc-equiv-trap-brs (cdr bra) body-b env0 g-eq ret-k ret-guarded-p nm
+          (fx+ vc-acc (car cr)) (fx+ cert-acc (cdr cr)))))))
+
+;; Justify the return-guard trap events of every check-mode exit branch of the re-run body.
+(def xan-vc-equiv-trap-rets (brs ret-k ret-guarded-p nm vc-acc cert-acc)
+  (if (null brs)
+    (cons t (cons vc-acc cert-acc))
+    (let ((b (car brs)))
+      (xan-let-ok ((sr (xan-vc-check-ret-value (at b 0) (at b 1) ret-k ret-guarded-p (at b 2) (cat "trap pass " (str nm)))))
+        (xan-vc-equiv-trap-rets (cdr brs) ret-k ret-guarded-p nm (fx+ vc-acc (at sr 6)) (fx+ cert-acc (at sr 7)))))))
 
 ;; Set up shared symbolic parameters and deterministic uninterpreted callees to prove one rewritten defun equivalent.
 (def xan-vc-prove-defun-equiv (d1 d2 sig smap dmap vmap fnmap tsigs cg sopmap tmap norm-amap)
@@ -11677,10 +12213,21 @@
          (g-ct (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 0 sopmap tctx))
          ;; idepth = 4, cur-fn = nil => every user fn call becomes a deterministic uninterpreted CC term!
          (g-eq (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 4 sopmap tctx)))
-    (xan-let-ok ((req-ests (xan-vc-assume-preds-ests reqs (list (cons env0 st1)) g-ct)))
+    ;; requires is a contract (mode 'off): neither pass may lean on its guards or be justified by its trap events.
+    (xan-let-ok ((req-ests (xan-vc-assume-requires-ests reqs env0 st1 g-ct)))
       (if (null req-ests)
         (cons nil (cat "Equivalence error in " (str nm) ": requires precondition is unsatisfiable"))
-        (xan-vc-prove-equiv-on-sts body1 body2 req-ests g-eq ret-k ret-guarded-p smap dmap nm poly-ok 0 0)))))
+        ;; Pass 1: equal values, and opt never traps where orig returns; pass 2: orig never traps where opt returns.
+        (xan-let-ok ((p1 (xan-equiv-err-in nm (xan-vc-prove-equiv-on-sts body1 body2 req-ests g-eq ret-k ret-guarded-p smap dmap
+                                                nm poly-ok 0 0)))
+                     (p2 (xan-equiv-err-in nm (xan-vc-equiv-trap-pass body2 body1 req-ests g-eq ret-k ret-guarded-p nm 0 0))))
+          (cons t (cons (fx+ (car p1) (car p2)) (fx+ (cdr p1) (cdr p2)))))))))
+
+;; Name the function in a trap-model equivalence failure ("runtime check ..." becomes "Equivalence failed in f: ...").
+(def xan-equiv-err-in (nm r)
+  (if (and (null (car r)) (stringp (cdr r)) (fx>= (len (cdr r)) 14) (equal (sub (cdr r) 0 14) "runtime check "))
+    (cons nil (cat "Equivalence failed in " (str nm) ": " (cdr r)))
+    r))
 
 ;; Verify and prove equivalence for a modified effect-polymorphic (!e) function whose original and optimized bodies are both pure.
 (def xan-vc-prove-pure-eff-poly-equiv (d1 d2 p1 p2)
@@ -13794,8 +14341,640 @@
         ((null (car eq5)) (cat "eq5 failed: " (str (cdr eq5))))
         (t "an invalid T9A equivalence was unexpectedly accepted")))))
 
-;; Execute all 18 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
-;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6 soundness, typed let bindings, W8 fixes, T9A unions/pid/&rest).
+;; Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs.
+(def xan-st-eqv-rejected (decls pairs n)
+  (if (null pairs)
+    n
+    (let ((r (xan-verify-opt-equiv (cat decls " " (car (car pairs))) (cat decls " " (cdr (car pairs))))))
+      (xan-st-eqv-rejected decls (cdr pairs) (if (car r) n (fx+ n 1))))))
+
+;; Return nil when every (orig-f . opt-f) pair is proved equivalent over shared declarations, else the first failure.
+(def xan-st-eqv-first-fail (decls pairs)
+  (if (null pairs)
+    nil
+    (let ((r (xan-verify-opt-equiv (cat decls " " (car (car pairs))) (cat decls " " (cdr (car pairs))))))
+      (if (car r) (xan-st-eqv-first-fail decls (cdr pairs)) (cat (car (car pairs)) ": " (cdr r))))))
+
+;; Test 19 (R17): --equiv-orig trap model. Most bad pairs have equal values on every returning path, yet on a guard-passing
+;; forged input (float or BigInt element, forged boxed field, payload-less ADT) exactly one side traps (live-verified at
+;; -O1/-O2/GC64K/alien-eval, see tests/regress/sol3_r17_equiv_trap_asym.aln); the last two fail closed by design.
+(def xan-st-equiv-trap-model () !io
+  (let* ((decls (cat "(data Sm (S0) (S1 (v i64))) (data W (Wr (m Sm))) (struct bx (a i64) (s str)) (struct (G a) (v a) (n i64)) "
+                     "(def id64 ((x i64)) -> i64 x) (def h ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))"))
+         (bad (list
+                ;; orig traps on a float element, opt folded the arithmetic away
+                (cons "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))"
+                      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) 1))")
+                ;; opt traps on a BigInt element through an added i64 guard, orig only compares it
+                (cons "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (> e 1152921504606846975) 1 0)))"
+                      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (let ((z (id64 e))) (if (> e 1152921504606846975) 1 0))))")
+                ;; dropped boxed accessor (field re-check), dropped ADT match (arity check), dropped trapping call
+                (cons "(def f ((p bx)) -> i64 (let ((d (bx-a p))) 0))" "(def f ((p bx)) -> i64 0)")
+                (cons "(def f ((m Sm)) -> i64 (match m ((S0) 0) ((S1 q) 0)))" "(def f ((m Sm)) -> i64 0)")
+                (cons "(def f ((v (vec i64))) -> i64 (let ((d (h v))) 1))" "(def f ((v (vec i64))) -> i64 1)")
+                ;; dropped add of two unvalidated elements, ADT ctor, make and updater on an unvalidated element
+                (cons "(def f ((v (vec i64))) -> i64 (let ((z (+ (vec-get-or v 0 0) (vec-get-or v 1 0)))) 0))"
+                      "(def f ((v (vec i64))) -> i64 0)")
+                (cons "(def f ((v (vec i64))) -> i64 (let ((w (S1 (vec-get-or v 0 0)))) 0))" "(def f ((v (vec i64))) -> i64 0)")
+                (cons "(def f ((v (vec i64))) -> i64 (let ((w (make-bx (vec-get-or v 0 0) \"s\"))) 0))"
+                      "(def f ((v (vec i64))) -> i64 0)")
+                (cons "(def f ((p bx) (v (vec i64))) -> i64 (let ((q (bx-with-a p (vec-get-or v 0 0)))) 0))"
+                      "(def f ((p bx) (v (vec i64))) -> i64 0)")
+                ;; a wildcard arm skips the S1 arity check the explicit arm performs
+                (cons "(def f ((m Sm)) -> i64 (match m ((S0) 0) ((S1 q) 1)))" "(def f ((m Sm)) -> i64 (match m ((S0) 0) (_ 1)))")
+                ;; reverse direction: orig's integer check on its unvalidated return path is missing from opt
+                (cons "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (= e 0) e 0)))" "(def f ((v (vec i64))) -> i64 0)")
+                ;; a nested pattern on a fresh constructor still checks the forged parameter payload inside it
+                (cons "(def f ((m Sm)) -> i64 (match (Wr m) ((Wr (S1 q)) 1) ((Wr (S0)) 1)))" "(def f ((m Sm)) -> i64 1)")
+                ;; updating the unchecked type-parameter field never checks the element, the i64 field does
+                (cons "(def f ((g (G i64)) (w (vec i64))) -> i64 (let ((q (G-with-v g (vec-get-or w 0 0)))) 0))"
+                      "(def f ((g (G i64)) (w (vec i64))) -> i64 (let ((q (G-with-n g (vec-get-or w 0 0)))) 0))")
+                ;; a :when guard makes the arms that run their checks data-dependent: fail closed
+                (cons "(def f ((m Sm)) -> i64 (match m ((S1 q) :when (> q 0) 1) (_ 0)))"
+                      "(def f ((m Sm)) -> i64 (+ (match m ((S1 q) :when (> q 0) 1) (_ 0)) 0))")
+                ;; commuted unvalidated adds are never merged (float operand order can change NaN payloads)
+                (cons "(def f ((v (vec i64))) -> (list i64) (list (+ (vec-get-or v 0 0) (vec-get-or v 1 0))))"
+                      "(def f ((v (vec i64))) -> (list i64) (list (+ (vec-get-or v 1 0) (vec-get-or v 0 0))))")))
+         (good (list
+                 ;; same element, accessor and match checks (reassociated, binder renamed)
+                 (cons "(def f ((v (vec i64)) (p bx) (m Sm)) -> i64 (mod (+ (+ (vec-get-or v 0 0) 1) (+ (bx-a p) (match m ((S0) 0) ((S1 q) 1)))) 100))"
+                       "(def f ((v (vec i64)) (p bx) (m Sm)) -> i64 (mod (+ (+ 1 (vec-get-or v 0 0)) (+ (+ (bx-a p) 0) (match m ((S0) 0) ((S1 r) 1)))) 100))")
+                 ;; reordered short-circuit comparisons check the same element
+                 (cons "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (< e 5) (> e 0)) (+ e 1) 0)))"
+                       "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) (+ 1 e) 0)))")
+                 ;; orig's return guard on the element is implied by opt's integer check plus a proved fix61 range
+                 (cons "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) e 0)))"
+                       "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) (+ e 0) 0)))")
+                 ;; the same call, ADT ctor, updater and unvalidated add in both bodies
+                 (cons "(def f ((v (vec i64))) -> i64 (+ (h v) 0))" "(def f ((v (vec i64))) -> i64 (h v))")
+                 (cons "(def f ((v (vec i64))) -> Sm (S1 (vec-get-or v 0 0)))"
+                       "(def f ((v (vec i64))) -> Sm (let ((e (vec-get-or v 0 0))) (S1 e)))")
+                 (cons "(def f ((v (vec i64)) (p bx)) -> bx (bx-with-a p (vec-get-or v 0 0)))"
+                       "(def f ((v (vec i64)) (p bx)) -> bx (let ((e (vec-get-or v 0 0))) (bx-with-a p e)))")
+                 (cons "(def f ((v (vec i64))) -> i64 (let ((z (+ (vec-get-or v 0 0) (vec-get-or v 1 0)))) 0))"
+                       "(def f ((v (vec i64))) -> i64 (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (let ((z (+ a b))) 0)))")
+                 ;; a recomputed unvalidated add shares one term; its integer check is justified by derivation
+                 (cons "(def f ((v (vec i64))) -> i64 (* 2 (mod (+ (vec-get-or v 0 0) (vec-get-or v 1 0)) 9)))"
+                       "(def f ((v (vec i64))) -> i64 (let ((m (mod (+ (vec-get-or v 0 0) (vec-get-or v 1 0)) 9))) (+ m m)))")
+                 ;; case-of-known-constructor and a generic-field round trip: fresh values cannot trap
+                 (cons "(def f ((x i64)) -> i64 (requires (< x 100)) (match (S1 (+ x 1)) ((S1 q) (+ q 0)) ((S0) 0)))"
+                       "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (+ x 1) 0))")
+                 (cons "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (make-G (+ x 1) 0)) 0))"
+                       "(def f ((x i64)) -> i64 (requires (< x 100)) (+ x 1))")))
+         (rej (xan-st-eqv-rejected decls bad 0))
+         (gfail (xan-st-eqv-first-fail decls good))
+         (nbad (xan-proper-list-len bad))
+         ;; compiler parity: a case key repeated across or within arms is a compile error, never verified
+         (dup-srcs (list "(def f ((s str)) -> i64 (case s (\"abc\" 1) ((\"\" \"abc\") 2) (else 3)))"
+                         "(def f ((x i64)) -> i64 (case x ((1 2) 7) ((3 2) 8) (else 0)))"
+                         "(def f ((x i64)) -> i64 (case x ((4 4) 7) (else 0)))"
+                         "(def f ((y sym)) -> i64 (case y (aa 1) (bb 2) (aa 3) (else 0)))"
+                         ;; statically, even where symbolic evaluation never reaches the case (dead branch, ensures)
+                         "(def f ((x i64)) -> i64 (if (> x 0) 1 (if (< x 1) 0 (case x ((1 2) 7) ((3 2) 8) (else 0)))))"
+                         "(def f ((s str)) -> i64 (ensures (or (= result 1) (= 0 (case s (\"k\" 1) ((\"k\") 2) (else 0))))) 1)"))
+         (dup-r (xan-st-all-rejected dup-srcs 0))
+         (dup-ok (car (xan-verify-source "(def f ((s str)) -> i64 (case s (\"abc\" 1) ((\"\" \"k\") 2) (nil 4) (else 3)))")))
+         (ok (and (fx= rej nbad) (null gfail) (car dup-r) dup-ok)))
+    (xan-st-report "equiv-trap-model" ok
+      (cond
+        (ok (cat "same runtime checks proved valid=" (str (xan-proper-list-len good)) "/" (str (xan-proper-list-len good))
+                 " trap-asymmetric/fail-closed rejected=" (str rej) "/" (str nbad)
+                 " dup-case-keys rejected=" (str (cdr dup-r)) "/" (str (xan-proper-list-len dup-srcs))))
+        ((not (null gfail)) (cat "valid trap-equivalent pair failed: " gfail))
+        ((not (car dup-r)) (cdr dup-r))
+        ((not dup-ok) "a case with distinct keys was rejected")
+        (t (cat "a trap-asymmetric equivalence was accepted: rejected=" (str rej) "/" (str nbad)))))))
+
+;; Test 20 (R17): contracts never run, so a guarded call inside a requires/ensures/decreases predicate on an unvalidated
+;; value must not assume its guard. All four bad programs were accepted before, yet `g`/`k` return 0 at runtime despite
+;; `(ensures (= result 1))` (live-verified, see tests/regress/sol3_r17_contract_guard_leak.aln); validated uses verify.
+(def xan-st-contract-guards () !io
+  (let* ((k-rec (cat "(def id64 ((x i64)) -> i64 x) "
+                     "(def k ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) "))
+         (bad (list
+                ;; recursive callee's ensures applies id64 to a list head; assuming it leaked head in fix61 into g
+                (cat k-rec "(ensures (= (id64 (list-head-or xs 0)) (id64 (list-head-or xs 0)))) (if (= n 0) 0 (k xs (- n 1)))) "
+                     "(def g ((xs (list i64))) -> i64 (ensures (= result 1)) "
+                     "(let ((d (k xs 0))) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0))))")
+                ;; the caller \"proves\" the callee's requires by assuming the id64 guard on its unvalidated head
+                (cat "(def id64 ((x i64)) -> i64 x) "
+                     "(def k ((xs (list i64)) (n i64)) -> i64 (requires (and (>= n 0) (> (id64 (list-head-or xs 0)) 0))) "
+                     "(decreases n) (ensures (= result 1)) "
+                     "(if (= n 0) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0) (k xs (- n 1)))) "
+                     "(def g ((xs (list i64))) -> i64 (ensures (= result 1)) (if (> (+ (list-head-or xs 0) 0) 0) (k xs 0) 1))")
+                ;; an inlined callee's i64 return guard on the head never runs inside the ensures either
+                (cat "(def gethead ((xs (list i64))) -> i64 (list-head-or xs 0)) "
+                     "(def k ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) "
+                     "(ensures (= (gethead xs) (gethead xs))) (if (= n 0) 0 (k xs (- n 1)))) "
+                     "(def g ((xs (list i64))) -> i64 (ensures (= result 1)) "
+                     "(let ((d (k xs 0))) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0))))")
+                ;; a decreases measure never runs either: its id64 guard leaked head in fix61 into k's own body
+                (cat "(def id64 ((x i64)) -> i64 x) "
+                     "(def k ((xs (list i64)) (n i64)) -> i64 (requires (and (>= n 0) (>= (+ (list-head-or xs 0) 0) 0))) "
+                     "(decreases n (id64 (list-head-or xs 0))) (ensures (= result 1)) "
+                     "(if (= n 0) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0) (k xs (- n 1))))")))
+         (good (list
+                 ;; the same shapes on validated values still verify
+                 (cat k-rec "(ensures (= result (id64 n))) (if (= n 0) 0 (+ 1 (k xs (- n 1))))) "
+                      "(def g ((xs (list i64)) (m i64)) -> i64 (requires (and (>= m 0) (<= m 1000))) (ensures (= result m)) (k xs m))")
+                 (cat "(struct bx (a i64) (s str)) (def h ((p bx) (n i64)) -> i64 (requires (>= n 0)) (decreases n) "
+                      "(ensures (>= (bx-a p) (- result 1))) (if (= n 0) (bx-a p) (h p (- n 1)))) "
+                      "(def f ((p bx)) -> i64 (+ (h p 0) 0))")))
+         (bad-r (xan-st-all-rejected bad 0))
+         (good-r (xan-st-all-rejected-not good 0))
+         (ok (and (car bad-r) (car good-r))))
+    (xan-st-report "contract-guards-never-run" ok
+      (cond
+        (ok (cat "guarded calls on unvalidated values in requires/ensures/decreases rejected=" (str (cdr bad-r)) "/"
+                 (str (xan-proper-list-len bad)) ", validated uses verified=" (str (xan-proper-list-len good)) "/"
+                 (str (xan-proper-list-len good))))
+        ((not (car bad-r)) (cdr bad-r))
+        (t (cat "valid contract suite failed: " (str (cdr good-r))))))))
+
+;; Return nil when every (src . needle) case is rejected with an error mentioning needle, else the first case that
+;; verified or failed for another reason (a fail-closed regression must fail for its intended reason).
+(def xan-st-rejected-why (cases)
+  (if (null cases)
+    nil
+    (let ((r (xan-verify-source (car (car cases)))))
+      (cond
+        ((car r) (cat "unexpectedly PASSED: " (car (car cases))))
+        ((not (xan-str-contains-p (str (cdr r)) (cdr (car cases))))
+         (cat "rejected for another reason (" (str (cdr r)) "), expected '" (cdr (car cases)) "': " (car (car cases))))
+        (t (xan-st-rejected-why (cdr cases)))))))
+
+;; Return nil when every (orig opt needle) --equiv-orig case over shared declarations is rejected with an error
+;; mentioning needle, else the first pair that was accepted or rejected for another reason.
+(def xan-st-eqv-rejected-why (decls cases)
+  (if (null cases)
+    nil
+    (let* ((c (car cases))
+           (r (xan-verify-opt-equiv (cat decls " " (nth 0 c)) (cat decls " " (nth 1 c)))))
+      (cond
+        ((car r) (cat "trap-asymmetric pair unexpectedly ACCEPTED: " (nth 0 c)))
+        ((not (xan-str-contains-p (str (cdr r)) (nth 2 c)))
+         (cat "pair rejected for another reason (" (str (cdr r)) "), expected '" (nth 2 c) "': " (nth 0 c)))
+        (t (xan-st-eqv-rejected-why decls (cdr cases)))))))
+
+;; Test 21 (rev-1 R29): requires/ensures/decreases/law are never executed, so no runtime guard inside one may be assumed
+;; and no trap event logged there may justify a body check. Every bad case verified OK before, yet at runtime returns 0
+;; despite `(ensures (= result 1))` on a BigInt head, or has exactly one side trap on a forged input (live-verified at
+;; -O1/-O2/GC64K/alien-eval, see tests/regress/sol4_r19_contract_mode.aln); each now fails closed for its intended reason.
+(def xan-st-r29-contract-mode () !io
+  (let* ((big-ok "(if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0)")
+         (id64 "(def id64 ((x i64)) -> i64 x) ")
+         (gethead "(def gethead ((xs (list i64))) -> i64 (list-head-or xs 0)) ")
+         (bx "(struct bx (a i64) (s str)) ")
+         (k-hd "(def k ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) ")
+         (g-hd (cat "(def g ((xs (list i64))) -> i64 (ensures (= result 1)) (let ((d (k xs 0))) " big-ok "))"))
+         (cg "Contract calls ")
+         (bad (list
+                ;; Exploit 1 (CRIT-1): the function's own requires assumed id64's parameter guard on the head
+                (cons (cat id64 "(def g ((xs (list i64))) -> i64 (requires (= (id64 (list-head-or xs 0)) "
+                           "(id64 (list-head-or xs 0)))) (ensures (= result 1)) " big-ok ")")
+                      (cat cg "id64"))
+                ;; Exploit 2 (CRIT-1): an inlined callee's i64 return guard in requires (as reported, and as a one-sided bound)
+                (cons (cat gethead "(def g ((xs (list i64))) -> i64 (requires (= (gethead xs) (gethead xs))) "
+                           "(ensures (= result 1)) " big-ok ")")
+                      "requires int operands")
+                (cons (cat gethead "(def g ((xs (list i64))) -> i64 (requires (>= (gethead xs) 0)) (ensures (= result 1)) "
+                           big-ok ")")
+                      "could not prove ensures in g")
+                ;; Exploit 3 (CRIT-2): bx-a read the unchecked head back from make-bx/bx-with-a as a fix61 field, in a
+                ;; callee's ensures, in decreases, and in the function's own requires
+                (cons (cat bx k-hd "(ensures (= (bx-a (make-bx (list-head-or xs 0) \"s\")) (bx-a (make-bx (list-head-or xs 0) \"s\")))) "
+                           "(if (= n 0) 0 (k xs (- n 1)))) " g-hd)
+                      (cat cg "make-bx"))
+                (cons (cat bx "(def k ((xs (list i64)) (n i64)) -> i64 (requires (and (>= n 0) (>= (+ (list-head-or xs 0) 0) 0))) "
+                           "(decreases n (bx-a (make-bx (list-head-or xs 0) \"s\"))) (ensures (= result 1)) "
+                           "(if (= n 0) " big-ok " (k xs (- n 1))))")
+                      (cat cg "make-bx"))
+                (cons (cat bx "(def k ((p bx) (xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) "
+                           "(ensures (= (bx-a (bx-with-a p (list-head-or xs 0))) (bx-a (bx-with-a p (list-head-or xs 0))))) "
+                           "(if (= n 0) 0 (k p xs (- n 1)))) "
+                           "(def g ((p bx) (xs (list i64))) -> i64 (ensures (= result 1)) (let ((d (k p xs 0))) " big-ok "))")
+                      (cat cg "bx-with-a"))
+                (cons (cat bx "(def g ((xs (list i64))) -> i64 (requires (= (bx-a (make-bx (list-head-or xs 0) \"s\")) "
+                           "(bx-a (make-bx (list-head-or xs 0) \"s\")))) (ensures (= result 1)) " big-ok ")")
+                      (cat cg "make-bx"))
+                ;; Exploit 4 (CRIT-1): ADT and struct constructor field guards in the function's own requires
+                (cons (cat "(data Sm (S0) (S1 (v i64))) (def g ((xs (list i64))) -> i64 "
+                           "(requires (let ((w (S1 (list-head-or xs 0)))) (= 1 1))) (ensures (= result 1)) " big-ok ")")
+                      (cat cg "s1"))
+                (cons (cat bx "(def g ((xs (list i64))) -> i64 (requires (let ((w (make-bx (list-head-or xs 0) \"s\"))) (= 1 1))) "
+                           "(ensures (= result 1)) " big-ok ")")
+                      (cat cg "make-bx"))
+                ;; Exploit 6 (also live on f774c22): an opaque recursive call inside requires assumed its i64 return guard
+                ;; and its ensures although it never runs, so `(f v 0) = v[0]` leaked v[0] in fix61 into k (and g
+                ;; discharged k's requires the same way)
+                (cons (cat "(def f ((v (vec i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) "
+                           "(ensures (= result (+ (vec-get-or v 0 0) 0))) (if (= n 0) (vec-get-or v 0 0) (f v (- n 1)))) "
+                           "(def k ((v (vec i64)) (n i64)) -> i64 (requires (and (>= n 0) (= (f v 0) (+ (vec-get-or v 0 0) 0)))) "
+                           "(decreases n) (ensures (= result 1)) "
+                           "(if (= n 0) (if (<= (+ (vec-get-or v 0 0) 0) 1152921504606846975) 1 0) (k v (- n 1)))) "
+                           "(def g ((v (vec i64))) -> i64 (ensures (= result 1)) (k v 0))")
+                      "could not prove ensures in k")))
+         (good (list
+                 ;; guarded calls, constructors and accessors on validated values still verify inside contracts
+                 (cat id64 "(def g ((x i64)) -> i64 (requires (> (id64 x) 0)) (ensures (> result 0)) x)")
+                 (cat bx "(def h ((p bx)) -> i64 (requires (> (bx-a p) 0)) (ensures (> result 0)) (bx-a p)) "
+                      "(def m ((x i64)) -> i64 (requires (and (> x 0) (< x 100))) (ensures (= result (bx-a (make-bx x \"s\")))) x)")
+                 ;; a contract may name a recursive call the body makes: the body's call gives that shared term its facts
+                 (cat "(def s ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (decreases n) "
+                      "(ensures (and (>= result 0) (<= result n))) (if (= n 0) 0 (+ 1 (s (- n 1))))) "
+                      "(def u ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (ensures (and (= result (s n)) (>= result 0))) (s n))")))
+         (eqv-decls "(struct bx (a i64) (s str))")
+         (eqv-bad (list
+                    ;; Exploit 5 (CRIT-1): requires trap events poisoned the log (orig traps on #(1.5), opt returns 1)
+                    (list (cat "(def f ((v (vec i64))) -> i64 (requires (= (+ (vec-get-or v 0 0) 0) (+ (vec-get-or v 0 0) 0))) "
+                               "(let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))")
+                          "(def f ((v (vec i64))) -> i64 (requires (= (+ (vec-get-or v 0 0) 0) (+ (vec-get-or v 0 0) 0))) 1)"
+                          "runtime check (int)")
+                    ;; ... and a requires accessor justified orig's dropped boxed-field re-check (orig traps on a forged bx)
+                    (list "(def f ((p bx)) -> i64 (requires (= (+ (bx-a p) 0) (+ (bx-a p) 0))) (let ((d (bx-a p))) 0))"
+                          "(def f ((p bx)) -> i64 (requires (= (+ (bx-a p) 0) (+ (bx-a p) 0))) 0)"
+                          "runtime check ((acc")
+                    ;; HIGH-1: extensional lambda equivalence runs the trap model both ways: orig's lambda traps on
+                    ;; #(1.5) where opt's returns (reverse pass), opt's traps where orig's returns (forward), and the same
+                    ;; for a guarded (values ...) lambda
+                    (list "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e x) e))))"
+                          "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 x))"
+                          "runtime check (int)")
+                    (list "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 x))"
+                          "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e x) e))))"
+                          "runtime check (int)")
+                    (list (cat "(def f ((v (vec i64))) -> (fn () (values i64 i64)) "
+                               "(lambda () -> (values i64 i64) (let ((e (vec-get-or v 0 0))) (values (- (+ e 1) e) 0))))")
+                          "(def f ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values 1 0)))"
+                          "runtime check (int)")))
+         (eqv-good (list
+                     ;; the same checks in both bodies under a shared requires
+                     (cons "(def f ((v (vec i64))) -> i64 (requires (> (+ (vec-get-or v 0 0) 0) 0)) (mod (+ (vec-get-or v 0 0) 1) 10))"
+                           "(def f ((v (vec i64))) -> i64 (requires (> (+ (vec-get-or v 0 0) 0) 0)) (mod (+ 1 (vec-get-or v 0 0)) 10))")
+                     ;; lambdas: commuted checks, an outer check justifying a lambda's, and a guarded (values ...) slot
+                     ;; whose fix61 re-check is the same trap event in both bodies
+                     (cons "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (mod (+ (vec-get-or v 0 0) x) 100)))"
+                           "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (mod (+ x (vec-get-or v 0 0)) 100)))")
+                     (cons (cat "(def f ((v (vec i64))) -> (fn (i64) i64) (let ((e (vec-get-or v 0 0))) (let ((z (+ e 0))) "
+                                "(lambda ((x i64)) -> i64 (mod (+ e x) 100)))))")
+                           (cat "(def f ((v (vec i64))) -> (fn (i64) i64) (let ((e (vec-get-or v 0 0))) (let ((z (+ e 0))) "
+                                "(lambda ((x i64)) -> i64 (mod (+ x z) 100)))))"))
+                     (cons "(def f ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values (vec-get-or v 0 0) 0)))"
+                           "(def f ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values (vec-get-or v 0 0) (+ 0 0))))")))
+         (bfail (xan-st-rejected-why bad))
+         (gr (xan-st-all-rejected-not good 0))
+         (efail (xan-st-eqv-rejected-why eqv-decls eqv-bad))
+         (egfail (xan-st-eqv-first-fail eqv-decls eqv-good))
+         (ok (and (null bfail) (car gr) (null efail) (null egfail))))
+    (xan-st-report "r29-contract-mode" ok
+      (cond
+        (ok (cat "contract-mode leaks rejected=" (str (xan-proper-list-len bad)) "/" (str (xan-proper-list-len bad))
+                 " requires/lambda trap asymmetries rejected=" (str (xan-proper-list-len eqv-bad)) "/" (str (xan-proper-list-len eqv-bad))
+                 " valid contracts verified=" (str (xan-proper-list-len good)) "/" (str (xan-proper-list-len good))
+                 " valid equivalences proved=" (str (xan-proper-list-len eqv-good)) "/" (str (xan-proper-list-len eqv-good))))
+        ((not (null bfail)) bfail)
+        ((not (car gr)) (cat "valid contract suite failed: " (str (cdr gr))))
+        ((not (null efail)) efail)
+        (t (cat "valid equivalence failed: " egfail))))))
+
+;; MED-1 white-box check: a guarded lambda `(values ...)` slot holding an unvalidated non-int value is re-checked by the
+;; slot's return guard, so normal mode logs that trap event (none for a validated slot), check mode demands it from the
+;; log (failing closed on an empty one) and an unguarded `(values ...)` rejects the slot. Nil on success, else the failure.
+(def xan-st-values-slot-events ()
+  (let* ((a1 (xan-st-alloc-fresh (xan-st-init) (vec 'var "s" 'str)))
+         (sid (car a1))
+         (a2 (xan-st-alloc-fresh (cdr a1) (vec 'var "w" 'str)))
+         (wid (car a2))
+         (st (cdr a2))
+         (uk (xan-utd-kind 'str))
+         (rn (xan-vc-check-values-ret-ranges (list sid wid) (list uk 'str) (list 'str 'str) t st "slot test"))
+         (evs (if (car rn) (xan-st-evs (cdr rn)) nil))
+         (rc (xan-vc-check-values-ret-ranges (list sid) (list uk) (list 'str) t (xan-st-with-evs st nil t) "slot test"))
+         (ru (xan-vc-check-values-ret-ranges (list sid) (list uk) (list 'str) nil st "slot test")))
+    (cond
+      ((not (car rn)) (cat "guarded (values str str) slot check failed: " (str (cdr rn))))
+      ((not (and (fx= (xan-proper-list-len evs) 1)
+                 (equal (at (car evs) 0) (xan-ev-guard-kind 'str))
+                 (equal (at (car evs) 1) (list sid))))
+       (cat "expected exactly one (ret . \"str\") event on the unvalidated slot, got " (str evs)))
+      ((car rc) "check mode accepted an unjustified guarded (values ...) str slot re-check")
+      ((not (xan-str-contains-p (str (cdr rc)) "runtime check"))
+       (cat "check mode rejected the slot for another reason: " (str (cdr rc))))
+      ((car ru) "an unguarded (values ...) accepted an unvalidated slot")
+      (t nil))))
+
+;; Test 22 (rev-1 R32): four more contract-mode and trap-model gaps, each verified OK before although it is unsound or
+;; unguarded at runtime (live-verified at -O1/-O2/GC64K/alien-eval, see tests/regress/sol1_r21_contract_equiv.aln). An
+;; opaque multi-value call bound inside a requires leaked its slots' fix61 facts (CRIT-1); dropping a guarded read of a
+;; generic struct's concrete field or a (? T)/tuple field left no trap event (CRIT-2); generic struct/ADT constructors
+;; and updaters skipped the contract guard check on concrete fields (HIGH-1); a guarded lambda (values ...) slot's
+;; non-int re-check logged no trap event (MED-1). Each now fails closed for its intended reason.
+(def xan-st-r32-contract-equiv () !io
+  (let* ((big-ok "(if (<= (+ (vec-get-or v 0 0) 0) 1152921504606846975) 1 0)")
+         (mv-f (cat "(def id64 ((x i64)) -> i64 x) "
+                    "(def f ((v (vec i64)) (n i64)) -> (values i64 i64) (requires (>= n 0)) (decreases n) "
+                    "(if (= n 0) (values (id64 (vec-get-or v 0 0)) 0) (f v (- n 1)))) "
+                    "(def k ((v (vec i64)) (n i64)) -> i64 (requires (and (>= n 0) "))
+         (k-tl (cat ")) (decreases n) (ensures (= result 1)) (if (= n 0) " big-ok " (k v (- n 1))))"))
+         (kfail "could not prove ensures in k")
+         (gdecl "(struct (G a) (v a) (n i64)) (struct (Gs a) (v a) (s str)) (data (D a) (C (x a) (n i64)) (E)) ")
+         (cg "Contract calls ")
+         (bad (list
+                ;; CRIT-1: k's requires binds the opaque multi-value call's slot to the head (as reported, one-sided, with
+                ;; typed binders and through mv-let); the slot's fix61 fact leaked into the head and "proved" result = 1
+                (cons (cat mv-f "(bind (a b) (f v 0) (= a (+ (vec-get-or v 0 0) 0)))" k-tl) kfail)
+                (cons (cat mv-f "(bind (a b) (f v 0) (>= a (+ (vec-get-or v 0 0) 0)))" k-tl) kfail)
+                (cons (cat mv-f "(bind ((a i64) (b i64)) (f v 0) (= a (+ (vec-get-or v 0 0) 0)))" k-tl) kfail)
+                (cons (cat mv-f "(mv-let (a b) (f v 0) (= a (+ (vec-get-or v 0 0) 0)))" k-tl) kfail)
+                ;; HIGH-1: a generic struct's or ADT's concrete field is guarded at runtime too, so an unvalidated argument
+                ;; for one fails closed in a contract (make-S, S-with-f and an ADT constructor; requires and ensures)
+                (cons (cat gdecl "(def r ((xs (list i64))) -> i64 (requires (let ((q (make-G 1 (list-head-or xs 0)))) (= 1 1))) 0)")
+                      (cat cg "make-g "))
+                (cons (cat gdecl "(def r ((xs (list i64)) (q (G i64))) -> i64 "
+                           "(requires (let ((q2 (G-with-n q (list-head-or xs 0)))) (= 1 1))) 0)")
+                      (cat cg "g-with-n "))
+                (cons (cat gdecl "(def r ((xs (list i64))) -> i64 (requires (let ((d (C 1 (list-head-or xs 0)))) (= 1 1))) 0)")
+                      (cat cg "c "))
+                (cons (cat gdecl "(def r ((ss (list str))) -> i64 (requires (let ((q (make-Gs 1 (list-head-or ss \"\")))) (= 1 1))) 0)")
+                      (cat cg "make-gs "))
+                (cons (cat gdecl "(def r ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) "
+                           "(ensures (let ((q (make-G 1 (list-head-or xs 0)))) (= 1 1))) (if (= n 0) 0 (r xs (- n 1))))")
+                      (cat cg "make-g "))))
+         (good (list
+                 ;; a requires may name the opaque multi-value call its body binds: the body's bind gives the shared slot
+                 ;; terms their facts
+                 (cat "(def f ((v (vec i64)) (n i64)) -> (values i64 i64) (requires (>= n 0)) (decreases n) "
+                      "(if (= n 0) (values 1 2) (f v (- n 1)))) "
+                      "(def k ((v (vec i64)) (m i64)) -> i64 (requires (bind (a b) (f v 0) (= a m))) (ensures (= result m)) "
+                      "(bind (a b) (f v 0) a))")
+                 ;; type-parameter fields stay unchecked, validated concrete fields verify in contracts, and a body's
+                 ;; generic constructor still guards its unvalidated i64 argument
+                 (cat gdecl "(def r ((xs (list i64)) (m i64) (q (G i64))) -> i64 "
+                      "(requires (let ((p (make-G (list-head-or xs 0) m)) (p2 (G-with-v q (list-head-or xs 0)))) (= 1 1))) 0)")
+                 (cat gdecl "(def r ((x i64) (q (G i64))) -> i64 (requires (and (> x 0) (< x 100) "
+                      "(let ((p (make-G 1 x)) (p2 (G-with-n q x)) (d (C 2 x))) (= 1 1)))) (ensures (= result (+ x 0))) x)")
+                 (cat gdecl "(def r ((xs (list i64))) -> (G i64) (make-G 1 (list-head-or xs 0)))")))
+         (eqv-decls (cat "(struct (G a) (v a) (n i64)) (struct (Gs a) (v a) (s str)) (struct (Gl a) (xs (list a))) "
+                         "(struct mb (o (? i64)) (tp (tuple i64 i64))) (struct (Go a) (o (? a)) (b bool) (w any) (u a))"))
+         (acc "runtime check ((acc")
+         (eqv-bad (list
+                    ;; CRIT-2: the original reads a guarded field the optimized body dropped; its return guard traps on a
+                    ;; forged #(__struct_G 1 1.5), #(__struct_Gs 1 1.5), #(__struct_Gl 1.5), #(__struct_mb 1.5 #(1 2)) or
+                    ;; #(__struct_mb nil #(1)) where the optimized body returns
+                    (list "(def f ((g (G i64))) -> i64 (let ((d (G-n g))) 0))" "(def f ((g (G i64))) -> i64 0)" acc)
+                    (list "(def f ((g (Gs i64))) -> i64 (let ((d (Gs-s g))) 0))" "(def f ((g (Gs i64))) -> i64 0)" acc)
+                    (list "(def f ((g (Gl i64))) -> i64 (let ((d (Gl-xs g))) 0))" "(def f ((g (Gl i64))) -> i64 0)" acc)
+                    (list "(def f ((p mb)) -> i64 (let ((d (mb-o p))) 0))" "(def f ((p mb)) -> i64 0)" acc)
+                    (list "(def f ((p mb)) -> i64 (let ((d (mb-tp p))) 0))" "(def f ((p mb)) -> i64 0)" acc)
+                    ;; ... the optimized body adding the guarded read, or swapping an unchecked type-parameter read for it
+                    (list "(def f ((g (G i64))) -> i64 0)" "(def f ((g (G i64))) -> i64 (let ((d (G-n g))) 0))" acc)
+                    (list "(def f ((g (G i64))) -> i64 (let ((d (G-v g))) 0))" "(def f ((g (G i64))) -> i64 (let ((d (G-n g))) 0))" acc)))
+         (eqv-good (list
+                     ;; unchecked fields ((? a), bool, any, a type parameter) may still be dropped; the same guarded read in
+                     ;; both bodies and a fresh read-back of a type-parameter field still prove
+                     (cons "(def f ((g (Go i64))) -> i64 (let ((d (Go-o g)) (e (Go-b g)) (w (Go-w g)) (u (Go-u g))) 0))"
+                           "(def f ((g (Go i64))) -> i64 0)")
+                     (cons "(def f ((g (G i64))) -> i64 (let ((d (G-n g))) (if (> d 0) 1 0)))"
+                           "(def f ((g (G i64))) -> i64 (let ((e (G-n g))) (if (> e 0) 1 0)))")
+                     (cons "(def f ((x i64)) -> i64 (let ((g (make-G 1 x))) (G-n g)))" "(def f ((x i64)) -> i64 (G-n (make-G 1 x)))")
+                     (cons "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (make-G (+ x 1) 0)) 0))"
+                           "(def f ((x i64)) -> i64 (requires (< x 100)) (+ x 1))")
+                     ;; MED-1: both closures' guarded (values i64 str) slot re-checks the same unvalidated head
+                     (cons (cat "(def f ((ss (list str))) -> (fn () (values i64 str)) "
+                                "(lambda () -> (values i64 str) (values 1 (list-head-or ss \"\"))))")
+                           (cat "(def f ((ss (list str))) -> (fn () (values i64 str)) "
+                                "(lambda () -> (values i64 str) (values (+ 0 1) (list-head-or ss \"\"))))"))))
+         (bfail (xan-st-rejected-why bad))
+         (gr (xan-st-all-rejected-not good 0))
+         (efail (xan-st-eqv-rejected-why eqv-decls eqv-bad))
+         (egfail (xan-st-eqv-first-fail eqv-decls eqv-good))
+         (mfail (xan-st-values-slot-events))
+         (ok (and (null bfail) (car gr) (null efail) (null egfail) (null mfail))))
+    (xan-st-report "r32-contract-equiv" ok
+      (cond
+        (ok (cat "contract-mode leaks rejected=" (str (xan-proper-list-len bad)) "/" (str (xan-proper-list-len bad))
+                 " accessor trap asymmetries rejected=" (str (xan-proper-list-len eqv-bad)) "/" (str (xan-proper-list-len eqv-bad))
+                 " values-slot guard events=ok valid contracts verified=" (str (xan-proper-list-len good)) "/"
+                 (str (xan-proper-list-len good)) " valid equivalences proved=" (str (xan-proper-list-len eqv-good)) "/"
+                 (str (xan-proper-list-len eqv-good))))
+        ((not (null bfail)) bfail)
+        ((not (car gr)) (cat "valid contract suite failed: " (str (cdr gr))))
+        ((not (null efail)) efail)
+        ((not (null egfail)) (cat "valid equivalence failed: " egfail))
+        (t mfail)))))
+
+;; HIGH-2 white-box check: an int-ok fact justifies exactly the read-backs of its constructor argument (the argument term
+;; itself, an accessor applied directly to an smake of it, a derivation over such terms), never a term that a requires
+;; equality made provably equal to the argument, nor an accessor on a receiver that is not an smake; and a check on such
+;; a read-back, which can never trap, is not logged as a trap event. Nil on success, else the failure.
+(def xan-st-int-ok-readbacks ()
+  (let* ((a1 (xan-st-alloc-fresh (xan-st-init) (vec 'var "x" 'int)))
+         (xid (car a1))
+         (a2 (xan-st-alloc-fresh (cdr a1) (vec 'var "e" 'int)))
+         (eid (car a2))
+         (a3 (xan-st-alloc-fresh (cdr a2) (vec 'var "p" (list 'struct 'g 'int))))
+         (pid (car a3))
+         ;; a requires equality x = e, then an unrelated constructor call on the validated x (S1 x, make-G 1 x, ...)
+         (st0 (xan-st-add-ev-fact (xan-st-add-teq (cdr a3) xid eid) 'int-ok (list xid)))
+         (cr (xan-st-int-const st0 0))
+         (sm (xan-st-app (cdr cr) "smake:g" (cons 'smake 'g) (list xid (car cr)) (list 'struct 'g 'int)))
+         (gv (xan-st-app (cdr sm) "sget:g:0" (cons 'sget (cons 'g 0)) (list (car sm)) 'int))
+         (pv (xan-st-app (cdr gv) "sget:g:0" (cons 'sget (cons 'g 0)) (list pid) 'int))
+         (ur (xan-st-alloc-cached (cdr pv) "utdarith:+:wb" (vec 'var "__utd_arith" 'int)))
+         (st (xan-st-add-ev-fact (cdr ur) 'deriv (list (car ur) (car gv) xid)))
+         ;; normal mode: a check on the read-back can never trap, so it is not logged; one on e is
+         (nv (xan-st-event st 'int (list (car gv))))
+         (ne (xan-st-event st 'int (list eid)))
+         (n0 (xan-proper-list-len (xan-st-evs st))))
+    (cond
+      ((not (xan-ev-int-known-p st xid)) "the validated constructor argument itself is not integer-known")
+      ((not (xan-ev-int-known-p st (car gv))) "an accessor read-back of a fresh smake argument is not integer-known")
+      ((not (xan-ev-int-known-p st (car ur))) "a derivation over read-backs is not integer-known")
+      ((xan-ev-int-known-p st eid) "a term equal to the argument only through a requires equality is integer-known")
+      ((xan-ev-int-known-p st (car pv)) "an accessor on a receiver that is not an smake is integer-known")
+      ((not (and (car nv) (fx= (xan-proper-list-len (xan-st-evs (cdr nv))) n0)))
+       "a vacuous integer check on a read-back was logged as a trap event")
+      ((not (and (car ne) (fx= (xan-proper-list-len (xan-st-evs (cdr ne))) (fx+ n0 1))))
+       "a real integer check on an unvalidated term was not logged")
+      (t nil))))
+
+;; LOW-1 white-box check: a guarded lambda forwarding an opaque `(values str i64)` producer re-checks its slots like an
+;; explicit `(values ...)` of them: normal mode logs exactly one (ret . "str") event, on the producer's (val-slot 0) term
+;; (the term a bind of the producer binds), check mode demands it (failing closed on an empty log, passing on the bind
+;; form's log), and an unguarded return rejects the unvalidated slot. Nil on success, else the failure.
+(def xan-st-values-forward-events ()
+  (let* ((a1 (xan-st-alloc-fresh (xan-st-init) (vec 'var "e" 'str)))
+         (pr (xan-st-app (cdr a1) "fn:mk" (cons 'fn 'mk) (list (car a1)) (list 'values 'str 'int)))
+         (rid (car pr))
+         (st (cdr pr))
+         (rk (list 'values (xan-utd-kind 'str) 'int))
+         (ret-k (list 'values 'str 'int))
+         (bp (xan-vc-project-val-slots rid (cdr rk) 0 st nil nil))
+         (slot0 (car (at bp 0)))
+         (rn (xan-vc-check-ret-value rid rk ret-k t st "forward test"))
+         (evs (if (car rn) (xan-st-evs (cdr rn)) nil))
+         (rc (xan-vc-check-ret-value rid rk ret-k t (xan-st-with-evs st nil t) "forward test"))
+         (rb (xan-vc-check-values-ret-ranges (at bp 0) (at bp 1) (cdr ret-k) t (at bp 2) "bind test"))
+         (rj (if (car rb)
+               (xan-vc-check-ret-value rid rk ret-k t (xan-st-with-evs (cdr rb) (xan-st-evs (cdr rb)) t) "forward test")
+               rb))
+         (ru (xan-vc-check-ret-value rid rk ret-k nil st "forward test")))
+    (cond
+      ((not (car rn)) (cat "guarded forwarding of (values str i64) failed: " (str (cdr rn))))
+      ((not (and (fx= (xan-proper-list-len evs) 1)
+                 (equal (at (car evs) 0) (xan-ev-guard-kind 'str))
+                 (equal (at (car evs) 1) (list slot0))))
+       (cat "expected exactly one (ret . \"str\") event on the producer's slot-0 term, got " (str evs)))
+      ((car rc) "check mode accepted an unjustified forwarded slot re-check")
+      ((not (xan-str-contains-p (str (cdr rc)) "runtime check"))
+       (cat "check mode rejected the forwarded slot for another reason: " (str (cdr rc))))
+      ((not (car rj)) (cat "the bind form's slot event did not justify the forwarded re-check: " (str (cdr rj))))
+      ((car ru) "an unguarded return accepted a forwarded unvalidated slot")
+      (t nil))))
+
+;; Test 23 (rev-1 R34): three more contract-mode and trap-model gaps, each verified OK before although it is unsound at
+;; runtime (live-verified at -O1/-O2/GC64K/alien-eval/a64, see tests/regress/sol4_r22_*.aln). A self-recursive, 5-deep or
+;; otherwise opaque call inside a contract kept a validated result kind, so a (? i64) narrowing assumed fix61, a tuple
+;; vec-len assumed the length and a guarded callee skipped the contract guard check (CRIT-1); a polymorphic parameter with
+;; a concrete outer type, guarded at runtime, skipped that check (HIGH-1); a constructor call on a validated x made every
+;; term a requires equality equated with x "integer-known" in --equiv-orig, and a check that merely re-reads x out of such a
+;; constructor (it can never trap) counted as a trap event that justified one on such a term (HIGH-2). A guarded lambda
+;; forwarding an opaque (values ...) now logs its slot guards like an explicit (values ...) (LOW-1). Each fails closed for
+;; its intended reason.
+(def xan-st-r34-contract-equiv () !io
+  (let* ((big-ok "(if (<= (+ (vec-get-or v 0 0) 0) 1152921504606846975) 1 0)")
+         (id64 "(def id64 ((x i64)) -> i64 x) ")
+         (frec (cat id64 "(def f ((v (vec i64)) (n i64)) -> (? i64) (requires (>= n 0)) (decreases n) "
+                    "(if (= n 0) (id64 (vec-get-or v 0 0)) (f v (- n 1)))) "))
+         (deep (cat id64 "(def d5 ((v (vec i64))) -> (? i64) (id64 (vec-get-or v 0 0))) "
+                    "(def d4 ((v (vec i64))) -> (? i64) (d5 v)) (def d3 ((v (vec i64))) -> (? i64) (d4 v)) "
+                    "(def d2 ((v (vec i64))) -> (? i64) (d3 v)) (def d1 ((v (vec i64))) -> (? i64) (d2 v)) "))
+         (k-hd "(def k ((v (vec i64)) (n i64)) -> i64 (requires (and (>= n 0) ")
+         (k-tl (cat ")) (decreases n) (ensures (= result 1)) (if (= n 0) " big-ok " (k v (- n 1))))"))
+         (kfail "could not prove ensures in k")
+         (cg "Contract calls ")
+         (pdecl (cat "(struct (G a) (v a) (n i64)) (def (h-list a) ((xs (list a))) -> i64 0) "
+                     "(def (h-g a) ((g (G a))) -> i64 0) (def (h-vec a) ((v (vec a))) -> i64 0) "
+                     "(def (h-map k v) ((m (map k v))) -> i64 0) (def (h-pair a b) ((p (pair a b))) -> i64 0) "
+                     "(def (h-fn a b) ((f (fn (a) b))) -> i64 0) (def (h-any a) ((x a)) -> i64 0) "))
+         (bad (list
+                ;; CRIT-1 as reported: the self-recursive (? i64) call's non-null narrowing assumed fix61 on its never-run
+                ;; result, leaking v[0] in fix61 into k; the same through a 5-deep non-recursive chain (d5 is opaque at
+                ;; inline depth 4)
+                (cons (cat frec k-hd "(let ((o (f v 0))) (and (not (null o)) (= o (+ (vec-get-or v 0 0) 0))))" k-tl) kfail)
+                (cons (cat deep k-hd "(let ((o (d1 v))) (and (not (null o)) (= o (+ (vec-get-or v 0 0) 0))))" k-tl) kfail)
+                ;; ... passed to an inlined guarded helper, measured as a tuple, or passed to a guarded struct parameter
+                (cons (cat frec "(def unwrap0 ((o (? i64))) -> i64 (if (null o) 0 o)) "
+                           k-hd "(= (unwrap0 (f v 0)) (+ (vec-get-or v 0 0) 0))" k-tl)
+                      "Type mismatch in call to unwrap0")
+                (cons (cat id64 "(def f ((v (vec i64)) (n i64)) -> (tuple i64 i64) (requires (>= n 0)) (decreases n) "
+                           "(if (= n 0) (vec (id64 (vec-get-or v 0 0)) 0) (f v (- n 1)))) "
+                           "(def k ((v (vec i64)) (w (vec i64)) (n i64)) -> i64 "
+                           "(requires (and (>= n 0) (= (vec-len (f v 0)) (vec-len w)))) (decreases n) (ensures (= result 1)) "
+                           "(if (= n 0) (if (= (vec-len w) 2) 1 0) (k v w (- n 1))))")
+                      "vec-len unsupported on type (utd")
+                (cons (cat "(struct bx (a i64) (s str)) " id64
+                           "(def f ((v (vec i64)) (n i64)) -> bx (requires (>= n 0)) (decreases n) "
+                           "(if (= n 0) (make-bx (id64 (vec-get-or v 0 0)) \"s\") (f v (- n 1)))) "
+                           "(def use-bx ((p bx)) -> i64 (bx-a p)) "
+                           k-hd "(= (use-bx (f v 0)) (+ (vec-get-or v 0 0) 0))" k-tl)
+                      (cat cg "use-bx "))
+                ;; HIGH-1: a polymorphic parameter with a concrete outer type is guarded at runtime (list, struct:g, vec,
+                ;; map, pair, fn), so an unvalidated argument for it fails closed in a contract
+                (cons (cat pdecl "(def r ((v (vec (list i64)))) -> i64 (requires (= (h-list (vec-get-or v 0 nil)) 0)) 0)")
+                      (cat cg "h-list "))
+                (cons (cat pdecl "(def r ((v (vec (G i64)))) -> i64 (requires (= (h-g (vec-get-or v 0 (make-G 1 2))) 0)) 0)")
+                      (cat cg "h-g "))
+                (cons (cat pdecl "(def r ((xs (list (vec i64))) (d (vec i64))) -> i64 (requires (= (h-vec (list-head-or xs d)) 0)) 0)")
+                      (cat cg "h-vec "))
+                (cons (cat pdecl "(def r ((xs (list (map i64 i64))) (d (map i64 i64))) -> i64 "
+                           "(requires (= (h-map (list-head-or xs d)) 0)) 0)")
+                      (cat cg "h-map "))
+                (cons (cat pdecl "(def r ((xs (list (pair i64 i64))) (d (pair i64 i64))) -> i64 "
+                           "(requires (= (h-pair (list-head-or xs d)) 0)) 0)")
+                      (cat cg "h-pair "))
+                (cons (cat pdecl "(def r ((xs (list (fn (i64) i64))) (d (fn (i64) i64))) -> i64 "
+                           "(requires (= (h-fn (list-head-or xs d)) 0)) 0)")
+                      (cat cg "h-fn "))))
+         (good (list
+                 ;; a contract may still compare, null-test or branch on a recursive call's (unvalidated) result
+                 (cat "(def s ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (decreases n) "
+                      "(ensures (and (>= result 0) (<= result n))) (if (= n 0) 0 (+ 1 (s (- n 1))))) "
+                      "(def u ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (ensures (and (= result (s n)) (>= result 0))) (s n))")
+                 (cat "(def fo ((v (vec i64)) (n i64)) -> (? i64) (requires (>= n 0)) (decreases n) (if (= n 0) nil (fo v (- n 1)))) "
+                      "(def w ((v (vec i64))) -> i64 (requires (null (fo v 0))) (ensures (= result 1)) 1) "
+                      "(def even ((n i64)) -> bool (requires (>= n 0)) (decreases n) (if (= n 0) t (if (= n 1) nil (even (- n 2))))) "
+                      "(def ev2 ((n i64)) -> i64 (requires (and (>= n 0) (even n))) (ensures (>= result 0)) n)")
+                 ;; a bare type-parameter parameter is unchecked at runtime, and validated arguments still pass
+                 (cat pdecl "(def r ((xs (list i64)) (vs (list (vec i64))) (d (vec i64))) -> i64 "
+                      "(requires (and (= (h-any (list-head-or xs 0)) 0) (= (h-list xs) 0) (= (h-vec d) 0))) 0)")))
+         (eqv-decls "(data Sm (S0) (S1 (v i64))) (struct bx (a i64) (s str)) (struct (G a) (v a) (n i64))")
+         (rq "(requires (= x (+ (vec-get-or v 0 0) 0))) ")
+         (rq-le "(requires (and (<= x (+ (vec-get-or v 0 0) 0)) (<= (+ (vec-get-or v 0 0) 0) x))) ")
+         (rq-m "(requires (match m ((S1 q) (= q x)) ((S0) nil))) ")
+         (fxv "(def f ((x i64) (v (vec i64))) -> i64 ")
+         (rci "runtime check (int)")
+         (eqv-bad (list
+                    ;; HIGH-2 as reported: a dead (S1 x) in both bodies justified orig's int check on v[0] through the
+                    ;; requires equality (orig traps on x = 1, v = #(1.5), opt returns 1) ...
+                    (list (cat fxv rq "(let ((w (S1 x)) (e (vec-get-or v 0 0))) (- (+ e 1) e)))")
+                          (cat fxv rq "(let ((w (S1 x))) 1))") rci)
+                    ;; ... and a dead (make-G 1 x) justified orig's int and fix61 return guard on v[0] (orig traps on
+                    ;; #(4611686018427387904) or #(1.5), opt returns x)
+                    (list (cat fxv rq "(let ((w (make-G 1 x))) (vec-get-or v 0 0)))")
+                          (cat fxv rq "(let ((w (make-G 1 x))) x))") "runtime check (fix)")
+                    ;; the same through two requires inequalities, a direct equality with a monomorphic make-bx, and a
+                    ;; requires that binds a parameter ADT's payload to x
+                    (list (cat fxv rq-le "(let ((w (S1 x)) (e (vec-get-or v 0 0))) (- (+ e 1) e)))")
+                          (cat fxv rq-le "(let ((w (S1 x))) 1))") rci)
+                    (list (cat fxv "(requires (= x (vec-get-or v 0 0))) (let ((w (make-bx x \"s\")) (e (vec-get-or v 0 0))) (- (+ e 1) e)))")
+                          (cat fxv "(requires (= x (vec-get-or v 0 0))) (let ((w (make-bx x \"s\"))) 1))") rci)
+                    (list (cat "(def f ((x i64) (m Sm)) -> i64 " rq-m "(let ((w (S1 x))) (match m ((S1 q) (- (+ q 1) q)) ((S0) 1))))")
+                          (cat "(def f ((x i64) (m Sm)) -> i64 " rq-m "(let ((w (S1 x))) (match m ((S1 q) 1) ((S0) 1))))") rci)
+                    ;; a check that only re-reads x out of a constructor of x can never trap, so it is no trap event and
+                    ;; cannot stand in for orig's check either: an int check on a G-v read-back or on a match binder, and
+                    ;; a fix61 return guard on a G-v read-back
+                    (list (cat fxv rq "(let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))")
+                          (cat fxv rq "(- (+ (G-v (make-G x 0)) 1) x))") rci)
+                    (list (cat fxv rq "(let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))")
+                          (cat fxv rq "(match (S1 x) ((S1 q) (- (+ q 1) x)) ((S0) 1)))") rci)
+                    (list (cat fxv rq "(vec-get-or v 0 0))") (cat fxv rq "(G-v (make-G x 0)))") "runtime check (fix)")))
+         (eqv-good (list
+                     ;; genuine read-backs of a validated argument still prove, also under the same requires, and the same
+                     ;; read-back arithmetic in both bodies
+                     (cons (cat fxv rq "(match (S1 x) ((S1 q) (+ q 0)) ((S0) 0)))") (cat fxv rq "x)"))
+                     (cons "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (make-G x 0)) 0))"
+                           "(def f ((x i64)) -> i64 (requires (< x 100)) x)")
+                     (cons "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (G-with-v (make-G 0 0) x)) 0))"
+                           "(def f ((x i64)) -> i64 (requires (< x 100)) (let ((w (S1 x))) x))")
+                     (cons "(def f ((x i64)) -> i64 (requires (< x 100)) (match (S1 x) ((S1 q) (mod (+ q q) 9)) ((S0) 1)))"
+                           "(def f ((x i64)) -> i64 (requires (< x 100)) (match (S1 x) ((S1 r) (+ (mod (+ r r) 9) 0)) ((S0) 1)))")
+                     (cons "(def f ((x i64)) -> i64 (requires (< x 100)) (G-v (make-G x 0)))"
+                           "(def f ((x i64)) -> i64 (requires (< x 100)) x)")))
+         (bfail (xan-st-rejected-why bad))
+         (gr (xan-st-all-rejected-not good 0))
+         (efail (xan-st-eqv-rejected-why eqv-decls eqv-bad))
+         (egfail (xan-st-eqv-first-fail eqv-decls eqv-good))
+         (ifail (xan-st-int-ok-readbacks))
+         (vfail (xan-st-values-forward-events))
+         (ok (and (null bfail) (car gr) (null efail) (null egfail) (null ifail) (null vfail))))
+    (xan-st-report "r34-contract-equiv" ok
+      (cond
+        (ok (cat "contract call/param leaks rejected=" (str (xan-proper-list-len bad)) "/" (str (xan-proper-list-len bad))
+                 " int-ok requires-equality justifications rejected=" (str (xan-proper-list-len eqv-bad)) "/"
+                 (str (xan-proper-list-len eqv-bad)) " int-ok read-backs=ok values-forward slot events=ok"
+                 " valid contracts verified=" (str (xan-proper-list-len good)) "/" (str (xan-proper-list-len good))
+                 " valid equivalences proved=" (str (xan-proper-list-len eqv-good)) "/" (str (xan-proper-list-len eqv-good))))
+        ((not (null bfail)) bfail)
+        ((not (car gr)) (cat "valid contract suite failed: " (str (cdr gr))))
+        ((not (null efail)) efail)
+        ((not (null egfail)) (cat "valid equivalence failed: " egfail))
+        ((not (null ifail)) ifail)
+        (t vfail)))))
+
+;; Execute all 23 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+;; or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
+;; fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -13816,7 +14995,12 @@
          (p16 (xan-st-typed-lets))
          (p17 (xan-st-w8-bug-fixes))
          (p18 (xan-st-t9a-unions-pid-rest))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18))
+         (p19 (xan-st-equiv-trap-model))
+         (p20 (xan-st-contract-guards))
+         (p21 (xan-st-r29-contract-mode))
+         (p22 (xan-st-r32-contract-equiv))
+         (p23 (xan-st-r34-contract-equiv))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))
