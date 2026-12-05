@@ -2487,7 +2487,8 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "lib/exp/cidr.aln",
     "lib/exp/jsonpath.aln",
     "lib/exp/yaml.aln",
-    "lib/exp/uri.aln"
+    "lib/exp/uri.aln",
+    "lib/exp/protobuf.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2588,7 +2589,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_yaml_test.aln",
     "tests/exp_yaml_bomb_time.aln",
     "tests/exp_uri_test.aln",
-    "tests/exp_uri_scale_test.aln"
+    "tests/exp_uri_scale_test.aln",
+    "tests/exp_protobuf_test.aln",
+    "tests/exp_protobuf_bomb_time.aln"
   ];
   return append(
     srcFs,
@@ -2679,6 +2682,7 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("exp-jsonpath-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["jsonpath"]), envS, wd, null),
     xrtCmdJob("exp-yaml-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["yaml"]), envS, wd, null),
     xrtCmdJob("exp-uri-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["uri"]), envS, wd, null),
+    xrtCmdJob("exp-protobuf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["protobuf"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
