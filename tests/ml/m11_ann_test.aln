@@ -499,7 +499,13 @@
     (assert-err-contains "stale tensor" (art/ann-rt-raw sess (cat "ANN_ADD " (str flat) " h:999999999 1 none")) "ERR_STALE_HANDLE")
     (assert-err-contains "garbage index" (art/ann-rt-raw sess "ANN_INFO 12345678901") "ERR_STALE_HANDLE")
     (assert-err-contains "non-numeric index" (art/ann-rt-raw sess "ANN_INFO abc") "ERR_PARSE")
-    (assert-err-contains "unknown verb" (art/ann-rt-raw sess (cat "ANN_BOGUS " (str flat))) "ERR_PARSE")
+    (assert-err-contains "unknown verb with live index" (art/ann-rt-raw sess (cat "ANN_BOGUS " (str flat))) "unknown verb")
+    (assert-err-contains "unknown verb with stale index" (art/ann-rt-raw sess "ANN_BOGUS 12345678901") "unknown verb")
+    (assert-err-contains "unknown verb without args" (art/ann-rt-raw sess "ANN_BOGUS") "unknown verb")
+    (assert-err-contains "relative save path" (art/ann-rt-raw sess (cat "ANN_SAVE " (str flat) " relative.ann")) "path must be absolute")
+    ;; Linux PATH_MAX is 4096; hit the exact PATH_MAX - 64 save boundary.
+    (assert-err-contains "overlong absolute save path"
+      (art/ann-rt-raw sess (cat "ANN_SAVE " (str flat) " /" (strx/repeat "x" 4031))) "path too long")
     (assert-err-contains "export flat" (art/ann-rt-export sess flat 'centroids) "ERR_INVALID_ARG")
     (assert-ok "free flat" (art/ann-rt-free sess flat))
     (assert-err-contains "use after free" (art/ann-rt-info sess flat) "ERR_STALE_HANDLE")

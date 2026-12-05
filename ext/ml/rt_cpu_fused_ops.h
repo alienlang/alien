@@ -8,7 +8,7 @@
  *   1. GEMM_EPI       : C = act(A @ B (+ bias broadcast) (+ residual))
  *                       with tile-hot epilogue reusing rt_gemm_f32_tile and
  *                       rt_gemv_f32_nrange (bit-identical to unfused f32 ops).
- *   2. LAYERNORM_FWD  : f64-free two-pass f32 LayerNorm over last dim D.
+ *   2. LAYERNORM_FWD  : two-pass f32 LayerNorm with an f64 fallback.
  *   3. LAYERNORM_BWD  : fused LayerNorm backward packing [dx, dw(, db)] with
  *                       deterministic fixed-block reduction for dw/db.
  *   4. EW_CHAIN       : single-pass L1-blocked f32 unary/binary-with-scalar
@@ -489,18 +489,11 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
 }
 
 /* -------------------------------------------------------------------------
- * Fused LayerNorm Forward & Backward (f64-free two-pass f32)
+ * Fused LayerNorm Forward & Backward (f32 fast path, centered f64 fallback)
  *
- * Documented numerical order:
- *   Pass 1: sum_x = sum_{c=0..D-1} x[r, c] in fixed order (AVX-512 16-lane
- *           accumulation + _mm512_reduce_add_ps + scalar tail, or scalar
- *           left-to-right when built without AVX-512F). mu = sum_x / (float)D.
- *   Pass 2: sum_sq = sum_{c=0..D-1} (x[r, c] - mu)^2 in the same fixed order.
- *           var = sum_sq / (float)D; inv_std = 1.0f / sqrtf(var + eps).
- *   Pass 3: y[r, c] = ((x[r, c] - mu) * inv_std) * w[c] (+ b[c]).
- * Matches composed Alien ops/t-layernorm within < 1e-6 relative error and is
- * 100% deterministic across thread counts (rows are independent; backward dw/db
- * uses fixed-size 64-row blocks reduced in ascending block order).
+ * Rows use pairwise f32 mean and centered variance, with an f64 retry when
+ * the f32 statistics are too large. Rows are independent; backward dw/db
+ * uses fixed-size 64-row blocks reduced in ascending block order.
  * ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -554,8 +547,9 @@ static inline float rt_f32_pair_finish(const RtF32PairSum *ps) {
  * Pass 1 computes an initial pairwise mean mu0; pass 2 accumulates both the
  * residual sum (x - mu0) and sum((x - mu0)^2), applying Chan's shift correction
  * mu = mu0 + delta and var = max(0, sum_sq/D - delta^2). Constant rows (including
- * non-dyadic values like 1000.1 or 0.1) yield exact mu = c and var = 0. */
-static inline void rt_ln_row_stats(const float *xr, int64_t D, float eps,
+ * non-dyadic values like 1000.1 or 0.1) yield exact mu = c and var = 0.
+ * Return false when wide centering is needed, including when a sum overflowed. */
+static inline bool rt_ln_row_stats(const float *xr, int64_t D, float eps,
                                    float *out_mu, float *out_inv_std) {
     const float d_f = (float)D;
     RtF32PairSum ps_sum;
@@ -590,6 +584,7 @@ static inline void rt_ln_row_stats(const float *xr, int64_t D, float eps,
         rt_f32_pair_add(&ps_sum, tail);
     }
     float mu0 = rt_f32_pair_finish(&ps_sum) / d_f;
+    if (!isfinite(mu0) || fabsf(mu0) > 1.0e15f) return false;
 
     RtF32PairSum ps_corr, ps_sq;
     rt_f32_pair_init(&ps_corr);
@@ -649,12 +644,37 @@ static inline void rt_ln_row_stats(const float *xr, int64_t D, float eps,
         rt_f32_pair_add(&ps_corr, tail_c);
         rt_f32_pair_add(&ps_sq, tail_sq);
     }
+    float sum_sq = rt_f32_pair_finish(&ps_sq);
+    if (!(sum_sq <= 1.0e30f)) return false;
     float delta = rt_f32_pair_finish(&ps_corr) / d_f;
     float mu = mu0 + delta;
-    float var = rt_f32_pair_finish(&ps_sq) / d_f - delta * delta;
+    float var = sum_sq / d_f - delta * delta;
     if (var < 0.0f) var = 0.0f;
+    float std = sqrtf(var + eps);
+    /* A rounded f32 mean can lose meaningful low bits when the row is nearly
+     * constant relative to its offset. Recenter in f64 in that case. */
+    if (fabsf(mu0) > 4096.0f * std) return false;
     *out_mu = mu;
-    *out_inv_std = 1.0f / sqrtf(var + eps);
+    *out_inv_std = 1.0f / std;
+    return true;
+}
+
+typedef struct {
+    double mean, inv_std;
+} RtLnWideStats;
+
+/* Retry with centered f64 statistics: even differences of opposite FLT_MAX
+ * values and their squares fit, and centering does not round the mean to f32. */
+static RtLnWideStats rt_ln_row_stats_wide(const float *xr, int64_t D, float eps) {
+    double origin = xr[0], sum = 0.0, sum_sq = 0.0;
+    /* Sum deviations from the first value so even very wide constant rows are exact. */
+    for (int64_t j = 0; j < D; ++j) sum += (double)xr[j] - origin;
+    double mean = origin + sum / (double)D;
+    for (int64_t j = 0; j < D; ++j) {
+        double d = (double)xr[j] - mean;
+        sum_sq += d * d;
+    }
+    return (RtLnWideStats){mean, 1.0 / sqrt(sum_sq / (double)D + (double)eps)};
 }
 
 static void rt_ln_fwd_rows(const RtLnFwdCtx *c, int64_t r0, int64_t r1) {
@@ -665,8 +685,15 @@ static void rt_ln_fwd_rows(const RtLnFwdCtx *c, int64_t r0, int64_t r1) {
     for (int64_t r = r0; r < r1; ++r) {
         const float *xr = c->x + r * D;
         float *yr = c->y + r * D;
-        float mu = 0.0f, inv_std = 0.0f;
-        rt_ln_row_stats(xr, D, eps, &mu, &inv_std);
+        float mu, inv_std;
+        if (!rt_ln_row_stats(xr, D, eps, &mu, &inv_std)) {
+            RtLnWideStats s = rt_ln_row_stats_wide(xr, D, eps);
+            for (int64_t j = 0; j < D; ++j) {
+                double y = ((double)xr[j] - s.mean) * s.inv_std * w[j];
+                yr[j] = (float)(b ? y + b[j] : y);
+            }
+            continue;
+        }
 
         int64_t j = 0;
 #if defined(__AVX512F__)
@@ -751,6 +778,27 @@ typedef struct {
     bool has_bias;
 } RtLnBwdCtx;
 
+/* Keep the wide row's normalized values and gradient reductions in f64. */
+static void rt_ln_bwd_row_wide(const float *x, const float *dy, const float *w,
+                               float *dx, float *dw, float *db, int64_t D, float eps) {
+    RtLnWideStats s = rt_ln_row_stats_wide(x, D, eps);
+    double g_sum = 0.0, gx_sum = 0.0;
+    for (int64_t j = 0; j < D; ++j) {
+        double xh = ((double)x[j] - s.mean) * s.inv_std;
+        double g = (double)dy[j] * w[j];
+        g_sum += g;
+        gx_sum += g * xh;
+        dw[j] += (float)(dy[j] * xh);
+        if (db) db[j] += dy[j];
+    }
+    double c1 = g_sum / (double)D, c2 = gx_sum / (double)D;
+    for (int64_t j = 0; j < D; ++j) {
+        double xh = ((double)x[j] - s.mean) * s.inv_std;
+        double g = (double)dy[j] * w[j];
+        dx[j] = (float)(s.inv_std * ((g - c1) - xh * c2));
+    }
+}
+
 static void rt_ln_bwd_block(const RtLnBwdCtx *c, int64_t blk) {
     const int64_t D = c->D;
     const float d_f = (float)D;
@@ -769,8 +817,11 @@ static void rt_ln_bwd_block(const RtLnBwdCtx *c, int64_t blk) {
         const float *dyr = c->dy + r * D;
         float *dxr = c->dx + r * D;
 
-        float mu = 0.0f, inv_std = 0.0f;
-        rt_ln_row_stats(xr, D, eps, &mu, &inv_std);
+        float mu, inv_std;
+        if (!rt_ln_row_stats(xr, D, eps, &mu, &inv_std)) {
+            rt_ln_bwd_row_wide(xr, dyr, w, dxr, dw_acc, db_acc, D, eps);
+            continue;
+        }
 
         RtF32PairSum ps_s1, ps_s2;
         rt_f32_pair_init(&ps_s1);
