@@ -170,6 +170,7 @@ public final class AlienViewReconciler {
 
     private static final class ParsedOp {
         final int opcode;
+        boolean skip;
         int incarnation;
         long a;
         long b;
@@ -187,6 +188,8 @@ public final class AlienViewReconciler {
 
     public static final class ValidatedPatch {
         public final PatchHeader header;
+        private final AlienViewReconciler owner;
+        private final long baseRevision;
         final ParsedOp[] ops;
         final AmProtocol.LongObjMap<ShadowNode> baseNodes; /* null for FULL_RESET */
         final AmProtocol.LongObjMap<ShadowNode> stagedNodes; /* may be null if no shadow node mutated */
@@ -199,7 +202,7 @@ public final class AlienViewReconciler {
         final AmProtocol.LongSet destroyedIds;
         final int nextIncarnation;
 
-        ValidatedPatch(PatchHeader header, ParsedOp[] ops,
+        ValidatedPatch(AlienViewReconciler owner, PatchHeader header, ParsedOp[] ops,
                        AmProtocol.LongObjMap<ShadowNode> baseNodes,
                        AmProtocol.LongObjMap<ShadowNode> stagedNodes,
                        long nextRootId,
@@ -211,6 +214,8 @@ public final class AlienViewReconciler {
                        AmProtocol.LongSet destroyedIds,
                        int nextIncarnation) {
             this.header = header;
+            this.owner = owner;
+            this.baseRevision = owner.shadowRevision;
             this.ops = ops;
             this.baseNodes = baseNodes;
             this.stagedNodes = stagedNodes;
@@ -249,6 +254,8 @@ public final class AlienViewReconciler {
     private long committedViewEpoch = 0L;
     private long committedFrameSeq = 0L;
     private int nextIncarnation = 1;
+    private long shadowRevision;
+    private boolean applying;
 
     /* Reusable Pass 2 scratch lists (applyValidated is owner-thread synchronous). */
     private final List<ParsedOp> pass2FrameOps = new ArrayList<ParsedOp>(32);
@@ -316,6 +323,8 @@ public final class AlienViewReconciler {
     }
 
     public void resetShadow() {
+        if (applying) throw new IllegalStateException("Cannot reset shadow during patch application");
+        shadowRevision++;
         committedNodes.clear();
         committedFieldIdToNode.clear();
         committedListIdToNode.clear();
@@ -361,6 +370,7 @@ public final class AlienViewReconciler {
 
     /** Pass 1 validation over bytes[0..length) (zero-copy scratch buffer overload). */
     public ValidatedPatch validatePatch(byte[] bytes, int length, int displayScaleQ4) {
+        if (applying) throw new PatchValidationException("Cannot validate during patch application");
         if (displayScaleQ4 < AmProtocol.AM_SCALE_Q4_MIN || displayScaleQ4 > AmProtocol.AM_SCALE_Q4_MAX) {
             throw new PatchValidationException("Invalid displayScaleQ4: " + displayScaleQ4);
         }
@@ -390,6 +400,9 @@ public final class AlienViewReconciler {
             throw new PatchValidationException("AMBP op_count exceeds cap: " + opCountLong);
         }
         int opCount = (int) opCountLong;
+        if (opCount > (length - AmProtocol.AM_AMBP_HDR_SIZE) / 2) {
+            throw new PatchValidationException("AMBP op_count cannot fit in payload");
+        }
         PatchHeader hdr = new PatchHeader(flags, viewEpoch, frameSeq, opCount);
         boolean isFullReset = hdr.isFullReset();
 
@@ -430,15 +443,15 @@ public final class AlienViewReconciler {
         AmProtocol.LongSet createdLazyListIds = null;
         AmProtocol.LongSet createdScrollViewIds = null;
         AmProtocol.LongSet roleCheckIds = null;
-        AmProtocol.LongSet textFieldSawText = null;
-        AmProtocol.LongSet textFieldSawTextRev = null;
+        AmProtocol.LongObjMap<ParsedOp> textOps = null;
+        AmProtocol.LongObjMap<ParsedOp> textRevOps = null;
         AmProtocol.LongSet listWindowUpdated = null;
         AmProtocol.LongSet listFrameHChanged = null;
         AmProtocol.LongSet rebasedLists = null;
         AmProtocol.LongSet destroyedIds = null;
         AmProtocol.LongObjMap<long[]> scrollToTargets = null;
 
-        int incCounter = this.nextIncarnation;
+        int incCounter = isFullReset ? 1 : this.nextIncarnation;
         ParsedOp[] ops = new ParsedOp[opCount];
         int pos = AmProtocol.AM_AMBP_HDR_SIZE;
 
@@ -673,8 +686,8 @@ public final class AlienViewReconciler {
                     destroyedIds.add(nodeId);
                     /* Clear per-id Pass 1 evidence so a later OP_CREATE of this id in a FULL_RESET
                      * patch starts completely clean (Neon MEDIUM-1). */
-                    if (textFieldSawText != null) textFieldSawText.remove(nodeId);
-                    if (textFieldSawTextRev != null) textFieldSawTextRev.remove(nodeId);
+                    if (textOps != null) skipTextOp(textOps.remove(nodeId));
+                    if (textRevOps != null) skipTextOp(textRevOps.remove(nodeId));
                     if (scrollToTargets != null) scrollToTargets.remove(nodeId);
                     if (listFrameHChanged != null) listFrameHChanged.remove(nodeId);
                     if (listWindowUpdated != null) listWindowUpdated.remove(nodeId);
@@ -816,8 +829,6 @@ public final class AlienViewReconciler {
                             if (stagedFieldIds == null) stagedFieldIds = new AmProtocol.LongLongMap(8);
                             stagedFieldIds.put(fid, nodeId);
                         } else if (propId == AmProtocol.PROP_TEXT_REV) {
-                            if (textFieldSawTextRev == null) textFieldSawTextRev = new AmProtocol.LongSet(4);
-                            textFieldSawTextRev.add(nodeId);
                             if (stagedNodes == null) {
                                 stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
                             }
@@ -846,6 +857,10 @@ public final class AlienViewReconciler {
                     op.a = nodeId;
                     op.i0 = propId;
                     op.i1 = val;
+                    if (node.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT_REV) {
+                        if (textRevOps == null) textRevOps = new AmProtocol.LongObjMap<ParsedOp>(4);
+                        skipTextOp(textRevOps.put(nodeId, op));
+                    }
                     ops[i] = op;
                     break;
                 }
@@ -868,19 +883,19 @@ public final class AlienViewReconciler {
                         throw new PatchValidationException("OP_SET_PROP_STR: invalid UTF-8");
                     }
                     pos += len;
+                    ParsedOp op = new ParsedOp(opcode);
+                    op.a = nodeId;
+                    op.i0 = propId;
+                    op.aux = decoded;
                     if (node.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT) {
-                        if (textFieldSawText == null) textFieldSawText = new AmProtocol.LongSet(4);
-                        textFieldSawText.add(nodeId);
+                        if (textOps == null) textOps = new AmProtocol.LongObjMap<ParsedOp>(4);
+                        skipTextOp(textOps.put(nodeId, op));
                         if (stagedNodes == null) {
                             stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
                         }
                         ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR");
                         mut.text = decoded;
                     }
-                    ParsedOp op = new ParsedOp(opcode);
-                    op.a = nodeId;
-                    op.i0 = propId;
-                    op.aux = decoded;
                     ops[i] = op;
                     break;
                 }
@@ -1159,31 +1174,7 @@ public final class AlienViewReconciler {
                 "AMBP trailing bytes: consumed " + pos + " of " + length + " bytes");
         }
 
-        /* Whole-patch paired TEXT_FIELD (PROP_TEXT, PROP_TEXT_REV) invariant */
-        if (textFieldSawText != null) {
-            int cap = textFieldSawText.capacity();
-            for (int i = 0; i < cap; i++) {
-                if (textFieldSawText.isSlotOccupied(i)) {
-                    long id = textFieldSawText.keyAt(i);
-                    if (textFieldSawTextRev == null || !textFieldSawTextRev.contains(id)) {
-                        throw new PatchValidationException(
-                            "TEXT_FIELD " + id + " emitted PROP_TEXT without paired PROP_TEXT_REV");
-                    }
-                }
-            }
-        }
-        if (textFieldSawTextRev != null) {
-            int cap = textFieldSawTextRev.capacity();
-            for (int i = 0; i < cap; i++) {
-                if (textFieldSawTextRev.isSlotOccupied(i)) {
-                    long id = textFieldSawTextRev.keyAt(i);
-                    if (textFieldSawText == null || !textFieldSawText.contains(id)) {
-                        throw new PatchValidationException(
-                            "TEXT_FIELD " + id + " emitted PROP_TEXT_REV without paired PROP_TEXT");
-                    }
-                }
-            }
-        }
+        validateFinalTextPairs(textOps, textRevOps, baseNodes, stagedNodes);
 
         /* Role immutability check for all pre-existing nodes whose role could have changed (Sol H-4). */
         if (roleCheckIds != null) {
@@ -1241,7 +1232,7 @@ public final class AlienViewReconciler {
                 displayScaleQ4, sPhys, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
         }
 
-        return new ValidatedPatch(hdr, ops, baseNodes, stagedNodes, shadowRoot,
+        return new ValidatedPatch(this, hdr, ops, baseNodes, stagedNodes, shadowRoot,
             shadowPresent, shadowPresentRoots, presentChanged, rebasedLists, listWindowUpdated,
             destroyedIds, incCounter);
     }
@@ -1358,6 +1349,47 @@ public final class AlienViewReconciler {
         return rebasedLists;
     }
 
+    private static void skipTextOp(ParsedOp op) {
+        if (op != null) op.skip = true;
+    }
+
+    /** Like iOS, only the final TEXT/REV pair reaches each surviving widget. */
+    private static void validateFinalTextPairs(AmProtocol.LongObjMap<ParsedOp> textOps,
+                                               AmProtocol.LongObjMap<ParsedOp> revOps,
+                                               AmProtocol.LongObjMap<ShadowNode> baseNodes,
+                                               AmProtocol.LongObjMap<ShadowNode> stagedNodes) {
+        if (textOps != null) {
+            for (int i = 0; i < textOps.capacity(); ++i) {
+                if (!textOps.isSlotOccupied(i)) continue;
+                long id = textOps.keyAt(i);
+                ParsedOp revOp = revOps != null ? revOps.get(id) : null;
+                if (revOp == null) {
+                    throw new PatchValidationException("TEXT_FIELD " + id + " emitted PROP_TEXT without paired PROP_TEXT_REV");
+                }
+                ShadowNode next = stagedNodes.get(id);
+                ShadowNode old = baseNodes != null ? baseNodes.get(id) : null;
+                if (old != null && old.incarnation != next.incarnation) old = null;
+                long oldRev = old != null ? old.textRev : 0L;
+                if (next.textRev <= oldRev) {
+                    // Keep the shadow aligned with the backend's stale-revision suppression.
+                    next.textRev = oldRev;
+                    next.text = old != null ? old.text : "";
+                    skipTextOp(textOps.valueAt(i));
+                    skipTextOp(revOp);
+                }
+            }
+        }
+        if (revOps != null) {
+            for (int i = 0; i < revOps.capacity(); ++i) {
+                if (!revOps.isSlotOccupied(i)) continue;
+                long id = revOps.keyAt(i);
+                if (textOps == null || !textOps.containsKey(id)) {
+                    throw new PatchValidationException("TEXT_FIELD " + id + " emitted PROP_TEXT_REV without paired PROP_TEXT");
+                }
+            }
+        }
+    }
+
     /**
      * Pass 2: Apply a Pass-1-validated patch to the backend and publish shadow state.
      *
@@ -1371,6 +1403,21 @@ public final class AlienViewReconciler {
      *   6. Deferred OP_PRESENT_STACK (once all screen children are attached and framed)
      */
     public void applyValidated(ValidatedPatch patch, AlienViewBackend backend) {
+        if (applying || patch == null || patch.owner != this || patch.baseRevision != shadowRevision) {
+            throw new PatchValidationException("Stale, foreign, or reentrant validated patch");
+        }
+        applying = true;
+        /* Consume all patches validated against this shadow, even if Pass 2 fails. */
+        shadowRevision++;
+        try {
+            applyOps(patch, backend);
+            publishCommitted(patch);
+        } finally {
+            applying = false;
+        }
+    }
+
+    private void applyOps(ValidatedPatch patch, AlienViewBackend backend) {
         if (patch.header.isFullReset()) {
             backend.clearAll();
         }
@@ -1386,6 +1433,7 @@ public final class AlienViewReconciler {
             int opCount = opsArr.length;
             for (int i = 0; i < opCount; i++) {
                 ParsedOp op = opsArr[i];
+                if (op.skip) continue;
                 switch (op.opcode) {
                     case AmProtocol.OP_CREATE:
                         backend.createView(op.a, op.i0);
@@ -1531,9 +1579,6 @@ public final class AlienViewReconciler {
             pass2ScrollOps.clear();
             pass2LazyRowFrameOps.clear();
         }
-
-        /* Publish committed shadow tree in O(delta). */
-        publishCommitted(patch);
     }
 
     private void publishCommitted(ValidatedPatch patch) {
