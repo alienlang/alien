@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 373 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 378 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7766,6 +7766,82 @@ func xaStreamResolveLoop(revacc any, tbl any, out any) any {
 	}
 }
 
+// Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
+// initialized records, or members of a range traversed through start/end labels.
+// local
+func xaRtBssBufferP(lbl any) any {
+	return (alEqual(lbl, "rt_actor_buckets") ||
+		alEqual(lbl, "rt_pool_l0_inline_job") ||
+		alEqual(lbl, "rt_pool_l1_inline_job") ||
+		alEqual(lbl, "rt_peer_buckets") ||
+		alEqual(lbl, "rt_conn_pend") ||
+		alEqual(lbl, "rt_hs_slots") ||
+		alEqual(lbl, "rt_unix_fd_tab") ||
+		alEqual(lbl, "rt_shm_tab") ||
+		alEqual(lbl, "rt_proc_tab") ||
+		alEqual(lbl, "rt_pal_futex_table") ||
+		alEqual(lbl, "rt_lib_init_errbuf"))
+}
+
+// Recognize an optional alignment before the next object in either target's data IR.
+// local
+func xaRtBssNextLabelP(forms any, labelOp any) any {
+	op := caar(forms)
+	return ((forms == nil) ||
+		alEq(op, labelOp) ||
+		((alEq(op, 50) || alEq(op, 51) || alEq(op, alSym("align8")) || alEq(op, alSym("align16"))) &&
+			alEq(alHead(alHead(alTail(forms))), labelOp)))
+}
+
+// Collect NOBITS offsets without encoding zero bytes. Only remove whole aligned-size runs,
+// so every remaining directive sees the same offset modulo the strongest data alignment (16).
+// local
+func xaRtBssSplitLoop(forms any, labelOp any, zeroOp any, acc any, size any, labels any) any {
+	if (forms == nil) {
+		return alCons(reverse(acc), alCons(size, reverse(labels)))
+	} else {
+		f := alHead(forms)
+		rem := alTail(forms)
+		z := alHead(rem)
+		n := func() any { if (alEq(alHead(f), labelOp) && alEq(alHead(z), zeroOp)) { return nth(1, z) }; return 0 }()
+		if ((n > 0) &&
+			((n & 15) == 0) &&
+			alTruthy(xaRtBssBufferP(nth(1, f))) &&
+			(!(alEq(caar(acc), labelOp))) &&
+			alTruthy(xaRtBssNextLabelP(alTail(rem), labelOp))) {
+			return xaRtBssSplitLoop(
+				alTail(rem),
+				labelOp,
+				zeroOp,
+				acc,
+				alWrap((size + n)),
+				alCons(alCons(nth(1, f), size), labels),
+			)
+		} else {
+			return xaRtBssSplitLoop(rem, labelOp, zeroOp, alCons(f, acc), size, labels)
+		}
+	}
+}
+
+// Partition the runtime data IR before layout, returning (file-forms bss-size . bss-label-offsets).
+func xaRtBssSplit(forms any, labelOp any, zeroOp any) any {
+	return xaRtBssSplitLoop(forms, labelOp, zeroOp, nil, 0, nil)
+}
+
+// Bind the relocated zero-buffer labels in a static address table or an object offset map.
+func xaRtBssBindLabels(labels any, base any, tbl any) any {
+	if (labels == nil) {
+		return tbl
+	} else {
+		lblOff := alHead(labels)
+		return xaRtBssBindLabels(
+			alTail(labels),
+			base,
+			xaLblPut(alHead(lblOff), alWrap((base + alTail(lblOff))), tbl),
+		)
+	}
+}
+
 // Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 // `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 func xaStreamFinishElfOpts(sst any, rtdata any, udata any, bsssize any, noteDesc any) any {
@@ -7775,18 +7851,25 @@ func xaStreamFinishElfOpts(sst any, rtdata any, udata any, bsssize any, noteDesc
 	codeacc := nth(2, sst)
 	dataoff := xaPageAlign(codeend)
 	datavaddr := (vbase + dataoff)
-	prd := xaPass1Data(rtdata, 0, datavaddr, tbl1)
+	rtSplit := xaRtBssSplit(rtdata, 0, 49)
+	prd := xaPass1Data(alHead(rtSplit), 0, datavaddr, tbl1)
 	rtnorm := alHead(prd)
 	rtdsz := alHead(alTail(prd))
 	pud := xaPass1Data(udata, rtdsz, datavaddr, alTail(alTail(prd)))
 	unorm := alHead(pud)
 	datasz := alHead(alTail(pud))
 	tbl2 := alTail(alTail(pud))
-	bsspad := xaAlign8Pad(datasz)
-	bssvaddr := ((datavaddr + datasz) + bsspad)
-	tbl3 := xaLblPut("xa_bss_base", bssvaddr, tbl2)
+	bssbase := alWrap((datasz + xaAlign8Pad(datasz)))
+	bssend := alWrap((bssbase + bsssize))
+	rtBssSize := alHead(alTail(rtSplit))
+	rtBssBase := func() any { if (rtBssSize == 0) { return bssend }; return alWrap((bssend + xaAlign16Pad(bssend))) }()
+	tbl3 := xaRtBssBindLabels(
+		alTail(alTail(rtSplit)),
+		alWrap((datavaddr + rtBssBase)),
+		xaLblPut("xa_bss_base", alWrap((datavaddr + bssbase)), tbl2),
+	)
 	entry := xaLookupLabel("_start", tbl3)
-	dmemsz := ((datasz + bsspad) + bsssize)
+	dmemsz := alWrap((rtBssBase + rtBssSize))
 	padlen := (dataoff - codeend)
 	r5a := xaPass2RawLoop(rtnorm, 0, datavaddr, tbl3, nil)
 	r5 := xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a)
@@ -8270,8 +8353,12 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 	bssPairs0 := xaObjX64OptGet(opts, alSym("bss-labels"), nil)
 	bssPairs := func() any { if (assoc("xa_bss_base", bssPairs0) == nil) { return alCons(alCons("xa_bss_base", 0), bssPairs0) }; return bssPairs0 }()
 	bssR := xaObjX64IndexBss(bssPairs, map[any]any{}, nil)
-	bssM := alHead(bssR)
-	bssSyms := alTail(bssR)
+	rtBssLabels := xaObjX64OptGet(opts, alSym("rt-bss-labels"), nil)
+	bssM := xaRtBssBindLabels(rtBssLabels, 0, alHead(bssR))
+	bssSyms := xaAppendFast(
+		alTail(bssR),
+		xaObjX64MkSecSyms(rtBssLabels, alSym("bss"), bssSize, alSym("obj"), nil),
+	)
 	extM := xaObjX64StrSet(extSyms, map[any]any{})
 	textSyms := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
 	dataSyms := xaObjX64MkSecSyms(dataOrd, alSym("data"), dataSz, alSym("obj"), nil)
