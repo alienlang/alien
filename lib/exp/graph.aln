@@ -62,34 +62,35 @@
 
   ;; Arity is checked before accessing fields; lists and boxed tuple vectors are interchangeable.
   (def- (parse-row a) ((row a) (nl i64) (nr i64) (kind sym)) -> (res/Result Edge str)
-    (let ((row (vec-ref (vec "edge" row) 1)) (k (if (eq kind 'matching) 2 3)))
+    (let ((k (if (eq kind 'matching) 2 3)))
       (cond
         ((and (vecp row) (fx= (len row) k))
          (checked-edge (at row 0) (at row 1) (if (fx= k 2) 0 (at row 2)) nl nr kind))
         ((pairp row)
          (let ((tail (cdr row)))
-           (cond
-             ((not (pairp tail)) (res/Err "graph: malformed edge row"))
-             ((fx= k 2)
-              (if (null (cdr tail)) (checked-edge (car row) (car tail) 0 nl nr kind)
-                (res/Err "graph: malformed edge row")))
-             ((and (pairp (cdr tail)) (null (cdr (cdr tail))))
-              (checked-edge (car row) (car tail) (car (cdr tail)) nl nr kind))
-             (t (res/Err "graph: malformed edge row")))))
+           (if (not (pairp tail))
+             (res/Err "graph: malformed edge row")
+             (let ((tail2 (cdr tail)))
+               (cond
+                 ((fx= k 2)
+                  (if (null tail2) (checked-edge (car row) (car tail) 0 nl nr kind)
+                    (res/Err "graph: malformed edge row")))
+                 ((and (pairp tail2) (null (cdr tail2)))
+                  (checked-edge (car row) (car tail) (car tail2) nl nr kind))
+                 (t (res/Err "graph: malformed edge row")))))))
         (t (res/Err "graph: malformed edge row")))))
 
   ;; List validation counts before each read and rejects improper tails without calling length.
-  (def- (parse-list a) ((input a) (nl i64) (nr i64) (kind sym) (k i64)
+  (def- (parse-list a) ((xs a) (nl i64) (nr i64) (kind sym) (k i64)
                         (acc (list Edge)) (neg bool)) -> (res/Result Input str)
-    (let ((xs (vec-ref (vec "edges" input) 1)))
-      (cond
-        ((null xs) (res/Ok (make-input acc k neg)))
-        ((not (pairp xs)) (res/Err "graph: expected a proper list or vector of edges"))
-        ((fx>= k 1000000) (res/Err "graph: too many edges (limit 1000000)"))
-        (t (match (parse-row (car xs) nl nr kind)
-             ((res/Err msg) (res/Err msg))
-             ((res/Ok e) (parse-list (cdr xs) nl nr kind (fx+ k 1) (cons e acc)
-                           (or neg (and (eq kind 'weight) (fx< (edge-w e) 0))))))))))
+    (cond
+      ((null xs) (res/Ok (make-input acc k neg)))
+      ((not (pairp xs)) (res/Err "graph: expected a proper list or vector of edges"))
+      ((fx>= k 1000000) (res/Err "graph: too many edges (limit 1000000)"))
+      (t (match (parse-row (car xs) nl nr kind)
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok e) (parse-list (cdr xs) nl nr kind (fx+ k 1) (cons e acc)
+                         (or neg (and (eq kind 'weight) (fx< (edge-w e) 0)))))))))
 
   ;; Boxed edge vectors produce the same reversed staging order as lists.
   (def- (parse-vector a) ((xs (vec a)) (nl i64) (nr i64) (kind sym) (i i64) (end i64)
@@ -102,12 +103,11 @@
                       (or neg (and (eq kind 'weight) (fx< (edge-w e) 0))))))))
 
   ;; Both input containers share the same row contract and maximum edge count.
-  (def- (parse-input a) ((input a) (nl i64) (nr i64) (kind sym)) -> (res/Result Input str)
-    (let ((xs (vec-ref (vec "edges" input) 1)))
-      (if (vecp xs)
-        (if (fx> (len xs) 1000000) (res/Err "graph: too many edges (limit 1000000)")
-          (parse-vector xs nl nr kind 0 (len xs) nil nil))
-        (parse-list xs nl nr kind 0 nil nil))))
+  (def- (parse-input a) ((xs a) (nl i64) (nr i64) (kind sym)) -> (res/Result Input str)
+    (if (vecp xs)
+      (if (fx> (len xs) 1000000) (res/Err "graph: too many edges (limit 1000000)")
+        (parse-vector xs nl nr kind 0 (len xs) nil nil))
+      (parse-list xs nl nr kind 0 nil nil)))
 
   ;; Count both endpoint incidences for undirected and residual CSR, including self-loops.
   (def- degrees ((es (list Edge)) (ends !i64-vec) (both bool)) -> !i64-vec
