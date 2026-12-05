@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 158 fns, 0 structs | 47 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 47 effectful]
 // effects: sys-exec=13, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1085,9 +1085,10 @@ function xafGenWave2Prog(seed) {
   return [s11, src];
 }
 
-/** Return the 6 deterministic curated regression programs run under --self-test across all generator families. */
+/** Return curated regression cases 0-3 covering fixnum/BigInt boundaries, ADTs/structs, -O2 stress, and safety traps. */
+// local
 /** @returns {XafzCuratedList} */
-function xafCuratedCases() {
+function xafCuratedCasesCore() {
   return [
     [
       0n,
@@ -1178,7 +1179,15 @@ function xafCuratedCases() {
         ],
         "\n"
       )
-    ],
+    ]
+  ];
+}
+
+/** Return curated regression case 4 covering closures, builtin shadowing, HAMT maps, multi-value returns, and GC64K TCO. */
+// local
+/** @returns {XafzCuratedList} */
+function xafCuratedCasesJit() {
+  return [
     [
       4n,
       "curated-jit-shadow-hamt-mv",
@@ -1237,7 +1246,15 @@ function xafCuratedCases() {
         ],
         "\n"
       )
-    ],
+    ]
+  ];
+}
+
+/** Return curated regression case 5 covering Wave-2 modules, generics, !unique, contracts, macros, packed vecs, and actors. */
+// local
+/** @returns {XafzCuratedList} */
+function xafCuratedCasesWave2() {
+  return [
     [
       5n,
       "curated-wave2",
@@ -1304,6 +1321,12 @@ function xafCuratedCases() {
       )
     ]
   ];
+}
+
+/** Return the 6 deterministic curated regression programs run under --self-test across all generator families. */
+/** @returns {XafzCuratedList} */
+function xafCuratedCases() {
+  return append(xafCuratedCasesCore(), append(xafCuratedCasesJit(), xafCuratedCasesWave2()));
 }
 
 /** Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH. */

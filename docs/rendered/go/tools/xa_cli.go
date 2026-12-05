@@ -2798,6 +2798,8 @@ func xacCompilerModules() XacStrList {
 		"xa_acr_a64_switch.aln",
 		"xa_acr_links.aln",
 		"xa_acr_runtime.aln",
+		"xa_acr_runtime_core.aln",
+		"xa_acr_runtime_sched.aln",
 		"xa_acr_dirty_io.aln",
 		"xa_acr_dirty_io_pool.aln",
 		"xa_acr_reactor.aln",

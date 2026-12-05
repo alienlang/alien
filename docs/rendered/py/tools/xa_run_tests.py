@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 82 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 86 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1457,6 +1457,8 @@ def xrt_compiler_modules():
         "src/xa_acr_a64_switch.aln",
         "src/xa_acr_links.aln",
         "src/xa_acr_runtime.aln",
+        "src/xa_acr_runtime_core.aln",
+        "src/xa_acr_runtime_sched.aln",
         "src/xa_acr_dirty_io.aln",
         "src/xa_acr_dirty_io_pool.aln",
         "src/xa_acr_reactor.aln",
@@ -2333,18 +2335,9 @@ def xrt_fmt_check_files(repo_root):
         )
     )
 
-# Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
-# !caps: !fs-ro
-def xrt_wave1_jobs(cfg, irv_log):
-    repo = cfg.get("repo")
-    need_cd = cfg.get("need-cd")
-    wd = (repo if al_truthy(need_cd) else None)
-    self_exe = cfg.get("self-exe")
-    aug_path = cfg.get("aug-path")
-    script_path = cfg.get("script-path")
-    env_s = [cons("PATH", script_path)]
-    env_m5b = [cons("PATH", script_path), cons("FULL_A64_COMPILER", cfg.get("full-a64"))]
-    fmt_files = xrt_fmt_check_files(repo)
+# Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
+# local
+def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b):
     return [
         xrt_cmd_job("alien-runner summary-selftest", "", [self_exe, "summary-selftest"], [cons("PATH", script_path), cons("ALIEN_TEST_JOBS", None)], wd, None),
         xrt_mk_job(sym("verify-selftest"), "run_verify --summary-selftest", "", [repo, need_cd, script_path]),
@@ -2386,7 +2379,13 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_mk_job(sym("temp-cmd"), "air-m5a-selftest", "", [repo, need_cd, "air-m5a", xrt_aln_script(repo, "tests/run_air_m5a_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m5b-selftest", "", [repo, need_cd, "air-m5b", xrt_aln_script(repo, "tests/run_air_m5b_selftest.aln", None), env_m5b]),
         xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", [repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", [repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", [repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s])
+    ]
+
+# Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+# local
+def xrt_wave1_exp_jobs(repo, env_s, wd):
+    return [
         xrt_cmd_job("exp-pkg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pkg"]), env_s, wd, None),
         xrt_cmd_job("exp-fs-safe-test", "", xrt_aln_script(repo, "tests/run_exp_fs_safe_test.aln", None), env_s, wd, None),
         xrt_cmd_job("exp-script-pure-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pure"]), env_s, wd, None),
@@ -2424,7 +2423,13 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-graphql-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["graphql"]), env_s, wd, None),
         xrt_cmd_job("exp-asn1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), env_s, wd, None),
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), env_s, wd, None),
-        xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mime"]), env_s, wd, None),
+        xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mime"]), env_s, wd, None)
+    ]
+
+# Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
+# local
+def xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, irv_log, fmt_files):
+    return [
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
@@ -2454,6 +2459,26 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [fmt_files, env_s, wd]),
         xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), env_s, wd, None)
     ]
+
+# Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
+# !caps: !fs-ro
+def xrt_wave1_jobs(cfg, irv_log):
+    repo = cfg.get("repo")
+    need_cd = cfg.get("need-cd")
+    wd = (repo if al_truthy(need_cd) else None)
+    self_exe = cfg.get("self-exe")
+    aug_path = cfg.get("aug-path")
+    script_path = cfg.get("script-path")
+    env_s = [cons("PATH", script_path)]
+    env_m5b = [cons("PATH", script_path), cons("FULL_A64_COMPILER", cfg.get("full-a64"))]
+    fmt_files = xrt_fmt_check_files(repo)
+    return append(
+        xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b),
+        append(
+            xrt_wave1_exp_jobs(repo, env_s, wd),
+            xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, irv_log, fmt_files)
+        )
+    )
 
 # Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 # !caps: !fs-ro
@@ -2839,6 +2864,219 @@ def xrt_st_bad_cli_loop(self_exe, cases, fail):
         ), ("no arithmetic noise for '" + desc + "'"), __th_2)
         return xrt_st_bad_cli_loop(self_exe, tail(cases), __th_3)
 
+# Run summary-selftest Cases 1-3 covering serial clean, skip-aware, and failing step accounting.
+# local
+# !caps: (!io !fs !exec !try)
+def xrt_st_serial_cases(f):
+    s1a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-clean", "", ["/bin/sh", "-c", "echo ok"], None, None, None))
+    r1 = xrt_summary(s1a)
+    l1 = s.split_lines(xrt_captured_text(tail(r1)))
+    f0 = xrt_st_check(xrt_has_exact_line_p(l1, "[PASS] fake-clean"), "case1 clean PASS", f)
+    f1 = xrt_st_check(xrt_has_exact_line_p(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0)
+    f2 = xrt_st_check(al_bool(al_num_eq(head(r1), 0)), "case1 clean rc", f1)
+    s2a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-ir", "", ["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], None, None, None))
+    s2b = xrt_run_serial_step(s2a, xrt_cmd_job("fake-skip", "", [
+        "/bin/sh",
+        "-c",
+        "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
+    ], None, None, None))
+    r2 = xrt_summary(s2b)
+    l2 = s.split_lines(xrt_captured_text(tail(r2)))
+    f3 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2)
+    f4 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l2, "[PASS] fake-ir")))), "case2 ir plain PASS absent", f3)
+    f5 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4)
+    f6 = xrt_st_check(xrt_has_prefix_line_p(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5)
+    f7 = xrt_st_check(xrt_has_prefix_line_p(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
+    f8 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l2, "all steps passed")))), "case2 no plain all-passed", f7)
+    f9 = xrt_st_check(al_bool(al_num_eq(head(r2), 0)), "case2 skip rc must stay 0", f8)
+    s3a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-bad", "", ["/bin/sh", "-c", "exit 3"], None, None, None))
+    r3 = xrt_summary(s3a)
+    l3 = s.split_lines(xrt_captured_text(tail(r3)))
+    f10 = xrt_st_check(xrt_has_exact_line_p(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9)
+    return xrt_st_check(al_bool(al_num_eq(head(r3), 1)), "case3 fail rc", f10)
+
+# Run summary-selftest Cases 3b-3e covering dup-defs-check on clean, duplicate, multiline-literal, and unterminated trees.
+# local
+# !caps: (!io !fs)
+def xrt_st_dup_defs_cases(dd_root, dd_tools, dd_src, f):
+    _m1 = sh.mkdir_p(dd_tools)
+    _m2 = sh.mkdir_p(dd_src)
+    _w1 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n")
+    _w2 = write_file(sh.path_join(dd_src, "xa_a.aln"), "(def q () 1)\n")
+    _w3 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
+    _w4 = write_file(sh.path_join(dd_src, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n")
+    dd1 = xrt_dup_defs_check(dd_root)
+    f12 = xrt_st_check(al_bool(al_num_eq(al_at(dd1, 0), 0)), "case3b dup_defs_check rejected a clean tree", f)
+    _w5 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
+    dd2 = xrt_dup_defs_check(dd_root)
+    f13 = xrt_st_check(al_bool((not al_num_eq(al_at(dd2, 0), 0))), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12)
+    _w6 = write_file(sh.path_join(dd_tools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n")
+    dd2b = xrt_dup_defs_check(dd_root)
+    f13b = xrt_st_check(al_bool((not al_num_eq(al_at(dd2b, 0), 0))), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", f13)
+    _w6b = write_file(sh.path_join(dd_tools, "t.aln"), "(def (g a) ((x a)) -> a x)\n")
+    _w7 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
+    dd3 = xrt_dup_defs_check(dd_root)
+    f14a = xrt_st_check(al_bool((not al_num_eq(al_at(dd3, 0), 0))), "case3b dup_defs_check missed a cross-module repeat in src/", f13b)
+    _w7b = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n")
+    dd3b = xrt_dup_defs_check(dd_root)
+    f14 = xrt_st_check(al_bool((not al_num_eq(al_at(dd3b, 0), 0))), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a)
+    _w7c = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
+    dd_embed = (";; payload whose column-0 lines are string bytes\n" + "(def xa-c-embed () -> str\n" + "  \"(def q () 1)\n" + "(defun r () \\\"x\\\")\n" + "(def s () \\\"(\\\")\")\n" + ";; |bar| in a comment: \"quote\n" + "(def xa-c-sym () '|a\n" + "(def q () 2)|)\n" + "(def xa-c-after () 1)\n")
+    _w7d = write_file(sh.path_join(dd_src, "xa_c.aln"), dd_embed)
+    dd3c = xrt_dup_defs_check(dd_root)
+    f14c = xrt_st_check(al_bool(al_num_eq(al_at(dd3c, 0), 0)), "case3c dup_defs_check counted text inside a multi-line literal", f14)
+    _w7e = write_file(sh.path_join(dd_src, "xa_c.aln"), (dd_embed + "(def q () 9)\n"))
+    dd3d = xrt_dup_defs_check(dd_root)
+    f14d = xrt_st_check((s.contains(al_at(dd3d, 1), "\nq\n") if (not al_num_eq(al_at(dd3d, 0), 0)) else None), "case3d dup_defs_check missed a repeat after a multi-line literal", f14c)
+    _w7f = write_file(sh.path_join(dd_src, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n")
+    dd3e = xrt_dup_defs_check(dd_root)
+    f14e = xrt_st_check((
+        s.contains(al_at(dd3e, 1), "unterminated string")
+        if (not al_num_eq(al_at(dd3e, 0), 0))
+        else None
+    ), "case3e dup_defs_check accepted a file that ends inside a string literal", f14d)
+    _w7g = write_file(sh.path_join(dd_src, "xa_c.aln"), dd_embed)
+    return f14e
+
+# Run summary-selftest Cases 4-6b covering parallel wave throttling, ordering, LOG_SAVE_PATH, failures, SIGKILL, and mixed actors.
+# local
+# !caps: (!io !fs !exec !actors !try)
+def xrt_st_wave_cases(tdir, dd_root, dd_src, f):
+    p4_log = sh.path_join(tdir, "p4.log")
+    s4a = xrt_run_wave(xrt_new_state(True), 2, [
+        xrt_cmd_job("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], None, None, None),
+        xrt_cmd_job("fake-p2", "", [
+            "/bin/sh",
+            "-c",
+            "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""
+        ], None, None, None),
+        xrt_cmd_job("fake-p3", "", [
+            "/bin/sh",
+            "-c",
+            "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
+        ], None, None, None),
+        xrt_cmd_job("fake-p4", p4_log, ["/bin/sh", "-c", "echo saved-line; exit 0"], None, None, None)
+    ])
+    r4 = xrt_summary(s4a)
+    l4 = s.split_lines(xrt_captured_text(tail(r4)))
+    i4a = xrt_line_index(l4, ">>> fake-p1", 0)
+    i4b = xrt_line_index(l4, ">>> fake-p2", 0)
+    i4c = xrt_line_index(l4, ">>> fake-p3", 0)
+    i4d = xrt_line_index(l4, ">>> fake-p4", 0)
+    f15 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p1"), "case4 wave clean PASS", f)
+    f16 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15)
+    f17 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16)
+    f18 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p4"), "case4 wave throttled 4th job", f17)
+    f19 = xrt_st_check(xrt_has_prefix_line_p(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18)
+    f20 = xrt_st_check(xrt_has_prefix_line_p(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
+    f21 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l4, "all steps passed")))), "case4 wave no plain all-passed", f20)
+    f22 = xrt_st_check(al_bool(al_num_eq(head(r4), 0)), "case4 wave skip rc must stay 0", f21)
+    f23 = xrt_st_check((
+        al_bool((i4a >= 0)) and
+        (al_bool((i4b > i4a)) and (al_bool((i4c > i4b)) and al_bool((i4d > i4c))))
+    ), "case4 wave ordering broken", f22)
+    p4_body = sh.read_file_or(p4_log, None)
+    p4_rc = sh.read_file_or((p4_log + ".rc"), None)
+    p4_ok = (
+        (
+            (
+                al_equal(s.trim(p4_rc), "0")
+                if al_truthy(xrt_has_exact_line_p(s.split_lines(p4_body), "saved-line"))
+                else None
+            )
+            if stringp(p4_rc)
+            else None
+        )
+        if stringp(p4_body)
+        else None
+    )
+    f24 = xrt_st_check(p4_ok, "case4 wave LOG_SAVE_PATH not captured", f23)
+    s5a = xrt_run_wave(xrt_new_state(True), 3, [
+        xrt_cmd_job("fake-ok1", "", ["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], None, None, None),
+        xrt_cmd_job("fake-bad2", "", ["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], None, None, None),
+        xrt_cmd_job("fake-ok3", "", ["/bin/sh", "-c", "echo ok3"], None, None, None)
+    ])
+    r5 = xrt_summary(s5a)
+    l5 = s.split_lines(xrt_captured_text(tail(r5)))
+    i5a = xrt_line_index(l5, ">>> fake-ok1", 0)
+    i5b = xrt_line_index(l5, ">>> fake-bad2", 0)
+    i5c = xrt_line_index(l5, ">>> fake-ok3", 0)
+    f25 = xrt_st_check(xrt_has_pass_dur_line_p(l5, "fake-ok1"), "case5 ok1", f24)
+    f26 = xrt_st_check(xrt_has_exact_line_p(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25)
+    f27 = xrt_st_check(xrt_has_pass_dur_line_p(l5, "fake-ok3"), "case5 ok3", f26)
+    f28 = xrt_st_check(xrt_has_exact_line_p(l5, "FAILED steps:"), "case5 failed headline", f27)
+    f29 = xrt_st_check(al_bool(al_num_eq(head(r5), 1)), "case5 wave fail rc must be 1", f28)
+    f30 = xrt_st_check((al_bool((i5a >= 0)) and (al_bool((i5b > i5a)) and al_bool((i5c > i5b)))), "case5 wave ordering broken", f29)
+    s6a = xrt_run_wave(xrt_new_state(True), 0, [
+        xrt_cmd_job("fake-killed", "", ["/bin/sh", "-c", "kill -9 $$"], None, None, None),
+        xrt_cmd_job("fake-ok6", "", ["/bin/sh", "-c", "echo ok6"], None, None, None)
+    ])
+    r6 = xrt_summary(s6a)
+    l6 = s.split_lines(xrt_captured_text(tail(r6)))
+    f31 = xrt_st_check(xrt_has_fail_pos_rc_line_p(l6, "fake-killed"), "case6 killed FAIL", f30)
+    f32 = xrt_st_check(xrt_has_pass_dur_line_p(l6, "fake-ok6"), "case6 ok PASS", f31)
+    f33 = xrt_st_check(al_bool(al_num_eq(head(r6), 1)), "case6 SIGKILLed job rc must be 1", f32)
+    _w8 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
+    s6b = xrt_run_wave(xrt_new_state(True), 2, [
+        xrt_cmd_job("actor-cmd1", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], None, None, None),
+        xrt_mk_job(sym("dup-defs"), "actor-dup-clean", "", dd_root),
+        xrt_cmd_job("actor-cmd2", "", ["/bin/sh", "-c", "echo a2"], None, None, None)
+    ])
+    r6b = xrt_summary(s6b)
+    l6b = s.split_lines(xrt_captured_text(tail(r6b)))
+    i6a = xrt_line_index(l6b, ">>> actor-cmd1", 0)
+    i6b = xrt_line_index(l6b, ">>> actor-dup-clean", 0)
+    i6c = xrt_line_index(l6b, ">>> actor-cmd2", 0)
+    return xrt_st_check((
+        (
+            (al_bool((i6a >= 0)) and (al_bool((i6b > i6a)) and al_bool((i6c > i6b))))
+            if al_truthy(xrt_has_pass_dur_line_p(l6b, "actor-dup-clean"))
+            else None
+        )
+        if al_num_eq(head(r6b), 0)
+        else None
+    ), "case6b heterogeneous actor wave", f33)
+
+# Run summary-selftest Cases 7-8 covering invalid CLI flags, empty ALIEN_TEST_JOBS, cap16, and result-list mismatches.
+# local
+# !caps: (!io !fs !exec !try)
+def xrt_st_cli_and_accounting_cases(self_exe, f):
+    bad_cases = [
+        cons("-j ''", ["-j", "", "deps"]),
+        cons("--jobs ''", ["--jobs", "", "deps"]),
+        cons("-j 0", ["-j", "0", "deps"]),
+        cons("-j0", ["-j0", "deps"]),
+        cons("-j abc", ["-j", "abc", "deps"]),
+        cons("-j huge", ["-j", "100000000000000000000", "deps"]),
+        cons("--jobs=", ["--jobs=", "deps"]),
+        cons("--jobs 10000", ["--jobs", "10000", "deps"]),
+        cons("-j missing", ["-j"]),
+        cons("--jobs missing", ["--jobs"]),
+        cons("--gc-size abc", ["--gc-size", "abc", "deps"]),
+        cons("--gc-thresh -1", ["--gc-thresh", "-1", "deps"]),
+        cons("--gc-size=65536", ["--gc-size=65536", "deps"])
+    ]
+    f35 = xrt_st_bad_cli_loop(self_exe, bad_cases, f)
+    r7_env = sh.exec_env([cons("ALIEN_TEST_JOBS", "")], [self_exe, "deps"], "")
+    f36 = xrt_st_check(al_bool(al_num_eq(al_at(r7_env, 0), 2)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + str(al_at(r7_env, 0)) + ")"), f35)
+    f37 = xrt_st_check((
+        al_bool(al_num_eq(xrt_cap16(34), 16)) and
+        (
+            al_bool(al_num_eq(xrt_cap16(3), 3)) and
+            (al_bool(al_num_eq(xrt_cap16(0), 1)) and al_bool(al_num_eq(xrt_cap16(-5), 1)))
+        )
+    ), "case7 cap16 broken", f36)
+    probe_jobs = [xrt_cmd_job("expected", "", None, None, None, None)]
+    probe_results = [["wrong", 0, "", "", 0]]
+    probe_state = xrt_new_state(True)
+    return xrt_st_check((
+        al_bool(al_num_eq(head(xrt_summary(xrt_record_sh_results(probe_state, probe_jobs, None))), 1)) and
+        (
+            al_bool(al_num_eq(head(xrt_summary(xrt_record_sh_results(probe_state, probe_jobs, probe_results))), 1)) and
+            al_bool(al_num_eq(head(xrt_summary(xrt_record_sh_results(probe_state, None, probe_results))), 1))
+        )
+    ), "case8 missing, mismatched, or extra results must fail", f37)
+
 # Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
 # !caps: (!io !fs !exec !actors !try)
 def xrt_cmd_summary_selftest(cfg):
@@ -2848,203 +3086,15 @@ def xrt_cmd_summary_selftest(cfg):
         return 1
     else:
         self_exe = cfg.get("self-exe")
-        s1a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-clean", "", ["/bin/sh", "-c", "echo ok"], None, None, None))
-        r1 = xrt_summary(s1a)
-        l1 = s.split_lines(xrt_captured_text(tail(r1)))
-        f0 = xrt_st_check(xrt_has_exact_line_p(l1, "[PASS] fake-clean"), "case1 clean PASS", 0)
-        f1 = xrt_st_check(xrt_has_exact_line_p(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0)
-        f2 = xrt_st_check(al_bool(al_num_eq(head(r1), 0)), "case1 clean rc", f1)
-        s2a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-ir", "", ["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], None, None, None))
-        s2b = xrt_run_serial_step(s2a, xrt_cmd_job("fake-skip", "", [
-            "/bin/sh",
-            "-c",
-            "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
-        ], None, None, None))
-        r2 = xrt_summary(s2b)
-        l2 = s.split_lines(xrt_captured_text(tail(r2)))
-        f3 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2)
-        f4 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l2, "[PASS] fake-ir")))), "case2 ir plain PASS absent", f3)
-        f5 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4)
-        f6 = xrt_st_check(xrt_has_prefix_line_p(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5)
-        f7 = xrt_st_check(xrt_has_prefix_line_p(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
-        f8 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l2, "all steps passed")))), "case2 no plain all-passed", f7)
-        f9 = xrt_st_check(al_bool(al_num_eq(head(r2), 0)), "case2 skip rc must stay 0", f8)
-        s3a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-bad", "", ["/bin/sh", "-c", "exit 3"], None, None, None))
-        r3 = xrt_summary(s3a)
-        l3 = s.split_lines(xrt_captured_text(tail(r3)))
-        f10 = xrt_st_check(xrt_has_exact_line_p(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9)
-        f11 = xrt_st_check(al_bool(al_num_eq(head(r3), 1)), "case3 fail rc", f10)
         dd_root = sh.path_join(tdir, "dd")
         dd_tools = sh.path_join(dd_root, "tools")
         dd_src = sh.path_join(dd_root, "src")
-        _m1 = sh.mkdir_p(dd_tools)
-        _m2 = sh.mkdir_p(dd_src)
-        _w1 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n")
-        _w2 = write_file(sh.path_join(dd_src, "xa_a.aln"), "(def q () 1)\n")
-        _w3 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
-        _w4 = write_file(sh.path_join(dd_src, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n")
-        dd1 = xrt_dup_defs_check(dd_root)
-        f12 = xrt_st_check(al_bool(al_num_eq(al_at(dd1, 0), 0)), "case3b dup_defs_check rejected a clean tree", f11)
-        _w5 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
-        dd2 = xrt_dup_defs_check(dd_root)
-        f13 = xrt_st_check(al_bool((not al_num_eq(al_at(dd2, 0), 0))), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12)
-        _w6 = write_file(sh.path_join(dd_tools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n")
-        dd2b = xrt_dup_defs_check(dd_root)
-        f13b = xrt_st_check(al_bool((not al_num_eq(al_at(dd2b, 0), 0))), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", f13)
-        _w6b = write_file(sh.path_join(dd_tools, "t.aln"), "(def (g a) ((x a)) -> a x)\n")
-        _w7 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
-        dd3 = xrt_dup_defs_check(dd_root)
-        f14a = xrt_st_check(al_bool((not al_num_eq(al_at(dd3, 0), 0))), "case3b dup_defs_check missed a cross-module repeat in src/", f13b)
-        _w7b = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n")
-        dd3b = xrt_dup_defs_check(dd_root)
-        f14 = xrt_st_check(al_bool((not al_num_eq(al_at(dd3b, 0), 0))), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a)
-        _w7c = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
-        dd_embed = (";; payload whose column-0 lines are string bytes\n" + "(def xa-c-embed () -> str\n" + "  \"(def q () 1)\n" + "(defun r () \\\"x\\\")\n" + "(def s () \\\"(\\\")\")\n" + ";; |bar| in a comment: \"quote\n" + "(def xa-c-sym () '|a\n" + "(def q () 2)|)\n" + "(def xa-c-after () 1)\n")
-        _w7d = write_file(sh.path_join(dd_src, "xa_c.aln"), dd_embed)
-        dd3c = xrt_dup_defs_check(dd_root)
-        f14c = xrt_st_check(al_bool(al_num_eq(al_at(dd3c, 0), 0)), "case3c dup_defs_check counted text inside a multi-line literal", f14)
-        _w7e = write_file(sh.path_join(dd_src, "xa_c.aln"), (dd_embed + "(def q () 9)\n"))
-        dd3d = xrt_dup_defs_check(dd_root)
-        f14d = xrt_st_check((s.contains(al_at(dd3d, 1), "\nq\n") if (not al_num_eq(al_at(dd3d, 0), 0)) else None), "case3d dup_defs_check missed a repeat after a multi-line literal", f14c)
-        _w7f = write_file(sh.path_join(dd_src, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n")
-        dd3e = xrt_dup_defs_check(dd_root)
-        f14e = xrt_st_check((
-            s.contains(al_at(dd3e, 1), "unterminated string")
-            if (not al_num_eq(al_at(dd3e, 0), 0))
-            else None
-        ), "case3e dup_defs_check accepted a file that ends inside a string literal", f14d)
-        _w7g = write_file(sh.path_join(dd_src, "xa_c.aln"), dd_embed)
-        p4_log = sh.path_join(tdir, "p4.log")
-        s4a = xrt_run_wave(xrt_new_state(True), 2, [
-            xrt_cmd_job("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], None, None, None),
-            xrt_cmd_job("fake-p2", "", [
-                "/bin/sh",
-                "-c",
-                "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""
-            ], None, None, None),
-            xrt_cmd_job("fake-p3", "", [
-                "/bin/sh",
-                "-c",
-                "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
-            ], None, None, None),
-            xrt_cmd_job("fake-p4", p4_log, ["/bin/sh", "-c", "echo saved-line; exit 0"], None, None, None)
-        ])
-        r4 = xrt_summary(s4a)
-        l4 = s.split_lines(xrt_captured_text(tail(r4)))
-        i4a = xrt_line_index(l4, ">>> fake-p1", 0)
-        i4b = xrt_line_index(l4, ">>> fake-p2", 0)
-        i4c = xrt_line_index(l4, ">>> fake-p3", 0)
-        i4d = xrt_line_index(l4, ">>> fake-p4", 0)
-        f15 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p1"), "case4 wave clean PASS", f14e)
-        f16 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15)
-        f17 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16)
-        f18 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p4"), "case4 wave throttled 4th job", f17)
-        f19 = xrt_st_check(xrt_has_prefix_line_p(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18)
-        f20 = xrt_st_check(xrt_has_prefix_line_p(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
-        f21 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l4, "all steps passed")))), "case4 wave no plain all-passed", f20)
-        f22 = xrt_st_check(al_bool(al_num_eq(head(r4), 0)), "case4 wave skip rc must stay 0", f21)
-        f23 = xrt_st_check((
-            al_bool((i4a >= 0)) and
-            (al_bool((i4b > i4a)) and (al_bool((i4c > i4b)) and al_bool((i4d > i4c))))
-        ), "case4 wave ordering broken", f22)
-        p4_body = sh.read_file_or(p4_log, None)
-        p4_rc = sh.read_file_or((p4_log + ".rc"), None)
-        p4_ok = (
-            (
-                (
-                    al_equal(s.trim(p4_rc), "0")
-                    if al_truthy(xrt_has_exact_line_p(s.split_lines(p4_body), "saved-line"))
-                    else None
-                )
-                if stringp(p4_rc)
-                else None
-            )
-            if stringp(p4_body)
-            else None
-        )
-        f24 = xrt_st_check(p4_ok, "case4 wave LOG_SAVE_PATH not captured", f23)
-        s5a = xrt_run_wave(xrt_new_state(True), 3, [
-            xrt_cmd_job("fake-ok1", "", ["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], None, None, None),
-            xrt_cmd_job("fake-bad2", "", ["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], None, None, None),
-            xrt_cmd_job("fake-ok3", "", ["/bin/sh", "-c", "echo ok3"], None, None, None)
-        ])
-        r5 = xrt_summary(s5a)
-        l5 = s.split_lines(xrt_captured_text(tail(r5)))
-        i5a = xrt_line_index(l5, ">>> fake-ok1", 0)
-        i5b = xrt_line_index(l5, ">>> fake-bad2", 0)
-        i5c = xrt_line_index(l5, ">>> fake-ok3", 0)
-        f25 = xrt_st_check(xrt_has_pass_dur_line_p(l5, "fake-ok1"), "case5 ok1", f24)
-        f26 = xrt_st_check(xrt_has_exact_line_p(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25)
-        f27 = xrt_st_check(xrt_has_pass_dur_line_p(l5, "fake-ok3"), "case5 ok3", f26)
-        f28 = xrt_st_check(xrt_has_exact_line_p(l5, "FAILED steps:"), "case5 failed headline", f27)
-        f29 = xrt_st_check(al_bool(al_num_eq(head(r5), 1)), "case5 wave fail rc must be 1", f28)
-        f30 = xrt_st_check((al_bool((i5a >= 0)) and (al_bool((i5b > i5a)) and al_bool((i5c > i5b)))), "case5 wave ordering broken", f29)
-        s6a = xrt_run_wave(xrt_new_state(True), 0, [
-            xrt_cmd_job("fake-killed", "", ["/bin/sh", "-c", "kill -9 $$"], None, None, None),
-            xrt_cmd_job("fake-ok6", "", ["/bin/sh", "-c", "echo ok6"], None, None, None)
-        ])
-        r6 = xrt_summary(s6a)
-        l6 = s.split_lines(xrt_captured_text(tail(r6)))
-        f31 = xrt_st_check(xrt_has_fail_pos_rc_line_p(l6, "fake-killed"), "case6 killed FAIL", f30)
-        f32 = xrt_st_check(xrt_has_pass_dur_line_p(l6, "fake-ok6"), "case6 ok PASS", f31)
-        f33 = xrt_st_check(al_bool(al_num_eq(head(r6), 1)), "case6 SIGKILLed job rc must be 1", f32)
-        _w8 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
-        s6b = xrt_run_wave(xrt_new_state(True), 2, [
-            xrt_cmd_job("actor-cmd1", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], None, None, None),
-            xrt_mk_job(sym("dup-defs"), "actor-dup-clean", "", dd_root),
-            xrt_cmd_job("actor-cmd2", "", ["/bin/sh", "-c", "echo a2"], None, None, None)
-        ])
-        r6b = xrt_summary(s6b)
-        l6b = s.split_lines(xrt_captured_text(tail(r6b)))
-        i6a = xrt_line_index(l6b, ">>> actor-cmd1", 0)
-        i6b = xrt_line_index(l6b, ">>> actor-dup-clean", 0)
-        i6c = xrt_line_index(l6b, ">>> actor-cmd2", 0)
-        f34 = xrt_st_check((
-            (
-                (al_bool((i6a >= 0)) and (al_bool((i6b > i6a)) and al_bool((i6c > i6b))))
-                if al_truthy(xrt_has_pass_dur_line_p(l6b, "actor-dup-clean"))
-                else None
-            )
-            if al_num_eq(head(r6b), 0)
-            else None
-        ), "case6b heterogeneous actor wave", f33)
-        bad_cases = [
-            cons("-j ''", ["-j", "", "deps"]),
-            cons("--jobs ''", ["--jobs", "", "deps"]),
-            cons("-j 0", ["-j", "0", "deps"]),
-            cons("-j0", ["-j0", "deps"]),
-            cons("-j abc", ["-j", "abc", "deps"]),
-            cons("-j huge", ["-j", "100000000000000000000", "deps"]),
-            cons("--jobs=", ["--jobs=", "deps"]),
-            cons("--jobs 10000", ["--jobs", "10000", "deps"]),
-            cons("-j missing", ["-j"]),
-            cons("--jobs missing", ["--jobs"]),
-            cons("--gc-size abc", ["--gc-size", "abc", "deps"]),
-            cons("--gc-thresh -1", ["--gc-thresh", "-1", "deps"]),
-            cons("--gc-size=65536", ["--gc-size=65536", "deps"])
-        ]
-        f35 = xrt_st_bad_cli_loop(self_exe, bad_cases, f34)
-        r7_env = sh.exec_env([cons("ALIEN_TEST_JOBS", "")], [self_exe, "deps"], "")
-        f36 = xrt_st_check(al_bool(al_num_eq(al_at(r7_env, 0), 2)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + str(al_at(r7_env, 0)) + ")"), f35)
-        f37 = xrt_st_check((
-            al_bool(al_num_eq(xrt_cap16(34), 16)) and
-            (
-                al_bool(al_num_eq(xrt_cap16(3), 3)) and
-                (al_bool(al_num_eq(xrt_cap16(0), 1)) and al_bool(al_num_eq(xrt_cap16(-5), 1)))
-            )
-        ), "case7 cap16 broken", f36)
-        probe_jobs = [xrt_cmd_job("expected", "", None, None, None, None)]
-        probe_results = [["wrong", 0, "", "", 0]]
-        probe_state = xrt_new_state(True)
-        f38 = xrt_st_check((
-            al_bool(al_num_eq(head(xrt_summary(xrt_record_sh_results(probe_state, probe_jobs, None))), 1)) and
-            (
-                al_bool(al_num_eq(head(xrt_summary(xrt_record_sh_results(probe_state, probe_jobs, probe_results))), 1)) and
-                al_bool(al_num_eq(head(xrt_summary(xrt_record_sh_results(probe_state, None, probe_results))), 1))
-            )
-        ), "case8 missing, mismatched, or extra results must fail", f37)
+        f1 = xrt_st_serial_cases(0)
+        f2 = xrt_st_dup_defs_cases(dd_root, dd_tools, dd_src, f1)
+        f3 = xrt_st_wave_cases(tdir, dd_root, dd_src, f2)
+        f4 = xrt_st_cli_and_accounting_cases(self_exe, f3)
         sh.rm_rf(tdir)
-        if al_num_eq(f38, 0):
+        if al_num_eq(f4, 0):
             print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
             return 0
         else:
