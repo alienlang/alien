@@ -2341,7 +2341,7 @@ def xrt_do_test_body(st, cfg, jobs, lean_log, irv_log):
         sh.rm_rf(test_config)
         return st2
 
-# Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+# Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 # !caps: (!io !fs !exec !actors !try)
 def xrt_run_examples_work(st, cfg, work, jobs):
     repo = cfg.get("repo")
@@ -2352,6 +2352,16 @@ def xrt_run_examples_work(st, cfg, work, jobs):
     ex_jobs = [
         xrt_cmd_job("example: hello_pure.aln", "", ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: traits_demo.aln", "", [
+            "build/alien",
+            "--strict-types",
+            "--caps",
+            "none",
+            "--file",
+            "examples/traits_demo.aln",
+            "--run",
+            "main"
+        ], env_s, wd, None),
         xrt_cmd_job("example: multicore_actors.aln", "", ["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, need_cd, script_path, work])

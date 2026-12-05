@@ -1185,6 +1185,19 @@ xa_air_rt_w1s_gc_arena_routines() ->
         ],
         [
             routine,
+            "rt_w1s_thp_hint",
+            [[base, i64], [sz, i64], [skip, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                ['and', ['u>', sz, skip], ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]],
+                ['sys-void', madvise, ['+', base, skip], ['-', sz, skip], 14]
+            ]
+        ],
+        [
+            routine,
             "rt_w1s_map_nursery",
             [[sz, i64]],
             '->',
@@ -1209,6 +1222,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             ['>', m, 0],
                             [
                                 progn,
+                                ['call-void', "rt_w1s_thp_hint", m, rsz, 2097152],
                                 [store, i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0, m],
                                 [store, i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0, ['+', m, rsz]],
                                 [ret, m]
@@ -1427,6 +1441,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                 'let',
                 [[m, i64, [sys, mmap, 0, isz, 3, 34, -1, 0]]],
                 ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
+                ['call-void', "rt_w1s_thp_hint", m, isz, 2097152],
                 ['tc-store', 'old-start', m],
                 ['tc-store', 'old-bump', m],
                 ['tc-store', 'old-end', ['+', m, isz]],
