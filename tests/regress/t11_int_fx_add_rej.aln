@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: `fx+` and the other `fx*` primitives operate on raw 61-bit fixnums, so an `int` that
+;; may hold a BigInt must be rejected statically rather than trapping at runtime.
+(def bad ((x int) (y i64)) -> i64 (fx+ x y))
+
+(def main () -> i64 0)

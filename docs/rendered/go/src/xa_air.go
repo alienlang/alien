@@ -130,6 +130,10 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 
+// Alien `int` is an exact integer; this Go view spells it as 64-bit AlInt: int arithmetic is checked and
+// panics past the int64 range, and an integer literal beyond it is a compile error.
+type AlInt = int64
+
 // List of AIR identifiers, names, tokens, or verifier diagnostic messages.
 type XaAirStrList = []string
 
@@ -788,17 +792,11 @@ func xaAirTypeValidP(ty any) bool {
 		(alTail(alTail(alTail(ty))) == nil)) {
 		elem := nth(1, ty)
 		lanes := nth(2, ty)
-		return alAnd(
-			stringp(elem),
-			func() any {
-				return alAnd(
-					xaAirVecElemTypeP(elem),
-					func() any {
-						return (numberp(lanes) && (lanes >= 1) && (lanes <= 65536))
-					},
-				)
-			},
-		)
+		return (stringp(elem) &&
+			alTruthy(xaAirVecElemTypeP(elem)) &&
+			numberp(lanes) &&
+			(lanes >= 1) &&
+			(lanes <= 65536))
 	} else {
 		return nil
 	}
@@ -963,28 +961,28 @@ func xaAirCapAllowedP(req any, allowed any) bool {
 }
 
 // Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
-func xaTgtCapDenyIos() int64 {
+func xaTgtCapDenyIos() AlInt {
 	return (xaAirCapBit("exec") | xaAirCapBit("jit"))
 }
 
 // Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
-func xaTgtCapDenyWin64() int64 {
+func xaTgtCapDenyWin64() AlInt {
 	return xaAirCapBit("jit")
 }
 
 // Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
 // actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
-func xaTgtCapDenyAndroid() int64 {
+func xaTgtCapDenyAndroid() AlInt {
 	return (xaAirCapBit("exec") | xaAirCapBit("jit"))
 }
 
 // Reject capabilities without a runtime implementation on browser wasm32.
-func xaTgtCapDenyWasmUnknown() int64 {
+func xaTgtCapDenyWasmUnknown() AlInt {
 	return (xaAirCapBit("try") | (xaAirCapBit("fs-ro") | (xaAirCapBit("fs-rw") | (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")))))))
 }
 
 // WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
-func xaTgtCapDenyWasmWasi() int64 {
+func xaTgtCapDenyWasmWasi() AlInt {
 	return xaTgtCapDenyWasmUnknown()
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 187 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -843,9 +843,13 @@ function xarErlNumLit(x) {
 
 /** Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode. */
 function xarErlAnnotateLine(form) {
-  const raw = formatSexp(form);
-  const cmp = xarCompactStrLoop(raw, 0n, al_len(raw), 0n, null, null);
-  return ("% Alien: " + cmp + "\n");
+  if (al_truthy(xarT11SynthDefP(form))) {
+    return "";
+  } else {
+    const raw = formatSexp(xarT11SrcView(form));
+    const cmp = xarCompactStrLoop(raw, 0n, al_len(raw), 0n, null, null);
+    return ("% Alien: " + cmp + "\n");
+  }
 }
 
 /** Verify whether a file contains exactly one top-level `(module ...)` form and no sibling top-level forms. */
@@ -1045,6 +1049,8 @@ function xarErlRenderType(ty0, env, stbl, tpset) {
       return xarErlTvarName(nm);
     } else if ((al_equal(nm, "i64") || al_equal(nm, "int") || al_equal(nm, "fixnum"))) {
       return "integer()";
+    } else if (al_truthy(xarStrEq2(nm, "num", "number"))) {
+      return "number()";
     } else if (al_truthy(xarStrEq2(nm, "f64", "float"))) {
       return "float()";
     } else if (al_truthy(xarStrEq2(nm, "bool", "boolean"))) {
@@ -3552,52 +3558,55 @@ function xarErlPrimTypeP(nm) {
       (
         al_equal(nm, "fixnum") ||
         (
-          al_equal(nm, "f64") ||
+          al_equal(nm, "num") ||
           (
-            al_equal(nm, "float") ||
+            al_equal(nm, "f64") ||
             (
-              al_equal(nm, "bool") ||
+              al_equal(nm, "float") ||
               (
-                al_equal(nm, "boolean") ||
+                al_equal(nm, "bool") ||
                 (
-                  al_equal(nm, "str") ||
+                  al_equal(nm, "boolean") ||
                   (
-                    al_equal(nm, "string") ||
+                    al_equal(nm, "str") ||
                     (
-                      al_equal(nm, "slice") ||
+                      al_equal(nm, "string") ||
                       (
-                        al_equal(nm, "sym") ||
+                        al_equal(nm, "slice") ||
                         (
-                          al_equal(nm, "symbol") ||
+                          al_equal(nm, "sym") ||
                           (
-                            al_equal(nm, "pid") ||
+                            al_equal(nm, "symbol") ||
                             (
-                              al_equal(nm, "any") ||
+                              al_equal(nm, "pid") ||
                               (
-                                al_equal(nm, "val") ||
+                                al_equal(nm, "any") ||
                                 (
-                                  al_equal(nm, "t") ||
+                                  al_equal(nm, "val") ||
                                   (
-                                    al_equal(nm, "f64-vec") ||
+                                    al_equal(nm, "t") ||
                                     (
-                                      al_equal(nm, "f32-vec") ||
+                                      al_equal(nm, "f64-vec") ||
                                       (
-                                        al_equal(nm, "i64-vec") ||
+                                        al_equal(nm, "f32-vec") ||
                                         (
-                                          al_equal(nm, "i32-vec") ||
+                                          al_equal(nm, "i64-vec") ||
                                           (
-                                            al_equal(nm, "u8-vec") ||
+                                            al_equal(nm, "i32-vec") ||
                                             (
-                                              al_equal(nm, "list") ||
+                                              al_equal(nm, "u8-vec") ||
                                               (
-                                                al_equal(nm, "vec") ||
+                                                al_equal(nm, "list") ||
                                                 (
-                                                  al_equal(nm, "vector") ||
+                                                  al_equal(nm, "vec") ||
                                                   (
-                                                    al_equal(nm, "pvec") ||
+                                                    al_equal(nm, "vector") ||
                                                     (
-                                                      al_equal(nm, "map") ||
-                                                      (al_equal(nm, "pair") || (al_equal(nm, "tuple") || al_equal(nm, "future")))
+                                                      al_equal(nm, "pvec") ||
+                                                      (
+                                                        al_equal(nm, "map") ||
+                                                        (al_equal(nm, "pair") || (al_equal(nm, "tuple") || al_equal(nm, "future")))
+                                                      )
                                                     )
                                                   )
                                                 )
@@ -4305,8 +4314,8 @@ function xarErlTraitCallbacks(ms, env, stbl, kw, tpset, acc) {
 }
 
 /**
- * Render a Wave-T9C trait in Erlang: a commented callback block, since the dispatch itself is
- * resolved before any Erlang code exists.
+ * Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
+ * since the dispatch itself is resolved before any Erlang code exists.
  */
 function xarErlRenderTrait(f, env, stbl, doc, annotate) {
   const [traw, tyvar] = xarTraitHdr(f);
@@ -4322,7 +4331,54 @@ function xarErlRenderTrait(f, env, stbl, doc, annotate) {
   const tpset = (al_equal(tyvar, "") ? null : xarTparamStrsToSet([tyvar], new Map()));
   const stblTp = xarStblWithTpset(stbl, tpset);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
-  return (doc + ann + "% " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, null) + "\n");
+  return (doc + ann + "% " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + xarErlTraitSupersNote(f, tname, stbl) + xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, null) + xarErlTraitDefaultsNote(f, kw, stbl) + "\n");
+}
+
+/** Comment recording a trait's supertraits: every impl of the trait also implements each of them. */
+/** @param {string} tname @returns {string} */
+function xarErlTraitSupersNote(f, tname, stbl) {
+  const sups = xarMapList(
+    xarTraitSuperRaws(f),
+    ((r) => {
+      return al_map_get_or(stbl, ("__trait_pascal_" + stringDowncase(r)), r);
+    })
+  );
+  if ((sups === null)) {
+    return "";
+  } else {
+    return ("% Supertraits: " + stringJoin(sups, ", ") + " (every " + tname + " impl also implements each).\n");
+  }
+}
+
+/**
+ * Comment marking a trait's default methods as optional callbacks and naming the shared default
+ * function an impl that omits one falls back to.
+ */
+/** @returns {string} */
+function xarErlTraitDefaultsNote(f, kw, stbl) {
+  const ds = xarTraitDefaults(f);
+  if ((ds === null)) {
+    return "";
+  } else {
+    const [traw, _tv] = xarTraitHdr(f);
+    const tlow = stringDowncase(traw);
+    const arity = ((d) => {
+      return al_str(xarProperListLen(xarStripRestMarker(head(tail(tail(d))), null)));
+    });
+    const opts = xarMapList(
+      ds,
+      ((d) => {
+        return (xarErlFlatFnName(al_str(head(tail(d))), null, kw, stbl) + "/" + arity(d));
+      })
+    );
+    const dfl = xarMapList(
+      ds,
+      ((d) => {
+        return (xarErlFlatFnName(al_str(xarTraitDefaultRef(f, stringDowncase(al_str(head(tail(d)))))), null, kw, stbl) + "/" + arity(d));
+      })
+    );
+    return ("% -optional_callbacks([" + stringJoin(opts, ", ") + "]).\n" + "% Defaults: an impl omitting a method falls back to " + stringJoin(dfl, ", ") + ".\n");
+  }
 }
 
 /**
@@ -4423,8 +4479,10 @@ function xarErlTypeGuard(ty, vn, env, stbl) {
   const tkey = xarErlImplResolveTkey(tlab, env, stbl);
   const vraws = ((tkey === null) ? null : stbl.get(("__adt_vraws_" + tkey)));
   const isStruct_2 = (al_bool((!(tkey === null))) && al_bool(stbl.has(("__is_struct_" + tkey))));
-  if (al_equal(tlab, "i64")) {
+  if (al_truthy(xarStrEq2(tlab, "i64", "int"))) {
     return ("is_integer(" + vn + ")");
+  } else if (al_truthy(xarStrEq2(tlab, "num", "number"))) {
+    return ("is_number(" + vn + ")");
   } else if (al_equal(tlab, "f64")) {
     return ("is_float(" + vn + ")");
   } else if (al_equal(tlab, "bool")) {
@@ -4484,14 +4542,24 @@ function xarErlSplitGuarded(recs, vn, env, stbl, accG, accU) {
   }
 }
 
-/** Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause. */
+/**
+ * Order Erlang dispatch impl records: every guarded clause first (a `num` impl after the `int`/`i64`/`f64`
+ * impls it subsumes), then the single catch-all clause.
+ */
 /** @param {string} vn */
 function xarErlOrderImpls(recs, vn, env, stbl) {
   const [g, u] = xarErlSplitGuarded(recs, vn, env, stbl, null, null);
+  const g2 = xarNumImplsLast(
+    g,
+    ((r) => {
+      const [_tr, ty] = xarImplHdr(xarImplRecForm(r));
+      return xarTyHeadLabel(ty);
+    })
+  );
   if ((u === null)) {
-    return g;
+    return g2;
   } else {
-    return xarAppendFast(g, [head(u)]);
+    return xarAppendFast(g2, [head(u)]);
   }
 }
 
@@ -4578,8 +4646,21 @@ function xarErlRenderImplDefs(ds, env, stbl, annotate, acc) {
   if ((ds === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    return xarErlRenderImplDefs(tail(ds), env, stbl, annotate, cons(xarErlRenderDefun(head(ds), null, null, env, stbl, "", annotate), acc));
+    return xarErlRenderImplDefs(tail(ds), env, stbl, annotate, cons(
+      xarErlRenderDefun(head(ds), null, null, env, stbl, "", (al_truthy(annotate) ? al_bool((!(al_truthy(xarErlStubDefP(head(ds), stbl))))) : null)),
+      acc
+    ));
   }
+}
+
+/**
+ * True when an expanded impl member is a synthesized default stub (named after one of its impl's
+ * inherited defaults), which `--annotate` must not present as user source.
+ */
+/** @returns {boolean} */
+function xarErlStubDefP(d, stbl) {
+  const nm = stringDowncase(xarImplMemberName(d));
+  return al_map_get_or(((stbl === null) ? new Map() : stbl), ("__stub_def_" + nm), null);
 }
 
 /**
@@ -4614,11 +4695,12 @@ function xarErlRenderImpl(f, env, stbl, doc, annotate) {
 }
 
 /**
- * Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
- * records, functions, `al_toplevel/0`, and selective helpers.
+ * Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
+ * single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.
  */
-function xarRenderErlProgramDocs(forms, annotate, cases, docs) {
+function xarRenderErlProgramDocs(forms0, annotate, cases, docs) {
   const r = (() => {
+    const [forms, info] = xarT11Prepare(forms0, "erl");
     const stats = xarPrescanWithCases(forms, cases);
     const df = al_at(stats, 0n);
     const st = al_at(stats, 1n);
@@ -4652,7 +4734,7 @@ function xarRenderErlProgramDocs(forms, annotate, cases, docs) {
     const recStr = bytesConcat(reverse(recAcc));
     const typeStr = bytesConcat(reverse(typeAcc));
     const fnStr = (bytesConcat(reverse(fnAcc)) + topFn);
-    const helperStr = xarErlRenderHelpers(fnStr);
+    const helperStr = (xarErlRenderHelpers(fnStr) + xarT11ErlNumHelpers(info));
     const out = xarGoFixUtf8((banner + modHdr + recStr + typeStr + fnStr + helperStr));
     return [out, df, st, ef, xarCountLines(out)];
   })();

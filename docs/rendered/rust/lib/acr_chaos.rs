@@ -5,6 +5,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -424,7 +433,7 @@ pub mod acr_chaos {
     pub fn chaos_world_with(w: Val, changes: Val) -> Val {
         let field = (|key, keep| {
             let change = assoc(key, changes);
-            if al_truthy(change) {
+            if al_truthy(&(change)) {
                 head(tail(change))
             } else {
                 keep
@@ -517,13 +526,13 @@ pub mod acr_chaos {
     /// Purge volatile timers on crash and queue lifecycle notifications for the workload callback.
     // local
     fn node_status(w: SimWorld, node: String, down: bool) -> SimWorld {
-        let q = if al_truthy(down) {
+        let q = if al_truthy(&(down)) {
             purge_node_timers(node, simworld_queue(w), None)
         } else {
             simworld_queue(w)
         };
         let seq = simworld_next_seq(w);
-        let kind = (if al_truthy(down) { sym("crash") } else { sym("restart") });
+        let kind = (if al_truthy(&(down)) { sym("crash") } else { sym("restart") });
         record(chaos_world_with(w, _next_seq((seq + 1)), _queue(event_insert(make_simevent(sim_world_now(w), seq, kind, node, node, ""), q, None)), _crashed(map_put(simworld_crashed(w), node, down))), kind, node, node, "")
     }
 
@@ -556,7 +565,7 @@ pub mod acr_chaos {
     fn event_insert(ev: SimEvent, q: Vec<SimEvent>, acc: Vec<SimEvent>) -> Vec<SimEvent> {
         if q.is_none() {
             rev_append(acc, vec![ev])
-        } else if al_truthy(event_before(ev, head(q))) {
+        } else if al_truthy(&(event_before(ev, head(q)))) {
             rev_append(acc, cons(ev, q))
         } else {
             event_insert(ev, tail(q), cons(head(q), acc))
@@ -578,7 +587,7 @@ pub mod acr_chaos {
         let hi = (if (al_wrap((hi0 - lo)) >= 1152921504606846975) { al_wrap((hi0 - 1)) } else { hi0 });
         let p = chaos_rng_range(rng, lo, hi);
         let r = chaos_rng_prob(tail(p), faultconfig_reorder_pct(cfg));
-        if al_truthy(head(r)) {
+        if al_truthy(&(head(r))) {
             let span = al_wrap((al_wrap((hi - lo)) + 1));
             let extra_hi = (if (span > 288230376151711743) { 1152921504606846975 } else { al_wrap((span * 4)) });
             let extra = chaos_rng_range(tail(r), span, extra_hi);
@@ -599,20 +608,20 @@ pub mod acr_chaos {
 
     /// Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
     pub fn sim_world_send(w: SimWorld, a: String, b: String, payload: String) -> SimWorld {
-        if (al_truthy(chaos_is_crashed(w, a)) ||
-            al_truthy(chaos_is_crashed(w, b)) ||
-            al_truthy(chaos_is_partitioned(w, a, b))) {
+        if (al_truthy(&(chaos_is_crashed(w, a))) ||
+            al_truthy(&(chaos_is_crashed(w, b))) ||
+            al_truthy(&(chaos_is_partitioned(w, a, b)))) {
             record(w, sym("drop"), a, b, payload)
         } else {
             let cfg = simworld_cfg(w);
             let drop = chaos_rng_prob(simworld_rng(w), faultconfig_drop_pct(cfg));
-            if al_truthy(head(drop)) {
+            if al_truthy(&(head(drop))) {
                 record(set_queue(w, simworld_queue(w), tail(drop), simworld_next_seq(w)), sym("drop"), a, b, payload)
             } else {
                 let delay = sample_delay(tail(drop), cfg);
                 let dup = chaos_rng_prob(tail(delay), faultconfig_dup_pct(cfg));
                 let w1 = enqueue_event(w, sym("msg"), a, b, payload, head(delay), tail(dup));
-                if al_truthy(head(dup)) {
+                if al_truthy(&(head(dup))) {
                     let d2 = sample_delay(tail(dup), cfg);
                     record(enqueue_event(w1, sym("msg"), a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload)
                 } else {
@@ -624,7 +633,7 @@ pub mod acr_chaos {
 
     /// Node timers bypass partitions; attempts to schedule while crashed are dropped immediately.
     pub fn sim_world_schedule_timer(w: SimWorld, delay: i64, node: String, payload: String) -> SimWorld {
-        if al_truthy(chaos_is_crashed(w, node)) {
+        if al_truthy(&(chaos_is_crashed(w, node))) {
             record(w, sym("drop"), node, node, payload)
         } else {
             enqueue_event(w, sym("timer"), node, node, payload, delay, simworld_rng(w))
@@ -654,8 +663,8 @@ pub mod acr_chaos {
                 None
             };
             cons(
-                (if al_truthy(blocked) { None } else { ev }),
-                record(w1, (if al_truthy(blocked) { sym("drop") } else { simevent_kind(ev) }), simevent_src(ev), simevent_dst(ev), simevent_payload(ev))
+                (if al_truthy(&(blocked)) { None } else { ev }),
+                record(w1, (if al_truthy(&(blocked)) { sym("drop") } else { simevent_kind(ev) }), simevent_src(ev), simevent_dst(ev), simevent_payload(ev))
             )
         }
     }
@@ -753,9 +762,9 @@ pub mod acr_chaos {
                 al_eq(simevent_kind(ev), sym("msg")) &&
                 ((simevent_src(ev) == faultop_a(op)) && (simevent_dst(ev) == faultop_b(op)))
             );
-            if (al_truthy(hit) && al_eq(faultop_kind(op), sym("drop"))) {
+            if (al_truthy(&(hit)) && al_eq(faultop_kind(op), sym("drop"))) {
                 fault_queue(tail(q), op, out)
-            } else if (al_truthy(hit) && al_eq(faultop_kind(op), sym("delay"))) {
+            } else if (al_truthy(&(hit)) && al_eq(faultop_kind(op), sym("delay"))) {
                 let d = faultop_param(op);
                 fault_queue(tail(q), op, event_insert(make_simevent(
                     sat_add_nonneg(simevent_deliver_ms(ev), (if (d < 0) { 0 } else { d })),
@@ -862,12 +871,12 @@ pub mod acr_chaos {
             let total = xs.len();
             let lo = al_div((total * idx), n);
             let hi = al_div((total * (idx + 1)), n);
-            let cand = if al_truthy(subset) {
+            let cand = if al_truthy(&(subset)) {
                 take_range(xs, lo, hi, 0, None)
             } else {
                 remove_range(xs, lo, hi, 0, None)
             };
-            if al_truthy(pred(cand)) {
+            if al_truthy(&(pred(cand))) {
                 cons(cand, (evals + 1))
             } else {
                 try_chunks(xs, n, (idx + 1), subset, (evals + 1), pred)
@@ -907,11 +916,11 @@ pub mod acr_chaos {
     pub fn chaos_shrink(sched: FaultSchedule, pred: impl Fn(FaultSchedule) -> bool) -> ShrinkResult {
         validate_schedule(sched, 0);
         let orig = sched.len();
-        if (!al_truthy(pred(sched))) {
+        if (!al_truthy(&(pred(sched)))) {
             make_shrinkresult(None, orig, orig, 1, sched)
         } else if sched.is_none() {
             make_shrinkresult(true, 0, 0, 1, None)
-        } else if al_truthy(pred(None)) {
+        } else if al_truthy(&(pred(None))) {
             make_shrinkresult(true, orig, 0, 2, None)
         } else {
             ddmin(sched, 2, orig, 2, pred)
@@ -1054,13 +1063,13 @@ pub mod acr_chaos {
             }
             Some(__xar_m) => {
                 if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p, _reason| al_truthy(pidp(p)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    (|p, _reason| al_truthy(&(pidp(p))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
                     let p = head(tail(__xar_m));
                     let _reason = head(tail(tail(__xar_m)));
                     let next = evict_dead_keys(map_keys(nodes), p, nodes, dead);
                     drain_downs(head(next), tail(next))
                 } else if ((is_pair(__xar_m) && (head(__xar_m) == sym(":down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
-                    (|_ref, p, _reason| al_truthy(pidp(p)))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
+                    (|_ref, p, _reason| al_truthy(&(pidp(p))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
                     let _ref = head(tail(__xar_m));
                     let p = head(tail(tail(__xar_m)));
                     let _reason = head(tail(tail(tail(__xar_m))));
@@ -1082,10 +1091,10 @@ pub mod acr_chaos {
         let p = chaosproxystats_partitioned(st);
         let dl = chaosproxystats_delayed(st);
         let dd = chaosproxystats_dropped_dead(st);
-        if al_truthy(al_map_get_or(parts, link_key(a, b), None)) {
+        if al_truthy(&(al_map_get_or(parts, link_key(a, b), None))) {
             make_chaosproxystats(d, dr, (p + 1), dl, dd)
         } else if (!nodes.contains_key(b)) {
-            if al_truthy(al_map_get_or(dead, b, None)) {
+            if al_truthy(&(al_map_get_or(dead, b, None))) {
                 make_chaosproxystats(d, dr, p, dl, (dd + 1))
             } else {
                 make_chaosproxystats(d, (dr + 1), p, dl, dd)
@@ -1148,13 +1157,13 @@ pub mod acr_chaos {
             }
             Some(__xar_m) => {
                 if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p, _reason| al_truthy(pidp(p)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    (|p, _reason| al_truthy(&(pidp(p))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
                     let p = head(tail(__xar_m));
                     let _reason = head(tail(tail(__xar_m)));
                     let next = evict_dead_keys(map_keys(live_nodes), p, live_nodes, dead_nodes);
                     proxy_loop(rng, cfg, head(next), tail(next), parts, pending, seq, st)
                 } else if ((is_pair(__xar_m) && (head(__xar_m) == sym(":down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
-                    (|_ref, p, _reason| al_truthy(pidp(p)))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
+                    (|_ref, p, _reason| al_truthy(&(pidp(p))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
                     let _ref = head(tail(__xar_m));
                     let p = head(tail(tail(__xar_m)));
                     let _reason = head(tail(tail(tail(__xar_m))));
@@ -1215,7 +1224,7 @@ pub mod acr_chaos {
                     let a = __xar_m.from;
                     let b = __xar_m.to;
                     let payload = __xar_m.payload;
-                    if al_truthy(al_map_get_or(parts, link_key(a, b), None)) {
+                    if al_truthy(&(al_map_get_or(parts, link_key(a, b), None))) {
                         proxy_loop(rng, cfg, live_nodes, dead_nodes, parts, pending, seq, make_chaosproxystats(
                             chaosproxystats_delivered(st),
                             chaosproxystats_dropped(st),
@@ -1225,7 +1234,7 @@ pub mod acr_chaos {
                         ))
                     } else {
                         let dr = chaos_rng_prob(rng, faultconfig_drop_pct(cfg));
-                        if al_truthy(head(dr)) {
+                        if al_truthy(&(head(dr))) {
                             proxy_loop(tail(dr), cfg, live_nodes, dead_nodes, parts, pending, seq, make_chaosproxystats(
                                 chaosproxystats_delivered(st),
                                 (chaosproxystats_dropped(st) + 1),

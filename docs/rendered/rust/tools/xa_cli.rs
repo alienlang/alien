@@ -1,10 +1,19 @@
-// [Alien pure view (rust) | 659 fns, 0 structs | 246 effectful]
+// [Alien pure view (rust) | 665 fns, 0 structs | 246 effectful]
 // effects: sys-exec=66, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -199,52 +208,52 @@ pub fn xac_cont_at_p(s: String, i: i64, n: i64, lo: i64, hi: i64) -> bool {
 pub fn xac_utf8_len(s: String, i: i64, n: i64) -> i64 {
     let c = al_at(s, i);
     if ((c >= 194) && (c <= 223)) {
-        if al_truthy(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 191)) {
+        if al_truthy(&(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 191))) {
             2
         } else {
             0
         }
     } else if (c == 224) {
-        if (al_truthy(xac_cont_at_p(s, al_wrap((i + 1)), n, 160, 191)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) {
+        if (al_truthy(&(xac_cont_at_p(s, al_wrap((i + 1)), n, 160, 191))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)))) {
             3
         } else {
             0
         }
     } else if (c == 237) {
-        if (al_truthy(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 159)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) {
+        if (al_truthy(&(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 159))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)))) {
             3
         } else {
             0
         }
     } else if ((c >= 225) && (c <= 239)) {
-        if (al_truthy(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 191)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) {
+        if (al_truthy(&(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 191))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)))) {
             3
         } else {
             0
         }
     } else if (c == 240) {
-        if (al_truthy(xac_cont_at_p(s, al_wrap((i + 1)), n, 144, 191)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))) {
+        if (al_truthy(&(xac_cont_at_p(s, al_wrap((i + 1)), n, 144, 191))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 3)), n, 128, 191)))) {
             4
         } else {
             0
         }
     } else if (c == 244) {
-        if (al_truthy(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 143)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))) {
+        if (al_truthy(&(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 143))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 3)), n, 128, 191)))) {
             4
         } else {
             0
         }
     } else if ((c >= 241) && (c <= 243)) {
-        if (al_truthy(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 191)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191)) &&
-            al_truthy(xac_cont_at_p(s, al_wrap((i + 3)), n, 128, 191))) {
+        if (al_truthy(&(xac_cont_at_p(s, al_wrap((i + 1)), n, 128, 191))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 2)), n, 128, 191))) &&
+            al_truthy(&(xac_cont_at_p(s, al_wrap((i + 3)), n, 128, 191)))) {
             4
         } else {
             0
@@ -321,7 +330,7 @@ pub fn xac_bad_ctrl_byte_p(cc: i64) -> bool {
 pub fn xac_has_bad_ctrl_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
-    } else if al_truthy(xac_bad_ctrl_byte_p(al_at(s, i))) {
+    } else if al_truthy(&(xac_bad_ctrl_byte_p(al_at(s, i)))) {
         true
     } else {
         xac_has_bad_ctrl_loop(s, al_wrap((i + 1)), n)
@@ -346,7 +355,7 @@ pub fn xac_bad_path_ctrl_byte_p(cc: i64) -> bool {
 pub fn xac_has_bad_path_ctrl_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
-    } else if al_truthy(xac_bad_path_ctrl_byte_p(al_at(s, i))) {
+    } else if al_truthy(&(xac_bad_path_ctrl_byte_p(al_at(s, i)))) {
         true
     } else {
         xac_has_bad_path_ctrl_loop(s, al_wrap((i + 1)), n)
@@ -474,7 +483,7 @@ pub fn xac_ws_byte_p(cc: i64) -> bool {
 pub fn xac_trim_left(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         i
-    } else if al_truthy(xac_ws_byte_p(al_at(s, i))) {
+    } else if al_truthy(&(xac_ws_byte_p(al_at(s, i)))) {
         xac_trim_left(s, al_wrap((i + 1)), n)
     } else {
         i
@@ -485,7 +494,7 @@ pub fn xac_trim_left(s: String, i: i64, n: i64) -> i64 {
 pub fn xac_trim_right(s: String, lo: i64, hi: i64) -> i64 {
     if (hi <= lo) {
         lo
-    } else if al_truthy(xac_ws_byte_p(al_at(s, al_wrap((hi - 1))))) {
+    } else if al_truthy(&(xac_ws_byte_p(al_at(s, al_wrap((hi - 1)))))) {
         xac_trim_right(s, lo, al_wrap((hi - 1)))
     } else {
         hi
@@ -533,7 +542,7 @@ pub fn xac_match_at_loop(hay: String, pos: i64, needle: String, j: i64, nlen: i6
 pub fn xac_str_find_loop(hay: String, pos: i64, maxpos: i64, needle: String, nlen: i64) -> i64 {
     if (pos > maxpos) {
         -1
-    } else if al_truthy(xac_match_at_loop(hay, pos, needle, 0, nlen)) {
+    } else if al_truthy(&(xac_match_at_loop(hay, pos, needle, 0, nlen))) {
         pos
     } else {
         xac_str_find_loop(hay, al_wrap((pos + 1)), maxpos, needle, nlen)
@@ -580,7 +589,7 @@ pub fn xac_find_nl(s: String, i: i64, n: i64) -> i64 {
 pub fn xac_skip_ws_nl(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         i
-    } else if al_truthy(xac_ws_byte_p(al_at(s, i))) {
+    } else if al_truthy(&(xac_ws_byte_p(al_at(s, i)))) {
         xac_skip_ws_nl(s, al_wrap((i + 1)), n)
     } else {
         i
@@ -615,30 +624,30 @@ pub fn xac_first_err_line(s: Val) -> String {
 
 /// Map a compiler or runtime error message to a structured JSON diagnostic error kind.
 pub fn xac_classify_err(msg: String) -> String {
-    if al_truthy(xac_str_contains_p(msg, "Security error")) {
+    if al_truthy(&(xac_str_contains_p(msg, "Security error"))) {
         "security_error"
-    } else if al_truthy(xac_str_contains_p(msg, "Module error")) {
+    } else if al_truthy(&(xac_str_contains_p(msg, "Module error"))) {
         "module_error"
-    } else if (al_truthy(xac_str_contains_p(msg, "Type error")) ||
-        al_truthy(xac_str_contains_p(msg, "Strict type error")) ||
-        al_truthy(xac_str_contains_p(msg, "type error"))) {
+    } else if (al_truthy(&(xac_str_contains_p(msg, "Type error"))) ||
+        al_truthy(&(xac_str_contains_p(msg, "Strict type error"))) ||
+        al_truthy(&(xac_str_contains_p(msg, "type error")))) {
         "type_error"
-    } else if al_truthy(xac_str_contains_p(msg, "Capability error")) {
+    } else if al_truthy(&(xac_str_contains_p(msg, "Capability error"))) {
         "capability_error"
-    } else if (al_truthy(xac_str_contains_p(msg, "Pure error")) ||
-        al_truthy(xac_str_contains_p(msg, "Pure mode forbids"))) {
+    } else if (al_truthy(&(xac_str_contains_p(msg, "Pure error"))) ||
+        al_truthy(&(xac_str_contains_p(msg, "Pure mode forbids")))) {
         "pure_error"
-    } else if al_truthy(xac_str_contains_p(msg, "Contract violation")) {
+    } else if al_truthy(&(xac_str_contains_p(msg, "Contract violation"))) {
         "contract_violation"
-    } else if (al_truthy(xac_str_contains_p(msg, "Non-exhaustive match")) ||
-        al_truthy(xac_str_contains_p(msg, "Match error"))) {
+    } else if (al_truthy(&(xac_str_contains_p(msg, "Non-exhaustive match"))) ||
+        al_truthy(&(xac_str_contains_p(msg, "Match error")))) {
         "match_error"
-    } else if (al_truthy(xac_str_contains_p(msg, "parse error")) ||
-        al_truthy(xac_str_contains_p(msg, "Parse error"))) {
+    } else if (al_truthy(&(xac_str_contains_p(msg, "parse error"))) ||
+        al_truthy(&(xac_str_contains_p(msg, "Parse error")))) {
         "parse_error"
-    } else if (al_truthy(xac_str_contains_p(msg, "Unbound variable")) ||
-        al_truthy(xac_str_contains_p(msg, "Unbound function")) ||
-        al_truthy(xac_str_contains_p(msg, "Undefined function"))) {
+    } else if (al_truthy(&(xac_str_contains_p(msg, "Unbound variable"))) ||
+        al_truthy(&(xac_str_contains_p(msg, "Unbound function"))) ||
+        al_truthy(&(xac_str_contains_p(msg, "Undefined function")))) {
         "name_error"
     } else {
         "runtime_error"
@@ -665,7 +674,7 @@ pub fn xac_extract_err_fn(msg: Val) -> String {
         ""
     } else {
         let p0 = xac_str_find_from(msg, " in ", 0);
-        let start = (if (p0 >= 0) { al_wrap((p0 + 4)) } else { (if al_truthy(xac_starts_with_p(msg, "in ")) { 3 } else { -1 }) });
+        let start = (if (p0 >= 0) { al_wrap((p0 + 4)) } else { (if al_truthy(&(xac_starts_with_p(msg, "in "))) { 3 } else { -1 }) });
         if (start < 0) {
             ""
         } else {
@@ -718,7 +727,7 @@ pub fn xac_emit_json_err(stage: String, msg: String, rc: i64, t0: i64) -> i64 {
 /// Report a CLI error as structured JSON when --json is set, or as a stderr message otherwise.
 // !caps: (!io !fs)
 pub fn xac_err_opts(opts: XacOpts, stage: String, msg: String, rc: i64, t0: i64) -> i64 {
-    if al_truthy(opts.get("json")) {
+    if al_truthy(&(opts.get("json"))) {
         xac_emit_json_err(stage, msg, rc, t0)
     } else {
         xac_write_stderr(concat("xa_cli: error: ", msg, "\n"));
@@ -749,7 +758,7 @@ pub fn xac_find_line_with(s: String, pos: i64, n: i64, needle: String) -> Val {
         let nl = xac_find_nl(s, pos, n);
         let line = xac_trim((&s[pos..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let nxt = (if (nl < n) { al_wrap((nl + 1)) } else { n });
-        if ((line.len() > 0) && al_truthy(xac_str_contains_p(line, needle))) {
+        if ((line.len() > 0) && al_truthy(&(xac_str_contains_p(line, needle)))) {
             line
         } else {
             xac_find_line_with(s, nxt, n, needle)
@@ -887,14 +896,14 @@ pub fn xac_try_lstat(path: String) -> Val {
 // !caps: (!fs-ro !try)
 pub fn xac_regular_file_p(path: String) -> bool {
     let st = xac_try_stat(path);
-    ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && ((nth(2, st) & 61440) == 32768)))
+    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && ((nth(2, st) & 61440) == 32768)))
 }
 
 /// Check via sys-stat that a non-directory path has at least one execute permission bit.
 // !caps: (!fs-ro !try)
 pub fn xac_executable_p(path: String) -> bool {
     let st = xac_try_stat(path);
-    ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))))
+    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Return a file's byte length from sys-stat, or 0 if stat fails.
@@ -911,14 +920,14 @@ pub fn xac_abs_path_p(p: Val) -> bool {
 /// Check via a precomputed sys-stat tuple whether a path is a regular file (S_IFREG).
 // local
 fn xac_stat_regular_p(st: Val) -> bool {
-    ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && ((nth(2, st) & 61440) == 32768)))
+    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && ((nth(2, st) & 61440) == 32768)))
 }
 
 /// Check via a precomputed sys-stat tuple whether a path is an executable regular file (S_IFREG + x-bit).
 // local
 fn xac_stat_regular_exec_p(st: Val) -> bool {
     if (!st.is_none()) {
-        if (!(al_truthy(nth(3, st)))) {
+        if (!(al_truthy(&(nth(3, st))))) {
             {
                 let mode = nth(2, st);
                 (((mode & 61440) == 32768) && (!((mode & 73) == 0)))
@@ -945,9 +954,9 @@ fn xac_probe_exec_st(paths: XacStrList) -> Val {
         None
     } else {
         let p = head(paths);
-        if al_truthy(xac_abs_path_p(p)) {
+        if al_truthy(&(xac_abs_path_p(p))) {
             let st = xac_try_stat(p);
-            if al_truthy(xac_stat_regular_exec_p(st)) {
+            if al_truthy(&(xac_stat_regular_exec_p(st))) {
                 cons(p, st)
             } else {
                 xac_probe_exec_st(tail(paths))
@@ -985,7 +994,7 @@ pub fn xac_which(name: String) -> Val {
     );
     let rc = nth(0, ex);
     let out = xac_trim(nth(1, ex));
-    if ((rc == 0) && al_truthy(xac_abs_path_p(out)) && al_truthy(xac_executable_p(out))) {
+    if ((rc == 0) && al_truthy(&(xac_abs_path_p(out))) && al_truthy(&(xac_executable_p(out)))) {
         out
     } else {
         None
@@ -1080,7 +1089,7 @@ pub fn xac_realpath_loop(cur: String, segs: XacStrList, hops: i64, allow_missing
     if (hops > 40) {
         None
     } else if segs.is_none() {
-        if ((!al_truthy(allow_missing)) && al_truthy(trail) && (!(cur == "/"))) {
+        if ((!al_truthy(&(allow_missing))) && al_truthy(&(trail)) && (!(cur == "/"))) {
             let st = xac_try_lstat(cur);
             if ((!st.is_none()) && (nth(3, st)).is_none()) {
                 None
@@ -1102,16 +1111,16 @@ pub fn xac_realpath_loop(cur: String, segs: XacStrList, hops: i64, allow_missing
             let st = xac_try_lstat(next_p);
             if ((!st.is_none()) && ((nth(2, st) & 61440) == 40960)) {
                 let target = sys_readlink(next_p);
-                if (target.is_none() || (target.len() == 0) || al_truthy(xac_has_bad_ctrl_p(target))) {
+                if (target.is_none() || (target.len() == 0) || al_truthy(&(xac_has_bad_ctrl_p(target)))) {
                     None
                 } else {
                     let ttrail = ((target.len() > 1) && (al_at(target, -1) == 47));
                     let tsegs = xac_split_path_segs(target);
-                    let ntrail = (if rem.is_none() { (if al_truthy(trail) { trail } else { ttrail }) } else { trail });
-                    let base = (if al_truthy(xac_abs_path_p(target)) { "/" } else { cur });
+                    let ntrail = (if rem.is_none() { (if al_truthy(&(trail)) { trail } else { ttrail }) } else { trail });
+                    let base = (if al_truthy(&(xac_abs_path_p(target))) { "/" } else { cur });
                     xac_realpath_loop(base, append(tsegs, rem), al_wrap((hops + 1)), allow_missing, ntrail)
                 }
-            } else if al_truthy(allow_missing) {
+            } else if al_truthy(&(allow_missing)) {
                 xac_realpath_loop(next_p, rem, hops, true, trail)
             } else if rem.is_none() {
                 xac_realpath_loop(next_p, None, hops, None, trail)
@@ -1127,11 +1136,11 @@ pub fn xac_realpath_loop(cur: String, segs: XacStrList, hops: i64, allow_missing
 /// Canonicalize path using native syscalls without forking; allow-missing selects readlink -m vs -f rules.
 // !caps: (!fs-ro !try)
 pub fn xac_realpath_core(path: Val, allow_missing: bool) -> Val {
-    if (path.is_none() || (path.len() == 0) || al_truthy(xac_has_bad_ctrl_p(path))) {
+    if (path.is_none() || (path.len() == 0) || al_truthy(&(xac_has_bad_ctrl_p(path)))) {
         None
     } else {
         let trail = ((path.len() > 1) && (al_at(path, -1) == 47));
-        let abs_p = if al_truthy(xac_abs_path_p(path)) {
+        let abs_p = if al_truthy(&(xac_abs_path_p(path))) {
             path
         } else {
             {
@@ -1168,13 +1177,13 @@ pub fn xac_realpath_missing(path: Val) -> Val {
 // !caps: (!fs-ro !try)
 pub fn xac_real_self_dir(argv0: String) -> String {
     let out = sys_readlink("/proc/self/exe");
-    if ((!out.is_none()) && (out.len() > 1) && al_truthy(xac_abs_path_p(out))) {
+    if ((!out.is_none()) && (out.len() > 1) && al_truthy(&(xac_abs_path_p(out)))) {
         xac_dirname(out)
-    } else if al_truthy(xac_abs_path_p(argv0)) {
+    } else if al_truthy(&(xac_abs_path_p(argv0))) {
         xac_dirname(argv0)
     } else if ((argv0.len() > 0) && (string_find(argv0, "/", 0) >= 0)) {
         let rp = xac_realpath(argv0);
-        if (stringp(rp) && al_truthy(xac_abs_path_p(rp))) {
+        if (stringp(rp) && al_truthy(&(xac_abs_path_p(rp)))) {
             xac_dirname(rp)
         } else {
             ""
@@ -1199,7 +1208,7 @@ pub fn xac_host_is_macos_p() -> bool {
 /// on a macOS host, or nil for every other path, link target or host (which the symlink guards keep refusing).
 // !caps: (!fs-ro !try)
 pub fn xac_apple_os_symlink_target(p: String) -> Val {
-    if (((p == "/tmp") || (p == "/var")) && al_truthy(xac_host_is_macos_p())) {
+    if (((p == "/tmp") || (p == "/var")) && al_truthy(&(xac_host_is_macos_p()))) {
         let r = xa_try(
             (|| {
                 sys_readlink(p)
@@ -1209,9 +1218,9 @@ pub fn xac_apple_os_symlink_target(p: String) -> Val {
         let phys = concat("/private", p);
         if (stringp(tg) &&
             ((tg == concat("private", p)) || (tg == phys)) &&
-            (!al_truthy(xac_lstat_symlink_p("/private"))) &&
-            (!al_truthy(xac_lstat_symlink_p(phys))) &&
-            al_truthy(xac_dir_p(phys))) {
+            (!al_truthy(&(xac_lstat_symlink_p("/private")))) &&
+            (!al_truthy(&(xac_lstat_symlink_p(phys)))) &&
+            al_truthy(&(xac_dir_p(phys)))) {
             phys
         } else {
             None
@@ -1231,7 +1240,7 @@ pub fn xac_sh_portable_fns() -> String {
 
 /// Join a candidate binary name onto dir only when dir is an absolute path.
 pub fn xac_abs_join(dir: String, name: String) -> String {
-    if al_truthy(xac_abs_path_p(dir)) {
+    if al_truthy(&(xac_abs_path_p(dir))) {
         xac_path_join(dir, name)
     } else {
         ""
@@ -1378,7 +1387,7 @@ fn xac_read_proc_uuid() -> Val {
     } else {
         let s = xac_trim(al_at(r, 1));
         let n = s.len();
-        if ((n >= 36) && (n <= 64) && al_truthy(xac_uuid_chars_p(s, 0, n))) {
+        if ((n >= 36) && (n <= 64) && al_truthy(&(xac_uuid_chars_p(s, 0, n)))) {
             s
         } else {
             None
@@ -1416,7 +1425,7 @@ fn xac_proc_euid() -> Val {
                 } else {
                     ""
                 };
-                if ((euid.len() > 0) && al_truthy(xac_all_digits_p(euid))) {
+                if ((euid.len() > 0) && al_truthy(&(xac_all_digits_p(euid)))) {
                     euid
                 } else {
                     None
@@ -1431,7 +1440,7 @@ fn xac_proc_euid() -> Val {
 // !caps: (!fs-ro !try)
 fn xac_proc_euid_nonzero_p() -> bool {
     let euid = xac_proc_euid();
-    (if al_truthy(euid) { (!(euid == "0")) } else { None })
+    (if al_truthy(&(euid)) { (!(euid == "0")) } else { None })
 }
 
 /// Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
@@ -1460,7 +1469,7 @@ fn xac_staging_dir_safe_for_file_p(dir: String) -> bool {
                     let mode = nth(2, st);
                     if ((mode & 61440) == 16384) {
                         if (!((mode & 512) == 0)) {
-                            (if al_truthy(xac_proc_euid_nonzero_p()) { xac_protected_symlinks_p() } else { None })
+                            (if al_truthy(&(xac_proc_euid_nonzero_p())) { xac_protected_symlinks_p() } else { None })
                         } else {
                             None
                         }
@@ -1499,7 +1508,7 @@ fn xac_staging_dir_safe_for_file_p(dir: String) -> bool {
 // local
 // !caps: (!fs !try)
 fn xac_alloc_staging_file(dir: String, body: String) -> Val {
-    if ((dir.len() == 0) || (!al_truthy(xac_staging_dir_safe_for_file_p(dir)))) {
+    if ((dir.len() == 0) || (!al_truthy(&(xac_staging_dir_safe_for_file_p(dir))))) {
         None
     } else {
         let uuid = xac_read_proc_uuid();
@@ -1567,7 +1576,7 @@ pub fn xac_explicit_path(p: Val) -> Val {
 pub fn xac_exec_ok_p(path: String) -> bool {
     let st = xac_try_stat(path);
     if (st.is_none() ||
-        al_truthy(nth(3, st)) ||
+        al_truthy(&(nth(3, st))) ||
         (!((nth(2, st) & 61440) == 32768)) ||
         ((nth(2, st) & 73) == 0)) {
         None
@@ -1588,9 +1597,9 @@ pub fn xac_resolve_tool(opts: XacOpts, key: String, self_dir: String, names: Xac
     if (!explicit.is_none()) {
         if (explicit.len() == 0) {
             cons(None, concat(label, " binary path cannot be empty"))
-        } else if (!al_truthy(xac_regular_file_p(explicit))) {
+        } else if (!al_truthy(&(xac_regular_file_p(explicit)))) {
             cons(None, concat(label, " binary not found: ", explicit))
-        } else if (!(al_truthy(xac_executable_p(explicit)) && al_truthy(xac_exec_ok_p(explicit)))) {
+        } else if (!(al_truthy(&(xac_executable_p(explicit))) && al_truthy(&(xac_exec_ok_p(explicit))))) {
             cons(None, concat(label, " binary is not executable: ", explicit))
         } else {
             cons(true, explicit)
@@ -1615,9 +1624,9 @@ fn xac_resolve_compiler_st(opts: XacOpts, self_dir: String) -> XacResult<Val> {
             cons(None, "compiler binary path cannot be empty")
         } else {
             let st = xac_try_stat(explicit);
-            if (!al_truthy(xac_stat_regular_p(st))) {
+            if (!al_truthy(&(xac_stat_regular_p(st)))) {
                 cons(None, concat("compiler binary not found: ", explicit))
-            } else if (!(al_truthy(xac_stat_regular_exec_p(st)) && al_truthy(xac_exec_ok_p(explicit)))) {
+            } else if (!(al_truthy(&(xac_stat_regular_exec_p(st))) && al_truthy(&(xac_exec_ok_p(explicit))))) {
                 cons(None, concat("compiler binary is not executable: ", explicit))
             } else {
                 cons(true, cons(explicit, st))
@@ -1637,7 +1646,7 @@ fn xac_resolve_compiler_st(opts: XacOpts, self_dir: String) -> XacResult<Val> {
 // !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_compiler(opts: XacOpts, self_dir: String) -> XacResult<String> {
     let r = xac_resolve_compiler_st(opts, self_dir);
-    if al_truthy(head(r)) {
+    if al_truthy(&(head(r))) {
         cons(true, head(tail(r)))
     } else {
         r
@@ -1692,7 +1701,7 @@ pub fn xac_rev_append<A>(rxs: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
 /// Unlink a path only if it exists as a regular file.
 // !caps: (!fs !try)
 pub fn xac_safe_unlink(path: Val) -> Val {
-    if ((!path.is_none()) && al_truthy(xac_regular_file_p(path))) {
+    if ((!path.is_none()) && al_truthy(&(xac_regular_file_p(path)))) {
         sys_unlink(path)
     } else {
         None
@@ -2018,7 +2027,7 @@ pub fn xac_target_table() -> Val {
 pub fn xac_normalize_target_loop(rows: Val, tgt: String) -> Val {
     if rows.is_none() {
         None
-    } else if al_truthy(xac_list_contains_p(head(rows), tgt)) {
+    } else if al_truthy(&(xac_list_contains_p(head(rows), tgt))) {
         head(head(rows))
     } else {
         xac_normalize_target_loop(tail(rows), tgt)
@@ -2098,11 +2107,11 @@ pub fn xac_elf_exe_target_p(opts: XacOpts) -> bool {
 
 /// Return the object-only artifact hint used when a target cannot emit --out-elf executables.
 pub fn xac_obj_only_hint(opts: XacOpts) -> String {
-    if al_truthy(xac_wasm_target_p(opts)) {
+    if al_truthy(&(xac_wasm_target_p(opts))) {
         "use --out-obj <path.wasm>"
-    } else if al_truthy(xac_windows_target_p(opts)) {
+    } else if al_truthy(&(xac_windows_target_p(opts))) {
         "use --out-obj <path.obj>, --link-exe, --link-shared, or --link-staticlib"
-    } else if al_truthy(xac_android_target_p(opts)) {
+    } else if al_truthy(&(xac_android_target_p(opts))) {
         "use --out-obj <path.o>, --link-shared, --link-exe, or --link-staticlib"
     } else {
         "use --out-obj <path.o>"
@@ -2123,7 +2132,7 @@ pub fn xac_c_ident_body_p(cc: i64) -> bool {
 pub fn xac_c_ident_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         true
-    } else if al_truthy(xac_c_ident_body_p(al_at(s, i))) {
+    } else if al_truthy(&(xac_c_ident_body_p(al_at(s, i)))) {
         xac_c_ident_loop(s, al_wrap((i + 1)), n)
     } else {
         None
@@ -2134,7 +2143,7 @@ pub fn xac_c_ident_loop(s: String, i: i64, n: i64) -> bool {
 pub fn xac_c_ident_p(s: String) -> bool {
     let n = s.len();
     if (n > 0) {
-        (if al_truthy(xac_c_ident_head_p(al_at(s, 0))) { xac_c_ident_loop(s, 1, n) } else { None })
+        (if al_truthy(&(xac_c_ident_head_p(al_at(s, 0)))) { xac_c_ident_loop(s, 1, n) } else { None })
     } else {
         None
     }
@@ -2146,7 +2155,7 @@ pub fn xac_take_lib_prefix(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
         cons(None, "missing value for --lib-prefix")
     } else {
         let pfx = head(rest);
-        if al_truthy(xac_c_ident_p(pfx)) {
+        if al_truthy(&(xac_c_ident_p(pfx))) {
             xac_parse_args_loop(tail(rest), map_put(opts, "lib-prefix", pfx))
         } else {
             cons(None, concat("invalid --lib-prefix value: ", pfx, " (must match ^[A-Za-z_][A-Za-z0-9_]*$)"))
@@ -2173,20 +2182,20 @@ pub fn xac_apple_ver_part_ok_p(part: String, maxv: i64) -> bool {
 
 /// Validate an Apple version string major.minor[.patch] against Mach-O LC_BUILD_VERSION ranges.
 pub fn xac_valid_apple_ver_p(s: String) -> bool {
-    if ((s.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(s))) {
+    if ((s.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(s)))) {
         None
     } else {
         let parts = xac_split_dots_loop(s, 0, s.len(), 0, None);
         let cnt = parts.len();
         if (cnt == 2) {
-            if al_truthy(xac_apple_ver_part_ok_p(nth(0, parts), 65535)) {
+            if al_truthy(&(xac_apple_ver_part_ok_p(nth(0, parts), 65535))) {
                 xac_apple_ver_part_ok_p(nth(1, parts), 255)
             } else {
                 None
             }
         } else if (cnt == 3) {
-            if al_truthy(xac_apple_ver_part_ok_p(nth(0, parts), 65535)) {
-                if al_truthy(xac_apple_ver_part_ok_p(nth(1, parts), 255)) {
+            if al_truthy(&(xac_apple_ver_part_ok_p(nth(0, parts), 65535))) {
+                if al_truthy(&(xac_apple_ver_part_ok_p(nth(1, parts), 255))) {
                     xac_apple_ver_part_ok_p(nth(2, parts), 255)
                 } else {
                     None
@@ -2206,7 +2215,7 @@ pub fn xac_take_apple_ver(flag: String, rest: XacStrList, opts: XacOpts, key: St
         cons(None, concat("missing value for ", flag, " (expected major.minor[.patch])"))
     } else {
         let ver = head(rest);
-        if al_truthy(xac_valid_apple_ver_p(ver)) {
+        if al_truthy(&(xac_valid_apple_ver_p(ver))) {
             xac_parse_args_loop(tail(rest), map_put(opts, key, ver))
         } else {
             cons(None, concat("invalid ", flag, " value: ", ver, " (expected numeric major.minor[.patch])"))
@@ -2220,7 +2229,7 @@ pub fn xac_take_link_arg(flag: String, rest: XacStrList, opts: XacOpts, key: Str
         cons(None, concat("missing value for ", flag))
     } else {
         let val = head(rest);
-        if ((val.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(val))) {
+        if ((val.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(val)))) {
             cons(None, concat("invalid ", flag, " value (empty or contains control characters)"))
         } else if (al_at(val, 0) == 45) {
             cons(None, concat("invalid ", flag, " value: ", val, " (leading '-' is forbidden)"))
@@ -2282,7 +2291,7 @@ pub fn xac_take_render(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
         cons(None, "missing value for --render (expected py, js, ts, rust, go, erl, cpp, or compact)")
     } else {
         let lang = head(rest);
-        if al_truthy(xac_valid_render_lang_p(lang)) {
+        if al_truthy(&(xac_valid_render_lang_p(lang))) {
             xac_parse_args_loop(tail(rest), map_put(opts, "render", lang))
         } else {
             cons(
@@ -2356,7 +2365,7 @@ pub fn xac_caps_parts_valid_loop(s: String, n: i64, start: i64, i: i64) -> bool 
     if (i >= n) {
         xac_caps_flag_name_ok_p((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else if (al_at(s, i) == 44) {
-        if al_truthy(xac_caps_flag_name_ok_p((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+        if al_truthy(&(xac_caps_flag_name_ok_p((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
             xac_caps_parts_valid_loop(s, n, al_wrap((i + 1)), al_wrap((i + 1)))
         } else {
             None
@@ -2389,7 +2398,7 @@ pub fn xac_take_caps(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
         cons(None, "missing value for --caps")
     } else {
         let v = string_downcase(head(rest));
-        if al_truthy(xac_caps_valid_p(v)) {
+        if al_truthy(&(xac_caps_valid_p(v))) {
             xac_parse_args_loop(tail(rest), map_put(opts, "caps", v))
         } else {
             cons(
@@ -2402,7 +2411,7 @@ pub fn xac_take_caps(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
 
 /// Consume the --assemble flag and its optional directory argument (defaulting to '.').
 pub fn xac_take_assemble(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
-    if ((!rest.is_none()) && (!al_truthy(xac_starts_with_dash(head(rest))))) {
+    if ((!rest.is_none()) && (!al_truthy(&(xac_starts_with_dash(head(rest)))))) {
         xac_parse_args_loop(tail(rest), map_put(opts, "assemble", head(rest)))
     } else {
         xac_parse_args_loop(rest, map_put(opts, "assemble", "."))
@@ -2490,7 +2499,7 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_parse_args_loop(rest, map_put(map_put(opts, "acr", true), "runtime-set", true))
         } else if (a == "--runtime") {
             xac_take_runtime(rest, opts)
-        } else if al_truthy(xac_starts_with_p(a, "--runtime=")) {
+        } else if al_truthy(&(xac_starts_with_p(a, "--runtime="))) {
             xac_set_runtime((&a[10..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--acr-coop") {
             xac_parse_args_loop(rest, map_put(opts, "acr-coop", true))
@@ -2498,7 +2507,7 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_parse_args_loop(rest, map_put(opts, "acr-rt-qos", true))
         } else if (a == "--acr-workers") {
             xac_take_acr_workers(rest, opts)
-        } else if al_truthy(xac_starts_with_p(a, "--acr-workers=")) {
+        } else if al_truthy(&(xac_starts_with_p(a, "--acr-workers="))) {
             xac_set_acr_workers((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--no-actor-fastpath") {
             xac_parse_args_loop(rest, map_put(opts, "no-actor-fastpath", true))
@@ -2668,19 +2677,19 @@ pub fn xac_append_run_flags(base_cmd: XacStrList, opts: XacOpts) -> XacStrList {
     let r4 = xac_push_opt_flag(r3, "--raw", opts.get("raw"));
     let r5 = xac_push_opt_flag(r4, "--format-program", opts.get("format-program"));
     let bench_s = opts.get("bench");
-    let r6 = if al_truthy(xac_pos_uint_str(bench_s)) {
+    let r6 = if al_truthy(&(xac_pos_uint_str(bench_s))) {
         xac_push_opt_kv(r5, "--bench", bench_s)
     } else {
         r5
     };
     let r7 = xac_push_opt_flag(r6, "--gc-stats", opts.get("gc-stats"));
     let gcsz_s = opts.get("gc-size");
-    let r8 = if al_truthy(xac_pos_uint_str(gcsz_s)) {
+    let r8 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
         xac_push_opt_kv(r7, "--gc-size", gcsz_s)
     } else {
         r7
     };
-    let r9 = (if al_truthy(opts.get("profile-json")) { xac_push_opt_flag(r8, "--profile-json", true) } else { (if al_truthy(opts.get("profile")) { xac_push_opt_flag(r8, "--profile", true) } else { r8 }) });
+    let r9 = (if al_truthy(&(opts.get("profile-json"))) { xac_push_opt_flag(r8, "--profile-json", true) } else { (if al_truthy(&(opts.get("profile"))) { xac_push_opt_flag(r8, "--profile", true) } else { r8 }) });
     reverse(r9)
 }
 
@@ -2746,11 +2755,11 @@ pub fn xac_read_modules_loop(dir: String, mods: XacStrList, first: bool, acc_rev
     } else {
         let mfile = head(mods);
         let mpath = xac_path_join(dir, mfile);
-        if (!al_truthy(xac_regular_file_p(mpath))) {
+        if (!al_truthy(&(xac_regular_file_p(mpath)))) {
             cons(None, concat("missing compiler module: ", mpath))
         } else {
             let txt = read_file(mpath);
-            let acc1 = (if al_truthy(first) { acc_rev } else { cons("\n", acc_rev) });
+            let acc1 = (if al_truthy(&(first)) { acc_rev } else { cons("\n", acc_rev) });
             let acc2 = cons(txt, acc1);
             let rem = tail(mods);
             if rem.is_none() {
@@ -2775,10 +2784,10 @@ pub fn xac_do_assemble(dir: String, opts: XacOpts, emit_ok: bool, t0: i64) -> i6
         if (!(head(run) == 0)) {
             xac_err_opts(opts, "assemble", "failed to publish assembled compiler source", 1, t0)
         } else {
-            if al_truthy(emit_ok) {
+            if al_truthy(&(emit_ok)) {
                 let t1 = sys_time_ns();
                 let ms = xac_format_ms((t1 - t0));
-                if al_truthy(opts.get("json")) {
+                if al_truthy(&(opts.get("json"))) {
                     print(
                         bytes_concat(
                             vec![
@@ -2807,16 +2816,16 @@ pub fn xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult<String
     let d = opts.get("daemon-dir");
     let xdg = (if d.is_none() { xac_getenv("XDG_RUNTIME_DIR") } else { None });
     let xdg_ne = ((!xdg.is_none()) && (xdg.len() > 0));
-    if ((!d.is_none()) && ((d.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(d)))) {
+    if ((!d.is_none()) && ((d.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(d))))) {
         cons(None, "invalid --daemon-dir path")
     } else if ((!d.is_none()) && (!xac_path_symlink_hit(d).is_none())) {
         cons(
             None,
             concat("Security error: refusing symlinked --daemon-dir path: ", xac_path_symlink_hit(d))
         )
-    } else if (al_truthy(xdg_ne) && al_truthy(xac_has_bad_path_ctrl_p(xdg))) {
+    } else if (al_truthy(&(xdg_ne)) && al_truthy(&(xac_has_bad_path_ctrl_p(xdg)))) {
         cons(None, "invalid XDG_RUNTIME_DIR path")
-    } else if (al_truthy(xdg_ne) && (!xac_path_symlink_hit(xdg).is_none())) {
+    } else if (al_truthy(&(xdg_ne)) && (!xac_path_symlink_hit(xdg).is_none())) {
         cons(
             None,
             concat("Security error: refusing symlinked daemon runtime directory: ", xac_path_symlink_hit(xdg))
@@ -2824,7 +2833,7 @@ pub fn xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult<String
     } else {
         let sh_pfx = concat(xac_sh_portable_fns(), "chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ");
         let sh_def = "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"";
-        let sh_chk = if al_truthy(create_p) {
+        let sh_chk = if al_truthy(&(create_p)) {
             concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; cm_d 0700 \"$d\" || exit 1; [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
         } else {
             concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"")
@@ -2846,8 +2855,8 @@ pub fn xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult<String
         let rc = nth(0, ex);
         let out = nth(1, ex);
         if ((rc == 0) && (out.len() > 0)) {
-            let cwd = (if al_truthy(xac_abs_path_p(out)) { None } else { xac_current_dir() });
-            if (al_truthy(xac_abs_path_p(out)) || al_truthy(cwd)) {
+            let cwd = (if al_truthy(&(xac_abs_path_p(out))) { None } else { xac_current_dir() });
+            if (al_truthy(&(xac_abs_path_p(out))) || al_truthy(&(cwd))) {
                 cons(true, xac_caller_path(cwd, out))
             } else {
                 cons(None, "could not resolve daemon directory")
@@ -2878,33 +2887,34 @@ pub fn xac_check_daemon_sock(ddir: String, sock: String) -> String {
 // !caps: (!fs-ro !exec !try)
 fn xac_daemon_client_dir(opts: XacOpts, uid: String) -> XacResult<String> {
     let explicit = opts.get("daemon-dir");
-    let xdg = (if al_truthy(explicit) { None } else { xac_getenv("XDG_RUNTIME_DIR") });
-    let runtime = (if (al_truthy(xdg) && (xdg.len() > 0)) { xdg } else { None });
-    let raw = if al_truthy(explicit) {
+    let xdg = (if al_truthy(&(explicit)) { None } else { xac_getenv("XDG_RUNTIME_DIR") });
+    let runtime = (if (al_truthy(&(xdg)) && (xdg.len() > 0)) { xdg } else { None });
+    let raw = if al_truthy(&(explicit)) {
         explicit
     } else {
-        xac_path_join((if al_truthy(runtime) { runtime } else { "/tmp" }), concat("alien_daemon_", uid))
+        xac_path_join((if al_truthy(&(runtime)) { runtime } else { "/tmp" }), concat("alien_daemon_", uid))
     };
-    if (al_truthy(explicit) && ((explicit.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(explicit)))) {
+    if (al_truthy(&(explicit)) &&
+        ((explicit.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(explicit))))) {
         cons(None, "invalid --daemon-dir path")
-    } else if (al_truthy(runtime) && al_truthy(xac_has_bad_path_ctrl_p(runtime))) {
+    } else if (al_truthy(&(runtime)) && al_truthy(&(xac_has_bad_path_ctrl_p(runtime)))) {
         cons(None, "invalid XDG_RUNTIME_DIR path")
     } else {
-        let xdg_link = (if al_truthy(runtime) { xac_path_symlink_hit(runtime) } else { None });
-        let link = (if al_truthy(xdg_link) { None } else { xac_path_symlink_hit(raw) });
-        let cwd = (if al_truthy(xac_abs_path_p(raw)) { None } else { xac_current_dir() });
-        if al_truthy(xdg_link) {
+        let xdg_link = (if al_truthy(&(runtime)) { xac_path_symlink_hit(runtime) } else { None });
+        let link = (if al_truthy(&(xdg_link)) { None } else { xac_path_symlink_hit(raw) });
+        let cwd = (if al_truthy(&(xac_abs_path_p(raw))) { None } else { xac_current_dir() });
+        if al_truthy(&(xdg_link)) {
             cons(None, concat("Security error: refusing symlinked daemon runtime directory: ", xdg_link))
-        } else if al_truthy(link) {
+        } else if al_truthy(&(link)) {
             cons(
                 None,
-                if al_truthy(explicit) {
+                if al_truthy(&(explicit)) {
                     concat("Security error: refusing symlinked --daemon-dir path: ", link)
                 } else {
                     "untrusted or inaccessible daemon directory"
                 }
             )
-        } else if (al_truthy(cwd) || al_truthy(xac_abs_path_p(raw))) {
+        } else if (al_truthy(&(cwd)) || al_truthy(&(xac_abs_path_p(raw)))) {
             cons(true, xac_caller_path(cwd, xac_strip_trailing_slashes(raw)))
         } else {
             cons(None, "could not resolve daemon directory")
@@ -2928,18 +2938,18 @@ fn xac_daemon_client_endpoint(opts: XacOpts, compiler: Val) -> XacResult<Val> {
             }
         }
     );
-    let comp = (if al_truthy(compiler) { xac_realpath(compiler) } else { None });
-    if (uid.is_none() || (al_truthy(compiler) && comp.is_none())) {
+    let comp = (if al_truthy(&(compiler)) { xac_realpath(compiler) } else { None });
+    if (uid.is_none() || (al_truthy(&(compiler)) && comp.is_none())) {
         cons(None, "could not determine daemon client identity")
     } else {
         xac_let_ok((dir(xac_daemon_client_dir(opts, uid)))(), {
             let sock = xac_path_join(dir, "alien.sock");
-            let paths = (if al_truthy(comp) { vec![dir, sock, comp] } else { vec![dir, sock] });
+            let paths = (if al_truthy(&(comp)) { vec![dir, sock, comp] } else { vec![dir, sock] });
             let res = sys_exec(append(vec!["/usr/bin/stat", "-c", "%u:%f:%d:%i:%s:%Y", "--"], paths), "");
             let out = head(tail(res));
             let nl1 = bytes_find_byte(out, 0, 10);
             let nl2 = (if (nl1 < 0) { -1 } else { bytes_find_byte(out, al_wrap((nl1 + 1)), 10) });
-            if ((nl1 < 0) || (!(al_truthy(string_eq_at(out, 0, concat(uid, ":41c0:")))))) {
+            if ((nl1 < 0) || (!(al_truthy(&(string_eq_at(out, 0, concat(uid, ":41c0:"))))))) {
                 cons(
                     None,
                     if xac_try_lstat(dir).is_none() {
@@ -2948,7 +2958,7 @@ fn xac_daemon_client_endpoint(opts: XacOpts, compiler: Val) -> XacResult<Val> {
                         "untrusted or inaccessible daemon directory"
                     }
                 )
-            } else if ((nl2 < 0) || (!(al_truthy(string_eq_at(out, al_wrap((nl1 + 1)), concat(uid, ":c180:")))))) {
+            } else if ((nl2 < 0) || (!(al_truthy(&(string_eq_at(out, al_wrap((nl1 + 1)), concat(uid, ":c180:"))))))) {
                 cons(
                     None,
                     if xac_try_lstat(sock).is_none() {
@@ -3004,14 +3014,14 @@ pub fn xac_read_trusted_pid(pidfile: String) -> String {
 pub fn xac_do_daemon(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "compile-daemon", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(), {
         let din_path = opts.get("daemon-input");
-        if ((!din_path.is_none()) && (!al_truthy(xac_regular_file_p(din_path)))) {
+        if ((!din_path.is_none()) && (!al_truthy(&(xac_regular_file_p(din_path))))) {
             xac_err_opts(opts, "compile-daemon", concat("daemon input file not found: ", din_path), 1, t0)
         } else {
             let in_str = (if din_path.is_none() { "" } else { read_file(din_path) });
             let r0 = vec!["--compile-daemon", compiler];
             let r1 = xac_push_opt_flag(r0, "--gc-stats", opts.get("gc-stats"));
             let gcsz_s = opts.get("gc-size");
-            let r2 = if al_truthy(xac_pos_uint_str(gcsz_s)) {
+            let r2 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
                 xac_push_opt_kv(r1, "--gc-size", gcsz_s)
             } else {
                 r1
@@ -3024,7 +3034,7 @@ pub fn xac_do_daemon(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
             let out = nth(1, ex);
             let err = nth(2, ex);
             let nrc = xac_norm_rc(rc);
-            if al_truthy(opts.get("json")) {
+            if al_truthy(&(opts.get("json"))) {
                 if (rc == 0) {
                     print(
                         bytes_concat(
@@ -3058,7 +3068,7 @@ pub fn xac_do_daemon(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 // local
 // !caps: (!io !fs-ro !try)
 fn xac_ux_rpc_read_request(pipe_p: bool) -> Val {
-    if al_truthy(pipe_p) {
+    if al_truthy(&(pipe_p)) {
         let r = xa_try(
             (|| {
                 read_file("/proc/self/fd/0")
@@ -3085,12 +3095,12 @@ fn xac_ux_rpc_read_request(pipe_p: bool) -> Val {
 // !caps: (!io !fs-ro !net !try)
 pub fn xac_ux_rpc_worker(sock: String, wait_ms: i64, pipe_p: bool) -> i64 {
     let frame = xac_ux_rpc_read_request(pipe_p);
-    let fd = (if al_truthy(frame) { unix_connect(sock) } else { None });
+    let fd = (if al_truthy(&(frame)) { unix_connect(sock) } else { None });
     if fd.is_none() {
         2
     } else {
         let sent = unix_write_bounded(fd, frame, wait_ms);
-        let reply = (if al_truthy(sent) { unix_read_line_bounded(fd, 262144, wait_ms) } else { None });
+        let reply = (if al_truthy(&(sent)) { unix_read_line_bounded(fd, 262144, wait_ms) } else { None });
         unix_close(fd);
         if reply.is_none() {
             3
@@ -3104,16 +3114,16 @@ pub fn xac_ux_rpc_worker(sock: String, wait_ms: i64, pipe_p: bool) -> i64 {
 /// Keep the watchdog and the running executable, resolving its procfs path without a shell when possible.
 // !caps: (!fs-ro !exec)
 pub fn xac_ux_rpc(sock: String, req_str: String, deadline: String, wait_ms: String) -> XacResult<String> {
-    if (al_truthy(xac_has_bad_ctrl_p(req_str)) ||
-        al_truthy(xac_str_contains_p(req_str, "\n")) ||
-        al_truthy(xac_str_contains_p(req_str, "\r"))) {
+    if (al_truthy(&(xac_has_bad_ctrl_p(req_str))) ||
+        al_truthy(&(xac_str_contains_p(req_str, "\n"))) ||
+        al_truthy(&(xac_str_contains_p(req_str, "\r")))) {
         cons(None, "unsafe control character in daemon request")
     } else if (req_str.len() > 65535) {
         cons(None, "daemon request too large")
     } else {
         let self_ = sys_readlink("/proc/self");
         let ex = sys_exec(
-            if (al_truthy(self_) && al_truthy(xac_pos_uint_str(self_))) {
+            if (al_truthy(&(self_)) && al_truthy(&(xac_pos_uint_str(self_)))) {
                 vec![
                     "/usr/bin/timeout",
                     "--kill-after=0.1s",
@@ -3174,7 +3184,7 @@ pub fn xac_compiler_fingerprint(compiler: String) -> Val {
 
 /// Compare an identity RPC reply with the selected compiler fingerprint.
 pub fn xac_daemon_identity_matches_p(reply: XacResult<String>, fingerprint: String) -> bool {
-    (if al_truthy(head(reply)) { (tail(reply) == concat("PONG ", fingerprint)) } else { None })
+    (if al_truthy(&(head(reply))) { (tail(reply) == concat("PONG ", fingerprint)) } else { None })
 }
 
 /// Confirm the selected compiler fingerprint before sending a build request.
@@ -3207,7 +3217,7 @@ pub fn xac_wait_daemon_loop(ddir: String, sock: String, fingerprint: String, tri
 // !caps: !io
 pub fn xac_emit_daemon_start_ok(opts: XacOpts, pid_val: String, sock: String, ddir: String, t0: i64) -> i64 {
     let ms = xac_format_ms((sys_time_ns() - t0));
-    if al_truthy(opts.get("json")) {
+    if al_truthy(&(opts.get("json"))) {
         print(
             bytes_concat(
                 vec![
@@ -3265,7 +3275,7 @@ pub fn xac_launch_daemon(ddir: String, sock: String, pidfile: String, compiler: 
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", compiler, sock, pidfile, xac_daemon_entry()], "");
     if (!(head(ex) == 0)) {
         cons(None, xac_pick_err_msg(head(tail(ex)), nth(2, ex), "failed to launch compile daemon"))
-    } else if al_truthy(xac_wait_daemon_loop(ddir, sock, fingerprint, 40)) {
+    } else if al_truthy(&(xac_wait_daemon_loop(ddir, sock, fingerprint, 40))) {
         cons(true, None)
     } else {
         cons(None, "compile daemon failed to report its compiler identity")
@@ -3312,12 +3322,12 @@ pub fn xac_daemon_start_locked(ddir: String, sock: String, pidfile: String, comp
     } else {
         let socket_id = xac_daemon_socket_id(sock);
         let reply = xac_ux_rpc_control(sock, "(identity)");
-        if al_truthy(xac_daemon_identity_matches_p(reply, fingerprint)) {
+        if al_truthy(&(xac_daemon_identity_matches_p(reply, fingerprint))) {
             cons(true, None)
         } else if (head(reply).is_none() &&
             (tail(reply) == "daemon not running") &&
-            al_truthy(socket_id) &&
-            al_truthy(xac_reap_stale_daemon_sock(sock, socket_id))) {
+            al_truthy(&(socket_id)) &&
+            al_truthy(&(xac_reap_stale_daemon_sock(sock, socket_id)))) {
             xac_launch_daemon(ddir, sock, pidfile, compiler, fingerprint)
         } else {
             cons(None, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
@@ -3337,12 +3347,12 @@ pub fn xac_do_daemon_start(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
             xac_err_opts(opts, "daemon-start", concat("daemon socket path is ", sock.len().to_string(), " bytes, over the 107-byte AF_UNIX sun_path limit: ", sock, " -- pass a shorter --daemon-dir or a shorter XDG_RUNTIME_DIR"), 1, t0)
         } else if fingerprint.is_none() {
             xac_err_opts(opts, "daemon-start", "could not fingerprint compiler", 1, t0)
-        } else if (!(al_truthy(xac_acquire_start_lock(lockdir, 100)))) {
+        } else if (!(al_truthy(&(xac_acquire_start_lock(lockdir, 100))))) {
             xac_err_opts(opts, "daemon-start", "timeout waiting for daemon start lock", 1, t0)
         } else {
             let res = xac_daemon_start_locked(ddir, sock, pidfile, compiler, fingerprint);
             xac_release_start_lock(lockdir);
-            if al_truthy(head(res)) {
+            if al_truthy(&(head(res))) {
                 xac_emit_daemon_start_ok(opts, xac_read_trusted_pid(pidfile), sock, ddir, t0)
             } else {
                 xac_err_opts(opts, "daemon-start", tail(res), 1, t0)
@@ -3355,7 +3365,7 @@ pub fn xac_do_daemon_start(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 // !caps: !exec
 pub fn xac_stop_managed_daemon(pid_str: String, sock: String) -> bool {
     let pid = xac_parse_uint(pid_str);
-    if al_truthy(pid) {
+    if al_truthy(&(pid)) {
         if (pid > 1) {
             {
                 let sh_cmd = concat("PATH=/usr/bin:/bin; ", "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} ", "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} ", "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve-air\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; ", "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do ", "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; ", "is_daemon \"$1\" \"$2\" || exit 1; ", "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }");
@@ -3380,9 +3390,9 @@ pub fn xac_daemon_stop_locked(ddir: String, sock: String, pidfile: String) -> Xa
         let pid = xac_read_trusted_pid(pidfile);
         let reply = (if (sock_st == "ok") { xac_ux_rpc_control(sock, "(quit)") } else { None });
         let managed_stopped = xac_stop_managed_daemon(pid, sock);
-        if (al_truthy(managed_stopped) ||
+        if (al_truthy(&(managed_stopped)) ||
             (xac_check_daemon_sock(ddir, sock) == "missing") ||
-            (al_truthy(reply) && head(reply).is_none() && (tail(reply) == "daemon not running"))) {
+            (al_truthy(&(reply)) && head(reply).is_none() && (tail(reply) == "daemon not running"))) {
             sys_unlink(pidfile);
             sys_unlink(sock);
             cons(true, None)
@@ -3399,16 +3409,16 @@ pub fn xac_do_daemon_stop(opts: XacOpts, t0: i64) -> i64 {
         let sock = xac_path_join(ddir, "alien.sock");
         let pidfile = xac_path_join(ddir, "daemon.pid");
         let lockdir = xac_path_join(ddir, "start.lock");
-        let locked = (if al_truthy(xac_try_stat(ddir)) { xac_acquire_start_lock(lockdir, 100) } else { None });
-        let res = (if al_truthy(locked) { xac_daemon_stop_locked(ddir, sock, pidfile) } else { (if xac_try_stat(ddir).is_none() { cons(true, None) } else { cons(None, "timeout waiting for daemon start lock") }) });
+        let locked = (if al_truthy(&(xac_try_stat(ddir))) { xac_acquire_start_lock(lockdir, 100) } else { None });
+        let res = (if al_truthy(&(locked)) { xac_daemon_stop_locked(ddir, sock, pidfile) } else { (if xac_try_stat(ddir).is_none() { cons(true, None) } else { cons(None, "timeout waiting for daemon start lock") }) });
         let ms = xac_format_ms((sys_time_ns() - t0));
-        if al_truthy(locked) {
+        if al_truthy(&(locked)) {
             xac_release_start_lock(lockdir);
         }
         if head(res).is_none() {
             xac_err_opts(opts, "daemon-stop", tail(res), 1, t0)
         } else {
-            if al_truthy(opts.get("json")) {
+            if al_truthy(&(opts.get("json"))) {
                 print(bytes_concat(vec!["{\"ok\":true,\"stage\":\"daemon-stop\",\"dir\":", xac_json_str(ddir), ",\"ms\":", ms, "}"]));
             } else {
                 print(concat("Daemon stopped (dir=", ddir, ") in ", ms, " ms"));
@@ -3428,13 +3438,13 @@ pub fn xac_do_daemon_status(opts: XacOpts, t0: i64) -> i64 {
             xac_err_opts(opts, "daemon-status", "untrusted daemon socket ownership or symlink", 1, t0)
         } else {
             let r = (if (sock_st == "ok") { xac_ux_rpc_control(sock, "(ping)") } else { cons(None, "missing") });
-            let running = (if al_truthy(head(r)) { (tail(r) == "PONG") } else { None });
-            if al_truthy(opts.get("json")) {
+            let running = (if al_truthy(&(head(r))) { (tail(r) == "PONG") } else { None });
+            if al_truthy(&(opts.get("json"))) {
                 print(
                     bytes_concat(
                         vec![
                             "{\"ok\":true,\"stage\":\"daemon-status\",\"running\":",
-                            (if al_truthy(running) { "true" } else { "false" }),
+                            (if al_truthy(&(running)) { "true" } else { "false" }),
                             ",\"sock\":",
                             xac_json_str(sock),
                             ",\"dir\":",
@@ -3443,7 +3453,7 @@ pub fn xac_do_daemon_status(opts: XacOpts, t0: i64) -> i64 {
                         ]
                     )
                 );
-            } else if al_truthy(running) {
+            } else if al_truthy(&(running)) {
                 print(concat("Daemon running (sock=", sock, ", dir=", ddir, ")"));
             } else {
                 print(concat("Daemon stopped (dir=", ddir, ")"));
@@ -3502,15 +3512,15 @@ pub fn xac_do_setup_git_diff(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
         let textconv = concat(xac_sh_quote(render_bin), " --lang ", xac_sh_quote(lang), " --file");
         let attr_line = "*.aln diff=alien";
         let dry = (!opts.get("dry-run").is_none());
-        if (render_bin.is_none() || (!al_truthy(xac_abs_path_p(render_bin)))) {
+        if (render_bin.is_none() || (!al_truthy(&(xac_abs_path_p(render_bin))))) {
             xac_err_opts(opts, "setup-git-diff", concat("refusing to store a non-absolute render path in git config: ", render_bin0), 1, t0)
-        } else if al_truthy(xac_gitattributes_unsafe_p()) {
+        } else if al_truthy(&(xac_gitattributes_unsafe_p())) {
             xac_err_opts(opts, "setup-git-diff", ".gitattributes is a symlink or not a regular file; refusing to modify it", 1, t0)
-        } else if ((!al_truthy(dry)) && (!al_truthy(xac_in_git_work_tree_p()))) {
+        } else if ((!al_truthy(&(dry))) && (!al_truthy(&(xac_in_git_work_tree_p())))) {
             xac_err_opts(opts, "setup-git-diff", "not inside a git work tree (run --setup-git-diff from within a git repository); nothing was written", 1, t0)
-        } else if al_truthy(dry) {
+        } else if al_truthy(&(dry)) {
             let ms = xac_format_ms((sys_time_ns() - t0));
-            if al_truthy(opts.get("json")) {
+            if al_truthy(&(opts.get("json"))) {
                 print(
                     bytes_concat(
                         vec![
@@ -3545,7 +3555,7 @@ pub fn xac_do_setup_git_diff(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                     xac_err_opts(opts, "setup-git-diff", xac_pick_err_msg(out, err, "git config diff.alien.textconv failed"), xac_norm_rc(rc), t0)
                 } else {
                     let ms = xac_format_ms((sys_time_ns() - t0));
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         print(
                             bytes_concat(
                                 vec![
@@ -3577,7 +3587,7 @@ pub fn xac_do_setup_git_diff(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 pub fn xac_unsupported_sec_flags_err(opts: XacOpts, mode: String) -> Val {
     if (!opts.get("caps").is_none()) {
         concat(mode, " does not support --caps")
-    } else if al_truthy(opts.get("check-contracts")) {
+    } else if al_truthy(&(opts.get("check-contracts"))) {
         concat(mode, " does not support --check-contracts")
     } else {
         None
@@ -3590,15 +3600,15 @@ pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
     let sec_err = xac_unsupported_sec_flags_err(opts, mode);
     if (!sec_err.is_none()) {
         sec_err
-    } else if al_truthy(opts.get("no-typecheck")) {
+    } else if al_truthy(&(opts.get("no-typecheck"))) {
         concat(mode, " does not support --no-typecheck")
-    } else if al_truthy(opts.get("strict-types")) {
+    } else if al_truthy(&(opts.get("strict-types"))) {
         concat(mode, " does not support --strict-types")
-    } else if al_truthy(opts.get("o2")) {
+    } else if al_truthy(&(opts.get("o2"))) {
         concat(mode, " does not support -O2")
-    } else if al_truthy(opts.get("shake")) {
+    } else if al_truthy(&(opts.get("shake"))) {
         concat(mode, " does not support --shake")
-    } else if al_truthy(opts.get("profile")) {
+    } else if al_truthy(&(opts.get("profile"))) {
         concat(mode, " does not support --profile / --profile-json")
     } else if (!opts.get("trace").is_none()) {
         concat(mode, " does not support --trace")
@@ -3622,15 +3632,15 @@ pub fn xac_sjit_args_expr(farg_snap: Val, has_lfarg: bool) -> String {
 /// Generate the temporary Alien driver module invoking xa-jit-sandbox or xa-jit-sandbox-isolated (Tier-2 seccomp).
 pub fn xac_sjit_driver_src(farg_snap: Val, has_lfarg: bool, fn_name: String, caps_str: String, max_bytes: String, max_steps: String, timeout_ms: String, safe_jit: bool) -> String {
     let args_expr = xac_sjit_args_expr(farg_snap, has_lfarg);
-    let hdr = (if (al_truthy(safe_jit) && al_truthy(has_lfarg)) { "(xac-safe-jit-run b c r)" } else { (if al_truthy(safe_jit) { "(xac-safe-jit-run b r)" } else { (if al_truthy(has_lfarg) { "(xac-safe-jit-run a b c r)" } else { "(xac-safe-jit-run a b r)" }) }) });
-    let prog_param = (if al_truthy(safe_jit) { "(src-str str)" } else { "(forms (list a))" });
-    let params = if al_truthy(has_lfarg) {
+    let hdr = (if (al_truthy(&(safe_jit)) && al_truthy(&(has_lfarg))) { "(xac-safe-jit-run b c r)" } else { (if al_truthy(&(safe_jit)) { "(xac-safe-jit-run b r)" } else { (if al_truthy(&(has_lfarg)) { "(xac-safe-jit-run a b c r)" } else { "(xac-safe-jit-run a b r)" }) }) });
+    let prog_param = (if al_truthy(&(safe_jit)) { "(src-str str)" } else { "(forms (list a))" });
+    let params = if al_truthy(&(has_lfarg)) {
         concat("(", prog_param, " (raw-args (list (list b))) (lfval (list c)))")
     } else {
         concat("(", prog_param, " (raw-args (list (list b))))")
     };
     let caps_ann = (if farg_snap.is_none() { "!jit" } else { "(!jit !fs-ro)" });
-    let sb_call = if al_truthy(safe_jit) {
+    let sb_call = if al_truthy(&(safe_jit)) {
         concat("(xa-jit-sandbox-isolated src-str ", xac_lisp_str(fn_name), " args \"none\" ", max_bytes, " ", max_steps, " ", timeout_ms, ")")
     } else {
         concat("(xa-jit-sandbox forms ", xac_lisp_str(fn_name), " args ", xac_lisp_str(caps_str), " ", max_bytes, " ", max_steps, ")")
@@ -3680,7 +3690,7 @@ pub fn xac_host_darwin_p() -> bool {
 /// gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
 // !caps: (!fs-ro !exec !try)
 pub fn xac_host_macos_arm64_p() -> bool {
-    if al_truthy(xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist")) {
+    if al_truthy(&(xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist"))) {
         {
             let ex = sys_exec(vec!["uname", "-sm"], "");
             ((nth(0, ex) == 0) && (xac_trim(nth(1, ex)) == "Darwin arm64"))
@@ -3707,13 +3717,13 @@ fn xac_source_build_p(opts: XacOpts) -> bool {
 // !caps: (!fs-ro !exec !try)
 pub fn xac_host_darwin_opts(opts: XacOpts) -> XacOpts {
     let tgt = opts.get("target");
-    if ((!al_truthy(xac_source_build_p(opts))) ||
+    if ((!al_truthy(&(xac_source_build_p(opts)))) ||
         (!(tgt.is_none() || (tgt == "aarch64-apple-darwin"))) ||
-        (!al_truthy(xac_host_macos_arm64_p()))) {
+        (!al_truthy(&(xac_host_macos_arm64_p())))) {
         opts
     } else {
         let o1 = (if tgt.is_none() { map_put(opts, "target", "aarch64-apple-darwin") } else { opts });
-        if al_truthy(o1.get("lib")) {
+        if al_truthy(&(o1.get("lib"))) {
             o1
         } else if ((!o1.get("bin").is_none()) && (xac_output_mode_count(o1) == 1)) {
             map_put(map_del(o1, "bin"), "link-exe", o1.get("bin"))
@@ -3728,7 +3738,7 @@ pub fn xac_host_darwin_opts(opts: XacOpts) -> XacOpts {
 /// Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
 // !caps: (!fs-ro !exec !try)
 pub fn xac_host_darwin_result(r: XacResult<Val>) -> XacResult<Val> {
-    if al_truthy(head(r)) {
+    if al_truthy(&(head(r))) {
         cons(true, xac_host_darwin_opts(tail(r)))
     } else {
         r
@@ -3741,10 +3751,10 @@ pub fn xac_host_darwin_result(r: XacResult<Val>) -> XacResult<Val> {
 // !caps: (!fs-ro !exec !try)
 pub fn xac_jit_safe_exec_p(path: Val) -> bool {
     if ((!stringp(path)) ||
-        (!al_truthy(xac_abs_path_p(path))) ||
-        (!al_truthy(xac_regular_file_p(path))) ||
-        (!al_truthy(xac_executable_p(path))) ||
-        al_truthy(xac_has_bad_path_ctrl_p(path))) {
+        (!al_truthy(&(xac_abs_path_p(path)))) ||
+        (!al_truthy(&(xac_regular_file_p(path)))) ||
+        (!al_truthy(&(xac_executable_p(path)))) ||
+        al_truthy(&(xac_has_bad_path_ctrl_p(path)))) {
         None
     } else {
         (nth(
@@ -3759,14 +3769,14 @@ pub fn xac_jit_safe_exec_p(path: Val) -> bool {
 // !caps: (!fs-ro !exec !try)
 pub fn xac_jit_find_qemu_one(name: String) -> Val {
     let q1 = xac_resolve_ext_bin(name);
-    if (al_truthy(xac_abs_path_p(q1)) &&
-        al_truthy(xac_regular_file_p(q1)) &&
-        al_truthy(xac_executable_p(q1))) {
+    if (al_truthy(&(xac_abs_path_p(q1))) &&
+        al_truthy(&(xac_regular_file_p(q1))) &&
+        al_truthy(&(xac_executable_p(q1)))) {
         q1
     } else {
         let ex = sys_exec(vec!["/bin/sh", "-c", concat(xac_sh_trust_fns(), "; path_hit \"$1\""), "_", name], "");
         let q2 = (if (nth(0, ex) == 0) { nth(1, ex) } else { None });
-        if al_truthy(xac_jit_safe_exec_p(q2)) {
+        if al_truthy(&(xac_jit_safe_exec_p(q2))) {
             q2
         } else {
             None
@@ -3898,7 +3908,7 @@ pub fn xac_jit_scan_note_phdrs(raw: Val, flen: i64, phoff: i64, i: i64, phnum: i
                     (pmsz >= pfsz) &&
                     (poff <= flen) &&
                     (pfsz <= al_wrap((flen - poff))) &&
-                    al_truthy(xac_jit_in_loads_p(poff, al_wrap((poff + pfsz)), loads))) {
+                    al_truthy(&(xac_jit_in_loads_p(poff, al_wrap((poff + pfsz)), loads)))) {
                 xac_jit_scan_note_entries(raw, poff, al_wrap((poff + pfsz)), emach)
             } else {
                 None
@@ -3920,7 +3930,7 @@ pub fn xac_jit_scan_note_phdrs(raw: Val, flen: i64, phoff: i64, i: i64, phnum: i
 /// inside a PT_LOAD does.
 // !caps: (!fs-ro !try)
 pub fn xac_jit_inspect_bin(path: String) -> (i64, Val) {
-    if ((!al_truthy(xac_regular_file_p(path))) || (xac_file_size(path) > 268435456)) {
+    if ((!al_truthy(&(xac_regular_file_p(path)))) || (xac_file_size(path) > 268435456)) {
         cons(0, None)
     } else {
         let tr = xa_try(
@@ -3981,7 +3991,7 @@ pub fn xac_jit_resolve_comp_for(opts: XacOpts, self_dir: String, alt_name: Val) 
         let hit = if sib.is_none() {
             {
                 let ph = xac_which(alt_name);
-                if al_truthy(xac_jit_safe_exec_p(ph)) {
+                if al_truthy(&(xac_jit_safe_exec_p(ph))) {
                     ph
                 } else {
                     None
@@ -4005,7 +4015,7 @@ pub fn xac_jit_resolve_comp_for(opts: XacOpts, self_dir: String, alt_name: Val) 
 // !caps: (!fs-ro !try)
 pub fn xac_jit_abs_comp(comp: String) -> String {
     let rp = xac_realpath(comp);
-    if (stringp(rp) && al_truthy(xac_abs_path_p(rp))) {
+    if (stringp(rp) && al_truthy(&(xac_abs_path_p(rp)))) {
         rp
     } else {
         comp
@@ -4016,10 +4026,10 @@ pub fn xac_jit_abs_comp(comp: String) -> String {
 /// carrying the A64 JIT note (through qemu-aarch64 off-host); x86-64 needs a compiler carrying the M4B x86-64 JIT note.
 // !caps: (!fs-ro !exec !try)
 pub fn xac_jit_resolve_runner(opts: XacOpts, self_dir: String) -> XacResult<Val> {
-    if al_truthy(xac_a64_target_p(opts)) {
+    if al_truthy(&(xac_a64_target_p(opts))) {
         let host_a64 = xac_jit_host_a64_p();
-        let qbin = (if al_truthy(host_a64) { None } else { xac_jit_find_qemu() });
-        if ((!al_truthy(host_a64)) && qbin.is_none()) {
+        let qbin = (if al_truthy(&(host_a64)) { None } else { xac_jit_find_qemu() });
+        if ((!al_truthy(&(host_a64))) && qbin.is_none()) {
             cons(None, "--jit-aln --target aarch64-linux requires qemu-aarch64 on this host (not found)")
         } else {
             let cr = xac_jit_resolve_comp_for(opts, self_dir, "alien-compiler-a64");
@@ -4074,7 +4084,7 @@ pub fn xac_sjit_run_driver(opts: XacOpts, exec_pfx: XacStrList, compiler: String
         let driver_path = xac_path_join(tmp_dir, "driver.aln");
         let src = nth(0, io_pack);
         let args_src = nth(1, io_pack);
-        let args_body = if al_truthy(args_src) {
+        let args_body = if al_truthy(&(args_src)) {
             {
                 let sb = xac_skip_shebang(args_src, args_src.len());
                 if (sb > 0) {
@@ -4088,17 +4098,17 @@ pub fn xac_sjit_run_driver(opts: XacOpts, exec_pfx: XacStrList, compiler: String
         };
         let farg_data = nth(2, io_pack);
         let lfarg_data = nth(3, io_pack);
-        let wrapped_args = (if al_truthy(args_body) { concat("((", args_body, "\n))") } else { "((nil))" });
+        let wrapped_args = (if al_truthy(&(args_body)) { concat("((", args_body, "\n))") } else { "((nil))" });
         let has_farg = (!farg_data.is_none());
         let has_lfarg = (!lfarg_data.is_none());
-        let farg_snap = (if al_truthy(has_farg) { xac_path_join(tmp_dir, "file_arg.dat") } else { None });
-        let lfarg_snap = (if al_truthy(has_lfarg) { xac_path_join(tmp_dir, "aln_file_arg.aln") } else { None });
+        let farg_snap = (if al_truthy(&(has_farg)) { xac_path_join(tmp_dir, "file_arg.dat") } else { None });
+        let lfarg_snap = (if al_truthy(&(has_lfarg)) { xac_path_join(tmp_dir, "aln_file_arg.aln") } else { None });
         let _w1 = write_file(input_path, src);
-        let _w1b = (if al_truthy(has_farg) { write_file(farg_snap, farg_data) } else { None });
-        let _w1c = (if al_truthy(has_lfarg) { write_file(lfarg_snap, lfarg_data) } else { None });
+        let _w1b = (if al_truthy(&(has_farg)) { write_file(farg_snap, farg_data) } else { None });
+        let _w1c = (if al_truthy(&(has_lfarg)) { write_file(lfarg_snap, lfarg_data) } else { None });
         let drv = xac_sjit_driver_src(farg_snap, has_lfarg, fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit);
         let _w3 = write_file(driver_path, drv);
-        let in_flag = (if al_truthy(safe_jit) { "--file-arg" } else { "--aln-file-arg" });
+        let in_flag = (if al_truthy(&(safe_jit)) { "--file-arg" } else { "--aln-file-arg" });
         let r0 = reverse(
             append(
                 exec_pfx,
@@ -4115,12 +4125,12 @@ pub fn xac_sjit_run_driver(opts: XacOpts, exec_pfx: XacStrList, compiler: String
                 ]
             )
         );
-        let r0b = (if al_truthy(has_lfarg) { xac_push_opt_kv(r0, "--aln-file-arg", lfarg_snap) } else { r0 });
+        let r0b = (if al_truthy(&(has_lfarg)) { xac_push_opt_kv(r0, "--aln-file-arg", lfarg_snap) } else { r0 });
         let r1 = xac_push_opt_flag(r0b, "--raw", opts.get("raw"));
         let r2 = xac_push_opt_flag(r1, "--format-program", opts.get("format-program"));
         let r3 = xac_push_opt_flag(r2, "--gc-stats", opts.get("gc-stats"));
         let gcsz_s = opts.get("gc-size");
-        let r4 = if al_truthy(xac_pos_uint_str(gcsz_s)) {
+        let r4 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
             xac_push_opt_kv(r3, "--gc-size", gcsz_s)
         } else {
             r3
@@ -4134,8 +4144,8 @@ pub fn xac_sjit_run_driver(opts: XacOpts, exec_pfx: XacStrList, compiler: String
         let out = nth(1, ex);
         let err = nth(2, ex);
         let nrc = xac_norm_rc(rc);
-        let mode_s = (if al_truthy(safe_jit) { "safe-jit" } else { "sandbox" });
-        if al_truthy(opts.get("json")) {
+        let mode_s = (if al_truthy(&(safe_jit)) { "safe-jit" } else { "sandbox" });
+        if al_truthy(&(opts.get("json"))) {
             if (rc == 0) {
                 print(
                     bytes_concat(
@@ -4179,33 +4189,33 @@ pub fn xac_do_jit_sandboxed(opts: XacOpts, self_dir: String, safe_jit: bool, t0:
     let args_raw = opts.get("args");
     let farg = opts.get("file-arg");
     let lfarg = opts.get("aln-file-arg");
-    if al_truthy(opts.get("check-contracts")) {
+    if al_truthy(&(opts.get("check-contracts"))) {
         xac_err_opts(opts, "jit", "--jit-aln --sandbox/--safe-jit does not support --check-contracts", 1, t0)
-    } else if (al_truthy(safe_jit) && (!(caps_str == "none"))) {
+    } else if (al_truthy(&(safe_jit)) && (!(caps_str == "none"))) {
         xac_err_opts(opts, "jit", "--safe-jit requires --caps none (fail closed)", 1, t0)
-    } else if (!(al_truthy(xac_eval_limit_ok_p(max_bytes)) &&
-        al_truthy(xac_eval_limit_ok_p(max_steps)) &&
-        al_truthy(xac_eval_limit_ok_p(timeout_ms)))) {
+    } else if (!(al_truthy(&(xac_eval_limit_ok_p(max_bytes))) &&
+        al_truthy(&(xac_eval_limit_ok_p(max_steps))) &&
+        al_truthy(&(xac_eval_limit_ok_p(timeout_ms))))) {
         xac_err_opts(opts, "jit", "--max-bytes, --max-steps, and --timeout-ms must be positive decimal integers (at most 18 digits)", 1, t0)
     } else if ((fn_name.len() == 0) ||
-        al_truthy(xac_has_bad_ctrl_p(fn_name)) ||
-        al_truthy(xac_has_bad_ctrl_p(caps_str)) ||
-        al_truthy(xac_has_bad_ctrl_p(jit_path)) ||
-        al_truthy(xac_has_bad_ctrl_p(args_raw)) ||
-        al_truthy(xac_has_bad_ctrl_p(farg)) ||
-        al_truthy(xac_has_bad_ctrl_p(lfarg))) {
+        al_truthy(&(xac_has_bad_ctrl_p(fn_name))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(caps_str))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(jit_path))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(args_raw))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(farg))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(lfarg)))) {
         xac_err_opts(opts, "jit", "unsafe control character or empty function name in safe-jit input", 1, t0)
     } else if ((!args_raw.is_none()) && (args_raw.len() > 1048576)) {
         xac_err_opts(opts, "jit", "--args exceeds 1048576 byte limit", 1, t0)
-    } else if (!al_truthy(xac_regular_file_p(jit_path))) {
+    } else if (!al_truthy(&(xac_regular_file_p(jit_path)))) {
         xac_err_opts(opts, "jit", concat("JIT input file not found: ", jit_path), 1, t0)
     } else if (xac_file_size(jit_path) > 1048576) {
         xac_err_opts(opts, "jit", concat("JIT input file exceeds 1048576 byte limit: ", jit_path), 1, t0)
     } else if ((!farg.is_none()) &&
-        ((!al_truthy(xac_regular_file_p(farg))) || (xac_file_size(farg) > 1048576))) {
+        ((!al_truthy(&(xac_regular_file_p(farg)))) || (xac_file_size(farg) > 1048576))) {
         xac_err_opts(opts, "jit", concat("--file-arg missing or exceeds 1048576 byte limit: ", farg), 1, t0)
     } else if ((!lfarg.is_none()) &&
-        ((!al_truthy(xac_regular_file_p(lfarg))) || (xac_file_size(lfarg) > 1048576))) {
+        ((!al_truthy(&(xac_regular_file_p(lfarg)))) || (xac_file_size(lfarg) > 1048576))) {
         xac_err_opts(opts, "jit", concat("--aln-file-arg missing or exceeds 1048576 byte limit: ", lfarg), 1, t0)
     } else {
         xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(runner(xac_jit_resolve_runner(opts, self_dir))), {
@@ -4234,15 +4244,15 @@ pub fn xac_do_jit(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let a64 = xac_a64_target_p(opts);
     if (!opts.get("bench").is_none()) {
         xac_err_opts(opts, "jit", "--jit-aln does not support --bench", 1, t0)
-    } else if al_truthy(opts.get("profile")) {
+    } else if al_truthy(&(opts.get("profile"))) {
         xac_err_opts(opts, "jit", "--jit-aln does not support --profile / --profile-json", 1, t0)
     } else if (!opts.get("trace").is_none()) {
         xac_err_opts(opts, "jit", "--jit-aln does not support --trace", 1, t0)
-    } else if al_truthy(opts.get("format-program")) {
+    } else if al_truthy(&(opts.get("format-program"))) {
         xac_err_opts(opts, "jit", "--jit-aln does not support --format-program", 1, t0)
-    } else if (al_truthy(a64) && al_truthy(safe_jit) && (!al_truthy(xac_jit_host_a64_p()))) {
+    } else if (al_truthy(&(a64)) && al_truthy(&(safe_jit)) && (!al_truthy(&(xac_jit_host_a64_p())))) {
         xac_err_opts(opts, "jit", "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)", 1, t0)
-    } else if (al_truthy(safe_jit) || al_truthy(sandbox)) {
+    } else if (al_truthy(&(safe_jit)) || al_truthy(&(sandbox))) {
         xac_do_jit_sandboxed(opts, self_dir, safe_jit, t0)
     } else {
         let sec_err = xac_unsupported_sec_flags_err(opts, "--jit-aln");
@@ -4250,18 +4260,18 @@ pub fn xac_do_jit(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
             xac_err_opts(opts, "jit", sec_err, 1, t0)
         } else {
             let jit_path = opts.get("jit-aln");
-            if (!al_truthy(xac_regular_file_p(jit_path))) {
+            if (!al_truthy(&(xac_regular_file_p(jit_path)))) {
                 xac_err_opts(opts, "jit", concat("JIT input file not found: ", jit_path), 1, t0)
             } else {
                 xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), (runner(xac_jit_resolve_runner(opts, self_dir)))(), xac_let_tagged(e(xac_err_opts(opts, "jit", e, 1, t0)), sym("bundled"), bundled_path, bpair, xac_prepare_bundled_file_ex(opts, jit_path, None, self_dir, runner), {
                     let mac = xac_macro_compile_input(opts, runner, bundled_path, bpair);
                     let mpair = (if al_eq(head(mac), sym("expanded")) { tail(mac) } else { None });
-                    let work_path = (if al_truthy(mpair) { tail(mpair) } else { bundled_path });
+                    let work_path = (if al_truthy(&(mpair)) { tail(mpair) } else { bundled_path });
                     let compiler = tail(runner);
                     let run_fn = opts.get("run");
                     let base0 = append(
                         head(runner),
-                        (if al_truthy(opts.get("no-typecheck")) { vec![compiler, "--no-typecheck", "--jit-aln", work_path] } else { (if al_truthy(opts.get("strict-types")) { vec![compiler, "--strict-types", "--jit-aln", work_path] } else { vec![compiler, "--jit-aln", work_path] }) })
+                        (if al_truthy(&(opts.get("no-typecheck"))) { vec![compiler, "--no-typecheck", "--jit-aln", work_path] } else { (if al_truthy(&(opts.get("strict-types"))) { vec![compiler, "--strict-types", "--jit-aln", work_path] } else { vec![compiler, "--jit-aln", work_path] }) })
                     );
                     let base1 = (if run_fn.is_none() { base0 } else { append(base0, vec!["--call", run_fn]) });
                     let cmd = xac_append_run_flags(base1, opts);
@@ -4272,7 +4282,7 @@ pub fn xac_do_jit(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                     let nrc = xac_norm_rc(rc);
                     xac_cleanup_mac(mpair);
                     xac_cleanup_bundle(bpair);
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         if (rc == 0) {
                             print(
                                 bytes_concat(
@@ -4320,7 +4330,7 @@ fn xac_build_summary_sized(opts: XacOpts, bin_path: String, backend: String, t0:
     let t1 = sys_time_ns();
     let sz = (if (known_sz >= 0) { known_sz } else { xac_file_size(bin_path) });
     let ms = xac_format_ms((t1 - t0));
-    let desc = if al_truthy(xac_non_x64_target_p(opts)) {
+    let desc = if al_truthy(&(xac_non_x64_target_p(opts))) {
         concat("target=", opts.get("target"))
     } else {
         concat("backend=", backend)
@@ -4338,11 +4348,11 @@ pub fn xac_build_summary(opts: XacOpts, bin_path: String, backend: String, t0: i
 // local
 // !caps: (!io !fs !try)
 fn xac_emit_build_ok_sized(opts: XacOpts, bin_path: String, backend: String, err: String, t0: i64, known_sz: i64) -> Val {
-    if al_truthy(opts.get("json")) {
+    if al_truthy(&(opts.get("json"))) {
         let t1 = sys_time_ns();
         let sz = (if (known_sz >= 0) { known_sz } else { xac_file_size(bin_path) });
         let ms = xac_format_ms((t1 - t0));
-        let tgt_json = if al_truthy(xac_non_x64_target_p(opts)) {
+        let tgt_json = if al_truthy(&(xac_non_x64_target_p(opts))) {
             concat(",\"target\":", xac_json_str(opts.get("target")))
         } else {
             ""
@@ -4400,11 +4410,11 @@ pub fn xac_build_staging_dir(destination: Val) -> XacResult<String> {
 // !caps: (!io !fs !try)
 fn xac_finish_build_sized(opts: XacOpts, staged: String, backend: String, err: String, t0: i64, emit_ok: bool, known_sz: i64) -> i64 {
     let destination = opts.get("bin");
-    if (al_truthy(destination) && (!(al_truthy(sys_rename(staged, destination))))) {
+    if (al_truthy(&(destination)) && (!(al_truthy(&(sys_rename(staged, destination)))))) {
         xac_err_opts(opts, "compile", concat("could not publish output: ", destination), 1, t0)
     } else {
-        if al_truthy(emit_ok) {
-            xac_emit_build_ok_sized(opts, (if al_truthy(destination) { destination } else { staged }), backend, err, t0, known_sz);
+        if al_truthy(&(emit_ok)) {
+            xac_emit_build_ok_sized(opts, (if al_truthy(&(destination)) { destination } else { staged }), backend, err, t0, known_sz);
         }
         0
     }
@@ -4420,7 +4430,7 @@ pub fn xac_finish_build(opts: XacOpts, staged: String, backend: String, err: Str
 // !caps: (!io !fs)
 pub fn xac_emit_build_fail(opts: XacOpts, out: String, err: String, rc: i64, fallback: String, t0: i64) -> i64 {
     let nrc = xac_norm_rc(rc);
-    if al_truthy(opts.get("json")) {
+    if al_truthy(&(opts.get("json"))) {
         xac_emit_json_err("compile", xac_pick_err_msg(out, err, fallback), nrc, t0)
     } else {
         xac_forward_io(out, err);
@@ -4438,19 +4448,19 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
     } else {
         None
     };
-    let xao_hit = if ((!sec_err.is_none()) || xao_dir.is_none() || al_truthy(bad_xao)) {
+    let xao_hit = if ((!sec_err.is_none()) || xao_dir.is_none() || al_truthy(&(bad_xao))) {
         None
     } else {
         xac_path_symlink_hit(xao_dir)
     };
     if (!sec_err.is_none()) {
         xac_err_opts(opts, "compile", sec_err, 1, t0)
-    } else if al_truthy(bad_xao) {
+    } else if al_truthy(&(bad_xao)) {
         xac_err_opts(opts, "compile", "invalid --xao-cache path", 1, t0)
     } else if (!xao_hit.is_none()) {
         xac_err_opts(opts, "compile", concat("Security error: refusing symlinked --xao-cache path: ", xao_hit), 1, t0)
     } else {
-        xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (linker(xac_resolve_xao_linker(opts, self_dir)))(), if al_truthy(xac_output_alias_p(bin_path, linker)) {
+        xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (linker(xac_resolve_xao_linker(opts, self_dir)))(), if al_truthy(&(xac_output_alias_p(bin_path, linker))) {
             xac_err_opts(opts, "compile", "output aliases the XAO linker", 1, t0)
         } else {
             {
@@ -4481,12 +4491,12 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             xao_dir
                         ]
                     );
-                    let r1 = if al_truthy(xac_pos_uint_str(workers_s)) {
+                    let r1 = if al_truthy(&(xac_pos_uint_str(workers_s))) {
                         xac_push_opt_kv(r0, "--workers", workers_s)
                     } else {
                         r0
                     };
-                    let r2 = if al_truthy(xac_a64_target_p(opts)) {
+                    let r2 = if al_truthy(&(xac_a64_target_p(opts))) {
                         xac_push_opt_kv(r1, "--target", "aarch64-linux")
                     } else {
                         r1
@@ -4498,21 +4508,21 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                     let err = nth(2, ex);
                     xac_rm_temp_dir(tmp_dir);
                     if ((!(rc == 0)) &&
-                        al_truthy(opts.get("xao-nan-fallback")) &&
+                        al_truthy(&(opts.get("xao-nan-fallback"))) &&
                         man_opt.is_none() &&
                         (string_find(concat(out, err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) {
                         -2
                     } else if (!(rc == 0)) {
                         xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0)
-                    } else if (!al_truthy(xac_regular_file_p(bin_path))) {
-                        if al_truthy(opts.get("json")) {
+                    } else if (!al_truthy(&(xac_regular_file_p(bin_path)))) {
+                        if al_truthy(&(opts.get("json"))) {
                             xac_emit_json_err("compile", xac_pick_err_msg(out, err, concat("xao linker produced no output: ", bin_path)), 1, t0)
                         } else {
                             xac_forward_io(out, err);
                             xac_err(concat("xao linker produced no output: ", bin_path))
                         }
                     } else {
-                        if al_truthy(emit_ok) {
+                        if al_truthy(&(emit_ok)) {
                             xac_emit_build_ok(opts, bin_path, "xao", err, t0);
                         }
                         0
@@ -4528,15 +4538,15 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
 pub fn xac_air_full_prof_args(opts: XacOpts) -> String {
     let trace_raw = opts.get("trace");
     let trace_enc = (if trace_raw.is_none() { "nil" } else { xac_lisp_str(trace_raw) });
-    concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(opts.get("no-shake")) { "nil " } else { "t " }), (if al_truthy(opts.get("profile")) { "t " } else { "nil " }), "t ", (if al_truthy(opts.get("o2")) { "t " } else { "nil " }), (if al_truthy(opts.get("check-contracts")) { "t " } else { "nil " }), trace_enc, ")")
+    concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(&(opts.get("no-shake"))) { "nil " } else { "t " }), (if al_truthy(&(opts.get("profile"))) { "t " } else { "nil " }), "t ", (if al_truthy(&(opts.get("o2"))) { "t " } else { "nil " }), (if al_truthy(&(opts.get("check-contracts"))) { "t " } else { "nil " }), trace_enc, ")")
 }
 
 /// Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 /// the `*-full-prof` entry with the flag argument list.
 // !caps: !exec
 pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) -> Vec<Val> {
-    if (al_truthy(xac_has_bad_ctrl_p(opts.get("caps"))) ||
-        al_truthy(xac_has_bad_ctrl_p(opts.get("trace")))) {
+    if (al_truthy(&(xac_has_bad_ctrl_p(opts.get("caps")))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(opts.get("trace"))))) {
         vec![1, "", "unsafe control character in compiler option"]
     } else {
         let is_a64 = xac_a64_target_p(opts);
@@ -4554,23 +4564,23 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         );
         let in_flags = xac_input_flags(opts);
         let gcsz_s = opts.get("gc-size");
-        let tail0 = if al_truthy(xac_pos_uint_str(gcsz_s)) {
+        let tail0 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
             vec!["--out-elf", bin_path, "--gc-size", gcsz_s]
         } else {
             vec!["--out-elf", bin_path]
         };
-        let tail_2 = (if al_truthy(opts.get("no-typecheck")) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(opts.get("strict-types")) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
-        let cmd = (if (al_truthy(opts.get("acr")) && opts.get("acr-fastpath").is_none()) { {
+        let tail_2 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
+        let cmd = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
             let coop = opts.get("acr-coop");
             let o2 = opts.get("o2");
-            let base = (if (al_truthy(is_a64) && al_truthy(coop)) { "xa-acr-compile-a64-elf-coop-packed" } else { (if (al_truthy(is_a64) && al_truthy(o2)) { "xa-acr-compile-a64-elf-o2-packed" } else { (if al_truthy(is_a64) { "xa-acr-compile-a64-elf-packed" } else { (if al_truthy(coop) { "xa-acr-compile-elf-coop-packed" } else { (if al_truthy(o2) { "xa-acr-compile-elf-o2-packed" } else { "xa-acr-compile-elf-packed" }) }) }) }) });
-            let entry = (if al_truthy(opts.get("acr-rt-qos")) { xac_acr_rt_qos_entry(base) } else { base });
+            let base = (if (al_truthy(&(is_a64)) && al_truthy(&(coop))) { "xa-acr-compile-a64-elf-coop-packed" } else { (if (al_truthy(&(is_a64)) && al_truthy(&(o2))) { "xa-acr-compile-a64-elf-o2-packed" } else { (if al_truthy(&(is_a64)) { "xa-acr-compile-a64-elf-packed" } else { (if al_truthy(&(coop)) { "xa-acr-compile-elf-coop-packed" } else { (if al_truthy(&(o2)) { "xa-acr-compile-elf-o2-packed" } else { "xa-acr-compile-elf-packed" }) }) }) }) });
+            let entry = (if al_truthy(&(opts.get("acr-rt-qos"))) { xac_acr_rt_qos_entry(base) } else { base });
             append(vec![compiler, "--call", entry], in_flags, tail_2)
-        } } else { (if al_truthy(use_full) { append(
+        } } else { (if al_truthy(&(use_full)) { append(
             vec![
                 compiler,
                 "--call",
-                if al_truthy(is_a64) {
+                if al_truthy(&(is_a64)) {
                     "xa-compile-air-a64-to-elf-full-prof"
                 } else {
                     "xa-compile-air-m4b-elf-full-prof"
@@ -4579,11 +4589,15 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             in_flags,
             vec!["--args", xac_air_full_prof_args(opts)],
             tail_2
-        ) } else { (if al_truthy(opts.get("o2")) { append(
+        ) } else { (if al_truthy(&(opts.get("o2"))) { append(
             vec![
                 compiler,
                 "--call",
-                (if al_truthy(is_a64) { "xa-compile-air-a64-to-elf-o2" } else { "xa-compile-air-m4b-elf-o2" })
+                if al_truthy(&(is_a64)) {
+                    "xa-compile-air-a64-to-elf-o2"
+                } else {
+                    "xa-compile-air-m4b-elf-o2"
+                }
             ],
             in_flags,
             tail_2
@@ -4591,7 +4605,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             vec![
                 compiler,
                 "--call",
-                if al_truthy(is_a64) {
+                if al_truthy(&(is_a64)) {
                     "xa-compile-air-a64-to-elf-packed"
                 } else {
                     "xa-compile-air-m4b-elf-packed"
@@ -4616,10 +4630,10 @@ pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname
     } else {
         let st = xac_try_lstat(bin_path);
         if (st.is_none() ||
-            al_truthy(nth(3, st)) ||
+            al_truthy(&(nth(3, st))) ||
             (!((nth(2, st) & 61440) == 32768)) ||
             (nth(0, st) <= 0)) {
-            if al_truthy(opts.get("json")) {
+            if al_truthy(&(opts.get("json"))) {
                 xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no output"), 1, t0)
             } else {
                 xac_forward_io(out, err);
@@ -4643,9 +4657,9 @@ pub fn xac_fast_eligible_p(opts: XacOpts) -> bool {
     (
         (!opts.get("fast").is_none()) &&
         (
-            (!al_truthy(xac_non_x64_target_p(opts))) &&
+            (!al_truthy(&(xac_non_x64_target_p(opts)))) &&
             (
-                (!al_truthy(xac_obj_mode_p(opts))) &&
+                (!al_truthy(&(xac_obj_mode_p(opts)))) &&
                 (
                     opts.get("emit-air").is_none() &&
                     (
@@ -4669,7 +4683,7 @@ pub fn xac_current_dir() -> Val {
             sys_getcwd()
         })
     );
-    if (al_eq(al_at(r, 0), sym("ok")) && al_truthy(xac_abs_path_p(al_at(r, 1)))) {
+    if (al_eq(al_at(r, 0), sym("ok")) && al_truthy(&(xac_abs_path_p(al_at(r, 1))))) {
         al_at(r, 1)
     } else {
         None
@@ -4678,7 +4692,7 @@ pub fn xac_current_dir() -> Val {
 
 /// Absolutize a relative path against the caller's working directory for daemon IPC requests.
 pub fn xac_caller_path(cwd: Val, path: String) -> String {
-    if al_truthy(xac_abs_path_p(path)) {
+    if al_truthy(&(xac_abs_path_p(path))) {
         path
     } else {
         xac_path_join(cwd, path)
@@ -4691,16 +4705,16 @@ pub fn xac_caller_path(cwd: Val, path: String) -> String {
 // !caps: (!fs !exec !try)
 pub fn xac_try_build_fast(opts: XacOpts, compiler: String, bin_path: String) -> bool {
     let man = opts.get("manifest");
-    let src = (if al_truthy(man) { man } else { opts.get("file") });
+    let src = (if al_truthy(&(man)) { man } else { opts.get("file") });
     let cwd = xac_current_dir();
     let caps = al_map_get_or(opts, "caps", "all");
     let trace = opts.get("trace");
     if (cwd.is_none() ||
-        al_truthy(xac_has_bad_ctrl_p(src)) ||
-        al_truthy(xac_has_bad_ctrl_p(cwd)) ||
-        al_truthy(xac_has_bad_ctrl_p(bin_path)) ||
-        al_truthy(xac_has_bad_ctrl_p(caps)) ||
-        al_truthy(xac_has_bad_ctrl_p(trace))) {
+        al_truthy(&(xac_has_bad_ctrl_p(src))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(cwd))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(bin_path))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(caps))) ||
+        al_truthy(&(xac_has_bad_ctrl_p(trace)))) {
         None
     } else {
         let endpoint = xac_daemon_client_endpoint(opts, compiler);
@@ -4709,10 +4723,10 @@ pub fn xac_try_build_fast(opts: XacOpts, compiler: String, bin_path: String) -> 
         } else {
             let sock = head(tail(endpoint));
             let fingerprint = tail(tail(endpoint));
-            if (!(al_truthy(xac_daemon_matches_p(sock, fingerprint)))) {
+            if (!(al_truthy(&(xac_daemon_matches_p(sock, fingerprint))))) {
                 None
             } else {
-                let no_tc_part = (if al_truthy(opts.get("no-typecheck")) { " t" } else { (if al_truthy(opts.get("strict-types")) { " strict" } else { " nil" }) });
+                let no_tc_part = (if al_truthy(&(opts.get("no-typecheck"))) { " t" } else { (if al_truthy(&(opts.get("strict-types"))) { " strict" } else { " nil" }) });
                 let shk = opts.get("no-shake").is_none();
                 let req = bytes_concat(
                     vec![
@@ -4723,15 +4737,15 @@ pub fn xac_try_build_fast(opts: XacOpts, compiler: String, bin_path: String) -> 
                         " ",
                         xac_lisp_str(caps),
                         " ",
-                        (if al_truthy(shk) { "t" } else { "nil" }),
+                        (if al_truthy(&(shk)) { "t" } else { "nil" }),
                         " t ",
-                        (if al_truthy(opts.get("o2")) { "t" } else { "nil" }),
+                        (if al_truthy(&(opts.get("o2"))) { "t" } else { "nil" }),
                         " ",
-                        (if al_truthy(opts.get("check-contracts")) { "t" } else { "nil" }),
+                        (if al_truthy(&(opts.get("check-contracts"))) { "t" } else { "nil" }),
                         " ",
-                        (if al_truthy(trace) { xac_lisp_str(trace) } else { "nil" }),
+                        (if al_truthy(&(trace)) { xac_lisp_str(trace) } else { "nil" }),
                         " ",
-                        (if al_truthy(man) { "t" } else { "nil" }),
+                        (if al_truthy(&(man)) { "t" } else { "nil" }),
                         " nil ",
                         xac_lisp_str(fingerprint),
                         " ",
@@ -4741,8 +4755,8 @@ pub fn xac_try_build_fast(opts: XacOpts, compiler: String, bin_path: String) -> 
                     ]
                 );
                 let res = xac_ux_rpc(sock, req, "30s", "30000");
-                if al_truthy(head(res)) {
-                    if al_truthy(xac_starts_with_p(tail(res), "OK ")) {
+                if al_truthy(&(head(res))) {
+                    if al_truthy(&(xac_starts_with_p(tail(res), "OK "))) {
                         xac_regular_file_p(bin_path)
                     } else {
                         None
@@ -4774,33 +4788,37 @@ pub fn xac_resolve_ext_bin(name: String) -> String {
 // !caps: (!io !fs !exec !try)
 pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backend: String, t0: i64) -> i64 {
     let run_fn = opts.get("run");
-    let acr_auto_run = if al_truthy(opts.get("acr")) {
-        (if al_truthy(tmp_bin) { run_fn.is_none() } else { None })
+    let acr_auto_run = if al_truthy(&(opts.get("acr"))) {
+        (if al_truthy(&(tmp_bin)) { run_fn.is_none() } else { None })
     } else {
         None
     };
-    if (run_fn.is_none() && (!al_truthy(acr_auto_run))) {
-        if al_truthy(tmp_bin) {
+    if (run_fn.is_none() && (!al_truthy(&(acr_auto_run)))) {
+        if al_truthy(&(tmp_bin)) {
             xac_safe_unlink(bin_path);
         }
         0
     } else {
-        let need_qemu = if al_truthy(opts.get("acr")) {
-            (if al_truthy(xac_a64_target_p(opts)) { (!al_truthy(xac_jit_host_a64_p())) } else { None })
+        let need_qemu = if al_truthy(&(opts.get("acr"))) {
+            if al_truthy(&(xac_a64_target_p(opts))) {
+                (!al_truthy(&(xac_jit_host_a64_p())))
+            } else {
+                None
+            }
         } else {
             None
         };
-        let qbin = (if al_truthy(need_qemu) { xac_jit_find_qemu() } else { None });
-        if (al_truthy(need_qemu) && qbin.is_none()) {
-            if al_truthy(tmp_bin) {
+        let qbin = (if al_truthy(&(need_qemu)) { xac_jit_find_qemu() } else { None });
+        if (al_truthy(&(need_qemu)) && qbin.is_none()) {
+            if al_truthy(&(tmp_bin)) {
                 xac_safe_unlink(bin_path);
             }
             xac_err_opts(opts, "run", "--acr --target aarch64-linux execution requires qemu-aarch64 (not found)", 1, t0)
         } else {
-            let exe_path = (if al_truthy(need_qemu) { xac_jit_abs_comp(bin_path) } else { xac_explicit_path(bin_path) });
+            let exe_path = (if al_truthy(&(need_qemu)) { xac_jit_abs_comp(bin_path) } else { xac_explicit_path(bin_path) });
             let base_cmd = (if run_fn.is_none() { vec![exe_path] } else { vec![exe_path, "--call", run_fn] });
             let cmd0 = xac_append_run_flags(base_cmd, opts);
-            let cmd1 = (if al_truthy(need_qemu) { cons(qbin, cmd0) } else { cmd0 });
+            let cmd1 = (if al_truthy(&(need_qemu)) { cons(qbin, cmd0) } else { cmd0 });
             let acr_w = opts.get("acr-workers");
             let cmd = if (!acr_w.is_none()) {
                 cons(
@@ -4821,13 +4839,13 @@ pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backen
             let out = nth(1, ex);
             let err = nth(2, ex);
             let nrc = xac_norm_rc(rc);
-            if al_truthy(opts.get("json")) {
+            if al_truthy(&(opts.get("json"))) {
                 if (rc == 0) {
                     print(
                         bytes_concat(
                             vec![
                                 "{\"ok\":true,\"stage\":\"run\",\"bin\":",
-                                xac_json_str((if al_truthy(tmp_bin) { "" } else { bin_path })),
+                                xac_json_str((if al_truthy(&(tmp_bin)) { "" } else { bin_path })),
                                 ",\"backend\":",
                                 xac_json_str(used_backend),
                                 ",\"stdout\":",
@@ -4846,7 +4864,7 @@ pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backen
             } else {
                 xac_forward_io(out, err);
             }
-            if al_truthy(tmp_bin) {
+            if al_truthy(&(tmp_bin)) {
                 xac_safe_unlink(bin_path);
             }
             nrc
@@ -4861,7 +4879,7 @@ pub fn xac_acr_obj_target_p(opts: XacOpts) -> bool {
 
 /// Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
 pub fn xac_acr_obj_kind(opts: XacOpts) -> String {
-    if al_truthy(xac_apple_target_p(opts)) {
+    if al_truthy(&(xac_apple_target_p(opts))) {
         "a Mach-O"
     } else {
         "an ELF64"
@@ -4881,14 +4899,14 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
     let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
     let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));
-    let r3 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r2a);
+    let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2a);
     let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));
     reverse(r4)
 }
 
 /// Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
 pub fn xac_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: String) -> XacStrList {
-    if (al_truthy(opts.get("acr")) && al_truthy(xac_acr_obj_target_p(opts))) {
+    if (al_truthy(&(opts.get("acr"))) && al_truthy(&(xac_acr_obj_target_p(opts)))) {
         xac_apple_acr_obj_argv(opts, compiler, obj_path)
     } else {
         xac_stock_obj_compile_argv(opts, compiler, obj_path)
@@ -4916,10 +4934,10 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
     let r4 = xac_push_opt_kv(r3, "--minos", opts.get("minos"));
     let r5 = xac_push_opt_kv(r4, "--sdk-version", opts.get("sdk-version"));
     let r5a = xac_push_opt_kv(r5, "--gc-size", opts.get("gc-size"));
-    let r6 = cons((if al_truthy(opts.get("o2")) { "-O2" } else { "-O1" }), r5a);
+    let r6 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r5a);
     let r7 = xac_push_opt_kv(r6, "--caps", opts.get("caps"));
-    let r8 = (if al_truthy(opts.get("no-typecheck")) { cons("--no-typecheck", r7) } else { (if al_truthy(opts.get("strict-types")) { cons("--strict-types", r7) } else { r7 }) });
-    let r9 = cons((if al_truthy(opts.get("no-shake")) { "--no-shake" } else { "--shake" }), r8);
+    let r8 = (if al_truthy(&(opts.get("no-typecheck"))) { cons("--no-typecheck", r7) } else { (if al_truthy(&(opts.get("strict-types"))) { cons("--strict-types", r7) } else { r7 }) });
+    let r9 = cons((if al_truthy(&(opts.get("no-shake"))) { "--no-shake" } else { "--shake" }), r8);
     let r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"));
     let man = opts.get("manifest");
     let r11 = if (!man.is_none()) {
@@ -4955,11 +4973,11 @@ pub fn xac_android_clang_name(opts: XacOpts) -> String {
 // !caps: (!fs-ro !exec !try)
 pub fn xac_ndk_env_probe(var: String, name: String) -> Val {
     let root = xac_getenv(var);
-    if (root.is_none() || (root.len() == 0) || (!al_truthy(xac_abs_path_p(root)))) {
+    if (root.is_none() || (root.len() == 0) || (!al_truthy(&(xac_abs_path_p(root))))) {
         None
     } else {
         let p = xac_path_join(root, concat("toolchains/llvm/prebuilt/linux-x86_64/bin/", name));
-        if (al_truthy(xac_regular_file_p(p)) && al_truthy(xac_executable_p(p))) {
+        if (al_truthy(&(xac_regular_file_p(p))) && al_truthy(&(xac_executable_p(p)))) {
             p
         } else {
             None
@@ -5003,16 +5021,16 @@ pub fn xac_llvm_ar_path_p(p: String) -> bool {
 pub fn xac_find_apple_ar() -> Val {
     let ev = xac_getenv("LLVM_AR");
     let p1 = if (stringp(ev) &&
-            al_truthy(xac_abs_path_p(ev)) &&
-            al_truthy(xac_llvm_ar_path_p(ev)) &&
-            al_truthy(xac_regular_file_p(ev)) &&
-            al_truthy(xac_executable_p(ev))) {
+            al_truthy(&(xac_abs_path_p(ev))) &&
+            al_truthy(&(xac_llvm_ar_path_p(ev))) &&
+            al_truthy(&(xac_regular_file_p(ev))) &&
+            al_truthy(&(xac_executable_p(ev)))) {
         ev
     } else {
         None
     };
     let p2 = (if p1.is_none() { xac_find_host_bin("llvm-ar") } else { p1 });
-    if (p2.is_none() && al_truthy(xac_host_darwin_p())) {
+    if (p2.is_none() && al_truthy(&(xac_host_darwin_p()))) {
         xac_find_host_bin("ar")
     } else {
         p2
@@ -5055,7 +5073,7 @@ pub fn xac_preflight_link_tool(opts: XacOpts) -> XacResult<Val> {
     let dest = al_or(opts.get("link-exe"), || al_or(opts.get("link-shared"), || opts.get("link-staticlib")));
     if mode.is_none() {
         cons(true, None)
-    } else if ((mode == "link-staticlib") && al_truthy(xac_apple_target_p(opts))) {
+    } else if ((mode == "link-staticlib") && al_truthy(&(xac_apple_target_p(opts)))) {
         let ar = xac_find_apple_ar();
         if ar.is_none() {
             cons(
@@ -5072,7 +5090,7 @@ pub fn xac_preflight_link_tool(opts: XacOpts) -> XacResult<Val> {
         } else {
             cons(true, ar)
         }
-    } else if al_truthy(xac_android_target_p(opts)) {
+    } else if al_truthy(&(xac_android_target_p(opts))) {
         let name = xac_android_clang_name(opts);
         let cl = xac_find_android_clang(opts);
         if cl.is_none() {
@@ -5083,7 +5101,7 @@ pub fn xac_preflight_link_tool(opts: XacOpts) -> XacResult<Val> {
         } else {
             cons(true, cl)
         }
-    } else if al_truthy(xac_windows_target_p(opts)) {
+    } else if al_truthy(&(xac_windows_target_p(opts))) {
         let ln = xac_find_win_linker();
         if ln.is_none() {
             cons(
@@ -5094,7 +5112,7 @@ pub fn xac_preflight_link_tool(opts: XacOpts) -> XacResult<Val> {
             cons(true, ln)
         }
     } else {
-        let cc = if al_truthy(xac_apple_target_p(opts)) {
+        let cc = if al_truthy(&(xac_apple_target_p(opts))) {
             xac_find_apple_cc()
         } else {
             xac_find_host_bin("cc")
@@ -5113,7 +5131,7 @@ pub fn xac_preflight_link_tool(opts: XacOpts) -> XacResult<Val> {
 // !caps: (!fs-ro !exec !try)
 fn xac_find_apple_cc() -> Val {
     let ev = xac_getenv("CC");
-    let hit = (if (ev.is_none() || (ev.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(ev))) { None } else { (if al_truthy(xac_abs_path_p(ev)) { (if al_truthy(xac_jit_safe_exec_p(ev)) { ev } else { None }) } else { (if (string_find(ev, "/", 0) >= 0) { None } else { xac_find_host_bin(ev) }) }) });
+    let hit = (if (ev.is_none() || (ev.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(ev)))) { None } else { (if al_truthy(&(xac_abs_path_p(ev))) { (if al_truthy(&(xac_jit_safe_exec_p(ev))) { ev } else { None }) } else { (if (string_find(ev, "/", 0) >= 0) { None } else { xac_find_host_bin(ev) }) }) });
     if hit.is_none() {
         xac_find_host_bin("cc")
     } else {
@@ -5157,29 +5175,29 @@ pub fn xac_build_host_link_argv(opts: XacOpts, tool: String, obj_path: String, o
     let apple = xac_apple_target_p(opts);
     let android = xac_android_target_p(opts);
     if ((!opts.get("link-staticlib").is_none()) &&
-        al_truthy(apple) &&
-        al_truthy(xac_llvm_ar_path_p(tool))) {
+        al_truthy(&(apple)) &&
+        al_truthy(&(xac_llvm_ar_path_p(tool)))) {
         vec![tool, "rcsD", "--format=darwin", out_path, obj_path]
     } else if (!opts.get("link-staticlib").is_none()) {
         vec![tool, "rcs", out_path, obj_path]
-    } else if al_truthy(xac_windows_target_p(opts)) {
+    } else if al_truthy(&(xac_windows_target_p(opts))) {
         xac_build_win_link_argv(opts, tool, obj_path, out_path)
     } else if (!opts.get("link-shared").is_none()) {
-        let head_2 = (if al_truthy(apple) { append(vec![tool, "-dynamiclib"], xac_darwin_link_arch_args(opts), vec![obj_path]) } else { (if al_truthy(android) { vec![tool, "-shared", obj_path] } else { vec![tool, "-shared", obj_path, "-pthread"] }) });
+        let head_2 = (if al_truthy(&(apple)) { append(vec![tool, "-dynamiclib"], xac_darwin_link_arch_args(opts), vec![obj_path]) } else { (if al_truthy(&(android)) { vec![tool, "-shared", obj_path] } else { vec![tool, "-shared", obj_path, "-pthread"] }) });
         append(
             head_2,
             dir_args,
             lib_args,
-            (if al_truthy(android) { vec!["-llog", "-o", out_path] } else { vec!["-o", out_path] })
+            (if al_truthy(&(android)) { vec!["-llog", "-o", out_path] } else { vec!["-o", out_path] })
         )
     } else {
-        let head_2 = (if al_truthy(apple) { append(vec![tool], xac_darwin_link_arch_args(opts), vec![obj_path]) } else { (if al_truthy(android) { vec![tool, obj_path] } else { vec![tool, obj_path, "-pthread"] }) });
+        let head_2 = (if al_truthy(&(apple)) { append(vec![tool], xac_darwin_link_arch_args(opts), vec![obj_path]) } else { (if al_truthy(&(android)) { vec![tool, obj_path] } else { vec![tool, obj_path, "-pthread"] }) });
         append(
             head_2,
             dir_args,
             lib_args,
             vec!["-o", out_path],
-            (if al_truthy(xac_darwin_target_p(opts)) { vec!["-lpthread", "-lm"] } else { None })
+            (if al_truthy(&(xac_darwin_target_p(opts))) { vec!["-lpthread", "-lm"] } else { None })
         )
     }
 }
@@ -5188,7 +5206,7 @@ pub fn xac_build_host_link_argv(opts: XacOpts, tool: String, obj_path: String, o
 /// ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
 // local
 fn xac_darwin_link_arch_args(opts: XacOpts) -> XacStrList {
-    if al_truthy(xac_darwin_target_p(opts)) {
+    if al_truthy(&(xac_darwin_target_p(opts))) {
         vec!["-arch", "arm64", concat("-mmacosx-version-min=", al_map_get_or(opts, "minos", "14.0"))]
     } else {
         None
@@ -5197,9 +5215,9 @@ fn xac_darwin_link_arch_args(opts: XacOpts) -> XacStrList {
 
 /// Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm).
 pub fn xac_staged_obj_name(opts: XacOpts) -> String {
-    if al_truthy(xac_windows_target_p(opts)) {
+    if al_truthy(&(xac_windows_target_p(opts))) {
         "out.obj"
-    } else if al_truthy(xac_wasm_target_p(opts)) {
+    } else if al_truthy(&(xac_wasm_target_p(opts))) {
         "out.wasm"
     } else {
         "out.o"
@@ -5211,7 +5229,7 @@ pub fn xac_staged_obj_name(opts: XacOpts) -> String {
 pub fn xac_echo_cross_link_cmd(opts: XacOpts, argv: XacStrList) -> Val {
     if (opts.get("json").is_none() &&
         opts.get("link-staticlib").is_none() &&
-        (al_truthy(xac_android_target_p(opts)) || al_truthy(xac_windows_target_p(opts)))) {
+        (al_truthy(&(xac_android_target_p(opts))) || al_truthy(&(xac_windows_target_p(opts))))) {
         xac_write_stderr(concat("xa_cli: link: ", xac_argv_to_cmdline(argv), "\n"))
     } else {
         None
@@ -5222,7 +5240,7 @@ pub fn xac_echo_cross_link_cmd(opts: XacOpts, argv: XacStrList) -> Val {
 /// A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 // !caps: (!io !fs !exec !try)
 pub fn xac_do_compile_obj(opts: XacOpts, compiler: String, t0: i64) -> i64 {
-    if al_truthy(opts.get("darwin-tmp-link")) {
+    if al_truthy(&(opts.get("darwin-tmp-link"))) {
         xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), dir(xac_mktemp_dir("xa_cli_bin"))(), {
             let rc = xac_do_compile_obj_at(map_put(opts, "link-exe", xac_path_join(dir, "a.out")), compiler, t0);
             xac_rm_temp_dir(dir);
@@ -5243,13 +5261,13 @@ fn xac_do_compile_obj_at(opts: XacOpts, compiler: String, t0: i64) -> i64 {
         let link_exe = opts.get("link-exe");
         let link_shared = opts.get("link-shared");
         let link_static = opts.get("link-staticlib");
-        let dest = if al_truthy(out_obj) {
+        let dest = if al_truthy(&(out_obj)) {
             out_obj
         } else {
-            if al_truthy(link_exe) {
+            if al_truthy(&(link_exe)) {
                 link_exe
             } else {
-                (if al_truthy(link_shared) { link_shared } else { link_static })
+                (if al_truthy(&(link_shared)) { link_shared } else { link_static })
             }
         };
         let tmp_link = (!opts.get("darwin-tmp-link").is_none());
@@ -5257,12 +5275,12 @@ fn xac_do_compile_obj_at(opts: XacOpts, compiler: String, t0: i64) -> i64 {
             if (!opts.get("run").is_none()) {
                 true
             } else {
-                (if al_truthy(tmp_link) { (!opts.get("acr").is_none()) } else { None })
+                (if al_truthy(&(tmp_link)) { (!opts.get("acr").is_none()) } else { None })
             }
         } else {
             None
         };
-        let emit_ok = (if al_truthy(opts.get("json")) { (!al_truthy(will_run)) } else { (if al_truthy(tmp_link) { None } else { true }) });
+        let emit_ok = (if al_truthy(&(opts.get("json"))) { (!al_truthy(&(will_run))) } else { (if al_truthy(&(tmp_link)) { None } else { true }) });
         xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), {
             let staged_obj = xac_path_join(tmp_dir, xac_staged_obj_name(opts));
             let cmd = xac_obj_compile_argv(opts, compiler, staged_obj);
@@ -5273,9 +5291,9 @@ fn xac_do_compile_obj_at(opts: XacOpts, compiler: String, t0: i64) -> i64 {
             if (!(rc == 0)) {
                 xac_rm_temp_dir(tmp_dir);
                 xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0)
-            } else if (!al_truthy(xac_regular_file_p(staged_obj))) {
+            } else if (!al_truthy(&(xac_regular_file_p(staged_obj)))) {
                 xac_rm_temp_dir(tmp_dir);
-                if al_truthy(opts.get("json")) {
+                if al_truthy(&(opts.get("json"))) {
                     xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
                 } else {
                     xac_forward_io(out, err);
@@ -5284,10 +5302,10 @@ fn xac_do_compile_obj_at(opts: XacOpts, compiler: String, t0: i64) -> i64 {
             } else if (!out_obj.is_none()) {
                 let pub_ok = sys_rename(staged_obj, out_obj);
                 xac_rm_temp_dir(tmp_dir);
-                if (!al_truthy(pub_ok)) {
+                if (!al_truthy(&(pub_ok))) {
                     xac_err_opts(opts, "compile", concat("could not publish output: ", out_obj), 1, t0)
                 } else {
-                    if al_truthy(emit_ok) {
+                    if al_truthy(&(emit_ok)) {
                         xac_emit_build_ok(opts, out_obj, "obj", err, t0);
                     }
                     0
@@ -5305,23 +5323,23 @@ fn xac_do_compile_obj_at(opts: XacOpts, compiler: String, t0: i64) -> i64 {
                 if (!(lrc == 0)) {
                     xac_rm_temp_dir(tmp_dir);
                     xac_emit_build_fail(opts, lout, lerr, lrc, concat(bname, " failed"), t0)
-                } else if (!al_truthy(xac_regular_file_p(staged_link))) {
+                } else if (!al_truthy(&(xac_regular_file_p(staged_link)))) {
                     xac_rm_temp_dir(tmp_dir);
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, concat(bname, " produced no output")), 1, t0)
                     } else {
                         xac_forward_io(lout, lerr);
                         xac_err(concat(bname, " produced no output"))
                     }
-                } else if (!(al_truthy(sys_rename(staged_link, dest)))) {
+                } else if (!(al_truthy(&(sys_rename(staged_link, dest))))) {
                     xac_rm_temp_dir(tmp_dir);
                     xac_err_opts(opts, "compile", concat("could not publish output: ", dest), 1, t0)
                 } else {
                     xac_rm_temp_dir(tmp_dir);
-                    if al_truthy(emit_ok) {
+                    if al_truthy(&(emit_ok)) {
                         xac_emit_build_ok(opts, dest, bname, lerr, t0);
                     }
-                    if al_truthy(will_run) {
+                    if al_truthy(&(will_run)) {
                         xac_run_built(opts, dest, tmp_link, bname, t0)
                     } else {
                         0
@@ -5336,18 +5354,18 @@ fn xac_do_compile_obj_at(opts: XacOpts, compiler: String, t0: i64) -> i64 {
 // local
 // !caps: (!fs !exec !try)
 fn xac_alloc_build_stage(opts: XacOpts, destination: Val, xao_destination: Val) -> XacResult<Val> {
-    if al_truthy(xao_destination) {
+    if al_truthy(&(xao_destination)) {
         cons(true, vec![None, None])
     } else if ((!destination.is_none()) &&
         opts.get("xao-cache").is_none() &&
-        (!al_truthy(xac_fast_eligible_p(opts)))) {
+        (!al_truthy(&(xac_fast_eligible_p(opts))))) {
         let stage_dir = xac_dirname(destination);
         let sf = xac_alloc_staging_file(stage_dir, "");
         if (pairp(sf) && al_eq(head(sf), sym("file"))) {
             cons(true, vec![None, tail(sf)])
         } else {
             let dr = xac_build_staging_dir(destination);
-            if al_truthy(head(dr)) {
+            if al_truthy(&(head(dr))) {
                 cons(true, vec![tail(dr), None])
             } else {
                 dr
@@ -5355,7 +5373,7 @@ fn xac_alloc_build_stage(opts: XacOpts, destination: Val, xao_destination: Val) 
         }
     } else {
         let dr = xac_build_staging_dir(destination);
-        if al_truthy(head(dr)) {
+        if al_truthy(&(head(dr))) {
             cons(true, vec![tail(dr), None])
         } else {
             dr
@@ -5366,31 +5384,31 @@ fn xac_alloc_build_stage(opts: XacOpts, destination: Val, xao_destination: Val) 
 /// Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 // !caps: (!io !fs !net !exec !try)
 pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0: i64) -> i64 {
-    if al_truthy(xac_obj_mode_p(opts)) {
+    if al_truthy(&(xac_obj_mode_p(opts))) {
         xac_do_compile_obj(opts, compiler, t0)
     } else {
         let destination = opts.get("bin");
-        let xao_destination = (if al_truthy(opts.get("xao-cache")) { destination } else { None });
+        let xao_destination = (if al_truthy(&(opts.get("xao-cache"))) { destination } else { None });
         xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (stage(xac_alloc_build_stage(opts, destination, xao_destination)))(), {
             let tmp_dir = al_at(stage, 0);
             let staged_file = al_at(stage, 1);
-            let staged = if al_truthy(xao_destination) {
+            let staged = if al_truthy(&(xao_destination)) {
                 xao_destination
             } else {
-                (if al_truthy(staged_file) { staged_file } else { xac_path_join(tmp_dir, "out_bin") })
+                (if al_truthy(&(staged_file)) { staged_file } else { xac_path_join(tmp_dir, "out_bin") })
             };
-            let fast_staged = (if al_truthy(tmp_dir) { xac_path_join(tmp_dir, "out_fast") } else { None });
+            let fast_staged = (if al_truthy(&(tmp_dir)) { xac_path_join(tmp_dir, "out_fast") } else { None });
             let will_run = if (!opts.get("run").is_none()) {
                 true
             } else {
-                (if al_truthy(opts.get("acr")) { destination.is_none() } else { None })
+                (if al_truthy(&(opts.get("acr"))) { destination.is_none() } else { None })
             };
-            let emit_ok = (if al_truthy(opts.get("json")) { (!al_truthy(will_run)) } else { (if (al_truthy(opts.get("acr")) && destination.is_none()) { None } else { true }) });
-            let res = (if (al_truthy(opts.get("acr")) && opts.get("acr-fastpath").is_none()) { {
-                let bname = (if al_truthy(xac_a64_target_p(opts)) { "acr-a64" } else { "acr" });
+            let emit_ok = (if al_truthy(&(opts.get("json"))) { (!al_truthy(&(will_run))) } else { (if (al_truthy(&(opts.get("acr"))) && destination.is_none()) { None } else { true }) });
+            let res = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
+                let bname = (if al_truthy(&(xac_a64_target_p(opts))) { "acr-a64" } else { "acr" });
                 cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
-            } } else { (if al_truthy(opts.get("xao-cache")) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if al_truthy(xac_a64_target_p(opts)) { cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, emit_ok), "aarch64") } else { (if (al_truthy(xac_fast_eligible_p(opts)) &&
-                al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) { cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") } else { cons(xac_build_elf(opts, compiler, staged, t0, emit_ok), "x86-64") }) }) }) });
+            } } else { (if al_truthy(&(opts.get("xao-cache"))) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if al_truthy(&(xac_a64_target_p(opts))) { cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, emit_ok), "aarch64") } else { (if (al_truthy(&(xac_fast_eligible_p(opts))) &&
+                al_truthy(&(xac_try_build_fast(opts, compiler, fast_staged)))) { cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") } else { cons(xac_build_elf(opts, compiler, staged, t0, emit_ok), "x86-64") }) }) }) });
             let brc = head(res);
             let used_backend = tail(res);
             if (brc == -2) {
@@ -5409,7 +5427,7 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
                 }
                 xac_do_compile_with(fb_opts, compiler, self_dir, t0)
             } else {
-                let run_path = if al_truthy(destination) {
+                let run_path = if al_truthy(&(destination)) {
                     destination
                 } else {
                     (if (used_backend == "daemon") { fast_staged } else { staged })
@@ -5468,7 +5486,7 @@ pub fn xac_run_egraph_opt(opts: XacOpts, self_dir: String, src_path: String) -> 
             }
             cons(
                 None,
-                if al_truthy(opts.get("json")) {
+                if al_truthy(&(opts.get("json"))) {
                     xac_pick_err_msg(out, err, "alien-opt failed")
                 } else {
                     "alien-opt failed"
@@ -5476,7 +5494,7 @@ pub fn xac_run_egraph_opt(opts: XacOpts, self_dir: String, src_path: String) -> 
             )
         } else {
             if opts.get("json").is_none() {
-                if al_truthy(want_stats) {
+                if al_truthy(&(want_stats)) {
                     xac_write_stdout(out);
                 }
                 xac_write_stderr(err);
@@ -5503,7 +5521,7 @@ pub fn xac_run_lean_on(opts: XacOpts, self_dir: String, src_path: String, orig_p
         let out = nth(1, ex);
         let err = nth(2, ex);
         let nrc = xac_norm_rc(rc);
-        if al_truthy(opts.get("json")) {
+        if al_truthy(&(opts.get("json"))) {
             if (rc == 0) {
                 print(
                     bytes_concat(
@@ -5535,13 +5553,13 @@ pub fn xac_run_lean_on(opts: XacOpts, self_dir: String, src_path: String, orig_p
 // !caps: (!io !fs !exec !try)
 pub fn xac_do_lean(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let file_p = opts.get("file");
-    if al_truthy(opts.get("no-typecheck")) {
+    if al_truthy(&(opts.get("no-typecheck"))) {
         xac_err_opts(opts, "lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)", 1, t0)
-    } else if al_truthy(xac_non_x64_target_p(opts)) {
+    } else if al_truthy(&(xac_non_x64_target_p(opts))) {
         xac_err_opts(opts, "lean", concat("--lean does not support --target ", opts.get("target")), 1, t0)
     } else if file_p.is_none() {
         xac_err_opts(opts, "lean", "--lean requires --file <path>", 1, t0)
-    } else if (!al_truthy(xac_regular_file_p(file_p))) {
+    } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, "lean", concat("input file not found: ", file_p), 1, t0)
     } else {
         xac_let_tagged(e(xac_err_opts(opts, "lean", e, 1, t0)), sym("bundled"), work_path0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e(
@@ -5549,7 +5567,7 @@ pub fn xac_do_lean(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                 xac_cleanup_bundle(bpair);
                 xac_err_opts(opts, "lean", e, 1, t0)
             }
-        ), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0, bpair), if al_truthy(opts.get("opt")) {
+        ), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0, bpair), if al_truthy(&(opts.get("opt"))) {
             xac_let_ok_with(e(
                 {
                     xac_cleanup_mac(mpair);
@@ -5592,7 +5610,7 @@ pub fn xac_run_render_on(opts: XacOpts, self_dir: String, src_path: String, orig
         let out = nth(1, ex);
         let err = nth(2, ex);
         let nrc = xac_norm_rc(rc);
-        if al_truthy(opts.get("json")) {
+        if al_truthy(&(opts.get("json"))) {
             if (rc == 0) {
                 print(
                     bytes_concat(
@@ -5626,11 +5644,11 @@ pub fn xac_run_render_on(opts: XacOpts, self_dir: String, src_path: String, orig
 // !caps: (!io !fs !exec !try)
 pub fn xac_do_render(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let file_p = opts.get("file");
-    if al_truthy(xac_non_x64_target_p(opts)) {
+    if al_truthy(&(xac_non_x64_target_p(opts))) {
         xac_err_opts(opts, "render", concat("--render does not support --target ", opts.get("target")), 1, t0)
     } else if file_p.is_none() {
         xac_err_opts(opts, "render", "--render requires --file <path>", 1, t0)
-    } else if (!al_truthy(xac_regular_file_p(file_p))) {
+    } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, "render", concat("input file not found: ", file_p), 1, t0)
     } else {
         xac_let_tagged(e(xac_err_opts(opts, "render", e, 1, t0)), sym("bundled"), work_path0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e(
@@ -5638,7 +5656,7 @@ pub fn xac_do_render(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                 xac_cleanup_bundle(bpair);
                 xac_err_opts(opts, "render", e, 1, t0)
             }
-        ), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0, bpair), if al_truthy(opts.get("opt")) {
+        ), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0, bpair), if al_truthy(&(opts.get("opt"))) {
             xac_let_ok_with(e(
                 {
                     xac_cleanup_mac(mpair);
@@ -5672,7 +5690,7 @@ pub fn xac_path_not_regular_p(path: Val) -> bool {
         if (path.len() == 0) {
             true
         } else {
-            al_or(xac_has_bad_ctrl_p(path), || (!al_truthy(xac_lstat_regular_p(path))))
+            al_or(xac_has_bad_ctrl_p(path), || (!al_truthy(&(xac_lstat_regular_p(path)))))
         }
     }
 }
@@ -5708,13 +5726,13 @@ pub fn xac_do_fmt(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let check_only = opts.get("fmt-check");
     if file_p.is_none() {
         xac_err_opts(opts, "fmt", "--fmt requires --file <path>", 1, t0)
-    } else if (al_truthy(in_place) && al_truthy(check_only)) {
+    } else if (al_truthy(&(in_place)) && al_truthy(&(check_only))) {
         xac_err_opts(opts, "fmt", "--fmt-in-place and --fmt-check are mutually exclusive", 1, t0)
-    } else if (al_truthy(in_place) && (!opts.get("orig-file").is_none())) {
+    } else if (al_truthy(&(in_place)) && (!opts.get("orig-file").is_none())) {
         xac_err_opts(opts, "fmt", "--fmt-in-place requires a regular file path (not a pipe/fd stream)", 1, t0)
-    } else if (al_truthy(in_place) && al_truthy(xac_path_not_regular_p(file_p))) {
+    } else if (al_truthy(&(in_place)) && al_truthy(&(xac_path_not_regular_p(file_p)))) {
         xac_err_opts(opts, "fmt", concat("--fmt-in-place refuses to overwrite symlink or non-regular file: ", orig_p), 1, t0)
-    } else if (!al_truthy(xac_regular_file_p(file_p))) {
+    } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, "fmt", concat("input file not found: ", orig_p), 1, t0)
     } else {
         let fres = xac_resolve_fmt_bin(opts, self_dir);
@@ -5723,19 +5741,19 @@ pub fn xac_do_fmt(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
         } else {
             let fmt_bin = tail(fres);
             let r0 = vec![fmt_bin];
-            let r1 = (if al_truthy(in_place) { cons("-i", r0) } else { r0 });
-            let r2 = (if al_truthy(check_only) { cons("--check", r1) } else { r1 });
-            let r3 = (if al_truthy(opts.get("no-letstar")) { cons("--no-letstar", r2) } else { r2 });
-            let r4 = (if al_truthy(opts.get("no-thread")) { cons("--no-thread", r3) } else { r3 });
-            let r5 = (if al_truthy(opts.get("no-cond")) { cons("--no-cond", r4) } else { r4 });
-            let r6 = (if al_truthy(opts.get("no-and")) { cons("--no-and", r5) } else { r5 });
+            let r1 = (if al_truthy(&(in_place)) { cons("-i", r0) } else { r0 });
+            let r2 = (if al_truthy(&(check_only)) { cons("--check", r1) } else { r1 });
+            let r3 = (if al_truthy(&(opts.get("no-letstar"))) { cons("--no-letstar", r2) } else { r2 });
+            let r4 = (if al_truthy(&(opts.get("no-thread"))) { cons("--no-thread", r3) } else { r3 });
+            let r5 = (if al_truthy(&(opts.get("no-cond"))) { cons("--no-cond", r4) } else { r4 });
+            let r6 = (if al_truthy(&(opts.get("no-and"))) { cons("--no-and", r5) } else { r5 });
             let cmd = reverse(cons(file_p, cons("--", r6)));
             let ex = sys_exec(cmd, "");
             let rc = nth(0, ex);
             let out = xac_replace_all(nth(1, ex), file_p, orig_p);
             let err = xac_replace_all(nth(2, ex), file_p, orig_p);
             let nrc = xac_norm_rc(rc);
-            if al_truthy(opts.get("json")) {
+            if al_truthy(&(opts.get("json"))) {
                 if (rc == 0) {
                     print(
                         bytes_concat(
@@ -5743,9 +5761,9 @@ pub fn xac_do_fmt(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                                 "{\"ok\":true,\"stage\":\"fmt\",\"file\":",
                                 xac_json_str(orig_p),
                                 ",\"in_place\":",
-                                (if al_truthy(in_place) { "true" } else { "false" }),
+                                (if al_truthy(&(in_place)) { "true" } else { "false" }),
                                 ",\"check\":",
-                                (if al_truthy(check_only) { "true" } else { "false" }),
+                                (if al_truthy(&(check_only)) { "true" } else { "false" }),
                                 ",\"stdout\":",
                                 xac_json_str(out),
                                 ",\"stderr\":",
@@ -5771,7 +5789,7 @@ pub fn xac_do_fmt(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 /// Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle; pgdecide/pgsafe stay byte-identical to the linker's self-contained xal-pgsafe-defs-script (Phase 22 runs them without the st prelude; no /usr/bin/getent, e.g. macOS, rejects).
 // !caps: (!fs-ro !exec !try)
 pub fn xac_ensure_bundle_cached(xao_dir: Val, bundle_src: String) -> XacResult<String> {
-    if (xao_dir.is_none() || (xao_dir.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(xao_dir))) {
+    if (xao_dir.is_none() || (xao_dir.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(xao_dir)))) {
         cons(None, "invalid --xao-cache path")
     } else {
         let shit = xac_path_symlink_hit(xao_dir);
@@ -5860,13 +5878,13 @@ pub fn xac_acr_source_actor_free_p(path: String) -> bool {
 // local
 // !caps: (!io !fs !net !exec !try)
 fn xac_do_compile_file_ex(opts: XacOpts, file_p: String, compiler: String, self_dir: String, t0: i64, lib_ok: bool) -> i64 {
-    let acr_fp = if al_truthy(opts.get("acr")) {
+    let acr_fp = if al_truthy(&(opts.get("acr"))) {
         if opts.get("acr-coop").is_none() {
             if opts.get("acr-rt-qos").is_none() {
                 if opts.get("acr-workers").is_none() {
                     if opts.get("no-actor-fastpath").is_none() {
-                        if (!al_truthy(xac_a64_target_p(opts))) {
-                            if (!al_truthy(xac_apple_target_p(opts))) {
+                        if (!al_truthy(&(xac_a64_target_p(opts)))) {
+                            if (!al_truthy(&(xac_apple_target_p(opts)))) {
                                 xac_acr_source_actor_free_p(file_p)
                             } else {
                                 None
@@ -5889,16 +5907,16 @@ fn xac_do_compile_file_ex(opts: XacOpts, file_p: String, compiler: String, self_
     } else {
         None
     };
-    let opts0 = (if al_truthy(acr_fp) { map_put(opts, "acr-fastpath", true) } else { opts });
-    let eff_opts = if (al_truthy(opts0.get("auto-xao")) && opts0.get("xao-cache").is_none()) {
+    let opts0 = (if al_truthy(&(acr_fp)) { map_put(opts, "acr-fastpath", true) } else { opts });
+    let eff_opts = if (al_truthy(&(opts0.get("auto-xao"))) && opts0.get("xao-cache").is_none()) {
         map_put(opts0, "xao-cache", xac_path_join(xac_dirname(file_p), ".alien_xao_cache"))
     } else {
         opts0
     };
     let xao_dir = eff_opts.get("xao-cache");
     let use_xao = ((!xao_dir.is_none()) && eff_opts.get("opt").is_none());
-    if al_truthy(use_xao) {
-        let sec_err = xac_unsupported_xao_flags_err(eff_opts, (if al_truthy(eff_opts.get("auto-xao")) { "--auto-xao" } else { "--xao-cache" }));
+    if al_truthy(&(use_xao)) {
+        let sec_err = xac_unsupported_xao_flags_err(eff_opts, (if al_truthy(&(eff_opts.get("auto-xao"))) { "--auto-xao" } else { "--xao-cache" }));
         if (!sec_err.is_none()) {
             xac_err_opts(eff_opts, "compile", sec_err, 1, t0)
         } else {
@@ -5915,7 +5933,7 @@ fn xac_do_compile_file_ex(opts: XacOpts, file_p: String, compiler: String, self_
     } else {
         xac_let_tagged(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file_ex(eff_opts, file_p, lib_ok, self_dir, cons(None, compiler)), {
             let opts_w = map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "file", work_path);
-            if al_truthy(opts_w.get("opt")) {
+            if al_truthy(&(opts_w.get("opt"))) {
                 xac_let_tagged(e(
                     {
                         xac_cleanup_bundle(bpair);
@@ -5937,7 +5955,7 @@ fn xac_do_compile_file_ex(opts: XacOpts, file_p: String, compiler: String, self_
             } else {
                 let mac = xac_macro_compile_input(opts_w, cons(None, compiler), work_path, bpair);
                 let mpair = (if al_eq(head(mac), sym("expanded")) { tail(mac) } else { None });
-                let run_opts = (if al_truthy(mpair) { map_put(opts_w, "file", tail(mpair)) } else { opts_w });
+                let run_opts = (if al_truthy(&(mpair)) { map_put(opts_w, "file", tail(mpair)) } else { opts_w });
                 let rc = xac_do_compile_with(run_opts, compiler, self_dir, t0);
                 xac_cleanup_mac(mpair);
                 xac_cleanup_bundle(bpair);
@@ -5966,7 +5984,7 @@ fn xac_output_alias_sts_p(output: Val, out_st: Val, input: Val, in_st: Val) -> b
     } else {
         let ro = xac_realpath(output);
         let ri = xac_realpath(input);
-        if (al_truthy(ro) && al_truthy(ri) && (ro == ri)) {
+        if (al_truthy(&(ro)) && al_truthy(&(ri)) && (ro == ri)) {
             true
         } else {
             (head(sys_exec(vec!["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input], "")) == 0)
@@ -6005,13 +6023,13 @@ pub fn xac_manifest_output_alias_loop(text: String, pos: i64, output: String, ou
         let entry = xac_trim((&text[pos..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         if ((entry.len() > 0) &&
             (!(al_at(entry, 0) == 35)) &&
-            al_truthy(xac_output_alias_st_p(output, out_st, if (al_truthy(man_dir) &&
-                    (!al_truthy(xac_abs_path_p(entry))) &&
-                    (!al_truthy(xac_regular_file_p(entry)))) {
+            al_truthy(&(xac_output_alias_st_p(output, out_st, if (al_truthy(&(man_dir)) &&
+                    (!al_truthy(&(xac_abs_path_p(entry)))) &&
+                    (!al_truthy(&(xac_regular_file_p(entry))))) {
                 xac_path_join(man_dir, entry)
             } else {
                 entry
-            }))) {
+            })))) {
             true
         } else {
             xac_manifest_output_alias_loop(text, al_wrap((end + 1)), output, out_st, man_dir)
@@ -6042,8 +6060,8 @@ fn xac_build_output_alias_with_st_p(opts: XacOpts, output: Val, compiler: String
                     (if file_p.is_none() { None } else { (if file_st.is_none() { xac_output_alias_st_p(output, out_st, file_p) } else { xac_output_alias_sts_p(output, out_st, file_p, file_st) }) }),
                     || al_or(
                         xac_output_alias_st_p(output, out_st, manifest),
-                        || if al_truthy(manifest) {
-                            xac_manifest_output_alias_loop(read_file(manifest), 0, output, out_st, (if al_truthy(opts.get("xao-cache")) { xac_dirname(manifest) } else { None }))
+                        || if al_truthy(&(manifest)) {
+                            xac_manifest_output_alias_loop(read_file(manifest), 0, output, out_st, (if al_truthy(&(opts.get("xao-cache"))) { xac_dirname(manifest) } else { None }))
                         } else {
                             None
                         }
@@ -6077,7 +6095,7 @@ pub fn xac_dup_def_name(f: Val) -> Val {
             (head(f).to_string() == "defun-local"))) {
         let hdr = nth(1, f);
         let nm = (if symbolp(hdr) { hdr } else { (if (pairp(hdr) && symbolp(head(hdr))) { head(hdr) } else { None }) });
-        if al_truthy(nm) {
+        if al_truthy(&(nm)) {
             cons(nm.to_string(), ((head(f).to_string() == "def") || (head(f).to_string() == "defun")))
         } else {
             None
@@ -6093,20 +6111,20 @@ pub fn xac_dup_scan_forms(forms: Vec<Val>, path: String, seen: XacDupSeenMap, st
         seen
     } else {
         let d = xac_dup_def_name(head(forms));
-        let nm = (if al_truthy(d) { head(d) } else { None });
-        let prev = (if al_truthy(nm) { seen.get(nm) } else { None });
-        let pub_path = (if al_truthy(prev) { tail(prev) } else { None });
+        let nm = (if al_truthy(&(d)) { head(d) } else { None });
+        let prev = (if al_truthy(&(nm)) { seen.get(nm) } else { None });
+        let pub_path = (if al_truthy(&(prev)) { tail(prev) } else { None });
         if nm.is_none() {
             xac_dup_scan_forms(tail(forms), path, seen, strict)
-        } else if (al_truthy(strict) && al_truthy(prev) && (!(head(prev) == path))) {
+        } else if (al_truthy(&(strict)) && al_truthy(&(prev)) && (!(head(prev) == path))) {
             concat("Duplicate definition of ", nm, " (in ", head(prev), " and ", path, ")")
-        } else if (al_truthy(tail(d)) && al_truthy(pub_path) && (!(pub_path == path))) {
+        } else if (al_truthy(&(tail(d))) && al_truthy(&(pub_path)) && (!(pub_path == path))) {
             concat("Duplicate definition of ", nm, " (in ", pub_path, " and ", path, ")")
         } else {
             xac_dup_scan_forms(tail(forms), path, map_put(seen, nm, cons(
-                (if al_truthy(prev) { head(prev) } else { path }),
-                if al_truthy(tail(d)) {
-                    (if al_truthy(pub_path) { pub_path } else { path })
+                (if al_truthy(&(prev)) { head(prev) } else { path }),
+                if al_truthy(&(tail(d))) {
+                    (if al_truthy(&(pub_path)) { pub_path } else { path })
                 } else {
                     pub_path
                 }
@@ -6122,7 +6140,7 @@ pub fn xac_dup_scan_files(paths: XacStrList, seen: XacDupSeenMap, strict: bool) 
         None
     } else {
         let pr = xac_parse_lisp(read_file(head(paths)));
-        let r = if al_truthy(head(pr)) {
+        let r = if al_truthy(&(head(pr))) {
             xac_dup_scan_forms(tail(pr), head(paths), seen, strict)
         } else {
             seen
@@ -6144,12 +6162,12 @@ pub fn xac_manifest_dup_paths(text: String, pos: i64, man_dir: String, acc: XacS
         let nl = string_find(text, "\n", pos);
         let end = (if (nl < 0) { text.len() } else { nl });
         let entry = xac_trim((&text[pos..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-        let p = if ((!al_truthy(xac_abs_path_p(entry))) && (!al_truthy(xac_regular_file_p(entry)))) {
+        let p = if ((!al_truthy(&(xac_abs_path_p(entry)))) && (!al_truthy(&(xac_regular_file_p(entry))))) {
             xac_path_join(man_dir, entry)
         } else {
             entry
         };
-        xac_manifest_dup_paths(text, al_wrap((end + 1)), man_dir, if ((entry.len() > 0) && (!(al_at(entry, 0) == 35)) && al_truthy(xac_regular_file_p(p))) {
+        xac_manifest_dup_paths(text, al_wrap((end + 1)), man_dir, if ((entry.len() > 0) && (!(al_at(entry, 0) == 35)) && al_truthy(&(xac_regular_file_p(p)))) {
             cons(p, acc)
         } else {
             acc
@@ -6168,7 +6186,7 @@ pub fn xac_top_def_name(f: Val) -> Val {
     if (pairp(f) &&
         symbolp(head(f)) &&
         pairp(tail(f)) &&
-        al_truthy(xac_str_list_contains_p(vec!["def", "defun", "def-", "defun-local"], head(f).to_string()))) {
+        al_truthy(&(xac_str_list_contains_p(vec!["def", "defun", "def-", "defun-local"], head(f).to_string())))) {
         let nm = nth(1, f);
         if symbolp(nm) {
             nm.to_string()
@@ -6236,9 +6254,9 @@ pub fn xac_run_shadowed_p(path: String, fn_: Val) -> bool {
                 None
             } else {
                 let acc = xac_run_shadow_scan(al_at(pr, 1), string_downcase(fn_), vec![None, None, None, None]);
-                if al_truthy(al_at(acc, 0)) {
-                    if al_truthy(al_at(acc, 1)) {
-                        (if (!(al_truthy(al_at(acc, 2)))) { true } else { al_at(acc, 3) })
+                if al_truthy(&(al_at(acc, 0))) {
+                    if al_truthy(&(al_at(acc, 1))) {
+                        (if (!(al_truthy(&(al_at(acc, 2))))) { true } else { al_at(acc, 3) })
                     } else {
                         None
                     }
@@ -6255,18 +6273,18 @@ pub fn xac_run_shadowed_p(path: String, fn_: Val) -> bool {
 pub fn xac_validate_out_path(opts: XacOpts, flag: String, out_p: Val, compiler: String) -> Val {
     if out_p.is_none() {
         None
-    } else if ((out_p.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(out_p))) {
+    } else if ((out_p.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(out_p)))) {
         concat("invalid ", flag, " path: ", out_p)
     } else {
         let shit = xac_path_symlink_hit(out_p);
         if (!shit.is_none()) {
             concat("Security error: refusing symlinked ", flag, " path: ", shit)
-        } else if al_truthy(xac_build_output_alias_p(opts, out_p, compiler)) {
+        } else if al_truthy(&(xac_build_output_alias_p(opts, out_p, compiler))) {
             concat(flag, " aliases a compiler input")
-        } else if al_truthy({
+        } else if al_truthy(&({
             let st = xac_try_stat(out_p);
-            (if al_truthy(st) { nth(3, st) } else { None })
-        }) {
+            (if al_truthy(&(st)) { nth(3, st) } else { None })
+        })) {
             concat(flag, " path is a directory: ", out_p)
         } else {
             None
@@ -6282,41 +6300,55 @@ pub fn xac_validate_obj_outputs(opts: XacOpts, compiler: String) -> Val {
     let link_shared = opts.get("link-shared");
     let link_static = opts.get("link-staticlib");
     let hdr = opts.get("emit-header");
-    let primary = if al_truthy(out_obj) {
+    let primary = if al_truthy(&(out_obj)) {
         out_obj
     } else {
-        if al_truthy(link_exe) {
+        if al_truthy(&(link_exe)) {
             link_exe
         } else {
-            (if al_truthy(link_shared) { link_shared } else { link_static })
+            (if al_truthy(&(link_shared)) { link_shared } else { link_static })
         }
     };
     let e1 = xac_validate_out_path(opts, "--out-obj", out_obj, compiler);
-    let e2 = (if al_truthy(e1) { e1 } else { xac_validate_out_path(opts, "--link-exe", link_exe, compiler) });
-    let e3 = if al_truthy(e2) {
+    let e2 = if al_truthy(&(e1)) {
+        e1
+    } else {
+        xac_validate_out_path(opts, "--link-exe", link_exe, compiler)
+    };
+    let e3 = if al_truthy(&(e2)) {
         e2
     } else {
         xac_validate_out_path(opts, "--link-shared", link_shared, compiler)
     };
-    let e4 = if al_truthy(e3) {
+    let e4 = if al_truthy(&(e3)) {
         e3
     } else {
         xac_validate_out_path(opts, "--link-staticlib", link_static, compiler)
     };
     let mm = opts.get("emit-modulemap");
-    let e5 = (if al_truthy(e4) { e4 } else { xac_validate_out_path(opts, "--emit-header", hdr, compiler) });
-    let e6 = (if al_truthy(e5) { e5 } else { xac_validate_out_path(opts, "--emit-modulemap", mm, compiler) });
+    let e5 = if al_truthy(&(e4)) {
+        e4
+    } else {
+        xac_validate_out_path(opts, "--emit-header", hdr, compiler)
+    };
+    let e6 = if al_truthy(&(e5)) {
+        e5
+    } else {
+        xac_validate_out_path(opts, "--emit-modulemap", mm, compiler)
+    };
     if (!e6.is_none()) {
         e6
     } else if ((!hdr.is_none()) &&
         (!primary.is_none()) &&
-        ((hdr == primary) || al_truthy(xac_output_alias_p(hdr, primary)))) {
+        ((hdr == primary) || al_truthy(&(xac_output_alias_p(hdr, primary))))) {
         "--emit-header path aliases the primary build output"
     } else if ((!mm.is_none()) &&
         (!primary.is_none()) &&
-        ((mm == primary) || al_truthy(xac_output_alias_p(mm, primary)))) {
+        ((mm == primary) || al_truthy(&(xac_output_alias_p(mm, primary))))) {
         "--emit-modulemap path aliases the primary build output"
-    } else if ((!mm.is_none()) && (!hdr.is_none()) && ((mm == hdr) || al_truthy(xac_output_alias_p(mm, hdr)))) {
+    } else if ((!mm.is_none()) &&
+        (!hdr.is_none()) &&
+        ((mm == hdr) || al_truthy(&(xac_output_alias_p(mm, hdr))))) {
         "--emit-modulemap path aliases the --emit-header path"
     } else {
         None
@@ -6332,17 +6364,17 @@ fn xac_do_compile_st(opts: XacOpts, self_dir: String, t0: i64, cached_file_st: V
     let file_st = if file_p.is_none() {
         None
     } else {
-        (if al_truthy(cached_file_st) { cached_file_st } else { xac_try_stat(file_p) })
+        (if al_truthy(&(cached_file_st)) { cached_file_st } else { xac_try_stat(file_p) })
     };
-    if (al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit"))) {
+    if (al_truthy(&(opts.get("sandbox"))) || al_truthy(&(opts.get("safe-jit")))) {
         xac_err_opts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
     } else if (file_p.is_none() && man_p.is_none()) {
         xac_err_opts(opts, "cli", "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>", 1, t0)
-    } else if ((!file_p.is_none()) && (!al_truthy(xac_stat_regular_p(file_st)))) {
+    } else if ((!file_p.is_none()) && (!al_truthy(&(xac_stat_regular_p(file_st))))) {
         xac_err_opts(opts, "cli", concat("input file not found: ", file_p), 1, t0)
-    } else if ((!man_p.is_none()) && (!al_truthy(xac_regular_file_p(man_p)))) {
+    } else if ((!man_p.is_none()) && (!al_truthy(&(xac_regular_file_p(man_p))))) {
         xac_err_opts(opts, "cli", concat("manifest file not found: ", man_p), 1, t0)
-    } else if ((!file_p.is_none()) && al_truthy(xac_run_shadowed_p(file_p, opts.get("run")))) {
+    } else if ((!file_p.is_none()) && al_truthy(&(xac_run_shadowed_p(file_p, opts.get("run"))))) {
         xac_err_opts(opts, "run", concat("--run ", opts.get("run"), " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv", " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call ", opts.get("run"), ")"), 1, t0)
     } else {
         let dup_err = if man_p.is_none() {
@@ -6364,9 +6396,9 @@ fn xac_do_compile_st(opts: XacOpts, self_dir: String, t0: i64, cached_file_st: V
                     let obj_err = xac_validate_obj_outputs(opts, head(comp_pair));
                     if (!obj_err.is_none()) {
                         xac_err_opts(opts, "compile", obj_err, 1, t0)
-                    } else if al_truthy(xac_build_output_alias_with_st_p(opts, binary, compiler, comp_st, file_st)) {
+                    } else if al_truthy(&(xac_build_output_alias_with_st_p(opts, binary, compiler, comp_st, file_st))) {
                         xac_err_opts(opts, "compile", "output aliases a compiler input", 1, t0)
-                    } else if al_truthy(file_p) {
+                    } else if al_truthy(&(file_p)) {
                         xac_do_compile_file_ex(opts, file_p, compiler, self_dir, t0, true)
                     } else {
                         xac_do_compile_with(opts, compiler, self_dir, t0)
@@ -6385,7 +6417,7 @@ pub fn xac_do_compile(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 
 /// The limits are spliced unquoted into the daemon request: digits only, positive, no bignums.
 pub fn xac_eval_limit_ok_p(s: Val) -> bool {
-    (if al_truthy(xac_pos_uint_str(s)) { (s.len() <= 18) } else { None })
+    (if al_truthy(&(xac_pos_uint_str(s))) { (s.len() <= 18) } else { None })
 }
 
 /// Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
@@ -6399,7 +6431,7 @@ fn xac_eval_rpc(opts: XacOpts, compiler: String, req: String) -> XacResult<Strin
         let idr = xac_ux_rpc(sock, "(identity)", "7s", "7000");
         if head(idr).is_none() {
             idr
-        } else if al_truthy(xac_daemon_identity_matches_p(idr, tail(endpoint))) {
+        } else if al_truthy(&(xac_daemon_identity_matches_p(idr, tail(endpoint)))) {
             xac_ux_rpc(sock, req, "7s", "7000")
         } else {
             cons(
@@ -6427,16 +6459,16 @@ pub fn xac_do_eval_fast(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
             xac_err_opts(opts, "eval-fast", "eval-fast expression exceeds 1048576 byte limit", 1, t0)
         } else if (args_str.len() > 1048576) {
             xac_err_opts(opts, "eval-fast", "eval-fast --args exceeds 1048576 byte limit", 1, t0)
-        } else if (!(al_truthy(xac_eval_limit_ok_p(max_bytes)) && al_truthy(xac_eval_limit_ok_p(max_steps)))) {
+        } else if (!(al_truthy(&(xac_eval_limit_ok_p(max_bytes))) && al_truthy(&(xac_eval_limit_ok_p(max_steps))))) {
             xac_err_opts(opts, "eval-fast", "--max-bytes and --max-steps must be positive decimal integers (at most 18 digits)", 1, t0)
-        } else if (al_truthy(xac_has_bad_ctrl_p(code_str)) ||
-            al_truthy(xac_has_bad_ctrl_p(fn_name)) ||
-            al_truthy(xac_has_bad_ctrl_p(args_str)) ||
-            al_truthy(xac_has_bad_ctrl_p(caps_str))) {
+        } else if (al_truthy(&(xac_has_bad_ctrl_p(code_str))) ||
+            al_truthy(&(xac_has_bad_ctrl_p(fn_name))) ||
+            al_truthy(&(xac_has_bad_ctrl_p(args_str))) ||
+            al_truthy(&(xac_has_bad_ctrl_p(caps_str)))) {
             xac_err_opts(opts, "eval-fast", "unsafe control character in eval-fast input", 1, t0)
         } else {
             xac_let_ok_with(e(xac_err_opts(opts, "eval-fast", concat("parse error: ", e), 1, t0)), _pchk(xac_parse_lisp(code_str))(), {
-                let no_tc_part = (if al_truthy(opts.get("no-typecheck")) { " t" } else { (if al_truthy(opts.get("strict-types")) { " strict" } else { "" }) });
+                let no_tc_part = (if al_truthy(&(opts.get("no-typecheck"))) { " t" } else { (if al_truthy(&(opts.get("strict-types"))) { " strict" } else { "" }) });
                 let req = bytes_concat(
                     vec![
                         "(eval ",
@@ -6461,10 +6493,10 @@ pub fn xac_do_eval_fast(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                     } else {
                         e
                     }, 1, t0)
-                ), (compiler(xac_resolve_compiler(opts, self_dir)))(rep(xac_eval_rpc(opts, compiler, req))), (if al_truthy(xac_starts_with_p(rep, "OK ")) { {
+                ), (compiler(xac_resolve_compiler(opts, self_dir)))(rep(xac_eval_rpc(opts, compiler, req))), (if al_truthy(&(xac_starts_with_p(rep, "OK "))) { {
                     let val_s = (&rep[3..rep.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                     let ms = xac_format_ms((sys_time_ns() - t0));
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         print(
                             bytes_concat(
                                 vec![
@@ -6482,9 +6514,9 @@ pub fn xac_do_eval_fast(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                         print(val_s);
                     }
                     0
-                } } else { (if al_truthy(xac_starts_with_p(rep, "ERR ")) { {
+                } } else { (if al_truthy(&(xac_starts_with_p(rep, "ERR "))) { {
                     let emsg = (&rep[4..rep.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         xac_emit_json_err_fn("eval-fast", emsg, fn_name, 1, t0)
                     } else {
                         xac_write_stderr(concat("xa_cli: error: ", emsg, "\n"));
@@ -6502,7 +6534,7 @@ pub fn xac_probe_lean_exe() -> Val {
     let sh_cmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) ;; *) p=;; esac; if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then printf %s \"$p\"; else nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf %s \"$c\"; break; fi; done ;; esac ;; esac; fi";
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd], "");
     let out = xac_trim(nth(1, ex));
-    if ((out.len() > 0) && al_truthy(xac_executable_p(out))) {
+    if ((out.len() > 0) && al_truthy(&(xac_executable_p(out)))) {
         out
     } else {
         None
@@ -6634,7 +6666,7 @@ pub fn xac_has_lean_warning_loop(text: String, i: i64, n: i64) -> bool {
         let nl = xac_find_nl(text, i, n);
         let line = string_downcase((&text[i..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let nxt = (if (nl < n) { al_wrap((nl + 1)) } else { n });
-        if al_truthy(xac_str_contains_p(line, "warning:")) {
+        if al_truthy(&(xac_str_contains_p(line, "warning:"))) {
             true
         } else {
             xac_has_lean_warning_loop(text, nxt, n)
@@ -6738,7 +6770,7 @@ pub fn xac_lean_match_hashes_p(s: String, i: i64, n: i64, rem: i64) -> bool {
 pub fn xac_lean_skip_raw_str(s: String, i: i64, n: i64, hashes: i64) -> i64 {
     if (i >= n) {
         n
-    } else if ((al_at(s, i) == 34) && al_truthy(xac_lean_match_hashes_p(s, al_wrap((i + 1)), n, hashes))) {
+    } else if ((al_at(s, i) == 34) && al_truthy(&(xac_lean_match_hashes_p(s, al_wrap((i + 1)), n, hashes)))) {
         al_wrap((al_wrap((i + 1)) + hashes))
     } else {
         xac_lean_skip_raw_str(s, al_wrap((i + 1)), n, hashes)
@@ -6747,7 +6779,7 @@ pub fn xac_lean_skip_raw_str(s: String, i: i64, n: i64, hashes: i64) -> i64 {
 
 /// Scan to the end of a Lean 4 identifier token starting at index i.
 pub fn xac_lean_scan_ident_end(s: String, i: i64, n: i64) -> i64 {
-    if ((i < n) && al_truthy(xac_lean_ident_char_p(al_at(s, i)))) {
+    if ((i < n) && al_truthy(&(xac_lean_ident_char_p(al_at(s, i))))) {
         xac_lean_scan_ident_end(s, al_wrap((i + 1)), n)
     } else {
         i
@@ -6914,13 +6946,13 @@ pub fn xac_scan_bar_defmacro(s: String, idx: i64, n: i64, pos: i64, ok: bool) ->
     } else {
         let cc = al_at(s, idx);
         if (cc == 124) {
-            cons((if al_truthy(ok) { (pos == 8) } else { None }), al_wrap((idx + 1)))
+            cons((if al_truthy(&(ok)) { (pos == 8) } else { None }), al_wrap((idx + 1)))
         } else if (cc == 92) {
             if (al_wrap((idx + 1)) >= n) {
                 cons(None, n)
             } else {
                 let uc = xac_bar_unesc_char(al_at(s, al_wrap((idx + 1))));
-                let nok = if al_truthy(ok) {
+                let nok = if al_truthy(&(ok)) {
                     ((pos < 8) && (xac_ascii_tolower(uc) == xac_defmacro_byte(pos)))
                 } else {
                     None
@@ -6928,7 +6960,7 @@ pub fn xac_scan_bar_defmacro(s: String, idx: i64, n: i64, pos: i64, ok: bool) ->
                 xac_scan_bar_defmacro(s, al_wrap((idx + 2)), n, al_wrap((pos + 1)), nok)
             }
         } else {
-            let nok = if al_truthy(ok) {
+            let nok = if al_truthy(&(ok)) {
                 ((pos < 8) && (xac_ascii_tolower(cc) == xac_defmacro_byte(pos)))
             } else {
                 None
@@ -6948,16 +6980,16 @@ pub fn xac_may_have_defmacro_loop(s: String, i: i64, n: i64, prev_delim: bool) -
             xac_may_have_defmacro_loop(s, xac_skip_comment(s, al_wrap((i + 1)), n), n, true)
         } else if (cc == 34) {
             xac_may_have_defmacro_loop(s, xac_skip_str_bytes(s, al_wrap((i + 1)), n), n, true)
-        } else if (al_truthy(prev_delim) && (cc == 124)) {
+        } else if (al_truthy(&(prev_delim)) && (cc == 124)) {
             let res = xac_scan_bar_defmacro(s, al_wrap((i + 1)), n, 0, true);
-            if al_truthy(head(res)) {
+            if al_truthy(&(head(res))) {
                 true
             } else {
                 xac_may_have_defmacro_loop(s, tail(res), n, true)
             }
-        } else if al_truthy(xac_is_delim(cc)) {
+        } else if al_truthy(&(xac_is_delim(cc))) {
             xac_may_have_defmacro_loop(s, al_wrap((i + 1)), n, true)
-        } else if (al_truthy(prev_delim) && al_truthy(xac_match_defmacro_at_p(s, i, n))) {
+        } else if (al_truthy(&(prev_delim)) && al_truthy(&(xac_match_defmacro_at_p(s, i, n)))) {
             true
         } else {
             xac_may_have_defmacro_loop(s, al_wrap((i + 1)), n, None)
@@ -6994,7 +7026,7 @@ pub fn xac_may_have_defmacro_p(s: Val) -> bool {
 // !caps: (!fs-ro !exec !try)
 fn xac_macro_cache_enabled_p(opts: XacOpts) -> bool {
     (
-        (!al_truthy(opts.get("no-macro-cache"))) &&
+        (!al_truthy(&(opts.get("no-macro-cache")))) &&
         (
             (!(xac_getenv("ALIEN_NO_MACRO_CACHE") == "1")) &&
             (
@@ -7010,7 +7042,7 @@ fn xac_macro_cache_enabled_p(opts: XacOpts) -> bool {
 // !caps: (!fs-ro !exec !try)
 fn xac_macro_cache_env(name: String) -> Val {
     let value = xac_getenv(name);
-    if (al_truthy(value) && (value.len() > 0)) {
+    if (al_truthy(&(value)) && (value.len() > 0)) {
         value
     } else {
         None
@@ -7022,27 +7054,27 @@ fn xac_macro_cache_env(name: String) -> Val {
 // !caps: (!fs-ro !exec !try)
 fn xac_macro_cache_root() -> Val {
     let direct = xac_macro_cache_env("ALIEN_MACRO_CACHE");
-    if al_truthy(direct) {
-        if al_truthy(xac_abs_path_p(direct)) {
+    if al_truthy(&(direct)) {
+        if al_truthy(&(xac_abs_path_p(direct))) {
             cons(direct, None)
         } else {
             None
         }
     } else {
         let derived = xac_macro_cache_env("ALIEN_DERIVED_CACHE");
-        if al_truthy(derived) {
-            if al_truthy(xac_abs_path_p(derived)) {
+        if al_truthy(&(derived)) {
+            if al_truthy(&(xac_abs_path_p(derived))) {
                 cons(xac_path_join(derived, "macros"), true)
             } else {
                 None
             }
         } else {
             let xdg = xac_macro_cache_env("XDG_CACHE_HOME");
-            if al_truthy(xac_abs_path_p(xdg)) {
+            if al_truthy(&(xac_abs_path_p(xdg))) {
                 cons(xac_path_join(xdg, "alien-macros"), None)
             } else {
                 let home = xac_macro_cache_env("HOME");
-                if al_truthy(xac_abs_path_p(home)) {
+                if al_truthy(&(xac_abs_path_p(home))) {
                     cons(xac_path_join(home, ".cache/alien-macros"), true)
                 } else {
                     None
@@ -7094,10 +7126,10 @@ fn xac_macro_dir_state(parent: String, segs: XacStrList, sticky: bool) -> Val {
         dir
     } else {
         let mode = nth(2, st);
-        if (!(al_truthy(nth(3, st)))) {
+        if (!(al_truthy(&(nth(3, st))))) {
             sym("unsafe")
-        } else if ((al_truthy(sticky) || tail(segs).is_none()) &&
-            (!(((mode & 4095) == 448) && al_truthy(xac_try_lstat(concat(dir, "/.")))))) {
+        } else if ((al_truthy(&(sticky)) || tail(segs).is_none()) &&
+            (!(((mode & 4095) == 448) && al_truthy(&(xac_try_lstat(concat(dir, "/."))))))) {
             sym("unsafe")
         } else if tail(segs).is_none() {
             sym("ready")
@@ -7105,7 +7137,7 @@ fn xac_macro_dir_state(parent: String, segs: XacStrList, sticky: bool) -> Val {
             xac_macro_dir_state(dir, tail(segs), None)
         } else if (((dir == "/tmp") || (dir == "/var/tmp") || (dir == "/dev/shm")) &&
             (!((mode & 512) == 0)) &&
-            al_truthy(xac_protected_symlinks_p())) {
+            al_truthy(&(xac_protected_symlinks_p()))) {
             xac_macro_dir_state(dir, tail(segs), true)
         } else {
             sym("unsafe")
@@ -7124,7 +7156,7 @@ fn xac_macro_create_dir(dir: String, leaf: bool) -> Val {
             "PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod -- 00700 \"$1\" 2>/dev/null || chmod -- 0700 \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi",
             "_",
             dir,
-            (if al_truthy(leaf) { "yes" } else { "no" })
+            (if al_truthy(&(leaf)) { "yes" } else { "no" })
         ],
         ""
     )
@@ -7148,7 +7180,7 @@ fn xac_macro_ensure_dir(dir: String, segs: XacStrList, make_parent: bool) -> Val
         } else {
             None
         }
-    } else if (al_truthy(make_parent) && (state == xac_path_parent(dir))) {
+    } else if (al_truthy(&(make_parent)) && (state == xac_path_parent(dir))) {
         xa_try(
             (|| {
                 xac_macro_create_dir(state, None)
@@ -7164,16 +7196,16 @@ fn xac_macro_ensure_dir(dir: String, segs: XacStrList, make_parent: bool) -> Val
 // local
 // !caps: (!fs-ro !exec !try)
 fn xac_macro_cache_dir(opts: XacOpts) -> Val {
-    if (!al_truthy(xac_macro_cache_enabled_p(opts))) {
+    if (!al_truthy(&(xac_macro_cache_enabled_p(opts)))) {
         None
     } else {
         let root = xac_macro_cache_root();
-        let abs_2 = (if al_truthy(root) { head(root) } else { None });
-        let segs = (if al_truthy(abs_2) { xac_split_path_segs(abs_2) } else { None });
-        if (al_truthy(segs) &&
-            (!al_truthy(xac_has_bad_path_ctrl_p(abs_2))) &&
-            (!al_truthy(xac_has_dot_seg_p(segs))) &&
-            al_truthy(xac_macro_cache_dac_p())) {
+        let abs_2 = (if al_truthy(&(root)) { head(root) } else { None });
+        let segs = (if al_truthy(&(abs_2)) { xac_split_path_segs(abs_2) } else { None });
+        if (al_truthy(&(segs)) &&
+            (!al_truthy(&(xac_has_bad_path_ctrl_p(abs_2)))) &&
+            (!al_truthy(&(xac_has_dot_seg_p(segs)))) &&
+            al_truthy(&(xac_macro_cache_dac_p()))) {
             xac_macro_ensure_dir(concat("/", string_join(segs, "/")), segs, tail(root))
         } else {
             None
@@ -7217,7 +7249,7 @@ fn xac_macro_hex64_loop(s: String, i: i64) -> bool {
 // local
 // !caps: (!fs-ro !exec !try)
 fn xac_macro_compiler_stat_fp(path: String) -> Val {
-    let ex = if al_truthy(xac_host_is_macos_p()) {
+    let ex = if al_truthy(&(xac_host_is_macos_p())) {
         sys_exec(vec!["/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", path], "")
     } else {
         sys_exec(vec!["/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", path], "")
@@ -7235,7 +7267,7 @@ fn xac_macro_compiler_stat_fp(path: String) -> Val {
 // !caps: (!fs-ro !try)
 fn xac_macro_read_comp_sha(cf: String) -> Val {
     let st = xac_try_lstat(cf);
-    if (al_truthy(st) && (nth(2, st) == 33152) && (head(st) == 64)) {
+    if (al_truthy(&(st)) && (nth(2, st) == 33152) && (head(st) == 64)) {
         let r = xa_try(
             (|| {
                 read_file(cf)
@@ -7244,7 +7276,7 @@ fn xac_macro_read_comp_sha(cf: String) -> Val {
         if (al_eq(al_at(r, 0), sym("ok")) &&
             stringp(al_at(r, 1)) &&
             ((al_at(r, 1)).len() == 64) &&
-            al_truthy(xac_macro_hex64_loop(al_at(r, 1), 0))) {
+            al_truthy(&(xac_macro_hex64_loop(al_at(r, 1), 0)))) {
             al_at(r, 1)
         } else {
             None
@@ -7262,8 +7294,8 @@ fn xac_macro_comp_files(names: XacStrList, acc: XacStrList) -> XacStrList {
     } else {
         let name = head(names);
         let ok = if (name.len() == 76) {
-            if al_truthy(xac_starts_with_p(name, "comp_")) {
-                if al_truthy(xac_str_ends_with_p(name, ".sha256")) {
+            if al_truthy(&(xac_starts_with_p(name, "comp_"))) {
+                if al_truthy(&(xac_str_ends_with_p(name, ".sha256"))) {
                     xac_macro_hex64_loop((&name[5..69] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0)
                 } else {
                     None
@@ -7274,7 +7306,7 @@ fn xac_macro_comp_files(names: XacStrList, acc: XacStrList) -> XacStrList {
         } else {
             None
         };
-        xac_macro_comp_files(tail(names), (if al_truthy(ok) { cons(name, acc) } else { acc }))
+        xac_macro_comp_files(tail(names), (if al_truthy(&(ok)) { cons(name, acc) } else { acc }))
     }
 }
 
@@ -7286,7 +7318,7 @@ fn xac_macro_prune_comp_loop(dir: String, files: XacStrList, keep: String, exces
         None
     } else {
         let p = xac_path_join(dir, head(files));
-        let rm = (if (p == keep) { 0 } else { (if al_truthy(sys_unlink(p)) { 1 } else { 0 }) });
+        let rm = (if (p == keep) { 0 } else { (if al_truthy(&(sys_unlink(p))) { 1 } else { 0 }) });
         xac_macro_prune_comp_loop(dir, tail(files), keep, al_wrap((excess - rm)))
     }
 }
@@ -7296,11 +7328,11 @@ fn xac_macro_prune_comp_loop(dir: String, files: XacStrList, keep: String, exces
 // !caps: (!fs !try)
 fn xac_macro_publish_comp_sha(dir: String, cf: String, digest: String) -> Val {
     let id = xac_read_proc_uuid();
-    if al_truthy(id) {
+    if al_truthy(&(id)) {
         let tmp = xac_path_join(dir, concat(".tmp.", id, ".sha256"));
         let _ = xa_try(
             (|| {
-                if (al_truthy(bytes_write_file(digest, tmp, 384)) && al_truthy(sys_rename(tmp, cf))) {
+                if (al_truthy(&(bytes_write_file(digest, tmp, 384))) && al_truthy(&(sys_rename(tmp, cf)))) {
                     let cfs = xac_macro_comp_files(sys_readdir(dir), None);
                     let n = cfs.len();
                     if (n > 16) {
@@ -7371,14 +7403,14 @@ fn xac_macro_compiler_digest(dir: String, path: String, size: i64) -> Val {
 // !caps: (!fs !exec !try)
 fn xac_macro_context(opts: XacOpts, compiler: String) -> Val {
     let dir = xac_macro_cache_dir(opts);
-    let path = (if al_truthy(dir) { xac_realpath(compiler) } else { None });
-    let st = (if al_truthy(path) { xac_try_stat(path) } else { None });
-    let digest = if al_truthy(xac_stat_regular_p(st)) {
+    let path = (if al_truthy(&(dir)) { xac_realpath(compiler) } else { None });
+    let st = (if al_truthy(&(path)) { xac_try_stat(path) } else { None });
+    let digest = if al_truthy(&(xac_stat_regular_p(st))) {
         xac_macro_compiler_digest(dir, path, head(st))
     } else {
         None
     };
-    if (al_truthy(digest) && (st == xac_try_stat(path))) {
+    if (al_truthy(&(digest)) && (st == xac_try_stat(path))) {
         cons(dir, format_sexp(vec![path, st, digest]))
     } else {
         None
@@ -7404,12 +7436,12 @@ fn xac_macro_read(entry: String) -> Val {
     let src = concat(entry, ".aln");
     let sum_2 = concat(entry, ".sha256");
     let ss = xac_try_lstat(sum_2);
-    let ps = if (al_truthy(ss) && (nth(2, ss) == 33152) && (head(ss) == 64)) {
+    let ps = if (al_truthy(&(ss)) && (nth(2, ss) == 33152) && (head(ss) == 64)) {
         xac_try_lstat(src)
     } else {
         None
     };
-    if (al_truthy(ps) && (nth(2, ps) == 33152) && (head(ps) <= 33554432)) {
+    if (al_truthy(&(ps)) && (nth(2, ps) == 33152) && (head(ps) <= 33554432)) {
         let r = xa_try(
             (|| {
                 let body = read_file(src);
@@ -7438,17 +7470,17 @@ fn xac_macro_prune_stems(names: XacStrList, acc: XacStrList) -> XacStrList {
     } else {
         let name = head(names);
         let n = name.len();
-        let suffix = (if al_truthy(xac_str_ends_with_p(name, ".aln")) { 4 } else { (if al_truthy(xac_str_ends_with_p(name, ".sha256")) { 7 } else { 0 }) });
+        let suffix = (if al_truthy(&(xac_str_ends_with_p(name, ".aln"))) { 4 } else { (if al_truthy(&(xac_str_ends_with_p(name, ".sha256"))) { 7 } else { 0 }) });
         let stem = (&name[0..al_wrap((n - suffix))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let valid = if (suffix > 0) {
-            if al_truthy(al_or(
+            if al_truthy(&(al_or(
                     (if (stem.len() == 68) { xac_starts_with_p(stem, "mod_") } else { None }),
                     || if (stem.len() == 69) {
                         al_or(xac_starts_with_p(stem, "skip_"), || xac_starts_with_p(stem, "prog_"))
                     } else {
                         None
                     }
-                )) {
+                ))) {
                 xac_uuid_chars_p(stem, al_wrap((stem.len() - 64)), stem.len())
             } else {
                 None
@@ -7456,7 +7488,7 @@ fn xac_macro_prune_stems(names: XacStrList, acc: XacStrList) -> XacStrList {
         } else {
             None
         };
-        xac_macro_prune_stems(tail(names), (if al_truthy(valid) { cons(stem, acc) } else { acc }))
+        xac_macro_prune_stems(tail(names), (if al_truthy(&(valid)) { cons(stem, acc) } else { acc }))
     }
 }
 
@@ -7471,7 +7503,7 @@ fn xac_macro_prune_loop(dir: String, stems: XacStrList, keep: String, excess: i6
         let removed = if (entry == keep) {
             0
         } else {
-            al_wrap(((if al_truthy(sys_unlink(concat(entry, ".aln"))) { 1 } else { 0 }) + (if al_truthy(sys_unlink(concat(entry, ".sha256"))) { 1 } else { 0 })))
+            al_wrap(((if al_truthy(&(sys_unlink(concat(entry, ".aln")))) { 1 } else { 0 }) + (if al_truthy(&(sys_unlink(concat(entry, ".sha256")))) { 1 } else { 0 })))
         };
         xac_macro_prune_loop(dir, tail(stems), keep, al_wrap((excess - removed)))
     }
@@ -7486,14 +7518,14 @@ fn xac_macro_prune_temps(dir: String, names: XacStrList, cutoff: i64) -> Val {
     } else {
         let name = head(names);
         let n = name.len();
-        let end = (if al_truthy(xac_str_ends_with_p(name, ".aln")) { al_wrap((n - 4)) } else { (if al_truthy(xac_str_ends_with_p(name, ".sha256")) { al_wrap((n - 7)) } else { 0 }) });
+        let end = (if al_truthy(&(xac_str_ends_with_p(name, ".aln"))) { al_wrap((n - 4)) } else { (if al_truthy(&(xac_str_ends_with_p(name, ".sha256"))) { al_wrap((n - 7)) } else { 0 }) });
         if ((end >= 41) &&
             (end <= 69) &&
-            al_truthy(xac_starts_with_p(name, ".tmp.")) &&
-            al_truthy(xac_uuid_chars_p(name, 5, end))) {
+            al_truthy(&(xac_starts_with_p(name, ".tmp."))) &&
+            al_truthy(&(xac_uuid_chars_p(name, 5, end)))) {
             let path = xac_path_join(dir, name);
             let st = xac_try_lstat(path);
-            if (al_truthy(xac_stat_regular_p(st)) && (nth(1, st) < cutoff)) {
+            if (al_truthy(&(xac_stat_regular_p(st))) && (nth(1, st) < cutoff)) {
                 sys_unlink(path);
             }
         }
@@ -7506,22 +7538,22 @@ fn xac_macro_prune_temps(dir: String, names: XacStrList, cutoff: i64) -> Val {
 // !caps: (!fs !try)
 fn xac_macro_publish(ctx: Val, entry: String, body: String) -> Val {
     let id = (if (body.len() <= 33554432) { xac_read_proc_uuid() } else { None });
-    if al_truthy(id) {
+    if al_truthy(&(id)) {
         let dir = head(ctx);
         let tmp = xac_path_join(dir, concat(".tmp.", id));
         let s = concat(tmp, ".sha256");
         let p = concat(tmp, ".aln");
         let _ = xa_try(
             (|| {
-                if (al_truthy(bytes_write_file(xac_macro_digest(body), s, 384)) &&
-                    al_truthy(bytes_write_file(body, p, 384)) &&
-                    al_truthy(sys_rename(s, concat(entry, ".sha256"))) &&
-                    al_truthy(sys_rename(p, concat(entry, ".aln")))) {
+                if (al_truthy(&(bytes_write_file(xac_macro_digest(body), s, 384))) &&
+                    al_truthy(&(bytes_write_file(body, p, 384))) &&
+                    al_truthy(&(sys_rename(s, concat(entry, ".sha256")))) &&
+                    al_truthy(&(sys_rename(p, concat(entry, ".aln"))))) {
                     let names = sys_readdir(dir);
                     let published = xac_try_lstat(concat(entry, ".aln"));
                     let stems = xac_macro_prune_stems(names, None);
                     let n = stems.len();
-                    if al_truthy(published) {
+                    if al_truthy(&(published)) {
                         xac_macro_prune_temps(dir, names, (nth(1, published) - 86400));
                     }
                     if (n > 1024) {
@@ -7546,7 +7578,7 @@ fn xac_macro_publish(ctx: Val, entry: String, body: String) -> Val {
 // local
 // !caps: (!fs !exec !try)
 fn xac_cleanup_source_stage(pair: Val) -> Val {
-    if al_truthy(pair) {
+    if al_truthy(&(pair)) {
         let tok = head(pair);
         if al_eq(tok, sym("file")) {
             let _ = xa_try(
@@ -7568,7 +7600,7 @@ fn xac_cleanup_source_stage(pair: Val) -> Val {
 // !caps: (!fs !exec !try)
 fn xac_stage_source(src: String) -> XacResult<Val> {
     let sf = xac_alloc_staging_file(xac_tmp_base(), src);
-    if al_truthy(sf) {
+    if al_truthy(&(sf)) {
         cons(true, sf)
     } else {
         xac_let_ok_with(e(cons(None, e)), dir(xac_mktemp_dir("xa_cli_src"))(), {
@@ -7603,7 +7635,7 @@ fn xac_macro_run(runner: Val, entry: String, path: String) -> Val {
 // !caps: (!fs !exec !try)
 fn xac_macro_run_snapshot(runner: Val, entry: String, src: String) -> Val {
     let st = xac_stage_source(src);
-    if al_truthy(head(st)) {
+    if al_truthy(&(head(st))) {
         let pair = tail(st);
         let r = xa_try(
             (|| {
@@ -7666,10 +7698,10 @@ fn xac_forms_have_defmacro_p(forms: Val) -> bool {
 /// Detect surviving top-level `defmacro` forms in an expanded payload so compile/JIT never runs a spurious second pass.
 // local
 fn xac_expanded_has_defmacro_p(txt: String) -> bool {
-    if al_truthy(xac_may_have_defmacro_p(txt)) {
+    if al_truthy(&(xac_may_have_defmacro_p(txt))) {
         {
             let r = xac_parse_lisp(txt);
-            if al_truthy(head(r)) {
+            if al_truthy(&(head(r))) {
                 xac_forms_have_defmacro_p(tail(r))
             } else {
                 true
@@ -7684,16 +7716,20 @@ fn xac_expanded_has_defmacro_p(txt: String) -> bool {
 // local
 // !caps: (!fs !exec !try)
 fn xac_expand_macro_input(opts: XacOpts, runner: Val, src_path: String, src: String, bundle: Val, required: bool) -> XacTagged<Val> {
-    let ctx = (if al_truthy(bundle) { al_at(head(bundle), 1) } else { xac_macro_context(opts, tail(runner)) });
-    if (al_truthy(ctx) || al_truthy(required)) {
+    let ctx = if al_truthy(&(bundle)) {
+        al_at(head(bundle), 1)
+    } else {
+        xac_macro_context(opts, tail(runner))
+    };
+    if (al_truthy(&(ctx)) || al_truthy(&(required))) {
         let r = xac_macro_program(runner, ctx, src_path, src);
         if (nth(0, r) == 0) {
-            if ((!al_truthy(required)) && al_truthy(xac_expanded_has_defmacro_p(nth(1, r)))) {
+            if ((!al_truthy(&(required))) && al_truthy(&(xac_expanded_has_defmacro_p(nth(1, r))))) {
                 cons(sym("direct"), src_path)
             } else {
-                xac_let_ok_with(e((if al_truthy(required) { cons(sym("err"), e) } else { cons(sym("direct"), src_path) })), (stage(xac_stage_source(nth(1, r))))(), cons(sym("expanded"), stage))
+                xac_let_ok_with(e((if al_truthy(&(required)) { cons(sym("err"), e) } else { cons(sym("direct"), src_path) })), (stage(xac_stage_source(nth(1, r))))(), cons(sym("expanded"), stage))
             }
-        } else if al_truthy(required) {
+        } else if al_truthy(&(required)) {
             cons(sym("err"), xac_pick_err_msg(nth(1, r), nth(2, r), "macro expansion failed"))
         } else {
             cons(sym("direct"), src_path)
@@ -7707,8 +7743,8 @@ fn xac_expand_macro_input(opts: XacOpts, runner: Val, src_path: String, src: Str
 // local
 // !caps: (!fs-ro !exec !try)
 fn xac_bundle_compiler(opts: XacOpts, self_dir: String, bundle: Val) -> XacResult<String> {
-    let runner = (if al_truthy(bundle) { al_at(head(bundle), 2) } else { None });
-    if al_truthy(runner) {
+    let runner = (if al_truthy(&(bundle)) { al_at(head(bundle), 2) } else { None });
+    if al_truthy(&(runner)) {
         cons(true, tail(runner))
     } else {
         xac_resolve_compiler(opts, self_dir)
@@ -7725,7 +7761,7 @@ pub fn xac_maybe_expand_macros(opts: XacOpts, self_dir: String, src_path: String
     );
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
         cons(sym("err"), format_sexp(al_at(r, 1)))
-    } else if (!(al_truthy(xac_may_have_defmacro_p(al_at(r, 1))))) {
+    } else if (!(al_truthy(&(xac_may_have_defmacro_p(al_at(r, 1)))))) {
         cons(sym("direct"), src_path)
     } else {
         xac_let_ok_with(e(cons(sym("err"), e)), (compiler(xac_bundle_compiler(opts, self_dir, bundle)))(), xac_expand_macro_input(opts, cons(None, compiler), src_path, al_at(r, 1), bundle, true))
@@ -7742,12 +7778,12 @@ fn xac_macro_source_input(opts: XacOpts, runner: Val, src_path: String, bundle: 
         })
     );
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
-        if al_truthy(required) {
+        if al_truthy(&(required)) {
             cons(sym("err"), format_sexp(al_at(r, 1)))
         } else {
             cons(sym("direct"), src_path)
         }
-    } else if al_truthy(xac_may_have_defmacro_p(al_at(r, 1))) {
+    } else if al_truthy(&(xac_may_have_defmacro_p(al_at(r, 1)))) {
         xac_expand_macro_input(opts, runner, src_path, al_at(r, 1), bundle, required)
     } else {
         cons(sym("direct"), src_path)
@@ -7758,7 +7794,7 @@ fn xac_macro_source_input(opts: XacOpts, runner: Val, src_path: String, bundle: 
 // local
 // !caps: (!fs !exec !try)
 fn xac_macro_compile_input(opts: XacOpts, runner: Val, src_path: String, bundle: Val) -> XacTagged<Val> {
-    if al_truthy(xac_macro_cache_enabled_p(opts)) {
+    if al_truthy(&(xac_macro_cache_enabled_p(opts))) {
         let r = xa_try(
             (|| {
                 xac_macro_source_input(opts, runner, src_path, bundle, None)
@@ -7780,7 +7816,7 @@ pub fn xac_find_bad_opt_key(ks: XacStrList, opts: XacOpts, allowed_p: impl Fn(St
         None
     } else {
         let k = head(ks);
-        if ((!opts.get(k).is_none()) && (!al_truthy(allowed_p(k)))) {
+        if ((!opts.get(k).is_none()) && (!al_truthy(&(allowed_p(k))))) {
             k
         } else {
             xac_find_bad_opt_key(tail(ks), opts, allowed_p)
@@ -7831,18 +7867,18 @@ pub fn xac_expand_macros_conflict_err(opts: XacOpts) -> Val {
 pub fn xac_validate_expand_out(opts: XacOpts, out_p: Val, compiler: String) -> Val {
     if out_p.is_none() {
         None
-    } else if ((out_p.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(out_p))) {
+    } else if ((out_p.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(out_p)))) {
         concat("invalid --out path: ", out_p)
     } else {
         let shit = xac_path_symlink_hit(out_p);
         if (!shit.is_none()) {
             concat("Security error: refusing symlinked --out path: ", shit)
-        } else if al_truthy(xac_build_output_alias_p(opts, out_p, compiler)) {
+        } else if al_truthy(&(xac_build_output_alias_p(opts, out_p, compiler))) {
             "output aliases a compiler input"
-        } else if al_truthy({
+        } else if al_truthy(&({
             let st = xac_try_stat(out_p);
-            (if al_truthy(st) { nth(3, st) } else { None })
-        }) {
+            (if al_truthy(&(st)) { nth(3, st) } else { None })
+        })) {
             concat("--out path is a directory: ", out_p)
         } else {
             None
@@ -7859,7 +7895,7 @@ pub fn xac_do_expand_macros(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
         xac_err_opts(opts, "expand-macros", conf_err, 1, t0)
     } else if file_p.is_none() {
         xac_err_opts(opts, "expand-macros", "--expand-macros requires --file <path>", 1, t0)
-    } else if (!al_truthy(xac_regular_file_p(file_p))) {
+    } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, "expand-macros", concat("input file not found: ", file_p), 1, t0)
     } else {
         xac_let_tagged(e(xac_err_opts(opts, "expand-macros", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_ok_with(e(
@@ -7877,10 +7913,14 @@ pub fn xac_do_expand_macros(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                 let probe = xa_try(
                     (|| {
                         let src = read_file(work_path);
-                        let ctx = if al_truthy(bpair) {
+                        let ctx = if al_truthy(&(bpair)) {
                             al_at(head(bpair), 1)
                         } else {
-                            (if al_truthy(xac_may_have_defmacro_p(src)) { xac_macro_context(opts, compiler) } else { None })
+                            if al_truthy(&(xac_may_have_defmacro_p(src))) {
+                                xac_macro_context(opts, compiler)
+                            } else {
+                                None
+                            }
                         };
                         xac_macro_program(cons(None, compiler), ctx, work_path, src)
                     })
@@ -7896,7 +7936,7 @@ pub fn xac_do_expand_macros(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                 let nrc = xac_norm_rc(rc);
                 xac_cleanup_bundle(bpair);
                 if (!(rc == 0)) {
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         xac_emit_json_err("expand-macros", xac_pick_err_msg(out, err, "macro expansion failed"), nrc, t0)
                     } else {
                         xac_forward_io(out, err);
@@ -7915,7 +7955,7 @@ pub fn xac_do_expand_macros(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                     };
                     if (!(al_eq(al_at(wres, 0), sym("ok")))) {
                         xac_err_opts(opts, "expand-macros", concat("cannot write --out file ", out_p, ": ", (if stringp(al_at(wres, 1)) { al_at(wres, 1) } else { format_sexp(al_at(wres, 1)) })), 1, t0)
-                    } else if al_truthy(opts.get("json")) {
+                    } else if al_truthy(&(opts.get("json"))) {
                         print(
                             bytes_concat(
                                 vec![
@@ -7996,18 +8036,18 @@ pub fn xac_emit_air_bad_key(ks: XacStrList, opts: XacOpts) -> Val {
 
 /// Reject mutually exclusive or unsupported flag combinations with --emit-air / --emit-air-l.
 pub fn xac_emit_air_conflict_err(opts: XacOpts) -> Val {
-    if (al_truthy(opts.get("emit-air")) && al_truthy(opts.get("emit-air-l"))) {
+    if (al_truthy(&(opts.get("emit-air"))) && al_truthy(&(opts.get("emit-air-l")))) {
         "--emit-air and --emit-air-l are mutually exclusive"
     } else if (!opts.get("manifest").is_none()) {
         "--emit-air/--emit-air-l does not support --aln-manifest (use --file <path>)"
-    } else if al_truthy(xac_has_bad_ctrl_p(opts.get("caps"))) {
+    } else if al_truthy(&(xac_has_bad_ctrl_p(opts.get("caps")))) {
         "unsafe control character in --caps"
     } else {
         let badk = xac_emit_air_bad_key(map_keys(opts), opts);
         if badk.is_none() {
             None
         } else {
-            concat((if al_truthy(opts.get("emit-air-l")) { "--emit-air-l" } else { "--emit-air" }), " cannot be combined with ", xac_flag_for_key(opts, badk))
+            concat((if al_truthy(&(opts.get("emit-air-l"))) { "--emit-air-l" } else { "--emit-air" }), " cannot be combined with ", xac_flag_for_key(opts, badk))
         }
     }
 }
@@ -8015,21 +8055,21 @@ pub fn xac_emit_air_conflict_err(opts: XacOpts) -> Val {
 /// Serialize caps, shake, and O2 options into the S-expression arg list for AIR text emission.
 pub fn xac_emit_air_args_str(opts: XacOpts) -> String {
     let caps_str = al_map_get_or(opts, "caps", "all");
-    concat("(", xac_lisp_str(caps_str), " ", (if al_truthy(opts.get("shake")) { "t " } else { "nil " }), (if al_truthy(opts.get("o2")) { "t)" } else { "nil)" }))
+    concat("(", xac_lisp_str(caps_str), " ", (if al_truthy(&(opts.get("shake"))) { "t " } else { "nil " }), (if al_truthy(&(opts.get("o2"))) { "t)" } else { "nil)" }))
 }
 
 /// Handle --emit-air and --emit-air-l: bundle imports, invoke the compiler's AIR text emitter, and write stdout or --out.
 // !caps: (!io !fs !exec !try)
 pub fn xac_do_emit_air(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let is_l = opts.get("emit-air-l");
-    let stage = (if al_truthy(is_l) { "emit-air-l" } else { "emit-air" });
+    let stage = (if al_truthy(&(is_l)) { "emit-air-l" } else { "emit-air" });
     let file_p = opts.get("file");
     let conf_err = xac_emit_air_conflict_err(opts);
     if (!conf_err.is_none()) {
         xac_err_opts(opts, stage, conf_err, 1, t0)
     } else if file_p.is_none() {
         xac_err_opts(opts, stage, concat("--", stage, " requires --file <path>"), 1, t0)
-    } else if (!al_truthy(xac_regular_file_p(file_p))) {
+    } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, stage, concat("input file not found: ", file_p), 1, t0)
     } else {
         xac_let_tagged(e(xac_err_opts(opts, stage, e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_ok_with(e(
@@ -8044,7 +8084,7 @@ pub fn xac_do_emit_air(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                 xac_cleanup_bundle(bpair);
                 xac_err_opts(opts, stage, oerr, 1, t0)
             } else {
-                let entry = (if al_truthy(is_l) { "xa-emit-air-l-text" } else { "xa-emit-air-text" });
+                let entry = (if al_truthy(&(is_l)) { "xa-emit-air-l-text" } else { "xa-emit-air-text" });
                 let cmd0 = vec![
                     compiler,
                     "--call",
@@ -8055,7 +8095,11 @@ pub fn xac_do_emit_air(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                     xac_emit_air_args_str(opts),
                     "--raw"
                 ];
-                let cmd = (if al_truthy(opts.get("strict-types")) { append(cmd0, vec!["--strict-types"]) } else { cmd0 });
+                let cmd = if al_truthy(&(opts.get("strict-types"))) {
+                    append(cmd0, vec!["--strict-types"])
+                } else {
+                    cmd0
+                };
                 let ex = sys_exec(cmd, "");
                 let rc = nth(0, ex);
                 let out = nth(1, ex);
@@ -8063,7 +8107,7 @@ pub fn xac_do_emit_air(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                 let nrc = xac_norm_rc(rc);
                 xac_cleanup_bundle(bpair);
                 if (!(rc == 0)) {
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         xac_emit_json_err(stage, xac_pick_err_msg(out, err, "AIR emission failed"), nrc, t0)
                     } else {
                         xac_forward_io(out, err);
@@ -8082,7 +8126,7 @@ pub fn xac_do_emit_air(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                     };
                     if (!(al_eq(al_at(wres, 0), sym("ok")))) {
                         xac_err_opts(opts, stage, concat("cannot write --out file ", out_p, ": ", (if stringp(al_at(wres, 1)) { al_at(wres, 1) } else { format_sexp(al_at(wres, 1)) })), 1, t0)
-                    } else if al_truthy(opts.get("json")) {
+                    } else if al_truthy(&(opts.get("json"))) {
                         print(
                             bytes_concat(
                                 vec![
@@ -8283,12 +8327,12 @@ pub fn xac_valid_mod_name_loop(s: String, i: i64, n: i64, seg_len: i64, seg_cnt:
                 xac_valid_mod_name_loop(s, al_wrap((i + 1)), n, 0, al_wrap((seg_cnt + 1)))
             }
         } else if (seg_len == 0) {
-            if al_truthy(xac_mod_seg_start_p(c)) {
+            if al_truthy(&(xac_mod_seg_start_p(c))) {
                 xac_valid_mod_name_loop(s, al_wrap((i + 1)), n, 1, seg_cnt)
             } else {
                 None
             }
-        } else if al_truthy(xac_mod_seg_char_p(c)) {
+        } else if al_truthy(&(xac_mod_seg_char_p(c))) {
             xac_valid_mod_name_loop(s, al_wrap((i + 1)), n, al_wrap((seg_len + 1)), seg_cnt)
         } else {
             None
@@ -8329,7 +8373,7 @@ pub fn xac_split_mod_segs(name: String) -> XacStrList {
 /// Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
 // !caps: (!fs-ro !try)
 pub fn xac_symlink_p(path: Val) -> bool {
-    if (path.is_none() || (path.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(path))) {
+    if (path.is_none() || (path.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(path)))) {
         None
     } else {
         xac_lstat_symlink_p(xac_strip_trailing_slashes(path))
@@ -8353,7 +8397,7 @@ pub fn xac_proc_env_find_loop(buf: String, pos: i64, n: i64, name: String, nlen:
         let elen = al_wrap((end - pos));
         if ((elen > nlen) &&
             (al_at(buf, al_wrap((pos + nlen))) == 61) &&
-            al_truthy(xac_match_at_loop(buf, pos, name, 0, nlen))) {
+            al_truthy(&(xac_match_at_loop(buf, pos, name, 0, nlen)))) {
             cons(
                 true,
                 (&buf[al_wrap((pos + al_wrap((nlen + 1))))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -8411,11 +8455,11 @@ pub fn xac_logical_cwd() -> Val {
     } else {
         let pwd_raw = xac_getenv("PWD");
         if ((!pwd_raw.is_none()) &&
-            al_truthy(xac_abs_path_p(pwd_raw)) &&
-            (!al_truthy(xac_has_bad_path_ctrl_p(pwd_raw)))) {
+            al_truthy(&(xac_abs_path_p(pwd_raw))) &&
+            (!al_truthy(&(xac_has_bad_path_ctrl_p(pwd_raw))))) {
             let pwd_clean = xac_strip_trailing_slashes(pwd_raw);
-            if ((!al_truthy(xac_has_dot_seg_p(xac_split_path_segs(pwd_clean)))) &&
-                al_truthy(xac_dir_p(pwd_clean)) &&
+            if ((!al_truthy(&(xac_has_dot_seg_p(xac_split_path_segs(pwd_clean))))) &&
+                al_truthy(&(xac_dir_p(pwd_clean))) &&
                 (xac_realpath(pwd_clean) == phys)) {
                 pwd_clean
             } else {
@@ -8441,7 +8485,7 @@ pub fn xac_walk_abs_symlink_stack(segs: XacStrList, stk: XacStrList) -> Val {
             xac_walk_abs_symlink_stack(rem, (if stk.is_none() { None } else { tail(stk) }))
         } else {
             let next_p = (if stk.is_none() { concat("/", seg) } else { concat(head(stk), "/", seg) });
-            if al_truthy(xac_lstat_symlink_p(next_p)) {
+            if al_truthy(&(xac_lstat_symlink_p(next_p))) {
                 let os = (if stk.is_none() { xac_apple_os_symlink_target(next_p) } else { None });
                 if os.is_none() {
                     next_p
@@ -8474,7 +8518,7 @@ pub fn xac_walk_rel_symlink_stack(segs: XacStrList, stk: Val) -> Val {
             }
         } else {
             let next_p = (if stk.is_none() { seg } else { concat(tail(head(stk)), "/", seg) });
-            if al_truthy(xac_lstat_symlink_p(next_p)) {
+            if al_truthy(&(xac_lstat_symlink_p(next_p))) {
                 next_p
             } else {
                 xac_walk_rel_symlink_stack(rem, cons(cons(seg, next_p), stk))
@@ -8500,11 +8544,11 @@ pub fn xac_check_rel_symlink_hit(rel_path: String) -> Val {
 pub fn xac_mod_path_symlink_hit(path: Val) -> Val {
     if (path.is_none() || (path.len() == 0)) {
         None
-    } else if al_truthy(xac_has_bad_path_ctrl_p(path)) {
+    } else if al_truthy(&(xac_has_bad_path_ctrl_p(path))) {
         path
     } else {
         let p = xac_strip_trailing_slashes(path);
-        if al_truthy(xac_abs_path_p(p)) {
+        if al_truthy(&(xac_abs_path_p(p))) {
             xac_check_abs_symlink_hit(p)
         } else {
             xac_check_rel_symlink_hit(p)
@@ -8517,11 +8561,11 @@ pub fn xac_mod_path_symlink_hit(path: Val) -> Val {
 pub fn xac_path_symlink_hit(path: Val) -> Val {
     if (path.is_none() || (path.len() == 0)) {
         None
-    } else if al_truthy(xac_has_bad_path_ctrl_p(path)) {
+    } else if al_truthy(&(xac_has_bad_path_ctrl_p(path))) {
         path
     } else {
         let p = xac_strip_trailing_slashes(path);
-        if al_truthy(xac_abs_path_p(p)) {
+        if al_truthy(&(xac_abs_path_p(p))) {
             xac_check_abs_symlink_hit(p)
         } else {
             let lcwd = xac_logical_cwd();
@@ -8540,7 +8584,7 @@ pub fn xac_validate_lib_dir(opts: XacOpts) -> Val {
     let ld = opts.get("lib-dir");
     if ld.is_none() {
         None
-    } else if ((ld.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(ld))) {
+    } else if ((ld.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(ld)))) {
         concat("--lib-dir is invalid: ", ld)
     } else {
         let shit = xac_mod_path_symlink_hit(ld);
@@ -8564,14 +8608,14 @@ pub fn xac_probe_mod_segs_loop(cur: String, segs: XacStrList) -> XacTagged<Val> 
         cons(sym("missing"), None)
     } else {
         let last_p = tail(segs).is_none();
-        let seg = (if al_truthy(last_p) { concat(head(segs), ".aln") } else { head(segs) });
+        let seg = (if al_truthy(&(last_p)) { concat(head(segs), ".aln") } else { head(segs) });
         let next_p = (if (al_at(cur, -1) == 47) { concat(cur, seg) } else { concat(cur, "/", seg) });
         let st = xac_try_lstat(next_p);
         if st.is_none() {
             cons(sym("missing"), None)
         } else if ((nth(2, st) & 61440) == 40960) {
             cons(sym("sec"), concat("Security error: refusing symlinked module path: ", next_p))
-        } else if al_truthy(last_p) {
+        } else if al_truthy(&(last_p)) {
             if ((nth(2, st) & 61440) == 32768) {
                 cons(sym("ok"), next_p)
             } else {
@@ -8588,7 +8632,7 @@ pub fn xac_probe_mod_segs_loop(cur: String, segs: XacStrList) -> XacTagged<Val> 
 /// Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
 // !caps: (!fs-ro !try)
 pub fn xac_probe_mod_in_root(root: String, segs: XacStrList) -> XacTagged<Val> {
-    if al_truthy(xac_has_bad_path_ctrl_p(root)) {
+    if al_truthy(&(xac_has_bad_path_ctrl_p(root))) {
         cons(sym("sec"), concat("Security error: invalid search root: ", root))
     } else {
         let r = xac_strip_trailing_slashes(root);
@@ -8613,7 +8657,7 @@ pub fn xac_probe_mod_in_root(root: String, segs: XacStrList) -> XacTagged<Val> {
 /// Locate an imported module file by probing the entry directory first and optional --lib-dir second.
 // !caps: (!fs-ro !try)
 pub fn xac_find_mod_file(mod_name: String, entry_dir: String, lib_dir: Val) -> XacTagged<String> {
-    if (!al_truthy(xac_valid_mod_name_p(mod_name))) {
+    if (!al_truthy(&(xac_valid_mod_name_p(mod_name)))) {
         cons(sym("err"), concat("Security error: invalid module name: ", mod_name))
     } else {
         let segs = xac_split_mod_segs(mod_name);
@@ -8665,7 +8709,7 @@ pub fn xac_check_import_form(form: (Val, Val), cur_mod: Val, seen_imps: XacStrSe
             cons(None, concat("Security error: invalid module name: ", xac_format_bad_mod_arg(arg)))
         } else {
             let nm = arg.to_string();
-            if (!al_truthy(xac_valid_mod_name_p(nm))) {
+            if (!al_truthy(&(xac_valid_mod_name_p(nm)))) {
                 cons(None, concat("Security error: invalid module name: ", nm))
             } else if ((!cur_mod.is_none()) && (nm == cur_mod)) {
                 cons(None, concat("Module error: circular import detected: ", cur_mod, " -> ", cur_mod))
@@ -8806,7 +8850,7 @@ pub fn xac_resolve_dfs_loop(stack: Vec<Val>, visiting: XacStrSet, active: XacStr
                         let imps = al_at(info, 1);
                         if (!inlines.contains_key(mname)) {
                             cons(None, concat("Module error: file ", mpath, " must declare (module ", mname, " ...)"))
-                        } else if al_truthy(xac_str_list_contains_p(imps, mname)) {
+                        } else if al_truthy(&(xac_str_list_contains_p(imps, mname))) {
                             cons(None, concat("Module error: circular import detected: ", mname, " -> ", mname))
                         } else {
                             let ext_imps = xac_filter_ext_imports_loop(imps, inlines, None);
@@ -8864,12 +8908,12 @@ fn xac_dep_source_pairs(parts: Vec<Val>, acc: Vec<XacStrPair>) -> Vec<XacStrPair
 // local
 // !caps: (!fs-ro !exec !try)
 fn xac_resolve_entry_deps_info(opts: XacOpts, entry_path: String, lib_ok: bool) -> XacTagged<Val> {
-    let lib_err = (if al_truthy(lib_ok) { None } else { xac_validate_lib_dir(opts) });
+    let lib_err = (if al_truthy(&(lib_ok)) { None } else { xac_validate_lib_dir(opts) });
     if (!lib_err.is_none()) {
         cons(sym("err"), lib_err)
     } else {
         let src = read_file(entry_path);
-        if (!al_truthy(xac_src_may_have_import_code_p(src))) {
+        if (!al_truthy(&(xac_src_may_have_import_code_p(src)))) {
             cons(sym("direct"), cons(entry_path, src))
         } else {
             xac_let_ok_with(e(cons(sym("err"), e)), (info(xac_scan_file_imports(entry_path, src)))(), {
@@ -8884,9 +8928,9 @@ fn xac_resolve_entry_deps_info(opts: XacOpts, entry_path: String, lib_ok: bool) 
                     let init_st = xac_push_visit_frames(reverse(ext_imps), 1, None);
                     xac_let_ok_with(e(cons(sym("err"), e)), (mods(xac_resolve_dfs_loop(init_st, HashMap::new(), None, HashMap::new(), 0, None, entry_dir, lib_dir)))(), {
                         let pairs = xac_dep_source_pairs(mods, None);
-                        if (al_truthy(xac_module_output_alias_p(opts.get("bin"), pairs)) ||
-                            (al_truthy(opts.get("expand-macros")) &&
-                                al_truthy(xac_module_output_alias_p(opts.get("lean-out"), pairs)))) {
+                        if (al_truthy(&(xac_module_output_alias_p(opts.get("bin"), pairs))) ||
+                            (al_truthy(&(opts.get("expand-macros"))) &&
+                                al_truthy(&(xac_module_output_alias_p(opts.get("lean-out"), pairs))))) {
                             cons(sym("err"), "output aliases an imported source")
                         } else {
                             cons(sym("mods"), append(mods, vec![vec![cons(entry_path, src), None, None, None]]))
@@ -8940,7 +8984,7 @@ pub fn xac_concat_pair_contents_loop(pairs: Vec<XacStrPair>, acc: XacStrList) ->
 /// Check raw bundle parts so macro-free builds never resolve or hash a compiler for the cache.
 // local
 fn xac_macro_pairs_p(pairs: Vec<XacStrPair>) -> bool {
-    if al_truthy(pairs) {
+    if al_truthy(&(pairs)) {
         al_or(xac_may_have_defmacro_p(tail(head(pairs))), || xac_macro_pairs_p(tail(pairs)))
     } else {
         None
@@ -8961,7 +9005,7 @@ fn xac_macro_hdr_name(hdr: Val) -> Val {
 /// Record a lowercased ambient top-level name unless it is missing or collides with reserved `__mg_` gensyms.
 // local
 fn xac_macro_add_name(nm: Val, names: XacStrSet) -> Val {
-    if (stringp(nm) && (nm.len() > 0) && (!(al_truthy(xac_starts_with_p(nm, "__mg_"))))) {
+    if (stringp(nm) && (nm.len() > 0) && (!(al_truthy(&(xac_starts_with_p(nm, "__mg_")))))) {
         map_put(names, nm, true)
     } else {
         None
@@ -8981,8 +9025,8 @@ fn xac_macro_add_struct_fields(sname: String, stk: Vec<Val>, names: XacStrSet) -
         } else if symbolp(x) {
             let fn_ = string_downcase(x.to_string());
             let a = xac_macro_add_name(concat(sname, "-", fn_), names);
-            let b = (if al_truthy(a) { xac_macro_add_name(concat(sname, "-with-", fn_), a) } else { None });
-            if al_truthy(b) {
+            let b = (if al_truthy(&(a)) { xac_macro_add_name(concat(sname, "-with-", fn_), a) } else { None });
+            if al_truthy(&(b)) {
                 xac_macro_add_struct_fields(sname, rem, b)
             } else {
                 None
@@ -9010,7 +9054,7 @@ fn xac_macro_add_data_fields(vname: String, fields: Val, names: XacStrSet) -> Va
         } else {
             names
         };
-        if al_truthy(n1) {
+        if al_truthy(&(n1)) {
             xac_macro_add_data_fields(vname, tail(fields), n1)
         } else {
             None
@@ -9029,16 +9073,16 @@ fn xac_macro_add_data_vars_ex(vars: Val, names: XacStrSet, nulls: XacStrSet) -> 
         let v = head(vars);
         let vs = (if pairp(v) { head(v) } else { v });
         let vn = (if (symbolp(vs) && (!vs.is_none())) { string_downcase(vs.to_string()) } else { None });
-        let n1 = (if al_truthy(vn) { xac_macro_add_name(vn, names) } else { None });
-        let n2 = (if al_truthy(n1) { xac_macro_add_name(concat(vn, "-p"), n1) } else { None });
-        let n3 = (if (al_truthy(n2) && pairp(v)) { xac_macro_add_data_fields(vn, tail(v), n2) } else { n2 });
+        let n1 = (if al_truthy(&(vn)) { xac_macro_add_name(vn, names) } else { None });
+        let n2 = (if al_truthy(&(n1)) { xac_macro_add_name(concat(vn, "-p"), n1) } else { None });
+        let n3 = (if (al_truthy(&(n2)) && pairp(v)) { xac_macro_add_data_fields(vn, tail(v), n2) } else { n2 });
         let is_nullary = (symbolp(v) || (pairp(v) && tail(v).is_none()));
-        let nu1 = if (al_truthy(n3) && al_truthy(is_nullary) && al_truthy(vn)) {
+        let nu1 = if (al_truthy(&(n3)) && al_truthy(&(is_nullary)) && al_truthy(&(vn))) {
             map_put(nulls, vn, true)
         } else {
             nulls
         };
-        if al_truthy(n3) {
+        if al_truthy(&(n3)) {
             xac_macro_add_data_vars_ex(tail(vars), n3, nu1)
         } else {
             None
@@ -9060,8 +9104,8 @@ fn xac_macro_add_trait_methods(ms: Val, names: XacStrSet) -> Val {
         } else {
             None
         };
-        let n1 = (if al_truthy(mn) { xac_macro_add_name(mn, names) } else { None });
-        if al_truthy(n1) {
+        let n1 = (if al_truthy(&(mn)) { xac_macro_add_name(mn, names) } else { None });
+        if al_truthy(&(n1)) {
             xac_macro_add_trait_methods(tail(ms), n1)
         } else {
             None
@@ -9097,51 +9141,51 @@ fn xac_macro_ambient_forms(forms: Val, names: XacStrSet, typs: XacStrSet, nulls:
                 (hn == "defvar") ||
                 (hn == "extern-c")) { {
                 let n1 = xac_macro_add_name(xac_macro_hdr_name(head(tail(f))), names);
-                if al_truthy(n1) {
+                if al_truthy(&(n1)) {
                     vec![n1, typs, nulls]
                 } else {
                     None
                 }
             } } else { (if (hn == "type") { {
                 let tn = xac_macro_hdr_name(head(tail(f)));
-                let n1 = (if al_truthy(tn) { xac_macro_add_name(tn, names) } else { None });
-                if al_truthy(n1) {
+                let n1 = (if al_truthy(&(tn)) { xac_macro_add_name(tn, names) } else { None });
+                if al_truthy(&(n1)) {
                     vec![n1, map_put(typs, tn, true), nulls]
                 } else {
                     None
                 }
             } } else { (if ((hn == "struct") || (hn == "defstruct")) { {
                 let sn = xac_macro_hdr_name(head(tail(f)));
-                let a = (if al_truthy(sn) { xac_macro_add_name(sn, names) } else { None });
-                let b = (if al_truthy(a) { xac_macro_add_name(concat("make-", sn), a) } else { None });
-                let c = (if al_truthy(b) { xac_macro_add_name(concat(sn, "-p"), b) } else { None });
-                let d = (if al_truthy(c) { xac_macro_add_struct_fields(sn, tail(tail(f)), c) } else { None });
-                if al_truthy(d) {
+                let a = (if al_truthy(&(sn)) { xac_macro_add_name(sn, names) } else { None });
+                let b = (if al_truthy(&(a)) { xac_macro_add_name(concat("make-", sn), a) } else { None });
+                let c = (if al_truthy(&(b)) { xac_macro_add_name(concat(sn, "-p"), b) } else { None });
+                let d = (if al_truthy(&(c)) { xac_macro_add_struct_fields(sn, tail(tail(f)), c) } else { None });
+                if al_truthy(&(d)) {
                     vec![d, map_put(typs, sn, true), nulls]
                 } else {
                     None
                 }
             } } else { (if (hn == "data") { {
                 let dn = xac_macro_hdr_name(head(tail(f)));
-                let a = (if al_truthy(dn) { xac_macro_add_name(dn, names) } else { None });
-                let b = (if al_truthy(a) { xac_macro_add_name(concat(dn, "-p"), a) } else { None });
-                let pr = (if al_truthy(b) { xac_macro_add_data_vars_ex(tail(tail(f)), b, nulls) } else { None });
-                if al_truthy(pr) {
+                let a = (if al_truthy(&(dn)) { xac_macro_add_name(dn, names) } else { None });
+                let b = (if al_truthy(&(a)) { xac_macro_add_name(concat(dn, "-p"), a) } else { None });
+                let pr = (if al_truthy(&(b)) { xac_macro_add_data_vars_ex(tail(tail(f)), b, nulls) } else { None });
+                if al_truthy(&(pr)) {
                     vec![head(pr), map_put(typs, dn, true), tail(pr)]
                 } else {
                     None
                 }
             } } else { (if (hn == "trait") { {
                 let tn = xac_macro_hdr_name(head(tail(f)));
-                let a = (if al_truthy(tn) { xac_macro_add_name(tn, names) } else { None });
-                let b = (if al_truthy(a) { xac_macro_add_trait_methods(tail(tail(f)), a) } else { None });
-                if al_truthy(b) {
+                let a = (if al_truthy(&(tn)) { xac_macro_add_name(tn, names) } else { None });
+                let b = (if al_truthy(&(a)) { xac_macro_add_trait_methods(tail(tail(f)), a) } else { None });
+                if al_truthy(&(b)) {
                     vec![b, typs, nulls]
                 } else {
                     None
                 }
             } } else { None }) }) }) }) }) });
-            if al_truthy(st) {
+            if al_truthy(&(st)) {
                 xac_macro_ambient_forms(tail(forms), al_at(st, 0), al_at(st, 1), al_at(st, 2))
             } else {
                 None
@@ -9158,13 +9202,13 @@ fn xac_macro_ambient_scope(parts: Vec<Val>, names: XacStrSet, typs: XacStrSet, n
         vec![names, typs, nulls]
     } else {
         let part = head(parts);
-        if al_truthy(al_at(part, 3)) {
+        if al_truthy(&(al_at(part, 3))) {
             xac_macro_ambient_scope(tail(parts), names, typs, nulls)
         } else {
             let r = xac_parse_lisp(tail(al_at(part, 0)));
-            if al_truthy(head(r)) {
+            if al_truthy(&(head(r))) {
                 let st = xac_macro_ambient_forms(tail(r), names, typs, nulls);
-                if al_truthy(st) {
+                if al_truthy(&(st)) {
                     xac_macro_ambient_scope(tail(parts), al_at(st, 0), al_at(st, 1), al_at(st, 2))
                 } else {
                     None
@@ -9404,7 +9448,7 @@ fn xac_mac_scan_let_bnds(bnds: Val, lex: XacStrSet, blex: XacStrSet, is_st: bool
         let b = head(bnds);
         if (pairp(b) && pairp(tail(b)) && tail(tail(b)).is_none()) {
             let lhs = head(b);
-            let s1 = cons(cons(head(tail(b)), (if al_truthy(is_st) { blex } else { lex })), stk);
+            let s1 = cons(cons(head(tail(b)), (if al_truthy(&(is_st)) { blex } else { lex })), stk);
             let nb = xac_mac_bind_one(lhs, blex);
             let out1 = (if (pairp(lhs) && pairp(tail(lhs))) { xac_mac_all_syms(vec![tail(lhs)], out) } else { out });
             xac_mac_scan_let_bnds(tail(bnds), lex, nb, is_st, s1, out1)
@@ -9459,7 +9503,7 @@ fn xac_mac_scan_match_cls(cls: Val, isrecv: bool, lex: XacStrSet, stk: Vec<Val>)
         } else {
             let pat = head(cl);
             let crem = tail(cl);
-            if (al_truthy(isrecv) &&
+            if (al_truthy(&(isrecv)) &&
                 pairp(pat) &&
                 symbolp(head(pat)) &&
                 (string_downcase(head(pat).to_string()) == ":after") &&
@@ -9514,17 +9558,21 @@ fn xac_mac_scan_eval_syms(stk: Vec<Val>, out: XacStrList) -> XacStrList {
                 let pm = xac_mac_scan_param_meta(head(args), nlex, rem, out);
                 let aft0 = tail(args);
                 let has_ret = if pairp(aft0) {
-                    (if al_truthy(xac_arrow_sym_p(head(aft0))) { pairp(tail(aft0)) } else { None })
+                    (if al_truthy(&(xac_arrow_sym_p(head(aft0)))) { pairp(tail(aft0)) } else { None })
                 } else {
                     None
                 };
-                let out1 = (if al_truthy(has_ret) { xac_mac_all_syms(vec![head(tail(aft0))], tail(pm)) } else { tail(pm) });
-                let stk1 = if (al_truthy(has_ret) && pairp(head(tail(aft0))) && pairp(tail(head(tail(aft0))))) {
+                let out1 = if al_truthy(&(has_ret)) {
+                    xac_mac_all_syms(vec![head(tail(aft0))], tail(pm))
+                } else {
+                    tail(pm)
+                };
+                let stk1 = if (al_truthy(&(has_ret)) && pairp(head(tail(aft0))) && pairp(tail(head(tail(aft0))))) {
                     cons(cons(head(tail(head(tail(aft0)))), map_put(nlex, "result", true)), head(pm))
                 } else {
                     head(pm)
                 };
-                let aft1 = (if al_truthy(has_ret) { tail(tail(aft0)) } else { aft0 });
+                let aft1 = (if al_truthy(&(has_ret)) { tail(tail(aft0)) } else { aft0 });
                 let body = xac_skip_cap_spec(aft1);
                 xac_mac_scan_eval_syms(xac_mac_push_lex(body, nlex, stk1), out1)
             } else if ((hn == "case") && pairp(args)) {
@@ -9572,37 +9620,41 @@ fn xac_mac_mod_def_set(body: Val, defs: XacStrSet, typs: XacStrSet) -> (XacStrSe
                 (hn == "defun-local") ||
                 (hn == "defmacro")) {
                 let nm = xac_macro_hdr_name(head(tail(f)));
-                xac_mac_mod_def_set(tail(body), (if al_truthy(nm) { map_put(defs, nm, true) } else { defs }), typs)
+                xac_mac_mod_def_set(tail(body), (if al_truthy(&(nm)) { map_put(defs, nm, true) } else { defs }), typs)
             } else if (hn == "type") {
                 let tn = xac_macro_hdr_name(head(tail(f)));
-                xac_mac_mod_def_set(tail(body), (if al_truthy(tn) { map_put(defs, tn, true) } else { defs }), (if al_truthy(tn) { map_put(typs, tn, true) } else { typs }))
+                xac_mac_mod_def_set(tail(body), (if al_truthy(&(tn)) { map_put(defs, tn, true) } else { defs }), (if al_truthy(&(tn)) { map_put(typs, tn, true) } else { typs }))
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let sn = xac_macro_hdr_name(head(tail(f)));
-                let d1 = if al_truthy(sn) {
+                let d1 = if al_truthy(&(sn)) {
                     map_put(map_put(map_put(defs, sn, true), concat("make-", sn), true), concat(sn, "-p"), true)
                 } else {
                     defs
                 };
-                let d2 = if al_truthy(sn) {
+                let d2 = if al_truthy(&(sn)) {
                     al_or(xac_macro_add_struct_fields(sn, tail(tail(f)), d1), || d1)
                 } else {
                     d1
                 };
-                xac_mac_mod_def_set(tail(body), d2, (if al_truthy(sn) { map_put(typs, sn, true) } else { typs }))
+                xac_mac_mod_def_set(tail(body), d2, (if al_truthy(&(sn)) { map_put(typs, sn, true) } else { typs }))
             } else if (hn == "data") {
                 let dn = xac_macro_hdr_name(head(tail(f)));
-                let d1 = (if al_truthy(dn) { map_put(map_put(defs, dn, true), concat(dn, "-p"), true) } else { defs });
-                let pr = if al_truthy(dn) {
+                let d1 = (if al_truthy(&(dn)) { map_put(map_put(defs, dn, true), concat(dn, "-p"), true) } else { defs });
+                let pr = if al_truthy(&(dn)) {
                     xac_macro_add_data_vars_ex(tail(tail(f)), d1, HashMap::new())
                 } else {
                     None
                 };
-                let d2 = (if al_truthy(pr) { head(pr) } else { d1 });
-                xac_mac_mod_def_set(tail(body), d2, (if al_truthy(dn) { map_put(typs, dn, true) } else { typs }))
+                let d2 = (if al_truthy(&(pr)) { head(pr) } else { d1 });
+                xac_mac_mod_def_set(tail(body), d2, (if al_truthy(&(dn)) { map_put(typs, dn, true) } else { typs }))
             } else if (hn == "trait") {
                 let tn = xac_macro_hdr_name(head(tail(f)));
-                let d1 = (if al_truthy(tn) { map_put(defs, tn, true) } else { defs });
-                let d2 = (if al_truthy(tn) { al_or(xac_macro_add_trait_methods(tail(tail(f)), d1), || d1) } else { d1 });
+                let d1 = (if al_truthy(&(tn)) { map_put(defs, tn, true) } else { defs });
+                let d2 = if al_truthy(&(tn)) {
+                    al_or(xac_macro_add_trait_methods(tail(tail(f)), d1), || d1)
+                } else {
+                    d1
+                };
                 xac_mac_mod_def_set(tail(body), d2, typs)
             } else {
                 xac_mac_mod_def_set(tail(body), defs, typs)
@@ -9716,59 +9768,63 @@ fn xac_mac_index_target(body: Val, dep_exps: HashMap<String, XacStrSet>, macs: V
             let hn = string_downcase(head(f).to_string());
             if (hn == "defmacro") {
                 let mn = xac_macro_hdr_name(head(tail(f)));
-                xac_mac_index_target(tail(body), dep_exps, cons(f, macs), (if al_truthy(mn) { map_put(mset, mn, true) } else { mset }), (if al_truthy(mn) { map_put(defs, mn, true) } else { defs }), vmap, tmap)
+                xac_mac_index_target(tail(body), dep_exps, cons(f, macs), (if al_truthy(&(mn)) { map_put(mset, mn, true) } else { mset }), (if al_truthy(&(mn)) { map_put(defs, mn, true) } else { defs }), vmap, tmap)
             } else if (hn == "import") {
                 let dn = (if symbolp(head(tail(f))) { string_downcase(head(tail(f)).to_string()) } else { None });
-                let uo = (if al_truthy(dn) { xac_mac_unqual_imp_opts(tail(tail(f)), None) } else { None });
-                let defs1 = (if uo.is_none() { defs } else { (if (!tail(uo).is_none()) { xac_mac_add_sym_list(tail(uo), defs) } else { (if (al_truthy(dn) && dep_exps.contains_key(dn)) { xac_mac_union_set(map_keys(dep_exps.get(dn)), defs) } else { defs }) }) });
+                let uo = (if al_truthy(&(dn)) { xac_mac_unqual_imp_opts(tail(tail(f)), None) } else { None });
+                let defs1 = (if uo.is_none() { defs } else { (if (!tail(uo).is_none()) { xac_mac_add_sym_list(tail(uo), defs) } else { (if (al_truthy(&(dn)) && dep_exps.contains_key(dn)) { xac_mac_union_set(map_keys(dep_exps.get(dn)), defs) } else { defs }) }) });
                 xac_mac_index_target(tail(body), dep_exps, macs, mset, defs1, vmap, tmap)
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 let nm = xac_macro_hdr_name(head(tail(f)));
-                xac_mac_index_target(tail(body), dep_exps, macs, mset, (if al_truthy(nm) { map_put(defs, nm, true) } else { defs }), if (al_truthy(nm) && (xac_proper_list_len_loop(f, 0) >= 4)) {
+                xac_mac_index_target(tail(body), dep_exps, macs, mset, (if al_truthy(&(nm)) { map_put(defs, nm, true) } else { defs }), if (al_truthy(&(nm)) && (xac_proper_list_len_loop(f, 0) >= 4)) {
                     map_put(vmap, nm, f)
                 } else {
                     vmap
                 }, tmap)
             } else if (hn == "type") {
                 let tn = xac_macro_hdr_name(head(tail(f)));
-                xac_mac_index_target(tail(body), dep_exps, macs, mset, (if al_truthy(tn) { map_put(defs, tn, true) } else { defs }), vmap, (if al_truthy(tn) { map_put(tmap, tn, f) } else { tmap }))
+                xac_mac_index_target(tail(body), dep_exps, macs, mset, (if al_truthy(&(tn)) { map_put(defs, tn, true) } else { defs }), vmap, (if al_truthy(&(tn)) { map_put(tmap, tn, f) } else { tmap }))
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let sn = xac_macro_hdr_name(head(tail(f)));
-                let d1 = if al_truthy(sn) {
+                let d1 = if al_truthy(&(sn)) {
                     map_put(map_put(map_put(defs, sn, true), concat("make-", sn), true), concat(sn, "-p"), true)
                 } else {
                     defs
                 };
-                let d2 = if al_truthy(sn) {
+                let d2 = if al_truthy(&(sn)) {
                     al_or(xac_macro_add_struct_fields(sn, tail(tail(f)), d1), || d1)
                 } else {
                     d1
                 };
-                let v1 = if al_truthy(sn) {
+                let v1 = if al_truthy(&(sn)) {
                     xac_mac_put_struct_vmap(sn, tail(tail(f)), f, map_put(map_put(vmap, concat("make-", sn), f), concat(sn, "-p"), f))
                 } else {
                     vmap
                 };
-                xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, v1, (if al_truthy(sn) { map_put(tmap, sn, f) } else { tmap }))
+                xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, v1, (if al_truthy(&(sn)) { map_put(tmap, sn, f) } else { tmap }))
             } else if (hn == "data") {
                 let dn = xac_macro_hdr_name(head(tail(f)));
-                let d1 = (if al_truthy(dn) { map_put(map_put(defs, dn, true), concat(dn, "-p"), true) } else { defs });
-                let pr = if al_truthy(dn) {
+                let d1 = (if al_truthy(&(dn)) { map_put(map_put(defs, dn, true), concat(dn, "-p"), true) } else { defs });
+                let pr = if al_truthy(&(dn)) {
                     xac_macro_add_data_vars_ex(tail(tail(f)), d1, HashMap::new())
                 } else {
                     None
                 };
-                let d2 = (if al_truthy(pr) { head(pr) } else { d1 });
-                let v1 = if al_truthy(dn) {
+                let d2 = (if al_truthy(&(pr)) { head(pr) } else { d1 });
+                let v1 = if al_truthy(&(dn)) {
                     xac_mac_put_data_vmap(tail(tail(f)), f, map_put(vmap, concat(dn, "-p"), f))
                 } else {
                     vmap
                 };
-                xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, v1, (if al_truthy(dn) { map_put(tmap, dn, f) } else { tmap }))
+                xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, v1, (if al_truthy(&(dn)) { map_put(tmap, dn, f) } else { tmap }))
             } else if (hn == "trait") {
                 let tn = xac_macro_hdr_name(head(tail(f)));
-                let d1 = (if al_truthy(tn) { map_put(defs, tn, true) } else { defs });
-                let d2 = (if al_truthy(tn) { al_or(xac_macro_add_trait_methods(tail(tail(f)), d1), || d1) } else { d1 });
+                let d1 = (if al_truthy(&(tn)) { map_put(defs, tn, true) } else { defs });
+                let d2 = if al_truthy(&(tn)) {
+                    al_or(xac_macro_add_trait_methods(tail(tail(f)), d1), || d1)
+                } else {
+                    d1
+                };
                 xac_mac_index_target(tail(body), dep_exps, macs, mset, d2, vmap, tmap)
             } else {
                 xac_mac_index_target(tail(body), dep_exps, macs, mset, defs, vmap, tmap)
@@ -9786,10 +9842,10 @@ fn xac_mac_filter_local_refs(all_s: XacStrList, vmap: HashMap<String, Val>, tmap
         let nm = head(all_s);
         if (tmap.contains_key(nm) ||
             (vmap.contains_key(nm) &&
-                al_truthy({
+                al_truthy(&({
                     let hf = vmap.get(nm);
                     (pairp(hf) && (symbolp(head(hf)) && (string_downcase(head(hf).to_string()) == "data")))
-                }))) {
+                })))) {
             xac_mac_filter_local_refs(tail(all_s), vmap, tmap, cons(nm, acc))
         } else {
             xac_mac_filter_local_refs(tail(all_s), vmap, tmap, acc)
@@ -9824,8 +9880,8 @@ fn xac_mac_any_multi_wave_p(macs: Vec<Val>, mset: XacStrSet) -> bool {
             let mlex = xac_mac_bind_ps(ps, HashMap::new());
             let esyms = xac_mac_scan_eval_syms(xac_mac_push_lex(body, mlex, None), None);
             let all_s = xac_mac_all_syms(vec![body], None);
-            if (al_truthy(xac_mac_any_in_set_p(esyms, mset)) ||
-                al_truthy(xac_str_list_contains_p(all_s, "defmacro"))) {
+            if (al_truthy(&(xac_mac_any_in_set_p(esyms, mset))) ||
+                al_truthy(&(xac_str_list_contains_p(all_s, "defmacro")))) {
                 true
             } else {
                 xac_mac_any_multi_wave_p(tail(macs), mset)
@@ -9848,25 +9904,25 @@ fn xac_mac_helper_syms(hf: Val, vmap: HashMap<String, Val>, tmap: HashMap<String
         let pm = xac_mac_scan_param_meta(ps, hlex, None, None);
         let rest0 = tail(tail(tail(hf)));
         let has_ret = if pairp(rest0) {
-            (if al_truthy(xac_arrow_sym_p(head(rest0))) { pairp(tail(rest0)) } else { None })
+            (if al_truthy(&(xac_arrow_sym_p(head(rest0)))) { pairp(tail(rest0)) } else { None })
         } else {
             None
         };
-        let out1 = if al_truthy(has_ret) {
+        let out1 = if al_truthy(&(has_ret)) {
             xac_mac_all_syms(vec![head(tail(rest0))], tail(pm))
         } else {
             tail(pm)
         };
-        let stk1 = if (al_truthy(has_ret) && pairp(head(tail(rest0))) && pairp(tail(head(tail(rest0))))) {
+        let stk1 = if (al_truthy(&(has_ret)) && pairp(head(tail(rest0))) && pairp(tail(head(tail(rest0))))) {
             cons(cons(head(tail(head(tail(rest0)))), map_put(hlex, "result", true)), head(pm))
         } else {
             head(pm)
         };
-        let rest1 = (if al_truthy(has_ret) { tail(tail(rest0)) } else { rest0 });
+        let rest1 = (if al_truthy(&(has_ret)) { tail(tail(rest0)) } else { rest0 });
         let hbody = xac_skip_cap_spec(rest1);
         let es = xac_mac_scan_eval_syms(xac_mac_push_lex(hbody, hlex, stk1), out1);
         let all_b = xac_mac_all_syms(vec![hbody], None);
-        if al_truthy(multi_wave) {
+        if al_truthy(&(multi_wave)) {
             append(all_b, es)
         } else {
             xac_mac_filter_local_refs(all_b, vmap, tmap, es)
@@ -9891,7 +9947,7 @@ fn xac_mac_macro_roots(macs: Vec<Val>, vmap: HashMap<String, Val>, tmap: HashMap
             let mlex = xac_mac_bind_ps(ps, HashMap::new());
             let esyms = xac_mac_scan_eval_syms(xac_mac_push_lex(body, mlex, None), None);
             let all_s = xac_mac_all_syms(vec![body], None);
-            let acc1 = if al_truthy(multi_wave) {
+            let acc1 = if al_truthy(&(multi_wave)) {
                 append(all_s, acc)
             } else {
                 xac_mac_filter_local_refs(all_s, vmap, tmap, append(esyms, acc))
@@ -9912,7 +9968,7 @@ fn xac_mac_reach_conflict_loop(todo: XacStrList, macs: Vec<Val>, mset: XacStrSet
         let rem = tail(todo);
         if ((string_find(nm, "/", 0) >= 0) || seen.contains_key(nm)) {
             xac_mac_reach_conflict_loop(rem, macs, mset, m_defs, vmap, tmap, amb_all, multi_wave, seen)
-        } else if ((!al_truthy(multi_wave)) && mset.contains_key(nm)) {
+        } else if ((!al_truthy(&(multi_wave))) && mset.contains_key(nm)) {
             xac_mac_reach_conflict_loop(xac_mac_macro_roots(macs, vmap, tmap, true, None), macs, mset, m_defs, vmap, tmap, amb_all, true, HashMap::new())
         } else if (!m_defs.contains_key(nm)) {
             if amb_all.contains_key(nm) {
@@ -9946,13 +10002,13 @@ fn xac_mac_struct_type_conflict_p(body: Val, local_typs: XacStrSet, amb_typs: Xa
         let f = head(body);
         if (pairp(f) &&
             symbolp(head(f)) &&
-            al_truthy({
+            al_truthy(&({
                 let hn = string_downcase(head(f).to_string());
                 ((hn == "struct") || (hn == "defstruct"))
-            }) &&
+            })) &&
             pairp(tail(f))) {
             let syms = xac_mac_all_syms(vec![tail(tail(f))], None);
-            if al_truthy(xac_mac_any_outside_p(syms, local_typs, amb_typs)) {
+            if al_truthy(&(xac_mac_any_outside_p(syms, local_typs, amb_typs))) {
                 true
             } else {
                 xac_mac_struct_type_conflict_p(tail(body), local_typs, amb_typs)
@@ -9991,16 +10047,16 @@ fn xac_mac_match_nullary_conflict_p(stk: Vec<Val>, m_defs: XacStrSet, amb_nulls:
         } else {
             let hd = head(x);
             if (symbolp(hd) &&
-                al_truthy({
+                al_truthy(&({
                     let hn = string_downcase(hd.to_string());
                     ((hn == "match") || (hn == "recv-match"))
-                })) {
+                }))) {
                 let cls = if (string_downcase(hd.to_string()) == "match") {
                     (if pairp(tail(x)) { tail(tail(x)) } else { None })
                 } else {
                     tail(x)
                 };
-                if al_truthy(xac_mac_match_cls_nullary_p(cls, m_defs, amb_nulls)) {
+                if al_truthy(&(xac_mac_match_cls_nullary_p(cls, m_defs, amb_nulls))) {
                     true
                 } else {
                     xac_mac_match_nullary_conflict_p(xac_mac_push_any(tail(x), rem), m_defs, amb_nulls)
@@ -10020,7 +10076,7 @@ fn xac_mac_match_cls_nullary_p(cls: Val, m_defs: XacStrSet, amb_nulls: XacStrSet
     } else {
         let cl = head(cls);
         if (pairp(cl) &&
-            al_truthy(xac_mac_any_outside_p(xac_mac_all_syms(vec![head(cl)], None), m_defs, amb_nulls))) {
+            al_truthy(&(xac_mac_any_outside_p(xac_mac_all_syms(vec![head(cl)], None), m_defs, amb_nulls)))) {
             true
         } else {
             xac_mac_match_cls_nullary_p(tail(cls), m_defs, amb_nulls)
@@ -10045,7 +10101,7 @@ fn xac_mac_scan_input_mods(forms: Val, amb_typs: XacStrSet, dep_exps: HashMap<St
         } else {
             let body = tail(tail(m));
             let dt = xac_mac_mod_def_set(body, HashMap::new(), HashMap::new());
-            if ((amb_typs.len() > 0) && al_truthy(xac_mac_struct_type_conflict_p(body, tail(dt), amb_typs))) {
+            if ((amb_typs.len() > 0) && al_truthy(&(xac_mac_struct_type_conflict_p(body, tail(dt), amb_typs)))) {
                 None
             } else if rest.is_none() {
                 cons(m, dep_exps)
@@ -10069,7 +10125,7 @@ fn xac_macro_input_conflicts_p(input: String, amb: Val) -> bool {
         None
     } else {
         let r = xac_parse_lisp(input);
-        if (!al_truthy(head(r))) {
+        if (!al_truthy(&(head(r)))) {
             true
         } else {
             let scanned = xac_mac_scan_input_mods(tail(r), amb_typs, HashMap::new());
@@ -10129,7 +10185,7 @@ fn xac_macro_deps_loop(pending: Vec<Val>, clean_deps: HashMap<String, Val>, conf
 /// Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
 // local
 fn xac_macro_module_input(part: Val, clean_deps: HashMap<String, Val>, conflict_deps: XacStrSet) -> Val {
-    if al_truthy(al_at(part, 3)) {
+    if al_truthy(&(al_at(part, 3))) {
         let imports = al_at(part, 2);
         let pair = al_at(part, 0);
         if imports.is_none() {
@@ -10152,12 +10208,12 @@ fn xac_macro_module_input(part: Val, clean_deps: HashMap<String, Val>, conflict_
 /// Only a single macro-free module with the target name can replace one source pair in the bundle.
 // local
 fn xac_macro_module_output_p(out: String, name: String) -> bool {
-    if (!al_truthy(xac_may_have_defmacro_p(out))) {
+    if (!al_truthy(&(xac_may_have_defmacro_p(out)))) {
         {
             let r = xac_parse_lisp(out);
             let forms = tail(r);
             let form = (if pairp(forms) { head(forms) } else { None });
-            if al_truthy(head(r)) {
+            if al_truthy(&(head(r))) {
                 (
                     pairp(form) &&
                     (
@@ -10187,16 +10243,16 @@ fn xac_macro_module_output_p(out: String, name: String) -> bool {
 // local
 // !caps: (!fs !exec !try)
 fn xac_macro_module(runner: Val, ctx: Val, src: String, input: Val, name: String) -> String {
-    let entry = if al_truthy(input) {
+    let entry = if al_truthy(&(input)) {
         xac_macro_entry(ctx, "mod", xac_macro_key(ctx, "mod", input))
     } else {
         None
     };
-    let hit = (if al_truthy(entry) { xac_macro_read(entry) } else { None });
+    let hit = (if al_truthy(&(entry)) { xac_macro_read(entry) } else { None });
     if stringp(hit) {
         hit
     } else {
-        let skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "skip", (if al_truthy(input) { input } else { src })));
+        let skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "skip", (if al_truthy(&(input)) { input } else { src })));
         if (xac_macro_read(skip) == "skip") {
             src
         } else if input.is_none() {
@@ -10206,7 +10262,7 @@ fn xac_macro_module(runner: Val, ctx: Val, src: String, input: Val, name: String
             let r = xac_macro_run_snapshot(runner, "xa-expand-module-private-macros-source", input);
             let rc = nth(0, r);
             let out = nth(1, r);
-            if ((rc == 0) && al_truthy(xac_macro_module_output_p(out, name))) {
+            if ((rc == 0) && al_truthy(&(xac_macro_module_output_p(out, name)))) {
                 xac_macro_publish(ctx, entry, out);
                 out
             } else {
@@ -10234,12 +10290,12 @@ fn xac_macro_modules_loop(runner: Val, ctx: Val, parts: Vec<Val>, amb: Val, clea
     } else {
         let src = tail(item);
         let has_mac = xac_may_have_defmacro_p(src);
-        let input = if al_truthy(has_mac) {
+        let input = if al_truthy(&(has_mac)) {
             xac_macro_module_input(part, clean_deps, conflict_deps)
         } else {
             None
         };
-        let conflict = if al_truthy(has_mac) {
+        let conflict = if al_truthy(&(has_mac)) {
             if al_eq(input, sym("conflict")) {
                 true
             } else {
@@ -10248,13 +10304,13 @@ fn xac_macro_modules_loop(runner: Val, ctx: Val, parts: Vec<Val>, amb: Val, clea
         } else {
             None
         };
-        let next = (if (!al_truthy(has_mac)) { item } else { (if al_truthy(conflict) { item } else { cons(head(item), xac_macro_module(runner, ctx, src, input, al_at(part, 1))) }) });
-        let cdeps = if (al_truthy(conflict) && stringp(al_at(part, 1))) {
+        let next = (if (!al_truthy(&(has_mac))) { item } else { (if al_truthy(&(conflict)) { item } else { cons(head(item), xac_macro_module(runner, ctx, src, input, al_at(part, 1))) }) });
+        let cdeps = if (al_truthy(&(conflict)) && stringp(al_at(part, 1))) {
             map_put(conflict_deps, al_at(part, 1), true)
         } else {
             conflict_deps
         };
-        let clean = if (al_truthy(al_at(part, 3)) && xac_may_have_defmacro_p(tail(next)).is_none()) {
+        let clean = if (al_truthy(&(al_at(part, 3))) && xac_may_have_defmacro_p(tail(next)).is_none()) {
             map_put(clean_deps, al_at(part, 1), vec![next, al_at(part, 2)])
         } else {
             clean_deps
@@ -10275,13 +10331,13 @@ fn xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: String, lib_ok: bool, 
     } else {
         let resolved = tail(dres);
         let pairs = xac_dep_source_pairs(resolved, None);
-        let mac_runner = if (al_truthy(xac_macro_cache_enabled_p(opts)) && al_truthy(xac_macro_pairs_p(pairs))) {
-            if al_truthy(runner) {
+        let mac_runner = if (al_truthy(&(xac_macro_cache_enabled_p(opts))) && al_truthy(&(xac_macro_pairs_p(pairs)))) {
+            if al_truthy(&(runner)) {
                 runner
             } else {
                 {
                     let r = xac_resolve_compiler(opts, self_dir);
-                    if al_truthy(head(r)) {
+                    if al_truthy(&(head(r))) {
                         cons(None, tail(r))
                     } else {
                         None
@@ -10291,13 +10347,13 @@ fn xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: String, lib_ok: bool, 
         } else {
             None
         };
-        let ctx = (if al_truthy(mac_runner) { xac_macro_context(opts, tail(mac_runner)) } else { None });
-        let amb = if al_truthy(ctx) {
+        let ctx = (if al_truthy(&(mac_runner)) { xac_macro_context(opts, tail(mac_runner)) } else { None });
+        let amb = if al_truthy(&(ctx)) {
             xac_macro_ambient_scope(resolved, HashMap::new(), HashMap::new(), HashMap::new())
         } else {
             None
         };
-        let parts = if al_truthy(amb) {
+        let parts = if al_truthy(&(amb)) {
             xac_macro_modules_loop(mac_runner, ctx, resolved, amb, HashMap::new(), HashMap::new(), None)
         } else {
             pairs
@@ -10316,7 +10372,7 @@ pub fn xac_prepare_bundled_file(opts: XacOpts, entry_path: String, self_dir: Str
 /// Release only the staging snapshot, not the cache context or any of its entries.
 // !caps: (!fs !exec !try)
 pub fn xac_cleanup_bundle(bpair: Val) -> Val {
-    if al_truthy(bpair) {
+    if al_truthy(&(bpair)) {
         xac_cleanup_source_stage(al_at(head(bpair), 0))
     } else {
         None
@@ -10386,7 +10442,7 @@ pub fn xac_valid_cap_name_p(low: String) -> bool {
 
 /// Check whether an AST node is a valid '!cap' capability symbol.
 pub fn xac_valid_cap_sym_p(x: Val) -> bool {
-    (if al_truthy(xac_bang_sym_p(x)) { xac_valid_cap_name_p(xac_unbang_str(x)) } else { None })
+    (if al_truthy(&(xac_bang_sym_p(x))) { xac_valid_cap_name_p(xac_unbang_str(x)) } else { None })
 }
 
 /// Check whether an AST node is a non-empty proper list of valid '!cap' capability symbols.
@@ -10396,7 +10452,11 @@ pub fn xac_valid_cap_list_p(xs: Val) -> bool {
     } else if tail(xs).is_none() {
         xac_valid_cap_sym_p(head(xs))
     } else {
-        (if al_truthy(xac_valid_cap_sym_p(head(xs))) { xac_valid_cap_list_p(tail(xs)) } else { None })
+        if al_truthy(&(xac_valid_cap_sym_p(head(xs)))) {
+            xac_valid_cap_list_p(tail(xs))
+        } else {
+            None
+        }
     }
 }
 
@@ -10407,7 +10467,7 @@ pub fn xac_cap_form_p(x: Val) -> bool {
 
 /// Skip an optional leading capability annotation before a function's contract/body forms.
 pub fn xac_skip_cap_spec(forms: Val) -> Val {
-    if (pairp(forms) && al_truthy(xac_cap_form_p(head(forms))) && pairp(tail(forms))) {
+    if (pairp(forms) && al_truthy(&(xac_cap_form_p(head(forms)))) && pairp(tail(forms))) {
         tail(forms)
     } else {
         forms
@@ -10425,56 +10485,65 @@ pub fn xac_known_prim_type_p(sym_2: Val) -> bool {
             (
                 (s == "int") ||
                 (
-                    (s == "fixnum") ||
+                    (s == "integer") ||
                     (
-                        (s == "f64") ||
+                        (s == "fixnum") ||
                         (
-                            (s == "float") ||
+                            (s == "num") ||
                             (
-                                (s == "bool") ||
+                                (s == "number") ||
                                 (
-                                    (s == "boolean") ||
+                                    (s == "f64") ||
                                     (
-                                        (s == "str") ||
+                                        (s == "float") ||
                                         (
-                                            (s == "string") ||
+                                            (s == "bool") ||
                                             (
-                                                (s == "sym") ||
+                                                (s == "boolean") ||
                                                 (
-                                                    (s == "symbol") ||
+                                                    (s == "str") ||
                                                     (
-                                                        (s == "slice") ||
+                                                        (s == "string") ||
                                                         (
-                                                            (s == "f64-vec") ||
+                                                            (s == "sym") ||
                                                             (
-                                                                (s == "i64-vec") ||
+                                                                (s == "symbol") ||
                                                                 (
-                                                                    (s == "f32-vec") ||
+                                                                    (s == "slice") ||
                                                                     (
-                                                                        (s == "i32-vec") ||
+                                                                        (s == "f64-vec") ||
                                                                         (
-                                                                            (s == "u8-vec") ||
+                                                                            (s == "i64-vec") ||
                                                                             (
-                                                                                (s == "vec") ||
+                                                                                (s == "f32-vec") ||
                                                                                 (
-                                                                                    (s == "vector") ||
+                                                                                    (s == "i32-vec") ||
                                                                                     (
-                                                                                        (s == "pvec") ||
+                                                                                        (s == "u8-vec") ||
                                                                                         (
-                                                                                            (s == "map") ||
+                                                                                            (s == "vec") ||
                                                                                             (
-                                                                                                (s == "pid") ||
+                                                                                                (s == "vector") ||
                                                                                                 (
-                                                                                                    (s == "any") ||
+                                                                                                    (s == "pvec") ||
                                                                                                     (
-                                                                                                        (s == "val") ||
+                                                                                                        (s == "map") ||
                                                                                                         (
-                                                                                                            (s == "list") ||
+                                                                                                            (s == "pid") ||
                                                                                                             (
-                                                                                                                (s == "pair") ||
+                                                                                                                (s == "any") ||
                                                                                                                 (
-                                                                                                                    (s == "fn") ||
-                                                                                                                    ((s == "function") || ((s == "values") || ((s == "struct") || (s == "future"))))
+                                                                                                                    (s == "val") ||
+                                                                                                                    (
+                                                                                                                        (s == "list") ||
+                                                                                                                        (
+                                                                                                                            (s == "pair") ||
+                                                                                                                            (
+                                                                                                                                (s == "fn") ||
+                                                                                                                                ((s == "function") || ((s == "values") || ((s == "struct") || (s == "future"))))
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
                                                                                                                 )
                                                                                                             )
                                                                                                         )
@@ -10577,7 +10646,7 @@ pub fn xac_bind_imported_tkeys(keys: XacStrList, tm: String, pfx: Val, unqual: b
             xac_bind_imported_tkeys(tail(keys), tm, pfx, unqual, tmap)
         } else {
             let t1 = (if (!pfx.is_none()) { map_put(tmap, concat(pfx, "/", k), ar) } else { tmap });
-            let t2 = (if al_truthy(unqual) { map_put(t1, k, ar) } else { t1 });
+            let t2 = (if al_truthy(&(unqual)) { map_put(t1, k, ar) } else { t1 });
             xac_bind_imported_tkeys(tail(keys), tm, pfx, unqual, t2)
         }
     }
@@ -10612,7 +10681,7 @@ pub fn xac_apply_imp_types(f: (Val, Val), cur_mod: Val, tmap: XacStrIntMap, mexp
                 map_keys(mt)
             }
         };
-        let keys = (if al_truthy(hason) { xac_sym_names_loop(onlys, None) } else { allkeys });
+        let keys = (if al_truthy(&(hason)) { xac_sym_names_loop(onlys, None) } else { allkeys });
         let pfx = (if al.is_none() { tm } else { al });
         let t1 = xac_bind_imported_tkeys(allkeys, tm, pfx, None, tmap);
         if al.is_none() {
@@ -10700,7 +10769,7 @@ pub fn xac_resolve_imp_tmap_loop(forms: Vec<Val>, cur_mod: Val, tmap: XacStrIntM
 pub fn xac_type_expr_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
     if xs.is_none() {
         true
-    } else if (pairp(xs) && al_truthy(xac_type_expr_p(head(xs), tmap))) {
+    } else if (pairp(xs) && al_truthy(&(xac_type_expr_p(head(xs), tmap)))) {
         xac_type_expr_list_p(tail(xs), tmap)
     } else {
         None
@@ -10711,7 +10780,7 @@ pub fn xac_type_expr_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
 pub fn xac_union_member_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
     if xs.is_none() {
         true
-    } else if (pairp(xs) && (head(xs).is_none() || al_truthy(xac_type_expr_p(head(xs), tmap)))) {
+    } else if (pairp(xs) && (head(xs).is_none() || al_truthy(&(xac_type_expr_p(head(xs), tmap))))) {
         xac_union_member_list_p(tail(xs), tmap)
     } else {
         None
@@ -10746,7 +10815,7 @@ pub fn xac_fn_eff_sym_p(x: Val, allow_pure: bool) -> bool {
                 if (bytes_find_byte(raw, 0, 47) < 0) {
                     {
                         let low = string_downcase((&raw[1..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                        if al_truthy((if al_truthy(allow_pure) { allow_pure } else { (!(low == "pure")) })) {
+                        if al_truthy(&((if al_truthy(&(allow_pure)) { allow_pure } else { (!(low == "pure")) }))) {
                             if (low == "pure") {
                                 true
                             } else {
@@ -10784,7 +10853,11 @@ pub fn xac_fn_eff_list_p(xs: Val) -> bool {
     } else if tail(xs).is_none() {
         xac_fn_eff_sym_p(head(xs), None)
     } else {
-        (if al_truthy(xac_fn_eff_sym_p(head(xs), None)) { xac_fn_eff_list_p(tail(xs)) } else { None })
+        if al_truthy(&(xac_fn_eff_sym_p(head(xs), None))) {
+            xac_fn_eff_list_p(tail(xs))
+        } else {
+            None
+        }
     }
 }
 
@@ -10825,7 +10898,7 @@ pub fn xac_targ_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
     if xs.is_none() {
         true
     } else if (pairp(xs) &&
-        (al_truthy(xac_fn_eff_syntax_p(head(xs))) || al_truthy(xac_type_expr_p(head(xs), tmap)))) {
+        (al_truthy(&(xac_fn_eff_syntax_p(head(xs)))) || al_truthy(&(xac_type_expr_p(head(xs), tmap))))) {
         xac_targ_list_p(tail(xs), tmap)
     } else {
         None
@@ -10848,16 +10921,16 @@ pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
         let s = xac_unbang_str(hd);
         let n = xac_proper_list_len_loop(args, 0);
         if (s == "vec") {
-            if al_truthy(if (n == 1) {
+            if al_truthy(&(if (n == 1) {
                     true
                 } else {
                     (if (n == 2) { xac_vec_len_ok_p(head(tail(args))) } else { None })
-                }) {
+                })) {
                 xac_type_expr_p(head(args), tmap)
             } else {
                 None
             }
-        } else if al_truthy(xac_typed_vec_head_p(s)) {
+        } else if al_truthy(&(xac_typed_vec_head_p(s))) {
             (if (n == 1) { xac_vec_len_ok_p(head(args)) } else { None })
         } else if ((hs == "list") || (hs == "pvec") || (hs == "?") || (hs == "future")) {
             (if (n == 1) { xac_type_expr_p(head(args), tmap) } else { None })
@@ -10874,13 +10947,13 @@ pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
         } else if (hs == "struct") {
             (if (n == 1) { xac_type_expr_p(head(args), tmap) } else { None })
         } else if ((hs == "fn") || (hs == "function")) {
-            if al_truthy(if (n == 2) {
+            if al_truthy(&(if (n == 2) {
                     true
                 } else {
                     (if (n == 3) { xac_fn_eff_syntax_p(nth(2, args)) } else { None })
-                }) {
+                })) {
                 if (xac_proper_list_len_loop(head(args), 0) >= 0) {
-                    if al_truthy(xac_type_expr_list_p(head(args), tmap)) {
+                    if al_truthy(&(xac_type_expr_list_p(head(args), tmap))) {
                         xac_type_expr_p(head(tail(args)), tmap)
                     } else {
                         None
@@ -11019,7 +11092,7 @@ pub fn xac_ret_has_refinement_p(rawret: Val, tmap: XacStrIntMap, res_is_tp: bool
     if (pairp(rawret) && (xac_proper_list_len_loop(rawret, 0) == 2)) {
         let t0 = head(rawret);
         let p0 = head(tail(rawret));
-        let ment = (if (!al_truthy(res_is_tp)) { xac_ret_mentions_result_loop(vec![p0]) } else { None });
+        let ment = (if (!al_truthy(&(res_is_tp))) { xac_ret_mentions_result_loop(vec![p0]) } else { None });
         if (!pairp(p0)) {
             None
         } else if (!symbolp(t0)) {
@@ -11030,15 +11103,15 @@ pub fn xac_ret_has_refinement_p(rawret: Val, tmap: XacStrIntMap, res_is_tp: bool
             if ((ts == "values") || (ts == "fn") || (ts == "struct") || (ts == "?") || (ts == "tuple")) {
                 None
             } else if ((ts == "or") || (ts == "pid")) {
-                (!(al_truthy(xac_type_expr_p(rawret, tmap))))
+                (!(al_truthy(&(xac_type_expr_p(rawret, tmap)))))
             } else if (ar > 0) {
                 ment
             } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec") || (ts == "future")) {
-                if al_truthy(ment) {
+                if al_truthy(&(ment)) {
                     ment
                 } else {
-                    if al_truthy(xac_ret_pred_head_p(p0)) {
-                        (!(al_truthy(xac_or_type_expr_p(p0, tmap))))
+                    if al_truthy(&(xac_ret_pred_head_p(p0))) {
+                        (!(al_truthy(&(xac_or_type_expr_p(p0, tmap)))))
                     } else {
                         None
                     }
@@ -11083,7 +11156,7 @@ pub fn xac_split_contracts_has_ens_p(forms: Val, has_ens: bool) -> bool {
     if (pairp(forms) && pairp(tail(forms)) && pairp(head(forms)) && symbolp(head(head(forms)))) {
         let hd = string_downcase(head(head(forms)).to_string());
         if (hd == "ensures") {
-            xac_split_contracts_has_ens_p(tail(forms), (if al_truthy(has_ens) { has_ens } else { pairp(tail(head(forms))) }))
+            xac_split_contracts_has_ens_p(tail(forms), (if al_truthy(&(has_ens)) { has_ens } else { pairp(tail(head(forms))) }))
         } else if ((hd == "requires") || (hd == "decreases")) {
             xac_split_contracts_has_ens_p(tail(forms), has_ens)
         } else {
@@ -11102,13 +11175,13 @@ pub fn xac_defun_has_ensures_with(f: Val, tmap: XacStrIntMap) -> bool {
             al_eq(head(f), sym("def")) ||
             al_eq(head(f), sym("def-"))) &&
         (xac_proper_list_len_loop(f, 0) >= 4) &&
-        al_truthy(xac_def_header_p(head(tail(f))))) {
+        al_truthy(&(xac_def_header_p(head(tail(f)))))) {
         let after = tail(tail(tail(f)));
         let res_tp = xac_hdr_result_tparam_p(head(tail(f)));
-        if (pairp(after) && al_truthy(xac_arrow_sym_p(head(after)))) {
+        if (pairp(after) && al_truthy(&(xac_arrow_sym_p(head(after))))) {
             if (xac_proper_list_len_loop(after, 0) >= 3) {
                 let rawret = head(tail(after));
-                if al_truthy(xac_ret_has_refinement_p(rawret, tmap, res_tp)) {
+                if al_truthy(&(xac_ret_has_refinement_p(rawret, tmap, res_tp))) {
                     true
                 } else {
                     xac_split_contracts_has_ens_p(xac_skip_cap_spec(tail(tail(after))), None)
@@ -11141,10 +11214,79 @@ pub fn xac_is_impl_form_p(f: Val) -> bool {
     )
 }
 
-/// Method clauses of an impl declaration (its def forms), or nil for any other form.
+/// Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+/// whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+pub fn xac_impl_constrained_p(f: Val) -> bool {
+    (if al_truthy(&(xac_is_impl_form_p(f))) { pairp(head(head(tail(f)))) } else { None })
+}
+
+/// Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
+/// for any other form.
 pub fn xac_impl_clauses(f: Val) -> Val {
-    if al_truthy(xac_is_impl_form_p(f)) {
+    if (!al_truthy(&(xac_is_impl_form_p(f)))) {
+        None
+    } else if al_truthy(&(xac_impl_constrained_p(f))) {
+        if pairp(tail(tail(f))) {
+            tail(tail(tail(f)))
+        } else {
+            None
+        }
+    } else {
         tail(tail(f))
+    }
+}
+
+/// Test whether a form introduces a trait default method: the `def` and `defun` heads a `(trait ...)` body may
+/// use. The private `def-` and `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in
+/// `src/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
+/// here as a default method the compiler then rejects.
+pub fn xac_def_clause_p(m: Val) -> bool {
+    if pairp(m) {
+        if symbolp(head(m)) {
+            {
+                let h = string_downcase(head(m).to_string());
+                ((h == "def") || (h == "defun"))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+pub fn xac_super_kw_p(x: Val) -> bool {
+    (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == ":super")))
+}
+
+/// Test whether a top-level form is a `(trait (Ord a) ...)` declaration, whose Wave-T11 body may carry default
+/// `(def ...)` methods the contract and spec scanners must still see.
+pub fn xac_is_trait_form_p(f: Val) -> bool {
+    (
+        pairp(f) &&
+        (symbolp(head(f)) && ((string_downcase(head(f).to_string()) == "trait") && pairp(tail(f))))
+    )
+}
+
+/// Collect the default `(def ...)` methods of a trait body, skipping bare method signatures and every
+/// `:super <spec>` pair.
+pub fn xac_trait_defs_loop(ms: Val, acc: Val) -> Val {
+    if (!pairp(ms)) {
+        reverse(acc)
+    } else if al_truthy(&(xac_super_kw_p(head(ms)))) {
+        xac_trait_defs_loop((if pairp(tail(ms)) { tail(tail(ms)) } else { None }), acc)
+    } else if al_truthy(&(xac_def_clause_p(head(ms)))) {
+        xac_trait_defs_loop(tail(ms), cons(head(ms), acc))
+    } else {
+        xac_trait_defs_loop(tail(ms), acc)
+    }
+}
+
+/// Default method clauses of a trait declaration, or nil for any other form.
+pub fn xac_trait_clauses(f: Val) -> Val {
+    if al_truthy(&(xac_is_trait_form_p(f))) {
+        xac_trait_defs_loop(tail(tail(f)), None)
     } else {
         None
     }
@@ -11174,11 +11316,14 @@ pub fn xac_count_contracts_loop(forms: Vec<Val>, acc: i64, cur_mod: Val, base_tm
         } else if (pairp(f) && al_eq(head(f), sym("import"))) {
             let nt = xac_apply_imp_types(f, cur_mod, tmap, mexps, mtyps);
             xac_count_contracts_loop(rem, acc, cur_mod, base_tmap, nt, mexps, mtyps)
-        } else if al_truthy(xac_is_impl_form_p(f)) {
+        } else if al_truthy(&(xac_is_impl_form_p(f))) {
             let sub_cnt = xac_count_contracts_loop(xac_impl_clauses(f), 0, cur_mod, base_tmap, tmap, mexps, mtyps);
             xac_count_contracts_loop(rem, (acc + sub_cnt), cur_mod, base_tmap, tmap, mexps, mtyps)
+        } else if al_truthy(&(xac_is_trait_form_p(f))) {
+            let sub_cnt = xac_count_contracts_loop(xac_trait_clauses(f), 0, cur_mod, base_tmap, tmap, mexps, mtyps);
+            xac_count_contracts_loop(rem, (acc + sub_cnt), cur_mod, base_tmap, tmap, mexps, mtyps)
         } else {
-            xac_count_contracts_loop(rem, (if al_truthy(xac_defun_has_ensures_with(f, tmap)) { (acc + 1) } else { acc }), cur_mod, base_tmap, tmap, mexps, mtyps)
+            xac_count_contracts_loop(rem, (if al_truthy(&(xac_defun_has_ensures_with(f, tmap))) { (acc + 1) } else { acc }), cur_mod, base_tmap, tmap, mexps, mtyps)
         }
     }
 }
@@ -11254,7 +11399,7 @@ pub fn xac_split_contracts_has_any_p(forms: Val, has_c: bool) -> bool {
     if (pairp(forms) && pairp(tail(forms)) && pairp(head(forms)) && symbolp(head(head(forms)))) {
         let hd = string_downcase(head(head(forms)).to_string());
         if ((hd == "ensures") || (hd == "requires") || (hd == "decreases")) {
-            xac_split_contracts_has_any_p(tail(forms), (if al_truthy(has_c) { has_c } else { pairp(tail(head(forms))) }))
+            xac_split_contracts_has_any_p(tail(forms), (if al_truthy(&(has_c)) { has_c } else { pairp(tail(head(forms))) }))
         } else {
             has_c
         }
@@ -11271,16 +11416,16 @@ pub fn xac_defun_has_any_contract_with(f: Val, tmap: XacStrIntMap) -> bool {
             al_eq(head(f), sym("def")) ||
             al_eq(head(f), sym("def-"))) &&
         (xac_proper_list_len_loop(f, 0) >= 4) &&
-        al_truthy(xac_def_header_p(head(tail(f))))) {
+        al_truthy(&(xac_def_header_p(head(tail(f)))))) {
         let params = nth(2, f);
         let after = tail(tail(tail(f)));
         let res_tp = xac_hdr_result_tparam_p(head(tail(f)));
-        if al_truthy(xac_params_have_refinement_p(params)) {
+        if al_truthy(&(xac_params_have_refinement_p(params))) {
             true
-        } else if (pairp(after) && al_truthy(xac_arrow_sym_p(head(after)))) {
+        } else if (pairp(after) && al_truthy(&(xac_arrow_sym_p(head(after))))) {
             if (xac_proper_list_len_loop(after, 0) >= 3) {
                 let rawret = head(tail(after));
-                if al_truthy(xac_ret_has_refinement_p(rawret, tmap, res_tp)) {
+                if al_truthy(&(xac_ret_has_refinement_p(rawret, tmap, res_tp))) {
                     true
                 } else {
                     xac_split_contracts_has_any_p(xac_skip_cap_spec(tail(tail(after))), None)
@@ -11371,8 +11516,8 @@ pub fn xac_verify_project_forms(forms: Vec<Val>, acc: Vec<Val>, laws: i64, seen:
     } else {
         let f = head(forms);
         let rem = tail(forms);
-        if al_truthy(xac_is_law_form_p(f)) {
-            if (!al_truthy(xac_law_form_valid_p(f))) {
+        if al_truthy(&(xac_is_law_form_p(f))) {
+            if (!al_truthy(&(xac_law_form_valid_p(f)))) {
                 cons(
                     None,
                     concat("Malformed ", head(f).to_string(), ": expected (name (vars...) lhs rhs) with valid, distinct variables")
@@ -11464,7 +11609,7 @@ pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
         xac_params_have_refinement_p(nth(2, f)),
         || al_or(
             if pairp(after) {
-                if al_truthy(xac_arrow_sym_p(head(after))) {
+                if al_truthy(&(xac_arrow_sym_p(head(after)))) {
                     if pairp(tail(after)) {
                         xac_ret_has_refinement_p(head(tail(after)), HashMap::new(), res_tp)
                     } else {
@@ -11476,7 +11621,7 @@ pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
             } else {
                 None
             },
-            || xac_split_contracts_has_any_p(xac_skip_cap_spec(if (pairp(after) && al_truthy(xac_arrow_sym_p(head(after))) && pairp(tail(after))) {
+            || xac_split_contracts_has_any_p(xac_skip_cap_spec(if (pairp(after) && al_truthy(&(xac_arrow_sym_p(head(after)))) && pairp(tail(after))) {
                 tail(tail(after))
             } else {
                 after
@@ -11487,7 +11632,7 @@ pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
 
 /// Is a module-body form a prunable candidate (a contract-free def)?
 pub fn xac_prune_candidate_p(f: Val) -> bool {
-    ((!xac_prune_def_name(f).is_none()) && (!al_truthy(xac_prune_maybe_contract_p(f))))
+    ((!xac_prune_def_name(f).is_none()) && (!al_truthy(&(xac_prune_maybe_contract_p(f)))))
 }
 
 /// Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
@@ -11510,7 +11655,7 @@ pub fn xac_prune_split_loop(forms: Vec<Val>, cands: Vec<Val>, roots: Vec<Val>) -
 pub fn xac_prune_split_body(body: Val, cands: Vec<Val>, roots: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
     if (!pairp(body)) {
         cons(cands, roots)
-    } else if al_truthy(xac_prune_candidate_p(head(body))) {
+    } else if al_truthy(&(xac_prune_candidate_p(head(body)))) {
         xac_prune_split_body(tail(body), cons(head(body), cands), roots)
     } else if (pairp(head(body)) && al_eq(head(head(body)), sym("export"))) {
         xac_prune_split_body(tail(body), cands, roots)
@@ -11539,7 +11684,7 @@ pub fn xac_prune_pass(cands: Vec<Val>, idx: i64, kept_ids: HashMap<i64, bool>, n
 /// those whose base name it contains).
 pub fn xac_prune_fix(cands: Vec<Val>, kept_ids: HashMap<i64, bool>, names: XacStrSet) -> XacStrSet {
     let r = xac_prune_pass(cands, 0, kept_ids, names, None);
-    if al_truthy(al_at(r, 0)) {
+    if al_truthy(&(al_at(r, 0))) {
         xac_prune_fix(cands, al_at(r, 1), al_at(r, 2))
     } else {
         al_at(r, 2)
@@ -11570,7 +11715,7 @@ pub fn xac_prune_export_syms(xs: Val, dropped: XacStrSet, acc: Vec<Val>) -> Vec<
 pub fn xac_prune_body(body: Val, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>) -> Vec<Val> {
     if (!pairp(body)) {
         reverse(acc)
-    } else if (al_truthy(xac_prune_candidate_p(head(body))) &&
+    } else if (al_truthy(&(xac_prune_candidate_p(head(body)))) &&
         (!kept.contains_key(xac_prune_def_name(head(body))))) {
         xac_prune_body(tail(body), kept, dropped, acc)
     } else if (pairp(head(body)) && al_eq(head(head(body)), sym("export"))) {
@@ -11693,13 +11838,16 @@ pub fn xac_count_native_loop(forms: Vec<Val>, s_acc: i64, l_acc: i64, cur_mod: V
         } else if (pairp(f) && al_eq(head(f), sym("import"))) {
             let nt = xac_apply_imp_types(f, cur_mod, tmap, mexps, mtyps);
             xac_count_native_loop(rem, s_acc, l_acc, cur_mod, base_tmap, nt, mexps, mtyps)
-        } else if al_truthy(xac_is_law_form_p(f)) {
+        } else if al_truthy(&(xac_is_law_form_p(f))) {
             xac_count_native_loop(rem, s_acc, (l_acc + 1), cur_mod, base_tmap, tmap, mexps, mtyps)
-        } else if al_truthy(xac_is_impl_form_p(f)) {
+        } else if al_truthy(&(xac_is_impl_form_p(f))) {
             let sub = xac_count_native_loop(xac_impl_clauses(f), 0, 0, cur_mod, base_tmap, tmap, mexps, mtyps);
             xac_count_native_loop(rem, (s_acc + head(sub)), (l_acc + tail(sub)), cur_mod, base_tmap, tmap, mexps, mtyps)
+        } else if al_truthy(&(xac_is_trait_form_p(f))) {
+            let sub = xac_count_native_loop(xac_trait_clauses(f), 0, 0, cur_mod, base_tmap, tmap, mexps, mtyps);
+            xac_count_native_loop(rem, (s_acc + head(sub)), (l_acc + tail(sub)), cur_mod, base_tmap, tmap, mexps, mtyps)
         } else {
-            xac_count_native_loop(rem, (if al_truthy(xac_defun_has_any_contract_with(f, tmap)) { (s_acc + 1) } else { s_acc }), l_acc, cur_mod, base_tmap, tmap, mexps, mtyps)
+            xac_count_native_loop(rem, (if al_truthy(&(xac_defun_has_any_contract_with(f, tmap))) { (s_acc + 1) } else { s_acc }), l_acc, cur_mod, base_tmap, tmap, mexps, mtyps)
         }
     }
 }
@@ -11733,10 +11881,10 @@ pub fn xac_extract_stat_uint_loop(text: String, key: String, klen: i64, start: i
     } else {
         let ok_bnd = (if (hit == 0) { true } else { xac_ws_byte_p(al_at(text, al_wrap((hit - 1)))) });
         let dstart = al_wrap((hit + klen));
-        if al_truthy(ok_bnd) {
+        if al_truthy(&(ok_bnd)) {
             let dend = xac_scan_digits_end(text, dstart, text.len());
             let num_s = (&text[dstart..dend] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if ((dend > dstart) && ((dend == text.len()) || al_truthy(xac_ws_byte_p(al_at(text, dend))))) {
+            if ((dend > dstart) && ((dend == text.len()) || al_truthy(&(xac_ws_byte_p(al_at(text, dend)))))) {
                 xac_parse_uint(num_s)
             } else {
                 xac_extract_stat_uint_loop(text, key, klen, dstart)
@@ -11760,10 +11908,10 @@ pub fn xac_extract_stat_uint_last_loop(text: String, key: String, klen: i64, sta
     } else {
         let ok_bnd = (if (hit == 0) { true } else { xac_ws_byte_p(al_at(text, al_wrap((hit - 1)))) });
         let dstart = al_wrap((hit + klen));
-        if al_truthy(ok_bnd) {
+        if al_truthy(&(ok_bnd)) {
             let dend = xac_scan_digits_end(text, dstart, text.len());
             let num_s = (&text[dstart..dend] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let v = if ((dend > dstart) && ((dend == text.len()) || al_truthy(xac_ws_byte_p(al_at(text, dend))))) {
+            let v = if ((dend > dstart) && ((dend == text.len()) || al_truthy(&(xac_ws_byte_p(al_at(text, dend)))))) {
                 xac_parse_uint(num_s)
             } else {
                 None
@@ -11785,7 +11933,7 @@ pub fn xac_extract_stat_uint_last(text: String, key: String) -> Val {
 pub fn xac_probe_regular(paths: XacStrList) -> Val {
     if paths.is_none() {
         None
-    } else if al_truthy(xac_regular_file_p(head(paths))) {
+    } else if al_truthy(&(xac_regular_file_p(head(paths)))) {
         head(paths)
     } else {
         xac_probe_regular(tail(paths))
@@ -11796,7 +11944,7 @@ pub fn xac_probe_regular(paths: XacStrList) -> Val {
 // !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_opt_rules_lean(self_dir: String) -> Val {
     let d = xac_real_self_dir(self_dir);
-    if al_truthy(xac_abs_path_p(d)) {
+    if al_truthy(&(xac_abs_path_p(d))) {
         xac_probe_regular(vec![
             xac_path_join(d, "../bench/verify/alien_opt_rules.lean"),
             xac_path_join(d, "bench/verify/alien_opt_rules.lean")
@@ -11836,14 +11984,14 @@ pub fn xac_list_count_p<A>(xs: Vec<A>, pred: impl Fn(A) -> bool, acc: i64) -> i6
     if xs.is_none() {
         acc
     } else {
-        xac_list_count_p(tail(xs), pred, (if al_truthy(pred(head(xs))) { (acc + 1) } else { acc }))
+        xac_list_count_p(tail(xs), pred, (if al_truthy(&(pred(head(xs)))) { (acc + 1) } else { acc }))
     }
 }
 
 /// Count optimizer soundness theorems matching the opt_*_sound naming convention.
 pub fn xac_count_opt_sound_thms(thm_names: XacStrList, acc: i64) -> i64 {
     xac_list_count_p(thm_names, (|nm| {
-        if al_truthy(xac_str_starts_with_p(nm, "opt_")) {
+        if al_truthy(&(xac_str_starts_with_p(nm, "opt_"))) {
             xac_str_ends_with_p(nm, "_sound")
         } else {
             None
@@ -11870,15 +12018,15 @@ pub fn xac_run_opt_for_verify(opts: XacOpts, self_dir: String, src_path: String)
             let out = nth(1, ex);
             let err = nth(2, ex);
             if ((!(rc == 0)) ||
-                (!al_truthy(xac_regular_file_p(tmp_opt))) ||
-                (!al_truthy(xac_regular_file_p(tmp_cert)))) {
+                (!al_truthy(&(xac_regular_file_p(tmp_opt)))) ||
+                (!al_truthy(&(xac_regular_file_p(tmp_cert))))) {
                 xac_rm_temp_dir(tmp_dir);
                 if opts.get("json").is_none() {
                     xac_forward_io(out, err);
                 }
                 cons(
                     None,
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         xac_pick_err_msg(out, err, "alien-opt proof-carrying optimization failed")
                     } else {
                         "alien-opt proof-carrying optimization failed"
@@ -11897,7 +12045,7 @@ pub fn xac_run_opt_for_verify(opts: XacOpts, self_dir: String, src_path: String)
                         concat("alien-opt rewrite verification failed (rewritten=", (if rw.is_none() { "missing" } else { rw.to_string() }), ", verified=", (if vf.is_none() { "missing" } else { vf.to_string() }), ")")
                     )
                 } else {
-                    if (al_truthy(want_stats) && opts.get("json").is_none()) {
+                    if (al_truthy(&(want_stats)) && opts.get("json").is_none()) {
                         xac_write_stdout(out);
                         xac_write_stderr(err);
                     }
@@ -11932,7 +12080,7 @@ pub fn xac_lean_scan_loop(s: String, i: i64, n: i64, thm: i64, thm_names: XacStr
         } else if ((c == 125) && (!istk.is_none())) {
             if (head(istk) == 0) {
                 let ir = xac_lean_skip_interp_str(s, al_wrap((i + 1)), n);
-                if al_truthy(head(ir)) {
+                if al_truthy(&(head(ir))) {
                     xac_lean_scan_loop(s, tail(ir), n, thm, thm_names, forb, mod_name, 0, istk)
                 } else {
                     xac_lean_scan_loop(s, tail(ir), n, thm, thm_names, forb, mod_name, 0, tail(istk))
@@ -11944,9 +12092,9 @@ pub fn xac_lean_scan_loop(s: String, i: i64, n: i64, thm: i64, thm_names: XacStr
             (al_wrap((i + 1)) < n) &&
             (al_at(s, al_wrap((i + 1))) == 34) &&
             (i > 0) &&
-            al_truthy(xac_lean_ident_char_p(al_at(s, al_wrap((i - 1)))))) {
+            al_truthy(&(xac_lean_ident_char_p(al_at(s, al_wrap((i - 1))))))) {
             let ir = xac_lean_skip_interp_str(s, al_wrap((i + 2)), n);
-            if al_truthy(head(ir)) {
+            if al_truthy(&(head(ir))) {
                 xac_lean_scan_loop(s, tail(ir), n, thm, thm_names, forb, mod_name, 0, cons(0, istk))
             } else {
                 xac_lean_scan_loop(s, tail(ir), n, thm, thm_names, forb, mod_name, 0, istk)
@@ -11960,7 +12108,7 @@ pub fn xac_lean_scan_loop(s: String, i: i64, n: i64, thm: i64, thm_names: XacStr
             } else {
                 let end = xac_lean_scan_ident_end(s, al_wrap((i + 1)), n);
                 let tok = (&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let nforb = (if al_truthy(xac_lean_forbidden_tok_p(tok)) { cons(tok, forb) } else { forb });
+                let nforb = (if al_truthy(&(xac_lean_forbidden_tok_p(tok))) { cons(tok, forb) } else { forb });
                 if (expect == 1) {
                     xac_lean_scan_loop(s, end, n, (thm + 1), cons(tok, thm_names), nforb, mod_name, 0, istk)
                 } else if (expect == 2) {
@@ -11974,10 +12122,10 @@ pub fn xac_lean_scan_loop(s: String, i: i64, n: i64, thm: i64, thm_names: XacStr
             xac_lean_scan_loop(s, xac_lean_skip_str(s, al_wrap((i + 1)), n), n, thm, thm_names, forb, mod_name, 0, istk)
         } else if (c == 39) {
             xac_lean_scan_loop(s, xac_lean_skip_char(s, al_wrap((i + 1)), n), n, thm, thm_names, forb, mod_name, 0, istk)
-        } else if al_truthy(xac_lean_ident_start_p(c)) {
+        } else if al_truthy(&(xac_lean_ident_start_p(c))) {
             let end = xac_lean_scan_ident_end(s, al_wrap((i + 1)), n);
             let tok = (&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let nforb = (if al_truthy(xac_lean_forbidden_tok_p(tok)) { cons(tok, forb) } else { forb });
+            let nforb = (if al_truthy(&(xac_lean_forbidden_tok_p(tok))) { cons(tok, forb) } else { forb });
             if (expect == 1) {
                 xac_lean_scan_loop(s, end, n, (thm + 1), cons(tok, thm_names), nforb, mod_name, 0, istk)
             } else if (expect == 2) {
@@ -11992,7 +12140,7 @@ pub fn xac_lean_scan_loop(s: String, i: i64, n: i64, thm: i64, thm_names: XacStr
             } else {
                 xac_lean_scan_loop(s, end, n, thm, thm_names, nforb, mod_name, 0, istk)
             }
-        } else if al_truthy(xac_ws_byte_p(c)) {
+        } else if al_truthy(&(xac_ws_byte_p(c))) {
             xac_lean_scan_loop(s, al_wrap((i + 1)), n, thm, thm_names, forb, mod_name, expect, istk)
         } else {
             xac_lean_scan_loop(s, al_wrap((i + 1)), n, thm, thm_names, forb, mod_name, 0, istk)
@@ -12020,8 +12168,8 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
             al_or(
                 xac_str_starts_with_p(tname, "__xal_vlen_"),
                 || al_or(
-                    if al_truthy(xac_str_starts_with_p(tname, "__xat_")) {
-                        (!al_truthy(xac_spec_suffix_p(tname)))
+                    if al_truthy(&(xac_str_starts_with_p(tname, "__xat_"))) {
+                        (!al_truthy(&(xac_spec_suffix_p(tname))))
                     } else {
                         None
                     },
@@ -12070,8 +12218,8 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
 
 /// Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
 pub fn xac_spec_thm_p(tname: String) -> bool {
-    if al_truthy(xac_spec_suffix_p(tname)) {
-        (!al_truthy(xac_prelude_thm_p(tname)))
+    if al_truthy(&(xac_spec_suffix_p(tname))) {
+        (!al_truthy(&(xac_prelude_thm_p(tname))))
     } else {
         None
     }
@@ -12085,7 +12233,7 @@ pub fn xac_count_spec_thms(thm_names: XacStrList, acc: i64) -> i64 {
 /// Count non-prelude theorems in a scanned Lean 4 file.
 pub fn xac_count_user_thms(thm_names: XacStrList, acc: i64) -> i64 {
     xac_list_count_p(thm_names, (|nm| {
-        (!al_truthy(xac_prelude_thm_p(nm)))
+        (!al_truthy(&(xac_prelude_thm_p(nm))))
     }), acc)
 }
 
@@ -12188,7 +12336,7 @@ fn xac_collect_axiom_body(text: String, seg: String, pos: i64, n: i64, cont_rem:
         let nl2 = xac_find_nl(text, pos, n);
         let cln = (&text[pos..nl2] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let nxt2 = xac_next_line_pos(text, nl2, n);
-        if (!al_truthy(xac_axiom_cont_line_p(cln))) {
+        if (!al_truthy(&(xac_axiom_cont_line_p(cln)))) {
             cons(None, concat("malformed Lean axiom report: unclosed '[' in ", tname))
         } else {
             xac_collect_axiom_body(text, cln, nxt2, n, al_wrap((cont_rem - 1)), tname, cons("\n", cons(seg, acc)))
@@ -12201,7 +12349,7 @@ fn xac_collect_axiom_body(text: String, seg: String, pos: i64, n: i64, cont_rem:
 fn xac_has_ws_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
-    } else if al_truthy(xac_ws_byte_p(al_at(s, i))) {
+    } else if al_truthy(&(xac_ws_byte_p(al_at(s, i)))) {
         true
     } else {
         xac_has_ws_loop(s, al_wrap((i + 1)), n)
@@ -12219,9 +12367,9 @@ pub fn xac_split_check_axioms_loop(s: String, i: i64, n: i64, acc_ok: bool) -> V
         let nxt = (if (comma < 0) { al_wrap((n + 1)) } else { al_wrap((comma + 1)) });
         if (item.len() == 0) {
             cons(None, "")
-        } else if al_truthy(xac_has_ws_loop(item, 0, item.len())) {
+        } else if al_truthy(&(xac_has_ws_loop(item, 0, item.len()))) {
             cons(None, " ")
-        } else if al_truthy(xac_allowed_axiom_p(item)) {
+        } else if al_truthy(&(xac_allowed_axiom_p(item))) {
             xac_split_check_axioms_loop(s, nxt, n, true)
         } else {
             cons(None, item)
@@ -12235,7 +12383,7 @@ pub fn xac_extract_quoted_thm(line: String, pos: i64) -> Val {
         None
     } else {
         let tname = (&line[1..pos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if al_truthy(xac_axiom_thm_name_ok_loop(tname, 0, tname.len())) {
+        if al_truthy(&(xac_axiom_thm_name_ok_loop(tname, 0, tname.len()))) {
             tname
         } else {
             None
@@ -12316,7 +12464,7 @@ pub fn xac_verify_axioms_output(full_k: String, mod_name: String, thm_names: Xac
 // !caps: (!fs-ro !exec !try)
 pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, expected_rw: i64) -> XacResult<Val> {
     let cert_path = xac_path_join(opt_dir, "opt_cert.lean");
-    if (!al_truthy(xac_regular_file_p(cert_path))) {
+    if (!al_truthy(&(xac_regular_file_p(cert_path)))) {
         cons(None, "alien-opt did not emit Lean proof certificate")
     } else {
         let cert_txt = read_file(cert_path);
@@ -12330,8 +12478,8 @@ pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, 
             cons(None, concat("alien-opt Lean certificate contains forbidden token (", head(forb), ")"))
         } else if (!(mod_name == "AlienOptCert")) {
             cons(None, concat("alien-opt Lean certificate has unexpected namespace: ", mod_name))
-        } else if ((!(al_truthy(xac_str_list_contains_p(thm_names, "opt_cert_laws_certified")))) ||
-            (!(al_truthy(xac_str_list_contains_p(thm_names, "opt_cert_steps_certified"))))) {
+        } else if ((!(al_truthy(&(xac_str_list_contains_p(thm_names, "opt_cert_laws_certified"))))) ||
+            (!(al_truthy(&(xac_str_list_contains_p(thm_names, "opt_cert_steps_certified")))))) {
             cons(None, "alien-opt Lean certificate missing opt_cert_laws_certified / opt_cert_steps_certified")
         } else if ((thm_cnt < (2 + expected_rw)) || (sound_cnt < expected_rw)) {
             cons(
@@ -12360,13 +12508,13 @@ pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, 
                     let err_r = nth(2, ex_r);
                     let full_r = concat(out_r, "\n", err_r);
                     let bt_sorry = concat("uses ", bytes_byte(96), "sorry", bytes_byte(96));
-                    if ((!(rc_r == 0)) || (!al_truthy(xac_regular_file_p(olean_path)))) {
+                    if ((!(rc_r == 0)) || (!al_truthy(&(xac_regular_file_p(olean_path))))) {
                         cons(None, xac_pick_lean_err_msg(out_r, err_r, "Lean 4 compilation of alien_opt_rules.lean failed"))
-                    } else if (al_truthy(xac_str_contains_p(full_r, "sorryAx")) ||
-                        al_truthy(xac_str_contains_p(full_r, "uses 'sorry'")) ||
-                        al_truthy(xac_str_contains_p(full_r, bt_sorry))) {
+                    } else if (al_truthy(&(xac_str_contains_p(full_r, "sorryAx"))) ||
+                        al_truthy(&(xac_str_contains_p(full_r, "uses 'sorry'"))) ||
+                        al_truthy(&(xac_str_contains_p(full_r, bt_sorry)))) {
                         cons(None, "alien_opt_rules.lean output references sorryAx/sorry")
-                    } else if al_truthy(xac_has_lean_warning_p(full_r)) {
+                    } else if al_truthy(&(xac_has_lean_warning_p(full_r))) {
                         cons(None, xac_pick_lean_err_msg(out_r, err_r, "alien_opt_rules.lean emitted a Lean 4 warning"))
                     } else {
                         xac_let_ok_with(e(cons(None, concat("alien_opt_rules.lean axiom check failed: ", e))), (_rules(xac_verify_axioms_output(full_r, rules_mod, rules_thms)))(), {
@@ -12380,11 +12528,11 @@ pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, 
                                     None,
                                     xac_pick_lean_err_msg(out_c, err_c, "Lean 4 kernel verification of alien-opt certificate failed")
                                 )
-                            } else if (al_truthy(xac_str_contains_p(full_c, "sorryAx")) ||
-                                al_truthy(xac_str_contains_p(full_c, "uses 'sorry'")) ||
-                                al_truthy(xac_str_contains_p(full_c, bt_sorry))) {
+                            } else if (al_truthy(&(xac_str_contains_p(full_c, "sorryAx"))) ||
+                                al_truthy(&(xac_str_contains_p(full_c, "uses 'sorry'"))) ||
+                                al_truthy(&(xac_str_contains_p(full_c, bt_sorry)))) {
                                 cons(None, "alien-opt Lean certificate output references sorryAx/sorry")
-                            } else if al_truthy(xac_has_lean_warning_p(full_c)) {
+                            } else if al_truthy(&(xac_has_lean_warning_p(full_c))) {
                                 cons(
                                     None,
                                     xac_pick_lean_err_msg(out_c, err_c, "alien-opt Lean certificate emitted a Lean 4 warning")
@@ -12409,7 +12557,7 @@ pub fn xac_emit_verify_ok(opts: XacOpts, path: String, source: String, contracts
         xac_err_opts(opts, "verify", "could not fingerprint checked source", 1, t0)
     } else {
         let digest = (&hash_line[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if al_truthy(opts.get("json")) {
+        if al_truthy(&(opts.get("json"))) {
             print(
                 bytes_concat(
                     vec![
@@ -12418,7 +12566,7 @@ pub fn xac_emit_verify_ok(opts: XacOpts, path: String, source: String, contracts
                         ",\"source_sha256\":",
                         xac_json_str(digest),
                         ",\"optimized_contracts_checked\":",
-                        (if al_truthy(opts.get("opt")) { "true" } else { "false" }),
+                        (if al_truthy(&(opts.get("opt"))) { "true" } else { "false" }),
                         ",\"pure\":true,\"caps\":\"none\",\"lean_exit\":0,\"contracts\":",
                         contracts.to_string(),
                         ",\"theorems\":",
@@ -12445,7 +12593,7 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
     xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), lean_dir(xac_mktemp_dir("xa_ver_lean"))(), {
         let tmp_lean = xac_path_join(lean_dir, "verify.lean");
         let pr = xac_prune_verify_file(work_src, lean_dir, "lean_input");
-        let ex_gen = if al_truthy(head(pr)) {
+        let ex_gen = if al_truthy(&(head(pr))) {
             sys_exec(vec![lean_bin, "--file", tail(pr), "--out", tmp_lean, "--stats"], "")
         } else {
             vec![1, "", tail(pr)]
@@ -12453,7 +12601,7 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
         let rc_gen = nth(0, ex_gen);
         let out_gen = nth(1, ex_gen);
         let err_gen = nth(2, ex_gen);
-        if ((!(rc_gen == 0)) || (!al_truthy(xac_regular_file_p(tmp_lean)))) {
+        if ((!(rc_gen == 0)) || (!al_truthy(&(xac_regular_file_p(tmp_lean))))) {
             xac_rm_temp_dir(lean_dir);
             xac_err_opts(opts, "verify", xac_pick_err_msg(out_gen, err_gen, "alien-lean failed"), (if (rc_gen == 0) { 1 } else { xac_norm_rc(rc_gen) }), t0)
         } else {
@@ -12494,14 +12642,14 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
                 } else {
                     let bt_sorry = concat("uses ", bytes_byte(96), "sorry", bytes_byte(96));
                     let full_k = concat(out_k, "\n", err_k);
-                    if (al_truthy(xac_str_contains_p(full_k, "sorryAx")) ||
-                        al_truthy(xac_str_contains_p(full_k, "uses 'sorry'")) ||
-                        al_truthy(xac_str_contains_p(full_k, bt_sorry))) {
+                    if (al_truthy(&(xac_str_contains_p(full_k, "sorryAx"))) ||
+                        al_truthy(&(xac_str_contains_p(full_k, "uses 'sorry'"))) ||
+                        al_truthy(&(xac_str_contains_p(full_k, bt_sorry)))) {
                         xac_err_opts(opts, "verify", "Lean 4 verification output references sorryAx/sorry", 1, t0)
-                    } else if al_truthy(xac_has_lean_warning_p(full_k)) {
+                    } else if al_truthy(&(xac_has_lean_warning_p(full_k))) {
                         xac_err_opts(opts, "verify", xac_pick_lean_err_msg(out_k, err_k, "Lean 4 verification emitted a warning"), 1, t0)
                     } else {
-                        xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), (_ax(xac_verify_axioms_output(full_k, mod_name, thm_names)))(), if al_truthy(emit_ok) {
+                        xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), (_ax(xac_verify_axioms_output(full_k, mod_name, thm_names)))(), if al_truthy(&(emit_ok)) {
                             xac_emit_verify_ok(opts, file_p, work_src, contracts_cnt, theorems, opt_thms, lean_lines, t0)
                         } else {
                             0
@@ -12522,7 +12670,7 @@ pub fn xac_verify_file(opts: XacOpts, compiler: String, lean_bin: String, lean_e
         let _ = xac_safe_unlink(tmp_bin);
         let ex = xac_run_elf_compile(opts_pure, compiler, tmp_bin);
         let rc = head(ex);
-        if ((!(rc == 0)) || (!al_truthy(xac_regular_file_p(tmp_bin)))) {
+        if ((!(rc == 0)) || (!al_truthy(&(xac_regular_file_p(tmp_bin))))) {
             xac_err_opts(opts, "verify", xac_pick_err_msg(head(tail(ex)), nth(2, ex), "pure compilation failed"), (if (rc == 0) { 1 } else { xac_norm_rc(rc) }), t0)
         } else {
             xac_verify_lean_kernel(opts, label, lean_bin, lean_exe, source, contracts_cnt, tail(runtime_source), opt_thms, t0, emit_ok)
@@ -12577,14 +12725,16 @@ pub fn xac_run_opt_for_verify_native(opts: XacOpts, self_dir: String, verify_bin
             let rc = nth(0, ex);
             let out = nth(1, ex);
             let err = nth(2, ex);
-            if ((!(rc == 0)) || (!al_truthy(xac_regular_file_p(tmp_opt))) || al_truthy(xac_symlink_p(tmp_opt))) {
+            if ((!(rc == 0)) ||
+                (!al_truthy(&(xac_regular_file_p(tmp_opt)))) ||
+                al_truthy(&(xac_symlink_p(tmp_opt)))) {
                 xac_rm_temp_dir(tmp_dir);
                 if opts.get("json").is_none() {
                     xac_forward_io(out, err);
                 }
                 cons(
                     None,
-                    if al_truthy(opts.get("json")) {
+                    if al_truthy(&(opts.get("json"))) {
                         xac_pick_err_msg(out, err, "alien-opt proof-carrying optimization failed")
                     } else {
                         "alien-opt proof-carrying optimization failed"
@@ -12623,7 +12773,7 @@ pub fn xac_run_opt_for_verify_native(opts: XacOpts, self_dir: String, verify_bin
                         xac_rm_temp_dir(tmp_dir);
                         cons(None, "alien-verify optimizer equivalence produced 0 kernel certificates for rewritten defuns")
                     } else {
-                        if (al_truthy(want_stats) && opts.get("json").is_none()) {
+                        if (al_truthy(&(want_stats)) && opts.get("json").is_none()) {
                             xac_write_stdout(out);
                             xac_write_stderr(err);
                         }
@@ -12644,7 +12794,7 @@ pub fn xac_emit_verify_native_ok(opts: XacOpts, path: String, source: String, co
         xac_err_opts(opts, "verify-native", "could not fingerprint checked source", 1, t0)
     } else {
         let digest = (&hash_line[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if al_truthy(opts.get("json")) {
+        if al_truthy(&(opts.get("json"))) {
             print(
                 bytes_concat(
                     vec![
@@ -12653,7 +12803,7 @@ pub fn xac_emit_verify_native_ok(opts: XacOpts, path: String, source: String, co
                         ",\"source_sha256\":",
                         xac_json_str(digest),
                         ",\"optimized_contracts_checked\":",
-                        (if al_truthy(opts.get("opt")) { "true" } else { "false" }),
+                        (if al_truthy(&(opts.get("opt"))) { "true" } else { "false" }),
                         ",\"pure\":true,\"caps\":\"none\",\"contracts\":",
                         contracts.to_string(),
                         ",\"specs\":",
@@ -12665,7 +12815,7 @@ pub fn xac_emit_verify_native_ok(opts: XacOpts, path: String, source: String, co
                         ",\"kernel_certs\":",
                         certs.to_string(),
                         (if (opt_rw > 0) { concat(",\"opt_rewrites_verified\":", opt_rw.to_string()) } else { "" }),
-                        if al_truthy(opts.get("opt")) {
+                        if al_truthy(&(opts.get("opt"))) {
                             concat(",\"opt_equiv_verified\":true,\"opt_equiv_certs\":", opt_certs.to_string())
                         } else {
                             ""
@@ -12678,7 +12828,7 @@ pub fn xac_emit_verify_native_ok(opts: XacOpts, path: String, source: String, co
             );
         } else {
             print(
-                concat("[VERIFIED-NATIVE] ", path, " (SHA-256 ", digest, ")", ": pure --caps none OK, native kernel exit=0", ", contracts=", contracts.to_string(), ", specs=", specs.to_string(), ", laws=", laws.to_string(), ", vcs=", vcs.to_string(), ", kernel_certs=", certs.to_string(), (if (opt_rw > 0) { concat(", opt_verified=", opt_rw.to_string()) } else { "" }), if al_truthy(opts.get("opt")) {
+                concat("[VERIFIED-NATIVE] ", path, " (SHA-256 ", digest, ")", ": pure --caps none OK, native kernel exit=0", ", contracts=", contracts.to_string(), ", specs=", specs.to_string(), ", laws=", laws.to_string(), ", vcs=", vcs.to_string(), ", kernel_certs=", certs.to_string(), (if (opt_rw > 0) { concat(", opt_verified=", opt_rw.to_string()) } else { "" }), if al_truthy(&(opts.get("opt"))) {
                     concat(", opt_equiv_certs=", opt_certs.to_string())
                 } else {
                     ""
@@ -12698,11 +12848,11 @@ pub fn xac_verify_native_file(opts: XacOpts, compiler: String, verify_bin: Strin
         let _ = xac_safe_unlink(tmp_bin);
         let ex = xac_run_elf_compile(opts_pure, compiler, tmp_bin);
         let rc = head(ex);
-        if ((!(rc == 0)) || (!al_truthy(xac_regular_file_p(tmp_bin)))) {
+        if ((!(rc == 0)) || (!al_truthy(&(xac_regular_file_p(tmp_bin))))) {
             xac_err_opts(opts, "verify-native", xac_pick_err_msg(head(tail(ex)), nth(2, ex), "pure compilation failed"), (if (rc == 0) { 1 } else { xac_norm_rc(rc) }), t0)
         } else {
             let pr = xac_prune_verify_file(source, dir, "native_input");
-            let ex_v = if al_truthy(head(pr)) {
+            let ex_v = if al_truthy(&(head(pr))) {
                 sys_exec(vec![verify_bin, "--file", tail(pr), "--stats"], "")
             } else {
                 vec![1, "", tail(pr)]
@@ -12724,7 +12874,7 @@ pub fn xac_verify_native_file(opts: XacOpts, compiler: String, verify_bin: Strin
                     xac_err_opts(opts, "verify-native", concat("native verifier spec count (", specs.to_string(), ") < declared contracts (", contracts_cnt.to_string(), ")"), 1, t0)
                 } else if (laws < laws_cnt) {
                     xac_err_opts(opts, "verify-native", concat("native verifier law count (", laws.to_string(), ") < declared laws (", laws_cnt.to_string(), ")"), 1, t0)
-                } else if al_truthy(emit_ok) {
+                } else if al_truthy(&(emit_ok)) {
                     xac_emit_verify_native_ok(opts, label, source, contracts_cnt, specs, laws, vcs, certs, opt_rw, opt_certs, t0)
                 } else {
                     0
@@ -12815,16 +12965,16 @@ pub fn xac_verify_native_bad_key(ks: XacStrList, opts: XacOpts) -> Val {
 
 /// Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, or flags.
 pub fn xac_verify_native_conflict_err(opts: XacOpts) -> Val {
-    if al_truthy(opts.get("no-typecheck")) {
+    if al_truthy(&(opts.get("no-typecheck"))) {
         "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)"
-    } else if al_truthy(opts.get("opt-laws")) {
+    } else if al_truthy(&(opts.get("opt-laws"))) {
         "--verify-native requires built-in optimizer laws"
     } else if (!opts.get("manifest").is_none()) {
         "--verify-native does not support --aln-manifest (use --file <path>)"
     } else if ((!opts.get("caps").is_none()) && (!(opts.get("caps") == "none"))) {
         "--verify-native requires --caps none (or omit --caps)"
     } else if (opts.get("opt").is_none() &&
-        ((!opts.get("opt-bin").is_none()) || al_truthy(opts.get("opt-stats")))) {
+        ((!opts.get("opt-bin").is_none()) || al_truthy(&(opts.get("opt-stats"))))) {
         "--verify-native: --opt-bin and --opt-stats require --opt"
     } else {
         let badk = xac_verify_native_bad_key(map_keys(opts), opts);
@@ -12845,7 +12995,7 @@ pub fn xac_do_verify_native(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
         xac_err_opts(opts, "verify-native", conf_err, 1, t0)
     } else if file_p.is_none() {
         xac_err_opts(opts, "verify-native", "--verify-native requires --file <path>", 1, t0)
-    } else if (!al_truthy(xac_regular_file_p(file_p))) {
+    } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
         xac_err_opts(opts, "verify-native", concat("input file not found: ", file_p), 1, t0)
     } else {
         xac_let_tagged(e(xac_err_opts(opts, "verify-native", e, 1, t0)), sym("bundled"), work_src0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e(
@@ -12875,25 +13025,25 @@ pub fn xac_do_verify_native(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 /// Handle --verify: route --native to alien-verify, otherwise validate flags, locate Lean 4, and run full Lean kernel verification.
 // !caps: (!io !fs !exec !try)
 pub fn xac_do_verify(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
-    if al_truthy(opts.get("native")) {
+    if al_truthy(&(opts.get("native"))) {
         xac_do_verify_native(opts, self_dir, t0)
     } else {
         let file_p = opts.get("file");
-        if al_truthy(opts.get("no-typecheck")) {
+        if al_truthy(&(opts.get("no-typecheck"))) {
             xac_err_opts(opts, "verify", "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)", 1, t0)
         } else if (!opts.get("manifest").is_none()) {
             xac_err_opts(opts, "verify", "--verify does not support --aln-manifest (use --file <path>)", 1, t0)
         } else if file_p.is_none() {
             xac_err_opts(opts, "verify", "--verify requires --file <path>", 1, t0)
-        } else if (!al_truthy(xac_regular_file_p(file_p))) {
+        } else if (!al_truthy(&(xac_regular_file_p(file_p)))) {
             xac_err_opts(opts, "verify", concat("input file not found: ", file_p), 1, t0)
-        } else if al_truthy(xac_non_x64_target_p(opts)) {
+        } else if al_truthy(&(xac_non_x64_target_p(opts))) {
             xac_err_opts(opts, "verify", concat("--verify does not support --target ", opts.get("target")), 1, t0)
         } else if (!opts.get("xao-cache").is_none()) {
             xac_err_opts(opts, "verify", "--verify does not support --xao-cache", 1, t0)
         } else if ((!opts.get("caps").is_none()) && (!(opts.get("caps") == "none"))) {
             xac_err_opts(opts, "verify", "--verify requires --caps none (or omit --caps)", 1, t0)
-        } else if al_truthy(opts.get("opt-laws")) {
+        } else if al_truthy(&(opts.get("opt-laws"))) {
             xac_err_opts(opts, "verify", "--verify requires built-in optimizer laws", 1, t0)
         } else {
             xac_let_tagged(e(xac_err_opts(opts, "verify", e, 1, t0)), sym("bundled"), work_src0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e(
@@ -12972,20 +13122,20 @@ pub fn xac_has_prefix_p(s: String, pfx: String) -> bool {
 fn xac_stream_fd_with_stat(p: String) -> (Val, Val) {
     if (p == "/dev/stdin") {
         cons("0", None)
-    } else if (al_truthy(xac_has_prefix_p(p, "/dev/fd/")) &&
-        al_truthy(xac_all_digits_p((&p[8..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
+    } else if (al_truthy(&(xac_has_prefix_p(p, "/dev/fd/"))) &&
+        al_truthy(&(xac_all_digits_p((&p[8..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) {
         cons((&p[8..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), None)
-    } else if (al_truthy(xac_has_prefix_p(p, "/proc/self/fd/")) &&
-        al_truthy(xac_all_digits_p((&p[14..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
+    } else if (al_truthy(&(xac_has_prefix_p(p, "/proc/self/fd/"))) &&
+        al_truthy(&(xac_all_digits_p((&p[14..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) {
         cons((&p[14..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), None)
     } else {
         let st = xac_try_stat(p);
         if ((!st.is_none()) &&
-            (!(al_truthy(nth(3, st)))) &&
-            al_truthy({
+            (!(al_truthy(&(nth(3, st))))) &&
+            al_truthy(&({
                 let ty = (nth(2, st) & 61440);
                 ((ty == 4096) || ((ty == 8192) || (ty == 49152)))
-            })) {
+            }))) {
             cons("", st)
         } else {
             cons(None, st)
@@ -13149,17 +13299,17 @@ pub fn xac_fmt_bad_key(ks: XacStrList, opts: XacOpts) -> Val {
 
 /// Reject formatter-only flags (--fmt-bin, --no-letstar/thread/cond/and) when --fmt is not enabled.
 pub fn xac_fmt_only_opt_err(opts: XacOpts) -> Val {
-    if al_truthy(opts.get("fmt")) {
+    if al_truthy(&(opts.get("fmt"))) {
         None
     } else if (!opts.get("fmt-bin").is_none()) {
         "--fmt-bin is only valid with --fmt/--fmt-in-place/--fmt-check"
-    } else if al_truthy(opts.get("no-letstar")) {
+    } else if al_truthy(&(opts.get("no-letstar"))) {
         "--no-letstar is only valid with --fmt/--fmt-in-place/--fmt-check"
-    } else if al_truthy(opts.get("no-thread")) {
+    } else if al_truthy(&(opts.get("no-thread"))) {
         "--no-thread is only valid with --fmt/--fmt-in-place/--fmt-check"
-    } else if al_truthy(opts.get("no-cond")) {
+    } else if al_truthy(&(opts.get("no-cond"))) {
         "--no-cond is only valid with --fmt/--fmt-in-place/--fmt-check"
-    } else if al_truthy(opts.get("no-and")) {
+    } else if al_truthy(&(opts.get("no-and"))) {
         "--no-and is only valid with --fmt/--fmt-in-place/--fmt-check"
     } else {
         None
@@ -13168,9 +13318,9 @@ pub fn xac_fmt_only_opt_err(opts: XacOpts) -> Val {
 
 /// Reject mutually exclusive or incompatible flag combinations with --fmt mode.
 pub fn xac_fmt_conflict_err(opts: XacOpts) -> Val {
-    if (al_truthy(opts.get("fmt-in-place")) && al_truthy(opts.get("fmt-check"))) {
+    if (al_truthy(&(opts.get("fmt-in-place"))) && al_truthy(&(opts.get("fmt-check")))) {
         "--fmt-in-place and --fmt-check are mutually exclusive"
-    } else if al_truthy(opts.get("o1-set")) {
+    } else if al_truthy(&(opts.get("o1-set"))) {
         "--fmt cannot be combined with -O1"
     } else if (!opts.get("manifest").is_none()) {
         "--fmt cannot be combined with --aln-manifest (use --file <path>)"
@@ -13238,11 +13388,11 @@ pub fn xac_source_output_conflict_err(opts: XacOpts) -> Val {
     let file_p = opts.get("file");
     let man_p = opts.get("manifest");
     let auto_xao = opts.get("auto-xao");
-    if (al_truthy(file_p) && al_truthy(man_p)) {
+    if (al_truthy(&(file_p)) && al_truthy(&(man_p))) {
         "--file and --aln-manifest are mutually exclusive"
-    } else if (al_truthy(opts.get("jit-aln")) && (al_truthy(file_p) || al_truthy(man_p))) {
+    } else if (al_truthy(&(opts.get("jit-aln"))) && (al_truthy(&(file_p)) || al_truthy(&(man_p)))) {
         "--jit-aln is mutually exclusive with --file and --aln-manifest"
-    } else if (al_truthy(auto_xao) && al_truthy(man_p)) {
+    } else if (al_truthy(&(auto_xao)) && al_truthy(&(man_p))) {
         "--auto-xao cannot be combined with --aln-manifest (use --file <path>)"
     } else {
         None
@@ -13253,22 +13403,22 @@ pub fn xac_source_output_conflict_err(opts: XacOpts) -> Val {
 // local
 // !caps: (!io !fs !net !exec !try)
 fn xac_dispatch_st(opts: XacOpts, self_dir: String, t0: i64, file_st: Val) -> i64 {
-    if al_truthy(opts.get("help")) {
+    if al_truthy(&(opts.get("help"))) {
         xac_print_help()
-    } else if (al_truthy(opts.get("native")) &&
+    } else if (al_truthy(&(opts.get("native"))) &&
         opts.get("verify").is_none() &&
         opts.get("verify-native").is_none()) {
         xac_err_opts(opts, "cli", "--native is only valid with --verify (use --verify --native or --verify-native)", 1, t0)
-    } else if (al_truthy(opts.get("verify-native")) ||
-        (al_truthy(opts.get("verify")) && al_truthy(opts.get("native")))) {
+    } else if (al_truthy(&(opts.get("verify-native"))) ||
+        (al_truthy(&(opts.get("verify"))) && al_truthy(&(opts.get("native"))))) {
         xac_do_verify_native(opts, self_dir, t0)
     } else {
         let asm_dir = opts.get("assemble");
         if (!asm_dir.is_none()) {
             let has_next = xac_has_action_after_assemble(opts);
-            let emit_asm = (opts.get("json").is_none() || (!al_truthy(has_next)));
+            let emit_asm = (opts.get("json").is_none() || (!al_truthy(&(has_next))));
             let arc = xac_do_assemble(asm_dir, opts, emit_asm, t0);
-            if ((!(arc == 0)) || (!al_truthy(has_next))) {
+            if ((!(arc == 0)) || (!al_truthy(&(has_next)))) {
                 arc
             } else {
                 xac_dispatch_build_st(opts, self_dir, t0, None)
@@ -13289,23 +13439,23 @@ pub fn xac_dispatch(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 // local
 // !caps: (!io !fs !net !exec !try)
 fn xac_dispatch_build_st(opts: XacOpts, self_dir: String, t0: i64, file_st: Val) -> i64 {
-    if al_truthy(opts.get("reader-self-test")) {
+    if al_truthy(&(opts.get("reader-self-test"))) {
         xac_reader_self_test()
-    } else if (al_truthy(opts.get("native")) &&
+    } else if (al_truthy(&(opts.get("native"))) &&
         opts.get("verify").is_none() &&
         opts.get("verify-native").is_none()) {
         xac_err_opts(opts, "cli", "--native is only valid with --verify (use --verify --native or --verify-native)", 1, t0)
-    } else if al_truthy(opts.get("verify-native")) {
+    } else if al_truthy(&(opts.get("verify-native"))) {
         xac_do_verify_native(opts, self_dir, t0)
-    } else if al_truthy(opts.get("verify")) {
+    } else if al_truthy(&(opts.get("verify"))) {
         xac_do_verify(opts, self_dir, t0)
-    } else if al_truthy(opts.get("compile-daemon")) {
+    } else if al_truthy(&(opts.get("compile-daemon"))) {
         xac_do_daemon(opts, self_dir, t0)
-    } else if al_truthy(opts.get("daemon-start")) {
+    } else if al_truthy(&(opts.get("daemon-start"))) {
         xac_do_daemon_start(opts, self_dir, t0)
-    } else if al_truthy(opts.get("daemon-stop")) {
+    } else if al_truthy(&(opts.get("daemon-stop"))) {
         xac_do_daemon_stop(opts, t0)
-    } else if al_truthy(opts.get("daemon-status")) {
+    } else if al_truthy(&(opts.get("daemon-status"))) {
         xac_do_daemon_status(opts, t0)
     } else if (!opts.get("eval-fast").is_none()) {
         xac_do_eval_fast(opts, self_dir, t0)
@@ -13313,15 +13463,15 @@ fn xac_dispatch_build_st(opts: XacOpts, self_dir: String, t0: i64, file_st: Val)
         xac_do_setup_git_diff(opts, self_dir, t0)
     } else if (!opts.get("jit-aln").is_none()) {
         xac_do_jit(opts, self_dir, t0)
-    } else if al_truthy(opts.get("lean")) {
+    } else if al_truthy(&(opts.get("lean"))) {
         xac_do_lean(opts, self_dir, t0)
-    } else if al_truthy(opts.get("expand-macros")) {
+    } else if al_truthy(&(opts.get("expand-macros"))) {
         xac_do_expand_macros(opts, self_dir, t0)
-    } else if (al_truthy(opts.get("emit-air")) || al_truthy(opts.get("emit-air-l"))) {
+    } else if (al_truthy(&(opts.get("emit-air"))) || al_truthy(&(opts.get("emit-air-l")))) {
         xac_do_emit_air(opts, self_dir, t0)
     } else if (!opts.get("render").is_none()) {
         xac_do_render(opts, self_dir, t0)
-    } else if al_truthy(opts.get("fmt")) {
+    } else if al_truthy(&(opts.get("fmt"))) {
         xac_do_fmt(opts, self_dir, t0)
     } else {
         xac_do_compile_st(opts, self_dir, t0, file_st)
@@ -13525,12 +13675,12 @@ pub fn xac_rc_check(txt: String) -> Val {
     if al_eq(al_at(b, 0), sym("ok")) {
         if head(m).is_none() {
             "tool rejects input the compiler accepts"
-        } else if al_truthy(xac_rc_same(al_at(b, 1), tail(m))) {
+        } else if al_truthy(&(xac_rc_same(al_at(b, 1), tail(m)))) {
             None
         } else {
             "AST differs from the compiler's reader"
         }
-    } else if al_truthy(head(m)) {
+    } else if al_truthy(&(head(m))) {
         "tool accepts input the compiler rejects"
     } else {
         None
@@ -13568,12 +13718,12 @@ pub fn xac_rc_corpus_path() -> Val {
 // !caps: (!io !fs-ro !try)
 pub fn xac_reader_self_test() -> i64 {
     let e1 = xac_rc_check_all(xac_rc_snippets(), 0);
-    let imp_ok = if al_truthy(xac_may_have_import_p("(def a () '|\"|) (import m)")) {
-        if al_truthy(xac_may_have_import_p("(def a () '|;|) (IMPORT m)")) {
-            if al_truthy(xac_may_have_import_p("(ImPoRt m)")) {
-                if al_truthy(xac_may_have_import_p("(|i\\mport| m)")) {
-                    if al_truthy(xac_may_have_import_p("\\")) {
-                        (!(al_truthy(xac_may_have_import_p("(def a () 1)"))))
+    let imp_ok = if al_truthy(&(xac_may_have_import_p("(def a () '|\"|) (import m)"))) {
+        if al_truthy(&(xac_may_have_import_p("(def a () '|;|) (IMPORT m)"))) {
+            if al_truthy(&(xac_may_have_import_p("(ImPoRt m)"))) {
+                if al_truthy(&(xac_may_have_import_p("(|i\\mport| m)"))) {
+                    if al_truthy(&(xac_may_have_import_p("\\"))) {
+                        (!(al_truthy(&(xac_may_have_import_p("(def a () 1)")))))
                     } else {
                         None
                     }
@@ -13589,11 +13739,11 @@ pub fn xac_reader_self_test() -> i64 {
     } else {
         None
     };
-    let args_ok = if al_truthy(head(xac_validate_args(""))) {
-        if al_truthy(head(xac_validate_args("  "))) {
-            if al_truthy(head(xac_validate_args("; comment"))) {
-                if al_truthy(head(xac_validate_args("()"))) {
-                    if al_truthy(head(xac_validate_args("(|a b| 2.5) ; comment"))) {
+    let args_ok = if al_truthy(&(head(xac_validate_args("")))) {
+        if al_truthy(&(head(xac_validate_args("  ")))) {
+            if al_truthy(&(head(xac_validate_args("; comment")))) {
+                if al_truthy(&(head(xac_validate_args("()")))) {
+                    if al_truthy(&(head(xac_validate_args("(|a b| 2.5) ; comment")))) {
                         (
                             (head(xac_validate_args("(42) (43)"))).is_none() &&
                             (
@@ -13618,7 +13768,7 @@ pub fn xac_reader_self_test() -> i64 {
     };
     let cp = xac_rc_corpus_path();
     let e2 = (if cp.is_none() { None } else { xac_rc_check(read_file(cp)) });
-    let e3 = if (al_truthy(xac_rc_must_parse_p()) && al_truthy(xac_rc_form_count_ok_p())) {
+    let e3 = if (al_truthy(&(xac_rc_must_parse_p())) && al_truthy(&(xac_rc_form_count_ok_p()))) {
         None
     } else {
         "agreed reader syntax or whitespace bytes not accepted"
@@ -13658,17 +13808,17 @@ pub fn xac_reader_self_test() -> i64 {
     }
     print(concat((if e1.is_none() { "[PASS] " } else { "[FAIL] " }), "reader-snippets", (if e1.is_none() { "" } else { concat(": ", e1) })));
     print(concat((if e3.is_none() { "[PASS] " } else { "[FAIL] " }), "reader-agreed-syntax", (if e3.is_none() { "" } else { concat(": ", e3) })));
-    print(concat((if al_truthy(imp_ok) { "[PASS] " } else { "[FAIL] " }), "import-prescan sees import after |...| tokens"));
-    print(concat((if al_truthy(b_ok) { "[PASS] " } else { "[FAIL] " }), "bundle-concat strips per-file byte-0 shebangs safely"));
-    print(concat((if al_truthy(args_ok) { "[PASS] " } else { "[FAIL] " }), "--args accepts one proper list"));
-    print(concat((if al_truthy(dup_ok) { "[PASS] " } else { "[FAIL] " }), "dup-scan detects cross-file generic (def (f a) ...) duplicates"));
+    print(concat((if al_truthy(&(imp_ok)) { "[PASS] " } else { "[FAIL] " }), "import-prescan sees import after |...| tokens"));
+    print(concat((if al_truthy(&(b_ok)) { "[PASS] " } else { "[FAIL] " }), "bundle-concat strips per-file byte-0 shebangs safely"));
+    print(concat((if al_truthy(&(args_ok)) { "[PASS] " } else { "[FAIL] " }), "--args accepts one proper list"));
+    print(concat((if al_truthy(&(dup_ok)) { "[PASS] " } else { "[FAIL] " }), "dup-scan detects cross-file generic (def (f a) ...) duplicates"));
     if (e1.is_none() &&
         e2.is_none() &&
         e3.is_none() &&
-        al_truthy(imp_ok) &&
-        al_truthy(b_ok) &&
-        al_truthy(args_ok) &&
-        al_truthy(dup_ok)) {
+        al_truthy(&(imp_ok)) &&
+        al_truthy(&(b_ok)) &&
+        al_truthy(&(args_ok)) &&
+        al_truthy(&(dup_ok))) {
         0
     } else {
         1
@@ -13679,26 +13829,26 @@ pub fn xac_reader_self_test() -> i64 {
 pub fn xac_strict_types_conflict_err(opts: XacOpts) -> Val {
     if opts.get("strict-types").is_none() {
         None
-    } else if al_truthy(opts.get("no-typecheck")) {
+    } else if al_truthy(&(opts.get("no-typecheck"))) {
         cons("cli", "--strict-types cannot be combined with --no-typecheck")
-    } else if al_truthy(opts.get("lean")) {
+    } else if al_truthy(&(opts.get("lean"))) {
         cons("lean", "--lean cannot be combined with --strict-types")
     } else if (!opts.get("render").is_none()) {
         cons("render", "--render cannot be combined with --strict-types")
-    } else if al_truthy(opts.get("daemon-start")) {
+    } else if al_truthy(&(opts.get("daemon-start"))) {
         cons(
             "daemon-start",
             "--daemon-start cannot be combined with --strict-types (pass --strict-types per request on --fast or --eval-fast)"
         )
-    } else if al_truthy(opts.get("daemon-stop")) {
+    } else if al_truthy(&(opts.get("daemon-stop"))) {
         cons("daemon-stop", "--daemon-stop cannot be combined with --strict-types")
-    } else if al_truthy(opts.get("daemon-status")) {
+    } else if al_truthy(&(opts.get("daemon-status"))) {
         cons("daemon-status", "--daemon-status cannot be combined with --strict-types")
     } else if (!opts.get("setup-git-diff").is_none()) {
         cons("setup-git-diff", "--setup-git-diff cannot be combined with --strict-types")
-    } else if al_truthy(opts.get("reader-self-test")) {
+    } else if al_truthy(&(opts.get("reader-self-test"))) {
         cons("cli", "--reader-self-test cannot be combined with --strict-types")
-    } else if ((!opts.get("assemble").is_none()) && (!al_truthy(xac_has_action_after_assemble(opts)))) {
+    } else if ((!opts.get("assemble").is_none()) && (!al_truthy(&(xac_has_action_after_assemble(opts))))) {
         cons("assemble", "--assemble cannot be combined with --strict-types")
     } else {
         None
@@ -13728,35 +13878,35 @@ pub fn xac_acr_rt_qos_entry(base: String) -> String {
 /// Reject invalid --acr option combinations and ACR-only flags used without --acr.
 pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
     if opts.get("acr").is_none() {
-        if al_truthy(opts.get("acr-coop")) {
+        if al_truthy(&(opts.get("acr-coop"))) {
             cons("cli", "--acr-coop requires --acr (or --runtime acr)")
-        } else if al_truthy(opts.get("acr-rt-qos")) {
+        } else if al_truthy(&(opts.get("acr-rt-qos"))) {
             cons("cli", "--acr-rt-qos requires --acr (or --runtime acr)")
         } else if (!opts.get("acr-workers").is_none()) {
             cons("cli", "--acr-workers requires --acr (or --runtime acr)")
-        } else if al_truthy(opts.get("no-actor-fastpath")) {
+        } else if al_truthy(&(opts.get("no-actor-fastpath"))) {
             cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)")
         } else {
             None
         }
-    } else if (al_truthy(xac_acr_obj_target_p(opts)) && (!al_truthy(xac_obj_mode_p(opts)))) {
+    } else if (al_truthy(&(xac_acr_obj_target_p(opts))) && (!al_truthy(&(xac_obj_mode_p(opts))))) {
         cons(
             "compile",
             concat("--acr on ", opts.get("target"), " builds ", xac_acr_obj_kind(opts), " object: use --out-obj (or --link-*)")
         )
-    } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
-        (al_truthy(opts.get("acr-coop")) || al_truthy(opts.get("acr-rt-qos")))) {
+    } else if (al_truthy(&(xac_acr_obj_target_p(opts))) &&
+        (al_truthy(&(opts.get("acr-coop"))) || al_truthy(&(opts.get("acr-rt-qos"))))) {
         cons(
             "compile",
             concat("--acr-coop and --acr-rt-qos are not supported for ", opts.get("target"), " ACR objects")
         )
-    } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
-        ((!opts.get("acr-workers").is_none()) || al_truthy(opts.get("no-actor-fastpath")))) {
+    } else if (al_truthy(&(xac_acr_obj_target_p(opts))) &&
+        ((!opts.get("acr-workers").is_none()) || al_truthy(&(opts.get("no-actor-fastpath"))))) {
         cons(
             "cli",
             "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"
         )
-    } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
+    } else if (al_truthy(&(xac_acr_obj_target_p(opts))) &&
         ((!opts.get("manifest").is_none()) ||
             (!opts.get("emit-header").is_none()) ||
             (!opts.get("emit-modulemap").is_none()) ||
@@ -13766,61 +13916,61 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
             "compile",
             concat("--acr on ", opts.get("target"), " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock", " --out-obj build)")
         )
-    } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
-        (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck")))) {
+    } else if (al_truthy(&(xac_acr_obj_target_p(opts))) &&
+        (al_truthy(&(opts.get("strict-types"))) || al_truthy(&(opts.get("no-typecheck"))))) {
         cons(
             "compile",
             concat("--acr on ", opts.get("target"), " does not support --strict-types or --no-typecheck")
         )
-    } else if ((!al_truthy(xac_acr_obj_target_p(opts))) && (!al_truthy(xac_elf_exe_target_p(opts)))) {
+    } else if ((!al_truthy(&(xac_acr_obj_target_p(opts)))) && (!al_truthy(&(xac_elf_exe_target_p(opts))))) {
         cons(
             "compile",
             concat("--acr is not supported on ", opts.get("target"), " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")
         )
-    } else if ((!al_truthy(xac_acr_obj_target_p(opts))) &&
-        (al_truthy(xac_obj_mode_p(opts)) || al_truthy(opts.get("lib")))) {
+    } else if ((!al_truthy(&(xac_acr_obj_target_p(opts)))) &&
+        (al_truthy(&(xac_obj_mode_p(opts))) || al_truthy(&(opts.get("lib"))))) {
         cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
-    } else if (al_truthy(opts.get("acr-coop")) && al_truthy(opts.get("o2"))) {
+    } else if (al_truthy(&(opts.get("acr-coop"))) && al_truthy(&(opts.get("o2")))) {
         cons("compile", "--acr-coop cannot be combined with -O2")
     } else if (!opts.get("jit-aln").is_none()) {
         cons("cli", "--acr cannot be combined with --jit-aln")
-    } else if (al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit"))) {
+    } else if (al_truthy(&(opts.get("sandbox"))) || al_truthy(&(opts.get("safe-jit")))) {
         cons("cli", "--acr cannot be combined with --sandbox or --safe-jit")
-    } else if al_truthy(opts.get("fast")) {
+    } else if al_truthy(&(opts.get("fast"))) {
         cons("compile", "--acr cannot be combined with --fast")
-    } else if (al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao"))) {
+    } else if (al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) {
         cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
     } else if (!opts.get("eval-fast").is_none()) {
         cons("cli", "--acr cannot be combined with --eval-fast")
-    } else if (al_truthy(opts.get("compile-daemon")) ||
-        al_truthy(opts.get("daemon-start")) ||
-        al_truthy(opts.get("daemon-stop")) ||
-        al_truthy(opts.get("daemon-status"))) {
+    } else if (al_truthy(&(opts.get("compile-daemon"))) ||
+        al_truthy(&(opts.get("daemon-start"))) ||
+        al_truthy(&(opts.get("daemon-stop"))) ||
+        al_truthy(&(opts.get("daemon-status")))) {
         cons("cli", "--acr cannot be combined with daemon modes")
-    } else if (al_truthy(opts.get("verify")) ||
-        al_truthy(opts.get("verify-native")) ||
-        al_truthy(opts.get("lean")) ||
+    } else if (al_truthy(&(opts.get("verify"))) ||
+        al_truthy(&(opts.get("verify-native"))) ||
+        al_truthy(&(opts.get("lean"))) ||
         (!opts.get("render").is_none()) ||
-        al_truthy(opts.get("fmt")) ||
-        al_truthy(opts.get("expand-macros")) ||
-        al_truthy(opts.get("emit-air")) ||
-        al_truthy(opts.get("emit-air-l")) ||
+        al_truthy(&(opts.get("fmt"))) ||
+        al_truthy(&(opts.get("expand-macros"))) ||
+        al_truthy(&(opts.get("emit-air"))) ||
+        al_truthy(&(opts.get("emit-air-l"))) ||
         (!opts.get("setup-git-diff").is_none()) ||
-        al_truthy(opts.get("reader-self-test"))) {
+        al_truthy(&(opts.get("reader-self-test")))) {
         cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
     } else if ((!opts.get("caps").is_none()) && (!(opts.get("caps") == "all"))) {
         cons(
             "compile",
             concat("--acr does not support --caps ", opts.get("caps"), " (ACR builds are not capability-restricted; omit --caps or use --caps all)")
         )
-    } else if al_truthy(opts.get("check-contracts")) {
+    } else if al_truthy(&(opts.get("check-contracts"))) {
         cons("compile", "--acr does not support --check-contracts")
     } else if (!opts.get("trace").is_none()) {
         cons("compile", "--acr does not support --trace")
-    } else if al_truthy(opts.get("profile")) {
+    } else if al_truthy(&(opts.get("profile"))) {
         cons(
             "compile",
-            if al_truthy(opts.get("profile-json")) {
+            if al_truthy(&(opts.get("profile-json"))) {
                 "--acr does not support --profile-json"
             } else {
                 "--acr does not support --profile"
@@ -13833,13 +13983,13 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
 
 /// Name the batch-compile, daemon-control or warm-eval mode selected in opts (the CLI stage label), or nil.
 pub fn xac_daemon_like_mode(opts: XacOpts) -> Val {
-    if al_truthy(opts.get("compile-daemon")) {
+    if al_truthy(&(opts.get("compile-daemon"))) {
         "compile-daemon"
-    } else if al_truthy(opts.get("daemon-start")) {
+    } else if al_truthy(&(opts.get("daemon-start"))) {
         "daemon-start"
-    } else if al_truthy(opts.get("daemon-stop")) {
+    } else if al_truthy(&(opts.get("daemon-stop"))) {
         "daemon-stop"
-    } else if al_truthy(opts.get("daemon-status")) {
+    } else if al_truthy(&(opts.get("daemon-status"))) {
         "daemon-status"
     } else if (!opts.get("eval-fast").is_none()) {
         "eval-fast"
@@ -13856,23 +14006,23 @@ pub fn xac_daemon_dropped_flag(opts: XacOpts, mode: String) -> Val {
     let caps = opts.get("caps");
     if ((!caps.is_none()) && (!(mode == "eval-fast")) && (!(caps == "all"))) {
         concat("--caps ", caps)
-    } else if al_truthy(opts.get("check-contracts")) {
+    } else if al_truthy(&(opts.get("check-contracts"))) {
         "--check-contracts"
     } else if (!opts.get("trace").is_none()) {
         "--trace"
-    } else if al_truthy(opts.get("profile")) {
-        if al_truthy(opts.get("profile-json")) {
+    } else if al_truthy(&(opts.get("profile"))) {
+        if al_truthy(&(opts.get("profile-json"))) {
             "--profile-json"
         } else {
             "--profile"
         }
-    } else if al_truthy(opts.get("o2")) {
+    } else if al_truthy(&(opts.get("o2"))) {
         "-O2"
-    } else if al_truthy(xac_non_x64_target_p(opts)) {
+    } else if al_truthy(&(xac_non_x64_target_p(opts))) {
         concat("--target ", opts.get("target"))
-    } else if al_truthy(opts.get("no-shake")) {
+    } else if al_truthy(&(opts.get("no-shake"))) {
         "--no-shake"
-    } else if (al_truthy(opts.get("shake")) && (!(mode == "compile-daemon"))) {
+    } else if (al_truthy(&(opts.get("shake"))) && (!(mode == "compile-daemon"))) {
         "--shake"
     } else {
         None
@@ -13905,32 +14055,32 @@ pub fn xac_daemon_flags_conflict_err(opts: XacOpts) -> Val {
 pub fn xac_no_typecheck_conflict_err(opts: XacOpts) -> Val {
     if opts.get("no-typecheck").is_none() {
         None
-    } else if al_truthy(opts.get("verify")) {
+    } else if al_truthy(&(opts.get("verify"))) {
         cons(
             "verify",
             "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)"
         )
-    } else if al_truthy(opts.get("lean")) {
+    } else if al_truthy(&(opts.get("lean"))) {
         cons(
             "lean",
             "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)"
         )
     } else if (!opts.get("render").is_none()) {
         cons("render", "--render cannot be combined with --no-typecheck")
-    } else if al_truthy(opts.get("daemon-start")) {
+    } else if al_truthy(&(opts.get("daemon-start"))) {
         cons(
             "daemon-start",
             "--daemon-start cannot be combined with --no-typecheck (pass --no-typecheck per request on --fast or --eval-fast)"
         )
-    } else if al_truthy(opts.get("daemon-stop")) {
+    } else if al_truthy(&(opts.get("daemon-stop"))) {
         cons("daemon-stop", "--daemon-stop cannot be combined with --no-typecheck")
-    } else if al_truthy(opts.get("daemon-status")) {
+    } else if al_truthy(&(opts.get("daemon-status"))) {
         cons("daemon-status", "--daemon-status cannot be combined with --no-typecheck")
     } else if (!opts.get("setup-git-diff").is_none()) {
         cons("setup-git-diff", "--setup-git-diff cannot be combined with --no-typecheck")
-    } else if al_truthy(opts.get("reader-self-test")) {
+    } else if al_truthy(&(opts.get("reader-self-test"))) {
         cons("cli", "--reader-self-test cannot be combined with --no-typecheck")
-    } else if ((!opts.get("assemble").is_none()) && (!al_truthy(xac_has_action_after_assemble(opts)))) {
+    } else if ((!opts.get("assemble").is_none()) && (!al_truthy(&(xac_has_action_after_assemble(opts))))) {
         cons("assemble", "--assemble cannot be combined with --no-typecheck")
     } else {
         None
@@ -13952,7 +14102,7 @@ pub fn xac_first_mt_flag(opts: XacOpts) -> Val {
         "--link-shared"
     } else if (!opts.get("link-staticlib").is_none()) {
         "--link-staticlib"
-    } else if al_truthy(opts.get("lib")) {
+    } else if al_truthy(&(opts.get("lib"))) {
         "--lib"
     } else if (!opts.get("lib-prefix").is_none()) {
         "--lib-prefix"
@@ -13977,37 +14127,37 @@ pub fn xac_first_mt_flag(opts: XacOpts) -> Val {
 
 /// Return the active non-compile mode flag name for conflict diagnostics, or nil.
 pub fn xac_active_non_compile_flag(opts: XacOpts) -> Val {
-    if al_truthy(opts.get("emit-air")) {
+    if al_truthy(&(opts.get("emit-air"))) {
         "--emit-air"
-    } else if al_truthy(opts.get("emit-air-l")) {
+    } else if al_truthy(&(opts.get("emit-air-l"))) {
         "--emit-air-l"
-    } else if al_truthy(opts.get("lean")) {
+    } else if al_truthy(&(opts.get("lean"))) {
         "--lean"
     } else if (!opts.get("render").is_none()) {
         "--render"
-    } else if al_truthy(opts.get("fmt")) {
+    } else if al_truthy(&(opts.get("fmt"))) {
         "--fmt"
-    } else if al_truthy(opts.get("verify")) {
+    } else if al_truthy(&(opts.get("verify"))) {
         "--verify"
-    } else if al_truthy(opts.get("verify-native")) {
+    } else if al_truthy(&(opts.get("verify-native"))) {
         "--verify-native"
-    } else if al_truthy(opts.get("expand-macros")) {
+    } else if al_truthy(&(opts.get("expand-macros"))) {
         "--expand-macros"
     } else if (!opts.get("jit-aln").is_none()) {
         "--jit-aln"
-    } else if al_truthy(opts.get("compile-daemon")) {
+    } else if al_truthy(&(opts.get("compile-daemon"))) {
         "--compile-daemon"
-    } else if al_truthy(opts.get("daemon-start")) {
+    } else if al_truthy(&(opts.get("daemon-start"))) {
         "--daemon-start"
-    } else if al_truthy(opts.get("daemon-stop")) {
+    } else if al_truthy(&(opts.get("daemon-stop"))) {
         "--daemon-stop"
-    } else if al_truthy(opts.get("daemon-status")) {
+    } else if al_truthy(&(opts.get("daemon-status"))) {
         "--daemon-status"
     } else if (!opts.get("eval-fast").is_none()) {
         "--eval-fast"
     } else if (!opts.get("setup-git-diff").is_none()) {
         "--setup-git-diff"
-    } else if al_truthy(opts.get("reader-self-test")) {
+    } else if al_truthy(&(opts.get("reader-self-test"))) {
         "--reader-self-test"
     } else {
         None
@@ -14024,56 +14174,56 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
     let mt_flag = xac_first_mt_flag(opts);
     let wasm = xac_wasm_target_p(opts);
     let xtgt = al_or(xac_android_target_p(opts), || al_or(xac_windows_target_p(opts), || wasm));
-    if (al_truthy(apple) && al_truthy(opts.get("safe-jit"))) {
+    if (al_truthy(&(apple)) && al_truthy(&(opts.get("safe-jit")))) {
         cons("jit", concat("--safe-jit is not supported on ", tgt))
-    } else if (al_truthy(apple) && al_truthy(opts.get("sandbox"))) {
+    } else if (al_truthy(&(apple)) && al_truthy(&(opts.get("sandbox")))) {
         cons("jit", concat("--sandbox is not supported on ", tgt))
-    } else if (al_truthy(apple) && (!opts.get("jit-aln").is_none())) {
+    } else if (al_truthy(&(apple)) && (!opts.get("jit-aln").is_none())) {
         cons("jit", concat("--jit-aln is not supported on ", tgt))
-    } else if (al_truthy(xtgt) && al_truthy(opts.get("safe-jit"))) {
+    } else if (al_truthy(&(xtgt)) && al_truthy(&(opts.get("safe-jit")))) {
         cons("jit", concat("--safe-jit is not supported on ", tgt))
-    } else if (al_truthy(xtgt) && al_truthy(opts.get("sandbox"))) {
+    } else if (al_truthy(&(xtgt)) && al_truthy(&(opts.get("sandbox")))) {
         cons("jit", concat("--sandbox is not supported on ", tgt))
-    } else if (al_truthy(xtgt) && (!opts.get("jit-aln").is_none())) {
+    } else if (al_truthy(&(xtgt)) && (!opts.get("jit-aln").is_none())) {
         cons("jit", concat("--jit-aln is not supported on ", tgt))
     } else if ((!nc_flag.is_none()) && (!mt_flag.is_none())) {
         cons("cli", concat(mt_flag, " cannot be combined with ", nc_flag))
-    } else if ((!al_truthy(xac_elf_exe_target_p(opts))) && (!opts.get("bin").is_none())) {
+    } else if ((!al_truthy(&(xac_elf_exe_target_p(opts)))) && (!opts.get("bin").is_none())) {
         cons("compile", concat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"))
-    } else if (al_truthy(wasm) && (!xac_link_mode(opts).is_none())) {
+    } else if (al_truthy(&(wasm)) && (!xac_link_mode(opts).is_none())) {
         cons(
             "compile",
             concat("--", xac_link_mode(opts), " is not supported on ", tgt, " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)")
         )
-    } else if (al_truthy(xtgt) && (!al_truthy(ios)) && (!opts.get("run").is_none())) {
+    } else if (al_truthy(&(xtgt)) && (!al_truthy(&(ios))) && (!opts.get("run").is_none())) {
         cons(
             "run",
             concat("--run is not supported on ", tgt, " (cross-compiled artifact; run it on the target host)")
         )
-    } else if ((!opts.get("android-api").is_none()) && (!al_truthy(xac_android_target_p(opts)))) {
+    } else if ((!opts.get("android-api").is_none()) && (!al_truthy(&(xac_android_target_p(opts))))) {
         cons(
             "cli",
             concat("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got ", tgt)
         )
     } else if ((!opts.get("emit-modulemap").is_none()) && opts.get("emit-header").is_none()) {
         cons("cli", "--emit-modulemap requires --emit-header <path>")
-    } else if (al_truthy(ios) && (!opts.get("link-exe").is_none())) {
+    } else if (al_truthy(&(ios)) && (!opts.get("link-exe").is_none())) {
         cons(
             "compile",
             concat("--link-exe is not supported on ", tgt, " (iOS targets are library-only; use --out-obj or --link-staticlib)")
         )
-    } else if (al_truthy(ios) && (!opts.get("run").is_none())) {
+    } else if (al_truthy(&(ios)) && (!opts.get("run").is_none())) {
         cons("run", concat("--run is not supported on ", tgt, " (iOS targets are library-only)"))
-    } else if (al_truthy(xac_darwin_target_p(opts)) &&
+    } else if (al_truthy(&(xac_darwin_target_p(opts))) &&
         (!opts.get("run").is_none()) &&
-        (!al_truthy(xac_host_darwin_p()))) {
+        (!al_truthy(&(xac_host_darwin_p())))) {
         cons("run", "--run on aarch64-apple-darwin is not supported on a non-Darwin host")
-    } else if ((!opts.get("minos").is_none()) && (!al_truthy(apple))) {
+    } else if ((!opts.get("minos").is_none()) && (!al_truthy(&(apple)))) {
         cons(
             "cli",
             concat("--minos is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got ", tgt)
         )
-    } else if ((!opts.get("sdk-version").is_none()) && (!al_truthy(apple))) {
+    } else if ((!opts.get("sdk-version").is_none()) && (!al_truthy(&(apple)))) {
         cons(
             "cli",
             concat("--sdk-version is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got ", tgt)
@@ -14085,21 +14235,21 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
             "cli",
             "--out-elf/--bin, --out-obj, --link-exe, --link-shared, and --link-staticlib are mutually exclusive"
         )
-    } else if (al_truthy(opts.get("lib")) && (!opts.get("bin").is_none())) {
+    } else if (al_truthy(&(opts.get("lib"))) && (!opts.get("bin").is_none())) {
         cons(
             "cli",
             "--lib cannot be combined with --out-elf (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
         )
-    } else if (al_truthy(opts.get("lib")) && (!opts.get("link-exe").is_none())) {
+    } else if (al_truthy(&(opts.get("lib"))) && (!opts.get("link-exe").is_none())) {
         cons(
             "cli",
             "--lib cannot be combined with --link-exe (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)"
         )
-    } else if (al_truthy(opts.get("lib")) && (!al_truthy(xac_obj_mode_p(opts)))) {
+    } else if (al_truthy(&(opts.get("lib"))) && (!al_truthy(&(xac_obj_mode_p(opts))))) {
         cons("cli", "--lib requires --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>")
-    } else if ((!opts.get("lib-prefix").is_none()) && (!al_truthy(xac_effective_lib_p(opts)))) {
+    } else if ((!opts.get("lib-prefix").is_none()) && (!al_truthy(&(xac_effective_lib_p(opts))))) {
         cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)")
-    } else if ((!opts.get("emit-header").is_none()) && (!al_truthy(xac_obj_mode_p(opts)))) {
+    } else if ((!opts.get("emit-header").is_none()) && (!al_truthy(&(xac_obj_mode_p(opts))))) {
         cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
     } else if (((!opts.get("link-libs-rev").is_none()) || (!opts.get("link-dirs-rev").is_none())) &&
         opts.get("link-exe").is_none() &&
@@ -14109,17 +14259,17 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
         ((!opts.get("out-obj").is_none()) ||
             (!opts.get("link-shared").is_none()) ||
             (!opts.get("link-staticlib").is_none()) ||
-            al_truthy(opts.get("lib")))) {
+            al_truthy(&(opts.get("lib"))))) {
         cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib")
-    } else if (((!opts.get("xao-cache").is_none()) || al_truthy(opts.get("auto-xao"))) &&
-        (al_truthy(xac_obj_mode_p(opts)) || (!al_truthy(xac_elf_exe_target_p(opts))))) {
+    } else if (((!opts.get("xao-cache").is_none()) || al_truthy(&(opts.get("auto-xao")))) &&
+        (al_truthy(&(xac_obj_mode_p(opts))) || (!al_truthy(&(xac_elf_exe_target_p(opts)))))) {
         cons(
             "compile",
             "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)"
         )
-    } else if ((!al_truthy(xac_elf_exe_target_p(opts))) &&
+    } else if ((!al_truthy(&(xac_elf_exe_target_p(opts)))) &&
         nc_flag.is_none() &&
-        (!al_truthy(xac_obj_mode_p(opts))) &&
+        (!al_truthy(&(xac_obj_mode_p(opts)))) &&
         ((!opts.get("file").is_none()) || (!opts.get("manifest").is_none()))) {
         cons("compile", concat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"))
     } else {
@@ -14137,7 +14287,7 @@ pub fn xa_cli_main() -> i64 {
     let self_dir = argv0;
     if (head(args) == "--internal-daemon-rpc") {
         let ms = xac_parse_uint(nth(2, args));
-        if ((!head(tail(args)).is_none()) && al_truthy(ms) && (ms >= 1) && (ms <= 60000)) {
+        if ((!head(tail(args)).is_none()) && al_truthy(&(ms)) && (ms >= 1) && (ms <= 60000)) {
             xac_ux_rpc_worker(head(tail(args)), ms, (al_list_head_or(tail(tail(tail(args))), None) == "pipe"))
         } else {
             1
@@ -14146,49 +14296,49 @@ pub fn xa_cli_main() -> i64 {
         xac_err("no arguments given (use --help for usage)")
     } else {
         xac_let_ok_with(e(
-            if al_truthy(xac_list_contains_p(args, "--json")) {
+            if al_truthy(&(xac_list_contains_p(args, "--json"))) {
                 xac_emit_json_err("cli", e, 1, t0)
             } else {
                 xac_err(e)
             }
         ), (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts0.get("args")))), {
             let source_output_err = xac_source_output_conflict_err(opts0);
-            let pre_err = (if al_truthy(opts0.get("help")) { None } else { (if (al_truthy(opts0.get("strict-types")) && al_truthy(opts0.get("no-typecheck"))) { cons("cli", "--strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(source_output_err) { cons("cli", source_output_err) } else { (if (al_truthy(opts0.get("native")) &&
+            let pre_err = (if al_truthy(&(opts0.get("help"))) { None } else { (if (al_truthy(&(opts0.get("strict-types"))) && al_truthy(&(opts0.get("no-typecheck")))) { cons("cli", "--strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(&(source_output_err)) { cons("cli", source_output_err) } else { (if (al_truthy(&(opts0.get("native"))) &&
                 opts0.get("verify").is_none() &&
-                opts0.get("verify-native").is_none()) { cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") } else { (if (al_truthy(opts0.get("verify-native")) ||
-                (al_truthy(opts0.get("verify")) && al_truthy(opts0.get("native")))) { {
+                opts0.get("verify-native").is_none()) { cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") } else { (if (al_truthy(&(opts0.get("verify-native"))) ||
+                (al_truthy(&(opts0.get("verify"))) && al_truthy(&(opts0.get("native"))))) { {
                 let ce = xac_verify_native_conflict_err(opts0);
                 if ce.is_none() {
                     None
                 } else {
                     cons("verify-native", ce)
                 }
-            } } else { (if (!xac_strict_types_conflict_err(opts0).is_none()) { xac_strict_types_conflict_err(opts0) } else { (if (!xac_acr_conflict_err(opts0).is_none()) { xac_acr_conflict_err(opts0) } else { (if (!xac_daemon_flags_conflict_err(opts0).is_none()) { xac_daemon_flags_conflict_err(opts0) } else { (if (!xac_no_typecheck_conflict_err(opts0).is_none()) { xac_no_typecheck_conflict_err(opts0) } else { (if (!xac_fmt_only_opt_err(opts0).is_none()) { cons("cli", xac_fmt_only_opt_err(opts0)) } else { (if al_truthy(opts0.get("fmt")) { {
+            } } else { (if (!xac_strict_types_conflict_err(opts0).is_none()) { xac_strict_types_conflict_err(opts0) } else { (if (!xac_acr_conflict_err(opts0).is_none()) { xac_acr_conflict_err(opts0) } else { (if (!xac_daemon_flags_conflict_err(opts0).is_none()) { xac_daemon_flags_conflict_err(opts0) } else { (if (!xac_no_typecheck_conflict_err(opts0).is_none()) { xac_no_typecheck_conflict_err(opts0) } else { (if (!xac_fmt_only_opt_err(opts0).is_none()) { cons("cli", xac_fmt_only_opt_err(opts0)) } else { (if al_truthy(&(opts0.get("fmt"))) { {
                 let ce = xac_fmt_conflict_err(opts0);
                 if ce.is_none() {
                     None
                 } else {
                     cons("fmt", ce)
                 }
-            } } else { (if al_truthy(opts0.get("expand-macros")) { {
+            } } else { (if al_truthy(&(opts0.get("expand-macros"))) { {
                 let ce = xac_expand_macros_conflict_err(opts0);
                 if ce.is_none() {
                     None
                 } else {
                     cons("expand-macros", ce)
                 }
-            } } else { (if (al_truthy(opts0.get("emit-air")) || al_truthy(opts0.get("emit-air-l"))) { {
+            } } else { (if (al_truthy(&(opts0.get("emit-air"))) || al_truthy(&(opts0.get("emit-air-l")))) { {
                 let ce = xac_emit_air_conflict_err(opts0);
                 if ce.is_none() {
                     None
                 } else {
-                    cons((if al_truthy(opts0.get("emit-air-l")) { "emit-air-l" } else { "emit-air" }), ce)
+                    cons((if al_truthy(&(opts0.get("emit-air-l"))) { "emit-air-l" } else { "emit-air" }), ce)
                 }
             } } else { (if (!xac_mt_conflict_err(opts0).is_none()) { xac_mt_conflict_err(opts0) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) });
             if (!pre_err.is_none()) {
                 xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
             } else {
-                let mres = xac_mat_keys(if al_truthy(opts0.get("fmt-in-place")) {
+                let mres = xac_mat_keys(if al_truthy(&(opts0.get("fmt-in-place"))) {
                     vec!["file-arg", "aln-file-arg", "jit-aln"]
                 } else {
                     vec!["file", "file-arg", "aln-file-arg", "jit-aln"]

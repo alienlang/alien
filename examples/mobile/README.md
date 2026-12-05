@@ -4,6 +4,41 @@ Alien-Mobile is an opt-in `exp.mobile` stack. It includes the checked mobile fro
 
 The design and protocol contracts live in [`docs/EXP-MOBILE.md`](../../docs/EXP-MOBILE.md). This page describes what can be reproduced from the current checkout.
 
+## Unified mobile CLI
+
+Run from the repository root. `-O2` optimizes the Alien script, not the mobile app's release policy.
+
+```sh
+build/alien-run -O2 examples/mobile/mobile_cli.aln dev examples/mobile/counter.aln
+build/alien-run -O2 examples/mobile/mobile_cli.aln build examples/mobile/counter.aln \
+  --target ios-arm64 --out /tmp/mobile-artifacts --release
+build/alien-run -O2 examples/mobile/mobile_cli.aln test --quick
+```
+
+### Live reload
+
+`dev` requires a Linux `cc` and launches a local headless host with the real mobile runtime and mock UIKit adapter. Edit and save the named source file. The CLI polls its nanosecond mtime and inode at 1 ms intervals, compiles changed source to AMBC in-process, and sends the existing authenticated reload frame. Invalid edits do not replace the running app. Each `patched` line means the host acknowledged a successfully applied patch with a valid HMAC. `compile_us` measures AMBC emission; `detect_to_patch_us` measures detection to verified acknowledgment; `mtime_to_patch_us` estimates save-to-ack time, or reports `unknown` for unusable mtimes. The goals are under 5 ms for emission and under 10 ms end to end for small edits on loopback. Scheduling, app size, and transport can change those numbers. `--once` exits after one applied edit.
+
+The CLI listens only on `127.0.0.1`. Use `--port N` for a stable port (the default, `0`, asks the OS for a free port). `--host-bin PATH` launches a custom development executable with arguments `PORT INITIAL_AMBC KEY_FILE`. The host must start from that AMBC, read the 32 raw bytes of the private key, connect to the CLI, and exit or disconnect when that socket closes. For an independently launched host, use `--key FILE` instead and provision the same 32-byte random key and initial AMBC to both sides. With an Android device, `adb reverse tcp:7331 tcp:7331` makes a CLI listening on port 7331 reachable from the device at `127.0.0.1:7331`; a simulator sharing the host loopback can connect directly. The bundled SDK activities do not open the development socket themselves. USB or simulator use requires a development host implementing this contract.
+
+On each reload the host sends a fresh 16-byte challenge, then reads the 60-byte request header and bounded AMBC body. Verify it using the existing `am_reload_*` APIs, apply the resulting patch on the host thread, and answer with the final little-endian i32 status (zero on success) and the 32-byte HMAC over that status. Use the same TCP connection for subsequent challenges and enable `TCP_NODELAY` to avoid delaying the next short challenge behind the previous acknowledgment. If an external host has not connected, the latest unsent edit waits for it. A failed or lost acknowledgment is not treated as success, and the CLI does not replay an edit of uncertain outcome. If a managed host fails to connect or disconnects, the CLI exits with an error.
+
+### Build targets
+
+| `--target` | Output under `--out` | Prerequisites |
+|---|---|---|
+| `ambc` | `app.ambc`, checked AMBC v1 | Alien only |
+| `aot-c11` | `app.c`, compiler-checked freestanding C11 with `am_aot_vtable` | Clang |
+| `ios-arm64` | `ios-arm64.o`, iOS 17 arm64 Mach-O AOT module | Clang |
+| `android-arm64` | `android-arm64.o`, Android API 29 aarch64 ELF PIC AOT module | Clang |
+| `android-apk` | `app.apk`, signed arm64-v8a APK using the SDK activity | JDK 17, SDK platform 35, build-tools 35.0.0, Linux x86-64 NDK |
+
+The object targets do not link, sign, or install a platform application. `--release` compiles native output with `ALIEN_MOBILE_RELEASE` and fails if the symbol audit cannot run or finds a reload symbol. For Mach-O, use `llvm-nm` on `PATH` or set `MOBILE_LLVM_NM` to its absolute path. The CLI also looks for `llvm-nm` in the configured NDK. AMBC carries no native reload symbols and is unchanged by `--release`.
+
+For an APK, set `JAVA_HOME`, `ANDROID_HOME`, and `ANDROID_NDK_HOME`. Dev APKs reuse `--out`'s `.mobile-debug.p12` so they can update in place. Set `MOBILE_DEBUG_KEYSTORE` to a shared debug keystore path to use the same signing identity across output directories. The generated debug keystore is for local development only. Release APKs embed the AOT module, omit JNI reload, and require `MOBILE_KEYSTORE` (path), `MOBILE_KEY_ALIAS`, `MOBILE_STORE_PASS`, and optionally `MOBILE_KEY_PASS`. Passwords are read from the environment, not passed on the command line. The CLI verifies the APK signature and alignment before publishing; it does not certify a device launch.
+
+`test --quick` runs the host smoke and differential parity replay; `test` runs the consolidated gate below. Both accept `--out SCRATCH_DIR` to retain artifacts, otherwise a private temporary directory is used.
+
 ## Run the complete verification suite
 
 From the repository root, point `JAVA_HOME` at a JDK 17 install (any location) and give the runner a scratch path. The path does not need to exist. The runner probes `clang`, `javac`/`java`, and the ASan/UBSan runtime at startup and transparently `[SKIP]`s gates that require missing optional tools:
@@ -17,13 +52,14 @@ build/alien-run --no-cache tests/mobile/run_mobile_tests.aln "$scratch"
 
 The consolidated runner fails closed and covers:
 
-- Wave 1 Alien, C11, checked-counter, and 245-case differential replay suites.
+- Wave 1 Alien, C11, checked-counter, and differential replay suites.
 - Frozen Phase 0 contracts and Wave 1C native proof verification, including its negative mutation. The independent Lean audit is run when `lean` is installed and is reported as `[SKIP]` otherwise.
 - Wave 2 frontend positive and negative cases, AMBC verification, VM execution, C11 AOT emission, three-way patch parity, fuel traps, state migration, mutual-HMAC reload, and negative security cases.
 - Host `-Wall -Wextra -Werror -O2` builds, Valgrind when available, and release zero-reload-symbol audits.
 - The full iOS mock adapter and both Android JNI smoke classes. `AndroidPulseFeedSmoke` runs all nine suites against separate DEV and `ALIEN_MOBILE_RELEASE` libraries under `java -Xcheck:jni`.
 - Freestanding iOS arm64 Mach-O and Android aarch64 ELF PIC cross-object builds.
 - `--strict-types --caps none` compilation of every pure `lib/exp/mobile` module, `alien-fmt --check`, and zero-core-impact isolation checks.
+- Unified CLI integration: byte-identical AMBC, C11 and ARM64 builds, signed release APK when the SDK is configured, loopback reload against the real runtime, and `test --quick`.
 
 The runner keeps all generated bytecode, C, object, class, and executable files below the supplied scratch directory.
 

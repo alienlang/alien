@@ -145,13 +145,17 @@ def xar_lit_false(lang):
         return "false"
 
 # Integer literal: exact in every target.  In JS/TS every Alien integer is a BigInt (`123n`) so arithmetic
-# never silently loses precision; beyond i64 (Rust) it is rendered as a bigint(...) call.
+# never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
+# `compile_error!`, so a too-wide literal never compiles to a wrong value.
 def xar_render_int_lit(q, lang):
     if al_truthy(xar_str_eq2(lang, "js", "ts")):
         return (str(q) + "n")
     elif al_equal(lang, "rust"):
-        if ((q > 9223372036854775807) or (q < -9223372036854775808)):
-            return ("bigint(\"" + str(q) + "\")")
+        if ((q > 170141183460469231731687303715884105727) or
+            (q < -170141183460469231731687303715884105728)):
+            return ("compile_error!(\"Alien integer literal " + str(q) + " exceeds the Rust view's i128 range\")")
+        elif ((q > 9223372036854775807) or (q < -9223372036854775808)):
+            return (str(q) + "i128")
         else:
             return str(q)
     else:
@@ -179,9 +183,12 @@ def xar_static_bool_p(expr, env):
             return xar_bool_head_p(hn)
 
 # Wrap a rendered expression in `al_truthy(...)` to enforce Alien truthiness (only `nil` is false;
-# `0`, `""`, `[]` are truthy).
+# `0`, `""`, `[]` are truthy). Rust takes it by reference so the operand stays usable afterwards.
 def xar_truthy_call(s, lang):
-    return ("al_truthy(" + s + ")")
+    if al_equal(lang, "rust"):
+        return ("al_truthy(&(" + s + "))")
+    else:
+        return ("al_truthy(" + s + ")")
 
 # Negate a rendered boolean condition using Python `not` or JS/TS/Rust `!`.
 def xar_not_str(s, lang):
@@ -571,8 +578,8 @@ def xar_prelude_js(used, ts):
         else ""
     ))
 
-# Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
-# in the view.
+# Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
+# `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
 def xar_prelude_rust(used):
     return ((
         ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" + "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" + "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" + "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n")
@@ -585,6 +592,14 @@ def xar_prelude_rust(used):
             ("al_map_get_or" in used) or
             ("al_vec_get_or" in used) or
             ("al_list_head_or" in used))
+        else ""
+    ) + (
+        ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
+        if ("al_truthy" in used)
+        else ""
+    ) + (
+        "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n"
+        if ("al_or" in used)
         else ""
     ) + (
         "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n"

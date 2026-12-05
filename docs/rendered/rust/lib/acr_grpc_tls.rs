@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_grpc_tls {
@@ -108,7 +116,7 @@ pub mod acr_grpc_tls {
     /// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
     // !caps: !io
     pub fn tls_record_write(fd: i64, d: GrpcTlsDir, typ: i64, body: String, until: i64) -> bool {
-        if (!al_truthy(tls_dir_live(d))) {
+        if (!al_truthy(&(tls_dir_live(d)))) {
             None
         } else {
             let key = grpctlsdir_key(d);
@@ -128,7 +136,7 @@ pub mod acr_grpc_tls {
     /// Emit one KeyUpdate under the old key; return the next write epoch only on success.
     // !caps: !io
     pub fn tls_write_update(fd: i64, d: GrpcTlsDir, request: bool, until: i64) -> Option<GrpcTlsDir> {
-        if al_truthy(tls_record_write(fd, d, 22, concat(bytes_byte(24), gc::u32_be((if al_truthy(request) { 257 } else { 256 }))), until)) {
+        if al_truthy(&(tls_record_write(fd, d, 22, concat(bytes_byte(24), gc::u32_be((if al_truthy(&(request)) { 257 } else { 256 }))), until))) {
             tls_dir_rotate(d)
         } else {
             None
@@ -172,7 +180,7 @@ pub mod acr_grpc_tls {
     /// Authenticate exactly one encrypted application-epoch record, keeping its type visible.
     // !caps: !io
     pub fn tls_record_read(fd: i64, d: GrpcTlsDir, until: i64) -> Option<(i64, String)> {
-        let header = (if al_truthy(tls_dir_live(d)) { tls_read_exact(fd, 5, until, None) } else { None });
+        let header = (if al_truthy(&(tls_dir_live(d))) { tls_read_exact(fd, 5, until, None) } else { None });
         if (header.is_none() || (!(al_at(header, 0) == 23)) || (!(gc::rd_u16(header, 1) == 771))) {
             None
         } else {
@@ -290,7 +298,7 @@ pub mod acr_grpc_tls {
             ((!w.is_none()) && (w >= data.len()))
         } else if false {
             let me: Pid<h2::H2transportreply> = self_();
-            if al_truthy(grpc_send(writer, h2::h2trwrite(me, data, tmo))) {
+            if al_truthy(&(grpc_send(writer, h2::h2trwrite(me, data, tmo)))) {
                 {
                     let w = {
                         let __xar_msg = recv_timeout(tmo); // recv-match
@@ -325,7 +333,7 @@ pub mod acr_grpc_tls {
             net::acr_tcp_close(fd)
         } else if false {
             let me: Pid<h2::H2transportreply> = self_();
-            let ok = if al_truthy(grpc_send(writer, h2::h2trclose(me))) {
+            let ok = if al_truthy(&(grpc_send(writer, h2::h2trclose(me)))) {
                 {
                     let __xar_msg = recv_timeout(5000); // recv-match
                     match __xar_msg {
