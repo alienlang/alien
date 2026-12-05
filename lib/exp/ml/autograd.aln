@@ -1458,17 +1458,18 @@
           (t (distinct-ids-p (cdr xs)))))))
 
   ;; Iterative post-order DFS over the active interior of a fused composite, stopping at its hint inputs.
-  ;; Stack entries are (node) to expand or (node . t) to emit. Returns the interior in reverse
-  ;; topological order (the composite output first), or 'bail when an active path escapes the hint
-  ;; inputs (a TagLeaf that is not a hint input) or the interior exceeds the budget.
+  ;; Stack entries are (node) to expand or (node . t) to emit; hits records one entry per interior edge
+  ;; into a hint input. Returns (order . hits) with the interior in reverse topological order (the
+  ;; composite output first), or 'bail when an active path escapes the hint inputs (a TagLeaf that is
+  ;; not a hint input) or the interior exceeds the budget.
   (def- fused-interior-loop ((stack (list any)) (hin (list (? ten/Tensor))) (active any) (coll-p bool)
-                             (seen (!map i64 any)) (n i64) (acc (list ten/Tensor))) -> any
+                             (seen (!map i64 any)) (n i64) (acc (list ten/Tensor)) (hits (list ten/Tensor))) -> any
     (if (null stack)
-      acc
+      (cons acc hits)
       (let* ((top (car stack))
              (x (car top)))
         (if (cdr top)
-          (fused-interior-loop (cdr stack) hin active coll-p seen n (cons x acc))
+          (fused-interior-loop (cdr stack) hin active coll-p seen n (cons x acc) hits)
           (let* ((lo (ten/tensor-id-lo x))
                  (hi (ten/tensor-id-hi x))
                  (v (get seen lo))
@@ -1478,21 +1479,54 @@
                         (t (i64-member-p v hi))))
                  (node (ten/tensor-node x)))
             (cond
-              (hit (fused-interior-loop (cdr stack) hin active coll-p seen n acc))
+              (hit (fused-interior-loop (cdr stack) hin active coll-p seen n acc hits))
               ((or (not (and (pairp node) (eq (car node) 'op))) (fx>= n (fused-interior-budget))) 'bail)
               (t
                (fused-push-kids (car (cddr node)) (cons (cons x t) (cdr stack)) hin active coll-p
-                                (id-set-put seen lo hi) (fx+ n 1) acc))))))))
+                                (id-set-put seen lo hi) (fx+ n 1) acc hits))))))))
 
   ;; Pushes the active, non-hint-input children of an interior node, then resumes the DFS.
   (def- fused-push-kids ((kids (list ten/Tensor)) (stack (list any)) (hin (list (? ten/Tensor))) (active any)
-                         (coll-p bool) (seen (!map i64 any)) (n i64) (acc (list ten/Tensor))) -> any
+                         (coll-p bool) (seen (!map i64 any)) (n i64) (acc (list ten/Tensor))
+                         (hits (list ten/Tensor))) -> any
     (if (null kids)
-      (fused-interior-loop stack hin active coll-p seen n acc)
+      (fused-interior-loop stack hin active coll-p seen n acc hits)
       (let ((c (car kids)))
-        (if (or (not (active-has active coll-p c)) (id-member-p c hin))
-          (fused-push-kids (cdr kids) stack hin active coll-p seen n acc)
-          (fused-push-kids (cdr kids) (cons (list c) stack) hin active coll-p seen n acc)))))
+        (cond
+          ((not (active-has active coll-p c))
+           (fused-push-kids (cdr kids) stack hin active coll-p seen n acc hits))
+          ((id-member-p c hin)
+           (fused-push-kids (cdr kids) stack hin active coll-p seen n acc (cons c hits)))
+          (t
+           (fused-push-kids (cdr kids) (cons (list c) stack) hin active coll-p seen n acc hits))))))
+
+  ;; Counts the Tensors of xs sharing x's ID.
+  (def- count-id ((x ten/Tensor) (xs (list ten/Tensor)) (n i64)) -> i64
+    (cond
+      ((null xs) n)
+      ((same-id-p x (car xs)) (count-id x (cdr xs) (fx+ n 1)))
+      (t (count-id x (cdr xs) n))))
+
+  ;; Counts the non-nil entries of xs.
+  (def- count-present ((xs (list (? ten/Tensor))) (n i64)) -> i64
+    (cond
+      ((null xs) n)
+      ((null (car xs)) (count-present (cdr xs) n))
+      (t (count-present (cdr xs) (fx+ n 1)))))
+
+  ;; Returns t iff every active hint input was reached by exactly one interior edge. ops.aln builds each
+  ;; multi-input composite with one edge per input, so a second edge means an interior node shares a hint
+  ;; input's content ID (e.g. swiglu(x, silu(x)) or sdpa(k^T, k, v) with S == D). The local pass would
+  ;; then merge an interior path into that input's slot and cut the path to another input, while each
+  ;; fused kernel computes only its own slot's partial, so such composites must stay primitive.
+  (def- single-edges-p ((ins (list (? ten/Tensor))) (hits (list ten/Tensor)) (active any) (coll-p bool)) -> bool
+    (if (null ins)
+      t
+      (let ((x (car ins)))
+        (cond
+          ((or (null x) (not (active-has active coll-p x))) (single-edges-p (cdr ins) hits active coll-p))
+          ((fx= (count-id x hits 0) 1) (single-edges-p (cdr ins) hits active coll-p))
+          (t nil)))))
 
   ;; Returns g as a contiguous, offset-0 op node, the layout of a fused kernel's fresh output.
   (def- fused-dense ((g ten/Tensor)) -> ten/Tensor
@@ -1529,7 +1563,7 @@
           (node (ten/tensor-node g)))
       (if (and (not (null spec))
                (pairp node) (eq (car node) 'op) (null (ten/tensor-storage g))
-               (not (same-id-p g dout))
+               (not (id-member-p g (cadr spec)))
                (eq (ten/tensor-dtype g) (ten/tensor-dtype x))
                (shape-eq-p (ten/tensor-shape g) (ten/tensor-shape x)))
         (ops/with-cpu-fusion (fused-dense g) (car spec) (cadr spec) (car (cddr spec)))
@@ -1552,7 +1586,8 @@
 
   ;; Builds the portable VJP of a fused composite over its interior and annotates each hint input's
   ;; cotangent with its CPU_*_BWD verb. Returns (ok . pairs), or nil to use the ordinary primitive VJP
-  ;; (no backward verb, mismatched cotangent, aliased hint inputs, or an interior the hint does not cover).
+  ;; (no backward verb, mismatched cotangent, aliased hint inputs, an interior node sharing a hint input's
+  ;; ID, or an interior the hint does not cover).
   (def- fused-vjp-plan ((cur ten/Tensor) (dout ten/Tensor) (active any) (coll-p bool)
                         (dt0 sym) (cpool (? vec))) -> any
     (let ((hint (ops/tensor-cpu-fusion cur)))
@@ -1564,12 +1599,13 @@
                         (distinct-ids-p ins)))
             nil
             (let* (((seen0 (!map i64 any)) (make-map))
-                   (order (fused-interior-loop (list (list cur)) ins active coll-p seen0 0 nil)))
-              (if (eq order 'bail)
+                   (walk (fused-interior-loop (list (list cur)) ins active coll-p seen0 0 nil nil)))
+              (if (or (eq walk 'bail)
+                      (and (fx>= (count-present ins 0) 2) (not (single-edges-p ins (cdr walk) active coll-p))))
                 nil
                 (let* (((g0 (!map any ten/Tensor)) (make-map))
                        (k (if coll-p (ten/tensor-id cur) (ten/tensor-id-lo cur)))
-                       (local (backward-loop order active coll-p dt0 cpool nil (put g0 k dout))))
+                       (local (backward-loop (car walk) active coll-p dt0 cpool nil (put g0 k dout))))
                   (cons 'ok (fused-collect ins 0 (ops/cpufusion-verb hint) ins (ops/cpufusion-args hint)
                                            cur dout local active coll-p nil))))))))))
 
