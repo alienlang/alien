@@ -235,6 +235,10 @@
 (def xan-i64-raw-max () 9223372036854775807)
 ;; Return the maximum sound runtime container length bound (2^47).
 (def xan-vlen-max () 140737488355328)
+;; True for an exact integer literal outside the signed 64-bit range, whose only source type is the
+;; arbitrary-precision `int` (`exint`): no `i64` annotation or `i64` impl can ever hold it.
+(def xan-bigint-lit-p (v) -> bool
+  (and (numberp v) (or (> v (xan-i64-raw-max)) (< v (xan-i64-raw-min)))))
 ;; Return the minimum signed 32-bit element value (-2^31) for i32-vec bounds.
 (def xan-i32-min () (- 0 2147483648))
 ;; Return the maximum signed 32-bit element value (2^31 - 1) for i32-vec bounds.
@@ -318,7 +322,8 @@
 ;; Recognize reserved built-in type and keyword names forbidden as type parameter or alias names.
 (def xan-builtin-type-name-p (s)
   (or (equal s "any") (equal s "val") (equal s "t") (equal s "nil") (equal s "_")
-      (equal s "i64") (equal s "int") (equal s "fixnum")
+      (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+      (equal s "num") (equal s "number")
       (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean")
       (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
       (equal s "slice") (equal s "f64-vec") (equal s "i64-vec")
@@ -331,12 +336,20 @@
       (equal s "data") (equal s "type") (equal s "module")
       (equal s "import") (equal s "export") (equal s "__xan_nom")))
 
+;; Builtin type names a DECLARATION may not take. The Wave-T11 numeric names `num` and `number` are not
+;; among them: an explicit user `(struct Num ...)`, `(data Num ...)`, `(type Num i64)` or `(trait (Num a) ...)`
+;; shadows the builtin cleanly, exactly as the compiler, `alien-eval` and `lib/exp/semver.aln` expect. Type
+;; PARAMETER positions keep using `xan-builtin-type-name-p` and so keep rejecting both names outright.
+(def xan-decl-reserved-type-name-p (s) -> bool
+  (and (xan-builtin-type-name-p s) (not (equal s "num")) (not (equal s "number"))))
+
 ;; Check whether a symbol names a built-in Alien primitive or container type.
 (def xan-known-prim-type-p (sym)
   (if (not (symbolp sym))
     nil
     (let ((s (xan-unbang-type-str sym)))
-      (or (equal s "i64") (equal s "int") (equal s "fixnum")
+      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+          (equal s "num") (equal s "number")
           (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean")
           (equal s "str") (equal s "string") (equal s "sym")
           (equal s "symbol") (equal s "slice") (equal s "f64-vec")
@@ -602,7 +615,7 @@
     (eq t) (equal t)
     (cons t) (car t) (cdr t) (cadr t) (cddr t) (caar t) (cdar t)
     (list t) (append t) (reverse t) (length t) (nth t) (assoc t) (member t)
-    (null t) (not t) (pairp t) (numberp t) (symbolp t) (stringp t)
+    (null t) (not t) (pairp t) (numberp t) (symbolp t) (stringp t) (fixnump t)
     (vecp t) (pvecp t) (mapp t) (pidp t) (f64p t) (slicep t) (functionp t)
     (i64-vecp t) (f64-vecp t) (f32-vecp t) (i32-vecp t) (u8-vecp t)
     (vec t) (vec-ref t) (vec-set t) (vec-len t) (vec-get-or t)
@@ -702,9 +715,25 @@
      hdr)
     (t nil)))
 
-;; Parse a plain or polymorphic def/defun/def- header into (name . type-params).
+;; Every entry of a def header's parameter list is a bare type or effect parameter, or a Wave-T9C
+;; `(tyvar Trait ...)` trait-constraint entry; anything else leaves the header unreadable.
+(def xan-hdr-params-ok-p (ps)
+  (cond
+    ((null ps) t)
+    ((not (pairp ps)) nil)
+    ((null (xan-hdr-param-tv (car ps))) nil)
+    (t (xan-hdr-params-ok-p (cdr ps)))))
+
+;; Parse a plain or polymorphic def/defun/def- header into (name . type-params). Unlike a struct or data
+;; header, a def header may also bind a constrained type parameter, so `(mx (a Ord))` is read here.
 (def xan-parse-def-header (hdr)
-  (xan-parse-type-header hdr))
+  (cond
+    ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t))) (cons hdr nil))
+    ((and (pairp hdr) (xan-proper-list-p hdr) (fx>= (xan-proper-list-len hdr) 2)
+          (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))
+          (xan-hdr-params-ok-p (cdr hdr)))
+     hdr)
+    (t nil)))
 
 ;; Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates,
 ;; admitting Wave-T9B effect binders (!e) alongside value type parameters.
@@ -763,13 +792,23 @@
   (let ((v (get tmap tn)))
     (if (pairp v) (cdr v) nil)))
 
+;; Type variable one def-header parameter binds: a bare symbol, or the head of a Wave-T9C trait-constraint
+;; entry `(tyvar Trait ...)`. Anything else yields nil, which fails the header closed.
+(def xan-hdr-param-tv (p)
+  (cond
+    ((symbolp p) p)
+    ((and (pairp p) (xan-proper-list-p p) (fx>= (xan-proper-list-len p) 2)
+          (symbolp (car p)) (xan-all-symbols-p (cdr p)))
+     (car p))
+    (t nil)))
+
 ;; Tail-recursively split and validate polymorphic function header params into value type params and !e effect params.
 (def xan-split-def-params-loop (ps seen-tp seen-ep tps eps ctx)
   (if (null ps)
     (cons t (cons (reverse tps) (reverse eps)))
-    (let ((p (car ps)))
+    (let ((p (xan-hdr-param-tv (car ps))))
       (if (or (not (symbolp p)) (null p) (eq p t))
-        (cons nil (cat "Invalid parameter in " ctx ": " (str p)))
+        (cons nil (cat "Invalid parameter in " ctx ": " (str (car ps))))
         (let* ((raw (str p))
                (low (string-downcase raw)))
           (cond
@@ -972,6 +1011,38 @@
             (cons nil (cat "Module error: duplicate export '" nm "' in module " mname))
             (xan-mod-collect-exps (cdr syms) mname (cons nm exps) (put seen nm t))))))))
 
+;; Register the names a module-scoped trait declaration introduces: the trait name itself, so an impl and a
+;; bound can resolve it like a type, and every method name, so a call inside the module qualifies to it.
+(def xan-mod-scan-trait-items (items mname defmap typmap)
+  (cond
+    ((null items) (cons t (cons defmap typmap)))
+    ((and (symbolp (car items)) (equal (string-downcase (str (car items))) ":super") (pairp (cdr items)))
+     (xan-mod-scan-trait-items (cddr items) mname defmap typmap))
+    ((not (and (pairp (car items)) (xan-proper-list-p (car items)) (symbolp (car (car items)))))
+     (xan-err-cat "Module error: malformed trait member in module " mname))
+    (t
+     (let* ((it (car items))
+            (msym (if (xan-def-head-p (car it)) (if (pairp (cdr it)) (cadr it) nil) (car it))))
+       (if (or (not (symbolp msym)) (null msym) (eq msym t) (xan-has-slash-p (str msym))
+               (xan-reserved-op-p msym))
+         (xan-err-cat "Module error: invalid trait method name in module " mname)
+         (xan-mod-scan-trait-items (cdr items) mname
+           (put defmap (string-downcase (str msym)) t) typmap))))))
+
+;; Validate a module-scoped trait header and index the names it contributes to its module's scope.
+(def xan-mod-scan-trait (f mname defmap typmap)
+  (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
+    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
+                  (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))
+                  (not (xan-has-slash-p (str (car hdr))))))
+      (xan-err-cat "Module error: malformed trait header in module " mname)
+      (let ((tn (string-downcase (str (car hdr)))))
+        ;; A trait name lives in the type namespace, never as a call head, so it is held to the same rule a
+        ;; top-level trait is: it may not take a builtin type name, but an operator spelling is harmless.
+        (if (xan-decl-reserved-type-name-p tn)
+          (cons nil (cat "Module error: trait '" tn "' shadows a builtin type name in module " mname))
+          (xan-mod-scan-trait-items (cddr f) mname defmap (put typmap tn t)))))))
+
 ;; Scan module body -> (cons t (vec exps defmap typmap adtset imps))
 (def xan-mod-scan-body (body mname exps expseen defmap typmap adtset imps)
   (if (null body)
@@ -1008,7 +1079,7 @@
                (if (or (null hdr) (xan-has-slash-p (str (car hdr))) (xan-sym-bang-p (car hdr)))
                  (xan-err-cat "Module error: invalid type alias in module " mname)
                  (let ((tn (string-downcase (str (car hdr)))))
-                   (if (or (xan-reserved-op-p (car hdr)) (xan-builtin-type-name-p tn))
+                   (if (or (xan-reserved-op-p (car hdr)) (xan-decl-reserved-type-name-p tn))
                      (cons nil (cat "Module error: type alias '" tn "' shadows reserved/builtin name in module " mname))
                      (xan-let-ok ((_tchk (xan-validate-tparams (cdr hdr) (cat "type " tn " in module " mname))))
                        (xan-mod-scan-body (cdr body) mname exps expseen
@@ -1039,6 +1110,12 @@
                        (xan-mod-scan-body (cdr body) mname exps expseen
                          (car vr) (put typmap tn t) (cdr vr) imps)))))))
             ((or (eq hd 'law) (eq hd 'bidi-law) (eq hd 'verify-theorem))
+             (xan-mod-scan-body (cdr body) mname exps expseen defmap typmap adtset imps))
+            ((eq hd 'trait)
+             (xan-let-ok ((tr (xan-mod-scan-trait f mname defmap typmap)))
+               (xan-mod-scan-body (cdr body) mname exps expseen (car tr) (cdr tr) adtset imps)))
+            ;; An impl block contributes no new module-level name: its members are the methods its trait declares.
+            ((eq hd 'impl)
              (xan-mod-scan-body (cdr body) mname exps expseen defmap typmap adtset imps))
             (t
              (cons nil (cat "Module error: unsupported form (" (str hd) ") inside module " mname)))))))))
@@ -1626,6 +1703,172 @@
         (xan-let-ok ((br (xan-mod-rw-expr-list rest cur-mod ldefs ltyps impenv mods tparams bnd nil)))
           (cons t (xan-rev-append acc br)))))))
 
+;; Base name of a possibly `mod/name` qualified source reference: everything after the last `/`.
+(def xan-mod-base-name (s)
+  (let ((sl (xan-last-slash-loop s 0 -1)))
+    (if (fx< sl 0) s (sub s (fx+ sl 1) (len s)))))
+
+;; Module prefix a resolved trait name carries, found by stripping the trait's own base name off the
+;; flattened symbol. An impl's methods take that same prefix, so an impl written in one module still defines
+;; the methods of the trait another module declares, exactly as the shared naming contract requires.
+(def xan-mod-trait-prefix (resolved raw)
+  (let* ((r (string-downcase (str resolved)))
+         (b (xan-mod-base-name (string-downcase (str raw))))
+         (n (len r))
+         (m (len b)))
+    (if (and (fx> n m) (equal (sub r (fx- n m) n) b)) (sub r 0 (fx- n m)) "")))
+
+;; Qualify one list of trait names (a `:super` list or a header bound) through the module's local and
+;; imported scopes, so a bound written inside a module names that module's own flattened trait.
+(def xan-mod-rw-trait-names (ts cur-mod ltyps impenv mods acc)
+  (if (null ts)
+    (cons t (reverse acc))
+    (xan-let-ok ((r (xan-mod-rewrite-sym (car ts) cur-mod (map) ltyps impenv mods (map))))
+      (xan-mod-rw-trait-names (cdr ts) cur-mod ltyps impenv mods (cons r acc)))))
+
+;; Qualify the trait names a constrained generic header binds, leaving plain type and effect parameters alone.
+(def xan-mod-rw-hdr-params (ps cur-mod ltyps impenv mods acc)
+  (if (null ps)
+    (cons t (reverse acc))
+    (let ((p (car ps)))
+      (if (not (and (pairp p) (xan-proper-list-p p) (fx>= (xan-proper-list-len p) 2) (symbolp (car p))))
+        (xan-mod-rw-hdr-params (cdr ps) cur-mod ltyps impenv mods (cons p acc))
+        (xan-let-ok ((trs (xan-mod-rw-trait-names (cdr p) cur-mod ltyps impenv mods nil)))
+          (xan-mod-rw-hdr-params (cdr ps) cur-mod ltyps impenv mods (cons (cons (car p) trs) acc)))))))
+
+;; Qualify the supertrait list of a `:super` option, accepting both the single `(Eq a)` and the
+;; `((Eq a) (Show a))` spellings so a supertrait declared in another module resolves through its import.
+(def xan-mod-rw-supers (sv cur-mod ltyps impenv mods)
+  (cond
+    ((not (and (pairp sv) (xan-proper-list-p sv))) (cons nil "Module error: malformed :super list in trait"))
+    ((symbolp (car sv))
+     (xan-let-ok ((hr (xan-mod-rewrite-sym (car sv) cur-mod (map) ltyps impenv mods (map))))
+       (cons t (cons hr (cdr sv)))))
+    (t (xan-mod-rw-supers-list sv cur-mod ltyps impenv mods nil))))
+
+;; Qualify each `(Trait tyvar)` entry of a multi-supertrait `:super` list.
+(def xan-mod-rw-supers-list (svs cur-mod ltyps impenv mods acc)
+  (if (null svs)
+    (cons t (reverse acc))
+    (let ((e (car svs)))
+      (if (not (and (pairp e) (xan-proper-list-p e) (symbolp (car e))))
+        (cons nil "Module error: malformed :super entry in trait")
+        (xan-let-ok ((hr (xan-mod-rewrite-sym (car e) cur-mod (map) ltyps impenv mods (map))))
+          (xan-mod-rw-supers-list (cdr svs) cur-mod ltyps impenv mods (cons (cons hr (cdr e)) acc)))))))
+
+;; Flatten one bodyless trait method spec `(m ((x a) ...) -> R contract...)`: qualify the method name and the
+;; types it mentions, keeping the trait's own type variables unqualified, and rewrite its contract clauses.
+(def xan-mod-rw-method-spec (m cur-mod ldefs ltyps impenv mods tps)
+  (if (not (and (fx>= (xan-proper-list-len m) 4) (symbolp (car m)) (xan-proper-list-p (cadr m))
+                (xan-arrow-sym-p (nth 2 m))))
+    (cons nil "Module error: malformed trait method spec")
+    (xan-let-ok ((nm (xan-mod-rewrite-sym (car m) cur-mod ldefs (map) impenv mods (map)))
+                 (pr (xan-mod-rw-params (cadr m) cur-mod ldefs ltyps impenv mods tps (map) nil)))
+      (let ((bnd (cdr pr)))
+        (xan-let-ok ((rr (xan-mod-rw-ret-spec (nth 3 m) cur-mod ldefs ltyps impenv mods tps bnd))
+                     (cr (xan-mod-rw-clauses-and-body (cdr (cddr (cdr m))) cur-mod ldefs ltyps impenv mods
+                           tps bnd nil)))
+          (cons t (cons nm (cons (car pr) (cons '-> (cons rr cr))))))))))
+
+;; Flatten one trait member carrying a body: a Wave-T11 default method `(def m ((x a) ...) -> R body...)`.
+;; It is rewritten like an ordinary def except that the trait's type variables stay unqualified.
+(def xan-mod-rw-trait-def (d cur-mod ldefs ltyps impenv mods tps nmfx)
+  (if (not (and (fx>= (xan-proper-list-len d) 4) (symbolp (cadr d)) (xan-proper-list-p (nth 2 d))))
+    (cons nil "Module error: malformed default trait method")
+    (xan-let-ok ((nm (cond
+                       ((xan-has-slash-p (str (cadr d)))
+                        (cons nil (cat "Module error: an impl or trait method name may not be qualified: "
+                                       (str (cadr d)))))
+                       ;; An impl member takes its trait's module prefix, never the impl's own scope.
+                       ((not (null nmfx))
+                        (cons t (sym (cat nmfx (string-downcase (str (cadr d)))))))
+                       (t (xan-mod-rewrite-sym (cadr d) cur-mod ldefs (map) impenv mods (map)))))
+                 (pr (xan-mod-rw-params (nth 2 d) cur-mod ldefs ltyps impenv mods tps (map) nil)))
+      (let* ((bnd (cdr pr))
+             (rest0 (cdr (cddr d)))
+             (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0)))))
+        (xan-let-ok ((rr (if has-ret
+                           (xan-mod-rw-ret-spec (cadr rest0) cur-mod ldefs ltyps impenv mods tps bnd)
+                           (cons t nil)))
+                     (br (xan-mod-rw-clauses-and-body (if has-ret (cddr rest0) rest0) cur-mod ldefs ltyps
+                           impenv mods tps bnd nil)))
+          (cons t (cons (car d)
+                        (cons nm (cons (car pr) (if has-ret (cons '-> (cons rr br)) br))))))))))
+
+;; Flatten every member of a trait declaration in order: `:super` options, bodyless method specs and
+;; Wave-T11 default methods. An unreadable member fails the module closed rather than passing through.
+(def xan-mod-rw-trait-items (items cur-mod ldefs ltyps impenv mods tps acc)
+  (cond
+    ((null items) (cons t (reverse acc)))
+    ((and (symbolp (car items)) (equal (string-downcase (str (car items))) ":super") (pairp (cdr items)))
+     (xan-let-ok ((sr (xan-mod-rw-supers (cadr items) cur-mod ltyps impenv mods)))
+       (xan-mod-rw-trait-items (cddr items) cur-mod ldefs ltyps impenv mods tps
+         (cons sr (cons (car items) acc)))))
+    ((not (and (pairp (car items)) (xan-proper-list-p (car items)) (symbolp (car (car items)))))
+     (cons nil "Module error: malformed trait member"))
+    ((xan-def-head-p (car (car items)))
+     (xan-let-ok ((dr (xan-mod-rw-trait-def (car items) cur-mod ldefs ltyps impenv mods tps nil)))
+       (xan-mod-rw-trait-items (cdr items) cur-mod ldefs ltyps impenv mods tps (cons dr acc))))
+    (t
+     (xan-let-ok ((sr (xan-mod-rw-method-spec (car items) cur-mod ldefs ltyps impenv mods tps)))
+       (xan-mod-rw-trait-items (cdr items) cur-mod ldefs ltyps impenv mods tps (cons sr acc))))))
+
+;; Flatten a module-scoped `(trait (Name tv) ...)` into a qualified top-level trait, so a trait declared in
+;; module m becomes m's own trait with m's own method names and no two modules can collide on either.
+(def xan-mod-rw-trait (f cur-mod ldefs ltyps impenv mods)
+  (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
+    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
+                  (symbolp (car hdr)) (symbolp (nth 1 hdr)) (not (null (car hdr)))
+                  (not (null (nth 1 hdr)))))
+      (cons nil "Module error: malformed trait header, expected (trait (Name a) method ...)")
+      (let* ((tn (car hdr))
+             (tv (nth 1 hdr))
+             (ntn (if (null cur-mod) tn (xan-mod-qual-sym cur-mod (string-downcase (str tn)))))
+             (tps (xan-mod-bind-syms (list tv) (map))))
+        (xan-let-ok ((mr (xan-mod-rw-trait-items (cddr f) cur-mod ldefs ltyps impenv mods tps nil)))
+          (cons t (list (cons 'trait (cons (list ntn tv) mr)))))))))
+
+;; Flatten every member of an impl block, qualifying each method name through the same scope the trait's own
+;; declaration used, so an impl's lowered method is the one its trait declares.
+(def xan-mod-rw-impl-defs (ds cur-mod ldefs ltyps impenv mods tps nmfx acc)
+  (if (null ds)
+    (cons t (reverse acc))
+    (xan-let-ok ((dr (xan-mod-rw-trait-def (car ds) cur-mod ldefs ltyps impenv mods tps nmfx)))
+      (xan-mod-rw-impl-defs (cdr ds) cur-mod ldefs ltyps impenv mods tps nmfx (cons dr acc)))))
+
+;; Flatten a module-scoped `(impl (Trait Type) def ...)`, including the Wave-T11 parameterized
+;; `(impl ((a Ord)) (Ord (list a)) def ...)` shape, into a qualified top-level impl block.
+(def xan-mod-rw-impl (f cur-mod ldefs ltyps impenv mods)
+  (let* ((a1 (if (pairp (cdr f)) (cadr f) nil))
+         (parm (and (pairp a1) (xan-proper-list-p a1) (pairp (car a1))))
+         (hdr (if parm (if (pairp (cddr f)) (nth 2 f) nil) a1))
+         (cons-ps (if parm a1 nil))
+         (ds
+           (cond
+             (parm (if (pairp (cddr f)) (cdr (cddr f)) nil))
+             ((pairp (cdr f)) (cddr f))
+             (t nil))))
+    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
+                  (symbolp (car hdr)) (not (null (car hdr)))))
+      (cons nil "Module error: malformed impl header, expected (impl (Trait Type) def ...)")
+      (let ((tps (xan-mod-bind-syms (xan-mod-impl-tyvars cons-ps nil) (map))))
+        (xan-let-ok ((trn (xan-mod-rewrite-sym (car hdr) cur-mod (map) ltyps impenv mods (map)))
+                     (cps (xan-mod-rw-hdr-params cons-ps cur-mod ltyps impenv mods nil))
+                     (tyr (xan-mod-rw-type (nth 1 hdr) cur-mod ltyps impenv mods tps))
+                     (dr (xan-mod-rw-impl-defs ds cur-mod ldefs ltyps impenv mods tps
+                           (xan-mod-trait-prefix trn (car hdr)) nil)))
+          (cons t (list (cons 'impl
+                              (if parm
+                                (cons cps (cons (list trn tyr) dr))
+                                (cons (list trn tyr) dr))))))))))
+
+;; Type variables a parameterized impl's constraint list binds, which its implemented type may mention.
+(def xan-mod-impl-tyvars (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((tv (xan-hdr-param-tv (car ps))))
+      (xan-mod-impl-tyvars (cdr ps) (if (null tv) acc (cons tv acc))))))
+
 ;; Qualify a type/struct/data header name into the current module, keeping its type parameters.
 (def- xan-mod-qual-type-hdr (tn tps cur-mod)
   (let ((ntn (if (null cur-mod) tn (xan-mod-qual-sym cur-mod (string-downcase (str tn))))))
@@ -1639,6 +1882,8 @@
       (cond
         ((or (eq hd 'import) (eq hd 'export))
          (cons t nil))
+        ((eq hd 'trait) (xan-mod-rw-trait f cur-mod ldefs ltyps impenv mods))
+        ((eq hd 'impl) (xan-mod-rw-impl f cur-mod ldefs ltyps impenv mods))
         ((xan-def-head-p hd)
          (let ((hdr (if (pairp (cdr f)) (xan-parse-def-header (cadr f)) nil)))
            (if (or (fx< (xan-proper-list-len f) 4) (null hdr)
@@ -1647,10 +1892,11 @@
              (let* ((nm (car hdr))
                     (raw-ps (cdr hdr))
                     (nnm (if (null cur-mod) nm (xan-mod-qual-sym cur-mod (string-downcase (str nm)))))
-                    (nhdr (if (null raw-ps) nnm (cons nnm raw-ps)))
                     (ps (nth 2 f)))
-               (xan-let-ok ((sp (xan-split-def-params raw-ps (cat "def " (str nm)))))
-                 (let ((tp-set (xan-mod-bind-syms (car sp) (map))))
+               (xan-let-ok ((sp (xan-split-def-params raw-ps (cat "def " (str nm))))
+                            (rps (xan-mod-rw-hdr-params raw-ps cur-mod ltyps impenv mods nil)))
+                 (let ((tp-set (xan-mod-bind-syms (car sp) (map)))
+                       (nhdr (if (null raw-ps) nnm (cons nnm rps))))
                    (xan-let-ok ((pr (xan-mod-rw-params ps cur-mod ldefs ltyps impenv mods tp-set (map) nil)))
                      (let* ((ps1 (car pr))
                             (bnd (cdr pr))
@@ -1741,8 +1987,10 @@
                (t
                 (xan-let-ok ((mv (xan-mod-scan-body (cddr f) mname nil (map) (map) (map) (map) nil))
                              (vr (xan-mod-verify-exports (at mv 0) (at mv 1) (at mv 2) mname)))
-                  (let* ((expset (xan-mod-list-to-str-set (at mv 0) (map)))
-                         (rec (vec (at mv 0) (at mv 1) (at mv 2) (at mv 3) (at mv 4) expset (cddr f))))
+                  (let* ((exps1 (xan-mod-expand-trait-exports (cddr f) (at mv 0)
+                                  (xan-mod-list-to-str-set (at mv 0) (map)) nil))
+                         (expset (xan-mod-list-to-str-set exps1 (map)))
+                         (rec (vec exps1 (at mv 1) (at mv 2) (at mv 3) (at mv 4) expset (cddr f))))
                     (xan-mod-collect-all (cdr forms) (put mods mname rec) (cons mname mod-order)
                       top-imps top-forms))))))))
         ((and (pairp f) (xan-proper-list-p f) (eq (car f) 'import))
@@ -1752,6 +2000,42 @@
            (xan-mod-collect-all (cdr forms) mods mod-order (cons f top-imps) top-forms)))
         (t
          (xan-mod-collect-all (cdr forms) mods mod-order top-imps (cons f top-forms)))))))
+
+;; Method names one trait declaration introduces, in declaration order.
+(def xan-mod-trait-method-names (items acc)
+  (cond
+    ((null items) (reverse acc))
+    ((and (symbolp (car items)) (equal (string-downcase (str (car items))) ":super") (pairp (cdr items)))
+     (xan-mod-trait-method-names (cddr items) acc))
+    ((not (and (pairp (car items)) (xan-proper-list-p (car items)) (symbolp (car (car items)))))
+     (reverse acc))
+    (t
+     (let* ((it (car items))
+            (msym (if (xan-def-head-p (car it)) (if (pairp (cdr it)) (cadr it) nil) (car it))))
+       (xan-mod-trait-method-names (cdr items)
+         (if (symbolp msym) (cons (string-downcase (str msym)) acc) acc))))))
+
+;; Append the method names of every exported trait to a module's export list: exporting a trait exports the
+;; methods it declares, so an importer can call them, exactly as the compiler's own trait pass does.
+(def xan-mod-expand-trait-exports (body exps seen acc)
+  (if (null body)
+    (xan-append-fast exps (reverse acc))
+    (let ((f (car body)))
+      (if (not (and (pairp f) (xan-proper-list-p f) (symbolp (car f)) (eq (car f) 'trait)
+                    (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f)))
+                    (has seen (string-downcase (str (car (cadr f)))))))
+        (xan-mod-expand-trait-exports (cdr body) exps seen acc)
+        (xan-mod-expand-trait-exports (cdr body) exps seen
+          (xan-mod-add-new-exports (xan-mod-trait-method-names (cddr f) nil) exps acc))))))
+
+;; Add the method names a trait contributes, skipping any the module already exports by name.
+(def xan-mod-add-new-exports (ms exps acc)
+  (if (null ms)
+    acc
+    (xan-mod-add-new-exports (cdr ms) exps
+      (if (or (xan-t9c-str-mem-p (car ms) exps) (xan-t9c-str-mem-p (car ms) acc))
+        acc
+        (cons (car ms) acc)))))
 
 ;; Run DFS cycle detection across all declared modules to reject circular imports.
 (def xan-mod-check-cycles (morder mods visited)
@@ -1796,6 +2080,29 @@
             (xan-mod-collect-top-defs (cdr forms) (put acc (string-downcase (str (car hdr))) t))))
         (xan-mod-collect-top-defs (cdr forms) acc)))))
 
+;; True when a lowercased symbol spells `<mod>__<name>` for one of the program's declared modules, which is
+;; exactly the name module flattening gives that module's members. Source may not spell one: it would reach a
+;; module's private definitions, traits and trait methods from outside, straight past its export list.
+(def xan-mod-forged-name-p (s mnames)
+  (cond
+    ((null mnames) nil)
+    ((and (fx> (len s) (fx+ (len (car mnames)) 2))
+          (string-eq-at s 0 (cat (car mnames) "__")))
+     t)
+    (t (xan-mod-forged-name-p s (cdr mnames)))))
+
+;; Scan every symbol of a program for a forged flattened module member name.
+(def xan-mod-scan-forged (stk mnames)
+  (if (null stk)
+    nil
+    (let ((e (car stk)))
+      (cond
+        ((pairp e) (xan-mod-scan-forged (cons (car e) (cons (cdr e) (cdr stk))) mnames))
+        ((vecp e) (xan-mod-scan-forged (xan-t9c-push-vec e (fx- (len e) 1) (cdr stk)) mnames))
+        ((and (symbolp e) (not (null e)) (xan-mod-forged-name-p (string-downcase (str e)) mnames))
+         (str e))
+        (t (xan-mod-scan-forged (cdr stk) mnames))))))
+
 ;; Validate exports, imports, and acyclic module dependencies and flatten all modules into top-level forms.
 (def xan-flatten-modules (forms)
   (if (not (xan-mod-has-forms-p forms))
@@ -1807,7 +2114,12 @@
              (top-forms (at cv 3))
              (top-defs (xan-mod-collect-top-defs top-forms (map)))
              (top-typs (xan-mod-collect-top-typs top-forms (map))))
-        (xan-let-ok ((cycr (xan-mod-check-cycles morder mods (map))))
+        (xan-let-ok ((cycr (xan-mod-check-cycles morder mods (map)))
+                     (_fg (let ((bad (xan-mod-scan-forged (list forms) morder)))
+                            (if (null bad)
+                              (cons t nil)
+                              (cons nil (cat "Module error: reserved flattened module name is not allowed in source: "
+                                             bad))))))
           (xan-let-ok ((mr (xan-mod-flatten-mods morder mods nil))
                        (tier (xan-mod-build-impenv top-imps nil mods (map) (map) (map) (map) (map)))
                        (tfr (xan-mod-rw-form-list top-forms nil top-defs top-typs tier mods nil)))
@@ -2211,11 +2523,14 @@
     inner
     (list '? inner)))
 
-;; Canonicalize built-in primitive type synonym symbols (int/fixnum -> i64, string -> str, etc.) for structural deduplication.
+;; Canonicalize built-in primitive type synonym symbols (fixnum -> i64, integer -> int, number -> num, string -> str,
+;; etc.) for structural deduplication. Wave-T11 keeps `int` apart from `i64`: `int` is the exact unbounded integer.
 (def xan-canon-prim-sym (s)
   (let ((low (string-downcase (str s))))
     (cond
-      ((or (equal low "int") (equal low "fixnum")) 'i64)
+      ((equal low "fixnum") 'i64)
+      ((equal low "integer") 'int)
+      ((equal low "number") 'num)
       ((equal low "float") 'f64)
       ((equal low "boolean") 'bool)
       ((equal low "string") 'str)
@@ -2535,7 +2850,19 @@
        (t
         (let ((s (string-downcase (str expr))))
           (cond
-            ((or (equal s "i64") (equal s "int") (equal s "fixnum")) 'int)
+            ;; An explicit user declaration of `num` or `number` shadows the Wave-T11 numeric builtin,
+            ;; so the declared struct or data type is resolved before the builtin kind.
+            ((and (or (equal s "num") (equal s "number"))
+                  (not (null smap)) (has smap expr)
+                  (fx= (xan-proper-list-len (at (get smap expr) 0)) 0))
+             (cons 'struct (cons expr nil)))
+            ((and (or (equal s "num") (equal s "number"))
+                  (not (null dmap)) (has dmap expr)
+                  (fx= (xan-proper-list-len (at (get dmap expr) 0)) 0))
+             (cons 'data (cons expr nil)))
+            ((or (equal s "i64") (equal s "fixnum")) 'int)
+            ((or (equal s "int") (equal s "integer")) 'exint)
+            ((or (equal s "num") (equal s "number")) 'num)
             ((or (equal s "f64") (equal s "float")) 'float)
             ((or (equal s "bool") (equal s "boolean")) 'bool)
             ((or (equal s "str") (equal s "string")) 'str)
@@ -2743,6 +3070,17 @@
     ((xan-bool-or-opt-bool-p (car ks)) t)
     (t (xan-kind-list-has-bool-p (cdr ks)))))
 
+;; True for an exact-integer semantic kind. Wave-T11 splits the two integer kinds: `int` is the fix61-bounded
+;; `i64` boundary kind and `exint` is the source type `int`, an exact unbounded mathematical integer. They
+;; reason identically; they differ only at a runtime boundary, where only `int` assumes or discharges fix61.
+(def xan-int-k-p (k)
+  (or (eq k 'int) (eq k 'exint)))
+
+;; True for the numeric union kind of the source type `num`, which widens from `i64`, `int` and `f64`. No
+;; arithmetic is modelled over it: a `num` operand may be a float, so every numeric op on one fails closed.
+(def xan-num-k-p (k)
+  (eq k 'num))
+
 ;; Return true if any member kind in a list is 'int or contains 'int as a union/nullable alternative.
 (def xan-kind-list-has-int-p (ks)
   (cond
@@ -2825,6 +3163,11 @@
   (cond
     ((or (xan-kind-has-any-p expected) (xan-kind-has-any-p actual)) nil)
     ((equal actual expected) t)
+    ;; Wave-T11 numeric widening: `i64 <: int` (an i64 value is an exact integer, and the fix61 range facts it
+    ;; already carries stay on the term), and `i64 <: num`, `int <: num`, `f64 <: num`. Nothing widens back out:
+    ;; an `int` reaching an `i64` boundary still discharges its fix61 range, and a `num` narrows nowhere.
+    ((and (eq actual 'int) (eq expected 'exint)) t)
+    ((and (eq expected 'num) (or (xan-int-k-p actual) (eq actual 'float))) t)
     ;; A union value is usable only where ALL of its members are compatible with expected.
     ((xan-union-kind-p actual)
      (xan-kind-all-compat-p (cdr actual) expected))
@@ -2887,7 +3230,7 @@
 
 ;; True for an unvalidated int, which may hold a BigInt, a float, nil or any other value at runtime.
 (def xan-utd-int-p (k)
-  (and (xan-utd-p k) (eq (cdr k) 'int)))
+  (and (xan-utd-p k) (xan-int-k-p (cdr k))))
 
 ;; True for a canonical bool, literal nil, or unvalidated bool, usable only in truthiness positions.
 (def xan-boolish-kind-p (k)
@@ -2953,7 +3296,7 @@
 (def- xan-check-type-decl (tn tps tlow tmap seen-low ctx)
   (cond
     ((or (xan-sym-bang-p tn) (xan-has-slash-p (str tn))
-         (xan-reserved-op-p tn) (xan-builtin-type-name-p tlow))
+         (xan-reserved-op-p tn) (xan-decl-reserved-type-name-p tlow))
      (cons nil (cat "Cannot redefine reserved type/op '" (str tn) "'")))
     ((or (has tmap tn) (has seen-low tlow))
      (cons nil (cat "Duplicate type declaration '" (str tn) "'")))
@@ -4940,7 +5283,7 @@
 
 ;; Return true if a term ID denotes an integer-typed symbolic term.
 (def xan-term-is-int-p (v terms)
-  (eq (xan-term-kind v terms) 'int))
+  (xan-int-k-p (xan-term-kind v terms)))
 
 ;; Kernel check verifying sparse coefficients are strictly ascending, non-zero, and reference int terms.
 (def xan-lin-valid-coeffs-p (cs prev terms)
@@ -7536,7 +7879,7 @@
 (def xan-st-add-int-facts (st aids aks)
   (cond
     ((or (null aids) (null aks)) st)
-    ((eq (car aks) 'int) (xan-st-add-int-facts (xan-st-add-ev-fact st 'int-ok (list (car aids))) (cdr aids) (cdr aks)))
+    ((xan-int-k-p (car aks)) (xan-st-add-int-facts (xan-st-add-ev-fact st 'int-ok (list (car aids))) (cdr aids) (cdr aks)))
     (t (xan-st-add-int-facts st (cdr aids) (cdr aks)))))
 
 ;; Is term id x in the id list xs?
@@ -8090,6 +8433,11 @@
             (cons nil (cat "Arity error: '" (str hd) "' expects 1 argument, got " (str alen)))
             (xan-let-ok ((ar (xan-vc-eval (car args) env st genv nil)))
               (xan-vc-cond-list-pred hd ar nil nil))))
+         ((eq hd 'fixnump)
+          (if (not (fx= alen 1))
+            (cons nil (cat "Arity error: 'fixnump' expects 1 argument, got " (str alen)))
+            (xan-let-ok ((ar (xan-vc-eval (car args) env st genv nil)))
+              (xan-vc-cond-fixnump ar nil nil))))
          ((xan-type-pred-op-p hd)
           (if (not (fx= alen 1))
             (cons nil (cat "Arity error: '" (str hd) "' expects 1 argument, got " (str alen)))
@@ -8189,18 +8537,30 @@
 ;; Admissible int operand kinds for a comparison (or a validated-result arithmetic op): both validated, or exactly
 ;; one unvalidated and non-fx (the runtime traps on any non-integer operand there, so exact integer semantics hold).
 (def xan-int-operands-ok-p (ka kb is-fx)
-  (or (and (eq ka 'int) (eq kb 'int))
-      (and (not is-fx)
-           (or (and (eq ka 'int) (xan-utd-int-p kb))
-               (and (xan-utd-int-p ka) (eq kb 'int))))))
+  (if is-fx
+    ;; An `fx` op wraps or traps inside the 61-bit fixnum range, so both operands must be the `i64` boundary
+    ;; kind. An exact unbounded `int` carries no fix61 range, so every `fx` op on one fails closed here.
+    (and (eq ka 'int) (eq kb 'int))
+    (or (and (xan-int-k-p ka) (xan-int-k-p kb))
+        (and (xan-int-k-p ka) (xan-utd-int-p kb))
+        (and (xan-utd-int-p ka) (xan-int-k-p kb)))))
+
+;; True for the exact unbounded integer kind, validated or read back unvalidated. Arithmetic over one may never
+;; report the fix61-bounded `i64` kind: a downstream `i64` boundary assumes a range from that kind, and nothing
+;; ever proved one for an exact `int`.
+(def xan-exint-ish-p (k)
+  (or (eq k 'exint) (and (xan-utd-p k) (eq (cdr k) 'exint))))
 
 ;; Result kind of a non-fx int arithmetic op, or nil when inadmissible: two unvalidated operands give an unvalidated
-;; result (float + float does not trap), any validated operand gives a validated int (mixed operands trap).
+;; result (float + float does not trap), any validated operand gives a validated int (mixed operands trap). An
+;; exact `int` operand carries its exactness into the result, so the result never crosses an `i64` boundary free.
 (def xan-arith-result-kind (ka kb is-fx)
-  (cond
-    ((xan-int-operands-ok-p ka kb is-fx) 'int)
-    ((and (not is-fx) (xan-utd-int-p ka) (xan-utd-int-p kb)) (cons 'utd 'int))
-    (t nil)))
+  (let ((ex (or (xan-exint-ish-p ka) (xan-exint-ish-p kb))))
+    (cond
+      ((xan-int-operands-ok-p ka kb is-fx) (if ex 'exint 'int))
+      ((and (not is-fx) (xan-utd-int-p ka) (xan-utd-int-p kb))
+       (if ex (cons 'utd 'exint) (cons 'utd 'int)))
+      (t nil))))
 
 ;; Split numeric comparison branches (<, <=, >, >=, =, fx*) into true/false linear constraints, proving fixnum bounds on fx*.
 (def xan-vc-cond-cmp-brs (op is-fx brs tacc facc)
@@ -8256,10 +8616,11 @@
 ;; Coinductively decide whether a semantic kind has exact equality (forbidding IEEE-754 floats and untyped containers).
 (def xan-kind-decidable-eq-p (k smap dmap seen)
   (cond
-    ((or (eq k 'int) (eq k 'bool) (eq k 'null) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
+    ((or (xan-int-k-p k) (eq k 'bool) (eq k 'null) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
          (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec))
      t)
-    ((or (eq k 'float) (eq k 'f32vec) (eq k 'f64vec) (eq k 'vec) (eq k 'map) (eq k 'list))
+    ;; `num` may hold an IEEE-754 float, so it has no exact mathematical equality.
+    ((or (eq k 'float) (eq k 'num) (eq k 'f32vec) (eq k 'f64vec) (eq k 'vec) (eq k 'map) (eq k 'list))
      nil)
     ((and (pairp k) (eq (car k) 'list))
      (xan-kind-decidable-eq-p (cdr k) smap dmap seen))
@@ -8296,7 +8657,7 @@
 ;; May runtime `equal` on validated values of kind k be modelled as term equality? Only for scalars: elements,
 ;; fields and payloads are never checked (NaN, floats, forged slots), so structural equal can be non-reflexive.
 (def xan-kind-runtime-equal-p (k)
-  (or (eq k 'int) (eq k 'bool) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
+  (or (xan-int-k-p k) (eq k 'bool) (eq k 'str) (eq k 'sym) (eq k 'empty-list)
       (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec)))
 
 ;; Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
@@ -8320,7 +8681,7 @@
                   (and (eq kb 'empty-list) (xan-list-kind-p ka))
                   (and (xan-kind-runtime-equal-p ka) (xan-kind-runtime-equal-p kb))))
          (cons nil (cat "equal is unmodeled on float/container/struct/ADT type: " (str ka) " / " (str kb))))
-        ((eq ka 'int)
+        ((xan-int-k-p ka)
          (xan-vc-cond-equal-brs (cdr brs) genv
            (cons (xan-st-add-teq st a v2) tacc)
            (xan-st-int-ne-states st a v2 facc)))
@@ -8338,7 +8699,7 @@
            (ka (nth 0 (at b 1))) (kb (nth 1 (at b 1)))
            (st0 (at b 2)))
       (cond
-        ((and (eq ka 'int) (eq kb 'int))
+        ((and (xan-int-k-p ka) (xan-int-k-p kb))
          (xan-let-ok ((r1 (xan-vc-prove-range st0 a (xan-fx-min) (xan-fx-max) "eq lhs fixnum"))
                       (r2 (xan-vc-prove-range r1 v2 (xan-fx-min) (xan-fx-max) "eq rhs fixnum")))
            (xan-vc-cond-eq-brs (cdr brs)
@@ -8363,7 +8724,7 @@
 ;; Return true if a validated kind can never hold runtime nil (so (null x) is always false).
 (def xan-nonnull-validated-kind-p (k)
   (cond
-    ((or (eq k 'int) (eq k 'float) (eq k 'str) (eq k 'sym) (eq k 'slice) (eq k 'pid)
+    ((or (xan-int-k-p k) (eq k 'num) (eq k 'float) (eq k 'str) (eq k 'sym) (eq k 'slice) (eq k 'pid)
          (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec) (eq k 'f32vec) (eq k 'f64vec)
          (eq k 'vec) (eq k 'pvec) (eq k 'map) (eq k 'pair) (eq k 'fn))
      t)
@@ -8382,9 +8743,28 @@
     (vecp t) (pvecp t) (i64-vecp t) (i32-vecp t) (u8-vecp t) (f32-vecp t) (f64-vecp t)
     (else nil)))
 
-;; Recognize any 1-argument narrowing predicate (null, pairp, or a runtime type predicate).
+;; Recognize any 1-argument narrowing predicate (null, pairp, fixnump, or a runtime type predicate).
 (def xan-narrow-pred-op-p (op)
-  (or (eq op 'null) (eq op 'pairp) (xan-type-pred-op-p op)))
+  (or (eq op 'null) (eq op 'pairp) (eq op 'fixnump) (xan-type-pred-op-p op)))
+
+;; Kind a `fixnump` receiver takes in the TRUE branch, or `nil` when nothing is learned. `fixnump`
+;; holds exactly for an exact integer inside the 61-bit tagged-fixnum range `[-2^60, 2^60 - 1]`, so
+;; an `int` (`exint`), `num` or untyped receiver narrows to the bounded `i64` kind there. It is a
+;; refinement, not a disjoint runtime tag, so no branch is ever pruned and the false branch and any
+;; unvalidated (`utd`) operand keep the kind they already had.
+(def xan-fixnump-true-kind (k)
+  (cond
+    ((xan-utd-p k) nil)
+    ((eq k 'int) 'int)
+    ((eq k 'exint) 'int)
+    ((eq k 'num) 'int)
+    ((eq k 'any) 'int)
+    (t nil)))
+
+;; True when a `fixnump` receiver's kind is an exact-integer kind, so the narrowed term may be
+;; equated with the original one in LIA instead of standing free.
+(def xan-fixnump-int-src-p (k) -> bool
+  (or (eq k 'int) (eq k 'exint)))
 
 ;; Classify whether runtime predicate op holds on an atomic (non-opt, non-union) kind k: 'yes (always), 'no (never), or 'maybe.
 (def xan-pred-kind-match (op k)
@@ -8401,8 +8781,9 @@
        ((or (eq k 'list) (and (pairp k) (eq (car k) 'list))) 'maybe)
        (t 'no)))
     ((eq op 'stringp) (if (eq k 'str) 'yes 'no))
-    ((eq op 'numberp) (if (eq k 'int) 'yes 'no))
-    ((eq op 'f64p) (if (eq k 'float) 'yes 'no))
+    ;; `num` is the fix/bigint/f64 union, so neither numeric predicate decides it; every other predicate does.
+    ((eq op 'numberp) (cond ((xan-int-k-p k) 'yes) ((eq k 'num) 'maybe) (t 'no)))
+    ((eq op 'f64p) (cond ((eq k 'float) 'yes) ((eq k 'num) 'maybe) (t 'no)))
     ((eq op 'symbolp)
      (cond
        ((eq k 'sym) 'yes)
@@ -8467,7 +8848,7 @@
 ;; Return the unique disjoint runtime type-tag ID (1..16) guaranteed for every value of validated kind k, or nil.
 (def xan-kind-disjoint-tag (k)
   (cond
-    ((eq k 'int) 1)
+    ((xan-int-k-p k) 1)
     ((eq k 'str) 2)
     ((eq k 'sym) 3)
     ((eq k 'float) 4)
@@ -8526,6 +8907,27 @@
           ((null pos-k) (cons nil (list f-st)))
           ((null neg-k) (cons (list t-st) nil))
           (t (cons (list t-st) (list f-st))))))))
+
+;; Split `(fixnump x)` into true/false states. `fixnump` refines `numberp` rather than naming a
+;; disjoint runtime tag, so neither branch is ever pruned: the true state records the predicate term
+;; as non-false and the receiver as carrying the exact-integer tag, the false state only records the
+;; predicate term as false. Kind narrowing is the caller's job (`xan-vc-narrow-fixnum-in-ests`).
+(def xan-vc-cond-fixnump (brs tacc facc)
+  (if (null brs)
+    (xan-vc-prune-split tacc facc)
+    (let* ((b (car brs))
+           (vid (at b 0))
+           (k (at b 1))
+           (st (at b 2)))
+      (if (xan-values-kind-p (xan-strip-utd k))
+        (cons nil "fixnump cannot take multi-value (values ...) operand")
+        (let* ((root-vid (xan-vc-narrow-root-vid vid (at st 1)))
+               (ar (xan-st-app st "pred:fixnump" (cons 'pred 'fixnump) (list root-vid) 'bool))
+               (pid (car ar))
+               (s1 (cdr ar))
+               (t-st (xan-st-assert-val-tag-eq (xan-st-add-tne s1 pid (xan-st-false-id)) root-vid 1))
+               (f-st (xan-st-add-teq s1 pid (xan-st-false-id))))
+          (xan-vc-cond-fixnump (cdr brs) (cons t-st tacc) (cons f-st facc)))))))
 
 ;; Split 1-arg type-predicate branches (stringp, numberp, symbolp, pidp, vecp, etc.) into true/false states;
 ;; unvalidated (utd) operands never prune branches as dead so unverified container elements cannot prove false VCs.
@@ -8622,7 +9024,7 @@
            (eval-env (if seq-p cur-env outer-env)))
       (xan-let-ok ((er (xan-vc-eval rhs eval-env st genv (if (eq want 'any) nil want)))
                    (_ty (xan-vc-check-let-kinds nm want er))
-                   (nacc (xan-vc-bind-results nm cur-env er acc)))
+                   (nacc (xan-vc-bind-results nm want cur-env er acc)))
         (xan-vc-eval-one-bind nm rhs want outer-env (cdr ests) seq-p genv nacc)))))
 
 ;; Check all RHS exit kinds without granting runtime validation that a let annotation does not perform.
@@ -8635,15 +9037,26 @@
         (xan-vc-check-let-kinds nm want (cdr brs))
         (cons nil (cat "Type mismatch in let binding " (str nm) ": expected " (str want) ", got " (str got)))))))
 
+;; Kind a binder carrying an explicit `int` or `num` annotation takes. Those two annotations are the binder's
+;; whole type: `int` grants no fix61 range and `num` is not modelled numerically, so a narrower initializer
+;; kind is widened back to the declaration instead of leaking a fixnum fact the declared type does not carry.
+(def xan-vc-declared-bind-kind (want rk)
+  (if (and (or (eq want 'exint) (eq want 'num)) (not (xan-values-kind-p rk)))
+    (if (xan-utd-p rk) (cons 'utd want) want)
+    rk))
+
 ;; Extend a lexical symbolic environment with a newly bound variable across all result branches, rejecting multi-value (values ...).
-(def xan-vc-bind-results (nm base-env brs acc)
+(def xan-vc-bind-results (nm want base-env brs acc)
   (if (null brs)
     (cons t acc)
     (let ((b (car brs)))
       (if (xan-values-kind-p (at b 1))
         (cons nil (cat "Multi-value (values ...) cannot be bound in let/let*/par-let for '" (str nm) "' (use bind/mv-let)"))
-        (xan-vc-bind-results nm base-env (cdr brs)
-          (cons (cons (put base-env nm (cons (at b 0) (at b 1))) (at b 2)) acc))))))
+        (xan-vc-bind-results nm want base-env (cdr brs)
+          (cons (cons (put base-env nm
+                        (cons (at b 0) (xan-vc-declared-bind-kind want (at b 1))))
+                      (at b 2))
+                acc))))))
 
 ;; Evaluate progn over a list of expressions (checking safety on all non-final exprs!)
 (def xan-vc-eval-progn (exprs env st genv exp-k)
@@ -9280,7 +9693,7 @@
             (cons t (vec (xan-vc-tag-env env mp nil) fp)))))
        (t (xan-err-cat "Pattern 'nil' does not match type " (str sk)))))
     ((numberp pat)
-     (if (not (eq sk 'int))
+     (if (not (xan-int-k-p sk))
        (cons nil (cat "Integer pattern " (str pat) " does not match type " (str sk)))
        (let* ((m-st (xan-st-add-eq-int st (xan-lin-add (xan-lin-var sv) (xan-lin-const (- 0 pat)))))
               (f1 (xan-st-add-le st (xan-lin-add (xan-lin-var sv) (xan-lin-const (+ 1 (- 0 pat)))))) ;; sv < pat
@@ -9679,7 +10092,7 @@
       (let* ((b (car er))
              (id (at b 0)) (k (at b 1)) (s1 (at b 2)))
         (cond
-          ((eq k 'int) (cons t (cons id s1)))
+          ((xan-int-k-p k) (cons t (cons id s1)))
           ((or (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec) (eq k 'f32vec) (xan-list-kind-p k))
            (let ((lr (xan-st-vlen s1 id))) (cons t (cons (car lr) (cdr lr)))))
           ((and (pairp k) (eq (car k) 'data))
@@ -9713,7 +10126,7 @@
                (id (at b 0))
                (k (at b 1))
                (s1 (at b 2)))
-          (if (eq k 'int)
+          (if (xan-int-k-p k)
             (xan-let-ok ((s2 (xan-vc-prove-le s1 (xan-lin-var-c id -1)
                                (cat "decreases measure >= 0 on entry to " (str nm)))))
               (xan-vc-prove-entry-measures (cdr decs) env s2 genv nm))
@@ -9880,7 +10293,11 @@
 
 ;; Trap-event kind of a runtime return/field guard check: fix61 for i64, else the guarded kind's printed form.
 (def xan-ev-guard-kind (k)
-  (if (eq k 'int) 'fix (cons 'ret (format-sexp k))))
+  (cond
+    ((eq k 'int) 'fix)
+    ;; An exact `int` guard checks integrality only, never the fix61 range, so it logs the plain integer check.
+    ((eq k 'exint) 'int)
+    (t (cons 'ret (format-sexp k)))))
 
 ;; Apply an inlined callee's runtime return guard to its result branches: an unvalidated result of a guarded concrete
 ;; non-values/non-bool/non-opt/non-tuple kind is validated by the return guard (a trap event); unguarded, values, bool,
@@ -10169,6 +10586,34 @@
                   (xan-vc-narrow-var-pred-in-ests sym op polarity (cdr ests)
                     (cons (cons (put env1 sym (cons uid nk)) s3) acc)))))))))))
 
+;; Narrow one `(env . state)` pair under `(fixnump x)`. In the TRUE branch an `int`, `num` or
+;; untyped receiver becomes the bounded `i64` kind, carrying the tagged-fixnum range and (when the
+;; receiver was already an exact integer) an equality with the value it narrows. The FALSE branch is
+;; returned untouched: `(not (fixnump x))` proves nothing about a value that need not be an integer.
+(def xan-vc-narrow-fixnum-in-ests (sym polarity ests acc)
+  (if (null ests)
+    (reverse acc)
+    (let* ((es (car ests))
+           (env1 (car es))
+           (st1 (cdr es)))
+      (if (or (not polarity) (not (has env1 sym)))
+        (xan-vc-narrow-fixnum-in-ests sym polarity (cdr ests) (cons es acc))
+        (let* ((bk (get env1 sym))
+               (vid (car bk))
+               (k (cdr bk))
+               (new-k (xan-fixnump-true-kind k)))
+          (if (null new-k)
+            (xan-vc-narrow-fixnum-in-ests sym polarity (cdr ests) (cons es acc))
+            (let* ((root-vid (xan-vc-narrow-root-vid vid (at st1 1)))
+                   (ur (xan-st-app st1 "fixnum-narrow" (cons 'fixnum-narrow new-k) (list root-vid) new-k))
+                   (uid (car ur))
+                   (s2 (xan-st-assume-range (cdr ur) uid (xan-fx-min) (xan-fx-max)))
+                   (s3 (if (xan-fixnump-int-src-p k)
+                         (xan-st-add-eq-int s2 (xan-lin-add (xan-lin-var uid) (xan-lin-var-c vid -1)))
+                         s2)))
+              (xan-vc-narrow-fixnum-in-ests sym polarity (cdr ests)
+                (cons (cons (put env1 sym (cons uid new-k)) s3) acc)))))))))
+
 ;; Fold flow-sensitive narrowing over conjuncts of (and c1 c2 ...).
 (def xan-vc-narrow-nonnull-and (cs ests)
   (if (null cs)
@@ -10199,7 +10644,9 @@
          ((and (eq hd 'or) (not polarity) (not (has env0 'or)))
           (xan-vc-narrow-nonnull-or-false args ests))
          ((and (xan-narrow-pred-op-p hd) (fx= n 1) (symbolp (car args)) (not (has env0 hd)))
-          (xan-vc-narrow-var-pred-in-ests (car args) hd polarity ests nil))
+          (if (eq hd 'fixnump)
+            (xan-vc-narrow-fixnum-in-ests (car args) polarity ests nil)
+            (xan-vc-narrow-var-pred-in-ests (car args) hd polarity ests nil)))
          (t ests))))))
 
 ;; Return true if any kind in a list is a multi-value (values ...) kind (nested values are forbidden).
@@ -10297,6 +10744,10 @@
                              (xan-vc-prove-range st sid (xan-fx-min) (xan-fx-max) (cat ctx " i64 binder fix61"))
                              (cons t st))))
             (let ((bound-k (cond
+                             ;; An `int` or `num` annotation is the binder's whole type: it grants no fix61
+                             ;; range and no numeric model, so a narrower slot kind is widened back to it.
+                             ((or (eq bk 'exint) (eq bk 'num))
+                              (if (xan-utd-p sk) (cons 'utd bk) bk))
                              ((xan-utd-p sk) sk)
                              ((or (xan-opt-kind-p bk) (xan-union-kind-p bk)) bk)
                              ((eq bk 'bool) (if (eq sk 'null) 'bool sk))
@@ -10635,7 +11086,7 @@
          ((or (eq hd '<) (eq hd '<=) (eq hd '>) (eq hd '>=) (eq hd '=)
               (eq hd 'fx<) (eq hd 'fx<=) (eq hd 'fx>) (eq hd 'fx>=) (eq hd 'fx=)
               (eq hd 'equal) (eq hd 'eq) (eq hd 'not)
-              (eq hd 'null) (eq hd 'pairp) (xan-type-pred-op-p hd))
+              (eq hd 'null) (eq hd 'pairp) (eq hd 'fixnump) (xan-type-pred-op-p hd))
           (xan-let-ok ((cr (xan-vc-eval-cond expr env st genv)))
             (let ((tbrs (xan-vc-sts-to-brs (car cr) (xan-st-true-id) 'bool nil))
                   (fbrs (xan-vc-sts-to-brs (cdr cr) (xan-st-false-id) 'bool nil)))
@@ -10906,7 +11357,7 @@
       (cons t (cons mp fp)))
     (let ((st (car sts)))
       (cond
-        ((and (numberp k) (eq sk 'int))
+        ((and (numberp k) (xan-int-k-p sk))
          (xan-vc-case-one-key k sv sk (cdr sts)
            (cons (xan-st-add-eq-int st (xan-lin-add (xan-lin-var sv) (xan-lin-const (- 0 k)))) macc)
            (cons (xan-st-add-le st (xan-lin-add (xan-lin-var-c sv -1) (xan-lin-const (+ k 1))))
@@ -11873,7 +12324,7 @@
               (cons t nil)
               (xan-us-fail ctx (cat "cannot call typed/contracted function '" (str hd) "' from untyped function (add type annotations to caller)")))))
          ;; Total type predicates & constructors (only real Alien builtins, all reserved in xan-reserved-op-p)
-         ((and (or (eq hd 'null) (eq hd 'pairp) (eq hd 'numberp)
+         ((and (or (eq hd 'null) (eq hd 'pairp) (eq hd 'numberp) (eq hd 'fixnump)
                    (eq hd 'stringp) (eq hd 'symbolp) (eq hd 'vecp) (eq hd 'pvecp) (eq hd 'mapp)
                    (eq hd 'pidp) (eq hd 'f64p) (eq hd 'slicep) (eq hd 'functionp)
                    (eq hd 'i64-vecp) (eq hd 'f64-vecp) (eq hd 'f32-vecp)
@@ -12300,15 +12751,30 @@
 ;; Canonical lowercase spelling of a trait, type, method, or binder symbol, used as the key of every T9C table.
 (def xan-t9c-lc (x) (string-downcase (str x)))
 
-;; The scalars this verifier models exactly, the base case of every modelled type.
+;; Canonical key of a type an impl may be written for. A named type keys by its lowercase spelling; a
+;; container type keys by the lowercase rendering of its whole expression, so `(list i64)` names exactly one
+;; impl and can never collide with a declared name (a declared name holds no parenthesis).
+(def xan-t9c-ty-key (ty)
+  (let ((c (xan-canon-prim-type-expr ty)))
+    (if (symbolp c) (xan-t9c-lc c) (string-downcase (format-sexp c)))))
+
+;; Membership of a type in a list of types, compared by canonical key so container types compare structurally.
+(def xan-t9c-ty-mem-p (ty tys)
+  (cond
+    ((null tys) nil)
+    ((equal (xan-t9c-ty-key ty) (xan-t9c-ty-key (car tys))) t)
+    (t (xan-t9c-ty-mem-p ty (cdr tys)))))
+
+;; The scalars this verifier models exactly, the base case of every modelled type. Wave-T11 adds the exact
+;; unbounded `int`; `num` and `f64` stay out, so an impl on either fails closed as unmodelled.
 (def xan-t9c-scalar-type-p (s)
-  (or (equal s "i64") (equal s "bool") (equal s "str")))
+  (or (equal s "i64") (equal s "int") (equal s "bool") (equal s "str")))
 
 ;; Only types this verifier models exactly may carry a trait impl, so no obligation is discharged vacuously:
 ;; the modelled scalars plus the declared pure struct and data types collected in `mts`.
 (def xan-t9c-modeled-type-p (ty mts)
   (and (xan-name-sym-p ty)
-       (let ((s (xan-t9c-lc ty)))
+       (let ((s (xan-t9c-ty-key ty)))
          (or (xan-t9c-scalar-type-p s) (has mts s)))))
 
 ;; A readable type expression: a plain symbol, or a proper list of such shapes and numeric lengths. Anything
@@ -12546,14 +13012,32 @@
 ;; Z-encoded component of a generated name.
 (def xan-t9c-zenc (s) (xan-t9c-zenc-loop s 0 (len s) ""))
 
+;; Index just past the last `__` of a flattened name, or 0 when it carries none. Module flattening joins a
+;; module name to a member name with exactly that separator.
+(def xan-t9c-last-uu (s i last)
+  (cond
+    ((fx>= (fx+ i 1) (len s)) last)
+    ((and (fx= (at s i) 95) (fx= (at s (fx+ i 1)) 95)) (xan-t9c-last-uu s (fx+ i 2) (fx+ i 2)))
+    (t (xan-t9c-last-uu s (fx+ i 1) last))))
+
+;; Method component of a lowered impl name: the method's own base name, with its trait's module prefix
+;; stripped. The trait component already carries that prefix, so stripping it keeps the generated name both
+;; injective and identical to the compiler's, which also names the method by its base name.
+(def xan-t9c-meth-base (trlc mlc)
+  (let ((cut (xan-t9c-last-uu trlc 0 0)))
+    (if (and (fx> cut 0) (fx> (len mlc) cut) (string-eq-at mlc 0 (sub trlc 0 cut)))
+      (sub mlc cut (len mlc))
+      mlc)))
+
 ;; Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. It is
 ;; the compiler's own `__xat_impl_<trait>_<type>_<method>` name, so a verified model names the binary's function.
 (def xan-t9c-impl-name (trlc tylc mlc)
-  (sym (cat "__xat_impl_" (xan-t9c-zenc trlc) "_" (xan-t9c-zenc tylc) "_" (xan-t9c-zenc mlc))))
+  (sym (cat "__xat_impl_" (xan-t9c-zenc trlc) "_" (xan-t9c-zenc tylc) "_"
+            (xan-t9c-zenc (xan-t9c-meth-base trlc mlc)))))
 
 ;; Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter.
 (def xan-t9c-inst-sfx (tys acc)
-  (if (null tys) acc (xan-t9c-inst-sfx (cdr tys) (cat acc "_" (xan-t9c-zenc (xan-t9c-lc (car tys)))))))
+  (if (null tys) acc (xan-t9c-inst-sfx (cdr tys) (cat acc "_" (xan-t9c-zenc (xan-t9c-ty-key (car tys)))))))
 
 ;; Mangled name of one monomorphic instance of a constrained generic, for example max-of__xat_i64.
 (def xan-t9c-inst-name (f tys)
@@ -12678,10 +13162,23 @@
             (string-eq-at s 0 "__")
             (not (xan-t9c-has-letter-p s 0))))))
 
+;; True for an inline refinement type spelling `(T (>= result 0))`: a named base type followed by a
+;; refinement predicate, read exactly as the compiler's return splitter reads it so a container type
+;; such as `(list (list i64))` is never mistaken for one.
+(def xan-t9c-refined-ty-p (ty) -> bool
+  (and (pairp ty) (xan-proper-list-p ty) (fx= (xan-proper-list-len ty) 2)
+       (xan-name-sym-p (car ty)) (xan-cc-ret-pred-head-p (cadr ty))))
+
+;; Base type of a possibly inline-refined spelling: the refinement rides into the lowered function,
+;; while every trait/impl signature comparison looks at the base type alone.
+(def xan-t9c-ty-base (ty)
+  (if (xan-t9c-refined-ty-p ty) (car ty) ty))
+
 ;; A trait method parameter or return type is either the trait's own type variable or a modelled type.
 (def xan-t9c-mtype-ok-p (ty tvlc mts)
-  (or (and (xan-name-sym-p ty) (equal (xan-t9c-lc ty) tvlc))
-      (xan-t9c-modeled-type-p ty mts)))
+  (let ((b (xan-t9c-ty-base ty)))
+    (or (and (xan-name-sym-p b) (equal (xan-t9c-lc b) tvlc))
+        (xan-t9c-modeled-type-p b mts))))
 
 ;; Validate a trait method's typed parameter list: unique names, no sigils, and only modelled or self types.
 (def xan-t9c-parse-mparams (ps tvlc seen acc ctx mts)
@@ -12718,7 +13215,15 @@
          (xan-t9c-parse-contracts (cdr tail) (cons c acc) ctx))
         (t (xan-err-cat "Only requires/ensures clauses may follow the return type in " ctx))))))
 
-;; Validate one bodyless trait method spec and return its (vec name params ret contracts) record.
+;; Supertraits a trait declares, canonical and in declaration order.
+(def xan-t9c-trec-supers (trec)
+  (if (fx>= (len trec) 4) (at trec 3) nil))
+
+;; Default body of a trait method, or nil for a bodyless declaration an impl must supply.
+(def xan-t9c-mrec-default (mrec)
+  (if (fx>= (len mrec) 5) (at mrec 4) nil))
+
+;; Validate one bodyless trait method spec and return its (vec name params ret contracts nil) record.
 (def xan-t9c-parse-method (spec tvlc tname mts)
   (let ((ctx (cat "trait method in trait " (str tname))))
     (cond
@@ -12743,13 +13248,57 @@
                       (cs (xan-t9c-parse-contracts (cdr (cdr (cdr (cdr spec)))) nil mctx)))
            (if (not (equal (xan-t9c-lc (nth 1 (car pv))) tvlc))
              (xan-err-cat "A trait method must take the trait type as its first parameter in " mctx)
-             (cons t (vec (car spec) pv (nth 3 spec) cs)))))))))
+             (cons t (vec (car spec) pv (nth 3 spec) cs nil)))))))))
+
+;; Validate one Wave-T11 default trait method `(def m ((x a) ...) -> R contract... body...)`. Its signature is
+;; checked exactly as a bodyless spec; the body is kept so every impl that omits the method inherits it and
+;; proves the trait's contracts at its own concrete type.
+(def xan-t9c-parse-default-method (d tvlc tname mts)
+  (let ((ctx (cat "default method in trait " (str tname))))
+    (if (not (and (xan-proper-list-p d) (fx>= (xan-proper-list-len d) 5)))
+      (xan-err-cat "Malformed " ctx)
+      (xan-let-ok ((mr (xan-t9c-parse-method-sig (cdr d) tvlc tname mts ctx))
+                   (sp (xan-t9c-split-impl-tail (cdr (cdr (cdr (cdr (cdr d))))) nil
+                         (cat ctx (cat ": " (str (cadr d)))))))
+        (cons t (vec (at mr 0) (at mr 1) (at mr 2) (car sp) (cdr sp)))))))
+
+;; Shared signature check of a trait method, over the `(name params -> ret ...)` tail both the bodyless and
+;; the default spellings share. It returns the record without contracts or body, which each caller fills in.
+(def xan-t9c-parse-method-sig (spec tvlc tname mts ctx)
+  (cond
+    ((not (and (pairp spec) (xan-proper-list-p spec) (fx>= (xan-proper-list-len spec) 4)))
+     (xan-err-cat "Malformed " ctx))
+    ((not (and (symbolp (car spec)) (not (null (car spec))) (not (eq (car spec) t))
+               (not (xan-sym-bang-p (car spec))) (not (xan-has-slash-p (str (car spec))))))
+     (xan-err-cat "Invalid method name in " ctx))
+    ((xan-t9c-reserved-name-p (car spec))
+     (xan-err-cat "A trait method may not redefine a builtin or special name: " (str (car spec))))
+    ((not (xan-proper-list-p (nth 1 spec)))
+     (xan-err-cat "Malformed parameter list in " (cat ctx (cat ": " (str (car spec))))))
+    ((null (nth 1 spec))
+     (xan-err-cat "A trait method needs a receiver parameter in " (cat ctx (cat ": " (str (car spec))))))
+    ((not (xan-arrow-sym-p (nth 2 spec)))
+     (xan-err-cat "Missing -> return type in " (cat ctx (cat ": " (str (car spec))))))
+    ((not (xan-t9c-mtype-ok-p (nth 3 spec) tvlc mts))
+     (xan-err-cat "Unmodelled trait method return type in " (cat ctx (cat ": " (str (car spec))))))
+    (t
+     (let ((mctx (cat ctx (cat ": " (str (car spec))))))
+       (xan-let-ok ((pv (xan-t9c-parse-mparams (nth 1 spec) tvlc (map) nil mctx mts)))
+         (if (not (equal (xan-t9c-lc (nth 1 (car pv))) tvlc))
+           (xan-err-cat "A trait method must take the trait type as its first parameter in " mctx)
+           (cons t (vec (car spec) pv (nth 3 spec)))))))))
+
+;; Dispatch one trait member to the bodyless or the default-method parser.
+(def xan-t9c-parse-trait-item (spec tvlc tname mts)
+  (if (and (pairp spec) (xan-proper-list-p spec) (symbolp (car spec)) (xan-def-head-p (car spec)))
+    (xan-t9c-parse-default-method spec tvlc tname mts)
+    (xan-t9c-parse-method spec tvlc tname mts)))
 
 ;; Validate every method spec of a trait, refusing duplicate method names inside the declaration.
 (def xan-t9c-parse-methods (ms tvlc tname seen acc mts)
   (if (null ms)
     (cons t (reverse acc))
-    (xan-let-ok ((m (xan-t9c-parse-method (car ms) tvlc tname mts)))
+    (xan-let-ok ((m (xan-t9c-parse-trait-item (car ms) tvlc tname mts)))
       (if (has seen (xan-t9c-lc (at m 0)))
         (xan-err-cat "Duplicate trait method " (cat (str (at m 0)) (cat " in trait " (str tname))))
         (xan-t9c-parse-methods (cdr ms) tvlc tname (put seen (xan-t9c-lc (at m 0)) t) (cons m acc) mts)))))
@@ -12763,17 +13312,95 @@
         (xan-err-cat "Trait method name is not unique across traits: " mlc)
         (xan-t9c-reg-methods (cdr ms) trlc (put mmap mlc trlc))))))
 
-;; Validate a (trait (Name a) method ...) declaration and register it with its globally unique method names.
+;; Validate one `:super` entry `(Eq a)`: the supertrait must already be declared and must be applied to the
+;; declaring trait's own type variable, which keeps a supertrait graph acyclic by construction (a trait can
+;; only name traits declared before it).
+(def xan-t9c-parse-super (e traits tvlc tname)
+  (cond
+    ((not (and (pairp e) (xan-proper-list-p e) (fx= (xan-proper-list-len e) 2)
+               (symbolp (car e)) (symbolp (nth 1 e))))
+     (xan-err-cat "Malformed :super entry in trait " (str tname)))
+    ((not (has traits (xan-t9c-lc (car e))))
+     (xan-err-cat "Undeclared supertrait in trait "
+                  (cat (str tname) (cat ": " (str (car e))))))
+    ((equal (xan-t9c-lc (car e)) (xan-t9c-lc tname))
+     (xan-err-cat "A trait may not be its own supertrait: " (str tname)))
+    ((not (equal (xan-t9c-lc (nth 1 e)) tvlc))
+     (xan-err-cat "A supertrait must be applied to the trait's own type parameter in " (str tname)))
+    (t (cons t (xan-t9c-lc (car e))))))
+
+;; Collect every `:super` entry of one trait, refusing duplicates.
+(def xan-t9c-parse-supers-loop (es traits tvlc tname seen acc)
+  (if (null es)
+    (cons t (reverse acc))
+    (xan-let-ok ((sl (xan-t9c-parse-super (car es) traits tvlc tname)))
+      (if (has seen sl)
+        (xan-err-cat "Duplicate supertrait in trait " (cat (str tname) (cat ": " sl)))
+        (xan-t9c-parse-supers-loop (cdr es) traits tvlc tname (put seen sl t) (cons sl acc))))))
+
+;; Read a `:super` option in either the single `(Eq a)` or the grouped `((Eq a) (Show a))` spelling.
+(def xan-t9c-parse-supers (sv traits tvlc tname)
+  (cond
+    ((not (and (pairp sv) (xan-proper-list-p sv)))
+     (xan-err-cat "Malformed :super option in trait " (str tname)))
+    ((symbolp (car sv)) (xan-t9c-parse-supers-loop (list sv) traits tvlc tname (map) nil))
+    (t (xan-t9c-parse-supers-loop sv traits tvlc tname (map) nil))))
+
+;; Add one trait and all of its supertraits to a bound set, bounded by `fuel` so no table can loop the walk.
+(def xan-t9c-super-add (trlc traits acc fuel)
+  (cond
+    ((fx<= fuel 0) acc)
+    ((xan-t9c-str-mem-p trlc acc) acc)
+    ((not (has traits trlc)) (cons trlc acc))
+    (t (xan-t9c-super-list (xan-t9c-trec-supers (get traits trlc)) traits (cons trlc acc) (fx- fuel 1)))))
+
+;; Walk a list of supertraits during the closure.
+(def xan-t9c-super-list (trlcs traits acc fuel)
+  (if (null trlcs)
+    acc
+    (xan-t9c-super-list (cdr trlcs) traits (xan-t9c-super-add (car trlcs) traits acc fuel) fuel)))
+
+;; Transitive supertrait closure of a bound list: a bound on `Ord` grants every trait `Ord` declares as a
+;; supertrait, so a supertrait method call inside a constrained generic is justified by the bound written.
+(def xan-t9c-super-closure (trlcs traits)
+  (reverse (xan-t9c-super-list trlcs traits nil 64)))
+
+;; Every concrete type carrying an impl of `trlc` must also carry one of each supertrait, so a trait call the
+;; supertrait bound justifies always has a lowered target.
+(def xan-t9c-check-super-types (tys sups trlc implset)
+  (cond
+    ((null tys) (cons t nil))
+    ((not (xan-t9c-has-all-impls sups (xan-t9c-ty-key (car tys)) implset))
+     (xan-err-cat "Missing supertrait impl for "
+                  (cat trlc (cat " at type " (xan-t9c-ty-key (car tys))))))
+    (t (xan-t9c-check-super-types (cdr tys) sups trlc implset))))
+
+;; Check the supertrait obligation of every declared trait against the program's impl set.
+(def xan-t9c-check-super-impls (trkeys traits impltypes implset)
+  (if (null trkeys)
+    (cons t nil)
+    (let ((sups (xan-t9c-trec-supers (get traits (car trkeys)))))
+      (if (null sups)
+        (xan-t9c-check-super-impls (cdr trkeys) traits impltypes implset)
+        (xan-let-ok ((_c (xan-t9c-check-super-types (get-or impltypes (car trkeys) nil) sups
+                           (car trkeys) implset)))
+          (xan-t9c-check-super-impls (cdr trkeys) traits impltypes implset))))))
+
+;; Validate a (trait (Name a) [:super ...] method ...) declaration and register its globally unique method names.
 (def xan-t9c-add-trait (f traits mmap mts)
-  (let ((hdr (if (pairp (cdr f)) (cadr f) nil))
-        (ms (if (pairp (cdr f)) (cddr f) nil)))
+  (let* ((hdr (if (pairp (cdr f)) (cadr f) nil))
+         (rest (if (pairp (cdr f)) (cddr f) nil))
+         (sup-p (and (pairp rest) (symbolp (car rest))
+                     (equal (xan-t9c-lc (car rest)) ":super") (pairp (cdr rest))))
+         (sup-v (if sup-p (cadr rest) nil))
+         (ms (if sup-p (cddr rest) rest)))
     (cond
       ((not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
                  (symbolp (car hdr)) (symbolp (nth 1 hdr))))
        (cons nil "Invalid trait header: expected (trait (Name a) method ...)"))
       ((or (null (car hdr)) (eq (car hdr) t) (xan-sym-bang-p (car hdr))
            (xan-has-slash-p (str (car hdr)))
-           (xan-builtin-type-name-p (xan-t9c-lc (car hdr))))
+           (xan-decl-reserved-type-name-p (xan-t9c-lc (car hdr))))
        (xan-err-cat "Invalid trait name: " (str (car hdr))))
       ((or (null (nth 1 hdr)) (eq (nth 1 hdr) t) (xan-sym-bang-p (nth 1 hdr))
            (xan-has-slash-p (str (nth 1 hdr)))
@@ -12784,9 +13411,12 @@
       ((null ms)
        (xan-err-cat "Trait declares no methods: " (str (car hdr))))
       (t
-       (xan-let-ok ((mr (xan-t9c-parse-methods ms (xan-t9c-lc (nth 1 hdr)) (car hdr) (map) nil mts))
+       (xan-let-ok ((sups (if sup-p
+                            (xan-t9c-parse-supers sup-v traits (xan-t9c-lc (nth 1 hdr)) (car hdr))
+                            (cons t nil)))
+                    (mr (xan-t9c-parse-methods ms (xan-t9c-lc (nth 1 hdr)) (car hdr) (map) nil mts))
                     (nm (xan-t9c-reg-methods mr (xan-t9c-lc (car hdr)) mmap)))
-         (cons t (cons (put traits (xan-t9c-lc (car hdr)) (vec (car hdr) (nth 1 hdr) mr)) nm)))))))
+         (cons t (cons (put traits (xan-t9c-lc (car hdr)) (vec (car hdr) (nth 1 hdr) mr sups)) nm)))))))
 
 ;; Look up one method record of a trait by its canonical name.
 (def xan-t9c-find-method (ms mlc)
@@ -12800,12 +13430,15 @@
   (cond
     ((and (null ips) (null tps)) t)
     ((or (null ips) (null tps)) nil)
-    ((not (and (pairp (car ips)) (xan-proper-list-p (car ips)) (fx= (xan-proper-list-len (car ips)) 2)
-               (symbolp (car (car ips))) (symbolp (nth 1 (car ips)))))
+    ((not (and (pairp (car ips)) (xan-proper-list-p (car ips))
+               (or (fx= (xan-proper-list-len (car ips)) 2)
+                   (and (fx= (xan-proper-list-len (car ips)) 3)
+                        (xan-cc-ret-pred-head-p (nth 2 (car ips)))))
+               (symbolp (car (car ips))) (xan-t9c-type-expr-p (nth 1 (car ips)))))
      nil)
     ((not (equal (xan-t9c-lc (car (car ips))) (xan-t9c-lc (car (car tps))))) nil)
-    ((not (equal (xan-t9c-lc (nth 1 (car ips)))
-                 (if (equal (xan-t9c-lc (nth 1 (car tps))) tvlc) tylc (xan-t9c-lc (nth 1 (car tps))))))
+    ((not (equal (xan-t9c-ty-key (nth 1 (car ips)))
+                 (if (equal (xan-t9c-ty-key (nth 1 (car tps))) tvlc) tylc (xan-t9c-ty-key (nth 1 (car tps))))))
      nil)
     (t (xan-t9c-params-match-p (cdr ips) (cdr tps) tvlc tylc))))
 
@@ -12857,9 +13490,9 @@
             (xan-err-cat "Impl method signature does not match its trait method in " mctx))
            ((not (xan-arrow-sym-p (nth 3 d)))
             (xan-err-cat "Missing -> return type in " mctx))
-           ((not (and (symbolp (nth 4 d))
-                      (equal (xan-t9c-lc (nth 4 d))
-                             (if (equal (xan-t9c-lc (at mrec 2)) tvlc) tylc (xan-t9c-lc (at mrec 2))))))
+           ((not (equal (xan-t9c-ty-key (xan-t9c-ty-base (nth 4 d)))
+                             (let ((b (xan-t9c-ty-base (at mrec 2))))
+                               (if (equal (xan-t9c-ty-key b) tvlc) tylc (xan-t9c-ty-key b)))))
             (xan-err-cat "Impl method return type does not match its trait method in " mctx))
            (t
             (xan-let-ok ((sp (xan-t9c-split-impl-tail (cdr (cdr (cdr (cdr (cdr d))))) nil mctx)))
@@ -12878,13 +13511,37 @@
             (put implmeth (xan-t9c-meth-key trlc tylc mlc) r)))))))
 
 ;; Verify that an impl block implements every method its trait declares, failing closed on a missing one.
+;; A method the trait gives a Wave-T11 default body may be omitted: the default is instantiated instead.
 (def xan-t9c-check-complete (ms seen trlc tylc)
   (cond
     ((null ms) (cons t nil))
-    ((not (has seen (xan-t9c-lc (at (car ms) 0))))
+    ((or (has seen (xan-t9c-lc (at (car ms) 0))) (not (null (xan-t9c-mrec-default (car ms)))))
+     (xan-t9c-check-complete (cdr ms) seen trlc tylc))
+    (t
      (xan-err-cat "Missing impl method "
-                  (cat (xan-t9c-lc (at (car ms) 0)) (cat " for " (cat trlc (cat " " tylc))))))
-    (t (xan-t9c-check-complete (cdr ms) seen trlc tylc))))
+                  (cat (xan-t9c-lc (at (car ms) 0)) (cat " for " (cat trlc (cat " " tylc))))))))
+
+;; Instantiate every default method an impl block omitted at that impl's concrete type, so the lowered
+;; function the trait call resolves to exists and carries the trait's own contracts at that type.
+(def xan-t9c-fill-defaults (ms seen trlc tylc tyexpr tvlc implmeth mts)
+  (if (null ms)
+    (cons t implmeth)
+    (let* ((m (car ms))
+           (mlc (xan-t9c-lc (at m 0)))
+           (body (xan-t9c-mrec-default m)))
+      (if (or (has seen mlc) (null body))
+        (xan-t9c-fill-defaults (cdr ms) seen trlc tylc tyexpr tvlc implmeth mts)
+        ;; The trait type variable is bound to the impl's own type EXPRESSION, so a default inherited by a
+        ;; container impl such as `(Ord (list i64))` substitutes the list type, never a symbol spelled like it.
+        (let* ((tymap (put (map) tvlc tyexpr))
+               (rec (vec (at m 0)
+                         (xan-t9c-subst-params (at m 1) tymap nil mts)
+                         (xan-t9c-subst-ty (at m 2) tymap)
+                         (xan-t9c-subst-body-list (at m 3) tymap nil mts)
+                         (xan-t9c-subst-body-list body tymap nil mts)
+                         (xan-t9c-impl-name trlc tylc mlc))))
+          (xan-t9c-fill-defaults (cdr ms) seen trlc tylc tyexpr tvlc
+            (put implmeth (xan-t9c-meth-key trlc tylc mlc) rec) mts))))))
 
 ;; Append one concrete type to a trait's impl list, keeping monomorphization deterministic.
 (def xan-t9c-add-impl-type (impltypes trlc ty)
@@ -12900,21 +13557,231 @@
        (cons nil "Invalid impl header: expected (impl (Trait Type) def ...)"))
       ((not (has traits (xan-t9c-lc (car hdr))))
        (xan-err-cat "Impl for undeclared trait: " (str (car hdr))))
-      ((not (xan-t9c-modeled-type-p (nth 1 hdr) mts))
+      ((not (xan-t9c-env-type-p (nth 1 hdr) mts))
        (xan-err-cat "Unmodelled trait type in impl of " (str (car hdr))))
-      ((has implset (xan-t9c-impl-key (xan-t9c-lc (car hdr)) (xan-t9c-lc (nth 1 hdr))))
-       (xan-err-cat "Duplicate impl: " (xan-t9c-impl-key (xan-t9c-lc (car hdr)) (xan-t9c-lc (nth 1 hdr)))))
+      ((has implset (xan-t9c-impl-key (xan-t9c-lc (car hdr)) (xan-t9c-ty-key (nth 1 hdr))))
+       (xan-err-cat "Duplicate impl: " (xan-t9c-impl-key (xan-t9c-lc (car hdr)) (xan-t9c-ty-key (nth 1 hdr)))))
       ((null ds)
        (xan-err-cat "Impl block declares no methods: " (str (car hdr))))
       (t
        (let* ((trlc (xan-t9c-lc (car hdr)))
-              (tylc (xan-t9c-lc (nth 1 hdr)))
+              (tylc (xan-t9c-ty-key (nth 1 hdr)))
               (trec (get traits trlc)))
          (xan-let-ok ((pr (xan-t9c-parse-impl-defs ds trec trlc tylc (car hdr) (map) implmeth))
-                      (_c (xan-t9c-check-complete (at trec 2) (car pr) trlc tylc)))
+                      (_c (xan-t9c-check-complete (at trec 2) (car pr) trlc tylc))
+                      (fm (xan-t9c-fill-defaults (at trec 2) (car pr) trlc tylc (nth 1 hdr)
+                            (xan-t9c-lc (at trec 1)) (cdr pr) mts)))
            (cons t (vec (put implset (xan-t9c-impl-key trlc tylc) t)
-                        (cdr pr)
-                        (xan-t9c-add-impl-type impltypes trlc (sym tylc))))))))))
+                        fm
+                        ;; A named type is recorded by its canonical symbol; a container type keeps its own
+                        ;; expression, which is the receiver type a call on it resolves to.
+                        (xan-t9c-add-impl-type impltypes trlc
+                          (if (symbolp (nth 1 hdr)) (sym tylc) (nth 1 hdr)))))))))))
+
+;; Nesting depth of a type expression, the measure Wave-T11 caps when it monomorphizes a parameterized impl
+;; on demand, so `(Ord (list a))` can never build an unbounded tower of list types.
+(def xan-t9c-ty-depth (ty)
+  (if (not (and (pairp ty) (xan-proper-list-p ty)))
+    0
+    (fx+ 1 (xan-t9c-ty-depth-list (cdr ty) 0))))
+
+;; Deepest component of a container type expression.
+(def xan-t9c-ty-depth-list (xs acc)
+  (if (null xs)
+    acc
+    (let ((d (xan-t9c-ty-depth (car xs))))
+      (xan-t9c-ty-depth-list (cdr xs) (if (fx> d acc) d acc)))))
+
+;; Deepest type a parameterized impl may be monomorphized at.
+(def xan-t9c-pimpl-depth-cap () 16)
+
+;; Most monomorphic instances of parameterized impls one program may demand.
+(def xan-t9c-pimpl-cap () 64)
+
+;; True for the Wave-T11 parameterized impl spelling `(impl ((a Ord)) (Ord (list a)) def ...)`, whose first
+;; element is a constraint list rather than the `(Trait Type)` header of a plain impl.
+(def xan-t9c-pimpl-form-p (f)
+  (and (pairp (cdr f)) (pairp (cadr f)) (xan-proper-list-p (cadr f)) (pairp (car (cadr f)))))
+
+;; True when every type parameter a parameterized impl binds really occurs in the type it implements, so no
+;; instance is ever selected with an unsolved parameter.
+(def xan-t9c-tvs-all-used-p (tvs tmpl)
+  (cond
+    ((null tvs) t)
+    ((not (xan-t9c-str-mem-p (xan-t9c-lc (car tvs)) (xan-t9c-ty-tvs tmpl tvs nil))) nil)
+    (t (xan-t9c-tvs-all-used-p (cdr tvs) tmpl))))
+
+;; Validate one parameterized impl and return its (vec trlc tyvars bounds template defs trait-sym) record.
+(def xan-t9c-parse-pimpl (f traits)
+  (let* ((cps (cadr f))
+         (hdr (if (pairp (cddr f)) (nth 2 f) nil))
+         (ds (if (pairp (cddr f)) (cdr (cddr f)) nil)))
+    (cond
+      ((not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
+                 (symbolp (car hdr)) (not (null (car hdr)))))
+       (cons nil "Invalid parameterized impl header: expected (impl ((a Trait)) (Trait (list a)) def ...)"))
+      ((not (has traits (xan-t9c-lc (car hdr))))
+       (xan-err-cat "Impl for undeclared trait: " (str (car hdr))))
+      ((null ds)
+       (xan-err-cat "Impl block declares no methods: " (str (car hdr))))
+      (t
+       (xan-let-ok ((hv (xan-t9c-parse-ghdr cps traits (car hdr) (map) nil nil nil)))
+         (let ((tvs (at hv 0))
+               (tmpl (nth 1 hdr)))
+           (cond
+             ((not (null (at hv 2)))
+              (cons nil "A parameterized impl may not bind an effect parameter"))
+             ((null tvs)
+              (cons nil "A parameterized impl must bind at least one constrained type parameter"))
+             ((not (and (pairp tmpl) (xan-t9c-type-expr-p tmpl)))
+              (xan-err-cat "A parameterized impl needs a container type in impl of " (str (car hdr))))
+             ((not (xan-t9c-tvs-all-used-p tvs tmpl))
+              (xan-err-cat "Every type parameter must occur in the implemented type in impl of " (str (car hdr))))
+             (t
+              ;; Check the template's own members against the trait before any instance is demanded, so a
+              ;; parameterized impl no program happens to use can still not hide an impure member, a wrong
+              ;; signature, an unknown method or a missing one.
+              (xan-let-ok ((pr (xan-t9c-parse-impl-defs ds (get traits (xan-t9c-lc (car hdr)))
+                                 (xan-t9c-lc (car hdr)) (xan-t9c-ty-key tmpl) (car hdr) (map) (map)))
+                           (_c (xan-t9c-check-complete (at (get traits (xan-t9c-lc (car hdr))) 2)
+                                 (car pr) (xan-t9c-lc (car hdr)) (xan-t9c-ty-key tmpl))))
+                (cons t (vec (xan-t9c-lc (car hdr)) tvs (at hv 1) tmpl ds (car hdr))))))))))))
+
+;; Overlap key of a parameterized impl: its trait plus the head and arity of the type it implements. Two
+;; impls sharing one would both match a single concrete type, so the later one is refused.
+(def xan-t9c-pimpl-key (pi)
+  (cat (at pi 0) "|" (xan-t9c-ty-head (at pi 3)) "/" (str (xan-proper-list-len (at pi 3)))))
+
+;; Reject a second parameterized impl whose type could match the same concrete types as an earlier one.
+(def xan-t9c-check-pimpl-overlap (pis seen)
+  (cond
+    ((null pis) (cons t nil))
+    ((has seen (xan-t9c-pimpl-key (car pis)))
+     (xan-err-cat "Overlapping parameterized impls for " (xan-t9c-pimpl-key (car pis))))
+    (t (xan-t9c-check-pimpl-overlap (cdr pis) (put seen (xan-t9c-pimpl-key (car pis)) t)))))
+
+;; True when every type parameter of a parameterized impl was solved by matching its type.
+(def xan-t9c-bm-complete-p (tvs bm)
+  (cond
+    ((null tvs) t)
+    ((not (has bm (xan-t9c-lc (car tvs)))) nil)
+    (t (xan-t9c-bm-complete-p (cdr tvs) bm))))
+
+;; True when every solved type argument of a parameterized impl implements the bounds declared on it, so an
+;; instance is built only where each element type already carries the impls its methods will call.
+(def xan-t9c-bounds-ok-p (tvs trs bm implset)
+  (cond
+    ((or (null tvs) (null trs)) t)
+    ((not (xan-t9c-has-all-impls (car trs) (xan-t9c-ty-key (get bm (xan-t9c-lc (car tvs)))) implset)) nil)
+    (t (xan-t9c-bounds-ok-p (cdr tvs) (cdr trs) bm implset))))
+
+;; Substitute solved type arguments through one impl member, covering its parameter types, its return type
+;; and every type position its contracts and body hold.
+(def xan-t9c-subst-def (d tymap tvs mts)
+  (if (not (and (pairp d) (xan-proper-list-p d) (fx>= (xan-proper-list-len d) 4)
+                (xan-proper-list-p (nth 2 d))))
+    d
+    (cons (car d)
+          (cons (cadr d)
+                (cons (xan-t9c-subst-params (nth 2 d) tymap nil mts)
+                      (xan-t9c-subst-tail (cdr (cddr d)) tymap tvs mts))))))
+
+;; Substitute through every member of a parameterized impl block.
+(def xan-t9c-subst-defs (ds tymap tvs mts acc)
+  (if (null ds)
+    (reverse acc)
+    (xan-t9c-subst-defs (cdr ds) tymap tvs mts (cons (xan-t9c-subst-def (car ds) tymap tvs mts) acc))))
+
+;; Monomorphize one parameterized impl at one demanded concrete type, or leave the tables untouched when the
+;; type does not match its template or its element types do not carry the bounds it declares.
+(def xan-t9c-pimpl-try (pi ty traits implset implmeth impltypes genkeys mts)
+  (if (or (has genkeys (xan-t9c-impl-key (at pi 0) (xan-t9c-ty-key ty)))
+          (fx> (xan-t9c-ty-depth ty) (xan-t9c-pimpl-depth-cap)))
+    (cons t nil)
+    (let ((u (xan-t9c-unify-ty (at pi 3) ty (at pi 1) (map))))
+      (cond
+        ((or (null (car u))
+             (not (xan-t9c-bm-complete-p (at pi 1) (cdr u)))
+             (not (equal (xan-t9c-ty-key (xan-t9c-subst-ty (at pi 3) (cdr u))) (xan-t9c-ty-key ty)))
+             (not (xan-t9c-bounds-ok-p (at pi 1) (at pi 2) (cdr u) implset)))
+         (cons t nil))
+        ;; A concrete impl the program wrote for a type this template also matches is an overlap, not a
+        ;; silent win for the hand-written one.
+        ((has implset (xan-t9c-impl-key (at pi 0) (xan-t9c-ty-key ty)))
+         (xan-err-cat "Overlapping parameterized and concrete impls for "
+                      (xan-t9c-impl-key (at pi 0) (xan-t9c-ty-key ty))))
+        (t
+         (xan-t9c-add-impl
+           (cons 'impl (cons (list (at pi 5) ty)
+                             (xan-t9c-subst-defs (at pi 4) (cdr u) (at pi 1) mts nil)))
+           traits implset implmeth impltypes mts))))))
+
+;; Try every demanded type against one parameterized impl, accumulating the instances it produces.
+(def xan-t9c-pimpl-tys (pi tys traits st mts)
+  (if (null tys)
+    (cons t st)
+    (xan-let-ok ((r (xan-t9c-pimpl-try pi (car tys) traits (at st 0) (at st 1) (at st 2) (at st 6) mts)))
+      (if (null r)
+        (xan-t9c-pimpl-tys pi (cdr tys) traits st mts)
+        (if (fx>= (at st 3) (xan-t9c-pimpl-cap))
+          (cons nil "Too many monomorphic instances of parameterized impls (limit 64)")
+          (xan-t9c-pimpl-tys pi (cdr tys) traits
+            (vec (at r 0) (at r 1) (at r 2) (fx+ (at st 3) 1) t
+                 (cons (cons (at pi 0) (xan-t9c-ty-key (car tys))) (at st 5))
+                 (put (at st 6) (xan-t9c-impl-key (at pi 0) (xan-t9c-ty-key (car tys))) t))
+            mts))))))
+
+;; One monomorphization round over every parameterized impl.
+(def xan-t9c-pimpl-round (pis tys traits st mts)
+  (if (null pis)
+    (cons t st)
+    (xan-let-ok ((r (xan-t9c-pimpl-tys (car pis) tys traits st mts)))
+      (xan-t9c-pimpl-round (cdr pis) tys traits r mts))))
+
+;; Monomorphize parameterized impls to a fixed point: each round may make a deeper type instantiable (an
+;; `(Ord (list a))` impl gives `(list i64)` an impl, which the next round turns into `(list (list i64))`),
+;; and the rounds stop at the depth cap or as soon as one adds nothing.
+(def xan-t9c-pimpl-fix (pis tys traits st mts fuel)
+  (if (or (null pis) (fx<= fuel 0))
+    (cons t st)
+    (xan-let-ok ((r (xan-t9c-pimpl-round pis tys traits
+                      (vec (at st 0) (at st 1) (at st 2) (at st 3) nil (at st 5) (at st 6)) mts)))
+      (if (null (at r 4))
+        (cons t r)
+        (xan-t9c-pimpl-fix pis tys traits r mts (fx- fuel 1))))))
+
+;; Record one candidate receiver type and, so a nested instance can be built from the inside out, every
+;; container type nested inside it.
+(def xan-t9c-demand-add (ty acc)
+  (if (or (not (pairp ty)) (not (xan-t9c-type-expr-p ty)) (xan-t9c-ty-mem-p ty acc))
+    acc
+    (xan-t9c-demand-add-list (cdr ty) (cons ty acc))))
+
+;; Walk the components of a collected type, recording the container types nested in it.
+(def xan-t9c-demand-add-list (xs acc)
+  (if (null xs) acc (xan-t9c-demand-add-list (cdr xs) (xan-t9c-demand-add (car xs) acc))))
+
+;; Collect every container type expression a program mentions, the only receiver types a trait call can
+;; resolve to. Over-collection is harmless: a candidate that matches no template, or whose element types
+;; carry no impl, simply builds nothing.
+(def xan-t9c-collect-demand (stk acc)
+  (if (null stk)
+    acc
+    (let ((e (car stk)))
+      (cond
+        ((vecp e) (xan-t9c-collect-demand (xan-t9c-push-vec e (fx- (len e) 1) (cdr stk)) acc))
+        ((not (pairp e)) (xan-t9c-collect-demand (cdr stk) acc))
+        ((not (xan-proper-list-p e))
+         (xan-t9c-collect-demand (cons (car e) (cons (cdr e) (cdr stk))) acc))
+        (t
+         (xan-t9c-collect-demand (xan-rev-append e (cdr stk))
+           (if (xan-t9c-container-ty-p e) (xan-t9c-demand-add e acc) acc)))))))
+
+;; True for a readable container type expression, the shape a parameterized impl's template can match.
+(def xan-t9c-container-ty-p (e)
+  (and (xan-t9c-type-expr-p e)
+       (let ((h (xan-t9c-ty-head e)))
+         (or (equal h "list") (equal h "vec") (equal h "pvec") (equal h "pair")))))
 
 ;; Detect a &rest parameter, which monomorphization does not model.
 (def xan-t9c-rest-param-p (ps)
@@ -12938,6 +13805,13 @@
         (t
          (let ((tlc (xan-t9c-lc tr)))
            (xan-t9c-parse-trait-bounds (cdr ts) traits (put seen tlc t) ctx (cons tlc acc))))))))
+
+;; Trait bounds of one constrained type parameter, closed under supertraits: writing `(a Ord)` where `Ord`
+;; declares `:super (Eq a)` bounds `a` by both, so a supertrait method call on `a` is justified and every
+;; monomorphic instance is built only at types implementing the whole chain.
+(def xan-t9c-parse-bounds-closed (ts traits ctx)
+  (xan-let-ok ((bs (xan-t9c-parse-trait-bounds ts traits (map) ctx nil)))
+    (cons t (xan-t9c-super-closure bs traits))))
 
 ;; Validate the parameters of a constrained generic header: every value parameter carries one or more trait bounds.
 (def xan-t9c-parse-ghdr (ps traits gname seen tvs trs eps)
@@ -12963,7 +13837,7 @@
         ((has seen (xan-t9c-lc (car p)))
          (xan-err-cat "Duplicate type parameter in " ctx))
         (t
-         (xan-let-ok ((bnds (xan-t9c-parse-trait-bounds (cdr p) traits (map) ctx nil)))
+         (xan-let-ok ((bnds (xan-t9c-parse-bounds-closed (cdr p) traits ctx)))
            (xan-t9c-parse-ghdr (cdr ps) traits gname (put seen (xan-t9c-lc (car p)) t)
              (cons (car p) tvs) (cons bnds trs) eps)))))))
 
@@ -13091,6 +13965,10 @@
          (xan-let-ok ((tr (xan-t9c-add-trait f traits mmap mts)))
            (xan-t9c-collect-loop (cdr forms) (car tr) (cdr tr) implset implmeth impltypes gmap defret
              smap mts)))
+        ((and (eq (car f) 'impl) (xan-t9c-pimpl-form-p f))
+         ;; A parameterized impl is a template, not an impl: xan-t9c-collect-pimpls owns it and the
+         ;; monomorphization fixpoint turns it into ordinary impls at the types the program demands.
+         (xan-t9c-collect-loop (cdr forms) traits mmap implset implmeth impltypes gmap defret smap mts))
         ((eq (car f) 'impl)
          (xan-let-ok ((ir (xan-t9c-add-impl f traits implset implmeth impltypes mts)))
            (xan-t9c-collect-loop (cdr forms) traits mmap (at ir 0) (at ir 1) (at ir 2) gmap defret
@@ -13121,6 +13999,28 @@
            (xan-t9c-add-sig f smap mts) mts))
         (t (xan-t9c-collect-loop (cdr forms) traits mmap implset implmeth impltypes gmap defret
              smap mts))))))
+
+;; Collect and validate every parameterized impl template of a program, in declaration order.
+(def xan-t9c-collect-pimpls (forms traits acc)
+  (if (null forms)
+    (cons t (reverse acc))
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (xan-proper-list-p f) (symbolp (car f)) (eq (car f) 'impl)
+                    (xan-t9c-pimpl-form-p f)))
+        (xan-t9c-collect-pimpls (cdr forms) traits acc)
+        (xan-let-ok ((pi (xan-t9c-parse-pimpl f traits)))
+          (xan-t9c-collect-pimpls (cdr forms) traits (cons pi acc)))))))
+
+;; Emit the lowered functions of every impl the monomorphization fixpoint generated, in the order it built
+;; them, so an instance of a parameterized impl is verified exactly like a hand-written one.
+(def xan-t9c-emit-geninsts (pairs gt acc)
+  (if (null pairs)
+    (cons t (reverse acc))
+    (let* ((trlc (car (car pairs)))
+           (tylc (cdr (car pairs)))
+           (trec (get (xan-t9c-gt-traits gt) trlc)))
+      (xan-let-ok ((ds (xan-t9c-emit-impl (at trec 2) trlc tylc (xan-t9c-gt-implmeth gt) gt nil)))
+        (xan-t9c-emit-geninsts (cdr pairs) gt (xan-rev-append ds acc))))))
 
 ;; Type variables of a plain parametric def header, effect variables excluded; nil when the header holds a
 ;; shape this pass does not read, which leaves the definition without a signature and its calls untyped.
@@ -13167,7 +14067,7 @@
 (def xan-t9c-filter-types (tys other acc)
   (cond
     ((null tys) (reverse acc))
-    ((xan-t9c-member-lc-p (car tys) other)
+    ((xan-t9c-ty-mem-p (car tys) other)
      (xan-t9c-filter-types (cdr tys) other (cons (car tys) acc)))
     (t (xan-t9c-filter-types (cdr tys) other acc))))
 
@@ -13338,14 +14238,14 @@
 ;; unknown type leaves the receiver unresolved, which fails the trait call closed.
 (def xan-t9c-typeof (e env gt)
   (let ((ty (xan-t9c-ftypeof e env gt)))
-    (if (xan-t9c-modeled-type-p ty (xan-t9c-gt-mts gt)) ty nil)))
+    (if (xan-t9c-env-type-p ty (xan-t9c-gt-mts gt)) ty nil)))
 
 ;; Full static type of an expression, container types included: what `car`, `cdr`, `at` and `vec-ref` read
 ;; back out of a `(list T)`, `(vec T)`, `(vec T N)` or `(pair A B)`, and what solves a generic's type
 ;; arguments. Anything unknown stays nil, so every consumer of a type still fails closed.
 (def xan-t9c-ftypeof (e env gt)
   (cond
-    ((numberp e) 'i64)
+    ((numberp e) (if (xan-bigint-lit-p e) 'int 'i64))
     ((stringp e) 'str)
     ((eq e t) 'bool)
     ((null e) nil)
@@ -13432,7 +14332,7 @@
     ((and (symbolp pty) (not (null pty)) (xan-t9c-member-lc-p pty tvs))
      (let ((lc (xan-t9c-lc pty)))
        (cond
-         ((and (has bm lc) (not (equal (xan-t9c-lc (get bm lc)) (xan-t9c-lc aty))))
+         ((and (has bm lc) (not (equal (xan-t9c-ty-key (get bm lc)) (xan-t9c-ty-key aty))))
           (cons nil "Inconsistent type arguments at a parameter position"))
          ((has bm lc) (cons t bm))
          (t (cons t (put bm lc aty))))))
@@ -13481,7 +14381,7 @@
            (cond
              ((null aty)
               (xan-err-cat "Cannot infer the concrete type of an argument to constrained generic " gname))
-             ((and (has bm tvlc) (not (equal (xan-t9c-lc (get bm tvlc)) (xan-t9c-lc aty))))
+             ((and (has bm tvlc) (not (equal (xan-t9c-ty-key (get bm tvlc)) (xan-t9c-ty-key aty))))
               (xan-err-cat "Inconsistent type arguments for constrained generic " gname))
              (t (xan-t9c-solve-loop (cdr ps) (cdr args) env gt tvs (put bm tvlc aty) gname)))))
         ((null (xan-t9c-ty-tvs pty tvs nil))
@@ -13505,7 +14405,7 @@
     ((null tvs) (cons t (reverse acc)))
     ((not (has bm (xan-t9c-lc (car tvs))))
      (xan-err-cat "Unresolved type parameter in call to constrained generic " gname))
-    ((not (xan-t9c-has-all-impls (car trs) (xan-t9c-lc (get bm (xan-t9c-lc (car tvs)))) (xan-t9c-gt-implset gt)))
+    ((not (xan-t9c-has-all-impls (car trs) (xan-t9c-ty-key (get bm (xan-t9c-lc (car tvs)))) (xan-t9c-gt-implset gt)))
      (xan-err-cat "Missing impl for the type argument of constrained generic " gname))
     (t (xan-t9c-order-sol (cdr tvs) (cdr trs) bm gt gname (cons (get bm (xan-t9c-lc (car tvs))) acc)))))
 
@@ -14009,14 +14909,14 @@
            ((null rty)
             (xan-err-cat "Unconstrained trait method call (receiver type unknown): "
                          (cat (str m) (cat " in " ctx))))
-           ((not (has (xan-t9c-gt-implset gt) (xan-t9c-impl-key trlc (xan-t9c-lc rty))))
+           ((not (has (xan-t9c-gt-implset gt) (xan-t9c-impl-key trlc (xan-t9c-ty-key rty))))
             (xan-err-cat "Missing impl for trait method call "
-                         (cat (str m) (cat " at type " (xan-t9c-lc rty)))))
+                         (cat (str m) (cat " at type " (xan-t9c-ty-key rty)))))
            (t
             (xan-let-ok ((_r (xan-t9c-check-recv-args (at mrec 1) args tvlc rty trlc env tvenv cmap gt
                                (cat (str m) (cat " in " ctx))))
                          (as (xan-t9c-rw-items args env tvenv cmap gt ctx nil)))
-              (cons t (cons (xan-t9c-impl-name trlc (xan-t9c-lc rty) mlc) as))))))))))
+              (cons t (cons (xan-t9c-impl-name trlc (xan-t9c-ty-key rty) mlc) as))))))))))
 
 ;; Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
 ;; the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
@@ -14030,9 +14930,9 @@
     ((not (xan-t9c-tvs-have-trait-p (xan-t9c-tvs-of (car args) tvenv gt) trlc cmap))
      (xan-err-cat "Unconstrained trait method call: " what))
     ((not (let ((aty (xan-t9c-typeof (car args) env gt)))
-            (or (and (not (null aty)) (equal (xan-t9c-lc aty) (xan-t9c-lc rty)))
+            (or (and (not (null aty)) (equal (xan-t9c-ty-key aty) (xan-t9c-ty-key rty)))
                 ;; A `nil` literal is the false value of a bool receiver, exactly as the compiler types it.
-                (and (null (car args)) (equal (xan-t9c-lc rty) "bool")))))
+                (and (null (car args)) (equal (xan-t9c-ty-key rty) "bool")))))
      (xan-err-cat "Inconsistent receiver types in trait method call " what))
     (t (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what))))
 
@@ -14189,9 +15089,11 @@
         ((not (and (pairp f) (xan-proper-list-p f) (symbolp (car f))))
          (xan-t9c-emit-loop (cdr forms) gt (cons f acc)))
         ((eq (car f) 'trait) (xan-t9c-emit-loop (cdr forms) gt acc))
+        ((and (eq (car f) 'impl) (xan-t9c-pimpl-form-p f))
+         (xan-t9c-emit-loop (cdr forms) gt acc))
         ((eq (car f) 'impl)
          (let* ((trlc (xan-t9c-lc (car (cadr f))))
-                (tylc (xan-t9c-lc (nth 1 (cadr f))))
+                (tylc (xan-t9c-ty-key (nth 1 (cadr f))))
                 (trec (get (xan-t9c-gt-traits gt) trlc)))
            (xan-let-ok ((ds (xan-t9c-emit-impl (at trec 2) trlc tylc (xan-t9c-gt-implmeth gt) gt nil)))
              (xan-t9c-emit-loop (cdr forms) gt (xan-rev-append ds acc)))))
@@ -14265,35 +15167,57 @@
     ((and (pairp (car forms)) (symbolp (car (car forms))) (eq (car (car forms)) 'module)) t)
     (t (xan-t9c-has-module-p (cdr forms)))))
 
+;; Stable partition putting every trait declaration ahead of the rest of the program. Module flattening
+;; hoists whole modules above the top level, so without this a module's impl or constrained generic could be
+;; collected before the top-level trait it names. Traits keep their order among themselves, so a `:super`
+;; still has to name a trait declared before it.
+(def xan-t9c-traits-first (forms)
+  (xan-append-fast (xan-t9c-pick-traits forms t nil) (xan-t9c-pick-traits forms nil nil)))
+
+;; One side of the trait partition: `want` selects the trait declarations, its negation everything else.
+(def xan-t9c-pick-traits (forms want acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((is-tr (and (pairp (car forms)) (xan-proper-list-p (car forms))
+                      (symbolp (car (car forms))) (eq (car (car forms)) 'trait))))
+      (xan-t9c-pick-traits (cdr forms) want
+        (if (or (and want is-tr) (and (null want) (not is-tr))) (cons (car forms) acc) acc)))))
+
 ;; Desugar Wave-T9C traits, impls, and constrained generics into ordinary verifiable functions, or fail closed.
-;; Struct spellings are normalized and thread forms expanded first, so declaration-introduced names and
-;; threaded receivers are the ones the rest of the pipeline will see.
+;; It runs after module flattening and thread expansion, so every trait, impl, method and constrained generic
+;; it sees already carries its module-qualified name and every threaded receiver is explicit.
 (def xan-t9c-desugar (forms0)
   (if (not (xan-t9c-present-p forms0))
     (cons t forms0)
-    (xan-let-ok ((forms1 (if (xan-t9c-has-module-p forms0)
-                           (cons t forms0)
-                           (xan-expand-thread-forms forms0))))
-      (let ((forms (xan-norm-struct-forms forms1 nil)))
+    (xan-let-ok ((forms1 (cons t forms0)))
+      (let ((forms (xan-t9c-traits-first (xan-norm-struct-forms forms1 nil))))
         (let ((bad (xan-t9c-scan-reserved (list forms))))
       (if (not (null bad))
         (xan-err-cat "Reserved Wave-T9C name is not allowed in source: " bad)
         (let ((mts (xan-t9c-mts forms))
               (sops (xan-t9c-sops forms (map))))
         (xan-let-ok ((c (xan-t9c-collect-loop forms (map) (map) (map) (map) (map) (map) (map) (map) mts)))
-          (let ((traits (at c 0)) (mmap (at c 1)) (implset (at c 2)) (implmeth (at c 3))
-                (impltypes (at c 4)) (gmap (at c 5)) (defret (at c 6)) (smap (at c 7)))
-            (xan-let-ok ((_c1 (xan-t9c-check-name-clashes (map-keys mmap) defret "Trait method"))
-                         (_c2 (xan-t9c-check-name-clashes (map-keys gmap) defret "Constrained generic"))
-                         (_c3 (xan-t9c-check-name-clashes (map-keys mmap) gmap "Trait method"))
-                         (im (xan-t9c-build-imap (map-keys gmap) gmap impltypes (map)
-                               (xan-t9c-rmap-sops (map-keys sops) sops
-                                 (xan-t9c-rmap-impls (map-keys implmeth) implmeth
-                                   (xan-t9c-rmap-defs (map-keys defret) defret (map))))
-                               0 mts)))
-              (xan-t9c-emit-loop forms
-                (vec traits mmap implset implmeth impltypes gmap (cdr im) (car im) mts smap)
-                nil)))))))))))
+          (let ((traits (at c 0)) (mmap (at c 1)) (gmap (at c 5)) (defret (at c 6)) (smap (at c 7)))
+            (xan-let-ok ((pis (xan-t9c-collect-pimpls forms traits nil))
+                         (_po (xan-t9c-check-pimpl-overlap pis (map)))
+                         (pst (xan-t9c-pimpl-fix pis (xan-t9c-collect-demand (list forms) nil) traits
+                                (vec (at c 2) (at c 3) (at c 4) 0 nil nil (map)) mts
+                                (xan-t9c-pimpl-depth-cap))))
+              (let ((implset (at pst 0)) (implmeth (at pst 1)) (impltypes (at pst 2))
+                    (geninsts (reverse (at pst 5))))
+                (xan-let-ok ((_c1 (xan-t9c-check-name-clashes (map-keys mmap) defret "Trait method"))
+                             (_c2 (xan-t9c-check-name-clashes (map-keys gmap) defret "Constrained generic"))
+                             (_c3 (xan-t9c-check-name-clashes (map-keys mmap) gmap "Trait method"))
+                             (_c4 (xan-t9c-check-super-impls (map-keys traits) traits impltypes implset))
+                             (im (xan-t9c-build-imap (map-keys gmap) gmap impltypes (map)
+                                   (xan-t9c-rmap-sops (map-keys sops) sops
+                                     (xan-t9c-rmap-impls (map-keys implmeth) implmeth
+                                       (xan-t9c-rmap-defs (map-keys defret) defret (map))))
+                                   0 mts)))
+                  (let ((gt (vec traits mmap implset implmeth impltypes gmap (cdr im) (car im) mts smap)))
+                    (xan-let-ok ((main (xan-t9c-emit-loop forms gt nil))
+                                 (gen (xan-t9c-emit-geninsts geninsts gt nil)))
+                      (cons t (xan-append-fast gen main))))))))))))))))
 
 ;; Carry the result types of the operations a struct or data declaration generates into the return-type
 ;; table, never over a type a definition of the same name already supplied.
@@ -14307,13 +15231,13 @@
 
 ;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 (def xan-prepare-forms (raw-forms0)
-  (xan-let-ok ((raw-forms (xan-t9c-desugar raw-forms0)))
-  (let ((struct-forms (xan-norm-struct-forms raw-forms nil)))
+  (let ((struct-forms (xan-norm-struct-forms raw-forms0 nil)))
     (xan-let-ok ((nforms (if (xan-mnorm-needed-p struct-forms nil)
                           (xan-mnorm-eval struct-forms nil)
                           (cons t struct-forms)))
                (flat (xan-flatten-modules nforms))
-               (forms (xan-expand-thread-forms flat))
+               (threaded (xan-expand-thread-forms flat))
+               (forms (xan-t9c-desugar threaded))
                (tav (xan-collect-type-arities forms (map) (map) nil (map)))
                (norm-amap (xan-validate-and-norm-aliases (at tav 2) (at tav 0) (at tav 1)))
                (dv (xan-collect-decls forms (at tav 0) norm-amap (map) nil (map) (map) nil (map) nil (map) (map) (map))))
@@ -14327,7 +15251,7 @@
                (recursion (xan-cg-scan-typed defuns cg (map))))
           (xan-let-ok ((tsigs (xan-build-tsigs defuns smap dmap recursion (map))))
             (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg
-                      (xan-build-sopmap snames smap (map)) recursion tmap norm-amap allowed effects))))))))))
+                      (xan-build-sopmap snames smap (map)) recursion tmap norm-amap allowed effects)))))))))
 
 ;; Master Verification Entrypoint for parsed AST forms
 ;; Returns (cons t (vec defun-cnt spec-cnt law-cnt vc-cnt cert-cnt)) | (cons nil err-msg)
@@ -14402,7 +15326,7 @@
   (let ((sk1 (xan-unwrap-single-val (xan-strip-utd k1)))
         (sk2 (xan-unwrap-single-val (xan-strip-utd k2))))
     (cond
-      ((and (eq sk1 'int) (eq sk2 'int))
+      ((and (xan-int-k-p sk1) (xan-int-k-p sk2))
        (let ((eqr (xan-vc-prove-int-eq st id1 id2 (cat "opt equivalence in " (str nm)))))
          (cond
            ((car eqr) eqr)
@@ -14555,7 +15479,7 @@
          (body2 (at d2 9))
          (fn-tps (at d1 10))
          (fn-eps (at d1 11))
-         (poly-ok (and (eq ret-k 'int)
+         (poly-ok (and (xan-int-k-p ret-k)
                        (pairp body1) (null (cdr body1))
                        (pairp body2) (null (cdr body2))
                        (xan-k-check-poly-law pnames (xan-strip-fx-poly (car body1)) (xan-strip-fx-poly (car body2)))))
@@ -16562,7 +17486,7 @@
              "(type (Maybe a) (or a nil))\n"
              "(type FlatU (or i64 (or str sym)))\n"
              "(type CollI (or i64 i64))\n"
-             "(type CollInt (or i64 int))\n"
+             "(type CollInt (or i64 fixnum))\n"
              "(struct Cell (v (or i64 str)))\n"
              "(data UBox (UVal (v (or i64 str))))\n"
              "(def u-from-int ((n i64)) -> (or i64 str) n)\n"
@@ -16654,7 +17578,7 @@
              "(def rest-untyped (a &rest xs) !io a)\n"
              "(def rest-lam-eff () -> i64 !io\n"
              "  (let ((f (lambda ((a i64) &rest (xs (list str))) -> i64 a))) 0))\n"
-             "(def rest-syn-or (&rest (xs (or (list i64) (list int)))) -> i64 !io 0)\n"
+             "(def rest-syn-or (&rest (xs (or (list i64) (list fixnum)))) -> i64 !io 0)\n"
              "(def (pid-eff-or !e) ((p (pid (or (fn (i64) i64 !e) i64)))) -> (pid (or (fn (i64) i64 !e) i64)) !e p)\n"
              "(def (list-eff-or !e) ((xs (list (or (fn (i64) i64 !e) i64)))) -> (list (or (fn (i64) i64 !e) i64)) xs)\n"
              "(module t9am\n"
@@ -16765,7 +17689,7 @@
                    "(def f ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) x)")
              (cons "(def f ((x (or i64 str))) -> i64 (if (numberp x) (fx+ x 0) (len x)))"
                    "(def f ((x (or i64 str))) -> i64 (if (stringp x) (len x) x))")
-             (cons "(def f ((x (or i64 int))) -> i64 x)"
+             (cons "(def f ((x (or i64 fixnum))) -> i64 x)"
                    "(def f ((x i64)) -> i64 x)")))
          (eq-bad
            (list
@@ -16978,7 +17902,6 @@
         ((null (car ok-r)) (cat "positive suite failed: " (str (cdr ok-r))))
         ((null (car bad-r)) (cdr bad-r))
         (t eq-fail)))))
-
 
 ;; Test 20: Wave-T9C traits, impls, and constrained generics. Every trait contract must prove at every impl,
 ;; every constrained generic must prove at every monomorphic instance, concrete callers must inherit those
@@ -17336,9 +18259,14 @@
              (cat ord ord-impl "(def h ((__xat_x i64)) -> i64 __xat_x)")
              (cat ord ord-impl "(def (mx (a Ord)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))"
                   " (def h ((x i64)) -> i64 (mx__xat_i64 x x))")
-             ;; D. Traits are top-level forms, and a trait call inside a module stays unresolved
-             (cat "(module m (export f) " ord " (def f ((x i64)) -> i64 x))")
-             (cat ord ord-impl "(module m (export g) (def g ((x i64)) -> i64 (cmp x x)))")))
+             ;; D. Wave-T11 admits module-scoped traits, so the module boundary is what must hold: a trait a
+             ;;    module does not export stays private, and an impl still covers every declared method.
+             (cat "(module m (export f) " ord ord-impl " (def f ((x i64)) -> i64 (cmp x x)))"
+                  " (module n (export g) (def g ((x i64)) -> i64 (cmp x x)))")
+             (cat "(module m (export f)"
+                  " (trait (Ord a) (cmp ((x a) (y a)) -> i64) (eqp ((x a) (y a)) -> bool))"
+                  " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+                  " (def f ((x i64)) -> i64 (cmp x x)))")))
          (bad-r (xan-st-all-rejected bad-srcs 0))
          ;; E. Equivalence sees the lowered impls and instances, and still refuses any value or contract drift
          (eq-good
@@ -17462,7 +18390,6 @@
         ((fx< (string-find (str (cdr r)) token 0) 0)
          (cons nil (cat "case #" (str idx) " was rejected without '" token "' (" (str (cdr r)) "): " (car srcs))))
         (t (xan-st-all-rejected-with (cdr srcs) token (fx+ idx 1)))))))
-
 
 ;; Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs.
 (def xan-st-eqv-rejected (decls pairs n)
@@ -18095,10 +19022,409 @@
         ((not (null ifail)) ifail)
         (t vfail)))))
 
-;; Execute all 25 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+;; Test 26 (Wave-T11): the exact unbounded `int`, the numeric `num` union, module-scoped traits and impls,
+;; and traits v2 (`:super` supertraits, default methods and parameterized impls monomorphized on demand).
+;; Every positive carries real kernel certificates,
+;; every negative fails closed for its own stated reason, and the equivalence checker still sees through the
+;; lowered impls. The headline obligations are that `int` carries no fix61 range (so `fx` ops on one are
+;; refused and a 2^62 literal is a fine `int` but never an `i64`), that nothing narrows back out of `int` or
+;; `num` without a proof, and that a module's trait is private unless the module exports it.
+(def xan-st-t11-int-num-modtraits-v2 () (!io !try)
+  (let* ((eqtr (cat "(trait (Eqv a) (eqp ((x a) (y a)) -> bool))"
+                    " (impl (Eqv i64) (def eqp ((x i64) (y i64)) -> bool (= x y)))"))
+         (ordtr (cat "(trait (Ordr a) :super (Eqv a)"
+                     " (cmp ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1))))"
+                     " (def le ((x a) (y a)) -> bool (<= (cmp x y) 0)))"))
+         (ordim (cat "(impl (Ordr i64)"
+                     " (def cmp ((x i64) (y i64)) -> i64 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0))))"))
+         (modtr (cat "(module m (export f)"
+                     " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+                     " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+                     " (def f ((x i64)) -> i64 (cmp x x)))"))
+         (ptr (cat "(trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+                   " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"))
+         (pim (cat " (impl ((a Ordr)) (Ordr (list a))"
+                   "  (def cmp ((x (list a)) (y (list a))) -> i64 (if (null x) 0 1)))"))
+         (deepty "(list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list i64))))))))))))))))))")
+         (good (append (xan-st-t11-good-core eqtr ordtr ordim modtr ptr pim)
+                       (xan-st-t11-good-containers eqtr ptr pim)))
+         (bad (append (xan-st-t11-bad-core eqtr ordtr modtr ptr pim deepty)
+                      (xan-st-t11-bad-redteam ptr pim)))
+         (gr (xan-st-all-rejected-not good 0))
+         (br (xan-st-all-rejected bad 0))
+         ;; E. One positive is re-verified for its exact counts, so the suite proves real certificates ran.
+         (cnt (xan-verify-source (cat eqtr ordtr ordim
+                                      " (def (same (a Ordr)) ((x a) (y a)) -> bool (eqp x y))"
+                                      " (def usesame ((p i64)) -> bool (same p p))"
+                                      " (def usele ((p i64) (q i64)) -> bool (le p q))")))
+         ;; F. Equivalence still sees through exact-int bodies and through a module's lowered impls.
+         (eq1 (xan-verify-opt-equiv "(def f ((x int)) -> int (+ x 0))" "(def f ((x int)) -> int x)"))
+         (eq2 (xan-verify-opt-equiv
+                (cat modtr " (import m) (def h ((p i64)) -> i64 (+ (m/f p) 0))")
+                (cat modtr " (import m) (def h ((p i64)) -> i64 (m/f p))")))
+         (eq3 (xan-verify-opt-equiv
+                (cat eqtr ordtr ordim " (def h ((p i64) (q i64)) -> bool (le p q))")
+                (cat eqtr ordtr ordim " (def h ((p i64) (q i64)) -> bool (le p q))")))
+         (eqb1 (xan-verify-opt-equiv "(def f ((x int)) -> int (+ x 0))" "(def f ((x int)) -> int (+ x 1))"))
+         (eqb2 (xan-verify-opt-equiv
+                 (cat eqtr ordtr ordim " (def h ((p i64) (q i64)) -> bool (le p q))")
+                 (cat eqtr
+                      "(trait (Ordr a) :super (Eqv a)"
+                      " (cmp ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1))))"
+                      " (def le ((x a) (y a)) -> bool (< (cmp x y) 0)))"
+                      ordim " (def h ((p i64) (q i64)) -> bool (le p q))")))
+         (eqb3 (xan-verify-opt-equiv
+                 (cat modtr " (import m) (def h ((p i64)) -> i64 (m/f p))")
+                 (cat "(module m (export f)"
+                      " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+                      " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 1))"
+                      " (def f ((x i64)) -> i64 (cmp x x)))"
+                      " (import m) (def h ((p i64)) -> i64 (m/f p))")))
+         (ok (and (car gr) (car br) (car cnt)
+                  (car eq1) (car eq2) (car eq3)
+                  (null (car eqb1)) (null (car eqb2)) (null (car eqb3)))))
+    (xan-st-report "t11-int-num-modtraits-v2" ok
+      (cond
+        ((not (car gr)) (cat "positive suite failed: " (str (cdr gr))))
+        ((not (car br)) (cat "negative suite failed: " (str (cdr br))))
+        ((not (car cnt)) (cat "counted positive failed: " (str (cdr cnt))))
+        ((not (car eq1)) (cat "int equivalence failed: " (str (cdr eq1))))
+        ((not (car eq2)) (cat "module-trait equivalence failed: " (str (cdr eq2))))
+        ((not (car eq3)) (cat "default-method equivalence failed: " (str (cdr eq3))))
+        ((car eqb1) "a drifted exact-int body was accepted as equivalent")
+        ((car eqb2) "a drifted default-method body was accepted as equivalent")
+        ((car eqb3) "a drifted module impl was accepted as equivalent")
+        (t (cat "positive=" (str (cdr gr)) " rejected=" (str (cdr br)) "/" (str (cdr br))
+                " defuns=" (str (at (cdr cnt) 0)) " vcs=" (str (at (cdr cnt) 3))
+                " kernel_certs=" (str (at (cdr cnt) 4))
+                " equiv_valid=3/3 equiv_bad_rejected=3/3"))))))
+
+;; Wave-T11 positives, part 1: exact `int` arithmetic and widening, traits at `int`, module-scoped traits and
+;; impls, `:super` bounds, default methods, and the first parameterized-impl monomorphizations.
+(def- xan-st-t11-good-core (eqtr ordtr ordim modtr ptr pim)
+  (list
+    ;; A. `int` is exact: ring ops carry no fix61 obligation and a 2^62 literal is a legal result.
+    "(def sq ((x int)) -> int (ensures (= result (* x x))) (* x x))"
+    "(def addx ((x int) (y int)) -> int (+ x y))"
+    "(def big () -> int 4611686018427387904)"
+    "(def pos ((x int)) -> bool (> x 0))"
+    "(def m0 ((x int)) -> int (match x (0 1) (_ (* x 2))))"
+    ;; A. `i64 <: int` and `i64 <: int <: num` widen, keeping the i64 operand's fix61 facts usable.
+    "(def wid ((x i64)) -> int x)"
+    "(def widn ((x i64)) -> num x)"
+    "(def widi ((x int)) -> num x)"
+    "(def keeps ((x i64)) -> int (requires (and (>= x 0) (<= x 10))) (fx+ x 1))"
+    "(def passn ((x num)) -> num x)"
+    "(def opti ((x (? int))) -> int (if (null x) 0 x))"
+    "(struct Rec (v int) (n i64)) (def getv ((r Rec)) -> int (Rec-v r))"
+    ;; B. A trait may be implemented at the exact `int` type and called on one.
+    (cat "(trait (Tg c) (tg ((x c)) -> i64))"
+         " (impl (Tg int) (def tg ((x int)) -> i64 (cond ((< x 0) -1) (t 1))))"
+         " (def useit ((p int)) -> i64 (tg p))")
+    ;; C. Module-scoped traits and impls flatten, and a call inside the module resolves to the impl.
+    modtr
+    (cat "(trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (module m (export g) (def g ((x i64)) -> i64 (cmp x x)))")
+    ;; C. A module-scoped constrained generic monomorphizes against the module's own impls.
+    (cat "(module m (export f)"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (def- (mx (a Ordr)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))"
+         " (def f ((x i64)) -> i64 (mx x x)))")
+    ;; C. An exported trait and its method cross a module boundary through an import.
+    (cat "(module m (export Ordr cmp)"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)))"
+         " (module n (import m) (export h) (def h ((x i64)) -> i64 (cmp x x)))")
+    ;; D. A `:super` bound grants the supertrait's methods inside a constrained generic.
+    (cat eqtr ordtr ordim
+         " (def (same (a Ordr)) ((x a) (y a)) -> bool (eqp x y))"
+         " (def usesame ((p i64)) -> bool (same p p))")
+    ;; D. A default method is inherited when omitted and overridden when present.
+    (cat eqtr ordtr ordim " (def usele ((p i64) (q i64)) -> bool (le p q))")
+    (cat eqtr ordtr
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0) (def le ((x i64) (y i64)) -> bool t))"
+         " (def usele ((p i64) (q i64)) -> bool (le p q))")
+    ;; D. Supertraits and default methods work inside a module too.
+    (cat "(module m (export f)"
+         " (trait (Eqv a) (eqp ((x a) (y a)) -> bool))"
+         " (trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64)"
+         "   (def ne ((x a) (y a)) -> bool (not (eqp x y))))"
+         " (impl (Eqv i64) (def eqp ((x i64) (y i64)) -> bool (= x y)))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (def f ((p i64) (q i64)) -> bool (ne p q)))")
+    ;; D. The grouped `:super ((Eqv a))` spelling means the same as the single one.
+    (cat eqtr "(trait (Ordr a) :super ((Eqv a)) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (def (same (a Ordr)) ((x a) (y a)) -> bool (eqp x y))"
+         " (def usesame ((p i64)) -> bool (same p p))")
+    ;; E. A container type may carry a hand-written impl, and a parameterized impl monomorphizes at
+    ;;    every container type the program demands, nesting included.
+    (cat ptr " (impl (Ordr (list i64)) (def cmp ((x (list i64)) (y (list i64))) -> i64 0))"
+         " (def h ((xs (list i64))) -> i64 (cmp xs xs))")
+    (cat ptr pim " (def h ((xs (list i64))) -> i64 (cmp xs xs))")
+    (cat ptr pim " (def h ((xs (list (list i64)))) -> i64 (cmp xs xs))")
+    (cat ptr pim " (def h ((xs (list i64)) (n i64)) -> i64 (+ (cmp xs xs) (cmp n n)))")
+    ;; E. Two constrained parameters, a struct element type, and the exact `int` element type.
+    (cat ptr " (impl (Ordr str) (def cmp ((x str) (y str)) -> i64 0))"
+         " (impl ((a Ordr) (b Ordr)) (Ordr (pair a b))"
+         "  (def cmp ((x (pair a b)) (y (pair a b))) -> i64 7))"
+         " (def h ((p (pair i64 str))) -> i64 (cmp p p))")
+    (cat "(struct Score (tag str) (pts i64))"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64"
+         "   (ensures (and (>= result -1) (<= result 1)))))"
+         " (impl (Ordr Score) (def cmp ((x Score) (y Score)) -> i64 0))"
+         " (impl ((a Ordr)) (Ordr (list a))"
+         "  (def cmp ((x (list a)) (y (list a))) -> i64 (if (null x) 0 1)))"
+         " (def h ((xs (list Score))) -> i64 (cmp xs xs))")
+    (cat "(trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr int)"
+         "  (def cmp ((x int) (y int)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))"
+         pim " (def h ((xs (list int))) -> i64 (cmp xs xs))")))
+
+;; Wave-T11 positives, part 2: constrained generics at container instances, supertrait chains over parameterized
+;; impls, and the red-team and review-finding programs that must still verify.
+(def- xan-st-t11-good-containers (eqtr ptr pim)
+  (list
+    ;; E. A constrained generic monomorphizes at a container instance, and a module may own the
+    ;;    whole parameterized impl.
+    (cat ptr pim " (def (mx (c Ordr)) ((x c) (y c)) -> i64 (cmp x y))"
+         " (def h ((xs (list i64))) -> i64 (mx xs xs))")
+    (cat "(module m (export f)"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (impl ((a Ordr)) (Ordr (list a))"
+         "  (def cmp ((x (list a)) (y (list a))) -> i64 (if (null x) 0 1)))"
+         " (def f ((xs (list i64))) -> i64 (cmp xs xs)))")
+    ;; E. A supertrait chain is honoured at container types too, once both are parameterized.
+    (cat eqtr "(trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (impl ((a Eqv)) (Eqv (list a))"
+         "  (def eqp ((x (list a)) (y (list a))) -> bool (null x)))"
+         pim " (def h ((xs (list i64))) -> i64 (cmp xs xs))")
+    ;; F. Red-team regressions. Exact arithmetic over `int` stays exact and still returns at `-> int`,
+    ;;    a default method is inherited at a container impl type, a module may use a trait the top
+    ;;    level declared after it was flattened, an impl in one module implements another module's
+    ;;    trait with bare method names, and exporting a trait exports the methods it declares.
+    "(def f ((x int)) -> int (+ x x)) (def g ((x i64) (y int)) -> int (+ x y))"
+    (cat "(trait (Ordr a) (cmp ((x a) (y a)) -> i64)"
+         "  (def le ((x a) (y a)) -> bool (<= (cmp x y) 0)))"
+         " (impl (Ordr (list i64))"
+         "  (def cmp ((x (list i64)) (y (list i64))) -> i64 0))"
+         " (def h ((xs (list i64))) -> bool (le xs xs))")
+    (cat ptr " (module m (export f)"
+         "  (def (f (a Ordr)) ((x a) (y a)) -> i64 (cmp x y)))")
+    (cat "(module m (export Ordr cmp)"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)))"
+         " (import m) (struct Bx (w i64))"
+         " (impl (m/Ordr Bx) (def cmp ((x Bx) (y Bx)) -> i64 0))"
+         " (def h ((b Bx)) -> i64 (cmp b b))")
+    (cat "(module m (export Ordr)"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64)"
+         "  (def cmp ((x i64) (y i64)) -> i64 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))))"
+         " (import m) (def h ((p i64)) -> i64 (cmp p p))")
+    ;; G. Review finding Tools-H2: an integer literal wider than signed 64 bits is an `int`,
+    ;;    never an `i64`, so a trait call on one dispatches to the `int` impl.
+    (cat "(trait (Dbl a) (sq ((x a)) -> a))"
+         " (impl (Dbl int) (def sq ((x int)) -> int (* x x)))"
+         " (def main () -> int (sq 1000000000000000000000000))")
+    ;; G. Review finding Tools-H4: `fixnump` narrows `int` and `num` to the 61-bit `i64` kind
+    ;;    in its true branch, so fixnum-only operators become provable there.
+    "(def f ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))"
+    "(def f ((x num)) -> i64 (if (fixnump x) (fx+ x 0) 0))"
+    "(def f ((x int)) -> bool (fixnump x))"
+    "(def f ((x int)) -> i64 (if (and (fixnump x) (fx> x 0)) (fx- x 1) 0))"
+    "(def f ((x int)) -> (i64 (>= result 0)) (if (fixnump x) (if (fx>= x 0) x 0) 0))"
+    ;; G. Review finding Tools-H5: inline refinements on trait declaration and default
+    ;;    method return types, and on impl method parameters, carry into the lowered
+    ;;    functions and are proved at the impl's own type.
+    (cat "(trait (Ab a) (v ((x a)) -> i64)"
+         " (def absv ((x a)) -> (i64 (>= result 0))"
+         "  (let ((n (v x))) (if (fx>= n 0) n 0))))"
+         " (impl (Ab i64) (def v ((x i64)) -> i64 x))"
+         " (def g ((p i64)) -> i64 (absv p))")
+    (cat "(trait (Sc a) (sc ((x a)) -> (i64 (>= result 0))))"
+         " (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 1))"
+         " (def g ((p i64)) -> i64 (sc p))")
+    (cat "(trait (Sc a) (sc ((x a) (y i64)) -> i64))"
+         " (impl (Sc i64)"
+         "  (def sc ((x i64 (and (>= x 0) (<= x 10))) (y i64 (and (> y 0) (< y 10)))) -> i64 (fx+ x y)))"
+         " (def g ((p i64)) -> i64 (requires (and (>= p 0) (<= p 10))) (sc p 1))")
+    ;; G. Review finding Tools-H3/M2: an explicit user declaration shadows the `num` / `number`
+    ;;    builtin cleanly (as the compiler, `alien-eval` and `lib/exp/semver.aln` do), while an
+    ;;    undeclared `num` keeps its builtin meaning.
+    "(struct Num (v int)) (def f ((n Num)) -> int (Num-v n))"
+    "(type Num i64) (def f ((n Num)) -> i64 n)"
+    "(data Num (Small (v i64)) (Big (v int))) (def f ((n Num)) -> i64 (match n ((Small v) 0) ((Big v) 1)))"
+    (cat "(trait (Num a) (nv ((x a)) -> i64))"
+         " (impl (Num i64) (def nv ((x i64)) -> i64 x))"
+         " (def g ((p i64)) -> i64 (nv p))")
+    "(def f ((x num)) -> num x)"))
+
+;; Wave-T11 negatives, part 1: fixnum-only operators and narrowing out of `int`/`num`, unmodelled `num` and `f64`
+;; impl types, module trait privacy, supertrait and default-method obligations, and parameterized-impl errors.
+(def- xan-st-t11-bad-core (eqtr ordtr modtr ptr pim deepty)
+  (list
+    ;; A. An `int` carries no fix61 range, so every fixnum-only operator on one fails closed.
+    "(def f ((x int)) -> int (fx+ x 1))"
+    "(def f ((x int) (y int)) -> int (fx* x y))"
+    "(def f ((x int) (y int)) -> bool (fx< x y))"
+    "(def f ((x int)) -> int (fxshl x 2))"
+    ;; A. Nothing narrows out of `int` or `num`, and a 2^62 literal is never an i64.
+    "(def f ((x int)) -> i64 x)"
+    "(def f ((x num)) -> i64 x)"
+    "(def f ((x num)) -> int x)"
+    "(def f ((x int)) -> i64 (requires (and (>= x 0) (<= x 10))) x)"
+    "(def big () -> i64 4611686018427387904)"
+    "(def f ((v (vec i64)) (i int)) -> i64 (requires (and (>= i 0) (< i (len v)))) (vec-ref v i))"
+    ;; A. No arithmetic is modelled over `num`: an operand of it may be an IEEE-754 float.
+    "(def f ((x num) (y num)) -> num (+ x y))"
+    "(def f ((x num) (y num)) -> bool (< x y))"
+    "(def f ((x num) (y num)) -> bool (= x y))"
+    "(def f ((x (or i64 int))) -> int (+ x 0))"
+    ;; B. `num` and `f64` are unmodelled impl types, so a trait on either fails closed.
+    (cat "(trait (Tg c) (tg ((x c)) -> i64)) (impl (Tg num) (def tg ((x num)) -> i64 0))")
+    (cat "(trait (Tg c) (tg ((x c)) -> i64)) (impl (Tg f64) (def tg ((x f64)) -> i64 0))")
+    ;; C. A module's trait is private unless it exports it, and a trait may not take a builtin type name.
+    (cat modtr " (module n (export g) (def g ((x i64)) -> i64 (cmp x x)))")
+    (cat "(module m (export f) (trait (Int a) (cm ((x a)) -> i64))"
+         " (impl (Int i64) (def cm ((x i64)) -> i64 0)) (def f ((x i64)) -> i64 (cm x)))")
+    (cat "(module m (export f)"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64) (eqp ((x a) (y a)) -> bool))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (def f ((x i64)) -> i64 (cmp x x)))")
+    ;; D. Every supertrait must be declared, applied to the trait's own parameter, and implemented.
+    "(trait (Ordr a) :super (Nope a) (cmp ((x a) (y a)) -> i64))"
+    "(trait (Ordr a) :super (Ordr a) (cmp ((x a) (y a)) -> i64))"
+    (cat eqtr "(trait (Ordr a) :super (Eqv b) (cmp ((x a) (y a)) -> i64))")
+    (cat eqtr "(trait (Ordr a) :super ((Eqv a) (Eqv a)) (cmp ((x a) (y a)) -> i64))")
+    (cat "(trait (Eqv a) (eqp ((x a) (y a)) -> bool))"
+         " (trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         " (def u ((p i64)) -> i64 (cmp p p))")
+    ;; D. A default method's own contract is proved at every impl type, and a wrong one is refuted.
+    (cat "(trait (Ordr a) (cmp ((x a) (y a)) -> i64"
+         "   (ensures (and (>= result -1) (<= result 1))))"
+         "  (def dbl ((x a) (y a)) -> i64 (ensures (>= result 0)) (cmp x y)))"
+         " (impl (Ordr i64)"
+         "  (def cmp ((x i64) (y i64)) -> i64 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0))))")
+    ;; D. A method with no default still has to be implemented, and no impl may invent a method.
+    (cat eqtr "(trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64)"
+         "  (shw ((x a)) -> str))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))")
+    (cat eqtr ordtr
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)"
+         "  (def zz ((x i64) (y i64)) -> bool t))")
+    ;; E. Parameterized impls fail closed on a missing element impl, on an overlap, past the depth
+    ;;    cap, on an unsatisfied supertrait at a container type, and on a false instance contract.
+    (cat "(trait (Ordr a) (cmp ((x a) (y a)) -> i64))" pim
+         " (def h ((xs (list str))) -> i64 (cmp xs xs))")
+    (cat ptr pim
+         " (impl ((b Ordr)) (Ordr (list b)) (def cmp ((x (list b)) (y (list b))) -> i64 1))")
+    (cat ptr pim " (def h ((xs " deepty ")) -> i64 (cmp xs xs))")
+    (cat eqtr "(trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"
+         pim " (def h ((xs (list i64))) -> i64 (cmp xs xs))")
+    (cat ptr " (impl ((a Ordr)) (Ordr (list a))"
+         "  (def cmp ((x (list a)) (y (list a))) -> i64 (ensures (>= result 1)) 0))"
+         " (def h ((xs (list i64))) -> i64 (cmp xs xs))")
+    ;; E. A parameterized impl needs a container type and must use every parameter it binds.
+    (cat ptr " (impl ((a Ordr)) (Ordr a) (def cmp ((x a) (y a)) -> i64 0))")
+    (cat ptr " (impl ((a Ordr) (b Ordr)) (Ordr (list a))"
+         "  (def cmp ((x (list a)) (y (list a))) -> i64 0))")
+    ;; E. A parameterized impl no program instantiates is still checked against its trait, so a
+    ;;    template cannot hide an impure member, a wrong signature, an unknown method or a missing one.
+    (cat ptr " (impl ((a Ordr)) (Ordr (list a))"
+         "  (def cmp ((x (list a)) (y (list a))) -> str !io 0))"
+         " (def h ((n i64)) -> i64 n)")
+    (cat ptr " (impl ((a Ordr)) (Ordr (list a))"
+         "  (def zzz ((x (list a)) (y (list a))) -> i64 0))"
+         " (def h ((n i64)) -> i64 n)")
+    (cat "(trait (Ordr a) (cmp ((x a) (y a)) -> i64) (shw ((x a)) -> str))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)"
+         "  (def shw ((x i64)) -> str \"i\"))"
+         " (impl ((a Ordr)) (Ordr (list a))"
+         "  (def cmp ((x (list a)) (y (list a))) -> i64 0))"
+         " (def h ((n i64)) -> i64 n)")))
+
+;; Wave-T11 negatives, part 2: the red-team regressions and adversarial-review findings, each a verified-OK false
+;; pass before this wave, which must now fail closed.
+(def- xan-st-t11-bad-redteam (ptr pim)
+  (list
+    ;; F. Red-team regressions, each a verified-OK false pass before Wave-T11 review. Arithmetic
+    ;;    over an exact `int` may never report the fix61-bounded kind, so it cannot cross an `i64`
+    ;;    boundary and have a range assumed for it; `integer` is the same type as `int`, so two
+    ;;    impls on them collide; an `int` or `num` annotation is the binder's whole type; a module's
+    ;;    flattened member name may not be spelled in source; a parameterized impl may not overlap a
+    ;;    concrete one; and an impl method name may never be module-qualified.
+    "(data Bxx (Mkx (v int))) (def f ((b Bxx)) -> i64 (match b ((Mkx v) (+ v v))))"
+    "(def f ((x int)) -> i64 (let (((y i64) (+ x 0))) y))"
+    "(struct ISx (n i64) (s str)) (def f ((x int)) -> ISx (make-ISx (+ x x) \"a\"))"
+    (cat "(def (id-rec a) ((n i64) (x a)) -> a (requires (>= n 0)) (decreases n)"
+         "  (if (= n 0) x (id-rec (- n 1) x)))"
+         " (def f ((x int)) -> i64 (ensures (<= result 1152921504606846975))"
+         "  (+ (id-rec 0 x) (id-rec 0 x)))")
+    (cat "(trait (Tgx a) (tgx ((x a)) -> i64))"
+         " (impl (Tgx int) (def tgx ((x int)) -> i64 1))"
+         " (impl (Tgx integer) (def tgx ((x integer)) -> i64 2))"
+         " (def f ((x int)) -> i64 (ensures (= result 3)) (+ (tgx x) (tgx x)))")
+    "(def f ((x i64)) -> i64 (let (((y num) x)) (fx+ y 0)))"
+    "(def f ((x i64)) -> i64 (bind ((y num)) (values x) (fx+ y 0)))"
+    "(def f ((x i64)) -> i64 (let (((y int) x)) (fx+ y 0)))"
+    (cat "(module m (export f)"
+         " (trait (Sec a) (sec ((x a)) -> i64))"
+         " (impl (Sec i64) (def sec ((x i64)) -> i64 42))"
+         " (def f ((x i64)) -> i64 (sec x)))"
+         " (def g ((s i64)) -> i64 (m__sec s))")
+    (cat ptr " (impl (Ordr (list i64))"
+         "  (def cmp ((x (list i64)) (y (list i64))) -> i64 1))"
+         pim " (def h ((xs (list i64))) -> i64 (cmp xs xs))")
+    (cat "(module m (export Ordr cmp)"
+         " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))"
+         " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)))"
+         " (import m) (struct Bx (w i64))"
+         " (impl (m/Ordr Bx) (def m/cmp ((x Bx) (y Bx)) -> i64 0))"
+         " (def h ((b Bx)) -> i64 (cmp b b))")
+    ;; G. Review finding Tools-H4: `fixnump` narrows in its true branch only. The false
+    ;;    branch, an unguarded body, an unrelated boolean guard and a shadowing definition
+    ;;    all stay unprovable, and the narrowed value is still not an `int`-typed result.
+    "(def f ((x int)) -> i64 (if (fixnump x) 0 (fx+ x 0)))"
+    "(def f ((x int)) -> i64 (if (not (fixnump x)) (fx+ x 0) 0))"
+    "(def f ((x int) (b bool)) -> i64 (if b (fx+ x 0) 0))"
+    "(def fixnump ((y int)) -> bool t) (def f ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))"
+    "(def f ((x num)) -> i64 (if (fixnump x) 0 (fx+ x 0)))"
+    ;; G. Review finding Tools-H2: a literal wider than signed 64 bits is never an `i64`, so
+    ;;    an `i64` impl cannot take it.
+    (cat "(trait (Dbl a) (sq ((x a)) -> a))"
+         " (impl (Dbl i64) (def sq ((x i64)) -> i64 (fx* x x)))"
+         " (def main () -> i64 (sq 1000000000000000000000000))")
+    ;; G. Review finding Tools-H5: an inline refinement is a real obligation, so a default
+    ;;    method that breaks its own return refinement and a call that breaks an impl
+    ;;    method's parameter refinement both fail closed.
+    (cat "(trait (Ab a) (v ((x a)) -> i64) (def absv ((x a)) -> (i64 (>= result 0)) (fx- 0 1)))"
+         " (impl (Ab i64) (def v ((x i64)) -> i64 x))"
+         " (def g ((p i64)) -> i64 (absv p))")
+    (cat "(trait (Sc a) (sc ((x a) (y i64)) -> i64))"
+         " (impl (Sc i64)"
+         "  (def sc ((x i64 (and (>= x 0) (<= x 10))) (y i64 (and (> y 0) (< y 10)))) -> i64 (fx+ x y)))"
+         " (def g ((p i64)) -> i64 (sc p 1))")
+    ;; G. Review finding Tools-H3/M2: `num` and `number` stay rejected as trait and generic
+    ;;    type PARAMETER names, where they would silently capture the numeric builtin.
+    "(trait (Ord num) (cmp ((x num)) -> i64)) (def f ((p i64)) -> i64 1)"
+    "(trait (Ord number) (cmp ((x number)) -> i64)) (def f ((p i64)) -> i64 1)"
+    (cat "(trait (Shw a) (shw ((x a)) -> i64)) (impl (Shw i64) (def shw ((x i64)) -> i64 0))"
+         " (def (pick (num Shw)) ((x num)) -> i64 (shw x)) (def g ((p i64)) -> i64 (pick p))")
+    (cat "(trait (Shw a) (shw ((x a)) -> i64)) (impl (Shw i64) (def shw ((x i64)) -> i64 0))"
+         " (impl ((num Shw)) (Shw (list num)) (def shw ((x (list num))) -> i64 1))"
+         " (def g ((p (list i64))) -> i64 (shw p))")))
+
+;; Execute all 26 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 ;; or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 ;; fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
-;; T9B effects & length vecs, T9C traits/impls/constrained generics).
+;; T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -18126,7 +19452,8 @@
          (p23 (xan-st-r34-contract-equiv))
          (p24 (xan-st-t9b-eff-data-and-len-vecs))
          (p25 (xan-st-t9c-traits-constrained-generics))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25))
+         (p26 (xan-st-t11-int-num-modtraits-v2))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))

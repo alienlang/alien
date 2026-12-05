@@ -455,9 +455,11 @@
 
 ;; Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode.
 (def xar-erl-annotate-line (form)
-  (let* ((raw (format-sexp form))
-         (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
-    (cat "% Alien: " cmp "\n")))
+  (if (xar-t11-synth-def-p form)
+    ""
+    (let* ((raw (format-sexp (xar-t11-src-view form)))
+           (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
+      (cat "% Alien: " cmp "\n"))))
 
 ;; ---- Single-module detection & module-name selection ----
 
@@ -597,6 +599,7 @@
            (cond
              ((and (not (null eff-tp)) (has eff-tp nm)) (xar-erl-tvar-name nm))
              ((or (equal nm "i64") (equal nm "int") (equal nm "fixnum")) "integer()")
+             ((xar-str-eq2 nm "num" "number") "number()")
              ((xar-str-eq2 nm "f64" "float") "float()")
              ((xar-str-eq2 nm "bool" "boolean") "boolean()")
              ((or (equal nm "str") (equal nm "string") (equal nm "slice")) "string()")
@@ -2396,7 +2399,7 @@
 
 ;; Recognize Alien primitive/container names that translate directly to built-in Erlang Dialyzer types.
 (def xar-erl-prim-type-p (nm)
-  (or (equal nm "i64") (equal nm "int") (equal nm "fixnum")
+  (or (equal nm "i64") (equal nm "int") (equal nm "fixnum") (equal nm "num")
       (equal nm "f64") (equal nm "float")
       (equal nm "bool") (equal nm "boolean")
       (equal nm "str") (equal nm "string") (equal nm "slice")
@@ -2922,8 +2925,8 @@
                 (if has-ret (xar-erl-render-type ret env stbl tpset) "any()") ".\n")
           acc)))))
 
-;; Render a Wave-T9C trait in Erlang: a commented callback block, since the dispatch itself is
-;; resolved before any Erlang code exists.
+;; Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
+;; since the dispatch itself is resolved before any Erlang code exists.
 (def xar-erl-render-trait (f env stbl doc annotate)
   (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-erl-env-kw env))
@@ -2937,7 +2940,32 @@
            (stbl-tp (xar-stbl-with-tpset stbl tpset))
            (ann (if annotate (xar-erl-annotate-line f) "")))
       (cat doc ann "% " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
-        (xar-erl-trait-callbacks (xar-trait-methods f) env stbl-tp kw tpset nil) "\n"))))
+        (xar-erl-trait-supers-note f tname stbl)
+        (xar-erl-trait-callbacks (xar-trait-methods f) env stbl-tp kw tpset nil)
+        (xar-erl-trait-defaults-note f kw stbl) "\n"))))
+
+;; Comment recording a trait's supertraits: every impl of the trait also implements each of them.
+(def xar-erl-trait-supers-note (f (tname str) stbl) -> str
+  (let ((sups (xar-map-list (xar-trait-super-raws f)
+                (lambda (r) (map-get-or stbl (cat "__trait_pascal_" (string-downcase r)) r)))))
+    (if (null sups)
+      ""
+      (cat "% Supertraits: " (string-join sups ", ") " (every " tname " impl also implements each).\n"))))
+
+;; Comment marking a trait's default methods as optional callbacks and naming the shared default
+;; function an impl that omits one falls back to.
+(def xar-erl-trait-defaults-note (f kw stbl) -> str
+  (let ((ds (xar-trait-defaults f)))
+    (if (null ds)
+      ""
+      (bind (traw _tv) (xar-trait-hdr f)
+        (let* ((tlow (string-downcase traw))
+               (arity (lambda (d) (str (xar-proper-list-len (xar-strip-rest-marker (car (cddr d)) nil)))))
+               (opts (xar-map-list ds (lambda (d) (cat (xar-erl-flat-fn-name (str (cadr d)) nil kw stbl) "/" (funcall arity d)))))
+               (dfl (xar-map-list ds (lambda (d) (cat (xar-erl-flat-fn-name (str (xar-trait-default-ref f (string-downcase (str (cadr d))))) nil kw stbl)
+                                                    "/" (funcall arity d))))))
+          (cat "% -optional_callbacks([" (string-join opts ", ") "]).\n"
+            "% Defaults: an impl omitting a method falls back to " (string-join dfl ", ") ".\n"))))))
 
 ;; Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
 ;; `(f64-vec 4)` stay disjoint regardless of impl declaration order.
@@ -3007,7 +3035,8 @@
          (vraws (if (null tkey) nil (get stbl (cat "__adt_vraws_" tkey))))
          (is-struct (and (not (null tkey)) (has stbl (cat "__is_struct_" tkey)))))
     (cond
-      ((equal tlab "i64") (cat "is_integer(" vn ")"))
+      ((xar-str-eq2 tlab "i64" "int") (cat "is_integer(" vn ")"))
+      ((xar-str-eq2 tlab "num" "number") (cat "is_number(" vn ")"))
       ((equal tlab "f64") (cat "is_float(" vn ")"))
       ((equal tlab "bool") (cat "(is_boolean(" vn ") orelse " vn " =:= nil)"))
       ((or (equal tlab "f64-vec") (equal tlab "f32-vec"))
@@ -3052,10 +3081,13 @@
           (xar-erl-split-guarded (cdr recs) vn env stbl acc-g (cons rec acc-u))
           (xar-erl-split-guarded (cdr recs) vn env stbl (cons rec acc-g) acc-u))))))
 
-;; Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+;; Order Erlang dispatch impl records: every guarded clause first (a `num` impl after the `int`/`i64`/`f64`
+;; impls it subsumes), then the single catch-all clause.
 (def xar-erl-order-impls (recs (vn str) env stbl)
   (bind (g u) (xar-erl-split-guarded recs vn env stbl nil nil)
-    (if (null u) g (xar-append-fast g (list (car u))))))
+    (let ((g2 (xar-num-impls-last g
+                (lambda (r) (bind (_tr ty) (xar-impl-hdr (xar-impl-rec-form r)) (xar-ty-head-label ty))))))
+      (if (null u) g2 (xar-append-fast g2 (list (car u)))))))
 
 ;; Erlang variable names of a parameter list, the arguments a dispatch clause threads through.
 (def xar-erl-param-vars (params (acc xar-StrList)) -> xar-StrList
@@ -3113,7 +3145,13 @@
   (if (null ds)
     (bytes-concat (reverse acc))
     (xar-erl-render-impl-defs (cdr ds) env stbl annotate
-      (cons (xar-erl-render-defun (car ds) nil nil env stbl "" annotate) acc))))
+      (cons (xar-erl-render-defun (car ds) nil nil env stbl "" (and annotate (not (xar-erl-stub-def-p (car ds) stbl)))) acc))))
+
+;; True when an expanded impl member is a synthesized default stub (named after one of its impl's
+;; inherited defaults), which `--annotate` must not present as user source.
+(def xar-erl-stub-def-p (d stbl) -> bool
+  (let ((nm (string-downcase (xar-impl-member-name d))))
+    (map-get-or (if (null stbl) (map) stbl) (cat "__stub_def_" nm) nil)))
 
 ;; Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 ;; last impl, the monomorphic forwarders under the trait's declaring module.
@@ -3143,10 +3181,11 @@
         (xar-erl-render-impl-defs fwds fwd-env stbl annotate nil)
         disp))))
 
-;; Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
-;; records, functions, `al_toplevel/0`, and selective helpers.
-(def xar-render-erl-program-docs (forms annotate cases docs)
+;; Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
+;; single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.
+(def xar-render-erl-program-docs (forms0 annotate cases docs)
   (let ((r (with-arena
+             (bind (forms info) (xar-t11-prepare forms0 "erl")
              (let* ((stats (xar-prescan-with-cases forms cases))
                     (df (at stats 0))
                     (st (at stats 1))
@@ -3187,9 +3226,9 @@
                                     (rec-str (bytes-concat (reverse rec-acc)))
                                     (type-str (bytes-concat (reverse type-acc)))
                                     (fn-str (cat (bytes-concat (reverse fn-acc)) top-fn))
-                                    (helper-str (xar-erl-render-helpers fn-str))
+                                    (helper-str (cat (xar-erl-render-helpers fn-str) (xar-t11-erl-num-helpers info)))
                                     (out (xar-go-fix-utf8 (cat banner mod-hdr rec-str type-str fn-str helper-str))))
-                               (vec out df st ef (xar-count-lines out))))))))))))))
+                               (vec out df st ef (xar-count-lines out)))))))))))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
 
 ;; Render parsed Alien forms to Erlang without raw-source docblocks.
