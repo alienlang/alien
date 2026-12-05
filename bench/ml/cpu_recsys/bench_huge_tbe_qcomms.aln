@@ -349,7 +349,8 @@
            (r (must-ok "qcomms-step"
                        (if (eq qdt 'f32-base)
                          (let ((rh (must-ok "base-a2a" (rt/rt-dist-all-to-all-v sess pg-id seq in-h splits splits))))
-                           (cons 'ok (cons rh (fx* (fx* (car splits) (length splits)) 4))))
+                           ;; Peer wire bytes excluding self slice for apples-to-apples comparison.
+                           (cons 'ok (cons rh (fx* (fx* (car splits) (fx- (length splits) 1)) 4))))
                          (rt/rt-dist-all-to-all-v-quant sess pg-id seq in-h (symbol-to-string qdt)
                                                         row-dim splits splits))))
            (t1 (sys-time-ns))
@@ -453,21 +454,19 @@
          (wb-int8 (nth 13 r0))
          (err-int8 (nth 14 r0))
          (cos-int8 (nth 15 r0))
-         ;; Uncompressed peer payload per rank = 3 peers * 1 MiB = 3,145,728 B.
-         (peer-uncomp 3145728))
-    (print (cat "  f32  baseline : p50=" (fmt2 ms-f32) " ms | wire=" (str wb-f32)
-                " B/rank (1.00x) | speedup=1.00x | max_err=0.0000 | cos=1.0000"))
-    (print (cat "  bf16 QComms   : p50=" (fmt2 ms-bf16) " ms | wire=" (str wb-bf16)
-                " B/rank (" (fmt2 (f64/ (f64 peer-uncomp) (f64 wb-bf16))) "x vs peer, "
-                (fmt2 (f64/ (f64 wb-f32) (f64 wb-bf16))) "x vs base) | speedup="
+         ;; Uncompressed peer payload per rank = 3 peers * 1 MiB = 3,145,728 B (total tensor = 4,194,304 B).
+         (peer-uncomp wb-f32)
+         (total-bytes 4194304))
+    (print (cat "  f32  baseline : p50=" (fmt2 ms-f32) " ms | peer_wire=" (str wb-f32)
+                " B/rank (total=" (str total-bytes) " B, 1.00x) | speedup=1.00x | max_err=0.0000 | cos=1.0000"))
+    (print (cat "  bf16 QComms   : p50=" (fmt2 ms-bf16) " ms | peer_wire=" (str wb-bf16)
+                " B/rank (" (fmt2 (f64/ (f64 peer-uncomp) (f64 wb-bf16))) "x vs peer) | speedup="
                 (fmt2 (f64/ ms-f32 ms-bf16)) "x | max_err=" (fmt4 err-bf16) " | cos=" (fmt4 cos-bf16)))
-    (print (cat "  f16  QComms   : p50=" (fmt2 ms-f16) " ms | wire=" (str wb-f16)
-                " B/rank (" (fmt2 (f64/ (f64 peer-uncomp) (f64 wb-f16))) "x vs peer, "
-                (fmt2 (f64/ (f64 wb-f32) (f64 wb-f16))) "x vs base) | speedup="
+    (print (cat "  f16  QComms   : p50=" (fmt2 ms-f16) " ms | peer_wire=" (str wb-f16)
+                " B/rank (" (fmt2 (f64/ (f64 peer-uncomp) (f64 wb-f16))) "x vs peer) | speedup="
                 (fmt2 (f64/ ms-f32 ms-f16)) "x | max_err=" (fmt4 err-f16) " | cos=" (fmt4 cos-f16)))
-    (print (cat "  int8 QComms   : p50=" (fmt2 ms-int8) " ms | wire=" (str wb-int8)
-                " B/rank (" (fmt2 (f64/ (f64 peer-uncomp) (f64 wb-int8))) "x vs peer, "
-                (fmt2 (f64/ (f64 wb-f32) (f64 wb-int8))) "x vs base) | speedup="
+    (print (cat "  int8 QComms   : p50=" (fmt2 ms-int8) " ms | peer_wire=" (str wb-int8)
+                " B/rank (" (fmt2 (f64/ (f64 peer-uncomp) (f64 wb-int8))) "x vs peer) | speedup="
                 (fmt2 (f64/ ms-f32 ms-int8)) "x | max_err=" (fmt4 err-int8) " | cos=" (fmt4 cos-int8)))))
 
 ;; Main entrypoint supporting benchmark coordinator and --worker mode.

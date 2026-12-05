@@ -348,6 +348,9 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     /* CR1-W3 begin */
     if (s->is_mmap) {
         if (s->host_ptr && s->alloc_bytes > 0) {
+            if (s->mmap_writable) {
+                (void)msync(s->host_ptr, s->alloc_bytes, MS_SYNC);
+            }
             munmap(s->host_ptr, s->alloc_bytes);
         }
         s->host_ptr = NULL;
@@ -3052,10 +3055,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         int live_graphs = 0;
         for (int g = 1; g < RT_MAX_CGRAPHS; ++g) live_graphs += st->cgraphs[g].in_use ? 1 : 0;
+        int dyn_tables = rt_dyn_emb_active_count();
+        size_t dyn_bytes = rt_dyn_emb_active_bytes();
         snprintf(payload, sizeof(payload),
                  "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d cublas_gemm_ex=%d "
-                 "active_handles=%d active_blobs=%d epoch_depth=%d "
-                 "active_bytes=%zu peak_bytes=%zu "
+                 "active_handles=%d active_dyn_tables=%d active_blobs=%d epoch_depth=%d "
+                 "active_bytes=%zu dyn_emb_bytes=%zu peak_bytes=%zu "
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
@@ -3075,8 +3080,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  (st->is_cuda && st->cublas.loaded &&
                   st->cublas.cublasGemmEx != NULL &&
                   st->cublas.cublasGemmStridedBatchedEx != NULL) ? 1 : 0,
-                 st->active_handles, st->active_blobs, st->epoch_depth,
-                 st->active_bytes, st->peak_bytes,
+                 st->active_handles + dyn_tables, dyn_tables, st->active_blobs, st->epoch_depth,
+                 st->active_bytes + dyn_bytes, dyn_bytes, st->peak_bytes,
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
                  st->cuda_launches, st->cuda_syncs,
                  st->cublas_calls, st->last_batch_ms,
@@ -3095,7 +3100,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "RESET_PEAK") == 0) {
-        st->peak_bytes = st->active_bytes;
+        st->peak_bytes = st->active_bytes + rt_dyn_emb_active_bytes();
         send_ok(fd, req_id, NULL);
         return true;
     }
