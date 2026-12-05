@@ -1360,10 +1360,22 @@
             (t16 (if (or all-p (equal section "m11"))
                    (run-modes repo-dir alien "m11_featprep_test" "tests/ml/m11_featprep_test.aln"
                      nil "M11_FEATPREP_ALL_PASSED" (ml-modes) t15)
-                   t15)))
+                   t15))
+            (t17 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_cpu_bf16_test" "tests/ml/m11_cpu_bf16_test.aln"
+                     nil "M11_CPU_BF16_ALL_PASSED" (ml-modes) t16)
+                   t16))
+            (t18 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_plan_opt_test" "tests/ml/m11_plan_opt_test.aln"
+                     nil "M11_PLAN_OPT_ALL_PASSED" (ml-modes) t17)
+                   t17))
+            (t19 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_ann_test" "tests/ml/m11_ann_test.aln"
+                     nil "M11_ANN_ALL_PASSED" (ml-modes) t18)
+                   t18)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t16)
-         t16)))))
+         (run-cli repo-dir alien tmp-dir t19)
+         t19)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str

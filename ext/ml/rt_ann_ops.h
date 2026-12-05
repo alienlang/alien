@@ -1800,8 +1800,11 @@ typedef struct {
 
 static bool rt_ann_save(RtAnnIndex *ix, const char *path, uint64_t *out_bytes,
                         char *errcode, char *errbuf, size_t errsz) {
-    if (!path || path[0] != '/' || strlen(path) > PATH_MAX - 64) {
+    if (!path || path[0] != '/') {
         return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_SAVE path must be absolute");
+    }
+    if (strlen(path) >= PATH_MAX - 64) {
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_SAVE path too long");
     }
     if (!ix->trained) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cannot save an untrained index");
     char tmp[PATH_MAX];
@@ -2233,13 +2236,39 @@ static size_t rt_ann_bytes(const RtAnnIndex *ix) {
     return b;
 }
 
+typedef enum {
+    ANN_CREATE, ANN_LOAD, ANN_FREE, ANN_INFO, ANN_TRAIN, ANN_ADD,
+    ANN_SEARCH, ANN_SAVE, ANN_EXPORT, ANN_VERB_COUNT
+} RtAnnVerb;
+
+/* Keep the cold ANN handlers out of the common RPC stack frame. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int ntoks,
                                 char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    static const char *const names[ANN_VERB_COUNT] = {
+        [ANN_CREATE] = "ANN_CREATE",
+        [ANN_LOAD] = "ANN_LOAD",
+        [ANN_FREE] = "ANN_FREE",
+        [ANN_INFO] = "ANN_INFO",
+        [ANN_TRAIN] = "ANN_TRAIN",
+        [ANN_ADD] = "ANN_ADD",
+        [ANN_SEARCH] = "ANN_SEARCH",
+        [ANN_SAVE] = "ANN_SAVE",
+        [ANN_EXPORT] = "ANN_EXPORT"
+    };
+    RtAnnVerb op = ANN_CREATE;
+    while (op < ANN_VERB_COUNT && strcmp(verb, names[op]) != 0) ++op;
+    if (op == ANN_VERB_COUNT) {
+        rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "unknown verb");
+        return -1;
+    }
     if (st->is_cuda) {
         rt_ann_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "ANN verbs require the cpu backend");
         return -1;
     }
-    if (strcmp(verb, "ANN_CREATE") == 0) {
+    if (op == ANN_CREATE) {
         /* ANN_CREATE <type> <metric> <d> [nlist= m= nbits= store= hnsw_m= efc= seed= iters=] */
         if (ntoks < 6) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_CREATE expects type metric d [k=v...]"); return -1; }
         int type, metric;
@@ -2286,7 +2315,7 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
         snprintf(payload, psz, "%" PRIu64, rt_ann_make_handle(slot, ix->gen));
         return 1;
     }
-    if (strcmp(verb, "ANN_LOAD") == 0) {
+    if (op == ANN_LOAD) {
         if (ntoks != 4 && ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_LOAD expects path [mmap=0|1]"); return -1; }
         int64_t mm = 0;
         if (ntoks == 5) {
@@ -2305,14 +2334,14 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
     if (!rt_parse_u64(toks[3], &ih)) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "bad ANN index handle"); return -1; }
     RtAnnIndex *ix = rt_ann_lookup(ih);
     if (!ix) { rt_ann_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale ANN index handle"); return -1; }
-    if (strcmp(verb, "ANN_FREE") == 0) {
+    if (op == ANN_FREE) {
         if (ntoks != 4) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_FREE expects index"); return -1; }
         ix->in_use = false;
         rt_ann_release(ix);
         payload[0] = '\0';
         return 1;
     }
-    if (strcmp(verb, "ANN_INFO") == 0) {
+    if (op == ANN_INFO) {
         if (ntoks != 4) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_INFO expects index"); return -1; }
         snprintf(payload, psz,
                  "type=%s metric=%s d=%" PRId64 " ntotal=%" PRId64 " trained=%d readonly=%d nlist=%" PRId64
@@ -2322,7 +2351,7 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
                  ix->store_raw ? 1 : 0, ix->hnsw.M, ix->hnsw.efc, ix->hnsw.max_level, ix->max_id, rt_ann_bytes(ix));
         return 1;
     }
-    if (strcmp(verb, "ANN_TRAIN") == 0) {
+    if (op == ANN_TRAIN) {
         /* ANN_TRAIN <idx> <x_h> <n> */
         int64_t n = 0, cnt = 0;
         if (ntoks != 6 || !rt_parse_i64(toks[5], &n) || n < 1 || n > RT_ANN_MAX_NTOTAL ||
@@ -2338,7 +2367,7 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
         snprintf(payload, psz, "%" PRId64, n);
         return 1;
     }
-    if (strcmp(verb, "ANN_ADD") == 0) {
+    if (op == ANN_ADD) {
         /* ANN_ADD <idx> <x_h> <n> <ids_h|none> */
         int64_t n = 0, cnt = 0;
         if (ntoks != 7 || !rt_parse_i64(toks[5], &n) || n < 0 || n > RT_ANN_MAX_NTOTAL ||
@@ -2363,7 +2392,7 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
         snprintf(payload, psz, "%" PRId64, ix->ntotal);
         return 1;
     }
-    if (strcmp(verb, "ANN_SEARCH") == 0) {
+    if (op == ANN_SEARCH) {
         /* ANN_SEARCH <idx> <q_h> <nq> <k> [nprobe= ef= rerank= filter=h rerank_src=h] */
         int64_t nq = 0, k = 0, cnt = 0, outn = 0;
         if (ntoks < 7 || !rt_parse_i64(toks[5], &nq) || !rt_parse_i64(toks[6], &k) || nq < 1 ||
@@ -2445,14 +2474,14 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
         snprintf(payload, psz, "%" PRIu64 " %" PRIu64, hd, hl);
         return 1;
     }
-    if (strcmp(verb, "ANN_SAVE") == 0) {
+    if (op == ANN_SAVE) {
         if (ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_SAVE expects index path"); return -1; }
         uint64_t bytes = 0;
         if (!rt_ann_save(ix, toks[4], &bytes, errcode, errbuf, errsz)) return -1;
         snprintf(payload, psz, "%" PRIu64, bytes);
         return 1;
     }
-    if (strcmp(verb, "ANN_EXPORT") == 0) {
+    if (op == ANN_EXPORT) {
         /* ANN_EXPORT <idx> centroids|codebook -> f32 tensor handle */
         if (ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_EXPORT expects index centroids|codebook"); return -1; }
         const float *src = NULL;
@@ -2468,7 +2497,7 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
         snprintf(payload, psz, "%" PRIu64, h);
         return 1;
     }
-    rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "unknown ANN verb");
+    rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "unknown verb");
     return -1;
 }
 

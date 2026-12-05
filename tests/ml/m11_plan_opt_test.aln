@@ -11,6 +11,7 @@
 (import exp.ml.tensor :as ten)
 (import exp.ml.ops :as ops)
 (import exp.ml.autograd :as ag)
+(import exp.ml.hf_gpt2 :as gpt)
 (import exp.ml.runtime :as rt)
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.fuse_rt :as frt)
@@ -682,9 +683,29 @@
          (_ (assert-ok (cat label "-free") (frt/ml-free-compiled! sess cg))))
     t))
 
+;; Checks large-offset and high-variance rows against widened, unfused LayerNorm.
+(def- check-layernorm-huge! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((shape '(4 4))
+         (vals '(1.0e29 1.0e29 1.0e29 1.0e29 -1.0e29 1.0e29 -2.0e29 2.0e29
+                 3.0e38 3.0e38 -3.0e38 3.0e38
+                 10000000.0 10000001.0 10000002.0 10000004.0))
+         (weights '(1.0 0.75 -1.0 0.5))
+         (bias '(0.25 -0.5 0.125 0.5))
+         (refs (ops/t-layernorm (ten/tensor-from-f32-list shape vals)
+                               (ten/tensor-from-f32-list '(4) weights)
+                               (ten/tensor-from-f32-list '(4) bias) 1e-5))
+         (ref (ten/tensor-to-list (ten/ml-eval-pure refs)))
+         (xh (upload-f32! sess vals))
+         (wh (upload-f32! sess weights))
+         (bh (upload-f32! sess bias))
+         (yh (assert-ok "huge LayerNorm fwd" (popt/rt-layernorm-fwd! sess xh wh bh 4 4 1e-5))))
+    (assert-allclose "large-offset LayerNorm vs unfused" (download-f32! sess yh 16) ref 1e-6 0.0)
+    (free-hs! sess (list xh wh bh yh))))
+
 ;; Tests fused LayerNorm fwd+bwd across 2D, 3D, multi-block M>128, odd D, with/without bias, and bad args.
 (def- test-t5-layernorm! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((h0 (active-handles! sess))
+         (_ (check-layernorm-huge! sess))
          (_ (check-layernorm-case! sess "t5_ln_2d_bias" '(16 64) 64 t 1e-5 801))
          (_ (check-layernorm-case! sess "t5_ln_2d_nobias" '(16 64) 64 nil 1e-5 802))
          (_ (check-layernorm-case! sess "t5_ln_multiblk_odd" '(135 73) 73 t 1e-5 803))
@@ -986,6 +1007,92 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Computes a nontrivial outer objective while retaining the inner GPT-2 gradient DAG.
+(def- gpt2-ln-grad-norm ((cfg gpt/Gpt2Config) (params (map str ten/Tensor))
+                         (ids ten/Tensor) (targets ten/Tensor) (w ten/Tensor)) -> ten/Tensor
+  (let* ((inner (ag/value-and-grad
+                 (lambda (wi) (gpt/gpt2-loss cfg (put params "transformer.ln_f.weight" wi) ids targets -100))
+                 w))
+         (dw (cdr inner)))
+    (ops/t-sum (ops/t-mul dw dw) nil nil)))
+
+;; Estimates each component of the outer gradient by perturbing one f32 weight.
+(def- gpt2-ln-grad-fd ((cfg gpt/Gpt2Config) (params (map str ten/Tensor))
+                      (ids ten/Tensor) (targets ten/Tensor) (w ten/Tensor) (i i64)) -> (list f64)
+  (if (fx>= i 8)
+    nil
+    (let* ((basis (ten/tensor-from-f32-list '(8) (gpt2-ln-fd-basis i 0)))
+           (plus (ten/ml-eval-pure (gpt2-ln-grad-norm cfg params ids targets (ops/t-add w basis))))
+           (minus (ten/ml-eval-pure (gpt2-ln-grad-norm cfg params ids targets (ops/t-sub w basis))))
+           (fd (f64/ (f64- (car (ten/tensor-to-list plus)) (car (ten/tensor-to-list minus))) 0.02)))
+      (cons fd (gpt2-ln-grad-fd cfg params ids targets w (fx+ i 1))))))
+
+;; Selects one coordinate for a central difference of step 0.01.
+(def- gpt2-ln-fd-basis ((i i64) (j i64)) -> (list f64)
+  (if (fx>= j 8)
+    nil
+    (cons (if (fx= i j) 0.01 0.0) (gpt2-ln-fd-basis i (fx+ j 1)))))
+
+;; Composes the packed backward from ordinary AD of unfused LayerNorm for a VJP oracle.
+(def- composed-ln-backward ((p (map str ten/Tensor)) (has-b bool)) -> ten/Tensor
+  (let* ((bias (ten/tensor-zeros '(3) 'f32))
+         (primals (put (put (map) "x" (get p "x")) "w" (get p "w")))
+         (primals (if has-b (put primals "b" bias) primals))
+         (rev (ag/value-and-vjp
+                (lambda (q) (ops/t-layernorm (get q "x") (get q "w") (get q "b") 1e-3))
+                primals (get p "dy")))
+         (g (cdr rev))
+         (dx (ten/t-reshape (get g "x") '(6)))
+         (dw (get g "w")))
+    (ops/t-concat (if has-b (list dx dw (get g "b")) (list dx dw)) 0)))
+
+;; Checks all three input adjoints with nonzero cotangents for each packed segment.
+(def- check-layernorm-bwd-vjp ((has-b bool)) -> bool
+  (let* ((x (ten/tensor-from-f32-list '(2 3) '(1.0 3.0 -2.0 -0.5 0.75 1.25)))
+         (dy (ten/tensor-from-f32-list '(2 3) '(0.3 -0.1 0.7 1.0 -0.2 0.0)))
+         (w (ten/tensor-from-f32-list '(3) '(1.0 -0.5 0.75)))
+         (p (put (put (put (map) "x" x) "dy" dy) "w" w))
+         (n (if has-b 12 9))
+         (seed (ten/tensor-from-f32-list (list n) (gen-f32-list n 331 1.0)))
+         (expected (cdr (ag/value-and-vjp (lambda (q) (composed-ln-backward q has-b)) p seed)))
+         (actual (cdr (ag/value-and-vjp
+                        (lambda (q) (ops/t-layer-norm-bwd (get q "dy") (get q "x") (get q "w") 1e-3 has-b))
+                        p seed))))
+    (assert-allclose "LayerNorm backward VJP wrt dy" (ten/tensor-to-list (ten/ml-eval-pure (get actual "dy")))
+      (ten/tensor-to-list (ten/ml-eval-pure (get expected "dy"))) 1e-6 1e-6)
+    (assert-allclose "LayerNorm backward VJP wrt x" (ten/tensor-to-list (ten/ml-eval-pure (get actual "x")))
+      (ten/tensor-to-list (ten/ml-eval-pure (get expected "x"))) 1e-6 1e-6)
+    (assert-allclose "LayerNorm backward VJP wrt w" (ten/tensor-to-list (ten/ml-eval-pure (get actual "w")))
+      (ten/tensor-to-list (ten/ml-eval-pure (get expected "w"))) 1e-6 1e-6)))
+
+;; Checks second-order GPT-2 loss on both evaluators and verifies daemon ownership.
+(def- test-gpt2-ln-second-order! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h0 (active-handles! sess))
+         (cfg (gpt/make-gpt2config 16 8 8 1 2 1e-5 t))
+         (params (gpt/gpt2-init-params cfg 3))
+         (ids (ten/tensor-from-i64-list '(1 4) '(1 5 9 2)))
+         (targets (ten/tensor-from-i64-list '(1 4) '(5 9 2 7)))
+         (w (get params "transformer.ln_f.weight"))
+         (outer (ag/value-and-grad (lambda (wi) (gpt2-ln-grad-norm cfg params ids targets wi)) w))
+         (d2 (cdr outer))
+         (pure (ten/tensor-to-list (ten/ml-eval-pure d2)))
+         ;; The pre-fusion t-layernorm model on the same seed and token sequence.
+         (reference '(8.802334195934236e-5 7.289987843250856e-5 -7.061552764753287e-7
+                      4.740556050819578e-6 6.336008482321631e-6 7.10559561412083e-6
+                      -4.065610994530289e-7 -7.903293408162426e-6))
+         (fd (gpt2-ln-grad-fd cfg params ids targets w 0))
+         (outs (assert-ok "second-order GPT-2 CPU" (xrt/ml-run! sess (list d2) nil)))
+         (cpu (assert-ok "second-order GPT-2 download" (xrt/ml-to-host-list! sess (car outs)))))
+    (assert-allclose "second-order GPT-2 vs pre-fusion" pure reference 1e-9 1e-5)
+    (assert-allclose "second-order GPT-2 vs finite differences" pure fd 1e-7 2e-3)
+    (assert-allclose "second-order GPT-2 CPU vs pure" cpu pure 1e-8 1e-5)
+    (free-tensors! sess outs)
+    (assert-true "second-order GPT-2 zero leaked handles" (and (fx= h0 0) (fx= (active-handles! sess) h0)))
+    (check-layernorm-bwd-vjp nil)
+    (check-layernorm-bwd-vjp t)
+    (print "  [OK] T9 nested LayerNorm and GPT-2 gradients (unfused parity, finite differences, zero live handles)")
+    t))
+
 ;; Runs the complete M11 CPU plan optimization test suite against the configured daemon.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((bin (resolve-daemon-bin!))
@@ -998,7 +1105,8 @@
                  (test-t4-pop-qgemm! sess)
                  (test-t5-layernorm! sess)
                  (test-t6-ew-chain! sess)
-                 (test-t7-multithread-determinism! sess))))
+                 (test-t7-multithread-determinism! sess)
+                 (test-gpt2-ln-second-order! sess))))
          (_stop (rt/rt-stop sess)))
     (if (eq (at tr 0) 'ok)
       (progn
