@@ -2499,7 +2499,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "lib/exp/deflate.aln",
     "lib/exp/crypto.aln",
     "lib/exp/wasm.aln",
-    "lib/exp/archive.aln"
+    "lib/exp/archive.aln",
+    "lib/exp/sat.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2565,7 +2566,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_wasm_e2e_test.aln",
     "tests/exp_wasm_scale_test.aln",
     "tests/exp_archive_test.aln",
-    "tests/exp_archive_bomb_time.aln"
+    "tests/exp_archive_bomb_time.aln",
+    "tests/exp_sat_test.aln"
   ];
   return append(
     srcFs,
@@ -2636,6 +2638,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("exp-crypto-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["crypto"]), envS, wd, null),
     xrtCmdJob("exp-wasm-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["wasm"]), envS, wd, null),
     xrtCmdJob("exp-archive-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["archive"]), envS, wd, null),
+    xrtCmdJob("exp-sat-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sat"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
