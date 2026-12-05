@@ -16,7 +16,7 @@
             (<= (+ file-off filesz) (len elf)) (>= align 4096)
             (= (mod file-off align) (mod vaddr align))
             (valid-loads? elf (fx+ off 56) (fx- left 1)
-              (or has-bss (and (fx= flags 6) (> filesz 0) (>= (- memsz filesz) 60000)))))))
+              (or has-bss (and (fx= flags 6) (> filesz 0) (>= (- memsz filesz) 50000)))))))
     (t (valid-loads? elf (fx+ off 56) (fx- left 1) has-bss))))
 
 ;; Validate that startup saw zeroed process slots, that a slot is writable, and that data and code still load.

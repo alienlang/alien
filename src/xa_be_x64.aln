@@ -4659,7 +4659,7 @@
           (xa-be-x64-emit (list 9 c-name))
           (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr))))))
 
-;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
+;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
 ;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
 (def xa-be-x64-emit-call-ext (dsts args loc-map vmap fr valtbl data-map st)
   (let* ((c-name (xa-air-v-callee-name args))
@@ -4669,11 +4669,11 @@
          (ng (car cnts))
          (nf (cdr cnts))
          (cmod (nth 2 st))
-         (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod))))
+         (swap-gs-p (and (not (null cmod)) (or (xa-cmod-lib-mode-p cmod) (xa-cmod-out-obj-p cmod)))))
     (if (or (fx> ng 6) (fx> nf 8))
       (error (cat "x64 call.ext exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " c-name))
       (let* ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
-        (if lib-p
+        (if swap-gs-p
           (let* ((lpre-r (xa-be-x64-new-lbl ".Lext_prctl_pre_" st1))
                  (lpre (car lpre-r))
                  (lcall-r (xa-be-x64-new-lbl ".Lext_call_" (cdr lpre-r)))
@@ -19449,6 +19449,8 @@
                (list 2 6 4 24)
                (list 53)
                (list 0 ".Lx64_cmain_gs_ok")
+               (list 2 2 4 16)
+               (list 71 70032 2)
                (list 1 0 4)
                (list 12 0 6291456)
                (list 71 504 0)

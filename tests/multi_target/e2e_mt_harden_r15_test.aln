@@ -847,6 +847,7 @@
       (list "H2-export-rt-internal" (cat f "(export-c \"rt_alloc_slow\" f ((x i64)) -> i64)\n") "internal runtime namespace")
       (list "H2-export-xa-internal" (cat f "(export-c \"xa_init_program\" f ((x i64)) -> i64)\n") "internal runtime namespace")
       (list "H2-export-reserved-underscore" (cat f "(export-c \"__evil\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-leading-underscore" (cat f "(export-c \"_evil\" f ((x i64)) -> i64)\n") "reserved")
       (list "H2-export-runtime-import" (cat f "(export-c \"getauxval\" f ((x i64)) -> i64)\n") "reserved")
       (list "H2-export-duplicate"
             (cat f "(export-c \"dup_sym\" f ((x i64)) -> i64)\n(export-c \"dup_sym\" f ((x i64)) -> i64)\n") "collides")
@@ -902,7 +903,53 @@
           r2
           (h-run (cat "run " name) (list "timeout" "120" exe)))))))
 
-;; Run the live x86-64 checks that need gcc: C1 (x3), H1, H3, H4, M2, M3, M4, M5, M6, M7.
+;; Standalone --out-obj (non---lib) host gs: preservation across extern-c from main and spawned actors.
+(def h-obj-gs-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-exp-gs \"c_exp_gs\" () -> u64)\n"
+    "(def child ((p any)) (!actors !ffi) (send p (c-get-gs)))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((exp (c-exp-gs))\n"
+    "         (mg (c-get-gs))\n"
+    "         (_s (spawn child (list (self))))\n"
+    "         (ag (recv)))\n"
+    "    (if (and (= mg exp) (= ag exp))\n"
+    "      (progn (print \"OBJ_GS_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_GS_FAIL \" (str exp) \" \" (str mg) \" \" (str ag))) 1))))\n"))
+
+;; C helper setting host %gs in a constructor before standalone Alien main() runs.
+(def h-obj-gs-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include <unistd.h>\n"
+    "static char g_obj_marker[64];\n"
+    "static uint64_t g_obj_exp = 0;\n"
+    "__attribute__((constructor)) static void set_obj_gs(void) {\n"
+    "  g_obj_exp = (uint64_t)(uintptr_t)g_obj_marker;\n"
+    "  syscall(SYS_arch_prctl, ARCH_SET_GS, g_obj_exp);\n"
+    "}\n"
+    "uint64_t c_exp_gs(void) { return g_obj_exp; }\n"
+    "uint64_t c_get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"))
+
+;; Build and run a standalone x86-64 --out-obj (non---lib) executable linked with C helper `csrc`.
+(def h-live-standalone ((alien str) (tmp str) (name str) (src str) (csrc str)) -> (list any) (!io !fs !exec)
+  (let* ((obj (cat tmp "/" name ".o"))
+         (cpath (cat tmp "/" name "_helper.c"))
+         (exe (cat tmp "/" name "_exe"))
+         (r1 (h-obj alien "x86-64-linux" (cat tmp "/" name ".aln") src obj nil)))
+    (if (not (fx= (nth 0 r1) 0))
+      r1
+      (let* ((_w (write-file cpath csrc))
+             (r2 (h-run (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe obj cpath "-lm" "-pthread"))))
+        (if (not (fx= (nth 0 r2) 0))
+          r2
+          (h-run (cat "run " name) (list "timeout" "60" exe)))))))
+
+;; Run the live x86-64 checks that need gcc: C1 (x3), H1, H3, H4, M2, M3, M4, M5, M6, M7, plus standalone --out-obj gs.
 (def h-live-checks ((alien str) (tmp str) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((c1a (h-live alien tmp "c1" (h-c1-src) (h-c1-c)))
          (c1-exe (cat tmp "/c1_host"))
@@ -948,8 +995,11 @@
          (st14 (h-check st13 "M7-xa-try-caught-trap-releases-cstr-host-and-actor" (h-ok-marker-p rtr "TRY_OK")))
          (rib (h-ib-run alien tmp))
          (st15 (h-check st14 "H1-failed-init-stops-actors-and-pool-before-teardown-x3-dlopen"
-                 (h-ok-marker-p (nth 0 rib) "IB_OK"))))
-    (h-check st15 "H1-failed-init-stuck-thread-keeps-globals-shutdown-refuses" (h-ok-marker-p (nth 1 rib) "IB_STUCK_OK"))))
+                 (h-ok-marker-p (nth 0 rib) "IB_OK")))
+         (st16 (h-check st15 "H1-failed-init-stuck-thread-keeps-globals-shutdown-refuses"
+                 (h-ok-marker-p (nth 1 rib) "IB_STUCK_OK")))
+         (rogs (h-live-standalone alien tmp "obj_gs" (h-obj-gs-src) (h-obj-gs-c))))
+    (h-check st16 "C1-standalone-out-obj-preserves-host-gs-main-and-actor" (h-ok-marker-p rogs "OBJ_GS_OK"))))
 
 ;; Run every check: H2/H3 compile-time rejects, AArch64 ELF64 + Mach-O catch-return objects, and the live checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -960,11 +1010,16 @@
          (st0 (cons 0 0)))
     (print "=== Multi-target --lib/.o C-ABI FFI hardening (r15) ===")
     (let* ((st1 (h-h2-loop (h-h2-cases) alien tmp st0))
+           ;; H2 leading underscore also rejected on Apple Mach-O (avoids __foo double-underscore export).
+           (lu-src (cat tmp "/h2_lead_u.aln"))
+           (_wlu (write-file lu-src "(def f ((x i64)) -> i64 x)\n(export-c \"_evil\" f ((x i64)) -> i64)\n"))
+           (rlu (sys-exec (list alien "--target" "aarch64-apple-darwin" "--out-obj" (cat tmp "/h2_lead_u.o") "--lib" "--file" lu-src) ""))
+           (st2b (h-check st1 "H2-darwin-export-leading-underscore-rejected" (h-fail-with-p rlu "reserved")))
            ;; H2 positive control: a non-reserved name that merely contains a libc name still compiles.
            (pos-src (cat tmp "/h2_pos.aln"))
            (_wp (write-file pos-src "(def f ((x i64)) -> i64 x)\n(export-c \"my_malloc_stats\" f ((x i64)) -> i64)\n"))
            (rpos (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h2_pos.o") "--lib" "--file" pos-src) ""))
-           (st2 (h-check st1 "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
+           (st2 (h-check st2b "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
            ;; H3: export-c without --lib is rejected at compile time (no undefined rt_lib_enter import).
            (nl-src (cat tmp "/h3_nolib.aln"))
            (_wn (write-file nl-src "(def f ((x i64)) -> i64 x)\n(export-c \"nolib_f\" f ((x i64)) -> i64)\n"))
