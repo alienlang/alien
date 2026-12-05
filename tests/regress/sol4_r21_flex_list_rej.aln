@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; A list literal of effect-polymorphic functions unifies them into one flexible element type: calling an element
+;; with an !io function value inside a pure function must be rejected.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def (thrice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f (f x))))
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64
+  (let ((gs (list twice thrice)))
+    ((car gs) (at fs 0) 40)))
+(def main () -> i64 (if nil (pure-bad (vec)) 42))

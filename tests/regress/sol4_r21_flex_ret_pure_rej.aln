@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Returning an effect-polymorphic function as a pure fn type whose parameter accepts any function must be rejected:
+;; its effect variable is unconstrained there, so the instance cannot be pure.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def get-pure () -> (fn ((fn (i64) i64) i64) i64 ()) twice)
+(def main () -> i64 42)

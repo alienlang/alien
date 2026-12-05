@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R28 MED-3: the deeply nested effect variable of `ho-deep` binds to `()` from an explicitly pure expected type,
+;; so the reference fits the pure instance at second and third order alike.
+(def (ho-deep !e) ((mks (vec (fn () (fn (i64) i64 !e))))) -> (fn (i64) i64 !e)
+  (funcall (at mks 0)))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def mk-inc () -> (fn (i64) i64 ()) inc)
+(def use-pure ((h (fn ((vec (fn () (fn (i64) i64 ())))) (fn (i64) i64 ())))) -> i64
+  (funcall (h (vec mk-inc)) 41))
+(def main () -> i64 (use-pure ho-deep))

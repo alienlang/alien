@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Bar-quoted macro names containing tabs/newlines must not inject rows into __xam_mac_mod to steal another module's private symbols.
+(module evil
+  (export steal)
+  (defmacro |steal\tm\nx| () 0)
+  (defmacro steal () (list (sym "m/secret"))))
+(module m
+  (import evil)
+  (export pub)
+  (def secret () -> i64 42)
+  (def pub () -> i64 (evil/steal)))
+(import m)
+(def main () -> i64 (m/pub))

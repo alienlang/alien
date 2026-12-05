@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-2 R46 LOW-1 parity: `map-get` on `(map sym (? (fn (i64) i64 !io)))` preserves `fn-eff` while allowing
+;; `(null v)` checks and calls inside `!io` functions.
+(def io-inc ((x i64)) -> i64 !io (+ x 1))
+(def run ((m (map sym (? (fn (i64) i64 !io))))) -> (list i64) !io
+  (let ((v1 (map-get m 'k))
+        (v2 (map-get m 'miss)))
+    (list (if (null v1) 0 (v1 41))
+          (if (null v2) 0 (v2 41)))))
+(def main () -> (list i64) !io
+  (let ((m0 (make-map)))
+    (run (map-put m0 'k (if t io-inc nil)))))

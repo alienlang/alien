@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-2 R46 MED-1: valid 3rd-order pure effect-polymorphic functions (`ho-p3p`, branch-joined `ho-p3a`/`ho-p3b`,
+;; and 4th-order `ho-p4`) instantiate flexible effect variables nested inside function parameter positions.
+(def (ho-p3p !e) ((taker (fn ((fn (i64) i64 !e)) i64))) -> i64
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def (ho-p3b2 !e) ((taker (fn ((fn (i64) i64 !e)) i64))) -> i64
+  (taker (lambda ((x i64)) -> i64 (+ x 2))))
+(def use-p3p ((h (fn ((fn ((fn (i64) i64 ())) i64)) i64))) -> i64
+  (h (lambda ((cb (fn (i64) i64 ()))) -> i64 (cb 41))))
+(def (ho-p4 !e) ((meta (fn ((fn ((fn (i64) i64 !e)) i64)) i64))) -> i64 !e
+  (meta (lambda ((cb (fn (i64) i64 !e))) -> i64 (cb 41))))
+(def use-p4 ((m (fn ((fn ((fn ((fn (i64) i64 ())) i64)) i64)) i64))) -> i64
+  (m (lambda ((taker (fn ((fn (i64) i64 ())) i64))) -> i64
+       (taker (lambda ((x i64)) -> i64 (+ x 1))))))
+(def main () -> (list i64)
+  (let ((g (if t ho-p3p ho-p3b2)))
+    (list (use-p3p ho-p3p) (use-p3p g) (use-p4 ho-p4))))

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Alias-expanded !unique in a non-escaping let-bound lambda return type must be rejected.
+(type UV !vec)
+(def main () -> i64
+  (let ((f (lambda () -> UV (vec 1 2 3))))
+    (vec-len (f))))

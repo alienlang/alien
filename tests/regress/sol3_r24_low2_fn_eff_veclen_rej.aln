@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R28 LOW-2: `vec-len` rejects an effectful function value of unknown arity (`fn-eff`) from a typed map lookup.
+(def bad ((m (map str (fn (i64) i64 !io)))) -> i64
+  (vec-len (map-get m "k")))
+(def main () -> i64 (if nil (bad (map)) 42))

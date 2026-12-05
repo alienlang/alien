@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R28 LOW-2: `len` rejects an effectful function value of unknown arity (`fn-eff`) like any function value.
+(def dummy0 () -> i64 0)
+(def bad ((fs (vec (fn (i64) i64 !io)))) -> i64
+  (let ((g (if t (at fs 0) dummy0)))
+    (len g)))
+(def main () -> i64 (if nil (bad (vec)) 42))

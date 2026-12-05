@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R24 MED-1: the effect-polymorphic `option-map`/`result-map` combinators (as in lib/result.aln) and a
+;; `tree-map`-style walker are first-class values that fit concrete higher-order parameter types.
+(module res
+  (export Option None Some some-val option-map Result Ok Err ok-val result-map)
+  (data (Option a) (None) (Some (val a)))
+  (data (Result ok err) (Ok (val ok)) (Err (err err)))
+  (def (some-val a) ((o (Option a))) -> a (match o ((None) (error "none")) ((Some v) v)))
+  (def (ok-val ok err) ((r (Result ok err))) -> ok (match r ((Ok v) v) ((Err _e) (error "err"))))
+  (def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e
+    (match o
+      ((None) (None))
+      ((Some v) (Some (f v)))))
+  (def (result-map ok ok2 err !e) ((r (Result ok err)) (f (fn (ok) ok2 !e))) -> (Result ok2 err) !e
+    (match r
+      ((Ok v) (Ok (f v)))
+      ((Err e) (Err e)))))
+(import res)
+(def (tree-map !e) ((f (fn (any) any !e)) (tree any)) -> any !e
+  (cond
+    ((pairp tree) (cons (tree-map f (car tree)) (tree-map f (cdr tree))))
+    ((null tree) nil)
+    (t (f tree))))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def inc-any ((x any)) -> any (+ x 1))
+(def use-map ((m (fn ((Option i64) (fn (i64) i64)) (Option i64)))) -> i64 (some-val (m (Some 41) inc)))
+(def use-rmap ((m (fn ((Result i64 str) (fn (i64) i64)) (Result i64 str)))) -> i64 (ok-val (m (Ok 41) inc)))
+(def use-tmap ((m (fn ((fn (any) any) any) any))) -> any (m inc-any (list 40 41)))
+(def main () -> list
+  (let ((om option-map))
+    (list (use-map option-map) (use-rmap result-map) (use-tmap tree-map) (some-val (om (Some 41) inc)))))

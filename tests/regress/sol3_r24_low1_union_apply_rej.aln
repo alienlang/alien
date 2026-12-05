@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R28 LOW-1: `apply` of an effect-polymorphic function over a closed-union argument binds its effect variable
+;; from the union's `!io` function member, so the call is rejected inside a pure function.
+(def (uapply !e) ((us (vec (or (fn (i64) i64 !e) i64)))) -> i64 !e
+  (let ((u (at us 0))) (if (functionp u) (u 41) u)))
+(def pure-bad ((us (vec (or (fn (i64) i64 !io) i64)))) -> i64
+  (apply uapply (list us)))
+(def main () -> i64 (if nil (pure-bad (vec)) 42))

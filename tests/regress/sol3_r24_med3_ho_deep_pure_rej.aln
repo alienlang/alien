@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R28 MED-3: the deeply nested flexible variable stays sound: with an unconstrained callback slot it cannot bind,
+;; so `ho-deep` never fits an expected type whose returned function is declared pure.
+(def (ho-deep !e) ((mks (vec (fn () (fn (i64) i64 !e))))) -> (fn (i64) i64 !e)
+  (funcall (at mks 0)))
+(def use-bad ((h (fn ((vec (fn () (fn (i64) i64)))) (fn (i64) i64 ())))) -> i64
+  (funcall (h (vec (lambda () (lambda ((x i64)) -> i64 (+ x 1))))) 41))
+(def main () -> i64 (use-bad ho-deep))

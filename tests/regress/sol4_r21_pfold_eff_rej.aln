@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R24 LOW-2: `pfold` invokes its mapper on every element, so an !io mapper value is rejected inside a pure
+;; function.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def comb ((a i64) (b i64)) -> i64 (+ a b))
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64
+  (pfold (at fs 0) comb 0 (vec 1 2)))
+(def main () -> i64 (if nil (pure-bad (vec)) 42))
