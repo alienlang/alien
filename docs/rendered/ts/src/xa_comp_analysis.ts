@@ -9271,6 +9271,8 @@ export function xaMacExpandTopCounted(forms: unknown, stbl: unknown, gid: unknow
         al_equal(hn, "extern-c") ||
         al_equal(hn, "export-c") ||
         al_equal(hn, "__xa_mod_priv_meta") ||
+        al_equal(hn, "__xa_struct_meta") ||
+        al_equal(hn, "__xa_data_meta") ||
         al_equal(hn, "__xa_type_meta"))) {
         return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
       } else if (al_equal(hn, "__xa_mod_top")) {

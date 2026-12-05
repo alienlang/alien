@@ -9154,6 +9154,8 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
                 (hn == "extern-c") ||
                 (hn == "export-c") ||
                 (hn == "__xa_mod_priv_meta") ||
+                (hn == "__xa_struct_meta") ||
+                (hn == "__xa_data_meta") ||
                 (hn == "__xa_type_meta")) {
                 xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             } else if (hn == "__xa_mod_top") {
