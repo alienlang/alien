@@ -1092,21 +1092,24 @@ xa_air_l_guard_kind_sym(S) ->
                                             true -> "pid";
                                             false -> case (Low =:= "slice") of
                                                 true -> "slice";
-                                                false -> case ((Low =:= "closure") orelse (Low =:= "fn") orelse (Low =:= "function")) of
-                                                    true -> "closure";
-                                                    false -> case ((Low =:= "f64-vec") orelse
-                                                        (Low =:= "i64-vec") orelse
-                                                        (Low =:= "f32-vec") orelse
-                                                        (Low =:= "i32-vec") orelse
-                                                        (Low =:= "u8-vec") orelse
-                                                        (Low =:= "bigint") orelse
-                                                        (Low =:= "future") orelse
-                                                        (Low =:= "cell") orelse
-                                                        (Low =:= "hnode") orelse
-                                                        (Low =:= "raw-f64-struct") orelse
-                                                        (Low =:= "raw-i64-struct")) of
-                                                        true -> Low;
-                                                        false -> nil
+                                                false -> case (Low =:= "strbuf") of
+                                                    true -> "strbuf";
+                                                    false -> case ((Low =:= "closure") orelse (Low =:= "fn") orelse (Low =:= "function")) of
+                                                        true -> "closure";
+                                                        false -> case ((Low =:= "f64-vec") orelse
+                                                            (Low =:= "i64-vec") orelse
+                                                            (Low =:= "f32-vec") orelse
+                                                            (Low =:= "i32-vec") orelse
+                                                            (Low =:= "u8-vec") orelse
+                                                            (Low =:= "bigint") orelse
+                                                            (Low =:= "future") orelse
+                                                            (Low =:= "cell") orelse
+                                                            (Low =:= "hnode") orelse
+                                                            (Low =:= "raw-f64-struct") orelse
+                                                            (Low =:= "raw-i64-struct")) of
+                                                            true -> Low;
+                                                            false -> nil
+                                                        end
                                                     end
                                                 end
                                             end
@@ -2993,23 +2996,26 @@ xa_air_l_pred_kind(Hn) ->
                                 true -> "pid";
                                 false -> case (Hn =:= "slicep") of
                                     true -> "slice";
-                                    false -> case (Hn =:= "functionp") of
-                                        true -> "closure";
-                                        false -> case (Hn =:= "i64-vecp") of
-                                            true -> "i64-vec";
-                                            false -> case (Hn =:= "f64-vecp") of
-                                                true -> "f64-vec";
-                                                false -> case (Hn =:= "f32-vecp") of
-                                                    true -> "f32-vec";
-                                                    false -> case (Hn =:= "i32-vecp") of
-                                                        true -> "i32-vec";
-                                                        false -> case (Hn =:= "u8-vecp") of
-                                                            true -> "u8-vec";
-                                                            false -> case (Hn =:= "futurep") of
-                                                                true -> "future";
-                                                                false -> case (Hn =:= "__xa_fixp") of
-                                                                    true -> "fix";
-                                                                    false -> nil
+                                    false -> case (Hn =:= "strbufp") of
+                                        true -> "strbuf";
+                                        false -> case (Hn =:= "functionp") of
+                                            true -> "closure";
+                                            false -> case (Hn =:= "i64-vecp") of
+                                                true -> "i64-vec";
+                                                false -> case (Hn =:= "f64-vecp") of
+                                                    true -> "f64-vec";
+                                                    false -> case (Hn =:= "f32-vecp") of
+                                                        true -> "f32-vec";
+                                                        false -> case (Hn =:= "i32-vecp") of
+                                                            true -> "i32-vec";
+                                                            false -> case (Hn =:= "u8-vecp") of
+                                                                true -> "u8-vec";
+                                                                false -> case (Hn =:= "futurep") of
+                                                                    true -> "future";
+                                                                    false -> case (Hn =:= "__xa_fixp") of
+                                                                        true -> "fix";
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -3227,23 +3233,56 @@ xa_air_l_rt_builtin_lo(Hn) ->
                                                                                                                                     true -> [2, 2, "rt_ffi_read_f64", "ffi"];
                                                                                                                                     false -> case (Hn =:= "ffi-write-f64") of
                                                                                                                                         true -> [3, 3, "rt_ffi_write_f64", "ffi"];
-                                                                                                                                        false -> case (Hn =:= "cli-args") of
-                                                                                                                                            true -> [0, 0, "rt_b_cli_args", "io"];
-                                                                                                                                            false -> case (Hn =:= "append-file") of
-                                                                                                                                                true -> [2, 2, "rt_b_append_file", "fs-rw"];
-                                                                                                                                                false -> case (Hn =:= "__xa_b_f64") of
-                                                                                                                                                    true -> [1, 1, "rt_b_f64", nil];
-                                                                                                                                                    false -> case (Hn =:= "__xa_slice_chk") of
-                                                                                                                                                        true -> [3, 3, "rt_slice_chk", nil];
-                                                                                                                                                        false -> case (Hn =:= "__xa_str_range_to_str") of
-                                                                                                                                                            true -> [3, 3, "rt_str_range_to_str", nil];
-                                                                                                                                                            false -> case (Hn =:= "__xa_str_range_to_sym") of
-                                                                                                                                                                true -> [3, 3, "rt_str_range_to_sym", nil];
-                                                                                                                                                                false -> case (Hn =:= "__xa_map_get_str_range") of
-                                                                                                                                                                    true -> [4, 4, "rt_map_get_str_range", nil];
-                                                                                                                                                                    false -> case (Hn =:= "__xa_str_range_eq") of
-                                                                                                                                                                        true -> [4, 4, "rt_str_range_eq", nil];
-                                                                                                                                                                        false -> nil
+                                                                                                                                        false -> case (Hn =:= "ffi-alloc-buf") of
+                                                                                                                                            true -> [1, 1, "rt_ffi_alloc_buf", "ffi"];
+                                                                                                                                            false -> case (Hn =:= "ffi-free-buf") of
+                                                                                                                                                true -> [2, 2, "rt_ffi_free_buf", "ffi"];
+                                                                                                                                                false -> case (Hn =:= "ffi-read-u8") of
+                                                                                                                                                    true -> [2, 2, "rt_ffi_read_u8", "ffi"];
+                                                                                                                                                    false -> case (Hn =:= "ffi-write-u8") of
+                                                                                                                                                        true -> [3, 3, "rt_ffi_write_u8", "ffi"];
+                                                                                                                                                        false -> case (Hn =:= "ffi-memcpy") of
+                                                                                                                                                            true -> [3, 3, "rt_ffi_memcpy", "ffi"];
+                                                                                                                                                            false -> case (Hn =:= "ffi-memset") of
+                                                                                                                                                                true -> [3, 3, "rt_ffi_memset", "ffi"];
+                                                                                                                                                                false -> case (Hn =:= "ffi-read-f64-vec") of
+                                                                                                                                                                    true -> [2, 2, "rt_ffi_read_f64_vec", "ffi"];
+                                                                                                                                                                    false -> case (Hn =:= "ffi-read-f64-vec-into!") of
+                                                                                                                                                                        true -> [3, 3, "rt_ffi_read_f64_vec_into", "ffi"];
+                                                                                                                                                                        false -> case (Hn =:= "ffi-write-f64-vec") of
+                                                                                                                                                                            true -> [3, 3, "rt_ffi_write_f64_vec", "ffi"];
+                                                                                                                                                                            false -> case (Hn =:= "ffi-read-i64-vec") of
+                                                                                                                                                                                true -> [2, 2, "rt_ffi_read_i64_vec", "ffi"];
+                                                                                                                                                                                false -> case (Hn =:= "ffi-write-i64-vec") of
+                                                                                                                                                                                    true -> [3, 3, "rt_ffi_write_i64_vec", "ffi"];
+                                                                                                                                                                                    false -> case (Hn =:= "cli-args") of
+                                                                                                                                                                                        true -> [0, 0, "rt_b_cli_args", "io"];
+                                                                                                                                                                                        false -> case (Hn =:= "append-file") of
+                                                                                                                                                                                            true -> [2, 2, "rt_b_append_file", "fs-rw"];
+                                                                                                                                                                                            false -> case (Hn =:= "__xa_b_f64") of
+                                                                                                                                                                                                true -> [1, 1, "rt_b_f64", nil];
+                                                                                                                                                                                                false -> case (Hn =:= "__xa_slice_chk") of
+                                                                                                                                                                                                    true -> [3, 3, "rt_slice_chk", nil];
+                                                                                                                                                                                                    false -> case (Hn =:= "__xa_str_range_to_str") of
+                                                                                                                                                                                                        true -> [3, 3, "rt_str_range_to_str", nil];
+                                                                                                                                                                                                        false -> case (Hn =:= "__xa_str_range_to_sym") of
+                                                                                                                                                                                                            true -> [3, 3, "rt_str_range_to_sym", nil];
+                                                                                                                                                                                                            false -> case (Hn =:= "__xa_map_get_str_range") of
+                                                                                                                                                                                                                true -> [4, 4, "rt_map_get_str_range", nil];
+                                                                                                                                                                                                                false -> case (Hn =:= "__xa_str_range_eq") of
+                                                                                                                                                                                                                    true -> [4, 4, "rt_str_range_eq", nil];
+                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                end
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                        end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                                end
+                                                                                                                                                                                            end
+                                                                                                                                                                                        end
+                                                                                                                                                                                    end
+                                                                                                                                                                                end
+                                                                                                                                                                            end
+                                                                                                                                                                        end
                                                                                                                                                                     end
                                                                                                                                                                 end
                                                                                                                                                             end
@@ -3386,13 +3425,28 @@ xa_air_l_rt_builtin_hi(Hn) ->
                                                         true -> [0, 0, "rt_b_sys_argv", "io"];
                                                         false -> case (Hn =:= "sys-time-ns") of
                                                             true -> [0, 0, "rt_b_sys_time_ns", "io"];
-                                                            false -> case (Hn =:= "write-file") of
-                                                                true -> [2, 2, "rt_b_write_file", "fs-rw"];
-                                                                false -> case (Hn =:= "write-stdout") of
-                                                                    true -> [1, 1, "rt_b_write_stdout", "io"];
-                                                                    false -> case (Hn =:= "xa-try") of
-                                                                        true -> [1, 1, "rt_b_xa_try", "try"];
-                                                                        false -> nil
+                                                            false -> case (Hn =:= "sys-fd-read-ptr") of
+                                                                true -> [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"];
+                                                                false -> case (Hn =:= "sys-fd-read-exact-ptr") of
+                                                                    true -> [3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"];
+                                                                    false -> case (Hn =:= "sys-fd-write-ptr") of
+                                                                        true -> [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"];
+                                                                        false -> case (Hn =:= "sys-fd-read-bytes") of
+                                                                            true -> [2, 2, "rt_b_sys_fd_read_bytes", "io"];
+                                                                            false -> case (Hn =:= "sys-fd-write-bytes") of
+                                                                                true -> [4, 4, "rt_b_sys_fd_write_bytes", "io"];
+                                                                                false -> case (Hn =:= "write-file") of
+                                                                                    true -> [2, 2, "rt_b_write_file", "fs-rw"];
+                                                                                    false -> case (Hn =:= "write-stdout") of
+                                                                                        true -> [1, 1, "rt_b_write_stdout", "io"];
+                                                                                        false -> case (Hn =:= "xa-try") of
+                                                                                            true -> [1, 1, "rt_b_xa_try", "try"];
+                                                                                            false -> nil
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -4238,9 +4292,12 @@ xa_air_l_tail_retguard_kind(St) ->
                     true -> G0 = al_car(Rguards),
                     case (G0 =:= nil orelse G0 =:= []) of
                         true -> "any";
-                        false -> case is_list(G0) of
-                            true -> G0;
-                            false -> unsupported
+                        false -> case (G0 =:= "strbuf") of
+                            true -> unsupported;
+                            false -> case is_list(G0) of
+                                true -> G0;
+                                false -> unsupported
+                            end
                         end
                     end;
                     false -> unsupported
@@ -8828,7 +8885,7 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                                             ),
                                                             xa_air_l_return([ok, al_car(R_2)], InTail, WantMv, Kstk, al_cdr(R_2));
                                                             false -> case (((Tag =:= 'prim-h') orelse (Tag =:= 'prim-call-rt')) andalso
-                                                                (Argc =:= 3) andalso
+                                                                ((Argc =:= 3) orelse al_truthy(string_eq_at(xa_bi_name(Hn), 0, "strbuf-"))) andalso
                                                                 (not al_null(xa_air_l_fbip_upd_lbl(Hn, Args, Env, St)))) of
                                                                 true -> xa_air_l_eval_args(
                                                                     Args,
@@ -9011,28 +9068,31 @@ xa_air_l_uniq_sym_base(E, Env, St) ->
 
 %% Builtins always allocating a fresh container, mapped to its kind, else nil.
 xa_air_l_uniq_fresh_base(Bn, Argc) ->
-    case (Bn =:= "vec") of
-        true -> "vec";
-        false -> case (((Bn =:= "make-map") orelse (Bn =:= "map")) andalso (Argc =:= 0)) of
-            true -> "map";
-            false -> case (((Argc =:= 2) andalso (Bn =:= "i64-vec-make")) orelse
-                ((Argc =:= 1) andalso (Bn =:= "i64-vec-from-list"))) of
-                true -> "i64-vec";
-                false -> case (((Argc =:= 1) andalso (Bn =:= "f64-vec-from-list")) orelse
-                    ((Argc =:= 2) andalso
-                        ((Bn =:= "f64-vec-add") orelse (Bn =:= "f64-vec-mul") orelse (Bn =:= "f64-vec-scale")))) of
-                    true -> "f64-vec";
-                    false -> case (((Argc =:= 1) andalso (Bn =:= "f32-vec-from-list")) orelse
+    case ((Argc =:= 1) andalso (Bn =:= "strbuf-new")) of
+        true -> "strbuf";
+        false -> case (Bn =:= "vec") of
+            true -> "vec";
+            false -> case (((Bn =:= "make-map") orelse (Bn =:= "map")) andalso (Argc =:= 0)) of
+                true -> "map";
+                false -> case (((Argc =:= 2) andalso (Bn =:= "i64-vec-make")) orelse
+                    ((Argc =:= 1) andalso (Bn =:= "i64-vec-from-list"))) of
+                    true -> "i64-vec";
+                    false -> case (((Argc =:= 1) andalso (Bn =:= "f64-vec-from-list")) orelse
                         ((Argc =:= 2) andalso
-                            ((Bn =:= "f32-vec-make") orelse (Bn =:= "f32-vec-add") orelse (Bn =:= "f32-vec-scale")))) of
-                        true -> "f32-vec";
-                        false -> case (((Argc =:= 1) andalso (Bn =:= "i32-vec-from-list")) orelse
-                            ((Argc =:= 2) andalso ((Bn =:= "i32-vec-make") orelse (Bn =:= "i32-vec-add")))) of
-                            true -> "i32-vec";
-                            false -> case (((Argc =:= 1) andalso (Bn =:= "u8-vec-from-list")) orelse
-                                ((Argc =:= 2) andalso (Bn =:= "u8-vec-make"))) of
-                                true -> "u8-vec";
-                                false -> nil
+                            ((Bn =:= "f64-vec-add") orelse (Bn =:= "f64-vec-mul") orelse (Bn =:= "f64-vec-scale")))) of
+                        true -> "f64-vec";
+                        false -> case (((Argc =:= 1) andalso (Bn =:= "f32-vec-from-list")) orelse
+                            ((Argc =:= 2) andalso
+                                ((Bn =:= "f32-vec-make") orelse (Bn =:= "f32-vec-add") orelse (Bn =:= "f32-vec-scale")))) of
+                            true -> "f32-vec";
+                            false -> case (((Argc =:= 1) andalso (Bn =:= "i32-vec-from-list")) orelse
+                                ((Argc =:= 2) andalso ((Bn =:= "i32-vec-make") orelse (Bn =:= "i32-vec-add")))) of
+                                true -> "i32-vec";
+                                false -> case (((Argc =:= 1) andalso (Bn =:= "u8-vec-from-list")) orelse
+                                    ((Argc =:= 2) andalso (Bn =:= "u8-vec-make"))) of
+                                    true -> "u8-vec";
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -9043,19 +9103,22 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
 
 %% Argument index of the container an ownership-preserving update builtin returns, else -1.
 xa_air_l_uniq_upd_idx(Bn, Argc) ->
-    case ((Argc =:= 3) andalso (Bn =:= "f64-vec-axpy")) of
-        true -> 2;
-        false -> case ((Argc =:= 3) andalso
-            ((Bn =:= "put") orelse
-                (Bn =:= "vec-set") orelse
-                (Bn =:= "i64-vec-set") orelse
-                (Bn =:= "f64-vec-set") orelse
-                (Bn =:= "f32-vec-set") orelse
-                (Bn =:= "i32-vec-set") orelse
-                (Bn =:= "u8-vec-set") orelse
-                (Bn =:= "map-put"))) of
-            true -> 0;
-            false -> -1
+    case (al_truthy(xa_strbuf_update_p(Bn, Argc)) orelse ((Argc =:= 1) andalso (Bn =:= "strbuf-clear!"))) of
+        true -> 0;
+        false -> case ((Argc =:= 3) andalso (Bn =:= "f64-vec-axpy")) of
+            true -> 2;
+            false -> case ((Argc =:= 3) andalso
+                ((Bn =:= "put") orelse
+                    (Bn =:= "vec-set") orelse
+                    (Bn =:= "i64-vec-set") orelse
+                    (Bn =:= "f64-vec-set") orelse
+                    (Bn =:= "f32-vec-set") orelse
+                    (Bn =:= "i32-vec-set") orelse
+                    (Bn =:= "u8-vec-set") orelse
+                    (Bn =:= "map-put"))) of
+                true -> 0;
+                false -> -1
+            end
         end
     end.
 
@@ -9097,53 +9160,61 @@ xa_air_l_uniq_expr_base(E, Env, St) ->
         end
     end.
 
-%% In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
+%% In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
 xa_air_l_fbip_upd_lbl(Hn, Args, Env, St) ->
     Bn = xa_bi_name(Hn),
-    case (Bn =:= "put") of
-        true -> Ub = xa_air_l_uniq_expr_base(al_car(Args), Env, St),
-        case (Ub =:= "map") of
-            true -> "rt_fbip_map_put";
-            false -> case (Ub =:= "i64-vec") of
-                true -> "rt_fbip_i64_vec_set";
-                false -> case (Ub =:= "f64-vec") of
-                    true -> "rt_fbip_f64_vec_set";
-                    false -> case (Ub =:= "f32-vec") of
-                        true -> "rt_fbip_f32_vec_set";
-                        false -> case (Ub =:= "i32-vec") of
-                            true -> "rt_fbip_i32_vec_set";
-                            false -> case (Ub =:= "u8-vec") of
-                                true -> "rt_fbip_u8_vec_set";
-                                false -> case (Ub =:= "vec") of
-                                    true -> "rt_fbip_vec_set";
-                                    false -> nil
+    case (al_truthy(string_eq_at(Bn, 0, "strbuf-")) andalso
+        (al_truthy(xa_strbuf_update_p(Bn, xa_list_len(Args))) orelse
+            ((Bn =:= "strbuf-clear!") andalso (xa_list_len(Args) =:= 1)))) of
+        true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "strbuf") of
+            true -> ("rt_fbip" ++ al_sub(al_nth(1, xa_builtin_info(Bn)), 4, al_len(al_nth(1, xa_builtin_info(Bn)))));
+            false -> nil
+        end;
+        false -> case (Bn =:= "put") of
+            true -> Ub = xa_air_l_uniq_expr_base(al_car(Args), Env, St),
+            case (Ub =:= "map") of
+                true -> "rt_fbip_map_put";
+                false -> case (Ub =:= "i64-vec") of
+                    true -> "rt_fbip_i64_vec_set";
+                    false -> case (Ub =:= "f64-vec") of
+                        true -> "rt_fbip_f64_vec_set";
+                        false -> case (Ub =:= "f32-vec") of
+                            true -> "rt_fbip_f32_vec_set";
+                            false -> case (Ub =:= "i32-vec") of
+                                true -> "rt_fbip_i32_vec_set";
+                                false -> case (Ub =:= "u8-vec") of
+                                    true -> "rt_fbip_u8_vec_set";
+                                    false -> case (Ub =:= "vec") of
+                                        true -> "rt_fbip_vec_set";
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
                     end
                 end
-            end
-        end;
-        false -> case (Bn =:= "f64-vec-axpy") of
-            true -> case al_null(xa_air_l_uniq_expr_base(al_nth(2, Args), Env, St)) of
-                true -> nil;
-                false -> "rt_fbip_f64_vec_axpy"
             end;
-            false -> case (not ((Bn =:= "vec-set") orelse
-                (Bn =:= "i64-vec-set") orelse
-                (Bn =:= "f64-vec-set") orelse
-                (Bn =:= "f32-vec-set") orelse
-                (Bn =:= "i32-vec-set") orelse
-                (Bn =:= "u8-vec-set") orelse
-                (Bn =:= "map-put"))) of
-                true -> nil;
-                false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+            false -> case (Bn =:= "f64-vec-axpy") of
+                true -> case al_null(xa_air_l_uniq_expr_base(al_nth(2, Args), Env, St)) of
                     true -> nil;
-                    false -> case (Bn =:= "vec-set") of
-                        true -> "rt_fbip_vec_set";
-                        false -> case (Bn =:= "map-put") of
-                            true -> "rt_fbip_map_put";
-                            false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                    false -> "rt_fbip_f64_vec_axpy"
+                end;
+                false -> case (not ((Bn =:= "vec-set") orelse
+                    (Bn =:= "i64-vec-set") orelse
+                    (Bn =:= "f64-vec-set") orelse
+                    (Bn =:= "f32-vec-set") orelse
+                    (Bn =:= "i32-vec-set") orelse
+                    (Bn =:= "u8-vec-set") orelse
+                    (Bn =:= "map-put"))) of
+                    true -> nil;
+                    false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                        true -> nil;
+                        false -> case (Bn =:= "vec-set") of
+                            true -> "rt_fbip_vec_set";
+                            false -> case (Bn =:= "map-put") of
+                                true -> "rt_fbip_map_put";
+                                false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                            end
                         end
                     end
                 end
@@ -12413,21 +12484,24 @@ xa_air_l_cmod_prim_guard_expr(VarSym, Pt) ->
                                         true -> ['__xa_b_mapp', VarSym];
                                         false -> case (Pt =:= "slice") of
                                             true -> ['__xa_b_slicep', VarSym];
-                                            false -> case (Pt =:= "pid") of
-                                                true -> ['__xa_b_pidp', VarSym];
-                                                false -> case (Pt =:= "future") of
-                                                    true -> ['__xa_b_futurep', VarSym];
-                                                    false -> case (Pt =:= "i64-vec") of
-                                                        true -> ['__xa_b_i64-vecp', VarSym];
-                                                        false -> case (Pt =:= "f64-vec") of
-                                                            true -> ['__xa_b_f64-vecp', VarSym];
-                                                            false -> case (Pt =:= "f32-vec") of
-                                                                true -> ['__xa_b_f32-vecp', VarSym];
-                                                                false -> case (Pt =:= "i32-vec") of
-                                                                    true -> ['__xa_b_i32-vecp', VarSym];
-                                                                    false -> case (Pt =:= "u8-vec") of
-                                                                        true -> ['__xa_b_u8-vecp', VarSym];
-                                                                        false -> nil
+                                            false -> case (Pt =:= "strbuf") of
+                                                true -> ['__xa_b_strbufp', VarSym];
+                                                false -> case (Pt =:= "pid") of
+                                                    true -> ['__xa_b_pidp', VarSym];
+                                                    false -> case (Pt =:= "future") of
+                                                        true -> ['__xa_b_futurep', VarSym];
+                                                        false -> case (Pt =:= "i64-vec") of
+                                                            true -> ['__xa_b_i64-vecp', VarSym];
+                                                            false -> case (Pt =:= "f64-vec") of
+                                                                true -> ['__xa_b_f64-vecp', VarSym];
+                                                                false -> case (Pt =:= "f32-vec") of
+                                                                    true -> ['__xa_b_f32-vecp', VarSym];
+                                                                    false -> case (Pt =:= "i32-vec") of
+                                                                        true -> ['__xa_b_i32-vecp', VarSym];
+                                                                        false -> case (Pt =:= "u8-vec") of
+                                                                            true -> ['__xa_b_u8-vecp', VarSym];
+                                                                            false -> nil
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -12447,8 +12521,8 @@ xa_air_l_cmod_prim_guard_expr(VarSym, Pt) ->
     end.
 
 %% Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-%% the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
-%% scalar `h.check`).
+%% the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
+%% scalar `h.check`, preserving the entry binding's ownership facts.
 xa_air_l_cmod_struct_guard_nonopt(VarSym, Pt, Cmod) ->
     case (not is_list(Pt)) of
         true -> nil;
@@ -12780,6 +12854,7 @@ xa_air_l_cmod_guard_reserved_names() ->
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
+        "__xa_b_strbufp",
         "__xa_b_pidp",
         "__xa_b_futurep",
         "__xa_b_i64-vecp",
@@ -17340,7 +17415,8 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                     (Rtn =:= "rt_b_symbol_to_string") orelse
                                                                     (Rtn =:= "rt_b_mmap_file") orelse
                                                                     (Rtn =:= "rt_b_read_file") orelse
-                                                                    (Rtn =:= "rt_b_bytes_concat")) of
+                                                                    (Rtn =:= "rt_b_bytes_concat") orelse
+                                                                    (Rtn =:= "rt_b_strbuf_to_str")) of
                                                                     true -> "string";
                                                                     false -> case ((Rtn =:= "rt_b_vec") orelse (Rtn =:= "rt_b_vec_set") orelse (Rtn =:= "rt_fbip_vec_set")) of
                                                                         true -> "vec";
@@ -17360,7 +17436,11 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                                     (Rtn =:= "rt_b_bytes_skip_ws") orelse
                                                                                     (Rtn =:= "rt_b_bytes_scan_atom") orelse
                                                                                     (Rtn =:= "rt_b_bytes_find_byte") orelse
-                                                                                    (Rtn =:= "rt_b_bytes_u32_at")) of
+                                                                                    (Rtn =:= "rt_b_bytes_u32_at") orelse
+                                                                                    (Rtn =:= "rt_b_bytes_find_byte_in") orelse
+                                                                                    (Rtn =:= "rt_b_bytes_find_json_special") orelse
+                                                                                    (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
+                                                                                    (Rtn =:= "rt_b_strbuf_len")) of
                                                                                     true -> "fix";
                                                                                     false -> nil
                                                                                 end
@@ -18136,13 +18216,16 @@ xa_air_h2l_kind_spec(K) ->
                                                                                     true -> [subtags | [184]];
                                                                                     false -> case (K =:= "slice") of
                                                                                         true -> [subtags | [200]];
-                                                                                        false -> case (K =:= "f64") of
-                                                                                            true -> [subtags | [216]];
-                                                                                            false -> case (K =:= "hnode") of
-                                                                                                true -> [subtags | [232]];
-                                                                                                false -> case (K =:= "u8-vec") of
-                                                                                                    true -> [subtags | [248]];
-                                                                                                    false -> nil
+                                                                                        false -> case (K =:= "strbuf") of
+                                                                                            true -> [subtags | [208]];
+                                                                                            false -> case (K =:= "f64") of
+                                                                                                true -> [subtags | [216]];
+                                                                                                false -> case (K =:= "hnode") of
+                                                                                                    true -> [subtags | [232]];
+                                                                                                    false -> case (K =:= "u8-vec") of
+                                                                                                        true -> [subtags | [248]];
+                                                                                                        false -> nil
+                                                                                                    end
                                                                                                 end
                                                                                             end
                                                                                         end
