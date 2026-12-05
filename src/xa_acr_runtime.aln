@@ -11,8 +11,9 @@
 ;;; AcrActor (256 B): mailbox lock +64 protects queue, length +168, inline word +200, and inline monitor +240.
 ;;; Inline spawn args (0-2 immediates/PIDs) use +112 tag 1..15 with payloads in +224/+232.
 ;;; Link nodes +176 and lookups hold refs at +208; the scheduler owns one ref until reap.
-;;; Wake token +216 is consumed once per park; each waiter loops on its own completion word.
-;;; AcrWorker (192 B): +0 protects runqueue +8/+16 (length +152), timers +24, and runnext +80; +120 caps handoff
+;;; Wake token +216 is consumed once per park; each waiter loops on its own completion word. A timed park keeps its
+;;; deadline at +128 and, while in its worker's timer heap, its heap index at +136 and membership flag +144.
+;;; AcrWorker (192 B): +0 protects runqueue +8/+16 (length +152), timer min-heap +24, and runnext +80; +120 caps handoff
 ;;; streaks; +144 is the timer-scan tick, +160 the runq drain epoch; +176 is the atomic sleep intent.
 ;;; ============================================================================
 
@@ -84,6 +85,7 @@
         (quad-data 0)
         (label "acr_rr_seed")
         (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
         (label "acr_main_lock")
         (quad-data 0)
         (label "acr_main_act")
@@ -877,7 +879,8 @@
         (store i64 (i64->ptr fp) 0 act)
         (call-void "rt_spin_unlock" lk)))
 
-    ;; Reserve the 65536 actor buckets followed by 64 cacheline-separated stripe locks.
+    ;; Reserve the 65536 actor buckets followed by 256 cacheline-separated stripe locks (bucket & 255), so 16..64
+    ;; workers spawning, looking up and exiting concurrently rarely share a stripe or its cache line.
     (routine "rt_acr_tbl_ensure" () -> (i64)
       (attrs noguard)
       (let* ((tp i64 (sym-addr "acr_tbl_ptr"))
@@ -888,7 +891,7 @@
           (set! tbl (load-acq i64 (i64->ptr tp) 0))
           (if (!= tbl 0)
             (progn (call-void "rt_spin_unlock" lk) (ret tbl)))
-          (let ((m i64 (sys mmap 0 528384 3 34 -1 0)))
+          (let ((m i64 (sys mmap 0 540672 3 34 -1 0)))
             (if (or (<= m 0) (u> m -4096))
               (progn
                 (call-void "rt_spin_unlock" lk)
@@ -905,7 +908,7 @@
         (if (== tbl 0) (ret))
         (let* ((lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
                (bkt i64 (and lid 65535))
-               (lk i64 (+ (+ tbl 524288) (shl (and bkt 63) 6))))
+               (lk i64 (+ (+ tbl 524288) (shl (and bkt 255) 6))))
           (call-void "rt_spin_lock" lk)
           (let ((bkts ptr (i64->ptr tbl)))
             (store i64 (i64->ptr act) 160 (loadx i64 bkts bkt 8 0))
@@ -924,7 +927,7 @@
         (if (== tbl 0) (ret 0))
         (let* ((lid i64 (and local_id 4294967295))
                (bkt i64 (and lid 65535))
-               (lk i64 (+ (+ tbl 524288) (shl (and bkt 63) 6))))
+               (lk i64 (+ (+ tbl 524288) (shl (and bkt 255) 6))))
           (call-void "rt_spin_lock" lk)
           (let ((cur i64 (loadx i64 (i64->ptr tbl) bkt 8 0)))
             (while (!= cur 0)
@@ -944,7 +947,7 @@
         (if (== tbl 0) (ret))
         (let* ((lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
                (bkt i64 (and lid 65535))
-               (lk i64 (+ (+ tbl 524288) (shl (and bkt 63) 6))))
+               (lk i64 (+ (+ tbl 524288) (shl (and bkt 255) 6))))
           (call-void "rt_spin_lock" lk)
           (let ((cur i64 (loadx i64 (i64->ptr tbl) bkt 8 0))
                 (prev i64 0))
@@ -976,6 +979,117 @@
             (progn
               (store i64 (i64->ptr tl) 56 act)
               (store i64 wp 16 act))))))
+
+    ;; Per-worker timer heap (w+24, caller holds w.lock): a binary min-heap of 16-byte (deadline_ns, act) entries
+    ;; after a [len, cap] header, in one anonymous mapping of cap*16+16 bytes. A member keeps its index in act+136
+    ;; and act+144 = 1. Sift entry (dl, act) up from hole i, moving larger parents down and refreshing their index.
+    (routine "rt_acr_theap_up" ((h i64) (i i64) (dl i64) (act i64)) -> ()
+      (attrs noguard)
+      (let ((hp ptr (i64->ptr h))
+            (j i64 i))
+        (while (> j 0)
+          (let* ((p i64 (shr (- j 1) 1))
+                 (pdl i64 (loadx i64 hp (shl p 1) 8 16)))
+            (if (<= pdl dl) (break))
+            (let ((pact i64 (loadx i64 hp (shl p 1) 8 24)))
+              (storex i64 hp (shl j 1) 8 16 pdl)
+              (storex i64 hp (shl j 1) 8 24 pact)
+              (store i64 (i64->ptr pact) 136 j))
+            (set! j p)))
+        (storex i64 hp (shl j 1) 8 16 dl)
+        (storex i64 hp (shl j 1) 8 24 act)
+        (store i64 (i64->ptr act) 136 j)))
+
+    ;; Sift entry (dl, act) down from hole i of the timer heap (length h+0), moving the earlier child up each level.
+    (routine "rt_acr_theap_down" ((h i64) (i i64) (dl i64) (act i64)) -> ()
+      (attrs noguard)
+      (let ((hp ptr (i64->ptr h))
+            (n i64 (load i64 (i64->ptr h) 0))
+            (j i64 i))
+        (while (== 1 1)
+          (let ((c i64 (+ (shl j 1) 1)))
+            (if (>= c n) (break))
+            (let ((cdl i64 (loadx i64 hp (shl c 1) 8 16)))
+              (if (< (+ c 1) n)
+                (let ((c2dl i64 (loadx i64 hp (shl (+ c 1) 1) 8 16)))
+                  (if (< c2dl cdl)
+                    (progn
+                      (set! c (+ c 1))
+                      (set! cdl c2dl)))))
+              (if (>= cdl dl) (break))
+              (let ((cact i64 (loadx i64 hp (shl c 1) 8 24)))
+                (storex i64 hp (shl j 1) 8 16 cdl)
+                (storex i64 hp (shl j 1) 8 24 cact)
+                (store i64 (i64->ptr cact) 136 j))
+              (set! j c))))
+        (storex i64 hp (shl j 1) 8 16 dl)
+        (storex i64 hp (shl j 1) 8 24 act)
+        (store i64 (i64->ptr act) 136 j)))
+
+    ;; Delete heap entry i in O(log N): the last entry fills the hole and sifts up or down. Clears neither the
+    ;; removed actor's membership words nor its descriptor pin (callers own both).
+    (routine "rt_acr_theap_delete" ((h i64) (i i64)) -> ()
+      (attrs noguard)
+      (let* ((hp ptr (i64->ptr h))
+             (last i64 (- (load i64 hp 0) 1)))
+        (store i64 hp 0 last)
+        (if (!= i last)
+          (let ((ldl i64 (loadx i64 hp (shl last 1) 8 16))
+                (lact i64 (loadx i64 hp (shl last 1) 8 24)))
+            (if (and (> i 0) (< ldl (loadx i64 hp (shl (shr (- i 1) 1) 1) 8 16)))
+              (call-void "rt_acr_theap_up" h i ldl lact)
+              (call-void "rt_acr_theap_down" h i ldl lact))))))
+
+    ;; Link a timed park of act (caller holds w.lock, act+144 == 0) in O(log N), taking the descriptor pin the heap
+    ;; holds until removal. Grows the mapping by doubling; returns 0 (nothing linked) only if mmap fails.
+    (routine "rt_acr_timer_insert_locked" ((w i64) (act i64) (dl i64)) -> (i64)
+      (attrs noguard)
+      (let ((h i64 (load i64 (i64->ptr w) 24)))
+        (if (or (== h 0) (>= (load i64 (i64->ptr h) 0) (load i64 (i64->ptr h) 8)))
+          (let* ((ocap i64 (if (== h 0) 0 (load i64 (i64->ptr h) 8)))
+                 (obytes i64 (+ (shl ocap 4) 16))
+                 (nbytes i64 (if (== h 0) 4096 (shl obytes 1)))
+                 (m i64 (sys mmap 0 nbytes 3 34 -1 0)))
+            (if (or (<= m 0) (u> m -4096)) (ret 0))
+            (if (!= h 0)
+              (progn
+                (memcpy (i64->ptr m) (i64->ptr h) (+ (shl (load i64 (i64->ptr h) 0) 4) 16))
+                (sys-void munmap h obytes)))
+            (store i64 (i64->ptr m) 8 (- (shr nbytes 4) 1))
+            (store i64 (i64->ptr w) 24 m)
+            (set! h m)))
+        (xadd i64 (i64->ptr act) 208 1)
+        (store i64 (i64->ptr act) 144 1)
+        (let ((n i64 (load i64 (i64->ptr h) 0)))
+          (store i64 (i64->ptr h) 0 (+ n 1))
+          (call-void "rt_acr_theap_up" h n dl act))
+        (ret 1)))
+
+    ;; Re-key a heap member act to deadline dl in O(log N) (caller holds w.lock and act+144 != 0).
+    (routine "rt_acr_timer_update_locked" ((w i64) (act i64) (dl i64)) -> ()
+      (attrs noguard)
+      (let* ((h i64 (load i64 (i64->ptr w) 24))
+             (i i64 (load i64 (i64->ptr act) 136))
+             (old i64 (loadx i64 (i64->ptr h) (shl i 1) 8 16)))
+        (if (< dl old)
+          (call-void "rt_acr_theap_up" h i dl act)
+          (call-void "rt_acr_theap_down" h i dl act))))
+
+    ;; Unlink act from worker w's timer heap in O(log N) when a message, kill or untimed re-park wakes it before its
+    ;; deadline (caller holds w.lock), dropping the heap's descriptor pin. A no-op when act is not a member. A
+    ;; member index that does not name act is heap corruption and fails stop.
+    (routine "rt_acr_timer_remove_locked" ((w i64) (act i64)) -> ()
+      (attrs noguard)
+      (if (== (load i64 (i64->ptr act) 144) 0) (ret))
+      (let* ((h i64 (load i64 (i64->ptr w) 24))
+             (i i64 (load i64 (i64->ptr act) 136)))
+        (if (or (== h 0) (u>= i (load i64 (i64->ptr h) 0))
+                (!= (loadx i64 (i64->ptr h) (shl i 1) 8 24) act))
+          (progn (sys-void exit_group 125) (ret)))
+        (call-void "rt_acr_theap_delete" h i)
+        (store i64 (i64->ptr act) 144 0)
+        (store i64 (i64->ptr act) 136 0)
+        (call-void "rt_acr_desc_release" act)))
 
     ;; Account n actors leaving w's runq (caller holds w.lock); each drain to empty bumps the drain epoch w+160,
     ;; which thieves use to tell a worker that keeps clearing its own backlog from one that is falling behind.
@@ -1384,6 +1498,10 @@
             (let ((widx2 i64 (load i64 (i64->ptr act) 8)))
               (if (== widx2 widx)
                 (progn
+                  ;; Unlink a timed parked recipient from this worker's timer heap first (O(log N), under w.lock):
+                  ;; it is no longer pinned to w, so it may take the runnext or peer handoff below like any other.
+                  (if (== (load i64 (i64->ptr act) 16) 4)
+                    (call-void "rt_acr_timer_remove_locked" w act))
                   (if (== (load i64 (i64->ptr act) 16) 4)
                     ;; The seeded simulator picks only from the FIFO, so every delivery there (send, exit signal,
                     ;; down notice) takes the queued path below instead of the runnext handoff.
@@ -1690,49 +1808,39 @@
                 (pushed_timer i64 0)
                 (wake_peer_t i64 0))
             (call-void "rt_spin_lock" w)
-            ;; Scan & compact active timers whenever this worker may go idle (empty runnext and runq, so min_dl is
-            ;; always fresh before any sleep) and on every 16th iteration (w+144 tick), so timers still fire under
-            ;; CPU saturation without a clock_gettime syscall on every scheduling decision. A node holds one descriptor
-            ;; reference (taken at link, act+144 0 -> 1) dropped only here at unlink, so an actor woken and reaped
-            ;; between scans can never have its descriptor recycled while the list still points at it.
+            ;; Fire expired timers whenever this worker may go idle (empty runnext and runq, so min_dl is always fresh
+            ;; before any sleep) and on every 16th iteration (w+144 tick), so timers still fire under CPU saturation
+            ;; without a clock read on every scheduling decision. The per-worker min-heap makes an empty heap or a
+            ;; not-yet-due earliest deadline (heap[0]) an O(1) check however many actors sleep, and pops each expired
+            ;; entry in O(log N) (at most 1024 per scan, so a mass expiry never holds w.lock for long). An entry holds
+            ;; one descriptor reference (taken at insert, act+144 0 -> 1) dropped at pop or exact removal.
             (store i64 (i64->ptr w) 144 (+ (load i64 (i64->ptr w) 144) 1))
-            (if (and (!= (load i64 (i64->ptr w) 24) 0)
-                     (or (== (and (load i64 (i64->ptr w) 144) 15) 0)
-                         (and (== (load i64 (i64->ptr w) 80) 0) (== (load i64 (i64->ptr w) 8) 0))))
-              (let ((now i64 (call "rt_w1s_now_ns"))
-                    (cur i64 (load i64 (i64->ptr w) 24))
-                    (prev i64 0))
-                (while (!= cur 0)
-                  (let* ((nxt i64 (load i64 (i64->ptr cur) 136))
-                         (st i64 (load i64 (i64->ptr cur) 16))
-                         (dl i64 (load i64 (i64->ptr cur) 128)))
-                    (if (or (!= st 4) (<= dl 0))
-                      (progn
-                        (store i64 (i64->ptr cur) 136 0)
-                        (store i64 (i64->ptr cur) 144 0)
-                        (if (== prev 0)
-                          (store i64 (i64->ptr w) 24 nxt)
-                          (store i64 (i64->ptr prev) 136 nxt))
-                        ;; May be the last reference of an already reaped actor (recycles into this worker's
-                        ;; descriptor magazine; lock order w.lock -> acr_desc_lock).
-                        (call-void "rt_acr_desc_release" cur))
-                      (if (or (< now 0) (>= now dl))
+            (let ((th i64 (load i64 (i64->ptr w) 24)))
+              (if (and (!= th 0) (!= (load i64 (i64->ptr th) 0) 0)
+                       (or (== (and (load i64 (i64->ptr w) 144) 15) 0)
+                           (and (== (load i64 (i64->ptr w) 80) 0) (== (load i64 (i64->ptr w) 8) 0))))
+                (let ((now i64 (call "rt_w1s_now_ns"))
+                      (fired i64 0))
+                  (while (and (!= (load i64 (i64->ptr th) 0) 0) (< fired 1024)
+                              (or (< now 0) (>= now (load i64 (i64->ptr th) 16))))
+                    (let ((cur i64 (load i64 (i64->ptr th) 24))
+                          (dl i64 (load i64 (i64->ptr th) 16)))
+                      (call-void "rt_acr_theap_delete" th 0)
+                      (store i64 (i64->ptr cur) 136 0)
+                      (store i64 (i64->ptr cur) 144 0)
+                      ;; Every wake path unlinks its actor exactly, so a member is parked on this deadline; the
+                      ;; state recheck only keeps a stale entry from ever re-queuing a running actor.
+                      (if (and (== (load i64 (i64->ptr cur) 16) 4) (== (load i64 (i64->ptr cur) 128) dl))
                         (progn
-                          (store i64 (i64->ptr cur) 136 0)
-                          (store i64 (i64->ptr cur) 144 0)
                           (store i64 (i64->ptr cur) 128 0)
-                          (if (== prev 0)
-                            (store i64 (i64->ptr w) 24 nxt)
-                            (store i64 (i64->ptr prev) 136 nxt))
                           (store i64 (i64->ptr cur) 16 0)
                           (call-void "rt_acr_runq_push_locked" w cur)
-                          (call-void "rt_acr_desc_release" cur)
-                          (set! pushed_timer 1))
-                        (progn
-                          (set! prev cur)
-                          (if (or (== min_dl 0) (< dl min_dl))
-                            (set! min_dl dl)))))
-                    (set! cur nxt)))))
+                          (set! pushed_timer 1)))
+                      ;; Lock order w.lock -> acr_desc_lock when this is the last reference.
+                      (call-void "rt_acr_desc_release" cur)
+                      (set! fired (+ fired 1))))
+                  (if (!= (load i64 (i64->ptr th) 0) 0)
+                    (set! min_dl (load i64 (i64->ptr th) 16))))))
             (if (!= (load i64 (i64->ptr w) 184) 0)
               ;; Seeded simulator: start only after native main's deterministic batch, then pick a seeded FIFO slot.
               (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)
@@ -1958,6 +2066,7 @@
                         (if (or (!= (load i64 (i64->ptr act) 168) 0)
                                 (== (load-acq i64 (i64->ptr act) 192) 2))
                           (progn
+                            (call-void "rt_acr_timer_remove_locked" w act)
                             (store i64 (i64->ptr act) 16 0)
                             (store i64 (i64->ptr act) 128 0)
                             (call-void "rt_acr_runq_push_locked" w act)
@@ -1969,14 +2078,19 @@
                             (if (> park_dl 0)
                               (progn
                                 (store i64 (i64->ptr act) 128 park_dl)
+                                ;; Every wake unlinks exactly, so a member here is only defensive: re-key it in place.
                                 (if (== (load i64 (i64->ptr act) 144) 0)
-                                  (progn
-                                    ;; The timer node's descriptor pin, dropped by the scan that unlinks it.
-                                    (xadd i64 (i64->ptr act) 208 1)
-                                    (store i64 (i64->ptr act) 136 (load i64 (i64->ptr w) 24))
-                                    (store i64 (i64->ptr w) 24 act)
-                                    (store i64 (i64->ptr act) 144 1))))
-                              (store i64 (i64->ptr act) 128 0))))
+                                  (if (== (call "rt_acr_timer_insert_locked" w act park_dl) 0)
+                                    (progn
+                                      ;; No heap memory: requeue instead, so recv re-checks its deadline and never
+                                      ;; sleeps past it.
+                                      (store i64 (i64->ptr act) 16 0)
+                                      (store i64 (i64->ptr act) 128 0)
+                                      (call-void "rt_acr_runq_push_locked" w act)))
+                                  (call-void "rt_acr_timer_update_locked" w act park_dl)))
+                              (progn
+                                (call-void "rt_acr_timer_remove_locked" w act)
+                                (store i64 (i64->ptr act) 128 0)))))
                         (call-void "rt_spin_unlock" w)
                         (call-void "rt_spin_unlock" mlk)
                         (if (!= detach 0) (call-void "rt_acr_tc_put" atc))
@@ -1990,6 +2104,7 @@
                           ;; YIELD_PARK_IO: distinct state 5 (ST_WAITING_IO) so recv/force_exit cannot prematurely wake I/O.
                           (call-void "rt_spin_lock" mlk)
                           (call-void "rt_spin_lock" w)
+                          (call-void "rt_acr_timer_remove_locked" w act)
                           (if (!= (load-acq i64 (i64->ptr act) 216) 0)
                             (progn
                               (store i64 (i64->ptr act) 16 0)
@@ -2930,6 +3045,7 @@
         (if (== (and (val->i64 st) 7) 1)
           (let ((hd val (load val (i64->ptr (- (val->i64 st) 1)) 8))
                 (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+            (if (!= (and (val->i64 hd) 7) 1) (tailcall "rt_w2p_err_type_val"))
             (tc-store root-stash tl)
             (ret (load val (i64->ptr (- (val->i64 hd) 1)) 8)))))
       (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" -1)
@@ -2943,10 +3059,12 @@
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let ((st val (tc-load root-stash)))
           (if (== (and (val->i64 st) 7) 1)
-            (let ((hd val (load val (i64->ptr (- (val->i64 (load val (i64->ptr (- (val->i64 st) 1)) 8)) 1)) 8))
-                  (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+            (let* ((env val (load val (i64->ptr (- (val->i64 st) 1)) 8))
+                   (tl val (load val (i64->ptr (- (val->i64 st) 1)) 16)))
+              (if (!= (and (val->i64 env) 7) 1) (tailcall "rt_w2p_err_type_val"))
               (tc-store root-stash tl)
-              (let ((ok_s val (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
+              (let* ((hd val (load val (i64->ptr (- (val->i64 env) 1)) 8))
+                     (ok_s val (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
                 (ret (call "rt_b_cons" ok_s hd))))))
         ;; Poll the mailbox before reading the clock: a recv-timeout that finds mail costs no clock_gettime.
         (let-mv ((mv0 val) (ok0 i64)) (call "rt_acr_recv_mbox_impl" 0)
@@ -3119,6 +3237,12 @@
       (list "rt_acr_tbl_insert" (list "i64") nil)
       (list "rt_acr_tbl_lookup" (list "i64") (list "i64"))
       (list "rt_acr_tbl_unlink" (list "i64") nil)
+      (list "rt_acr_theap_up" (list "i64" "i64" "i64" "i64") nil)
+      (list "rt_acr_theap_down" (list "i64" "i64" "i64" "i64") nil)
+      (list "rt_acr_theap_delete" (list "i64" "i64") nil)
+      (list "rt_acr_timer_insert_locked" (list "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_timer_update_locked" (list "i64" "i64" "i64") nil)
+      (list "rt_acr_timer_remove_locked" (list "i64" "i64") nil)
       (list "rt_acr_runq_push_locked" (list "i64" "i64") nil)
       (list "rt_acr_runq_dec_locked" (list "i64" "i64") nil)
       (list "rt_acr_pop_ready" (list "i64") (list "i64"))
