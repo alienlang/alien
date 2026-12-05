@@ -6020,17 +6020,41 @@
          (t nbase))))
     (t (xae-host-map-del-eq m k plain))))
 
-;; Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
-(def xae-push-eq-map ((ma map) (mb map) (ks (list any)) (nd i64) (stk (list any)) (plain bool))
+;; Matches key k of a map entry in host map mb for map equality: (v) when found, nil when absent. In plain mode
+;; (no raw structs in the program), uses a direct native HAMT lookup without scanning for NaN or raw structs.
+(def xae-equal-map-get ((mb map) k (plain bool))
+  (let ((v (if plain
+             (get-or mb k xae-unbound-sentinel)
+             (xae-map-get-eq mb k xae-unbound-sentinel nil))))
+    (if (eq v xae-unbound-sentinel) nil (list v))))
+
+;; Orders map keys scalar-first (their lookups never reach the depth cap), then compound, so xae-equal-map-entries
+;; settles every scalar-keyed entry before a compound key lookup that might raise.
+(def xae-equal-map-key-order ((ks (list any)) (sc (list any)) (cp (list any))) -> (list any)
+  (cond
+    ((null ks) (append (reverse sc) (reverse cp)))
+    ((or (pairp (car ks)) (vecp (car ks)) (mapp (car ks))) (xae-equal-map-key-order (cdr ks) sc (cons (car ks) cp)))
+    (t (xae-equal-map-key-order (cdr ks) (cons (car ks) sc) cp))))
+
+;; Decides the entries of two non-identical equal-size host maps like AOT rt_w1d_hnode_subset, whatever the entry order:
+;; nil as soon as a key is absent or a value pair is unequal, else 'undec when a value comparison (probe mode at depth
+;; nd) hit the depth cap, else t; threads ok-self/ok-cnt so shared NaN-free DAG values are not rescanned per entry.
+(def xae-equal-map-entries ((ma map) (mb map) (ks (list any)) (nd i64) (undec bool) (ok-self (list any)) (ok-cnt i64) (plain bool))
   (if (null ks)
-    (cons t stk)
+    (values (if undec 'undec t) ok-self ok-cnt)
     (let* ((k (car ks))
-           (vb (if plain
-                 (get-or mb k xae-unbound-sentinel)
-                 (xae-map-get-eq mb k xae-unbound-sentinel nil))))
-      (if (eq vb xae-unbound-sentinel)
-        nil
-        (xae-push-eq-map ma mb (cdr ks) nd (cons (cons nd (cons (get ma k) vb)) stk) plain)))))
+           (hit (xae-equal-map-get mb k plain)))
+      (if (null hit)
+        (values nil ok-self ok-cnt)
+        (bind (r ok2 cnt2) (xae-equal-loop (list (cons nd (cons (get ma k) (car hit)))) ok-self ok-cnt t plain)
+          (cond
+            ((null r) (values nil ok2 cnt2))
+            ((eq r t) (xae-equal-map-entries ma mb (cdr ks) nd undec ok2 cnt2 plain))
+            (t (xae-equal-map-entries ma mb (cdr ks) nd t ok2 cnt2 plain))))))))
+
+;; Resolves a depth-cap hit while expanding a container in xae-equal-loop: 'undec in probe mode, else the AOT error.
+(def xae-equal-depth-hit ((probe bool))
+  (if probe 'undec (xae-raise "Maximum recursion depth exceeded")))
 
 ;; Checks pointer identity membership (eq) in a list without triggering structural hashing or equality.
 (def xae-memq (x (xs (list any))) -> bool
@@ -6039,62 +6063,76 @@
     ((eq x (car xs)) t)
     (t (xae-memq x (cdr xs)))))
 
-;; Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
-;; IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
-(def xae-equal-loop ((stk (list any)) (ok-self (list any)) (ok-cnt i64) (plain bool)) -> bool
+;; Iteratively compares depth-tagged pairs on stk like AOT rt_w1d_eq_rec (IEEE NaN != NaN, raw-struct vs boxed-vec
+;; equality): identical operands are equal iff NaN-free (depth-unlimited DAG-safe xae-has-nan-p, memoized for up to
+;; 1024 objects in ok-self), and only expanding a non-identical container (pair, non-empty vec or map, raw struct) at
+;; depth 512 or deeper hits the cap. Returns (values res ok-self ok-cnt) with res t, nil, or 'undec in probe mode.
+(def xae-equal-loop ((stk (list any)) (ok-self (list any)) (ok-cnt i64) (probe bool) (plain bool))
   (if (null stk)
-    t
+    (values t ok-self ok-cnt)
     (let* ((ent (car stk))
            (rem (cdr stk))
            (d (car ent))
-           (p (cdr ent)))
+           (p (cdr ent))
+           (a (car p))
+           (b (cdr p)))
       (cond
-        ((fx< d 0)
-         (if (fx< ok-cnt 1024)
-           (xae-equal-loop rem (cons p ok-self) (fx+ ok-cnt 1) plain)
-           (xae-equal-loop rem ok-self ok-cnt plain)))
-        ((fx> d 512)
-         (xae-raise "Maximum recursion depth exceeded"))
+        ((and (eq a b) (or (null a) (symbolp a) (stringp a) (and (numberp a) (not (f64p a)))))
+         (xae-equal-loop rem ok-self ok-cnt probe plain))
+        ((eq a b)
+         (cond
+           ((xae-memq a ok-self) (xae-equal-loop rem ok-self ok-cnt probe plain))
+           ((xae-has-nan-p a) (values nil ok-self ok-cnt))
+           ((fx< ok-cnt 1024) (xae-equal-loop rem (cons a ok-self) (fx+ ok-cnt 1) probe plain))
+           (t (xae-equal-loop rem ok-self ok-cnt probe plain))))
+        ((or (xae-nan-map-p a) (xae-nan-map-p b))
+         (if (and (fx>= d 512) (xae-mapp a) (xae-mapp b) (fx= (xae-map-len-val a) (xae-map-len-val b)))
+           (values (xae-equal-depth-hit probe) ok-self ok-cnt)
+           (values nil ok-self ok-cnt)))
         (t
-         (let ((a (car p))
-               (b (cdr p)))
+         (let ((aa (if (xae-raw-struct-p a) (xae-raw-struct-inner a) a))
+               (bb (if (xae-raw-struct-p b) (xae-raw-struct-inner b) b)))
            (cond
-             ((and (eq a b) (or (null a) (symbolp a) (stringp a) (and (numberp a) (not (f64p a)))))
-              (xae-equal-loop rem ok-self ok-cnt plain))
-             ((and (eq a b) (xae-memq a ok-self))
-              (xae-equal-loop rem ok-self ok-cnt plain))
-             (t
-              (let ((aa (if (xae-raw-struct-p a) (xae-raw-struct-inner a) a))
-                    (bb (if (xae-raw-struct-p b) (xae-raw-struct-inner b) b))
-                    (rem2 (if (eq a b) (cons (cons -1 a) rem) rem)))
-                (cond
-                  ((or (xae-nan-map-p a) (xae-nan-map-p b))
-                   nil)
-                  ((and (pairp aa) (pairp bb))
-                   (let ((nd (fx+ d 1)))
-                     (xae-equal-loop
-                       (cons (cons nd (cons (car aa) (car bb)))
-                             (cons (cons d (cons (cdr aa) (cdr bb))) rem2))
-                       ok-self ok-cnt plain)))
-                  ((and (vecp aa) (vecp bb))
-                   (if (fx= (len aa) (len bb))
-                     (xae-equal-loop (xae-push-eq-vec aa bb (fx- (len aa) 1) (fx+ d 1) rem2) ok-self ok-cnt plain)
-                     nil))
-                  ((and (mapp aa) (mapp bb))
-                   (if (fx= (len aa) (len bb))
-                     (let ((pushed (xae-push-eq-map aa bb (map-keys aa) (fx+ d 1) rem2 plain)))
-                       (if pushed (xae-equal-loop (cdr pushed) ok-self ok-cnt plain) nil))
-                     nil))
-                  ((equal aa bb) (xae-equal-loop rem ok-self ok-cnt plain))
-                  (t nil)))))))))))
+             ((and (xae-raw-struct-p a) (xae-raw-struct-p b) (not (eq (xae-raw-struct-rkind a) (xae-raw-struct-rkind b))))
+              (values nil ok-self ok-cnt))
+             ((and (pairp aa) (pairp bb))
+              (if (fx>= d 512)
+                (values (xae-equal-depth-hit probe) ok-self ok-cnt)
+                (xae-equal-loop
+                  (cons (cons (fx+ d 1) (cons (car aa) (car bb)))
+                        (cons (cons d (cons (cdr aa) (cdr bb))) rem))
+                  ok-self ok-cnt probe plain)))
+             ((and (vecp aa) (vecp bb))
+              (cond
+                ((not (fx= (len aa) (len bb))) (values nil ok-self ok-cnt))
+                ((fx= (len aa) 0) (xae-equal-loop rem ok-self ok-cnt probe plain))
+                ((fx>= d 512) (values (xae-equal-depth-hit probe) ok-self ok-cnt))
+                (t (xae-equal-loop (xae-push-eq-vec aa bb (fx- (len aa) 1) (fx+ d 1) rem) ok-self ok-cnt probe plain))))
+             ((and (mapp aa) (mapp bb))
+              (cond
+                ((not (fx= (len aa) (len bb))) (values nil ok-self ok-cnt))
+                ((fx= (len aa) 0) (xae-equal-loop rem ok-self ok-cnt probe plain))
+                ((fx>= d 512) (values (xae-equal-depth-hit probe) ok-self ok-cnt))
+                (t
+                 (bind (r ok2 cnt2)
+                   (xae-equal-map-entries aa bb (xae-equal-map-key-order (map-keys aa) nil nil) (fx+ d 1) nil ok-self ok-cnt plain)
+                   (cond
+                     ((null r) (values nil ok2 cnt2))
+                     ((eq r t) (xae-equal-loop rem ok2 cnt2 probe plain))
+                     (t (values (xae-equal-depth-hit probe) ok2 cnt2)))))))
+             ((equal aa bb) (xae-equal-loop rem ok-self ok-cnt probe plain))
+             (t (values nil ok-self ok-cnt)))))))))
 
 ;; Avoids setting up an equality worklist for atoms, keeping the depth and NaN rules for compound values.
 (def- xae-equal-mode (a b (plain bool)) -> bool
   (if (or (pairp a) (vecp a) (mapp a) (pairp b) (vecp b) (mapp b))
-    (xae-equal-loop (list (cons 0 (cons a b))) nil 0 plain)
+    (bind (r _ok _cnt) (xae-equal-loop (list (cons 0 (cons a b))) nil 0 nil plain)
+      (eq r t))
     (equal a b)))
 
-;; Structural equality uses the conservative raw-struct path when no program provenance is available.
+;; Structural equality matching AOT semantics (512-level container cap, identical operands NaN-checked at any depth,
+;; order-independent map entries, raw-struct vs boxed-vec parity); uses the conservative raw-struct path when no
+;; program provenance is available.
 (def xae-equal (a b) -> bool
   (xae-equal-mode a b nil))
 

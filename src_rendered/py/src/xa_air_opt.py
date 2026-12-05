@@ -951,19 +951,22 @@ def xa_air_opt_dense_cap() -> int:
 # Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 # local
 def xa_air_opt_rpo_dense(blocks, blkidx, scan_insts_p, succs):
-    s0 = xa_air_opt_succs_at(succs, 0, blocks, blkidx, scan_insts_p)
     nb = al_len(blocks)
-    if (s0 is None):
-        return [0]
-    elif (nb <= xa_air_opt_dense_cap()):
-        return xa_air_opt_rpo_dfs_dense(0, s0, None, i64_vec_set(([0] * nb), 0, 1), None, blocks, blkidx, scan_insts_p, succs)
+    if (nb <= 0):
+        return None
     else:
-        sm = (
-            xa_air_opt_rpo_succs(blocks, 1, nb, blkidx, scan_insts_p, map_put({}, 0, s0))
-            if (succs is None)
-            else succs
-        )
-        return xa_air_v_dfs_rpo_loop([cons(0, s0)], map_put({}, 0, True), None, sm)
+        s0 = xa_air_opt_succs_at(succs, 0, blocks, blkidx, scan_insts_p)
+        if (s0 is None):
+            return [0]
+        elif (nb <= xa_air_opt_dense_cap()):
+            return xa_air_opt_rpo_dfs_dense(0, s0, None, i64_vec_set(([0] * nb), 0, 1), None, blocks, blkidx, scan_insts_p, succs)
+        else:
+            sm = (
+                xa_air_opt_rpo_succs(blocks, 1, nb, blkidx, scan_insts_p, map_put({}, 0, s0))
+                if (succs is None)
+                else succs
+            )
+            return xa_air_v_dfs_rpo_loop([cons(0, s0)], map_put({}, 0, True), None, sm)
 
 # Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
 def xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd):
@@ -11734,7 +11737,11 @@ def xa_air_opt_selftest():
                 al_bool((not (fn_eff_unpriv is None))) and
                 al_bool(al_num_eq(xa_air_fn_effects(fn_eff_unpriv), 127))
             )
-        ), "l-unpriv-callrt-no-eff-forge")
+        ), "l-unpriv-callrt-no-eff-forge"),
+        xa_air_opt_st_check((
+            lambda er:
+                (al_bool((head(er) is None)) and al_bool(al_num_eq(al_len(tail(er)), 0)))
+        )(xa_air_opt_blks_rpo_opt([], None, None)), "rpo-empty-blocks")
     ]
     fails = xa_air_opt_st_collect_fails(checks, None)
     if (fails is None):

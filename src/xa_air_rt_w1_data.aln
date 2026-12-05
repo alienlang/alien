@@ -2114,7 +2114,8 @@
                   (set! h (shr h 5))))))
           (ret (i64->val 0)))))
 
-    ;; HAMT pair lookup forwarding equal depth budget rem and precomputed stack floor slim for map equality.
+    ;; HAMT pair lookup for map equality forwarding the key-comparison depth budget rem and precomputed stack floor
+    ;; slim; returns the stored (k . v) pair, 0 when absent, or 2 when undecided (probe_bit set in rem).
     (routine "rt_w1d_map_find_pair_eq" ((m val) (k val) (rem i64) (slim i64)) -> (val)
       (attrs noguard)
       (let ((cur_w i64 (val->i64 (load val (i64->ptr (val->i64 m)) 11))))
@@ -2152,57 +2153,71 @@
                   (set! h (shr h 5))))))
           (ret (i64->val 0)))))
 
-    ;; Unsandboxed HAMT subset walk for map equality (zero sandbox checks), propagating tri-state 0/1/2.
+    ;; Unsandboxed HAMT subset walk for map equality (zero sandbox checks). Every entry is decided in probe mode (its
+    ;; key looked up with a fresh 512-level budget exactly like get/has, its value compared at the caller's level budget
+    ;; rem), and an absent key or unequal value returns 0 at once, so the outcome never depends on trie order (the hash
+    ;; seed): an undecided entry yields 2 (probe_bit set in rem) or the depth error only after every other entry matched.
     (routine "rt_w1d_hnode_subset" ((hn val) (m2 val) (rem i64) (slim i64)) -> (i64)
       (attrs noguard)
       (let* ((hdr i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 0))
              (ns i64 (shr (- (shr hdr 8) 16) 3))
+             (und i64 0)
              (i i64 0))
         (while (< i ns)
           (let* ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16))
-                 (ew i64 (val->i64 el)))
+                 (ew i64 (val->i64 el))
+                 (r i64 1))
             (if (== (and ew 7) 1)
               (let* ((pr_i i64 (- ew 1))
                      (k val (load val (i64->ptr pr_i) 8))
                      (v1 val (load val (i64->ptr pr_i) 16))
-                     (f val (call "rt_w1d_map_find_pair_eq" m2 k rem slim))
+                     (f val (call "rt_w1d_map_find_pair_eq" m2 k 1025 slim))
                      (fw i64 (val->i64 f)))
                 (if (== fw 0) (ret 0))
-                (if (== fw 2) (ret 2))
-                (let* ((v2 val (load val (i64->ptr (- fw 1)) 16))
-                       (r i64 (call "rt_w1d_eq_rec" v1 v2 rem slim)))
-                  (if (!= r 1) (ret r))))
-              (let ((r i64 (call "rt_w1d_hnode_subset" el m2 rem slim)))
-                (if (!= r 1) (ret r)))))
+                (if (== fw 2)
+                  (set! r 2)
+                  (set! r (call "rt_w1d_eq_rec" v1 (load val (i64->ptr (- fw 1)) 16) (or rem 1) slim))))
+              (set! r (call "rt_w1d_hnode_subset" el m2 (or rem 1) slim)))
+            (if (== r 0) (ret 0))
+            (if (== r 2) (set! und 1)))
           (set! i (+ i 1)))
-        (ret 1)))
+        (if (== und 0) (ret 1))
+        (if (!= (and rem 1) 0) (ret 2))
+        (call-void "rt_err_depth")
+        (ret 0)))
 
     ;; Tier-1 sandbox HAMT subset walk for map equality: charges 1 fuel unit per visited HAMT slot, so equal and
-    ;; unequal maps both meter exact work without adding cost to unsandboxed calls; propagates tri-state 0/1/2.
+    ;; unequal maps both meter exact work without adding cost to unsandboxed calls; same order-independent probe-mode
+    ;; entry decisions and tri-state 0/1/2 result as rt_w1d_hnode_subset.
     (routine "rt_w1d_hnode_subset_sb" ((hn val) (m2 val) (rem i64) (slim i64)) -> (i64)
       (attrs noguard)
       (let* ((hdr i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 0))
              (ns i64 (shr (- (shr hdr 8) 16) 3))
+             (und i64 0)
              (i i64 0))
         (while (< i ns)
           (call-void "rt_w1d_sb_charge" 1)
           (let* ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16))
-                 (ew i64 (val->i64 el)))
+                 (ew i64 (val->i64 el))
+                 (r i64 1))
             (if (== (and ew 7) 1)
               (let* ((pr_i i64 (- ew 1))
                      (k val (load val (i64->ptr pr_i) 8))
                      (v1 val (load val (i64->ptr pr_i) 16))
-                     (f val (call "rt_w1d_map_find_pair_eq" m2 k rem slim))
+                     (f val (call "rt_w1d_map_find_pair_eq" m2 k 1025 slim))
                      (fw i64 (val->i64 f)))
                 (if (== fw 0) (ret 0))
-                (if (== fw 2) (ret 2))
-                (let* ((v2 val (load val (i64->ptr (- fw 1)) 16))
-                       (r i64 (call "rt_w1d_eq_rec" v1 v2 rem slim)))
-                  (if (!= r 1) (ret r))))
-              (let ((r i64 (call "rt_w1d_hnode_subset_sb" el m2 rem slim)))
-                (if (!= r 1) (ret r)))))
+                (if (== fw 2)
+                  (set! r 2)
+                  (set! r (call "rt_w1d_eq_rec" v1 (load val (i64->ptr (- fw 1)) 16) (or rem 1) slim))))
+              (set! r (call "rt_w1d_hnode_subset_sb" el m2 (or rem 1) slim)))
+            (if (== r 0) (ret 0))
+            (if (== r 2) (set! und 1)))
           (set! i (+ i 1)))
-        (ret 1)))
+        (if (== und 0) (ret 1))
+        (if (!= (and rem 1) 0) (ret 2))
+        (call-void "rt_err_depth")
+        (ret 0)))
 
     (routine "rt_b_make_map" () -> (val)
       (attrs noguard)
@@ -8450,6 +8465,8 @@
                 (set! slim (if (!= sb 0) (+ sb 20480) s0))))))
         (tailcall "rt_w1d_eq_rec" a b rem slim)))
 
+    ;; Raw struct rs (raw-i64 fields when is_i64 != 0, else raw-f64) against boxed struct vector bv, at the caller's child
+    ;; budget nrem: equal iff the slot counts, type symbols and numeric fields match; gated like an rt_w1d_eq_rec container.
     (routine "rt_w1d_eq_cross_struct" ((rs val) (bv val) (is_i64 i64) (nrem i64) (slim i64)) -> (i64)
       (attrs noguard)
       (let* ((rp_i i64 (- (val->i64 rs) 5))
@@ -8459,6 +8476,12 @@
              (bn i64 (load i64 (i64->ptr bp_i) 8)))
         (if (!= n bn) (ret 0))
         (if (<= n 0) (ret 1))
+        (if (or (< nrem 0) (and (!= slim 0) (u<= (fp-get) slim)))
+          (if (!= (and nrem 1) 0)
+            (ret 2)
+            (progn
+              (call-void "rt_err_depth")
+              (ret 0))))
         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ n 1)))
         (let* ((s0 val (load val (i64->ptr rp_i) 8))
                (v0 val (loadx val (i64->ptr bp_i) 0 8 16))
@@ -8845,6 +8868,8 @@
     ;; 16 KiB above the actor's PROT_NONE guard page on ACR green stacks). Both rem and slim are register-threaded
     ;; (no TC equal-depth slot is touched), so xa-try unwinds mid-probe cannot leave dirty equality state. Returns
     ;; 1=equal, 0=unequal, or 2=undecided when probe_bit is set and either the 512 depth cap or stack floor is hit.
+    ;; Only expanding a container (pair, non-empty vec or map, non-identical raw struct) consumes the budget: leaf
+    ;; values and identical operands compare at any level, so a 512-link chain compares whatever its innermost atoms are.
     (routine "rt_w1d_eq_rec" ((a val) (b val) (rem i64) (slim i64)) -> (i64)
       (attrs noguard)
       (let* ((wa0 i64 (val->i64 a))
@@ -8857,12 +8882,6 @@
               (if (== sk 0) (ret 1))
               (if (== sk 2) (ret (if (== (call "rt_w1d_has_nan" wa0) 0) 1 0))))))
         (if (or (!= ta0 (and wb0 7)) (== ta0 0)) (ret 0))
-        (if (or (< rem 2) (and (!= slim 0) (u<= (fp-get) slim)))
-          (if (!= (and rem 1) 0)
-            (ret 2)
-            (progn
-              (call-void "rt_err_depth")
-              (ret 0))))
         (let ((ca val a)
               (cb val b)
               (wa i64 wa0)
@@ -8871,6 +8890,12 @@
               (nrem i64 (- rem 2)))
           (while (== 1 1)
             (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" 1))
+            (if (and (== ta 1) (or (< rem 2) (and (!= slim 0) (u<= (fp-get) slim))))
+              (if (!= (and rem 1) 0)
+                (ret 2)
+                (progn
+                  (call-void "rt_err_depth")
+                  (ret 0))))
             (if (== ta 1)
               (let* ((pa_i i64 (- wa 1))
                      (pb_i i64 (- wb 1))
@@ -8932,6 +8957,12 @@
                         (cb_cnt i64 (load i64 (i64->ptr pb_i) 8)))
                     (if (!= ca_cnt cb_cnt) (ret 0))
                     (if (== ca_cnt 0) (ret 1))
+                    (if (or (< rem 2) (and (!= slim 0) (u<= (fp-get) slim)))
+                      (if (!= (and rem 1) 0)
+                        (ret 2)
+                        (progn
+                          (call-void "rt_err_depth")
+                          (ret 0))))
                     (if (== (tc-load sandbox) 2)
                       (tailcall "rt_w1d_hnode_subset_sb" (load val (i64->ptr pa_i) 16) cb nrem slim))
                     (tailcall "rt_w1d_hnode_subset" (load val (i64->ptr pa_i) 16) cb nrem slim)))
@@ -8939,6 +8970,13 @@
                   (let ((la i64 (load i64 (i64->ptr pa_i) 8))
                         (lb i64 (load i64 (i64->ptr pb_i) 8)))
                     (if (!= la lb) (ret 0))
+                    (if (== la 0) (ret 1))
+                    (if (or (< rem 2) (and (!= slim 0) (u<= (fp-get) slim)))
+                      (if (!= (and rem 1) 0)
+                        (ret 2)
+                        (progn
+                          (call-void "rt_err_depth")
+                          (ret 0))))
                     (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ la 1)))
                     (let ((k i64 0))
                       (while (< k la)
@@ -8997,6 +9035,12 @@
                 (if (or (== suba 120) (== suba 152))
                   (progn
                     (if (!= hdra hdrb) (ret 0))
+                    (if (and (!= wa wb) (or (< rem 2) (and (!= slim 0) (u<= (fp-get) slim))))
+                      (if (!= (and rem 1) 0)
+                        (ret 2)
+                        (progn
+                          (call-void "rt_err_depth")
+                          (ret 0))))
                     (let ((n i64 (shr (- (shr hdra 8) 16) 3)))
                       (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ n 1)))
                       (let ((s0a val (load val (i64->ptr (- (val->i64 ca) 5)) 8))

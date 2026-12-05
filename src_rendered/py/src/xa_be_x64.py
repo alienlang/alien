@@ -3392,7 +3392,8 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         )
         trefs = xa_air_ra_bridge_blk_refs_loop(tm_args, bmap, bpvids, vmap, None, None)
         abn_succs = abn_edges_m.get(i)
-        succs = xa_air_ra_iset_from_list(xa_append_fast(abn_succs, xa_append_fast(head(hcase_refs), head(trefs))))
+        norm_succs = xa_air_ra_iset_from_list(xa_append_fast(head(hcase_refs), head(trefs)))
+        succs = (norm_succs if (abn_succs is None) else xa_air_ra_iset_union(abn_succs, norm_succs))
         ecs = xa_append_fast(tail(hcase_refs), tail(trefs))
         ce_targets = (
             xa_air_ra_bridge_catch_enters_insts(insts, 0, ni, bmap, None)
@@ -3405,7 +3406,22 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
             else (True if (not al_num_eq((all_fmask & 192), 0)) else cret_p)
         )
         blk_sp = (blk_catch if al_truthy(blk_catch) else al_bool((not al_num_eq((all_fmask & 1), 0))))
-        mblk = xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets)
+        mblk = (
+            xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets)
+            if (abn_succs is None)
+            else xa_air_ra_mk_mblk_hca(
+                i,
+                bname,
+                cold_p,
+                handler_p,
+                params,
+                minsts,
+                succs,
+                ecs,
+                ce_targets,
+                norm_succs
+            )
+        )
         return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch))
 
 # Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
@@ -17781,15 +17797,15 @@ def xa_be_x64_ddb_index(xs, after_term, all_m, addr_m, dead, tramps):
                     else tramps
                 ))
             else:
-                return xa_be_x64_ddb_index(rest, after_term, all_m, addr_m, dead, tramps)
+                return xa_be_x64_ddb_index(rest, None, all_m, addr_m, dead, tramps)
         elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
             l = nth(2, ins)
             return xa_be_x64_ddb_index(rest, None, (all_m if (l in all_m) else map_put(all_m, l, True)), addr_m, dead, tramps)
         elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
             l = nth(1, ins)
             return xa_be_x64_ddb_index(rest, True, (all_m if (l in all_m) else map_put(all_m, l, True)), addr_m, dead, tramps)
-        elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16):
-            l = nth(2, ins)
+        elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47):
+            l = (nth(2, ins) if (op <= 16) else nth(1, ins))
             return xa_be_x64_ddb_index(rest, None, (all_m if (l in all_m) else map_put(all_m, l, True)), (addr_m if (l in addr_m) else map_put(addr_m, l, True)), dead, tramps)
         elif al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 75):
             return xa_be_x64_ddb_index(rest, True, all_m, addr_m, dead, tramps)
@@ -17861,7 +17877,8 @@ def xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach):
         else:
             return xa_be_x64_ddb_bfs(blks, nb, l2b, w1, rc1)
 
-# Emit only blocks present in `reach` back into a flat x86-64 IR list.
+# Emit reachable blocks back into a flat x86-64 IR list, keeping any bare `(51)` alignment directive
+# that `lv-split` separated immediately before a reachable block header.
 def xa_be_x64_ddb_emit(blks, i, nb, reach, acc):
     if (i >= nb):
         return reverse(acc)
@@ -17871,6 +17888,13 @@ def xa_be_x64_ddb_emit(blks, i, nb, reach, acc):
         __th_2 = xa_rev_prepend(al_at(b, 1), __th_1)
         __th_3 = xa_rev_prepend(reverse(al_at(b, 2)), __th_2)
         return xa_be_x64_ddb_emit(blks, al_wrap((i + 1)), nb, reach, __th_3)
+    elif ((al_wrap((i + 1)) < nb) and
+        (al_wrap((i + 1)) in reach) and
+        al_truthy((
+            lambda b:
+                (al_bool((al_at(b, 1) is None)) and al_equal(al_at(b, 2), [[51]]))
+        )(al_vec_ref(blks, i)))):
+        return xa_be_x64_ddb_emit(blks, al_wrap((i + 1)), nb, reach, cons([51], acc))
     else:
         return xa_be_x64_ddb_emit(blks, al_wrap((i + 1)), nb, reach, acc)
 
@@ -17933,8 +17957,7 @@ def xa_be_x64_drop_dead_blks(ir, ref0):
         )
         tr = (cons(ir, None) if al_num_eq(al_len(tm), 0) else xa_be_x64_ddb_apply_tramps(ir, tm, None, None))
         ir1 = head(tr)
-        rr = (xa_be_x64_ddb_index(ir1, None, r0, r0, None, {}) if al_truthy(tail(tr)) else idx)
-        if (not al_truthy(xa_be_x64_ddb_unreferenced_p(nth(2, rr), nth(0, rr)))):
+        if (not (al_truthy(tail(tr)) or al_truthy(xa_be_x64_ddb_unreferenced_p(nth(2, idx), nth(0, idx))))):
             return ir1
         else:
             sp = xa_be_x64_lv_split(ir1, None, None, 0, None, None, None, None, None, {})
@@ -17945,7 +17968,7 @@ def xa_be_x64_drop_dead_blks(ir, ref0):
             else:
                 blks = xa_air_list_to_vec(blks_raw)
                 nb = al_len(blks)
-                sd = xa_be_x64_ddb_seed(blks, 0, nb, nth(1, rr), None, {})
+                sd = xa_be_x64_ddb_seed(blks, 0, nb, nth(1, idx), None, {})
                 reach = xa_be_x64_ddb_bfs(blks, nb, l2b, head(sd), tail(sd))
                 if al_num_eq(al_len(reach), nb):
                     return ir1
@@ -24760,6 +24783,10 @@ def xa_be_x64_selftest():
     p2_sv_only_m = map_put({}, "xfn_sv", True)
     p2_ddb_res = xa_be_x64_drop_dead_blks([[0, "xfn_ddb"], [4, 0, 1], [21], [0, 99], [7, "xfn_98"]], None)
     p2_ddb_addr = [[0, "xfn_ddb_addr"], [5, "e", 99], [21], [0, 99], [7, 100], [0, 100], [15, 0, 99], [21]]
+    p2_ddb_rip17 = [[0, "xfn_ddb_r17"], [5, "e", 99], [21], [0, 99], [7, 100], [0, 100], [17, 99, 0], [21]]
+    p2_ddb_quad47 = [[0, "xfn_ddb_q47"], [5, "e", 99], [21], [0, 99], [7, 100], [0, 100], [47, 99], [21]]
+    p2_ddb_cyc3 = xa_be_x64_drop_dead_blks([[0, "xfn_ddb_c3"], [5, "e", 10], [21], [0, 10], [7, 20], [0, 20], [7, 30], [0, 30], [7, 10]], None)
+    p2_ddb_align = xa_be_x64_drop_dead_blks([[0, "xfn_ddb_al"], [7, 10], [0, 99], [4, 0, 1], [21], [51], [0, 10], [4, 0, 2], [21]], None)
     p2_jtbl_nostatic = xa_be_x64_peep_run_ex([
         [0, "xfn_jtbl_ns"],
         [4, 7, 0],
@@ -24828,125 +24855,161 @@ def xa_be_x64_selftest():
                                                                                                                                                                                                                     (
                                                                                                                                                                                                                         (
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8)
-                                                                                                                                                                                                                                if (xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0]) is None)
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8)
+                                                                                                                                                                                                                                                                    if (xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0]) is None)
+                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, [2, 0, 5, -16]))
+                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, [2, 0, 5, -16]))
+                                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, [2, 0, 5, -16]))
+                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                    if (not al_truthy(xa_be_x64_ir_has_op_p(p2_setcc_live, 10)))
+                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [6, "ge", 10]))
+                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [141, 8]))
+                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [140, "l", 8]))
+                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                    if pairp(nth(0, p2_ripr_jit_ch))
+                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                if pairp(nth(0, p2_ripr_jit_mv))
                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                             )
-                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, [2, 0, 5, -16]))
+                                                                                                                                                                                                                            if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_chain11, [17, "ext_g", 11])))
                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                         )
-                                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, [2, 0, 5, -16]))
+                                                                                                                                                                                                                        if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_mv11, [17, "ext_g", 11])))
                                                                                                                                                                                                                         else None
                                                                                                                                                                                                                     )
-                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, [2, 0, 5, -16]))
+                                                                                                                                                                                                                    if (not al_truthy(xa_be_x64_ir_has_op_p(p2_ripr_r11, 17)))
                                                                                                                                                                                                                     else None
                                                                                                                                                                                                                 )
-                                                                                                                                                                                                                if (not al_truthy(xa_be_x64_ir_has_op_p(p2_setcc_live, 10)))
+                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jmps, [1, 0, 1]))
                                                                                                                                                                                                                 else None
                                                                                                                                                                                                             )
-                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [6, "ge", 10]))
+                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_boom5, [148, 0, 8, 8, 0, 0]))
                                                                                                                                                                                                             else None
                                                                                                                                                                                                         )
-                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [141, 8]))
+                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_lea, [148, 0, 8, 8, 0, 0]))
                                                                                                                                                                                                         else None
                                                                                                                                                                                                     )
-                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [140, "l", 8]))
+                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_mov, [148, 0, 8, 7, 0, 0]))
                                                                                                                                                                                                     else None
                                                                                                                                                                                                 )
-                                                                                                                                                                                                if pairp(nth(0, p2_ripr_jit_ch))
+                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, [1, 1, 7]))
                                                                                                                                                                                                 else None
                                                                                                                                                                                             )
-                                                                                                                                                                                            if pairp(nth(0, p2_ripr_jit_mv))
+                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, [10, 1, 0]))
                                                                                                                                                                                             else None
                                                                                                                                                                                         )
-                                                                                                                                                                                        if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_chain11, [17, "ext_g", 11])))
+                                                                                                                                                                                        if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, [1, 1, 7])))
                                                                                                                                                                                         else None
                                                                                                                                                                                     )
-                                                                                                                                                                                    if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_mv11, [17, "ext_g", 11])))
+                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, [10, 7, 7]))
                                                                                                                                                                                     else None
                                                                                                                                                                                 )
-                                                                                                                                                                                if (not al_truthy(xa_be_x64_ir_has_op_p(p2_ripr_r11, 17)))
+                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [163, 0, 0]))
                                                                                                                                                                                 else None
                                                                                                                                                                             )
-                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jmps, [1, 0, 1]))
+                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [14, 0, 7, 8]))
                                                                                                                                                                             else None
                                                                                                                                                                         )
-                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_boom5, [148, 0, 8, 8, 0, 0]))
+                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [5, "b", 1]))
                                                                                                                                                                         else None
                                                                                                                                                                     )
-                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_lea, [148, 0, 8, 8, 0, 0]))
+                                                                                                                                                                    if (not al_truthy(xa_be_x64_ir_has_op_p(p2_lv, 140)))
                                                                                                                                                                     else None
                                                                                                                                                                 )
-                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_dbl_mov, [148, 0, 8, 7, 0, 0]))
+                                                                                                                                                                if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [1, 8, 7])))
                                                                                                                                                                 else None
                                                                                                                                                             )
-                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, [1, 1, 7]))
+                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, [44, 1, 2, 3, 8]))
                                                                                                                                                             else None
                                                                                                                                                         )
-                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_loop_ir, [10, 1, 0]))
+                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, [16, 0, "g_sym"]))
                                                                                                                                                         else None
                                                                                                                                                     )
-                                                                                                                                                    if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, [1, 1, 7])))
+                                                                                                                                                    if al_num_eq(xa_be_x64_ir_count_op(p2_dup_cmp, 10, 0), 1)
                                                                                                                                                     else None
                                                                                                                                                 )
-                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_fwd_ir, [10, 7, 7]))
+                                                                                                                                                if al_truthy(xa_be_x64_ir_has_op_p(p2_ng, 61))
                                                                                                                                                 else None
                                                                                                                                             )
-                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [163, 0, 0]))
+                                                                                                                                            if (not al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 34)))
                                                                                                                                             else None
                                                                                                                                         )
-                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [14, 0, 7, 8]))
+                                                                                                                                        if al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 44))
                                                                                                                                         else None
                                                                                                                                     )
-                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [5, "b", 1]))
+                                                                                                                                    if (not al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 141)))
                                                                                                                                     else None
                                                                                                                                 )
-                                                                                                                                if (not al_truthy(xa_be_x64_ir_has_op_p(p2_lv, 140)))
+                                                                                                                                if (not al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 140)))
                                                                                                                                 else None
                                                                                                                             )
-                                                                                                                            if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lv, [1, 8, 7])))
+                                                                                                                            if al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 76))
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, [44, 1, 2, 3, 8]))
+                                                                                                                        if (20 in p2_ext_tg)
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_lr, [16, 0, "g_sym"]))
+                                                                                                                    if (not (10 in p2_ext_tg))
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_num_eq(xa_be_x64_ir_count_op(p2_dup_cmp, 10, 0), 1)
+                                                                                                                if (not al_num_eq((nth(0, p2_ccw_rax) & 1), 0))
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(xa_be_x64_ir_has_op_p(p2_ng, 61))
+                                                                                                            if (not (p2_ccw_rax is None))
                                                                                                             else None
                                                                                                         )
-                                                                                                        if (not al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 34)))
+                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jtbl_nostatic, [5, "e", 10]))
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(xa_be_x64_ir_has_op_p(p2_sl, 44))
+                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, [0, 10]))
                                                                                                     else None
                                                                                                 )
-                                                                                                if (not al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 141)))
+                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, [51]))
                                                                                                 else None
                                                                                             )
-                                                                                            if (not al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 140)))
+                                                                                            if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_align, [0, 99])))
                                                                                             else None
                                                                                         )
-                                                                                        if al_truthy(xa_be_x64_ir_has_op_p(p2_cs, 76))
+                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, [7, 30]))
                                                                                         else None
                                                                                     )
-                                                                                    if (20 in p2_ext_tg)
+                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, [0, 30]))
                                                                                     else None
                                                                                 )
-                                                                                if (not (10 in p2_ext_tg))
+                                                                                if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, [0, 20])))
                                                                                 else None
                                                                             )
-                                                                            if (not al_num_eq((nth(0, p2_ccw_rax) & 1), 0))
+                                                                            if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ddb_cyc3, [0, 10])))
                                                                             else None
                                                                         )
-                                                                        if (not (p2_ccw_rax is None))
+                                                                        if al_equal(xa_be_x64_drop_dead_blks(p2_ddb_quad47, None), p2_ddb_quad47)
                                                                         else None
                                                                     )
-                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jtbl_nostatic, [5, "e", 10]))
+                                                                    if al_equal(xa_be_x64_drop_dead_blks(p2_ddb_rip17, None), p2_ddb_rip17)
                                                                     else None
                                                                 )
                                                                 if al_equal(xa_be_x64_drop_dead_blks(p2_ddb_addr, None), p2_ddb_addr)

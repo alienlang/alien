@@ -1089,19 +1089,23 @@ pub fn xa_air_opt_dense_cap() -> i64 {
 /// Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 // local
 fn xa_air_opt_rpo_dense(blocks: Val, blkidx: Val, scan_insts_p: Val, succs: Val) -> Val {
-    let s0 = xa_air_opt_succs_at(succs, 0, blocks, blkidx, scan_insts_p);
     let nb = blocks.len();
-    if s0.is_none() {
-        vec![0]
-    } else if (nb <= xa_air_opt_dense_cap()) {
-        xa_air_opt_rpo_dfs_dense(0, s0, None, i64_vec_set(vec![0; (nb) as usize], 0, 1), None, blocks, blkidx, scan_insts_p, succs)
+    if (nb <= 0) {
+        None
     } else {
-        let sm = if succs.is_none() {
-            xa_air_opt_rpo_succs(blocks, 1, nb, blkidx, scan_insts_p, map_put(HashMap::new(), 0, s0))
+        let s0 = xa_air_opt_succs_at(succs, 0, blocks, blkidx, scan_insts_p);
+        if s0.is_none() {
+            vec![0]
+        } else if (nb <= xa_air_opt_dense_cap()) {
+            xa_air_opt_rpo_dfs_dense(0, s0, None, i64_vec_set(vec![0; (nb) as usize], 0, 1), None, blocks, blkidx, scan_insts_p, succs)
         } else {
-            succs
-        };
-        xa_air_v_dfs_rpo_loop(vec![cons(0, s0)], map_put(HashMap::new(), 0, true), None, sm)
+            let sm = if succs.is_none() {
+                xa_air_opt_rpo_succs(blocks, 1, nb, blkidx, scan_insts_p, map_put(HashMap::new(), 0, s0))
+            } else {
+                succs
+            };
+            xa_air_v_dfs_rpo_loop(vec![cons(0, s0)], map_put(HashMap::new(), 0, true), None, sm)
+        }
     }
 }
 
@@ -13178,7 +13182,11 @@ pub fn xa_air_opt_selftest() -> Val {
         xa_air_opt_st_check((
             (!head(eff_v).is_none()) &&
             ((!fn_eff_unpriv.is_none()) && (xa_air_fn_effects(fn_eff_unpriv) == 127))
-        ), "l-unpriv-callrt-no-eff-forge")
+        ), "l-unpriv-callrt-no-eff-forge"),
+        xa_air_opt_st_check({
+            let er = xa_air_opt_blks_rpo_opt(vec![], None, None);
+            (head(er).is_none() && (tail(er).len() == 0))
+        }, "rpo-empty-blocks")
     ];
     let fails = xa_air_opt_st_collect_fails(checks, None);
     if fails.is_none() {

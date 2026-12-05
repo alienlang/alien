@@ -925,7 +925,7 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 !vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
-When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5486) in-place mutation** while preserving pure value semantics:
+When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5501) in-place mutation** while preserving pure value semantics:
 
 ```lisp
 ;; Increments each slot in the supplied range while retaining the unique handle.
@@ -1426,6 +1426,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 - **[`eq`](api-reference.md#predicates--equality-9)** compares fixnums, symbols, `nil`, and `t` by value, but is **only a pointer/identity test on heap values** (bignums, strings, `f64`, pairs, vectors, maps, structs, etc.). For two heap objects with identical contents, the result of `eq` is **implementation-defined** (constant folding may share one literal, and backends differ).
 - **[`equal`](api-reference.md#predicates--equality-9)** performs structural value equality across all types (IEEE-style on floats and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
+- **Nesting cap**: `equal` (and `member`/`assoc`) expands at most 512 container levels. Comparing two distinct pairs, non-empty vectors or maps, or raw structs nested 512 levels below the root raises `LispError: Maximum recursion depth exceeded`, while leaves (strings, bignums, floats, slices, packed vectors) compare at any level and `eq`-identical operands are decided by a depth-unlimited NaN scan (an object equals itself unless it holds a `NaN`). Map entries are decided independently of bucket order (a definitely unequal entry wins over a too-deep one), and map keys match with the same fresh budget as `get`; every backend and `alien-eval` agree.
 - Always use `equal` (or `=` / `f64=`) to compare bignums, strings, floats, or compound structures. `alien --verify` rejects programs whose result depends on `eq` of two bignums or heap values.
 
 ### Tail Calls

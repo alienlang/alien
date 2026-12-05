@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1093 fns, 0 structs | 145 effectful]
+// [Alien pure view (rust) | 1096 fns, 0 structs | 145 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9248,22 +9248,63 @@ pub fn xae_map_del_eq(m: Val, k: Val, plain: bool) -> Val {
     }
 }
 
-/// Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
-pub fn xae_push_eq_map(ma: HashMap<Val, Val>, mb: HashMap<Val, Val>, ks: Vec<Val>, nd: i64, stk: Vec<Val>, plain: bool) -> Val {
+/// Matches key k of a map entry in host map mb for map equality: (v) when found, nil when absent. In plain mode
+/// (no raw structs in the program), uses a direct native HAMT lookup without scanning for NaN or raw structs.
+pub fn xae_equal_map_get(mb: HashMap<Val, Val>, k: Val, plain: bool) -> Val {
+    let v = if al_truthy(plain) {
+        al_map_get_or(mb, k, xae_unbound_sentinel)
+    } else {
+        xae_map_get_eq(mb, k, xae_unbound_sentinel, None)
+    };
+    if al_eq(v, xae_unbound_sentinel) {
+        None
+    } else {
+        vec![v]
+    }
+}
+
+/// Orders map keys scalar-first (their lookups never reach the depth cap), then compound, so xae-equal-map-entries
+/// settles every scalar-keyed entry before a compound key lookup that might raise.
+pub fn xae_equal_map_key_order(ks: Vec<Val>, sc: Vec<Val>, cp: Vec<Val>) -> Vec<Val> {
     if ks.is_none() {
-        cons(true, stk)
+        append(reverse(sc), reverse(cp))
+    } else if (pairp(head(ks)) || vecp(head(ks)) || mapp(head(ks))) {
+        xae_equal_map_key_order(tail(ks), sc, cons(head(ks), cp))
+    } else {
+        xae_equal_map_key_order(tail(ks), cons(head(ks), sc), cp)
+    }
+}
+
+/// Decides the entries of two non-identical equal-size host maps like AOT rt_w1d_hnode_subset, whatever the entry order:
+/// nil as soon as a key is absent or a value pair is unequal, else 'undec when a value comparison (probe mode at depth
+/// nd) hit the depth cap, else t; threads ok-self/ok-cnt so shared NaN-free DAG values are not rescanned per entry.
+pub fn xae_equal_map_entries(ma: HashMap<Val, Val>, mb: HashMap<Val, Val>, ks: Vec<Val>, nd: i64, undec: bool, ok_self: Vec<Val>, ok_cnt: i64, plain: bool) -> Val {
+    if ks.is_none() {
+        ((if al_truthy(undec) { sym("undec") } else { true }), ok_self, ok_cnt)
     } else {
         let k = head(ks);
-        let vb = if al_truthy(plain) {
-            al_map_get_or(mb, k, xae_unbound_sentinel)
+        let hit = xae_equal_map_get(mb, k, plain);
+        if hit.is_none() {
+            (None, ok_self, ok_cnt)
         } else {
-            xae_map_get_eq(mb, k, xae_unbound_sentinel, None)
-        };
-        if al_eq(vb, xae_unbound_sentinel) {
-            None
-        } else {
-            xae_push_eq_map(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk), plain)
+            let (r, ok2, cnt2) = xae_equal_loop(vec![cons(nd, cons(ma.get(k), head(hit)))], ok_self, ok_cnt, true, plain);
+            if r.is_none() {
+                (None, ok2, cnt2)
+            } else if al_eq(r, true) {
+                xae_equal_map_entries(ma, mb, tail(ks), nd, undec, ok2, cnt2, plain)
+            } else {
+                xae_equal_map_entries(ma, mb, tail(ks), nd, true, ok2, cnt2, plain)
+            }
         }
+    }
+}
+
+/// Resolves a depth-cap hit while expanding a container in xae-equal-loop: 'undec in probe mode, else the AOT error.
+pub fn xae_equal_depth_hit(probe: bool) -> Val {
+    if al_truthy(probe) {
+        sym("undec")
+    } else {
+        xae_raise("Maximum recursion depth exceeded")
     }
 }
 
@@ -9278,62 +9319,85 @@ pub fn xae_memq(x: Val, xs: Vec<Val>) -> bool {
     }
 }
 
-/// Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
-/// IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
-pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64, plain: bool) -> bool {
+/// Iteratively compares depth-tagged pairs on stk like AOT rt_w1d_eq_rec (IEEE NaN != NaN, raw-struct vs boxed-vec
+/// equality): identical operands are equal iff NaN-free (depth-unlimited DAG-safe xae-has-nan-p, memoized for up to
+/// 1024 objects in ok-self), and only expanding a non-identical container (pair, non-empty vec or map, raw struct) at
+/// depth 512 or deeper hits the cap. Returns (values res ok-self ok-cnt) with res t, nil, or 'undec in probe mode.
+pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64, probe: bool, plain: bool) -> Val {
     if stk.is_none() {
-        true
+        (true, ok_self, ok_cnt)
     } else {
         let ent = head(stk);
         let rem = tail(stk);
         let d = head(ent);
         let p = tail(ent);
-        if (d < 0) {
-            if (ok_cnt < 1024) {
-                xae_equal_loop(rem, cons(p, ok_self), al_wrap((ok_cnt + 1)), plain)
+        let a = head(p);
+        let b = tail(p);
+        if (al_eq(a, b) && (a.is_none() || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a))))) {
+            xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+        } else if al_eq(a, b) {
+            if al_truthy(xae_memq(a, ok_self)) {
+                xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+            } else if al_truthy(xae_has_nan_p(a)) {
+                (None, ok_self, ok_cnt)
+            } else if (ok_cnt < 1024) {
+                xae_equal_loop(rem, cons(a, ok_self), al_wrap((ok_cnt + 1)), probe, plain)
             } else {
-                xae_equal_loop(rem, ok_self, ok_cnt, plain)
+                xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
             }
-        } else if (d > 512) {
-            xae_raise("Maximum recursion depth exceeded")
-        } else {
-            let a = head(p);
-            let b = tail(p);
-            if (al_eq(a, b) && (a.is_none() || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a))))) {
-                xae_equal_loop(rem, ok_self, ok_cnt, plain)
-            } else if (al_eq(a, b) && al_truthy(xae_memq(a, ok_self))) {
-                xae_equal_loop(rem, ok_self, ok_cnt, plain)
+        } else if (al_truthy(xae_nan_map_p(a)) || al_truthy(xae_nan_map_p(b))) {
+            if ((d >= 512) &&
+                al_truthy(xae_mapp(a)) &&
+                al_truthy(xae_mapp(b)) &&
+                (xae_map_len_val(a) == xae_map_len_val(b))) {
+                (xae_equal_depth_hit(probe), ok_self, ok_cnt)
             } else {
-                let aa = (if al_truthy(xae_raw_struct_p(a)) { xae_raw_struct_inner(a) } else { a });
-                let bb = (if al_truthy(xae_raw_struct_p(b)) { xae_raw_struct_inner(b) } else { b });
-                let rem2 = (if al_eq(a, b) { cons(cons(-1, a), rem) } else { rem });
-                if (al_truthy(xae_nan_map_p(a)) || al_truthy(xae_nan_map_p(b))) {
-                    None
-                } else if (pairp(aa) && pairp(bb)) {
-                    let nd = al_wrap((d + 1));
-                    xae_equal_loop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), ok_self, ok_cnt, plain)
-                } else if (vecp(aa) && vecp(bb)) {
-                    if (aa.len() == bb.len()) {
-                        xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((aa.len() - 1)), al_wrap((d + 1)), rem2), ok_self, ok_cnt, plain)
-                    } else {
-                        None
-                    }
-                } else if (mapp(aa) && mapp(bb)) {
-                    if (aa.len() == bb.len()) {
-                        let pushed = xae_push_eq_map(aa, bb, map_keys(aa), al_wrap((d + 1)), rem2, plain);
-                        if al_truthy(pushed) {
-                            xae_equal_loop(tail(pushed), ok_self, ok_cnt, plain)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else if (aa == bb) {
-                    xae_equal_loop(rem, ok_self, ok_cnt, plain)
+                (None, ok_self, ok_cnt)
+            }
+        } else {
+            let aa = (if al_truthy(xae_raw_struct_p(a)) { xae_raw_struct_inner(a) } else { a });
+            let bb = (if al_truthy(xae_raw_struct_p(b)) { xae_raw_struct_inner(b) } else { b });
+            if (al_truthy(xae_raw_struct_p(a)) &&
+                al_truthy(xae_raw_struct_p(b)) &&
+                (!(al_eq(xae_raw_struct_rkind(a), xae_raw_struct_rkind(b))))) {
+                (None, ok_self, ok_cnt)
+            } else if (pairp(aa) && pairp(bb)) {
+                if (d >= 512) {
+                    (xae_equal_depth_hit(probe), ok_self, ok_cnt)
                 } else {
-                    None
+                    xae_equal_loop(cons(cons(al_wrap((d + 1)), cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem)), ok_self, ok_cnt, probe, plain)
                 }
+            } else if (vecp(aa) && vecp(bb)) {
+                if (!(aa.len() == bb.len())) {
+                    (None, ok_self, ok_cnt)
+                } else if (aa.len() == 0) {
+                    xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+                } else if (d >= 512) {
+                    (xae_equal_depth_hit(probe), ok_self, ok_cnt)
+                } else {
+                    xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((aa.len() - 1)), al_wrap((d + 1)), rem), ok_self, ok_cnt, probe, plain)
+                }
+            } else if (mapp(aa) && mapp(bb)) {
+                if (!(aa.len() == bb.len())) {
+                    (None, ok_self, ok_cnt)
+                } else if (aa.len() == 0) {
+                    xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+                } else if (d >= 512) {
+                    (xae_equal_depth_hit(probe), ok_self, ok_cnt)
+                } else {
+                    let (r, ok2, cnt2) = xae_equal_map_entries(aa, bb, xae_equal_map_key_order(map_keys(aa), None, None), al_wrap((d + 1)), None, ok_self, ok_cnt, plain);
+                    if r.is_none() {
+                        (None, ok2, cnt2)
+                    } else if al_eq(r, true) {
+                        xae_equal_loop(rem, ok2, cnt2, probe, plain)
+                    } else {
+                        (xae_equal_depth_hit(probe), ok2, cnt2)
+                    }
+                }
+            } else if (aa == bb) {
+                xae_equal_loop(rem, ok_self, ok_cnt, probe, plain)
+            } else {
+                (None, ok_self, ok_cnt)
             }
         }
     }
@@ -9343,13 +9407,16 @@ pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64, plain: bool
 // local
 fn xae_equal_mode(a: Val, b: Val, plain: bool) -> bool {
     if (pairp(a) || vecp(a) || mapp(a) || pairp(b) || vecp(b) || mapp(b)) {
-        xae_equal_loop(vec![cons(0, cons(a, b))], None, 0, plain)
+        let (r, _ok, _cnt) = xae_equal_loop(vec![cons(0, cons(a, b))], None, 0, None, plain);
+        al_eq(r, true)
     } else {
         (a == b)
     }
 }
 
-/// Structural equality uses the conservative raw-struct path when no program provenance is available.
+/// Structural equality matching AOT semantics (512-level container cap, identical operands NaN-checked at any depth,
+/// order-independent map entries, raw-struct vs boxed-vec parity); uses the conservative raw-struct path when no
+/// program provenance is available.
 pub fn xae_equal(a: Val, b: Val) -> bool {
     xae_equal_mode(a, b, None)
 }

@@ -7863,6 +7863,7 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                             sym("i64"),
                             vec![sym("shr"), vec![sym("-"), vec![sym("shr"), sym("hdr"), 8], 16], 3]
                         ],
+                        vec![sym("und"), sym("i64"), 0],
                         vec![sym("i"), sym("i64"), 0]
                     ],
                     vec![
@@ -7883,7 +7884,8 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                         16
                                     ]
                                 ],
-                                vec![sym("ew"), sym("i64"), vec![sym("val->i64"), sym("el")]]
+                                vec![sym("ew"), sym("i64"), vec![sym("val->i64"), sym("el")]],
+                                vec![sym("r"), sym("i64"), 1]
                             ],
                             vec![
                                 sym("if"),
@@ -7897,45 +7899,51 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                         vec![
                                             sym("f"),
                                             sym("val"),
-                                            vec![sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), sym("rem"), sym("slim")]
+                                            vec![sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), 1025, sym("slim")]
                                         ],
                                         vec![sym("fw"), sym("i64"), vec![sym("val->i64"), sym("f")]]
                                     ],
                                     vec![sym("if"), vec![sym("=="), sym("fw"), 0], vec![sym("ret"), 0]],
-                                    vec![sym("if"), vec![sym("=="), sym("fw"), 2], vec![sym("ret"), 2]],
                                     vec![
-                                        sym("let*"),
+                                        sym("if"),
+                                        vec![sym("=="), sym("fw"), 2],
+                                        vec![sym("set!"), sym("r"), 2],
                                         vec![
+                                            sym("set!"),
+                                            sym("r"),
                                             vec![
-                                                sym("v2"),
-                                                sym("val"),
-                                                vec![sym("load"), sym("val"), vec![sym("i64->ptr"), vec![sym("-"), sym("fw"), 1]], 16]
-                                            ],
-                                            vec![
-                                                sym("r"),
-                                                sym("i64"),
-                                                vec![sym("call"), "rt_w1d_eq_rec", sym("v1"), sym("v2"), sym("rem"), sym("slim")]
+                                                sym("call"),
+                                                "rt_w1d_eq_rec",
+                                                sym("v1"),
+                                                vec![sym("load"), sym("val"), vec![sym("i64->ptr"), vec![sym("-"), sym("fw"), 1]], 16],
+                                                vec![sym("or"), sym("rem"), 1],
+                                                sym("slim")
                                             ]
-                                        ],
-                                        vec![sym("if"), vec![sym("!="), sym("r"), 1], vec![sym("ret"), sym("r")]]
+                                        ]
                                     ]
                                 ],
                                 vec![
-                                    sym("let"),
+                                    sym("set!"),
+                                    sym("r"),
                                     vec![
-                                        vec![
-                                            sym("r"),
-                                            sym("i64"),
-                                            vec![sym("call"), "rt_w1d_hnode_subset", sym("el"), sym("m2"), sym("rem"), sym("slim")]
-                                        ]
-                                    ],
-                                    vec![sym("if"), vec![sym("!="), sym("r"), 1], vec![sym("ret"), sym("r")]]
+                                        sym("call"),
+                                        "rt_w1d_hnode_subset",
+                                        sym("el"),
+                                        sym("m2"),
+                                        vec![sym("or"), sym("rem"), 1],
+                                        sym("slim")
+                                    ]
                                 ]
-                            ]
+                            ],
+                            vec![sym("if"), vec![sym("=="), sym("r"), 0], vec![sym("ret"), 0]],
+                            vec![sym("if"), vec![sym("=="), sym("r"), 2], vec![sym("set!"), sym("und"), 1]]
                         ],
                         vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                     ],
-                    vec![sym("ret"), 1]
+                    vec![sym("if"), vec![sym("=="), sym("und"), 0], vec![sym("ret"), 1]],
+                    vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0], vec![sym("ret"), 2]],
+                    vec![sym("call-void"), "rt_err_depth"],
+                    vec![sym("ret"), 0]
                 ]
             ],
             vec![
@@ -7968,6 +7976,7 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                             sym("i64"),
                             vec![sym("shr"), vec![sym("-"), vec![sym("shr"), sym("hdr"), 8], 16], 3]
                         ],
+                        vec![sym("und"), sym("i64"), 0],
                         vec![sym("i"), sym("i64"), 0]
                     ],
                     vec![
@@ -7989,7 +7998,8 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                         16
                                     ]
                                 ],
-                                vec![sym("ew"), sym("i64"), vec![sym("val->i64"), sym("el")]]
+                                vec![sym("ew"), sym("i64"), vec![sym("val->i64"), sym("el")]],
+                                vec![sym("r"), sym("i64"), 1]
                             ],
                             vec![
                                 sym("if"),
@@ -8003,45 +8013,51 @@ pub fn xa_air_rt_w1d_map_routines() -> Val {
                                         vec![
                                             sym("f"),
                                             sym("val"),
-                                            vec![sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), sym("rem"), sym("slim")]
+                                            vec![sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), 1025, sym("slim")]
                                         ],
                                         vec![sym("fw"), sym("i64"), vec![sym("val->i64"), sym("f")]]
                                     ],
                                     vec![sym("if"), vec![sym("=="), sym("fw"), 0], vec![sym("ret"), 0]],
-                                    vec![sym("if"), vec![sym("=="), sym("fw"), 2], vec![sym("ret"), 2]],
                                     vec![
-                                        sym("let*"),
+                                        sym("if"),
+                                        vec![sym("=="), sym("fw"), 2],
+                                        vec![sym("set!"), sym("r"), 2],
                                         vec![
+                                            sym("set!"),
+                                            sym("r"),
                                             vec![
-                                                sym("v2"),
-                                                sym("val"),
-                                                vec![sym("load"), sym("val"), vec![sym("i64->ptr"), vec![sym("-"), sym("fw"), 1]], 16]
-                                            ],
-                                            vec![
-                                                sym("r"),
-                                                sym("i64"),
-                                                vec![sym("call"), "rt_w1d_eq_rec", sym("v1"), sym("v2"), sym("rem"), sym("slim")]
+                                                sym("call"),
+                                                "rt_w1d_eq_rec",
+                                                sym("v1"),
+                                                vec![sym("load"), sym("val"), vec![sym("i64->ptr"), vec![sym("-"), sym("fw"), 1]], 16],
+                                                vec![sym("or"), sym("rem"), 1],
+                                                sym("slim")
                                             ]
-                                        ],
-                                        vec![sym("if"), vec![sym("!="), sym("r"), 1], vec![sym("ret"), sym("r")]]
+                                        ]
                                     ]
                                 ],
                                 vec![
-                                    sym("let"),
+                                    sym("set!"),
+                                    sym("r"),
                                     vec![
-                                        vec![
-                                            sym("r"),
-                                            sym("i64"),
-                                            vec![sym("call"), "rt_w1d_hnode_subset_sb", sym("el"), sym("m2"), sym("rem"), sym("slim")]
-                                        ]
-                                    ],
-                                    vec![sym("if"), vec![sym("!="), sym("r"), 1], vec![sym("ret"), sym("r")]]
+                                        sym("call"),
+                                        "rt_w1d_hnode_subset_sb",
+                                        sym("el"),
+                                        sym("m2"),
+                                        vec![sym("or"), sym("rem"), 1],
+                                        sym("slim")
+                                    ]
                                 ]
-                            ]
+                            ],
+                            vec![sym("if"), vec![sym("=="), sym("r"), 0], vec![sym("ret"), 0]],
+                            vec![sym("if"), vec![sym("=="), sym("r"), 2], vec![sym("set!"), sym("und"), 1]]
                         ],
                         vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                     ],
-                    vec![sym("ret"), 1]
+                    vec![sym("if"), vec![sym("=="), sym("und"), 0], vec![sym("ret"), 1]],
+                    vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0], vec![sym("ret"), 2]],
+                    vec![sym("call-void"), "rt_err_depth"],
+                    vec![sym("ret"), 0]
                 ]
             ],
             vec![
@@ -33268,6 +33284,24 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                 vec![sym("if"), vec![sym("<="), sym("n"), 0], vec![sym("ret"), 1]],
                 vec![
                     sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("<"), sym("nrem"), 0],
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("slim"), 0],
+                            vec![sym("u<="), vec![sym("fp-get")], sym("slim")]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), sym("nrem"), 1], 0],
+                        vec![sym("ret"), 2],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_err_depth"], vec![sym("ret"), 0]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
                     vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
                     vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), sym("n"), 1]]
                 ],
@@ -34845,24 +34879,6 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                     vec![sym("ret"), 0]
                 ],
                 vec![
-                    sym("if"),
-                    vec![
-                        sym("or"),
-                        vec![sym("<"), sym("rem"), 2],
-                        vec![
-                            sym("and"),
-                            vec![sym("!="), sym("slim"), 0],
-                            vec![sym("u<="), vec![sym("fp-get")], sym("slim")]
-                        ]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0],
-                        vec![sym("ret"), 2],
-                        vec![sym("progn"), vec![sym("call-void"), "rt_err_depth"], vec![sym("ret"), 0]]
-                    ]
-                ],
-                vec![
                     sym("let"),
                     vec![
                         vec![sym("ca"), sym("val"), sym("a")],
@@ -34879,6 +34895,28 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                             sym("if"),
                             vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
                             vec![sym("call-void"), "rt_w1d_sb_charge", 1]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("=="), sym("ta"), 1],
+                                vec![
+                                    sym("or"),
+                                    vec![sym("<"), sym("rem"), 2],
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("!="), sym("slim"), 0],
+                                        vec![sym("u<="), vec![sym("fp-get")], sym("slim")]
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0],
+                                vec![sym("ret"), 2],
+                                vec![sym("progn"), vec![sym("call-void"), "rt_err_depth"], vec![sym("ret"), 0]]
+                            ]
                         ],
                         vec![
                             sym("if"),
@@ -35130,6 +35168,24 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                                         vec![sym("if"), vec![sym("=="), sym("ca_cnt"), 0], vec![sym("ret"), 1]],
                                         vec![
                                             sym("if"),
+                                            vec![
+                                                sym("or"),
+                                                vec![sym("<"), sym("rem"), 2],
+                                                vec![
+                                                    sym("and"),
+                                                    vec![sym("!="), sym("slim"), 0],
+                                                    vec![sym("u<="), vec![sym("fp-get")], sym("slim")]
+                                                ]
+                                            ],
+                                            vec![
+                                                sym("if"),
+                                                vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0],
+                                                vec![sym("ret"), 2],
+                                                vec![sym("progn"), vec![sym("call-void"), "rt_err_depth"], vec![sym("ret"), 0]]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("if"),
                                             vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
                                             vec![
                                                 sym("tailcall"),
@@ -35160,6 +35216,25 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                                             vec![sym("lb"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("pb_i")], 8]]
                                         ],
                                         vec![sym("if"), vec![sym("!="), sym("la"), sym("lb")], vec![sym("ret"), 0]],
+                                        vec![sym("if"), vec![sym("=="), sym("la"), 0], vec![sym("ret"), 1]],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("or"),
+                                                vec![sym("<"), sym("rem"), 2],
+                                                vec![
+                                                    sym("and"),
+                                                    vec![sym("!="), sym("slim"), 0],
+                                                    vec![sym("u<="), vec![sym("fp-get")], sym("slim")]
+                                                ]
+                                            ],
+                                            vec![
+                                                sym("if"),
+                                                vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0],
+                                                vec![sym("ret"), 2],
+                                                vec![sym("progn"), vec![sym("call-void"), "rt_err_depth"], vec![sym("ret"), 0]]
+                                            ]
+                                        ],
                                         vec![
                                             sym("if"),
                                             vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
@@ -35398,6 +35473,28 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
                                     vec![
                                         sym("progn"),
                                         vec![sym("if"), vec![sym("!="), sym("hdra"), sym("hdrb")], vec![sym("ret"), 0]],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("!="), sym("wa"), sym("wb")],
+                                                vec![
+                                                    sym("or"),
+                                                    vec![sym("<"), sym("rem"), 2],
+                                                    vec![
+                                                        sym("and"),
+                                                        vec![sym("!="), sym("slim"), 0],
+                                                        vec![sym("u<="), vec![sym("fp-get")], sym("slim")]
+                                                    ]
+                                                ]
+                                            ],
+                                            vec![
+                                                sym("if"),
+                                                vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0],
+                                                vec![sym("ret"), 2],
+                                                vec![sym("progn"), vec![sym("call-void"), "rt_err_depth"], vec![sym("ret"), 0]]
+                                            ]
+                                        ],
                                         vec![
                                             sym("let"),
                                             vec![

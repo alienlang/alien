@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 783 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 843 fns, 0 structs | 33 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -191,6 +191,17 @@ export function xanListAllP<A>(pred: XanPred<A>, xs: readonly A[]): boolean {
     return xanListAllP(pred, tail(xs));
   } else {
     return null;
+  }
+}
+
+/** Tail-recursively check whether some element of a list satisfies a predicate function. */
+export function xanListAnyP<A>(pred: XanPred<A>, xs: readonly A[]): boolean {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(pred(head(xs)))) {
+    return true;
+  } else {
+    return xanListAnyP(pred, tail(xs));
   }
 }
 
@@ -7522,7 +7533,7 @@ export function xanAuditEffExpr(expr: unknown, bnd: unknown, tctx: unknown, ctx:
     } else if (al_eq(hd, sym("cond"))) {
       return xanAuditEffCond(tail(expr), bnd, tctx, ctx);
     } else if ((al_eq(hd, sym("case")) && (xanProperListLen(expr) >= 2n))) {
-      return xanLetOk((_sr(xanAuditEffExpr(head(tail(expr)), bnd, tctx, ctx)))(), xanAuditEffCase(tail(tail(expr)), bnd, tctx, ctx));
+      return xanLetOk((_dk(xanCaseValidateClauses(tail(tail(expr)), null, null)))(_sr(xanAuditEffExpr(head(tail(expr)), bnd, tctx, ctx))), xanAuditEffCase(tail(tail(expr)), bnd, tctx, ctx));
     } else if ((al_eq(hd, sym("match")) && (xanProperListLen(expr) >= 2n))) {
       return xanLetOk((_sr(xanAuditEffExpr(head(tail(expr)), bnd, tctx, ctx)))(), xanAuditEffMatch(tail(tail(expr)), bnd, tctx, ctx));
     } else if ((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let")))) {
@@ -7753,7 +7764,7 @@ export function xanAuditExpr(expr: unknown, bnd: unknown, ctx: unknown, allowed:
       if ((xanProperListLen(expr) < 2n)) {
         return xanErrCat("Malformed case in ", ctx);
       } else {
-        return xanLetOk((sr(xanAuditExpr(head(tail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)))(), xanAuditCaseClauses(tail(tail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx));
+        return xanLetOk((dk(xanCaseValidateClauses(tail(tail(expr)), null, null)))(sr(xanAuditExpr(head(tail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx))), xanAuditCaseClauses(tail(tail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx));
       }
     } else if (al_eq(hd, sym("match"))) {
       if ((xanProperListLen(expr) < 2n)) {
@@ -11373,7 +11384,7 @@ export function xanProveRefutation(hypsLe: unknown, hypsTeq: unknown, hypsTne: u
 export function xanStInit(): unknown {
   const t0 = mapPut(mapPut(new Map(), 0n, [sym("app"), cons(sym("bool-lit"), true), null, sym("bool")]), 1n, [sym("app"), cons(sym("bool-lit"), null), null, sym("bool")]);
   const c0 = mapPut(mapPut(new Map(), "bool:t", 0n), "bool:nil", 1n);
-  return [2n, t0, c0, null, null, [cons(0n, 1n)], 0n, 0n];
+  return [2n, t0, c0, null, null, [cons(0n, 1n)], 0n, 0n, null, null];
 }
 
 /** Return the reserved symbolic term ID (0) representing boolean true. */
@@ -11384,6 +11395,16 @@ export function xanStTrueId(): unknown {
 /** Return the reserved symbolic term ID (1) representing boolean false/nil. */
 export function xanStFalseId(): unknown {
   return 1n;
+}
+
+/** Return the path's trap-event log: (vec kind term-ids) entries for runtime checks that definitely executed. */
+export function xanStEvs(st: unknown): unknown {
+  return al_vec_get_or(st, 8n, null);
+}
+
+/** Return the equivalence check-mode flag (non-nil: event sites must be justified by the log, never extend it). */
+export function xanStMode(st: unknown): unknown {
+  return al_vec_get_or(st, 9n, null);
 }
 
 /** Allocate a new uncached symbolic term ID with the given descriptor in the state. */
@@ -11399,7 +11420,9 @@ export function xanStAllocFresh(st: unknown, desc: unknown): unknown {
       al_at(st, 4n),
       al_at(st, 5n),
       al_at(st, 6n),
-      al_at(st, 7n)
+      al_at(st, 7n),
+      xanStEvs(st),
+      xanStMode(st)
     ]
   );
 }
@@ -11421,7 +11444,9 @@ export function xanStAllocCached(st: unknown, key: unknown, desc: unknown): unkn
         al_at(st, 4n),
         al_at(st, 5n),
         al_at(st, 6n),
-        al_at(st, 7n)
+        al_at(st, 7n),
+        xanStEvs(st),
+        xanStMode(st)
       ]
     );
   }
@@ -11437,7 +11462,9 @@ export function xanStAddLe(st: unknown, lin: unknown): unknown {
     al_at(st, 4n),
     al_at(st, 5n),
     al_at(st, 6n),
-    al_at(st, 7n)
+    al_at(st, 7n),
+    xanStEvs(st),
+    xanStMode(st)
   ];
 }
 
@@ -11459,7 +11486,9 @@ export function xanStAddTeq(st: unknown, t1: unknown, t2: unknown): unknown {
       cons(cons(t1, t2), al_at(st, 4n)),
       al_at(st, 5n),
       al_at(st, 6n),
-      al_at(st, 7n)
+      al_at(st, 7n),
+      xanStEvs(st),
+      xanStMode(st)
     ];
     const terms = al_at(s1, 1n);
     if ((al_truthy(xanTermIsIntP(t1, terms)) && al_truthy(xanTermIsIntP(t2, terms)))) {
@@ -11480,7 +11509,9 @@ export function xanStAddTne(st: unknown, t1: unknown, t2: unknown): unknown {
     al_at(st, 4n),
     cons(cons(t1, t2), al_at(st, 5n)),
     al_at(st, 6n),
-    al_at(st, 7n)
+    al_at(st, 7n),
+    xanStEvs(st),
+    xanStMode(st)
   ];
 }
 
@@ -11494,7 +11525,25 @@ export function xanStBumpVc(st: unknown, nVc: unknown, nCert: unknown): unknown 
     al_at(st, 4n),
     al_at(st, 5n),
     al_wrap((al_at(st, 6n) + nVc)),
-    al_wrap((al_at(st, 7n) + nCert))
+    al_wrap((al_at(st, 7n) + nCert)),
+    xanStEvs(st),
+    xanStMode(st)
+  ];
+}
+
+/** Return the state with a replaced trap-event log and check-mode flag (all path facts and counters kept). */
+export function xanStWithEvs(st: unknown, evs: unknown, mode: unknown): unknown {
+  return [
+    al_at(st, 0n),
+    al_at(st, 1n),
+    al_at(st, 2n),
+    al_at(st, 3n),
+    al_at(st, 4n),
+    al_at(st, 5n),
+    al_at(st, 6n),
+    al_at(st, 7n),
+    evs,
+    mode
   ];
 }
 
@@ -11667,6 +11716,403 @@ export function xanVcPruneBranches(brs: unknown, acc: unknown): unknown {
     } else {
       return xanVcPruneBranches(tail(brs), cons([al_at(br, 0n), al_at(br, 1n), tail(dr)], acc));
     }
+  }
+}
+
+/** Does kind k occur in the kind list ks (exact `equal`, kinds may carry pattern or type text)? */
+export function xanEvKindInP(k: unknown, ks: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else if (al_equal(k, head(ks))) {
+    return true;
+  } else {
+    return xanEvKindInP(k, tail(ks));
+  }
+}
+
+/** Are terms a and b provably equal on this path (identical ids, or a kernel-certified refutation of a != b)? */
+export function xanEvTermEqP(st: unknown, a: unknown, b: unknown): unknown {
+  if ((a === b)) {
+    return true;
+  } else if ((!(al_equal(xanTermKind(a, al_at(st, 1n)), xanTermKind(b, al_at(st, 1n)))))) {
+    return null;
+  } else {
+    return al_eq(head(xanStCheckDead(xanStAddTne(st, a, b))), sym("dead"));
+  }
+}
+
+/** Are two term-id lists of equal length pairwise provably equal on this path? */
+export function xanEvTermsEqP(st: unknown, as: unknown, bs: unknown): unknown {
+  if (((as === null) && (bs === null))) {
+    return true;
+  } else if (((as === null) || (bs === null))) {
+    return null;
+  } else if (al_truthy(xanEvTermEqP(st, head(as), head(bs)))) {
+    return xanEvTermsEqP(st, tail(as), tail(bs));
+  } else {
+    return null;
+  }
+}
+
+/** Does the event log hold an event whose kind is in ks and whose terms are provably equal to tids? */
+export function xanEvLoggedP(st: unknown, ks: unknown, tids: unknown, evs: unknown): unknown {
+  if ((evs === null)) {
+    return null;
+  } else if ((al_truthy(xanEvKindInP(al_at(head(evs), 0n), ks)) &&
+    al_truthy(xanEvTermsEqP(st, al_at(head(evs), 1n), tids)))) {
+    return true;
+  } else {
+    return xanEvLoggedP(st, ks, tids, tail(evs));
+  }
+}
+
+/** Append a path fact (never a runtime check) to the trap-event log in every mode, e.g. a `deriv` (r a b) entry. */
+export function xanStAddEvFact(st: unknown, kind: unknown, tids: unknown): unknown {
+  return xanStWithEvs(st, cons([kind, tids], xanStEvs(st)), xanStMode(st));
+}
+
+/**
+ * Record an `int-ok` fact for every validated i64 constructor argument: a payload or generic field read back from the
+ * freshly built value is bound unvalidated, yet is that same integer term. The fact only ever justifies such an exact
+ * read-back (xan-ev-int-ok-rb-p), never a term that is merely provably equal to the argument.
+ */
+export function xanStAddIntFacts(st: unknown, aids: unknown, aks: unknown): unknown {
+  if (((aids === null) || (aks === null))) {
+    return st;
+  } else if (al_eq(head(aks), sym("int"))) {
+    return xanStAddIntFacts(xanStAddEvFact(st, sym("int-ok"), [head(aids)]), tail(aids), tail(aks));
+  } else {
+    return xanStAddIntFacts(st, tail(aids), tail(aks));
+  }
+}
+
+/** Is term id x in the id list xs? */
+export function xanEvIdInP(x: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((x === head(xs))) {
+    return true;
+  } else {
+    return xanEvIdInP(x, tail(xs));
+  }
+}
+
+/** Seed the integer-known id set with the terms of logged int/fix61/raw64 checks (runtime checks that executed). */
+export function xanEvIntSeed(evs: unknown, acc: unknown): unknown {
+  if ((evs === null)) {
+    return acc;
+  } else if (al_truthy(xanEvKindInP(al_at(head(evs), 0n), [sym("int"), sym("fix"), sym("raw")]))) {
+    return xanEvIntSeed(tail(evs), cons(head(al_at(head(evs), 1n)), acc));
+  } else {
+    return xanEvIntSeed(tail(evs), acc);
+  }
+}
+
+/** Collect the argument term ids of the `int-ok` facts on this path (validated i64 constructor arguments). */
+export function xanEvIntOkIds(evs: unknown, acc: unknown): unknown {
+  if ((evs === null)) {
+    return acc;
+  } else if (al_eq(al_at(head(evs), 0n), sym("int-ok"))) {
+    return xanEvIntOkIds(tail(evs), cons(head(al_at(head(evs), 1n)), acc));
+  } else {
+    return xanEvIntOkIds(tail(evs), acc);
+  }
+}
+
+/**
+ * Is term tid an exact read-back of a validated i64 constructor argument (an `int-ok` id in oks)? Either that argument's
+ * own term (a match binder on a constructor term binds the payload term itself) or a struct accessor applied directly to
+ * an `smake` term whose accessed argument is one. Structural only: a term that is merely provably equal to such an
+ * argument (through a requires equality that never ran, say) is not a read-back, so an unrelated constructor call on a
+ * validated x can never stand in for an integer check on an unvalidated element (rev-1 R34 HIGH-2).
+ */
+export function xanEvIntOkRbP(st: unknown, tid: unknown, oks: unknown): unknown {
+  return al_or(
+    xanEvIdInP(tid, oks),
+    () => (() => {
+      const d = (al_at(st, 1n)).get(tid);
+      return (
+        (!(d === null))
+          ? (
+            al_eq(al_at(d, 0n), sym("app"))
+              ? (
+                pairp(al_at(d, 1n))
+                  ? (
+                    al_eq(head(al_at(d, 1n)), sym("sget"))
+                      ? (
+                        pairp(al_at(d, 2n))
+                          ? (() => {
+                            const sd = (al_at(st, 1n)).get(head(al_at(d, 2n)));
+                            return (
+                              (!(sd === null))
+                                ? (
+                                  al_eq(al_at(sd, 0n), sym("app"))
+                                    ? (
+                                      pairp(al_at(sd, 1n))
+                                        ? (
+                                          al_eq(head(al_at(sd, 1n)), sym("smake"))
+                                            ? (
+                                              al_eq(tail(al_at(sd, 1n)), head(tail(al_at(d, 1n))))
+                                                ? (() => {
+                                                  const aid = nth(tail(tail(al_at(d, 1n))), al_at(sd, 2n));
+                                                  return ((!(aid === null)) ? xanEvIdInP(aid, oks) : null);
+                                                })()
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            );
+                          })()
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    })()
+  );
+}
+
+/** Add every derivation operand that is an exact int-ok read-back to an integer-known id set. */
+export function xanEvIntRbSeed(st: unknown, evs: unknown, oks: unknown, acc: unknown): unknown {
+  if ((evs === null)) {
+    return acc;
+  } else if (al_eq(al_at(head(evs), 0n), sym("deriv"))) {
+    const ids = al_at(head(evs), 1n);
+    const a1 = (
+      ((!(al_truthy(xanEvIdInP(nth(1n, ids), acc)))) &&
+        al_truthy(xanEvIntOkRbP(st, nth(1n, ids), oks)))
+        ? cons(nth(1n, ids), acc)
+        : acc
+    );
+    const a2 = (
+      ((!(al_truthy(xanEvIdInP(nth(2n, ids), a1)))) &&
+        al_truthy(xanEvIntOkRbP(st, nth(2n, ids), oks)))
+        ? cons(nth(2n, ids), a1)
+        : a1
+    );
+    return xanEvIntRbSeed(st, tail(evs), oks, a2);
+  } else {
+    return xanEvIntRbSeed(st, tail(evs), oks, acc);
+  }
+}
+
+/** One closure step over `deriv` (r a b) facts: r known gives a and b; a and b known give r. */
+export function xanEvIntStep(k: unknown, evs: unknown): unknown {
+  if ((evs === null)) {
+    return k;
+  } else {
+    const e = head(evs);
+    if ((!(al_eq(al_at(e, 0n), sym("deriv"))))) {
+      return xanEvIntStep(k, tail(evs));
+    } else {
+      const ids = al_at(e, 1n);
+      const r = nth(0n, ids);
+      const a = nth(1n, ids);
+      const b = nth(2n, ids);
+      const k1 = (al_truthy(xanEvIdInP(r, k)) ? (() => {
+        const ka = (al_truthy(xanEvIdInP(a, k)) ? k : cons(a, k));
+        if (al_truthy(xanEvIdInP(b, ka))) {
+          return ka;
+        } else {
+          return cons(b, ka);
+        }
+      })() : ((al_truthy(xanEvIdInP(a, k)) && al_truthy(xanEvIdInP(b, k))) ? cons(r, k) : k));
+      return xanEvIntStep(k1, tail(evs));
+    }
+  }
+}
+
+/** Saturate the integer-known id set (each step only grows it; the ids are finite). */
+export function xanEvIntClose(k: unknown, evs: unknown): unknown {
+  const k2 = xanEvIntStep(k, evs);
+  if ((xanProperListLen(k2) === xanProperListLen(k))) {
+    return k;
+  } else {
+    return xanEvIntClose(k2, evs);
+  }
+}
+
+/** Does some id of k provably equal term tid on this path? */
+export function xanEvAnyEqP(st: unknown, tid: unknown, k: unknown): unknown {
+  if ((k === null)) {
+    return null;
+  } else if (al_truthy(xanEvTermEqP(st, tid, head(k)))) {
+    return true;
+  } else {
+    return xanEvAnyEqP(st, tid, tail(k));
+  }
+}
+
+/**
+ * Is "term tid is an exact integer" established on this path? Either by a logged int, fix61 or raw64 check (on tid or a
+ * provably equal term), closed under derivations, or by an exact read-back of a validated constructor argument (the
+ * read-back term itself, or a derivation closed over such read-backs and checks). int-ok facts never close through
+ * provable equality: an argument x that some constructor received is not an integer check on any term equal to x.
+ */
+export function xanEvIntKnownP(st: unknown, tid: unknown): unknown {
+  const evs = xanStEvs(st);
+  const kc = xanEvIntClose(xanEvIntSeed(evs, null), evs);
+  if (al_truthy(xanEvIdInP(tid, kc))) {
+    return true;
+  } else {
+    const oks = xanEvIntOkIds(evs, null);
+    if (((!(oks === null)) && al_truthy(xanEvIntOkRbP(st, tid, oks)))) {
+      return true;
+    } else if (((!(oks === null)) &&
+      al_truthy(xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, evs, oks, kc), evs))))) {
+      return true;
+    } else {
+      return xanEvAnyEqP(st, tid, kc);
+    }
+  }
+}
+
+/**
+ * Is term tid integer-known from exact read-backs alone (an int-ok read-back, or a derivation closed over such
+ * read-backs only), with no logged check and no provable equality involved?
+ */
+export function xanEvIntRbKnownP(st: unknown, tid: unknown, oks: unknown): unknown {
+  return al_or(
+    xanEvIntOkRbP(st, tid, oks),
+    () => xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, xanStEvs(st), oks, null), xanStEvs(st)))
+  );
+}
+
+/**
+ * Can this runtime check never trap? An integer check on an exact read-back of a validated constructor argument (or on a
+ * derivation over such read-backs), a two-operand numeric check on two of them, or a fix61/raw64 check on one whose range
+ * is provable. Such a vacuous check is no trap event, so normal mode never logs it: re-reading x out of a constructor of x
+ * tests nothing, and must never stand in for a real check on another term that a requires equality equates with x
+ * (rev-1 R34 HIGH-2). In check mode the same check is still justified through xan-ev-int-known-p.
+ */
+export function xanEvVacuousP(st: unknown, kind: unknown, tids: unknown): unknown {
+  const oks = xanEvIntOkIds(xanStEvs(st), null);
+  if ((oks === null)) {
+    return null;
+  } else if (al_eq(kind, sym("int"))) {
+    return xanEvIntRbKnownP(st, head(tids), oks);
+  } else if ((al_eq(kind, sym("num2")) || al_eq(kind, sym("num2d")) || al_eq(kind, sym("num2i")))) {
+    return (
+      al_truthy(xanEvIntRbKnownP(st, head(tids), oks))
+        ? xanEvIntRbKnownP(st, head(tail(tids)), oks)
+        : null
+    );
+  } else if ((al_eq(kind, sym("fix")) || al_eq(kind, sym("raw")))) {
+    return (
+      al_truthy(xanEvIntRbKnownP(st, head(tids), oks))
+        ? head((
+          al_eq(kind, sym("fix"))
+            ? xanVcProveRange(st, head(tids), xanFxMin(), xanFxMax(), "vacuous fix61 check")
+            : xanVcProveRange(st, head(tids), xanI64RawMin(), xanI64RawMax(), "vacuous raw64 check")
+        ))
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Error for a runtime check that the other body never performed (so one body may trap where the other returns); the
+ * equivalence driver prefixes the function name.
+ */
+export function xanEvFail(kind: unknown): unknown {
+  return cons(
+    null,
+    ("runtime check (" + formatSexp(kind) + ") performed by one body is missing from the other, so one may trap where the other returns")
+  );
+}
+
+/**
+ * Justify one check-mode event: an identical-kind logged event on provably equal terms, an integer check implied
+ * by a logged integer/range check (two known-integer operands never trap: a divisor was proved nonzero on this path),
+ * or a fix61/raw64 range provable from the path once integrality is known.
+ */
+export function xanEvJustify(st: unknown, kind: unknown, tids: unknown): unknown {
+  if (al_truthy(xanEvLoggedP(st, (al_eq(kind, sym("raw")) ? [sym("raw"), sym("fix")] : [kind]), tids, xanStEvs(st)))) {
+    return cons(true, st);
+  } else if ((al_eq(kind, sym("int")) && al_truthy(xanEvIntKnownP(st, head(tids))))) {
+    return cons(true, st);
+  } else if (((al_eq(kind, sym("num2")) || al_eq(kind, sym("num2d")) || al_eq(kind, sym("num2i"))) &&
+    al_truthy(xanEvIntKnownP(st, head(tids))) &&
+    al_truthy(xanEvIntKnownP(st, head(tail(tids)))))) {
+    return cons(true, st);
+  } else if (((al_eq(kind, sym("fix")) || al_eq(kind, sym("raw"))) &&
+    al_truthy(xanEvIntKnownP(st, head(tids))))) {
+    const r = (
+      al_eq(kind, sym("fix"))
+        ? xanVcProveRange(st, head(tids), xanFxMin(), xanFxMax(), "equivalence fix61 check")
+        : xanVcProveRange(st, head(tids), xanI64RawMin(), xanI64RawMax(), "equivalence raw64 check")
+    );
+    if (al_truthy(head(r))) {
+      return r;
+    } else {
+      return xanEvFail(kind);
+    }
+  } else {
+    return xanEvFail(kind);
+  }
+}
+
+/**
+ * Record (normal mode), justify (check mode) or ignore (mode 'off) one runtime-check event on a path state; a check that
+ * can never trap (xan-ev-vacuous-p) is not recorded.
+ */
+export function xanStEvent(st: unknown, kind: unknown, tids: unknown): unknown {
+  const m = xanStMode(st);
+  if ((m === null)) {
+    if (al_truthy(xanEvVacuousP(st, kind, tids))) {
+      return cons(true, st);
+    } else {
+      return cons(true, xanStWithEvs(st, cons([kind, tids], xanStEvs(st)), null));
+    }
+  } else if (al_eq(m, sym("off"))) {
+    return cons(true, st);
+  } else {
+    return xanEvJustify(st, kind, tids);
+  }
+}
+
+/** Silence event logging/checking on a state (contract evaluation is never executed by compiled code). */
+export function xanStEvOff(st: unknown): unknown {
+  return xanStWithEvs(st, xanStEvs(st), sym("off"));
+}
+
+/** True only in equivalence check mode, where trap-based assumptions are skipped until their event is justified. */
+export function xanStCheckingP(st: unknown): unknown {
+  return al_eq(xanStMode(st), true);
+}
+
+/** Restore the trap-event log and mode of `from` onto `st` after a silenced contract evaluation. */
+export function xanStEvRestore(st: unknown, from: unknown): unknown {
+  return xanStWithEvs(st, xanStEvs(from), xanStMode(from));
+}
+
+/** Restore the trap-event log and mode of `from` onto every state in a list. */
+export function xanStEvRestoreList(sts: unknown, from: unknown, acc: unknown): unknown {
+  if ((sts === null)) {
+    return reverse(acc);
+  } else {
+    return xanStEvRestoreList(tail(sts), from, cons(xanStEvRestore(head(sts), from), acc));
+  }
+}
+
+/** Reset each (env . state) pair to an empty trap-event log in normal mode (the entry state after a silenced requires). */
+export function xanStEvResetEsts(ests: unknown, acc: unknown): unknown {
+  if ((ests === null)) {
+    return reverse(acc);
+  } else {
+    return xanStEvResetEsts(tail(ests), cons(cons(head(head(ests)), xanStWithEvs(tail(head(ests)), null, null)), acc));
   }
 }
 
@@ -12401,13 +12847,7 @@ export function xanVcCondCmpBrs(op: unknown, isFx: unknown, brs: unknown, tacc: 
         ("Numeric comparison '" + String(op) + "' requires int operands, got " + String(ka) + " and " + String(kb))
       );
     } else {
-      return xanLetOk((sr(
-        (
-          al_truthy(isFx)
-            ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (String(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (String(op) + " rhs fixnum")))
-            : cons(true, st0)
-        )
-      ))(), (() => {
+      return xanLetOk((sr((al_truthy(isFx) ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (String(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (String(op) + " rhs fixnum"))) : (al_truthy(xanUtdP(ka)) ? xanStEvent(st0, sym("int"), [a]) : (al_truthy(xanUtdP(kb)) ? xanStEvent(st0, sym("int"), [v2]) : cons(true, st0))))))(), (() => {
         const st = sr;
         const dAb = xanLinSub(xanLinVar(a), xanLinVar(v2));
         const dBa = xanLinSub(xanLinVar(v2), xanLinVar(a));
@@ -13364,7 +13804,7 @@ export function xanVcGuardIntArgs(aids: unknown, aks: unknown, ks: unknown, gs: 
     } else if ((!(al_eq(k, sym("int"))))) {
       return xanVcGuardIntArgs(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, st, desc);
     } else if (al_truthy(xanUtdIntP(ak))) {
-      return xanVcGuardIntArgs(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, (al_truthy(g) ? xanStAssumeRange(st, aid, lo, hi) : st), desc);
+      return xanVcGuardIntArgs(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, ((al_truthy(g) && (xanStMode(st) === null)) ? xanStAssumeRange(st, aid, lo, hi) : st), desc);
     } else {
       return xanLetOk((r(xanVcProveRange(st, aid, lo, hi, desc)))(), xanVcGuardIntArgs(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, r, desc));
     }
@@ -13391,21 +13831,16 @@ export function xanVcEvalArithOp(op: unknown, isFx: unknown, brs: unknown, acc: 
         ("Arithmetic op '" + String(op) + "' requires int operands, got " + String(ka) + " and " + String(kb))
       );
     } else {
-      return xanLetOk((st(
-        (
-          al_truthy(isFx)
-            ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (String(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (String(op) + " rhs fixnum")))
-            : cons(true, st0)
-        )
-      ))(), (al_truthy(xanUtdP(rk)) ? xanLetOk((s1(
+      return xanLetOk((st((al_truthy(isFx) ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (String(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (String(op) + " rhs fixnum"))) : (al_truthy(xanUtdP(rk)) ? xanStEvent(st0, (al_eq(op, sym("mod")) ? sym("num2i") : (al_eq(op, sym("/")) ? sym("num2d") : sym("num2"))), [a, v2]) : (al_truthy(xanUtdP(ka)) ? xanStEvent(st0, sym("int"), [a]) : (al_truthy(xanUtdP(kb)) ? xanStEvent(st0, sym("int"), [v2]) : cons(true, st0)))))))(), (al_truthy(xanUtdP(rk)) ? xanLetOk((s1(
         (
           (al_eq(op, sym("/")) || al_eq(op, sym("mod")))
             ? xanVcProveNz(st, v2, (String(op) + " divisor != 0"))
             : cons(true, st)
         )
       ))(), (() => {
-        const ar = xanStAllocFresh(s1, [sym("var"), "__utd_arith", sym("int")]);
-        return xanVcEvalArithOp(op, isFx, tail(brs), cons([head(ar), rk, tail(ar)], acc));
+        const ar = xanStAllocCached(s1, ("utdarith:" + String(op) + ":" + String(a) + ":" + String(v2)), [sym("var"), "__utd_arith", sym("int")]);
+        const s2 = xanStAddEvFact(tail(ar), sym("deriv"), [head(ar), a, v2]);
+        return xanVcEvalArithOp(op, isFx, tail(brs), cons([head(ar), rk, s2], acc));
       })()) : ((al_eq(op, sym("+")) || al_eq(op, sym("fx+"))) ? (() => {
         const ar = xanStAllocFresh(st, [sym("var"), "__add", sym("int")]);
         const rid = head(ar);
@@ -14616,13 +15051,113 @@ export function xanVcEvalMatchClauses(cls: unknown, sv: unknown, sk: unknown, en
       ? (pairp(bk) && (al_eq(head(bk), sym("data")) || al_eq(head(bk), sym("struct"))))
       : null
   );
-  return xanLetOk((_chk(xanVcPrescanMatchUtd(cls, bk, utdAdtP, xanGeVmap(genv), xanGeSmap(genv), new Map())))(), xanLetOk((er(
-    (
-      (pairp(bk) && al_eq(head(bk), sym("data")))
-        ? xanVcExpandAdtSts(sv, bk, sts, genv, null)
-        : cons(true, sts)
+  const isAdt = (pairp(bk) && al_eq(head(bk), sym("data")));
+  return xanLetOk((_chk(xanVcPrescanMatchUtd(cls, bk, utdAdtP, xanGeVmap(genv), xanGeSmap(genv), new Map())))(
+    ests(
+      (
+        (al_truthy(isAdt) &&
+          (!(al_truthy(xanEvCtorTermP(sv, head(sts))) && al_truthy(xanEvPatsFlatP(cls, xanGeVmap(genv))))))
+          ? xanStEventList(sts, xanEvMatchKind(cls, xanGeVmap(genv), head(sts)), [sv], null)
+          : cons(true, sts)
+      )
     )
-  ))(), xanVcEvalMatchClausesLoop(cls, sv, sk, env, er, covAdts, genv, expK, accBrs)));
+  ), xanLetOk((er((al_truthy(isAdt) ? xanVcExpandAdtSts(sv, bk, ests, genv, null) : cons(true, ests))))(), xanVcEvalMatchClausesLoop(cls, sv, sk, env, er, covAdts, genv, expK, accBrs)));
+}
+
+/** Record or justify one trap event on every state of a list. */
+export function xanStEventList(sts: unknown, kind: unknown, tids: unknown, acc: unknown): unknown {
+  if ((sts === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    return xanLetOk((s1(xanStEvent(head(sts), kind, tids)))(), xanStEventList(tail(sts), kind, tids, cons(s1, acc)));
+  }
+}
+
+/**
+ * Canonical arity-check shape of a match pattern: binders become `_` (they never trap), constructor heads and
+ * literals stay, so matches differing only in binder names share one trap-event kind.
+ */
+export function xanEvPatShape(pat: unknown, vmap: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)) && (!(al_eq(pat, true))))) {
+    if ((vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
+      return pat;
+    } else {
+      return sym("_");
+    }
+  } else if ((pairp(pat) && al_truthy(xanProperListP(pat)) && (!(al_eq(head(pat), sym("quote")))))) {
+    return cons(
+      head(pat),
+      xanListMap(((p) => {
+        return xanEvPatShape(p, vmap);
+      }), tail(pat))
+    );
+  } else {
+    return pat;
+  }
+}
+
+/** Is term sv an ADT constructor application built on this path (a freshly constructed, well-formed value)? */
+export function xanEvCtorTermP(sv: unknown, st: unknown): unknown {
+  const d = (al_at(st, 1n)).get(sv);
+  return (
+    al_bool((!(d === null))) &&
+    (
+      al_eq(al_at(d, 0n), sym("app")) &&
+      (pairp(al_at(d, 1n)) && al_eq(head(al_at(d, 1n)), sym("ctor")))
+    )
+  );
+}
+
+/**
+ * Is a canonical pattern shape flat: a top-level constructor (or `_`) whose arguments are only `_` or literals, so
+ * matching it checks just the scrutinee's own tag/arity and never inspects a payload?
+ */
+export function xanEvPatFlatP(sh: unknown, top: unknown): unknown {
+  if (al_eq(sh, sym("_"))) {
+    return true;
+  } else if (((sh === null) || al_eq(sh, true) || numberp(sh) || stringp(sh))) {
+    return true;
+  } else if (symbolp(sh)) {
+    return top;
+  } else if ((al_truthy(top) && pairp(sh) && al_eq(head(sh), sym("or")))) {
+    return xanListAllP(((x) => {
+      return xanEvPatFlatP(x, true);
+    }), tail(sh));
+  } else if ((al_truthy(top) && pairp(sh) && symbolp(head(sh)) && (!(al_eq(head(sh), sym("quote")))))) {
+    return xanListAllP(((x) => {
+      return xanEvPatFlatP(x, null);
+    }), tail(sh));
+  } else {
+    return null;
+  }
+}
+
+/** Are all clause patterns flat (see xan-ev-pat-flat-p)? */
+export function xanEvPatsFlatP(cls: unknown, vmap: unknown): unknown {
+  return xanListAllP(((cl) => {
+    return xanEvPatFlatP(xanEvPatShape(al_at(xanSplitMatchClause(cl), 1n), vmap), true);
+  }), cls);
+}
+
+/**
+ * Trap-event kind of an ADT match: the clause pattern shapes; a `:when` guard decides which later arm runs its checks,
+ * so a guarded match gets a site-unique kind that no other evaluation can justify (fail closed).
+ */
+export function xanEvMatchKind(cls: unknown, vmap: unknown, st: unknown): unknown {
+  if (al_truthy(xanListAnyP(((cl) => {
+    return al_at(xanSplitMatchClause(cl), 2n);
+  }), cls))) {
+    return cons(sym("match-guarded"), al_at(st, 0n));
+  } else {
+    return cons(
+      sym("match"),
+      formatSexp(
+        xanListMap(((cl) => {
+          return xanEvPatShape(al_at(xanSplitMatchClause(cl), 1n), vmap);
+        }), cls)
+      )
+    );
+  }
 }
 
 /**
@@ -14823,7 +15358,9 @@ export function xanStWithCounts(st: unknown, nVc: unknown, nCert: unknown): unkn
     al_at(st, 4n),
     al_at(st, 5n),
     nVc,
-    nCert
+    nCert,
+    xanStEvs(st),
+    xanStMode(st)
   ];
 }
 
@@ -15010,7 +15547,10 @@ export function xanVcBindCallEnv(pnames: unknown, aids: unknown, aks: unknown, p
   }
 }
 
-/** Per-parameter runtime-guard flags of a signature: any parameter mentioning a function type parameter is unguarded. */
+/**
+ * Per-parameter validation flags of a signature (xan-vc-bind-call-env, xan-vc-guard-int-args): a parameter mentioning a
+ * function type parameter is never trusted as its formal kind, since its guard checks only the outer shape.
+ */
 export function xanSigParamGuards(sig: unknown): unknown {
   const tps = al_at(sig, 8n);
   const ptys = al_at(sig, 9n);
@@ -15023,18 +15563,46 @@ export function xanSigParamGuards(sig: unknown): unknown {
   }
 }
 
+/**
+ * Per-parameter runtime-guard flags of a signature for xan-vc-contract-guard-check: the compiler emits an entry guard for
+ * every parameter whose declared type has a checked code (xan-field-type-guarded-p mirrors xa-norm-type-in), so a
+ * polymorphic `(list a)`, `(vec a)`, `(G a)`, `(tuple a i64)`, `(map k v)`, `(pair a b)` or `(fn (a) b)` parameter is
+ * guarded too; only a bare type parameter, `any`, `bool` and their `(? T)` forms are not.
+ */
+export function xanSigParamGuardedP(sig: unknown): unknown {
+  const tps = al_at(sig, 8n);
+  const ptys = al_at(sig, 9n);
+  if ((tps === null)) {
+    return xanRepeatKind(xanProperListLen(al_at(sig, 0n)), true, null);
+  } else {
+    return xanListMap(((pt) => {
+      return xanFieldTypeGuardedP(pt, tps);
+    }), ptys);
+  }
+}
+
 /** Does a signature's return type mention any function type parameter (unguarded polymorphic return, C6)? */
 export function xanSigRetBareTparamP(sig: unknown): unknown {
   return xanTypeHasTparamP(al_at(sig, 10n), al_at(sig, 8n));
 }
 
+/** Trap-event kind of a runtime return/field guard check: fix61 for i64, else the guarded kind's printed form. */
+export function xanEvGuardKind(k: unknown): unknown {
+  if (al_eq(k, sym("int"))) {
+    return sym("fix");
+  } else {
+    return cons(sym("ret"), formatSexp(k));
+  }
+}
+
 /**
  * Apply an inlined callee's runtime return guard to its result branches: an unvalidated result of a guarded concrete
- * non-values/non-bool/non-opt/non-tuple kind is validated by the return guard; unguarded, values, bool, (? T), and tuple results stay utd.
+ * non-values/non-bool/non-opt/non-tuple kind is validated by the return guard (a trap event); unguarded, values, bool,
+ * (? T) and tuple results, and every result inside a contract (mode 'off, where no guard runs), stay utd.
  */
 export function xanVcGuardRetBrs(brs: unknown, retK: unknown, guarded: unknown, acc: unknown): unknown {
   if ((brs === null)) {
-    return reverse(acc);
+    return cons(true, reverse(acc));
   } else {
     const b = head(brs);
     const k = al_at(b, 1n);
@@ -15042,23 +15610,20 @@ export function xanVcGuardRetBrs(brs: unknown, retK: unknown, guarded: unknown, 
     if ((al_truthy(guarded) &&
       (!al_truthy(xanValuesKindP(retK))) &&
       al_truthy(xanUtdP(k)) &&
+      (!(al_eq(xanStMode(al_at(b, 2n)), sym("off")))) &&
       (!al_truthy(xanBoolOrOptBoolP(effRet))) &&
       (!al_truthy(xanOptKindP(effRet))) &&
       (!al_truthy(xanUnionKindP(effRet))) &&
       (!al_truthy(xanTupleKindP(effRet))) &&
       al_truthy(xanKindCompatP(tail(k), effRet)))) {
-      return xanVcGuardRetBrs(tail(brs), retK, guarded, cons(
+      return xanLetOk((se(xanStEvent(al_at(b, 2n), xanEvGuardKind(effRet), [al_at(b, 0n)])))(), xanVcGuardRetBrs(tail(brs), retK, guarded, cons(
         [
           al_at(b, 0n),
           effRet,
-          (
-            al_eq(effRet, sym("int"))
-              ? xanStAssumeRange(al_at(b, 2n), al_at(b, 0n), xanFxMin(), xanFxMax())
-              : al_at(b, 2n)
-          )
+          (al_eq(effRet, sym("int")) ? xanStAssumeRange(se, al_at(b, 0n), xanFxMin(), xanFxMax()) : se)
         ],
         acc
-      ));
+      )));
     } else {
       return xanVcGuardRetBrs(tail(brs), retK, guarded, cons(b, acc));
     }
@@ -15520,18 +16085,24 @@ export function xanVcAllNonnullP(xs: unknown): unknown {
   }
 }
 
-/** Project opaque multi-value return slots into deterministic (val-slot i) symbolic terms, preserving utd/bool/opt-bool. */
+/**
+ * Project opaque multi-value return slots into deterministic (val-slot i) symbolic terms, preserving utd/bool/opt-bool.
+ * Inside a contract (mode 'off) the producing call never runs, so no slot inherits the callee's verified fix61/tuple
+ * facts: each slot is an unvalidated term (an actual bind of the same call in a body hash-conses to that term and adds
+ * its facts there).
+ */
 export function xanVcProjectValSlots(vid: unknown, slotKs: unknown, idx: unknown, st: unknown, idsAcc: unknown, ksAcc: unknown): unknown {
   if ((slotKs === null)) {
     return [reverse(idsAcc), reverse(ksAcc), st];
   } else {
     const sk = head(slotKs);
     const baseSk = xanStripUtd(sk);
-    const bk = (al_truthy(xanUtdP(sk)) ? sk : (al_truthy(xanBoolOrOptBoolP(sk)) ? xanUtdKind(sk) : sk));
+    const inContract = al_eq(xanStMode(st), sym("off"));
+    const bk = (al_truthy(xanUtdP(sk)) ? sk : (al_truthy(inContract) ? xanUtdKind(baseSk) : (al_truthy(xanBoolOrOptBoolP(sk)) ? xanUtdKind(sk) : sk)));
     const ar = xanStApp(st, ("val-slot:" + String(idx)), cons(sym("val-slot"), idx), [vid], baseSk);
     const sid = head(ar);
     const s1 = tail(ar);
-    const s2 = (al_eq(bk, sym("int")) ? xanStAssumeRange(s1, sid, xanFxMin(), xanFxMax()) : (al_truthy(xanTupleKindP(bk)) ? xanStAssumeTupleLen(s1, sid, bk) : s1));
+    const s2 = (al_truthy(inContract) ? s1 : (al_eq(bk, sym("int")) ? xanStAssumeRange(s1, sid, xanFxMin(), xanFxMax()) : (al_truthy(xanTupleKindP(bk)) ? xanStAssumeTupleLen(s1, sid, bk) : s1)));
     return xanVcProjectValSlots(vid, tail(slotKs), al_wrap((idx + 1n)), s2, cons(sid, idsAcc), cons(bk, ksAcc));
   }
 }
@@ -15682,6 +16253,9 @@ export function xanVcCheckRetValue(rid: unknown, rk: unknown, retK: unknown, gua
       return xanVcCheckValuesRetRanges(al_at(rd, 2n), tail(effRk), tail(effRet), guardedRetP, st, nm);
     } else if (((guardedRetP === null) && al_truthy(xanAnyUtdP(tail(effRk))))) {
       return cons(null, ("Unvalidated value cannot be returned in unguarded (values ...) in " + nm));
+    } else if (al_truthy(guardedRetP)) {
+      const pv = xanVcProjectValSlots(rid, tail(effRk), 0n, st, null, null);
+      return xanVcCheckValuesRetRanges(al_at(pv, 0n), al_at(pv, 1n), tail(effRet), guardedRetP, al_at(pv, 2n), nm);
     } else {
       return cons(true, st);
     }
@@ -15696,10 +16270,14 @@ export function xanVcCheckRetValue(rid: unknown, rk: unknown, retK: unknown, gua
   } else if (((guardedRetP === null) && al_truthy(xanUtdP(effRk)) && (!al_truthy(xanBoolOrOptBoolP(effRet))))) {
     return cons(null, ("Unvalidated value cannot be returned without runtime return guard in " + nm));
   } else if ((!(al_eq(effRet, sym("int"))))) {
-    return cons(true, st);
+    if ((al_truthy(guardedRetP) && al_truthy(xanUtdP(effRk)) && (!al_truthy(xanBoolOrOptBoolP(effRet))))) {
+      return xanStEvent(st, xanEvGuardKind(effRet), [rid]);
+    } else {
+      return cons(true, st);
+    }
   } else if (al_truthy(xanUtdP(effRk))) {
     if (al_truthy(guardedRetP)) {
-      return cons(true, xanStAssumeRange(st, rid, xanFxMin(), xanFxMax()));
+      return xanLetOk((se(xanStEvent(st, sym("fix"), [rid])))(), cons(true, xanStAssumeRange(se, rid, xanFxMin(), xanFxMax())));
     } else {
       return cons(null, ("Unvalidated value cannot be returned across unguarded i64 return in " + nm));
     }
@@ -15780,7 +16358,7 @@ export function xanVcEvalLambda(expr: unknown, env: unknown, st: unknown, genv: 
           const envPkinds = tail(pkPair);
           const baseVc = al_at(st, 6n);
           const baseCert = al_at(st, 7n);
-          const stIn = xanStWithCounts(st, 0n, 0n);
+          const stIn = xanStWithEvs(xanStWithCounts(st, 0n, 0n), null, null);
           const pv = xanVcAllocParamsG(pnames, envPkinds, pguards, 0n, stIn, env, null, null, true);
           const st1 = al_at(pv, 0n);
           const lamEnv = al_at(pv, 1n);
@@ -16032,7 +16610,7 @@ export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknow
     } else if (al_eq(hd, sym("cond"))) {
       return xanVcEvalCondClauses(args, [cons(env, st)], genv, expK, null);
     } else if ((al_eq(hd, sym("case")) && (alen >= 2n))) {
-      return xanLetOk((ccr(xanCaseValidateClauses(tail(args), null)))(sr(xanVcEval(head(args), env, st, genv, null))), xanVcEvalCaseBrs(tail(args), sr, env, genv, expK, null));
+      return xanLetOk((ccr(xanCaseValidateClauses(tail(args), null, null)))(sr(xanVcEval(head(args), env, st, genv, null))), xanVcEvalCaseBrs(tail(args), sr, env, genv, expK, null));
     } else if ((al_eq(hd, sym("match")) && (alen >= 2n))) {
       return xanLetOk((sr(xanVcEval(head(args), env, st, genv, null)))(), xanVcEvalMatchBrs(tail(args), sr, env, genv, expK, null));
     } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*")))) {
@@ -16204,7 +16782,7 @@ export function xanVcEvalCondClauses(cls: unknown, ests: unknown, genv: unknown,
 }
 
 /** Validate case clause structure and reject duplicate default (t/else) branches or improper datum lists. */
-export function xanCaseValidateClauses(cls: unknown, seenDef: unknown): unknown {
+export function xanCaseValidateClauses(cls: unknown, seenDef: unknown, seenKeys: unknown): unknown {
   if ((cls === null)) {
     return cons(true, null);
   } else {
@@ -16217,13 +16795,42 @@ export function xanCaseValidateClauses(cls: unknown, seenDef: unknown): unknown 
         if (al_truthy(seenDef)) {
           return cons(null, "Duplicate else clause in case");
         } else {
-          return xanCaseValidateClauses(tail(cls), true);
+          return xanCaseValidateClauses(tail(cls), true, seenKeys);
         }
       } else if ((pairp(keys) && (!al_truthy(xanProperListP(keys))))) {
         return cons(null, "Malformed case datum list");
       } else {
-        return xanCaseValidateClauses(tail(cls), seenDef);
+        return xanLetOk((sk2(xanCaseAddKeys((pairp(keys) ? keys : ((keys === null) ? null : [keys])), seenKeys)))(), xanCaseValidateClauses(tail(cls), seenDef, sk2));
       }
+    }
+  }
+}
+
+/** Type-prefixed tag of a case datum (compiler parity with xa-chk-case-key-tag: distinct types never collide). */
+export function xanCaseKeyTag(k: unknown): unknown {
+  if ((k === null)) {
+    return "o:nil";
+  } else if (symbolp(k)) {
+    return ("y:" + stringDowncase(String(k)));
+  } else if (numberp(k)) {
+    return ("n:" + String(k));
+  } else if (stringp(k)) {
+    return ("s:" + k);
+  } else {
+    return ("o:" + formatSexp(k));
+  }
+}
+
+/** Add a clause's datums to the seen tags, failing like the compiler on any key repeated across or within arms. */
+export function xanCaseAddKeys(ks: unknown, seen: unknown): unknown {
+  if ((!pairp(ks))) {
+    return cons(true, seen);
+  } else {
+    const tag = xanCaseKeyTag(head(ks));
+    if (al_truthy(member(tag, seen))) {
+      return cons(null, ("Duplicate case key " + ((head(ks) === null) ? "nil" : String(head(ks)))));
+    } else {
+      return xanCaseAddKeys(tail(ks), cons(tag, seen));
     }
   }
 }
@@ -16396,6 +17003,45 @@ export function xanVcEvalConsBrs(brs: unknown, expK: unknown, acc: unknown): unk
   }
 }
 
+/**
+ * Does the compiler emit a runtime check for a declared struct/ADT field type (on the generated accessor's return, the
+ * constructor's parameter and the updater's new value)? Mirrors `xa-norm-type-in`: only a type parameter of the
+ * declaration, `any`/`val`, `bool` and their `(? T)` forms erase to an unchecked code; every other field type is checked,
+ * in generic declarations too (a concrete `i64`, `str`, `(list a)`, `(? i64)` or `(tuple ...)` field of `(G a)`).
+ */
+export function xanFieldTypeGuardedP(ty: unknown, tps: unknown): unknown {
+  if (symbolp(ty)) {
+    const s = stringDowncase(String(ty));
+    return al_bool((!((!(member(ty, tps) === null)) ||
+      al_equal(s, "any") ||
+      al_equal(s, "val") ||
+      al_equal(s, "t") ||
+      al_equal(s, "nil") ||
+      al_equal(s, "bool") ||
+      al_equal(s, "boolean"))));
+  } else if ((pairp(ty) &&
+    al_truthy(xanProperListP(ty)) &&
+    symbolp(head(ty)) &&
+    (xanProperListLen(ty) === 2n) &&
+    al_equal(stringDowncase(String(head(ty))), "?"))) {
+    return xanFieldTypeGuardedP(head(tail(ty)), tps);
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Per-field runtime-guard flags (`xan-field-type-guarded-p`) of a struct's or ADT variant's `(name . type)` field specs,
+ * used for constructor/updater range assumptions, contract fail-closed checks and accessor trap events.
+ */
+export function xanFieldGuards(fspecs: unknown, tps: unknown, acc: unknown): unknown {
+  if ((fspecs === null)) {
+    return reverse(acc);
+  } else {
+    return xanFieldGuards(tail(fspecs), tps, cons(xanFieldTypeGuardedP(tail(head(fspecs)), tps), acc));
+  }
+}
+
 /** ADT constructor call (C a1 ... ak) */
 export function xanVcEvalAdtCtor(cname: unknown, brs: unknown, genv: unknown, expK: unknown, acc: unknown): unknown {
   if ((brs === null)) {
@@ -16439,11 +17085,21 @@ export function xanVcEvalAdtCtor(cname: unknown, brs: unknown, genv: unknown, ex
           if (((head(fkr) === null) || (head(xanVcCheckArgKinds(aks, tail(fkr), cname)) === null))) {
             return xanErrCat("Field type mismatch in ADT constructor ", String(cname));
           } else {
-            return xanLetOk((brng(xanVcGuardIntArgs(aids, aks, tail(fkr), xanRepeatKind(xanProperListLen(aids), al_bool((tps === null)), null), xanFxMin(), xanFxMax(), st, ("ADT " + String(cname) + " i64 field fix61"))))(), (() => {
-              const rk = cons(sym("data"), cons(dname, targs));
-              const ar = xanStApp(brng, ("ctor:" + String(cname)), cons(sym("ctor"), cname), aids, rk);
-              const cid = head(ar);
-              const sr = xanStSizeof(tail(ar), cid);
+            const rk = cons(sym("data"), cons(dname, targs));
+            const gs = xanFieldGuards(fspecs, tps, null);
+            const ar = xanStApp(st, ("ctor:" + String(cname)), cons(sym("ctor"), cname), aids, rk);
+            const cid = head(ar);
+            return xanLetOk((cchk(
+              (
+                al_eq(xanStMode(st), sym("off"))
+                  ? xanVcContractGuardCheck(aks, tail(fkr), gs, cname)
+                  : cons(true, null)
+              )
+            ))(
+              se((al_truthy(xanAnyUtdP(aks)) ? xanStEvent(tail(ar), sym("ctor"), [cid]) : cons(true, tail(ar)))),
+              brng(xanVcGuardIntArgs(aids, aks, tail(fkr), gs, xanFxMin(), xanFxMax(), xanStAddIntFacts(se, aids, aks), ("ADT " + String(cname) + " i64 field fix61")))
+            ), (() => {
+              const sr = xanStSizeof(brng, cid);
               const s2 = xanVcAddAdtSizeofEq(head(sr), aids, xanListMap(((k) => {
                 return xanStripUtd(k);
               }), aks), tail(sr));
@@ -16566,11 +17222,25 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
             if (((head(fkr) === null) || (head(xanVcCheckArgKinds(aks, tail(fkr), sn)) === null))) {
               return xanErrCat("Field type mismatch in make-", String(sn));
             } else {
-              return xanLetOk((brng(xanVcGuardIntArgs(aids, aks, tail(fkr), xanRepeatKind(xanProperListLen(aids), al_bool((tps === null)), null), intLo, intHi, st, ("make-" + String(sn) + (al_truthy(isRaw) ? " i64 raw64" : " i64 fix61")))))(), (() => {
-                const rk = cons(sym("struct"), cons(sn, targs));
-                const ar = xanStApp(brng, ("smake:" + String(sn)), cons(sym("smake"), sn), aids, rk);
-                return xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), rk, tail(ar)], acc));
-              })());
+              const rk = cons(sym("struct"), cons(sn, targs));
+              const gs = xanFieldGuards(fspecs, tps, null);
+              const ar = xanStApp(st, ("smake:" + String(sn)), cons(sym("smake"), sn), aids, rk);
+              return xanLetOk((cchk(
+                (
+                  al_eq(xanStMode(st), sym("off"))
+                    ? xanVcContractGuardCheck(aks, tail(fkr), gs, ("make-" + String(sn)))
+                    : cons(true, null)
+                )
+              ))(
+                se(
+                  (
+                    al_truthy(xanAnyUtdP(aks))
+                      ? xanStEvent(tail(ar), sym("make"), [head(ar)])
+                      : cons(true, tail(ar))
+                  )
+                ),
+                brng(xanVcGuardIntArgs(aids, aks, tail(fkr), gs, intLo, intHi, xanStAddIntFacts(se, aids, aks), ("make-" + String(sn) + (al_truthy(isRaw) ? " i64 raw64" : " i64 fix61"))))
+              ), xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), rk, brng], acc)));
             }
           }
         }
@@ -16591,6 +17261,7 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
           if ((fk === null)) {
             return cons(null, "Could not resolve struct field type");
           } else {
+            const inContract = al_eq(xanStMode(st), sym("off"));
             const checked = (
               al_bool((tps === null)) &&
               (
@@ -16601,21 +17272,38 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
                 )
               )
             );
-            const rk = (al_truthy(checked) ? fk : xanUtdKind(fk));
+            const fieldGuarded = xanFieldTypeGuardedP(fty, tps);
+            const rk = ((al_truthy(checked) && (!al_truthy(inContract))) ? fk : xanUtdKind(fk));
             const ar = xanStApp(st, ("sget:" + String(sn) + ":" + String(fidx)), cons(sym("sget"), cons(sn, fidx)), [sid], fk);
             const gid = head(ar);
             const s1 = tail(ar);
-            const s1b = ((al_truthy(checked) && al_eq(fk, sym("int"))) ? xanStAssumeRange(s1, gid, intLo, intHi) : s1);
-            const sd = (al_at(s1b, 1n)).get(sid);
-            const s2 = (
-              (al_eq(al_at(sd, 0n), sym("app")) &&
-                pairp(al_at(sd, 1n)) &&
-                al_eq(head(al_at(sd, 1n)), sym("smake")) &&
-                al_eq(tail(al_at(sd, 1n)), sn))
-                ? xanStAddTeq(s1b, gid, nth(fidx, al_at(sd, 2n)))
-                : s1b
+            const mayTrap = al_or(
+              xanUtdP(nth(0n, aks)),
+              () => (al_truthy(fieldGuarded) ? al_bool((!al_truthy(isRaw))) : null)
             );
-            return xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([gid, rk, s2], acc));
+            return xanLetOk((s1e(
+              (
+                al_truthy(mayTrap)
+                  ? xanStEvent(s1, cons(sym("acc"), (String(sn) + ":" + String(fidx))), [sid])
+                  : cons(true, s1)
+              )
+            ))(), (() => {
+              const s1b = (
+                (al_truthy(checked) && al_eq(fk, sym("int")) && (!al_truthy(inContract)))
+                  ? xanStAssumeRange(s1e, gid, intLo, intHi)
+                  : s1e
+              );
+              const sd = (al_at(s1b, 1n)).get(sid);
+              const s2 = (
+                (al_eq(al_at(sd, 0n), sym("app")) &&
+                  pairp(al_at(sd, 1n)) &&
+                  al_eq(head(al_at(sd, 1n)), sym("smake")) &&
+                  al_eq(tail(al_at(sd, 1n)), sn))
+                  ? xanStAddTeq(s1b, gid, nth(fidx, al_at(sd, 2n)))
+                  : s1b
+              );
+              return xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([gid, rk, s2], acc));
+            })());
           }
         }
       }
@@ -16634,10 +17322,27 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
         } else {
           const tpBind = xanBindTparams(tps, tail(tail(sk)), new Map());
           const fk = xanTypeKind(fty, xanGeSmap(genv), xanGeDmap(genv), tpBind);
+          const fg = xanFieldTypeGuardedP(fty, tps);
           if (((fk === null) || (!(al_truthy(xanKindGuardCompatP(vk, fk, true)))))) {
             return xanErrCat("Struct updater value type mismatch for ", String(sn));
           } else {
-            return xanLetOk((brng(xanVcGuardIntArgs([vid], [vk], [fk], [al_bool((tps === null))], intLo, intHi, st, (String(sn) + "-with i64" + (al_truthy(isRaw) ? " raw64" : " fix61")))))(fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0n, brng, genv, null))), (() => {
+            return xanLetOk((cchk(
+              (
+                al_eq(xanStMode(st), sym("off"))
+                  ? xanVcContractGuardCheck([nth(0n, aks), vk], [sk, fk], [true, fg], (stringDowncase(String(sn)) + "-with-" + String(head(nth(fidx, fspecs)))))
+                  : cons(true, null)
+              )
+            ))(
+              se(
+                (
+                  (al_truthy(xanUtdP(nth(0n, aks))) || al_truthy(xanUtdP(vk)))
+                    ? xanStEvent(st, cons(sym("with"), (String(sn) + ":" + String(fidx))), [sid, vid])
+                    : cons(true, st)
+                )
+              ),
+              brng(xanVcGuardIntArgs([vid], [vk], [fk], [fg], intLo, intHi, se, (String(sn) + "-with i64" + (al_truthy(isRaw) ? " raw64" : " fix61")))),
+              fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0n, brng, genv, null))
+            ), (() => {
               const fids = head(fr);
               const s1 = tail(fr);
               const ar = xanStApp(s1, ("smake:" + String(sn)), cons(sym("smake"), sn), fids, sk);
@@ -16704,6 +17409,26 @@ export function xanVcInstFnSig(sig: unknown, aks: unknown, expK: unknown, smap: 
   }
 }
 
+/**
+ * Contracts never run, so a call inside a requires/ensures/decreases/law predicate must not lean on its parameter guards:
+ * an unvalidated argument for a runtime-guarded (non-bool, non-any) parameter fails closed instead of being assumed.
+ */
+export function xanVcContractGuardCheck(aks: unknown, pkinds: unknown, gs: unknown, fname: unknown): unknown {
+  if (((aks === null) || (pkinds === null) || (gs === null))) {
+    return cons(true, null);
+  } else if ((al_truthy(head(gs)) &&
+    al_truthy(xanUtdP(head(aks))) &&
+    (!(al_eq(head(pkinds), sym("any")))) &&
+    (!al_truthy(xanBoolOrOptBoolP(head(pkinds)))))) {
+    return cons(
+      null,
+      ("Contract calls " + String(fname) + " with an unvalidated argument for a runtime-guarded parameter; " + "contracts never run that guard, so the call is unmodeled (validate the value first)")
+    );
+  } else {
+    return xanVcContractGuardCheck(tail(aks), tail(pkinds), tail(gs), fname);
+  }
+}
+
 /** User Function Call Evaluator (Preconditions, Termination, IH / Non-Rec Inlining) */
 export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, expK: unknown, acc: unknown): unknown {
   if ((brs === null)) {
@@ -16747,37 +17472,56 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
         al_bool((!al_truthy(xanValuesKindP(formalRetK))))
       );
       const resK = xanUnwrapSingleVal(xanMarkPolyRetKind(al_at(sig, 10n), rawRetK, al_at(sig, 8n)));
-      return xanLetOk((tchk(xanVcCheckArgKinds(aks, pkinds, fname)))(stA(xanVcGuardIntArgs(aids, aks, pkinds, gs, xanFxMin(), xanFxMax(), st0, ("call to " + String(fname) + " i64 arg fix61")))), (() => {
-        const cenv = xanVcBindCallEnv(pnames, aids, aks, pkinds, gs, new Map());
-        return xanLetOk((st1(xanVcProvePredsOnSt(reqs, cenv, stA, gCall, ("requires of " + String(fname)))))(), (al_eq(fname, xanGeCurFn(genv)) ? xanLetOk((s3(
+      const inContract = al_eq(xanStMode(st0), sym("off"));
+      const outK = ((al_truthy(inContract) && (!al_truthy(xanValuesKindP(resK)))) ? xanUtdKind(resK) : resK);
+      return xanLetOk((tchk(xanVcCheckArgKinds(aks, pkinds, fname)))(
+        cchk(
           (
-            (!(xanGeCurDecs(genv) === null))
-              ? xanLetOk((mr(xanVcEvalMeasures(decs, cenv, st1, gCall, null)))(), (() => {
-                const argDecs = head(mr);
-                const s2 = tail(mr);
-                return xanLetOk((nn1(xanVcProveAllNonneg(xanGeCurDecs(genv), s2, "decreases current")))(nn2(xanVcProveAllNonneg(argDecs, nn1, "decreases recursive"))), xanVcProveLexDec(xanGeCurDecs(genv), argDecs, nn2));
-              })())
-              : xanVcProveAdtDec(xanGeCurAdts(genv), aids, st1)
+            al_truthy(inContract)
+              ? xanVcContractGuardCheck(aks, pkinds, xanSigParamGuardedP(sig), fname)
+              : cons(true, null)
           )
-        ))(), (() => {
-          const ar = xanStApp(s3, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
-          const rid = head(ar);
-          const s4a = tail(ar);
-          const s4 = (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s4a, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s4a, rid, resK) : s4a));
-          const ihEnv = mapPut(cenv, sym("result"), cons(rid, resK));
-          return xanLetOk((ihr(xanVcAssumePreds(ens, ihEnv, [s4], gCall)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(ihr, rid, resK, null), acc)));
-        })()) : (((!al_truthy(isRec)) && (xanGeIdepth(genv) < 4n) && xanGeFnmap(genv).has(fname)) ? (() => {
-          const d = xanGeFnmap(genv).get(fname);
-          const genvIn = xanGeWithInline(gCall, al_wrap((xanGeIdepth(genv) + 1n)), xanGeTctx(gCall));
-          return xanLetOk((ir(xanVcEvalProgn(al_at(d, 9n), cenv, st1, genvIn, retK)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcGuardRetBrs(ir, retK, retGuarded, null), acc)));
-        })() : (() => {
-          const ar = xanStApp(st1, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
-          const rid = head(ar);
-          const s2a = tail(ar);
-          const s2 = (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s2a, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s2a, rid, resK) : s2a));
-          const eEnv = mapPut(cenv, sym("result"), cons(rid, resK));
-          return xanLetOk((er(xanVcAssumePreds(ens, eEnv, [s2], gCall)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(er, rid, resK, null), acc)));
-        })())));
+        ),
+        stA(xanVcGuardIntArgs(aids, aks, pkinds, gs, xanFxMin(), xanFxMax(), st0, ("call to " + String(fname) + " i64 arg fix61")))
+      ), (() => {
+        const cenv = xanVcBindCallEnv(pnames, aids, aks, pkinds, gs, new Map());
+        return xanLetOk((st1r(xanVcProvePredsOnSt(reqs, cenv, xanStEvOff(stA), gCall, ("requires of " + String(fname)))))(), (() => {
+          const st1 = xanStEvRestore(st1r, stA);
+          if (al_eq(fname, xanGeCurFn(genv))) {
+            return xanLetOk((s3r(
+              (
+                (!(xanGeCurDecs(genv) === null))
+                  ? xanLetOk((mr(xanVcEvalMeasures(decs, cenv, xanStEvOff(st1), gCall, null)))(), (() => {
+                    const argDecs = head(mr);
+                    const s2 = tail(mr);
+                    return xanLetOk((nn1(xanVcProveAllNonneg(xanGeCurDecs(genv), s2, "decreases current")))(nn2(xanVcProveAllNonneg(argDecs, nn1, "decreases recursive"))), xanVcProveLexDec(xanGeCurDecs(genv), argDecs, nn2));
+                  })())
+                  : xanVcProveAdtDec(xanGeCurAdts(genv), aids, st1)
+              )
+            ))(), (() => {
+              const s3 = xanStEvRestore(s3r, st1);
+              const ar = xanStApp(s3, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
+              const rid = head(ar);
+              return xanLetOk((s4e(xanStEvent(tail(ar), cons(sym("call"), String(fname)), aids)))(), (() => {
+                const s4 = (al_truthy(inContract) ? s4e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s4e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s4e, rid, resK) : s4e)));
+                const ihEnv = mapPut(cenv, sym("result"), cons(rid, resK));
+                return xanLetOk((ihr(xanVcAssumePreds((al_truthy(inContract) ? null : ens), ihEnv, [xanStEvOff(s4)], gCall)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(ihr, s4, null), rid, outK, null), acc)));
+              })());
+            })());
+          } else if (((!al_truthy(isRec)) && (xanGeIdepth(genv) < 4n) && xanGeFnmap(genv).has(fname))) {
+            const d = xanGeFnmap(genv).get(fname);
+            const genvIn = xanGeWithInline(gCall, al_wrap((xanGeIdepth(genv) + 1n)), xanGeTctx(gCall));
+            return xanLetOk((ir(xanVcEvalProgn(al_at(d, 9n), cenv, st1, genvIn, retK)))(gr(xanVcGuardRetBrs(ir, retK, retGuarded, null))), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(gr, acc)));
+          } else {
+            const ar = xanStApp(st1, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
+            const rid = head(ar);
+            return xanLetOk((s2e(xanStEvent(tail(ar), cons(sym("call"), String(fname)), aids)))(), (() => {
+              const s2 = (al_truthy(inContract) ? s2e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s2e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s2e, rid, resK) : s2e)));
+              const eEnv = mapPut(cenv, sym("result"), cons(rid, resK));
+              return xanLetOk((er(xanVcAssumePreds((al_truthy(inContract) ? null : ens), eEnv, [xanStEvOff(s2)], gCall)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(er, s2, null), rid, outK, null), acc)));
+            })());
+          }
+        })());
       })());
     })());
   }
@@ -16818,7 +17562,9 @@ export function xanVcAllocParams(pnames: unknown, pkinds: unknown, idx: unknown,
 
 /**
  * Discharge return compatibility and fix61 bounds across all slots of a multi-value (values T1 ... TN) return.
- * Only guarded lambda `-> (values ...)` may promote `(utd . int)` via its runtime slot guard; unguarded `def -> (values ...)` rejects unvalidated slots.
+ * Only guarded lambda `-> (values ...)` may promote `(utd . int)` via its runtime slot guard (a logged or justified 'fix
+ * trap event; any other checked slot's guard on an unvalidated value is a trap event too); unguarded
+ * `def -> (values ...)` rejects unvalidated slots.
  */
 export function xanVcCheckValuesRetRanges(aids: unknown, aks: unknown, rks: unknown, guardedRetP: unknown, st: unknown, nm: unknown): unknown {
   if (((aids === null) && (rks === null))) {
@@ -16839,7 +17585,12 @@ export function xanVcCheckValuesRetRanges(aids: unknown, aks: unknown, rks: unkn
     } else if (((guardedRetP === null) && al_truthy(xanUtdP(ak)))) {
       return cons(null, ("Unvalidated value cannot be returned in unguarded (values ...) slot in " + nm));
     } else {
-      return xanLetOk((s1(((al_truthy(guardedRetP) && al_eq(rk, sym("int")) && al_truthy(xanUtdP(ak))) ? cons(true, xanStAssumeRange(st, aid, xanFxMin(), xanFxMax())) : ((al_eq(ak, sym("int")) && (al_eq(rk, sym("int")) || al_truthy(xanKindOptOrUnionHasIntP(rk)))) ? xanVcProveRange(st, aid, xanFxMin(), xanFxMax(), ("return values i64 fix61 in " + nm)) : cons(true, st)))))(), xanVcCheckValuesRetRanges(tail(aids), tail(aks), tail(rks), guardedRetP, s1, nm));
+      return xanLetOk((s1(
+        ((al_truthy(guardedRetP) && al_eq(rk, sym("int")) && al_truthy(xanUtdP(ak))) ? xanLetOk((se(xanStEvent(st, sym("fix"), [aid])))(), cons(true, xanStAssumeRange(se, aid, xanFxMin(), xanFxMax()))) : ((al_truthy(guardedRetP) &&
+          al_truthy(xanUtdP(ak)) &&
+          (!(al_eq(rk, sym("any")))) &&
+          (!al_truthy(xanBoolOrOptBoolP(rk)))) ? xanStEvent(st, xanEvGuardKind(rk), [aid]) : ((al_eq(ak, sym("int")) && (al_eq(rk, sym("int")) || al_truthy(xanKindOptOrUnionHasIntP(rk)))) ? xanVcProveRange(st, aid, xanFxMin(), xanFxMax(), ("return values i64 fix61 in " + nm)) : cons(true, st))))
+      ))(), xanVcCheckValuesRetRanges(tail(aids), tail(aks), tail(rks), guardedRetP, s1, nm));
     }
   }
 }
@@ -16868,7 +17619,7 @@ export function xanVcCheckEnsuresOnBrs(brs: unknown, retK: unknown, ens: unknown
               const resEnvK = ((al_truthy(xanOptKindP(effRet)) &&
                 (al_eq(rk, sym("null")) || al_truthy(xanNonnullValidatedKindP(rk)))) ? rk : ((al_truthy(xanUnionKindP(effRet)) && (!al_truthy(xanUtdP(rk)))) ? rk : effRet));
               const eenv = mapPut(baseEnv, sym("result"), cons(rid, resEnvK));
-              return xanLetOk((sf(xanVcProvePredsOnSt(ens, eenv, stR, genv, ("ensures in " + String(nm)))))(), xanVcCheckEnsuresOnBrs(tail(brs), retK, ens, baseEnv, genv, nm, al_wrap((vcAcc + al_at(sf, 6n))), al_wrap((certAcc + al_at(sf, 7n)))));
+              return xanLetOk((sf(xanVcProvePredsOnSt(ens, eenv, xanStEvOff(stR), genv, ("ensures in " + String(nm)))))(), xanVcCheckEnsuresOnBrs(tail(brs), retK, ens, baseEnv, genv, nm, al_wrap((vcAcc + al_at(sf, 6n))), al_wrap((certAcc + al_at(sf, 7n)))));
             })()
         )
     ));
@@ -16882,6 +17633,15 @@ export function xanVcAssumePredsEsts(preds: unknown, ests: unknown, genv: unknow
   } else {
     return xanLetOk((r(xanVcCondMapEsts(head(preds), ests, genv, null, null)))(), xanVcAssumePredsEsts(tail(preds), head(r), genv));
   }
+}
+
+/**
+ * Evaluate a function's own `requires` clauses as a contract (mode 'off: no guard is assumed and no trap event is
+ * logged, since compiled code never runs them), then reset every resulting (env . state) pair to an empty trap-event log
+ * in normal mode, so the body (or each --equiv-orig pass) starts from the facts alone and never from a requires event.
+ */
+export function xanVcAssumeRequiresEsts(reqs: unknown, env0: unknown, st: unknown, genv: unknown): unknown {
+  return xanLetOk((ests(xanVcAssumePredsEsts(reqs, [cons(env0, xanStEvOff(st))], genv)))(), cons(true, xanStEvResetEsts(ests, null)));
 }
 
 /** Verify a single typed defun -> (cons t (vec has-spec vc-cnt cert-cnt)) | (cons nil err) */
@@ -16926,7 +17686,7 @@ export function xanVcVerifyTypedDefun(d: unknown, sig: unknown, smap: unknown, d
     const tctx = [tmap, normAmap, tpBind, xanModBindSyms(fnTps, new Map()), xanModBindSyms(fnEps, new Map())];
     const gCt = [smap, dmap, vmap, fnmap, tsigs, cg, null, pids, null, adtPs, 0n, sopmap, tctx];
     const g0 = [smap, dmap, vmap, fnmap, tsigs, cg, nm, pids, null, adtPs, 0n, sopmap, tctx];
-    return xanLetOk((reqEsts(xanVcAssumePredsEsts(reqs, [cons(env0, st1)], gCt)))(), (
+    return xanLetOk((reqEsts(xanVcAssumeRequiresEsts(reqs, env0, st1, gCt)))(), (
       (reqEsts === null)
         ? cons(
           null,
@@ -16967,14 +17727,21 @@ export function xanVcVerifyDefunOnReqSts(d: unknown, sig: unknown, reqEsts: unkn
     const es = head(reqEsts);
     const env0 = head(es);
     const st = tail(es);
-    return xanLetOk((mr(((!(decs === null)) ? xanVcEvalMeasures(decs, env0, st, gCt, null) : cons(true, cons(null, st)))))(
-      stM(
+    return xanLetOk((mr(
+      (
+        (!(decs === null))
+          ? xanVcEvalMeasures(decs, env0, xanStEvOff(st), gCt, null)
+          : cons(true, cons(null, st))
+      )
+    ))(
+      stM0(
         (
           (decs === null)
             ? cons(true, tail(mr))
             : xanVcProveEntryMeasures(decs, env0, tail(mr), gCt, nm)
         )
-      )
+      ),
+      stM(cons(true, xanStEvRestore(stM0, st)))
     ), (() => {
       const curDecs = head(mr);
       const g1 = [
@@ -17429,7 +18196,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
     } else if (al_eq(hd, sym("cond"))) {
       return xanUntypedSafetyCond(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
     } else if ((al_eq(hd, sym("case")) && (alen >= 2n))) {
-      return xanLetOk((ccr(xanCaseValidateClauses(tail(args), null)))(sr(xanUntypedSafetyExpr(head(args), bvars, env, tsigs, vmap, sopmap, fnmap, ctx))), xanUntypedSafetyCase(tail(args), bvars, env, tsigs, vmap, sopmap, fnmap, ctx));
+      return xanLetOk((ccr(xanCaseValidateClauses(tail(args), null, null)))(sr(xanUntypedSafetyExpr(head(args), bvars, env, tsigs, vmap, sopmap, fnmap, ctx))), xanUntypedSafetyCase(tail(args), bvars, env, tsigs, vmap, sopmap, fnmap, ctx));
     } else if ((al_eq(hd, sym("match")) && (alen >= 2n))) {
       if ((!(al_truthy(xanUntypedMatchHasCatchallP(tail(args), vmap))))) {
         return cons(
@@ -17853,7 +18620,7 @@ export function xanVcVerifyLaw(lawForm: unknown, smap: unknown, dmap: unknown, v
     const env0 = al_at(pv, 1n);
     const tctx = [tmap, normAmap, null, new Map(), new Map()];
     const g0 = [smap, dmap, vmap, fnmap, tsigs, cg, null, al_at(pv, 2n), null, null, 0n, sopmap, tctx];
-    return xanLetOk((sf(xanVcProvePred([sym("equal"), lhs, rhs], env0, st1, g0, ("law " + String(lnm)))))(), cons(true, cons(al_at(sf, 6n), al_at(sf, 7n))));
+    return xanLetOk((sf(xanVcProvePred([sym("equal"), lhs, rhs], env0, xanStEvOff(st1), g0, ("law " + String(lnm)))))(), cons(true, cons(al_at(sf, 6n), al_at(sf, 7n))));
   }
 }
 
@@ -18451,13 +19218,20 @@ export function xanVcProveValEq(st: unknown, id1: unknown, k1: unknown, id2: unk
         al_equal(finalRk1, finalRk2)))) {
         return cons(null, ("Equivalence failed in " + String(nm) + ": lambda signature or guard mismatch"));
       } else {
-        const stIn = xanStWithCounts(st, 0n, 0n);
+        const stIn = xanStWithEvs(xanStWithCounts(st, 0n, 0n), xanStEvs(st), null);
         const pv = xanVcAllocParamsG(pnames1, pkinds1, pguards1, 0n, stIn, env1, null, null, true);
         const stL = al_at(pv, 0n);
         const lamEnv1 = al_at(pv, 1n);
         const lamEnv2 = xanVcBindAlphaParams(pnames1, pnames2, lamEnv1, env2);
         const gLam = xanGeForLambda(gEq);
-        return xanLetOk((brs1(xanVcEvalProgn(body1, lamEnv1, stL, gLam, finalRk1)))(er(xanVcCheckEquivBrs1(brs1, body2, lamEnv2, gLam, finalRk1, hasRet1, smap, dmap, ("lambda in " + String(nm)), null, al_wrap((lamDepth + 1n)), 0n, 0n))), cons(true, xanStBumpVc(st, al_wrap((head(er) + 1n)), al_wrap((tail(er) + 1n)))));
+        const lnm = ("lambda in " + String(nm));
+        return xanLetOk((brs1(xanVcEvalProgn(body1, lamEnv1, stL, gLam, finalRk1)))(
+          er(xanVcCheckEquivBrs1(brs1, body2, lamEnv2, gLam, finalRk1, hasRet1, smap, dmap, lnm, null, al_wrap((lamDepth + 1n)), 0n, 0n)),
+          tr(xanVcEquivTrapFrom(body2, lamEnv2, body1, lamEnv1, stL, gLam, finalRk1, hasRet1, lnm))
+        ), cons(
+          true,
+          xanStBumpVc(st, al_wrap((al_wrap((head(er) + head(tr))) + 1n)), al_wrap((al_wrap((tail(er) + tail(tr))) + 1n)))
+        ));
       }
     }
   } else if (al_truthy(xanKindDecidableEqP(sk1, smap, dmap, new Map()))) {
@@ -18506,7 +19280,7 @@ export function xanVcCheckEquivBrs1(brs1: unknown, body2: unknown, env0: unknown
     const k1 = al_at(b1, 1n);
     const st1 = al_at(b1, 2n);
     return xanLetOk((rrng(xanVcCheckRetValue(id1, k1, retK, retGuardedP, st1, ("orig " + String(nm)))))(
-      br2(xanVcEvalProgn(body2, env0, rrng, gEq, retK)),
+      br2(xanVcEvalProgn(body2, env0, xanStWithEvs(rrng, xanStEvs(rrng), true), gEq, retK)),
       er(xanVcCheckEquivBrs2(id1, k1, br2, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, lamDepth, 0n, 0n))
     ), xanVcCheckEquivBrs1(tail(brs1), body2, env0, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, lamDepth, al_wrap((vcAcc + head(er))), al_wrap((certAcc + tail(er)))));
   }
@@ -18521,6 +19295,55 @@ export function xanVcProveEquivOnSts(body1: unknown, body2: unknown, reqEsts: un
     const env1 = head(es);
     const st1 = tail(es);
     return xanLetOk((br1(xanVcEvalProgn(body1, env1, st1, gEq, retK)))(er(xanVcCheckEquivBrs1(br1, body2, env1, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, 0n, 0n, 0n))), xanVcProveEquivOnSts(body1, body2, tail(reqEsts), gEq, retK, retGuardedP, smap, dmap, nm, polyOk, al_wrap((vcAcc + head(er))), al_wrap((certAcc + tail(er)))));
+  }
+}
+
+/**
+ * Trap-equivalence reverse pass: run body-a in normal mode and re-run body-b in check mode from every exit, so every
+ * runtime check body-b performs is justified by body-a (body-b never traps on an input where body-a returns).
+ */
+export function xanVcEquivTrapPass(bodyA: unknown, bodyB: unknown, reqEsts: unknown, gEq: unknown, retK: unknown, retGuardedP: unknown, nm: unknown, vcAcc: unknown, certAcc: unknown): unknown {
+  if ((reqEsts === null)) {
+    return cons(true, cons(vcAcc, certAcc));
+  } else {
+    const es = head(reqEsts);
+    const env1 = head(es);
+    const st1 = tail(es);
+    return xanLetOk((er(xanVcEquivTrapFrom(bodyA, env1, bodyB, env1, st1, gEq, retK, retGuardedP, nm)))(), xanVcEquivTrapPass(bodyA, bodyB, tail(reqEsts), gEq, retK, retGuardedP, nm, al_wrap((vcAcc + head(er))), al_wrap((certAcc + tail(er)))));
+  }
+}
+
+/**
+ * One reverse trap pass from one entry state: body-a runs in normal mode under env-a, then body-b re-runs in check mode
+ * under env-b from each of its exits (top-level bodies share one env; alpha-renamed lambda bodies keep their own).
+ */
+export function xanVcEquivTrapFrom(bodyA: unknown, envA: unknown, bodyB: unknown, envB: unknown, st: unknown, gEq: unknown, retK: unknown, retGuardedP: unknown, nm: unknown): unknown {
+  return xanLetOk((bra(xanVcEvalProgn(bodyA, envA, st, gEq, retK)))(), xanVcEquivTrapBrs(bra, bodyB, envB, gEq, retK, retGuardedP, nm, 0n, 0n));
+}
+
+/**
+ * Log body-a's return guard on each exit branch, then re-run body-b from it in check mode (its return guards included);
+ * `ret-guarded-p` says whether that return guard exists at all (never for `def -> (values ...)` or unannotated lambdas).
+ */
+export function xanVcEquivTrapBrs(bra: unknown, bodyB: unknown, env0: unknown, gEq: unknown, retK: unknown, retGuardedP: unknown, nm: unknown, vcAcc: unknown, certAcc: unknown): unknown {
+  if ((bra === null)) {
+    return cons(true, cons(vcAcc, certAcc));
+  } else {
+    const b = head(bra);
+    return xanLetOk((rr(xanVcCheckRetValue(al_at(b, 0n), al_at(b, 1n), retK, retGuardedP, al_at(b, 2n), ("trap pass " + String(nm)))))(
+      brb(xanVcEvalProgn(bodyB, env0, xanStWithEvs(rr, xanStEvs(rr), true), gEq, retK)),
+      cr(xanVcEquivTrapRets(brb, retK, retGuardedP, nm, 0n, 0n))
+    ), xanVcEquivTrapBrs(tail(bra), bodyB, env0, gEq, retK, retGuardedP, nm, al_wrap((vcAcc + head(cr))), al_wrap((certAcc + tail(cr)))));
+  }
+}
+
+/** Justify the return-guard trap events of every check-mode exit branch of the re-run body. */
+export function xanVcEquivTrapRets(brs: unknown, retK: unknown, retGuardedP: unknown, nm: unknown, vcAcc: unknown, certAcc: unknown): unknown {
+  if ((brs === null)) {
+    return cons(true, cons(vcAcc, certAcc));
+  } else {
+    const b = head(brs);
+    return xanLetOk((sr(xanVcCheckRetValue(al_at(b, 0n), al_at(b, 1n), retK, retGuardedP, al_at(b, 2n), ("trap pass " + String(nm)))))(), xanVcEquivTrapRets(tail(brs), retK, retGuardedP, nm, al_wrap((vcAcc + al_at(sr, 6n))), al_wrap((certAcc + al_at(sr, 7n)))));
   }
 }
 
@@ -18567,11 +19390,23 @@ export function xanVcProveDefunEquiv(d1: unknown, d2: unknown, sig: unknown, sma
   const tctx = [tmap, normAmap, tpBind, xanModBindSyms(fnTps, new Map()), xanModBindSyms(fnEps, new Map())];
   const gCt = [smap, dmap, vmap, fnmap, tsigs, cg, null, pids, null, adtPs, 0n, sopmap, tctx];
   const gEq = [smap, dmap, vmap, fnmap, tsigs, cg, null, pids, null, adtPs, 4n, sopmap, tctx];
-  return xanLetOk((reqEsts(xanVcAssumePredsEsts(reqs, [cons(env0, st1)], gCt)))(), (
+  return xanLetOk((reqEsts(xanVcAssumeRequiresEsts(reqs, env0, st1, gCt)))(), (
     (reqEsts === null)
       ? cons(null, ("Equivalence error in " + String(nm) + ": requires precondition is unsatisfiable"))
-      : xanVcProveEquivOnSts(body1, body2, reqEsts, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, 0n, 0n)
+      : xanLetOk((p1(xanEquivErrIn(nm, xanVcProveEquivOnSts(body1, body2, reqEsts, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, 0n, 0n))))(p2(xanEquivErrIn(nm, xanVcEquivTrapPass(body2, body1, reqEsts, gEq, retK, retGuardedP, nm, 0n, 0n)))), cons(true, cons(al_wrap((head(p1) + head(p2))), al_wrap((tail(p1) + tail(p2))))))
   ));
+}
+
+/** Name the function in a trap-model equivalence failure ("runtime check ..." becomes "Equivalence failed in f: ..."). */
+export function xanEquivErrIn(nm: unknown, r: unknown): unknown {
+  if (((head(r) === null) &&
+    stringp(tail(r)) &&
+    (al_len(tail(r)) >= 14n) &&
+    al_equal(al_sub(tail(r), 0n, 14n), "runtime check "))) {
+    return cons(null, ("Equivalence failed in " + String(nm) + ": " + tail(r)));
+  } else {
+    return r;
+  }
 }
 
 /** Verify and prove equivalence for a modified effect-polymorphic (!e) function whose original and optimized bodies are both pure. */
@@ -20102,9 +20937,712 @@ export function xanStT9aUnionsPidRest(): unknown {
   return xanStReport("t9a-unions-pid-rest", ok, (al_truthy(ok) ? ("positive=ok rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)) + " equiv_valid=5/5 equiv_bad_rejected=5/5") : ((head(okR) === null) ? ("positive suite failed: " + String(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + String(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + String(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + String(tail(eq3))) : ((head(eq4) === null) ? ("eq4 failed: " + String(tail(eq4))) : ((head(eq5) === null) ? ("eq5 failed: " + String(tail(eq5))) : "an invalid T9A equivalence was unexpectedly accepted")))))))));
 }
 
+/** Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs. */
+export function xanStEqvRejected(decls: unknown, pairs: unknown, n: unknown): unknown {
+  if ((pairs === null)) {
+    return n;
+  } else {
+    const r = xanVerifyOptEquiv((decls + " " + head(head(pairs))), (decls + " " + tail(head(pairs))));
+    return xanStEqvRejected(decls, tail(pairs), (al_truthy(head(r)) ? n : al_wrap((n + 1n))));
+  }
+}
+
+/** Return nil when every (orig-f . opt-f) pair is proved equivalent over shared declarations, else the first failure. */
+export function xanStEqvFirstFail(decls: unknown, pairs: unknown): unknown {
+  if ((pairs === null)) {
+    return null;
+  } else {
+    const r = xanVerifyOptEquiv((decls + " " + head(head(pairs))), (decls + " " + tail(head(pairs))));
+    if (al_truthy(head(r))) {
+      return xanStEqvFirstFail(decls, tail(pairs));
+    } else {
+      return (head(head(pairs)) + ": " + tail(r));
+    }
+  }
+}
+
 /**
- * Execute all 18 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
- * CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6 soundness, typed let bindings, W8 fixes, T9A unions/pid/&rest).
+ * Test 19 (R17): --equiv-orig trap model. Most bad pairs have equal values on every returning path, yet on a guard-passing
+ * forged input (float or BigInt element, forged boxed field, payload-less ADT) exactly one side traps (live-verified at
+ * -O1/-O2/GC64K/alien-eval, see tests/regress/sol3_r17_equiv_trap_asym.aln); the last two fail closed by design.
+ */
+/** @caps !io */
+export function xanStEquivTrapModel(): unknown {
+  const decls = ("(data Sm (S0) (S1 (v i64))) (data W (Wr (m Sm))) (struct bx (a i64) (s str)) (struct (G a) (v a) (n i64)) " + "(def id64 ((x i64)) -> i64 x) (def h ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))");
+  const bad = [
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))",
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) 1))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (> e 1152921504606846975) 1 0)))",
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (let ((z (id64 e))) (if (> e 1152921504606846975) 1 0))))"
+    ),
+    cons("(def f ((p bx)) -> i64 (let ((d (bx-a p))) 0))", "(def f ((p bx)) -> i64 0)"),
+    cons("(def f ((m Sm)) -> i64 (match m ((S0) 0) ((S1 q) 0)))", "(def f ((m Sm)) -> i64 0)"),
+    cons("(def f ((v (vec i64))) -> i64 (let ((d (h v))) 1))", "(def f ((v (vec i64))) -> i64 1)"),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((z (+ (vec-get-or v 0 0) (vec-get-or v 1 0)))) 0))",
+      "(def f ((v (vec i64))) -> i64 0)"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((w (S1 (vec-get-or v 0 0)))) 0))",
+      "(def f ((v (vec i64))) -> i64 0)"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((w (make-bx (vec-get-or v 0 0) \"s\"))) 0))",
+      "(def f ((v (vec i64))) -> i64 0)"
+    ),
+    cons(
+      "(def f ((p bx) (v (vec i64))) -> i64 (let ((q (bx-with-a p (vec-get-or v 0 0)))) 0))",
+      "(def f ((p bx) (v (vec i64))) -> i64 0)"
+    ),
+    cons(
+      "(def f ((m Sm)) -> i64 (match m ((S0) 0) ((S1 q) 1)))",
+      "(def f ((m Sm)) -> i64 (match m ((S0) 0) (_ 1)))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (= e 0) e 0)))",
+      "(def f ((v (vec i64))) -> i64 0)"
+    ),
+    cons(
+      "(def f ((m Sm)) -> i64 (match (Wr m) ((Wr (S1 q)) 1) ((Wr (S0)) 1)))",
+      "(def f ((m Sm)) -> i64 1)"
+    ),
+    cons(
+      "(def f ((g (G i64)) (w (vec i64))) -> i64 (let ((q (G-with-v g (vec-get-or w 0 0)))) 0))",
+      "(def f ((g (G i64)) (w (vec i64))) -> i64 (let ((q (G-with-n g (vec-get-or w 0 0)))) 0))"
+    ),
+    cons(
+      "(def f ((m Sm)) -> i64 (match m ((S1 q) :when (> q 0) 1) (_ 0)))",
+      "(def f ((m Sm)) -> i64 (+ (match m ((S1 q) :when (> q 0) 1) (_ 0)) 0))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> (list i64) (list (+ (vec-get-or v 0 0) (vec-get-or v 1 0))))",
+      "(def f ((v (vec i64))) -> (list i64) (list (+ (vec-get-or v 1 0) (vec-get-or v 0 0))))"
+    )
+  ];
+  const good = [
+    cons(
+      "(def f ((v (vec i64)) (p bx) (m Sm)) -> i64 (mod (+ (+ (vec-get-or v 0 0) 1) (+ (bx-a p) (match m ((S0) 0) ((S1 q) 1)))) 100))",
+      "(def f ((v (vec i64)) (p bx) (m Sm)) -> i64 (mod (+ (+ 1 (vec-get-or v 0 0)) (+ (+ (bx-a p) 0) (match m ((S0) 0) ((S1 r) 1)))) 100))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (< e 5) (> e 0)) (+ e 1) 0)))",
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) (+ 1 e) 0)))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) e 0)))",
+      "(def f ((v (vec i64))) -> i64 (let ((e (vec-get-or v 0 0))) (if (and (> e 0) (< e 5)) (+ e 0) 0)))"
+    ),
+    cons("(def f ((v (vec i64))) -> i64 (+ (h v) 0))", "(def f ((v (vec i64))) -> i64 (h v))"),
+    cons(
+      "(def f ((v (vec i64))) -> Sm (S1 (vec-get-or v 0 0)))",
+      "(def f ((v (vec i64))) -> Sm (let ((e (vec-get-or v 0 0))) (S1 e)))"
+    ),
+    cons(
+      "(def f ((v (vec i64)) (p bx)) -> bx (bx-with-a p (vec-get-or v 0 0)))",
+      "(def f ((v (vec i64)) (p bx)) -> bx (let ((e (vec-get-or v 0 0))) (bx-with-a p e)))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (let ((z (+ (vec-get-or v 0 0) (vec-get-or v 1 0)))) 0))",
+      "(def f ((v (vec i64))) -> i64 (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (let ((z (+ a b))) 0)))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> i64 (* 2 (mod (+ (vec-get-or v 0 0) (vec-get-or v 1 0)) 9)))",
+      "(def f ((v (vec i64))) -> i64 (let ((m (mod (+ (vec-get-or v 0 0) (vec-get-or v 1 0)) 9))) (+ m m)))"
+    ),
+    cons(
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (match (S1 (+ x 1)) ((S1 q) (+ q 0)) ((S0) 0)))",
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (+ x 1) 0))"
+    ),
+    cons(
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (make-G (+ x 1) 0)) 0))",
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (+ x 1))"
+    )
+  ];
+  const rej = xanStEqvRejected(decls, bad, 0n);
+  const gfail = xanStEqvFirstFail(decls, good);
+  const nbad = xanProperListLen(bad);
+  const dupSrcs = [
+    "(def f ((s str)) -> i64 (case s (\"abc\" 1) ((\"\" \"abc\") 2) (else 3)))",
+    "(def f ((x i64)) -> i64 (case x ((1 2) 7) ((3 2) 8) (else 0)))",
+    "(def f ((x i64)) -> i64 (case x ((4 4) 7) (else 0)))",
+    "(def f ((y sym)) -> i64 (case y (aa 1) (bb 2) (aa 3) (else 0)))",
+    "(def f ((x i64)) -> i64 (if (> x 0) 1 (if (< x 1) 0 (case x ((1 2) 7) ((3 2) 8) (else 0)))))",
+    "(def f ((s str)) -> i64 (ensures (or (= result 1) (= 0 (case s (\"k\" 1) ((\"k\") 2) (else 0))))) 1)"
+  ];
+  const dupR = xanStAllRejected(dupSrcs, 0n);
+  const dupOk = head(xanVerifySource("(def f ((s str)) -> i64 (case s (\"abc\" 1) ((\"\" \"k\") 2) (nil 4) (else 3)))"));
+  const ok = ((rej === nbad) ? ((gfail === null) ? (al_truthy(head(dupR)) ? dupOk : null) : null) : null);
+  return xanStReport("equiv-trap-model", ok, (al_truthy(ok) ? ("same runtime checks proved valid=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " trap-asymmetric/fail-closed rejected=" + String(rej) + "/" + String(nbad) + " dup-case-keys rejected=" + String(tail(dupR)) + "/" + String(xanProperListLen(dupSrcs))) : ((!(gfail === null)) ? ("valid trap-equivalent pair failed: " + gfail) : ((!al_truthy(head(dupR))) ? tail(dupR) : ((!al_truthy(dupOk)) ? "a case with distinct keys was rejected" : ("a trap-asymmetric equivalence was accepted: rejected=" + String(rej) + "/" + String(nbad)))))));
+}
+
+/**
+ * Test 20 (R17): contracts never run, so a guarded call inside a requires/ensures/decreases predicate on an unvalidated
+ * value must not assume its guard. All four bad programs were accepted before, yet `g`/`k` return 0 at runtime despite
+ * `(ensures (= result 1))` (live-verified, see tests/regress/sol3_r17_contract_guard_leak.aln); validated uses verify.
+ */
+/** @caps !io */
+export function xanStContractGuards(): unknown {
+  const kRec = ("(def id64 ((x i64)) -> i64 x) " + "(def k ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) ");
+  const bad = [
+    (kRec + "(ensures (= (id64 (list-head-or xs 0)) (id64 (list-head-or xs 0)))) (if (= n 0) 0 (k xs (- n 1)))) " + "(def g ((xs (list i64))) -> i64 (ensures (= result 1)) " + "(let ((d (k xs 0))) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0))))"),
+    ("(def id64 ((x i64)) -> i64 x) " + "(def k ((xs (list i64)) (n i64)) -> i64 (requires (and (>= n 0) (> (id64 (list-head-or xs 0)) 0))) " + "(decreases n) (ensures (= result 1)) " + "(if (= n 0) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0) (k xs (- n 1)))) " + "(def g ((xs (list i64))) -> i64 (ensures (= result 1)) (if (> (+ (list-head-or xs 0) 0) 0) (k xs 0) 1))"),
+    ("(def gethead ((xs (list i64))) -> i64 (list-head-or xs 0)) " + "(def k ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) " + "(ensures (= (gethead xs) (gethead xs))) (if (= n 0) 0 (k xs (- n 1)))) " + "(def g ((xs (list i64))) -> i64 (ensures (= result 1)) " + "(let ((d (k xs 0))) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0))))"),
+    ("(def id64 ((x i64)) -> i64 x) " + "(def k ((xs (list i64)) (n i64)) -> i64 (requires (and (>= n 0) (>= (+ (list-head-or xs 0) 0) 0))) " + "(decreases n (id64 (list-head-or xs 0))) (ensures (= result 1)) " + "(if (= n 0) (if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0) (k xs (- n 1))))")
+  ];
+  const good = [
+    (kRec + "(ensures (= result (id64 n))) (if (= n 0) 0 (+ 1 (k xs (- n 1))))) " + "(def g ((xs (list i64)) (m i64)) -> i64 (requires (and (>= m 0) (<= m 1000))) (ensures (= result m)) (k xs m))"),
+    ("(struct bx (a i64) (s str)) (def h ((p bx) (n i64)) -> i64 (requires (>= n 0)) (decreases n) " + "(ensures (>= (bx-a p) (- result 1))) (if (= n 0) (bx-a p) (h p (- n 1)))) " + "(def f ((p bx)) -> i64 (+ (h p 0) 0))")
+  ];
+  const badR = xanStAllRejected(bad, 0n);
+  const goodR = xanStAllRejectedNot(good, 0n);
+  const ok = (al_truthy(head(badR)) ? head(goodR) : null);
+  return xanStReport("contract-guards-never-run", ok, (al_truthy(ok) ? ("guarded calls on unvalidated values in requires/ensures/decreases rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(bad)) + ", validated uses verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good))) : ((!al_truthy(head(badR))) ? tail(badR) : ("valid contract suite failed: " + String(tail(goodR))))));
+}
+
+/**
+ * Return nil when every (src . needle) case is rejected with an error mentioning needle, else the first case that
+ * verified or failed for another reason (a fail-closed regression must fail for its intended reason).
+ */
+export function xanStRejectedWhy(cases: unknown): unknown {
+  if ((cases === null)) {
+    return null;
+  } else {
+    const r = xanVerifySource(head(head(cases)));
+    if (al_truthy(head(r))) {
+      return ("unexpectedly PASSED: " + head(head(cases)));
+    } else if ((!(al_truthy(xanStrContainsP(String(tail(r)), tail(head(cases))))))) {
+      return ("rejected for another reason (" + String(tail(r)) + "), expected '" + tail(head(cases)) + "': " + head(head(cases)));
+    } else {
+      return xanStRejectedWhy(tail(cases));
+    }
+  }
+}
+
+/**
+ * Return nil when every (orig opt needle) --equiv-orig case over shared declarations is rejected with an error
+ * mentioning needle, else the first pair that was accepted or rejected for another reason.
+ */
+export function xanStEqvRejectedWhy(decls: unknown, cases: unknown): unknown {
+  if ((cases === null)) {
+    return null;
+  } else {
+    const c = head(cases);
+    const r = xanVerifyOptEquiv((decls + " " + nth(0n, c)), (decls + " " + nth(1n, c)));
+    if (al_truthy(head(r))) {
+      return ("trap-asymmetric pair unexpectedly ACCEPTED: " + nth(0n, c));
+    } else if ((!(al_truthy(xanStrContainsP(String(tail(r)), nth(2n, c)))))) {
+      return ("pair rejected for another reason (" + String(tail(r)) + "), expected '" + nth(2n, c) + "': " + nth(0n, c));
+    } else {
+      return xanStEqvRejectedWhy(decls, tail(cases));
+    }
+  }
+}
+
+/**
+ * Test 21 (rev-1 R29): requires/ensures/decreases/law are never executed, so no runtime guard inside one may be assumed
+ * and no trap event logged there may justify a body check. Every bad case verified OK before, yet at runtime returns 0
+ * despite `(ensures (= result 1))` on a BigInt head, or has exactly one side trap on a forged input (live-verified at
+ * -O1/-O2/GC64K/alien-eval, see tests/regress/sol4_r19_contract_mode.aln); each now fails closed for its intended reason.
+ */
+/** @caps !io */
+export function xanStR29ContractMode(): unknown {
+  const bigOk = "(if (<= (+ (list-head-or xs 0) 0) 1152921504606846975) 1 0)";
+  const id64 = "(def id64 ((x i64)) -> i64 x) ";
+  const gethead = "(def gethead ((xs (list i64))) -> i64 (list-head-or xs 0)) ";
+  const bx = "(struct bx (a i64) (s str)) ";
+  const kHd = "(def k ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) ";
+  const gHd = ("(def g ((xs (list i64))) -> i64 (ensures (= result 1)) (let ((d (k xs 0))) " + bigOk + "))");
+  const cg = "Contract calls ";
+  const bad = [
+    cons(
+      (id64 + "(def g ((xs (list i64))) -> i64 (requires (= (id64 (list-head-or xs 0)) " + "(id64 (list-head-or xs 0)))) (ensures (= result 1)) " + bigOk + ")"),
+      (cg + "id64")
+    ),
+    cons(
+      (gethead + "(def g ((xs (list i64))) -> i64 (requires (= (gethead xs) (gethead xs))) " + "(ensures (= result 1)) " + bigOk + ")"),
+      "requires int operands"
+    ),
+    cons(
+      (gethead + "(def g ((xs (list i64))) -> i64 (requires (>= (gethead xs) 0)) (ensures (= result 1)) " + bigOk + ")"),
+      "could not prove ensures in g"
+    ),
+    cons(
+      (bx + kHd + "(ensures (= (bx-a (make-bx (list-head-or xs 0) \"s\")) (bx-a (make-bx (list-head-or xs 0) \"s\")))) " + "(if (= n 0) 0 (k xs (- n 1)))) " + gHd),
+      (cg + "make-bx")
+    ),
+    cons(
+      (bx + "(def k ((xs (list i64)) (n i64)) -> i64 (requires (and (>= n 0) (>= (+ (list-head-or xs 0) 0) 0))) " + "(decreases n (bx-a (make-bx (list-head-or xs 0) \"s\"))) (ensures (= result 1)) " + "(if (= n 0) " + bigOk + " (k xs (- n 1))))"),
+      (cg + "make-bx")
+    ),
+    cons(
+      (bx + "(def k ((p bx) (xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) " + "(ensures (= (bx-a (bx-with-a p (list-head-or xs 0))) (bx-a (bx-with-a p (list-head-or xs 0))))) " + "(if (= n 0) 0 (k p xs (- n 1)))) " + "(def g ((p bx) (xs (list i64))) -> i64 (ensures (= result 1)) (let ((d (k p xs 0))) " + bigOk + "))"),
+      (cg + "bx-with-a")
+    ),
+    cons(
+      (bx + "(def g ((xs (list i64))) -> i64 (requires (= (bx-a (make-bx (list-head-or xs 0) \"s\")) " + "(bx-a (make-bx (list-head-or xs 0) \"s\")))) (ensures (= result 1)) " + bigOk + ")"),
+      (cg + "make-bx")
+    ),
+    cons(
+      ("(data Sm (S0) (S1 (v i64))) (def g ((xs (list i64))) -> i64 " + "(requires (let ((w (S1 (list-head-or xs 0)))) (= 1 1))) (ensures (= result 1)) " + bigOk + ")"),
+      (cg + "s1")
+    ),
+    cons(
+      (bx + "(def g ((xs (list i64))) -> i64 (requires (let ((w (make-bx (list-head-or xs 0) \"s\"))) (= 1 1))) " + "(ensures (= result 1)) " + bigOk + ")"),
+      (cg + "make-bx")
+    ),
+    cons(
+      ("(def f ((v (vec i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) " + "(ensures (= result (+ (vec-get-or v 0 0) 0))) (if (= n 0) (vec-get-or v 0 0) (f v (- n 1)))) " + "(def k ((v (vec i64)) (n i64)) -> i64 (requires (and (>= n 0) (= (f v 0) (+ (vec-get-or v 0 0) 0)))) " + "(decreases n) (ensures (= result 1)) " + "(if (= n 0) (if (<= (+ (vec-get-or v 0 0) 0) 1152921504606846975) 1 0) (k v (- n 1)))) " + "(def g ((v (vec i64))) -> i64 (ensures (= result 1)) (k v 0))"),
+      "could not prove ensures in k"
+    )
+  ];
+  const good = [
+    (id64 + "(def g ((x i64)) -> i64 (requires (> (id64 x) 0)) (ensures (> result 0)) x)"),
+    (bx + "(def h ((p bx)) -> i64 (requires (> (bx-a p) 0)) (ensures (> result 0)) (bx-a p)) " + "(def m ((x i64)) -> i64 (requires (and (> x 0) (< x 100))) (ensures (= result (bx-a (make-bx x \"s\")))) x)"),
+    ("(def s ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (decreases n) " + "(ensures (and (>= result 0) (<= result n))) (if (= n 0) 0 (+ 1 (s (- n 1))))) " + "(def u ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (ensures (and (= result (s n)) (>= result 0))) (s n))")
+  ];
+  const eqvDecls = "(struct bx (a i64) (s str))";
+  const eqvBad = [
+    [
+      ("(def f ((v (vec i64))) -> i64 (requires (= (+ (vec-get-or v 0 0) 0) (+ (vec-get-or v 0 0) 0))) " + "(let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))"),
+      "(def f ((v (vec i64))) -> i64 (requires (= (+ (vec-get-or v 0 0) 0) (+ (vec-get-or v 0 0) 0))) 1)",
+      "runtime check (int)"
+    ],
+    [
+      "(def f ((p bx)) -> i64 (requires (= (+ (bx-a p) 0) (+ (bx-a p) 0))) (let ((d (bx-a p))) 0))",
+      "(def f ((p bx)) -> i64 (requires (= (+ (bx-a p) 0) (+ (bx-a p) 0))) 0)",
+      "runtime check ((acc"
+    ],
+    [
+      "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e x) e))))",
+      "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 x))",
+      "runtime check (int)"
+    ],
+    [
+      "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 x))",
+      "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (let ((e (vec-get-or v 0 0))) (- (+ e x) e))))",
+      "runtime check (int)"
+    ],
+    [
+      ("(def f ((v (vec i64))) -> (fn () (values i64 i64)) " + "(lambda () -> (values i64 i64) (let ((e (vec-get-or v 0 0))) (values (- (+ e 1) e) 0))))"),
+      "(def f ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values 1 0)))",
+      "runtime check (int)"
+    ]
+  ];
+  const eqvGood = [
+    cons(
+      "(def f ((v (vec i64))) -> i64 (requires (> (+ (vec-get-or v 0 0) 0) 0)) (mod (+ (vec-get-or v 0 0) 1) 10))",
+      "(def f ((v (vec i64))) -> i64 (requires (> (+ (vec-get-or v 0 0) 0) 0)) (mod (+ 1 (vec-get-or v 0 0)) 10))"
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (mod (+ (vec-get-or v 0 0) x) 100)))",
+      "(def f ((v (vec i64))) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (mod (+ x (vec-get-or v 0 0)) 100)))"
+    ),
+    cons(
+      ("(def f ((v (vec i64))) -> (fn (i64) i64) (let ((e (vec-get-or v 0 0))) (let ((z (+ e 0))) " + "(lambda ((x i64)) -> i64 (mod (+ e x) 100)))))"),
+      ("(def f ((v (vec i64))) -> (fn (i64) i64) (let ((e (vec-get-or v 0 0))) (let ((z (+ e 0))) " + "(lambda ((x i64)) -> i64 (mod (+ x z) 100)))))")
+    ),
+    cons(
+      "(def f ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values (vec-get-or v 0 0) 0)))",
+      "(def f ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values (vec-get-or v 0 0) (+ 0 0))))"
+    )
+  ];
+  const bfail = xanStRejectedWhy(bad);
+  const gr = xanStAllRejectedNot(good, 0n);
+  const efail = xanStEqvRejectedWhy(eqvDecls, eqvBad);
+  const egfail = xanStEqvFirstFail(eqvDecls, eqvGood);
+  const ok = (
+    (bfail === null)
+      ? (al_truthy(head(gr)) ? (al_bool((efail === null)) && al_bool((egfail === null))) : null)
+      : null
+  );
+  return xanStReport("r29-contract-mode", ok, (al_truthy(ok) ? ("contract-mode leaks rejected=" + String(xanProperListLen(bad)) + "/" + String(xanProperListLen(bad)) + " requires/lambda trap asymmetries rejected=" + String(xanProperListLen(eqvBad)) + "/" + String(xanProperListLen(eqvBad)) + " valid contracts verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " valid equivalences proved=" + String(xanProperListLen(eqvGood)) + "/" + String(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + String(tail(gr))) : ((!(efail === null)) ? efail : ("valid equivalence failed: " + egfail))))));
+}
+
+/**
+ * MED-1 white-box check: a guarded lambda `(values ...)` slot holding an unvalidated non-int value is re-checked by the
+ * slot's return guard, so normal mode logs that trap event (none for a validated slot), check mode demands it from the
+ * log (failing closed on an empty one) and an unguarded `(values ...)` rejects the slot. Nil on success, else the failure.
+ */
+export function xanStValuesSlotEvents(): unknown {
+  const a1 = xanStAllocFresh(xanStInit(), [sym("var"), "s", sym("str")]);
+  const sid = head(a1);
+  const a2 = xanStAllocFresh(tail(a1), [sym("var"), "w", sym("str")]);
+  const wid = head(a2);
+  const st = tail(a2);
+  const uk = xanUtdKind(sym("str"));
+  const rn = xanVcCheckValuesRetRanges([sid, wid], [uk, sym("str")], [sym("str"), sym("str")], true, st, "slot test");
+  const evs = (al_truthy(head(rn)) ? xanStEvs(tail(rn)) : null);
+  const rc = xanVcCheckValuesRetRanges([sid], [uk], [sym("str")], true, xanStWithEvs(st, null, true), "slot test");
+  const ru = xanVcCheckValuesRetRanges([sid], [uk], [sym("str")], null, st, "slot test");
+  if ((!al_truthy(head(rn)))) {
+    return ("guarded (values str str) slot check failed: " + String(tail(rn)));
+  } else if ((!((xanProperListLen(evs) === 1n) &&
+    al_equal(al_at(head(evs), 0n), xanEvGuardKind(sym("str"))) &&
+    al_equal(al_at(head(evs), 1n), [sid])))) {
+    return ("expected exactly one (ret . \"str\") event on the unvalidated slot, got " + String(evs));
+  } else if (al_truthy(head(rc))) {
+    return "check mode accepted an unjustified guarded (values ...) str slot re-check";
+  } else if ((!(al_truthy(xanStrContainsP(String(tail(rc)), "runtime check"))))) {
+    return ("check mode rejected the slot for another reason: " + String(tail(rc)));
+  } else if (al_truthy(head(ru))) {
+    return "an unguarded (values ...) accepted an unvalidated slot";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Test 22 (rev-1 R32): four more contract-mode and trap-model gaps, each verified OK before although it is unsound or
+ * unguarded at runtime (live-verified at -O1/-O2/GC64K/alien-eval, see tests/regress/sol1_r21_contract_equiv.aln). An
+ * opaque multi-value call bound inside a requires leaked its slots' fix61 facts (CRIT-1); dropping a guarded read of a
+ * generic struct's concrete field or a (? T)/tuple field left no trap event (CRIT-2); generic struct/ADT constructors
+ * and updaters skipped the contract guard check on concrete fields (HIGH-1); a guarded lambda (values ...) slot's
+ * non-int re-check logged no trap event (MED-1). Each now fails closed for its intended reason.
+ */
+/** @caps !io */
+export function xanStR32ContractEquiv(): unknown {
+  const bigOk = "(if (<= (+ (vec-get-or v 0 0) 0) 1152921504606846975) 1 0)";
+  const mvF = ("(def id64 ((x i64)) -> i64 x) " + "(def f ((v (vec i64)) (n i64)) -> (values i64 i64) (requires (>= n 0)) (decreases n) " + "(if (= n 0) (values (id64 (vec-get-or v 0 0)) 0) (f v (- n 1)))) " + "(def k ((v (vec i64)) (n i64)) -> i64 (requires (and (>= n 0) ");
+  const kTl = (")) (decreases n) (ensures (= result 1)) (if (= n 0) " + bigOk + " (k v (- n 1))))");
+  const kfail = "could not prove ensures in k";
+  const gdecl = "(struct (G a) (v a) (n i64)) (struct (Gs a) (v a) (s str)) (data (D a) (C (x a) (n i64)) (E)) ";
+  const cg = "Contract calls ";
+  const bad = [
+    cons((mvF + "(bind (a b) (f v 0) (= a (+ (vec-get-or v 0 0) 0)))" + kTl), kfail),
+    cons((mvF + "(bind (a b) (f v 0) (>= a (+ (vec-get-or v 0 0) 0)))" + kTl), kfail),
+    cons((mvF + "(bind ((a i64) (b i64)) (f v 0) (= a (+ (vec-get-or v 0 0) 0)))" + kTl), kfail),
+    cons((mvF + "(mv-let (a b) (f v 0) (= a (+ (vec-get-or v 0 0) 0)))" + kTl), kfail),
+    cons(
+      (gdecl + "(def r ((xs (list i64))) -> i64 (requires (let ((q (make-G 1 (list-head-or xs 0)))) (= 1 1))) 0)"),
+      (cg + "make-g ")
+    ),
+    cons(
+      (gdecl + "(def r ((xs (list i64)) (q (G i64))) -> i64 " + "(requires (let ((q2 (G-with-n q (list-head-or xs 0)))) (= 1 1))) 0)"),
+      (cg + "g-with-n ")
+    ),
+    cons(
+      (gdecl + "(def r ((xs (list i64))) -> i64 (requires (let ((d (C 1 (list-head-or xs 0)))) (= 1 1))) 0)"),
+      (cg + "c ")
+    ),
+    cons(
+      (gdecl + "(def r ((ss (list str))) -> i64 (requires (let ((q (make-Gs 1 (list-head-or ss \"\")))) (= 1 1))) 0)"),
+      (cg + "make-gs ")
+    ),
+    cons(
+      (gdecl + "(def r ((xs (list i64)) (n i64)) -> i64 (requires (>= n 0)) (decreases n) " + "(ensures (let ((q (make-G 1 (list-head-or xs 0)))) (= 1 1))) (if (= n 0) 0 (r xs (- n 1))))"),
+      (cg + "make-g ")
+    )
+  ];
+  const good = [
+    ("(def f ((v (vec i64)) (n i64)) -> (values i64 i64) (requires (>= n 0)) (decreases n) " + "(if (= n 0) (values 1 2) (f v (- n 1)))) " + "(def k ((v (vec i64)) (m i64)) -> i64 (requires (bind (a b) (f v 0) (= a m))) (ensures (= result m)) " + "(bind (a b) (f v 0) a))"),
+    (gdecl + "(def r ((xs (list i64)) (m i64) (q (G i64))) -> i64 " + "(requires (let ((p (make-G (list-head-or xs 0) m)) (p2 (G-with-v q (list-head-or xs 0)))) (= 1 1))) 0)"),
+    (gdecl + "(def r ((x i64) (q (G i64))) -> i64 (requires (and (> x 0) (< x 100) " + "(let ((p (make-G 1 x)) (p2 (G-with-n q x)) (d (C 2 x))) (= 1 1)))) (ensures (= result (+ x 0))) x)"),
+    (gdecl + "(def r ((xs (list i64))) -> (G i64) (make-G 1 (list-head-or xs 0)))")
+  ];
+  const eqvDecls = ("(struct (G a) (v a) (n i64)) (struct (Gs a) (v a) (s str)) (struct (Gl a) (xs (list a))) " + "(struct mb (o (? i64)) (tp (tuple i64 i64))) (struct (Go a) (o (? a)) (b bool) (w any) (u a))");
+  const acc = "runtime check ((acc";
+  const eqvBad = [
+    ["(def f ((g (G i64))) -> i64 (let ((d (G-n g))) 0))", "(def f ((g (G i64))) -> i64 0)", acc],
+    ["(def f ((g (Gs i64))) -> i64 (let ((d (Gs-s g))) 0))", "(def f ((g (Gs i64))) -> i64 0)", acc],
+    ["(def f ((g (Gl i64))) -> i64 (let ((d (Gl-xs g))) 0))", "(def f ((g (Gl i64))) -> i64 0)", acc],
+    ["(def f ((p mb)) -> i64 (let ((d (mb-o p))) 0))", "(def f ((p mb)) -> i64 0)", acc],
+    ["(def f ((p mb)) -> i64 (let ((d (mb-tp p))) 0))", "(def f ((p mb)) -> i64 0)", acc],
+    ["(def f ((g (G i64))) -> i64 0)", "(def f ((g (G i64))) -> i64 (let ((d (G-n g))) 0))", acc],
+    [
+      "(def f ((g (G i64))) -> i64 (let ((d (G-v g))) 0))",
+      "(def f ((g (G i64))) -> i64 (let ((d (G-n g))) 0))",
+      acc
+    ]
+  ];
+  const eqvGood = [
+    cons(
+      "(def f ((g (Go i64))) -> i64 (let ((d (Go-o g)) (e (Go-b g)) (w (Go-w g)) (u (Go-u g))) 0))",
+      "(def f ((g (Go i64))) -> i64 0)"
+    ),
+    cons(
+      "(def f ((g (G i64))) -> i64 (let ((d (G-n g))) (if (> d 0) 1 0)))",
+      "(def f ((g (G i64))) -> i64 (let ((e (G-n g))) (if (> e 0) 1 0)))"
+    ),
+    cons(
+      "(def f ((x i64)) -> i64 (let ((g (make-G 1 x))) (G-n g)))",
+      "(def f ((x i64)) -> i64 (G-n (make-G 1 x)))"
+    ),
+    cons(
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (make-G (+ x 1) 0)) 0))",
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (+ x 1))"
+    ),
+    cons(
+      ("(def f ((ss (list str))) -> (fn () (values i64 str)) " + "(lambda () -> (values i64 str) (values 1 (list-head-or ss \"\"))))"),
+      ("(def f ((ss (list str))) -> (fn () (values i64 str)) " + "(lambda () -> (values i64 str) (values (+ 0 1) (list-head-or ss \"\"))))")
+    )
+  ];
+  const bfail = xanStRejectedWhy(bad);
+  const gr = xanStAllRejectedNot(good, 0n);
+  const efail = xanStEqvRejectedWhy(eqvDecls, eqvBad);
+  const egfail = xanStEqvFirstFail(eqvDecls, eqvGood);
+  const mfail = xanStValuesSlotEvents();
+  const ok = (
+    (bfail === null)
+      ? (
+        al_truthy(head(gr))
+          ? (al_bool((efail === null)) && (al_bool((egfail === null)) && al_bool((mfail === null))))
+          : null
+      )
+      : null
+  );
+  return xanStReport("r32-contract-equiv", ok, (al_truthy(ok) ? ("contract-mode leaks rejected=" + String(xanProperListLen(bad)) + "/" + String(xanProperListLen(bad)) + " accessor trap asymmetries rejected=" + String(xanProperListLen(eqvBad)) + "/" + String(xanProperListLen(eqvBad)) + " values-slot guard events=ok valid contracts verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " valid equivalences proved=" + String(xanProperListLen(eqvGood)) + "/" + String(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + String(tail(gr))) : ((!(efail === null)) ? efail : ((!(egfail === null)) ? ("valid equivalence failed: " + egfail) : mfail))))));
+}
+
+/**
+ * HIGH-2 white-box check: an int-ok fact justifies exactly the read-backs of its constructor argument (the argument term
+ * itself, an accessor applied directly to an smake of it, a derivation over such terms), never a term that a requires
+ * equality made provably equal to the argument, nor an accessor on a receiver that is not an smake; and a check on such
+ * a read-back, which can never trap, is not logged as a trap event. Nil on success, else the failure.
+ */
+export function xanStIntOkReadbacks(): unknown {
+  const a1 = xanStAllocFresh(xanStInit(), [sym("var"), "x", sym("int")]);
+  const xid = head(a1);
+  const a2 = xanStAllocFresh(tail(a1), [sym("var"), "e", sym("int")]);
+  const eid = head(a2);
+  const a3 = xanStAllocFresh(tail(a2), [sym("var"), "p", [sym("struct"), sym("g"), sym("int")]]);
+  const pid = head(a3);
+  const st0 = xanStAddEvFact(xanStAddTeq(tail(a3), xid, eid), sym("int-ok"), [xid]);
+  const cr = xanStIntConst(st0, 0n);
+  const sm = xanStApp(tail(cr), "smake:g", cons(sym("smake"), sym("g")), [xid, head(cr)], [sym("struct"), sym("g"), sym("int")]);
+  const gv = xanStApp(tail(sm), "sget:g:0", cons(sym("sget"), cons(sym("g"), 0n)), [head(sm)], sym("int"));
+  const pv = xanStApp(tail(gv), "sget:g:0", cons(sym("sget"), cons(sym("g"), 0n)), [pid], sym("int"));
+  const ur = xanStAllocCached(tail(pv), "utdarith:+:wb", [sym("var"), "__utd_arith", sym("int")]);
+  const st = xanStAddEvFact(tail(ur), sym("deriv"), [head(ur), head(gv), xid]);
+  const nv = xanStEvent(st, sym("int"), [head(gv)]);
+  const ne = xanStEvent(st, sym("int"), [eid]);
+  const n0 = xanProperListLen(xanStEvs(st));
+  if ((!(al_truthy(xanEvIntKnownP(st, xid))))) {
+    return "the validated constructor argument itself is not integer-known";
+  } else if ((!(al_truthy(xanEvIntKnownP(st, head(gv)))))) {
+    return "an accessor read-back of a fresh smake argument is not integer-known";
+  } else if ((!(al_truthy(xanEvIntKnownP(st, head(ur)))))) {
+    return "a derivation over read-backs is not integer-known";
+  } else if (al_truthy(xanEvIntKnownP(st, eid))) {
+    return "a term equal to the argument only through a requires equality is integer-known";
+  } else if (al_truthy(xanEvIntKnownP(st, head(pv)))) {
+    return "an accessor on a receiver that is not an smake is integer-known";
+  } else if ((!(al_truthy(head(nv)) && (xanProperListLen(xanStEvs(tail(nv))) === n0)))) {
+    return "a vacuous integer check on a read-back was logged as a trap event";
+  } else if ((!(al_truthy(head(ne)) && (xanProperListLen(xanStEvs(tail(ne))) === al_wrap((n0 + 1n)))))) {
+    return "a real integer check on an unvalidated term was not logged";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * LOW-1 white-box check: a guarded lambda forwarding an opaque `(values str i64)` producer re-checks its slots like an
+ * explicit `(values ...)` of them: normal mode logs exactly one (ret . "str") event, on the producer's (val-slot 0) term
+ * (the term a bind of the producer binds), check mode demands it (failing closed on an empty log, passing on the bind
+ * form's log), and an unguarded return rejects the unvalidated slot. Nil on success, else the failure.
+ */
+export function xanStValuesForwardEvents(): unknown {
+  const a1 = xanStAllocFresh(xanStInit(), [sym("var"), "e", sym("str")]);
+  const pr = xanStApp(tail(a1), "fn:mk", cons(sym("fn"), sym("mk")), [head(a1)], [sym("values"), sym("str"), sym("int")]);
+  const rid = head(pr);
+  const st = tail(pr);
+  const rk = [sym("values"), xanUtdKind(sym("str")), sym("int")];
+  const retK = [sym("values"), sym("str"), sym("int")];
+  const bp = xanVcProjectValSlots(rid, tail(rk), 0n, st, null, null);
+  const slot0 = head(al_at(bp, 0n));
+  const rn = xanVcCheckRetValue(rid, rk, retK, true, st, "forward test");
+  const evs = (al_truthy(head(rn)) ? xanStEvs(tail(rn)) : null);
+  const rc = xanVcCheckRetValue(rid, rk, retK, true, xanStWithEvs(st, null, true), "forward test");
+  const rb = xanVcCheckValuesRetRanges(al_at(bp, 0n), al_at(bp, 1n), tail(retK), true, al_at(bp, 2n), "bind test");
+  const rj = (
+    al_truthy(head(rb))
+      ? xanVcCheckRetValue(rid, rk, retK, true, xanStWithEvs(tail(rb), xanStEvs(tail(rb)), true), "forward test")
+      : rb
+  );
+  const ru = xanVcCheckRetValue(rid, rk, retK, null, st, "forward test");
+  if ((!al_truthy(head(rn)))) {
+    return ("guarded forwarding of (values str i64) failed: " + String(tail(rn)));
+  } else if ((!((xanProperListLen(evs) === 1n) &&
+    al_equal(al_at(head(evs), 0n), xanEvGuardKind(sym("str"))) &&
+    al_equal(al_at(head(evs), 1n), [slot0])))) {
+    return ("expected exactly one (ret . \"str\") event on the producer's slot-0 term, got " + String(evs));
+  } else if (al_truthy(head(rc))) {
+    return "check mode accepted an unjustified forwarded slot re-check";
+  } else if ((!(al_truthy(xanStrContainsP(String(tail(rc)), "runtime check"))))) {
+    return ("check mode rejected the forwarded slot for another reason: " + String(tail(rc)));
+  } else if ((!al_truthy(head(rj)))) {
+    return ("the bind form's slot event did not justify the forwarded re-check: " + String(tail(rj)));
+  } else if (al_truthy(head(ru))) {
+    return "an unguarded return accepted a forwarded unvalidated slot";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Test 23 (rev-1 R34): three more contract-mode and trap-model gaps, each verified OK before although it is unsound at
+ * runtime (live-verified at -O1/-O2/GC64K/alien-eval/a64, see tests/regress/sol4_r22_*.aln). A self-recursive, 5-deep or
+ * otherwise opaque call inside a contract kept a validated result kind, so a (? i64) narrowing assumed fix61, a tuple
+ * vec-len assumed the length and a guarded callee skipped the contract guard check (CRIT-1); a polymorphic parameter with
+ * a concrete outer type, guarded at runtime, skipped that check (HIGH-1); a constructor call on a validated x made every
+ * term a requires equality equated with x "integer-known" in --equiv-orig, and a check that merely re-reads x out of such a
+ * constructor (it can never trap) counted as a trap event that justified one on such a term (HIGH-2). A guarded lambda
+ * forwarding an opaque (values ...) now logs its slot guards like an explicit (values ...) (LOW-1). Each fails closed for
+ * its intended reason.
+ */
+/** @caps !io */
+export function xanStR34ContractEquiv(): unknown {
+  const bigOk = "(if (<= (+ (vec-get-or v 0 0) 0) 1152921504606846975) 1 0)";
+  const id64 = "(def id64 ((x i64)) -> i64 x) ";
+  const frec = (id64 + "(def f ((v (vec i64)) (n i64)) -> (? i64) (requires (>= n 0)) (decreases n) " + "(if (= n 0) (id64 (vec-get-or v 0 0)) (f v (- n 1)))) ");
+  const deep = (id64 + "(def d5 ((v (vec i64))) -> (? i64) (id64 (vec-get-or v 0 0))) " + "(def d4 ((v (vec i64))) -> (? i64) (d5 v)) (def d3 ((v (vec i64))) -> (? i64) (d4 v)) " + "(def d2 ((v (vec i64))) -> (? i64) (d3 v)) (def d1 ((v (vec i64))) -> (? i64) (d2 v)) ");
+  const kHd = "(def k ((v (vec i64)) (n i64)) -> i64 (requires (and (>= n 0) ";
+  const kTl = (")) (decreases n) (ensures (= result 1)) (if (= n 0) " + bigOk + " (k v (- n 1))))");
+  const kfail = "could not prove ensures in k";
+  const cg = "Contract calls ";
+  const pdecl = ("(struct (G a) (v a) (n i64)) (def (h-list a) ((xs (list a))) -> i64 0) " + "(def (h-g a) ((g (G a))) -> i64 0) (def (h-vec a) ((v (vec a))) -> i64 0) " + "(def (h-map k v) ((m (map k v))) -> i64 0) (def (h-pair a b) ((p (pair a b))) -> i64 0) " + "(def (h-fn a b) ((f (fn (a) b))) -> i64 0) (def (h-any a) ((x a)) -> i64 0) ");
+  const bad = [
+    cons(
+      (frec + kHd + "(let ((o (f v 0))) (and (not (null o)) (= o (+ (vec-get-or v 0 0) 0))))" + kTl),
+      kfail
+    ),
+    cons(
+      (deep + kHd + "(let ((o (d1 v))) (and (not (null o)) (= o (+ (vec-get-or v 0 0) 0))))" + kTl),
+      kfail
+    ),
+    cons(
+      (frec + "(def unwrap0 ((o (? i64))) -> i64 (if (null o) 0 o)) " + kHd + "(= (unwrap0 (f v 0)) (+ (vec-get-or v 0 0) 0))" + kTl),
+      "Type mismatch in call to unwrap0"
+    ),
+    cons(
+      (id64 + "(def f ((v (vec i64)) (n i64)) -> (tuple i64 i64) (requires (>= n 0)) (decreases n) " + "(if (= n 0) (vec (id64 (vec-get-or v 0 0)) 0) (f v (- n 1)))) " + "(def k ((v (vec i64)) (w (vec i64)) (n i64)) -> i64 " + "(requires (and (>= n 0) (= (vec-len (f v 0)) (vec-len w)))) (decreases n) (ensures (= result 1)) " + "(if (= n 0) (if (= (vec-len w) 2) 1 0) (k v w (- n 1))))"),
+      "vec-len unsupported on type (utd"
+    ),
+    cons(
+      ("(struct bx (a i64) (s str)) " + id64 + "(def f ((v (vec i64)) (n i64)) -> bx (requires (>= n 0)) (decreases n) " + "(if (= n 0) (make-bx (id64 (vec-get-or v 0 0)) \"s\") (f v (- n 1)))) " + "(def use-bx ((p bx)) -> i64 (bx-a p)) " + kHd + "(= (use-bx (f v 0)) (+ (vec-get-or v 0 0) 0))" + kTl),
+      (cg + "use-bx ")
+    ),
+    cons(
+      (pdecl + "(def r ((v (vec (list i64)))) -> i64 (requires (= (h-list (vec-get-or v 0 nil)) 0)) 0)"),
+      (cg + "h-list ")
+    ),
+    cons(
+      (pdecl + "(def r ((v (vec (G i64)))) -> i64 (requires (= (h-g (vec-get-or v 0 (make-G 1 2))) 0)) 0)"),
+      (cg + "h-g ")
+    ),
+    cons(
+      (pdecl + "(def r ((xs (list (vec i64))) (d (vec i64))) -> i64 (requires (= (h-vec (list-head-or xs d)) 0)) 0)"),
+      (cg + "h-vec ")
+    ),
+    cons(
+      (pdecl + "(def r ((xs (list (map i64 i64))) (d (map i64 i64))) -> i64 " + "(requires (= (h-map (list-head-or xs d)) 0)) 0)"),
+      (cg + "h-map ")
+    ),
+    cons(
+      (pdecl + "(def r ((xs (list (pair i64 i64))) (d (pair i64 i64))) -> i64 " + "(requires (= (h-pair (list-head-or xs d)) 0)) 0)"),
+      (cg + "h-pair ")
+    ),
+    cons(
+      (pdecl + "(def r ((xs (list (fn (i64) i64))) (d (fn (i64) i64))) -> i64 " + "(requires (= (h-fn (list-head-or xs d)) 0)) 0)"),
+      (cg + "h-fn ")
+    )
+  ];
+  const good = [
+    ("(def s ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (decreases n) " + "(ensures (and (>= result 0) (<= result n))) (if (= n 0) 0 (+ 1 (s (- n 1))))) " + "(def u ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (ensures (and (= result (s n)) (>= result 0))) (s n))"),
+    ("(def fo ((v (vec i64)) (n i64)) -> (? i64) (requires (>= n 0)) (decreases n) (if (= n 0) nil (fo v (- n 1)))) " + "(def w ((v (vec i64))) -> i64 (requires (null (fo v 0))) (ensures (= result 1)) 1) " + "(def even ((n i64)) -> bool (requires (>= n 0)) (decreases n) (if (= n 0) t (if (= n 1) nil (even (- n 2))))) " + "(def ev2 ((n i64)) -> i64 (requires (and (>= n 0) (even n))) (ensures (>= result 0)) n)"),
+    (pdecl + "(def r ((xs (list i64)) (vs (list (vec i64))) (d (vec i64))) -> i64 " + "(requires (and (= (h-any (list-head-or xs 0)) 0) (= (h-list xs) 0) (= (h-vec d) 0))) 0)")
+  ];
+  const eqvDecls = "(data Sm (S0) (S1 (v i64))) (struct bx (a i64) (s str)) (struct (G a) (v a) (n i64))";
+  const rq = "(requires (= x (+ (vec-get-or v 0 0) 0))) ";
+  const rqLe = "(requires (and (<= x (+ (vec-get-or v 0 0) 0)) (<= (+ (vec-get-or v 0 0) 0) x))) ";
+  const rqM = "(requires (match m ((S1 q) (= q x)) ((S0) nil))) ";
+  const fxv = "(def f ((x i64) (v (vec i64))) -> i64 ";
+  const rci = "runtime check (int)";
+  const eqvBad = [
+    [
+      (fxv + rq + "(let ((w (S1 x)) (e (vec-get-or v 0 0))) (- (+ e 1) e)))"),
+      (fxv + rq + "(let ((w (S1 x))) 1))"),
+      rci
+    ],
+    [
+      (fxv + rq + "(let ((w (make-G 1 x))) (vec-get-or v 0 0)))"),
+      (fxv + rq + "(let ((w (make-G 1 x))) x))"),
+      "runtime check (fix)"
+    ],
+    [
+      (fxv + rqLe + "(let ((w (S1 x)) (e (vec-get-or v 0 0))) (- (+ e 1) e)))"),
+      (fxv + rqLe + "(let ((w (S1 x))) 1))"),
+      rci
+    ],
+    [
+      (fxv + "(requires (= x (vec-get-or v 0 0))) (let ((w (make-bx x \"s\")) (e (vec-get-or v 0 0))) (- (+ e 1) e)))"),
+      (fxv + "(requires (= x (vec-get-or v 0 0))) (let ((w (make-bx x \"s\"))) 1))"),
+      rci
+    ],
+    [
+      ("(def f ((x i64) (m Sm)) -> i64 " + rqM + "(let ((w (S1 x))) (match m ((S1 q) (- (+ q 1) q)) ((S0) 1))))"),
+      ("(def f ((x i64) (m Sm)) -> i64 " + rqM + "(let ((w (S1 x))) (match m ((S1 q) 1) ((S0) 1))))"),
+      rci
+    ],
+    [
+      (fxv + rq + "(let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))"),
+      (fxv + rq + "(- (+ (G-v (make-G x 0)) 1) x))"),
+      rci
+    ],
+    [
+      (fxv + rq + "(let ((e (vec-get-or v 0 0))) (- (+ e 1) e)))"),
+      (fxv + rq + "(match (S1 x) ((S1 q) (- (+ q 1) x)) ((S0) 1)))"),
+      rci
+    ],
+    [(fxv + rq + "(vec-get-or v 0 0))"), (fxv + rq + "(G-v (make-G x 0)))"), "runtime check (fix)"]
+  ];
+  const eqvGood = [
+    cons((fxv + rq + "(match (S1 x) ((S1 q) (+ q 0)) ((S0) 0)))"), (fxv + rq + "x)")),
+    cons(
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (make-G x 0)) 0))",
+      "(def f ((x i64)) -> i64 (requires (< x 100)) x)"
+    ),
+    cons(
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (+ (G-v (G-with-v (make-G 0 0) x)) 0))",
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (let ((w (S1 x))) x))"
+    ),
+    cons(
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (match (S1 x) ((S1 q) (mod (+ q q) 9)) ((S0) 1)))",
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (match (S1 x) ((S1 r) (+ (mod (+ r r) 9) 0)) ((S0) 1)))"
+    ),
+    cons(
+      "(def f ((x i64)) -> i64 (requires (< x 100)) (G-v (make-G x 0)))",
+      "(def f ((x i64)) -> i64 (requires (< x 100)) x)"
+    )
+  ];
+  const bfail = xanStRejectedWhy(bad);
+  const gr = xanStAllRejectedNot(good, 0n);
+  const efail = xanStEqvRejectedWhy(eqvDecls, eqvBad);
+  const egfail = xanStEqvFirstFail(eqvDecls, eqvGood);
+  const ifail = xanStIntOkReadbacks();
+  const vfail = xanStValuesForwardEvents();
+  const ok = (
+    (bfail === null)
+      ? (
+        al_truthy(head(gr))
+          ? (
+            al_bool((efail === null)) &&
+            (al_bool((egfail === null)) && (al_bool((ifail === null)) && al_bool((vfail === null))))
+          )
+          : null
+      )
+      : null
+  );
+  return xanStReport("r34-contract-equiv", ok, (al_truthy(ok) ? ("contract call/param leaks rejected=" + String(xanProperListLen(bad)) + "/" + String(xanProperListLen(bad)) + " int-ok requires-equality justifications rejected=" + String(xanProperListLen(eqvBad)) + "/" + String(xanProperListLen(eqvBad)) + " int-ok read-backs=ok values-forward slot events=ok" + " valid contracts verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " valid equivalences proved=" + String(xanProperListLen(eqvGood)) + "/" + String(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + String(tail(gr))) : ((!(efail === null)) ? efail : ((!(egfail === null)) ? ("valid equivalence failed: " + egfail) : ((!(ifail === null)) ? ifail : vfail)))))));
+}
+
+/**
+ * Execute all 23 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+ * or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
+ * fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps).
  */
 /** @caps (!io !try) */
 export function xanRunSelfTest(): unknown {
@@ -20127,6 +21665,11 @@ export function xanRunSelfTest(): unknown {
   const p16 = xanStTypedLets();
   const p17 = xanStW8BugFixes();
   const p18 = xanStT9aUnionsPidRest();
+  const p19 = xanStEquivTrapModel();
+  const p20 = xanStContractGuards();
+  const p21 = xanStR29ContractMode();
+  const p22 = xanStR32ContractEquiv();
+  const p23 = xanStR34ContractEquiv();
   const ok = (
     al_truthy(p1)
       ? (
@@ -20155,7 +21698,27 @@ export function xanRunSelfTest(): unknown {
                                                     al_truthy(p13)
                                                       ? (
                                                         al_truthy(p14)
-                                                          ? (al_truthy(p15) ? (al_truthy(p16) ? (al_truthy(p17) ? p18 : null) : null) : null)
+                                                          ? (
+                                                            al_truthy(p15)
+                                                              ? (
+                                                                al_truthy(p16)
+                                                                  ? (
+                                                                    al_truthy(p17)
+                                                                      ? (
+                                                                        al_truthy(p18)
+                                                                          ? (
+                                                                            al_truthy(p19)
+                                                                              ? (al_truthy(p20) ? (al_truthy(p21) ? (al_truthy(p22) ? p23 : null) : null) : null)
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
                                                           : null
                                                       )
                                                       : null
