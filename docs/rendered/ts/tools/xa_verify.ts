@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1051 fns, 0 structs | 35 effectful]
+// [Alien pure view (ts) | 1072 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -10333,30 +10333,32 @@ export function xanSCcCollectIntEqs(tids: unknown, terms: unknown, adj: unknown,
 }
 
 /**
- * Solver state: (vec bank bank-n steps-rev active step-limit)
- * Append a derived linear inequality and its kernel-checkable proof step to the solver's CG bank.
+ * Solver state: (vec mixes bank-n steps-rev active step-limit)
+ * The solver never reads bank rows back (live rows travel in `active` as (idx . lin), and the kernel rebuilds its
+ * own bank from the hypotheses and steps), so only bank-n, the index the next derived row takes, is tracked. Slot 0
+ * holds the read-only per-refutation term weight table of xan-s-make-mixes.
+ * Append a derived linear inequality and its kernel-checkable proof step at the next CG bank index.
  */
 export function xanSEmitStep(st: unknown, step: unknown, lin: unknown): unknown {
-  const bank = al_at(st, 0n);
+  const mixes = al_at(st, 0n);
   const bn = al_at(st, 1n);
   const srev = al_at(st, 2n);
   const act = al_at(st, 3n);
   const lim = al_at(st, 4n);
-  const nbank = mapPut(bank, bn, lin);
-  return [nbank, al_wrap((bn + 1n)), cons(step, srev), cons(cons(bn, lin), act), lim];
+  return [mixes, al_wrap((bn + 1n)), cons(step, srev), cons(cons(bn, lin), act), lim];
 }
 
 /** Load inequalities in bank order, or return the first constant contradiction without building its suffix. */
 // local
-function xanSLoadHyps(hyps: readonly unknown[], idx: bigint, bank: XanIntAnyUMap, actRev: readonly unknown[]): unknown {
+function xanSLoadHyps(hyps: readonly unknown[], idx: bigint, mixes: bigint[], actRev: readonly unknown[]): unknown {
   if ((hyps === null)) {
-    return cons(null, [bank, idx, null, reverse(actRev), 6000n]);
+    return cons(null, [mixes, idx, null, reverse(actRev), 6000n]);
   } else {
     const h = head(hyps);
     if (al_truthy(xanLinIsContraP(h))) {
       return cons(idx, null);
     } else {
-      return xanSLoadHyps(tail(hyps), al_wrap((idx + 1n)), mapPut(bank, idx, h), cons(cons(idx, h), actRev));
+      return xanSLoadHyps(tail(hyps), al_wrap((idx + 1n)), mixes, cons(cons(idx, h), actRev));
     }
   }
 }
@@ -10451,151 +10453,290 @@ export function xanSInjectStaticNl(tids: unknown, allTids: unknown, terms: unkno
   }
 }
 
-/** GCD normalize active list & deduplicate/subsume identical coeff vectors (keep max c0) */
-export function xanSGcdNormLoop(act: unknown, bank: unknown, bn: unknown, srev: unknown, outAct: unknown): unknown {
+/**
+ * GCD normalize active list & deduplicate/subsume identical coeff vectors (keep max c0)
+ * Rows below the watermark `wm` already passed this loop (gcd 1, neither contradiction nor tautology) and rows are
+ * immutable, so they are kept as is without recomputing the gcd; every row at or above `wm` is new since that pass.
+ */
+export function xanSGcdNormLoop(act: unknown, mixes: unknown, bn: unknown, srev: unknown, outAct: unknown, wm: bigint): unknown {
   if ((act === null)) {
-    return [null, bank, bn, srev, reverse(outAct)];
+    return [null, mixes, bn, srev, reverse(outAct)];
   } else {
     const item = head(act);
     const idx = head(item);
     const lin = tail(item);
-    if (al_truthy(xanLinIsContraP(lin))) {
-      return [idx, bank, bn, srev, outAct];
-    } else if (al_truthy(xanLinIsTautP(lin))) {
-      return xanSGcdNormLoop(tail(act), bank, bn, srev, outAct);
+    if ((idx < wm)) {
+      return xanSGcdNormLoop(tail(act), mixes, bn, srev, cons(item, outAct), wm);
+    } else if ((tail(lin) === null)) {
+      if ((head(lin) > 0n)) {
+        return [idx, mixes, bn, srev, outAct];
+      } else {
+        return xanSGcdNormLoop(tail(act), mixes, bn, srev, outAct, wm);
+      }
     } else {
-      const g = xanLinCoeffsGcd(tail(lin), 0n);
+      const g = xanSCoeffsGcd(tail(lin), 0n);
       if ((g > 1n)) {
-        const nlin = xanLinCgDiv(lin, g);
-        if (al_truthy(xanLinIsContraP(nlin))) {
-          return [bn, mapPut(bank, bn, nlin), al_wrap((bn + 1n)), cons([sym("div"), idx, g], srev), outAct];
-        } else if (al_truthy(xanLinIsTautP(nlin))) {
-          return xanSGcdNormLoop(tail(act), bank, bn, srev, outAct);
+        const nlin = cons(xanCeilDiv(head(lin), g), xanLinDivCoeffs(tail(lin), g, null));
+        if ((!(tail(nlin) === null))) {
+          return xanSGcdNormLoop(tail(act), mixes, al_wrap((bn + 1n)), cons([sym("div"), idx, g], srev), cons(cons(bn, nlin), outAct), wm);
+        } else if ((head(nlin) > 0n)) {
+          return [bn, mixes, al_wrap((bn + 1n)), cons([sym("div"), idx, g], srev), outAct];
         } else {
-          return xanSGcdNormLoop(tail(act), mapPut(bank, bn, nlin), al_wrap((bn + 1n)), cons([sym("div"), idx, g], srev), cons(cons(bn, nlin), outAct));
+          return xanSGcdNormLoop(tail(act), mixes, bn, srev, outAct, wm);
         }
       } else {
-        return xanSGcdNormLoop(tail(act), bank, bn, srev, cons(item, outAct));
+        return xanSGcdNormLoop(tail(act), mixes, bn, srev, cons(item, outAct), wm);
       }
     }
   }
 }
 
 /**
- * Pack two small term IDs and their relative unit sign into a disjoint key range.
- * The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+ * The exact gcd of a nonempty coefficient list (as xan-lin-coeffs-gcd), stopping at the first unit coefficient or
+ * unit partial gcd; g is the gcd so far (0 to start).
  */
 // local
-function xanSCsUnitPairKey(p: [bigint, bigint], q: [bigint, bigint], fallback: readonly unknown[]): unknown {
-  const v = head(p);
-  const w = head(q);
-  const c = tail(p);
-  const d = tail(q);
-  if (((v >= 0n) &&
-    (v < w) &&
-    (w < 134217728n) &&
-    (al_eq(c, 1n) || al_eq(c, -1n)) &&
-    (al_eq(d, 1n) || al_eq(d, -1n)))) {
-    const k = al_wrap(((al_eq(c, d) ? 54043195528445952n : 36028797018963968n) + al_wrap((al_wrap((v * 134217728n)) + w))));
-    if (al_eq(c, 1n)) {
-      return k;
-    } else {
-      return al_wrap((-1n - k));
-    }
+function xanSCoeffsGcd(cs: readonly unknown[], g: unknown): unknown {
+  if ((cs === null)) {
+    return g;
   } else {
-    return fallback;
+    const c = tail(head(cs));
+    if ((al_eq(c, 1n) || al_eq(c, -1n))) {
+      return 1n;
+    } else {
+      const ac = ((c < 0n) ? (0n - c) : c);
+      const ng = ((g === 0n) ? ac : ((ac === 0n) ? g : xanGcdLoop(g, ac)));
+      if ((ng === 1n)) {
+        return 1n;
+      } else {
+        return xanSCoeffsGcd(tail(cs), ng);
+      }
+    }
   }
 }
 
-/** Encode common unit directions as fixnums, using exact structural keys outside the packed ranges. */
+/** Pseudo-random direction-hash weight of a small term ID (xorshift-multiply mix). */
 // local
-function xanSCsKey(cs: readonly unknown[]): unknown {
+function xanSVarMix(v: bigint): bigint {
+  const x1 = al_wrap((al_wrap((v + 40503n)) * 1024819115206086677n));
+  const x2 = (x1 ^ (x1 >> 29n));
+  const x3 = al_wrap((x2 * 945431628472861957n));
+  return (x3 ^ (x3 >> 31n));
+}
+
+/** Fill slots v..n-1 of a weight table with xan-s-var-mix. */
+// local
+/** @unique tb: !i64-vec, -> !i64-vec */
+function xanSFillMixes(tb: bigint[], v: bigint, n: bigint): bigint[] {
+  if ((v >= n)) {
+    return tb;
+  } else {
+    return xanSFillMixes(mapPut(tb, v, xanSVarMix(v)), al_wrap((v + 1n)), n);
+  }
+}
+
+/**
+ * Per-refutation table of the direction-hash weight of every term ID below n (at least one slot). It rides in solver
+ * state slot 0, and its length also bounds the term IDs counted in a vector by xan-s-count-signs-fused.
+ */
+// local
+function xanSMakeMixes(n: bigint): bigint[] {
+  const m = ((n > 0n) ? n : 1n);
+  return xanSFillMixes(new Array(al_idx(m)).fill(0n), 0n, m);
+}
+
+/**
+ * Linear direction hash sum(c_i * mix(v_i)) of a coefficient vector in wrapping fixnum arithmetic (mix read from the
+ * table for IDs it covers), so the opposite vector hashes to the exact negation. Returns nil unless every term ID and
+ * coefficient is an exact integer strictly inside (-2^40, 2^40) (other vectors take the structural path).
+ */
+// local
+function xanSCsHash(cs: readonly unknown[], mixes: bigint[], h: bigint): unknown {
   if ((cs === null)) {
-    return cs;
+    return h;
   } else {
     const p = head(cs);
-    const tail_2 = tail(cs);
-    if ((tail_2 === null)) {
-      const v = head(p);
-      const c = tail(p);
-      if (((v < 0n) || (v >= 36028797018963968n))) {
-        return cs;
-      } else if (al_eq(c, 1n)) {
-        return v;
-      } else if (al_eq(c, -1n)) {
-        return al_wrap((-1n - v));
-      } else {
-        return cs;
-      }
-    } else if ((tail(tail_2) === null)) {
-      return xanSCsUnitPairKey(p, head(tail_2), cs);
+    const v = head(p);
+    const c = tail(p);
+    if ((numberp(v) &&
+      numberp(c) &&
+      (v > -1099511627776n) &&
+      (v < 1099511627776n) &&
+      (c > -1099511627776n) &&
+      (c < 1099511627776n))) {
+      return xanSCsHash(tail(cs), mixes, al_wrap((h + al_wrap((c * (((v >= 0n) && (v < al_len(mixes))) ? al_at(mixes, v) : xanSVarMix(v)))))));
     } else {
-      return cs;
+      return null;
     }
   }
 }
 
-/** Look up the opposite direction using the fixnum encoding or exact coefficient negation. */
+/** True when two small-valued coefficient vectors are identical term by term (exact `equal` on hashed vectors). */
 // local
-function xanSCsOppositeKey(key: unknown): unknown {
-  if (numberp(key)) {
-    return al_wrap((-1n - key));
+function xanSCsEqP(a: readonly unknown[], b: readonly unknown[]): boolean {
+  if ((a === null)) {
+    return al_bool((b === null));
+  } else if ((b === null)) {
+    return null;
   } else {
-    return xanLinNegCoeffs(key, null);
+    const pa = head(a);
+    const pb = head(b);
+    if (((head(pa) === head(pb)) && (tail(pa) === tail(pb)))) {
+      return xanSCsEqP(tail(a), tail(b));
+    } else {
+      return null;
+    }
   }
 }
 
-/** Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term. */
-export function xanSDedupActiveLoop(act: readonly unknown[], bestMap: XanAnyUMap, keyOrder: readonly unknown[]): unknown {
-  if ((act === null)) {
-    return cons(null, xanSDedupCollect(keyOrder, bestMap, null));
+/** True when small-valued vector b is exactly the negation of a (same term IDs, opposite coefficients). */
+// local
+function xanSCsNegP(a: readonly unknown[], b: readonly unknown[]): boolean {
+  if ((a === null)) {
+    return al_bool((b === null));
+  } else if ((b === null)) {
+    return null;
   } else {
+    const pa = head(a);
+    const pb = head(b);
+    if (((head(pa) === head(pb)) && (al_wrap((tail(pa) + tail(pb))) === 0n))) {
+      return xanSCsNegP(tail(a), tail(b));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Table slot where probing for a vector with direction hash h starts: a final xorshift-multiply avalanche (the linear
+ * hash keeps the low-bit patterns of its coefficients) masked to the table size.
+ */
+// local
+function xanSSlot(h: bigint, mask: bigint): bigint {
+  const x = al_wrap(((h ^ (h >> 31n)) * 945431628472861957n));
+  return ((x ^ (x >> 29n)) & mask);
+}
+
+/** Smallest power of two m >= 2n (from the given start): an open-addressing table that is at most half full. */
+// local
+function xanSTableSize(n: bigint, m: bigint): bigint {
+  if ((m >= al_wrap((2n * n)))) {
+    return m;
+  } else {
+    return xanSTableSize(n, al_wrap((m * 2n)));
+  }
+}
+
+/**
+ * One open-addressing pass of the direction dedup. Small vectors live in `tbl` (2^k slots, linear probing), each slot
+ * holding 1 + the position in `rows` of the current best row of one exact coefficient vector (0 = empty slot); any
+ * other vector keeps its exact structural key in `slow`. A vector and its negation always take the same path. Modes:
+ * 0 starts row p, 1 probes from slot s for the opposite vector, 2 probes from slot s for the same vector (s2 is where
+ * the same-vector probe starts). `key-order` collects the slot (or structural key) of every distinct vector, newest
+ * first.
+ */
+// local
+/** @unique tbl: !i64-vec */
+function xanSDedupTblLoop(act: readonly unknown[], mixes: bigint[], p: bigint, tbl: bigint[], rows: readonly unknown[], mask: bigint, slow: XanAnyUMap, keyOrder: readonly unknown[], mode: bigint, s: bigint, s2: bigint): unknown {
+  if ((act === null)) {
+    return cons(null, xanSDedupCollect(keyOrder, tbl, rows, slow, null));
+  } else if ((mode === 0n)) {
     const item = head(act);
     const lin = tail(item);
-    const key = xanSCsKey(tail(lin));
-    const opp = bestMap.get(xanSCsOppositeKey(key));
-    if (((!(opp === null)) && ((head(lin) + head(tail(opp))) > 0n))) {
-      return cons(cons(item, opp), null);
-    } else {
-      const prev = bestMap.get(key);
-      if ((!(prev === null))) {
-        if ((head(lin) > head(tail(prev)))) {
-          return xanSDedupActiveLoop(tail(act), mapPut(bestMap, key, item), keyOrder);
-        } else {
-          return xanSDedupActiveLoop(tail(act), bestMap, keyOrder);
-        }
+    const cs = tail(lin);
+    const hh = xanSCsHash(cs, mixes, 0n);
+    if ((hh === null)) {
+      const opp = slow.get(xanLinNegCoeffs(cs, null));
+      if (((!(opp === null)) && ((head(lin) + head(tail(opp))) > 0n))) {
+        return cons(cons(item, opp), null);
       } else {
-        return xanSDedupActiveLoop(tail(act), mapPut(bestMap, key, item), cons(key, keyOrder));
+        const prev = slow.get(cs);
+        if ((prev === null)) {
+          return xanSDedupTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, mapPut(slow, cs, item), cons(cs, keyOrder), 0n, 0n, 0n);
+        } else if ((head(lin) > head(tail(prev)))) {
+          return xanSDedupTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, mapPut(slow, cs, item), keyOrder, 0n, 0n, 0n);
+        } else {
+          return xanSDedupTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, slow, keyOrder, 0n, 0n, 0n);
+        }
+      }
+    } else {
+      return xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, 1n, xanSSlot(al_wrap((0n - hh)), mask), xanSSlot(hh, mask));
+    }
+  } else if ((mode === 1n)) {
+    const v = al_at(tbl, s);
+    if ((v === 0n)) {
+      return xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, 2n, s2, s2);
+    } else {
+      const r = al_at(rows, al_wrap((v - 1n)));
+      const item = head(act);
+      if ((!(al_truthy(xanSCsNegP(tail(tail(r)), tail(tail(item))))))) {
+        return xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, 1n, (al_wrap((s + 1n)) & mask), s2);
+      } else if (((head(tail(item)) + head(tail(r))) > 0n)) {
+        return cons(cons(item, r), null);
+      } else {
+        return xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, 2n, s2, s2);
+      }
+    }
+  } else {
+    const v = al_at(tbl, s);
+    if ((v === 0n)) {
+      return xanSDedupTblLoop(tail(act), mixes, al_wrap((p + 1n)), mapPut(tbl, s, al_wrap((p + 1n))), rows, mask, slow, cons(s, keyOrder), 0n, 0n, 0n);
+    } else {
+      const r = al_at(rows, al_wrap((v - 1n)));
+      const item = head(act);
+      if ((!(al_truthy(xanSCsEqP(tail(tail(r)), tail(tail(item))))))) {
+        return xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, 2n, (al_wrap((s + 1n)) & mask), s2);
+      } else if ((head(tail(item)) > head(tail(r)))) {
+        return xanSDedupTblLoop(tail(act), mixes, al_wrap((p + 1n)), mapPut(tbl, s, al_wrap((p + 1n))), rows, mask, slow, keyOrder, 0n, 0n, 0n);
+      } else {
+        return xanSDedupTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, slow, keyOrder, 0n, 0n, 0n);
       }
     }
   }
 }
 
-/** Materialize the deduplicated active inequality list from the best-per-direction map. */
-export function xanSDedupCollect(keys: unknown, bestMap: unknown, acc: unknown): unknown {
+/** Materialize the deduplicated active inequality list (final best row per vector) in first-occurrence order. */
+// local
+/** @unique tbl: !i64-vec */
+function xanSDedupCollect(keys: readonly unknown[], tbl: bigint[], rows: readonly unknown[], slow: XanAnyUMap, acc: readonly unknown[]): readonly unknown[] {
   if ((keys === null)) {
     return acc;
   } else {
-    return xanSDedupCollect(tail(keys), bestMap, cons(bestMap.get(head(keys)), acc));
+    const k = head(keys);
+    const row = (numberp(k) ? al_at(rows, al_wrap((al_at(tbl, k) - 1n))) : slow.get(k));
+    return xanSDedupCollect(tail(keys), tbl, rows, slow, cons(row, acc));
   }
 }
 
-/** Returns (cons contra-idx-or-nil updated-st) */
-export function xanSNormAndDedup(st: unknown): unknown {
-  const nr = xanSGcdNormLoop(al_at(st, 3n), al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), null);
+/**
+ * Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term (the
+ * first row on ties) at the vector's first position. Returns (cons nil rows), or (cons (cons row opp) nil) for the
+ * first row whose opposite vector's current best makes the constant sum positive.
+ */
+export function xanSDedupActive(act: readonly unknown[], mixes: bigint[]): unknown {
+  const n = xanProperListLen(act);
+  if ((n === 0n)) {
+    return cons(null, null);
+  } else {
+    const m = xanSTableSize(n, 8n);
+    return xanSDedupTblLoop(act, mixes, 0n, new Array(al_idx(m)).fill(0n), vec(...act), al_wrap((m - 1n)), new Map(), null, 0n, 0n, 0n);
+  }
+}
+
+/** Returns (cons contra-idx-or-nil updated-st); rows of st with bank index below wm are already normalized. */
+export function xanSNormAndDedup(st: unknown, wm: bigint): unknown {
+  const nr = xanSGcdNormLoop(al_at(st, 3n), al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), null, wm);
   if ((!(al_at(nr, 0n) === null))) {
     return cons(al_at(nr, 0n), [al_at(nr, 1n), al_at(nr, 2n), al_at(nr, 3n), null, al_at(st, 4n)]);
   } else {
-    const dr = xanSDedupActiveLoop(al_at(nr, 4n), new Map(), null);
+    const dr = xanSDedupActive(al_at(nr, 4n), al_at(st, 0n));
     if ((!(head(dr) === null))) {
       const pair = head(dr);
       const it1 = head(pair);
       const it2 = tail(pair);
       const bn = al_at(nr, 2n);
-      const cLin = xanLinConst((head(tail(it1)) + head(tail(it2))));
       const step = [sym("comb"), [cons(head(it1), 1n), cons(head(it2), 1n)]];
-      const nbank = mapPut(al_at(nr, 1n), bn, cLin);
-      return cons(bn, [nbank, al_wrap((bn + 1n)), cons(step, al_at(nr, 3n)), null, al_at(st, 4n)]);
+      return cons(bn, [al_at(nr, 1n), al_wrap((bn + 1n)), cons(step, al_at(nr, 3n)), null, al_at(st, 4n)]);
     } else {
       return cons(null, [al_at(nr, 1n), al_at(nr, 2n), al_at(nr, 3n), tail(dr), al_at(st, 4n)]);
     }
@@ -10783,23 +10924,68 @@ export function xanSEnrichNl(tids: unknown, allTids: unknown, terms: unknown, lo
 }
 
 /**
+ * One open-addressing pass of the equality-pair search, keyed exactly like `xan-s-dedup-tbl-loop` (same modes): a row
+ * whose opposite vector is stored with the negated constant pairs with it (and is not stored); any other row is stored
+ * under its vector, replacing an earlier row with the same vector.
+ */
+// local
+/** @unique tbl: !i64-vec */
+function xanSEqTblLoop(act: readonly unknown[], mixes: bigint[], p: bigint, tbl: bigint[], rows: readonly unknown[], mask: bigint, slow: XanAnyUMap, eqs: readonly unknown[], mode: bigint, s: bigint, s2: bigint): readonly unknown[] {
+  if ((act === null)) {
+    return eqs;
+  } else if ((mode === 0n)) {
+    const it = head(act);
+    const lin = tail(it);
+    const cs = tail(lin);
+    const hh = xanSCsHash(cs, mixes, 0n);
+    if ((hh === null)) {
+      const hit = slow.get(xanLinNegCoeffs(cs, null));
+      if (((!(hit === null)) && ((head(lin) + head(tail(hit))) === 0n))) {
+        return xanSEqTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, slow, cons(cons(it, hit), eqs), 0n, 0n, 0n);
+      } else {
+        return xanSEqTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, mapPut(slow, cs, it), eqs, 0n, 0n, 0n);
+      }
+    } else {
+      return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 1n, xanSSlot(al_wrap((0n - hh)), mask), xanSSlot(hh, mask));
+    }
+  } else if ((mode === 1n)) {
+    const v = al_at(tbl, s);
+    if ((v === 0n)) {
+      return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 2n, s2, s2);
+    } else {
+      const r = al_at(rows, al_wrap((v - 1n)));
+      const it = head(act);
+      if ((!(al_truthy(xanSCsNegP(tail(tail(r)), tail(tail(it))))))) {
+        return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 1n, (al_wrap((s + 1n)) & mask), s2);
+      } else if (((head(tail(it)) + head(tail(r))) === 0n)) {
+        return xanSEqTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, slow, cons(cons(it, r), eqs), 0n, 0n, 0n);
+      } else {
+        return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 2n, s2, s2);
+      }
+    }
+  } else {
+    const v = al_at(tbl, s);
+    if (((v === 0n) ||
+      al_truthy(xanSCsEqP(tail(tail(al_at(rows, al_wrap((v - 1n))))), tail(tail(head(act))))))) {
+      return xanSEqTblLoop(tail(act), mixes, al_wrap((p + 1n)), mapPut(tbl, s, al_wrap((p + 1n))), rows, mask, slow, eqs, 0n, 0n, 0n);
+    } else {
+      return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 2n, (al_wrap((s + 1n)) & mask), s2);
+    }
+  }
+}
+
+/**
  * Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
  * so the constant need not be part of the key, but must be compared exactly before returning a pair.
  */
 // local
-function xanSFindEqPairs(act: readonly unknown[], tbl: XanAnyUMap, eqs: readonly unknown[]): readonly unknown[] {
-  if ((act === null)) {
-    return eqs;
+function xanSFindEqPairs(act: readonly unknown[], mixes: bigint[]): readonly unknown[] {
+  const n = xanProperListLen(act);
+  if ((n === 0n)) {
+    return null;
   } else {
-    const it = head(act);
-    const lin = tail(it);
-    const csKey = xanSCsKey(tail(lin));
-    const hit = tbl.get(xanSCsOppositeKey(csKey));
-    if (((!(hit === null)) && ((head(lin) + head(tail(hit))) === 0n))) {
-      return xanSFindEqPairs(tail(act), tbl, cons(cons(it, hit), eqs));
-    } else {
-      return xanSFindEqPairs(tail(act), mapPut(tbl, csKey, it), eqs);
-    }
+    const m = xanSTableSize(n, 8n);
+    return xanSEqTblLoop(act, mixes, 0n, new Array(al_idx(m)).fill(0n), vec(...act), al_wrap((m - 1n)), new Map(), null, 0n, 0n, 0n);
   }
 }
 
@@ -10889,7 +11075,7 @@ export function xanSPolyDefPassMuls(tids: unknown, terms: unknown, pmap: unknown
 
 /** Attempt to refute the active set by finding a strict inequality v1 < v2 whose polynomial normal forms are equal. */
 export function xanSTryPolyContra(act: unknown, allTids: unknown, terms: unknown, st: unknown): unknown {
-  const eqs = xanSFindEqPairs(act, new Map(), null);
+  const eqs = xanSFindEqPairs(act, al_at(st, 0n));
   const pr = xanSBuildPolyDefs(eqs, allTids, terms, new Map(), null, 12n);
   const pmap = head(pr);
   const dsteps = tail(pr);
@@ -10993,31 +11179,31 @@ export function xanSPickUnitVar(cs: unknown, nlVars: unknown, best: unknown): un
 }
 
 /** Substitute a unit equality across all other active inequalities using certified positive-weight 'comb steps. */
-export function xanSSubstVarLoop(act: unknown, v: unknown, posIdx: unknown, posLin: unknown, negIdx: unknown, negLin: unknown, bank: unknown, bn: unknown, srev: unknown, outAct: unknown): unknown {
+export function xanSSubstVarLoop(act: unknown, v: unknown, posIdx: unknown, posLin: unknown, negIdx: unknown, negLin: unknown, mixes: unknown, bn: unknown, srev: unknown, outAct: unknown): unknown {
   if ((act === null)) {
-    return [null, bank, bn, srev, reverse(outAct)];
+    return [null, mixes, bn, srev, reverse(outAct)];
   } else {
     const it = head(act);
     const idx = head(it);
     const lin = tail(it);
     if (((idx === posIdx) || (idx === negIdx))) {
-      return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, bank, bn, srev, outAct);
+      return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, mixes, bn, srev, outAct);
     } else {
       const c = xanLinCoeff(tail(lin), v);
       if ((c === 0n)) {
-        return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, bank, bn, srev, cons(it, outAct));
+        return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, mixes, bn, srev, cons(it, outAct));
       } else {
         const useIdx = ((c > 0n) ? negIdx : posIdx);
         const useLin = ((c > 0n) ? negLin : posLin);
         const w = xanAbs(c);
-        const nlin = xanLinAdd(lin, xanLinScale(useLin, w));
+        const nlin = xanSLinComb2(lin, 1n, useLin, w);
         const step = [sym("comb"), [cons(idx, 1n), cons(useIdx, w)]];
         if (al_truthy(xanLinIsContraP(nlin))) {
-          return [bn, mapPut(bank, bn, nlin), al_wrap((bn + 1n)), cons(step, srev), outAct];
+          return [bn, mixes, al_wrap((bn + 1n)), cons(step, srev), outAct];
         } else if (al_truthy(xanLinIsTautP(nlin))) {
-          return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, bank, bn, srev, outAct);
+          return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, mixes, bn, srev, outAct);
         } else {
-          return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, mapPut(bank, bn, nlin), al_wrap((bn + 1n)), cons(step, srev), cons(cons(bn, nlin), outAct));
+          return xanSSubstVarLoop(tail(act), v, posIdx, posLin, negIdx, negLin, mixes, al_wrap((bn + 1n)), cons(step, srev), cons(cons(bn, nlin), outAct));
         }
       }
     }
@@ -11029,7 +11215,7 @@ export function xanSElimUnitEqs(st: unknown, nlVars: unknown, eqTrace: unknown, 
   if ((maxIters <= 0n)) {
     return [null, st, eqTrace];
   } else {
-    const eqs = xanSFindEqPairs(al_at(st, 3n), new Map(), null);
+    const eqs = xanSFindEqPairs(al_at(st, 3n), al_at(st, 0n));
     const u = xanSFindUnitEq(eqs, nlVars);
     if ((u === null)) {
       return [null, st, eqTrace];
@@ -11045,7 +11231,7 @@ export function xanSElimUnitEqs(st: unknown, nlVars: unknown, eqTrace: unknown, 
         return [al_at(sr, 0n), [al_at(sr, 1n), al_at(sr, 2n), al_at(sr, 3n), null, al_at(st, 4n)], eqTrace];
       } else {
         const st1 = [al_at(sr, 1n), al_at(sr, 2n), al_at(sr, 3n), al_at(sr, 4n), al_at(st, 4n)];
-        const nr = xanSNormAndDedup(st1);
+        const nr = xanSNormAndDedup(st1, al_at(st, 1n));
         if ((!(head(nr) === null))) {
           return [head(nr), tail(nr), eqTrace];
         } else {
@@ -11056,40 +11242,52 @@ export function xanSElimUnitEqs(st: unknown, nlVars: unknown, eqTrace: unknown, 
   }
 }
 
-/** Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters */
-export function xanSCountSignsFused(act: readonly unknown[], cs: readonly unknown[], pcnt: XanIntCntUMap, ncnt: XanIntCntUMap, vlist: XanIntList, seen: XanIntUSet): unknown {
+/**
+ * Packed sign counter of one variable: positive count in bits 33 and up, negative count in bits 1..32 (both are
+ * below the row count) and a seen bit 0, updated for one coefficient c (a zero coefficient only marks it seen).
+ */
+// local
+function xanSBumpSigns(e: bigint, c: unknown): bigint {
+  return (((c > 0n) ? al_wrap((e + 8589934592n)) : ((c < 0n) ? al_wrap((e + 2n)) : e)) | 1n);
+}
+
+/**
+ * Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with one packed counter per variable, in the
+ * !i64-vec `cnt` for term IDs below its length and in the linear !map `big` otherwise; the first sighting of a variable
+ * conses it onto vlist.
+ */
+/** @unique cnt: !i64-vec */
+export function xanSCountSignsFused(act: readonly unknown[], cs: readonly unknown[], cnt: bigint[], big: XanIntCntUMap, vlist: XanIntList): unknown {
   if ((!(cs === null))) {
     const p = head(cs);
     const v = head(p);
     const c = tail(p);
-    const isNew = al_bool((!seen.has(v)));
-    const vlist1 = (al_truthy(isNew) ? cons(v, vlist) : vlist);
-    const seen1: XanIntUSet = (al_truthy(isNew) ? mapPut(seen, v, true) : seen);
-    const oldP = ((c > 0n) ? al_map_get_or(pcnt, v, 0n) : 0n);
-    const pcnt1: XanIntCntUMap = ((c > 0n) ? mapPut(pcnt, v, al_wrap((oldP + 1n))) : pcnt);
-    const oldN = ((c < 0n) ? al_map_get_or(ncnt, v, 0n) : 0n);
-    const ncnt1: XanIntCntUMap = ((c < 0n) ? mapPut(ncnt, v, al_wrap((oldN + 1n))) : ncnt);
-    return xanSCountSignsFused(act, tail(cs), pcnt1, ncnt1, vlist1, seen1);
+    if (((v >= 0n) && (v < al_len(cnt)))) {
+      const e = al_at(cnt, v);
+      return xanSCountSignsFused(act, tail(cs), mapPut(cnt, v, xanSBumpSigns(e, c)), big, ((e === 0n) ? cons(v, vlist) : vlist));
+    } else {
+      const e = al_map_get_or(big, v, 0n);
+      return xanSCountSignsFused(act, tail(cs), cnt, mapPut(big, v, xanSBumpSigns(e, c)), ((e === 0n) ? cons(v, vlist) : vlist));
+    }
   } else if ((!(act === null))) {
-    return xanSCountSignsFused(tail(act), tail(tail(head(act))), pcnt, ncnt, vlist, seen);
+    return xanSCountSignsFused(tail(act), tail(tail(head(act))), cnt, big, vlist);
   } else {
-    return xanSPickBestVar(vlist, pcnt, ncnt, null, 0n);
+    return xanSPickBestVar(vlist, cnt, big, null, 0n);
   }
 }
 
-/** Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in. */
-export function xanSPickBestVar(vlist: XanIntList, pcnt: ReadonlyMap<bigint, bigint>, ncnt: ReadonlyMap<bigint, bigint>, bestV: unknown, bestScore: unknown): unknown {
+/** Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in (first minimum in vlist). */
+export function xanSPickBestVar(vlist: XanIntList, cnt: bigint[], big: ReadonlyMap<bigint, bigint>, bestV: unknown, bestScore: unknown): unknown {
   if ((vlist === null)) {
     return bestV;
   } else {
     const v = head(vlist);
-    const pc = al_map_get_or(pcnt, v, 0n);
-    const nc = al_map_get_or(ncnt, v, 0n);
-    const sc = (pc * nc);
+    const e = (((v >= 0n) && (v < al_len(cnt))) ? al_at(cnt, v) : al_map_get_or(big, v, 0n));
+    const sc = ((e >> 33n) * ((e >> 1n) & 4294967295n));
     if (((bestV === null) || (sc < bestScore))) {
-      return xanSPickBestVar(tail(vlist), pcnt, ncnt, v, sc);
+      return xanSPickBestVar(tail(vlist), cnt, big, v, sc);
     } else {
-      return xanSPickBestVar(tail(vlist), pcnt, ncnt, bestV, bestScore);
+      return xanSPickBestVar(tail(vlist), cnt, big, bestV, bestScore);
     }
   }
 }
@@ -11111,46 +11309,131 @@ export function xanSPartByVar(act: unknown, v: unknown, pos: unknown, neg: unkno
   }
 }
 
-/** Eliminate one variable between a single positive inequality and all negative inequalities via GCD-scaled 'comb steps. */
-export function xanSFmCrossInner(ip: unknown, lp: unknown, a: unknown, negs: unknown, v: unknown, bank: unknown, bn: unknown, srev: unknown, outAct: unknown, lim: unknown): unknown {
-  if ((negs === null)) {
-    return [null, bank, bn, srev, outAct];
-  } else if ((bn >= lim)) {
-    return [sym("budget"), bank, bn, srev, outAct];
+/** Exact product of a coefficient and a combination weight, keeping the value itself for a unit weight. */
+// local
+function xanSMulw(c: unknown, w: unknown): unknown {
+  if (al_eq(w, 1n)) {
+    return c;
   } else {
-    const nit = head(negs);
+    return (c * w);
+  }
+}
+
+/**
+ * Scale the untouched tail of one side of a fused combination exactly like xan-lin-scale: a unit weight shares the
+ * tail, any other weight copies it with scaled coefficients, dropping zero products.
+ */
+// local
+function xanSScaleTail(cs: readonly unknown[], w: unknown): readonly unknown[] {
+  if (al_eq(w, 1n)) {
+    return cs;
+  } else {
+    return xanLinScaleCoeffs(cs, w, null);
+  }
+}
+
+/**
+ * Merge two ascending sparse coefficient lists scaled by wa and wb in one pass, cancelling zero sums; the result is
+ * the list xan-lin-add returns for the two scaled forms, without building either scaled list.
+ */
+// local
+function xanSMergeScaled(a: readonly unknown[], wa: unknown, b: readonly unknown[], wb: unknown, acc: readonly unknown[]): readonly unknown[] {
+  if ((a === null)) {
+    return xanRevAppend(acc, xanSScaleTail(b, wb));
+  } else if ((b === null)) {
+    return xanRevAppend(acc, xanSScaleTail(a, wa));
+  } else {
+    const pa = head(a);
+    const pb = head(b);
+    const va = head(pa);
+    const vb = head(pb);
+    if ((va < vb)) {
+      if (al_eq(wa, 1n)) {
+        return xanSMergeScaled(tail(a), wa, b, wb, cons(pa, acc));
+      } else {
+        const x = (tail(pa) * wa);
+        return xanSMergeScaled(tail(a), wa, b, wb, ((x === 0n) ? acc : cons(cons(va, x), acc)));
+      }
+    } else if ((va > vb)) {
+      if (al_eq(wb, 1n)) {
+        return xanSMergeScaled(a, wa, tail(b), wb, cons(pb, acc));
+      } else {
+        const x = (tail(pb) * wb);
+        return xanSMergeScaled(a, wa, tail(b), wb, ((x === 0n) ? acc : cons(cons(vb, x), acc)));
+      }
+    } else {
+      const sc = ((al_eq(wa, 1n) ? tail(pa) : (tail(pa) * wa)) + (al_eq(wb, 1n) ? tail(pb) : (tail(pb) * wb)));
+      return xanSMergeScaled(tail(a), wa, tail(b), wb, ((sc === 0n) ? acc : cons(cons(va, sc), acc)));
+    }
+  }
+}
+
+/**
+ * Fused exact combination l1*w1 + l2*w2 of two canonical forms (w1, w2 >= 1), equal to
+ * (xan-lin-add (xan-lin-scale l1 w1) (xan-lin-scale l2 w2)).
+ */
+// local
+function xanSLinComb2(l1: unknown, w1: unknown, l2: unknown, w2: unknown): unknown {
+  return cons(
+    (xanSMulw(head(l1), w1) + xanSMulw(head(l2), w2)),
+    xanSMergeScaled(tail(l1), w1, tail(l2), w2, null)
+  );
+}
+
+/** Pair every negative row with b, the negated (positive) coefficient of the eliminated variable v, once per step. */
+// local
+function xanSNegWeights(negs: readonly unknown[], v: unknown, acc: readonly unknown[]): readonly unknown[] {
+  if ((negs === null)) {
+    return reverse(acc);
+  } else {
+    return xanSNegWeights(tail(negs), v, cons(cons((0n - xanLinCoeff(tail(tail(head(negs))), v)), head(negs)), acc));
+  }
+}
+
+/**
+ * Eliminate one variable between a single positive inequality (coefficient a > 0) and all negative inequalities
+ * (pre-paired with their b > 0 by xan-s-neg-weights) via GCD-scaled 'comb steps.
+ */
+export function xanSFmCrossInner(ip: unknown, lp: unknown, a: unknown, bnegs: unknown, mixes: unknown, bn: unknown, srev: unknown, outAct: unknown, lim: unknown): unknown {
+  if ((bnegs === null)) {
+    return [null, mixes, bn, srev, outAct];
+  } else if ((bn >= lim)) {
+    return [sym("budget"), mixes, bn, srev, outAct];
+  } else {
+    const bnit = head(bnegs);
+    const b = head(bnit);
+    const nit = tail(bnit);
     const in_ = head(nit);
     const ln = tail(nit);
-    const b = (0n - xanLinCoeff(tail(ln), v));
-    const g = xanGcd(a, b);
+    const g = xanGcdLoop(a, b);
     const wp = al_div(b, g);
     const wq = al_div(a, g);
-    const nlin = xanLinAdd(xanLinScale(lp, wp), xanLinScale(ln, wq));
+    const nlin = xanSLinComb2(lp, wp, ln, wq);
     const step = [sym("comb"), [cons(ip, wp), cons(in_, wq)]];
-    if (al_truthy(xanLinIsContraP(nlin))) {
-      return [bn, mapPut(bank, bn, nlin), al_wrap((bn + 1n)), cons(step, srev), outAct];
-    } else if (al_truthy(xanLinIsTautP(nlin))) {
-      return xanSFmCrossInner(ip, lp, a, tail(negs), v, bank, bn, srev, outAct, lim);
+    if ((!(tail(nlin) === null))) {
+      return xanSFmCrossInner(ip, lp, a, tail(bnegs), mixes, al_wrap((bn + 1n)), cons(step, srev), cons(cons(bn, nlin), outAct), lim);
+    } else if ((head(nlin) > 0n)) {
+      return [bn, mixes, al_wrap((bn + 1n)), cons(step, srev), outAct];
     } else {
-      return xanSFmCrossInner(ip, lp, a, tail(negs), v, mapPut(bank, bn, nlin), al_wrap((bn + 1n)), cons(step, srev), cons(cons(bn, nlin), outAct), lim);
+      return xanSFmCrossInner(ip, lp, a, tail(bnegs), mixes, bn, srev, outAct, lim);
     }
   }
 }
 
 /** Compute all pairwise Fourier-Motzkin cross-combinations for one variable elimination step within the budget. */
-export function xanSFmCross(pos: unknown, negs: unknown, v: unknown, bank: unknown, bn: unknown, srev: unknown, outAct: unknown, lim: unknown): unknown {
+export function xanSFmCross(pos: unknown, bnegs: unknown, v: unknown, mixes: unknown, bn: unknown, srev: unknown, outAct: unknown, lim: unknown): unknown {
   if ((pos === null)) {
-    return [null, bank, bn, srev, outAct];
+    return [null, mixes, bn, srev, outAct];
   } else {
     const pit = head(pos);
     const ip = head(pit);
     const lp = tail(pit);
     const a = xanLinCoeff(tail(lp), v);
-    const ir = xanSFmCrossInner(ip, lp, a, negs, v, bank, bn, srev, outAct, lim);
+    const ir = xanSFmCrossInner(ip, lp, a, bnegs, mixes, bn, srev, outAct, lim);
     if ((!(al_at(ir, 0n) === null))) {
       return ir;
     } else {
-      return xanSFmCross(tail(pos), negs, v, al_at(ir, 1n), al_at(ir, 2n), al_at(ir, 3n), al_at(ir, 4n), lim);
+      return xanSFmCross(tail(pos), bnegs, v, al_at(ir, 1n), al_at(ir, 2n), al_at(ir, 3n), al_at(ir, 4n), lim);
     }
   }
 }
@@ -11163,7 +11446,7 @@ export function xanSFmLoop(st: unknown, trace: unknown): unknown {
   } else if ((al_at(st, 1n) >= al_at(st, 4n))) {
     return [sym("budget"), null, st, trace];
   } else {
-    const v = xanSCountSignsFused(act, null, new Map(), new Map(), null, new Map());
+    const v = xanSCountSignsFused(act, null, new Array(al_idx(al_len(al_at(st, 0n)))).fill(0n), new Map(), null);
     if ((v === null)) {
       return [sym("sat"), null, st, trace];
     } else {
@@ -11177,7 +11460,7 @@ export function xanSFmLoop(st: unknown, trace: unknown): unknown {
       } else if ((xanProperListLen(zero) > 350n)) {
         return [sym("budget"), null, st, trace];
       } else {
-        const cr = xanSFmCross(pos, neg, v, al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), zero, al_at(st, 4n));
+        const cr = xanSFmCross(pos, xanSNegWeights(neg, v, null), v, al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), zero, al_at(st, 4n));
         if (al_eq(al_at(cr, 0n), sym("budget"))) {
           return [sym("budget"), null, st, trace];
         } else if ((!(al_at(cr, 0n) === null))) {
@@ -11189,7 +11472,7 @@ export function xanSFmLoop(st: unknown, trace: unknown): unknown {
           ];
         } else {
           const st1 = [al_at(cr, 1n), al_at(cr, 2n), al_at(cr, 3n), al_at(cr, 4n), al_at(st, 4n)];
-          const nr = xanSNormAndDedup(st1);
+          const nr = xanSNormAndDedup(st1, al_at(st, 1n));
           if ((!(head(nr) === null))) {
             return [sym("contra"), head(nr), tail(nr), ntrace];
           } else {
@@ -11353,27 +11636,26 @@ export function xanSClassifyNl(allTids: unknown, terms: unknown): unknown {
  * Certifying single-pass interval bound propagation for nonlinear terms:
  * Given active inequalities and current single-var bounds (lom/him), derive tighter
  * single-var bounds for variables (e.g. from y+z=w or q+r<=K) using exact CG comb/div steps.
+ * Each bound row scaled by |cu| cancels exactly the u term it is combined with, so the sum of the inequality and
+ * all scaled bounds is c0 + sum(|cu| * k_u) on the target term alone (pair `tp`, shared from the input row): build it
+ * directly, without the intermediate forms. Returns (cons weights combined-row), or nil when a bound is missing.
  */
-export function xanSTryBoundComb(cs: unknown, targetV: unknown, cTarget: unknown, lom: unknown, him: unknown, accW: unknown, accLin: unknown): unknown {
+export function xanSTryBoundComb(cs: unknown, targetV: unknown, lom: unknown, him: unknown, accW: unknown, c0: unknown, tp: unknown): unknown {
   if ((cs === null)) {
-    return cons(accW, accLin);
+    return cons(accW, cons(c0, [tp]));
   } else {
     const p = head(cs);
     const u = head(p);
     const cu = tail(p);
     if ((u === targetV)) {
-      return xanSTryBoundComb(tail(cs), targetV, cTarget, lom, him, accW, accLin);
+      return xanSTryBoundComb(tail(cs), targetV, lom, him, accW, c0, p);
     } else {
       const b = ((cu > 0n) ? lom.get(u) : him.get(u));
       if ((b === null)) {
         return null;
       } else {
         const w = xanAbs(cu);
-        const bIdx = tail(b);
-        const bK = head(b);
-        const bLin = cons(bK, [cons(u, ((cu > 0n) ? -1n : 1n))]);
-        const nlin = xanLinAdd(accLin, xanLinScale(bLin, w));
-        return xanSTryBoundComb(tail(cs), targetV, cTarget, lom, him, cons(cons(bIdx, w), accW), nlin);
+        return xanSTryBoundComb(tail(cs), targetV, lom, him, cons(cons(tail(b), w), accW), (c0 + xanSMulw(head(b), w)), tp);
       }
     }
   }
@@ -11387,7 +11669,7 @@ export function xanSPropOneIneqVars(csRem: unknown, idx: unknown, lin: unknown, 
     const p = head(csRem);
     const v = head(p);
     const cv = tail(p);
-    const res = xanSTryBoundComb(tail(lin), v, cv, lom, him, [cons(idx, 1n)], lin);
+    const res = xanSTryBoundComb(tail(lin), v, lom, him, [cons(idx, 1n)], head(lin), null);
     if ((res === null)) {
       return xanSPropOneIneqVars(tail(csRem), idx, lin, lom, him, st, chg);
     } else {
@@ -11450,7 +11732,7 @@ export function xanSPropBoundsRounds(act: unknown, lom: unknown, him: unknown, s
 
 /** Top-level certifying refutation search (with B&B split depth limit & preclassified NL info) */
 export function xanSRefuteLiaEx(hypsLe: unknown, hypsTeq: unknown, allTids: unknown, terms: unknown, ccEqs: unknown, nlInfo: unknown, bbDepth: unknown): unknown {
-  const initial = xanSLoadHyps(hypsLe, 0n, new Map(), null);
+  const initial = xanSLoadHyps(hypsLe, 0n, xanSMakeMixes(xanProperListLen(allTids)), null);
   const c0 = head(initial);
   if ((!(c0 === null))) {
     return [sym("cg"), null, c0];
@@ -11462,7 +11744,7 @@ export function xanSRefuteLiaEx(hypsLe: unknown, hypsTeq: unknown, allTids: unkn
     const nlVars = al_at(nlInfo, 3n);
     const st1 = ((ccEqs === null) ? st0 : xanSInjectCcEqs(ccEqs, st0));
     const st2 = ((staticNl === null) ? st1 : xanSInjectStaticNl(staticNl, allTids, terms, st1));
-    const nr0 = xanSNormAndDedup(st2);
+    const nr0 = xanSNormAndDedup(st2, 0n);
     if ((!(head(nr0) === null))) {
       return [sym("cg"), reverse(al_at(tail(nr0), 2n)), head(nr0)];
     } else {
@@ -11479,7 +11761,7 @@ export function xanSRefuteLiaEx(hypsLe: unknown, hypsTeq: unknown, allTids: unkn
       const nr1 = (
         (al_at(head(er0), 1n) === al_at(st3, 1n))
           ? cons(null, head(er0))
-          : xanSNormAndDedup(head(er0))
+          : xanSNormAndDedup(head(er0), al_at(st3, 1n))
       );
       if ((!(head(nr1) === null))) {
         return [sym("cg"), reverse(al_at(tail(nr1), 2n)), head(nr1)];
@@ -11504,7 +11786,7 @@ export function xanSRefuteLiaEx(hypsLe: unknown, hypsTeq: unknown, allTids: unkn
                   if ((al_at(head(er1), 1n) === al_at(st4, 1n))) {
                     return cons(null, head(er1));
                   } else {
-                    return xanSNormAndDedup(head(er1));
+                    return xanSNormAndDedup(head(er1), al_at(st4, 1n));
                   }
                 })()
             );
@@ -23157,7 +23439,128 @@ function xanStDirectCg(): boolean {
   );
 }
 
-/** Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing. */
+/** Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match. */
+// local
+function xanStRefDedup(act: readonly unknown[], best: unknown, keyOrder: readonly unknown[]): unknown {
+  if ((act === null)) {
+    return cons(
+      null,
+      xanListMap(((k) => {
+        return best.get(k);
+      }), reverse(keyOrder))
+    );
+  } else {
+    const item = head(act);
+    const lin = tail(item);
+    const key = tail(lin);
+    const opp = best.get(xanLinNegCoeffs(key, null));
+    if (((!(opp === null)) && ((head(lin) + head(tail(opp))) > 0n))) {
+      return cons(cons(item, opp), null);
+    } else {
+      const prev = best.get(key);
+      if ((prev === null)) {
+        return xanStRefDedup(tail(act), mapPut(best, key, item), cons(key, keyOrder));
+      } else if ((head(lin) > head(tail(prev)))) {
+        return xanStRefDedup(tail(act), mapPut(best, key, item), keyOrder);
+      } else {
+        return xanStRefDedup(tail(act), best, keyOrder);
+      }
+    }
+  }
+}
+
+/** Reference equality-pair search with exact structural map keys: the specification `xan-s-find-eq-pairs` must match. */
+// local
+function xanStRefEqPairs(act: readonly unknown[], tbl: unknown, eqs: readonly unknown[]): readonly unknown[] {
+  if ((act === null)) {
+    return eqs;
+  } else {
+    const it = head(act);
+    const lin = tail(it);
+    const hit = tbl.get(xanLinNegCoeffs(tail(lin), null));
+    if (((!(hit === null)) && ((head(lin) + head(tail(hit))) === 0n))) {
+      return xanStRefEqPairs(tail(act), tbl, cons(cons(it, hit), eqs));
+    } else {
+      return xanStRefEqPairs(tail(act), mapPut(tbl, tail(lin), it), eqs);
+    }
+  }
+}
+
+/** Next state of the self-test's deterministic linear congruential generator (31-bit). */
+// local
+function xanStLcg(x: bigint): bigint {
+  return (al_wrap((al_wrap((x * 1103515245n)) + 12345n)) & 2147483647n);
+}
+
+/** Pseudo-random nonzero coefficient: mostly small, sometimes 2^62 (forcing the structural fallback path). */
+// local
+function xanStRandCoeff(x: bigint): unknown {
+  const k = al_mod((x >> 8n), 9n);
+  if ((k === 0n)) {
+    if (((x & 1n) === 0n)) {
+      return 4611686018427387904n;
+    } else {
+      return -4611686018427387904n;
+    }
+  } else if ((k < 5n)) {
+    return al_wrap((k - 5n));
+  } else {
+    return al_wrap((k - 4n));
+  }
+}
+
+/** Pseudo-random canonical coefficient vector over term IDs 0..4 (ascending, nonzero), never empty. */
+// local
+function xanStRandCs(x: bigint, v: bigint, acc: readonly unknown[]): readonly unknown[] {
+  if ((v > 4n)) {
+    if ((acc === null)) {
+      return [cons(2n, 1n)];
+    } else {
+      return reverse(acc);
+    }
+  } else if ((((x >> (al_wrap((v + 3n)) & 63n)) & 1n) === 1n)) {
+    return xanStRandCs(xanStLcg(x), al_wrap((v + 1n)), cons(cons(v, xanStRandCoeff(xanStLcg(x))), acc));
+  } else {
+    return xanStRandCs(x, al_wrap((v + 1n)), acc);
+  }
+}
+
+/** Pseudo-random active rows (idx . (c0 . cs)) dense in repeated and opposite directions. */
+// local
+function xanStRandRows(x: bigint, i: bigint, n: bigint, acc: readonly unknown[]): readonly unknown[] {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const x1 = xanStLcg(x);
+    return xanStRandRows(xanStLcg(x1), al_wrap((i + 1n)), n, cons(cons(i, cons(al_wrap((al_mod((x1 >> 5n), 7n) - 3n)), xanStRandCs(x1, 0n, null))), acc));
+  }
+}
+
+/** Compare the table-based dedup and equality search against the structural references on many random batches. */
+// local
+function xanStDedupMatchesRef(seed: bigint, k: bigint): boolean {
+  if ((k <= 0n)) {
+    return true;
+  } else {
+    const rows = xanStRandRows(seed, 0n, al_wrap((1n + al_mod(seed, 100n))), null);
+    const mixes = xanSMakeMixes(al_mod(seed, 6n));
+    const d = xanSDedupActive(rows, mixes);
+    const ref = xanStRefDedup(rows, new Map(), null);
+    if ((al_equal(d, ref) &&
+      al_equal(xanSFindEqPairs(rows, mixes), xanStRefEqPairs(rows, new Map(), null)) &&
+      ((!(head(d) === null)) ||
+        al_equal(xanSFindEqPairs(tail(d), mixes), xanStRefEqPairs(tail(d), new Map(), null))))) {
+      return xanStDedupMatchesRef(xanStLcg(al_wrap((seed + k))), al_wrap((k - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Exercise the solver's direction hashing, exact structural fallback, open-addressing dedup against a structural
+ * reference, normalization watermark, and first-contradiction bank indexing.
+ */
 // local
 function xanStSolverKeys(): boolean {
   const vmax = xanFxMax();
@@ -23165,45 +23568,111 @@ function xanStSolverKeys(): boolean {
   const nonunit = [cons(0n, 1152921504606846976n)];
   const mixed = [cons(0n, -1n), cons(1n, 1n)];
   const same = [cons(0n, -1n), cons(1n, -1n)];
-  const edge = [cons(134217726n, 1n), cons(134217727n, -1n)];
-  const wide = [cons(134217727n, 1n), cons(134217728n, -1n)];
+  const edge = [cons(7n, -1099511627775n), cons(1099511627775n, 1n)];
+  const wide = [cons(7n, -1n), cons(1099511627776n, 1n)];
   const hyps = [xanLinVar(0n), xanLinConst(7n), xanLinConst(8n)];
-  const first = xanSLoadHyps(hyps, 0n, new Map(), null);
+  const mx = xanSMakeMixes(3n);
+  const first = xanSLoadHyps(hyps, 0n, mx, null);
   const large = 1152921504606846977n;
   const pos = cons(0n, cons(large, mixed));
   const neg = cons(1n, cons((0n - large), xanLinNegCoeffs(mixed, null)));
   const loose = cons(1n, cons((-1n - large), tail(tail(neg))));
+  const hm = xanSCsHash(mixed, mx, 0n);
+  const bp = cons(2n, cons(0n, nonunit));
+  const bq = cons(3n, cons(1n, xanLinNegCoeffs(nonunit, null)));
+  const ra = cons(4n, cons(-5n, mixed));
+  const rb = cons(5n, cons(-6n, same));
+  const rc = cons(6n, cons(-1n, mixed));
+  const rn = cons(7n, cons(6n, xanLinNegCoeffs(mixed, null)));
+  const row = cons(0n, cons(1n, [cons(0n, 2n), cons(1n, 2n)]));
+  const n0 = xanSGcdNormLoop([row], new Map(), 1n, null, null, 0n);
+  const n1 = xanSGcdNormLoop([row], new Map(), 1n, null, null, 1n);
   return (
-    al_equal(xanSFindEqPairs([pos, neg], new Map(), null), [cons(neg, pos)])
+    al_equal(xanSFindEqPairs([pos, neg], mx), [cons(neg, pos)])
       ? (
-        (xanSFindEqPairs([pos, loose], new Map(), null) === null)
+        (xanSFindEqPairs([pos, loose], mx) === null)
           ? (
-            al_equal(xanSCsKey(unit), unit)
+            (xanSCsHash(unit, mx, 0n) === null)
               ? (
-                al_equal(xanSCsOppositeKey(xanSCsKey(unit)), [cons(vmax, -1n)])
+                (xanSCsHash(nonunit, mx, 0n) === null)
                   ? (
-                    al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
+                    (xanSCsHash(wide, mx, 0n) === null)
                       ? (
-                        al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
+                        numberp(xanSCsHash(edge, mx, 0n))
                           ? (
-                            al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
+                            numberp(hm)
                               ? (
-                                al_eq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([cons(0n, 1n), cons(1n, -1n)]))
+                                al_eq(xanSCsHash(xanLinNegCoeffs(mixed, null), mx, 0n), al_wrap((0n - hm)))
                                   ? (
-                                    al_eq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([cons(0n, 1n), cons(1n, 1n)]))
+                                    al_eq(xanSCsHash(mixed, xanSMakeMixes(0n), 0n), hm)
                                       ? (
-                                        (!(al_eq(xanSCsKey(same), xanSCsKey(mixed))))
+                                        (!(al_eq(xanSCsHash(same, mx, 0n), hm)))
                                           ? (
-                                            numberp(xanSCsKey(edge))
+                                            al_truthy(xanSCsNegP(mixed, xanLinNegCoeffs(mixed, null)))
                                               ? (
-                                                al_equal(xanSCsKey(wide), wide)
+                                                (!(al_truthy(xanSCsNegP(mixed, same))))
                                                   ? (
-                                                    al_equal(xanSCsKey([cons(36028797018963968n, 1n)]), [cons(36028797018963968n, 1n)])
+                                                    (!(al_truthy(xanSCsEqP(mixed, [cons(0n, -1n)]))))
                                                       ? (
-                                                        al_eq(head(first), 1n)
+                                                        al_eq(xanSTableSize(4n, 8n), 8n)
                                                           ? (
-                                                            al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
-                                                              ? xanStDirectCg()
+                                                            al_eq(xanSTableSize(5n, 8n), 16n)
+                                                              ? (
+                                                                al_equal(xanSDedupActive(null, mx), cons(null, null))
+                                                                  ? (
+                                                                    al_equal(xanSDedupActive([bp, bq], mx), cons(cons(bq, bp), null))
+                                                                      ? (
+                                                                        al_equal(xanSDedupActive([ra, rb, rc], mx), cons(null, [rc, rb]))
+                                                                          ? (
+                                                                            al_equal(xanSDedupActive([ra, rn], mx), cons(cons(rn, ra), null))
+                                                                              ? (
+                                                                                al_eq(xanSCountSignsFused([ra, rb, cons(8n, cons(0n, [cons(9n, 1n)])), cons(9n, cons(0n, [cons(9n, -1n)]))], null, new Array(al_idx(3n)).fill(0n), new Map(), null), 0n)
+                                                                                  ? (
+                                                                                    al_eq(xanSCountSignsFused([
+                                                                                      cons(8n, cons(0n, [cons(1n, 1n), cons(9n, 1n)])),
+                                                                                      cons(9n, cons(0n, [cons(1n, -1n), cons(9n, 1n)]))
+                                                                                    ], null, new Array(al_idx(3n)).fill(0n), new Map(), null), 9n)
+                                                                                      ? (
+                                                                                        al_truthy(xanStDedupMatchesRef(12345n, 64n))
+                                                                                          ? (
+                                                                                            al_equal(al_at(n0, 3n), [[sym("div"), 0n, 2n]])
+                                                                                              ? (
+                                                                                                al_equal(al_at(n0, 4n), [cons(1n, cons(1n, [cons(0n, 1n), cons(1n, 1n)]))])
+                                                                                                  ? (
+                                                                                                    al_eq(al_at(n1, 2n), 1n)
+                                                                                                      ? (
+                                                                                                        al_equal(al_at(n1, 4n), [row])
+                                                                                                          ? (
+                                                                                                            al_eq(head(first), 1n)
+                                                                                                              ? (
+                                                                                                                al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
+                                                                                                                  ? xanStDirectCg()
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
                                                               : null
                                                           )
                                                           : null
