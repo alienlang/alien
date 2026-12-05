@@ -3131,8 +3131,9 @@
         nil))))
 
 ;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
-;; `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
-;; callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
+;; `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
+;; with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
+;; per-callee cap and the `<= 6`-block window.
 (def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
   (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn)
     nil
@@ -3141,7 +3142,7 @@
            (valtbl (xa-air-fn-valtbl fn))
            (nrets (xa-list-len (xa-air-fn-rets fn)))
            (pure-p (equal (xa-air-fn-caps fn) 0))
-           (max-insts (if pure-p 190 35)))
+           (max-insts (if pure-p 320 35)))
       (cond
         ((fx= nb 1)
          (let* ((blk0 (vec-ref blocks 0))
@@ -3154,7 +3155,7 @@
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil))))
         ((and (fx>= nb 2) (fx<= nrets 1)
-              (or (and pure-p (fx<= nb 32)) (fx<= nb 6)))
+              (or (and pure-p (fx<= nb 48)) (fx<= nb 6)))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
@@ -3492,9 +3493,10 @@
                           (fx= (xa-list-len dsts) (xa-list-len (xa-air-term-args (xa-air-blk-term cblk0))))
                           (and (fx<= (xa-list-len dsts) 1)
                                (fx= (xa-list-len dsts) (xa-list-len (xa-air-fn-rets callee))))))
+               (caller-budget (if (fx= callee-caps 0) 360 200))
                (can-inline
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
-                      (fx<= (fx+ added est-max) 200)
+                      (fx<= (fx+ added est-max) caller-budget)
                       (xa-air-opt-h-inline-args-match-p cargs cparams cur-vt)
                       rets-ok
                       (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee)))))
@@ -3652,20 +3654,23 @@
                           (xa-air-opt-apply-subst-blks blks1 0 (vec-len blks1) ret-subst nil))))
             (xa-air-opt-rebuild-fn fn blks2)))))))
 
-;; Applies AIR-H inlining to every function in a module's function list.
-(def xa-air-opt-h-inline-fns-loop (fns cand-map acc)
+;; Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
+(def xa-air-opt-h-inline-fns-loop (fns orig cand-map acc chg)
   (if (null fns)
-    (reverse acc)
-    (xa-air-opt-h-inline-fns-loop (cdr fns) cand-map
-      (cons (xa-air-opt-h-inline-fn (car fns) cand-map) acc))))
+    (if chg (reverse acc) orig)
+    (let* ((fn (car fns))
+           (nfn (xa-air-opt-h-inline-fn fn cand-map)))
+      (xa-air-opt-h-inline-fns-loop (cdr fns) orig cand-map
+        (cons nfn acc) (or chg (not (eq nfn fn)))))))
 
-;; True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
-;; into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+;; True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
+;; a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
+;; DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
+;; (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
 (def xa-air-opt-h-tc-devirt-ok-p (callee)
   (and (not (null callee))
        (not (xa-air-opt-h-inline-fn-forbidden-attr-p callee))
        (equal (xa-air-fn-caps callee) 0)
-       (fx= (vec-len (xa-air-fn-blocks callee)) 1)
        (fx= (xa-list-len (xa-air-fn-rets callee)) 1)))
 
 ;; Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
@@ -3729,25 +3734,37 @@
       fn
       (xa-air-opt-rebuild-fn fn (nth 0 dr)))))
 
-;; Devirt every function in the module list before the main inliner runs.
-(def xa-air-opt-h-tc-devirt-fns-loop (fns cand-map acc)
+;; Devirt every function in the module list before the main inliner runs, preserving list identity when unchanged.
+(def xa-air-opt-h-tc-devirt-fns-loop (fns orig cand-map acc chg)
   (if (null fns)
-    (reverse acc)
-    (xa-air-opt-h-tc-devirt-fns-loop (cdr fns) cand-map
-      (cons (xa-air-opt-h-tc-devirt-fn (car fns) cand-map) acc))))
+    (if chg (reverse acc) orig)
+    (let* ((fn (car fns))
+           (nfn (xa-air-opt-h-tc-devirt-fn fn cand-map)))
+      (xa-air-opt-h-tc-devirt-fns-loop (cdr fns) orig cand-map
+        (cons nfn acc) (or chg (not (eq nfn fn)))))))
 
 ;; Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-;; tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
-;; nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
-;; devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
+;; tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
+;; become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
+;; actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 (def xa-air-opt-h-inline-local-fns (funcs data-kinds)
   (let ((cand-map (xa-air-opt-h-inline-build-cands funcs data-kinds (map))))
     (if (fx= (map-len cand-map) 0)
       funcs
-      (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs cand-map nil))
+      (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs funcs cand-map nil nil))
              (cand-map2 (if (eq devirt-fns funcs) cand-map
-                          (xa-air-opt-h-inline-build-cands devirt-fns data-kinds (map)))))
-        (xa-air-opt-h-inline-fns-loop devirt-fns cand-map2 nil)))))
+                          (xa-air-opt-h-inline-build-cands devirt-fns data-kinds (map))))
+             (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 nil nil)))
+        (if (eq pass1 devirt-fns)
+          pass1
+          (let* ((cand-p1 (xa-air-opt-h-inline-build-cands pass1 data-kinds (map)))
+                 (devirt2 (if (fx= (map-len cand-p1) 0) pass1
+                            (xa-air-opt-h-tc-devirt-fns-loop pass1 pass1 cand-p1 nil nil)))
+                 (cand-map3 (if (eq devirt2 pass1) cand-p1
+                              (xa-air-opt-h-inline-build-cands devirt2 data-kinds (map)))))
+            (if (fx= (map-len cand-map3) 0)
+              devirt2
+              (xa-air-opt-h-inline-fns-loop devirt2 devirt2 cand-map3 nil nil))))))))
 
 ;; Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 (def xa-air-opt-h-known-clo-origin (opnd caller)

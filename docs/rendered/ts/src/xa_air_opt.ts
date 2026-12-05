@@ -4624,8 +4624,9 @@ export function xaAirOptHInlineMultiBlksOkP(blocks: unknown, b: unknown, nb: unk
 
 /**
  * Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
- * `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
- * callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
+ * `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
+ * with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
+ * per-callee cap and the `<= 6`-block window.
  */
 export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unknown {
   if (al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) {
@@ -4636,7 +4637,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
     const valtbl = xaAirFnValtbl(fn);
     const nrets = xaListLen(xaAirFnRets(fn));
     const pureP = al_equal(xaAirFnCaps(fn), 0n);
-    const maxInsts = (al_truthy(pureP) ? 190n : 35n);
+    const maxInsts = (al_truthy(pureP) ? 320n : 35n);
     if ((nb === 1n)) {
       const blk0 = al_vec_ref(blocks, 0n);
       const insts = xaAirBlkInsts(blk0);
@@ -4662,7 +4663,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
           )
           : null
       );
-    } else if (((nb >= 2n) && (nrets <= 1n) && ((al_truthy(pureP) && (nb <= 32n)) || (nb <= 6n)))) {
+    } else if (((nb >= 2n) && (nrets <= 1n) && ((al_truthy(pureP) && (nb <= 48n)) || (nb <= 6n)))) {
       const blk0 = al_vec_ref(blocks, 0n);
       const blkidx = xaAirFnBlkidx(fn);
       return (
@@ -5121,10 +5122,11 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
             al_bool((xaListLen(dsts) === xaListLen(xaAirFnRets(callee))))
           )
       );
+      const callerBudget = ((calleeCaps === 0n) ? 360n : 200n);
       const canInline = (
         al_truthy(xaAirCapAllowedP(calleeCaps, callerCaps))
           ? (
-            (al_wrap((added + estMax)) <= 200n)
+            (al_wrap((added + estMax)) <= callerBudget)
               ? (
                 al_truthy(xaAirOptHInlineArgsMatchP(cargs, cparams, curVt))
                   ? (al_truthy(retsOk) ? xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee)) : null)
@@ -5300,31 +5302,33 @@ export function xaAirOptHInlineFn(fn: unknown, candMap: unknown): unknown {
   }
 }
 
-/** Applies AIR-H inlining to every function in a module's function list. */
-export function xaAirOptHInlineFnsLoop(fns: unknown, candMap: unknown, acc: unknown): unknown {
+/** Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged. */
+export function xaAirOptHInlineFnsLoop(fns: unknown, orig: unknown, candMap: unknown, acc: unknown, chg: unknown): unknown {
   if ((fns === null)) {
-    return reverse(acc);
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return orig;
+    }
   } else {
-    return xaAirOptHInlineFnsLoop(tail(fns), candMap, cons(xaAirOptHInlineFn(head(fns), candMap), acc));
+    const fn = head(fns);
+    const nfn = xaAirOptHInlineFn(fn, candMap);
+    return xaAirOptHInlineFnsLoop(tail(fns), orig, candMap, cons(nfn, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
   }
 }
 
 /**
- * True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
- * into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+ * True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
+ * a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
+ * DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
+ * (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
  */
 export function xaAirOptHTcDevirtOkP(callee: unknown): unknown {
   return (
     al_bool((!(callee === null))) &&
     (
       al_bool((!al_truthy(xaAirOptHInlineFnForbiddenAttrP(callee)))) &&
-      (
-        al_equal(xaAirFnCaps(callee), 0n) &&
-        (
-          al_bool((al_len(xaAirFnBlocks(callee)) === 1n)) &&
-          al_bool((xaListLen(xaAirFnRets(callee)) === 1n))
-        )
-      )
+      (al_equal(xaAirFnCaps(callee), 0n) && al_bool((xaListLen(xaAirFnRets(callee)) === 1n)))
     )
   );
 }
@@ -5424,29 +5428,47 @@ export function xaAirOptHTcDevirtFn(fn: unknown, candMap: unknown): unknown {
   }
 }
 
-/** Devirt every function in the module list before the main inliner runs. */
-export function xaAirOptHTcDevirtFnsLoop(fns: unknown, candMap: unknown, acc: unknown): unknown {
+/** Devirt every function in the module list before the main inliner runs, preserving list identity when unchanged. */
+export function xaAirOptHTcDevirtFnsLoop(fns: unknown, orig: unknown, candMap: unknown, acc: unknown, chg: unknown): unknown {
   if ((fns === null)) {
-    return reverse(acc);
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return orig;
+    }
   } else {
-    return xaAirOptHTcDevirtFnsLoop(tail(fns), candMap, cons(xaAirOptHTcDevirtFn(head(fns), candMap), acc));
+    const fn = head(fns);
+    const nfn = xaAirOptHTcDevirtFn(fn, candMap);
+    return xaAirOptHTcDevirtFnsLoop(tail(fns), orig, candMap, cons(nfn, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
   }
 }
 
 /**
  * Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
- * tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
- * nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
- * devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
+ * tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
+ * become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
+ * actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
  */
 export function xaAirOptHInlineLocalFns(funcs: unknown, dataKinds: unknown): unknown {
   const candMap = xaAirOptHInlineBuildCands(funcs, dataKinds, new Map());
   if ((al_len(candMap) === 0n)) {
     return funcs;
   } else {
-    const devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, candMap, null);
+    const devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, null, null);
     const candMap2 = (al_eq(devirtFns, funcs) ? candMap : xaAirOptHInlineBuildCands(devirtFns, dataKinds, new Map()));
-    return xaAirOptHInlineFnsLoop(devirtFns, candMap2, null);
+    const pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, null, null);
+    if (al_eq(pass1, devirtFns)) {
+      return pass1;
+    } else {
+      const candP1 = xaAirOptHInlineBuildCands(pass1, dataKinds, new Map());
+      const devirt2 = ((al_len(candP1) === 0n) ? pass1 : xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, null, null));
+      const candMap3 = (al_eq(devirt2, pass1) ? candP1 : xaAirOptHInlineBuildCands(devirt2, dataKinds, new Map()));
+      if ((al_len(candMap3) === 0n)) {
+        return devirt2;
+      } else {
+        return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, null, null);
+      }
+    }
   }
 }
 
