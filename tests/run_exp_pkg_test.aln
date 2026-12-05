@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -35,6 +35,8 @@
 ;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s).
 ;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
+;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
+;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, and linear-time ReDoS guard.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -820,6 +822,41 @@
     (run-modes repo-dir alien "exp_diff_scale --strict-types --caps io" "tests/exp_diff_scale_test.aln"
       (list "--strict-types" "--caps" "io") "SCALE_OK" (list 'o1 'o2))))
 
+;; Section datetime: strict pure conformance in all modes, plus a separate timing smoke test.
+(def run-datetime ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((file "tests/exp_datetime_test.aln")
+         (flags (list "--strict-types" "--caps" "none"))
+         (qemu (sh/find-qemu-aarch64))
+         (a64 (sh/path-join tmp-dir "exp_datetime_a64"))
+         (t1 (run-marker-check repo-dir "exp.datetime compiles with --caps none --strict-types -O2"
+               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "lib/exp/datetime.aln"
+                     "--bin" (sh/path-join tmp-dir "datetime_core")) nil nil tally))
+         (t2 (run-modes repo-dir alien "exp_datetime --strict-types --caps none" file flags "ALL_TESTS_PASSED" (all-modes) t1))
+         (t3 (run-modes repo-dir alien "exp_datetime leap and impossible cron jump latency" "tests/exp_datetime_cron_time.aln"
+               (list "--strict-types" "--caps" "io") "DATETIME_CRON_TIME_OK" (list 'o2) t2)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_datetime aarch64 -O2: qemu-aarch64 not found") t3)
+      (let ((t4 (run-marker-check repo-dir "exp_datetime build aarch64 -O2"
+                  (append (list alien "-O2" "--target" "aarch64-linux")
+                          (append flags (list "--lib-dir" "lib" "--file" file "--bin" a64))) nil nil t3)))
+        (if (sh/file-p a64)
+          (run-marker-check repo-dir "exp_datetime aarch64 -O2 (qemu-aarch64)"
+            (list qemu a64 "--call" "main") nil "ALL_TESTS_PASSED" t4)
+          t4)))))
+
+;; Section markdown: zero-caps compile check of exp.markdown, pure suite in every mode and on AArch64, and ReDoS timing guard.
+(def run-markdown (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.markdown compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/markdown.aln"
+            "--bin" (sh/path-join tmp-dir "markdown_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_markdown --strict-types --caps none" "tests/exp_markdown_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_markdown" "tests/exp_markdown_test.aln")
+    (run-modes repo-dir alien "exp_markdown_redos --strict-types --caps io" "tests/exp_markdown_redos_test.aln"
+      (list "--strict-types" "--caps" "io") "MD_REDOS_OK" (list 'o1 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -840,8 +877,10 @@
          (t14 (if (or all-p (equal section "sql")) (run-sql repo-dir alien tmp-dir t13) t13))
          (t15 (if (or all-p (equal section "webauth")) (run-webauth repo-dir alien tmp-dir t14) t14))
          (t16 (if (or all-p (equal section "toml")) (run-toml repo-dir alien tmp-dir t15) t15))
-         (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16)))
-    (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17) t17)))
+         (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16))
+         (t18 (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17) t17))
+         (t19 (if (or all-p (equal section "datetime")) (run-datetime repo-dir alien tmp-dir t18) t18)))
+    (if (or all-p (equal section "markdown")) (run-markdown repo-dir alien tmp-dir t19) t19)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -849,9 +888,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

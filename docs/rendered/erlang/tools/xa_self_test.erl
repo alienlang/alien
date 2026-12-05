@@ -3145,15 +3145,23 @@ xat_phase0_t9c_selfcheck() ->
     BadBodyForms = xa_std_parse_lisp(("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n" ++ "(impl (xa-t9c-ord i64)\n" ++ "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n" ++ "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n")),
     BadTrForms = xa_std_parse_lisp(("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n" ++ "(impl (xa-t9c-num i64)\n" ++ "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n")),
     BadDeclForms = xa_std_parse_lisp(("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n" ++ "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n")),
+    ModSrc = ("(trait (xa-t9cm/ord a) (xa-t9cm/cmp ((x a) (y a)) -> i64))\n" ++ "(struct xa-t9cm/pt (x i64))\n" ++ "(impl (xa-t9cm/ord xa-t9cm/pt)\n" ++ "  (def xa-t9cm/cmp ((p xa-t9cm/pt) (q xa-t9cm/pt)) -> i64\n" ++ "    (fx- (xa-t9cm/pt-x p) (xa-t9cm/pt-x q))))\n" ++ "(def (xa-t9cm/max (a xa-t9cm/ord)) ((x a) (y a)) -> a\n" ++ "  (if (fx> (xa-t9cm/cmp x y) 0) x y))\n"),
+    ModForms = xa_std_parse_lisp(ModSrc),
+    ModTnames = xat_collect_type_names_loop(ModForms, nil),
+    ModTdecls = xat_map_put_list(#{}, ModTnames),
     {values, OkAr, OkNames} = xat_collect_arities_loop(OkForms, #{}, nil, OkTdecls),
     {values, BadAr, _Bn} = xat_collect_arities_loop(BadBodyForms, #{}, nil, #{}),
     {values, BadDeclAr, _Dn} = xat_collect_arities_loop(BadDeclForms, #{}, nil, #{}),
+    {values, ModAr, ModNames} = xat_collect_arities_loop(ModForms, #{}, nil, ModTdecls),
     OkIss = xat_static_audit(OkForms, OkAr),
     OkTr = xat_audit_tail_rec(OkForms),
     OkNs = xat_append_list(xat_check_ns_loop(OkNames, nil), xat_check_type_ns_loop(OkTnames, nil)),
     BadIss = xat_static_audit(BadBodyForms, BadAr),
     BadTr = xat_audit_tail_rec(BadTrForms),
     BadDeclIss = xat_static_audit(BadDeclForms, BadDeclAr),
+    ModIss = xat_static_audit(ModForms, ModAr),
+    ModTr = xat_audit_tail_rec(ModForms),
+    ModNs = xat_append_list(xat_check_ns_loop(ModNames, nil), xat_check_type_ns_loop(ModTnames, nil)),
     case (not (OkIss =:= nil orelse OkIss =:= [])) of
         true -> ("t9c positive static issues: " ++ string_join(OkIss, ", "));
         false -> case (not (OkTr =:= nil orelse OkTr =:= [])) of
@@ -3168,17 +3176,38 @@ xat_phase0_t9c_selfcheck() ->
                             true -> "t9c miscounted the arity of a trait-constrained generic def";
                             false -> case al_null(member("xa-t9c-cmp", OkNames)) of
                                 true -> "t9c dropped a trait method from the namespace audit";
-                                false -> case al_null(member("xa-t9c-cmp:unbound:qq", BadIss)) of
-                                    true -> "t9c missed an unbound variable in an impl method body";
-                                    false -> case al_null(member("xa-t9c-call:arity:xa-t9c-cmp", BadIss)) of
-                                        true -> "t9c missed an under-applied call to a trait method";
-                                        false -> case al_null(member("xa-t9c-dbl", BadTr)) of
-                                            true -> "t9c missed non-tail direct self-recursion in an impl method body";
-                                            false -> case al_null(member("trait:bad_hdr", BadDeclIss)) of
-                                                true -> "t9c accepted a trait declaration without a (Name a) header";
-                                                false -> case al_null(member("impl:bad_hdr", BadDeclIss)) of
-                                                    true -> "t9c accepted an impl declaration without a (Trait Type) header";
-                                                    false -> nil
+                                false -> case (not (ModIss =:= nil orelse ModIss =:= [])) of
+                                    true -> ("t9c module-scoped static issues: " ++ string_join(ModIss, ", "));
+                                    false -> case (not (ModTr =:= nil orelse ModTr =:= [])) of
+                                        true -> ("t9c module-scoped false non-tail: " ++ al_car(ModTr));
+                                        false -> case (not (ModNs =:= nil orelse ModNs =:= [])) of
+                                            true -> ("t9c module-scoped false ns: " ++ al_car(ModNs));
+                                            false -> case al_null(member("xa-t9cm/ord", ModTnames)) of
+                                                true -> "t9c dropped the type name of a trait declared inside a module";
+                                                false -> case (not (al_map_get_or(ModAr, "xa-t9cm/cmp", -1) =:= 2)) of
+                                                    true -> "t9c miscounted the declared arity of a module trait method";
+                                                    false -> case (not (al_map_get_or(ModAr, "xa-t9cm/max", -1) =:= 2)) of
+                                                        true -> "t9c miscounted the arity of a module constrained generic def";
+                                                        false -> case al_null(member("xa-t9cm/cmp", ModNames)) of
+                                                            true -> "t9c dropped a module trait method from the namespace audit";
+                                                            false -> case al_null(member("xa-t9c-cmp:unbound:qq", BadIss)) of
+                                                                true -> "t9c missed an unbound variable in an impl method body";
+                                                                false -> case al_null(member("xa-t9c-call:arity:xa-t9c-cmp", BadIss)) of
+                                                                    true -> "t9c missed an under-applied call to a trait method";
+                                                                    false -> case al_null(member("xa-t9c-dbl", BadTr)) of
+                                                                        true -> "t9c missed non-tail direct self-recursion in an impl method body";
+                                                                        false -> case al_null(member("trait:bad_hdr", BadDeclIss)) of
+                                                                            true -> "t9c accepted a trait declaration without a (Name a) header";
+                                                                            false -> case al_null(member("impl:bad_hdr", BadDeclIss)) of
+                                                                                true -> "t9c accepted an impl declaration without a (Trait Type) header";
+                                                                                false -> nil
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end

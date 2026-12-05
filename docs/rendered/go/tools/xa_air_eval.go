@@ -6841,6 +6841,22 @@ func xaireCallByteOp(spec XaaeAnyList, args XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(true, []any{xaireWrapArena(text, astk)})
 		}
+	} else if alEq(op, alSym("find-in")) {
+		okByte, n := xaireDerefMem(nth(3, args), dgen, mem)
+		if (okByte == nil) {
+			return alValues(nil, n)
+		} else if (!alTruthy(xaireFixnumP(n))) {
+			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+		} else {
+			ok, v := xaireDerefMem(alHead(args), dgen, mem)
+			if (ok == nil) {
+				return alValues(nil, v)
+			} else if (!stringp(v)) {
+				return alValues(nil, []any{alSym("trap"), "type", "Expected string"})
+			} else {
+				return xaireByteIndexed(op, nth(3, spec), v, alTail(args), dgen, astk, mem)
+			}
+		}
 	} else {
 		ok, v := xaireDerefMem(alHead(args), dgen, mem)
 		if (ok == nil) {
@@ -8112,12 +8128,6 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 			}
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_i64_to_val expects 1 arg"})
-		}
-	} else if alEqual(rname, "rt_w1d_in_nursery") {
-		if (xaireListLen(vals) == 1) {
-			return alValues(true, []any{xaireMkI64(0)})
-		} else {
-			return alValues(nil, []any{alSym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"})
 		}
 	} else if alTruthy(stringEqAt(rname, 0, "rt_b_fx")) {
 		op := xaireRtFxName(rname)

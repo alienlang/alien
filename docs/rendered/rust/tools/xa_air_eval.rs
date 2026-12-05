@@ -6357,6 +6357,22 @@ pub fn xaire_call_byte_op(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState) -
         } else {
             (true, vec![xaire_wrap_arena(text, astk)])
         }
+    } else if al_eq(op, sym("find-in")) {
+        let (ok_byte, n) = xaire_deref_mem(nth(3, args), dgen, mem);
+        if ok_byte.is_none() {
+            (None, n)
+        } else if (!al_truthy(xaire_fixnum_p(n))) {
+            (None, vec![sym("trap"), "bounds", "Index out of bounds"])
+        } else {
+            let (ok, v) = xaire_deref_mem(head(args), dgen, mem);
+            if ok.is_none() {
+                (None, v)
+            } else if (!stringp(v)) {
+                (None, vec![sym("trap"), "type", "Expected string"])
+            } else {
+                xaire_byte_indexed(op, nth(3, spec), v, tail(args), dgen, astk, mem)
+            }
+        }
     } else {
         let (ok, v) = xaire_deref_mem(head(args), dgen, mem);
         if ok.is_none() {
@@ -7383,12 +7399,6 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
             }
         } else {
             (None, vec![sym("trap"), "arity", "rt_i64_to_val expects 1 arg"])
-        }
-    } else if (rname == "rt_w1d_in_nursery") {
-        if (xaire_list_len(vals) == 1) {
-            (true, vec![xaire_mk_i64(0)])
-        } else {
-            (None, vec![sym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"])
         }
     } else if al_truthy(string_eq_at(rname, 0, "rt_b_fx")) {
         let op = xaire_rt_fx_name(rname);

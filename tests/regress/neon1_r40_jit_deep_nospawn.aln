@@ -1,0 +1,63 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; #246 init-hook path (rt_w2s_jit_init_freeze) with NO spawn/future/pmap in the user program: a 40-function --jit-aln
+;; unit triggers parallel codegen during compilation (setting rt_multicore_active = 1), so rt_w2s_jit_init_freeze
+;; freezes its constants immediately after init. With a 1,100-deep car-nested quote (plus a 200-pair wide vector), the
+;; old depth-1024 recursive freezer failed with `LispError: Stack overflow` even without concurrency in user code.
+
+;; Helper definitions `r40-h<i>` for i in [i, n), newest first.
+(def- r40n-helpers (i n acc)
+  (if (fx>= i n)
+    acc
+    (r40n-helpers (fx+ i 1) n (cons (cat "(def- r40-h" (str i) " (x) (+ (* x " (str (+ i 2)) ") " (str i) "))") acc))))
+
+;; Space-separated references `r40-h<i>` for i in [i, n).
+(def- r40n-refs (i n acc)
+  (if (fx>= i n) (string-join (reverse acc) " ") (r40n-refs (fx+ i 1) n (cons (cat "r40-h" (str i)) acc))))
+
+;; Repeat string s n times in O(n).
+(def- r40n-rep (s n acc)
+  (if (fx<= n 0) (string-join acc "") (r40n-rep s (fx- n 1) (cons s acc))))
+
+;; Space-separated pair literals `(i . i+1)` for i in [0, n).
+(def- r40n-pairs (i n acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (r40n-pairs (fx+ i 1) n (cons (cat "(" (str i) " . " (str (fx+ i 1)) ")") acc))))
+
+;; Build a 40-helper no-spawn program with an 1100-deep car-nested quote and 200-pair wide vector.
+(def- r40n-src (top-p)
+  (let ((carq (cat (r40n-rep "(" 1100 nil) "alpha beta #(1 2 3)" (r40n-rep ")" 1100 nil)))
+        (wideq (cat "#(" (r40n-pairs 0 200 nil) ")")))
+    (string-join
+      (append (reverse (r40n-helpers 0 40 nil))
+              (list (cat "(def- dq () '" carq ")")
+                    (cat "(def- wvec () '" wideq ")")
+                    "(def- uc (x n) (if (pairp x) (uc (car x) (fx+ n 1)) n))"
+                    "(def- inner (x) (if (pairp (car x)) (inner (car x)) x))"
+                    "(def- sw (v i n acc) (if (fx>= i n) acc (let ((p (at v i))) (sw v (fx+ i 1) n (fx+ acc (fx+ (car p) (cdr p)))))))"
+                    "(def- sum-fs (fs x acc) (if (null fs) acc (sum-fs (cdr fs) x (+ acc (funcall (car fs) x)))))"
+                    (cat "(def entry () (let ((d (dq)) (w (wvec))) (list (sum-fs (list "
+                         (r40n-refs 0 40 nil)
+                         ") 7 0) (uc d 0) (format-sexp (inner d)) (sw w 0 (len w) 0) (eq d (dq)) (eq w (wvec)))))")
+                    (if top-p "(print (entry))" "")))
+      "\n")))
+
+;; Write src to a temp file, run ./build/alien-compiler --jit-aln with pre/post args, unlink and return `(rc stdout)`.
+(def- r40n-run (tag src pre post) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_r40n_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (r (sys-exec (append (list "/usr/bin/timeout" "120" "./build/alien-compiler")
+                              (append pre (cons "--jit-aln" (cons p post))))
+                      ""))
+         (_u (sys-unlink p)))
+    (list (car r) (cadr r))))
+
+;; Verify 64 KiB `--call`, default-heap `--call`, and 64 KiB top-level script modes all succeed with no spawn.
+(def main () (!io !fs !exec)
+  (let* ((want "(6800 1100 \"(alpha beta #(1 2 3))\" 40000 t t)\n")
+         (src-call (r40n-src nil))
+         (src-top (r40n-src t))
+         (r64 (r40n-run "c64" src-call (list "--gc-size" "65536") (list "--call" "entry")))
+         (rdef (r40n-run "cdef" src-call nil (list "--call" "entry")))
+         (rtop (r40n-run "top64" src-top (list "--gc-size" "65536") nil)))
+    (list (equal r64 (list 0 want)) (equal rdef (list 0 want)) (equal rtop (list 0 want)))))
