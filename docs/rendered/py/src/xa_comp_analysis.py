@@ -3802,6 +3802,8 @@ def xa_cc_mut_finish_call(hn, pvals, env, mut, kstk, state):
             if (tidx >= 0):
                 tp = nth(tidx, pvals)
                 return xa_cc_mut_cont(tp, xa_cc_mut_mark(tp, mut), kstk, state)
+            elif (al_equal(bhn, "send") and al_equal(xa_list_len(pvals), 2)):
+                return xa_cc_mut_cont(None, xa_cc_mut_mark(nth(1, pvals), mut), kstk, state)
             else:
                 return xa_cc_mut_cont(None, mut, kstk, state)
 

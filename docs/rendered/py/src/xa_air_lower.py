@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 898 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 899 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4004,7 +4004,8 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         cap = nth(1, data)
         in_tail = nth(2, data)
         want_mv = nth(3, data)
-        attrs = (None if (cap is None) else [["cap", cap]])
+        xattrs = xa_air_l_nth_or_nil(data, 4)
+        attrs = (xattrs if (cap is None) else cons(["cap", cap], xattrs))
         st1 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
         mv_rt_p = (al_equal(rt_name, "rt_b_apply") or al_equal(rt_name, "rt_b_funcall"))
         rcnt = xa_air_l_st_retcnt(st1)
@@ -6612,8 +6613,28 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 al_num_eq(argc, 3) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
                 return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_send") and
+                al_num_eq(argc, 2) and
+                (not (xa_air_l_send_move_kind(nth(1, args), env, st) is None))):
+                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [
+                    "rt_b_send",
+                    nth(1, data),
+                    in_tail,
+                    want_mv,
+                    [["send-move", xa_air_l_send_move_kind(nth(1, args), env, st)]]
+                ], kstk, st)
             else:
                 return xa_air_l_eval_args(args, env, tag, data, kstk, st)
+
+# Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+# metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+def xa_air_l_send_move_kind(e, env, st):
+    ub = xa_air_l_uniq_expr_base(e, env, st)
+    if (al_equal(ub, "i64-vec") or al_equal(ub, "f64-vec")):
+        return ub
+    else:
+        return None
 
 # Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 # in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
