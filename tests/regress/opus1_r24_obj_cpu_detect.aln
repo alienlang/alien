@@ -1,0 +1,92 @@
+;; regress: modes=o1,noa64
+;; Opus-1 R24: x86-64 --out-obj and --lib objects must probe CPUID before user code, like the static `_start`, so
+;; their f64-vec dot/axpy and FMA kernels round like static binaries. Checks the emitted xa_init_program calls the
+;; shared m4b_detect_cpu_features probe (which holds CPUID and XGETBV) in both object modes.
+
+;; Read a little-endian u16 from a binary string.
+(def- u16-at ((s str) (off i64)) -> i64
+  (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+;; Sign-extend a 32-bit value read as unsigned.
+(def- s32 ((v i64)) -> i64
+  (if (fx>= v 2147483648) (fx- v 4294967296) v))
+
+;; Return the section header offset of the first section of type `want`, or -1.
+(def- find-shdr ((obj str) (shoff i64) (i i64) (n i64) (want i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (bytes-u32-at obj (fx+ (fx+ shoff (fx* i 64)) 4)) want) (fx+ shoff (fx* i 64)))
+    (t (find-shdr obj shoff (fx+ i 1) n want))))
+
+;; Return the file offset of the named defined symbol's bytes, or -1 when it is absent.
+(def- sym-file-off ((obj str) (name str) (symoff i64) (j i64) (n i64) (stroff i64) (shoff i64)) -> i64
+  (if (fx>= j n)
+    -1
+    (let* ((e (fx+ symoff (fx* j 24)))
+           (nm (fx+ stroff (bytes-u32-at obj e)))
+           (shndx (u16-at obj (fx+ e 6))))
+      (if (and (string-eq-at obj nm name) (fx= (byte obj (fx+ nm (len name))) 0)
+               (fx> shndx 0) (fx< shndx 65280))
+        (fx+ (bytes-u64-at obj (fx+ (fx+ shoff (fx* shndx 64)) 24)) (bytes-u64-at obj (fx+ e 8)))
+        (sym-file-off obj name symoff (fx+ j 1) n stroff shoff)))))
+
+;; True when one of the first `left` bytes at `pos` is a rel32 call landing on file offset `target`.
+(def- calls-at? ((obj str) (pos i64) (left i64) (target i64)) -> bool
+  (cond
+    ((fx<= left 0) nil)
+    ((and (fx= (byte obj pos) 232)
+          (fx= (fx+ (fx+ pos 5) (s32 (bytes-u32-at obj (fx+ pos 1)))) target))
+     t)
+    (t (calls-at? obj (fx+ pos 1) (fx- left 1) target))))
+
+;; True when the `left` bytes at `pos` contain the byte pair a,b (optionally followed by c when c >= 0).
+(def- has-op? ((obj str) (pos i64) (left i64) (a i64) (b i64) (c i64)) -> bool
+  (cond
+    ((fx<= left 0) nil)
+    ((and (fx= (byte obj pos) a) (fx= (byte obj (fx+ pos 1)) b)
+          (or (fx< c 0) (fx= (byte obj (fx+ pos 2)) c)))
+     t)
+    (t (has-op? obj (fx+ pos 1) (fx- left 1) a b c))))
+
+;; Check one relocatable object: xa_init_program's prologue calls the probe, and the probe runs CPUID and XGETBV.
+(def- probes-cpu? ((obj str)) -> bool
+  (let* ((shoff (bytes-u64-at obj 40))
+         (shnum (u16-at obj 60))
+         (symsh (find-shdr obj shoff 0 shnum 2)))
+    (and (string-eq-at obj 1 "ELF") (fx= (byte obj 18) 62) (fx>= symsh 0)
+         (let* ((symoff (bytes-u64-at obj (fx+ symsh 24)))
+                (nsyms (fx/ (bytes-u64-at obj (fx+ symsh 32)) 24))
+                (strsh (fx+ shoff (fx* (bytes-u32-at obj (fx+ symsh 40)) 64)))
+                (stroff (bytes-u64-at obj (fx+ strsh 24)))
+                (init (sym-file-off obj "xa_init_program" symoff 0 nsyms stroff shoff))
+                (det (sym-file-off obj "m4b_detect_cpu_features" symoff 0 nsyms stroff shoff)))
+           (and (fx> init 0) (fx> det 0)
+                (calls-at? obj init 64 det)
+                (has-op? obj det 256 15 162 -1)
+                (has-op? obj det 256 15 1 208))))))
+
+;; Compile one x86-64 CLI object (extra flags appended) and return its bytes.
+(def- compile-obj ((alien str) (src str) (out str) (extra (list str))) -> str (!exec !fs-ro)
+  (let ((r (sys-exec (append (list alien "--target" "x86-64-linux" "--file" src "--out-obj" out) extra) "")))
+    (if (fx= (car r) 0) (mmap-file out) (error (cat "x86-64 object: " (nth 2 r))))))
+
+;; Build a standalone object and a --lib object through the production CLI and check both.
+(def main () -> bool (!exec !fs-ro !fs-rw !try)
+  (let* ((alien (if (sys-stat "build/alien") "build/alien" "../build/alien"))
+         (r (sys-exec (list "mktemp" "-d" "/tmp/opus1-r24-cpu.XXXXXXXX") "")))
+    (if (not (fx= (car r) 0))
+      (error "could not create object test directory")
+      (let* ((tmp (nth 1 r))
+             (dir (sub tmp 0 (fx- (len tmp) 1)))
+             (src (cat dir "/input.aln"))
+             (out (cat dir "/output.o"))
+             (checks (xa-try (lambda ()
+                               (write-file src
+                                 (cat "(def dot1 ((n i64)) -> f64 (f64-vec-dot (f64-vec-from-list (list 1.0 2.0)) "
+                                      "(f64-vec-from-list (list 3.0 (f64 n)))))\n"
+                                      "(export-c \"r24_dot\" dot1 ((n i64)) -> f64)\n"
+                                      "(def main () -> i64 0)\n"))
+                               (and (probes-cpu? (compile-obj alien src out nil))
+                                    (probes-cpu? (compile-obj alien src out (list "--lib")))))))
+             (cleanup (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (and (fx= (car cleanup) 0) (eq (at checks 0) 'ok) (at checks 1))))))

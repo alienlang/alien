@@ -1,0 +1,131 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/ws7_obj_startup_parity_test.aln -- x86-64 --out-obj / --lib startup parity with static `_start`
+;;; Live checks (x86-64 host with cc, else [SKIP]): a --link-exe program and a --lib object linked into a C host select
+;;; the same CPUID-dispatched f64-vec dot/sum/axpy kernels as the static --out-elf binary (the probe must run before
+;;; user code), and --link-exe programs hand their environment to sys-exec children like static binaries do.
+;;; Usage: [BUILD=build] ./tests/multi_target/ws7_obj_startup_parity_test.aln
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Print [PASS] or [FAIL] for one named check and return the updated failure count.
+(def chk ((ok bool) (label str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) fail)
+    (progn (print (cat "[FAIL] " label)) (fx+ fail 1))))
+
+;; True when the shell finds the named host tool.
+(def has-tool ((name str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " name " >/dev/null 2>&1")) "") 0) 0))
+
+;; Alien source of the rounding signature: bit 0 = FMA dot keeps the 2^-52 cancellation residue, bit 1 = 4-lane sum
+;; order, bit 2 = FMA axpy prefix. Static, --out-obj and --lib builds on one host must agree on every bit.
+(def sig-src () -> str
+  (cat "(def sig ((n i64)) -> i64\n"
+       "  (let* ((p27 (f64+ 1.0 (f64/ 1.0 134217728.0)))\n"
+       "         (m27 (f64- 1.0 (f64/ 1.0 134217728.0)))\n"
+       "         (va (f64-vec-from-list (list 1.0 1.0 1.0 1.0 p27 p27 p27 p27)))\n"
+       "         (vb (f64-vec-from-list (list -1.0 -1.0 -1.0 -1.0 m27 m27 m27 m27)))\n"
+       "         (v5 (f64-vec-from-list (list 1.0e16 1.0 -1.0e16 0.25 0.125)))\n"
+       "         (ax (f64-vec-axpy p27 (f64-vec-from-list (list m27 m27 m27 m27 m27))\n"
+       "               (f64-vec-from-list (list -1.0 -1.0 -1.0 -1.0 -1.0)))))\n"
+       "    (+ n (+ (if (f64= (f64-vec-dot va vb) 0.0) 0 1)\n"
+       "            (+ (if (f64= (f64-vec-sum v5) 1.375) 2 0)\n"
+       "               (if (f64= (f64-vec-ref ax 0) 0.0) 0 4))))))\n"))
+
+;; Standalone probe: prints the signature and whether a sys-exec child saw the WS7_MARK variable.
+(def exe-src () -> str
+  (cat (sig-src)
+       "(def xa-cli-main () -> i64 (!io !exec)\n"
+       "  (let ((r (sys-exec (list \"/usr/bin/env\") \"\")))\n"
+       "    (print (cat \"sig=\" (str (sig 0)) \" env=\"\n"
+       "                (if (fx>= (string-find (nth 1 r) \"WS7_MARK=ws7-env-ok\" 0) 0) \"yes\" \"no\")))\n"
+       "    0))\n"))
+
+;; Library probe: exports the signature to a C host.
+(def lib-src () -> str
+  (cat (sig-src) "(export-c \"ws7_sig\" sig ((n i64)) -> i64)\n"))
+
+;; C host: optional explicit alien_lib_init (any argument), else the first export call initializes lazily.
+(def host-src () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n"
+       "extern int32_t alien_lib_init(void);\nextern int64_t ws7_sig(int64_t);\n"
+       "int main(int argc, char **argv) {\n  (void)argv;\n"
+       "  if (argc > 1 && alien_lib_init() != 0) return 2;\n"
+       "  printf(\"sig=%lld\\n\", (long long)ws7_sig(0));\n  return 0;\n}\n"))
+
+;; Run argv with WS7_MARK set and return its trimmed stdout, or a FAIL marker carrying the exit code and stderr.
+(def run-marked ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-env (list (cons "WS7_MARK" "ws7-env-ok")) argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (cat "FAIL rc=" (str (at r 0)) " " (s/trim (at r 2))))))
+
+;; Return the "sig=N" token of a probe output line.
+(def sig-of ((out str)) -> str
+  (let ((sp (string-find out " " 0)))
+    (if (fx< sp 0) out (sub out 0 sp))))
+
+;; Build every probe flavor, run them, and compare against the static binary.
+(def run-live ((alien str) (tdir str)) -> i64 (!io !fs !exec)
+  (let* ((exe-aln (sh/path-join tdir "probe_exe.aln"))
+         (lib-aln (sh/path-join tdir "probe_lib.aln"))
+         (host-c (sh/path-join tdir "host.c"))
+         (elf (sh/path-join tdir "probe.elf"))
+         (exe (sh/path-join tdir "probe.exe"))
+         (obj (sh/path-join tdir "probe_lib.o"))
+         (host (sh/path-join tdir "host"))
+         (_w1 (write-file exe-aln (exe-src)))
+         (_w2 (write-file lib-aln (lib-src)))
+         (_w3 (write-file host-c (host-src)))
+         (b1 (sh/exec-cmd (list alien "--file" exe-aln "--out-elf" elf) ""))
+         (b2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--file" exe-aln "--link-exe" exe) ""))
+         (b3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--file" lib-aln "--out-obj" obj "--lib") ""))
+         (b4 (if (fx= (at b3 0) 0)
+               (sh/exec-cmd (list "cc" "-O2" host-c obj "-pthread" "-o" host) "")
+               b3))
+         (f0 (chk (and (fx= (at b1 0) 0) (fx= (at b2 0) 0) (fx= (at b3 0) 0) (fx= (at b4 0) 0))
+                  "build static --out-elf, x86-64 --link-exe and --lib object + C host" 0))
+         (o-elf (if (fx= (at b1 0) 0) (run-marked (list elf)) "unbuilt"))
+         (o-exe (if (fx= (at b2 0) 0) (run-marked (list exe)) "unbuilt"))
+         (o-lazy (if (fx= (at b4 0) 0) (run-marked (list host)) "unbuilt"))
+         (o-init (if (fx= (at b4 0) 0) (run-marked (list host "init")) "unbuilt"))
+         (_p (print (cat "[INFO] static: " o-elf " | link-exe: " o-exe " | lib lazy: " o-lazy " | lib init: " o-init))))
+    (->> (chk (s/starts-with o-elf "sig=") "static probe runs" f0)
+      (chk (equal (sig-of o-exe) (sig-of o-elf))
+        "--link-exe selects the same CPU kernels as static (CPUID probe before user code)")
+      (chk (equal o-lazy (sig-of o-elf))
+        "--lib lazy init selects the same CPU kernels as static")
+      (chk (equal o-init (sig-of o-elf))
+        "--lib alien_lib_init selects the same CPU kernels as static")
+      (chk (s/contains o-elf "env=yes")
+        "static sys-exec child inherits the environment")
+      (chk (s/contains o-exe "env=yes")
+        "--link-exe sys-exec child inherits the environment like static"))))
+
+;; Entry point: preflight host tools, then run the live parity checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((b-env (env-nonempty "BUILD" "build"))
+         (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((not (equal arch "x86_64"))
+       (print (cat "[SKIP] ws7 x86-64 object startup parity: host is " arch ", not x86_64"))
+       0)
+      ((not (has-tool "cc"))
+       (print "[SKIP] ws7 x86-64 object startup parity: cc not found")
+       0)
+      (t
+       (let ((tdir (sh/mktemp-dir "ws7_obj_startup")))
+         (if (or (null bin-dir) (null tdir))
+           (progn (print-err "FAIL: could not initialize build dir or temp dir") 1)
+           (let* ((fails (run-live (sh/path-join bin-dir "alien") tdir))
+                  (_rm (sh/rm-rf tdir)))
+             (if (fx= fails 0)
+               (progn (print "ALL WS-7 OBJECT STARTUP PARITY CHECKS PASSED") 0)
+               (progn (print-err (cat "WS-7 OBJECT STARTUP PARITY CHECKS FAILED: " (str fails) " failure(s)")) 1)))))))))

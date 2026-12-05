@@ -575,7 +575,7 @@ Runtime routines may carry per-target bodies. The runtime lowerer picks the arm 
     (portable ...))) ; scalar 16-accumulator FMA loop
 ```
 
-- The runtime sets feature flags at startup: `rt_has_avx2_fma` (CPUID + XGETBV on x86-64, so AVX state is OS-enabled) and `rt_has_sha_ni`. On AArch64, `rt_has_avx2_fma` is the constant `1`, because 128-bit NEON with FMA is baseline.
+- The runtime sets feature flags at startup: `rt_has_avx2_fma` (CPUID + XGETBV on x86-64, so AVX state is OS-enabled) and `rt_has_sha_ni`. The static `_start` and x86-64 `--out-obj` objects run the same probe (`m4b_detect_cpu_features`): objects call it at the top of `xa_init_program`, which C `main`, `alien_lib_init` and lazy first-export initialization all run before any user code, so object builds pick the same kernels (and bits) as static binaries. On AArch64, `rt_has_avx2_fma` is the constant `1`, because 128-bit NEON with FMA is baseline.
 - Hot routines read the flag once and branch to a 256-bit AVX2+FMA path or a 128-bit SSE2 path on x86-64; the same `v.*` ops lower to 128-bit NEON on AArch64. The AVX2+FMA and NEON `f64-vec-*` kernels share one FMA reduction order, and reductions over vectors of at least 128 KB use a fixed 4-chunk split, so results match bit-for-bit; the SSE2 fallback may differ in the last bits ([Language Guide: Numeric & Vector Semantics](language-guide.md#numeric--vector-semantics)).
 - `l.cpu.has FEATURE` exposes the same tests to AIR-L code.
 

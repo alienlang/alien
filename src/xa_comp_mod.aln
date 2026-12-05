@@ -9622,10 +9622,11 @@
     (mov-ri 0 231)
     (syscall)))
 
-;; Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
-(def xa-air-m4b-tramp-cli-helpers-ir (acc)
+;; Emit `m4b_detect_cpu_features()`, shared by the static `_start` and x86-64 `--out-obj` startup so both select the
+;; same AVX2+FMA / SHA-NI kernels: sets rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA
+;; unless rt_cli_envp holds ALIEN_NO_SHA_NI=1). Clobbers only rax/rcx/rdx/r8..r11 (rbx is saved).
+(def xa-air-m4b-tramp-cpu-detect-ir (acc)
   (xa-asm acc
-    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
     (label "m4b_detect_cpu_features")
     (push 3)
     (mov-ri 0 0)
@@ -9697,7 +9698,12 @@
     (mov-ripr "rt_has_sha_ni" 0)
     (label ".Lm4b_cpu_done")
     (pop 3)
-    (ret)
+    (ret)))
+
+;; Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
+(def xa-air-m4b-tramp-cli-helpers-ir (acc)
+  (xa-asm acc
+    xa-air-m4b-tramp-cpu-detect-ir
     ;; m4b_cstr_eq(rdi=a, rsi=b) -> rax (1 if equal else 0)
     (label "m4b_cstr_eq")
     (mov-ri 2 0)
@@ -13054,6 +13060,8 @@
          (nslots (if (fx= (fxand nslots0 1) 0) (fx+ nslots0 1) nslots0))
          (buf (xa-asm nil (label "xa_init_program")))
          (buf (xa-rt-pro-with nslots 0 buf))
+         ;; C main and --lib init reach user code only through here: probe CPUID before it runs, as `_start` does.
+         (buf (xa-asm buf (call "m4b_detect_cpu_features")))
          (buf (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod2)) objpfx buf))
          (buf (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx buf))
          (buf (xa-rev-prepend quocode buf))
@@ -13150,7 +13158,8 @@
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
-         (tramp-ir (reverse (->> nil xa-air-m4b-tramp-clo-ir xa-air-m4b-tramp-try-unwind-ir xa-air-m4b-tramp-par-sb-ir xa-air-m4b-tramp-shani-ir)))
+         (tramp-ir (reverse (->> nil xa-air-m4b-tramp-clo-ir xa-air-m4b-tramp-try-unwind-ir xa-air-m4b-tramp-par-sb-ir
+                              xa-air-m4b-tramp-shani-ir xa-air-m4b-tramp-cpu-detect-ir)))
          (exp-ir (xa-obj-x64-emit-tramps exps lib-pfx fn-lbl-map nil))
          (entry-ir (if lib-p
                      (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)
