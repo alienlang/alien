@@ -374,7 +374,7 @@ def xa_acr_a64_clear_ir():
     __th_13 = xa_acr_a64_clear_pairs(0, 32, __th_12)
     __th_14 = cons([sym("lbl"), "rt_acr_clear_tc"], __th_13)
     __th_15 = cons([sym("ret")], __th_14)
-    __th_16 = xa_acr_a64_clear_pairs(0, 14, __th_15)
+    __th_16 = xa_acr_a64_clear_pairs(0, 16, __th_15)
     return cons([sym("lbl"), "rt_acr_clear_desc"], __th_16)
 
 # Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
