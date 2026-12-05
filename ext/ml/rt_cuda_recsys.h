@@ -1085,6 +1085,15 @@ static bool rt_rs_fail(const char *msg, char *errcode, char *errbuf, size_t errs
     return false;
 }
 
+static bool rt_recsys_distinct(RtSlot *const *slots, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (slots[i] == slots[j] || slots[i]->dev_ptr == slots[j]->dev_ptr) return false;
+        }
+    }
+    return true;
+}
+
 /* Shared TBE operand checks; yields the total table rows and the indices capacity the
  * kernels clamp bag offsets and per-table index ranges against. */
 static bool rt_rs_tbe_check(const char *op, RtSlot *tables, RtSlot *row_offs, RtSlot *indices,
@@ -1182,13 +1191,14 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
         !rt_rs_slot_ok(active_grads, DT_F32, rt_rs_mul3(max_active, D, 1), op, "active_grads", errcode, errbuf, errsz)) {
         return false;
     }
+    if (!(lr >= 0.0f) || !(eps > 0.0f)) {
+        return rt_rs_fail("TBE_BWD_ADAGRAD: need lr >= 0 and eps > 0", errcode, errbuf, errsz);
+    }
     /* Hash/work buffers and input/output tensors have distinct roles across the five kernels. */
-    RtSlot *slots[] = {tables, row_acc, row_offs, indices, offsets, dout, ht_keys, ht_slots,
-                      active_rows, active_cnt, nnz_slot, active_grads};
-    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i) {
-        for (size_t j = 0; j < i; ++j) {
-            if (slots[i] == slots[j]) return rt_rs_fail("TBE_BWD_ADAGRAD: aliased slots", errcode, errbuf, errsz);
-        }
+    RtSlot *slots[] = { tables, row_acc, row_offs, indices, offsets, dout, ht_keys, ht_slots,
+                        active_rows, active_cnt, nnz_slot, active_grads };
+    if (!rt_recsys_distinct(slots, sizeof(slots) / sizeof(*slots))) {
+        return rt_rs_fail("TBE_BWD_ADAGRAD scratch or operand slots must be distinct", errcode, errbuf, errsz);
     }
     int32_t mask = ht_cap - 1;
     CUdeviceptr pt = tables->dev_ptr, pa = row_acc->dev_ptr, pro = row_offs->dev_ptr,
@@ -1464,12 +1474,14 @@ static bool rt_recsys_adam_step(RtState *st, RtSlot *param, RtSlot *grad, RtSlot
         !rt_rs_slot_ok(step_buf, DT_F32, 4, op, "step_buf", errcode, errbuf, errsz)) {
         return false;
     }
-    /* Check aliases only after operand validation so a bad step_buf retains its diagnostic. */
-    if (step_buf == param || step_buf == grad || step_buf == m || step_buf == v ||
-        param == m || param == v || m == v ||
-        !(lr >= 0.0f) || !(eps > 0.0f) || !(wd >= 0.0f) ||
+    /* Check scalar args and aliases only after operand validation so a bad step_buf retains its diagnostic. */
+    if (!(lr >= 0.0f) || !(eps > 0.0f) || !(wd >= 0.0f) ||
         !(beta1 >= 0.0f && beta1 < 1.0f && beta2 >= 0.0f && beta2 < 1.0f)) {
         return rt_rs_fail("bad ADAM_STEP args", errcode, errbuf, errsz);
+    }
+    RtSlot *slots[] = { param, grad, m, v, step_buf };
+    if (!rt_recsys_distinct(slots, sizeof(slots) / sizeof(*slots))) {
+        return rt_rs_fail("ADAM_STEP slots must be distinct", errcode, errbuf, errsz);
     }
     if (param->numel == 0) return true;
     uint64_t n = (uint64_t)param->numel;
@@ -1493,6 +1505,9 @@ static bool rt_recsys_copy_slice(RtState *st, bool to_3d, RtSlot *src, RtSlot *d
         !rt_rs_slot_ok(dst, DT_F32, to_3d ? n3 : n2, op, "dst", errcode, errbuf, errsz)) {
         return false;
     }
+    if (src == dst || src->dev_ptr == dst->dev_ptr) {
+        return rt_rs_fail("COPY_SLICE src and dst must be distinct", errcode, errbuf, errsz);
+    }
     CUfunction fn = to_3d ? st->cu.fn_copy_2d_to_3d : st->cu.fn_copy_3d_to_2d;
     CUdeviceptr p0 = src->dev_ptr, p1 = dst->dev_ptr;
     void *params[6] = { &p0, &p1, &B, &F, &D, &fidx };
@@ -1511,7 +1526,8 @@ static bool rt_recsys_copy_2d_slice(RtState *st, RtSlot *src, RtSlot *dst, int32
     const char *op = "COPY_2D_SLICE";
     if (B <= 0 || w <= 0 || ss < 0 || so < 0 || ds < 0 || doff < 0 || !isfinite(scale) ||
         (int64_t)so + w > INT32_MAX || (int64_t)doff + w > INT32_MAX ||
-        (scaled && ((B > 1 && ds < w) || (src == dst && (ss != ds || so != doff))))) {
+        (!scaled && src && dst && (src == dst || src->dev_ptr == dst->dev_ptr)) ||
+        (scaled && ((B > 1 && ds < w) || (src && dst && (src == dst || src->dev_ptr == dst->dev_ptr) && (ss != ds || so != doff))))) {
         return rt_rs_fail("bad COPY_2D_SLICE args", errcode, errbuf, errsz);
     }
     int64_t sneed = rt_rs_mul3(B - 1, ss, 1), dneed = rt_rs_mul3(B - 1, ds, 1);
@@ -1594,6 +1610,10 @@ static int rt_cuda_ext_dispatch(RtState *st, const char *verb, char **toks, int 
         RtSlot *sa = rt_ext_slot(st, toks[3]);
         RtSlot *sb = rt_ext_slot(st, toks[4]);
         RtSlot *sc = rt_ext_slot(st, toks[5]);
+        if (sc && ((sa && (sc == sa || sc->dev_ptr == sa->dev_ptr)) ||
+                   (sb && (sc == sb || sc->dev_ptr == sb->dev_ptr))) && M > 0 && N > 0 && K > 0) {
+            strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "GEMM output aliases input"); return -1;
+        }
         if (!rt_cublas_gemm(st, sa, sb, sc, M, N, K, ta != 0, tb != 0, errbuf, errsz)) {
             strcpy(errcode, "ERR_CUDA");
             return -1;
@@ -1611,6 +1631,10 @@ static int rt_cuda_ext_dispatch(RtState *st, const char *verb, char **toks, int 
         RtSlot *sa = rt_ext_slot(st, toks[3]);
         RtSlot *sb = rt_ext_slot(st, toks[4]);
         RtSlot *sc = rt_ext_slot(st, toks[5]);
+        if (sc && ((sa && (sc == sa || sc->dev_ptr == sa->dev_ptr)) ||
+                   (sb && (sc == sb || sc->dev_ptr == sb->dev_ptr))) && B > 0 && M > 0 && N > 0 && K > 0) {
+            strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "BMM output aliases input"); return -1;
+        }
         if (!rt_cublas_bmm(st, sa, sb, sc, B, M, N, K, ta != 0, tb != 0, errbuf, errsz)) {
             strcpy(errcode, "ERR_CUDA");
             return -1;

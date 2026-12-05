@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1507 fns, 0 structs | 106 effectful]
+// [Alien pure view (rust) | 1510 fns, 0 structs | 106 effectful]
 // effects: sys-exec=54, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -23295,6 +23295,7 @@ pub fn xar_cpp_helper_names() -> XarStrList {
         "al_sym",
         "al_list",
         "al_is_null",
+        "al_list_empty",
         "al_truthy",
         "al_and",
         "al_or",
@@ -24569,6 +24570,78 @@ pub fn xar_cpp_all_static_bool_p(xs: Val, env: Val, stbl: Val) -> Val {
     }
 }
 
+/// Return true iff an Alien type expression resolves through aliases and optional `?` to a `list` type.
+pub fn xar_cpp_alien_ty_is_list_p(ty: Val, env: Val, stbl: Val) -> Val {
+    let t1 = xar_canon_or_nil_ty(xar_expand_ty_alias(ty, env, stbl, 8));
+    if symbolp(t1) {
+        let (_b, nm) = xar_strip_bang(string_downcase(t1.to_string()));
+        (nm == "list")
+    } else if (pairp(t1) && symbolp(head(t1))) {
+        let (_b, hn) = xar_strip_bang(string_downcase(head(t1).to_string()));
+        if (hn == "list") {
+            true
+        } else if ((hn == "?") && pairp(tail(t1))) {
+            xar_cpp_alien_ty_is_list_p(head(tail(t1)), env, stbl)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Return true iff an Alien expression statically yields a `list`-typed value (distinct from `vec`/`pvec`).
+pub fn xar_cpp_expr_is_list_p(expr: Val, env: Val, stbl: Val) -> Val {
+    if stbl.is_none() {
+        None
+    } else if expr.is_none() {
+        None
+    } else if symbolp(expr) {
+        let nm = xar_cpp_env_lookup(expr.to_string(), env, stbl);
+        (!(stbl.get(concat("__cpp_is_list_", nm))).is_none())
+    } else if (pairp(expr) && symbolp(head(expr))) {
+        let hn = head(expr).to_string();
+        let args = tail(expr);
+        let n = xar_proper_list_len(args);
+        let local = (!xar_env_rmap(env).get(hn).is_none());
+        if ((!al_truthy(local)) && (hn == "list")) {
+            true
+        } else if ((!al_truthy(local)) && ((hn == "map-keys") || (hn == "map-vals")) && (n == 1)) {
+            true
+        } else if ((!al_truthy(local)) &&
+            ((hn == "cdr") || (hn == "cddr") || (hn == "cdar") || (hn == "reverse")) &&
+            (n == 1)) {
+            xar_cpp_expr_is_list_p(head(args), env, stbl)
+        } else if ((!al_truthy(local)) && (hn == "cons") && (n == 2)) {
+            xar_cpp_expr_is_list_p(head(tail(args)), env, stbl)
+        } else if ((!al_truthy(local)) && (hn == "append") && (n >= 2)) {
+            xar_cpp_expr_is_list_p(head(args), env, stbl)
+        } else if ((!al_truthy(local)) && (hn == "if") && (n >= 2)) {
+            let th = head(tail(args));
+            let el = (if (n >= 3) { head(tail(tail(args))) } else { None });
+            al_or(
+                if al_truthy(xar_cpp_expr_is_list_p(th, env, stbl)) {
+                    (if el.is_none() { true } else { xar_cpp_expr_is_list_p(el, env, stbl) })
+                } else {
+                    None
+                },
+                || (if th.is_none() { xar_cpp_expr_is_list_p(el, env, stbl) } else { None })
+            )
+        } else {
+            let lfns = stbl.get("__cpp_fn_list");
+            if lfns.is_none() {
+                None
+            } else {
+                let cm = xar_env_curmod(env);
+                let low = string_downcase(hn);
+                (((!cm.is_none()) && lfns.contains_key(concat(cm, "/", low))) || lfns.contains_key(low))
+            }
+        }
+    } else {
+        None
+    }
+}
+
 /// Render each operand of a boolean `and`/`or` condition into C++20 boolean expressions.
 pub fn xar_cpp_render_cond_list(xs: Val, env: Val, stbl: Val, acc: Val) -> Val {
     if xs.is_none() {
@@ -24601,6 +24674,8 @@ pub fn xar_cpp_render_cond(expr: Val, env: Val, stbl: Val) -> Val {
         if (al_truthy(xar_cpp_static_bool_p(expr, env, stbl)) ||
             (symbolp(expr) && (!stbl.is_none()) && (stbl.get(concat("__cpp_ltype_", s)) == "bool"))) {
             s
+        } else if al_truthy(xar_cpp_expr_is_list_p(expr, env, stbl)) {
+            concat("(!al_list_empty(", s, "))")
         } else {
             concat("al_truthy(", s, ")")
         }
@@ -25385,7 +25460,8 @@ pub fn xar_cpp_render_lambda_expr(params: Val, rest: Val, env: Val, stbl: Val) -
         "AlVal"
     };
     let ret_mode = (if ((ret_ann == "AlVal") || (ret_ann.len() == 0)) { "ret" } else { "ret-typed" });
-    let stbl_fn = xar_cpp_record_param_types(pnames, ptypes, xar_cpp_stbl_in_fn(stbl));
+    let stbl_fn0 = xar_cpp_record_param_types(pnames, ptypes, xar_cpp_stbl_in_fn(stbl));
+    let stbl_fn = xar_cpp_record_param_lists(pnames, params, None, env2, stbl_fn0);
     let stbl_m = map_put(stbl_fn, "__cpp_muts", (if (map_keys(lam_muts).len() == 0) { None } else { lam_muts }));
     let stbl_body = if ((ret_mode == "ret-typed") && (!al_truthy(multi_ret))) {
         map_put(stbl_m, "__cpp_cur_ret_ty", ret_ann)
@@ -25574,16 +25650,36 @@ pub fn xar_cpp_render_typed_expr(expr: Val, rty: Val, env: Val, stbl: Val) -> Va
         xar_env_rmap(env).get(expr.to_string()).is_none() &&
         al_truthy(xar_adt_zero_field_in_p(expr, env, stbl))) {
         xar_cpp_render_adt_lit_ty(expr.to_string(), None, env, stbl, rty_res)
-    } else if (symbolp(expr) &&
-        (!al_truthy(is_opt)) &&
-        stringp(rty_res) &&
-        (!(rty_res == "AlVal")) &&
-        (!stbl.is_none())) {
+    } else if (symbolp(expr) && stringp(rty_res) && (rty_res.len() > 0) && (!stbl.is_none())) {
         let v = xar_cpp_render_expr(expr, env, stbl);
-        let lt0 = stbl.get(concat("__cpp_ltype_", v));
+        let lt0 = xar_cpp_binding_ty(v, stbl);
         let lt = xar_cpp_resolve_alias(lt0, env, stbl);
-        if (stringp(lt) && al_truthy(string_eq_at(lt, 0, "std::optional<"))) {
-            concat("(*", v, ")")
+        let rty_c = xar_strip_blk_cmts(rty_res);
+        let lt_c = (if stringp(lt) { xar_strip_blk_cmts(lt) } else { None });
+        if ((!al_truthy(is_opt)) &&
+            (!(rty_c == "AlVal")) &&
+            stringp(lt_c) &&
+            al_truthy(string_eq_at(lt_c, 0, "std::optional<"))) {
+            if ((lt_c == "std::optional<>") || (lt_c == concat("std::optional<", rty_c, ">"))) {
+                concat("(*", v, ")")
+            } else {
+                concat("al_narrow<", rty, ">(", v, ")")
+            }
+        } else if (al_truthy(is_vec) &&
+            stringp(lt_c) &&
+            al_truthy(string_eq_at(lt_c, 0, "std::vector<")) &&
+            (!(lt_c == rty_c))) {
+            concat("al_narrow<", rty, ">(", v, ")")
+        } else if (al_truthy(is_opt) &&
+            stringp(lt_c) &&
+            ((al_truthy(string_eq_at(lt_c, 0, "std::optional<")) &&
+                    (!(lt_c == "std::optional<>")) &&
+                    (!(lt_c == rty_c))) ||
+                (lt_c == "AlVal") ||
+                (lt_c == "auto"))) {
+            concat("al_narrow<", rty, ">(", v, ")")
+        } else if ((lt_c == "auto") && (!(rty_c == "auto")) && (!(rty_c == "void")) && (!(rty_c == "AlVal"))) {
+            concat("al_narrow<", rty, ">(", v, ")")
         } else {
             v
         }
@@ -25664,10 +25760,14 @@ pub fn xar_cpp_ret_needs_narrow_p(expr: Val, rty: Val, s: Val, env: Val, stbl: V
                                         let lt = xar_cpp_binding_ty(s, stbl);
                                         if stringp(lt) {
                                             if (!(lt == rty)) {
-                                                al_or(
-                                                    string_eq_at(lt, 0, "AlVal"),
-                                                    || al_or(string_eq_at(lt, 0, "std::optional<"), || xar_cpp_dyn_alias_p(lt, stbl))
-                                                )
+                                                if (lt == "auto") {
+                                                    true
+                                                } else {
+                                                    al_or(
+                                                        string_eq_at(lt, 0, "AlVal"),
+                                                        || al_or(string_eq_at(lt, 0, "std::optional<"), || xar_cpp_dyn_alias_p(lt, stbl))
+                                                    )
+                                                }
                                             } else {
                                                 None
                                             }
@@ -25824,7 +25924,12 @@ pub fn xar_cpp_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
     } else if ((hn == "not") && (n == 1)) {
         xar_cpp_render_cond(expr, env, stbl)
     } else if ((hn == "null") && (n == 1)) {
-        concat("al_is_null(", xar_cpp_render_expr(head(args), env, stbl), ")")
+        let arg = head(args);
+        concat(if al_truthy(xar_cpp_expr_is_list_p(arg, env, stbl)) {
+            "al_list_empty("
+        } else {
+            "al_is_null("
+        }, xar_cpp_render_expr(arg, env, stbl), ")")
     } else if ((hn == "if") && (n >= 2)) {
         let a_th = head(tail(args));
         let a_el = (if (n >= 3) { head(tail(tail(args))) } else { None });
@@ -26451,8 +26556,13 @@ pub fn xar_cpp_pat_quote_eq(q: Val, scrut: Val) -> Val {
 
 /// Compile a single Alien `match` pattern into a C++20 boolean predicate expression over `scrut`, using `al_eq` for literal arms.
 pub fn xar_cpp_pat_cond(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+    let null_fn = if ((!stbl.is_none()) && al_truthy(stbl.get(concat("__cpp_is_list_", scrut)))) {
+        "al_list_empty("
+    } else {
+        "al_is_null("
+    };
     if pat.is_none() {
-        concat("al_is_null(", scrut, ")")
+        concat(null_fn, scrut, ")")
     } else if al_eq(pat, true) {
         concat("al_eq(", scrut, ", true)")
     } else if numberp(pat) {
@@ -26468,7 +26578,7 @@ pub fn xar_cpp_pat_cond(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
     } else if symbolp(pat) {
         let nm = pat.to_string();
         if (nm == "nil") {
-            concat("al_is_null(", scrut, ")")
+            concat(null_fn, scrut, ")")
         } else if (nm == "t") {
             concat("al_eq(", scrut, ", true)")
         } else if al_truthy(xar_cpp_keyword_sym_p(nm)) {
@@ -26481,7 +26591,11 @@ pub fn xar_cpp_pat_cond(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
     } else if (!pairp(pat)) {
         "true"
     } else if (symbolp(head(pat)) && al_eq(head(pat), sym("quote"))) {
-        xar_cpp_pat_quote_eq(head(tail(pat)), scrut)
+        if head(tail(pat)).is_none() {
+            concat(null_fn, scrut, ")")
+        } else {
+            xar_cpp_pat_quote_eq(head(tail(pat)), scrut)
+        }
     } else if (symbolp(head(pat)) && al_eq(head(pat), sym("__xa_vec_lit"))) {
         concat("al_equal(", scrut, ", ", xar_cpp_render_quote(pat), ")")
     } else if symbolp(head(pat)) {
@@ -27053,8 +27167,18 @@ pub fn xar_cpp_let_prep_loop(bnds: Val, _body: Val, outer_env: Val, env: Val, st
         } else {
             None
         };
+        let is_lst = if al_truthy(has_ty) {
+            xar_cpp_alien_ty_is_list_p(ty, outer_env, stbl)
+        } else {
+            xar_cpp_expr_is_list_p(rhs, outer_env, stbl)
+        };
         let (nm, env2) = xar_cpp_env_alloc_wild(sym_2, env);
-        let stbl2 = (if ((!(nm == "_")) && stringp(ty_s) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), ty_s) } else { (if ((!(nm == "_")) && al_truthy(is_bx) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "AlBox<>") } else { (if ((!(nm == "_")) && al_truthy(is_opt) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "std::optional<>") } else { stbl }) }) });
+        let stbl1 = (if ((!(nm == "_")) && stringp(ty_s) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), ty_s) } else { (if ((!(nm == "_")) && al_truthy(is_bx) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "AlBox<>") } else { (if ((!(nm == "_")) && al_truthy(is_opt) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "std::optional<>") } else { stbl }) }) });
+        let stbl2 = if ((!(nm == "_")) && al_truthy(is_lst) && (!stbl1.is_none())) {
+            map_put(stbl1, concat("__cpp_is_list_", nm), true)
+        } else {
+            stbl1
+        };
         xar_cpp_let_prep_loop(tail(bnds), _body, outer_env, env2, stbl2, cons(vec![nm, rstr, ty_s, is_mut, is_u, is_unused], acc))
     }
 }
@@ -27094,8 +27218,18 @@ pub fn xar_cpp_letstar_emit_loop(bnds: Val, _body: Val, lvl: Val, env: Val, stbl
         } else {
             None
         };
+        let is_lst = if al_truthy(has_ty) {
+            xar_cpp_alien_ty_is_list_p(ty, env, stbl)
+        } else {
+            xar_cpp_expr_is_list_p(rhs, env, stbl)
+        };
         let (nm, env2) = xar_cpp_env_alloc_wild(sym_2, env);
-        let stbl2 = (if ((!(nm == "_")) && stringp(ty_s) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), ty_s) } else { (if ((!(nm == "_")) && al_truthy(is_bx) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "AlBox<>") } else { (if ((!(nm == "_")) && al_truthy(is_opt) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "std::optional<>") } else { stbl }) }) });
+        let stbl1 = (if ((!(nm == "_")) && stringp(ty_s) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), ty_s) } else { (if ((!(nm == "_")) && al_truthy(is_bx) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "AlBox<>") } else { (if ((!(nm == "_")) && al_truthy(is_opt) && (!stbl.is_none())) { map_put(stbl, concat("__cpp_ltype_", nm), "std::optional<>") } else { stbl }) }) });
+        let stbl2 = if ((!(nm == "_")) && al_truthy(is_lst) && (!stbl1.is_none())) {
+            map_put(stbl1, concat("__cpp_is_list_", nm), true)
+        } else {
+            stbl1
+        };
         let line = xar_cpp_emit_let_line(nm, rstr, ty_s, is_mut, is_u, is_unused, xar_cpp_indent(lvl));
         xar_cpp_letstar_emit_loop(tail(bnds), _body, lvl, env2, stbl2, cons(line, acc))
     }
@@ -27352,7 +27486,12 @@ pub fn xar_cpp_render_cond_chain(clauses: Val, mode: Val, lvl: Val, env: Val, st
             } else if al_truthy(no_body) {
                 let (cv, env2) = xar_cpp_env_alloc(sym("xar_cond"), env);
                 let tstr = xar_indent_cont(xar_cpp_render_expr(tst, env, stbl), pad);
-                let hdr = concat(pad, (if al_truthy(is_first) { "if (" } else { "} else if (" }), "const auto ", cv, " = ", tstr, "; al_truthy(", cv, ")) {\n");
+                let tchk = if al_truthy(xar_cpp_expr_is_list_p(tst, env, stbl)) {
+                    concat("!al_list_empty(", cv, ")")
+                } else {
+                    concat("al_truthy(", cv, ")")
+                };
+                let hdr = concat(pad, (if al_truthy(is_first) { "if (" } else { "} else if (" }), "const auto ", cv, " = ", tstr, "; ", tchk, ") {\n");
                 let bstr = xar_cpp_emit_ret_str(cv, mode, al_wrap((lvl + 1)), multi_ret);
                 xar_cpp_render_cond_chain(rem, mode, lvl, env2, stbl, None, multi_ret, cons(bstr, cons(hdr, acc)))
             } else {
@@ -27584,7 +27723,12 @@ pub fn xar_cpp_render_match_stmt(scrut: Val, clauses: Val, mode: Val, lvl: Val, 
     } else {
         None
     };
-    let stbl2 = (if stringp(slt) { map_put(stbl, concat("__cpp_ltype_", mv), slt) } else { stbl });
+    let stbl1 = (if stringp(slt) { map_put(stbl, concat("__cpp_ltype_", mv), slt) } else { stbl });
+    let stbl2 = if ((!stbl1.is_none()) && al_truthy(xar_cpp_expr_is_list_p(scrut, env, stbl))) {
+        map_put(stbl1, concat("__cpp_is_list_", mv), true)
+    } else {
+        stbl1
+    };
     let mstr = xar_cpp_render_match_clauses(mv, clauses, mode, lvl, env2, stbl2, is_adt, multi_ret);
     let bind_s = if (!(al_truthy(xar_str_contains_p(mstr, mv)))) {
         concat(pad, "(void)(", sstr, ");\n")
@@ -27874,8 +28018,8 @@ pub fn xar_cpp_record_param_types(pnames: Val, ptypes: Val, stbl: Val) -> Val {
     } else {
         let nm = head(pnames);
         let ty = head(ptypes);
-        xar_cpp_record_param_types(tail(pnames), tail(ptypes), if (stringp(ty) && (!(ty == "auto")) && (!(nm == "_"))) {
-            if (ty == "AlVal") {
+        xar_cpp_record_param_types(tail(pnames), tail(ptypes), if (stringp(ty) && (!(nm == "_"))) {
+            if ((ty == "AlVal") || (ty == "auto")) {
                 map_put(stbl, concat("__cpp_vty_", nm), ty)
             } else {
                 map_put(map_put(stbl, concat("__cpp_ltype_", nm), ty), concat("__cpp_vty_", nm), ty)
@@ -27883,6 +28027,40 @@ pub fn xar_cpp_record_param_types(pnames: Val, ptypes: Val, stbl: Val) -> Val {
         } else {
             stbl
         })
+    }
+}
+
+/// Record which bound parameters have static Alien `list` types (including `&rest` tails) so `(null xs)` distinguishes empty lists from empty vectors.
+pub fn xar_cpp_record_param_lists(pnames: Val, raw_params: Val, is_macro: Val, env: Val, stbl: Val) -> Val {
+    if (pnames.is_none() || raw_params.is_none()) {
+        stbl
+    } else if (pairp(raw_params) &&
+        symbolp(head(raw_params)) &&
+        (string_downcase(head(raw_params).to_string()) == "&rest")) {
+        let nm = head(pnames);
+        if (nm == "_") {
+            stbl
+        } else {
+            map_put(stbl, concat("__cpp_is_list_", nm), true)
+        }
+    } else if pairp(raw_params) {
+        let (_sym, has_ty, ty, _hp, _pr) = xar_split_typed_param(head(raw_params));
+        let nm = head(pnames);
+        let st2 = if ((!(nm == "_")) && al_truthy(has_ty) && al_truthy(xar_cpp_alien_ty_is_list_p(ty, env, stbl))) {
+            map_put(stbl, concat("__cpp_is_list_", nm), true)
+        } else {
+            stbl
+        };
+        xar_cpp_record_param_lists(tail(pnames), tail(raw_params), is_macro, env, st2)
+    } else if (symbolp(raw_params) && al_truthy(is_macro)) {
+        let nm = head(pnames);
+        if (nm == "_") {
+            stbl
+        } else {
+            map_put(stbl, concat("__cpp_is_list_", nm), true)
+        }
+    } else {
+        stbl
     }
 }
 
@@ -28318,7 +28496,8 @@ pub fn xar_cpp_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) 
         let (muts0, used0) = xar_cpp_collect_muts_and_used(body, want_ps, HashMap::new(), HashMap::new());
         let muts = (if (map_keys(muts0).len() == 0) { None } else { muts0 });
         let stbl_in = map_put(map_put(xar_cpp_stbl_in_fn(stbl_tp), "__cpp_muts", muts), "__cpp_cur_ret_ty", None);
-        let stbl_fn = xar_cpp_record_param_types(pnames, ptypes, stbl_in);
+        let stbl_fn0 = xar_cpp_record_param_types(pnames, ptypes, stbl_in);
+        let stbl_fn = xar_cpp_record_param_lists(pnames, params, is_mac, env1, stbl_fn0);
         let inferred_mv = (if al_truthy(has_ret) { 0 } else { xar_cpp_body_values_arity(body) });
         let multi_ret = al_or(
             (if al_truthy(has_ret) { xar_cpp_multi_ret_ty_p(ret_ty_expr) } else { None }),
@@ -29298,7 +29477,7 @@ pub fn xar_cpp_prelude_code(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("AlVal") {
-        concat("struct AlVal {\n", "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n", "  int64_t iv = 0;\n", "  double fv = 0.0;\n", "  std::string sv{};\n", "  AlVal() = default;\n", "  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n", "  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n", "  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>\n", "  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}\n", "  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>\n", "  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}\n", "  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}\n", "  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : \"\") {}\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<\n", "    !std::is_same_v<std::decay_t<T>, AlVal> &&\n", "    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&\n", "    !std::is_same_v<std::decay_t<T>, bool> &&\n", "    !std::is_integral_v<std::decay_t<T>> &&\n", "    !std::is_floating_point_v<std::decay_t<T>> &&\n", "    !std::is_same_v<std::decay_t<T>, std::string> &&\n", "    !std::is_same_v<std::decay_t<T>, const char*> &&\n", "    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>\n", "  AlVal(T&& x) : kind(Kind::Other) {\n", "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n", "      kind = Kind::Sym; sv = x.name;\n", "    } else { (void)x; }\n", "  }\n", "  bool is_null() const { return kind == Kind::Nil; }\n", "  bool is_int() const { return kind == Kind::Int; }\n", "  bool is_f64() const { return kind == Kind::F64; }\n", "  bool is_str() const { return kind == Kind::Str; }\n", "  bool is_sym() const { return kind == Kind::Sym; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n", "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n", "  operator std::string() const { return sv; }\n", if (used.contains_key("AlSym") || used.contains_key("al_sym")) {
+        concat("struct AlVal {\n", "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n", "  int64_t iv = 0;\n", "  double fv = 0.0;\n", "  std::string sv{};\n", "  AlVal() = default;\n", "  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n", "  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n", "  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>\n", "  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}\n", "  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>\n", "  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}\n", "  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}\n", "  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : \"\") {}\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<\n", "    !std::is_same_v<std::decay_t<T>, AlVal> &&\n", "    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&\n", "    !std::is_same_v<std::decay_t<T>, bool> &&\n", "    !std::is_integral_v<std::decay_t<T>> &&\n", "    !std::is_floating_point_v<std::decay_t<T>> &&\n", "    !std::is_same_v<std::decay_t<T>, std::string> &&\n", "    !std::is_same_v<std::decay_t<T>, const char*> &&\n", "    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>\n", "  AlVal(T&& x) : kind(Kind::Other) {\n", "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n", "      kind = Kind::Sym; sv = x.name;\n", "    } else if constexpr (requires { x.has_value(); *x; }) {\n", "      if (x.has_value()) *this = AlVal(*x);\n", "      else kind = Kind::Nil;\n", "    } else { (void)x; }\n", "  }\n", "  bool is_null() const { return kind == Kind::Nil; }\n", "  bool is_int() const { return kind == Kind::Int; }\n", "  bool is_f64() const { return kind == Kind::F64; }\n", "  bool is_str() const { return kind == Kind::Str; }\n", "  bool is_sym() const { return kind == Kind::Sym; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n", "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n", "  operator std::string() const { return sv; }\n", if (used.contains_key("AlSym") || used.contains_key("al_sym")) {
             "  operator AlSym() const { return AlSym{sv}; }\n"
         } else {
             ""
@@ -29326,7 +29505,11 @@ pub fn xar_cpp_prelude_code(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("al_is_null") {
-        concat("template <typename T> inline bool al_is_null(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n", "  else if constexpr (std::is_same_v<D, bool>) return !x;\n", "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n", "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n", "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_null(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n", "  else if constexpr (std::is_same_v<D, bool>) return !x;\n", "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n", "  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);\n", "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n", "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n", "  else { (void)x; return false; }\n", "}\n")
+    } else {
+        ""
+    }, if used.contains_key("al_list_empty") {
+        concat("template <typename T> inline bool al_list_empty(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);\n", "  else if constexpr (!std::is_same_v<D, std::string> &&\n", "                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();\n", "  else return al_is_null(x);\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_truthy") {
@@ -29334,7 +29517,7 @@ pub fn xar_cpp_prelude_code(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("al_narrow") {
-        concat("template <typename R, typename T> inline R al_narrow(T&& x) {\n", "  if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n", "  else if constexpr (requires { *x; }) return al_narrow<R>(*x);\n", "  else return R{};\n", "}\n")
+        concat("template <typename R, typename T> inline R al_narrow(T&& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);\n", "  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }\n", "  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {\n", "    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n", "    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};\n", "    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n", "  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};\n", "  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};\n", "  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&\n", "                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&\n", "                     requires { x.begin(); x.end(); x.size(); }) {\n", "    R out;\n", "    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());\n", "    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));\n", "    return out;\n", "  } else { (void)x; return R{}; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_and") {
@@ -29416,11 +29599,11 @@ pub fn xar_cpp_prelude_code(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("al_cons") {
-        concat("template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {\n", "  using DT = std::decay_t<T>;\n", "  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {\n", "    using E = typename DT::value_type;\n", "    if constexpr (std::is_constructible_v<E, H>) {\n", "      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;\n", "    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "}\n")
+        concat("template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {\n", "  using DT = std::decay_t<T>;\n", "  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {\n", "    using E = typename DT::value_type;\n", "    if constexpr (std::is_constructible_v<E, H>) {\n", "      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;\n", "    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {\n", "      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;\n", "    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_head") {
-        concat("template <typename C> inline auto al_head(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.first;\n", "  else if constexpr (requires { xs.head; }) return xs.head;\n", "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : xs.front();\n", "  else { (void)xs; return AlVal{}; }\n", "}\n")
+        concat("template <typename C> inline auto al_head(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.first;\n", "  else if constexpr (requires { xs.head; }) return xs.head;\n", "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());\n", "  else { (void)xs; return AlVal{}; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_tail") {
@@ -29432,31 +29615,31 @@ pub fn xar_cpp_prelude_code(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("al_is_pair") {
-        concat("template <typename T> inline bool al_is_pair(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_pair(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);\n", "  else { (void)x; return false; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_is_vec") {
-        concat("template <typename T> inline bool al_is_vec(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_vec(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);\n", "  else { (void)x; return false; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_is_sym") {
-        concat("template <typename T> inline bool al_is_sym(const T& x) {\n", "  if constexpr (requires { x.is_sym(); }) return x.is_sym();\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_sym(const T& x) {\n", "  if constexpr (requires { x.is_sym(); }) return x.is_sym();\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);\n", "  else { (void)x; return false; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_is_str") {
-        concat("template <typename T> inline bool al_is_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_str(); }) return x.is_str();\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_str(); }) return x.is_str();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);\n", "  else { (void)x; return false; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_is_int") {
-        concat("template <typename T> inline bool al_is_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_int(); }) return x.is_int();\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_int(); }) return x.is_int();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);\n", "  else { (void)x; return false; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_is_f64") {
-        concat("template <typename T> inline bool al_is_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_f64(); }) return x.is_f64();\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_f64(); }) return x.is_f64();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);\n", "  else { (void)x; return false; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_is_map") {
-        concat("template <typename T> inline bool al_is_map(const T& x) {\n", "  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }\n", "  else { (void)x; return false; }\n", "}\n")
+        concat("template <typename T> inline bool al_is_map(const T& x) {\n", "  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);\n", "  else { (void)x; return false; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_is_list") {
@@ -29476,15 +29659,15 @@ pub fn xar_cpp_prelude_code(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("al_int") {
-        concat("template <typename T> inline int64_t al_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n", "  else { (void)x; return 0; }\n", "}\n")
+        concat("template <typename T> inline int64_t al_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;\n", "  else { (void)x; return 0; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_f64") {
-        concat("template <typename T> inline double al_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);\n", "  else { (void)x; return 0.0; }\n", "}\n")
+        concat("template <typename T> inline double al_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;\n", "  else { (void)x; return 0.0; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_str") {
-        concat("template <typename T> inline std::string al_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string>) return x;\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};\n", "  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, bool>) return x ? \"t\" : \"nil\";\n", "  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));\n", "  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n", "  else { (void)x; return {}; }\n", "}\n")
+        concat("template <typename T> inline std::string al_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string>) return x;\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};\n", "  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, bool>) return x ? \"t\" : \"nil\";\n", "  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));\n", "  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string(\"nil\");\n", "  else { (void)x; return {}; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_at") {
@@ -29588,7 +29771,7 @@ pub fn xar_cpp_prelude_code(used: Val) -> Val {
     } else {
         ""
     }, if used.contains_key("al_len") {
-        concat("template <typename C> inline int64_t al_len(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n", "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n", "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n", "  else { (void)c; return 0; }\n", "}\n")
+        concat("template <typename C> inline int64_t al_len(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n", "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n", "  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};\n", "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n", "  else { (void)c; return 0; }\n", "}\n")
     } else {
         ""
     }, if used.contains_key("al_sub") {
@@ -30017,7 +30200,9 @@ pub fn xar_cpp_render_prelude(body: Val) -> Val {
     } else {
         u1
     };
-    let u3 = if (u2.contains_key("al_truthy") || u2.contains_key("al_is_list")) {
+    let u3 = if (u2.contains_key("al_truthy") ||
+            u2.contains_key("al_is_list") ||
+            u2.contains_key("al_list_empty")) {
         map_put(u2, "al_is_null", true)
     } else {
         u2
@@ -30607,6 +30792,12 @@ pub fn xar_cpp_prescan_extras_loop(forms: Val, mod_pfx: Val, kw: Val, stbl: Val,
                 } else {
                     None
                 };
+                let menv = if mod_pfx.is_none() {
+                    xar_cpp_env_empty(s1)
+                } else {
+                    xar_env_with_mod(xar_cpp_env_empty(s1), mod_pfx, HashMap::new(), HashMap::new())
+                };
+                let is_lst = (if al_truthy(has_ret) { xar_cpp_alien_ty_is_list_p(raw_ret, menv, s1) } else { None });
                 let s2 = if al_truthy(is_bool) {
                     {
                         let bm0 = s1.get("__cpp_fn_bool");
@@ -30623,7 +30814,15 @@ pub fn xar_cpp_prescan_extras_loop(forms: Val, mod_pfx: Val, kw: Val, stbl: Val,
                 } else {
                     s2
                 };
-                xar_cpp_prescan_extras_loop(rem, mod_pfx, kw, s3, cases, scope_tys, defined_tys)
+                let s4 = if al_truthy(is_lst) {
+                    {
+                        let lm0 = s3.get("__cpp_fn_list");
+                        map_put(s3, "__cpp_fn_list", map_put((if lm0.is_none() { HashMap::new() } else { lm0 }), fkey, true))
+                    }
+                } else {
+                    s3
+                };
+                xar_cpp_prescan_extras_loop(rem, mod_pfx, kw, s4, cases, scope_tys, defined_tys)
             } else {
                 xar_cpp_prescan_extras_loop(rem, mod_pfx, kw, stbl, cases, scope_tys, defined_tys)
             }
