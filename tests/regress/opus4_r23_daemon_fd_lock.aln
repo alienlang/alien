@@ -1,0 +1,138 @@
+;; regress: modes=o1,o2,noa64
+
+;; Warm compile daemon descriptor hygiene and start/stop lock robustness, driven through ./build/alien:
+;;  fd-daemon  `--daemon-start` from a caller holding descriptor 7: the daemon must not inherit it.
+;;  fd-worker  a daemon started directly with descriptor 7: its sandboxed eval worker processes must not inherit it.
+;;  lock-dead  a lock left by a crashed CLI (its process is gone) is recovered at once, not after a timeout.
+;;  lock-live  a live holder's lock is never broken, however old; the next start proceeds once the holder exits.
+;;  lock-race  6 starts and 3 stops racing over a crashed holder's lock and an abandoned old-style lock directory
+;;             must all succeed and leave one consistent daemon (pidfile names it) or none, and no orphans.
+
+;; POSIX sh scenarios ($1 alien CLI, $2 compiler, $3 private work dir, $4 scenario); each prints ok or a diagnosis.
+(def- dfl-script () -> str
+  (cat "set -u; PATH=/usr/bin:/bin\n"
+       "A=$1; C=$2; W=$3; what=$4\n"
+       "ns=$(readlink /proc/self/ns/pid 2>/dev/null) || ns=0; ns=${ns#*[}; ns=${ns%]*}\n"
+       "fail() { echo \"$what: $*\"; exit 1; }\n"
+       "# daemons DIR: pids of compile daemons serving DIR/alien.sock (the pattern file keeps the path out of grep's argv).\n"
+       "daemons() {\n"
+       "  printf '%s\\n' \"$1/alien.sock\" > \"$W/pat\"\n"
+       "  grep -lsFf \"$W/pat\" /proc/[0-9]*/cmdline 2>/dev/null | while IFS= read -r f; do\n"
+       "    grep -qsF xa-unix-daemon-serve-air \"$f\" && { f=${f#/proc/}; echo \"${f%/cmdline}\"; }\n"
+       "  done\n"
+       "}\n"
+       "case $what in\n"
+       "fd-daemon)\n"
+       "  D=$W/fd1\n"
+       "  out=$(sh -c 'exec 7</dev/null; exec \"$0\" --daemon-start --daemon-dir \"$1\" --json' \"$A\" \"$D\" 2>&1) || fail \"start: $out\"\n"
+       "  pid=$(cat \"$D/daemon.pid\") || fail \"no pidfile\"\n"
+       "  [ -d \"/proc/$pid\" ] || fail \"daemon $pid not running\"\n"
+       "  [ -e \"/proc/$pid/fd/7\" ] && fail \"daemon $pid inherited descriptor 7 from the --daemon-start caller\"\n"
+       "  [ -e \"$D/start.lock\" ] && fail \"start lock left behind\"\n"
+       "  \"$A\" --daemon-stop --daemon-dir \"$D\" >/dev/null 2>&1 || fail \"stop\"\n"
+       "  echo ok ;;\n"
+       "fd-worker)\n"
+       "  D=$W/fd2; S=$D/alien.sock; mkdir -m 700 \"$D\" || fail \"mkdir\"\n"
+       "  ( exec 7</dev/null; exec \"$C\" --call xa-unix-daemon-serve-air --arg \"$S\" </dev/null >/dev/null 2>&1 ) &\n"
+       "  dp=$!; i=0\n"
+       "  while [ ! -S \"$S\" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i + 1)); done\n"
+       "  [ -S \"$S\" ] || fail \"daemon did not bind\"\n"
+       "  [ -e \"/proc/$dp/fd/7\" ] || fail \"setup: the directly started daemon should hold descriptor 7\"\n"
+       "  # Every eval worker process (timeout, prlimit, the worker) names /proc/<daemon pid>/exe in its argv.\n"
+       "  printf '%s\\n' \"/proc/$dp/exe\" > \"$W/wpat\"\n"
+       "  seen=0; leak=; tries=0\n"
+       "  while [ $seen = 0 ] && [ $tries -lt 5 ]; do\n"
+       "    tries=$((tries + 1))\n"
+       "    \"$A\" --eval-fast '(def spin (n acc) (if (= n 0) acc (spin (- n 1) (+ acc 1))))' --run spin --args '(9000000 0)' \\\n"
+       "      --max-steps 10000000 --daemon-dir \"$D\" > \"$W/ev.out\" 2>&1 &\n"
+       "    ep=$!\n"
+       "    while kill -0 \"$ep\" 2>/dev/null; do\n"
+       "      for f in $(grep -lsFf \"$W/wpat\" /proc/[0-9]*/cmdline 2>/dev/null); do\n"
+       "        x=${f#/proc/}; x=${x%/cmdline}\n"
+       "        [ -r \"/proc/$x/fd\" ] || continue\n"
+       "        seen=1\n"
+       "        [ -e \"/proc/$x/fd/7\" ] && leak=\"$leak $x\"\n"
+       "      done\n"
+       "    done\n"
+       "    wait \"$ep\"\n"
+       "    [ \"$(cat \"$W/ev.out\")\" = 9000000 ] || fail \"eval: $(cat \"$W/ev.out\")\"\n"
+       "  done\n"
+       "  \"$A\" --daemon-stop --daemon-dir \"$D\" >/dev/null 2>&1 || fail \"stop\"\n"
+       "  [ -z \"$leak\" ] || fail \"eval worker processes inherited the daemon's descriptor 7:$leak\"\n"
+       "  [ $seen = 1 ] || fail \"eval worker never observed\"\n"
+       "  echo ok ;;\n"
+       "lock-dead)\n"
+       "  D=$W/lk1; mkdir -m 700 \"$D\" && mkdir \"$D/start.lock\" || fail \"mkdir\"\n"
+       "  set -- $(sh -c 'echo \"$$ $(cut -d\" \" -f22 /proc/$$/stat)\"')\n"
+       "  mkdir \"$D/start.lock/owner.$ns.$1.$2\" || fail \"mkdir entry\"\n"
+       "  t0=$(date +%s)\n"
+       "  out=$(\"$A\" --daemon-start --daemon-dir \"$D\" --json 2>&1) || fail \"start after a crashed holder: $out\"\n"
+       "  [ $(( $(date +%s) - t0 )) -le 10 ] || fail \"a crashed holder's lock took over 10 s to recover\"\n"
+       "  [ -e \"$D/start.lock\" ] && fail \"start lock left behind\"\n"
+       "  \"$A\" --daemon-stop --daemon-dir \"$D\" >/dev/null 2>&1 || fail \"stop\"\n"
+       "  echo ok ;;\n"
+       "lock-live)\n"
+       "  D=$W/lk2; mkdir -m 700 \"$D\" && mkdir \"$D/start.lock\" || fail \"mkdir\"\n"
+       "  sleep 60 & hp=$!\n"
+       "  e=owner.$ns.$hp.$(cut -d' ' -f22 \"/proc/$hp/stat\")\n"
+       "  mkdir \"$D/start.lock/$e\" && touch -d '-1 hour' \"$D/start.lock/$e\" \"$D/start.lock\" || fail \"mkdir entry\"\n"
+       "  timeout 3 \"$A\" --daemon-start --daemon-dir \"$D\" >/dev/null 2>&1; rc=$?\n"
+       "  [ -d \"$D/start.lock/$e\" ] || { kill \"$hp\"; fail \"a live holder's hour-old entry was removed\"; }\n"
+       "  [ -e \"$D/alien.sock\" ] && { kill \"$hp\"; fail \"a daemon was launched while the lock was held (rc=$rc)\"; }\n"
+       "  kill \"$hp\"; wait \"$hp\" 2>/dev/null\n"
+       "  out=$(\"$A\" --daemon-start --daemon-dir \"$D\" --json 2>&1) || fail \"start after the holder exited: $out\"\n"
+       "  \"$A\" --daemon-stop --daemon-dir \"$D\" >/dev/null 2>&1 || fail \"stop\"\n"
+       "  echo ok ;;\n"
+       "lock-race)\n"
+       "  D=$W/lk3; mkdir -m 700 \"$D\" || fail \"mkdir\"\n"
+       "  for round in 1 2 3; do\n"
+       "    case $round in\n"
+       "      1) set -- $(sh -c 'echo \"$$ $(cut -d\" \" -f22 /proc/$$/stat)\"'); mkdir -p \"$D/start.lock/owner.$ns.$1.$2\" ;;\n"
+       "      2) mkdir -p \"$D/start.lock\" && touch -d '-1 minute' \"$D/start.lock\" ;;\n"
+       "    esac\n"
+       "    pids=\n"
+       "    for j in 1 2 3 4 5 6; do \"$A\" --daemon-start --daemon-dir \"$D\" --json > \"$W/s$round.$j\" 2>&1 & pids=\"$pids $!\"; done\n"
+       "    for j in 1 2 3; do \"$A\" --daemon-stop --daemon-dir \"$D\" --json > \"$W/t$round.$j\" 2>&1 & pids=\"$pids $!\"; done\n"
+       "    bad=0; for p in $pids; do wait \"$p\" || bad=$((bad + 1)); done\n"
+       "    [ $bad = 0 ] || fail \"round $round: $bad of 9 concurrent clients failed: $(cat \"$W\"/s$round.* \"$W\"/t$round.* | tr '\\n' ' ')\"\n"
+       "    n=$(daemons \"$D\" | wc -l)\n"
+       "    if \"$A\" --daemon-status --daemon-dir \"$D\" --json | grep -q '\"running\":true'; then\n"
+       "      [ \"$n\" = 1 ] || fail \"round $round: $n daemon processes for one socket\"\n"
+       "      [ \"$(daemons \"$D\")\" = \"$(cat \"$D/daemon.pid\")\" ] || fail \"round $round: pidfile does not name the live daemon\"\n"
+       "    else\n"
+       "      [ \"$n\" = 0 ] || fail \"round $round: $n orphaned daemon processes\"\n"
+       "    fi\n"
+       "    [ -e \"$D/start.lock\" ] && fail \"round $round: start lock left behind\"\n"
+       "  done\n"
+       "  \"$A\" --daemon-stop --daemon-dir \"$D\" >/dev/null 2>&1 || fail \"final stop\"\n"
+       "  [ \"$(daemons \"$D\" | wc -l)\" = 0 ] || fail \"daemon processes left after the final stop\"\n"
+       "  echo ok ;;\n"
+       "cleanup)\n"
+       "  for d in fd1 fd2 lk1 lk2 lk3; do\n"
+       "    \"$A\" --daemon-stop --daemon-dir \"$W/$d\" >/dev/null 2>&1\n"
+       "    for p in $(daemons \"$W/$d\"); do kill \"$p\" 2>/dev/null; done\n"
+       "  done\n"
+       "  echo ok ;;\n"
+       "esac\n"))
+
+;; Run one scenario and require that it reports ok.
+(def- dfl-run ((work str) (what str)) -> bool !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" (dfl-script) "_" "./build/alien" "./build/alien-compiler" work what) ""))
+         (out (cadr r)))
+    (if (and (fx= (car r) 0) (equal out "ok\n"))
+      t
+      (error (cat "daemon fd/lock " what " (rc=" (str (car r)) "): " out (nth 2 r))))))
+
+;; Run every scenario in one private directory, then stop and kill anything a failed scenario left behind.
+(def main () -> i64 (!exec !try)
+  (let* ((tmp (cadr (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/opus4-r23-dfl.XXXXXXXX") "")))
+         (work (sub tmp 0 (fx- (len tmp) 1)))
+         (r (xa-try (lambda ()
+                       (dfl-run work "fd-daemon")
+                       (dfl-run work "fd-worker")
+                       (dfl-run work "lock-dead")
+                       (dfl-run work "lock-live")
+                       (dfl-run work "lock-race")))))
+    (sys-exec (list "/bin/sh" "-c" (dfl-script) "_" "./build/alien" "./build/alien-compiler" work "cleanup") "")
+    (sys-exec (list "/bin/rm" "-rf" "--" work) "")
+    (if (eq (at r 0) 'ok) 42 (error (at r 1)))))

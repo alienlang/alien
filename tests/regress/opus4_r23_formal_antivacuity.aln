@@ -1,0 +1,55 @@
+;; regress: modes=o1,noa64
+
+;; Anti-vacuity gate for lib/exp/ml/verify_mem_plan.aln: the verified contracts must pin each function's answer, so a
+;; broken body (layout match that never matches, a wrong dtype width, or a reuse/in-place/pin check stuck at a constant)
+;; must fail --verify-native while the real module still verifies.
+
+;; Run the native verifier on one source and return its combined output.
+(def- av-verify ((path str)) -> (list any) !exec
+  (sys-exec (list "./build/alien" "--verify-native" "--lib-dir" "lib" "--file" path "--json") ""))
+
+;; Replace the single occurrence of `old` in `src`, failing loudly when the anchor drifted.
+(def- av-replace-once ((src str) (old str) (new str)) -> str
+  (let ((i (string-find src old 0)))
+    (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0))
+      (error (cat "anti-vacuity: mutation anchor not unique: " old))
+      (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
+
+;; Each mutation: (anchor replacement function-name).
+(def- av-mutations () -> (list (list str))
+  (list (list "(if (and (> dst-n 0) (= src-n dst-n) (or (= src-dt 0) (= src-dt dst-dt))) 1 0))" "0)" "mp-layout-match")
+        (list "((or (= dt-tag 3) (= dt-tag 5)) 4)" "((or (= dt-tag 3) (= dt-tag 5)) 8)" "mp-dtype-bytes")
+        (list "(if (< prev-end alloc-i) 1 0))" "1)" "mp-slot-reuse-ok")
+        (list "(if (and (= src-last-use consumer) (< src-def consumer)) 1 0))" "1)" "mp-dying-in-ok")
+        (list "(if (= batch-len (+ alloc-i 1)) 1 0))" "0)" "mp-output-pin-ok")))
+
+;; Verify every mutant is rejected for the mutated function's ensures.
+(def- av-check-mutants ((src str) (dir str) (ms (list (list str))) (k i64)) -> i64 (!fs !exec)
+  (if (null ms)
+    k
+    (let* ((m (car ms))
+           (path (cat dir "/mut" (str k) ".aln"))
+           (_w (write-file path (av-replace-once src (nth 0 m) (nth 1 m))))
+           (r (av-verify path))
+           (out (cat (cadr r) (nth 2 r))))
+      (if (and (not (fx= (car r) 0))
+               (fx>= (string-find out "\"ok\":false" 0) 0)
+               (fx>= (string-find out (cat "could not prove ensures in exp.ml.verify_mem_plan__" (nth 2 m)) 0) 0))
+        (av-check-mutants src dir (cdr ms) (fx+ k 1))
+        (error (cat "anti-vacuity: broken " (nth 2 m) " still verifies (rc=" (str (car r)) "): " out))))))
+
+;; The real module verifies and all five mutants are rejected.
+(def main () -> i64 (!fs !exec !try)
+  (let* ((tmp (cadr (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/opus4-r23-av.XXXXXXXX") "")))
+         (dir (sub tmp 0 (fx- (len tmp) 1)))
+         (r (xa-try (lambda ()
+                       (let* ((base (av-verify "lib/exp/ml/verify_mem_plan.aln"))
+                              (out (cat (cadr base) (nth 2 base))))
+                         (if (not (and (fx= (car base) 0) (fx>= (string-find out "\"ok\":true" 0) 0)))
+                           (error (cat "anti-vacuity: verify_mem_plan.aln no longer verifies: " out))
+                           (av-check-mutants (read-file "lib/exp/ml/verify_mem_plan.aln") dir (av-mutations) 0)))))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    (cond
+      ((not (eq (at r 0) 'ok)) (error (at r 1)))
+      ((fx= (at r 1) 5) 42)
+      (t (error (cat "anti-vacuity: checked " (str (at r 1)) " of 5 mutants"))))))

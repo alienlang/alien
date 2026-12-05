@@ -28,17 +28,23 @@
                   (or (= result 1) (and (>= a1 b0) (>= b1 a0)))))
     (if (or (< a1 b0) (< b1 a0)) 1 0))
 
-  ;; Prove a slot released at step (i - 1) has strictly disjoint liveness from an allocation at step i.
+  ;; Return 1 iff a slot live over [prev-def, prev-end] may back an allocation at step alloc-i: its liveness ends strictly
+  ;; before alloc-i (a slot released at step alloc-i - 1 qualifies; one still live at alloc-i never does).
   (def mp-slot-reuse-ok ((prev-def i64) (prev-end i64) (alloc-i i64)) -> i64
-    (requires (and (>= prev-def 0) (<= prev-def prev-end) (>= alloc-i 1) (= prev-end (- alloc-i 1))))
-    (ensures (and (= result 1) (< prev-end alloc-i)))
+    (requires (and (>= prev-def 0) (<= prev-def prev-end) (>= alloc-i 0)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (< prev-end alloc-i))
+                  (or (= result 1) (>= prev-end alloc-i))))
     (if (< prev-end alloc-i) 1 0))
 
-  ;; Prove an in-place pointwise writer at consumer = alloc-i + 1 consumes a dying input at its exact final use.
+  ;; Return 1 iff the in-place pointwise writer at consumer = alloc-i + 1 may overwrite input src: src is defined before
+  ;; the consumer and the consumer is its exact final use (any later use rejects the in-place rewrite).
   (def mp-dying-in-ok ((src-def i64) (src-last-use i64) (alloc-i i64) (consumer i64)) -> i64
     (requires (and (>= src-def 0) (>= alloc-i 0) (<= alloc-i 1048576) (= consumer (+ alloc-i 1))
-                   (<= src-def alloc-i) (= src-last-use consumer)))
-    (ensures (and (= result 1) (= src-last-use (+ alloc-i 1)) (< src-def consumer)))
+                   (>= src-last-use src-def)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (and (= src-last-use (+ alloc-i 1)) (< src-def consumer)))
+                  (or (= result 1) (not (= src-last-use consumer)) (>= src-def consumer))))
     (if (and (= src-last-use consumer) (< src-def consumer)) 1 0))
 
   ;; Prove cancelling src expiry at consumer = alloc-i + 1 hands ownership continuously to out through out-end.
@@ -51,10 +57,13 @@
                   (<= out-end batch-len)))
     (- out-end src-def))
 
-  ;; Prove pinning batch outputs to last-use = batch-len keeps every output alive past every op consumer < batch-len.
+  ;; Return 1 iff an output allocated at alloc-i has no later op in the batch (alloc-i is the final step), so pinning
+  ;; outputs to last-use = batch-len keeps every other output alive past each consumer at a step below batch-len.
   (def mp-output-pin-ok ((alloc-i i64) (batch-len i64)) -> i64
-    (requires (and (>= batch-len 2) (<= batch-len 1048576) (>= alloc-i 0) (< (+ alloc-i 1) batch-len)))
-    (ensures (and (= result 0) (> batch-len (+ alloc-i 1))))
+    (requires (and (>= batch-len 1) (<= batch-len 1048576) (>= alloc-i 0) (< alloc-i batch-len)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (= batch-len (+ alloc-i 1)))
+                  (or (= result 1) (> batch-len (+ alloc-i 1)))))
     (if (= batch-len (+ alloc-i 1)) 1 0))
 
   ;; ---------------------------------------------------------------------------
@@ -68,14 +77,20 @@
     (ensures (and (>= result 0) (<= result 1)
                   (or (= result 0)
                       (and (> dst-n 0) (= src-n dst-n)
-                           (or (= src-dt 0) (= src-dt dst-dt))))))
+                           (or (= src-dt 0) (= src-dt dst-dt))))
+                  (or (= result 1) (<= dst-n 0) (not (= src-n dst-n))
+                      (and (not (= src-dt 0)) (not (= src-dt dst-dt))))))
     (if (and (> dst-n 0) (= src-n dst-n) (or (= src-dt 0) (= src-dt dst-dt))) 1 0))
 
   ;; Map concrete dtype tag (1=f16, 2=bf16, 3=f32, 4=f64, 5=i32, 6=i64, 7=u8) to exact byte width in {1, 2, 4, 8}.
   (def mp-dtype-bytes ((dt-tag i64)) -> i64
     (requires (and (>= dt-tag 1) (<= dt-tag 7)))
     (ensures (and (>= result 1) (<= result 8)
-                  (or (= result 1) (= result 2) (= result 4) (= result 8))))
+                  (or (= result 1) (= result 2) (= result 4) (= result 8))
+                  (or (not (or (= dt-tag 1) (= dt-tag 2))) (= result 2))
+                  (or (not (or (= dt-tag 3) (= dt-tag 5))) (= result 4))
+                  (or (not (or (= dt-tag 4) (= dt-tag 6))) (= result 8))
+                  (or (not (= dt-tag 7)) (= result 1))))
     (cond
       ((or (= dt-tag 1) (= dt-tag 2)) 2)
       ((or (= dt-tag 3) (= dt-tag 5)) 4)

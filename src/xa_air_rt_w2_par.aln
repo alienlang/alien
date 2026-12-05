@@ -761,12 +761,12 @@
               (store i8 pbuf (+ 16 i) (load i8 tmp (- (- len_d 1) i)))
               (set! i (+ i 1))))
           (store i8 pbuf (+ 16 len_d) (trunc i8 0))
-          (let ((fd i64 (sys openat -100 (ptr->i64 pbuf) 0 0)))
+          (let ((fd i64 (sys openat -100 (ptr->i64 pbuf) 524288 0)))
             (if (>= fd 0)
               (progn (sys-void close fd) (ret 0)))
             ;; -2 == -ENOENT => verify /proc/self/task/ exists before assuming dead
             (if (== fd -2)
-              (let ((dfd i64 (sys openat -100 (val->i64 (data "rt_d_w2p_proc_task")) 0 0)))
+              (let ((dfd i64 (sys openat -100 (val->i64 (data "rt_d_w2p_proc_task")) 524288 0)))
                 (if (>= dfd 0)
                   (progn (sys-void close dfd) (ret 1)))))
             (ret 0)))))
@@ -4068,7 +4068,7 @@
     ;; Alien-S only accepts named, allowlisted syscalls; sched_getaffinity is not in that list.
     (routine "rt_w2p_count_allowed_cpus" () -> (i64)
       (attrs noguard)
-      (let ((fd i64 (sys openat -100 (val->i64 (data "rt_d_w2p_thread_status")) 0 0)))
+      (let ((fd i64 (sys openat -100 (val->i64 (data "rt_d_w2p_thread_status")) 524288 0)))
         (if (< fd 0) (ret 0))
         (let* ((buf ptr (alloca 4096))
                (nr i64 (sys read fd (ptr->i64 buf) 4096))
@@ -4101,7 +4101,7 @@
     ;; Count online CPUs via /sys/devices/system/cpu/online (fallback 4 -> 3 workers).
     (routine "rt_w2p_count_online_cpus" () -> (i64)
       (attrs noguard)
-      (let ((fd i64 (sys openat -100 (val->i64 (data "rt_d_w2p_cpu_online")) 0 0)))
+      (let ((fd i64 (sys openat -100 (val->i64 (data "rt_d_w2p_cpu_online")) 524288 0)))
         (if (< fd 0) (ret 4))
         (let* ((buf ptr (alloca 128))
                (nr i64 (sys read fd (ptr->i64 buf) 127)))
