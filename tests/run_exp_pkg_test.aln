@@ -270,6 +270,11 @@
 (def run-pure (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
+    (run-modes repo-dir alien "exp_xlang compact JSON, crypto, DEFLATE and CSV parity" "tests/exp_xlang_lib_regression_test.aln"
+      (list "--caps" "none") "EXP_XLANG_LIB_REGRESSION_OK" (all-modes))
+    (run-modes repo-dir alien "exp_xlang 64 MiB output limits and error parity" "tests/exp_xlang_limits_test.aln"
+      (list "--caps" "try") "EXP_XLANG_LIMITS_OK" (all-modes))
+    (run-xlang-base64-alloc repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_r24_typed_surface" "tests/exp_r24_typed_surface_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "stdlib_result_recovery --caps none" "tests/stdlib_result_recovery_test.aln" (list "--caps" "none") "(t t t t t t)" (all-modes))
@@ -807,6 +812,29 @@
 (def peak-live-bytes (out)
   (let ((at-i (s/index-of out "PEAK_LIVE=")))
     (if (fx< at-i 0) -1 (peak-digits out (fx+ at-i 10) 0 nil))))
+
+;; Read ALLOC_BYTES for a successful, marked Base64 allocation trial; a missing counter fails closed.
+(def xlang-alloc-bytes (repo-dir bin name) !exec
+  (let* ((result (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" name) ""))
+         (out (cat (at result 1) (at result 2)))
+         (start (s/index-of out "ALLOC_BYTES=")))
+    (if (and (fx= (at result 0) 0) (s/contains out "BASE64_ALLOC_OK") (fx>= start 0))
+      (peak-digits out (fx+ start 12) 0 nil)
+      -1)))
+
+;; Compare isolated processes building the same large input, with or without decoding its first invalid quantum.
+(def run-xlang-base64-alloc (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "xlang_base64_alloc"))
+         (built (run-marker-check repo-dir "exp_xlang allocation guard build"
+                  (list alien "-O2" "--caps" "try" "--lib-dir" "lib" "--file" "tests/exp_xlang_limits_test.aln" "--bin" bin)
+                  nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((control (xlang-alloc-bytes repo-dir bin "base64-alloc-control"))
+             (actual (xlang-alloc-bytes repo-dir bin "base64-alloc-reject"))
+             (ok (and (fx> control 0) (fx> actual 0) (fx<= (fx- actual control) 65536)))
+             (note (cat "exp_xlang invalid 64 MiB Base64 allocation: control=" (str control) ", reject=" (str actual))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") note))
+        (if ok (cons (fx+ (car built) 1) (cdr built)) (cons (car built) (fx+ (cdr built) 1)))))))
 
 ;; Runs file's main with --gc-stats in each mode, requiring exit 0, marker, and a positive PEAK_LIVE of at
 ;; most max-live bytes (a missing or malformed figure fails).
