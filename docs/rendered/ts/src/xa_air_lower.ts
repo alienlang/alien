@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 899 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4568,7 +4568,8 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
     const cap = nth(1n, data);
     const inTail = nth(2n, data);
     const wantMv = nth(3n, data);
-    const attrs = ((cap === null) ? null : [["cap", cap]]);
+    const xattrs = xaAirLNthOrNil(data, 4n);
+    const attrs = ((cap === null) ? xattrs : cons(["cap", cap], xattrs));
     const st1 = ((cap === null) ? st : xaAirLStAddCap(st, xaAirCapBit(cap)));
     const mvRtP = (al_equal(rtName, "rt_b_apply") || al_equal(rtName, "rt_b_funcall"));
     const rcnt = xaAirLStRetcnt(st1);
@@ -7427,10 +7428,34 @@ export function xaAirLEvalCallPlanned(hd: unknown, hn: unknown, argc: unknown, a
         (argc === 3n) &&
         (!(xaAirLFbipUpdLbl(hn, args, env, st) === null)))) {
         return xaAirLEvalArgs(args, env, sym("prim-call-rt"), [xaAirLFbipUpdLbl(hn, args, env, st), null, inTail, wantMv], kstk, st);
+      } else if ((al_eq(tag, sym("prim-call-rt")) &&
+        al_equal(nth(0n, data), "rt_b_send") &&
+        (argc === 2n) &&
+        (!(xaAirLSendMoveKind(nth(1n, args), env, st) === null)))) {
+        return xaAirLEvalArgs(args, env, sym("prim-call-rt"), [
+          "rt_b_send",
+          nth(1n, data),
+          inTail,
+          wantMv,
+          [["send-move", xaAirLSendMoveKind(nth(1n, args), env, st)]]
+        ], kstk, st);
       } else {
         return xaAirLEvalArgs(args, env, tag, data, kstk, st);
       }
     }
+  }
+}
+
+/**
+ * Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+ * metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+ */
+export function xaAirLSendMoveKind(e: unknown, env: unknown, st: unknown): unknown {
+  const ub = xaAirLUniqExprBase(e, env, st);
+  if ((al_equal(ub, "i64-vec") || al_equal(ub, "f64-vec"))) {
+    return ub;
+  } else {
+    return null;
   }
 }
 

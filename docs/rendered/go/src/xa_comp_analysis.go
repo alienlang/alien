@@ -4955,6 +4955,8 @@ func xaCcMutFinishCall(hn any, pvals any, env any, mut any, kstk any, state any)
 			if (tidx >= 0) {
 				tp := nth(tidx, pvals)
 				return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state)
+			} else if (alEqual(bhn, "send") && alEqual(xaListLen(pvals), 2)) {
+				return xaCcMutCont(nil, xaCcMutMark(nth(1, pvals), mut), kstk, state)
 			} else {
 				return xaCcMutCont(nil, mut, kstk, state)
 			}

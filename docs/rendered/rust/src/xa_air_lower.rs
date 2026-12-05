@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 899 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4530,7 +4530,8 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         let cap = nth(1, data);
         let in_tail = nth(2, data);
         let want_mv = nth(3, data);
-        let attrs = (if cap.is_none() { None } else { vec![vec!["cap", cap]] });
+        let xattrs = xa_air_l_nth_or_nil(data, 4);
+        let attrs = (if cap.is_none() { xattrs } else { cons(vec!["cap", cap], xattrs) });
         let st1 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
         let mv_rt_p = ((rt_name == "rt_b_apply") || (rt_name == "rt_b_funcall"));
         let rcnt = xa_air_l_st_retcnt(st1);
@@ -7499,10 +7500,32 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 (argc == 3) &&
                 (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
                 xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_send") &&
+                (argc == 2) &&
+                (!(xa_air_l_send_move_kind(nth(1, args), env, st)).is_none())) {
+                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![
+                    "rt_b_send",
+                    nth(1, data),
+                    in_tail,
+                    want_mv,
+                    vec![vec!["send-move", xa_air_l_send_move_kind(nth(1, args), env, st)]]
+                ], kstk, st)
             } else {
                 xa_air_l_eval_args(args, env, tag, data, kstk, st)
             }
         }
+    }
+}
+
+/// Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+/// metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+pub fn xa_air_l_send_move_kind(e: Val, env: Val, st: Val) -> Val {
+    let ub = xa_air_l_uniq_expr_base(e, env, st);
+    if ((ub == "i64-vec") || (ub == "f64-vec")) {
+        ub
+    } else {
+        None
     }
 }
 
