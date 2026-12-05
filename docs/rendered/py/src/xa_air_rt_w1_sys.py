@@ -2054,6 +2054,28 @@ def xa_air_rt_w1s_gc_arena_routines():
         ],
         [
             sym("routine"),
+            "rt_w1s_old_try_init",
+            [[sym("isz"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("isz"), 3, 34, -1, 0]]],
+                [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
+                [sym("tc-store"), sym("old-start"), sym("m")],
+                [sym("tc-store"), sym("old-bump"), sym("m")],
+                [sym("tc-store"), sym("old-end"), [sym("+"), sym("m"), sym("isz")]],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("semi-size")], 0],
+                    [sym("tc-store"), sym("semi-size"), sym("isz")]
+                ],
+                [sym("ret"), 1]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_old_alloc",
             [[sym("nbytes"), sym("i64")]],
             sym("->"),
@@ -2108,21 +2130,12 @@ def xa_air_rt_w1s_gc_arena_routines():
                                     sym("isz"),
                                     sym("i64"),
                                     [sym("if"), [sym("u<"), sym("base_sz"), sym("need_sz")], sym("need_sz"), sym("base_sz")]
-                                ],
-                                [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("isz"), 3, 34, -1, 0]]
+                                ]
                             ],
                             [
                                 sym("if"),
-                                [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                                [sym("=="), [sym("call"), "rt_w1s_old_try_init", sym("isz")], 0],
                                 [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), 0]]
-                            ],
-                            [sym("tc-store"), sym("old-start"), sym("m")],
-                            [sym("tc-store"), sym("old-bump"), sym("m")],
-                            [sym("tc-store"), sym("old-end"), [sym("+"), sym("m"), sym("isz")]],
-                            [
-                                sym("if"),
-                                [sym("=="), [sym("tc-load"), sym("semi-size")], 0],
-                                [sym("tc-store"), sym("semi-size"), sym("isz")]
                             ]
                         ]
                     ]
@@ -11097,8 +11110,87 @@ def xa_air_rt_w1s_os_io_routines():
         ],
         [
             sym("routine"),
+            "rt_w1s_file_str_storage",
+            [[sym("sz"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]]],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("u<"), sym("sz"), 65536],
+                        [sym("u<"), sym("nsz"), 4194304],
+                        [sym("u>"), sym("sz"), sym("nsz")],
+                        [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                        [sym("!="), [sym("tc-load"), sym("gc-major-cnt")], 0],
+                        [sym("!="), [sym("tc-load"), sym("old-alt-start")], 0],
+                        [sym("=="), [sym("call"), "rt_w1s_ring_ok", [sym("tc-load"), sym("nursery-start")]], 0]
+                    ],
+                    [sym("tailcall"), "rt_alloc", sym("sz")]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("old-start")], 0],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("isz"),
+                                sym("i64"),
+                                [sym("if"), [sym("u<="), sym("nsz"), 33554432], [sym("shl"), sym("nsz"), 1], 67108864]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("call"), "rt_w1s_old_try_init", sym("isz")], 0],
+                            [sym("tailcall"), "rt_alloc", sym("sz")]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("ob"), sym("i64"), [sym("tc-load"), sym("old-bump")]],
+                        [sym("next"), sym("i64"), [sym("+"), sym("ob"), sym("sz")]],
+                        [
+                            sym("budget"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("u<="), sym("nsz"), 33554432],
+                                [sym("+"), sym("nsz"), [sym("shr"), sym("nsz"), 1]],
+                                50331648
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("u>"), [sym("-"), sym("next"), [sym("tc-load"), sym("old-start")]], sym("budget")],
+                            [sym("u>"), sym("next"), [sym("tc-load"), sym("old-end")]]
+                        ],
+                        [sym("tailcall"), "rt_alloc", sym("sz")]
+                    ],
+                    [sym("tc-store"), sym("old-bump"), sym("next")],
+                    [
+                        sym("tc-store"),
+                        sym("gc-bytes-alloc"),
+                        [sym("+"), [sym("tc-load"), sym("gc-bytes-alloc")], sym("sz")]
+                    ],
+                    [sym("ret"), sym("ob")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_w1s_str_alloc_large",
-            [[sym("nbytes"), sym("i64")]],
+            [[sym("nbytes"), sym("i64")], [sym("file_snapshot"), sym("i64")]],
             sym("->"),
             [sym("val")],
             [
@@ -11111,7 +11203,16 @@ def xa_air_rt_w1s_os_io_routines():
                 sym("let*"),
                 [
                     [sym("totb"), sym("i64"), [sym("and"), [sym("+"), sym("nbytes"), 24], -8]],
-                    [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                    [
+                        sym("p"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("!="), sym("file_snapshot"), 0],
+                            [sym("call"), "rt_w1s_file_str_storage", sym("totb")],
+                            [sym("call"), "rt_alloc", sym("totb")]
+                        ]
+                    ],
                     [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
                 ],
                 [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 16]],
@@ -11136,7 +11237,7 @@ def xa_air_rt_w1s_os_io_routines():
                         [
                             sym("if"),
                             [sym("u>"), sym("n"), 67108864],
-                            [sym("call"), "rt_w1s_str_alloc_large", sym("n")],
+                            [sym("call"), "rt_w1s_str_alloc_large", sym("n"), 0],
                             [sym("call"), "rt_str_alloc", sym("n")]
                         ]
                     ]
@@ -11895,7 +11996,7 @@ def xa_air_rt_w1s_os_io_routines():
                             [
                                 sym("let"),
                                 [
-                                    [sym("out"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("fsize")]],
+                                    [sym("out"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("fsize"), 1]],
                                     [sym("off"), sym("i64"), 0]
                                 ],
                                 [
@@ -12231,7 +12332,7 @@ def xa_air_rt_w1s_os_io_routines():
                         [
                             sym("let"),
                             [
-                                [sym("out"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("fsize")]],
+                                [sym("out"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("fsize"), 1]],
                                 [sym("off"), sym("i64"), 0]
                             ],
                             [
@@ -19785,7 +19886,7 @@ def xa_air_rt_w1s_cli_routines():
                     sym("let*"),
                     [
                         [sym("nbytes"), sym("i64"), [sym("shr"), sym("slen"), 1]],
-                        [sym("raw"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("nbytes")]]
+                        [sym("raw"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("nbytes"), 0]]
                     ],
                     [
                         sym("if"),

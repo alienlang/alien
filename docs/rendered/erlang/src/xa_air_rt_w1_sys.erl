@@ -1418,6 +1418,24 @@ xa_air_rt_w1s_gc_arena_routines() ->
         ],
         [
             routine,
+            "rt_w1s_old_try_init",
+            [[isz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[m, i64, [sys, mmap, 0, isz, 3, 34, -1, 0]]],
+                ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
+                ['tc-store', 'old-start', m],
+                ['tc-store', 'old-bump', m],
+                ['tc-store', 'old-end', ['+', m, isz]],
+                ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', isz]],
+                [ret, 1]
+            ]
+        ],
+        [
+            routine,
             "rt_old_alloc",
             [[nbytes, i64]],
             '->',
@@ -1457,14 +1475,9 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                 [nsz, i64, ['tc-load', 'nursery-size']],
                                 [base_sz, i64, ['if', ['u>', nsz, 1048576], nsz, 1048576]],
                                 [need_sz, i64, ['and', ['+', sz, 4095], -4096]],
-                                [isz, i64, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]],
-                                [m, i64, [sys, mmap, 0, isz, 3, 34, -1, 0]]
+                                [isz, i64, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]
                             ],
-                            ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret, 0]]],
-                            ['tc-store', 'old-start', m],
-                            ['tc-store', 'old-bump', m],
-                            ['tc-store', 'old-end', ['+', m, isz]],
-                            ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', isz]]
+                            ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [progn, ['call-void', "rt_gc_oom"], [ret, 0]]]
                         ]
                     ]
                 ],
@@ -7059,8 +7072,60 @@ xa_air_rt_w1s_os_io_routines() ->
         ],
         [
             routine,
+            "rt_w1s_file_str_storage",
+            [[sz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[nsz, i64, ['tc-load', 'nursery-size']]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['u<', sz, 65536],
+                        ['u<', nsz, 4194304],
+                        ['u>', sz, nsz],
+                        ['!=', ['tc-load', sandbox], 0],
+                        ['!=', ['tc-load', 'arena-depth'], 0],
+                        ['!=', ['tc-load', 'gc-major-cnt'], 0],
+                        ['!=', ['tc-load', 'old-alt-start'], 0],
+                        ['==', [call, "rt_w1s_ring_ok", ['tc-load', 'nursery-start']], 0]
+                    ],
+                    [tailcall, "rt_alloc", sz]
+                ],
+                [
+                    'if',
+                    ['==', ['tc-load', 'old-start'], 0],
+                    [
+                        'let',
+                        [[isz, i64, ['if', ['u<=', nsz, 33554432], [shl, nsz, 1], 67108864]]],
+                        ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [tailcall, "rt_alloc", sz]]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [ob, i64, ['tc-load', 'old-bump']],
+                        [next, i64, ['+', ob, sz]],
+                        [budget, i64, ['if', ['u<=', nsz, 33554432], ['+', nsz, [shr, nsz, 1]], 50331648]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['u>', ['-', next, ['tc-load', 'old-start']], budget], ['u>', next, ['tc-load', 'old-end']]],
+                        [tailcall, "rt_alloc", sz]
+                    ],
+                    ['tc-store', 'old-bump', next],
+                    ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], sz]],
+                    [ret, ob]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_w1s_str_alloc_large",
-            [[nbytes, i64]],
+            [[nbytes, i64], [file_snapshot, i64]],
             '->',
             [val],
             [
@@ -7073,7 +7138,11 @@ xa_air_rt_w1s_os_io_routines() ->
                 'let*',
                 [
                     [totb, i64, ['and', ['+', nbytes, 24], -8]],
-                    [p, i64, [call, "rt_alloc", totb]],
+                    [
+                        p,
+                        i64,
+                        ['if', ['!=', file_snapshot, 0], [call, "rt_w1s_file_str_storage", totb], [call, "rt_alloc", totb]]
+                    ],
                     [pp, ptr, ['i64->ptr', p]]
                 ],
                 [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
@@ -7095,7 +7164,7 @@ xa_air_rt_w1s_os_io_routines() ->
                     [
                         out,
                         val,
-                        ['if', ['u>', n, 67108864], [call, "rt_w1s_str_alloc_large", n], [call, "rt_str_alloc", n]]
+                        ['if', ['u>', n, 67108864], [call, "rt_w1s_str_alloc_large", n, 0], [call, "rt_str_alloc", n]]
                     ]
                 ],
                 [memcpy, ['i64->ptr', ['+', ['-', ['val->i64', out], 2], 16]], ['i64->ptr', buf], n],
@@ -7594,7 +7663,7 @@ xa_air_rt_w1s_os_io_routines() ->
                             [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, ['+', fd, 1]],
                             [
                                 'let',
-                                [[out, val, [call, "rt_w1s_str_alloc_large", fsize]], [off, i64, 0]],
+                                [[out, val, [call, "rt_w1s_str_alloc_large", fsize, 1]], [off, i64, 0]],
                                 [
                                     while,
                                     ['<', off, fsize],
@@ -7804,7 +7873,7 @@ xa_air_rt_w1s_os_io_routines() ->
                         [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, ['+', fd, 1]],
                         [
                             'let',
-                            [[out, val, [call, "rt_w1s_str_alloc_large", fsize]], [off, i64, 0]],
+                            [[out, val, [call, "rt_w1s_str_alloc_large", fsize, 1]], [off, i64, 0]],
                             [
                                 while,
                                 ['<', off, fsize],
@@ -12720,7 +12789,7 @@ xa_air_rt_w1s_cli_routines() ->
                 ['if', ['!=', ['and', slen, 1], 0], [progn, ['call-void', "rt_err_type"], [ret]]],
                 [
                     'let*',
-                    [[nbytes, i64, [shr, slen, 1]], [raw, val, [call, "rt_w1s_str_alloc_large", nbytes]]],
+                    [[nbytes, i64, [shr, slen, 1]], [raw, val, [call, "rt_w1s_str_alloc_large", nbytes, 0]]],
                     [
                         'if',
                         ['>', nbytes, 0],
