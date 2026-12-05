@@ -173,11 +173,12 @@
     (assert-ok "ref bmm free cbf" (rt/rt-free sess hc-bf))
     out))
 
-;; Writes a small executable wrapper script setting ALIEN_ML_THREADS=nt for rt-bin.
-(def make-thread-wrapper! ((tmpdir str) (rt-bin str) (nt i64)) -> str (!io !fs !exec)
-  (let* ((p (sh/path-join tmpdir (cat "rt_t" (str nt) ".sh")))
+;; Isolates thread-count and optional stack limits to a daemon launched by this test.
+(def make-thread-wrapper! ((tmpdir str) (rt-bin str) (nt i64) (stack-kib i64)) -> str (!io !fs !exec)
+  (let* ((p (sh/path-join tmpdir (cat "rt_t" (str nt) "_s" (str stack-kib) ".sh")))
          (quoted (cat "'" (strx/replace-all rt-bin "'" "'\"'\"'") "'"))
-         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str nt) "\nexec " quoted " \"$@\"\n"))
+         (stack-limit (if (fx> stack-kib 0) (cat "ulimit -S -s " (str stack-kib) " || exit 1\n") ""))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str nt) "\n" stack-limit "exec " quoted " \"$@\"\n"))
          (_w (write-file p body))
          (ch (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
     (if (fx= (at ch 0) 0)
@@ -546,14 +547,16 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Runs GEMM, GEMV, BMM, and BF16 Flash-HSTU fwd+bwd on a session and returns a list of output vectors.
-(def run-determinism-probe! ((sess rt/RtSession)
+(def run-determinism-probe! ((sess rt/RtSession) (det bool)
                              (g-a (list f64)) (g-b (list f64))
                              (v-a (list f64)) (v-b (list f64))
                              (bm-a (list f64)) (bm-b (list f64))
                              (hq-xs (list f64)) (hk-xs (list f64))
                              (hv-xs (list f64)) (hdo-xs (list f64))
                              (hb-xs (list f64))) -> (list any) (!io !fs !fs-ro !net !try)
-  (assert-ok "set det 1" (rt/rt-set-deterministic sess t))
+  (assert-ok "set deterministic" (rt/rt-set-deterministic sess det))
+  (assert-eq "deterministic mode" (if det "1" "0")
+             (get-or (assert-ok "read deterministic mode" (rt/rt-info sess)) "deterministic" "missing"))
   (let* (;; GEMM 64 x 128 x 600 (multi-K, column-sharded or row-sharded across threads)
          (hga (assert-ok "det ga" (rt/rt-upload-bf16 sess g-a)))
          (hgb (assert-ok "det gb" (rt/rt-upload-bf16 sess g-b)))
@@ -622,9 +625,9 @@
       (assert-bits-identical label (car xs) (car ys) 0)
       (assert-probes-identical tag (cdr xs) (cdr ys) (fx+ idx 1)))))
 
-;; Runs Gate 4: bit-identical outputs across 1, 4, and 8 threads and across repeated runs.
+;; Requires bit-identical outputs across thread counts, repeated runs, and deterministic modes.
 (def test-gate-4-determinism! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (print "[Gate 4] Thread-count invariance (1 vs 4 vs 8 threads) & SET_DETERMINISTIC 1...")
+  (print "[Gate 4] Thread-count invariance (1 vs 4 vs 8) and SET_DETERMINISTIC (0 vs 1)...")
   (let* ((g-a (det-bf16-list (fx* 64 600) 401 0.8))
          (g-b (det-bf16-list (fx* 600 128) 402 0.8))
          (v-a (det-bf16-list 513 403 0.8))
@@ -636,23 +639,25 @@
          (hv-xs (det-bf16-list (fx* 256 (fx* 4 32)) 409 0.4))
          (hdo-xs (det-bf16-list (fx* 256 (fx* 4 32)) 410 0.4))
          (hb-xs (det-bf16-list 127 411 0.2))
-         (w1 (make-thread-wrapper! tmpdir rt-bin 1))
-         (w4 (make-thread-wrapper! tmpdir rt-bin 4))
-         (w8 (make-thread-wrapper! tmpdir rt-bin 8))
+         (w1 (make-thread-wrapper! tmpdir rt-bin 1 0))
+         (w4 (make-thread-wrapper! tmpdir rt-bin 4 0))
+         (w8 (make-thread-wrapper! tmpdir rt-bin 8 0))
          (s1 (assert-ok "start t1" (rt/rt-start w1 "cpu")))
-         (p1a (run-determinism-probe! s1 g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
-         (p1b (run-determinism-probe! s1 g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
+         (p1a (run-determinism-probe! s1 t g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
+         (p1b (run-determinism-probe! s1 t g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
+         (p1-off (run-determinism-probe! s1 nil g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
          (_st1 (rt/rt-stop s1))
          (s4 (assert-ok "start t4" (rt/rt-start w4 "cpu")))
-         (p4 (run-determinism-probe! s4 g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
+         (p4 (run-determinism-probe! s4 t g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
          (_st4 (rt/rt-stop s4))
          (s8 (assert-ok "start t8" (rt/rt-start w8 "cpu")))
-         (p8 (run-determinism-probe! s8 g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
+         (p8 (run-determinism-probe! s8 t g-a g-b v-a v-b bm-a bm-b hq-xs hk-xs hv-xs hdo-xs hb-xs))
          (_st8 (rt/rt-stop s8)))
     (assert-probes-identical "t1 run1 vs run2" p1a p1b 0)
+    (assert-probes-identical "t1 deterministic on vs off" p1a p1-off 0)
     (assert-probes-identical "t1 vs t4" p1a p4 0)
     (assert-probes-identical "t1 vs t8" p1a p8 0))
-  (print "  [OK] Gate 4 passed (0.0 diff across 1, 4, 8 threads and repeated runs)")
+  (print "  [OK] Gate 4 passed (bit-identical across modes, threads, and repeated runs)")
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -888,6 +893,38 @@
   (print "  [OK] Gate 5 passed")
   t)
 
+;; Checks that both heap-backed panel layouts work with a constrained daemon stack.
+(def- check-small-stack-gemm! ((sess rt/RtSession) (batch i64) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (assert-ok "small-stack fill A" (rt/rt-fill sess "bf16" (fx* batch (fx* m k)) 1.0)))
+         (b (assert-ok "small-stack fill B" (rt/rt-fill sess "bf16" (fx* batch (fx* k n)) 1.0)))
+         (c (assert-ok "small-stack GEMM/BMM"
+                       (if (fx= batch 1)
+                         (rt/rt-gemm sess a b m n k nil nil)
+                         (rt/rt-bmm sess a b batch m n k nil nil))))
+         (out (assert-ok "small-stack download" (rt/rt-download-bf16 sess c)))
+         (expected (f32-vec-make (fx* batch (fx* m n)) (round-bf16 (f64 k)))))
+    (assert-eq "small-stack output length" (len expected) (len out))
+    (assert-bits-identical "small-stack output" expected out 0)
+    (assert-ok "small-stack free A" (rt/rt-free sess a))
+    (assert-ok "small-stack free B" (rt/rt-free sess b))
+    (assert-ok "small-stack free C" (rt/rt-free sess c))
+    t))
+
+;; Exercises calling-thread and pooled tiles without stacking large GEMM panels under RPC frames.
+(def- test-small-stack! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  ;; Shared-memory RPC nests two daemon command frames; socket RPC only needs one.
+  (let* ((kib (if (equal (sh/getenv "ALIEN_ML_SHM") "0") 256 448))
+         (wrapper (make-thread-wrapper! tmpdir rt-bin 4 kib))
+         (sess (assert-ok "small-stack rt-start" (rt/rt-start wrapper "cpu")))
+         (res (xa-try (lambda ()
+                        (check-small-stack-gemm! sess 1 64 64 64)
+                        (check-small-stack-gemm! sess 1 64 128 600)
+                        (check-small-stack-gemm! sess 64 32 32 64)))))
+    (rt/rt-stop sess)
+    (assert-eq (cat "small-stack GEMM/BMM: " (format-sexp res)) 'ok (at res 0))
+    (print (cat "  [OK] BF16 small-stack GEMM/BMM (" (str kib) " KiB daemon stack)"))
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
@@ -919,6 +956,7 @@
                         t
                         (error (cat "M11 daemon gates failed: " (format-sexp inner))))))
                   (test-gate-4-determinism! tmpdir rt-bin)
+                  (test-small-stack! tmpdir rt-bin)
                   t))))
     (sh/rm-rf tmpdir)
     (if (and (vecp res) (eq (at res 0) 'ok))
