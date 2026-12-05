@@ -10083,9 +10083,11 @@ xa_acr_reactor_node_routines() ->
                                                     'if',
                                                     ['==', msg, 0],
                                                     [
-                                                        'let',
+                                                        'let*',
                                                         [
-                                                            [ab, i64, ['and', ['+', plen, 4119], -4096]],
+                                                            [raw_ab, i64, ['and', ['+', plen, 4119], -4096]],
+                                                            [nsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                                                            [ab, i64, ['if', ['<=', raw_ab, nsz], nsz, raw_ab]],
                                                             [cidx, i64, ['and', tok, 255]],
                                                             [cgen0, i64, [shr, tok, 8]]
                                                         ],
