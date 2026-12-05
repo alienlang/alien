@@ -31,8 +31,9 @@
 ;;;   sql   exp.sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64)
 ;;;         and a zero-caps -O2 compile check of exp.sql.
 ;;;   toml  exp.toml pure TOML v1.0.0 parser and canonical serializer suite (--strict-types --caps none), zero-caps
-;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 1 MiB header + 20k lines
-;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s).
+;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), 1 MiB header + 20k lines
+;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s), and the 16 MB pathological-input and
+;;;         deep-sibling format heap bound (tests/exp_toml_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB, -O1/-O2).
 ;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
@@ -743,6 +744,41 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-sql-a64 repo-dir alien tmp-dir)))
 
+;; Returns the decimal value of the digits starting at i in out, or -1 when no digit starts there (seen? nil).
+(def peak-digits (out i acc seen?)
+  (cond
+    ((and (fx< i (len out)) (fx>= (byte out i) 48) (fx<= (byte out i) 57))
+     (peak-digits out (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte out i) 48)) t))
+    (seen? acc)
+    (t -1)))
+
+;; Returns the PEAK_LIVE=<bytes> figure that --gc-stats prints in out, or -1 when it is absent or has no digits.
+(def peak-live-bytes (out)
+  (let ((at-i (s/index-of out "PEAK_LIVE=")))
+    (if (fx< at-i 0) -1 (peak-digits out (fx+ at-i 10) 0 nil))))
+
+;; Runs file's main with --gc-stats in each mode, requiring exit 0, marker, and a positive PEAK_LIVE of at
+;; most max-live bytes (a missing or malformed figure fails).
+(def run-peak-live-modes (repo-dir alien label file extra marker max-live modes tally) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (desc (cat label " " (mode-label m)))
+           (argv (append (cons alien (mode-flags m))
+                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main" "--gc-stats"))))
+           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (peak (peak-live-bytes out))
+           (ok (and (fx= rc 0) (s/contains out marker) (fx> peak 0) (fx<= peak max-live))))
+      (if ok
+        (print (cat "[PASS] " desc " (PEAK_LIVE=" (str peak) ")"))
+        (progn
+          (print (cat "[FAIL] " desc ": exit " (str rc) ", PEAK_LIVE=" (str peak) " (limit " (str max-live) ")"))
+          (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
+      (run-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
+                           (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
 ;; Builds the exp.toml suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-toml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64)))
@@ -761,7 +797,8 @@
           t1)))))
 
 ;; Section toml: zero-caps compile check of exp.toml, pure TOML v1.0.0 suite in every mode and on AArch64,
-;; and the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s).
+;; the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s), and the 16 MB pathological-input heap bound
+;; (PEAK_LIVE <= 128 MiB under --gc-stats).
 (def run-toml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.toml compiles with --caps none --strict-types -O2"
@@ -772,7 +809,9 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-toml-a64 repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp_toml 1 MiB header + 20k lines in < 1 s" "tests/exp_toml_dos_time.aln"
-      (list "--strict-types" "--caps" "io") "TOML_DOS_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "TOML_DOS_OK" (list 'o1 'o2))
+    (run-peak-live-modes repo-dir alien "exp_toml 16 MB escapes/CRLF/8M-element array/deep-sibling format PEAK_LIVE <= 128 MiB"
+      "tests/exp_toml_mem_test.aln" (list "--strict-types" "--caps" "none") "TOML_MEM_OK" 134217728 (list 'o1 'o2))))
 
 ;; Section graph: strict zero-capability compile, native and GC64K parity, and AArch64 execution.
 (def run-graph (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
