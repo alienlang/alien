@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 600 fns, 0 structs | 236 effectful]
+# [Alien pure view (python) | 610 fns, 0 structs | 243 effectful]
 # effects: sys-exec=65, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1004,16 +1004,59 @@ def xac_realpath(path: Any) -> Any:
 def xac_realpath_missing(path: Any) -> Any:
     return xac_realpath_core(path, True)
 
-# Directory of the running binary, read directly from /proc/self/exe without forking, never from argv[0]/CWD.
-# !caps: !fs-ro
+# Directory of the running binary, read from /proc/self/exe without forking (Linux, never argv[0]/CWD); without
+# /proc (macOS) an absolute argv[0], or a relative one containing '/' (`build/alien`) canonicalized against the CWD.
+# !caps: (!fs-ro !try)
 def xac_real_self_dir(argv0: str) -> str:
     out = sys_readlink("/proc/self/exe")
     if ((not (out is None)) and (al_len(out) > 1) and al_truthy(xac_abs_path_p(out))):
         return xac_dirname(out)
     elif al_truthy(xac_abs_path_p(argv0)):
         return xac_dirname(argv0)
+    elif ((al_len(argv0) > 0) and (string_find(argv0, "/", 0) >= 0)):
+        rp = xac_realpath(argv0)
+        if (stringp(rp) and al_truthy(xac_abs_path_p(rp))):
+            return xac_dirname(rp)
+        else:
+            return ""
     else:
         return ""
+
+# Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
+# every macOS install ships is a regular file, so every Linux code path stays unchanged.
+# !caps: (!fs-ro !try)
+def xac_host_is_macos_p() -> bool:
+    return (
+        xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist")
+        if (xac_try_lstat("/proc/self") is None)
+        else None
+    )
+
+# Physical directory ("/private/tmp" or "/private/var") behind the two root-owned Apple OS symlinks /tmp and /var
+# on a macOS host, or nil for every other path, link target or host (which the symlink guards keep refusing).
+# !caps: (!fs-ro !try)
+def xac_apple_os_symlink_target(p: str) -> Any:
+    if ((al_equal(p, "/tmp") or al_equal(p, "/var")) and al_truthy(xac_host_is_macos_p())):
+        r = xa_try((lambda : sys_readlink(p)))
+        tg = (al_at(r, 1) if al_eq(al_at(r, 0), sym("ok")) else None)
+        phys = ("/private" + p)
+        if (stringp(tg) and
+            (al_equal(tg, ("private" + p)) or al_equal(tg, phys)) and
+            (not al_truthy(xac_lstat_symlink_p("/private"))) and
+            (not al_truthy(xac_lstat_symlink_p(phys))) and
+            al_truthy(xac_dir_p(phys))):
+            return phys
+        else:
+            return None
+    else:
+        return None
+
+# POSIX shell prelude for macOS-reachable scripts (GNU coreutils on Linux, BSD userland on macOS): `st FMT ARGS`
+# runs GNU `stat -c FMT` or the BSD `stat -f` translation (%a %h %Y %Z %s %f %A), `cm_d` applies a directory mode
+# clearing setgid (GNU 5-digit form), `mv_t` replaces a non-directory (`mv -fT` / `mv -fh`), `cp_mode` copies a
+# mode (`chmod --reference`), `os_lnk` admits only the Apple /tmp and /var root symlinks, `sha256_` hashes stdin.
+def xac_sh_portable_fns() -> str:
+    return "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod \"0$1\" -- \"$2\" 2>/dev/null || chmod \"$1\" -- \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod \"$_cm\" -- \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; "
 
 # Join a candidate binary name onto dir only when dir is an absolute path.
 def xac_abs_join(dir: str, name: str) -> str:
@@ -1440,7 +1483,7 @@ def xac_print_help() -> int:
     print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
+    print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
     print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1448,7 +1491,8 @@ def xac_print_help() -> int:
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
-    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)")
+    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
+    print("                            default: temp file cleaned up after run)")
     print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
@@ -1637,15 +1681,20 @@ def xac_non_x64_target_p(opts: XacOpts) -> bool:
     tgt = opts.get("target")
     return (al_bool((not (tgt is None))) and al_bool((not al_equal(tgt, "x86-64-linux"))))
 
-# Check whether any object-emission or host-linking output flag is active.
+# Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
+# link `darwin-tmp-link`).
 def xac_obj_mode_p(opts: XacOpts) -> bool:
     return (
-        al_bool((not (opts.get("out-obj") is None))) or
-        (
-            al_bool((not (opts.get("link-exe") is None))) or
-            (
-                al_bool((not (opts.get("link-shared") is None))) or
-                al_bool((not (opts.get("link-staticlib") is None)))
+        True
+        if (not (opts.get("out-obj") is None))
+        else al_or(
+            opts.get("darwin-tmp-link"),
+            lambda: (
+                al_bool((not (opts.get("link-exe") is None))) or
+                (
+                    al_bool((not (opts.get("link-shared") is None))) or
+                    al_bool((not (opts.get("link-staticlib") is None)))
+                )
             )
         )
     )
@@ -2402,7 +2451,7 @@ def xac_do_assemble(dir: str, opts: XacOpts, emit_ok: bool, t0: int) -> int:
                                         ), 0)[-1]
                                     )
                             )(sys_exec(["/bin/sh", "-c", script, "_", dir, out_path], prog))
-                    )(("set -eu; PATH=/usr/bin:/bin; t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); " + "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod 644 -- \"$t\"; " + "mv -fT -- \"$t\" \"$2\""))
+                    )(("set -eu; PATH=/usr/bin:/bin; " + xac_sh_portable_fns() + "t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); " + "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod 644 -- \"$t\"; " + "mv_t \"$t\" \"$2\""))
             )(xac_path_join(dir, "xa_compiler_all.aln"))
     )(bytes_concat(parts)))
 
@@ -2424,12 +2473,12 @@ def xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult[str]:
             ("Security error: refusing symlinked daemon runtime directory: " + xac_path_symlink_hit(xdg))
         )
     else:
-        sh_pfx = ("chk_pfx() { p=\"$1\"; " + "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; " + "chk_pfx \"$d\" || exit 1; ")
+        sh_pfx = (xac_sh_portable_fns() + "chk_pfx() { p=\"$1\"; " + "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; " + "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; " + "chk_pfx \"$d\" || exit 1; ")
         sh_def = "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\""
         sh_chk = (
-            (sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
+            (sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; cm_d 0700 \"$d\" || exit 1; [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
             if al_truthy(create_p)
-            else (sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"")
+            else (sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"")
         )
         ex = (
             sys_exec(["/bin/sh", "-c", (sh_def + "; " + sh_chk)], "")
@@ -2453,7 +2502,7 @@ def xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult[str]:
 # Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 # !caps: !exec
 def xac_check_daemon_sock(ddir: str, sock: str) -> str:
-    sh_cmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1"
+    sh_cmd = ("PATH=/usr/bin:/bin; " + xac_sh_portable_fns() + "if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(st '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1")
     ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", ddir, sock], "")
     rc = nth(0, ex)
     if al_num_eq(rc, 0):
@@ -2569,7 +2618,7 @@ def xac_daemon_client_endpoint(opts: XacOpts, compiler: Any) -> XacResult[Any]:
 # Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 # !caps: !exec
 def xac_read_trusted_pid(pidfile: str) -> str:
-    sh_cmd = "PATH=/usr/bin:/bin; [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\""
+    sh_cmd = ("PATH=/usr/bin:/bin; " + xac_sh_portable_fns() + "[ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(st '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\"")
     ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", pidfile], "")
     rc = nth(0, ex)
     raw = xac_trim(nth(1, ex))
@@ -2808,7 +2857,7 @@ def xac_acquire_start_lock(lockdir: str, tries: int) -> bool:
     if al_num_eq(rc, 0):
         return True
     elif (tries <= 0):
-        sh_stale = "PATH=/usr/bin:/bin; if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(stat -c '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null"
+        sh_stale = ("PATH=/usr/bin:/bin; " + xac_sh_portable_fns() + "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(st '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null")
         ex2 = sys_exec(["/bin/sh", "-c", sh_stale, "_", lockdir], "")
         return al_bool(al_num_eq(nth(0, ex2), 0))
     else:
@@ -2840,7 +2889,16 @@ def xac_launch_daemon(ddir: str, sock: str, pidfile: str, compiler: str, fingerp
 # The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
 # !caps: !exec
 def xac_daemon_socket_id(sock: str) -> Any:
-    r = sys_exec(["/usr/bin/stat", "-c", "%d:%i:%u:%f", "--", sock], "")
+    r = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            ("PATH=/usr/bin:/bin; " + xac_sh_portable_fns() + "st '%d:%i:%u:%f' -- \"$1\""),
+            "_",
+            sock
+        ],
+        ""
+    )
     if al_num_eq(head(r), 0):
         return head(tail(r))
     else:
@@ -2850,7 +2908,7 @@ def xac_daemon_socket_id(sock: str) -> Any:
 # bound socket in the kernel table (including a daemon that has bound but not called listen).
 # !caps: !exec
 def xac_reap_stale_daemon_sock(sock: str, socket_id: str) -> bool:
-    cmd = ("set -eu; PATH=/usr/bin:/bin; " + "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; " + "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; " + "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; " + "while IFS= read -r p; do case \"$p\" in " + "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; " + "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n" + "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"")
+    cmd = ("set -eu; PATH=/usr/bin:/bin; " + xac_sh_portable_fns() + "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; " + "[ \"$(st '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; " + "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; " + "while IFS= read -r p; do case \"$p\" in " + "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; " + "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n" + "[ \"$(st '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"")
     ex = sys_exec(["/bin/sh", "-c", cmd, "_", sock, xac_trim(socket_id)], "")
     return al_bool(al_num_eq(head(ex), 0))
 
@@ -3026,7 +3084,7 @@ def xac_ensure_gitattributes(attr_line: str) -> list[Any]:
         [
             "/bin/sh",
             "-c",
-            "PATH=/usr/bin:/bin; if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then chmod --reference=.gitattributes -- \"$t\"; else chmod 644 -- \"$t\"; fi; } && mv -fT -- \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }",
+            ("PATH=/usr/bin:/bin; " + xac_sh_portable_fns() + "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then cp_mode .gitattributes \"$t\"; else chmod 644 -- \"$t\"; fi; } && mv_t \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }"),
             "_",
             attr_line
         ],
@@ -3228,6 +3286,58 @@ def xac_host_darwin_p() -> bool:
     ex = sys_exec(["uname", "-s"], "")
     s = (xac_trim(nth(1, ex)) if al_num_eq(nth(0, ex), 0) else "")
     return al_equal(s, "Darwin")
+
+# Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
+# gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
+# !caps: (!fs-ro !exec !try)
+def xac_host_macos_arm64_p() -> bool:
+    return (
+        (
+            lambda ex:
+                (al_bool(al_num_eq(nth(0, ex), 0)) and al_equal(xac_trim(nth(1, ex)), "Darwin arm64"))
+        )(sys_exec(["uname", "-sm"], ""))
+        if al_truthy(xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist"))
+        else None
+    )
+
+# True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
+# --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
+# local
+def xac_source_build_p(opts: XacOpts) -> bool:
+    return (
+        (al_bool((not (opts.get("file") is None))) or al_bool((not (opts.get("manifest") is None)))) and
+        (al_bool((opts.get("help") is None)) and al_bool((xac_active_non_compile_flag(opts) is None)))
+    )
+
+# Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
+# aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
+# without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
+# removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
+# !caps: (!fs-ro !exec !try)
+def xac_host_darwin_opts(opts: XacOpts) -> XacOpts:
+    tgt = opts.get("target")
+    if ((not al_truthy(xac_source_build_p(opts))) or
+        (not ((tgt is None) or al_equal(tgt, "aarch64-apple-darwin"))) or
+        (not al_truthy(xac_host_macos_arm64_p()))):
+        return opts
+    else:
+        o1 = (map_put(opts, "target", "aarch64-apple-darwin") if (tgt is None) else opts)
+        if al_truthy(o1.get("lib")):
+            return o1
+        elif ((not (o1.get("bin") is None)) and al_num_eq(xac_output_mode_count(o1), 1)):
+            return map_put(map_del(o1, "bin"), "link-exe", o1.get("bin"))
+        elif al_num_eq(xac_output_mode_count(o1), 0):
+            return map_put(o1, "darwin-tmp-link", True)
+        else:
+            return o1
+
+# Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
+# !caps: (!fs-ro !exec !try)
+def xac_host_darwin_result(r: XacResult[Any]) -> XacResult[Any]:
+    if al_truthy(head(r)):
+        return cons(True, xac_host_darwin_opts(tail(r)))
+    else:
+        return r
 
 # Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 # `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
@@ -4511,11 +4621,23 @@ def xac_preflight_link_tool(opts: XacOpts) -> XacResult[Any]:
         else:
             return cons(True, ln)
     else:
-        cc = xac_find_host_bin("cc")
+        cc = (xac_find_apple_cc() if al_truthy(xac_apple_target_p(opts)) else xac_find_host_bin("cc"))
         if (cc is None):
             return cons(None, ("--" + mode + " requires host C compiler 'cc' (not found on PATH)"))
         else:
             return cons(True, cc)
+
+# Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
+# `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_find_apple_cc() -> Any:
+    ev = xac_getenv("CC")
+    hit = (None if ((ev is None) or al_num_eq(al_len(ev), 0) or al_truthy(xac_has_bad_path_ctrl_p(ev))) else ((ev if al_truthy(xac_jit_safe_exec_p(ev)) else None) if al_truthy(xac_abs_path_p(ev)) else (None if (string_find(ev, "/", 0) >= 0) else xac_find_host_bin(ev))))
+    if (hit is None):
+        return xac_find_host_bin("cc")
+    else:
+        return hit
 
 # Prefix each item in a reversed list with pfx and append sfx in original CLI order (Windows /libpath: and .lib).
 def xac_wrap_link_args_loop(items: XacStrList, pfx: str, sfx: str, acc: XacStrList) -> XacStrList:
@@ -4558,7 +4680,7 @@ def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: 
     elif al_truthy(xac_windows_target_p(opts)):
         return xac_build_win_link_argv(opts, tool, obj_path, out_path)
     elif (not (opts.get("link-shared") is None)):
-        head_2 = ([tool, "-dynamiclib", obj_path] if al_truthy(apple) else ([tool, "-shared", obj_path] if al_truthy(android) else [tool, "-shared", obj_path, "-pthread"]))
+        head_2 = (append([tool, "-dynamiclib"], xac_darwin_link_arch_args(opts), [obj_path]) if al_truthy(apple) else ([tool, "-shared", obj_path] if al_truthy(android) else [tool, "-shared", obj_path, "-pthread"]))
         return append(
             head_2,
             dir_args,
@@ -4566,8 +4688,23 @@ def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: 
             (["-llog", "-o", out_path] if al_truthy(android) else ["-o", out_path])
         )
     else:
-        head_2 = ([tool, obj_path] if (al_truthy(apple) or al_truthy(android)) else [tool, obj_path, "-pthread"])
-        return append(head_2, dir_args, lib_args, ["-o", out_path])
+        head_2 = (append([tool], xac_darwin_link_arch_args(opts), [obj_path]) if al_truthy(apple) else ([tool, obj_path] if al_truthy(android) else [tool, obj_path, "-pthread"]))
+        return append(
+            head_2,
+            dir_args,
+            lib_args,
+            ["-o", out_path],
+            (["-lpthread", "-lm"] if al_truthy(xac_darwin_target_p(opts)) else None)
+        )
+
+# clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
+# ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
+# local
+def xac_darwin_link_arch_args(opts: XacOpts) -> XacStrList:
+    if al_truthy(xac_darwin_target_p(opts)):
+        return ["-arch", "arm64", ("-mmacosx-version-min=" + al_map_get_or(opts, "minos", "14.0"))]
+    else:
+        return None
 
 # Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm).
 def xac_staged_obj_name(opts: XacOpts) -> str:
@@ -4589,8 +4726,22 @@ def xac_echo_cross_link_cmd(opts: XacOpts, argv: XacStrList) -> Any:
         return None
 
 # Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
+# A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 # !caps: (!io !fs !exec !try)
 def xac_do_compile_obj(opts: XacOpts, compiler: str, t0: int) -> int:
+    if al_truthy(opts.get("darwin-tmp-link")):
+        return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), dir(xac_mktemp_dir("xa_cli_bin"))(), (
+            lambda rc:
+                (xac_rm_temp_dir(dir), rc)[-1]
+        )(xac_do_compile_obj_at(map_put(opts, "link-exe", xac_path_join(dir, "a.out")), compiler, t0)))
+    else:
+        return xac_do_compile_obj_at(opts, compiler, t0)
+
+# `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
+# Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
+# local
+# !caps: (!io !fs !exec !try)
+def xac_do_compile_obj_at(opts: XacOpts, compiler: str, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), link_tool(xac_preflight_link_tool(opts))(), (
         lambda out_obj:
             (
@@ -4602,69 +4753,80 @@ def xac_do_compile_obj(opts: XacOpts, compiler: str, t0: int) -> int:
                                     (
                                         lambda dest:
                                             (
-                                                lambda will_run:
+                                                lambda tmp_link:
                                                     (
-                                                        lambda emit_ok:
-                                                            xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), (
-                                                                lambda staged_obj:
-                                                                    (
-                                                                        lambda cmd:
+                                                        lambda will_run:
+                                                            (
+                                                                lambda emit_ok:
+                                                                    xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), (
+                                                                        lambda staged_obj:
                                                                             (
-                                                                                lambda ex:
+                                                                                lambda cmd:
                                                                                     (
-                                                                                        lambda rc:
+                                                                                        lambda ex:
                                                                                             (
-                                                                                                lambda out:
+                                                                                                lambda rc:
                                                                                                     (
-                                                                                                        lambda err:
-                                                                                                            ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0))[-1] if (not al_num_eq(rc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
-                                                                                                                xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
-                                                                                                                if al_truthy(opts.get("json"))
-                                                                                                                else (xac_forward_io(out, err), xac_err("compiler produced no object output"))[-1]
-                                                                                                            ))[-1] if (not al_truthy(xac_regular_file_p(staged_obj))) else ((
-                                                                                                                lambda pub_ok:
-                                                                                                                    (xac_rm_temp_dir(tmp_dir), (
-                                                                                                                        xac_err_opts(opts, "compile", ("could not publish output: " + out_obj), 1, t0)
-                                                                                                                        if (not al_truthy(pub_ok))
-                                                                                                                        else ((xac_emit_build_ok(opts, out_obj, "obj", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
-                                                                                                                    ))[-1]
-                                                                                                            )(sys_rename(staged_obj, out_obj)) if (not (out_obj is None)) else (
-                                                                                                                lambda staged_link:
-                                                                                                                    (
-                                                                                                                        lambda lcmd:
+                                                                                                        lambda out:
+                                                                                                            (
+                                                                                                                lambda err:
+                                                                                                                    ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0))[-1] if (not al_num_eq(rc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                        xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
+                                                                                                                        if al_truthy(opts.get("json"))
+                                                                                                                        else (xac_forward_io(out, err), xac_err("compiler produced no object output"))[-1]
+                                                                                                                    ))[-1] if (not al_truthy(xac_regular_file_p(staged_obj))) else ((
+                                                                                                                        lambda pub_ok:
+                                                                                                                            (xac_rm_temp_dir(tmp_dir), (
+                                                                                                                                xac_err_opts(opts, "compile", ("could not publish output: " + out_obj), 1, t0)
+                                                                                                                                if (not al_truthy(pub_ok))
+                                                                                                                                else ((xac_emit_build_ok(opts, out_obj, "obj", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
+                                                                                                                            ))[-1]
+                                                                                                                    )(sys_rename(staged_obj, out_obj)) if (not (out_obj is None)) else (
+                                                                                                                        lambda staged_link:
                                                                                                                             (
-                                                                                                                                lambda _echo:
+                                                                                                                                lambda lcmd:
                                                                                                                                     (
-                                                                                                                                        lambda lex:
+                                                                                                                                        lambda _echo:
                                                                                                                                             (
-                                                                                                                                                lambda lrc:
+                                                                                                                                                lambda lex:
                                                                                                                                                     (
-                                                                                                                                                        lambda lout:
+                                                                                                                                                        lambda lrc:
                                                                                                                                                             (
-                                                                                                                                                                lambda lerr:
+                                                                                                                                                                lambda lout:
                                                                                                                                                                     (
-                                                                                                                                                                        lambda bname:
-                                                                                                                                                                            (xac_safe_unlink(staged_obj), ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, lout, lerr, lrc, (bname + " failed"), t0))[-1] if (not al_num_eq(lrc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
-                                                                                                                                                                                xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, (bname + " produced no output")), 1, t0)
-                                                                                                                                                                                if al_truthy(opts.get("json"))
-                                                                                                                                                                                else (xac_forward_io(lout, lerr), xac_err((bname + " produced no output")))[-1]
-                                                                                                                                                                            ))[-1] if (not al_truthy(xac_regular_file_p(staged_link))) else ((xac_rm_temp_dir(tmp_dir), xac_err_opts(opts, "compile", ("could not publish output: " + dest), 1, t0))[-1] if (not al_truthy(sys_rename(staged_link, dest))) else (xac_rm_temp_dir(tmp_dir), (xac_emit_build_ok(opts, dest, bname, lerr, t0) if al_truthy(emit_ok) else None), (xac_run_built(opts, dest, None, bname, t0) if al_truthy(will_run) else 0))[-1]))))[-1]
-                                                                                                                                                                    )(("link-staticlib" if (not (link_static is None)) else ("link-shared" if (not (link_shared is None)) else "link-exe")))
-                                                                                                                                                            )(nth(2, lex))
-                                                                                                                                                    )(nth(1, lex))
-                                                                                                                                            )(nth(0, lex))
-                                                                                                                                    )(sys_exec(lcmd, ""))
-                                                                                                                            )(xac_echo_cross_link_cmd(opts, lcmd))
-                                                                                                                    )(xac_build_host_link_argv(opts, link_tool, staged_obj, staged_link))
-                                                                                                            )(xac_path_join(tmp_dir, "out_linked")))))
-                                                                                                    )(nth(2, ex))
-                                                                                            )(nth(1, ex))
-                                                                                    )(nth(0, ex))
-                                                                            )(sys_exec(cmd, ""))
-                                                                    )(xac_obj_compile_argv(opts, compiler, staged_obj))
-                                                            )(xac_path_join(tmp_dir, xac_staged_obj_name(opts))))
-                                                    )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else True))
-                                            )((al_bool((not (link_exe is None))) and al_bool((not (opts.get("run") is None)))))
+                                                                                                                                                                        lambda lerr:
+                                                                                                                                                                            (
+                                                                                                                                                                                lambda bname:
+                                                                                                                                                                                    (xac_safe_unlink(staged_obj), ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, lout, lerr, lrc, (bname + " failed"), t0))[-1] if (not al_num_eq(lrc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                                                                                        xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, (bname + " produced no output")), 1, t0)
+                                                                                                                                                                                        if al_truthy(opts.get("json"))
+                                                                                                                                                                                        else (xac_forward_io(lout, lerr), xac_err((bname + " produced no output")))[-1]
+                                                                                                                                                                                    ))[-1] if (not al_truthy(xac_regular_file_p(staged_link))) else ((xac_rm_temp_dir(tmp_dir), xac_err_opts(opts, "compile", ("could not publish output: " + dest), 1, t0))[-1] if (not al_truthy(sys_rename(staged_link, dest))) else (xac_rm_temp_dir(tmp_dir), (xac_emit_build_ok(opts, dest, bname, lerr, t0) if al_truthy(emit_ok) else None), (xac_run_built(opts, dest, tmp_link, bname, t0) if al_truthy(will_run) else 0))[-1]))))[-1]
+                                                                                                                                                                            )(("link-staticlib" if (not (link_static is None)) else ("link-shared" if (not (link_shared is None)) else "link-exe")))
+                                                                                                                                                                    )(nth(2, lex))
+                                                                                                                                                            )(nth(1, lex))
+                                                                                                                                                    )(nth(0, lex))
+                                                                                                                                            )(sys_exec(lcmd, ""))
+                                                                                                                                    )(xac_echo_cross_link_cmd(opts, lcmd))
+                                                                                                                            )(xac_build_host_link_argv(opts, link_tool, staged_obj, staged_link))
+                                                                                                                    )(xac_path_join(tmp_dir, "out_linked")))))
+                                                                                                            )(nth(2, ex))
+                                                                                                    )(nth(1, ex))
+                                                                                            )(nth(0, ex))
+                                                                                    )(sys_exec(cmd, ""))
+                                                                            )(xac_obj_compile_argv(opts, compiler, staged_obj))
+                                                                    )(xac_path_join(tmp_dir, xac_staged_obj_name(opts))))
+                                                            )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if al_truthy(tmp_link) else True)))
+                                                    )((
+                                                            (
+                                                                True
+                                                                if (not (opts.get("run") is None))
+                                                                else (al_bool((not (opts.get("acr") is None))) if al_truthy(tmp_link) else None)
+                                                            )
+                                                            if (not (link_exe is None))
+                                                            else None
+                                                        ))
+                                            )(al_bool((not (opts.get("darwin-tmp-link") is None))))
                                     )((
                                             out_obj
                                             if al_truthy(out_obj)
@@ -5123,8 +5285,13 @@ def xac_ensure_bundle_cached(xao_dir: Any, bundle_src: str) -> XacResult[str]:
         if (not (shit is None)):
             return cons(None, ("Security error: refusing symlinked --xao-cache path: " + shit))
         else:
-            script = ("set -eu; PATH=/usr/bin:/bin; umask 077; " + "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); chk_pfx \"$directory\"; me=$(id -u); " + "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; " + "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; " + "parent=$directory; while :; do " + "if [ -e \"$parent\" ]; then " + "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; " + "mode=$(/usr/bin/stat -c %a -- \"$parent\"); " + "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; " + "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; " + "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(stat -c %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; " + "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; " + "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; " + "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; " + "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\"")
-            ex = sys_exec(["/bin/sh", "-c", script, "_", xao_dir], bundle_src)
+            script = ("set -eu; PATH=/usr/bin:/bin; umask 077; " + xac_sh_portable_fns() + "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; " + "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$2; case $directory in /*) ;; *) exit 1;; esac; chk_pfx \"$directory\"; me=$(id -u); " + "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; " + "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(st %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; " + "parent=$directory; while :; do " + "if [ -e \"$parent\" ]; then " + "owner=$(st %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; " + "mode=$(st %a -- \"$parent\"); " + "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; " + "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; " + "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(st %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; " + "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; " + "digest=$(sha256_ < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; " + "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(st %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; " + "else mv_t \"$t\" \"$f\"; fi; printf %s \"$f\"")
+            phys = xac_realpath_missing(xao_dir)
+            ex = (
+                sys_exec(["/bin/sh", "-c", script, "_", xao_dir, phys], bundle_src)
+                if stringp(phys)
+                else [1, "", ""]
+            )
             if al_num_eq(head(ex), 0):
                 return cons(True, head(tail(ex)))
             else:
@@ -6342,20 +6509,35 @@ def xac_macro_digest(src: str) -> str:
     return xac_macro_hex_loop(sha256(src), 0, None)
 
 # Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
+# GNU dd byte-offset flags on Linux; macOS (BSD dd has no iflag=skip_bytes) reads the span with tail -c | head -c.
 # local
-# !caps: !exec
+# !caps: (!fs-ro !exec !try)
 def xac_macro_compiler_span(path: str, offset: int) -> Any:
-    r = sys_exec(
-        [
-            "dd",
-            ("if=" + path),
-            "bs=4096",
-            "iflag=skip_bytes,fullblock",
-            ("skip=" + str(offset)),
-            "count=1",
-            "status=none"
-        ],
-        ""
+    r = (
+        sys_exec(
+            [
+                "/bin/sh",
+                "-c",
+                "PATH=/usr/bin:/bin; tail -c \"+$2\" -- \"$1\" | head -c 4096",
+                "_",
+                path,
+                str(al_wrap((offset + 1)))
+            ],
+            ""
+        )
+        if al_truthy(xac_host_is_macos_p())
+        else sys_exec(
+            [
+                "dd",
+                ("if=" + path),
+                "bs=4096",
+                "iflag=skip_bytes,fullblock",
+                ("skip=" + str(offset)),
+                "count=1",
+                "status=none"
+            ],
+            ""
+        )
     )
     if (al_num_eq(head(r), 0) and al_num_eq(al_len(nth(1, r)), 4096)):
         return nth(1, r)
@@ -7295,7 +7477,11 @@ def xac_walk_abs_symlink_stack(segs: XacStrList, stk: XacStrList) -> Any:
         else:
             next_p = (("/" + seg) if (stk is None) else (head(stk) + "/" + seg))
             if al_truthy(xac_lstat_symlink_p(next_p)):
-                return next_p
+                os = (xac_apple_os_symlink_target(next_p) if (stk is None) else None)
+                if (os is None):
+                    return next_p
+                else:
+                    return xac_walk_abs_symlink_stack(rem, [os, "/private"])
             else:
                 return xac_walk_abs_symlink_stack(rem, cons(next_p, stk))
 
@@ -9778,10 +9964,9 @@ def xac_verify_opt_cert(lean_exe: str, opt_dir: str, self_dir: str, expected_rw:
 # Fingerprint the verified source with SHA-256 and print the --verify success report in JSON or text format.
 # !caps: (!io !fs !exec)
 def xac_emit_verify_ok(opts: XacOpts, path: str, source: str, contracts: int, theorems: int, opt_thms: int, lean_lines: int, t0: int) -> int:
-    hash_run = sys_exec(["/usr/bin/sha256sum"], read_file(source))
-    hash_line = head(tail(hash_run))
+    hash_line = xac_macro_digest(read_file(source))
     ms = xac_format_ms((sys_time_ns() - t0))
-    if ((not al_num_eq(head(hash_run), 0)) or (al_len(hash_line) < 64)):
+    if (al_len(hash_line) < 64):
         return xac_err_opts(opts, "verify", "could not fingerprint checked source", 1, t0)
     else:
         digest = al_sub(hash_line, 0, 64)
@@ -10051,10 +10236,9 @@ def xac_run_opt_for_verify_native(opts: XacOpts, self_dir: str, verify_bin: str,
 # Fingerprint the verified source with SHA-256 and print the --verify-native success report in JSON or text format.
 # !caps: (!io !fs !exec)
 def xac_emit_verify_native_ok(opts: XacOpts, path: str, source: str, contracts: int, specs: int, laws: int, vcs: int, certs: int, opt_rw: int, opt_certs: int, t0: int) -> int:
-    hash_run = sys_exec(["/usr/bin/sha256sum"], read_file(source))
-    hash_line = head(tail(hash_run))
+    hash_line = xac_macro_digest(read_file(source))
     ms = xac_format_ms((sys_time_ns() - t0))
-    if ((not al_num_eq(head(hash_run), 0)) or (al_len(hash_line) < 64)):
+    if (al_len(hash_line) < 64):
         return xac_err_opts(opts, "verify-native", "could not fingerprint checked source", 1, t0)
     else:
         digest = al_sub(hash_line, 0, 64)
@@ -11408,7 +11592,7 @@ def xa_cli_main() -> int:
                 if al_truthy(xac_list_contains_p(args, "--json"))
                 else xac_err(e)
             )
-        ), (opts0(xac_parse_args_loop(args, xac_default_opts())))(_args(xac_validate_args(opts0.get("args")))), (
+        ), (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts0.get("args")))), (
             lambda source_output_err:
                 (
                     lambda pre_err:
