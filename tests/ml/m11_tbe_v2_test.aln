@@ -214,9 +214,13 @@
                                                 batch n-tables d 0.05 1e-6 0.001 1 t))))
       (stress-scratch-arena-loop! sess (fx+ step 1) n-steps w-h acc-h dout-h ro-h idx-h bo-h batch n-tables d))))
 
-;; Gate 1: Tests parallel deterministic TBE_BWD_ADAGRAD across 1/2/4/8 threads + D>256 + arena reuse.
+;; Reads an INFO map key as a string (defaulting to "").
+(def info-field! (sess key) (!io !net !try)
+  (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) key ""))
+
+;; Gate 1: Tests parallel deterministic TBE_BWD_ADAGRAD across 1/2/4/8 threads (Path A & Path B) + lazy pool init + D>256 + arena reuse.
 (def test-gate1-parallel-det-bwd! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
-  (print "[Gate 1] Parallel deterministic TBE_BWD_ADAGRAD (1 vs 2 vs 4 vs 8 threads, D=64 & D=272)...")
+  (print "[Gate 1] Parallel deterministic TBE_BWD_ADAGRAD (1/2/4/8T Path A & Path B, lazy pool init, D=64 & D=272)...")
   (let* ((n-tables 8)
          (batch 16)
          (d 64)
@@ -240,11 +244,19 @@
          (s8 (start-daemon-with-env! rt-bin tmpdir "t8" "ALIEN_ML_THREADS=8"))
          (tr (xa-try
                (lambda ()
-                 ;; Unweighted SUM + wd=0.01 across 1, 2, 4, 8 threads -> bit-identical!
+                 ;; F1 regression: fresh daemons start with pool_threads=0 before any parallel op.
+                 (assert-eq "fresh s2 pool_threads=0" "0" (info-field! s2 "pool_threads"))
+                 (assert-eq "fresh s4 pool_threads=0" "0" (info-field! s4 "pool_threads"))
+                 (assert-eq "fresh s8 pool_threads=0" "0" (info-field! s8 "pool_threads"))
+                 ;; Unweighted SUM + wd=0.01 across 1, 2, 4, 8 threads (Path A) -> bit-identical!
                  (let* ((r1 (run-bwd-once! s1 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t))
                         (r2 (run-bwd-once! s2 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t))
                         (r4 (run-bwd-once! s4 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t))
                         (r8 (run-bwd-once! s8 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t)))
+                   ;; F1 regression: prove TBE_BWD_ADAGRAD actually initialized & used >1 threads!
+                   (assert-eq "s2 pool_threads=2 after TBE_BWD" "2" (info-field! s2 "pool_threads"))
+                   (assert-eq "s4 pool_threads=4 after TBE_BWD" "4" (info-field! s4 "pool_threads"))
+                   (assert-eq "s8 pool_threads=8 after TBE_BWD" "8" (info-field! s8 "pool_threads"))
                    (assert-exact-list "bwd sum w 1 vs 2" (car r1) (car r2))
                    (assert-exact-list "bwd sum a 1 vs 2" (cdr r1) (cdr r2))
                    (assert-exact-list "bwd sum w 1 vs 4" (car r1) (car r4))
@@ -253,6 +265,24 @@
                    (assert-exact-list "bwd sum a 1 vs 8" (cdr r1) (cdr r8))
                    (check-inactive-rows tables 0 d (ten/tensor-to-list flat-w) (car r8)
                                         (ten/tensor-to-list acc-init) (cdr r8)))
+                 ;; Path B (single-table T=1 cyclic row-block parallel) across 1 vs 4 vs 8 threads -> bit-identical!
+                 (let* ((tbl1 (make-tbe-tables 0 1 d '()))
+                        (pw1 (tbe/tbe-pack-tables tbl1))
+                        (fw1 (car pw1))
+                        (ro1 (cdr pw1))
+                        (tr1 (car (ten/tensor-shape fw1)))
+                        (b1 32)
+                        (bags1 (make-all-skewed-bags tbl1 b1 0 '()))
+                        (csr1 (tbe/tbe-pack-csr-batch bags1))
+                        (acc1 (ten/tensor-from-f32-list (list tr1) (make-const-f64 tr1 0.1 '())))
+                        (do1 (ten/tensor-from-f32-list (list b1 1 d) (make-det-f64 0 (fx* b1 d) 88 '())))
+                        (p1 (run-bwd-once! s1 fw1 ro1 (car csr1) (cdr csr1) nil acc1 do1 b1 1 d 0.09 1e-6 0.005 0 t))
+                        (p4 (run-bwd-once! s4 fw1 ro1 (car csr1) (cdr csr1) nil acc1 do1 b1 1 d 0.09 1e-6 0.005 0 t))
+                        (p8 (run-bwd-once! s8 fw1 ro1 (car csr1) (cdr csr1) nil acc1 do1 b1 1 d 0.09 1e-6 0.005 0 t)))
+                   (assert-exact-list "bwd Path B w 1 vs 4" (car p1) (car p4))
+                   (assert-exact-list "bwd Path B a 1 vs 4" (cdr p1) (cdr p4))
+                   (assert-exact-list "bwd Path B w 1 vs 8" (car p1) (car p8))
+                   (assert-exact-list "bwd Path B a 1 vs 8" (cdr p1) (cdr p8)))
                  ;; Weighted MEAN + wd=0.0 + out-of-place across 1 vs 8 threads -> bit-identical!
                  (let* ((r1w (run-bwd-once! s1 flat-w row-offs idxs boffs psw acc-init dout batch n-tables d 0.08 1e-5 0.0 1 nil))
                         (r8w (run-bwd-once! s8 flat-w row-offs idxs boffs psw acc-init dout batch n-tables d 0.08 1e-5 0.0 1 nil)))
@@ -367,7 +397,14 @@
                                                       (ten/tensor-rt-handle i1) (ten/tensor-rt-handle bo1) nil batch n-tables d 4 1)))
          (qv40 (assert-ok "qv40" (xrt/ml-to-host-list! s-nopf (ten/tensor-from-rt-handle qf40 'f32 (list batch n-tables d)))))
          (qv41 (assert-ok "qv41" (xrt/ml-to-host-list! s-pf (ten/tensor-from-rt-handle qf41 'f32 (list batch n-tables d)))))
-         (_c4 (assert-exact-list (cat "pf q4 D=" (str d)) qv40 qv41)))
+         (_c4 (assert-exact-list (cat "pf q4 D=" (str d)) qv40 qv41))
+         ;; Backward prefetch bit-exactness (PF=0 vs PF=16)
+         (acc-t (ten/tensor-from-f32-list (list total-rows) (make-const-f64 total-rows 0.1 '())))
+         (dout-t (ten/tensor-from-f32-list (list batch n-tables d) (make-det-f64 0 (fx* (fx* batch n-tables) d) 19 '())))
+         (rb0 (run-bwd-once! s-nopf fw ro idxs boffs nil acc-t dout-t batch n-tables d 0.05 1e-6 0.001 0 t))
+         (rb1 (run-bwd-once! s-pf fw ro idxs boffs nil acc-t dout-t batch n-tables d 0.05 1e-6 0.001 0 t))
+         (_c5 (assert-exact-list (cat "pf bwd w D=" (str d)) (car rb0) (car rb1)))
+         (_c6 (assert-exact-list (cat "pf bwd a D=" (str d)) (cdr rb0) (cdr rb1))))
     (rt/rt-free s-nopf f0) (rt/rt-free s-nopf wf0) (rt/rt-free s-nopf qf80) (rt/rt-free s-nopf qf40)
     (rt/rt-free s-nopf (car q80)) (rt/rt-free s-nopf (cdr q80)) (rt/rt-free s-nopf (car q40)) (rt/rt-free s-nopf (cdr q40))
     (rt/rt-free s-nopf (ten/tensor-rt-handle w0)) (rt/rt-free s-nopf (ten/tensor-rt-handle ro0))
@@ -380,15 +417,18 @@
     (rt/rt-free s-pf (ten/tensor-rt-handle p1))
     t))
 
-;; Gate 2: Verifies software prefetch bit-exactness across D in {16, 64, 77, 128}.
+;; Gate 2: Verifies backward prefetch & TBE_FWD/TBE_QUANT_FWD bit-exactness across D in {16, 64, 77, 128} + fresh pool init.
 (def test-gate2-prefetch! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
-  (print "[Gate 2] TBE_FWD & TBE_QUANT_FWD software prefetch (PF=0 vs PF=16, D=16/64/77/128)...")
+  (print "[Gate 2] TBE_BWD prefetch & TBE_FWD/TBE_QUANT_FWD parity (PF=0 vs PF=16, D=16/64/77/128, fresh pool init)...")
   (let* ((s-nopf (start-daemon-with-env! rt-bin tmpdir "pf0" "ALIEN_ML_THREADS=4 ALIEN_ML_TBE_PREFETCH=0"))
          (s-pf (start-daemon-with-env! rt-bin tmpdir "pf16" "ALIEN_ML_THREADS=4 ALIEN_ML_TBE_PREFETCH=16"))
          (tr (xa-try
                (lambda ()
-                 (check-prefetch-dim! s-nopf s-pf 16)
+                 ;; F1 regression: verify fresh TBE_FWD initializes pool_threads from 0 to 4.
+                 (assert-eq "fresh s-pf pool_threads=0" "0" (info-field! s-pf "pool_threads"))
                  (check-prefetch-dim! s-nopf s-pf 64)
+                 (assert-eq "s-pf pool_threads=4 after TBE_FWD" "4" (info-field! s-pf "pool_threads"))
+                 (check-prefetch-dim! s-nopf s-pf 16)
                  (check-prefetch-dim! s-nopf s-pf 77)
                  (check-prefetch-dim! s-nopf s-pf 128)
                  t))))
@@ -396,7 +436,7 @@
     (rt/rt-stop s-pf)
     (if (eq (at tr 0) 'ok)
       (progn
-        (print "  [OK] TBE_FWD & TBE_QUANT_FWD prefetch (PF=16) bit-identical to PF=0 across D=16,64,77,128")
+        (print "  [OK] TBE_BWD prefetch (PF=16) & TBE_FWD/QUANT_FWD bit-identical to PF=0 across D=16,64,77,128")
         t)
       (error (str (at tr 1))))))
 
@@ -428,7 +468,26 @@
       (rt/rt-free sess f32-h)
       vals)))
 
-;; Gate 3: Verifies BF16/FP16 TBE_FWD, RNE, reproducible Philox SR, and 50-step training parity.
+;; Runs a precompiled TBE_BWD_ADAGRAD_SR plan n-steps times in a loop.
+(def run-plan-sr-steps! (sess pid step n-steps in-hs) (!io !net !try)
+  (if (fx>= step n-steps)
+    t
+    (let* ((outs (assert-ok (cat "plan sr step " (str step)) (rt/rt-plan-run sess pid in-hs '())))
+           (_f (rt/rt-free sess (car outs))))
+      (run-plan-sr-steps! sess pid (fx+ step 1) n-steps in-hs))))
+
+;; Runs n-steps direct TBE_BWD_ADAGRAD_SR calls with fixed step=0 (to verify auto-increment differs).
+(def run-frozen-step0-loop! (sess step n-steps w-h acc-h dout-h ro-h idx-h bo-h
+                             batch n-tables d lr eps wd sr-seed) (!io !fs !net !try)
+  (if (fx>= step n-steps)
+    t
+    (let ((_r (assert-ok (cat "frozen step " (str step))
+                         (tbrt/tbe-bwd-adagrad-sr! sess w-h acc-h dout-h ro-h idx-h bo-h nil
+                                                   batch n-tables d lr eps wd 0 t 1 sr-seed 0))))
+      (run-frozen-step0-loop! sess (fx+ step 1) n-steps w-h acc-h dout-h ro-h idx-h bo-h
+                              batch n-tables d lr eps wd sr-seed))))
+
+;; Gate 3: Verifies BF16/FP16 TBE_FWD, RNE, reproducible Philox SR, plan-mode SR step advancement, and 50-step parity.
 (def test-gate3-bf16-f16-sr! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
   (print "[Gate 3] BF16/FP16 TBE_FWD & TBE_BWD_ADAGRAD_SR (RNE, Philox SR reproducibility, 50-step parity)...")
   (let* ((n-tables 4)
@@ -579,9 +638,69 @@
                                                                   (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
                                                                   nil batch n-tables d lr eps wd 0 t 1 42 0)
                                         "ERR_STALE_HANDLE")
+                   ;; F2 regression: PLAN_RUN with TBE_BWD_ADAGRAD_SR advances step per run (matches direct 0..4, differs from frozen step=0)
+                   ;; and also supports an explicit i64 scalar step ref p:6.
+                   (let* ((w-pl (daemon-cast! s4 (ten/tensor-rt-handle w0-src) "bf16"))
+                          (a-pl (assert-ok "a-pl" (xrt/ml-upload-tensor! s4 acc-init)))
+                          (w-dir (daemon-cast! s4 (ten/tensor-rt-handle w0-src) "bf16"))
+                          (a-dir (assert-ok "a-dir" (xrt/ml-upload-tensor! s4 acc-init)))
+                          (w-frz (daemon-cast! s4 (ten/tensor-rt-handle w0-src) "bf16"))
+                          (a-frz (assert-ok "a-frz" (xrt/ml-upload-tensor! s4 acc-init)))
+                          (op-auto (tbrt/tbe-bwd-adagrad-sr-plan-op "p:0" "p:1" "p:2" "p:3" "p:4" "p:5" "none"
+                                                                    batch n-tables d lr eps wd 0 1 4242 0))
+                          (pid-auto (assert-ok "plan sr auto" (rt/rt-plan-create s4 6 '(0) (list op-auto))))
+                          (pl-ins (list w-pl (ten/tensor-rt-handle a-pl) (ten/tensor-rt-handle rd4)
+                                        (ten/tensor-rt-handle rro4) (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)))
+                          (_ra (run-plan-sr-steps! s4 pid-auto 0 5 pl-ins))
+                          (_rd (run-50-steps-loop! s4 0 5 w-dir (ten/tensor-rt-handle a-dir)
+                                                   (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4)
+                                                   (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
+                                                   batch n-tables d lr eps wd 1 4242))
+                          (_rf (run-frozen-step0-loop! s4 0 5 w-frz (ten/tensor-rt-handle a-frz)
+                                                       (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4)
+                                                       (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
+                                                       batch n-tables d lr eps wd 4242))
+                          (v-pl (download-as-f32-list! s4 w-pl 'bf16 w-shape))
+                          (v-dir (download-as-f32-list! s4 w-dir 'bf16 w-shape))
+                          (v-frz (download-as-f32-list! s4 w-frz 'bf16 w-shape))
+                          ;; Explicit step-ref p:6 with step=7
+                          (w-ref (daemon-cast! s4 (ten/tensor-rt-handle w0-src) "bf16"))
+                          (a-ref (assert-ok "a-ref" (xrt/ml-upload-tensor! s4 acc-init)))
+                          (w-d7 (daemon-cast! s4 (ten/tensor-rt-handle w0-src) "bf16"))
+                          (a-d7 (assert-ok "a-d7" (xrt/ml-upload-tensor! s4 acc-init)))
+                          (step7 (assert-ok "step7" (xrt/ml-upload-tensor! s4 (ten/tensor-from-i64-list '(1) '(7)))))
+                          (op-ref (tbrt/tbe-bwd-adagrad-sr-plan-op-ref "p:0" "p:1" "p:2" "p:3" "p:4" "p:5" "none"
+                                                                       batch n-tables d lr eps wd 0 1 4242 "p:6"))
+                          (pid-ref (assert-ok "plan sr ref" (rt/rt-plan-create s4 7 '(0) (list op-ref))))
+                          (out-ref (assert-ok "run sr ref"
+                                              (rt/rt-plan-run s4 pid-ref
+                                                              (list w-ref (ten/tensor-rt-handle a-ref)
+                                                                    (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4)
+                                                                    (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
+                                                                    (ten/tensor-rt-handle step7))
+                                                              '())))
+                          (_rd7 (assert-ok "dir step 7"
+                                           (tbrt/tbe-bwd-adagrad-sr! s4 w-d7 (ten/tensor-rt-handle a-d7)
+                                                                     (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4)
+                                                                     (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
+                                                                     nil batch n-tables d lr eps wd 0 t 1 4242 7)))
+                          (v-ref (download-as-f32-list! s4 w-ref 'bf16 w-shape))
+                          (v-d7 (download-as-f32-list! s4 w-d7 'bf16 w-shape)))
+                     (assert-exact-list "plan SR auto-step 0..4 matches direct RPC" v-dir v-pl)
+                     (assert-true "plan SR auto-step differs from frozen step=0" (not (equal v-pl v-frz)))
+                     (assert-exact-list "plan SR explicit step-ref p:6 matches direct step=7" v-d7 v-ref)
+                     (rt/rt-free s4 (car out-ref))
+                     (rt/rt-plan-free s4 pid-auto)
+                     (rt/rt-plan-free s4 pid-ref)
+                     (rt/rt-free s4 w-pl) (rt/rt-free s4 (ten/tensor-rt-handle a-pl))
+                     (rt/rt-free s4 w-dir) (rt/rt-free s4 (ten/tensor-rt-handle a-dir))
+                     (rt/rt-free s4 w-frz) (rt/rt-free s4 (ten/tensor-rt-handle a-frz))
+                     (rt/rt-free s4 w-ref) (rt/rt-free s4 (ten/tensor-rt-handle a-ref))
+                     (rt/rt-free s4 w-d7) (rt/rt-free s4 (ten/tensor-rt-handle a-d7))
+                     (rt/rt-free s4 (ten/tensor-rt-handle step7)))
                    (print (cat "  [OK] 50-step max drift vs f32: bf16-RNE=" (str drift-bf-rne)
                                ", bf16-SR=" (str drift-bf-sr) ", f16-SR=" (str drift-f16-sr)
-                               " (1T==4T bit-identical)")))
+                               " (1T==4T bit-identical, plan SR step advances)")))
                  t))))
     (rt/rt-stop s1)
     (rt/rt-stop s4)
@@ -635,14 +754,67 @@
     (rt/rt-free sess (ten/tensor-rt-handle (nth 3 g-outs)))
     t))
 
-;; Gate 4: Tests INTERACT_DOT_FWD/BWD shapes, tile boundaries (>64), edge cases, errors, and ml-compile-fast.
-(def test-gate4-interact-dot! (sess) (!io !fs !net !try)
-  (print "[Gate 4] Fused INTERACT_DOT_FWD/BWD (bit-exact f32, VJP, >64 tile boundary, edge cases, ml-compile-fast)...")
+;; Gate 4: Tests INTERACT_DOT_FWD/BWD shapes, tile boundaries (>64), lazy pool init, pure eval, edge cases, errors, and ml-compile-fast.
+(def test-gate4-interact-dot! (sess rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (print "[Gate 4] Fused INTERACT_DOT_FWD/BWD (bit-exact f32, VJP, >64 tile boundary, lazy pool init, pure eval, ml-compile-fast)...")
   (check-interact-shape! sess 1 4 16)
   (check-interact-shape! sess 8 5 37)
   (check-interact-shape! sess 16 26 64)
   ;; Exercises both c0 > 64 and k0 > 64 tiling boundaries!
   (check-interact-shape! sess 4 70 70)
+
+  ;; F1 regression: fresh ALIEN_ML_THREADS=4 daemons initialize pool_threads from 0 to 4 on first INTERACT_DOT_FWD and INTERACT_DOT_BWD.
+  (let* ((s-ifwd (start-daemon-with-env! rt-bin tmpdir "ifwd4" "ALIEN_ML_THREADS=4"))
+         (s-ibwd (start-daemon-with-env! rt-bin tmpdir "ibwd4" "ALIEN_ML_THREADS=4"))
+         (tr-i (xa-try
+                 (lambda ()
+                   (assert-eq "fresh ifwd4 pool_threads=0" "0" (info-field! s-ifwd "pool_threads"))
+                   (assert-eq "fresh ibwd4 pool_threads=0" "0" (info-field! s-ibwd "pool_threads"))
+                   (let* ((dn (ten/tensor-from-f32-list '(16 64) (make-det-f64 0 1024 11 '())))
+                          (sp (ten/tensor-from-f32-list '(16 8 64) (make-det-f64 0 8192 17 '())))
+                          (go (ten/tensor-from-f32-list '(16 100) (make-det-f64 0 1600 23 '())))
+                          (dn-f (assert-ok "dn-f" (xrt/ml-upload-tensor! s-ifwd dn)))
+                          (sp-f (assert-ok "sp-f" (xrt/ml-upload-tensor! s-ifwd sp)))
+                          (hf (assert-ok "ifwd" (tbrt/interact-dot-fwd! s-ifwd (ten/tensor-rt-handle dn-f) (ten/tensor-rt-handle sp-f) 16 8 64)))
+                          (dn-b (assert-ok "dn-b" (xrt/ml-upload-tensor! s-ibwd dn)))
+                          (sp-b (assert-ok "sp-b" (xrt/ml-upload-tensor! s-ibwd sp)))
+                          (go-b (assert-ok "go-b" (xrt/ml-upload-tensor! s-ibwd go)))
+                          (hb (assert-ok "ibwd" (tbrt/interact-dot-bwd! s-ibwd (ten/tensor-rt-handle go-b) (ten/tensor-rt-handle dn-b) (ten/tensor-rt-handle sp-b) 16 8 64))))
+                     (assert-eq "ifwd4 pool_threads=4 after INTERACT_DOT_FWD" "4" (info-field! s-ifwd "pool_threads"))
+                     (assert-eq "ibwd4 pool_threads=4 after INTERACT_DOT_BWD" "4" (info-field! s-ibwd "pool_threads"))
+                     (rt/rt-free s-ifwd hf) (rt/rt-free s-ifwd (ten/tensor-rt-handle dn-f)) (rt/rt-free s-ifwd (ten/tensor-rt-handle sp-f))
+                     (rt/rt-free s-ibwd hb) (rt/rt-free s-ibwd (ten/tensor-rt-handle dn-b)) (rt/rt-free s-ibwd (ten/tensor-rt-handle sp-b)) (rt/rt-free s-ibwd (ten/tensor-rt-handle go-b)))
+                   t))))
+    (rt/rt-stop s-ifwd)
+    (rt/rt-stop s-ibwd)
+    (if (eq (at tr-i 0) 'ok) t (error (str (at tr-i 1)))))
+
+  ;; F4 regression: pure in-process evaluation (no daemon) for ops/t-dot-interact, t-dot-interact-bwd, and t-tbe-fwd.
+  (let* ((pd (ten/tensor-from-f32-list '(2 4) (make-det-f64 0 8 5 '())))
+         (ps (ten/tensor-from-f32-list '(2 3 4) (make-det-f64 0 24 9 '())))
+         (pg (ten/tensor-from-f32-list '(2 10) (make-det-f64 0 20 13 '())))
+         (p-fwd (ops/t-dot-interact pd ps))
+         (p-bwd (ops/t-dot-interact-bwd pg pd ps))
+         (pure-fv (ten/tensor-to-list p-fwd))
+         (pure-bv (ten/tensor-to-list p-bwd))
+         (rt-p (assert-ok "rt pure cmp" (xrt/ml-run! sess (list p-fwd p-bwd) nil)))
+         (rt-fv (assert-ok "dl pfv" (xrt/ml-to-host-list! sess (nth 0 rt-p))))
+         (rt-bv (assert-ok "dl pbv" (xrt/ml-to-host-list! sess (nth 1 rt-p))))
+         ;; Pure t-tbe-fwd vs daemon TBE_FWD
+         (tbls (make-tbe-tables 0 2 4 '()))
+         (pw (tbe/tbe-pack-tables tbls))
+         (bags (make-all-skewed-bags tbls 3 0 '()))
+         (csr (tbe/tbe-pack-csr-batch bags))
+         (tbe-node (ops/t-tbe-fwd (car pw) (cdr pw) (car csr) (cdr csr) nil 3 2 4 'mean))
+         (pure-tv (ten/tensor-to-list tbe-node))
+         (rt-t (assert-ok "rt tbe cmp" (xrt/ml-run! sess (list tbe-node) nil)))
+         (rt-tv (assert-ok "dl ptv" (xrt/ml-to-host-list! sess (car rt-t)))))
+    (assert-exact-list "pure eval t-dot-interact matches daemon" rt-fv pure-fv)
+    (assert-exact-list "pure eval t-dot-interact-bwd matches daemon" rt-bv pure-bv)
+    (assert-exact-list "pure eval t-tbe-fwd matches daemon" rt-tv pure-tv)
+    (rt/rt-free sess (ten/tensor-rt-handle (nth 0 rt-p)))
+    (rt/rt-free sess (ten/tensor-rt-handle (nth 1 rt-p)))
+    (rt/rt-free sess (ten/tensor-rt-handle (car rt-t))))
 
   ;; Edge cases via direct RPC: T=0, D=0, B=0, and fail-closed errors
   (let* ((d4 (assert-ok "d4" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))))
@@ -716,10 +888,11 @@
 ;; Gate 5: dlrm-forward-tbe & dlrm-loss-tbe parity vs dlrm-forward-csr (26 tables)
 ;; ---------------------------------------------------------------------------
 
-;; Generates table names ("t0" .. "t25") and vocab sizes for a 26-table DLRM.
+;; Generates table names ("t0" .. "t{n-1}") for a multi-table DLRM.
 (def make-dlrm-table-names (i n acc)
   (if (fx>= i n) (reverse acc) (make-dlrm-table-names (fx+ i 1) n (cons (cat "t" (str i)) acc))))
 
+;; Generates per-table vocab sizes for a multi-table DLRM.
 (def make-dlrm-table-sizes (i n acc)
   (if (fx>= i n) (reverse acc) (make-dlrm-table-sizes (fx+ i 1) n (cons (fx+ 24 (fx* (fxmod i 5) 6)) acc))))
 
@@ -860,7 +1033,7 @@
                         (sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu")))
                         (inner (xa-try
                                  (lambda ()
-                                   (test-gate4-interact-dot! sess)
+                                   (test-gate4-interact-dot! sess rt-bin tmpdir)
                                    (test-gate5-dlrm-tbe! sess)
                                    t)))
                         (_st (rt/rt-stop sess)))

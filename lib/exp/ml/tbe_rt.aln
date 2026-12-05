@@ -12,6 +12,7 @@
           interact-dot-fwd!
           interact-dot-bwd!
           tbe-bwd-adagrad-sr-plan-op
+          tbe-bwd-adagrad-sr-plan-op-ref
           interact-dot-fwd-plan-op
           interact-dot-bwd-plan-op)
 
@@ -139,7 +140,7 @@
                   (str batch) " " (str num-tables) " " (str dim))
              "interact-dot-bwd!"))
 
-  ;; Formats a PLAN_CREATE op line for TBE_BWD_ADAGRAD_SR (plan mode always uses in_place=1).
+  ;; Formats a PLAN_CREATE op line for TBE_BWD_ADAGRAD_SR (in_place=1); sr-step auto-increments on each PLAN_RUN.
   (def tbe-bwd-adagrad-sr-plan-op ((w-ref str) (acc-ref str) (dout-ref str)
                                    (ro-ref str) (idx-ref str) (bo-ref str) (psw-ref str)
                                    (batch i64) (num-tables i64) (dim i64)
@@ -150,6 +151,18 @@
          (str batch) " " (str num-tables) " " (str dim) " "
          (fmt-f64-wire lr) " " (fmt-f64-wire eps) " " (fmt-f64-wire wd) " "
          (str mode) " 1 " (str sr-mode) " " (str sr-seed) " " (str sr-step)))
+
+  ;; Formats a PLAN_CREATE op line for TBE_BWD_ADAGRAD_SR reading step from an i64 scalar plan ref (e.g. "p:7").
+  (def tbe-bwd-adagrad-sr-plan-op-ref ((w-ref str) (acc-ref str) (dout-ref str)
+                                       (ro-ref str) (idx-ref str) (bo-ref str) (psw-ref str)
+                                       (batch i64) (num-tables i64) (dim i64)
+                                       (lr f64) (eps f64) (wd f64)
+                                       (mode i64) (sr-mode i64) (sr-seed i64) (step-ref str)) -> str
+    (cat "TBE_BWD_ADAGRAD_SR "
+         w-ref " " acc-ref " " dout-ref " " ro-ref " " idx-ref " " bo-ref " " psw-ref " "
+         (str batch) " " (str num-tables) " " (str dim) " "
+         (fmt-f64-wire lr) " " (fmt-f64-wire eps) " " (fmt-f64-wire wd) " "
+         (str mode) " 1 " (str sr-mode) " " (str sr-seed) " " step-ref))
 
   ;; Formats a PLAN_CREATE op line for INTERACT_DOT_FWD.
   (def interact-dot-fwd-plan-op ((dense-ref str) (sparse-ref str)
