@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1034 fns, 0 structs | 115 effectful]
+// [Alien pure view (rust) | 1035 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19912,16 +19912,21 @@ pub fn xa_obj_a64_compile_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: 
     }
 }
 
-/// Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
-pub fn xa_obj_a64_emit_tramps_opts(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, acc: Val) -> Val {
+/// Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
+pub fn xa_obj_a64_emit_tramps_indexed(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, acc: Val) -> Val {
     if exps.is_none() {
         xa_obj_flatten_irs_rev(reverse(acc), None)
     } else {
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
         let tir = xa_be_a64_emit_export_c_tramp_lbl_opts(d, lib_pfx, tgt_desc, flbl, lib_p);
-        xa_obj_a64_emit_tramps_opts(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, cons(tir, acc))
+        xa_obj_a64_emit_tramps_indexed(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, cons(xa_be_a64_leaf_tramp(d, flbl, idx, tir), acc))
     }
+}
+
+/// Preserve the general entry at call sites without matched AIR and MIR bodies.
+pub fn xa_obj_a64_emit_tramps_opts(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, acc: Val) -> Val {
+    xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None, acc)
 }
 
 /// Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
@@ -20302,7 +20307,12 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         xa_obj_a64_rt_tramps((if al_truthy(apple_p) { apple_p } else { xa_tgt_android_p(tgt_desc) }), (if al_truthy(lib_p) { lib_p } else { has_ffi })),
         tail(pswap)
     );
-    let exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None);
+    let exp_idx = if (al_truthy(lib_p) && pairp(exps)) {
+        xa_be_a64_leaf_index(xa_air_mod_funcs(lmod), u_irs, HashMap::new())
+    } else {
+        None
+    };
+    let exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, None);
     let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map);
     let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
     let main_ir0 = (if al_truthy(lib_p) { None } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes) }) });

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1034 fns, 0 structs | 115 effectful]
+# [Alien pure view (python) | 1035 fns, 0 structs | 115 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -17625,15 +17625,19 @@ def xa_obj_a64_compile_fns(funcs, fn_lbl_map, data_map, cmod, ra_tgt, acc):
             ncmod = xa_be_a64_cmod_reset_code(nth(1, pl))
             return xa_obj_a64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, cons(ir, acc))
 
-# Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
-def xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, acc):
+# Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
+def xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, acc):
     if (exps is None):
         return xa_obj_flatten_irs_rev(reverse(acc), None)
     else:
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
         tir = xa_be_a64_emit_export_c_tramp_lbl_opts(d, lib_pfx, tgt_desc, flbl, lib_p)
-        return xa_obj_a64_emit_tramps_opts(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, cons(tir, acc))
+        return xa_obj_a64_emit_tramps_indexed(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, cons(xa_be_a64_leaf_tramp(d, flbl, idx, tir), acc))
+
+# Preserve the general entry at call sites without matched AIR and MIR bodies.
+def xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, acc):
+    return xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None, acc)
 
 # Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
 def xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, acc):
@@ -17978,7 +17982,12 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         xa_obj_a64_rt_tramps((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), (lib_p if al_truthy(lib_p) else has_ffi)),
         tail(pswap)
     )
-    exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None)
+    exp_idx = (
+        xa_be_a64_leaf_index(xa_air_mod_funcs(lmod), u_irs, {})
+        if (al_truthy(lib_p) and pairp(exps))
+        else None
+    )
+    exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, None)
     cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map)
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
     main_ir0 = (None if al_truthy(lib_p) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
