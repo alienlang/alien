@@ -102,11 +102,10 @@
 ;; Find byte index of the previous UTF-8 character start before hi.
 (def- utf8-prev-start ((s str) (lo i64) (hi i64)) -> i64
   (let ((p (fx- hi 1)))
-    (if (fx<= p lo)
-      lo
-      (if (fx= (fxand (at s p) 192) 128)
-        (utf8-prev-start s lo p)
-        p))))
+    (cond
+      ((fx<= p lo) lo)
+      ((fx= (fxand (at s p) 192) 128) (utf8-prev-start s lo p))
+      (t p))))
 
 ;; Trim trailing Unicode whitespace in s[lo..hi), returning new end byte offset.
 (def- trim-end-idx ((s str) (lo i64) (hi i64)) -> i64
@@ -152,11 +151,11 @@
 
 ;; Compare s[lo..hi) case-insensitively (ASCII) against lowercase literal lit.
 (def- ascii-ieq-range-loop ((s str) (lo i64) (lit str) (k i64) (n i64)) -> bool
-  (if (fx>= k n)
-    t
-    (if (fx= (ascii-lower-byte (at s (fx+ lo k))) (at lit k))
-      (ascii-ieq-range-loop s lo lit (fx+ k 1) n)
-      nil)))
+  (cond
+    ((fx>= k n) t)
+    ((fx= (ascii-lower-byte (at s (fx+ lo k))) (at lit k))
+     (ascii-ieq-range-loop s lo lit (fx+ k 1) n))
+    (t nil)))
 
 ;; Check if s[lo..hi) matches lowercase ASCII string lit case-insensitively.
 (def- ascii-ieq-range-p ((s str) (lo i64) (hi i64) (lit str)) -> bool
@@ -174,11 +173,10 @@
 
 ;; Check if all bytes in s[lo..hi) are ASCII digits.
 (def- all-digits-range-p ((s str) (lo i64) (hi i64)) -> bool
-  (if (fx>= lo hi)
-    t
-    (if (ascii-digit-p (at s lo))
-      (all-digits-range-p s (fx+ lo 1) hi)
-      nil)))
+  (cond
+    ((fx>= lo hi) t)
+    ((ascii-digit-p (at s lo)) (all-digits-range-p s (fx+ lo 1) hi))
+    (t nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Stable Iterative Bottom-Up Merge Sort (O(N log N), O(1) stack)
@@ -230,11 +228,10 @@
 
 ;; Return true if every byte in s is ASCII (< 128).
 (def- str-ascii-loop ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    t
-    (if (fx>= (at s i) 128)
-      nil
-      (str-ascii-loop s (fx+ i 1) n))))
+  (cond
+    ((fx>= i n) t)
+    ((fx>= (at s i) 128) nil)
+    (t (str-ascii-loop s (fx+ i 1) n))))
 
 ;; Fill a byte->utf16 i64-vec table for non-ASCII string s.
 (def- offsets-fill-table ((s str) (i i64) (n i64) (units i64) (tbl !i64-vec)) -> i64-vec
@@ -276,7 +273,11 @@
 (def- offsets-to16 ((off any) (b i64)) -> i64
   (let* ((n (car off))
          (tbl (cdr off))
-         (cb (if (fx> b n) n (if (fx< b 0) 0 b))))
+         (cb
+           (cond
+             ((fx> b n) n)
+             ((fx< b 0) 0)
+             (t b))))
     (if (null tbl) cb (at tbl cb))))
 
 ;; Binary search partition_point(|v| v < unit) on i64-vec tbl[lo..hi).
@@ -364,17 +365,19 @@
 ;; Match optional whitespace + link title + closing ')' after destination end.
 (def- title-end ((ch i64-vec) (end-i i64) (hi i64)) -> i64
   (let ((close (skip-ascii-ws-cs ch end-i hi)))
-    (if (and (fx< close hi) (fx> close end-i) (not (fx= (at ch close) 41)))
-      (let* ((oc (at ch close))
-             (delim (cond ((fx= oc 39) 39) ((fx= oc 34) 34) ((fx= oc 40) 41) (t -1))))
-        (if (fx< delim 0)
-          -1
-          (let ((t-end (title-scan-body ch (fx+ close 1) hi delim)))
-            (if (fx< t-end 0)
-              -1
-              (let ((c2 (skip-ascii-ws-cs ch (fx+ t-end 1) hi)))
-                (if (and (fx< c2 hi) (fx= (at ch c2) 41)) c2 -1))))))
-      (if (and (fx< close hi) (fx= (at ch close) 41)) close -1))))
+    (cond
+      ((and (fx< close hi) (fx> close end-i) (not (fx= (at ch close) 41)))
+       (let* ((oc (at ch close))
+              (delim (cond ((fx= oc 39) 39) ((fx= oc 34) 34) ((fx= oc 40) 41) (t -1))))
+         (if (fx< delim 0)
+           -1
+           (let ((t-end (title-scan-body ch (fx+ close 1) hi delim)))
+             (if (fx< t-end 0)
+               -1
+               (let ((c2 (skip-ascii-ws-cs ch (fx+ t-end 1) hi)))
+                 (if (and (fx< c2 hi) (fx= (at ch c2) 41)) c2 -1)))))))
+      ((and (fx< close hi) (fx= (at ch close) 41)) close)
+      (t -1))))
 
 ;; Scan angle-bracket destination <...> starting at start, returning (close-idx b-start b-end) or nil.
 (def- angle-dest-loop ((ch i64-vec) (i i64) (hi i64)) -> i64
@@ -403,16 +406,15 @@
   (if (fx>= i hi)
     -1
     (let ((c (at ch i)))
-      (if (unicode-ws-p c)
-        (if (fx= depth 0) i -1)
-        (cond
-          ((and (fx= c 92) (fx< (fx+ i 1) hi) (ascii-punct-p (at ch (fx+ i 1))))
-           (titled-dest-loop ch (fx+ i 2) hi depth))
-          ((fx= c 40)
-           (if (fx= depth 32) -1 (titled-dest-loop ch (fx+ i 1) hi (fx+ depth 1))))
-          ((fx= c 41)
-           (if (fx= depth 0) -1 (titled-dest-loop ch (fx+ i 1) hi (fx- depth 1))))
-          (t (titled-dest-loop ch (fx+ i 1) hi depth)))))))
+      (cond
+        ((unicode-ws-p c) (if (fx= depth 0) i -1))
+        ((and (fx= c 92) (fx< (fx+ i 1) hi) (ascii-punct-p (at ch (fx+ i 1))))
+         (titled-dest-loop ch (fx+ i 2) hi depth))
+        ((fx= c 40)
+         (if (fx= depth 32) -1 (titled-dest-loop ch (fx+ i 1) hi (fx+ depth 1))))
+        ((fx= c 41)
+         (if (fx= depth 0) -1 (titled-dest-loop ch (fx+ i 1) hi (fx- depth 1))))
+        (t (titled-dest-loop ch (fx+ i 1) hi depth))))))
 
 ;; Parse destination followed by whitespace + optional title + ')'.
 (def- titled-destination ((pos i64-vec) (ch i64-vec) (start i64) (hi i64)) -> any
@@ -427,11 +429,12 @@
 ;; Decode backslash-escaped ASCII punctuation in a link destination.
 (def- decode-dest-loop ((s str) (i i64) (n i64) (seg-start i64) (acc any)) -> any
   (let ((p (bytes-find-byte s i 92)))
-    (if (or (fx< p 0) (fx>= (fx+ p 1) n))
-      (reverse (cons (sub s seg-start n) acc))
-      (if (ascii-punct-p (at s (fx+ p 1)))
-        (decode-dest-loop s (fx+ p 2) n (fx+ p 1) (cons (sub s seg-start p) acc))
-        (decode-dest-loop s (fx+ p 1) n seg-start acc)))))
+    (cond
+      ((or (fx< p 0) (fx>= (fx+ p 1) n))
+       (reverse (cons (sub s seg-start n) acc)))
+      ((ascii-punct-p (at s (fx+ p 1)))
+       (decode-dest-loop s (fx+ p 2) n (fx+ p 1) (cons (sub s seg-start p) acc)))
+      (t (decode-dest-loop s (fx+ p 1) n seg-start acc)))))
 
 ;; Unescape backslash-escaped ASCII punctuation in destination string.
 (def- decode-destination ((s str)) -> str
@@ -527,16 +530,17 @@
                                                 (fx>= (find-byte-in s raw-lo raw-hi 41) 0))
                                           nil
                                           (first-ws-token s raw-lo raw-hi))))))))
-                         (if (null target)
-                           nil
-                           (if (and (not image-p)
-                                    (or (fx= (len target) 0)
-                                        (range-has-ws-p target 0 (len target))
-                                        (str-has-byte-p target 40)
-                                        (str-has-byte-p target 41)))
-                             nil
-                             (let ((ctr (trim-range s cap-lo cap-hi)))
-                               (list (sub s (car ctr) (cdr ctr)) target image-p)))))))))))))))))
+                         (cond
+                           ((null target) nil)
+                           ((and (not image-p)
+                                 (or (fx= (len target) 0)
+                                     (range-has-ws-p target 0 (len target))
+                                     (str-has-byte-p target 40)
+                                     (str-has-byte-p target 41)))
+                            nil)
+                           (t
+                            (let ((ctr (trim-range s cap-lo cap-hi)))
+                              (list (sub s (car ctr) (cdr ctr)) target image-p)))))))))))))))))
 
 ;; Skip ASCII space, tab, LF, CR bytes in s[i..hi).
 (def- skip-ascii-ws-bytes ((s str) (i i64) (hi i64)) -> i64
@@ -582,11 +586,10 @@
   (if (fx>= lo hi)
     (reverse acc)
     (let ((p (find-byte-in s lo hi sep)))
-      (if (fx< p 0)
-        (reverse (cons (cons lo hi) acc))
-        (if (fx= p lo)
-          (split-nonempty-ranges s (fx+ p 1) hi sep acc)
-          (split-nonempty-ranges s (fx+ p 1) hi sep (cons (cons lo p) acc)))))))
+      (cond
+        ((fx< p 0) (reverse (cons (cons lo hi) acc)))
+        ((fx= p lo) (split-nonempty-ranges s (fx+ p 1) hi sep acc))
+        (t (split-nonempty-ranges s (fx+ p 1) hi sep (cons (cons lo p) acc)))))))
 
 ;; Find query parameter v=<ident> in query[lo..hi).
 (def- query-has-v-ident-p ((s str) (lo i64) (hi i64)) -> bool
@@ -594,12 +597,14 @@
     nil
     (let* ((p (find-byte-in s lo hi 38))
            (end (if (fx< p 0) hi p)))
-      (if (and (fx> (fx- end lo) 2)
-               (fx= (at s lo) 118)
-               (fx= (at s (fx+ lo 1)) 61)
-               (segment-ident-p s (fx+ lo 2) end))
-        t
-        (if (fx< p 0) nil (query-has-v-ident-p s (fx+ p 1) hi))))))
+      (cond
+        ((and (fx> (fx- end lo) 2)
+              (fx= (at s lo) 118)
+              (fx= (at s (fx+ lo 1)) 61)
+              (segment-ident-p s (fx+ lo 2) end))
+         t)
+        ((fx< p 0) nil)
+        (t (query-has-v-ident-p s (fx+ p 1) hi))))))
 
 ;; Strip optional www./m./mobile. prefix from lowercase host range.
 (def- strip-host-prefix ((s str) (lo i64) (hi i64)) -> i64
@@ -611,70 +616,70 @@
 
 ;; Check if URL is recognized by segment::embed (YouTube, X, Instagram, TikTok).
 (def- segment-embed-p ((url str)) -> bool
-  (let ((n (len url)))
-    (let ((r-lo (cond
-                  ((and (fx>= n 8) (string-eq-at url 0 "https://")) 8)
-                  ((and (fx>= n 7) (string-eq-at url 0 "http://")) 7)
-                  (t -1))))
-      (if (fx< r-lo 0)
-        nil
-        (let* ((slash (find-byte-in url r-lo n 47))
-               (h-hi (if (fx< slash 0) n slash))
-               (h-lo (strip-host-prefix url r-lo h-hi))
-               (p-lo (if (fx< slash 0) n (fx+ slash 1)))
-               (qmark (find-byte-in url p-lo n 63))
-               (path-hi (if (fx< qmark 0) n qmark))
-               (q-lo (if (fx< qmark 0) n (fx+ qmark 1)))
-               (hash (find-byte-in url q-lo n 35))
-               (q-hi (if (fx< hash 0) n hash))
-               (parts (split-nonempty-ranges url p-lo path-hi 47 nil)))
-          (cond
-            ((or (ascii-ieq-range-p url h-lo h-hi "youtube.com")
-                 (ascii-ieq-range-p url h-lo h-hi "youtube-nocookie.com")
-                 (ascii-ieq-range-p url h-lo h-hi "youtu.be"))
-             (if (ascii-ieq-range-p url h-lo h-hi "youtu.be")
-               (and (pairp parts) (segment-ident-p url (car (car parts)) (cdr (car parts))))
-               (cond
-                 ((and (pairp parts) (null (cdr parts))
-                       (equal (sub url (car (car parts)) (cdr (car parts))) "watch"))
-                  (query-has-v-ident-p url q-lo q-hi))
-                 ((and (pairp parts) (pairp (cdr parts))
-                       (let ((p0 (sub url (car (car parts)) (cdr (car parts)))))
-                         (or (equal p0 "shorts") (equal p0 "embed") (equal p0 "live"))))
-                  (let ((p1 (car (cdr parts))))
+  (let* ((n (len url))
+         (r-lo (cond
+                 ((and (fx>= n 8) (string-eq-at url 0 "https://")) 8)
+                 ((and (fx>= n 7) (string-eq-at url 0 "http://")) 7)
+                 (t -1))))
+    (if (fx< r-lo 0)
+      nil
+      (let* ((slash (find-byte-in url r-lo n 47))
+             (h-hi (if (fx< slash 0) n slash))
+             (h-lo (strip-host-prefix url r-lo h-hi))
+             (p-lo (if (fx< slash 0) n (fx+ slash 1)))
+             (qmark (find-byte-in url p-lo n 63))
+             (path-hi (if (fx< qmark 0) n qmark))
+             (q-lo (if (fx< qmark 0) n (fx+ qmark 1)))
+             (hash (find-byte-in url q-lo n 35))
+             (q-hi (if (fx< hash 0) n hash))
+             (parts (split-nonempty-ranges url p-lo path-hi 47 nil)))
+        (cond
+          ((or (ascii-ieq-range-p url h-lo h-hi "youtube.com")
+               (ascii-ieq-range-p url h-lo h-hi "youtube-nocookie.com")
+               (ascii-ieq-range-p url h-lo h-hi "youtu.be"))
+           (cond
+             ((ascii-ieq-range-p url h-lo h-hi "youtu.be")
+              (and (pairp parts) (segment-ident-p url (car (car parts)) (cdr (car parts)))))
+             ((and (pairp parts) (null (cdr parts))
+                   (equal (sub url (car (car parts)) (cdr (car parts))) "watch"))
+              (query-has-v-ident-p url q-lo q-hi))
+             ((and (pairp parts) (pairp (cdr parts))
+                   (let ((p0 (sub url (car (car parts)) (cdr (car parts)))))
+                     (or (equal p0 "shorts") (equal p0 "embed") (equal p0 "live"))))
+              (let ((p1 (car (cdr parts))))
+                (segment-ident-p url (car p1) (cdr p1))))
+             (t nil)))
+          ((or (ascii-ieq-range-p url h-lo h-hi "twitter.com")
+               (ascii-ieq-range-p url h-lo h-hi "x.com"))
+           (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts))))
+             (let ((p1 (car (cdr parts)))
+                   (p2 (car (cdr (cdr parts)))))
+               (and (equal (sub url (car p1) (cdr p1)) "status")
+                    (fx> (cdr p2) (car p2))
+                    (all-digits-range-p url (car p2) (cdr p2))))
+             nil))
+          ((ascii-ieq-range-p url h-lo h-hi "instagram.com")
+           (if (and (pairp parts) (pairp (cdr parts)))
+             (let ((p0 (sub url (car (car parts)) (cdr (car parts))))
+                   (p1 (car (cdr parts))))
+               (and (or (equal p0 "p") (equal p0 "reel") (equal p0 "tv"))
                     (segment-ident-p url (car p1) (cdr p1))))
-                 (t nil))))
-            ((or (ascii-ieq-range-p url h-lo h-hi "twitter.com")
-                 (ascii-ieq-range-p url h-lo h-hi "x.com"))
-             (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts))))
-               (let ((p1 (car (cdr parts)))
-                     (p2 (car (cdr (cdr parts)))))
-                 (and (equal (sub url (car p1) (cdr p1)) "status")
-                      (fx> (cdr p2) (car p2))
-                      (all-digits-range-p url (car p2) (cdr p2))))
-               nil))
-            ((ascii-ieq-range-p url h-lo h-hi "instagram.com")
-             (if (and (pairp parts) (pairp (cdr parts)))
-               (let ((p0 (sub url (car (car parts)) (cdr (car parts))))
-                     (p1 (car (cdr parts))))
-                 (and (or (equal p0 "p") (equal p0 "reel") (equal p0 "tv"))
-                      (segment-ident-p url (car p1) (cdr p1))))
-               nil))
-            ((ascii-ieq-range-p url h-lo h-hi "tiktok.com")
-             (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts))))
-               (let ((p0 (car parts))
-                     (p1 (car (cdr parts)))
-                     (p2 (car (cdr (cdr parts)))))
-                 (and (fx> (cdr p0) (car p0))
-                      (fx= (at url (car p0)) 64)
-                      (equal (sub url (car p1) (cdr p1)) "video")
-                      (fx> (cdr p2) (car p2))
-                      (all-digits-range-p url (car p2) (cdr p2))))
-               nil))
-            ((or (ascii-ieq-range-p url h-lo h-hi "vm.tiktok.com")
-                 (ascii-ieq-range-p url h-lo h-hi "vt.tiktok.com"))
-             (and (pairp parts) (segment-ident-p url (car (car parts)) (cdr (car parts)))))
-            (t nil)))))))
+             nil))
+          ((ascii-ieq-range-p url h-lo h-hi "tiktok.com")
+           (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts))))
+             (let ((p0 (car parts))
+                   (p1 (car (cdr parts)))
+                   (p2 (car (cdr (cdr parts)))))
+               (and (fx> (cdr p0) (car p0))
+                    (fx= (at url (car p0)) 64)
+                    (equal (sub url (car p1) (cdr p1)) "video")
+                    (fx> (cdr p2) (car p2))
+                    (all-digits-range-p url (car p2) (cdr p2))))
+             nil))
+          ((or (ascii-ieq-range-p url h-lo h-hi "vm.tiktok.com")
+               (ascii-ieq-range-p url h-lo h-hi "vt.tiktok.com"))
+           (and (pairp parts) (segment-ident-p url (car (car parts)) (cdr (car parts)))))
+          (t nil))))))
 
 ;; Classify a lone Body paragraph as Embed (10), Image (11), Video (12), or -1.
 (def- segment-kind ((s str) (lo i64) (hi i64)) -> i64
@@ -808,14 +813,16 @@
   (if (or (fx< (fx- hi lo) 5) (not (string-eq-at s lo "[^")))
     nil
     (let ((close (find-byte-in s (fx+ lo 2) hi 93)))
-      (if (or (fx< close 0) (fx= close (fx+ lo 2)) (fx>= (fx+ close 1) hi))
-        nil
-        (if (or (range-has-ws-p s (fx+ lo 2) close)
-                (not (fx= (at s (fx+ close 1)) 58)))
-          nil
-          (let* ((sp (count-byte-run s (fx+ close 2) hi 32))
-                 (mlen (fx+ (fx- (fx+ close 2) lo) sp)))
-            (cons (sub s (fx+ lo 2) close) mlen)))))))
+      (cond
+        ((or (fx< close 0) (fx= close (fx+ lo 2)) (fx>= (fx+ close 1) hi))
+         nil)
+        ((or (range-has-ws-p s (fx+ lo 2) close)
+             (not (fx= (at s (fx+ close 1)) 58)))
+         nil)
+        (t
+         (->> (count-byte-run s (fx+ close 2) hi 32)
+           (fx+ (fx- (fx+ close 2) lo))
+           (cons (sub s (fx+ lo 2) close))))))))
 
 ;; Advance column by one byte with 4-space tab stops.
 (def- advance-col ((col i64) (c i64)) -> i64
@@ -870,29 +877,30 @@
                                    (or (fx= (at s d-end) 46) (fx= (at s d-end) 41)))
                             (fx+ d-end 1)
                             -1)))))
-        (if (fx< sym-end 0)
-          nil
-          (if (and (fx< sym-end hi)
-                   (not (fx= (at s sym-end) 32))
-                   (not (fx= (at s sym-end) 9)))
-            nil
-            (let* ((after (fold-col s lo sym-end 0))
-                   (aw (list-after-ws s sym-end hi after))
-                   (end-ws (car aw))
-                   (col-ws (cdr aw))
-                   (content (if (fx> (fx- col-ws after) 4) (fx+ sym-end 1) end-ws)))
-              (if (and is-bul
-                       (fx>= (fx- hi content) 3)
-                       (fx= (at s content) 91)
-                       (fx= (at s (fx+ content 2)) 93))
-                (let ((mark (at s (fx+ content 1)))
-                      (after-ch (if (fx< (fx+ content 3) hi) (at s (fx+ content 3)) -1)))
-                  (if (and (or (fx= mark 32) (fx= mark 120) (fx= mark 88))
-                           (or (fx< after-ch 0) (fx= after-ch 32) (fx= after-ch 9)))
-                    (let ((c2 (if (fx< (fx+ content 4) hi) (fx+ content 4) hi)))
-                      (list cols start sym-end nil content (fx+ content 3) (not (fx= mark 32)) c2))
-                    (list cols start sym-end nil -1 -1 nil content)))
-                (list cols start sym-end (not is-bul) -1 -1 nil content)))))))))
+        (cond
+          ((fx< sym-end 0) nil)
+          ((and (fx< sym-end hi)
+                (not (fx= (at s sym-end) 32))
+                (not (fx= (at s sym-end) 9)))
+           nil)
+          (t
+           (let* ((after (fold-col s lo sym-end 0))
+                  (aw (list-after-ws s sym-end hi after))
+                  (end-ws (car aw))
+                  (col-ws (cdr aw))
+                  (content (if (fx> (fx- col-ws after) 4) (fx+ sym-end 1) end-ws)))
+             (if (and is-bul
+                      (fx>= (fx- hi content) 3)
+                      (fx= (at s content) 91)
+                      (fx= (at s (fx+ content 2)) 93))
+               (let ((mark (at s (fx+ content 1)))
+                     (after-ch (if (fx< (fx+ content 3) hi) (at s (fx+ content 3)) -1)))
+                 (if (and (or (fx= mark 32) (fx= mark 120) (fx= mark 88))
+                          (or (fx< after-ch 0) (fx= after-ch 32) (fx= after-ch 9)))
+                   (let ((c2 (if (fx< (fx+ content 4) hi) (fx+ content 4) hi)))
+                     (list cols start sym-end nil content (fx+ content 3) (not (fx= mark 32)) c2))
+                   (list cols start sym-end nil -1 -1 nil content)))
+               (list cols start sym-end (not is-bul) -1 -1 nil content)))))))))
 
 ;; Check if s[lo..hi) is a GFM table separator line (contains '-' and '|', only |-:' ').
 (def- table-rule-loop ((s str) (i i64) (hi i64) (has-dash bool) (has-pipe bool)) -> bool
@@ -990,25 +998,28 @@
                            acc2)))
               (block-scan-loop s lines n-lines (fx+ last-idx 1) nil acc3))
             (let ((hd (match-heading s base end)))
-              (if (not (null hd))
-                (let* ((lvl (car hd))
-                       (mlen (cdr hd))
-                       (ms (append q-markers (list (list base (fx+ base mlen) 0 ""))))
-                       (blk (mk-block 1 lvl start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
-                  (block-scan-loop s lines n-lines (fx+ i 1) nil (cons blk acc)))
-                (if (match-rule-p s base end)
-                  (let* ((ms (append q-markers (list (list base end 5 ""))))
-                         (blk (mk-block 5 0 start end start end 0 qdepth ms nil)))
-                    (block-scan-loop s lines n-lines (fx+ i 1) nil (cons blk acc)))
-                  (let ((fn-def (match-footnote-def s base end)))
-                    (if (not (null fn-def))
-                      (let* ((lbl (car fn-def))
-                             (mlen (cdr fn-def))
-                             (ms (append q-markers (list (list base (fx+ base mlen) 6 lbl))))
-                             (blk (mk-block 8 0 start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
-                        (block-scan-loop s lines n-lines (fx+ i 1) t (cons blk acc)))
-                      (let ((lm (match-list-marker s base end)))
-                        (if (not (null lm))
+              (cond
+                ((not (null hd))
+                 (let* ((lvl (car hd))
+                        (mlen (cdr hd))
+                        (ms (append q-markers (list (list base (fx+ base mlen) 0 ""))))
+                        (blk (mk-block 1 lvl start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
+                   (block-scan-loop s lines n-lines (fx+ i 1) nil (cons blk acc))))
+                ((match-rule-p s base end)
+                 (let* ((ms (append q-markers (list (list base end 5 ""))))
+                        (blk (mk-block 5 0 start end start end 0 qdepth ms nil)))
+                   (block-scan-loop s lines n-lines (fx+ i 1) nil (cons blk acc))))
+                (t
+                 (let ((fn-def (match-footnote-def s base end)))
+                   (if (not (null fn-def))
+                     (let* ((lbl (car fn-def))
+                            (mlen (cdr fn-def))
+                            (ms (append q-markers (list (list base (fx+ base mlen) 6 lbl))))
+                            (blk (mk-block 8 0 start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
+                       (block-scan-loop s lines n-lines (fx+ i 1) t (cons blk acc)))
+                     (let ((lm (match-list-marker s base end)))
+                       (cond
+                         ((not (null lm))
                           (let* ((cols (nth 0 lm))
                                  (sym-lo (nth 1 lm))
                                  (sym-hi (nth 2 lm))
@@ -1029,34 +1040,35 @@
                                          (t (list (list sym-lo sym-hi 1 "")))))
                                  (blk (mk-block kind lvl start end start end depth qdepth
                                                 (append q-markers l-ms) (list (cons c-lo end)))))
-                            (block-scan-loop s lines n-lines (fx+ i 1) t (cons blk acc)))
-                          (if (and (fx= qdepth 0)
-                                   (fx>= (find-byte-in s base end 124) 0)
-                                   (fx< (fx+ i 1) n-lines)
-                                   (let ((nln (at lines (fx+ i 1))))
-                                     (table-rule-p s (car nln) (cdr nln))))
-                            (let* ((last-idx (find-table-last s lines n-lines (fx+ i 1)))
-                                   (last-ln (at lines last-idx))
-                                   (t-end (cdr last-ln))
-                                   (cr (collect-line-ranges lines i last-idx nil))
-                                   (blk (mk-block 9 0 start t-end start t-end 0 0 q-markers cr)))
-                              (block-scan-loop s lines n-lines (fx+ last-idx 1) nil (cons blk acc)))
-                            ;; Plain line: continue previous block if eligible.
-                            (if (and open (pairp acc)
-                                     (block-continues-p (nth 0 (car acc)))
-                                     (or (fx= qdepth 0) (fx= qdepth (nth 7 (car acc)))))
-                              (let* ((prev (car acc))
-                                     (ind-lo (trim-start-idx s base end))
-                                     (updated (mk-block
-                                                (nth 0 prev) (nth 1 prev)
-                                                (nth 2 prev) end
-                                                (nth 4 prev) end
-                                                (nth 6 prev) (nth 7 prev)
-                                                (append (nth 8 prev) q-markers)
-                                                (append (nth 9 prev) (list (cons ind-lo end))))))
-                                (block-scan-loop s lines n-lines (fx+ i 1) t (cons updated (cdr acc))))
-                              (let ((blk (mk-block 0 0 start end start end 0 qdepth q-markers (list (cons base end)))))
-                                (block-scan-loop s lines n-lines (fx+ i 1) t (cons blk acc))))))))))))))))))
+                            (block-scan-loop s lines n-lines (fx+ i 1) t (cons blk acc))))
+                         ((and (fx= qdepth 0)
+                               (fx>= (find-byte-in s base end 124) 0)
+                               (fx< (fx+ i 1) n-lines)
+                               (let ((nln (at lines (fx+ i 1))))
+                                 (table-rule-p s (car nln) (cdr nln))))
+                          (let* ((last-idx (find-table-last s lines n-lines (fx+ i 1)))
+                                 (last-ln (at lines last-idx))
+                                 (t-end (cdr last-ln))
+                                 (cr (collect-line-ranges lines i last-idx nil))
+                                 (blk (mk-block 9 0 start t-end start t-end 0 0 q-markers cr)))
+                            (block-scan-loop s lines n-lines (fx+ last-idx 1) nil (cons blk acc))))
+                         ;; Plain line: continue previous block if eligible.
+                         ((and open (pairp acc)
+                               (block-continues-p (nth 0 (car acc)))
+                               (or (fx= qdepth 0) (fx= qdepth (nth 7 (car acc)))))
+                          (let* ((prev (car acc))
+                                 (ind-lo (trim-start-idx s base end))
+                                 (updated (mk-block
+                                            (nth 0 prev) (nth 1 prev)
+                                            (nth 2 prev) end
+                                            (nth 4 prev) end
+                                            (nth 6 prev) (nth 7 prev)
+                                            (append (nth 8 prev) q-markers)
+                                            (append (nth 9 prev) (list (cons ind-lo end))))))
+                            (block-scan-loop s lines n-lines (fx+ i 1) t (cons updated (cdr acc)))))
+                         (t
+                          (let ((blk (mk-block 0 0 start end start end 0 qdepth q-markers (list (cons base end)))))
+                            (block-scan-loop s lines n-lines (fx+ i 1) t (cons blk acc)))))))))))))))))
 
 ;; Post-pass upgrading lone unquoted Body paragraphs to Embed/Image/Video.
 (def- block-upgrade-figures ((s str) (blocks any) (acc any)) -> any
@@ -1140,14 +1152,14 @@
 ;; Find first whole backtick run of length target-len in cs-ch[i..hi).
 ;; Returns (close-idx . other-runs-p).
 (def- find-code-loop ((ch i64-vec) (i i64) (target-len i64) (hi i64) (other bool)) -> (pair i64 bool)
-  (if (fx>= i hi)
-    (cons (md-no-code) other)
-    (if (fx= (at ch i) 96)
-      (let ((run (cs-run ch i hi)))
-        (if (fx= run target-len)
-          (cons i nil)
-          (find-code-loop ch (fx+ i run) target-len hi t)))
-      (find-code-loop ch (fx+ i 1) target-len hi other))))
+  (cond
+    ((fx>= i hi) (cons (md-no-code) other))
+    ((fx= (at ch i) 96)
+     (let ((run (cs-run ch i hi)))
+       (if (fx= run target-len)
+         (cons i nil)
+         (find-code-loop ch (fx+ i run) target-len hi t))))
+    (t (find-code-loop ch (fx+ i 1) target-len hi other))))
 
 ;; Find start of backtick run ending at i (walking backwards).
 (def- index-code-back ((ch i64-vec) (i i64)) -> i64
@@ -1157,22 +1169,23 @@
 
 ;; Build length-indexed backtick jump table on failed find-code search (in-place !i64-vec).
 (def- index-code-loop ((ch i64-vec) (i i64) (closes !i64-vec) (next !i64-vec)) -> !i64-vec
-  (if (fx<= i 0)
-    closes
-    (if (not (fx= (at ch (fx- i 1)) 96))
-      (index-code-loop ch (fx- i 1) closes next)
-      (let* ((end-i i)
-             (start-i (index-code-back ch i))
-             (rlen (fx- end-i start-i))
-             (nlen (len next))
-             (v-exact (if (fx< rlen nlen) (at next rlen) (md-no-code)))
-             ((c1 !i64-vec) (i64-vec-set closes start-i v-exact))
-             ((next1 !i64-vec) (i64-vec-set next rlen start-i)))
-        (if (fx> rlen 1)
-          (let* ((v-m1 (if (fx< (fx- rlen 1) nlen) (at next1 (fx- rlen 1)) (md-no-code)))
-                 ((c2 !i64-vec) (i64-vec-set c1 (fx+ start-i 1) v-m1)))
-            (index-code-loop ch start-i c2 next1))
-          (index-code-loop ch start-i c1 next1))))))
+  (cond
+    ((fx<= i 0) closes)
+    ((not (fx= (at ch (fx- i 1)) 96))
+     (index-code-loop ch (fx- i 1) closes next))
+    (t
+     (let* ((end-i i)
+            (start-i (index-code-back ch i))
+            (rlen (fx- end-i start-i))
+            (nlen (len next))
+            (v-exact (if (fx< rlen nlen) (at next rlen) (md-no-code)))
+            ((c1 !i64-vec) (i64-vec-set closes start-i v-exact))
+            ((next1 !i64-vec) (i64-vec-set next rlen start-i)))
+       (if (fx> rlen 1)
+         (let* ((v-m1 (if (fx< (fx- rlen 1) nlen) (at next1 (fx- rlen 1)) (md-no-code)))
+                ((c2 !i64-vec) (i64-vec-set c1 (fx+ start-i 1) v-m1)))
+           (index-code-loop ch start-i c2 next1))
+         (index-code-loop ch start-i c1 next1))))))
 
 ;; Pre-match brackets and encountered code spans in cs-ch[0..n) using in-place !i64-vec.
 (def- match-brackets-loop ((ch i64-vec) (i i64) (n i64) (closes !i64-vec) (stack any)) -> i64-vec
@@ -1250,11 +1263,10 @@
 
 ;; Check if cs-ch[from..to) contains any non-space character.
 (def- cs-any-nonspace-p ((ch i64-vec) (i i64) (to i64)) -> bool
-  (if (fx>= i to)
-    nil
-    (if (not (fx= (at ch i) 32))
-      t
-      (cs-any-nonspace-p ch (fx+ i 1) to))))
+  (cond
+    ((fx>= i to) nil)
+    ((not (fx= (at ch i) 32)) t)
+    (t (cs-any-nonspace-p ch (fx+ i 1) to))))
 
 ;; Scan autolink terminator starting at close-i, returning (close-i . last-at).
 (def- autolink-scan-end ((ch i64-vec) (i i64) (hi i64) (last-at i64)) -> (pair i64 i64)
@@ -1577,68 +1589,69 @@
     (if (or (fx< j 0) (fx>= j hi))
       nil
       (let ((linked (and (fx< (fx+ j 1) hi) (fx= (at ch (fx+ j 1)) 40))))
-        (if (and (not image-p) (not linked) (fx> j (fx+ i 2)) (fx= (at ch (fx+ i 1)) 94))
-          (let* ((l-lo (cs-pos-at pos cs-n end-pos (fx+ i 2)))
-                 (l-hi (cs-pos-at pos cs-n end-pos j)))
-            (if (range-has-ws-p s l-lo l-hi)
-              nil
-              (let ((st1 (list (nth 0 st) (nth 1 st)
-                               (cons (list (cs-pos-at pos cs-n end-pos i)
-                                           (cs-pos-at pos cs-n end-pos (fx+ j 1))
-                                           (sub s l-lo l-hi))
-                                     (nth 2 st))
-                               (nth 3 st) (nth 4 st))))
-                (cons (fx+ j 1) st1))))
-          (if (not linked)
-            nil
-            (let* ((d-start (skip-ascii-ws-cs ch (fx+ j 2) hi))
-                   (dest-res
-                     (if (and (fx< d-start hi) (fx= (at ch d-start) 60))
-                       (let ((ad (angle-destination pos ch d-start hi)))
-                         (if (null ad) nil (list (nth 0 ad) (sub s (nth 1 ad) (nth 2 ad)) st)))
-                       (let ((td (titled-destination pos ch d-start hi)))
-                         (if (not (null td))
-                           (list (nth 0 td) (sub s (nth 1 td) (nth 2 td)) st)
-                           (let* ((dests0 (nth 4 st))
-                                  (dests1 (if (null dests0)
-                                            (let (((e0 !i64-vec) (i64-vec-make cs-n -1)))
-                                              (build-dest-ends-loop ch 0 cs-n e0 nil))
-                                            dests0))
-                                  (st-d (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) dests1))
-                                  (k (at dests1 (fx+ j 1))))
-                             (if (or (fx< k 0) (fx>= k hi))
-                               nil
-                               (let* ((tr (trim-range s (cs-pos-at pos cs-n end-pos (fx+ j 2))
-                                                      (cs-pos-at pos cs-n end-pos k)))
-                                      (ta (car tr))
-                                      (tb (cdr tr))
-                                      (ws-p (find-first-ws s ta tb))
-                                      (href-raw (sub s ta ws-p))
-                                      (rest-lo (trim-start-idx s ws-p tb))
-                                      (bad-eol (and (range-has-eol-p s ta tb)
-                                                    (fx< rest-lo tb)
-                                                    (let ((rc (at s rest-lo)))
-                                                      (and (not (fx= rc 34))
-                                                           (not (fx= rc 39))
-                                                           (not (fx= rc 40)))))))
-                                 (if bad-eol nil (list k href-raw st-d))))))))))
-              (if (null dest-res)
-                nil
-                (let* ((k (nth 0 dest-res))
-                       (href (decode-destination (nth 1 dest-res)))
-                       (st0 (nth 2 dest-res))
-                       (st1 (if (or image-p (fx>= (fx+ depth 1) 32))
-                              st0
-                              (inline-scan-loop s pos ch cs-n end-pos (fx+ i 1) j (fx+ i 1) (fx+ depth 1) nil 0 -1 st0)))
-                       (o-start (if image-p (fx- i 1) i))
-                       (st2 (inline-record-construct
-                              s st1 (if image-p (md-image) (md-link))
-                              (cs-pos-at pos cs-n end-pos o-start)
-                              (cs-pos-at pos cs-n end-pos (fx+ k 1))
-                              (cs-pos-at pos cs-n end-pos (fx+ i 1))
-                              (cs-pos-at pos cs-n end-pos j)
-                              href)))
-                  (cons (fx+ k 1) st2))))))))))
+        (cond
+          ((and (not image-p) (not linked) (fx> j (fx+ i 2)) (fx= (at ch (fx+ i 1)) 94))
+           (let* ((l-lo (cs-pos-at pos cs-n end-pos (fx+ i 2)))
+                  (l-hi (cs-pos-at pos cs-n end-pos j)))
+             (if (range-has-ws-p s l-lo l-hi)
+               nil
+               (let ((st1 (list (nth 0 st) (nth 1 st)
+                                (cons (list (cs-pos-at pos cs-n end-pos i)
+                                            (cs-pos-at pos cs-n end-pos (fx+ j 1))
+                                            (sub s l-lo l-hi))
+                                      (nth 2 st))
+                                (nth 3 st) (nth 4 st))))
+                 (cons (fx+ j 1) st1)))))
+          ((not linked) nil)
+          (t
+           (let* ((d-start (skip-ascii-ws-cs ch (fx+ j 2) hi))
+                  (dest-res
+                    (if (and (fx< d-start hi) (fx= (at ch d-start) 60))
+                      (let ((ad (angle-destination pos ch d-start hi)))
+                        (if (null ad) nil (list (nth 0 ad) (sub s (nth 1 ad) (nth 2 ad)) st)))
+                      (let ((td (titled-destination pos ch d-start hi)))
+                        (if (not (null td))
+                          (list (nth 0 td) (sub s (nth 1 td) (nth 2 td)) st)
+                          (let* ((dests0 (nth 4 st))
+                                 (dests1 (if (null dests0)
+                                           (let (((e0 !i64-vec) (i64-vec-make cs-n -1)))
+                                             (build-dest-ends-loop ch 0 cs-n e0 nil))
+                                           dests0))
+                                 (st-d (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) dests1))
+                                 (k (at dests1 (fx+ j 1))))
+                            (if (or (fx< k 0) (fx>= k hi))
+                              nil
+                              (let* ((tr (trim-range s (cs-pos-at pos cs-n end-pos (fx+ j 2))
+                                                     (cs-pos-at pos cs-n end-pos k)))
+                                     (ta (car tr))
+                                     (tb (cdr tr))
+                                     (ws-p (find-first-ws s ta tb))
+                                     (href-raw (sub s ta ws-p))
+                                     (rest-lo (trim-start-idx s ws-p tb))
+                                     (bad-eol (and (range-has-eol-p s ta tb)
+                                                   (fx< rest-lo tb)
+                                                   (let ((rc (at s rest-lo)))
+                                                     (and (not (fx= rc 34))
+                                                          (not (fx= rc 39))
+                                                          (not (fx= rc 40)))))))
+                                (if bad-eol nil (list k href-raw st-d))))))))))
+             (if (null dest-res)
+               nil
+               (let* ((k (nth 0 dest-res))
+                      (href (decode-destination (nth 1 dest-res)))
+                      (st0 (nth 2 dest-res))
+                      (st1 (if (or image-p (fx>= (fx+ depth 1) 32))
+                             st0
+                             (inline-scan-loop s pos ch cs-n end-pos (fx+ i 1) j (fx+ i 1) (fx+ depth 1) nil 0 -1 st0)))
+                      (o-start (if image-p (fx- i 1) i))
+                      (st2 (inline-record-construct
+                             s st1 (if image-p (md-image) (md-link))
+                             (cs-pos-at pos cs-n end-pos o-start)
+                             (cs-pos-at pos cs-n end-pos (fx+ k 1))
+                             (cs-pos-at pos cs-n end-pos (fx+ i 1))
+                             (cs-pos-at pos cs-n end-pos j)
+                             href)))
+                 (cons (fx+ k 1) st2))))))))))
 
 ;; Return last element of a non-empty list.
 (def- list-last ((xs any)) -> any
@@ -1702,11 +1715,10 @@
 
 ;; Remove first occurrence of val from list xs.
 (def- list-remove-one ((xs any) (val i64) (acc any)) -> any
-  (if (null xs)
-    (reverse acc)
-    (if (fx= (car xs) val)
-      (append (reverse acc) (cdr xs))
-      (list-remove-one (cdr xs) val (cons (car xs) acc)))))
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (car xs) val) (append (reverse acc) (cdr xs)))
+    (t (list-remove-one (cdr xs) val (cons (car xs) acc)))))
 
 ;; Compute combined (flags . href) from open mark indices.
 (def- flatten-eval-open ((marks vec) (open any) (flags i64) (best-len i64) (best-href str)) -> (pair i64 str)
@@ -1855,11 +1867,12 @@
   (if (null ih)
     (cons marks hidden)
     (let ((r (car ih)))
-      (if (fx>= (car r) (cdr r))
-        (drain-inline-hidden (cdr ih) revealed marks hidden)
-        (if revealed
-          (drain-inline-hidden (cdr ih) revealed (cons (list (car r) (cdr r) (md-marker) nil) marks) hidden)
-          (drain-inline-hidden (cdr ih) revealed marks (cons r hidden)))))))
+      (cond
+        ((fx>= (car r) (cdr r))
+         (drain-inline-hidden (cdr ih) revealed marks hidden))
+        (revealed
+         (drain-inline-hidden (cdr ih) revealed (cons (list (car r) (cdr r) (md-marker) nil) marks) hidden))
+        (t (drain-inline-hidden (cdr ih) revealed marks (cons r hidden)))))))
 
 ;; Drain inline footnote references into either MARKER marks or Replacement::Footnote.
 (def- drain-inline-fns ((ifns any) (revealed bool) (ord-map any) (marks any) (repl any)) -> (pair any any)
