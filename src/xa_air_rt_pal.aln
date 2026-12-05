@@ -905,11 +905,21 @@
                     (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                   (ret (- 0 (call "rt_pal_map_os_errno" crc)))))
               (ret (load i64 (i64->ptr hout_i) 0)))))
-        ;; Android: caller-owned-stack runtime threads are never raw-cloned (the clone trampoline would overwrite
-        ;; Bionic's TPIDR_EL0 / leave tc-r15 threads without a TCB), so report -ENOSYS. The pool starts its workers
-        ;; through Bionic pthread_create instead (rt_pal_thread_spawn_tc); actor and node threads are compile-time
-        ;; denied on Android (!actors).
-        (android (ret -38))
+        ;; Android: never raw-cloned (the clone trampoline would overwrite Bionic's TPIDR_EL0 / leave tc-r15 threads
+        ;; without a TCB, and app seccomp policy expects Bionic threads). Actor and node threads start through Bionic
+        ;; pthread_create on a pthread-owned 8 MiB stack (rt_pal_thread_spawn_tc_opts and the machine-level start
+        ;; trampoline); the caller's mapping stays unused until the reaper unmaps it after [tc+192] = 1. While a library
+        ;; is initialized a counted thread is joinable and counted in rt_lib_thr_live (rt_pal_thread_handle tags it with
+        ;; bit 63) so alien_lib_shutdown can wait for and pthread_join it. Returns the pthread_t or -PAL_E*.
+        (android
+          (let* ((hout_i i64 (ptr->i64 (alloca 16)))
+                 (lib_p i64 (if (and (!= counted 0)
+                                     (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)) 1 0))
+                 (rc i64 0))
+            (store i64 (i64->ptr hout_i) 0 0)
+            (set! rc (call "rt_pal_thread_spawn_tc_opts" entry arg tc hout_i lib_p lib_p))
+            (if (< rc 0) (ret rc))
+            (ret (load i64 (i64->ptr hout_i) 0))))
         (portable
           (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))))
 
@@ -923,6 +933,12 @@
         (static (ret (sys gettid)))
         (linux (ret (call-ext-raw "pthread_self" 0)))
         (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
+            (ret (or (call-ext-raw "pthread_self" 0) (shl 1 63))))
+          (ret 0))
+        ;; Android: the same tagging for the joinable library threads rt_pal_spawn_thread starts (Bionic recycles kernel
+        ;; tids, so the reaper keys on the trampoline's [tc+192] flag, never on a tid).
+        (android
           (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
             (ret (or (call-ext-raw "pthread_self" 0) (shl 1 63))))
           (ret 0))
@@ -949,7 +965,10 @@
         (linux
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
+        ;; Android: a raw pool-worker pthread_t (positive) or a bit-63 tagged rt_pal_thread_handle value.
         (android
+          (if (< h 0)
+            (progn (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0) (ret)))
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
         (apple
@@ -1039,8 +1058,8 @@
     ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
     ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Apple: joinable == 0 detaches
     ;; the thread; otherwise it stays joinable and must be reaped with pthread_join, and counted != 0 adds it to
-    ;; rt_lib_thr_live before it can run (undone when pthread_create fails). Android ignores both: its pool workers
-    ;; stay joinable and every other thread is detached. Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
+    ;; rt_lib_thr_live before it can run (undone when pthread_create fails). Android honors both the same way, and its
+    ;; pool workers always stay joinable. Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn_tc_opts" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64) (joinable i64)
                                             (counted i64)) -> (i64)
       (attrs noguard)
@@ -1109,8 +1128,10 @@
               ;; Bionic PTHREAD_CREATE_DETACHED is 1 (libSystem uses 2); Bionic reclaims the 8 MiB stack and thread
               ;; record when the start routine returns. Pool workers stay joinable (the default): rt_pool_ensure_init
               ;; records their pthread_t in rt_lib_pool_thr and alien_lib_shutdown joins them (rt_lib_stop_pool), so
-              ;; no worker is still in library code once it returns. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
-              (if (!= entry_fn (sym-addr "rt_pool_worker_entry"))
+              ;; no worker is still in library code once it returns. Library actor and node threads (joinable != 0,
+              ;; from rt_pal_spawn_thread) stay joinable too and are joined by the reaper or rt_lib_reap_all; ACR and
+              ;; other runtime threads are detached. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
+              (if (and (== joinable 0) (!= entry_fn (sym-addr "rt_pool_worker_entry")))
                 (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 1))
               (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))))
                 (if (!= rc2 0)
@@ -1118,11 +1139,15 @@
                     (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                     (call-ext-raw-void "free" 0 pkt)
                     (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
+                (if (!= counted 0)
+                  (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 1))
                 (let ((rc3 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 out_tid attr_i
                                                        (sym-addr "rt_pal_pthread_trampoline") pkt)))))
                   (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                   (if (!= rc3 0)
                     (progn
+                      (if (!= counted 0)
+                        (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                       (call-ext-raw-void "free" 0 pkt)
                       (ret (- 0 (call "rt_pal_map_os_errno" rc3)))))
                   (ret 0))))))
@@ -2149,9 +2174,21 @@
           (ret (sys statx dirfd path flags mask out_buf)))))
    ))
 
-;; Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2).
+;; Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
+;; reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
+;; Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
+;; past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
 (def xa-air-rt-pal-ffi-routines ()
   '(
+    ;; Tier-1 gate of the foreign-memory builtins, tail-called from their entry when sandbox == 2: no sandbox holds
+    ;; `ffi` (rt_sb_parse_cap_tok refuses it), so such a call, which only a host closure run inside a sandbox can make,
+    ;; is a capability violation. Val-typed and noreturn, so the gate costs a builtin neither a frame nor a live argument
+    ;; on its normal path: a TC load, a compare and a not-taken branch.
+    (routine "rt_ffi_sb_cap_val" () -> (val)
+      (attrs noguard noreturn)
+      (call-void "rt_sb_cap_err")
+      (ret (nil)))
+
     ;; Trap cleanly with an FFI error string from static data.
     (routine "rt_ffi_trap_msg" ((msg val)) -> ()
       (attrs noguard)
@@ -2423,8 +2460,10 @@
         (tailcall "rt_ffi_u64_to_val" res)))
 
     ;; Builtin (ffi-read-bytes p n): read n bytes from foreign pointer p into a fresh immutable Alien u8-vec (0 <= n <= 256 MiB).
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_bytes" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2447,8 +2486,10 @@
     ;; Builtin (ffi-write-bytes p cap b): write Alien u8-vec OR str b into foreign buffer p[0..cap); returns len.
     ;; Accepting str directly avoids an intermediate u8-vec copy when writing Alien strings to C buffers.
     ;; Traps "expected u8-vec or str" when b is neither type (via rt_err_not_u8v_or_str).
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_write_bytes" ((pv val) (capv val) (b val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (cap i64 (call "rt_ffi_val_to_i64" capv)))
         (if (== p 0)
@@ -2480,8 +2521,10 @@
             (tailcall "rt_ffi_i64_to_val" n)))))
 
     ;; Builtin (ffi-read-str p n): read n bytes from foreign pointer p into a fresh immutable Alien str (0 <= n <= 256 MiB).
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_str" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2497,8 +2540,10 @@
           (ret s))))
 
     ;; Builtin (ffi-read-cstr p max-n): read NUL-terminated C string up to min(max_n, 16 MiB); returns nil if p == 0.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_cstr" ((pv val) (maxv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (max_n i64 (call "rt_ffi_val_to_i64" maxv)))
         (if (== p 0) (ret (nil)))
@@ -2524,8 +2569,10 @@
 
     ;; Builtin (ffi-read-i64 p off): signed 64-bit load. Fast path for fixnum p>0 + fixnum off with no wrap
     ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); i64 outside [-2^60, 2^60-1] boxes via rt_i64_to_val.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_i64" ((pv val) (offv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2546,8 +2593,10 @@
 
     ;; Builtin (ffi-write-i64 p off v): signed 64-bit store. Fast path for fixnum p>0 + fixnum off + fixnum v,
     ;; resulting addr > 0 (sum == 0 maps to NULL and traps).
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_write_i64" ((pv val) (offv val) (v val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv))
             (wv i64 (val->i64 v)))
@@ -2569,8 +2618,10 @@
 
     ;; Builtin (ffi-read-f64 p off): IEEE-754 double load. Fast path for fixnum p>0 + fixnum off with no wrap
     ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); tail-boxes via rt_f64_box (inlined nursery bump).
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_f64" ((pv val) (offv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2588,8 +2639,10 @@
 
     ;; Builtin (ffi-write-f64 p off v): IEEE-754 double store. Fast path for fixnum p>0 + fixnum off and
     ;; resulting addr > 0 (sum == 0 maps to NULL and traps); rt_f64_unbox handles any numeric v generically.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_write_f64" ((pv val) (offv val) (v val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2609,8 +2662,10 @@
           (ret (nil)))))
 
     ;; Builtin (ffi-read-u8 p off): unsigned 8-bit load from foreign address p + off (addr > 0 enforced), returned as Alien int.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_u8" ((pv val) (offv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2628,8 +2683,10 @@
           (ret (i64->val (shl (zext i64 b) 3))))))
 
     ;; Builtin (ffi-write-u8 p off b): unsigned 8-bit store to foreign address p + off (addr > 0 enforced); b must be Alien int in [0,255].
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_write_u8" ((pv val) (offv val) (bv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv))
             (wb i64 (val->i64 bv)))
@@ -2655,8 +2712,10 @@
 
     ;; Builtin (ffi-memcpy dst src n): raw NON-OVERLAPPING memcpy of n bytes (0 <= n <= 256 MiB); returns n. Null-checked.
     ;; dst and src MUST NOT overlap (not memmove); overlapping ranges are undefined behavior.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_memcpy" ((dstv val) (srcv val) (nv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
              (s i64 (call "rt_ffi_val_to_u64" srcv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2672,8 +2731,10 @@
         (tailcall "rt_ffi_i64_to_val" n)))
 
     ;; Builtin (ffi-memset dst byte n): raw foreign memset of n bytes (0 <= n <= 256 MiB, byte in [0,255]); returns n.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_memset" ((dstv val) (bv val) (nv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
              (bi i64 (call "rt_ffi_val_to_i64" bv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2698,7 +2759,7 @@
     ;; Tier-1 never grants `ffi`, so a call inside a sandbox (a host closure run there) is a capability violation.
     (routine "rt_ffi_read_f64_vec" ((pv val) (nv val)) -> (val)
       (attrs noguard)
-      (call-void "rt_w1s_chk_cap" 512)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2721,7 +2782,7 @@
     ;; the n doubles land in a fresh f64-vec (rt_ffi_read_f64_vec). A Tier-1 call is a capability violation.
     (routine "rt_ffi_read_f64_vec_into" ((dstv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
-      (call-void "rt_w1s_chk_cap" 512)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wd i64 (val->i64 dstv)))
         (if (!= (and wd 7) 5) (tailcall "rt_w1d_err_not_f64v_val" wd))
         (let* ((ov i64 (- wd 5))
@@ -2741,7 +2802,7 @@
     ;; a fresh f64-vec via rt_ffi_read_f64_vec, so frozen/foreign memory is never mutated in place.
     (routine "rt_fbip_ffi_read_f64_vec_into" ((dstv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
-      (call-void "rt_w1s_chk_cap" 512)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wd i64 (val->i64 dstv)))
         (if (!= (and wd 7) 5) (tailcall "rt_w1d_err_not_f64v_val" wd))
         (let* ((ov i64 (- wd 5))
@@ -2775,8 +2836,10 @@
             (ret dstv)))))
 
     ;; Builtin (ffi-write-f64-vec p cap v): bulk memcpy from f64-vec v into foreign p[0..cap*8); returns len(v).
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_write_f64_vec" ((pv val) (capv val) (v val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (cap i64 (call "rt_ffi_val_to_i64" capv)))
         (if (== p 0)
@@ -2796,8 +2859,10 @@
               (tailcall "rt_ffi_i64_to_val" n))))))
 
     ;; Builtin (ffi-read-i64-vec p n): bulk memcpy of n i64s from foreign p into a fresh immutable i64-vec.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_i64_vec" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2806,7 +2871,6 @@
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
         (if (> n 0)
           (call "rt_ffi_ptr_add_raw" p (shl n 3)))
-        (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
         (let* ((totb i64 (+ 16 (shl n 3)))
                (raw i64 (call "rt_alloc" totb))
                (pp ptr (i64->ptr raw)))
@@ -2817,8 +2881,10 @@
           (ret (i64->val (or raw 5))))))
 
     ;; Builtin (ffi-write-i64-vec p cap v): bulk memcpy from i64-vec v into foreign p[0..cap*8); returns len(v).
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_write_i64_vec" ((pv val) (capv val) (v val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (cap i64 (call "rt_ffi_val_to_i64" capv)))
         (if (== p 0)
@@ -2838,8 +2904,10 @@
               (tailcall "rt_ffi_i64_to_val" n))))))
 
     ;; Builtin (ffi-alloc-buf n): PAL anonymous page-aligned buffer allocation (0 < n <= 256 MiB); returns raw ptr int.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_alloc_buf" ((nv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (or (<= n 0) (u> n 268435456))
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
@@ -2850,8 +2918,10 @@
           (tailcall "rt_ffi_u64_to_val" m))))
 
     ;; Builtin (ffi-free-buf ptr n): PAL munmap of a page-aligned raw buffer allocated via ffi-alloc-buf; returns nil.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_free_buf" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2867,7 +2937,7 @@
     ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
     (routine "rt_b_sys_fd_read_ptr" ((fdv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
-      (call-void "rt_w1s_chk_cap" 513)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
              (p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2889,7 +2959,7 @@
     ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
     (routine "rt_b_sys_fd_read_exact_ptr" ((fdv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
-      (call-void "rt_w1s_chk_cap" 513)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
              (p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2918,7 +2988,7 @@
     ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
     (routine "rt_b_sys_fd_write_ptr" ((fdv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
-      (call-void "rt_w1s_chk_cap" 513)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
              (p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -3491,8 +3561,8 @@
           (ret))
         (portable (ret))))
 
-    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux and Apple
-    ;; --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
+    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux, Apple and
+    ;; Android --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
     (routine "rt_lib_stop_check" () -> ()
       (attrs noguard)
       (impl
@@ -3502,6 +3572,10 @@
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
         (apple
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
+          (ret))
+        (android
           (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
@@ -3515,6 +3589,22 @@
       (impl
         (static (ret))
         (linux
+          (let ((alp i64 (sym-addr "rt_actor_lock"))
+                (bkts i64 (sym-addr "rt_actor_buckets"))
+                (b i64 0))
+            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
+              (spin-hint))
+            (while (< b 1024)
+              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
+                (while (!= cur 0)
+                  (xadd i64 (i64->ptr cur) 32 2)
+                  (sys-void futex (+ cur 32) 129 2147483647 0 0 0)
+                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
+              (set! b (+ b 1)))
+            (store-rel i64 (i64->ptr alp) 0 0))
+          (ret))
+        ;; Android: Linux kernel futexes, exactly as on Linux.
+        (android
           (let ((alp i64 (sym-addr "rt_actor_lock"))
                 (bkts i64 (sym-addr "rt_actor_buckets"))
                 (b i64 0))
@@ -3568,6 +3658,21 @@
                         (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
               (set! i (+ i 1))))
           (ret))
+        (android
+          (let ((slots i64 (sym-addr "rt_hs_slots"))
+                (e_bit i64 (shl 1 40))
+                (i i64 0))
+            (while (< i 32)
+              (let* ((sp i64 (+ slots (shl i 3)))
+                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
+                (if (and (!= cur 0) (u< cur e_bit))
+                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
+                    (if ok
+                      (progn
+                        (sys-void shutdown (- cur 1) 2)
+                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
+              (set! i (+ i 1))))
+          (ret))
         (apple
           (let ((slots i64 (sym-addr "rt_hs_slots"))
                 (e_bit i64 (shl 1 40))
@@ -3587,8 +3692,8 @@
 
     ;; Join and unmap every runtime thread on the dead-thread list (stack mapping + TC with any heaps left). Called by
     ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node. An
-    ;; Apple node without a joinable handle (a detached ACR thread) is freed only once its pthread trampoline
-    ;; published the [tc+192] exit flag, its last access to the TC.
+    ;; Apple or Android node without a joinable handle (a detached ACR thread) is freed only once its pthread
+    ;; trampoline published the [tc+192] exit flag, its last access to the TC.
     (routine "rt_lib_reap_all" () -> ()
       (attrs noguard no-tc)
       (impl
@@ -3613,6 +3718,30 @@
                   (set! cur nxt)))))
           (ret))
         (apple
+          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
+                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
+            (while (!= (xchg i64 lk 0 1) 0)
+              (spin-hint))
+            (let ((cur i64 (load i64 hd 0)))
+              (store i64 hd 0 0)
+              (store-rel i64 lk 0 0)
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
+                      (sb i64 (load i64 (i64->ptr cur) 0))
+                      (ssz i64 (load i64 (i64->ptr cur) 8))
+                      (tc i64 (load i64 (i64->ptr cur) 16))
+                      (h i64 (load i64 (i64->ptr cur) 24)))
+                  (call-void "rt_pal_thread_join" h)
+                  ;; A detached ACR thread has no joinable handle: wait for its trampoline's [tc+192] exit flag.
+                  (if (and (>= h 0) (!= tc 0))
+                    (while (== (load-acq i64 (i64->ptr (+ tc 192)) 0) 0)
+                      (call-void "rt_pal_sched_yield_raw")))
+                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
+                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
+                  (set! cur nxt)))))
+          (ret))
+        ;; Android: joinable library threads (bit 63 handles) are joined; detached ACR threads wait for [tc+192].
+        (android
           (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
                 (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
             (while (!= (xchg i64 lk 0 1) 0)
@@ -3844,10 +3973,34 @@
           (call-void "rt_lib_stop_pool")
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
-        ;; Android: actor and node threads are compile-time denied (!actors), so the joinable pool workers are the
-        ;; only library-created threads; rt_lib_stop_pool joins every one before shutdown frees anything.
+        ;; Android: the Apple protocol (joinable, counted library actor and node threads; Linux futex wakes).
         (android
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
+          (call-void "rt_lib_wake_actors")
+          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd 0) (sys-void shutdown lfd 2)))
+          (call-void "rt_lib_evict_handshakes")
+          (let ((waited i64 0)
+                (ts i64 (ptr->i64 (alloca 16))))
+            (store i64 (i64->ptr ts) 0 0)
+            (store i64 (i64->ptr ts) 8 1000000)
+            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
+              (if (>= waited 5000)
+                (progn
+                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
+                  (ret -1)))
+              (if (== (and waited 63) 0)
+                (progn
+                  (call-void "rt_lib_wake_actors")
+                  (call-void "rt_lib_evict_handshakes")))
+              (sys-void nanosleep ts 0)
+              (set! waited (+ waited 1))))
+          (call-void "rt_lib_reap_all")
+          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+            (if (>= lfd2 0)
+              (progn
+                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                (sys-void close lfd2))))
           (call-void "rt_lib_stop_pool")
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))

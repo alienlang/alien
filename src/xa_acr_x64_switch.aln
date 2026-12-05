@@ -139,6 +139,49 @@
       (syscall)
       (jmp "rt_acr_ctx_switch.fail"))))
 
+;; Emit forward normalized x86-64 IR for the tc-r15 rt_acr_ctx_switch (x86-64 Android): the same contract checks and
+;; saved frame, but the incoming TC is installed by `mov r15, rdx` after the callee-save restore instead of a GS base
+;; write, so it never executes wrgsbase, arch_prctl or any %gs access (Bionic owns the thread's TLS).
+(def xa-acr-x64-switch-ir-r15 ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_ctx_switch")
+      (test-rr 7 7)
+      (jcc "e" "rt_acr_ctx_switch.fail")
+      (test-rr 2 2)
+      (jcc "e" "rt_acr_ctx_switch.fail")
+      (mov-rr 0 7)
+      (or-rr 0 2)
+      (test-ri 0 7)
+      (jcc "ne" "rt_acr_ctx_switch.fail")
+      (lea-rm 0 6 -8)
+      (lea-rm 8 4 -8)
+      (or-rr 0 8)
+      (test-ri 0 15)
+      (jcc "ne" "rt_acr_ctx_switch.fail")
+      (push 5)
+      (push 3)
+      (push 12)
+      (push 13)
+      (push 14)
+      (push 15)
+      (mov-mr 7 0 4)
+      (mov-rr 4 6)
+      (pop 15)
+      (pop 14)
+      (pop 13)
+      (pop 12)
+      (pop 3)
+      (pop 5)
+      ;; r15 is the pinned TC register: the incoming context's TC replaces whatever its frame saved.
+      (mov-rr 15 2)
+      (ret)
+      (label "rt_acr_ctx_switch.fail")
+      (mov-ri 0 231)
+      (mov-ri 7 125)
+      (syscall)
+      (jmp "rt_acr_ctx_switch.fail"))))
+
 ;; Emit forward normalized x86-64 IR for rt_acr_ctx_trampoline, which invokes a fresh context entry_fn
 ;; with SysV 16-byte stack alignment and fail-stops deterministically if entry_fn ever returns.
 (def xa-acr-x64-trampoline-ir ()

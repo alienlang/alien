@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/cpu_recsys/bench_huge_tbe_qcomms.aln -- Benchmark suite for Tier-4 RecSys sparse tables & QComms
 ;;;
 ;;; Measures:

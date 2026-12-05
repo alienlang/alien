@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1093 fns, 0 structs | 124 effectful]
+// [Alien pure view (ts) | 1092 fns, 0 structs | 122 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -16497,6 +16497,43 @@ export function xaAirM4bTrampTryUnwindIrTd(acc: unknown, tcR15P: unknown, ffiP: 
   }
 }
 
+/**
+ * Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+ * `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+ * it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+ * sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+ */
+export function xaAirM4bTrampParSbIrTd(acc: unknown, tcR15P: unknown, androidP: unknown): unknown {
+  if ((al_truthy(tcR15P) && al_truthy(androidP))) {
+    return xaAsm(
+      acc,
+      label("rt_clone_thread"),
+      movRi(0n, -38n),
+      ret(),
+      label("rt_sb_longjmp"),
+      movRr(0n, 7n),
+      movRgs(5n, 344n),
+      movRgs(4n, 352n),
+      movRgs(3n, 376n),
+      movRgs(14n, 384n),
+      movRgs(11n, 360n),
+      jmpR(11n),
+      label("rt_jit_invoke_tramp"),
+      cmpRi(1n, 0n),
+      jcc("ne", ".Lm4b_jit_r15_deny"),
+      movRi(0n, 0n),
+      movGsr(200n, 0n),
+      movRr(11n, 7n),
+      jmp(".Lm4b_cclo_unpack"),
+      label(".Lm4b_jit_r15_deny"),
+      movRi(0n, 7n),
+      ret()
+    );
+  } else {
+    return xaAirM4bTrampParSbIrOpts(acc, tcR15P);
+  }
+}
+
 /** Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber). */
 export function xaAirM4bTrampParSbIrOpts(acc: unknown, tcR15P: unknown): unknown {
   if (al_truthy(tcR15P)) {
@@ -20024,22 +20061,13 @@ export function xaObjCbFnNames(cbs: unknown, acc: unknown): unknown {
  */
 /** @caps (!jit !try) */
 export function xaAirPrepCmodMt(forms: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, mtOpts: unknown): unknown {
-  return xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, null);
-}
-
-/**
- * `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
- * `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
- */
-/** @caps (!jit !try) */
-export function xaAirPrepCmodMtStash(forms: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, mtOpts: unknown, allowStash: unknown): unknown {
   const cspec = xaParseCapsSpec(capsStr);
   const cflags0 = ((al_truthy(contracts) || (!(cspec === null))) ? [contracts, cspec, null, null] : null);
   const strictTc = al_eq(tcMode, sym("strict"));
   const noTc = (al_bool((!al_truthy(strictTc))) && al_bool((!(tcMode === null))));
   const cflags1 = xaCflagsWithTc(cflags0, noTc, strictTc);
   const cflags = xaCflagsWithMt(cflags1, mtOpts);
-  const uforms = xaExpandUserMacrosOpts(forms, allowStash);
+  const uforms = xaExpandUserMacrosOpts(forms, null);
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, true, hasUserStd);
   const needsPlp = xaAirRestApplyPlpP(uforms);
@@ -20048,7 +20076,7 @@ export function xaAirPrepCmodMtStash(forms: unknown, capsStr: unknown, shk: unkn
       ? hasUserStd
       : (al_truthy(needsPlp) ? needsPlp : al_bool((!((hmask & 96n) === 0n))))
   );
-  const pforms = xaPrepFormsOpts(uforms, needEmbed, allowStash);
+  const pforms = xaPrepFormsOpts(uforms, needEmbed, null);
   const stdRoots0a = xaAirStdRoots(true, (al_truthy(shk) ? 0n : hmask), null);
   const stdRoots0 = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0a) : stdRoots0a);
   const mod0a = xaCmodNew();
@@ -20700,7 +20728,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
   const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
-  const t2 = xaAirM4bTrampParSbIrOpts(t1, tcR15P);
+  const t2 = xaAirM4bTrampParSbIrTd(t1, tcR15P, ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null));
   const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
   const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
@@ -21076,15 +21104,6 @@ export function xaObjModmapName(libPfx: unknown, hdrPath: unknown): unknown {
 /** End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission. */
 /** @caps (!io !fs !try !jit) */
 export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown): unknown {
-  return xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, null);
-}
-
-/**
- * `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
- * evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
- */
-/** @caps (!io !fs !try !jit) */
-export function xaCompileAirObjOptsStash(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown, allowStash: unknown): unknown {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
     (td === null)
@@ -21105,7 +21124,7 @@ export function xaCompileAirObjOptsStash(forms: unknown, tgtDesc: unknown, outOb
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
   const mtOpts = xaMtOptsMk(td, true, libP, pfx, minos, sdk);
-  const cmod0 = xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash);
+  const cmod0 = xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts);
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
@@ -21227,8 +21246,6 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
       return xaObjCliParse(rest, mapPut(opts, "shake", null));
     } else if (al_equal(a, "--check-contracts")) {
       return xaObjCliParse(rest, mapPut(opts, "contracts", true));
-    } else if (al_equal(a, "--eval-host")) {
-      return xaObjCliParse(rest, mapPut(opts, "eval-host", true));
     } else if (al_equal(a, "--file")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
@@ -21299,7 +21316,7 @@ export function xaCompileAirObjCli(): unknown {
   const contracts = al_bool((!(opts.get("contracts") === null)));
   const tcMode = opts.get("tc");
   const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), td);
-  xaCompileAirObjOptsStash(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!(opts.get("eval-host") === null))));
+  xaCompileAirObjOpts(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes);
   return 0n;
 }
 

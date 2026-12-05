@@ -848,7 +848,7 @@ func xalPureSpecialP(op any) any {
 }
 
 // Builtin argument-count ranges, mirrored from the compiler (xa-builtin-info / xa-builtin-arity-range in
-// src/xa_comp_analysis.aln): (min . max), max -1 = unbounded; nil = not checked here (+ * list append vec cat
+// src/xa_comp_mac.aln): (min . max), max -1 = unbounded; nil = not checked here (+ * list append vec cat
 // string-append and map accept any count).
 func xalBuiltinArityRange(op any) any {
 	__xar_case_k := op
