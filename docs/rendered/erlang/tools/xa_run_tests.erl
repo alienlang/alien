@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 152 fns, 0 structs | 79 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 82 effectful]
 % effects: spawn=1
 -module(alien_mod).
 -export([xrt_as_cmd_res/1, xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_reader_delim_p/1, xrt_byte_at_p/4, xrt_lex_line_state/5, xrt_line_end_state/2, xrt_collect_def_names_lines/3, xrt_drop_shebang/1, xrt_collect_def_names_files/4, xrt_unterminated_msg/1, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_run_remote_jit_elf/5, xrt_ex_remote_jit_cleanup/4, xrt_ex_remote_jit/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_wave1_jobs/2, xrt_wave2_jobs/6, xrt_do_test_body/5, xrt_run_examples_work/4, xrt_do_examples_body/3, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/2, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
@@ -1697,6 +1697,17 @@ xrt_assemble_make_checks(RepoRoot, D, Out, Expected, Last, MakeParts, MakeResolv
             end
     end.
 
+%% Return the final element of a non-empty list, or nil if empty.
+% local
+xrt_last_item(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Xs)) of
+            true -> al_car(Xs);
+            false -> xrt_last_item(al_cdr(Xs))
+        end
+    end.
+
 %% Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
 % !caps: (!fs !exec)
 % -spec xrt_assemble_atomicity_check(string(), any(), string()) -> xrt_cmd_res().
@@ -1709,7 +1720,9 @@ xrt_assemble_atomicity_check(RepoRoot, MakeCmd, AugPath) ->
             AlienBin = exp_sh:path_join(RepoRoot, "build/alien"),
             Out = exp_sh:path_join(D, "src/xa_compiler_all.aln"),
             Expected = exp_sh:path_join(D, "expected"),
-            Last = exp_sh:path_join(D, "src/xa_acr_compile_a64.aln"),
+            Mods = xrt_compiler_modules(),
+            LastMod = xrt_last_item(Mods),
+            Last = exp_sh:path_join(D, LastMod),
             LastBak = exp_sh:path_join(D, "last-module"),
             OldLink = exp_sh:path_join(D, "old"),
             case (not al_truthy(sys_mkdir(SrcDir))) of
@@ -1717,7 +1730,7 @@ xrt_assemble_atomicity_check(RepoRoot, MakeCmd, AugPath) ->
                     exp_sh:rm_rf(D),
                     al_vec([1, "", "assemble-atomicity: failed to create src dir\n"]);
                 false ->
-                    xrt_write_stub_modules(D, xrt_compiler_modules()),
+                    xrt_write_stub_modules(D, Mods),
                     R0 = xrt_as_cmd_res(exp_sh:exec_cmd([AlienBin, "--assemble", SrcDir], "")),
                     case (not (al_at(R0, 0) =:= 0)) of
                         true -> exp_sh:rm_rf(D),
@@ -2071,6 +2084,55 @@ xrt_mk_job(Kind, Label, LogSave, Payload) ->
 xrt_cmd_job(Label, LogSave, Argv, EnvPairs, Cwd, TimeoutSecs) ->
     xrt_mk_job(cmd, Label, LogSave, al_vec([Argv, EnvPairs, Cwd, TimeoutSecs])).
 
+%% Return the first n elements of xs in order.
+% local
+% -spec xrt_take_n(any(), integer(), any()) -> any().
+xrt_take_n(Xs, N, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (N =< 0)) of
+        true -> lists:reverse(Acc);
+        false -> xrt_take_n(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Drop the first n elements of xs and return the remaining tail.
+% local
+% -spec xrt_drop_n(any(), integer()) -> any().
+xrt_drop_n(Xs, N) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (N =< 0)) of
+        true -> Xs;
+        false -> xrt_drop_n(al_cdr(Xs), al_wrap((N - 1)))
+    end.
+
+%% Run build/alien-fmt --check in bounded argv batches so large shard counts never overflow sys-exec argv limits.
+% local
+% !caps: !exec
+% -spec xrt_fmt_check_batched(any(), any(), any(), string(), string(), integer()) -> xrt_cmd_res().
+xrt_fmt_check_batched(Files, Envp, Dir, OutAcc, ErrAcc, RcAcc) ->
+    case (Files =:= nil orelse Files =:= []) of
+        true -> al_vec([RcAcc, OutAcc, ErrAcc]);
+        false ->
+            Batch = xrt_take_n(Files, 100, nil),
+            Rest = xrt_drop_n(Files, 100),
+            Argv = ["build/alien-fmt" | al_cons("--check", Batch)],
+            R = xrt_as_cmd_res(
+                case (Dir =:= nil orelse Dir =:= []) of
+                    true -> exp_sh:exec_env(Envp, Argv, "");
+                    false -> exp_sh:exec_in_dir(Dir, Envp, Argv, "")
+                end
+            ),
+            Rc2 = case (not (al_at(R, 0) =:= 0)) of
+                true -> al_at(R, 0);
+                false -> RcAcc
+            end,
+            xrt_fmt_check_batched(
+                Rest,
+                Envp,
+                Dir,
+                xrt_combine_output(OutAcc, al_at(R, 1)),
+                xrt_combine_output(ErrAcc, al_at(R, 2)),
+                Rc2
+            )
+    end.
+
 %% Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
 % !caps: (!io !fs !exec !try)
 % -spec xrt_exec_job(xrt_job()) -> xrt_job_res().
@@ -2106,17 +2168,20 @@ xrt_exec_job(Job) ->
                         true -> xrt_stage0_vm_selftest(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
                         false -> case (Kind =:= 'assemble-atomicity') of
                             true -> xrt_assemble_atomicity_check(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
-                            false -> case (Kind =:= 'verify-selftest') of
-                                true -> xrt_verify_summary_selftest(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
-                                false -> case (Kind =:= 'verify-cmd') of
-                                    true -> xrt_run_verify_cmd(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
-                                    false -> case (Kind =:= 'tcp-check') of
-                                        true -> xrt_tcp_check(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3), al_at(Pay, 4));
-                                        false -> case (Kind =:= 'ex-remote-jit') of
-                                            true -> xrt_ex_remote_jit(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
-                                            false -> case (Kind =:= 'ex-tcp-actors') of
-                                                true -> xrt_ex_tcp_actors(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
-                                                false -> al_vec([1, "", ("alien-runner: unknown job kind: " ++ al_str(Kind))])
+                            false -> case (Kind =:= 'fmt-check') of
+                                true -> xrt_fmt_check_batched(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), "", "", 0);
+                                false -> case (Kind =:= 'verify-selftest') of
+                                    true -> xrt_verify_summary_selftest(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
+                                    false -> case (Kind =:= 'verify-cmd') of
+                                        true -> xrt_run_verify_cmd(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
+                                        false -> case (Kind =:= 'tcp-check') of
+                                            true -> xrt_tcp_check(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3), al_at(Pay, 4));
+                                            false -> case (Kind =:= 'ex-remote-jit') of
+                                                true -> xrt_ex_remote_jit(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
+                                                false -> case (Kind =:= 'ex-tcp-actors') of
+                                                    true -> xrt_ex_tcp_actors(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
+                                                    false -> al_vec([1, "", ("alien-runner: unknown job kind: " ++ al_str(Kind))])
+                                                end
                                             end
                                         end
                                     end
@@ -2489,57 +2554,57 @@ xrt_run_wave(St, MaxJobs, Jobs) ->
         end
     end.
 
+%% Collect xa_*.aln files from tool shard subdirectories under tools/ (excluding cli, scripts, bootstrap, ci).
+% local
+% !caps: !fs-ro
+xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, Entries, Acc) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> Acc;
+        false ->
+            E = al_car(Entries),
+            case ((E =:= ".") orelse
+                (E =:= "..") orelse
+                al_truthy(exp_str:starts_with(E, ".")) orelse
+                (E =:= "cli") orelse
+                (E =:= "scripts") orelse
+                (E =:= "bootstrap") orelse
+                (E =:= "ci")) of
+                true -> xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, al_cdr(Entries), Acc);
+                false ->
+                    SubAbs = exp_sh:path_join(ToolsAbs, E),
+                    case al_truthy(exp_sh:dir_p(SubAbs)) of
+                        true ->
+                            RelDir = ("tools/" ++ E),
+                            xrt_tool_shard_files_loop(
+                                RepoRoot,
+                                ToolsAbs,
+                                al_cdr(Entries),
+                                (Acc ++ xrt_list_matching_files(RepoRoot, RelDir, "xa_", ".aln", nil))
+                            );
+                        false -> xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, al_cdr(Entries), Acc)
+                    end
+            end
+    end.
+
+%% Discover all xa_*.aln tool shard files across tools/<subdir>/ (excluding tools/cli/).
+% local
+% !caps: !fs-ro
+xrt_tool_shard_files(RepoRoot) ->
+    ToolsAbs = exp_sh:path_join(RepoRoot, "tools"),
+    case (not al_truthy(exp_sh:dir_p(ToolsAbs))) of
+        true -> nil;
+        false -> xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, exp_str:sort_strings(sys_readdir(ToolsAbs)), nil)
+    end.
+
 %% Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 % !caps: !fs-ro
 xrt_fmt_check_files(RepoRoot) ->
     SrcFs = xrt_list_matching_files(RepoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln"),
     ToolFs = xrt_list_matching_files(RepoRoot, "tools", "xa_", ".aln", nil),
+    ToolShardFs = xrt_tool_shard_files(RepoRoot),
     LibFs = xrt_list_matching_files(RepoRoot, "lib", "", ".aln", nil),
-    ExpFs = [
-        "lib/exp/str.aln",
-        "lib/exp/sjson.aln",
-        "lib/exp/cli.aln",
-        "lib/exp/sh.aln",
-        "lib/exp/bench.aln",
-        "lib/exp/testkit.aln",
-        "lib/exp/json.aln",
-        "lib/exp/jsonl.aln",
-        "lib/exp/sse.aln",
-        "lib/exp/jsonrpc.aln",
-        "lib/exp/fs_safe.aln",
-        "lib/exp/path.aln",
-        "lib/exp/lsp.aln",
-        "lib/exp/prop.aln",
-        "lib/exp/prop_json.aln",
-        "lib/exp/prop_try.aln",
-        "lib/exp/regex.aln",
-        "lib/exp/deflate.aln",
-        "lib/exp/crypto.aln",
-        "lib/exp/webauth.aln",
-        "lib/exp/wasm.aln",
-        "lib/exp/archive.aln",
-        "lib/exp/sat.aln",
-        "lib/exp/sql.aln",
-        "lib/exp/toml.aln",
-        "lib/exp/graph.aln",
-        "lib/exp/diff.aln",
-        "lib/exp/datetime.aln",
-        "lib/exp/markdown.aln",
-        "lib/exp/semver.aln",
-        "lib/exp/http1.aln",
-        "lib/exp/csv.aln",
-        "lib/exp/template.aln",
-        "lib/exp/glob.aln",
-        "lib/exp/cbor.aln",
-        "lib/exp/xml.aln",
-        "lib/exp/cidr.aln",
-        "lib/exp/jsonpath.aln",
-        "lib/exp/yaml.aln",
-        "lib/exp/uri.aln",
-        "lib/exp/protobuf.aln",
-        "lib/exp/dns.aln",
-        "lib/exp/graphql.aln"
-    ],
+    ExpFs = xrt_list_matching_files(RepoRoot, "lib/exp", "", ".aln", nil),
+    MlFs = xrt_list_matching_files(RepoRoot, "lib/exp/ml", "", ".aln", nil),
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
         "bench/mini_alien.aln",
@@ -2552,14 +2617,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/verify/audit_verif.aln",
         "bench/verify/run_verify.aln"
     ],
-    ScriptFs = [
-        "tools/scripts/render-src.aln",
-        "tools/scripts/update-bench-docs.aln",
-        "tools/scripts/sync-doc-links.aln",
-        "tools/scripts/alien-flamegraph.aln",
-        "tools/scripts/alien-lsp.aln",
-        "tools/scripts/alien-prop.aln"
-    ],
+    ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
@@ -2647,7 +2705,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_graphql_test.aln",
         "tests/exp_graphql_dos_time.aln"
     ],
-    (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
+    (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
 %% Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
 % !caps: !fs-ro
@@ -3179,14 +3237,7 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
         ),
         xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], EnvS, Wd, nil),
         xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], EnvS, Wd, nil),
-        xrt_cmd_job(
-            "alien-fmt --check",
-            "",
-            ["build/alien-fmt" | al_cons("--check", FmtFiles)],
-            EnvS,
-            Wd,
-            nil
-        ),
+        xrt_mk_job('fmt-check', "alien-fmt --check", "", al_vec([FmtFiles, EnvS, Wd])),
         xrt_cmd_job(
             "sync-doc-links --check",
             "",

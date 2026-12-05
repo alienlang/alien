@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 0 structs | 79 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 82 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1738,6 +1738,18 @@ export function xrtAssembleMakeChecks(repoRoot: string, d: string, out: string, 
   }
 }
 
+/** Return the final element of a non-empty list, or nil if empty. */
+// local
+function xrtLastItem(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xrtLastItem(tail(xs));
+  }
+}
+
 /** Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks. */
 /** @caps (!fs !exec) */
 export function xrtAssembleAtomicityCheck(repoRoot: string, makeCmd: unknown, augPath: string): XrtCmdRes {
@@ -1749,14 +1761,16 @@ export function xrtAssembleAtomicityCheck(repoRoot: string, makeCmd: unknown, au
     const alienBin = sh.pathJoin(repoRoot, "build/alien");
     const out = sh.pathJoin(d, "src/xa_compiler_all.aln");
     const expected = sh.pathJoin(d, "expected");
-    const last = sh.pathJoin(d, "src/xa_acr_compile_a64.aln");
+    const mods = xrtCompilerModules();
+    const lastMod = xrtLastItem(mods);
+    const last = sh.pathJoin(d, lastMod);
     const lastBak = sh.pathJoin(d, "last-module");
     const oldLink = sh.pathJoin(d, "old");
     if ((!al_truthy(sysMkdir(srcDir)))) {
       sh.rmRf(d);
       return [1n, "", "assemble-atomicity: failed to create src dir\n"];
     } else {
-      xrtWriteStubModules(d, xrtCompilerModules());
+      xrtWriteStubModules(d, mods);
       const r0 = xrtAsCmdRes(sh.execCmd([alienBin, "--assemble", srcDir], ""));
       if ((!(al_at(r0, 0n) === 0n))) {
         sh.rmRf(d);
@@ -2043,6 +2057,42 @@ export function xrtCmdJob(label: string, logSave: string, argv: XrtStrList, envP
   return xrtMkJob(sym("cmd"), label, logSave, [argv, envPairs, cwd, timeoutSecs]);
 }
 
+/** Return the first n elements of xs in order. */
+// local
+function xrtTakeN(xs: unknown, n: bigint, acc: unknown): unknown {
+  if (((xs === null) || (n <= 0n))) {
+    return reverse(acc);
+  } else {
+    return xrtTakeN(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Drop the first n elements of xs and return the remaining tail. */
+// local
+function xrtDropN(xs: unknown, n: bigint): unknown {
+  if (((xs === null) || (n <= 0n))) {
+    return xs;
+  } else {
+    return xrtDropN(tail(xs), al_wrap((n - 1n)));
+  }
+}
+
+/** Run build/alien-fmt --check in bounded argv batches so large shard counts never overflow sys-exec argv limits. */
+// local
+/** @caps !exec */
+function xrtFmtCheckBatched(files: unknown, envp: unknown, dir: unknown, outAcc: string, errAcc: string, rcAcc: bigint): XrtCmdRes {
+  if ((files === null)) {
+    return [rcAcc, outAcc, errAcc];
+  } else {
+    const batch = xrtTakeN(files, 100n, null);
+    const rest = xrtDropN(files, 100n);
+    const argv = cons("build/alien-fmt", cons("--check", batch));
+    const r = xrtAsCmdRes(((dir === null) ? sh.execEnv(envp, argv, "") : sh.execInDir(dir, envp, argv, "")));
+    const rc2 = ((!(al_at(r, 0n) === 0n)) ? al_at(r, 0n) : rcAcc);
+    return xrtFmtCheckBatched(rest, envp, dir, xrtCombineOutput(outAcc, al_at(r, 1n)), xrtCombineOutput(errAcc, al_at(r, 2n)), rc2);
+  }
+}
+
 /** Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures. */
 /** @caps (!io !fs !exec !try) */
 export function xrtExecJob(job: XrtJob): XrtJobRes {
@@ -2067,7 +2117,7 @@ export function xrtExecJob(job: XrtJob): XrtJobRes {
       );
       return sh.execTimeout(tsecs, envp, shArgv, "");
     })()))));
-  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : [1n, "", ("alien-runner: unknown job kind: " + al_str(kind))])))))))))));
+  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("fmt-check")) ? xrtFmtCheckBatched(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), "", "", 0n) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : [1n, "", ("alien-runner: unknown job kind: " + al_str(kind))]))))))))))));
   const t1 = sysTimeNs();
   const ms = ((t1 > t0) ? al_div((t1 - t0), 1000000n) : 0n);
   return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n), ms];
@@ -2441,57 +2491,55 @@ export function xrtRunWave(st: XrtState, maxJobs: unknown, jobs: readonly XrtJob
   }
 }
 
+/** Collect xa_*.aln files from tool shard subdirectories under tools/ (excluding cli, scripts, bootstrap, ci). */
+// local
+/** @caps !fs-ro */
+function xrtToolShardFilesLoop(repoRoot: unknown, toolsAbs: unknown, entries: unknown, acc: unknown): unknown {
+  if ((entries === null)) {
+    return acc;
+  } else {
+    const e = head(entries);
+    if ((al_equal(e, ".") ||
+      al_equal(e, "..") ||
+      al_truthy(s.startsWith(e, ".")) ||
+      al_equal(e, "cli") ||
+      al_equal(e, "scripts") ||
+      al_equal(e, "bootstrap") ||
+      al_equal(e, "ci"))) {
+      return xrtToolShardFilesLoop(repoRoot, toolsAbs, tail(entries), acc);
+    } else {
+      const subAbs = sh.pathJoin(toolsAbs, e);
+      if (al_truthy(sh.dirP(subAbs))) {
+        const relDir = ("tools/" + e);
+        return xrtToolShardFilesLoop(repoRoot, toolsAbs, tail(entries), append(acc, xrtListMatchingFiles(repoRoot, relDir, "xa_", ".aln", null)));
+      } else {
+        return xrtToolShardFilesLoop(repoRoot, toolsAbs, tail(entries), acc);
+      }
+    }
+  }
+}
+
+/** Discover all xa_*.aln tool shard files across tools/<subdir>/ (excluding tools/cli/). */
+// local
+/** @caps !fs-ro */
+function xrtToolShardFiles(repoRoot: unknown): unknown {
+  const toolsAbs = sh.pathJoin(repoRoot, "tools");
+  if ((!al_truthy(sh.dirP(toolsAbs)))) {
+    return null;
+  } else {
+    return xrtToolShardFilesLoop(repoRoot, toolsAbs, s.sortStrings(sysReaddir(toolsAbs)), null);
+  }
+}
+
 /** Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). */
 /** @caps !fs-ro */
 export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
   const srcFs = xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln");
   const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
+  const toolShardFs = xrtToolShardFiles(repoRoot);
   const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
-  const expFs = [
-    "lib/exp/str.aln",
-    "lib/exp/sjson.aln",
-    "lib/exp/cli.aln",
-    "lib/exp/sh.aln",
-    "lib/exp/bench.aln",
-    "lib/exp/testkit.aln",
-    "lib/exp/json.aln",
-    "lib/exp/jsonl.aln",
-    "lib/exp/sse.aln",
-    "lib/exp/jsonrpc.aln",
-    "lib/exp/fs_safe.aln",
-    "lib/exp/path.aln",
-    "lib/exp/lsp.aln",
-    "lib/exp/prop.aln",
-    "lib/exp/prop_json.aln",
-    "lib/exp/prop_try.aln",
-    "lib/exp/regex.aln",
-    "lib/exp/deflate.aln",
-    "lib/exp/crypto.aln",
-    "lib/exp/webauth.aln",
-    "lib/exp/wasm.aln",
-    "lib/exp/archive.aln",
-    "lib/exp/sat.aln",
-    "lib/exp/sql.aln",
-    "lib/exp/toml.aln",
-    "lib/exp/graph.aln",
-    "lib/exp/diff.aln",
-    "lib/exp/datetime.aln",
-    "lib/exp/markdown.aln",
-    "lib/exp/semver.aln",
-    "lib/exp/http1.aln",
-    "lib/exp/csv.aln",
-    "lib/exp/template.aln",
-    "lib/exp/glob.aln",
-    "lib/exp/cbor.aln",
-    "lib/exp/xml.aln",
-    "lib/exp/cidr.aln",
-    "lib/exp/jsonpath.aln",
-    "lib/exp/yaml.aln",
-    "lib/exp/uri.aln",
-    "lib/exp/protobuf.aln",
-    "lib/exp/dns.aln",
-    "lib/exp/graphql.aln"
-  ];
+  const expFs = xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", null);
+  const mlFs = xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", null);
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
     "bench/mini_alien.aln",
@@ -2504,14 +2552,7 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/verify/audit_verif.aln",
     "bench/verify/run_verify.aln"
   ];
-  const scriptFs = [
-    "tools/scripts/render-src.aln",
-    "tools/scripts/update-bench-docs.aln",
-    "tools/scripts/sync-doc-links.aln",
-    "tools/scripts/alien-flamegraph.aln",
-    "tools/scripts/alien-lsp.aln",
-    "tools/scripts/alien-prop.aln"
-  ];
+  const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
@@ -2603,7 +2644,10 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     srcFs,
     append(
       toolFs,
-      append(libFs, append(expFs, append(exFs, append(benchFs, append(scriptFs, testFs)))))
+      append(
+        toolShardFs,
+        append(libFs, append(expFs, append(mlFs, append(exFs, append(benchFs, append(scriptFs, testFs))))))
+      )
     )
   );
 }
@@ -2717,7 +2761,7 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("alien-ir-verify --self-test", irvLog, ["build/alien-ir-verify", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], envS, wd, null),
-    xrtCmdJob("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmtFiles)), envS, wd, null),
+    xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [fmtFiles, envS, wd]),
     xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envS, wd, null)
   ];
 }
