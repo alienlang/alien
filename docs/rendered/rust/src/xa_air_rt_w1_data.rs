@@ -21571,7 +21571,22 @@ pub fn xa_air_rt_w1d_pvec_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("!="), sym("ab"), 0],
+                                        vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        vec![sym("u<"), sym("ov"), vec![sym("tc-load"), sym("old-start")]],
+                                        vec![sym("u>="), sym("ov"), vec![sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 vec![sym("tailcall"), "rt_b_i64_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             vec![
@@ -22192,7 +22207,22 @@ pub fn xa_air_rt_w1d_pvec_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("!="), sym("ab"), 0],
+                                        vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        vec![sym("u<"), sym("ov"), vec![sym("tc-load"), sym("old-start")]],
+                                        vec![sym("u>="), sym("ov"), vec![sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 vec![sym("tailcall"), "rt_b_f64_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             vec![
@@ -25110,7 +25140,22 @@ pub fn xa_air_rt_w1d_pvec_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("!="), sym("ab"), 0],
+                                        vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        vec![sym("u<"), sym("ov"), vec![sym("tc-load"), sym("old-start")]],
+                                        vec![sym("u>="), sym("ov"), vec![sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 vec![sym("tailcall"), "rt_b_f32_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             vec![
@@ -27165,7 +27210,22 @@ pub fn xa_air_rt_w1d_pvec_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("!="), sym("ab"), 0],
+                                        vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        vec![sym("u<"), sym("ov"), vec![sym("tc-load"), sym("old-start")]],
+                                        vec![sym("u>="), sym("ov"), vec![sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 vec![sym("tailcall"), "rt_b_i32_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             vec![
@@ -28457,7 +28517,22 @@ pub fn xa_air_rt_w1d_pvec_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("or"), vec![sym("u<"), sym("ov"), sym("lo")], vec![sym("u>="), sym("ov"), sym("ne")]],
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("!="), sym("ab"), 0],
+                                        vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                                            vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        vec![sym("u<"), sym("ov"), vec![sym("tc-load"), sym("old-start")]],
+                                        vec![sym("u>="), sym("ov"), vec![sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 vec![sym("tailcall"), "rt_b_u8_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             vec![

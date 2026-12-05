@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 94 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -153,8 +153,9 @@ func xaAcrPBaseName(nm any) any {
 // Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
 // that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
 // retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
-// declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
-// Every routine here takes and returns tagged vals only.
+// declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file
+// transfer hook, which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and
+// returns tagged vals only.
 // local
 func xaAcrPHookInfo(nm any) any {
 	if (!stringp(nm)) {
@@ -185,6 +186,8 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_tcp_read", "io", 3}
 		} else if alEqual(b, "__acr_rt_tcp_write") {
 			return []any{"rt_acr_tcp_write", "io", 3}
+		} else if alEqual(b, "__acr_rt_tcp_sendfile") {
+			return []any{"rt_acr_tcp_sendfile", []any{"io", "fs-ro"}, 3}
 		} else if alEqual(b, "__acr_rt_tcp_close") {
 			return []any{"rt_acr_tcp_close", "io", 1}
 		} else if alEqual(b, "__acr_rt_tcp6_listen") {
@@ -303,11 +306,60 @@ func xaAcrPCheckHookSite(hk any, tgt any, ops any, dstsOkP any, valtbl any, fnNa
 	}
 }
 
-// Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
-// final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+// Fold the capability bits of hook capability names cs onto acc (tail-recursive).
+// local
+func xaAcrPHookCapMaskAcc(cs any, acc any) any {
+	if pairp(cs) {
+		return xaAcrPHookCapMaskAcc(alTail(cs), (acc | xaAirCapBit(alHead(cs))))
+	} else {
+		return acc
+	}
+}
+
+// Capability bitmask of a hook capability field: one capability name, or a list of names that must all hold.
+// local
+func xaAcrPHookCapMask(c any) any {
+	if (c == nil) {
+		return 0
+	} else if pairp(c) {
+		return xaAcrPHookCapMaskAcc(c, 0)
+	} else {
+		return xaAirCapBit(c)
+	}
+}
+
+// Append " !<name>" for every remaining hook capability name in cs onto acc (tail-recursive).
+// local
+func xaAcrPHookCapStrAcc(cs any, acc any) any {
+	if pairp(cs) {
+		return xaAcrPHookCapStrAcc(alTail(cs), xaCat3(acc, " !", alHead(cs)))
+	} else {
+		return acc
+	}
+}
+
+// Display form ("io" or "io !fs-ro") of a hook capability field for diagnostics.
+// local
+func xaAcrPHookCapStr(c any) any {
+	if (c == nil) {
+		return ""
+	} else if pairp(c) {
+		return xaAcrPHookCapStrAcc(alTail(c), alHead(c))
+	} else {
+		return c
+	}
+}
+
+// Prefix the hook capability attribute ((cap <c>), or (caps <mask>) for a multi-capability hook) to a
+// rewritten call.rt/tailcall.rt attribute list, so the final AIR verification still requires the caller to
+// hold every capability the replaced stub call needed.
 // local
 func xaAcrPHookAttrs(attrs any, hk any) any {
-	return alCons([]any{"cap", nth(1, hk)}, attrs)
+	if pairp(nth(1, hk)) {
+		return alCons([]any{"caps", xaAcrPHookCapMask(nth(1, hk))}, attrs)
+	} else {
+		return alCons([]any{"cap", nth(1, hk)}, attrs)
+	}
 }
 
 // Strip the internal __xa_b_ builtin-alias prefix when present.
@@ -785,12 +837,12 @@ func xaAcrPFilterBcloRefs(refs any, acc any) any {
 	}
 }
 
-// Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
-// source effect tags of every non-entry function, holds the capability's bit).
+// Return t iff AIR function fn declares capability cap, or every capability of a cap list (its caps mask,
+// which lowering takes from the source effect tags of every non-entry function, holds those bits).
 // local
 func xaAcrPFnDeclaresCapP(fn any, cap_2 any) any {
 	c := xaAirFnCaps(fn)
-	b := xaAirCapBit(cap_2)
+	b := xaAcrPHookCapMask(cap_2)
 	return alAnd(
 		numberp(c),
 		func() any {
@@ -822,7 +874,7 @@ func xaAcrPCheckHookStub(fn any, hk any) any {
 	nm := xaAirFnName(fn)
 	params := xaAirFnParams(fn)
 	if (!(alTruthy(xaAcrPFnDeclaresCapP(fn, nth(1, hk))))) {
-		panic(xaCat4("acr-pass: hook stub ", nm, " must declare !", nth(1, hk)))
+		panic(xaCat4("acr-pass: hook stub ", nm, " must declare !", xaAcrPHookCapStr(nth(1, hk))))
 	} else if (!(xaListLen(params) == nth(2, hk))) {
 		panic(alCat("acr-pass: hook stub ", nm, " takes ", alStr(xaListLen(params)), " parameter(s), expected ", alStr(nth(2, hk))))
 	} else if (!alTruthy(xaAcrPAllValParamsP(params))) {
@@ -2074,15 +2126,22 @@ func xaAcrStExpectSiteMsg(label any, forms any, fname any, rets any, insts any, 
 	return xaAcrStExpectMsg(label, r, needle)
 }
 
-// Return t iff attribute list attrs carries (cap c).
+// Return t iff attribute list attrs carries (cap c), or (caps c) when c is a capability bitmask.
 // local
 func xaAcrStAttrsCapP(attrs any, c any) any {
 	if (attrs == nil) {
 		return nil
-	} else if (pairp(alHead(attrs)) &&
+	} else if (stringp(c) &&
+		pairp(alHead(attrs)) &&
 		alEqual(alStr(alHead(alHead(attrs))), "cap") &&
 		pairp(alTail(alHead(attrs))) &&
 		alEqual(alStr(nth(1, alHead(attrs))), c)) {
+		return true
+	} else if (numberp(c) &&
+		pairp(alHead(attrs)) &&
+		alEqual(alStr(alHead(alHead(attrs))), "caps") &&
+		pairp(alTail(alHead(attrs))) &&
+		alEqual(nth(1, alHead(attrs)), c)) {
 		return true
 	} else {
 		return xaAcrStAttrsCapP(alTail(attrs), c)
@@ -2143,7 +2202,7 @@ func xaAcrStAssertHookCap(fns any, rtName any, c any, acc any) any {
 		if ((alHead(acc) == 0) && (alTail(acc) > 0)) {
 			return true
 		} else {
-			panic(alCat("acr-pass-selftest FAILED: hook sites of ", rtName, " missing (cap ", c, "): ", formatSexp(acc)))
+			panic(alCat("acr-pass-selftest FAILED: hook sites of ", rtName, " missing (cap ", alStr(c), "): ", formatSexp(acc)))
 		}
 	} else {
 		blks := xaAirFnBlocks(alHead(fns))
@@ -2745,6 +2804,62 @@ func xaAcrSelftestPass() any {
 		xaAcrStAssertHookCap(hFns, "rt_acr_unlink", "actors", alCons(0, 0))
 		xaAcrStAssertHookCap(aFns, "rt_acr_exit_signal", "actors", alCons(0, 0))
 		xaAcrStAssertHookCap(aFns, "rt_acr_udp_send_to", "io", alCons(0, 0))
+	}
+	xaAcrStExpectAuditMsg(
+		"hook-stub-sendfile-io-only",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("__acr_rt_tcp_sendfile"),
+				[]any{alSym("fd"), alSym("spec"), alSym("tmo")},
+				alSym("!io"),
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("_t"), []any{alSym("sys-time-ns")}}},
+					[]any{alSym("if"), []any{alSym("fx="), alSym("_t"), 0}, nil, alSym("fd")},
+				},
+			},
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				[]any{alSym("fd")},
+				alSym("!io"),
+				[]any{alSym("__acr_rt_tcp_sendfile"), alSym("fd"), "x", 0},
+			},
+		},
+		nil,
+		"must declare !io !fs-ro",
+	)
+	{
+		sF := xaAirM4bStage1User(
+			[]any{
+				[]any{
+					alSym("def"),
+					alSym("__acr_rt_tcp_sendfile"),
+					[]any{alSym("fd"), alSym("spec"), alSym("tmo")},
+					[]any{alSym("!io"), alSym("!fs-ro")},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("_t"), []any{alSym("sys-time-ns")}}},
+						[]any{alSym("if"), []any{alSym("fx="), alSym("_t"), 0}, nil, alSym("fd")},
+					},
+				},
+				[]any{
+					alSym("def"),
+					alSym("do-sendfile"),
+					[]any{alSym("fd")},
+					[]any{alSym("!io"), alSym("!fs-ro")},
+					[]any{alSym("__acr_rt_tcp_sendfile"), alSym("fd"), "x", 0},
+				},
+			},
+			"all",
+			true,
+			nil,
+			nil,
+		)
+		fR := xaAcrAuditAndRewriteMod(nth(4, sF), nth(2, sF), nth(6, sF), true)
+		fFns := xaAirModFuncs(nth(0, fR))
+		xaAcrStAssertHookCap(fFns, "rt_acr_tcp_sendfile", 3, alCons(0, 0))
 	}
 	{
 		sOk := xaAirM4bStage1User(

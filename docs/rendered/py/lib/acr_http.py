@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 9 structs | 82 effectful]
+# [Alien pure view (python) | 153 fns, 9 structs | 83 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -57,7 +57,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http
 
-# export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+# export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 import acr_net as net
 
@@ -1787,6 +1787,93 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
             sym(":keep-alive"): (st.get(sym(":keep-alive")) if al_truthy(ok) else None),
             sym(":ok"): ok
         })
+
+# Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
+# hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
+# local
+def acr_http__strip_framing_loop[K, U](hdrs: dict[K, U], keys: list[K]) -> dict[K, U]:
+    if (keys is None):
+        return hdrs
+    else:
+        k0 = head(keys)
+        name = acr_http__trim_ows(str(k0))
+        n = al_len(name)
+        drop = al_or(
+            (acr_http__eq_ci_slice_p(name, 0, 14, "content-length") if al_num_eq(n, 14) else None),
+            lambda: al_or(
+                (acr_http__eq_ci_slice_p(name, 0, 17, "transfer-encoding") if al_num_eq(n, 17) else None),
+                lambda: (acr_http__eq_ci_slice_p(name, 0, 10, "connection") if al_num_eq(n, 10) else None)
+            )
+        )
+        return acr_http__strip_framing_loop((map_del(hdrs, k0) if al_truthy(drop) else hdrs), tail(keys))
+
+# Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+# local
+def acr_http__copy_str_headers[K, U](hdrs: dict[K, U], keys: list[K], acc: dict[str, str]) -> dict[str, str]:
+    if (keys is None):
+        return acc
+    else:
+        k0 = head(keys)
+        return acr_http__copy_str_headers(hdrs, tail(keys), map_put(acc, str(k0), str(hdrs.get(k0))))
+
+# Serves regular file path as a complete response from inside a handler. Handler Content-Length,
+# Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
+# if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
+# non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
+# HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
+# path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+# !caps: (!io !actors !fs-ro !try)
+def acr_http__acr_http_send_file[K, U, V](req: dict[str, V], status: int, headers: dict[K, U] | None, path: str) -> dict[str, V]:
+    rq = (sym("req") if al_num_eq(0, 1) else req)
+    st = sys_stat(path)
+    hdrs0 = (headers if mapp(headers) else {})
+    closes = acr_http__headers_closes_conn_p(hdrs0)
+    hdrs = acr_http__strip_framing_loop(hdrs0, map_keys(hdrs0))
+    if ((st is None) or (not al_num_eq((nth(2, st) & 61440), 32768))):
+        return acr_http__acr_http_text(404, "Not Found")
+    elif (head(st) > 1152921504606846975):
+        return acr_http__acr_http_text(500, "Internal Server Error")
+    elif ((sym(":tls-conn") in rq) or (not (sym(":fd") in rq))):
+        rd = xa_try((lambda : read_file(path)))
+        hdrs_tls = acr_http__copy_str_headers(hdrs, map_keys(hdrs), ({"connection": "close"} if al_truthy(closes) else {}))
+        if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok")) and stringp(al_at(rd, 1))):
+            return acr_http__acr_http_response(status, hdrs_tls, al_at(rd, 1))
+        else:
+            return acr_http__acr_http_text(404, "Not Found")
+    else:
+        size = head(st)
+        fd = rq.get(sym(":fd"))
+        bodyless = al_or(acr_http__status_no_body_p(status), lambda: al_equal(rq.get(sym(":method")), "HEAD"))
+        ka = (
+            rq.get(sym(":keep-alive"))
+            if ((sym(":keep-alive") in rq) and (not al_truthy(acr_http__status_interim_p(status))))
+            else None
+        )
+        tmo = (rq.get(sym(":write-timeout-ms")) if (sym(":write-timeout-ms") in rq) else 15000)
+        ka_eff = (al_bool((not al_truthy(closes))) if al_truthy(ka) else None)
+        ft = acr_http__format_headers_tracked(hdrs, map_keys(hdrs), [acr_http__format_status_line(status)], None, None, None, None, True, True)
+        h1 = al_at(ft, 0)
+        h2 = (
+            h1
+            if al_truthy(acr_http__status_no_body_p(status))
+            else cons(("content-length: " + str(size) + "\r\n"), h1)
+        )
+        h3 = cons(("connection: keep-alive\r\n" if al_truthy(ka_eff) else "connection: close\r\n"), h2)
+        wire = bytes_concat(reverse(cons("\r\n", h3)))
+        body_cnt = (0 if al_truthy(bodyless) else size)
+        if ((body_cnt + al_len(wire)) > 1152921504606846975):
+            return acr_http__acr_http_text(500, "Internal Server Error")
+        else:
+            nw = net.acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo)
+            if ((not (nw is None)) and (nw < 0)):
+                return acr_http__acr_http_text(404, "Not Found")
+            else:
+                ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_wrap((al_len(wire) + body_cnt)))))
+                return acr_http__hrec({
+                    sym(":streamed"): True,
+                    sym(":keep-alive"): (ka_eff if al_truthy(ok) else None),
+                    sym(":ok"): ok
+                })
 
 # Checks whether route method matches request method ("*" matches any method).
 # local
