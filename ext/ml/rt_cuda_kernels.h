@@ -374,6 +374,7 @@ static bool rt_cgraph_reserve_owned(RtState *st);
 static void rt_cgraph_note_alloc(RtState *st, CUdeviceptr p);
 static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes);
 static CUresult rt_cuda_mem_alloc_cap_safe(RtState *st, CUdeviceptr *p, size_t bytes);
+static bool rt_streams_drain_all(RtState *st, bool teardown); /* rt_cuda_streams.h */
 
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
@@ -395,7 +396,9 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
     if (rt_cuda_mem_alloc_cap_safe(st, &p, alloc) != CUDA_SUCCESS) {
         /* Never drain the pool mid-capture: its blocks may back captured work. */
         if (st->cu_pool_len > 0 && !st->cu.is_capturing) {
-            if (rt_cuda_sync(st) != CUDA_SUCCESS) return false;
+            /* A pooled block may last have been used on any stream (STREAM_SET, comm stream),
+             * not just the selected one: drain all of them before cuMemFree. */
+            if (!rt_streams_drain_all(st, false)) return false;
             for (int i = 0; i < st->cu_pool_len; ++i) {
                 if (st->cu_pool[i].dev_ptr) {
                     st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
@@ -424,8 +427,14 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
     } else {
-        /* A poisoned session already failed its sync; retrying cannot help. */
-        if (st->cu.stream && !st->poisoned) (void)rt_cuda_sync(st);
+        /* The block may still be in use on any stream, not only the selected one. A poisoned
+         * session already failed its sync; retrying cannot help. If the bounded comm-stream
+         * wait times out the block cannot be released safely: keep it (the context release at
+         * shutdown reclaims it) and poison, since the session can no longer account for it. */
+        if (st->cu.stream && !st->poisoned && !rt_streams_drain_all(st, false) && !st->poisoned) {
+            st->poisoned = true;
+            return;
+        }
         st->cu.cuMemFree_v2(ptr);
     }
 }
