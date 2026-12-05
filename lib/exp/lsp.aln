@@ -554,6 +554,14 @@
   (def- kv ((k str) (v Json)) -> (pair str Json)
     (cons k v))
 
+  ;; JSON object literal from alternating member names and Json values, expanding to (jo (list (kv k v) ...)) in order.
+  (defmacro json-obj (&rest kvs)
+    (let ((go (lambda (self xs acc)
+                (if (null xs)
+                  (list 'jo (cons 'list (reverse acc)))
+                  (self self (cdr (cdr xs)) (cons (list 'kv (car xs) (car (cdr xs))) acc))))))
+      (go go kvs nil)))
+
   ;; ---------------------------------------------------------------------------
   ;; LSP Content-Length framing
   ;; ---------------------------------------------------------------------------
@@ -1842,16 +1850,15 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
 
   ;; Success response body.
   (def- response ((id Json) (result Json)) -> str
-    (json-encode (jo (list (kv "jsonrpc" (JStr "2.0")) (kv "id" id) (kv "result" result)))))
+    (json-encode (json-obj "jsonrpc" (JStr "2.0") "id" id "result" result)))
 
   ;; Error response body (id null when the request id is unknown).
   (def error-response ((id Json) (code i64) (msg str)) -> str
-    (json-encode (jo (list (kv "jsonrpc" (JStr "2.0")) (kv "id" id)
-                           (kv "error" (jo (list (kv "code" (JInt code)) (kv "message" (JStr msg)))))))))
+    (json-encode (json-obj "jsonrpc" (JStr "2.0") "id" id "error" (json-obj "code" (JInt code) "message" (JStr msg)))))
 
   ;; Notification body.
   (def- notification ((method str) (params Json)) -> str
-    (json-encode (jo (list (kv "jsonrpc" (JStr "2.0")) (kv "method" (JStr method)) (kv "params" params)))))
+    (json-encode (json-obj "jsonrpc" (JStr "2.0") "method" (JStr method) "params" params)))
 
   ;; Best-effort id of a raw request body (null when unparsable or invalid), for internal-error replies.
   (def request-id ((body str)) -> Json
@@ -1866,21 +1873,21 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
 
   ;; LSP Position object.
   (def- pos-json ((p (pair i64 i64))) -> Json
-    (jo (list (kv "line" (JInt (car p))) (kv "character" (JInt (cdr p))))))
+    (json-obj "line" (JInt (car p)) "character" (JInt (cdr p))))
 
   ;; LSP Range object for bytes [a, b) of text.
   (def- range-json ((text str) (ls (vec i64)) (a i64) (b i64) (enc i64)) -> Json
-    (jo (list (kv "start" (pos-json (offset-to-pos text ls a enc))) (kv "end" (pos-json (offset-to-pos text ls b enc))))))
+    (json-obj "start" (pos-json (offset-to-pos text ls a enc)) "end" (pos-json (offset-to-pos text ls b enc))))
 
   ;; LSP Location of bytes [a, b) in a known file, or null.
   (def- loc-json ((srv Server) (uri str) (a i64) (b i64)) -> Json
     (match (text-of srv uri)
-      ((r/Some tl) (jo (list (kv "uri" (JStr uri)) (kv "range" (range-json (car tl) (cdr tl) a b (server-enc srv))))))
+      ((r/Some tl) (json-obj "uri" (JStr uri) "range" (range-json (car tl) (cdr tl) a b (server-enc srv))))
       (_ (JNull))))
 
   ;; Markdown content object.
   (def- markdown ((md str)) -> Json
-    (jo (list (kv "kind" (JStr "markdown")) (kv "value" (JStr md)))))
+    (json-obj "kind" (JStr "markdown") "value" (JStr md)))
 
   ;; ---------------------------------------------------------------------------
   ;; Symbol resolution
@@ -2317,8 +2324,8 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   ;; textDocument/publishDiagnostics notification for a document (reader then compiler diagnostics).
   (def- publish ((srv Server) (d Doc)) -> str
     (notification "textDocument/publishDiagnostics"
-      (jo (list (kv "uri" (JStr (doc-uri d))) (kv "version" (JInt (doc-ver d)))
-                (kv "diagnostics" (JArr (diags-json (doc-text d) (doc-ls d) (server-enc srv) (append (doc-syn d) (doc-ext d)) nil)))))))
+      (json-obj "uri" (JStr (doc-uri d)) "version" (JInt (doc-ver d))
+                "diagnostics" (JArr (diags-json (doc-text d) (doc-ls d) (server-enc srv) (append (doc-syn d) (doc-ext d)) nil)))))
 
   ;; Diagnostics array JSON for a source checked by the compiler (used by --oneshot-index and tests).
   (def compiler-diag-json ((text str) (tmp bool) (rc i64) (out str) (err str)) -> str
@@ -2368,7 +2375,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
     (if (null imps)
       (reverse acc)
       (let ((m (imp-mod (car imps))))
-        (if (or (has seen m) (has (server-missing srv) m) (match (find-module srv m) ((r/Some _) t) (_ nil)))
+        (if (or (has seen m) (has (server-missing srv) m) (r/some-p (find-module srv m)))
           (load-cmds srv d (cdr imps) seen acc)
           (let ((rel (module-rel-path m)))
             (if (null rel)
@@ -2459,19 +2466,19 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
 
   ;; InitializeResult with the server capabilities.
   (def- init-result ((enc i64)) -> Json
-    (jo (list (kv "capabilities"
-                  (jo (list (kv "positionEncoding" (JStr (enc-name enc)))
-                            (kv "textDocumentSync" (jo (list (kv "openClose" (JBool t)) (kv "change" (JInt 1))
-                                                             (kv "save" (jo (list (kv "includeText" (JBool nil))))))))
-                            (kv "documentSymbolProvider" (JBool t))
-                            (kv "workspaceSymbolProvider" (JBool t))
-                            (kv "hoverProvider" (JBool t))
-                            (kv "definitionProvider" (JBool t))
-                            (kv "referencesProvider" (JBool t))
-                            (kv "completionProvider" (jo (list (kv "triggerCharacters" (JArr (list (JStr "/") (JStr "("))))
-                                                               (kv "resolveProvider" (JBool nil)))))
-                            (kv "documentFormattingProvider" (JBool t)))))
-              (kv "serverInfo" (jo (list (kv "name" (JStr "alien-lsp")) (kv "version" (JStr "0.1.0"))))))))
+    (json-obj "capabilities"
+              (json-obj "positionEncoding" (JStr (enc-name enc))
+                        "textDocumentSync" (json-obj "openClose" (JBool t) "change" (JInt 1)
+                                                     "save" (json-obj "includeText" (JBool nil)))
+                        "documentSymbolProvider" (JBool t)
+                        "workspaceSymbolProvider" (JBool t)
+                        "hoverProvider" (JBool t)
+                        "definitionProvider" (JBool t)
+                        "referencesProvider" (JBool t)
+                        "completionProvider" (json-obj "triggerCharacters" (JArr (list (JStr "/") (JStr "(")))
+                                                       "resolveProvider" (JBool nil))
+                        "documentFormattingProvider" (JBool t))
+              "serverInfo" (json-obj "name" (JStr "alien-lsp") "version" (JStr "0.1.0"))))
 
   ;; initialize: negotiates the position encoding and records the root and initializationOptions.
   (def- on-initialize ((srv Server) (id Json) (p Json)) -> Step
@@ -2546,7 +2553,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
         (st-none srv)
         (make-step (server-with-docs srv (del (server-docs srv) uri)) ""
                    (list (notification "textDocument/publishDiagnostics"
-                           (jo (list (kv "uri" (JStr uri)) (kv "diagnostics" (JArr nil))))))
+                           (json-obj "uri" (JStr uri) "diagnostics" (JArr nil))))
                    nil))))
 
   ;; textDocument/didSave: re-runs the compiler check when the document has no syntax errors.
@@ -2596,8 +2603,8 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                     (tk (car tr)))
                 (if (fx= (len md) 0)
                   (st-resp srv id (JNull))
-                  (st-resp srv id (jo (list (kv "contents" (markdown md))
-                                            (kv "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))))))))
+                  (st-resp srv id (json-obj "contents" (markdown md)
+                                            "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))))))
              (_ (st-resp srv id (JNull))))))
         (_ (st-resp srv id (JNull))))))
 
@@ -2632,7 +2639,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                   (or (equal (tok-text tk) name) (ends-with (tok-text tk) qual))
                   (equal (res-key (resolve srv d (tok-text tk) (tok-s tk))) key))
              (refs-in srv d key name qual lo hi (fx+ i 1)
-               (cons (jo (list (kv "uri" (JStr (doc-uri d))) (kv "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))))
+               (cons (json-obj "uri" (JStr (doc-uri d)) "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))
                      acc)))
             (t (refs-in srv d key name qual lo hi (fx+ i 1) acc)))))))
 
@@ -2659,7 +2666,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
       (reverse acc)
       (mod-docs srv (cdr ks)
         (match (r/map-get-opt (server-mods srv) (car ks))
-          ((r/Some m) (if (match (open-module srv (car ks) (map-keys (server-docs srv))) ((r/Some _) t) (_ nil)) acc (cons (lmod-doc m) acc)))
+          ((r/Some m) (if (r/some-p (open-module srv (car ks) (map-keys (server-docs srv)))) acc (cons (lmod-doc m) acc)))
           (_ acc)))))
 
   ;; Removes the location equal to decl (by URI and start) from locs.
@@ -2785,7 +2792,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
           (cons (jo (append (list (kv "label" (JStr (cand-label c))) (kv "kind" (JInt (cand-kind c))) (kv "detail" (JStr (cand-detail c))))
                             (if (fx> (len (cand-doc c)) 0) (list (kv "documentation" (markdown (cand-doc c)))) nil)
                             (list (kv "sortText" (JStr (cat (cand-group c) (cand-label c))))
-                                  (kv "textEdit" (jo (list (kv "range" rg) (kv "newText" (JStr (cand-label c)))))))))
+                                  (kv "textEdit" (json-obj "range" rg "newText" (JStr (cand-label c)))))))
                 acc)))))
 
   ;; textDocument/completion: locals, document definitions, imported definitions, builtins and keywords.
@@ -2808,9 +2815,9 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                 (acc4 (cands-bdocs (server-bdocs srv) (map-keys (server-bdocs srv)) pfx acc3))
                 (cs (reverse (cdr acc4)))
                 (limit 300))
-           (st-resp srv id (jo (list (kv "isIncomplete" (JBool (fx> (length cs) limit)))
-                                     (kv "items" (JArr (cand-items cs (range-json text (doc-ls d) ps off (server-enc srv)) limit nil))))))))
-        (_ (st-resp srv id (jo (list (kv "isIncomplete" (JBool nil)) (kv "items" (JArr nil)))))))))
+           (st-resp srv id (json-obj "isIncomplete" (JBool (fx> (length cs) limit))
+                                     "items" (JArr (cand-items cs (range-json text (doc-ls d) ps off (server-enc srv)) limit nil))))))
+        (_ (st-resp srv id (json-obj "isIncomplete" (JBool nil) "items" (JArr nil)))))))
 
   ;; DocumentSymbol of a definition and its children.
   (def- doc-symbol ((text str) (ls (vec i64)) (enc i64) (d Def)) -> Json
@@ -2848,9 +2855,9 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
       ((and (fx> (len (def-name (car ds))) 0) (has-sub (string-downcase (def-name (car ds))) q))
        (let ((x (car ds)))
          (ws-syms d enc q (cdr ds) (fx- limit 1)
-           (cons (jo (list (kv "name" (JStr (def-name x))) (kv "kind" (JInt (def-sk x)))
-                           (kv "location" (jo (list (kv "uri" (JStr (doc-uri d))) (kv "range" (range-json (doc-text d) (doc-ls d) (def-ns x) (def-ne x) enc)))))
-                           (kv "containerName" (JStr (def-cont x)))))
+           (cons (json-obj "name" (JStr (def-name x)) "kind" (JInt (def-sk x))
+                           "location" (json-obj "uri" (JStr (doc-uri d)) "range" (range-json (doc-text d) (doc-ls d) (def-ns x) (def-ne x) enc))
+                           "containerName" (JStr (def-cont x)))
                  acc))))
       (t (ws-syms d enc q (cdr ds) limit acc))))
 
@@ -2927,7 +2934,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
                     ((r/Some (JNull)) t)
                     (_ nil)))
            (id (match idm ((r/Some v) (if id-ok v (JNull))) (_ (JNull))))
-           (req (match idm ((r/Some _) t) (_ nil)))
+           (req (r/some-p idm))
            (pm (jget j "params"))
            (p-ok (match pm ((r/None) t) ((r/Some (JNull)) t) ((r/Some (JObj _)) t) ((r/Some (JArr _)) t) (_ nil))))
       (cond
@@ -2936,7 +2943,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
         (t
          (match (jget j "method")
            ((r/None)
-            (if (or (match (jget j "result") ((r/Some _) t) (_ nil)) (match (jget j "error") ((r/Some _) t) (_ nil)))
+            (if (or (r/some-p (jget j "result")) (r/some-p (jget j "error")))
               (st-none srv)
               (st-err srv id -32600 "Invalid Request: missing method")))
            ((r/Some (JStr m))
@@ -2949,12 +2956,17 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
   (def- (rev-onto a) ((xs (list a)) (acc (list a))) -> (list a)
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
+  ;; Finished batch output: the gathered responses (reversed) as one JSON array before the notifications, then the
+  ;; commands, all in order; no array when the batch produced no response.
+  (def- batch-out ((srv Server) (resps (list str)) (notes (list str)) (cmds (list Cmd))) -> Out
+    (make-out srv (if (null resps) (reverse notes) (cons (cat "[" (string-join (reverse resps) ",") "]") (reverse notes)))
+              (reverse cmds)))
+
   ;; Processes batch items in order: responses are gathered into one array, notifications and commands kept,
   ;; stopping immediately once an exit notification is processed.
   (def- handle-batch ((srv Server) (xs (list Json)) (resps (list str)) (notes (list str)) (cmds (list Cmd))) -> Out
     (if (null xs)
-      (make-out srv (if (null resps) (reverse notes) (cons (cat "[" (string-join (reverse resps) ",") "]") (reverse notes)))
-                (reverse cmds))
+      (batch-out srv resps notes cmds)
       (let* ((st (match (car xs)
                    ((JObj _) (handle-obj srv (car xs) t))
                    (_ (st-err srv (JNull) -32600 "Invalid Request: batch item must be an object"))))
@@ -2962,9 +2974,7 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
              (notes2 (rev-onto (step-notes st) notes))
              (cmds2 (rev-onto (step-cmds st) cmds)))
         (if (has-exit-p (step-cmds st))
-          (make-out (step-srv st)
-                    (if (null resps2) (reverse notes2) (cons (cat "[" (string-join (reverse resps2) ",") "]") (reverse notes2)))
-                    (reverse cmds2))
+          (batch-out (step-srv st) resps2 notes2 cmds2)
           (handle-batch (step-srv st) (cdr xs) resps2 notes2 cmds2)))))
 
   ;; Handles one framed message body: decodes it, validates JSON-RPC 2.0 and runs the LSP handler.
@@ -3003,8 +3013,8 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
            ((not (fx= (doc-ver d) ver)) (make-out srv (list (error-response id -32801 "Content modified")) nil))
            ((equal out text) (make-out srv (list (response id (JArr nil))) nil))
            (t
-            (make-out srv (list (response id (JArr (list (jo (list (kv "range" (range-json text (doc-ls d) 0 (len text) (server-enc srv)))
-                                                                   (kv "newText" (JStr out))))))))
+            (make-out srv (list (response id (JArr (list (json-obj "range" (range-json text (doc-ls d) 0 (len text) (server-enc srv))
+                                                                   "newText" (JStr out))))))
                       nil)))))
       (_ (make-out srv (list (response id (JNull))) nil))))
 
@@ -3043,15 +3053,15 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
            (idx (index-text-ls text ls))
            (err (index-err idx)))
       (json-encode
-        (jo (list (kv "uri" (JStr uri)) (kv "forms" (JInt (index-nforms idx)))
-                  (kv "error" (if (fx= (len err) 0)
-                                (JNull)
-                                (jo (list (kv "message" (JStr err))
-                                          (kv "range" (range-json text ls (index-err-at idx) (min-i (fx+ (index-err-at idx) 1) (len text)) 16))))))
-                  (kv "readerAgrees" (JBool (fx= (len (index-agree idx)) 0)))
-                  (kv "module" (JStr (index-mod idx)))
-                  (kv "imports" (JArr (imports-json (index-imps idx) nil)))
-                  (kv "symbols" (JArr (doc-symbols text ls 16 (index-defs idx) nil))))))))
+        (json-obj "uri" (JStr uri) "forms" (JInt (index-nforms idx))
+                  "error" (if (fx= (len err) 0)
+                            (JNull)
+                            (json-obj "message" (JStr err)
+                                      "range" (range-json text ls (index-err-at idx) (min-i (fx+ (index-err-at idx) 1) (len text)) 16)))
+                  "readerAgrees" (JBool (fx= (len (index-agree idx)) 0))
+                  "module" (JStr (index-mod idx))
+                  "imports" (JArr (imports-json (index-imps idx) nil))
+                  "symbols" (JArr (doc-symbols text ls 16 (index-defs idx) nil))))))
 
   ;; Import summaries.
   (def- imports-json ((imps (list Imp)) (acc (list Json))) -> (list Json)
@@ -3059,8 +3069,8 @@ sha256|(sha256 s)|pure|SHA-256 digest.")
       (reverse acc)
       (let ((im (car imps)))
         (imports-json (cdr imps)
-          (cons (jo (list (kv "module" (JStr (imp-mod im))) (kv "alias" (JStr (imp-alias im)))
-                          (kv "only" (JArr (map-strs (imp-only im) nil)))))
+          (cons (json-obj "module" (JStr (imp-mod im)) "alias" (JStr (imp-alias im))
+                          "only" (JArr (map-strs (imp-only im) nil)))
                 acc)))))
 
   ;; JSON strings of a string list.

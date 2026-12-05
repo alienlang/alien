@@ -525,17 +525,31 @@ ms_until(Deadline, Now) ->
         false -> ceil_div(al_wrap((Deadline - Now)), 1000000)
     end.
 
+%% Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
+% @macro
+grpc_be_bytes(Value, Width) ->
+    Octets = fun(Self, I, Acc) -> case (I == Width) of
+            true -> Acc;
+            false ->
+                V = case (I == 0) of
+                    true -> Value;
+                    false -> [fxshr, Value, (I * 8)]
+                end,
+                Self(Self, (I + 1), al_cons(['bytes-byte', [fxand, V, 255]], Acc))
+        end end,
+    al_cons(cat, Octets(Octets, 0, nil)).
+
 %% Encode v as 4 big-endian bytes.
 % local
 % -spec u32_be(integer()) -> string().
 u32_be(V) ->
-    (bytes_byte(((V bsr 24) band 255)) ++ bytes_byte(((V bsr 16) band 255)) ++ bytes_byte(((V bsr 8) band 255)) ++ bytes_byte((V band 255))).
+    grpc_be_bytes(V, 4).
 
 %% Encode v as 2 big-endian bytes.
 % local
 % -spec u16_be(integer()) -> string().
 u16_be(V) ->
-    (bytes_byte(((V bsr 8) band 255)) ++ bytes_byte((V band 255))).
+    grpc_be_bytes(V, 2).
 
 %% Read a big-endian 16-bit integer at off.
 % local
@@ -4173,6 +4187,11 @@ parse_status(S) ->
             end
     end.
 
+%% Build a failed response for paths that have neither messages nor response metadata.
+% @macro
+grpc_stream_error(Code, Detail) ->
+    ['make-grpcstreamresponse', Code, Detail, nil, [map], [map]].
+
 %% Interpret gRPC status and message framing. A valid terminal status takes precedence over HTTP
 %% fallback. H2Ok does not distinguish empty END_STREAM DATA from END_STREAM on initial headers.
 % local
@@ -4211,7 +4230,7 @@ interpret(Res) ->
                 end
             end
         end;
-        _ -> make_grpcstreamresponse(
+        _ -> grpc_stream_error(
             case (code =:= 8) of
                 true -> 1;
                 false -> case (code =:= 7) of
@@ -4219,21 +4238,12 @@ interpret(Res) ->
                     false -> 13
                 end
             end,
-            ("stream reset (HTTP/2 error " ++ al_str(code) ++ ")"),
-            nil,
-            #{},
-            #{}
+            ("stream reset (HTTP/2 error " ++ al_str(code) ++ ")")
         );
-        _ -> make_grpcstreamresponse(
-            14,
-            ("connection GOAWAY (HTTP/2 error " ++ al_str(code) ++ ")"),
-            nil,
-            #{},
-            #{}
-        );
+        _ -> grpc_stream_error(14, ("connection GOAWAY (HTTP/2 error " ++ al_str(code) ++ ")"));
         _ -> case (detail =:= "request timeout") of
-            true -> make_grpcstreamresponse(4, "deadline exceeded", nil, #{}, #{});
-            false -> make_grpcstreamresponse(14, detail, nil, #{}, #{})
+            true -> grpc_stream_error(4, "deadline exceeded");
+            false -> grpc_stream_error(14, detail)
         end;
         _ -> nil
     end.
@@ -4384,7 +4394,7 @@ call_await(Proxy, Until) ->
 % -spec grpc_call_raw(grpcclient(), string(), string(), #{string() => string()}, integer()) -> grpcstreamresponse().
 grpc_call_raw(C, Path, Body, Md, TimeoutMs) ->
     case (not al_truthy(grpc_path_ok(Path))) of
-        true -> make_grpcstreamresponse(3, "invalid grpc request path", nil, #{}, #{});
+        true -> grpc_stream_error(3, "invalid grpc request path");
         false ->
             Wait = case (TimeoutMs > 0) of
                 true -> imin(TimeoutMs, 86400000);
@@ -4407,7 +4417,7 @@ grpc_call_raw(C, Path, Body, Md, TimeoutMs) ->
 % -spec grpc_call_stream(grpcclient(), string(), string(), string(), #{string() => string()}, integer()) -> grpcstreamresponse().
 grpc_call_stream(C, Service, Method, Req, Md, TimeoutMs) ->
     case acr_proto:grpc_encode_frame(nil, Req) of
-        _ -> make_grpcstreamresponse(8, e, nil, #{}, #{});
+        _ -> grpc_stream_error(8, e);
         _ -> grpc_call_raw(C, ("/" ++ Service ++ "/" ++ Method), wire, Md, TimeoutMs);
         _ -> nil
     end.

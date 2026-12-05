@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -386,13 +386,13 @@ func xarErlHexEsc(cc any) any {
 // Valid Erlang string / single-quoted atom escaper (handles UTF-8 and raw bytes)
 func xarErlEscapeQuotedLoop(s any, i any, n any, qcc any, seg any, acc any) any {
 	if (i >= n) {
-		acc2 := func() any { if (i > seg) { return alCons(alSub(s, seg, i), acc) }; return acc }()
+		acc2 := xarCgeFlush(s, seg, i, acc)
 		qstr := bytesByte(qcc)
 		return bytesConcat(alCons(qstr, reverse(alCons(qstr, acc2))))
 	} else {
 		cc := alAt(s, i)
 		if ((cc == qcc) || (cc == 92) || (cc < 32) || (cc == 127)) {
-			acc2 := func() any { if (i > seg) { return alCons(alSub(s, seg, i), acc) }; return acc }()
+			acc2 := xarCgeFlush(s, seg, i, acc)
 			rep := func() any {
 				if (cc == 10) {
 					return "\\n"
@@ -416,14 +416,13 @@ func xarErlEscapeQuotedLoop(s any, i any, n any, qcc any, seg any, acc any) any 
 			if (k > 0) {
 				return xarErlEscapeQuotedLoop(s, alWrap((i + k)), n, qcc, seg, acc)
 			} else {
-				acc2 := func() any { if (i > seg) { return alCons(alSub(s, seg, i), acc) }; return acc }()
 				return xarErlEscapeQuotedLoop(
 					s,
 					alWrap((i + 1)),
 					n,
 					qcc,
 					alWrap((i + 1)),
-					alCons(xarErlHexEsc(cc), acc2),
+					alCons(xarErlHexEsc(cc), xarCgeFlush(s, seg, i, acc)),
 				)
 			}
 		} else {
@@ -2916,6 +2915,13 @@ func xarErlExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 	}
 }
 
+// Render one `xar-cge-m-cond` dispatch row as `pre` + comma-joined Erlang arguments + `suf`, threading used vars.
+// local
+func xarErlMCall(pre any, suf any, args any, env any, stbl any) (any, any) {
+	avals, u1 := xarErlExprList(args, env, stbl, nil)
+	return alCat(pre, stringJoin(avals, ", "), suf), u1
+}
+
 // Dispatch symbol-headed call expressions to Erlang special forms, actors, arithmetic, type predicates, collections, ADTs, or function calls.
 func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 	hd := alHead(expr)
@@ -2925,495 +2931,525 @@ func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 	kw := xarErlEnvKw(env)
 	u := xarErlEnvUsed(env)
 	lhit := alGet(xarErlEnvRmap(env), hn)
-	if ((!alTruthy(xarSpecialHeadP(hn))) && (!(lhit == nil))) {
-		avals0, u1 := xarErlExprList(args, env, stbl, nil)
-		avals := xarErlPackRestArgs(avals0, xarLamvarCallK(hd, stbl))
-		return alValues(alCat(lhit, "(", stringJoin(avals, ", "), ")"), u1)
-	} else if alEqual(hn, "quote") {
-		return alValues(func() any { if pairp(args) { return xarIndentCont(xarErlRenderQuote(alHead(args), kw), xarIndent(lvl)) }; return "nil" }(), u)
-	} else if alEqual(hn, "quasiquote") {
-		if pairp(args) {
-			return xarErlRenderQq(alHead(args), env, stbl)
-		} else {
-			return alValues("nil", u)
-		}
-	} else if alEqual(hn, "__xa_vec_lit") {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(xarErlFmtDelim("al_vec([", "])", avals, lvl, 100), u1)
-	} else if alEqual(hn, "->>") {
-		return xarErlExpr(xarDesugarThread(args, env), env, stbl, inSeq, lvl)
-	} else if alEqual(hn, "if") {
-		if (n < 2) {
-			return alValues("nil", u)
-		} else {
-			return xarErlRenderIf(
-				alHead(args),
-				alHead(alTail(args)),
-				func() any { if (n >= 3) { return alHead(alTail(alTail(args))) }; return nil }(),
-				env,
-				stbl,
-				lvl,
-			)
-		}
-	} else if alEqual(hn, "cond") {
-		return xarErlRenderCondLoop(args, env, stbl, lvl)
-	} else if alTruthy(xarStrEq2(hn, "and", "or")) {
-		return xarErlRenderAndor(hn, args, env, stbl, lvl)
-	} else if (alEqual(hn, "not") && (n == 1)) {
-		s, u1 := xarErlCond(alHead(args), env, stbl)
-		return alValues(alCat("(not ", s, ")"), u1)
-	} else if alTruthy(xarStrEq2(hn, "let", "par-let")) {
-		if (!pairp(args)) {
-			return alValues("nil", u)
-		} else {
-			return xarErlRenderLet(
-				alHead(args),
+	return xarCgeMCond(
+		hn,
+		n,
+		xarErlMCall(args, env, stbl),
+		((!alTruthy(xarSpecialHeadP(hn))) && (!(lhit == nil)))(
+			func() any {
+				avals0, u1 := xarErlExprList(args, env, stbl, nil)
+				avals := xarErlPackRestArgs(avals0, xarLamvarCallK(hd, stbl))
+				return alValues(alCat(lhit, "(", stringJoin(avals, ", "), ")"), u1)
+			}(),
+		),
+		(alEqual(hn, "quote"))(alValues(func() any { if pairp(args) { return xarIndentCont(xarErlRenderQuote(alHead(args), kw), xarIndent(lvl)) }; return "nil" }(), u)),
+		(alEqual(hn, "quasiquote"))(func() any { if pairp(args) { return xarErlRenderQq(alHead(args), env, stbl) }; return alValues("nil", u) }()),
+		(alEqual(hn, "__xa_vec_lit"))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				return alValues(xarErlFmtDelim("al_vec([", "])", avals, lvl, 100), u1)
+			}(),
+		),
+		(alEqual(hn, "->>"))(xarErlExpr(xarDesugarThread(args, env), env, stbl, inSeq, lvl)),
+		(alEqual(hn, "if"))(
+			func() any {
+				if (n < 2) {
+					return alValues("nil", u)
+				} else {
+					return xarErlRenderIf(
+						alHead(args),
+						alHead(alTail(args)),
+						func() any { if (n >= 3) { return alHead(alTail(alTail(args))) }; return nil }(),
+						env,
+						stbl,
+						lvl,
+					)
+				}
+			}(),
+		),
+		(alEqual(hn, "cond"))(xarErlRenderCondLoop(args, env, stbl, lvl)),
+		(xarStrEq2(hn, "and", "or"))(xarErlRenderAndor(hn, args, env, stbl, lvl)),
+		(alEqual(hn, "not") && (n == 1))(
+			func() any {
+				s, u1 := xarErlCond(alHead(args), env, stbl)
+				return alValues(alCat("(not ", s, ")"), u1)
+			}(),
+		),
+		(xarStrEq2(hn, "let", "par-let"))(
+			func() any {
+				if (!pairp(args)) {
+					return alValues("nil", u)
+				} else {
+					return xarErlRenderLet(
+						alHead(args),
+						func() any { if (alTail(args) == nil) { return []any{nil} }; return alTail(args) }(),
+						alEqual(hn, "par-let"),
+						env,
+						stbl,
+						inSeq,
+						lvl,
+					)
+				}
+			}(),
+		),
+		(alEqual(hn, "let*"))(
+			func() any {
+				if (!pairp(args)) {
+					return alValues("nil", u)
+				} else {
+					return xarErlRenderLetstar(
+						alHead(args),
+						func() any { if (alTail(args) == nil) { return []any{nil} }; return alTail(args) }(),
+						env,
+						stbl,
+						inSeq,
+						lvl,
+					)
+				}
+			}(),
+		),
+		(xarStrEq2(hn, "bind", "mv-let"))(
+			func() any {
+				if (n < 2) {
+					return alValues("nil", u)
+				} else {
+					return xarErlRenderMvlet(
+						alHead(args),
+						alHead(alTail(args)),
+						func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }(),
+						env,
+						stbl,
+						inSeq,
+						lvl,
+					)
+				}
+			}(),
+		),
+		(alEqual(hn, "progn"))(xarErlRenderBody(args, env, stbl, inSeq, lvl)),
+		(alEqual(hn, "with-arena"))(
+			func() any {
+				ilvl := func() any { if alTruthy(inSeq) { return lvl }; return alWrap((lvl + 1)) }()
+				bstr, u1 := xarErlRenderBody(args, env, stbl, true, ilvl)
+				if alTruthy(inSeq) {
+					return alValues(alCat("% with-arena\n", xarIndent(ilvl), bstr), u1)
+				} else {
+					return alValues(alCat("begin\n", xarIndent(ilvl), "% with-arena\n", xarIndent(ilvl), bstr, "\n", xarIndent(lvl), "end"), u1)
+				}
+			}(),
+		),
+		(alEqual(hn, "case"))(func() any { if (!pairp(args)) { return alValues("nil", u) }; return xarErlRenderCase(alHead(args), alTail(args), env, stbl, lvl) }()),
+		(alEqual(hn, "match"))(func() any { if (!pairp(args)) { return alValues("nil", u) }; return xarErlRenderMatch(alHead(args), alTail(args), env, stbl, lvl) }()),
+		"self"(0, "self"),
+		(alEqual(hn, "spawn"))(xarErlRenderSpawn(args, env, stbl)),
+		("erlang:monitor(process, ")(")")(1, "monitor"),
+		"erlang:demonitor"(1, "demonitor"),
+		(alEqual(hn, "send") && (n == 2))(
+			func() any {
+				p, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				m, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+				return alValues(alCat("(", p, " ! ", m, ")"), u2)
+			}(),
+		),
+		(alEqual(hn, "recv") && (n == 0))(
+			func() any {
+				mv, env1 := xarErlFreshTmp("AlMsg", env)
+				return alValues(alCat("receive ", mv, " -> ", mv, " end"), xarErlEnvUsed(env1))
+			}(),
+		),
+		(alEqual(hn, "recv-timeout") && (n == 1))(
+			func() any {
+				ms, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				mv, env1 := xarErlFreshTmp("AlMsg", xarErlEnvWithUsed(env, u1))
+				return alValues(alCat("receive ", mv, " -> ", mv, " after ", ms, " -> nil end"), xarErlEnvUsed(env1))
+			}(),
+		),
+		(alEqual(hn, "recv-match"))(xarErlRenderRecvMatch(args, env, stbl, lvl)),
+		(alEqual(hn, "lambda"))(
+			func() any {
+				params := func() any { if pairp(args) { return alHead(args) }; return nil }()
+				rest := func() any { if (pairp(args) && pairp(alTail(args))) { return alTail(args) }; return []any{nil} }()
+				_hasRet, _retTy, body := xarSplitDefunBody(rest)
+				pnames, _pt, _pr, _pu, env1 := xarErlBindParamsEx(params, nil, env, stbl, nil, nil, nil, nil)
+				bstr, u1 := xarErlRenderBody(body, env1, stbl, true, alWrap((lvl + 1)))
+				return alValues(alCat("fun(", stringJoin(pnames, ", "), ") -> ", bstr, " end"), u1)
+			}(),
+		),
+		(alEqual(hn, "funcall") && (n >= 1))(
+			func() any {
+				fs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				avals0, u2 := xarErlExprList(alTail(args), xarErlEnvWithUsed(env, u1), stbl, nil)
+				fcall := func() any { if (symbolp(alHead(args)) && (!(alGet(xarErlEnvRmap(env), alStr(alHead(args))) == nil))) { return fs }; return alCat("(", fs, ")") }()
+				avals := xarErlPackRestArgs(avals0, xarLamvarCallK(alHead(args), stbl))
+				return alValues(alCat(fcall, "(", stringJoin(avals, ", "), ")"), u2)
+			}(),
+		),
+		"al_apply"(2, "apply"),
+		(alEqual(hn, "values"))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				if (avals == nil) {
+					return alValues("{values}", u1)
+				} else if (alTail(avals) == nil) {
+					return alValues(alHead(avals), u1)
+				} else {
+					return alValues(alCat("{values, ", stringJoin(avals, ", "), "}"), u1)
+				}
+			}(),
+		),
+		(alEqual(hn, "error"))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				if (avals == nil) {
+					return alValues("error(alien_error)", u1)
+				} else if (alTail(avals) == nil) {
+					return alValues(alCat("error(", alHead(avals), ")"), u1)
+				} else {
+					return alValues(alCat("error({", stringJoin(avals, ", "), "})"), u1)
+				}
+			}(),
+		),
+		(alEqual(hn, "catch-return"))(
+			func() any {
+				cbody := func() any { if (args == nil) { return []any{nil} }; return args }()
+				bstr, u1 := xarErlRenderBody(cbody, env, stbl, true, alWrap((lvl + 1)))
+				rv, env1 := xarErlFreshTmp("AlRv", xarErlEnvWithUsed(env, u1))
+				pad := xarIndent(lvl)
+				cpad := xarIndent(alWrap((lvl + 1)))
+				return alValues(alCat("try\n", cpad, bstr, "\n", pad, "catch\n", cpad, "throw:{al_return, ", rv, "} -> ", rv, "\n", pad, "end"), xarErlEnvUsed(env1))
+			}(),
+		),
+		(alEqual(hn, "return-val"))(
+			func() any {
+				vstr, u1 := func() any { if (args == nil) { return alValues("nil", u) }; return xarErlExpr(alHead(args), env, stbl, nil, 0) }()
+				return alValues(alCat("throw({al_return, ", vstr, "})"), u1)
+			}(),
+		),
+		(alEqual(hn, "future") && (n >= 1))(
+			func() any {
+				bstr, u1 := xarErlRenderBody(args, env, stbl, true, alWrap((lvl + 1)))
+				return alValues(alCat("al_future(fun() -> ", bstr, " end)"), u1)
+			}(),
+		),
+		"al_force"(1, "force"),
+		(alEqual(hn, "futurep") && (n == 1))(
+			func() any {
+				xs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				if alTruthy(xarAtomExprP(alHead(args))) {
+					return alValues(alCat("(is_tuple(", xs, ") andalso element(1, ", xs, ") =:= al_future)"), u1)
+				} else {
+					return alValues(alCat("al_futurep(", xs, ")"), u1)
+				}
+			}(),
+		),
+		"al_try"(1, "xa-try"),
+		(alEqual(hn, "setq") && (n == 2) && symbolp(alHead(args)))(
+			func() any {
+				katom := xarErlAtomLit(alStr(alHead(args)), kw)
+				vs, u1 := xarErlExpr(alHead(alTail(args)), env, stbl, nil, 0)
+				tv, env1 := xarErlFreshTmp("AlSet", xarErlEnvWithUsed(env, u1))
+				return alValues(alCat("begin ", tv, " = ", vs, ", _ = put(", katom, ", ", tv, "), ", tv, " end"), xarErlEnvUsed(env1))
+			}(),
+		),
+		(alEqual(hn, "while") && (n >= 1))(
+			func() any {
+				cs, u1 := xarErlCond(alHead(args), env, stbl)
+				bs, u2 := xarErlRenderBody(
 				func() any { if (alTail(args) == nil) { return []any{nil} }; return alTail(args) }(),
-				alEqual(hn, "par-let"),
-				env,
+				xarErlEnvWithUsed(env, u1),
 				stbl,
-				inSeq,
-				lvl,
+				true,
+				alWrap((lvl + 1)),
 			)
-		}
-	} else if alEqual(hn, "let*") {
-		if (!pairp(args)) {
-			return alValues("nil", u)
-		} else {
-			return xarErlRenderLetstar(
-				alHead(args),
-				func() any { if (alTail(args) == nil) { return []any{nil} }; return alTail(args) }(),
-				env,
-				stbl,
-				inSeq,
-				lvl,
-			)
-		}
-	} else if alTruthy(xarStrEq2(hn, "bind", "mv-let")) {
-		if (n < 2) {
-			return alValues("nil", u)
-		} else {
-			return xarErlRenderMvlet(
-				alHead(args),
-				alHead(alTail(args)),
-				func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }(),
-				env,
-				stbl,
-				inSeq,
-				lvl,
-			)
-		}
-	} else if alEqual(hn, "progn") {
-		return xarErlRenderBody(args, env, stbl, inSeq, lvl)
-	} else if alEqual(hn, "with-arena") {
-		ilvl := func() any { if alTruthy(inSeq) { return lvl }; return alWrap((lvl + 1)) }()
-		bstr, u1 := xarErlRenderBody(args, env, stbl, true, ilvl)
-		if alTruthy(inSeq) {
-			return alValues(alCat("% with-arena\n", xarIndent(ilvl), bstr), u1)
-		} else {
-			return alValues(alCat("begin\n", xarIndent(ilvl), "% with-arena\n", xarIndent(ilvl), bstr, "\n", xarIndent(lvl), "end"), u1)
-		}
-	} else if alEqual(hn, "case") {
-		if (!pairp(args)) {
-			return alValues("nil", u)
-		} else {
-			return xarErlRenderCase(alHead(args), alTail(args), env, stbl, lvl)
-		}
-	} else if alEqual(hn, "match") {
-		if (!pairp(args)) {
-			return alValues("nil", u)
-		} else {
-			return xarErlRenderMatch(alHead(args), alTail(args), env, stbl, lvl)
-		}
-	} else if (alEqual(hn, "self") && (n == 0)) {
-		return alValues("self()", u)
-	} else if alEqual(hn, "spawn") {
-		return xarErlRenderSpawn(args, env, stbl)
-	} else if (alEqual(hn, "monitor") && (n == 1)) {
-		p, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("erlang:monitor(process, ", p, ")"), u1)
-	} else if (alEqual(hn, "demonitor") && (n == 1)) {
-		r, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("erlang:demonitor(", r, ")"), u1)
-	} else if (alEqual(hn, "send") && (n == 2)) {
-		p, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		m, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("(", p, " ! ", m, ")"), u2)
-	} else if (alEqual(hn, "recv") && (n == 0)) {
-		mv, env1 := xarErlFreshTmp("AlMsg", env)
-		return alValues(alCat("receive ", mv, " -> ", mv, " end"), xarErlEnvUsed(env1))
-	} else if (alEqual(hn, "recv-timeout") && (n == 1)) {
-		ms, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		mv, env1 := xarErlFreshTmp("AlMsg", xarErlEnvWithUsed(env, u1))
-		return alValues(alCat("receive ", mv, " -> ", mv, " after ", ms, " -> nil end"), xarErlEnvUsed(env1))
-	} else if alEqual(hn, "recv-match") {
-		return xarErlRenderRecvMatch(args, env, stbl, lvl)
-	} else if alEqual(hn, "lambda") {
-		params := func() any { if pairp(args) { return alHead(args) }; return nil }()
-		rest := func() any { if (pairp(args) && pairp(alTail(args))) { return alTail(args) }; return []any{nil} }()
-		_hasRet, _retTy, body := xarSplitDefunBody(rest)
-		pnames, _pt, _pr, _pu, env1 := xarErlBindParamsEx(params, nil, env, stbl, nil, nil, nil, nil)
-		bstr, u1 := xarErlRenderBody(body, env1, stbl, true, alWrap((lvl + 1)))
-		return alValues(alCat("fun(", stringJoin(pnames, ", "), ") -> ", bstr, " end"), u1)
-	} else if (alEqual(hn, "funcall") && (n >= 1)) {
-		fs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		avals0, u2 := xarErlExprList(alTail(args), xarErlEnvWithUsed(env, u1), stbl, nil)
-		fcall := func() any { if (symbolp(alHead(args)) && (!(alGet(xarErlEnvRmap(env), alStr(alHead(args))) == nil))) { return fs }; return alCat("(", fs, ")") }()
-		avals := xarErlPackRestArgs(avals0, xarLamvarCallK(alHead(args), stbl))
-		return alValues(alCat(fcall, "(", stringJoin(avals, ", "), ")"), u2)
-	} else if (alEqual(hn, "apply") && (n == 2)) {
-		fs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		as, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("al_apply(", fs, ", ", as, ")"), u2)
-	} else if alEqual(hn, "values") {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		if (avals == nil) {
-			return alValues("{values}", u1)
-		} else if (alTail(avals) == nil) {
-			return alValues(alHead(avals), u1)
-		} else {
-			return alValues(alCat("{values, ", stringJoin(avals, ", "), "}"), u1)
-		}
-	} else if alEqual(hn, "error") {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		if (avals == nil) {
-			return alValues("error(alien_error)", u1)
-		} else if (alTail(avals) == nil) {
-			return alValues(alCat("error(", alHead(avals), ")"), u1)
-		} else {
-			return alValues(alCat("error({", stringJoin(avals, ", "), "})"), u1)
-		}
-	} else if alEqual(hn, "catch-return") {
-		cbody := func() any { if (args == nil) { return []any{nil} }; return args }()
-		bstr, u1 := xarErlRenderBody(cbody, env, stbl, true, alWrap((lvl + 1)))
-		rv, env1 := xarErlFreshTmp("AlRv", xarErlEnvWithUsed(env, u1))
-		pad := xarIndent(lvl)
-		cpad := xarIndent(alWrap((lvl + 1)))
-		return alValues(alCat("try\n", cpad, bstr, "\n", pad, "catch\n", cpad, "throw:{al_return, ", rv, "} -> ", rv, "\n", pad, "end"), xarErlEnvUsed(env1))
-	} else if alEqual(hn, "return-val") {
-		vstr, u1 := func() any { if (args == nil) { return alValues("nil", u) }; return xarErlExpr(alHead(args), env, stbl, nil, 0) }()
-		return alValues(alCat("throw({al_return, ", vstr, "})"), u1)
-	} else if (alEqual(hn, "future") && (n >= 1)) {
-		bstr, u1 := xarErlRenderBody(args, env, stbl, true, alWrap((lvl + 1)))
-		return alValues(alCat("al_future(fun() -> ", bstr, " end)"), u1)
-	} else if (alEqual(hn, "force") && (n == 1)) {
-		fs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_force(", fs, ")"), u1)
-	} else if (alEqual(hn, "futurep") && (n == 1)) {
-		xs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		if alTruthy(xarAtomExprP(alHead(args))) {
-			return alValues(alCat("(is_tuple(", xs, ") andalso element(1, ", xs, ") =:= al_future)"), u1)
-		} else {
-			return alValues(alCat("al_futurep(", xs, ")"), u1)
-		}
-	} else if (alEqual(hn, "xa-try") && (n == 1)) {
-		ts, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_try(", ts, ")"), u1)
-	} else if (alEqual(hn, "setq") && (n == 2) && symbolp(alHead(args))) {
-		katom := xarErlAtomLit(alStr(alHead(args)), kw)
-		vs, u1 := xarErlExpr(alHead(alTail(args)), env, stbl, nil, 0)
-		tv, env1 := xarErlFreshTmp("AlSet", xarErlEnvWithUsed(env, u1))
-		return alValues(alCat("begin ", tv, " = ", vs, ", _ = put(", katom, ", ", tv, "), ", tv, " end"), xarErlEnvUsed(env1))
-	} else if (alEqual(hn, "while") && (n >= 1)) {
-		cs, u1 := xarErlCond(alHead(args), env, stbl)
-		bs, u2 := xarErlRenderBody(
-	func() any { if (alTail(args) == nil) { return []any{nil} }; return alTail(args) }(),
-	xarErlEnvWithUsed(env, u1),
-	stbl,
-	true,
-	alWrap((lvl + 1)),
-)
-		return alValues(alCat("al_while(fun() -> ", cs, " end, fun() -> ", bs, " end)"), u2)
-	} else if (alTruthy(xarStrEq2(hn, "/", "fx/")) && (n >= 2)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		res := xarRenderHelperFold("al_div", alTail(avals), alHead(avals))
-		return alValues(func() any { if alEqual(hn, "fx/") { return alCat("al_wrap(", res, ")") }; return res }(), u1)
-	} else if (alTruthy(xarStrEq2(hn, "mod", "fxmod")) && (n >= 2)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(xarRenderHelperFold("al_mod", alTail(avals), alHead(avals)), u1)
-	} else if (!(xarErlInfixOp(hn) == nil)) {
-		op := xarErlInfixOp(hn)
-		wrap := xarFxWrapOpP(hn)
-		if (n == 0) {
-			if (alEqual(hn, "+") || alEqual(hn, "fx+") || alEqual(hn, "f64+")) {
-				return alValues("0", u)
-			} else if (alEqual(hn, "*") || alEqual(hn, "fx*") || alEqual(hn, "f64*")) {
-				return alValues("1", u)
-			} else {
-				return alValues("0", u)
-			}
-		} else if (n == 1) {
-			a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-			if (alEqual(hn, "-") || alEqual(hn, "fx-") || alEqual(hn, "f64-")) {
-				r := alCat("(-", xarWrapRecv(a0), ")")
-				return alValues(func() any { if alTruthy(wrap) { return alCat("al_wrap(", r, ")") }; return r }(), u1)
-			} else {
-				return alValues(a0, u1)
-			}
-		} else if (alTruthy(xarStrEq2(hn, "fxshl", "fxshr")) && (n == 2)) {
-			a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-			a1Ast := alHead(alTail(args))
-			a1, u2 := xarErlExpr(a1Ast, xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-			rhs := func() any { if (numberp(a1Ast) && (a1Ast >= 0) && (a1Ast <= 63)) { return a1 }; return alCat("(", a1, " band 63)") }()
-			r := alCat("(", a0, " ", op, " ", rhs, ")")
-			return alValues(func() any { if alTruthy(wrap) { return alCat("al_wrap(", r, ")") }; return r }(), u2)
-		} else {
-			avals, u1 := xarErlExprList(args, env, stbl, nil)
-			r := xarErlFoldBin(op, alTail(avals), alHead(avals))
-			return alValues(func() any { if alTruthy(wrap) { return alCat("al_wrap(", r, ")") }; return r }(), u1)
-		}
-	} else if (!(xarErlCmpOp(hn) == nil)) {
-		op := xarErlCmpOp(hn)
-		if (n < 2) {
-			return alValues("true", u)
-		} else {
-			avals, u1 := xarErlExprList(args, env, stbl, nil)
-			return alValues(xarErlFoldCmp(op, avals, nil), u1)
-		}
-	} else if (alEqual(hn, "null") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		if alTruthy(xarAtomExprP(alHead(args))) {
-			return alValues(alCat("(", a0, " =:= nil orelse ", a0, " =:= [])"), u1)
-		} else {
-			return alValues(alCat("al_null(", a0, ")"), u1)
-		}
-	} else if (alEqual(hn, "pairp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		if alTruthy(xarAtomExprP(alHead(args))) {
-			return alValues(alCat("(is_list(", a0, ") andalso ", a0, " =/= [])"), u1)
-		} else {
-			return alValues(alCat("al_pairp(", a0, ")"), u1)
-		}
-	} else if (alEqual(hn, "numberp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("is_number(", a0, ")"), u1)
-	} else if (alEqual(hn, "f64p") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("is_float(", a0, ")"), u1)
-	} else if (alEqual(hn, "symbolp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("is_atom(", a0, ")"), u1)
-	} else if (alEqual(hn, "stringp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("is_list(", a0, ")"), u1)
-	} else if (alEqual(hn, "mapp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("is_map(", a0, ")"), u1)
-	} else if (alEqual(hn, "pidp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("is_pid(", a0, ")"), u1)
-	} else if (alEqual(hn, "pvecp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_vecp(", a0, ")"), u1)
-	} else if ((alEqual(hn, "vecp") ||
-			alEqual(hn, "i64-vecp") ||
-			alEqual(hn, "f64-vecp") ||
-			alEqual(hn, "f32-vecp") ||
-			alEqual(hn, "i32-vecp") ||
-			alEqual(hn, "u8-vecp")) &&
-		(n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		if alTruthy(xarAtomExprP(alHead(args))) {
-			return alValues(alCat("(is_tuple(", a0, ") andalso element(1, ", a0, ") =:= al_vec)"), u1)
-		} else {
-			return alValues(alCat("al_vecp(", a0, ")"), u1)
-		}
-	} else if (alEqual(hn, "cons") && (n == 2)) {
-		h, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		tlAst := alHead(alTail(args))
-		if ((tlAst == nil) ||
-			(pairp(tlAst) &&
-				symbolp(alHead(tlAst)) &&
-				alEq(alHead(tlAst), alSym("quote")) &&
-				(alHead(alTail(tlAst)) == nil))) {
-			return alValues(alCat("[", h, "]"), u1)
-		} else if (pairp(tlAst) &&
-			symbolp(alHead(tlAst)) &&
-			alTruthy(xarStrEq2(alStr(alHead(tlAst)), "list", "cons"))) {
-			tl, u2 := xarErlExpr(tlAst, xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-			return alValues(alCat("[", h, " | ", tl, "]"), u2)
-		} else {
-			tl, u2 := xarErlExpr(tlAst, xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-			return alValues(alCat("al_cons(", h, ", ", tl, ")"), u2)
-		}
-	} else if (alEqual(hn, "car") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_car(", a0, ")"), u1)
-	} else if (alEqual(hn, "cdr") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_cdr(", a0, ")"), u1)
-	} else if (alEqual(hn, "cadr") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_car(al_cdr(", a0, "))"), u1)
-	} else if (alEqual(hn, "cddr") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_cdr(al_cdr(", a0, "))"), u1)
-	} else if alEqual(hn, "list") {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(xarErlFmtDelim("[", "]", avals, lvl, 100), u1)
-	} else if alEqual(hn, "vec") {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(xarErlFmtDelim("al_vec([", "])", avals, lvl, 100), u1)
-	} else if (alEqual(hn, "nth") && (n == 2)) {
-		i, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		xs, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("al_nth(", i, ", ", xs, ")"), u2)
-	} else if (alEqual(hn, "reverse") && (n == 1)) {
-		xs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("lists:reverse(", xs, ")"), u1)
-	} else if (alEqual(hn, "append") && (n == 2)) {
-		a, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		b, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("(", a, " ++ ", b, ")"), u2)
-	} else if (alEqual(hn, "make-map") && (n == 0)) {
-		return alValues("#{}", u)
-	} else if alEqual(hn, "map") {
-		if (args == nil) {
-			return alValues("#{}", u)
-		} else {
-			avals, u1 := xarErlExprList(args, env, stbl, nil)
-			return alValues(alCat("#{", stringJoin(xarErlMapPairs(avals, nil), ", "), "}"), u1)
-		}
-	} else if (alTruthy(xarStrEq2(hn, "map-get", "get")) && (n == 2)) {
-		m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("maps:get(", k, ", ", m, ", nil)"), u2)
-	} else if (alTruthy(xarStrEq2(hn, "map-get-or", "get-or")) && (n == 3)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(alCat("al_map_get_or(", stringJoin(avals, ", "), ")"), u1)
-	} else if (alTruthy(xarStrEq2(hn, "vec-get-or", "pvec-get-or")) && (n == 3)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(alCat("al_vec_get_or(", stringJoin(avals, ", "), ")"), u1)
-	} else if (alEqual(hn, "list-head-or") && (n == 2)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(alCat("al_list_head_or(", stringJoin(avals, ", "), ")"), u1)
-	} else if (alEqual(hn, "try-parse-lisp") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_try_parse_lisp(", a0, ")"), u1)
-	} else if (alTruthy(xarStrEq2(hn, "map-has", "has")) && (n == 2)) {
-		m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("maps:is_key(", k, ", ", m, ")"), u2)
-	} else if (alEqual(hn, "map-put") && (n == 3)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(alCat("maps:put(", alHead(alTail(avals)), ", ", alHead(alTail(alTail(avals))), ", ", alHead(avals), ")"), u1)
-	} else if (alEqual(hn, "put") && (n == 3)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(alCat("al_put(", stringJoin(avals, ", "), ")"), u1)
-	} else if (alTruthy(xarStrEq2(hn, "map-del", "del")) && (n == 2)) {
-		m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("maps:remove(", k, ", ", m, ")"), u2)
-	} else if (alEqual(hn, "map-keys") && (n == 1)) {
-		m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("maps:keys(", m, ")"), u1)
-	} else if alTruthy(xarStrEq2(hn, "string-append", "cat")) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		if (avals == nil) {
-			return alValues("\"\"", u1)
-		} else if (alTail(avals) == nil) {
-			return alValues(alHead(avals), u1)
-		} else {
-			return alValues(alCat("(", stringJoin(avals, " ++ "), ")"), u1)
-		}
-	} else if (alEqual(hn, "str") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_str(", a0, ")"), u1)
-	} else if (alEqual(hn, "int") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_int(", a0, ")"), u1)
-	} else if (alEqual(hn, "f64") && (n == 1)) {
-		a0Ast := alHead(args)
-		if (numberp(a0Ast) && (a0Ast >= -9223372036854775808) && (a0Ast <= 9223372036854775807)) {
-			return alValues(alCat(alStr(a0Ast), ".0"), u)
-		} else {
-			a0, u1 := xarErlExpr(a0Ast, env, stbl, nil, 0)
-			return alValues(alCat("al_f64(", a0, ")"), u1)
-		}
-	} else if (alEqual(hn, "f64->int") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("trunc(", a0, ")"), u1)
-	} else if (alEqual(hn, "f64->str") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_str(", a0, ")"), u1)
-	} else if (alTruthy(xarStrEq2(hn, "string-to-symbol", "sym")) && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_sym(", a0, ")"), u1)
-	} else if (alEqual(hn, "string-downcase") && (n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("string:lowercase(", a0, ")"), u1)
-	} else if ((alEqual(hn, "string-length") ||
-			alEqual(hn, "vec-len") ||
-			alEqual(hn, "pvec-len") ||
-			alEqual(hn, "map-len") ||
-			alEqual(hn, "length") ||
-			alEqual(hn, "slice-len") ||
-			alEqual(hn, "i64-vec-len") ||
-			alEqual(hn, "f64-vec-len") ||
-			alEqual(hn, "f32-vec-len") ||
-			alEqual(hn, "i32-vec-len") ||
-			alEqual(hn, "u8-vec-len") ||
-			alEqual(hn, "len")) &&
-		(n == 1)) {
-		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_len(", a0, ")"), u1)
-	} else if ((alEqual(hn, "at") ||
-			alEqual(hn, "vec-ref") ||
-			alEqual(hn, "pvec-ref") ||
-			alEqual(hn, "char-code-at") ||
-			alEqual(hn, "byte") ||
-			alEqual(hn, "i64-vec-ref") ||
-			alEqual(hn, "f64-vec-ref") ||
-			alEqual(hn, "f32-vec-ref") ||
-			alEqual(hn, "i32-vec-ref") ||
-			alEqual(hn, "u8-vec-ref")) &&
-		(n == 2)) {
-		v, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		i, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("al_at(", v, ", ", i, ")"), u2)
-	} else if ((alEqual(hn, "sub") || alEqual(hn, "slice") || alEqual(hn, "substring")) && (n == 3)) {
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		return alValues(alCat("al_sub(", stringJoin(avals, ", "), ")"), u1)
-	} else if ((alEqual(hn, "i64-vec-from-list") ||
-			alEqual(hn, "f64-vec-from-list") ||
-			alEqual(hn, "f32-vec-from-list") ||
-			alEqual(hn, "i32-vec-from-list") ||
-			alEqual(hn, "u8-vec-from-list")) &&
-		(n == 1)) {
-		xs, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_vec(", xs, ")"), u1)
-	} else if ((alEqual(hn, "i64-vec-make") ||
-			alEqual(hn, "f32-vec-make") ||
-			alEqual(hn, "i32-vec-make") ||
-			alEqual(hn, "u8-vec-make")) &&
-		(n == 2)) {
-		cnt, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		fill, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
-		return alValues(alCat("al_vec(lists:duplicate(", cnt, ", ", fill, "))"), u2)
-	} else if ((alEqual(hn, "i64-vec-sum") ||
-			alEqual(hn, "f64-vec-sum") ||
-			alEqual(hn, "f32-vec-sum") ||
-			alEqual(hn, "i32-vec-sum") ||
-			alEqual(hn, "u8-vec-sum")) &&
-		(n == 1)) {
-		v, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
-		return alValues(alCat("al_vec_sum(", v, ")"), u1)
-	} else if alTruthy(xarAdtCtorHeadP(hn, env, stbl)) {
-		_ak, _bk, vmem, _tm := xarResolveAdtVar(hn, env, stbl)
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		tag := xarErlAdtTag(vmem, kw)
-		if (avals == nil) {
-			return alValues(alCat("{", tag, "}"), u1)
-		} else {
-			return alValues(alCat("{", tag, ", ", stringJoin(avals, ", "), "}"), u1)
-		}
-	} else {
-		target := xarErlResolveCallTarget(hn, env, stbl)
-		vk := xarErlLookupVarMacro(hn, env, stbl)
-		avals, u1 := xarErlExprList(args, env, stbl, nil)
-		fvals := func() any { if (vk == nil) { return avals }; return xarErlPackVarArgs(avals, vk, nil) }()
-		return alValues(xarErlFmtDelim(alCat(target, "("), ")", fvals, lvl, 100), u1)
-	}
+				return alValues(alCat("al_while(fun() -> ", cs, " end, fun() -> ", bs, " end)"), u2)
+			}(),
+		),
+		(alAnd(xarStrEq2(hn, "/", "fx/"), func() any { return (n >= 2) }))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				res := xarRenderHelperFold("al_div", alTail(avals), alHead(avals))
+				return alValues(func() any { if alEqual(hn, "fx/") { return alCat("al_wrap(", res, ")") }; return res }(), u1)
+			}(),
+		),
+		(alAnd(xarStrEq2(hn, "mod", "fxmod"), func() any { return (n >= 2) }))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				return alValues(xarRenderHelperFold("al_mod", alTail(avals), alHead(avals)), u1)
+			}(),
+		),
+		(!(xarErlInfixOp(hn) == nil))(
+			func() any {
+				op := xarErlInfixOp(hn)
+				wrap := xarFxWrapOpP(hn)
+				if (n == 0) {
+					if (alEqual(hn, "+") || alEqual(hn, "fx+") || alEqual(hn, "f64+")) {
+						return alValues("0", u)
+					} else if (alEqual(hn, "*") || alEqual(hn, "fx*") || alEqual(hn, "f64*")) {
+						return alValues("1", u)
+					} else {
+						return alValues("0", u)
+					}
+				} else if (n == 1) {
+					a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+					if (alEqual(hn, "-") || alEqual(hn, "fx-") || alEqual(hn, "f64-")) {
+						r := alCat("(-", xarWrapRecv(a0), ")")
+						return alValues(func() any { if alTruthy(wrap) { return alCat("al_wrap(", r, ")") }; return r }(), u1)
+					} else {
+						return alValues(a0, u1)
+					}
+				} else if (alTruthy(xarStrEq2(hn, "fxshl", "fxshr")) && (n == 2)) {
+					a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+					a1Ast := alHead(alTail(args))
+					a1, u2 := xarErlExpr(a1Ast, xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+					rhs := func() any { if (numberp(a1Ast) && (a1Ast >= 0) && (a1Ast <= 63)) { return a1 }; return alCat("(", a1, " band 63)") }()
+					r := alCat("(", a0, " ", op, " ", rhs, ")")
+					return alValues(func() any { if alTruthy(wrap) { return alCat("al_wrap(", r, ")") }; return r }(), u2)
+				} else {
+					avals, u1 := xarErlExprList(args, env, stbl, nil)
+					r := xarErlFoldBin(op, alTail(avals), alHead(avals))
+					return alValues(func() any { if alTruthy(wrap) { return alCat("al_wrap(", r, ")") }; return r }(), u1)
+				}
+			}(),
+		),
+		(!(xarErlCmpOp(hn) == nil))(
+			func() any {
+				op := xarErlCmpOp(hn)
+				if (n < 2) {
+					return alValues("true", u)
+				} else {
+					avals, u1 := xarErlExprList(args, env, stbl, nil)
+					return alValues(xarErlFoldCmp(op, avals, nil), u1)
+				}
+			}(),
+		),
+		(alEqual(hn, "null") && (n == 1))(
+			func() any {
+				a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				if alTruthy(xarAtomExprP(alHead(args))) {
+					return alValues(alCat("(", a0, " =:= nil orelse ", a0, " =:= [])"), u1)
+				} else {
+					return alValues(alCat("al_null(", a0, ")"), u1)
+				}
+			}(),
+		),
+		(alEqual(hn, "pairp") && (n == 1))(
+			func() any {
+				a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				if alTruthy(xarAtomExprP(alHead(args))) {
+					return alValues(alCat("(is_list(", a0, ") andalso ", a0, " =/= [])"), u1)
+				} else {
+					return alValues(alCat("al_pairp(", a0, ")"), u1)
+				}
+			}(),
+		),
+		"is_number"(1, "numberp"),
+		"is_float"(1, "f64p"),
+		"is_atom"(1, "symbolp"),
+		"is_list"(1, "stringp"),
+		"is_map"(1, "mapp"),
+		"is_pid"(1, "pidp"),
+		"al_vecp"(1, "pvecp"),
+		((alEqual(hn, "vecp") ||
+				alEqual(hn, "i64-vecp") ||
+				alEqual(hn, "f64-vecp") ||
+				alEqual(hn, "f32-vecp") ||
+				alEqual(hn, "i32-vecp") ||
+				alEqual(hn, "u8-vecp")) &&
+			(n == 1))(
+			func() any {
+				a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				if alTruthy(xarAtomExprP(alHead(args))) {
+					return alValues(alCat("(is_tuple(", a0, ") andalso element(1, ", a0, ") =:= al_vec)"), u1)
+				} else {
+					return alValues(alCat("al_vecp(", a0, ")"), u1)
+				}
+			}(),
+		),
+		(alEqual(hn, "cons") && (n == 2))(
+			func() any {
+				h, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				tlAst := alHead(alTail(args))
+				if ((tlAst == nil) ||
+					(pairp(tlAst) &&
+						symbolp(alHead(tlAst)) &&
+						alEq(alHead(tlAst), alSym("quote")) &&
+						(alHead(alTail(tlAst)) == nil))) {
+					return alValues(alCat("[", h, "]"), u1)
+				} else if (pairp(tlAst) &&
+					symbolp(alHead(tlAst)) &&
+					alTruthy(xarStrEq2(alStr(alHead(tlAst)), "list", "cons"))) {
+					tl, u2 := xarErlExpr(tlAst, xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+					return alValues(alCat("[", h, " | ", tl, "]"), u2)
+				} else {
+					tl, u2 := xarErlExpr(tlAst, xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+					return alValues(alCat("al_cons(", h, ", ", tl, ")"), u2)
+				}
+			}(),
+		),
+		"al_car"(1, "car"),
+		"al_cdr"(1, "cdr"),
+		"al_car(al_cdr("("))")(1, "cadr"),
+		"al_cdr(al_cdr("("))")(1, "cddr"),
+		(alEqual(hn, "list"))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				return alValues(xarErlFmtDelim("[", "]", avals, lvl, 100), u1)
+			}(),
+		),
+		(alEqual(hn, "vec"))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				return alValues(xarErlFmtDelim("al_vec([", "])", avals, lvl, 100), u1)
+			}(),
+		),
+		"al_nth"(2, "nth"),
+		"lists:reverse"(1, "reverse"),
+		(alEqual(hn, "append") && (n == 2))(
+			func() any {
+				a, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				b, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+				return alValues(alCat("(", a, " ++ ", b, ")"), u2)
+			}(),
+		),
+		(alEqual(hn, "make-map") && (n == 0))(alValues("#{}", u)),
+		(alEqual(hn, "map"))(
+			func() any {
+				if (args == nil) {
+					return alValues("#{}", u)
+				} else {
+					avals, u1 := xarErlExprList(args, env, stbl, nil)
+					return alValues(alCat("#{", stringJoin(xarErlMapPairs(avals, nil), ", "), "}"), u1)
+				}
+			}(),
+		),
+		(alAnd(xarStrEq2(hn, "map-get", "get"), func() any { return (n == 2) }))(
+			func() any {
+				m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+				return alValues(alCat("maps:get(", k, ", ", m, ", nil)"), u2)
+			}(),
+		),
+		"al_map_get_or"(3, "map-get-or", "get-or"),
+		"al_vec_get_or"(3, "vec-get-or", "pvec-get-or"),
+		"al_list_head_or"(2, "list-head-or"),
+		"al_try_parse_lisp"(1, "try-parse-lisp"),
+		(alAnd(xarStrEq2(hn, "map-has", "has"), func() any { return (n == 2) }))(
+			func() any {
+				m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+				return alValues(alCat("maps:is_key(", k, ", ", m, ")"), u2)
+			}(),
+		),
+		(alEqual(hn, "map-put") && (n == 3))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				return alValues(alCat("maps:put(", alHead(alTail(avals)), ", ", alHead(alTail(alTail(avals))), ", ", alHead(avals), ")"), u1)
+			}(),
+		),
+		"al_put"(3, "put"),
+		(alAnd(xarStrEq2(hn, "map-del", "del"), func() any { return (n == 2) }))(
+			func() any {
+				m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+				k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
+				return alValues(alCat("maps:remove(", k, ", ", m, ")"), u2)
+			}(),
+		),
+		"maps:keys"(1, "map-keys"),
+		(xarStrEq2(hn, "string-append", "cat"))(
+			func() any {
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				if (avals == nil) {
+					return alValues("\"\"", u1)
+				} else if (alTail(avals) == nil) {
+					return alValues(alHead(avals), u1)
+				} else {
+					return alValues(alCat("(", stringJoin(avals, " ++ "), ")"), u1)
+				}
+			}(),
+		),
+		"al_str"(1, "str"),
+		"al_int"(1, "int"),
+		(alEqual(hn, "f64") && (n == 1))(
+			func() any {
+				a0Ast := alHead(args)
+				if (numberp(a0Ast) && (a0Ast >= -9223372036854775808) && (a0Ast <= 9223372036854775807)) {
+					return alValues(alCat(alStr(a0Ast), ".0"), u)
+				} else {
+					a0, u1 := xarErlExpr(a0Ast, env, stbl, nil, 0)
+					return alValues(alCat("al_f64(", a0, ")"), u1)
+				}
+			}(),
+		),
+		"trunc"(1, "f64->int"),
+		"al_str"(1, "f64->str"),
+		"al_sym"(1, "string-to-symbol", "sym"),
+		"string:lowercase"(1, "string-downcase"),
+		"al_len"(
+			1,
+			"string-length",
+			"vec-len",
+			"pvec-len",
+			"map-len",
+			"length",
+			"slice-len",
+			"i64-vec-len",
+			"f64-vec-len",
+			"f32-vec-len",
+			"i32-vec-len",
+			"u8-vec-len",
+			"len",
+		),
+		"al_at"(
+			2,
+			"at",
+			"vec-ref",
+			"pvec-ref",
+			"char-code-at",
+			"byte",
+			"i64-vec-ref",
+			"f64-vec-ref",
+			"f32-vec-ref",
+			"i32-vec-ref",
+			"u8-vec-ref",
+		),
+		"al_sub"(3, "sub", "slice", "substring"),
+		"al_vec"(
+			1,
+			"i64-vec-from-list",
+			"f64-vec-from-list",
+			"f32-vec-from-list",
+			"i32-vec-from-list",
+			"u8-vec-from-list",
+		),
+		"al_vec(lists:duplicate("("))")(
+			2,
+			"i64-vec-make",
+			"f32-vec-make",
+			"i32-vec-make",
+			"u8-vec-make",
+		),
+		"al_vec_sum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
+		(xarAdtCtorHeadP(hn, env, stbl))(
+			func() any {
+				_ak, _bk, vmem, _tm := xarResolveAdtVar(hn, env, stbl)
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				tag := xarErlAdtTag(vmem, kw)
+				if (avals == nil) {
+					return alValues(alCat("{", tag, "}"), u1)
+				} else {
+					return alValues(alCat("{", tag, ", ", stringJoin(avals, ", "), "}"), u1)
+				}
+			}(),
+		),
+		t(
+			func() any {
+				target := xarErlResolveCallTarget(hn, env, stbl)
+				vk := xarErlLookupVarMacro(hn, env, stbl)
+				avals, u1 := xarErlExprList(args, env, stbl, nil)
+				fvals := func() any { if (vk == nil) { return avals }; return xarErlPackVarArgs(avals, vk, nil) }()
+				return alValues(xarErlFmtDelim(alCat(target, "("), ")", fvals, lvl, 100), u1)
+			}(),
+		),
+	)
 }
 
 // Render `requires` or `ensures` contract predicates as indented `al_assert(..., kind)` Erlang expressions.
@@ -4500,7 +4536,179 @@ func xarErlRenderHelpers(body any) any {
 	if (mapKeys(used) == nil) {
 		return ""
 	} else {
-		return alCat("%% Alien semantics helpers\n\n", func() any { if alHas(used, "al_truthy") { return alCat("al_truthy(nil) -> false;\n", "al_truthy(false) -> false;\n", "al_truthy(_) -> true.\n\n") }; return "" }(), func() any { if alHas(used, "al_assert") { return alCat("al_assert(Cond, Kind) ->\n", "    case al_truthy(Cond) of\n", "        true -> ok;\n", "        false -> erlang:error({contract_failed, Kind})\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    Q = A div B,\n", "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n", "        true -> Q - 1;\n", "        false -> Q\n", "    end;\n", "al_div(A, B) when is_float(A), is_float(B) ->\n", "    A / B.\n\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    M = A rem B,\n", "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n", "        true -> M + B;\n", "        false -> M\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_wrap") { return alCat("al_wrap(X) when is_integer(X) ->\n", "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return "al_equal(A, B) -> A =:= B.\n\n" }; return "" }(), func() any { if alHas(used, "al_eq") { return "al_eq(A, B) -> A =:= B.\n\n" }; return "" }(), func() any { if alHas(used, "al_vec") { return "al_vec(Xs) -> {al_vec, Xs}.\n\n" }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("al_at(nil, _) -> nil;\n", "al_at({al_vec, L}, I) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L);\n", "al_at(L, I) when is_list(L) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L).\n\n") }; return "" }(), func() any { if alHas(used, "al_map_get_or") { return alCat("al_map_get_or(M, K, D) when is_map(M) ->\n", "    case maps:find(K, M) of\n", "        {ok, V} -> V;\n", "        error -> D\n", "    end;\n", "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_vec_get_or") { return alCat("al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    case K >= 0 andalso K < Len of\n", "        true -> lists:nth(K + 1, L);\n", "        false -> D\n", "    end;\n", "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_list_head_or") { return alCat("al_list_head_or(nil, D) -> D;\n", "al_list_head_or([], D) -> D;\n", "al_list_head_or([H | _], _) -> H;\n", "al_list_head_or(_, _) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_try_parse_lisp") { return alCat("al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n", "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_put") { return alCat("al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n", "al_put({al_vec, L}, I, V) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n", "    {al_vec, Prefix ++ [V | Suffix]}.\n\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("al_len(nil) -> 0;\n", "al_len({al_vec, L}) -> length(L);\n", "al_len(M) when is_map(M) -> map_size(M);\n", "al_len(L) when is_list(L) -> length(L);\n", "al_len(B) when is_binary(B) -> byte_size(B).\n\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n", "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n") }; return "" }(), func() any { if alHas(used, "al_nth") { return alCat("al_nth(I, L) when is_list(L), I >= 0 ->\n", "    case I < length(L) of\n", "        true -> lists:nth(I + 1, L);\n", "        false -> nil\n", "    end;\n", "al_nth(_, _) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_cons") { return alCat("al_cons(H, nil) -> [H];\n", "al_cons(H, T) -> [H | T].\n\n") }; return "" }(), func() any { if alHas(used, "al_car") { return alCat("al_car([H | _]) -> H;\n", "al_car(_) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_cdr") { return alCat("al_cdr([_ | T]) -> T;\n", "al_cdr(_) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_str") { return alCat("al_str(X) when is_integer(X) -> integer_to_list(X);\n", "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n", "al_str(X) when is_atom(X) -> atom_to_list(X);\n", "al_str(X) when is_list(X) -> X;\n", "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("al_int(X) when is_integer(X) -> X;\n", "al_int(X) when is_float(X) -> trunc(X);\n", "al_int(S) when is_list(S) ->\n", "    case string:to_integer(string:trim(S, leading)) of\n", "        {N, _} when is_integer(N) -> N;\n", "        _ -> 0\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_f64") { return alCat("al_f64(X) when is_float(X) -> X;\n", "al_f64(X) when is_integer(X) ->\n", "    try float(X)\n", "    catch\n", "        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n", "        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n", "    end;\n", "al_f64(S) when is_list(S) ->\n", "    case string:to_float(S) of\n", "        {F, _} when is_float(F) -> F;\n", "        _ -> al_f64(al_int(S))\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_sym") { return alCat("al_sym(S) when is_list(S) -> list_to_atom(S);\n", "al_sym(A) when is_atom(A) -> A.\n\n") }; return "" }(), func() any { if alHas(used, "al_vec_sum") { return alCat("al_vec_sum({al_vec, L}) -> lists:sum(L);\n", "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n") }; return "" }(), func() any { if alHas(used, "al_apply") { return "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n" }; return "" }(), func() any { if alHas(used, "al_future") { return alCat("al_future(Thunk) ->\n", "    Ref = make_ref(),\n", "    Parent = self(),\n", "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n", "    {al_future, Ref}.\n\n") }; return "" }(), func() any { if alHas(used, "al_force") { return alCat("al_force({al_future, Ref}) ->\n", "    receive {Ref, Val} -> Val end.\n\n") }; return "" }(), func() any { if alHas(used, "al_try") { return alCat("al_try(Thunk) ->\n", "    try {al_vec, [ok, Thunk()]}\n", "    catch _:Reason -> {al_vec, [err, Reason]}\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_while") { return alCat("al_while(Cond, Body) ->\n", "    case Cond() of\n", "        true -> Body(), al_while(Cond, Body);\n", "        false -> nil\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_pairp") { return alCat("al_pairp([_ | _]) -> true;\n", "al_pairp(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_null") { return alCat("al_null(nil) -> true;\n", "al_null([]) -> true;\n", "al_null(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_vecp") { return alCat("al_vecp({al_vec, _}) -> true;\n", "al_vecp(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_futurep") { return alCat("al_futurep({al_future, _}) -> true;\n", "al_futurep(_) -> false.\n\n") }; return "" }())
+		return alCat("%% Alien semantics helpers\n\n", xarCgeMPrelude(
+			used,
+			"al_truthy"(
+				"al_truthy(nil) -> false;\n",
+				"al_truthy(false) -> false;\n",
+				"al_truthy(_) -> true.\n\n",
+			),
+			"al_assert"(
+				"al_assert(Cond, Kind) ->\n",
+				"    case al_truthy(Cond) of\n",
+				"        true -> ok;\n",
+				"        false -> erlang:error({contract_failed, Kind})\n",
+				"    end.\n\n",
+			),
+			"al_div"(
+				"al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n",
+				"    Q = A div B,\n",
+				"    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n",
+				"        true -> Q - 1;\n",
+				"        false -> Q\n",
+				"    end;\n",
+				"al_div(A, B) when is_float(A), is_float(B) ->\n",
+				"    A / B.\n\n",
+			),
+			"al_mod"(
+				"al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n",
+				"    M = A rem B,\n",
+				"    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n",
+				"        true -> M + B;\n",
+				"        false -> M\n",
+				"    end.\n\n",
+			),
+			"al_wrap"(
+				"al_wrap(X) when is_integer(X) ->\n",
+				"    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n",
+			),
+			"al_equal"("al_equal(A, B) -> A =:= B.\n\n"),
+			"al_eq"("al_eq(A, B) -> A =:= B.\n\n"),
+			"al_vec"("al_vec(Xs) -> {al_vec, Xs}.\n\n"),
+			"al_at"(
+				"al_at(nil, _) -> nil;\n",
+				"al_at({al_vec, L}, I) ->\n",
+				"    Len = length(L),\n",
+				"    K = case I < 0 of true -> Len + I; false -> I end,\n",
+				"    lists:nth(K + 1, L);\n",
+				"al_at(L, I) when is_list(L) ->\n",
+				"    Len = length(L),\n",
+				"    K = case I < 0 of true -> Len + I; false -> I end,\n",
+				"    lists:nth(K + 1, L).\n\n",
+			),
+			"al_map_get_or"(
+				"al_map_get_or(M, K, D) when is_map(M) ->\n",
+				"    case maps:find(K, M) of\n",
+				"        {ok, V} -> V;\n",
+				"        error -> D\n",
+				"    end;\n",
+				"al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n",
+			),
+			"al_vec_get_or"(
+				"al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n",
+				"    Len = length(L),\n",
+				"    K = case I < 0 of true -> Len + I; false -> I end,\n",
+				"    case K >= 0 andalso K < Len of\n",
+				"        true -> lists:nth(K + 1, L);\n",
+				"        false -> D\n",
+				"    end;\n",
+				"al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n",
+			),
+			"al_list_head_or"(
+				"al_list_head_or(nil, D) -> D;\n",
+				"al_list_head_or([], D) -> D;\n",
+				"al_list_head_or([H | _], _) -> H;\n",
+				"al_list_head_or(_, _) -> erlang:error(badarg).\n\n",
+			),
+			"al_try_parse_lisp"(
+				"al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n",
+				"al_try_parse_lisp(_) -> erlang:error(badarg).\n\n",
+			),
+			"al_put"(
+				"al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n",
+				"al_put({al_vec, L}, I, V) ->\n",
+				"    Len = length(L),\n",
+				"    K = case I < 0 of true -> Len + I; false -> I end,\n",
+				"    {Prefix, [_ | Suffix]} = lists:split(K, L),\n",
+				"    {al_vec, Prefix ++ [V | Suffix]}.\n\n",
+			),
+			"al_len"(
+				"al_len(nil) -> 0;\n",
+				"al_len({al_vec, L}) -> length(L);\n",
+				"al_len(M) when is_map(M) -> map_size(M);\n",
+				"al_len(L) when is_list(L) -> length(L);\n",
+				"al_len(B) when is_binary(B) -> byte_size(B).\n\n",
+			),
+			"al_sub"(
+				"al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n",
+				"al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n",
+			),
+			"al_nth"(
+				"al_nth(I, L) when is_list(L), I >= 0 ->\n",
+				"    case I < length(L) of\n",
+				"        true -> lists:nth(I + 1, L);\n",
+				"        false -> nil\n",
+				"    end;\n",
+				"al_nth(_, _) -> nil.\n\n",
+			),
+			"al_cons"("al_cons(H, nil) -> [H];\n", "al_cons(H, T) -> [H | T].\n\n"),
+			"al_car"("al_car([H | _]) -> H;\n", "al_car(_) -> nil.\n\n"),
+			"al_cdr"("al_cdr([_ | T]) -> T;\n", "al_cdr(_) -> nil.\n\n"),
+			"al_str"(
+				"al_str(X) when is_integer(X) -> integer_to_list(X);\n",
+				"al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n",
+				"al_str(X) when is_atom(X) -> atom_to_list(X);\n",
+				"al_str(X) when is_list(X) -> X;\n",
+				"al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n",
+			),
+			"al_int"(
+				"al_int(X) when is_integer(X) -> X;\n",
+				"al_int(X) when is_float(X) -> trunc(X);\n",
+				"al_int(S) when is_list(S) ->\n",
+				"    case string:to_integer(string:trim(S, leading)) of\n",
+				"        {N, _} when is_integer(N) -> N;\n",
+				"        _ -> 0\n",
+				"    end.\n\n",
+			),
+			"al_f64"(
+				"al_f64(X) when is_float(X) -> X;\n",
+				"al_f64(X) when is_integer(X) ->\n",
+				"    try float(X)\n",
+				"    catch\n",
+				"        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n",
+				"        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n",
+				"    end;\n",
+				"al_f64(S) when is_list(S) ->\n",
+				"    case string:to_float(S) of\n",
+				"        {F, _} when is_float(F) -> F;\n",
+				"        _ -> al_f64(al_int(S))\n",
+				"    end.\n\n",
+			),
+			"al_sym"(
+				"al_sym(S) when is_list(S) -> list_to_atom(S);\n",
+				"al_sym(A) when is_atom(A) -> A.\n\n",
+			),
+			"al_vec_sum"(
+				"al_vec_sum({al_vec, L}) -> lists:sum(L);\n",
+				"al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n",
+			),
+			"al_apply"("al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n"),
+			"al_future"(
+				"al_future(Thunk) ->\n",
+				"    Ref = make_ref(),\n",
+				"    Parent = self(),\n",
+				"    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n",
+				"    {al_future, Ref}.\n\n",
+			),
+			"al_force"("al_force({al_future, Ref}) ->\n", "    receive {Ref, Val} -> Val end.\n\n"),
+			"al_try"(
+				"al_try(Thunk) ->\n",
+				"    try {al_vec, [ok, Thunk()]}\n",
+				"    catch _:Reason -> {al_vec, [err, Reason]}\n",
+				"    end.\n\n",
+			),
+			"al_while"(
+				"al_while(Cond, Body) ->\n",
+				"    case Cond() of\n",
+				"        true -> Body(), al_while(Cond, Body);\n",
+				"        false -> nil\n",
+				"    end.\n\n",
+			),
+			"al_pairp"("al_pairp([_ | _]) -> true;\n", "al_pairp(_) -> false.\n\n"),
+			"al_null"("al_null(nil) -> true;\n", "al_null([]) -> true;\n", "al_null(_) -> false.\n\n"),
+			"al_vecp"("al_vecp({al_vec, _}) -> true;\n", "al_vecp(_) -> false.\n\n"),
+			"al_futurep"("al_futurep({al_future, _}) -> true;\n", "al_futurep(_) -> false.\n\n"),
+		))
 	}
 }
 

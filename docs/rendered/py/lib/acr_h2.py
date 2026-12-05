@@ -1986,41 +1986,25 @@ def acr_h2__acr_h2_response(status: int, headers: dict[str, str], body: str) -> 
     m2 = map_put(m1, sym(":body"), AcrH2__H2VStr(body))
     return m2
 
+# Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
+# macro
+def acr_h2__h2_map_field(m, k, tag, fallback):
+    return [sym("if"), [sym("has"), m, k], [sym("match"), [sym("get"), m, k], [[tag, sym("v")], sym("v")], [sym("_"), fallback]], fallback]
+
 # Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
 # local
 def acr_h2__h2_map_str(m: dict[str, AcrH2__H2Val], k: str, fallback: str) -> str:
-    if (k in m):
-        match m.get(k):
-            case AcrH2__H2VStr(v):
-                return v
-            case _:
-                return fallback
-    else:
-        return fallback
+    return acr_h2__h2_map_field(m, k, acr_h2__h2vstr, fallback)
 
 # Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
 # local
 def acr_h2__h2_map_i64(m: dict[str, AcrH2__H2Val], k: str, fallback: int) -> int:
-    if (k in m):
-        match m.get(k):
-            case AcrH2__H2VInt(v):
-                return v
-            case _:
-                return fallback
-    else:
-        return fallback
+    return acr_h2__h2_map_field(m, k, acr_h2__h2vint, fallback)
 
 # Extract a string-to-string header map from an H2Val map, returning empty map if missing.
 # local
 def acr_h2__h2_map_hdrs(m: dict[str, AcrH2__H2Val], k: str) -> dict[str, str]:
-    if (k in m):
-        match m.get(k):
-            case AcrH2__H2VHdrs(v):
-                return v
-            case _:
-                return {}
-    else:
-        return {}
+    return acr_h2__h2_map_field(m, k, acr_h2__h2vhdrs, {})
 
 # Return the :method string from an HTTP/2 request map.
 def acr_h2__acr_h2_req_method(req: AcrH2__H2ReqMap) -> str:

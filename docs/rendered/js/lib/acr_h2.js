@@ -2245,52 +2245,31 @@ function acr_h2__acrH2Response(status, headers, body) {
   return m2;
 }
 
+/** Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling. */
+// macro
+function acr_h2__h2MapField(m, k, tag, fallback) {
+  return [sym("if"), [sym("has"), m, k], [sym("match"), [sym("get"), m, k], [[tag, sym("v")], sym("v")], [sym("_"), fallback]], fallback];
+}
+
 /** Extract a string field from an H2Val map, returning fallback if missing or wrong tag. */
 // local
 /** @param {ReadonlyMap<string, AcrH2__H2Val>} m @param {string} k @param {string} fallback @returns {string} */
 function acr_h2__h2MapStr(m, k, fallback) {
-  if (m.has(k)) {
-    const __xar_m = m.get(k);
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2__H2VStr")) {
-      const v = __xar_m.v;
-      return v;
-    }
-    return fallback;
-  } else {
-    return fallback;
-  }
+  return acr_h2__h2MapField(m, k, acr_h2__h2vstr, fallback);
 }
 
 /** Extract an integer field from an H2Val map, returning fallback if missing or wrong tag. */
 // local
 /** @param {ReadonlyMap<string, AcrH2__H2Val>} m @param {string} k @param {bigint} fallback @returns {bigint} */
 function acr_h2__h2MapI64(m, k, fallback) {
-  if (m.has(k)) {
-    const __xar_m = m.get(k);
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2__H2VInt")) {
-      const v = __xar_m.v;
-      return v;
-    }
-    return fallback;
-  } else {
-    return fallback;
-  }
+  return acr_h2__h2MapField(m, k, acr_h2__h2vint, fallback);
 }
 
 /** Extract a string-to-string header map from an H2Val map, returning empty map if missing. */
 // local
 /** @param {ReadonlyMap<string, AcrH2__H2Val>} m @param {string} k @returns {ReadonlyMap<string, string>} */
 function acr_h2__h2MapHdrs(m, k) {
-  if (m.has(k)) {
-    const __xar_m = m.get(k);
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2__H2VHdrs")) {
-      const v = __xar_m.v;
-      return v;
-    }
-    return new Map();
-  } else {
-    return new Map();
-  }
+  return acr_h2__h2MapField(m, k, acr_h2__h2vhdrs, new Map());
 }
 
 /** Return the :method string from an HTTP/2 request map. */

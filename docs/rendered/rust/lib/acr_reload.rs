@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 22 structs | 81 effectful]
+// [Alien pure view (rust) | 129 fns, 22 structs | 82 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1410,6 +1410,21 @@ pub mod acr_reload {
         RegState { entries, current, history_rev, next_seq, committed }
     }
 
+    /// Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other.
+    // macro
+    pub fn reg_rpc(reg: Val, msg_form: Val, timeout_expr: Val, default: Val, pat: Val, expr: Val) -> Val {
+        vec![
+            sym("let"),
+            vec![vec![sym("__resp"), vec![sym("otp/gen-call"), reg, msg_form, timeout_expr]]],
+            vec![
+                sym("if"),
+                vec![sym("null"), sym("__resp")],
+                default,
+                vec![sym("match"), sym("__resp"), vec![pat, expr], vec![sym("_"), default]]
+            ]
+        ]
+    }
+
     /// Append a timestamped audit entry to the registry state.
     // local
     // !caps: !io
@@ -1575,15 +1590,14 @@ pub mod acr_reload {
         (!resp.is_none())
     }
 
-    /// Register an immutable version identity. Reusing a version name would invalidate saved entries.
-    /// The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
-    /// needs no dynamic dispatch.
+    /// Spawn a behavior actor for spec and register it under action/detail, stopping the actor on rejection.
+    // local
     // !caps: (!io !actors !try !e)
-    pub fn reload_register_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>) -> res::Result<Symbol, String> {
+    fn reg_install_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>, xao: Option<XaoInfo>, action: Symbol, detail: String) -> res::Result<Symbol, String> {
         let vsn = versionspece_version(spec);
         let mpid = spawn_mod_actor(spec);
-        let ent = make_regmodentry(vsn, mpid, versionspece_metadata(spec), versionspece_xao_info(spec));
-        let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegRegister(ent, sym("register"), "registered"), 5000);
+        let ent = make_regmodentry(vsn, mpid, versionspece_metadata(spec), xao);
+        let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegRegister(ent, action, detail), 5000);
         if resp.is_none() {
             send(mpid, acr_reload::ModActorMsg::ModStop);
             res::err("registry call failed")
@@ -1604,6 +1618,14 @@ pub mod acr_reload {
         }
     }
 
+    /// Register an immutable version identity. Reusing a version name would invalidate saved entries.
+    /// The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+    /// needs no dynamic dispatch.
+    // !caps: (!io !actors !try !e)
+    pub fn reload_register_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>) -> res::Result<Symbol, String> {
+        reg_install_version(reg, spec, versionspece_xao_info(spec), sym("register"), "registered")
+    }
+
     /// Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
     /// This neither loads the XAO's code nor proves that the behavior was built from the artifact.
     // !caps: (!io !fs-ro !actors !try !e)
@@ -1614,27 +1636,14 @@ pub mod acr_reload {
             reg_record_audit(reg, sym("load-xao"), reload_current_version(reg), vsn, sym("rejected"), reason);
             res::err(reason)
         } else if false {
-            let mpid = spawn_mod_actor(spec);
-            let ent = make_regmodentry(vsn, mpid, versionspece_metadata(spec), info);
             let detail = concat("manifest-only (behavior registered separately): xao=", xaoinfo_obj_id(info), " sha256=", xaoinfo_sha256_hex(info));
-            let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegRegister(ent, sym("load-xao"), detail), 5000);
-            if resp.is_none() {
-                send(mpid, acr_reload::ModActorMsg::ModStop);
-                res::err("registry call failed")
+            let __xar_m_2 = reg_install_version(reg, spec, info, sym("load-xao"), detail);
+            if false {
+                res::ok(info)
+            } else if false {
+                res::err(e)
             } else {
-                match resp {
-                    acr_reload::ReloadRegResp::RegOk(_) => {
-                        res::ok(info)
-                    }
-                    acr_reload::ReloadRegResp::RegErr(reason) => {
-                        send(mpid, acr_reload::ModActorMsg::ModStop);
-                        res::err(reason)
-                    }
-                    _ => {
-                        send(mpid, acr_reload::ModActorMsg::ModStop);
-                        res::err("unexpected registry reply")
-                    }
-                }
+                None
             }
         } else {
             None
@@ -1644,74 +1653,26 @@ pub mod acr_reload {
     /// Look up a registered module entry by version symbol, returning nil if absent.
     // !caps: (!io !actors)
     pub fn reload_get_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, vsn: Symbol) -> Option<RegModEntry<S, Q, R, K, X>> {
-        let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegGetEntry(vsn), 5000);
-        if resp.is_none() {
-            None
-        } else {
-            match resp {
-                acr_reload::ReloadRegResp::RegEntry(ent) => {
-                    ent
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        reg_rpc(reg, acr_reload::ReloadRegReq::RegGetEntry(vsn), 5000, None, acr_reload::ReloadRegResp::RegEntry(ent), ent)
     }
 
     /// Query the registry's current active version symbol.
     // !caps: (!io !actors)
     pub fn reload_current_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>) -> Option<Symbol> {
-        let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegGetCurrent, 5000);
-        if resp.is_none() {
-            None
-        } else {
-            match resp {
-                acr_reload::ReloadRegResp::RegCurrent(vsn) => {
-                    vsn
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        reg_rpc(reg, acr_reload::ReloadRegReq::RegGetCurrent, 5000, None, acr_reload::ReloadRegResp::RegCurrent(vsn), vsn)
     }
 
     /// Return the chronological audit history of all registry and reload events.
     // !caps: (!io !actors)
     pub fn reload_history<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>) -> Vec<ReloadAuditEntry> {
-        let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegGetHistory, 5000);
-        if resp.is_none() {
-            None
-        } else {
-            match resp {
-                acr_reload::ReloadRegResp::RegHistory(entries) => {
-                    entries
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        reg_rpc(reg, acr_reload::ReloadRegReq::RegGetHistory, 5000, None, acr_reload::ReloadRegResp::RegHistory(entries), entries)
     }
 
     /// Read the entry using only the remaining shared transition budget.
     // local
     // !caps: (!io !actors)
     fn reg_get_before<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, vsn: Symbol, deadline: i64) -> Option<RegModEntry<S, Q, R, K, X>> {
-        let answer = otp::gen_call(reg, acr_reload::ReloadRegReq::RegGetEntry(vsn), remaining_ms(deadline));
-        if answer.is_none() {
-            None
-        } else {
-            match answer {
-                acr_reload::ReloadRegResp::RegEntry(ent) => {
-                    ent
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        reg_rpc(reg, acr_reload::ReloadRegReq::RegGetEntry(vsn), remaining_ms(deadline), None, acr_reload::ReloadRegResp::RegEntry(ent), ent)
     }
 
     /// Recover the fleet decision, keeping absence distinct from a failed registry query.
@@ -1873,58 +1834,82 @@ pub mod acr_reload {
         )
     }
 
+    /// Emit a make-SrvState expression replacing only the specified (:field expr) pairs on st.
+    // macro
+    pub fn upd_srvstate(st: Val, updates: Val) -> Val {
+        let fields = vec![
+            cons(sym(":reg"), sym("srvstate-reg")),
+            cons(sym(":entry"), sym("srvstate-entry")),
+            cons(sym(":app"), sym("srvstate-app")),
+            cons(sym(":lease"), sym("srvstate-lease")),
+            cons(sym(":queue"), sym("srvstate-queue")),
+            cons(sym(":snap"), sym("srvstate-snap")),
+            cons(sym(":ups"), sym("srvstate-ups")),
+            cons(sym(":downs"), sym("srvstate-downs")),
+            cons(sym(":rollbacks"), sym("srvstate-rollbacks")),
+            cons(sym(":last-error"), sym("srvstate-last-error")),
+            cons(sym(":divergences"), sym("srvstate-divergences"))
+        ];
+        let find_u = (|self_, f, acc_fn, us| {
+            if us.is_none() {
+                vec![acc_fn, st]
+            } else if al_eq(head(head(us)), f) {
+                head(tail(head(us)))
+            } else {
+                self_(self_, f, acc_fn, tail(us))
+            }
+        });
+        let args = (|self_, fs, acc| {
+            if fs.is_none() {
+                reverse(acc)
+            } else {
+                self_(self_, tail(fs), cons(find_u(find_u, head(head(fs)), tail(head(fs)), updates), acc))
+            }
+        });
+        cons(sym("make-srvstate"), args(args, fields, None))
+    }
+
+    /// Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch.
+    // macro
+    pub fn srv_call_rpc(srv: Val, msg_form: Val, deadline_expr: Val, default: Val, pat: Val, expr: Val) -> Val {
+        vec![
+            sym("let"),
+            vec![
+                vec![
+                    sym("__reply"),
+                    vec![
+                        sym("srv-rpc"),
+                        srv,
+                        vec![sym("lambda"), vec![sym("__from")], vec![sym("send"), srv, msg_form]],
+                        deadline_expr
+                    ]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("null"), sym("__reply")],
+                default,
+                vec![sym("match"), sym("__reply"), vec![pat, expr], vec![sym("_"), default]]
+            ]
+        ]
+    }
+
     /// Change only the lease and queue, preserving the exact committed application state.
     // local
     fn srv_flow<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, lease: Option<Lease>, qu: ReloadQueue<Q, R, K>) -> SrvState<S, Q, R, K, X> {
-        make_srvstate(
-            srvstate_reg(st),
-            srvstate_entry(st),
-            srvstate_app(st),
-            lease,
-            qu,
-            srvstate_snap(st),
-            srvstate_ups(st),
-            srvstate_downs(st),
-            srvstate_rollbacks(st),
-            srvstate_last_error(st),
-            srvstate_divergences(st)
-        )
+        upd_srvstate(st, _lease(lease), _queue(qu))
     }
 
     /// Commit application state or update the rollback shadow without changing queue order.
     // local
     fn srv_app<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, app: S, snap: Option<RollbackSnap<S, Q, R, K, X>>, err: String) -> SrvState<S, Q, R, K, X> {
-        make_srvstate(
-            srvstate_reg(st),
-            srvstate_entry(st),
-            app,
-            srvstate_lease(st),
-            srvstate_queue(st),
-            snap,
-            srvstate_ups(st),
-            srvstate_downs(st),
-            srvstate_rollbacks(st),
-            err,
-            srvstate_divergences(st)
-        )
+        upd_srvstate(st, _app(app), _snap(snap), _last_error(err))
     }
 
     /// Count one canary request the old version could not replay and record why as the last error.
     // local
     fn srv_diverged<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, why: String) -> SrvState<S, Q, R, K, X> {
-        make_srvstate(
-            srvstate_reg(st),
-            srvstate_entry(st),
-            srvstate_app(st),
-            srvstate_lease(st),
-            srvstate_queue(st),
-            srvstate_snap(st),
-            srvstate_ups(st),
-            srvstate_downs(st),
-            srvstate_rollbacks(st),
-            concat("canary shadow diverged: ", why),
-            al_wrap((srvstate_divergences(st) + 1))
-        )
+        upd_srvstate(st, _last_error(concat("canary shadow diverged: ", why)), _divergences(al_wrap((srvstate_divergences(st) + 1))))
     }
 
     /// Send from a long-lived server without letting a failed send (a message nested past the wire
@@ -2138,19 +2123,7 @@ pub mod acr_reload {
             srv_reg_cast(reg, acr_reload::ReloadRegReq::RegSetCurrent(vsn, 0));
         }
         reg_audit_async(reg, sym("rollback"), failed, vsn, sym("rolled-back"), reason);
-        make_srvstate(
-            reg,
-            old,
-            app,
-            srvstate_lease(st),
-            srvstate_queue(st),
-            saved,
-            srvstate_ups(st),
-            srvstate_downs(st),
-            al_wrap((srvstate_rollbacks(st) + 1)),
-            reason,
-            srvstate_divergences(st)
-        )
+        upd_srvstate(st, _entry(old), _app(app), _snap(saved), _rollbacks(al_wrap((srvstate_rollbacks(st) + 1))), _last_error(reason))
     }
 
     /// Replay an operation the new version already served on the old version, advancing the rollback
@@ -2294,19 +2267,7 @@ pub mod acr_reload {
     fn srv_transition_error<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, vsn: Symbol, reason: String) -> (SrvState<S, Q, R, K, X>, res::Result<Symbol, String>) {
         reg_audit_async(srvstate_reg(st), sym("rollback"), regmodentry_version(srvstate_entry(st)), vsn, sym("rolled-back"), reason);
         cons(
-            make_srvstate(
-                srvstate_reg(st),
-                srvstate_entry(st),
-                srvstate_app(st),
-                srvstate_lease(st),
-                srvstate_queue(st),
-                srvstate_snap(st),
-                srvstate_ups(st),
-                srvstate_downs(st),
-                al_wrap((srvstate_rollbacks(st) + 1)),
-                reason,
-                srvstate_divergences(st)
-            ),
+            upd_srvstate(st, _rollbacks(al_wrap((srvstate_rollbacks(st) + 1))), _last_error(reason)),
             res::err(reason)
         )
     }
@@ -2349,19 +2310,7 @@ pub mod acr_reload {
                         srv_transition_error(st, target, why)
                     } else if false {
                         let snap = make_rollbacksnap(old, app, app, deadline_in(canary_ms), None);
-                        let next = make_srvstate(
-                            reg,
-                            ent,
-                            migrated,
-                            lease,
-                            srvstate_queue(st),
-                            snap,
-                            al_wrap((srvstate_ups(st) + (if al_truthy(down) { 0 } else { 1 }))),
-                            al_wrap((srvstate_downs(st) + (if al_truthy(down) { 1 } else { 0 }))),
-                            srvstate_rollbacks(st),
-                            "",
-                            srvstate_divergences(st)
-                        );
+                        let next = upd_srvstate(st, _entry(ent), _app(migrated), _snap(snap), _ups(al_wrap((srvstate_ups(st) + (if al_truthy(down) { 0 } else { 1 })))), _downs(al_wrap((srvstate_downs(st) + (if al_truthy(down) { 1 } else { 0 })))), _last_error(""));
                         if (remaining_ms(limit) == 0) {
                             srv_transition_error(st, target, "reload: upgrade deadline expired")
                         } else {
@@ -2767,22 +2716,8 @@ pub mod acr_reload {
     fn request_upgrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: Symbol, extra: X, timeout_ms: i64, canary: i64, owner: Option<Pid<Symbol>>, down: bool) -> res::Result<Symbol, String> {
         let deadline = deadline_in(bounded_ms(timeout_ms, 5000));
         let window = bounded_ms(canary, 0);
-        let reply = srv_rpc(srv, (|from| {
-            send(srv, acr_reload::ReloadSrvMsg::SrvUpgrade(0, from, vsn, extra, deadline, window, owner, down))
-        }), al_wrap((deadline + 100000000)));
-        let err = "reload: upgrade reply timed out or server unavailable";
-        if reply.is_none() {
-            res::err(err)
-        } else {
-            match reply {
-                acr_reload::ReloadSrvReply::SrvUpgradeReply(_, outcome) => {
-                    outcome
-                }
-                _ => {
-                    res::err(err)
-                }
-            }
-        }
+        let err = res::err("reload: upgrade reply timed out or server unavailable");
+        srv_call_rpc(srv, acr_reload::ReloadSrvMsg::SrvUpgrade(0, __from, vsn, extra, deadline, window, owner, down), al_wrap((deadline + 100000000)), err, acr_reload::ReloadSrvReply::SrvUpgradeReply(_wild, outcome), outcome)
     }
 
     /// Migrate and health-check under one caller deadline, optionally protecting canary writes.
@@ -2803,21 +2738,7 @@ pub mod acr_reload {
     fn request_suspend<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64, lease_ms: i64, owner: Option<Pid<Symbol>>, hold: bool) -> bool {
         let deadline = deadline_in(bounded_ms(timeout_ms, 5000));
         let lease = deadline_in(lease_ms);
-        let reply = srv_rpc(srv, (|from| {
-            send(srv, acr_reload::ReloadSrvMsg::SrvSuspend(0, from, deadline, lease, owner, hold))
-        }), deadline);
-        if reply.is_none() {
-            None
-        } else {
-            match reply {
-                acr_reload::ReloadSrvReply::SrvBoolReply(_, ok) => {
-                    ok
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        srv_call_rpc(srv, acr_reload::ReloadSrvMsg::SrvSuspend(0, __from, deadline, lease, owner, hold), deadline, None, acr_reload::ReloadSrvReply::SrvBoolReply(_wild, ok), ok)
     }
 
     /// Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
@@ -2840,21 +2761,7 @@ pub mod acr_reload {
     // local
     // !caps: (!io !actors !try)
     fn request_resume<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64, owner: Option<Pid<Symbol>>, commit: bool) -> bool {
-        let reply = srv_rpc(srv, (|from| {
-            send(srv, acr_reload::ReloadSrvMsg::SrvResume(0, from, owner, commit))
-        }), deadline_in(bounded_ms(timeout_ms, 5000)));
-        if reply.is_none() {
-            None
-        } else {
-            match reply {
-                acr_reload::ReloadSrvReply::SrvBoolReply(_, ok) => {
-                    ok
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        srv_call_rpc(srv, acr_reload::ReloadSrvMsg::SrvResume(0, __from, owner, commit), deadline_in(bounded_ms(timeout_ms, 5000)), None, acr_reload::ReloadSrvReply::SrvBoolReply(_wild, ok), ok)
     }
 
     /// Resume pending work in FIFO order without waiting for handlers to finish.
@@ -2866,41 +2773,13 @@ pub mod acr_reload {
     /// Query committed live status, or return nil if the server does not respond.
     // !caps: (!io !actors !try)
     pub fn reload_status<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64) -> Option<ReloadStatus> {
-        let reply = srv_rpc(srv, (|from| {
-            send(srv, acr_reload::ReloadSrvMsg::SrvGetStatus(0, from))
-        }), deadline_in(bounded_ms(timeout_ms, 5000)));
-        if reply.is_none() {
-            None
-        } else {
-            match reply {
-                acr_reload::ReloadSrvReply::SrvStatusReply(_, st) => {
-                    st
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        srv_call_rpc(srv, acr_reload::ReloadSrvMsg::SrvGetStatus(0, __from), deadline_in(bounded_ms(timeout_ms, 5000)), None, acr_reload::ReloadSrvReply::SrvStatusReply(_wild, st), st)
     }
 
     /// Stop at the next FIFO control opportunity, even when business traffic is suspended.
     // !caps: (!io !actors !try)
     pub fn reload_server_stop<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeout_ms: i64) -> bool {
-        let reply = srv_rpc(srv, (|from| {
-            send(srv, acr_reload::ReloadSrvMsg::SrvStop(0, from))
-        }), deadline_in(bounded_ms(timeout_ms, 5000)));
-        if reply.is_none() {
-            None
-        } else {
-            match reply {
-                acr_reload::ReloadSrvReply::SrvStopped(_) => {
-                    true
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        srv_call_rpc(srv, acr_reload::ReloadSrvMsg::SrvStop(0, __from), deadline_in(bounded_ms(timeout_ms, 5000)), None, acr_reload::ReloadSrvReply::SrvStopped(_wild), true)
     }
 
     /// Kill servers started by a fleet start that failed part-way, so no orphan keeps running.
@@ -3094,21 +2973,7 @@ pub mod acr_reload {
     // local
     // !caps: (!io !actors !try)
     fn request_fleet_status<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<Symbol>, timeout: i64) -> Option<ReloadStatus> {
-        let reply = srv_rpc(srv, (|from| {
-            send(srv, acr_reload::ReloadSrvMsg::SrvGetFleetStatus(0, from, owner))
-        }), deadline_in(timeout));
-        if reply.is_none() {
-            None
-        } else {
-            match reply {
-                acr_reload::ReloadSrvReply::SrvStatusReply(_, st) => {
-                    st
-                }
-                _ => {
-                    None
-                }
-            }
-        }
+        srv_call_rpc(srv, acr_reload::ReloadSrvMsg::SrvGetFleetStatus(0, __from, owner), deadline_in(timeout), None, acr_reload::ReloadSrvReply::SrvStatusReply(_wild, st), st)
     }
 
     /// Check every held worker and reject missing status or uncommitted versions before publication.
@@ -3130,21 +2995,7 @@ pub mod acr_reload {
     // local
     // !caps: (!io !actors !try)
     fn request_restore<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<Symbol>, timeout: i64) -> Symbol {
-        let reply = srv_rpc(srv, (|from| {
-            send(srv, acr_reload::ReloadSrvMsg::SrvRestoreSnapshot(0, from, owner))
-        }), deadline_in(timeout));
-        if reply.is_none() {
-            sym("restore-failed")
-        } else {
-            match reply {
-                acr_reload::ReloadSrvReply::SrvRestored(_, outcome) => {
-                    outcome
-                }
-                _ => {
-                    sym("restore-failed")
-                }
-            }
-        }
+        srv_call_rpc(srv, acr_reload::ReloadSrvMsg::SrvRestoreSnapshot(0, __from, owner), deadline_in(timeout), sym("restore-failed"), acr_reload::ReloadSrvReply::SrvRestored(_wild, outcome), outcome)
     }
 
     /// Verify restore and resume independently, and report unavailable versions explicitly as nil.

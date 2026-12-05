@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 263 fns, 23 structs | 46 effectful]
+# [Alien pure view (python) | 262 fns, 23 structs | 46 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -82,13 +82,13 @@ def acr_quic__rd24(s: str, i: int) -> int:
 def acr_quic__rd32(s: str, i: int) -> int:
     return (al_wrap((acr_quic__rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
 
-# Interpret a short big-endian byte string as an unsigned integer.
+# Fold a bounded big-endian byte span into an integer for packet numbers and varints.
 # local
-def acr_quic__be_int(s: str, i: int, acc: int) -> int:
-    if (i >= al_len(s)):
+def acr_quic__be_int(s: str, i: int, end: int, acc: int) -> int:
+    if (i >= end):
         return acc
     else:
-        return acr_quic__be_int(s, al_wrap((i + 1)), (al_wrap((acc << 8)) | al_at(s, i)))
+        return acr_quic__be_int(s, al_wrap((i + 1)), end, (al_wrap((acc << 8)) | al_at(s, i)))
 
 # Accumulate n copies of byte b into chunk list acc.
 # local
@@ -268,18 +268,10 @@ def acr_quic__vlq_ok(s: str, off: int, end: int) -> bool:
         )
     )
 
-# Fold the continuation bytes of a varint into acc.
-# local
-def acr_quic__vlq_acc(s: str, i: int, n: int, acc: int) -> int:
-    if (i >= n):
-        return acc
-    else:
-        return acr_quic__vlq_acc(s, al_wrap((i + 1)), n, (al_wrap((acc << 8)) | al_at(s, i)))
-
 # Value of the varint at off (caller has checked vlq-ok).
 # local
 def acr_quic__vlq_at(s: str, off: int) -> int:
-    return acr_quic__vlq_acc(s, al_wrap((off + 1)), al_wrap((off + acr_quic__vlq_size_at(s, off))), (al_at(s, off) & 63))
+    return acr_quic__be_int(s, al_wrap((off + 1)), al_wrap((off + acr_quic__vlq_size_at(s, off))), (al_at(s, off) & 63))
 
 # Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 def acr_quic__quic_vlq_decode(s: str, off: int) -> tuple[int, int] | None:
@@ -937,7 +929,7 @@ def acr_quic__unprotect_any(pkt: str, h: AcrQuic__QHdr, k: AcrQuic__QKeys, large
         b0 = (al_at(pkt, 0) ^ (al_at(mask, 0) & (15 if al_truthy(long) else 31)))
         pnlen = al_wrap(((b0 & 3) + 1))
         pnraw = acr_quic__xor_bytes(al_sub(pkt, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1, al_wrap((1 + pnlen))))
-        pn = acr_quic__quic_pn_decode(largest, acr_quic__be_int(pnraw, 0, 0), al_wrap((8 * pnlen)))
+        pn = acr_quic__quic_pn_decode(largest, acr_quic__be_int(pnraw, 0, al_len(pnraw), 0), al_wrap((8 * pnlen)))
         if ((not al_truthy(long)) and al_num_eq((b0 & 4), 4)):
             return None
         else:
@@ -4240,22 +4232,17 @@ def acr_quic__quic_listener_port(l: AcrQuic__QuicListener) -> int:
 def acr_quic__quic_accept_async(l: AcrQuic__QuicListener, tag: int, tmo: int) -> bool:
     return send(acr_quic__quiclistener_pid(l), AcrQuic__QAccept(self(), tag, tmo))
 
+# Wait for a reply whose first field matches the request tag, or use the timeout result.
+# macro
+def acr_quic__quic_await(tag, wait, reply, result, timed_out):
+    return [sym("recv-match"), [reply, sym(":when"), [sym("fx="), head(tail(reply)), tag], result], [[sym(":after"), wait], timed_out]]
+
 # Wait up to tmo ms for the next established server connection.
 # !caps: (!io !actors)
 def acr_quic__quic_accept(l: AcrQuic__QuicListener, tmo: int) -> AcrQuic__QuicConn | None:
     tag = acr_quic__call_tag()
     acr_quic__quic_accept_async(l, tag, tmo)
-    __xar_msg = recv_timeout(al_wrap((tmo + 5000)))  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrQuic__QRConn(tg, p) if al_num_eq(tg, tag):
-                if al_truthy(pidp(p)):
-                    return acr_quic__make_quicconn(p, None)
-                else:
-                    return None
+    return acr_quic__quic_await(tag, al_wrap((tmo + 5000)), AcrQuic__QRConn(tg, p), (acr_quic__make_quicconn(p, None) if al_truthy(pidp(p)) else None), None)
 
 # Number of live server connection actors of a listener (handshaking, established or lingering),
 # or -1 when the listener does not answer.
@@ -4263,14 +4250,7 @@ def acr_quic__quic_accept(l: AcrQuic__QuicListener, tmo: int) -> AcrQuic__QuicCo
 def acr_quic__quic_listener_conns(l: AcrQuic__QuicListener) -> int:
     tag = acr_quic__call_tag()
     send(acr_quic__quiclistener_pid(l), AcrQuic__QInfo(self(), tag))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        return -1
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrQuic__QRInt(tg, v) if al_num_eq(tg, tag):
-                return v
+    return acr_quic__quic_await(tag, 5000, AcrQuic__QRInt(tg, v), v, -1)
 
 # Close every connection of the listener, stop it and release its socket; true only when every
 # connection actor and the reader confirmed their exit before the socket was closed.
@@ -4278,14 +4258,7 @@ def acr_quic__quic_listener_conns(l: AcrQuic__QuicListener) -> int:
 def acr_quic__quic_listener_close(l: AcrQuic__QuicListener) -> bool:
     tag = acr_quic__call_tag()
     send(acr_quic__quiclistener_pid(l), AcrQuic__QStop(self(), tag))
-    __xar_msg = recv_timeout(60000)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrQuic__QRBool(tg, ok) if al_num_eq(tg, tag):
-                return ok
+    return acr_quic__quic_await(tag, 60000, AcrQuic__QRBool(tg, ok), ok, None)
 
 # Connect to host:port (IP literal or "localhost") and complete the authenticated handshake.
 # !caps: (!io !actors !fs-ro)
@@ -4301,21 +4274,7 @@ def acr_quic__quic_connect(host: str, port: int, cfg: AcrQuic__QuicConfig, tmo: 
         pid = spawn((lambda : acr_quic__client_actor(fd, ip, port, cfg, seed)), None)
         tag = acr_quic__call_tag()
         send(pid, AcrQuic__QWaitReady(self(), tag, tmo))
-        ok = (
-            lambda __xar_msg:
-                (
-                    None
-                    if (__xar_msg is None)
-                    else (
-                        lambda __xar_m:
-                            (
-                                (lambda tg, ok: ok)(__xar_m.tag, __xar_m.ok)
-                                if (isinstance(__xar_m, AcrQuic__QRBool) and (lambda tg, ok: al_num_eq(tg, tag))(__xar_m.tag, __xar_m.ok))
-                                else None
-                            )
-                    )(__xar_msg[1])
-                )
-        )(recv_timeout(al_wrap((tmo + 5000))))
+        ok = acr_quic__quic_await(tag, al_wrap((tmo + 5000)), AcrQuic__QRBool(tg, ok), ok, None)
         if al_truthy(ok):
             return acr_quic__make_quicconn(pid, True)
         else:
@@ -4328,28 +4287,14 @@ def acr_quic__quic_connect(host: str, port: int, cfg: AcrQuic__QuicConfig, tmo: 
 # !caps: (!io !actors)
 def acr_quic__call_int(c: AcrQuic__QuicConn, msg: AcrQuic__QMsg, tag: int, wait: int) -> int:
     send(acr_quic__quicconn_pid(c), msg)
-    __xar_msg = recv_timeout(wait)  # recv-match
-    if __xar_msg is None:
-        return -1
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrQuic__QRInt(tg, v) if al_num_eq(tg, tag):
-                return v
+    return acr_quic__quic_await(tag, wait, AcrQuic__QRInt(tg, v), v, -1)
 
 # Send a request and wait for its QRBool reply.
 # local
 # !caps: (!io !actors)
 def acr_quic__call_bool(c: AcrQuic__QuicConn, msg: AcrQuic__QMsg, tag: int, wait: int) -> bool:
     send(acr_quic__quicconn_pid(c), msg)
-    __xar_msg = recv_timeout(wait)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrQuic__QRBool(tg, v) if al_num_eq(tg, tag):
-                return v
+    return acr_quic__quic_await(tag, wait, AcrQuic__QRBool(tg, v), v, None)
 
 # Open a bidirectional (bidi t) or unidirectional stream; returns its id or -1.
 # !caps: (!io !actors)
@@ -4368,17 +4313,7 @@ def acr_quic__quic_stream_send(c: AcrQuic__QuicConn, sid: int, data: str, fin: b
 def acr_quic__quic_stream_recv(c: AcrQuic__QuicConn, sid: int, tmo: int) -> tuple[str, bool] | None:
     tag = acr_quic__call_tag()
     send(acr_quic__quicconn_pid(c), AcrQuic__QRecv(self(), tag, sid, tmo))
-    __xar_msg = recv_timeout(al_wrap((tmo + 5000)))  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrQuic__QRData(tg, d, fin, ok) if al_num_eq(tg, tag):
-                if al_truthy(ok):
-                    return cons(d, fin)
-                else:
-                    return None
+    return acr_quic__quic_await(tag, al_wrap((tmo + 5000)), AcrQuic__QRData(tg, d, fin, ok), (cons(d, fin) if al_truthy(ok) else None), None)
 
 # Abort sending on a stream with RESET_STREAM and an application error code.
 # !caps: (!io !actors)
@@ -4409,12 +4344,5 @@ def acr_quic__quic_close(c: AcrQuic__QuicConn, code: int, reason: str) -> bool:
 def acr_quic__quic_stats(c: AcrQuic__QuicConn) -> AcrQuic__QuicStats | None:
     tag = acr_quic__call_tag()
     send(acr_quic__quicconn_pid(c), AcrQuic__QInfo(self(), tag))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        return None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrQuic__QRInfo(tg, info) if al_num_eq(tg, tag):
-                return info
+    return acr_quic__quic_await(tag, 5000, AcrQuic__QRInfo(tg, info), info, None)
 
