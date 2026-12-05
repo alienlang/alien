@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -26,6 +26,7 @@
 ;;;         table and nesting scale guard (tests/exp_wasm_scale_test.aln, --caps io, -O1/-O2)
 ;;;   archive exp.archive pure tar/tar.gz/zip codec suite (--strict-types --caps none), zero-caps module compile check,
 ;;;         AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 100 MiB bomb timing check (tests/exp_archive_bomb_time.aln, < 5 ms).
+;;;   sat   exp.sat compile and certificate suite (--strict-types --caps none), also aarch64-linux -O2 under qemu-aarch64
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -661,8 +662,37 @@
     (run-modes repo-dir alien "exp_archive 100 MiB tar.gz & zip bombs rejected in < 5 ms" "tests/exp_archive_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "ARCHIVE_BOMB_OK" (list 'o1 'o2))))
 
-;; Runs the requested section (all, pkg, fs, pure, os, fastpaths, lsp, prop, regex, deflate, crypto, wasm or archive),
-;; returning the (pass . fail) tally.
+
+;; Runs the strict zero-capability certificate suite on AArch64 when a runner is available.
+(def run-sat-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_sat aarch64 -O2: qemu-aarch64 not found")
+        tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_sat_a64"))
+             (t1 (run-marker-check repo-dir "exp_sat build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                         "--file" "tests/exp_sat_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_sat aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Checks exp.sat and its certificate suite in every strict zero-capability mode.
+(def run-sat (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.sat compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/sat.aln"
+            "--bin" (sh/path-join tmp-dir "sat_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_sat --strict-types --caps none" "tests/exp_sat_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-sat-a64 repo-dir alien tmp-dir)))
+
+
+;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
          (t0 (cons 0 0))
@@ -676,8 +706,9 @@
          (t8 (if (or all-p (equal section "regex")) (run-regex repo-dir alien tmp-dir t7) t7))
          (t9 (if (or all-p (equal section "deflate")) (run-deflate repo-dir alien tmp-dir t8) t8))
          (t10 (if (or all-p (equal section "crypto")) (run-crypto repo-dir alien tmp-dir t9) t9))
-         (t11 (if (or all-p (equal section "wasm")) (run-wasm repo-dir alien tmp-dir t10) t10)))
-    (if (or all-p (equal section "archive")) (run-archive repo-dir alien tmp-dir t11) t11)))
+         (t11 (if (or all-p (equal section "wasm")) (run-wasm repo-dir alien tmp-dir t10) t10))
+         (t12 (if (or all-p (equal section "archive")) (run-archive repo-dir alien tmp-dir t11) t11)))
+    (if (or all-p (equal section "sat")) (run-sat repo-dir alien tmp-dir t12) t12)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -685,9 +716,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
