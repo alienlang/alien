@@ -11,9 +11,18 @@
  * Callers:
  *   - Alien programs through `(extern-c ...)` (lib/exp/ml/runtime_ffi.aln, linked with
  *     `--link-exe <bin> --link-lib alien_ml_rt --link-dir <dir>`).
- *   - Python / PyTorch through ctypes: alien_ml_ffi_upload from tensor.data_ptr(), and zero-copy export of a
- *     runtime tensor through alien_ml_ffi_dlpack_export (a legacy DLPack DLManagedTensor, wrapped in a
- *     "dltensor" PyCapsule for torch.utils.dlpack.from_dlpack) or alien_ml_ffi_tensor_view.
+ *   - Python / PyTorch through ctypes: alien_ml_ffi_upload from a compact CPU buffer, and zero-copy export
+ *     of a runtime tensor through alien_ml_ffi_dlpack_export (a legacy DLPack DLManagedTensor, wrapped in
+ *     a "dltensor" PyCapsule for torch.utils.dlpack.from_dlpack) or alien_ml_ffi_tensor_view.
+ *     alien_ml_ffi_upload reads numel * elem_bytes contiguous bytes from src, so a torch tensor must be
+ *     passed as t.detach().cpu().contiguous() (keep that tensor alive across the call): data_ptr() of a
+ *     view such as t.T, t[:, ::2] or t.expand(...) addresses strided storage that a flat read would
+ *     misread or overrun. Wrap an exported descriptor with PyCapsule_New(mt, "dltensor", destructor)
+ *     where the destructor calls mt->deleter(mt) while the capsule is still named "dltensor" (no consumer
+ *     took it), so a capsule that is never consumed does not keep its buffer alive forever. In ctypes, keep
+ *     the CFUNCTYPE destructor object alive (a module-level global, never a local) for longer than every
+ *     capsule that may still be unconsumed: a capsule destroyed after that object is collected calls freed
+ *     trampoline memory.
  *
  * Exported symbols use the alien_ml_ffi_ prefix: the Alien compiler reserves the rt_ C namespace for its
  * own runtime, so `(extern-c ...)` may not name rt_* symbols.
@@ -22,30 +31,59 @@
  *   - One live runtime per process (the runtime keeps process-wide registries: ANN indexes, dynamic
  *     embedding tables, NCCL groups, batch scratch). alien_ml_ffi_create fails with RT_FFI_E_BUSY while one is
  *     live; create again after alien_ml_ffi_destroy.
+ *   - The RtFfiState * handle is an opaque token, never a pointer to dereference. Tokens are never reused,
+ *     so every call through a destroyed handle fails with RT_FFI_E_CLOSED and can neither drive nor
+ *     destroy a later session. Session ids and handle tokens stay below 2^60, so a client can hold both in
+ *     a 61-bit integer (an Alien fixnum): ids stop at 2^59 - 1, after which alien_ml_ffi_create fails with
+ *     RT_FFI_E_INIT.
  *   - Every entry point is serialized by one process-wide mutex, so any thread may call any function.
- *     The runtime's own worker pool still parallelizes each kernel.
+ *     The runtime's own worker pool still parallelizes each kernel. A CUDA session's context is bound on
+ *     the calling thread for the duration of each call, and the thread's previous binding is restored
+ *     whenever the driver can report it (cuCtxGetCurrent): by every call, by alien_ml_ffi_create (also
+ *     when it fails after binding) and by alien_ml_ffi_destroy (also when that binding was the session's
+ *     own primary context, while the driver reports that the host still keeps it active; otherwise NULL is
+ *     left bound). When destroy cannot bind the session context at all (driver deinitialized, device lost),
+ *     it leaves the session's device state to the driver rather than tearing it down in the caller's
+ *     context. alien_ml_ffi_stats touches no driver state.
+ *     Buffers a caller passes in (outputs, scratch) belong to that call: concurrent callers sharing one
+ *     session must not share them (alien_ml_ffi_scratch_cas gates reusable scratch without blocking).
  *   - fork(): a child inherits none of the runtime's worker threads, so it abandons the inherited runtime:
  *     every call with that handle returns RT_FFI_E_CLOSED (nothing of it is freed or unlinked; its session
  *     directory still belongs to the parent) and the child may create its own runtime, except when another
  *     thread held the runtime at fork() time, inside a call or across its own concurrent fork()
  *     (alien_ml_ffi_create then fails with RT_FFI_E_INIT there). The parent is unaffected, whichever threads
  *     fork() and however many fork() at once.
- *   - dlclose() the library only after alien_ml_ffi_destroy; unloading restores the SIGBUS disposition the
- *     mmap-table guard replaced.
+ *   - dlclose() the library only after alien_ml_ffi_destroy (which already restores the SIGBUS disposition the
+ *     mmap-table guard replaced). Unloading restores it too, also with a session left live, unless a call
+ *     is still running on another thread.
  *   - Return codes are RT_FFI_OK (0) or a negative RT_FFI_E_*; alien_ml_ffi_last_error() then returns this
  *     thread's message (for daemon-reported failures, "<ERR_CODE> <message>" exactly as on the wire).
  *   - alien_ml_ffi_rpc speaks the frozen V1 ASCII line protocol and reports protocol errors as "ERR ..." text
  *     with status RT_FFI_OK, byte-for-byte as the SHM daemon would answer the same line.
- *   - Pointers from alien_ml_ffi_tensor_ptr / alien_ml_ffi_tensor_view / alien_ml_ffi_dlpack_export alias runtime memory:
- *     they stay valid until the handle is freed (FREE, EPOCH_POP, donation to BATCH/PLAN_RUN), the session
- *     is destroyed, or a SHUTDOWN is processed. Using them afterwards is a caller bug (as with
- *     torch.from_blob). They must be treated as read-only unless the caller owns the handle; use
- *     alien_ml_ffi_write to update a tensor in place. Reads through a pointer into an mmap-backed table
- *     (TBE_MMAP_OPEN) are the caller's own, including passing one as the src of alien_ml_ffi_upload* or
- *     alien_ml_ffi_write: after the table's backing file shrinks they raise SIGBUS in the caller.
+ *   - Pointers from alien_ml_ffi_tensor_ptr / alien_ml_ffi_tensor_view alias runtime memory: they stay valid
+ *     until the handle is freed (FREE, EPOCH_POP, donation to BATCH/PLAN_RUN), the session is destroyed,
+ *     or a SHUTDOWN is processed. Using them afterwards is a caller bug (as with torch.from_blob). They
+ *     must be treated as read-only unless the caller owns the handle; use alien_ml_ffi_write to update a
+ *     tensor in place. Reads through a pointer into an mmap-backed table (TBE_MMAP_OPEN) are the caller's
+ *     own, including passing one as the src of alien_ml_ffi_upload* or alien_ml_ffi_write: after the
+ *     table's backing file shrinks they raise SIGBUS in the caller.
+ *   - A DLPack export (alien_ml_ffi_dlpack_export) owns a reference to the tensor's buffer: while the
+ *     handle lives, the runtime and the consumer share the memory (writes on either side are visible to
+ *     the other). When the handle dies by any route (FREE, EPOCH_POP, donation to BATCH/PLAN_RUN,
+ *     SHUTDOWN plus destroy, destroy), the buffer is detached instead of recycled: the runtime never
+ *     touches it again, never hands it to another tensor, and the last deleter releases it, on any thread,
+ *     even after alien_ml_ffi_destroy. Once a deleter pointer has escaped, the library pins itself in
+ *     memory (RTLD_NODELETE) so a deleter called after dlclose still has code to run. Legacy DLPack carries
+ *     no stream: the runtime's work on a CUDA tensor is complete when it is exported, but a consumer that
+ *     uses the buffer on a stream of its own (a PyTorch side stream) must synchronize that stream before
+ *     the deleter runs, since the last deleter can hand the block back to the runtime's device pool.
  *   - The library's own copies of mmap-backed tables (alien_ml_ffi_download*, alien_ml_ffi_write) run under
  *     the runtime's SIGBUS guard: a truncated backing file (or, for a write, a full disk) makes them return
- *     RT_FFI_E_RPC with "ERR_IO ..." as the wire DOWNLOAD reports it, instead of killing the process.
+ *     RT_FFI_E_RPC with "ERR_IO ..." as the wire DOWNLOAD reports it, instead of killing the process. The
+ *     runtime installs its SIGBUS handler with SA_SIGINFO on the first guarded access, chains faults it did
+ *     not arm to the previously installed handler with the original siginfo_t and ucontext_t, and restores
+ *     that handler in alien_ml_ffi_destroy (when ours is still the current one), so no handler points into
+ *     an unloaded library.
  */
 
 #include <stddef.h>
@@ -95,7 +133,7 @@ extern "C" {
 #define RT_FFI_DEVICE_CPU 1
 #define RT_FFI_DEVICE_CUDA 2
 
-/* Opaque runtime session (the daemon's RtState). */
+/* Opaque runtime session token (it names the daemon's RtState but is never a pointer to it). */
 typedef struct RtFfiState RtFfiState;
 
 /* Validated description of one live tensor. data is the host pointer for CPU tensors (NULL on CUDA);
@@ -149,8 +187,8 @@ RT_FFI_API uint32_t alien_ml_ffi_abi_version(void);
 /* Returns this thread's last error message ("" when none); valid until this thread's next call. */
 RT_FFI_API const char *alien_ml_ffi_last_error(void);
 
-/* Returns the unique id of st while it is the live runtime, else 0. Ids are never reused, so a client
- * that saved the id at create time detects a destroyed session even if a new one reuses the pointer. */
+/* Returns the unique id of st while it is the live runtime, else 0. Ids are never reused, and neither are
+ * handles, so a client that saved either at create time detects a destroyed session. */
 RT_FFI_API uint64_t alien_ml_ffi_session_id(RtFfiState *st);
 
 /* Creates the in-process runtime. backend: "cpu", "cuda" or "auto" (NULL = "auto"). threads caps the
@@ -166,7 +204,8 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *st);
 /* Executes one V1 request line ("V1 <req_id> <VERB> ...", one optional trailing LF) in-process and
  * writes the exact response line (with its LF) to out[0..*out_len). Accepts every daemon verb, including
  * BATCH_INLINE, PLAN_CREATE_INLINE, PLAN_RUN, BLOB_ALLOC/UPLOAD/DOWNLOAD, KERNEL_*, except the SHM_*
- * transport verbs SHM_INIT / SHM_ENTER / SHM_DETACH (answered with ERR_UNSUPPORTED). Returns RT_FFI_OK,
+ * transport verbs (SHM_INIT, SHM_ENTER, SHM_DETACH and any other SHM_* name, however the request id is
+ * spelled), which are answered with ERR_UNSUPPORTED. Returns RT_FFI_OK,
  * RT_FFI_SHUTDOWN after SHUTDOWN, RT_FFI_E_OVERFLOW when the response (or a framing error line) exceeds
  * out_cap (out then holds the truncated line, an ERR_INTERNAL line when it fits, as the SHM daemon
  * reports), or RT_FFI_E_INVAL / RT_FFI_E_CLOSED. Caller memory is written only after the session is
@@ -175,7 +214,9 @@ RT_FFI_API int32_t alien_ml_ffi_rpc(RtFfiState *st, const char *cmd, uint64_t cm
                               uint64_t *out_len);
 
 /* Allocates a tensor of numel elements of dtype and copies numel * elem_bytes bytes from src (one memcpy,
- * or one HtoD copy on CUDA). src may be NULL only when numel == 0. Writes the new handle to *out_h. */
+ * or one HtoD copy on CUDA). src must address that many compact, row-major bytes (for a torch tensor,
+ * the data_ptr() of t.contiguous(), never of a strided view); it may be NULL only when numel == 0.
+ * Writes the new handle to *out_h. */
 RT_FFI_API int32_t alien_ml_ffi_upload(RtFfiState *st, int32_t dtype, const void *src, int64_t numel, uint64_t *out_h);
 RT_FFI_API int32_t alien_ml_ffi_upload_f32(RtFfiState *st, const float *src, int64_t numel, uint64_t *out_h);
 /* Uploads numel doubles narrowed to an f32 tensor (round-to-nearest-even, as (float)x). */
@@ -185,7 +226,8 @@ RT_FFI_API int32_t alien_ml_ffi_upload_f32_from_f64(RtFfiState *st, const double
 RT_FFI_API int32_t alien_ml_ffi_write(RtFfiState *st, uint64_t h, const void *src, uint64_t nbytes);
 
 /* Copies a tensor's bytes to dst (dst_cap bytes available) and writes its byte size to *out_nbytes.
- * Returns RT_FFI_E_OVERFLOW (with *out_nbytes set) when dst_cap is too small. */
+ * Returns RT_FFI_E_OVERFLOW (with *out_nbytes set) when dst_cap is too small: *out_nbytes is then the
+ * size required, not the number of bytes written, so a caller must never read more than dst_cap. */
 RT_FFI_API int32_t alien_ml_ffi_download(RtFfiState *st, uint64_t h, void *dst, uint64_t dst_cap, uint64_t *out_nbytes);
 /* Typed f32 download: the tensor must be f32 and dst must hold dst_numel floats. */
 RT_FFI_API int32_t alien_ml_ffi_download_f32(RtFfiState *st, uint64_t h, float *dst, int64_t dst_numel,
@@ -203,13 +245,24 @@ RT_FFI_API const void *alien_ml_ffi_tensor_ptr(RtFfiState *st, uint64_t h, int32
 /* Exports tensor h zero-copy as a legacy DLPack DLManagedTensor of the given shape (ndim 0..8;
  * the product of shape must equal numel, and every compact row-major byte stride, computed with max(dim, 1) as
  * PyTorch and NumPy do, must fit in int64_t, which only a shape with a zero dimension can violate; NULL shape
- * with ndim == 1 means [numel], ndim == 0 is a scalar
- * with dl_tensor.shape == NULL). Read-only mappings are refused (RT_FFI_E_UNSUPPORTED): the legacy
- * struct cannot carry a read-only flag. The consumer calls
- * deleter exactly once; the deleter frees only the descriptor (never the tensor) and is safe after
- * alien_ml_ffi_destroy. */
+ * with ndim == 1 means [numel], ndim == 0 is a scalar with dl_tensor.shape == NULL; strides are NULL, i.e.
+ * compact row-major). Read-only mappings are refused (RT_FFI_E_UNSUPPORTED): the legacy struct cannot carry
+ * a read-only flag. The descriptor holds a reference to the buffer (see the contract above): it outlives
+ * FREE, EPOCH_POP, donation and destroy. The consumer calls deleter exactly once, from any thread, at any
+ * time (also after alien_ml_ffi_destroy); the last deleter of a detached buffer frees it. */
 RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *st, uint64_t h, int32_t ndim, const int64_t *shape,
                                         RtDLManagedTensor **out);
+
+/* Process-wide DLPack accounting, valid with or without a live session: descriptors whose deleter has not
+ * run, and detached buffers (their handle is gone, only exports keep them) with their bytes. Any pointer
+ * may be NULL. Always returns RT_FFI_OK. */
+RT_FFI_API int32_t alien_ml_ffi_dlpack_stats(int64_t *live_exports, int64_t *detached_buffers, int64_t *detached_bytes);
+
+/* Sequentially consistent compare-and-swap on a caller-owned, 4-byte aligned word: stores desired when
+ * *word == expected, and returns the value seen before the call (UINT32_MAX for a NULL word). Clients
+ * without native atomics (the Alien runtime_ffi client) use it to give one call at a time a session's
+ * reusable scratch buffers without blocking; any other concurrent call uses private buffers. */
+RT_FFI_API uint32_t alien_ml_ffi_scratch_cas(uint32_t *word, uint32_t expected, uint32_t desired);
 
 /* Frees tensor h (the FREE verb). */
 RT_FFI_API int32_t alien_ml_ffi_free(RtFfiState *st, uint64_t h);
