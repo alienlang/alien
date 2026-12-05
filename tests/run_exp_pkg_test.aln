@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -38,6 +38,7 @@
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, and linear-time ReDoS guard.
 ;;;   semver   exp.semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
+;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -869,6 +870,17 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_semver" "tests/exp_semver_test.aln")))
 
+;; Section http1: zero-caps compile check of exp.http1 and its pure RFC 9110/9112 suite in every mode and on AArch64.
+(def run-http1 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.http1 compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/http1.aln"
+            "--bin" (sh/path-join tmp-dir "http1_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_http1 --strict-types --caps none" "tests/exp_http1_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_http1" "tests/exp_http1_test.aln")))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -892,8 +904,9 @@
          (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16))
          (t18 (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17) t17))
          (t19 (if (or all-p (equal section "datetime")) (run-datetime repo-dir alien tmp-dir t18) t18))
-         (t20 (if (or all-p (equal section "markdown")) (run-markdown repo-dir alien tmp-dir t19) t19)))
-    (if (or all-p (equal section "semver")) (run-semver repo-dir alien tmp-dir t20) t20)))
+         (t20 (if (or all-p (equal section "markdown")) (run-markdown repo-dir alien tmp-dir t19) t19))
+         (t21 (if (or all-p (equal section "semver")) (run-semver repo-dir alien tmp-dir t20) t20)))
+    (if (or all-p (equal section "http1")) (run-http1 repo-dir alien tmp-dir t21) t21)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -901,9 +914,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

@@ -2609,6 +2609,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"lib/exp/datetime.aln",
 		"lib/exp/markdown.aln",
 		"lib/exp/semver.aln",
+		"lib/exp/http1.aln",
 	}
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
@@ -2688,6 +2689,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_markdown_test.aln",
 		"tests/exp_markdown_redos_test.aln",
 		"tests/exp_semver_test.aln",
+		"tests/exp_http1_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3042,6 +3044,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-semver-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"semver"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-http1-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"http1"}),
 			envS,
 			wd,
 			nil,
