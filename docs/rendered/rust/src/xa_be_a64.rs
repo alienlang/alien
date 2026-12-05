@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1038 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1039 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -31721,8 +31721,29 @@ pub fn xa_be_a64_tramp_zero_ret(ret_ty: Val, acc: Val) -> Val {
     }
 }
 
+/// Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
+/// [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
+pub fn xa_be_a64_tramp_sa_tc_onto(c_sym: Val, fail_lbl: Val, acc: Val) -> Val {
+    let ok_lbl = concat(".Ltramp_saok_", c_sym);
+    let __th_1 = acc;
+    let __th_2 = cons(vec![sym("adr-ldr-x"), 0, "rt_sa_main_tc"], __th_1);
+    let __th_3 = cons(vec![sym("cbz"), 0, fail_lbl], __th_2);
+    let __th_4 = cons(vec![sym("adr-ldr-x"), 17, "rt_sa_main_sp_hi"], __th_3);
+    let __th_5 = cons(vec![sym("add-i"), 16, 31, 0], __th_4);
+    let __th_6 = cons(vec![sym("cmp-r"), 16, 17], __th_5);
+    let __th_7 = cons(vec![sym("bcond"), "hs", fail_lbl], __th_6);
+    let __th_8 = cons(vec![sym("ldr-x"), 17, 0, 504], __th_7);
+    let __th_9 = cons(vec![sym("movz"), 9, 1, 1], __th_8);
+    let __th_10 = cons(vec![sym("cmp-r"), 17, 9], __th_9);
+    let __th_11 = cons(vec![sym("bcond"), "lo", ok_lbl], __th_10);
+    let __th_12 = cons(vec![sym("sub-r"), 17, 17, 9], __th_11);
+    let __th_13 = cons(vec![sym("cmp-r"), 16, 17], __th_12);
+    let __th_14 = cons(vec![sym("bcond"), "lo", fail_lbl], __th_13);
+    cons(vec![sym("lbl"), ok_lbl], __th_14)
+}
+
 /// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
-/// Preserves x18; uses rt_lib_attach_tc (Bionic/glibc/libSystem pthread_getspecific) in --lib mode or x28 in standalone mode.
+/// Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
 pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, lib_p: Val, tgt_desc: Val) -> Val {
     let m = xa_list_len(params);
     let cls_list = xa_be_a64_classify_args(params, tgt_desc, 0);
@@ -31751,7 +31772,7 @@ pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_t
     let a5b = if al_truthy(lib_p) {
         cons(vec![sym("bl"), "rt_lib_attach_tc"], a5)
     } else {
-        cons(vec![sym("mov-rr"), 0, 28], a5)
+        xa_be_a64_tramp_sa_tc_onto(c_sym, fail_lbl, a5)
     };
     let a6 = {
         let __th_1 = a5b;

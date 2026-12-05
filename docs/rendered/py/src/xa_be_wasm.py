@@ -75,7 +75,7 @@ def xa_be_wasm_scratch():
 def xa_be_wasm_data_base():
     return 2240512
 
-# Size of the non-moving host FFI exchange arena placed right after static data.
+# Initial extent of the non-moving host FFI exchange arena, placed right after static data.
 def xa_be_wasm_ffi_size():
     return 4194304
 
@@ -4744,10 +4744,34 @@ def xa_be_wasm_stub_body(nm, mc):
         return [None, xa_obj_wasm_i64_const(-38, None)]
     elif al_equal(nm, "rt_wasm_memory_size"):
         return [
-            None,
+            [126],
             (
                 lambda __th_1:
-                    (lambda __th_2: xa_obj_wasm_op(173, __th_2))(xa_obj_wasm_memory_size(__th_1))
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    (
+                                                        lambda __th_6:
+                                                            (
+                                                                lambda __th_7:
+                                                                    (
+                                                                        lambda __th_8:
+                                                                            (
+                                                                                lambda __th_9:
+                                                                                    xa_obj_wasm_local_get(0, __th_9)
+                                                                            )(xa_obj_wasm_global_set(xa_be_wasm_g_memlim(), __th_8))
+                                                                    )(xa_obj_wasm_op(125, __th_7))
+                                                            )(xa_obj_wasm_i64_const(4096, __th_6))
+                                                    )(xa_obj_wasm_op(134, __th_5))
+                                            )(xa_obj_wasm_i64_const(16, __th_4))
+                                    )(xa_obj_wasm_local_tee(0, __th_3))
+                            )(xa_obj_wasm_op(173, __th_2))
+                    )(xa_obj_wasm_memory_size(__th_1))
             )(None)
         ]
     elif al_equal(nm, "rt_wasm_memory_grow"):
@@ -5328,9 +5352,125 @@ def xa_be_wasm_thunk_ret(rvt, acc):
     else:
         return xa_be_wasm_conv(rvt, 126, acc)
 
-# FFI exchange arena allocator (first-fit free list, 16-byte granular) backing alien_wasm_alloc/free.
+# The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
+# instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+# Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 def xa_be_wasm_rt_ffi_routines():
     return [
+        [
+            sym("routine"),
+            "rt_wasm_ffi_take",
+            [
+                [sym("h"), sym("i64")],
+                [sym("sz"), sym("i64")],
+                [sym("avail"), sym("i64")],
+                [sym("link"), sym("i64")],
+                [sym("next"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("u>"), sym("avail"), sym("sz")],
+                [
+                    sym("let"),
+                    [[sym("rem"), sym("i64"), [sym("+"), sym("h"), sym("sz")]]],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 0, sym("next")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 8, [sym("-"), sym("avail"), sym("sz")]],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("link")], 0, sym("rem")]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("link")], 0, sym("next")]
+            ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8, [sym("or"), sym("sz"), 1]],
+            [sym("ret"), [sym("+"), sym("h"), 16]]
+        ],
+        [
+            sym("routine"),
+            "rt_wasm_ffi_grow",
+            [[sym("sz"), sym("i64")], [sym("last"), sym("i64")], [sym("last-link"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("head"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]],
+                    [sym("extent-cell"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_extent"]],
+                    [sym("extent"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent-cell")], 0]],
+                    [sym("end"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent")], 8]],
+                    [sym("mm"), sym("i64"), [sym("sym-addr"), "rt_wasm_mm_brk"]],
+                    [sym("brk"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mm")], 0]],
+                    [sym("h"), sym("i64"), [sym("+"), sym("brk"), 16]],
+                    [sym("link"), sym("i64"), sym("last")]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("brk"), sym("end")],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("h"), sym("brk")],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("last"), sym("head")],
+                            [
+                                sym("if"),
+                                [
+                                    sym("=="),
+                                    [sym("+"), sym("last"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("last")], 8]],
+                                    sym("brk")
+                                ],
+                                [sym("progn"), [sym("set!"), sym("h"), sym("last")], [sym("set!"), sym("link"), sym("last-link")]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("need"), sym("i64"), [sym("and"), [sym("+"), sym("h"), sym("sz"), 65535], -65536]],
+                        [sym("top"), sym("i64"), [sym("shl"), [sym("call"), "rt_wasm_memory_size"], 16]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("need"), sym("top")],
+                        [
+                            sym("if"),
+                            [
+                                sym("<"),
+                                [sym("call"), "rt_wasm_memory_grow", [sym("shr"), [sym("-"), sym("need"), sym("top")], 16]],
+                                0
+                            ],
+                            [sym("ret"), 0]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("brk"), sym("end")],
+                        [
+                            sym("progn"),
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("brk")], 0, sym("extent")],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("extent-cell")], 0, sym("brk")],
+                            [sym("set!"), sym("extent"), sym("brk")]
+                        ]
+                    ],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("extent")], 8, sym("need")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mm")], 0, sym("need")],
+                    [
+                        sym("ret"),
+                        [
+                            sym("call"),
+                            "rt_wasm_ffi_take",
+                            sym("h"),
+                            sym("sz"),
+                            [sym("-"), sym("need"), sym("h")],
+                            sym("link"),
+                            0
+                        ]
+                    ]
+                ]
+            ]
+        ],
         [
             sym("routine"),
             "rt_wasm_ffi_alloc",
@@ -5344,6 +5484,7 @@ def xa_be_wasm_rt_ffi_routines():
                 [
                     [sym("sz"), sym("i64"), [sym("+"), [sym("and"), [sym("+"), sym("n"), 15], -16], 16]],
                     [sym("prev"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]],
+                    [sym("prev-link"), sym("i64"), sym("prev")],
                     [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0]]
                 ],
                 [
@@ -5359,52 +5500,16 @@ def xa_be_wasm_rt_ffi_routines():
                             sym("if"),
                             [sym("u>="), sym("csz"), sym("sz")],
                             [
-                                sym("progn"),
-                                [
-                                    sym("if"),
-                                    [sym("u>="), [sym("-"), sym("csz"), sym("sz")], 16],
-                                    [
-                                        sym("let"),
-                                        [[sym("rem"), sym("i64"), [sym("+"), sym("cur"), sym("sz")]]],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 0, sym("nxt")],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 8, [sym("-"), sym("csz"), sym("sz")]],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0, sym("rem")]
-                                    ],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0, sym("nxt")]
-                                ],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8, [sym("or"), sym("sz"), 1]],
-                                [sym("ret"), [sym("+"), sym("cur"), 16]]
+                                sym("ret"),
+                                [sym("call"), "rt_wasm_ffi_take", sym("cur"), sym("sz"), sym("csz"), sym("prev"), sym("nxt")]
                             ]
                         ],
+                        [sym("set!"), sym("prev-link"), sym("prev")],
                         [sym("set!"), sym("prev"), sym("cur")],
                         [sym("set!"), sym("cur"), sym("nxt")]
                     ]
                 ],
-                [
-                    sym("let*"),
-                    [
-                        [
-                            sym("brk"),
-                            sym("i64"),
-                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_brk"]], 0]
-                        ],
-                        [
-                            sym("lim"),
-                            sym("i64"),
-                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_end"]], 0]
-                        ]
-                    ],
-                    [sym("if"), [sym("u>"), [sym("+"), sym("brk"), sym("sz")], sym("lim")], [sym("ret"), 0]],
-                    [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_brk"]],
-                        0,
-                        [sym("+"), sym("brk"), sym("sz")]
-                    ],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("brk")], 8, [sym("or"), sym("sz"), 1]],
-                    [sym("ret"), [sym("+"), sym("brk"), 16]]
-                ]
+                [sym("ret"), [sym("call"), "rt_wasm_ffi_grow", sym("sz"), sym("prev"), sym("prev-link")]]
             ]
         ],
         [
@@ -5415,21 +5520,13 @@ def xa_be_wasm_rt_ffi_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [
-                sym("let*"),
-                [
-                    [sym("base"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_base"]],
-                    [
-                        sym("brk"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_brk"]], 0]
-                    ]
-                ],
+                sym("let"),
+                [[sym("base"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_base"]]],
                 [
                     sym("if"),
                     [
                         sym("or"),
-                        [sym("u<"), sym("p"), [sym("+"), sym("base"), 16]],
-                        [sym("u>="), sym("p"), sym("brk")],
+                        [sym("u<"), sym("p"), [sym("+"), sym("base"), 32]],
                         [sym("!="), [sym("and"), sym("p"), 15], 0]
                     ],
                     [sym("ret")]
@@ -5440,26 +5537,86 @@ def xa_be_wasm_rt_ffi_routines():
                     [
                         [sym("h"), sym("i64"), [sym("-"), sym("p"), 16]],
                         [sym("sz"), sym("i64"), [sym("+"), [sym("and"), [sym("+"), sym("n"), 15], -16], 16]],
-                        [sym("head"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]]
+                        [sym("end"), sym("i64"), [sym("+"), sym("h"), sym("sz")]],
+                        [
+                            sym("extent"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_extent"]], 0]
+                        ],
+                        [sym("head"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]],
+                        [sym("prev"), sym("i64"), sym("head")],
+                        [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("head")], 0]],
+                        [sym("left-sz"), sym("i64"), 0]
+                    ],
+                    [
+                        sym("while"),
+                        [sym("and"), [sym("!="), sym("extent"), 0], [sym("u<"), sym("h"), [sym("+"), sym("extent"), 16]]],
+                        [sym("set!"), sym("extent"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent")], 0]]
+                    ],
+                    [sym("if"), [sym("=="), sym("extent"), 0], [sym("ret")]],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("end"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent")], 8]],
+                        [sym("ret")]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("h")], 8], [sym("or"), sym("sz"), 1]],
+                        [sym("ret")]
+                    ],
+                    [
+                        sym("while"),
+                        [sym("and"), [sym("!="), sym("cur"), 0], [sym("u<"), sym("cur"), sym("h")]],
+                        [sym("set!"), sym("prev"), sym("cur")],
+                        [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("and"), [sym("!="), sym("cur"), 0], [sym("u>"), sym("end"), sym("cur")]],
+                        [sym("ret")]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("prev"), sym("head")],
+                        [
+                            sym("progn"),
+                            [sym("set!"), sym("left-sz"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8]],
+                            [sym("if"), [sym("u>"), [sym("+"), sym("prev"), sym("left-sz")], sym("h")], [sym("ret")]]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("end"), sym("cur")],
+                        [
+                            sym("progn"),
+                            [
+                                sym("set!"),
+                                sym("sz"),
+                                [sym("+"), sym("sz"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
+                            ],
+                            [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]]
+                        ]
                     ],
                     [
                         sym("if"),
                         [
-                            sym("or"),
-                            [sym("u>"), [sym("+"), sym("h"), sym("sz")], sym("brk")],
-                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("h")], 8], [sym("or"), sym("sz"), 1]]
+                            sym("and"),
+                            [sym("!="), sym("prev"), sym("head")],
+                            [sym("=="), [sym("+"), sym("prev"), sym("left-sz")], sym("h")]
                         ],
-                        [sym("ret")]
+                        [
+                            sym("progn"),
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8, 0],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8, [sym("+"), sym("left-sz"), sym("sz")]],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0, sym("cur")]
+                        ],
+                        [
+                            sym("progn"),
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8, sym("sz")],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 0, sym("cur")],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0, sym("h")]
+                        ]
                     ],
-                    [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("h")],
-                        0,
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("head")], 0]
-                    ],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8, sym("sz")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("head")], 0, sym("h")],
                     [sym("ret")]
                 ]
             ]
@@ -5821,26 +5978,44 @@ def xa_be_wasm_gen_rt_init(mc):
                                                                                                                                                                                                                                                                                                                                         lambda __th_41:
                                                                                                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                                                                                                 lambda __th_42:
-                                                                                                                                                                                                                                                                                                                                                    (lambda __th_43: xa_obj_wasm_end(__th_43))(xa_obj_wasm_rethrow(0, __th_42))
-                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_41))
-                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_i32_const(-1, __th_40))
-                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_catch_all(__th_39))
-                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_38))
-                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i32_const(2, __th_37))
-                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", mc), __th_36))
-                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", mc), __th_35))
-                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_i64_const(0, __th_34))
-                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(0, __th_33))
-                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_32))
-                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(0, __th_31))
-                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_30))
-                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(xa_be_wasm_shadow_hi(), __th_29))
-                                                                                                                                                                                                                                    )(xa_obj_wasm_mem(55, 3, 0, __th_28))
+                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                        lambda __th_43:
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                lambda __th_44:
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        lambda __th_45:
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                lambda __th_46:
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_47:
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_48:
+                                                                                                                                                                                                                                                                                                                                                                                                    (lambda __th_49: xa_obj_wasm_end(__th_49))(xa_obj_wasm_rethrow(0, __th_48))
+                                                                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_47))
+                                                                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_i32_const(-1, __th_46))
+                                                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_catch_all(__th_45))
+                                                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_inited(), __th_44))
+                                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i32_const(2, __th_43))
+                                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", mc), __th_42))
+                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", mc), __th_41))
+                                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_i64_const(0, __th_40))
+                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(0, __th_39))
+                                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_38))
+                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(0, __th_37))
+                                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_36))
+                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(xa_be_wasm_shadow_hi(), __th_35))
+                                                                                                                                                                                                                                                                                    )(xa_obj_wasm_mem(55, 3, 8, __th_34))
+                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const((xa_be_wasm_ffi_size() - 16), __th_33))
+                                                                                                                                                                                                                                                                    )(xa_be_wasm_addr32("rt_wasm_ffi_base", 16, __th_32))
+                                                                                                                                                                                                                                                            )(xa_obj_wasm_mem(55, 3, 0, __th_31))
+                                                                                                                                                                                                                                                    )(xa_be_wasm_addr64("rt_wasm_ffi_base", 16, __th_30))
+                                                                                                                                                                                                                                            )(xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0, __th_29))
+                                                                                                                                                                                                                                    )(xa_obj_wasm_mem(55, 3, 8, __th_28))
                                                                                                                                                                                                                             )(xa_be_wasm_addr64("rt_wasm_ffi_limit", 0, __th_27))
-                                                                                                                                                                                                                    )(xa_be_wasm_addr32("rt_wasm_ffi_end", 0, __th_26))
+                                                                                                                                                                                                                    )(xa_be_wasm_addr32("rt_wasm_ffi_base", 0, __th_26))
                                                                                                                                                                                                             )(xa_obj_wasm_mem(55, 3, 0, __th_25))
                                                                                                                                                                                                     )(xa_be_wasm_addr64("rt_wasm_ffi_base", 0, __th_24))
-                                                                                                                                                                                            )(xa_be_wasm_addr32("rt_wasm_ffi_brk", 0, __th_23))
+                                                                                                                                                                                            )(xa_be_wasm_addr32("rt_wasm_ffi_extent", 0, __th_23))
                                                                                                                                                                                     )(xa_obj_wasm_mem(55, 3, 0, __th_22))
                                                                                                                                                                             )(xa_be_wasm_addr64("rt_wasm_mmap_base", 0, __th_21))
                                                                                                                                                                     )(xa_be_wasm_addr32("rt_wasm_mm_brk", 0, __th_20))
@@ -6412,11 +6587,9 @@ def xa_be_wasm_own_data():
         [46, 0],
         [0, "rt_wasm_mm_brk"],
         [46, 0],
+        [0, "rt_wasm_ffi_extent"],
+        [46, 0],
         [0, "rt_wasm_ffi_free_head"],
-        [46, 0],
-        [0, "rt_wasm_ffi_brk"],
-        [46, 0],
-        [0, "rt_wasm_ffi_end"],
         [46, 0],
         [0, "rt_wasm_tail_argv"],
         [49, 8192],
