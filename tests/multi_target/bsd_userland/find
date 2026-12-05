@@ -1,0 +1,13 @@
+#!/bin/sh
+# Reject GNU-only options; translate BSD -E for the sandbox's backing find.
+set -eu
+for a do
+    case $a in -ignore_readdir_race|-mindepth|-maxdepth|-regextype|-quit)
+        echo "find: unsupported BSD option: $a" >&2; exit 1;;
+    esac
+done
+if [ "$1" = -E ]; then
+    shift; path=$1; shift
+    exec /opt/gnu/find "$path" -regextype posix-extended "$@"
+fi
+exec /opt/gnu/find "$@"
