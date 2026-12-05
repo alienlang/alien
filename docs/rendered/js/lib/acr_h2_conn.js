@@ -1,0 +1,1018 @@
+// [Alien pure view (js) | 47 fns, 14 structs | 17 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+// module acr_h2_conn
+
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply
+
+// import acr_net as net
+
+// import acr_h2_hpack
+
+/** Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window. */
+class AcrH2Conn__H2PendingData {
+  constructor(sid, data, off, endStream) {
+    this.sid = sid;
+    this.data = data;
+    this.off = off;
+    this.endStream = endStream;
+    Object.freeze(this);
+  }
+}
+
+/** Commands accepted by a connection's dedicated writer actor. */
+/** @typedef {{ tag: "AcrH2Conn__H2WSendRaw", wire: string } | { tag: "AcrH2Conn__H2WSendCtl", wire: string } | { tag: "AcrH2Conn__H2WOpenStream", sid: bigint } | { tag: "AcrH2Conn__H2WSendReq", sid: bigint, method: string, path: string, scheme: string, authority: string, headers: ReadonlyMap<string, string>, body: string } | { tag: "AcrH2Conn__H2WSendResp", sid: bigint, status: bigint, headers: ReadonlyMap<string, string>, body: string } | { tag: "AcrH2Conn__H2WWindowUpdate", sid: bigint, inc: bigint } | { tag: "AcrH2Conn__H2WPeerSettings", maxFrame: bigint, initWin: bigint, hdrTbl: bigint } | { tag: "AcrH2Conn__H2WCancelStream", sid: bigint } | { tag: "AcrH2Conn__H2WCancelAndReset", sid: bigint, errCode: bigint } | { tag: "AcrH2Conn__H2WResetIfOpen", sid: bigint, errCode: bigint } | { tag: "AcrH2Conn__H2WGoAway", lastSid: bigint, errCode: bigint, debug: string } | { tag: "AcrH2Conn__H2WGoAwayAndClose", lastSid: bigint, errCode: bigint, debug: string, replyTo: (Pid<AcrH2Conn__H2WriterAck> | null) } | { tag: "AcrH2Conn__H2WStop", replyTo: (Pid<AcrH2Conn__H2WriterAck> | null) }} AcrH2Conn__H2WriterCmd */
+/** @param {string} wire @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WSendRaw(wire) { return { tag: "AcrH2Conn__H2WSendRaw", wire }; }
+/** @param {string} wire @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WSendCtl(wire) { return { tag: "AcrH2Conn__H2WSendCtl", wire }; }
+/** @param {bigint} sid @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WOpenStream(sid) { return { tag: "AcrH2Conn__H2WOpenStream", sid }; }
+/** @param {bigint} sid @param {string} method @param {string} path @param {string} scheme @param {string} authority @param {ReadonlyMap<string, string>} headers @param {string} body @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WSendReq(sid, method, path, scheme, authority, headers, body) { return { tag: "AcrH2Conn__H2WSendReq", sid, method, path, scheme, authority, headers, body }; }
+/** @param {bigint} sid @param {bigint} status @param {ReadonlyMap<string, string>} headers @param {string} body @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WSendResp(sid, status, headers, body) { return { tag: "AcrH2Conn__H2WSendResp", sid, status, headers, body }; }
+/** @param {bigint} sid @param {bigint} inc @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WWindowUpdate(sid, inc) { return { tag: "AcrH2Conn__H2WWindowUpdate", sid, inc }; }
+/** @param {bigint} maxFrame @param {bigint} initWin @param {bigint} hdrTbl @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WPeerSettings(maxFrame, initWin, hdrTbl) { return { tag: "AcrH2Conn__H2WPeerSettings", maxFrame, initWin, hdrTbl }; }
+/** @param {bigint} sid @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WCancelStream(sid) { return { tag: "AcrH2Conn__H2WCancelStream", sid }; }
+/** @param {bigint} sid @param {bigint} errCode @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WCancelAndReset(sid, errCode) { return { tag: "AcrH2Conn__H2WCancelAndReset", sid, errCode }; }
+/** @param {bigint} sid @param {bigint} errCode @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WResetIfOpen(sid, errCode) { return { tag: "AcrH2Conn__H2WResetIfOpen", sid, errCode }; }
+/** @param {bigint} lastSid @param {bigint} errCode @param {string} debug @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WGoAway(lastSid, errCode, debug) { return { tag: "AcrH2Conn__H2WGoAway", lastSid, errCode, debug }; }
+/** @param {bigint} lastSid @param {bigint} errCode @param {string} debug @param {(Pid<AcrH2Conn__H2WriterAck> | null)} replyTo @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WGoAwayAndClose(lastSid, errCode, debug, replyTo) { return { tag: "AcrH2Conn__H2WGoAwayAndClose", lastSid, errCode, debug, replyTo }; }
+/** @param {(Pid<AcrH2Conn__H2WriterAck> | null)} replyTo @returns {AcrH2Conn__H2WriterCmd} */
+function AcrH2Conn__H2WStop(replyTo) { return { tag: "AcrH2Conn__H2WStop", replyTo }; }
+
+/** Synchronous completion acknowledgement from the writer actor on shutdown. */
+/** @typedef {{ tag: "AcrH2Conn__H2WDone", from: Pid<AcrH2Conn__H2WriterCmd> }} AcrH2Conn__H2WriterAck */
+/** @param {Pid<AcrH2Conn__H2WriterCmd>} from @returns {AcrH2Conn__H2WriterAck} */
+function AcrH2Conn__H2WDone(from) { return { tag: "AcrH2Conn__H2WDone", from }; }
+
+/** Per-stream server receive assembly state (clen is -1 when no content-length was received). */
+class AcrH2Conn__H2SrvStream {
+  constructor(method, path, scheme, authority, headers, bodyChunks, recvBytes, clen, recvWin, recvConsumed) {
+    this.method = method;
+    this.path = path;
+    this.scheme = scheme;
+    this.authority = authority;
+    this.headers = headers;
+    this.bodyChunks = bodyChunks;
+    this.recvBytes = recvBytes;
+    this.clen = clen;
+    this.recvWin = recvWin;
+    this.recvConsumed = recvConsumed;
+    Object.freeze(this);
+  }
+}
+
+/** Incoming frame events, writer/handler lifecycle events, and control signals for a server connection. */
+/** @typedef {{ tag: "AcrH2Conn__H2SrvInFrame", frame: H2frame } | { tag: "AcrH2Conn__H2SrvInErr", code: bigint, detail: string } | { tag: "AcrH2Conn__H2SrvInEof" } | { tag: "AcrH2Conn__H2SrvWriterEv", sid: bigint, kind: bigint } | { tag: "AcrH2Conn__H2SrvCtlAck" } | { tag: "AcrH2Conn__H2SrvHandlerDone", sid: bigint } | { tag: "AcrH2Conn__H2SrvStopConn" }} AcrH2Conn__H2SrvCoordMsg */
+/** @param {H2frame} frame @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvInFrame(frame) { return { tag: "AcrH2Conn__H2SrvInFrame", frame }; }
+/** @param {bigint} code @param {string} detail @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvInErr(code, detail) { return { tag: "AcrH2Conn__H2SrvInErr", code, detail }; }
+/** @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvInEof() { return { tag: "AcrH2Conn__H2SrvInEof" }; }
+/** @param {bigint} sid @param {bigint} kind @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvWriterEv(sid, kind) { return { tag: "AcrH2Conn__H2SrvWriterEv", sid, kind }; }
+/** @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvCtlAck() { return { tag: "AcrH2Conn__H2SrvCtlAck" }; }
+/** @param {bigint} sid @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvHandlerDone(sid) { return { tag: "AcrH2Conn__H2SrvHandlerDone", sid }; }
+/** @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvStopConn() { return { tag: "AcrH2Conn__H2SrvStopConn" }; }
+
+/**
+ * Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+ * so a flood cannot grow the coordinator mailbox without limit.
+ */
+/** @typedef {{ tag: "AcrH2Conn__H2RdCredit", n: bigint } | { tag: "AcrH2Conn__H2RdStop" }} AcrH2Conn__H2ReaderMsg */
+/** @param {bigint} n @returns {AcrH2Conn__H2ReaderMsg} */
+function AcrH2Conn__H2RdCredit(n) { return { tag: "AcrH2Conn__H2RdCredit", n }; }
+/** @returns {AcrH2Conn__H2ReaderMsg} */
+function AcrH2Conn__H2RdStop() { return { tag: "AcrH2Conn__H2RdStop" }; }
+
+/**
+ * Complete server connection coordinator state; active maps a stream ID to a bit set
+ * (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+ * the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+ * control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+ * received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+ */
+class AcrH2Conn__H2SrvState {
+  constructor(writer, reader, hpack, streams, active, contSid, contChunks, contEs, connWin, connConsumed, lastSid, peerInitWin, peerMaxFrame, peerHdrTbl, gotSettings, maxBody, maxStreams, buffered, bufMax, ctlPending, ctlRecv, rdConsumed) {
+    this.writer = writer;
+    this.reader = reader;
+    this.hpack = hpack;
+    this.streams = streams;
+    this.active = active;
+    this.contSid = contSid;
+    this.contChunks = contChunks;
+    this.contEs = contEs;
+    this.connWin = connWin;
+    this.connConsumed = connConsumed;
+    this.lastSid = lastSid;
+    this.peerInitWin = peerInitWin;
+    this.peerMaxFrame = peerMaxFrame;
+    this.peerHdrTbl = peerHdrTbl;
+    this.gotSettings = gotSettings;
+    this.maxBody = maxBody;
+    this.maxStreams = maxStreams;
+    this.buffered = buffered;
+    this.bufMax = bufMax;
+    this.ctlPending = ctlPending;
+    this.ctlRecv = ctlRecv;
+    this.rdConsumed = rdConsumed;
+    Object.freeze(this);
+  }
+}
+
+/** Signal from a handler actor to its watcher that the response was handed to the writer. */
+/** @typedef {{ tag: "AcrH2Conn__H2HandlerFin" }} AcrH2Conn__H2HandlerWatchMsg */
+/** @returns {AcrH2Conn__H2HandlerWatchMsg} */
+function AcrH2Conn__H2HandlerFin() { return { tag: "AcrH2Conn__H2HandlerFin" }; }
+
+/** Messages handled by the server manager / connection tracker actor. */
+/** @typedef {{ tag: "AcrH2Conn__H2MgrAccept", cfd: bigint } | { tag: "AcrH2Conn__H2MgrAccepterDone" } | { tag: "AcrH2Conn__H2MgrConnDone", cpid: Pid<AcrH2Conn__H2SrvCoordMsg> } | { tag: "AcrH2Conn__H2MgrStop", replyTo: Pid<AcrH2Conn__H2SrvMgrReply> }} AcrH2Conn__H2SrvMgrMsg */
+/** @param {bigint} cfd @returns {AcrH2Conn__H2SrvMgrMsg} */
+function AcrH2Conn__H2MgrAccept(cfd) { return { tag: "AcrH2Conn__H2MgrAccept", cfd }; }
+/** @returns {AcrH2Conn__H2SrvMgrMsg} */
+function AcrH2Conn__H2MgrAccepterDone() { return { tag: "AcrH2Conn__H2MgrAccepterDone" }; }
+/** @param {Pid<AcrH2Conn__H2SrvCoordMsg>} cpid @returns {AcrH2Conn__H2SrvMgrMsg} */
+function AcrH2Conn__H2MgrConnDone(cpid) { return { tag: "AcrH2Conn__H2MgrConnDone", cpid }; }
+/** @param {Pid<AcrH2Conn__H2SrvMgrReply>} replyTo @returns {AcrH2Conn__H2SrvMgrMsg} */
+function AcrH2Conn__H2MgrStop(replyTo) { return { tag: "AcrH2Conn__H2MgrStop", replyTo }; }
+
+/** Reply from the server manager confirming shutdown. */
+/** @typedef {{ tag: "AcrH2Conn__H2MgrStopped", from: Pid<AcrH2Conn__H2SrvMgrMsg> }} AcrH2Conn__H2SrvMgrReply */
+/** @param {Pid<AcrH2Conn__H2SrvMgrMsg>} from @returns {AcrH2Conn__H2SrvMgrReply} */
+function AcrH2Conn__H2MgrStopped(from) { return { tag: "AcrH2Conn__H2MgrStopped", from }; }
+
+/** Stop request for the server accept loop actor. */
+/** @typedef {{ tag: "AcrH2Conn__H2AcceptStop" }} AcrH2Conn__H2AcceptMsg */
+/** @returns {AcrH2Conn__H2AcceptMsg} */
+function AcrH2Conn__H2AcceptStop() { return { tag: "AcrH2Conn__H2AcceptStop" }; }
+
+/** Result of reading exact byte count from a transport with leftover buffer. */
+/** @typedef {{ tag: "AcrH2Conn__H2ExactOk", data: string, rest: string } | { tag: "AcrH2Conn__H2ExactEof" }} AcrH2Conn__H2ExactRes */
+/** @param {string} data @param {string} rest @returns {AcrH2Conn__H2ExactRes} */
+function AcrH2Conn__H2ExactOk(data, rest) { return { tag: "AcrH2Conn__H2ExactOk", data, rest }; }
+/** @returns {AcrH2Conn__H2ExactRes} */
+function AcrH2Conn__H2ExactEof() { return { tag: "AcrH2Conn__H2ExactEof" }; }
+
+/**
+ * Validated RFC 9113 header block: err is "" when well-formed, status is -1 when absent,
+ * and clen is the declared content-length or -1.
+ */
+class AcrH2Conn__H2ParsedHeaders {
+  constructor(err, method, path, scheme, authority, status, headers, clen) {
+    this.err = err;
+    this.method = method;
+    this.path = path;
+    this.scheme = scheme;
+    this.authority = authority;
+    this.status = status;
+    this.headers = headers;
+    this.clen = clen;
+    Object.freeze(this);
+  }
+}
+
+/** Result of reading one full validated frame from a transport. */
+class AcrH2Conn__ReadFrameRes {
+  constructor(tag, frame, errCode, errDetail, rest) {
+    this.tag = tag;
+    this.frame = frame;
+    this.errCode = errCode;
+    this.errDetail = errDetail;
+    this.rest = rest;
+    Object.freeze(this);
+  }
+}
+
+/** Frames a coordinator consumes before granting the reader another batch of credit. */
+/** @returns {bigint} */
+function acr_h2_conn__readerRefill() {
+  return 32n;
+}
+
+/** Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_h2_conn__hdrNameOkLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    if (((c <= 32n) || (c >= 127n) || ((c >= 65n) && (c <= 90n)) || (c === 58n))) {
+      return null;
+    } else {
+      return acr_h2_conn__hdrNameOkLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix. */
+// local
+/** @param {string} name @returns {boolean} */
+function acr_h2_conn__hdrNameOk(name) {
+  const n = al_len(name);
+  if ((n === 0n)) {
+    return null;
+  } else if ((al_at(name, 0n) === 58n)) {
+    return ((n > 1n) ? acr_h2_conn__hdrNameOkLoop(name, 1n, n) : null);
+  } else {
+    return acr_h2_conn__hdrNameOkLoop(name, 0n, n);
+  }
+}
+
+/** Check field-value bytes from i for NUL, CR, or LF. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_h2_conn__hdrValueOkLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    if (((c === 0n) || (c === 10n) || (c === 13n))) {
+      return null;
+    } else {
+      return acr_h2_conn__hdrValueOkLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Return t for space or horizontal tab. */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_h2_conn__hdrWsP(c) {
+  return (al_bool((c === 32n)) || al_bool((c === 9n)));
+}
+
+/** Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace. */
+// local
+/** @param {string} v @returns {boolean} */
+function acr_h2_conn__hdrValueOk(v) {
+  const n = al_len(v);
+  if ((n === 0n)) {
+    return true;
+  } else {
+    return (
+      (!(al_truthy(acr_h2_conn__hdrWsP(al_at(v, 0n)))))
+        ? (
+          (!(al_truthy(acr_h2_conn__hdrWsP(al_at(v, al_wrap((n - 1n)))))))
+            ? acr_h2_conn__hdrValueOkLoop(v, 0n, n)
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Return t for connection-specific fields that RFC 9113 Section 8.2.2 forbids in HTTP/2. */
+// local
+/** @param {string} k @returns {boolean} */
+function acr_h2_conn__connSpecificHdrP(k) {
+  return (
+    al_equal(k, "connection") ||
+    (
+      al_equal(k, "transfer-encoding") ||
+      (al_equal(k, "keep-alive") || (al_equal(k, "proxy-connection") || al_equal(k, "upgrade")))
+    )
+  );
+}
+
+/** Parse a 3-digit :status value into 100..599, or -1 when malformed. */
+// local
+/** @param {string} v @returns {bigint} */
+function acr_h2_conn__parseStatus(v) {
+  if ((!(al_len(v) === 3n))) {
+    return -1n;
+  } else {
+    const n = parseDec(v);
+    if (((n >= 100n) && (n <= 599n))) {
+      return n;
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+ * joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+ */
+// local
+/** @param {string} k @returns {string} */
+function acr_h2_conn__hdrJoinSep(k) {
+  if (al_equal(k, "cookie")) {
+    return "; ";
+  } else if (al_equal(k, "set-cookie")) {
+    return "\n";
+  } else {
+    return ", ";
+  }
+}
+
+/** Record one regular field value, newest first, so repeated fields are joined once (linear time). */
+// local
+/** @param {ReadonlyMap<string, readonly string[]>} frags @param {string} k @param {string} v @returns {ReadonlyMap<string, readonly string[]>} */
+function acr_h2_conn__hdrFragAdd(frags, k, v) {
+  return mapPut(frags, k, cons(v, (frags.has(k) ? frags.get(k) : null)));
+}
+
+/** Join each field's collected values once with its separator into the regular header map. */
+// local
+/** @param {ReadonlyMap<string, readonly string[]>} frags @param {readonly string[]} keys @param {ReadonlyMap<string, string>} hdrs @returns {ReadonlyMap<string, string>} */
+function acr_h2_conn__hdrJoinFrags(frags, keys, hdrs) {
+  if ((keys === null)) {
+    return hdrs;
+  } else {
+    const k = head(keys);
+    return acr_h2_conn__hdrJoinFrags(frags, tail(keys), mapPut(hdrs, k, stringJoin(reverse(frags.get(k)), acr_h2_conn__hdrJoinSep(k))));
+  }
+}
+
+/** Return ph marked malformed with detail. */
+// local
+/** @param {AcrH2Conn__H2ParsedHeaders} ph @param {string} detail @returns {AcrH2Conn__H2ParsedHeaders} */
+function acr_h2_conn__phFail(ph, detail) {
+  return acr_h2_conn__h2parsedheadersWithErr(ph, detail);
+}
+
+/** Record one request pseudo-header, rejecting unknown names (mode 0 only). */
+// local
+/** @param {AcrH2Conn__H2ParsedHeaders} ph @param {string} k @param {string} v @returns {AcrH2Conn__H2ParsedHeaders} */
+function acr_h2_conn__phSetReqPseudo(ph, k, v) {
+  if (al_equal(k, ":method")) {
+    return acr_h2_conn__h2parsedheadersWithMethod(ph, v);
+  } else if (al_equal(k, ":path")) {
+    return acr_h2_conn__h2parsedheadersWithPath(ph, v);
+  } else if (al_equal(k, ":scheme")) {
+    return acr_h2_conn__h2parsedheadersWithScheme(ph, v);
+  } else if (al_equal(k, ":authority")) {
+    return acr_h2_conn__h2parsedheadersWithAuthority(ph, v);
+  } else {
+    return acr_h2_conn__phFail(ph, ("unknown request pseudo-header " + k));
+  }
+}
+
+/** Record one content-length field, rejecting malformed or conflicting duplicates. */
+// local
+/** @param {AcrH2Conn__H2ParsedHeaders} ph @param {string} v @returns {AcrH2Conn__H2ParsedHeaders} */
+function acr_h2_conn__phAddClen(ph, v) {
+  const n = parseDec(v);
+  const old = acr_h2_conn__h2parsedheadersClen(ph);
+  if ((n < 0n)) {
+    return acr_h2_conn__phFail(ph, "invalid content-length");
+  } else if (((old >= 0n) && (!(old === n)))) {
+    return acr_h2_conn__phFail(ph, "conflicting content-length");
+  } else if ((old >= 0n)) {
+    return ph;
+  } else {
+    return acr_h2_conn__h2parsedheadersWithHeaders(
+      acr_h2_conn__h2parsedheadersWithClen(ph, n),
+      mapPut(acr_h2_conn__h2parsedheadersHeaders(ph), "content-length", v)
+    );
+  }
+}
+
+/** Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers). */
+// local
+/** @param {readonly [string, string][]} pairs @param {bigint} mode @param {boolean} seenReg @param {ReadonlyMap<string, boolean>} seen @param {AcrH2Conn__H2ParsedHeaders} ph @param {ReadonlyMap<string, readonly string[]>} frags @returns {AcrH2Conn__H2ParsedHeaders} */
+function acr_h2_conn__parseHdrLoop(pairs, mode, seenReg, seen, ph, frags) {
+  if ((!(al_equal(acr_h2_conn__h2parsedheadersErr(ph), "")))) {
+    return ph;
+  } else if ((pairs === null)) {
+    return acr_h2_conn__finishParsedHeaders(acr_h2_conn__h2parsedheadersWithHeaders(
+      ph,
+      acr_h2_conn__hdrJoinFrags(frags, mapKeys(frags), acr_h2_conn__h2parsedheadersHeaders(ph))
+    ), mode, seen);
+  } else {
+    const k = head(head(pairs));
+    const v = tail(head(pairs));
+    const rest = tail(pairs);
+    if ((!al_truthy(acr_h2_conn__hdrNameOk(k)))) {
+      return acr_h2_conn__phFail(ph, "invalid header field name");
+    } else if ((!al_truthy(acr_h2_conn__hdrValueOk(v)))) {
+      return acr_h2_conn__phFail(ph, ("invalid header field value for " + k));
+    } else if ((al_at(k, 0n) === 58n)) {
+      if (al_truthy(seenReg)) {
+        return acr_h2_conn__phFail(ph, "pseudo-header after regular header");
+      } else if ((mode === 2n)) {
+        return acr_h2_conn__phFail(ph, "pseudo-header in trailers");
+      } else if (seen.has(k)) {
+        return acr_h2_conn__phFail(ph, ("duplicate pseudo-header " + k));
+      } else if ((mode === 1n)) {
+        if (al_equal(k, ":status")) {
+          return acr_h2_conn__parseHdrLoop(rest, mode, null, mapPut(seen, k, true), acr_h2_conn__h2parsedheadersWithStatus(ph, acr_h2_conn__parseStatus(v)), frags);
+        } else {
+          return acr_h2_conn__phFail(ph, ("unknown response pseudo-header " + k));
+        }
+      } else {
+        return acr_h2_conn__parseHdrLoop(rest, mode, null, mapPut(seen, k, true), acr_h2_conn__phSetReqPseudo(ph, k, v), frags);
+      }
+    } else if (al_truthy(acr_h2_conn__connSpecificHdrP(k))) {
+      return acr_h2_conn__phFail(ph, ("connection-specific header " + k));
+    } else if ((al_equal(k, "te") && (!(al_equal(v, "trailers"))))) {
+      return acr_h2_conn__phFail(ph, "TE other than trailers");
+    } else if (al_equal(k, "content-length")) {
+      return acr_h2_conn__parseHdrLoop(rest, mode, true, seen, acr_h2_conn__phAddClen(ph, v), frags);
+    } else {
+      return acr_h2_conn__parseHdrLoop(rest, mode, true, seen, ph, acr_h2_conn__hdrFragAdd(frags, k, v));
+    }
+  }
+}
+
+/**
+ * Apply the required pseudo-header rules once all fields of a block were validated, joining any
+ * repeated field exactly once.
+ */
+// local
+/** @param {AcrH2Conn__H2ParsedHeaders} ph @param {bigint} mode @param {ReadonlyMap<string, boolean>} seen @returns {AcrH2Conn__H2ParsedHeaders} */
+function acr_h2_conn__finishParsedHeaders(ph, mode, seen) {
+  const method = acr_h2_conn__h2parsedheadersMethod(ph);
+  if ((mode === 1n)) {
+    if ((acr_h2_conn__h2parsedheadersStatus(ph) < 100n)) {
+      return acr_h2_conn__phFail(ph, "missing or invalid :status");
+    } else {
+      return ph;
+    }
+  } else if ((mode === 2n)) {
+    return ph;
+  } else if (((!seen.has(":method")) || (al_len(method) === 0n))) {
+    return acr_h2_conn__phFail(ph, "missing :method");
+  } else if (al_equal(method, "CONNECT")) {
+    if ((seen.has(":scheme") ||
+      seen.has(":path") ||
+      (al_len(acr_h2_conn__h2parsedheadersAuthority(ph)) === 0n))) {
+      return acr_h2_conn__phFail(ph, "malformed CONNECT request");
+    } else {
+      return ph;
+    }
+  } else if (((!seen.has(":scheme")) || (!seen.has(":path")))) {
+    return acr_h2_conn__phFail(ph, "missing :scheme or :path");
+  } else if (((al_len(acr_h2_conn__h2parsedheadersPath(ph)) === 0n) ||
+    (al_len(acr_h2_conn__h2parsedheadersScheme(ph)) === 0n))) {
+    return acr_h2_conn__phFail(ph, "empty :path or :scheme");
+  } else {
+    return ph;
+  }
+}
+
+/** Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers). */
+/** @param {readonly [string, string][]} pairs @param {bigint} mode @returns {AcrH2Conn__H2ParsedHeaders} */
+function acr_h2_conn__parseHeaderBlock(pairs, mode) {
+  return acr_h2_conn__parseHdrLoop(pairs, mode, null, new Map(), acr_h2_conn__makeH2parsedheaders("", "", "", "", "", -1n, new Map(), -1n), new Map());
+}
+
+/** Split s on LF bytes from i into a reversed list of pieces. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} start @param {bigint} n @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_h2_conn__splitLfLoop(s, i, start, n, acc) {
+  if ((i >= n)) {
+    return cons(al_sub(s, start, n), acc);
+  } else if ((al_at(s, i) === 10n)) {
+    return acr_h2_conn__splitLfLoop(s, al_wrap((i + 1n)), al_wrap((i + 1n)), n, cons(al_sub(s, start, i), acc));
+  } else {
+    return acr_h2_conn__splitLfLoop(s, al_wrap((i + 1n)), start, n, acc);
+  }
+}
+
+/** Append (name . value) pairs for each valid value piece onto acc (reversed order). */
+// local
+/** @param {string} name @param {readonly string[]} vals @param {readonly [string, string][]} acc @returns {readonly [string, string][]} */
+function acr_h2_conn__pushHdrValues(name, vals, acc) {
+  if ((vals === null)) {
+    return acc;
+  } else {
+    return acr_h2_conn__pushHdrValues(name, tail(vals), (al_truthy(acr_h2_conn__hdrValueOk(head(vals))) ? cons(cons(name, head(vals)), acc) : acc));
+  }
+}
+
+/**
+ * Convert a regular header map into lowercased HPACK (name . value) pairs: connection-specific,
+ * pseudo, and malformed names are dropped, set-cookie is split on LF into separate fields, and
+ * values containing NUL/CR/LF are dropped so handlers can never inject header lines.
+ */
+/** @param {ReadonlyMap<string, string>} m @param {readonly string[]} keys @param {readonly [string, string][]} acc @returns {readonly [string, string][]} */
+function acr_h2_conn__mapToHeaderPairs(m, keys, acc) {
+  if ((keys === null)) {
+    return reverse(acc);
+  } else {
+    const k = head(keys);
+    const kl = stringDowncase(k);
+    const v = m.get(k);
+    if (((!al_truthy(acr_h2_conn__hdrNameOk(kl))) ||
+      (al_at(kl, 0n) === 58n) ||
+      al_truthy(acr_h2_conn__connSpecificHdrP(kl)) ||
+      (al_equal(kl, "te") && (!(al_equal(v, "trailers")))))) {
+      return acr_h2_conn__mapToHeaderPairs(m, tail(keys), acc);
+    } else if (al_equal(kl, "set-cookie")) {
+      return acr_h2_conn__mapToHeaderPairs(m, tail(keys), acr_h2_conn__pushHdrValues(kl, reverse(acr_h2_conn__splitLfLoop(v, 0n, 0n, al_len(v), null)), acc));
+    } else {
+      return acr_h2_conn__mapToHeaderPairs(m, tail(keys), acr_h2_conn__pushHdrValues(kl, [v], acc));
+    }
+  }
+}
+
+/** Remove all pending outbound DATA entries belonging to stream sid. */
+/** @param {readonly AcrH2Conn__H2PendingData[]} xs @param {bigint} sid @param {readonly AcrH2Conn__H2PendingData[]} acc @returns {readonly AcrH2Conn__H2PendingData[]} */
+function acr_h2_conn__dropPendingStream(xs, sid, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(xs);
+    if ((acr_h2_conn__h2pendingdataSid(p) === sid)) {
+      return acr_h2_conn__dropPendingStream(tail(xs), sid, acc);
+    } else {
+      return acr_h2_conn__dropPendingStream(tail(xs), sid, cons(p, acc));
+    }
+  }
+}
+
+/** Adjust every open per-stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes. */
+/** @param {ReadonlyMap<bigint, bigint>} swins @param {readonly bigint[]} ks @param {bigint} delta @returns {ReadonlyMap<bigint, bigint>} */
+function acr_h2_conn__adjustStreamWins(swins, ks, delta) {
+  if ((ks === null)) {
+    return swins;
+  } else {
+    const sid = head(ks);
+    return acr_h2_conn__adjustStreamWins(mapPut(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta);
+  }
+}
+
+/** Return t when any stream send window exceeds the 2^31 - 1 maximum (RFC 9113 Section 6.9.2). */
+/** @param {ReadonlyMap<bigint, bigint>} swins @param {readonly bigint[]} ks @returns {boolean} */
+function acr_h2_conn__streamWinsOverflowP(swins, ks) {
+  if ((ks === null)) {
+    return null;
+  } else if ((swins.get(head(ks)) > 2147483647n)) {
+    return true;
+  } else {
+    return acr_h2_conn__streamWinsOverflowP(swins, tail(ks));
+  }
+}
+
+/** Reply to an optional shutdown waiter. */
+/** @param {(Pid<AcrH2Conn__H2WriterAck> | null)} replyTo @caps !actors @returns {boolean} */
+function acr_h2_conn__writerAck(replyTo) {
+  if ((!(replyTo === null))) {
+    send(replyTo, AcrH2Conn__H2WDone(self()));
+  }
+  return true;
+}
+
+/**
+ * Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+ * stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+ * connection; the timeout is only a last resort for a coordinator that died without one.
+ */
+/** @param {bigint} credits @caps !actors @returns {bigint} */
+function acr_h2_conn__readerAwaitCredit(credits) {
+  if ((credits > 0n)) {
+    return credits;
+  } else {
+    const __xar_msg = recvTimeout(30000n); // recv-match
+    if (__xar_msg === null) {
+      return 1n;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2RdCredit")) {
+        const n = __xar_m.n;
+        return al_wrap((credits + n));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2RdStop")) {
+        return -1n;
+      }
+      return null;
+    }
+  }
+}
+
+/** Sum the byte lengths of a list of header block fragments. */
+// local
+/** @param {readonly string[]} xs @param {bigint} acc @returns {bigint} */
+function acr_h2_conn__chunksTotalLen(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return acr_h2_conn__chunksTotalLen(tail(xs), al_wrap((acc + al_len(head(xs)))));
+  }
+}
+
+/**
+ * Return t when an accumulating HEADERS+CONTINUATION block exceeds 64 frames or 256 KiB, the
+ * bound that stops CONTINUATION floods from growing memory without limit.
+ */
+/** @param {readonly string[]} chunks @returns {boolean} */
+function acr_h2_conn__headerBlockTooBig(chunks) {
+  return (
+    al_bool((al_len(chunks) > 64n)) ||
+    al_bool((acr_h2_conn__chunksTotalLen(chunks, 0n) > 262144n))
+  );
+}
+
+/** Set bit in the active-stream bit set for sid. */
+/** @param {ReadonlyMap<bigint, bigint>} act @param {bigint} sid @param {bigint} bit @returns {ReadonlyMap<bigint, bigint>} */
+function acr_h2_conn__activeSet(act, sid, bit) {
+  return mapPut(act, sid, (al_map_get_or(act, sid, 0n) | bit));
+}
+
+/** Clear bit for sid, dropping the entry once neither the stream nor its handler is live. */
+/** @param {ReadonlyMap<bigint, bigint>} act @param {bigint} sid @param {bigint} bit @returns {ReadonlyMap<bigint, bigint>} */
+function acr_h2_conn__activeClear(act, sid, bit) {
+  if ((!act.has(sid))) {
+    return act;
+  } else {
+    const nv = (act.get(sid) & al_wrap((3n - bit)));
+    if ((nv === 0n)) {
+      return mapDel(act, sid);
+    } else {
+      return mapPut(act, sid, nv);
+    }
+  }
+}
+
+/** Return t when sid names a stream the client has not opened yet (or an even server-push ID). */
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @returns {boolean} */
+function acr_h2_conn__srvIdleP(ss, sid) {
+  return (al_bool(((sid & 1n) === 0n)) || al_bool((sid > acr_h2_conn__h2srvstateLastSid(ss))));
+}
+
+/**
+ * Tell this connection's reader to exit, so a reader parked on credit never outlives its
+ * coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+ */
+/** @param {AcrH2Conn__H2SrvState} ss @caps !actors @returns {boolean} */
+function acr_h2_conn__srvWakeReader(ss) {
+  send(acr_h2_conn__h2srvstateReader(ss), AcrH2Conn__H2RdStop());
+  return true;
+}
+
+/** Send a connection error GOAWAY and end the coordinator (nil result). */
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} code @param {string} detail @caps !actors @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvGoaway(ss, code, detail) {
+  send(
+    acr_h2_conn__h2srvstateWriter(ss),
+    AcrH2Conn__H2WGoAwayAndClose(acr_h2_conn__h2srvstateLastSid(ss), code, detail, null)
+  );
+  acr_h2_conn__srvWakeReader(ss);
+  return null;
+}
+
+/** Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget. */
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvDropStream(ss, sid) {
+  const streams = acr_h2_conn__h2srvstateStreams(ss);
+  if ((!streams.has(sid))) {
+    return ss;
+  } else {
+    return acr_h2_conn__h2srvstateWithStreams(
+      acr_h2_conn__h2srvstateWithBuffered(
+        ss,
+        fxMax(
+          0n,
+          al_wrap((acr_h2_conn__h2srvstateBuffered(ss) - acr_h2_conn__h2srvstreamRecvBytes(streams.get(sid))))
+        )
+      ),
+      mapDel(streams, sid)
+    );
+  }
+}
+
+/**
+ * Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+ * peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+ * flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+ */
+// local
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} deadlineNs @caps (!io !actors) @returns {boolean} */
+function acr_h2_conn__srvLingerDrain(ss, deadlineNs) {
+  const rem = al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n));
+  if ((rem <= 0n)) {
+    return true;
+  } else {
+    const __xar_msg = recvTimeout(rem); // recv-match
+    if (__xar_msg === null) {
+      return true;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2SrvInFrame")) {
+        const _f = __xar_m.frame;
+        send(acr_h2_conn__h2srvstateReader(ss), AcrH2Conn__H2RdCredit(1n));
+        return acr_h2_conn__srvLingerDrain(ss, deadlineNs);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2SrvInEof")) {
+        return true;
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2SrvInErr")) {
+        const _code = __xar_m.code;
+        const _detail = __xar_m.detail;
+        return true;
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+ * actually receives that frame, then close. Ends the coordinator (nil result).
+ */
+// local
+/** @param {AcrH2Conn__H2SrvState} ss @param {string} detail @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvGoawayCalm(ss, detail) {
+  send(
+    acr_h2_conn__h2srvstateWriter(ss),
+    AcrH2Conn__H2WGoAway(acr_h2_conn__h2srvstateLastSid(ss), 11n, detail)
+  );
+  acr_h2_conn__srvLingerDrain(ss, al_wrap((sysTimeNs() + 300000000n)));
+  send(acr_h2_conn__h2srvstateWriter(ss), AcrH2Conn__H2WStop(null));
+  acr_h2_conn__srvWakeReader(ss);
+  return null;
+}
+
+/**
+ * Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+ * replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+ * the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+ * connection instead of queueing replies without bound.
+ */
+// local
+/** @param {AcrH2Conn__H2SrvState} ss @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvCtlReserve(ss) {
+  const nrecv = al_wrap((acr_h2_conn__h2srvstateCtlRecv(ss) + 1n));
+  if (((acr_h2_conn__h2srvstateCtlPending(ss) >= acrH2MaxPendingCtl()) ||
+    (nrecv > acrH2MaxCtlFrames()))) {
+    return acr_h2_conn__srvGoawayCalm(ss, "control frame flood");
+  } else {
+    return acr_h2_conn__h2srvstateWithCtlRecv(
+      acr_h2_conn__h2srvstateWithCtlPending(ss, al_wrap((acr_h2_conn__h2srvstateCtlPending(ss) + 1n))),
+      nrecv
+    );
+  }
+}
+
+/** Queue one reserved control reply for the writer. */
+// local
+/** @param {AcrH2Conn__H2SrvState} ss @param {string} wire @caps !actors @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvCtlEmit(ss, wire) {
+  send(acr_h2_conn__h2srvstateWriter(ss), AcrH2Conn__H2WSendCtl(wire));
+  return ss;
+}
+
+/** Reserve credit for one control reply and queue it. */
+/** @param {AcrH2Conn__H2SrvState} ss @param {string} wire @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvSendCtl(ss, wire) {
+  const res = acr_h2_conn__srvCtlReserve(ss);
+  if ((res === null)) {
+    return null;
+  } else {
+    return acr_h2_conn__srvCtlEmit(res, wire);
+  }
+}
+
+/**
+ * Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+ * reader may run ahead of this coordinator.
+ */
+/** @param {AcrH2Conn__H2SrvState} ss @caps !actors @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvGrantCredit(ss) {
+  const n = al_wrap((acr_h2_conn__h2srvstateRdConsumed(ss) + 1n));
+  if ((n < acr_h2_conn__readerRefill())) {
+    return acr_h2_conn__h2srvstateWithRdConsumed(ss, n);
+  } else {
+    send(acr_h2_conn__h2srvstateReader(ss), AcrH2Conn__H2RdCredit(n));
+    return acr_h2_conn__h2srvstateWithRdConsumed(ss, 0n);
+  }
+}
+
+/** Reset stream sid with err-code and drop its receive state and open bit. */
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @param {bigint} errCode @caps !actors @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvResetStream(ss, sid, errCode) {
+  send(acr_h2_conn__h2srvstateWriter(ss), AcrH2Conn__H2WCancelAndReset(sid, errCode));
+  return acr_h2_conn__h2srvstateWithActive(
+    acr_h2_conn__srvDropStream(ss, sid),
+    acr_h2_conn__activeClear(acr_h2_conn__h2srvstateActive(ss), sid, 1n)
+  );
+}
+
+/** Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state). */
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @param {bigint} kind @caps !actors @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvApplyWriterEv(ss, sid, kind) {
+  const ss1 = acr_h2_conn__h2srvstateWithActive(
+    ss,
+    acr_h2_conn__activeClear(acr_h2_conn__h2srvstateActive(ss), sid, 1n)
+  );
+  if ((kind === 1n)) {
+    return acr_h2_conn__srvDropStream(ss1, sid);
+  } else {
+    return ss1;
+  }
+}
+
+/**
+ * At the concurrency limit, absorb already-sent writer/handler completion events for up to ms so
+ * a stream whose END_STREAM was just written is not miscounted (the peer may legally reuse its slot).
+ */
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} ms @caps !actors @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvAwaitSlot(ss, ms) {
+  if (((al_len(acr_h2_conn__h2srvstateActive(ss)) < acr_h2_conn__h2srvstateMaxStreams(ss)) ||
+    (ms <= 0n))) {
+    return ss;
+  } else {
+    const __xar_msg = recvTimeout(ms); // recv-match
+    if (__xar_msg === null) {
+      return ss;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2SrvWriterEv")) {
+        const sid = __xar_m.sid;
+        const kind = __xar_m.kind;
+        return acr_h2_conn__srvAwaitSlot(acr_h2_conn__srvApplyWriterEv(ss, sid, kind), ms);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2SrvHandlerDone")) {
+        const sid = __xar_m.sid;
+        return acr_h2_conn__srvAwaitSlot(acr_h2_conn__h2srvstateWithActive(
+          ss,
+          acr_h2_conn__activeClear(acr_h2_conn__h2srvstateActive(ss), sid, 2n)
+        ), ms);
+      }
+      return null;
+    }
+  }
+}
+
+/** Clear any pending CONTINUATION accumulation. */
+/** @param {AcrH2Conn__H2SrvState} ss @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvClearCont(ss) {
+  return acr_h2_conn__h2srvstateWithContEs(
+    acr_h2_conn__h2srvstateWithContChunks(acr_h2_conn__h2srvstateWithContSid(ss, 0n), null),
+    null
+  );
+}
+
+/** Handle a non-ACK SETTINGS frame from the client. */
+/** @param {AcrH2Conn__H2SrvState} ss @param {string} payload @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvOnSettings(ss, payload) {
+  const sv = parseSettingsLoop(
+    payload,
+    0n,
+    al_len(payload),
+    makeH2settingsvals(
+      true,
+      0n,
+      acr_h2_conn__h2srvstatePeerHdrTbl(ss),
+      acr_h2_conn__h2srvstatePeerInitWin(ss),
+      acr_h2_conn__h2srvstatePeerMaxFrame(ss),
+      0n
+    )
+  );
+  if ((!al_truthy(h2settingsvalsOk(sv)))) {
+    return acr_h2_conn__srvGoaway(ss, h2settingsvalsErrCode(sv), "invalid SETTINGS");
+  } else {
+    const acked = acr_h2_conn__srvCtlReserve(ss);
+    if ((acked === null)) {
+      return null;
+    } else {
+      const writer = acr_h2_conn__h2srvstateWriter(acked);
+      send(
+        writer,
+        AcrH2Conn__H2WPeerSettings(
+          h2settingsvalsMaxFrame(sv),
+          h2settingsvalsInitWin(sv),
+          h2settingsvalsHdrTbl(sv)
+        )
+      );
+      acr_h2_conn__srvCtlEmit(acked, acrH2FrameSettingsAck());
+      return acr_h2_conn__h2srvstateWithGotSettings(
+        acr_h2_conn__h2srvstateWithPeerHdrTbl(
+          acr_h2_conn__h2srvstateWithPeerInitWin(
+            acr_h2_conn__h2srvstateWithPeerMaxFrame(acked, h2settingsvalsMaxFrame(sv)),
+            h2settingsvalsInitWin(sv)
+          ),
+          h2settingsvalsHdrTbl(sv)
+        ),
+        true
+      );
+    }
+  }
+}
+
+/** Notify all active server connection coordinators to stop gracefully. */
+/** @param {readonly Pid<AcrH2Conn__H2SrvCoordMsg>[]} conns @caps !actors @returns {boolean} */
+function acr_h2_conn__stopAllSrvConns(conns) {
+  if ((conns === null)) {
+    return true;
+  } else {
+    send(head(conns), AcrH2Conn__H2SrvStopConn());
+    return acr_h2_conn__stopAllSrvConns(tail(conns));
+  }
+}
+
+/** After asking the accepter to stop, close every descriptor it still hands over until it confirms exit. */
+/** @caps (!io !actors) @returns {boolean} */
+function acr_h2_conn__h2SrvMgrDrain() {
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2MgrAccept")) {
+      const cfd = __xar_m.cfd;
+      net.acrTcpClose(cfd);
+      return acr_h2_conn__h2SrvMgrDrain();
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2MgrAccepterDone")) {
+      return true;
+    }
+    return null;
+  }
+}
+
+/**
+ * TCP accept loop forwarding accepted fds to the manager; the stop request is checked before every
+ * accept, and the manager is told when the loop has exited.
+ */
+/** @param {bigint} lfd @param {Pid<AcrH2Conn__H2SrvMgrMsg>} mgr @caps (!io !actors) @returns {string} */
+function acr_h2_conn__h2AcceptLoop(lfd, mgr) {
+  const __xar_msg = recvTimeout(0n); // recv-match
+  if (__xar_msg === null) {
+    const cfd = net.acrTcpAcceptOpt(lfd, 200n);
+    if ((!(cfd === null))) {
+      send(mgr, AcrH2Conn__H2MgrAccept(cfd));
+    }
+    return acr_h2_conn__h2AcceptLoop(lfd, mgr);
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2AcceptStop")) {
+      send(mgr, AcrH2Conn__H2MgrAccepterDone());
+      return sym("stopped");
+    }
+    return null;
+  }
+}
+

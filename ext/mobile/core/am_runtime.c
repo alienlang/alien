@@ -1136,7 +1136,10 @@ static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_u
         case AM_EV_TEXT_CHANGE: {
             if (n->kind != AM_VIEW_TEXT_FIELD || !fire) return AM_OK;
             uint32_t rev = r->arg1_u;
-            if (rev == 0U || (rev & 1U) != 0U || rev <= staged_host_rev(app, n)) return AM_OK;
+            /* The host must reset before entering the reserved rollover range.
+             * A matching echo could otherwise commit that revision silently. */
+            if (rev == 0U || rev >= AM_ROLLOVER_LIMIT || (rev & 1U) != 0U ||
+                rev <= staged_host_rev(app, n)) return AM_OK;
             int err = 0;
             AmVal text = am_rt_mk_str(&app->ctx, r->str, r->str_len, &err);
             if (err != 0) return err;

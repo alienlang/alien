@@ -1742,7 +1742,8 @@ pub fn xa_par_collect_str_defs(insts: Val, tbl: Val, acc: Val) -> Val {
 }
 
 /// Stream one numeric worker function and collect named definitions from its layout events, not a third IR walk.
-pub fn xa_par_stream_fn(insts: Val, sst: Val, sdefs: Val) -> Val {
+pub fn xa_par_stream_fn(insts0: Val, sst: Val, sdefs: Val) -> Val {
+    let insts = xa_x64_compact_tc_stores(insts0);
     let pos = head(sst);
     let gtbl = nth(1, sst);
     let acc = nth(2, sst);
@@ -14586,48 +14587,48 @@ pub fn xa_air_m4b_rt_data_scalars(acc: Val) -> Val {
     xa_rt_data_q("rt_nur_rsv_end", 0, __th_78)
 }
 
-/// Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
+/// Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 pub fn xa_air_m4b_rt_data_cstrs(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = xa_rt_data_cstr("m4b_str_t_raw", "t", __th_1);
-    let __th_3 = xa_rt_data_cstr("m4b_str_ok_raw", "ok", __th_2);
-    let __th_4 = xa_rt_data_cstr("m4b_str_err_raw", "err", __th_3);
-    let __th_5 = xa_rt_data_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4);
-    let __th_6 = xa_rt_data_cstr(
+    let __th_2 = xa_rt_data_packed_cstr("m4b_str_t_raw", "t", __th_1);
+    let __th_3 = xa_rt_data_packed_cstr("m4b_str_ok_raw", "ok", __th_2);
+    let __th_4 = xa_rt_data_packed_cstr("m4b_str_err_raw", "err", __th_3);
+    let __th_5 = xa_rt_data_packed_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4);
+    let __th_6 = xa_rt_data_packed_cstr(
         "m4b_msg_init_oom",
         "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
         __th_5
     );
-    let __th_7 = xa_rt_data_cstr("m4b_fl_dashdash", "--", __th_6);
-    let __th_8 = xa_rt_data_cstr("m4b_fl_gcsize", "--gc-size", __th_7);
-    let __th_9 = xa_rt_data_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_8);
-    let __th_10 = xa_rt_data_cstr("m4b_fl_gcs", "-s", __th_9);
-    let __th_11 = xa_rt_data_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_10);
-    let __th_12 = xa_rt_data_cstr("m4b_fl_call", "--call", __th_11);
-    let __th_13 = xa_rt_data_cstr("m4b_fl_arg", "--arg", __th_12);
-    let __th_14 = xa_rt_data_cstr("m4b_fl_intarg", "--int-arg", __th_13);
-    let __th_15 = xa_rt_data_cstr("m4b_fl_args", "--args", __th_14);
-    let __th_16 = xa_rt_data_cstr("m4b_fl_filearg", "--file-arg", __th_15);
-    let __th_17 = xa_rt_data_cstr("m4b_fl_filearg2", "--file-arg2", __th_16);
-    let __th_18 = xa_rt_data_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17);
-    let __th_19 = xa_rt_data_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18);
-    let __th_20 = xa_rt_data_cstr("m4b_fl_out", "--out", __th_19);
-    let __th_21 = xa_rt_data_cstr("m4b_fl_outelf", "--out-elf", __th_20);
-    let __th_22 = xa_rt_data_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21);
-    let __th_23 = xa_rt_data_cstr("m4b_fl_jitaln", "--jit-aln", __th_22);
-    let __th_24 = xa_rt_data_cstr("m4b_fl_bench", "--bench", __th_23);
-    let __th_25 = xa_rt_data_cstr("m4b_fl_gcstats", "--gc-stats", __th_24);
-    let __th_26 = xa_rt_data_cstr("m4b_fl_raw", "--raw", __th_25);
-    let __th_27 = xa_rt_data_cstr("m4b_fl_fmtprog", "--format-program", __th_26);
-    let __th_28 = xa_rt_data_cstr("m4b_fl_profile", "--profile", __th_27);
-    let __th_29 = xa_rt_data_cstr("m4b_fl_profjson", "--profile-json", __th_28);
-    let __th_30 = xa_rt_data_cstr("m4b_fl_compd", "--compile-daemon", __th_29);
-    let __th_31 = xa_rt_data_cstr("m4b_fl_rinit", "--repl-init", __th_30);
-    let __th_32 = xa_rt_data_cstr("m4b_fl_rstep", "--repl-step", __th_31);
-    let __th_33 = xa_rt_data_cstr("m4b_fl_rreply", "--repl-reply", __th_32);
-    let __th_34 = xa_rt_data_cstr("m4b_fl_tsep", "--turn-sep", __th_33);
-    let __th_35 = xa_rt_data_cstr("m4b_fl_sfile", "--script-file", __th_34);
-    let __th_36 = xa_rt_data_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35);
+    let __th_7 = xa_rt_data_packed_cstr("m4b_fl_dashdash", "--", __th_6);
+    let __th_8 = xa_rt_data_packed_cstr("m4b_fl_gcsize", "--gc-size", __th_7);
+    let __th_9 = xa_rt_data_packed_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_8);
+    let __th_10 = xa_rt_data_packed_cstr("m4b_fl_gcs", "-s", __th_9);
+    let __th_11 = xa_rt_data_packed_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_10);
+    let __th_12 = xa_rt_data_packed_cstr("m4b_fl_call", "--call", __th_11);
+    let __th_13 = xa_rt_data_packed_cstr("m4b_fl_arg", "--arg", __th_12);
+    let __th_14 = xa_rt_data_packed_cstr("m4b_fl_intarg", "--int-arg", __th_13);
+    let __th_15 = xa_rt_data_packed_cstr("m4b_fl_args", "--args", __th_14);
+    let __th_16 = xa_rt_data_packed_cstr("m4b_fl_filearg", "--file-arg", __th_15);
+    let __th_17 = xa_rt_data_packed_cstr("m4b_fl_filearg2", "--file-arg2", __th_16);
+    let __th_18 = xa_rt_data_packed_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17);
+    let __th_19 = xa_rt_data_packed_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18);
+    let __th_20 = xa_rt_data_packed_cstr("m4b_fl_out", "--out", __th_19);
+    let __th_21 = xa_rt_data_packed_cstr("m4b_fl_outelf", "--out-elf", __th_20);
+    let __th_22 = xa_rt_data_packed_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21);
+    let __th_23 = xa_rt_data_packed_cstr("m4b_fl_jitaln", "--jit-aln", __th_22);
+    let __th_24 = xa_rt_data_packed_cstr("m4b_fl_bench", "--bench", __th_23);
+    let __th_25 = xa_rt_data_packed_cstr("m4b_fl_gcstats", "--gc-stats", __th_24);
+    let __th_26 = xa_rt_data_packed_cstr("m4b_fl_raw", "--raw", __th_25);
+    let __th_27 = xa_rt_data_packed_cstr("m4b_fl_fmtprog", "--format-program", __th_26);
+    let __th_28 = xa_rt_data_packed_cstr("m4b_fl_profile", "--profile", __th_27);
+    let __th_29 = xa_rt_data_packed_cstr("m4b_fl_profjson", "--profile-json", __th_28);
+    let __th_30 = xa_rt_data_packed_cstr("m4b_fl_compd", "--compile-daemon", __th_29);
+    let __th_31 = xa_rt_data_packed_cstr("m4b_fl_rinit", "--repl-init", __th_30);
+    let __th_32 = xa_rt_data_packed_cstr("m4b_fl_rstep", "--repl-step", __th_31);
+    let __th_33 = xa_rt_data_packed_cstr("m4b_fl_rreply", "--repl-reply", __th_32);
+    let __th_34 = xa_rt_data_packed_cstr("m4b_fl_tsep", "--turn-sep", __th_33);
+    let __th_35 = xa_rt_data_packed_cstr("m4b_fl_sfile", "--script-file", __th_34);
+    let __th_36 = xa_rt_data_packed_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35);
     let __th_37 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_36);
     let __th_38 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_37);
     let __th_39 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_38);

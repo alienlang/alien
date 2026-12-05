@@ -6499,9 +6499,9 @@ export function xaFeScanFormB(hd: unknown, hn: unknown, args: unknown, istop: un
     const f2 = xaFeFlagSet(f1, 1n, (al_equal((f1 & 1n), 0n) ? xaNvlHasVec(args) : null));
     return xaFeScanLoop(rem, f2);
   } else if ((al_truthy(istop) && al_equal(hn, "trait"))) {
-    const _dok = xaChkDeclLoop(xaChkPushList(args, null));
     const f1 = xaFeFlagSet(flags, 4n, true);
-    return xaFeScanLoop(rem, f1);
+    const f2 = xaFeFlagSet(f1, 1n, (al_equal((f1 & 1n), 0n) ? xaNvlHasVec(args) : null));
+    return xaFeScanLoop(xaChkTraitArgs(args, rem), f2);
   } else if ((al_truthy(istop) && al_equal(hn, "impl"))) {
     if (pairp(args)) {
       const _dok = xaChkDeclLoop([head(args)]);
@@ -8830,12 +8830,8 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-read-u8") ||
           al_equal(nm, "ffi-write-u8") ||
           al_equal(nm, "ffi-memcpy") ||
-          al_equal(nm, "ffi-copy-at") ||
           al_equal(nm, "ffi-memset") ||
           al_equal(nm, "ffi-read-f64-vec") ||
-          al_equal(nm, "ffi-find-json-special") ||
-          al_equal(nm, "ffi-skip-json-ws") ||
-          al_equal(nm, "ffi-span-eq") ||
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||
           al_equal(nm, "ffi-read-i64-vec") ||
@@ -8843,6 +8839,18 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-f64-dot-ptr") ||
           al_equal(nm, "ffi-f64-dot-norm-ptr"))) {
           return "ffi";
+        } else if ((al_equal(nm, "fd-pread") || al_equal(nm, "fd-pread-u8") || al_equal(nm, "fd-size"))) {
+          return "fs-ro";
+        } else if ((al_equal(nm, "fd-open") ||
+          al_equal(nm, "fd-close") ||
+          al_equal(nm, "fd-pwrite") ||
+          al_equal(nm, "fd-write-append") ||
+          al_equal(nm, "fd-pwrite-u8") ||
+          al_equal(nm, "fd-fdatasync") ||
+          al_equal(nm, "fd-ftruncate") ||
+          al_equal(nm, "fd-fsync-dir") ||
+          al_equal(nm, "fd-flock"))) {
+          return "fs-rw";
         } else {
           return null;
         }

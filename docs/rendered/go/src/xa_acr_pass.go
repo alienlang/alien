@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 12 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3022,10 +3022,10 @@ func xaAcrStNoStockActorBclos(refs any) any {
 	}
 }
 
-// Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
-// poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+// Check feature gating, hook rewrites and forbidden runtime references in audit order.
+// local
 // !caps: (!jit !io !try)
-func xaAcrSelftestPass() any {
+func xaAcrStAuditCases() any {
 	xaAcrStExpectAuditErr(
 		"mmap-file",
 		[]any{
@@ -3540,33 +3540,37 @@ func xaAcrSelftestPass() any {
 		fFns := xaAirModFuncs(nth(0, fR))
 		xaAcrStAssertHookCap(fFns, "rt_acr_tcp_sendfile", 3, alCons(0, 0))
 	}
-	{
-		sOk := xaAirM4bStage1User(
-			[]any{[]any{alSym("def"), alSym("id"), []any{alSym("x")}, alSym("x")}},
-			"all",
-			true,
-			nil,
-			nil,
-		)
-		rBclo := xaTry(
-			func() any {
-				return xaAcrAuditAndRewriteMod(nth(4, sOk), nth(2, sOk), []any{"rt_clo_mmap_file"}, true)
-			},
-		)
-		badLmod := xaAirMkMod(
-			"m",
-			[]any{[]any{"d0", "sym", "rt_b_mmap_file"}},
-			xaAirModFuncs(nth(4, sOk)),
-			xaAirModAttrs(nth(4, sOk)),
-		)
-		rData := xaTry(
-			func() any {
-				return xaAcrAuditAndRewriteMod(badLmod, nth(2, sOk), nil, true)
-			},
-		)
-		xaAcrStAssert(alEq(alAt(rBclo, 0), alSym("err")), "bclo-refs0 rt_clo_mmap_file not rejected")
-		xaAcrStAssert(alEq(alAt(rData, 0), alSym("err")), "lmod-data rt_b_mmap_file not rejected")
-	}
+	sOk := xaAirM4bStage1User(
+		[]any{[]any{alSym("def"), alSym("id"), []any{alSym("x")}, alSym("x")}},
+		"all",
+		true,
+		nil,
+		nil,
+	)
+	rBclo := xaTry(
+		func() any {
+			return xaAcrAuditAndRewriteMod(nth(4, sOk), nth(2, sOk), []any{"rt_clo_mmap_file"}, true)
+		},
+	)
+	badLmod := xaAirMkMod(
+		"m",
+		[]any{[]any{"d0", "sym", "rt_b_mmap_file"}},
+		xaAirModFuncs(nth(4, sOk)),
+		xaAirModAttrs(nth(4, sOk)),
+	)
+	rData := xaTry(
+		func() any {
+			return xaAcrAuditAndRewriteMod(badLmod, nth(2, sOk), nil, true)
+		},
+	)
+	xaAcrStAssert(alEq(alAt(rBclo, 0), alSym("err")), "bclo-refs0 rt_clo_mmap_file not rejected")
+	return xaAcrStAssert(alEq(alAt(rData, 0), alSym("err")), "lmod-data rt_b_mmap_file not rejected")
+}
+
+// Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats.
+// local
+// !caps: (!jit !io !try)
+func xaAcrStRewriteProgram() any {
 	forms := []any{
 		[]any{
 			alSym("def"),
@@ -3940,6 +3944,13 @@ func xaAcrSelftestPass() any {
 	)
 	xaAcrStAssert((alHead(cvO2) > 0), "-O2 compile-and-verify returned 0 funcs")
 	xaAcrStAssert((alHead(dtCv) > 0), "-O2 dead-trampoline program returned 0 funcs")
+	return alCons(cv, stats)
+}
+
+// Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection.
+// local
+// !caps: !try
+func xaAcrStCfgCases() any {
 	{
 		ptrFn := xaAirOptRebuildFn(
 			xaAirMkFn(
@@ -4178,62 +4189,70 @@ func xaAcrSelftestPass() any {
 			"numeric immediate wrongly treated as a label reference",
 		)
 	}
-	{
-		jtIr := []any{
-			[]any{0, "xfn_jt"},
-			[]any{9, "rt_acr_poll"},
-			[]any{10, 0, 0},
-			[]any{5, "e", "xjta_b_1"},
-			[]any{0, ".Ldisp"},
-			[]any{15, 11, "xjtbl_7"},
-			[]any{44, 11, 11, 0},
-			[]any{60, 11},
-			[]any{0, "xjta_b_2"},
-			[]any{21},
-			[]any{4, 0, 1},
-			[]any{21},
-			[]any{0, "xjta_b_1"},
-			[]any{7, ".Ldisp"},
-		}
-		jtOkIr := []any{
-			[]any{0, "xfn_jt_ok"},
-			[]any{9, "rt_acr_poll"},
-			[]any{15, 11, "xjtbl_8"},
-			[]any{44, 11, 11, 0},
-			[]any{60, 11},
-			[]any{0, "xjta_b_3"},
-			[]any{21},
-			[]any{4, 0, 1},
-			[]any{21},
-			[]any{0, "xjta_b_4"},
-			[]any{4, 0, 2},
-			[]any{21},
-		}
-		jtOk := xaAcrVerifyPostRaCfgOpts(
-			"jt_ok",
-			jtOkIr,
-			xaSbPut("xjtbl_8", []any{"xjta_b_3", "xjta_b_4"}, map[any]any{}),
-		)
-		xaAcrStExpectCfgErrJt(
-			"jtbl-exact-target-poll-free-cycle",
-			"jt_cycle",
-			jtIr,
-			xaSbPut("xjtbl_7", []any{"xjta_b_2", "xjta_b_1"}, map[any]any{}),
-		)
-		xaAcrStExpectCfgErrJt(
-			"jtbl-nonlocal-target",
-			"jt_ext",
-			jtOkIr,
-			xaSbPut("xjtbl_8", []any{"xjta_b_3", "xfn_other"}, map[any]any{}),
-		)
-		xaAcrStExpectCfgErrJt(
-			"jtbl-missing-table",
-			"jt_missing",
-			jtOkIr,
-			xaSbPut("xjtbl_9", []any{"xjta_b_3"}, map[any]any{}),
-		)
-		xaAcrStAssert(alEq(alHead(jtOk), true), "exact jump-table wiring rejected a valid dispatch")
+	jtIr := []any{
+		[]any{0, "xfn_jt"},
+		[]any{9, "rt_acr_poll"},
+		[]any{10, 0, 0},
+		[]any{5, "e", "xjta_b_1"},
+		[]any{0, ".Ldisp"},
+		[]any{15, 11, "xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "xjta_b_2"},
+		[]any{21},
+		[]any{4, 0, 1},
+		[]any{21},
+		[]any{0, "xjta_b_1"},
+		[]any{7, ".Ldisp"},
 	}
+	jtOkIr := []any{
+		[]any{0, "xfn_jt_ok"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "xjtbl_8"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "xjta_b_3"},
+		[]any{21},
+		[]any{4, 0, 1},
+		[]any{21},
+		[]any{0, "xjta_b_4"},
+		[]any{4, 0, 2},
+		[]any{21},
+	}
+	jtOk := xaAcrVerifyPostRaCfgOpts(
+		"jt_ok",
+		jtOkIr,
+		xaSbPut("xjtbl_8", []any{"xjta_b_3", "xjta_b_4"}, map[any]any{}),
+	)
+	xaAcrStExpectCfgErrJt(
+		"jtbl-exact-target-poll-free-cycle",
+		"jt_cycle",
+		jtIr,
+		xaSbPut("xjtbl_7", []any{"xjta_b_2", "xjta_b_1"}, map[any]any{}),
+	)
+	xaAcrStExpectCfgErrJt(
+		"jtbl-nonlocal-target",
+		"jt_ext",
+		jtOkIr,
+		xaSbPut("xjtbl_8", []any{"xjta_b_3", "xfn_other"}, map[any]any{}),
+	)
+	xaAcrStExpectCfgErrJt(
+		"jtbl-missing-table",
+		"jt_missing",
+		jtOkIr,
+		xaSbPut("xjtbl_9", []any{"xjta_b_3"}, map[any]any{}),
+	)
+	return xaAcrStAssert(alEq(alHead(jtOk), true), "exact jump-table wiring rejected a valid dispatch")
+}
+
+// Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
+// !caps: (!jit !io !try)
+func xaAcrSelftestPass() any {
+	xaAcrStAuditCases()
+	r := xaAcrStRewriteProgram()
+	cv := alHead(r)
+	stats := alTail(r)
+	xaAcrStCfgCases()
 	xaAcrStFrontFastPath()
 	return alCat("acr-pass-selftest ok: funcs=", alStr(alHead(cv)), " rewrites=", alStr(nth(1, stats)), " polls=", alStr(nth(2, stats)), " max_nonpoll=", alStr(alTail(cv)))
 }

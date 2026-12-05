@@ -4642,3 +4642,17 @@
           ((null st0) cmod)
           (t (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_none" t st0)))))))))
 
+
+;; Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
+;; and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`
+;; members onto `rem` as top-level forms so quoted literals (`'ok`) and expressions in their bodies are checked
+;; as code rather than rejected as declaration binders.
+(def xa-chk-trait-args (args rem)
+  (if (null (pairp args))
+    rem
+    (let ((it (car args)))
+      (if (and (pairp it) (symbolp (car it))
+            (let ((h (string-downcase (str (car it))))) (or (equal h "def") (equal h "defun"))))
+        (xa-chk-trait-args (cdr args) (cons (cons it t) rem))
+        (let ((_dok (xa-chk-decl-loop (list it))))
+          (xa-chk-trait-args (cdr args) rem))))))
