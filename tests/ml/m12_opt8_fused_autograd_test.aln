@@ -420,6 +420,63 @@
     (assert-close-all (cat name " 2nd-order fused HVP vs f64 FD of gradient") fused (diff-quot gp gm (f64* 2.0 h)) 1.0e-3 0)))
 
 ;; ---------------------------------------------------------------------------
+;; Large shapes: the parallel, heap-scratch and phase64 paths of the *_BWD kernels that AD now reaches
+;; ---------------------------------------------------------------------------
+
+;; Parameter shapes of the large cases (RMSNorm dW > 2048 partials, row/elementwise parallel thresholds,
+;; SDPA Sk > 512 and > 512 query rows, CE N > 1024, RoPE positions past 8192).
+(def- big-shapes ((name str)) -> (list any)
+  (cond
+    ((equal name "rmsnorm") '((2048 64) (64)))
+    ((equal name "layernorm") '((2048 64) (64) (64)))
+    ((equal name "softmax") '((2048 64)))
+    ((equal name "swiglu") '((512 256) (512 256)))
+    ((equal name "rope") '((1 4 64 64)))
+    ((equal name "sdpa") '((1 1 520 8) (1 1 520 8) (1 1 520 8)))
+    ((equal name "ce") '((1100 16)))
+    (t (error (cat "unknown big case " name)))))
+
+;; Builds deterministic i64 targets in [0, v) with every 7th row ignored.
+(def- big-targets ((i i64) (n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (big-targets (fx+ i 1) n v (cons (if (fx= (fxmod i 7) 3) -100 (fxmod (fx* i 5) v)) acc))))
+
+;; Composite output of a large case.
+(def- big-out ((name str) (p (list any))) -> ten/Tensor
+  (let ((a (car p))
+        (b (if (pairp (cdr p)) (cadr p) nil))
+        (c (if (and (pairp (cdr p)) (pairp (cddr p))) (car (cddr p)) nil)))
+    (cond
+      ((equal name "rmsnorm") (ops/t-rmsnorm a b 1.0e-5))
+      ((equal name "layernorm") (ops/t-layernorm a b c 1.0e-5))
+      ((equal name "softmax") (ops/t-softmax a -1))
+      ((equal name "swiglu") (ops/t-swiglu a b))
+      ((equal name "rope") (ops/t-rope-offset a 10000.0 8200))
+      ((equal name "sdpa") (ops/t-causal-sdpa a b c))
+      ((equal name "ce") (ops/t-cross-entropy a (ten/tensor-from-i64-list '(1100) (big-targets 0 1100 16 nil)) -100))
+      (t (error (cat "unknown big case " name))))))
+
+;; Fused kernels match the portable lowering on large shapes, and every cotangent carries its verb.
+(def- run-big! ((sess rt/RtSession) (name str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (case-params-loop (big-shapes name) 'f32 31))
+         (loss (lambda (q) (let* ((out (big-out name q))
+                                  (sh (ten/tensor-shape out)))
+                             (ops/t-sum (ops/t-mul out (mk 'f32 sh (gen (numel sh) 77 1.0))) nil nil))))
+         (g (ag/grad loss p))
+         (_v (check-verbs (cat "big " name) g (case-verbs name) t 0)))
+    (assert-close-all (cat "big " name " fused vs portable") (run-lists! sess g t) (run-lists! sess g nil) 1.0e-4 0)))
+
+;; Runs the large-shape check for each case.
+(def- run-bigs ((sess rt/RtSession) (names (list str)) (fails i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null names)
+    fails
+    (let ((nm (car names)))
+      (run-bigs sess (cdr names)
+                (fx+ fails (run-check (cat "large-shape fused VJP " nm ": fused == portable, hints present")
+                                      (lambda () -> bool (run-big! sess nm))))))))
+
+;; ---------------------------------------------------------------------------
 ;; MiniGPT end-to-end
 ;; ---------------------------------------------------------------------------
 
@@ -537,9 +594,10 @@
          (f3 (fx+ f2 (run-check "f64 composites stay primitive and match FD" (lambda () -> bool (run-f64-fallback! sess)))))
          (f4 (fx+ f3 (run-check "aliased hint inputs fall back unannotated" (lambda () -> bool (run-alias! sess)))))
          (f5 (fx+ f4 (run-check "MiniGPT fused grads, op drop and 5-step loss parity" (lambda () -> bool (run-minigpt! sess)))))
+         (f6 (run-bigs sess '("rmsnorm" "layernorm" "softmax" "swiglu" "rope" "sdpa" "ce") f5))
          (leaked (active-handles! sess))
          (_st (rt/rt-stop sess)))
-    (print (cat "active_handles=" (str leaked) " fails=" (str f5)))
-    (if (and (fx= f5 0) (fx= leaked 0))
+    (print (cat "active_handles=" (str leaked) " fails=" (str f6)))
+    (if (and (fx= f6 0) (fx= leaked 0))
       (progn (print "M12_OPT8_ALL_TESTS_PASSED") 0)
       1)))
