@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1317 fns, 0 structs | 147 effectful]
+# [Alien pure view (python) | 1327 fns, 0 structs | 147 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3947,6 +3947,14 @@ def xae_eff_list_type_arg_p(xs, effset) -> bool:
     else:
         return None
 
+# True for a non-empty proper list of effect symbols such as `(!io !fs)` or `(!io !e)` (shape only).
+def xae_eff_list_shape_p(x) -> bool:
+    return (xae_eff_list_elems_shape_p(x) if pairp(x) else None)
+
+# True when a lowercased parameter string from a declaration header is an `!e` effect parameter.
+def xae_tparam_is_eff_p(s: str) -> bool:
+    return (al_bool((al_len(s) > 1)) and al_bool(al_num_eq(al_at(s, 0), 33)))
+
 # Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
 # a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
 def xae_eff_type_arg_p(x, effset) -> bool:
@@ -3963,33 +3971,53 @@ def xae_eff_type_arg_p(x, effset) -> bool:
     else:
         return None
 
-# Validates one argument of a user-declared parameterized type, allowing an effect argument where an
-# effect-parameterized header binds one and rejecting an undeclared effect variable.
-def xae_validate_targ(x, smap, tpset, effset):
-    if al_truthy(xae_eff_arg_shape_p(x)):
-        if al_truthy(xae_eff_type_arg_p(x, effset)):
-            return True
+# Validates one positional argument of a user-declared parameterized type against its formal parameter kind.
+# Effect slots of a type alias are checked lazily, as the compiler's alias expander does: an argument is validated
+# only where the expanded body uses it (an unused `(Phantom i64)` is accepted, while `(Handler i64)` fails once the
+# expansion substitutes `i64` into its `fn` effect clause). Effect slots of a nominal struct/data accept one effect
+# symbol or a non-empty effect list, and value slots reject every effect argument.
+def xae_validate_targ_pos(x, fp, is_alias, tname: str, smap, tpset, effset):
+    if (fp is None):
+        if al_truthy(xae_eff_arg_shape_p(x)):
+            if al_truthy(xae_eff_type_arg_p(x, effset)):
+                return True
+            else:
+                return xae_raise(("Type error: unknown effect " + string_downcase(str(x))))
         else:
-            return xae_raise(("Type error: unknown effect " + string_downcase(str(x))))
+            return xae_validate_type_expr(x, smap, tpset, effset, True, None)
+    elif al_truthy(xae_tparam_is_eff_p(fp)):
+        if al_truthy(is_alias):
+            return True
+        elif (x is None):
+            return xae_raise("Type error: invalid type argument nil")
+        elif al_truthy(xae_eff_arg_shape_p(x)):
+            if al_truthy(xae_eff_type_arg_p(x, effset)):
+                return True
+            else:
+                return xae_raise(("Type error: unknown effect " + string_downcase(str(x))))
+        else:
+            return xae_raise(("Type error: type " + tname + " expects an effect argument for " + fp + ", got " + xae_format_sexp(x)))
     else:
         return xae_validate_type_expr(x, smap, tpset, effset, True, None)
 
-# Validates every argument of a user-declared parameterized type against type and effect scopes.
-def xae_validate_targ_list(xs, smap, tpset, effset):
+# Validates every positional argument of a user-declared parameterized type against its formal parameters.
+def xae_validate_targ_list_pos(xs, dparams, is_alias, tname: str, smap, tpset, effset):
     if (xs is None):
         return True
     elif pairp(xs):
-        xae_validate_targ(head(xs), smap, tpset, effset)
-        return xae_validate_targ_list(tail(xs), smap, tpset, effset)
+        xae_validate_targ_pos(head(xs), (head(dparams) if pairp(dparams) else None), is_alias, tname, smap, tpset, effset)
+        return xae_validate_targ_list_pos(tail(xs), (tail(dparams) if pairp(dparams) else None), is_alias, tname, smap, tpset, effset)
     else:
         return xae_raise("Type error: malformed type argument list")
 
-# Shape-only mirror of xae-validate-targ-list for the !-annotation pass, where no effect scope is known yet.
+# Shape-only mirror of xae-validate-targ-list-pos for the !-annotation pass, where no declaration table is known yet.
 def xae_validate_targ_list_shape(xs):
     if (xs is None):
         return True
     elif pairp(xs):
-        if al_truthy(xae_eff_arg_shape_p(head(xs))):
+        if ((head(xs) is None) or
+            al_truthy(xae_eff_arg_shape_p(head(xs))) or
+            al_truthy(xae_eff_list_shape_p(head(xs)))):
             True
         else:
             xae_validate_type_expr_bangs_in(head(xs), None, None)
@@ -4200,6 +4228,10 @@ def xae_lookup_tdecl_arity(nm: str, smap: XaeSymMap):
         return hit
     else:
         return None
+
+# Queries the ordered formal parameter list (value type vars and `!e` effect vars) of a declared generic type.
+def xae_lookup_tdecl_params(nm: str, smap: XaeSymMap):
+    return smap.get(string_to_symbol(("__typ_params:" + nm)))
 
 # Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
 def xae_lookup_alias(nm: str, smap: XaeSymMap):
@@ -4469,7 +4501,7 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
                     if (not al_num_eq(n, ar)):
                         return xae_raise(("Type error: type " + s + " expects " + str(ar) + (" type argument, got " if al_num_eq(ar, 1) else " type arguments, got ") + str(n)))
                     else:
-                        return xae_validate_targ_list(args, smap, tpset, effset)
+                        return xae_validate_targ_list_pos(args, xae_lookup_tdecl_params(s, smap), al_bool((not (xae_lookup_alias(s, smap) is None))), s, smap, tpset, effset)
                 elif al_truthy(xae_known_type_sym_p(hd)):
                     return xae_raise(("Type error: type " + s + " expects 0 type arguments, got " + str(n)))
                 else:
@@ -4492,19 +4524,123 @@ def xae_expand_type_list_in(xs, smap, tpset, submap, visiting, budget, eacc, sza
         et, sz, b1 = xae_expand_type_in(head(xs), smap, tpset, submap, visiting, budget)
         return xae_expand_type_list_in(tail(xs), smap, tpset, submap, visiting, b1, cons(et, eacc), cons(sz, szacc), al_wrap((tot_sz + sz)))
 
-# Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause, so an
-# effect-parameterized alias such as `(type (Handler !e) (fn (i64) i64 !e))` expands to its caller's concrete effects.
+# Substitutes effect parameters across a parenthesized effect list, splicing substituted lists and dropping `()` / `!pure`.
+def xae_subst_eff_list(xs, submap, acc):
+    if (xs is None):
+        if (acc is None):
+            return None
+        else:
+            return reverse(acc)
+    else:
+        sv = xae_subst_eff(head(xs), submap)
+        if ((sv is None) or (symbolp(sv) and al_equal(string_downcase(str(sv)), "!pure"))):
+            return xae_subst_eff_list(tail(xs), submap, acc)
+        elif (pairp(sv) and (xae_proper_list_len_loop(sv, 0) >= 0)):
+            return xae_subst_eff_list(tail(xs), submap, xae_rev_append(reverse(sv), acc))
+        else:
+            return xae_subst_eff_list(tail(xs), submap, cons(sv, acc))
+
+# Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause or effect list,
+# flattening nested capability lists and dropping pure identities (`()`, `!pure`).
 def xae_subst_eff(eff, submap):
-    if (symbolp(eff) and (not (eff is None)) and al_truthy(xae_sym_bang_p(eff))):
+    if (eff is None):
+        return None
+    elif (symbolp(eff) and al_truthy(xae_sym_bang_p(eff))):
         s = string_downcase(str(eff))
         if (s in submap):
             return head(submap.get(s))
         else:
             return eff
-    elif pairp(eff):
-        return cons(xae_subst_eff(head(eff), submap), xae_subst_eff(tail(eff), submap))
+    elif (pairp(eff) and (xae_proper_list_len_loop(eff, 0) >= 0)):
+        return xae_subst_eff_list(eff, submap, None)
     else:
         return eff
+
+# True for one effect item the compiler's xa-fn-eff-syntax-p accepts: `!x` with no `/`, naming a capability, an
+# effect variable or (only when pure-ok) `!pure`, but never a `!vec`-style container sigil.
+def xae_alias_eff_item_ok_p(x, pure_ok: bool) -> bool:
+    return (
+        (
+            (
+                lambda raw:
+                    (
+                        lambda n:
+                            (
+                                (
+                                    (
+                                        (
+                                            lambda low:
+                                                (
+                                                    pure_ok
+                                                    if al_equal(low, "pure")
+                                                    else al_or(xae_cap_name_valid_p(low), lambda: al_bool((not al_truthy(xae_type_fbip_base_p(low)))))
+                                                )
+                                        )(string_downcase(al_sub(raw, 1, n)))
+                                        if (string_find(raw, "/", 0) < 0)
+                                        else None
+                                    )
+                                    if al_num_eq(al_at(raw, 0), 33)
+                                    else None
+                                )
+                                if (n > 1)
+                                else None
+                            )
+                    )(al_len(raw))
+            )(str(x))
+            if (not (x is None))
+            else None
+        )
+        if symbolp(x)
+        else None
+    )
+
+# True when every element of an effect list is a non-`!pure` effect item (shape of `(!io !e)`).
+def xae_alias_eff_list_ok_p(xs) -> bool:
+    if (xs is None):
+        return True
+    elif (not pairp(xs)):
+        return None
+    else:
+        return (
+            xae_alias_eff_list_ok_p(tail(xs))
+            if al_truthy(xae_alias_eff_item_ok_p(head(xs), None))
+            else None
+        )
+
+# Mirror of the compiler's xa-fn-eff-syntax-p: `()`, `!pure`, `!cap`, `!e`, or a proper list of `!cap`/`!e`.
+def xae_alias_eff_syntax_p(eff) -> bool:
+    if (eff is None):
+        return True
+    elif symbolp(eff):
+        return xae_alias_eff_item_ok_p(eff, True)
+    elif pairp(eff):
+        return xae_alias_eff_list_ok_p(eff)
+    else:
+        return None
+
+# Substitutes a `(fn (A ...) R eff)` effect clause during alias expansion and, like the compiler's xa-ta-sub-eff,
+# rejects a substituted clause that is no longer effect syntax: `(Wrap2 !pure)` with
+# `(type (Wrap2 !e) (Handler (!io !e)))` leaves `(!io !pure)`, and `(Handler i64)` leaves `i64`.
+def xae_subst_fn_eff(eff, submap):
+    se = xae_subst_eff(eff, submap)
+    if (al_equal(se, eff) or al_truthy(xae_alias_eff_syntax_p(se))):
+        return se
+    else:
+        return xae_raise("Type error: a type alias effect parameter needs an effect argument")
+
+# Substitutes effect parameters element by element inside an effect-list type argument such as `(!io !e)`, keeping
+# each bound value verbatim (no splicing and no `!pure` dropping), exactly as the compiler expands alias arguments.
+def xae_subst_eff_elems(xs, submap, acc):
+    if (not pairp(xs)):
+        return reverse(acc)
+    else:
+        x = head(xs)
+        k = (
+            string_downcase(str(x))
+            if (symbolp(x) and (not (x is None)) and al_truthy(xae_sym_bang_p(x)))
+            else ""
+        )
+        return xae_subst_eff_elems(tail(xs), submap, cons((head(submap.get(k)) if ((al_len(k) > 0) and (k in submap)) else x), acc))
 
 # Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
 # A form whose argument list (or `fn` parameter list) is not a proper list is left unexpanded for the caller's
@@ -4569,7 +4705,7 @@ def xae_expand_type_in(texpr, smap, tpset, submap, visiting, budget):
                 elif (pairp(tail(args)) and pairp(tail(tail(args))) and (tail(tail(tail(args))) is None)):
                     eparams, _pszs, psz, b1 = xae_expand_type_list_in(head(args), smap, tpset, submap, visiting, b0, None, None, 0)
                     eret, rsz, b2 = xae_expand_type_in(head(tail(args)), smap, tpset, submap, visiting, b1)
-                    return ([hd, eparams, eret, xae_subst_eff(nth(2, args), submap)], al_wrap((2 + al_wrap((psz + rsz)))), b2)
+                    return ([hd, eparams, eret, xae_subst_fn_eff(nth(2, args), submap)], al_wrap((2 + al_wrap((psz + rsz)))), b2)
                 else:
                     return (texpr, 1, b0)
             elif al_equal(hs, "?"):
@@ -4587,6 +4723,13 @@ def xae_expand_type_in(texpr, smap, tpset, submap, visiting, budget):
                     return (([hd, et] if symbolp(et) else et), al_wrap((1 + esz)), b1)
                 else:
                     return (texpr, 1, b0)
+            elif al_truthy(xae_eff_arg_shape_p(hd)):
+                se = xae_subst_eff_elems(texpr, submap, None)
+                sz = (al_wrap((1 + xae_proper_list_len_loop(se, 0))) if pairp(se) else 1)
+                if (budget < sz):
+                    return xae_raise("Type error: type alias expansion limit exceeded")
+                else:
+                    return (se, sz, al_wrap((budget - sz)))
             else:
                 arec = (None if al_truthy(xae_sym_bang_p(hd)) else xae_lookup_alias(hs, smap))
                 if (arec is None):
@@ -4983,13 +5126,16 @@ def xae_type_expr_p(expr, smap, tpset):
     else:
         return None
 
-# Shape check for the arguments of a user-declared parameterized type, where an effect argument such as
-# `!io`, `!pure`, or a header-bound `!e` stands in for an effect parameter.
+# Shape check for the arguments of a user-declared parameterized type, allowing effect arguments
+# (`!io`, `!pure`, `!e`, and on aliases `()` / `(!io !fs)`) in effect-parameter positions.
 def xae_targ_list_p(xs, smap, tpset) -> bool:
     if (xs is None):
         return True
     elif (pairp(xs) and
-        (al_truthy(xae_eff_arg_shape_p(head(xs))) or al_truthy(xae_type_expr_p(head(xs), smap, tpset)))):
+        ((head(xs) is None) or
+            al_truthy(xae_eff_arg_shape_p(head(xs))) or
+            al_truthy(xae_eff_list_shape_p(head(xs))) or
+            al_truthy(xae_type_expr_p(head(xs), smap, tpset)))):
         return xae_targ_list_p(tail(xs), smap, tpset)
     else:
         return None
@@ -6272,13 +6418,21 @@ def xae_collect_sym_strs(xs, acc: XaeStrList) -> XaeStrList:
     else:
         return xae_collect_sym_strs(tail(xs), acc)
 
-# Records generic struct/data type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
-def xae_smap_add_all_tparams(smap: XaeSymMap, tps: XaeStrList) -> XaeSymMap:
+# Keeps only value type-parameter strings (excluding `!e` effect parameters) for the implicit `__all_tparams` scope.
+def xae_filter_val_tparams(tps: XaeStrList, acc: XaeStrList) -> XaeStrList:
     if (tps is None):
+        return reverse(acc)
+    else:
+        return xae_filter_val_tparams(tail(tps), (acc if al_truthy(xae_tparam_is_eff_p(head(tps))) else cons(head(tps), acc)))
+
+# Records generic struct/data value type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
+def xae_smap_add_all_tparams(smap: XaeSymMap, tps: XaeStrList) -> XaeSymMap:
+    vtps = xae_filter_val_tparams(tps, None)
+    if (vtps is None):
         return smap
     else:
         cur = al_map_get_or(smap, sym("__all_tparams"), {})
-        return map_put(smap, sym("__all_tparams"), xae_tparam_set(tps, cur))
+        return map_put(smap, sym("__all_tparams"), xae_tparam_set(vtps, cur))
 
 # Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 def xae_tparam_set[K](tps: list[K], acc: dict[K, bool]) -> dict[K, bool]:
@@ -6363,7 +6517,7 @@ def xae_eval_defstruct(args, genv):
         tpset = xae_tparam_set(tparams, {})
         sname = string_to_symbol(nstr)
         smap = xae_genv_structs(genv)
-        smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + nstr)), ntparams), tparams)
+        smap0 = xae_smap_add_all_tparams(map_put(map_put(smap, string_to_symbol(("__typ_decl:" + nstr)), ntparams), string_to_symbol(("__typ_params:" + nstr)), tparams), tparams)
         r2 = tail(args)
         raw_fields = xae_defstruct_raw_fields(r2, tpset, smap0)
         _fchk = xae_validate_fields(raw_fields, "Struct error", nstr, {})
@@ -6559,7 +6713,7 @@ def xae_eval_data(args, genv):
             )
             tpredsym = string_to_symbol((tlow + "-p"))
             _rtp = xae_chk_reserved_name(tpredsym)
-            smap0 = xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + tlow)), ntparams), al_at(hinfo, 2))
+            smap0 = xae_smap_add_all_tparams(map_put(map_put(smap, string_to_symbol(("__typ_decl:" + tlow)), ntparams), string_to_symbol(("__typ_params:" + tlow)), al_at(hinfo, 2)), al_at(hinfo, 2))
             _vchk = xae_data_precheck_loop(tlow, tail(args), 0)
             vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap0, {}, None, xae_tparam_set(al_at(hinfo, 2), {}))
             g1 = xae_genv_with_structs(genv, map_put(map_put(smap0, bkey, tlow), string_to_symbol(("__dtype:" + tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0))))
@@ -6614,7 +6768,7 @@ def xae_eval_type(args, genv):
         elif (not (decl is None)):
             return xae_raise(("Type error: duplicate type definition " + aname))
         else:
-            smap1 = map_put(map_put(smap, string_to_symbol(("__typ_decl:" + aname)), ntparams), string_to_symbol(("__typ_alias:" + aname)), [tparams, rhs])
+            smap1 = map_put(map_put(map_put(smap, string_to_symbol(("__typ_decl:" + aname)), ntparams), string_to_symbol(("__typ_params:" + aname)), tparams), string_to_symbol(("__typ_alias:" + aname)), [tparams, rhs])
             _cyc = xae_alias_check_dfs(aname, {}, {}, smap1)
             _val = xae_validate_and_expand_ret_type(rhs, smap1, xae_tparam_set(tparams, {}), xae_tparam_set(tparams, {}))
             return (None, xae_genv_with_structs(genv, smap1))
@@ -15074,7 +15228,7 @@ def xae_prescan_collect_loop(forms, smap, sd_seen, al_seen, al_names):
                     if (nm in al_seen):
                         return xae_raise(("Type error: duplicate type definition " + nm))
                     else:
-                        return xae_prescan_collect_loop(tail(forms), xae_smap_add_all_tparams(map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), tps), map_put(sd_seen, nm, True), al_seen, al_names)
+                        return xae_prescan_collect_loop(tail(forms), xae_smap_add_all_tparams(map_put(map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), string_to_symbol(("__typ_params:" + nm)), reverse(tps)), tps), map_put(sd_seen, nm, True), al_seen, al_names)
                 else:
                     return xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
             elif al_equal(hn, "type"):
@@ -15091,7 +15245,7 @@ def xae_prescan_collect_loop(forms, smap, sd_seen, al_seen, al_names):
                     elif (nm in sd_seen):
                         return xae_raise(("Type error: duplicate type definition " + nm))
                     else:
-                        sm1 = map_put(map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), string_to_symbol(("__typ_alias:" + nm)), [tps, rhs])
+                        sm1 = map_put(map_put(map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), string_to_symbol(("__typ_params:" + nm)), tps), string_to_symbol(("__typ_alias:" + nm)), [tps, rhs])
                         return xae_prescan_collect_loop(tail(forms), sm1, sd_seen, map_put(al_seen, nm, True), cons(nm, al_names))
             else:
                 return xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
@@ -15503,13 +15657,19 @@ def xae_pv_shape_form_c(hn, args):
     else:
         return True
 
-# declarations (type names, binder heads): every symbol is checked as a binder name
+# declarations (type names, binder heads): every symbol is checked as a binder name, skipping normalized `(quote <f64>)` literals.
 def xae_pv_decl(d):
     if symbolp(d):
         if al_truthy(xae_pv_bad_bind_p(str(d), None)):
             return xae_pv_forbid(str(d))
         else:
             return True
+    elif (pairp(d) and
+        al_eq(head(d), sym("quote")) and
+        pairp(tail(d)) and
+        (tail(tail(d)) is None) and
+        f64p(head(tail(d)))):
+        return True
     elif pairp(d):
         return xae_pv_decl_list(d)
     else:
@@ -24324,7 +24484,51 @@ def xae_parity_t7_types():
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 (
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xae_check_eval("t9b-vecn-boxed-struct-parity", "(struct BoxS (a str) (b str))\n       (def f ((v (vec any 3))) -> i64 (len v))\n       (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))", [3, 3])
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    xae_assert_run("t9b-f64-ret-refinement-lit", "(def f ((x f64)) -> (f64 (f64> result 0.0)) x) (f 1.5)", 1.5, xae_make_env_ct())
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9b-vecn-float-len-type-err", "(def f ((v (f64-vec 4.0))) -> i64 1) 1", "Type error: type f64-vec expects 0 type arguments, got 1", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("t9b-alias-val-in-unused-eff-slot-accepted", "(type (Phantom !e) i64) (def f ((x (Phantom i64))) -> i64 1) 1", 1, xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("t9b-nominal-list-eff-accepted", "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router (!io !fs)))) -> i64 1) 1", 1, xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9b-nominal-empty-eff-rejected", "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router ()))) -> i64 1) 1", "Type error: invalid type argument nil", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9b-nominal-swapped-args-rejected", "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e)))) (def f ((p (Pipe !io i64))) -> i64 1) 1", "Type error: uniqueness annotation ! is only allowed at top level", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9b-nominal-eff-in-val-slot-rejected", "(struct (Box a) (v a)) (def f ((b (Box !io))) -> i64 1) 1", "Type error: uniqueness annotation ! is only allowed at top level", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9b-nominal-val-in-eff-slot-rejected", "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router i64))) -> i64 1) 1", "Type error: type router expects an effect argument for !e, got i64", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9b-alias-val-in-used-eff-slot-rejected", "(type (Handler !e) (fn (i64) i64 !e)) (def f ((h (Handler i64))) -> i64 1) 1", "Type error: a type alias effect parameter needs an effect argument", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9b-alias-nested-pure-eff-rejected", "(type (Handler !e) (fn (i64) i64 !e)) (type (Wrap2 !e) (Handler (!io !e))) (def f ((h (Wrap2 !pure))) -> i64 1) 1", "Type error: a type alias effect parameter needs an effect argument", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("t9b-alias-eff-empty-list-and-subst", "(type (Handler !e) (fn (i64) i64 !e))\n       (type (Wrap !e) (fn (i64) i64 (!io !e)))\n       (type (Wrap2 !e) (Handler (!io !e)))\n       (def f1 ((h (Handler ()))) -> (Handler ()) h)\n       (def f2 ((h (Handler (!io !fs)))) -> (Handler (!io !fs)) h)\n       (def f3 ((h (Wrap !pure))) -> i64 (funcall h 41))\n       (def f4 ((h (Wrap ()))) -> i64 (funcall h 41))\n       (def f5 ((h (Wrap (!fs !net)))) -> i64 (funcall h 41))\n       (def f6 ((h (Wrap2 !fs))) -> i64 (funcall h 41))\n       (let ((inc (lambda ((x i64)) -> i64 (+ x 1))))\n         (list (funcall (f1 inc) 41) (funcall (f2 inc) 41) (f3 inc) (f4 inc) (f5 inc) (f6 inc)))", [42, 42, 42, 42, 42, 42], xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_check_eval("t9b-vecn-boxed-struct-parity", "(struct BoxS (a str) (b str))\n       (def f ((v (vec any 3))) -> i64 (len v))\n       (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))", [3, 3]))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        )
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         if al_truthy(xae_check_error("t9b-vecn-raw-struct-rejected", "(struct RawP (x i64) (y i64)) (def f ((v (vec i64 3))) v) (f (make-rawp 1 2))"))
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         else None
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     )

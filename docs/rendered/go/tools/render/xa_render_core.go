@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 418 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 423 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3602,6 +3602,13 @@ func xarStblWithEvset(stbl any, evset any) any {
 	}
 }
 
+// Attach the enclosing declaration's value type-parameter set and `!e` effect-variable set to `stbl`.
+func xarStblWithHdrParams(stbl any, tpset any, tparams any) any {
+	_vtps, evars := xarPartitionTparams(tparams)
+	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
+	return xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
+}
+
 // Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
 func xarCurEvset(stbl any) any {
 	if (stbl == nil) {
@@ -4259,9 +4266,79 @@ func xarEvsetEffArgP(a any, tp any, evset any) bool {
 	)
 }
 
+// Recognize built-in Alien type constructors whose arguments must never be stripped as user effect arguments.
+func xarBuiltinTypeCtorP(hn string) bool {
+	return alOr(
+		alEqual(hn, "?"),
+		func() any {
+			return alOr(
+				alEqual(hn, "or"),
+				func() any {
+					return alOr(
+						alEqual(hn, "tuple"),
+						func() any {
+							return alOr(
+								alEqual(hn, "values"),
+								func() any {
+									return alOr(
+										alEqual(hn, "future"),
+										func() any {
+											return alOr(
+												alEqual(hn, "pid"),
+												func() any {
+													return alOr(
+														alEqual(hn, "list"),
+														func() any {
+															return alOr(
+																alEqual(hn, "vec"),
+																func() any {
+																	return alOr(
+																		alEqual(hn, "pvec"),
+																		func() any {
+																			return alOr(
+																				alEqual(hn, "map"),
+																				func() any {
+																					return alOr(
+																						alEqual(hn, "pair"),
+																						func() any {
+																							return alOr(
+																								alEqual(hn, "fn"),
+																								func() any {
+																									return alOr(
+																										alEqual(hn, "function"),
+																										func() any {
+																											return alOr(alEqual(hn, "struct"), func() any { return xarPrimVecHeadP(hn) })
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
-// (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
-// or a declared effect variable applied to an unresolved (imported or external) constructor.
+// (`(!io !fs)`), the pure spec `()` (on declared effect slots or unresolved constructors), any `!`-symbol
+// filling a declared `!e` slot of the applied header, or a declared effect variable applied to an unresolved constructor.
 func xarEffTypeArgP(a any, tp any, evset any) bool {
 	tpEff := alAnd(stringp(tp), func() any { return xarEffVarStrP(tp) })
 	if alTruthy(xarBangSymP(a)) {
@@ -4272,7 +4349,7 @@ func xarEffTypeArgP(a any, tp any, evset any) bool {
 			},
 		)
 	} else if (a == nil) {
-		return tpEff
+		return alOr(tpEff, func() any { return alEqual(tp, "") })
 	} else if (pairp(a) && alTruthy(xarProperListP(a)) && alTruthy(xarAllP(a, xarEffSymValidP))) {
 		return true
 	} else {
@@ -4314,10 +4391,10 @@ func xarAnyEffShapedArgP(args any) bool {
 }
 
 // Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
-// type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
-// view are untouched.
+// type parameter list carries value types only; built-in constructors, uniqueness sigils (`!vec`, `!Node`),
+// and the `compact` view are untouched.
 func xarStripEffTypeArgs(args any, hn any, stbl any, modCtx any) any {
-	if (!alTruthy(xarAnyEffShapedArgP(args))) {
+	if (alTruthy(xarBuiltinTypeCtorP(hn)) || (!alTruthy(xarAnyEffShapedArgP(args)))) {
 		return args
 	} else {
 		return xarStripEffArgsLoop(args, xarResolveTypeTparams(hn, stbl, modCtx), xarCurEvset(stbl), nil)
@@ -5233,9 +5310,88 @@ func xarTparamStrsToSet(tps XarStrList, m XarStrSet) XarStrSet {
 	}
 }
 
+// Check whether a compound type application carries a module-qualified constructor or an effect-shaped argument
+// (e.g. `(ExtRouter !e)`, `(ExtRouter !io)`, `(ExtRouter ())`, `(m/ExtBox i64)`) so single-field structs using
+// imported/external parameterized types are never split into two untyped fields.
+func xarExtTypeAppP(ty any, evset any) bool {
+	return alAnd(
+		pairp(ty),
+		func() any {
+			return alAnd(
+				symbolp(alHead(ty)),
+				func() any {
+					return alAnd(
+						(!(alHead(ty) == nil)),
+						func() any {
+							return alAnd(
+								(!(alEq(alHead(ty), true))),
+								func() any {
+									return alAnd(
+										xarProperListP(ty),
+										func() any {
+											return alAnd(
+												pairp(alTail(ty)),
+												func() any {
+													return func() any {
+														hs := alStr(alHead(ty))
+														return alOr(
+															(stringFind(hs, "/", 0) >= 0),
+															func() any {
+																return xarAnyEffArgForEvsetP(alTail(ty), evset)
+															},
+														)
+													}()
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`.
+func xarAnyEffArgForEvsetP(args any, evset any) bool {
+	if (!pairp(args)) {
+		return nil
+	} else if alTruthy(func() any {
+		a := alHead(args)
+		return alOr(
+			(a == nil),
+			func() any {
+				return alOr(
+					xarCapTypeArgP(a),
+					func() any {
+						return alOr(
+							xarEvsetEffArgP(a, "", evset),
+							func() any {
+								return alAnd(
+									pairp(a),
+									func() any {
+										return alAnd(xarProperListP(a), func() any { return xarAllP(a, xarEffSymValidP) })
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xarAnyEffArgForEvsetP(alTail(args), evset)
+	}
+}
+
 // Stats vec: (vec defuns structs eff-fns sys-exec jit spawn pmap stbl io)
 // Normalize both `(struct S f1 f2)` and `(struct S (f1 f2))` field syntax, distinguishing a single
-// typed field `(x i64)` from a field list.
+// typed field `(x i64)` (including imported effect-parameterized types) from a field list.
 func xarStructFieldsCtx(form any, stbl any, tpset any, modCtx any) any {
 	r2 := alTail(alTail(form))
 	if (r2 == nil) {
@@ -5252,7 +5408,8 @@ func xarStructFieldsCtx(form any, stbl any, tpset any, modCtx any) any {
 			if (symbolp(alHead(f0)) &&
 				pairp(alTail(f0)) &&
 				(alTail(alTail(f0)) == nil) &&
-				alTruthy(xarIsTypeExprCtxP(alHead(alTail(f0)), stbl, tpset, modCtx))) {
+				(alTruthy(xarIsTypeExprCtxP(alHead(alTail(f0)), stbl, tpset, modCtx)) ||
+					alTruthy(xarExtTypeAppP(alHead(alTail(f0)), xarCurEvset(stbl))))) {
 				return r2
 			} else {
 				return f0
@@ -5268,11 +5425,12 @@ func xarStructFieldsWith(form any, stbl any, tpset any) any {
 	return xarStructFieldsCtx(form, stbl, tpset, nil)
 }
 
-// Extract normalized struct field specs by deriving the type-parameter set directly from the struct
-// header.
+// Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header.
 func xarStructFields(form any, stbl any) any {
 	_sym, _raw, tps := xarSplitTypeHdr(alHead(alTail(form)))
-	return xarStructFieldsWith(form, stbl, xarTparamStrsToSet(tps, map[any]any{}))
+	tpset := xarTparamStrsToSet(xarValueTparams(tps), map[any]any{})
+	stblTp := xarStblWithHdrParams(stbl, tpset, tps)
+	return xarStructFieldsWith(form, stblTp, tpset)
 }
 
 // Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
@@ -7031,8 +7189,9 @@ func xarPrescanTypeFieldsLoop(forms any, stbl any, modCtx any, modPfx any) any {
 				alTruthy(xarCoreMTypeHdrP(alHead(alTail(f))))) {
 				_ssym, sname, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				slow := stringDowncase(sname)
-				tpset := xarTparamStrsToSet(tps, map[any]any{})
-				fields := xarStructFieldsCtx(f, stbl, tpset, modCtx)
+				tpset := xarTparamStrsToSet(xarValueTparams(tps), map[any]any{})
+				stblTp := xarStblWithHdrParams(stbl, tpset, tps)
+				fields := xarStructFieldsCtx(f, stblTp, tpset, modCtx)
 				fnames := xarFieldNamesLoop(fields, nil)
 				ftys := xarFieldTysLoop(fields, tpset, nil)
 				st0 := func() any {
@@ -7429,18 +7588,68 @@ func xarLamvarCallK(callee any, stbl any) any {
 	}
 }
 
-// Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
-func xarSizedVecPush(f any, stk any) any {
+// Push every element of a form onto the length-indexed-vector scan worklist paired with its active type-param set.
+func xarSizedVecPush(f any, tpset any, stk any) any {
 	if (!pairp(f)) {
 		return stk
 	} else {
-		return xarSizedVecPush(alTail(f), alCons(alHead(f), stk))
+		return xarSizedVecPush(alTail(f), tpset, alCons(alCons(alHead(f), tpset), stk))
+	}
+}
+
+// Extract the enclosing declaration's value type-parameter set when a form introduces a generic header,
+// so `(vec a 4)` inside `(def (f a) ...)` / `(struct (S a) ...)` / `(data (D a) ...)` / `(type (T a) ...)`
+// is recognized as a length-indexed vector and emits Python's `from typing import Annotated`.
+func xarSizedVecChildTpset(f any, curTpset any) any {
+	if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+		hn := stringDowncase(alStr(alHead(f)))
+		if (alEqual(hn, "def") ||
+			alEqual(hn, "def-") ||
+			alEqual(hn, "defun") ||
+			alEqual(hn, "defun-local")) {
+			if alTruthy(xarFnHdrP(alHead(alTail(f)))) {
+				_fs, _fr, tps := xarSplitFnHdr(alHead(alTail(f)))
+				vtps := xarValueTparams(tps)
+				if (vtps == nil) {
+					return curTpset
+				} else {
+					return xarTparamStrsToSet(
+						vtps,
+						func() any { if (curTpset == nil) { return map[any]any{} }; return curTpset }(),
+					)
+				}
+			} else {
+				return curTpset
+			}
+		} else if (alEqual(hn, "struct") ||
+			alEqual(hn, "defstruct") ||
+			alEqual(hn, "data") ||
+			alEqual(hn, "type")) {
+			if pairp(alHead(alTail(f))) {
+				_ts, _tr, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				vtps := xarValueTparams(tps)
+				if (vtps == nil) {
+					return curTpset
+				} else {
+					return xarTparamStrsToSet(
+						vtps,
+						func() any { if (curTpset == nil) { return map[any]any{} }; return curTpset }(),
+					)
+				}
+			} else {
+				return curTpset
+			}
+		} else {
+			return curTpset
+		}
+	} else {
+		return curTpset
 	}
 }
 
 // Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
-// the element type to reject value forms such as the `(vec 1 2)` vector literal.
-func xarSizedVecFormP(f any, stbl any) any {
+// the element type (under the active generic `tpset`) to reject value forms such as `(vec 1 2)`.
+func xarSizedVecFormP(f any, stbl any, tpset any) any {
 	return alAnd(
 		pairp(f),
 		func() any {
@@ -7462,7 +7671,17 @@ func xarSizedVecFormP(f any, stbl any) any {
 												if alTruthy(xarPrimVecHeadP(hn)) {
 													return (xarPrimVecLen(args) >= 0)
 												} else if (alEqual(hn, "vec") || alEqual(hn, "pvec")) {
-													return alAnd((xarVecTailLen(args) >= 0), func() any { return xarIsTypeExprP(alHead(args), stbl) })
+													return alAnd(
+														(xarVecTailLen(args) >= 0),
+														func() any {
+															return xarIsTypeExprCtxP(
+																alHead(args),
+																stbl,
+																func() any { if (tpset == nil) { return map[any]any{} }; return tpset }(),
+																nil,
+															)
+														},
+													)
 												} else {
 													return nil
 												}
@@ -7484,12 +7703,18 @@ func xarSizedVecFormP(f any, stbl any) any {
 func xarPrescanSizedVecLoop(stk any, stbl any) any {
 	if (!pairp(stk)) {
 		return stbl
-	} else if (!pairp(alHead(stk))) {
-		return xarPrescanSizedVecLoop(alTail(stk), stbl)
-	} else if alTruthy(xarSizedVecFormP(alHead(stk), stbl)) {
-		return alPut(stbl, "__has_sized_vec", true)
 	} else {
-		return xarPrescanSizedVecLoop(xarSizedVecPush(alHead(stk), alTail(stk)), stbl)
+		it := alHead(stk)
+		f := alHead(it)
+		tpset := alTail(it)
+		rem := alTail(stk)
+		if (!pairp(f)) {
+			return xarPrescanSizedVecLoop(rem, stbl)
+		} else if alTruthy(xarSizedVecFormP(f, stbl, tpset)) {
+			return alPut(stbl, "__has_sized_vec", true)
+		} else {
+			return xarPrescanSizedVecLoop(xarSizedVecPush(f, xarSizedVecChildTpset(f, tpset), rem), stbl)
+		}
 	}
 }
 
@@ -7501,7 +7726,7 @@ func xarPrescanTopLoop(forms any, df any, st any, ef any, sx any, jt any, sp any
 	s2 := xarPrescanTypeFieldsLoop(forms, s1b, map[any]any{}, nil)
 	s3 := xarPrescanVarfnsLoop(forms, s2, nil)
 	s4 := xarPrescanLamvarsLoop(forms, s3)
-	s5 := xarPrescanSizedVecLoop([]any{forms}, s4)
+	s5 := xarPrescanSizedVecLoop([]any{alCons(forms, nil)}, s4)
 	return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, map[any]any{}, nil)
 }
 

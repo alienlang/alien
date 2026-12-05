@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 421 fns, 12 structs | 63 effectful]
+% [Alien pure view (erlang) | 422 fns, 12 structs | 63 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -2685,6 +2685,15 @@ ed_window_self_check() ->
     ((ed_encode_point(ed_scalarmult(K, Tbl, true)) =:= ed_encode_point(ed_scalarmult(K, Tbl, nil))) andalso
         (ed_encode_point(ed_scalarmult(Lb, Tbl, true)) =:= ed_encode_point(ed_identity()))).
 
+%% ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+%% y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
+%% or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
+% local
+% -spec ed_decode_self_check() -> boolean().
+ed_decode_self_check() ->
+    ((not al_null(ed_decode_point((bytes_byte(3) ++ zero_bytes(31))))) andalso
+        al_null(ed_decode_point(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")))).
+
 %% Encode Ed25519 point to 32 bytes.
 % local
 % -spec ed_encode_point(list(field())) -> string().
@@ -4542,13 +4551,17 @@ acr_tls_self_check() ->
                                                                                                                                                                 true ->
                                                                                                                                                                     case al_truthy(ed_window_self_check()) of
                                                                                                                                                                         true ->
-                                                                                                                                                                            case al_truthy(tls_post_hs_self_check()) of
+                                                                                                                                                                            case al_truthy(ed_decode_self_check()) of
                                                                                                                                                                                 true ->
-                                                                                                                                                                                    case al_truthy(https_self_check()) of
+                                                                                                                                                                                    case al_truthy(tls_post_hs_self_check()) of
                                                                                                                                                                                         true ->
-                                                                                                                                                                                            case al_truthy(tls_cert_msg_self_check()) of
+                                                                                                                                                                                            case al_truthy(https_self_check()) of
                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                    case al_truthy(tls_aes_alpn_self_check()) of true -> x509_self_check(); false -> nil end;
+                                                                                                                                                                                                    case al_truthy(tls_cert_msg_self_check()) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case al_truthy(tls_aes_alpn_self_check()) of true -> x509_self_check(); false -> nil end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                             end;
                                                                                                                                                                                         false -> nil

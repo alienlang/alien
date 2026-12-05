@@ -5590,7 +5590,7 @@ pub fn xar_cpp_render_defstruct_env(form: Val, env: Val, stbl: Val, fwd_types: V
     let tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, (!al_truthy(was_fwd)), None);
     let tdecl_ctor = xar_cpp_fmt_tparams_decl(tvars, None);
     let tuse = xar_cpp_fmt_tparams_use(tvars);
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams);
     let fields = xar_struct_fields_ctx(
         form,
         stbl_tp,
@@ -5826,7 +5826,7 @@ pub fn xar_cpp_render_data_env(form: Val, env: Val, stbl: Val, fwd_types: Val, b
     let decl_names = xar_cpp_data_decl_names(vs, tname, cm, stbl, kw, single_same, None);
     let was_fwd = ((!fwd_types.is_none()) && fwd_types.contains_key(tlow));
     let (tvars, tpset) = xar_cpp_disambig_tparams(tparams, kw, env, stbl, decl_names);
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams);
     let tdecl_def = xar_cpp_fmt_tparams_decl_opts(tvars, true, None);
     let is_rec = if (!al_truthy(single_same)) {
         (if (!vs.is_none()) { xar_cpp_data_is_self_rec_p(vs, tlow) } else { None })
@@ -5852,7 +5852,7 @@ pub fn xar_cpp_render_type_alias_env(form: Val, env: Val, stbl: Val) -> Val {
     let cname = xar_cpp_decl_pascal(tname_raw, xar_env_curmod(env), stbl, kw);
     let (tvars, tpset) = xar_cpp_disambig_tparams(tparams, kw, env, stbl, vec![cname]);
     let tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, true, None);
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams);
     let rhs = xar_cpp_render_type_tp(head(tail(tail(form))), kw, env, stbl_tp, tpset);
     concat(tdecl, "using ", cname, " = ", rhs, ";\n\n")
 }

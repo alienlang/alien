@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1187 fns, 0 structs | 79 effectful]
+# [Alien pure view (python) | 1215 fns, 0 structs | 81 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3378,6 +3378,7 @@ def xal_defstruct_raw_fields_with(r2, tmap, tparams):
             pairp(tail(f0)) and
             (tail(tail(f0)) is None) and
             (al_truthy(xal_known_type_sym_p(head(tail(f0)))) or
+                al_truthy(xal_sym_bang_p(head(tail(f0)))) or
                 al_truthy(xal_reserved_type_name_p(head(tail(f0)))) or
                 pairp(head(tail(f0))) or
                 (symbolp(head(tail(f0))) and (xal_last_slash_loop(str(head(tail(f0))), 0, -1) >= 0)) or
@@ -21512,17 +21513,63 @@ def xal_st_lean_comment_end(src: str, i: int, n: int, depth: int) -> int:
     else:
         return xal_st_lean_comment_end(src, al_wrap((i + 1)), n, depth)
 
-# Skip a generated Lean string or character literal, honoring escaped delimiters.
+# Skip a Lean string literal, honoring escapes; -1 when it is unterminated. A `{` rejects it too: any
+# interpolatedStr syntax (s!, f!, or Macro.trace[...] with no bang) lexes `{...}` as code this scanner cannot see.
 # local
-def xal_st_lean_quote_end(src: str, i: int, n: int, quote_byte: int) -> int:
+def xal_st_lean_str_end(src: str, i: int, n: int) -> int:
     if (i >= n):
         return -1
-    elif al_num_eq(al_at(src, i), quote_byte):
+    elif al_num_eq(al_at(src, i), 34):
         return al_wrap((i + 1))
     elif al_num_eq(al_at(src, i), 92):
-        return xal_st_lean_quote_end(src, al_wrap((i + 2)), n, quote_byte)
+        return xal_st_lean_str_end(src, al_wrap((i + 2)), n)
+    elif al_num_eq(al_at(src, i), 123):
+        return -1
     else:
-        return xal_st_lean_quote_end(src, al_wrap((i + 1)), n, quote_byte)
+        return xal_st_lean_str_end(src, al_wrap((i + 1)), n)
+
+# True when k hexadecimal digits start at i, as Lean's \x (2) and \u (4) character escapes require.
+# local
+def xal_st_lean_hex_run_p(src: str, i: int, k: int, n: int) -> bool:
+    return (
+        True
+        if al_num_eq(k, 0)
+        else (
+            (
+                xal_st_lean_hex_run_p(src, al_wrap((i + 1)), al_wrap((k - 1)), n)
+                if al_truthy((
+                    lambda b:
+                        al_or(
+                            xal_st_digit_p(b),
+                            lambda: ((al_bool((b >= 97)) and al_bool((b <= 102))) or (al_bool((b >= 65)) and al_bool((b <= 70))))
+                        )
+                )(al_at(src, i)))
+                else None
+            )
+            if (i < n)
+            else None
+        )
+    )
+
+# End of a character literal whose body starts at i, matching Lean's charLitFnAux: one non-quote scalar or one
+# escape (\\ \" \' \r \n \t, \x with 2 hex digits, \u with 4), then the closing quote; -1 for anything Lean rejects.
+# local
+def xal_st_lean_char_end(src: str, i: int, n: int) -> int:
+    if (i >= n):
+        return -1
+    else:
+        b = al_at(src, i)
+        e = (al_at(src, al_wrap((i + 1))) if (al_wrap((i + 1)) < n) else -1)
+        body = (-1 if al_num_eq(b, 39) else (tail(xal_st_lean_scalar(src, i, n)) if (not al_num_eq(b, 92)) else (al_wrap((i + 2)) if (al_num_eq(e, 92) or
+            al_num_eq(e, 34) or
+            al_num_eq(e, 39) or
+            al_num_eq(e, 114) or
+            al_num_eq(e, 110) or
+            al_num_eq(e, 116)) else (al_wrap((i + 4)) if (al_num_eq(e, 120) and al_truthy(xal_st_lean_hex_run_p(src, al_wrap((i + 2)), 2, n))) else (al_wrap((i + 6)) if (al_num_eq(e, 117) and al_truthy(xal_st_lean_hex_run_p(src, al_wrap((i + 2)), 4, n))) else -1)))))
+        if ((body >= 0) and (body < n) and al_num_eq(al_at(src, body), 39)):
+            return al_wrap((body + 1))
+        else:
+            return -1
 
 # Find the opening quote of a raw string after its optional hashes, or the first non-hash byte.
 # local
@@ -21665,7 +21712,17 @@ def xal_st_lean_word_end(src: str, i: int, n: int) -> int:
         else:
             return xal_st_lean_qualified_end(src, i, n)
 
-# Skip whitespace and comments between tokens; return -1 for an unclosed block comment.
+# Match Lean 4.36.0's exact Char.isWhitespace set (`\t`, `\n`, `\r`, `' '`), excluding `\v` (11) and `\f` (12).
+# local
+def xal_st_lean_ws_p(c: int) -> bool:
+    return (
+        al_bool(al_num_eq(c, 32)) or
+        (al_bool(al_num_eq(c, 9)) or (al_bool(al_num_eq(c, 10)) or al_bool(al_num_eq(c, 13))))
+    )
+
+# Skip whitespace and comments between tokens; return -1 for an unclosed block comment. Like Lean's `whitespace`,
+# a block comment consumes the character after `/-` before it nests (`/-/- -/` is one level), and the doc openers
+# `/--` and `/-!` start their body at the same offset.
 # local
 def xal_st_lean_trivia_end(src: str, i: int, n: int) -> int:
     if ((i < 0) or (i >= n)):
@@ -21677,10 +21734,12 @@ def xal_st_lean_trivia_end(src: str, i: int, n: int) -> int:
         else:
             return xal_st_lean_trivia_end(src, al_wrap((nl + 1)), n)
     elif al_truthy(string_eq_at(src, i, "/-")):
-        return xal_st_lean_trivia_end(src, xal_st_lean_comment_end(src, al_wrap((i + 2)), n, 1), n)
+        if (al_wrap((i + 2)) >= n):
+            return -1
+        else:
+            return xal_st_lean_trivia_end(src, xal_st_lean_comment_end(src, al_wrap((i + 3)), n, 1), n)
     else:
-        c = al_at(src, i)
-        if (al_num_eq(c, 32) or ((c >= 9) and (c <= 13))):
+        if al_truthy(xal_st_lean_ws_p(al_at(src, i))):
             return xal_st_lean_trivia_end(src, al_wrap((i + 1)), n)
         else:
             return i
@@ -21697,8 +21756,762 @@ def xal_st_lean_bang_string_p(src: str, ed: int, n: int) -> bool:
         else None
     )
 
+# True when the name token `[i, ed)` is exactly `trace` and the next token past trivia opens a string (`"` or a raw
+# `r#*"`): the Init `trace "msg"` tactic prints msg verbatim, so it can forge a `'T' does not depend on any axioms`
+# line (opus1-rev-r33 MED-1), while a bare `trace` variable or field (`trace.length`) stays legal.
+# local
+def xal_st_lean_trace_string_p(src: str, i: int, ed: int, n: int) -> bool:
+    return (
+        (
+            (
+                lambda j:
+                    (
+                        True
+                        if (j < 0)
+                        else (
+                            (
+                                True
+                                if al_num_eq(al_at(src, j), 34)
+                                else (
+                                    (
+                                        lambda q:
+                                            (al_bool((q < n)) and al_bool(al_num_eq(al_at(src, q), 34)))
+                                    )(xal_st_lean_raw_start(src, al_wrap((j + 1)), n))
+                                    if al_num_eq(al_at(src, j), 114)
+                                    else None
+                                )
+                            )
+                            if (j < n)
+                            else None
+                        )
+                    )
+            )(xal_st_lean_trivia_end(src, ed, n))
+            if al_truthy(string_eq_at(src, i, "trace"))
+            else None
+        )
+        if al_num_eq(al_wrap((ed - i)), 5)
+        else None
+    )
+
+# True when the name token `[i, ed)` is exactly `simpa` and the next token past trivia is `?`: Init's `"simpa" "?"?`
+# syntax makes `simpa ? using h` the `simpa?` suggestion printer written with a space (opus1-rev-r35 MED-1).
+# local
+def xal_st_lean_simpa_query_p(src: str, i: int, ed: int, n: int) -> bool:
+    return (
+        (
+            (
+                lambda j:
+                    (al_bool((j < 0)) or (al_bool((j < n)) and al_bool(al_num_eq(al_at(src, j), 63))))
+            )(xal_st_lean_trivia_end(src, ed, n))
+            if al_truthy(string_eq_at(src, i, "simpa"))
+            else None
+        )
+        if al_num_eq(al_wrap((ed - i)), 5)
+        else None
+    )
+
+# Count the dots of a `.`, `..` or `...` token starting at i.
+# local
+def xal_st_lean_dot_run(src: str, i: int, n: int, k: int) -> int:
+    if ((i < n) and al_num_eq(al_at(src, i), 46)):
+        return xal_st_lean_dot_run(src, al_wrap((i + 1)), n, al_wrap((k + 1)))
+    else:
+        return k
+
+# Skip the decimal digits of a projection index such as the 1 in p.1.
+# local
+def xal_st_lean_digits_end(src: str, i: int, n: int) -> int:
+    if ((i < n) and al_truthy(xal_st_digit_p(al_at(src, i)))):
+        return xal_st_lean_digits_end(src, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# True at the start of the source or right after Lean whitespace, where Lean starts a token exactly where this scanner does.
+# local
+def xal_st_lean_gap_p(src: str, i: int) -> bool:
+    return (True if al_num_eq(i, 0) else xal_st_lean_ws_p(al_at(src, al_wrap((i - 1)))))
+
+# True right after a pure grouping or separator delimiter (`(`, `[`, `{`, `,`, `;`) that starts identifiers like `(t' = t)`.
+# local
+def xal_st_lean_open_delim_p(src: str, i: int) -> bool:
+    return (
+        (
+            lambda c:
+                (
+                    al_bool(al_num_eq(c, 40)) or
+                    (
+                        al_bool(al_num_eq(c, 91)) or
+                        (al_bool(al_num_eq(c, 123)) or (al_bool(al_num_eq(c, 44)) or al_bool(al_num_eq(c, 59))))
+                    )
+                )
+        )(al_at(src, al_wrap((i - 1))))
+        if (i > 0)
+        else None
+    )
+
+# True when a scanned word slice `[q, ed)` contains a single quote `'`.
+# local
+def xal_st_lean_word_has_prime_p(src: str, q: int, ed: int) -> bool:
+    return (
+        (
+            True
+            if al_num_eq(al_at(src, q), 39)
+            else xal_st_lean_word_has_prime_p(src, al_wrap((q + 1)), ed)
+        )
+        if (q < ed)
+        else None
+    )
+
+# True when any `'` inside `[q, ed)` opens a valid Lean character literal (e.g. `(g'"'`).
+# local
+def xal_st_lean_word_prime_char_p(src: str, q: int, ed: int, n: int) -> bool:
+    return (
+        (
+            True
+            if (al_num_eq(al_at(src, q), 39) and (xal_st_lean_char_end(src, al_wrap((q + 1)), n) >= 0))
+            else xal_st_lean_word_prime_char_p(src, al_wrap((q + 1)), ed, n)
+        )
+        if (q < ed)
+        else None
+    )
+
+# True when a scanned word ends in `r` immediately before `#*"`, which could glue a raw string onto a preceding token.
+# local
+def xal_st_lean_word_raw_tail_p(src: str, ed: int, n: int) -> bool:
+    return (
+        (
+            (
+                lambda raw:
+                    (al_bool((raw < n)) and al_bool(al_num_eq(al_at(src, raw), 34)))
+            )(xal_st_lean_raw_start(src, ed, n))
+            if al_num_eq(al_at(src, al_wrap((ed - 1))), 114)
+            else None
+        )
+        if (ed > 0)
+        else None
+    )
+
+# True when a single Lean name component `[i, ed)` (unescaped or inside `«...»`) names a forbidden Init unsafe
+# axiom/cast, compiler-trust primitive, decide-config field, debug/warning option, csimp/extern attribute, the
+# import-time IO attribute `init`/`builtin_init` (rev-3 R41 HIGH-3), the `prelude` header or `Lake` package, a
+# `dbg*`/`panic*`/`assert!`/`unreachable!`/`debug_assert!` printer, the goal/proof printers `trace_state`,
+# `show_term`, `show_term_elab` and `by?` (opus1-rev-r33 MED-1), the `?` suggestion printers of Lean 4.36.0's Init,
+# Std and builtin syntax (`recall?`, the `simp?`/`dsimp?`/`simp_all?`/`simpa?` families, `exact?`, `apply?`, `rw?`,
+# `try?`, `grind?`, `lia?`, `mvcgen?`, `invariants?`, `finish?`, `cases?`, `rcases?`, `rintro?`, `termination_by?`,
+# `register_try?_tactic`) and the grind-mode state printers `show_state`, `show_asserted`, `show_true`, `show_false`,
+# `show_eqcs`, `show_cases`, `show_local_thms` and `show_goals`, all of which print with zero warnings
+# (opus1-rev-r35 MED-1), the elaboration-time host file read
+# `include_str`, a `Macro`/`Syntax` builder (rev-1 R60 CRIT-1/CRIT-3), or the metaprogramming hierarchies
+# `Lean`, `LeanExport`, `LeanIR`, `Leanc` and `LeanChecker`: one `import Lean` plus `@[tactic ...]` is enough
+# to add an axiom from inside a tactic and close `(1 : Nat) = 2` with `by rfl` (opus1-rev-r29 HIGH-1).
+# local
+def xal_st_lean_bad_ident_p(src: str, i: int, ed: int) -> bool:
+    w = al_wrap((ed - i))
+    return al_or(
+        (
+            al_or(string_eq_at(src, i, "by?"), lambda: string_eq_at(src, i, "rw?"))
+            if al_num_eq(w, 3)
+            else None
+        ),
+        lambda: al_or(
+            (
+                al_or(
+                    string_eq_at(src, i, "init"),
+                    lambda: al_or(
+                        string_eq_at(src, i, "Lake"),
+                        lambda: al_or(
+                            string_eq_at(src, i, "Lean"),
+                            lambda: al_or(string_eq_at(src, i, "try?"), lambda: string_eq_at(src, i, "lia?"))
+                        )
+                    )
+                )
+                if al_num_eq(w, 4)
+                else None
+            ),
+            lambda: al_or(
+                (
+                    al_or(
+                        string_eq_at(src, i, "csimp"),
+                        lambda: al_or(
+                            string_eq_at(src, i, "debug"),
+                            lambda: al_or(
+                                string_eq_at(src, i, "lcAny"),
+                                lambda: al_or(
+                                    string_eq_at(src, i, "lcInv"),
+                                    lambda: al_or(
+                                        string_eq_at(src, i, "panic"),
+                                        lambda: al_or(
+                                            string_eq_at(src, i, "Macro"),
+                                            lambda: al_or(
+                                                string_eq_at(src, i, "mkStr"),
+                                                lambda: al_or(
+                                                    string_eq_at(src, i, "Leanc"),
+                                                    lambda: al_or(string_eq_at(src, i, "simp?"), lambda: string_eq_at(src, i, "lia!?"))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    if al_num_eq(w, 5)
+                    else None
+                ),
+                lambda: al_or(
+                    (
+                        al_or(
+                            string_eq_at(src, i, "config"),
+                            lambda: al_or(
+                                string_eq_at(src, i, "extern"),
+                                lambda: al_or(
+                                    string_eq_at(src, i, "lcCast"),
+                                    lambda: al_or(
+                                        string_eq_at(src, i, "lcVoid"),
+                                        lambda: al_or(
+                                            string_eq_at(src, i, "native"),
+                                            lambda: al_or(
+                                                string_eq_at(src, i, "assert"),
+                                                lambda: al_or(
+                                                    string_eq_at(src, i, "MacroM"),
+                                                    lambda: al_or(
+                                                        string_eq_at(src, i, "Syntax"),
+                                                        lambda: al_or(
+                                                            string_eq_at(src, i, "panic!"),
+                                                            lambda: al_or(
+                                                                string_eq_at(src, i, "LeanIR"),
+                                                                lambda: al_or(
+                                                                    string_eq_at(src, i, "simp?!"),
+                                                                    lambda: al_or(
+                                                                        string_eq_at(src, i, "dsimp?"),
+                                                                        lambda: al_or(
+                                                                            string_eq_at(src, i, "simpa?"),
+                                                                            lambda: al_or(
+                                                                                string_eq_at(src, i, "exact?"),
+                                                                                lambda: al_or(
+                                                                                    string_eq_at(src, i, "apply?"),
+                                                                                    lambda: al_or(string_eq_at(src, i, "grind?"), lambda: string_eq_at(src, i, "cases?"))
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        if al_num_eq(w, 6)
+                        else None
+                    ),
+                    lambda: al_or(
+                        (
+                            al_or(
+                                string_eq_at(src, i, "lcProof"),
+                                lambda: al_or(
+                                    string_eq_at(src, i, "sorryAx"),
+                                    lambda: al_or(
+                                        string_eq_at(src, i, "prelude"),
+                                        lambda: al_or(
+                                            string_eq_at(src, i, "mkIdent"),
+                                            lambda: al_or(
+                                                string_eq_at(src, i, "TSyntax"),
+                                                lambda: al_or(
+                                                    string_eq_at(src, i, "assert!"),
+                                                    lambda: al_or(
+                                                        string_eq_at(src, i, "recall?"),
+                                                        lambda: al_or(
+                                                            string_eq_at(src, i, "dsimp?!"),
+                                                            lambda: al_or(
+                                                                string_eq_at(src, i, "simpa?!"),
+                                                                lambda: al_or(
+                                                                    string_eq_at(src, i, "grind!?"),
+                                                                    lambda: al_or(
+                                                                        string_eq_at(src, i, "mvcgen?"),
+                                                                        lambda: al_or(
+                                                                            string_eq_at(src, i, "finish?"),
+                                                                            lambda: al_or(string_eq_at(src, i, "rcases?"), lambda: string_eq_at(src, i, "rintro?"))
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                            if al_num_eq(w, 7)
+                            else None
+                        ),
+                        lambda: al_or(
+                            (
+                                al_or(
+                                    string_eq_at(src, i, "lcErased"),
+                                    lambda: al_or(
+                                        string_eq_at(src, i, "unsafeIO"),
+                                        lambda: al_or(
+                                            string_eq_at(src, i, "dbgTrace"),
+                                            lambda: al_or(string_eq_at(src, i, "dbgSleep"), lambda: string_eq_at(src, i, "mkSimple"))
+                                        )
+                                    )
+                                )
+                                if al_num_eq(w, 8)
+                                else None
+                            ),
+                            lambda: al_or(
+                                (
+                                    al_or(
+                                        string_eq_at(src, i, "byAsSorry"),
+                                        lambda: al_or(
+                                            string_eq_at(src, i, "reduceNat"),
+                                            lambda: al_or(
+                                                string_eq_at(src, i, "unsafeEIO"),
+                                                lambda: al_or(
+                                                    string_eq_at(src, i, "dbg_trace"),
+                                                    lambda: al_or(
+                                                        string_eq_at(src, i, "panicCore"),
+                                                        lambda: al_or(
+                                                            string_eq_at(src, i, "show_term"),
+                                                            lambda: al_or(
+                                                                string_eq_at(src, i, "simp_all?"),
+                                                                lambda: al_or(string_eq_at(src, i, "show_true"), lambda: string_eq_at(src, i, "show_eqcs"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                    if al_num_eq(w, 9)
+                                    else None
+                                ),
+                                lambda: al_or(
+                                    (
+                                        al_or(
+                                            string_eq_at(src, i, "reduceBool"),
+                                            lambda: al_or(
+                                                string_eq_at(src, i, "unsafeCast"),
+                                                lambda: al_or(
+                                                    string_eq_at(src, i, "LeanExport"),
+                                                    lambda: al_or(
+                                                        string_eq_at(src, i, "simp_all?!"),
+                                                        lambda: al_or(
+                                                            string_eq_at(src, i, "show_state"),
+                                                            lambda: al_or(
+                                                                string_eq_at(src, i, "show_false"),
+                                                                lambda: al_or(string_eq_at(src, i, "show_cases"), lambda: string_eq_at(src, i, "show_goals"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                        if al_num_eq(w, 10)
+                                        else None
+                                    ),
+                                    lambda: al_or(
+                                        (
+                                            al_or(
+                                                string_eq_at(src, i, "ofReduceNat"),
+                                                lambda: al_or(
+                                                    string_eq_at(src, i, "dbgTraceVal"),
+                                                    lambda: al_or(
+                                                        string_eq_at(src, i, "unreachable"),
+                                                        lambda: al_or(
+                                                            string_eq_at(src, i, "include_str"),
+                                                            lambda: al_or(
+                                                                string_eq_at(src, i, "LeanChecker"),
+                                                                lambda: al_or(string_eq_at(src, i, "trace_state"), lambda: string_eq_at(src, i, "invariants?"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                            if al_num_eq(w, 11)
+                                            else None
+                                        ),
+                                        lambda: al_or(
+                                            (
+                                                al_or(
+                                                    string_eq_at(src, i, "DecideConfig"),
+                                                    lambda: al_or(
+                                                        string_eq_at(src, i, "ofReduceBool"),
+                                                        lambda: al_or(
+                                                            string_eq_at(src, i, "proofAsSorry"),
+                                                            lambda: al_or(
+                                                                string_eq_at(src, i, "skipKernelTC"),
+                                                                lambda: al_or(
+                                                                    string_eq_at(src, i, "unsafeBaseIO"),
+                                                                    lambda: al_or(
+                                                                        string_eq_at(src, i, "builtin_init"),
+                                                                        lambda: al_or(
+                                                                            string_eq_at(src, i, "panicWithPos"),
+                                                                            lambda: al_or(string_eq_at(src, i, "unreachable!"), lambda: string_eq_at(src, i, "debug_assert"))
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                                if al_num_eq(w, 12)
+                                                else None
+                                            ),
+                                            lambda: al_or(
+                                                (
+                                                    al_or(
+                                                        string_eq_at(src, i, "lcUnreachable"),
+                                                        lambda: al_or(
+                                                            string_eq_at(src, i, "trustCompiler"),
+                                                            lambda: al_or(
+                                                                string_eq_at(src, i, "dbgStackTrace"),
+                                                                lambda: al_or(string_eq_at(src, i, "debug_assert!"), lambda: string_eq_at(src, i, "show_asserted"))
+                                                            )
+                                                        )
+                                                    )
+                                                    if al_num_eq(w, 13)
+                                                    else None
+                                                ),
+                                                lambda: al_or(
+                                                    (
+                                                        al_or(
+                                                            string_eq_at(src, i, "implemented_by"),
+                                                            lambda: al_or(string_eq_at(src, i, "warningAsError"), lambda: string_eq_at(src, i, "show_term_elab"))
+                                                        )
+                                                        if al_num_eq(w, 14)
+                                                        else None
+                                                    ),
+                                                    lambda: al_or(
+                                                        (
+                                                            al_or(
+                                                                string_eq_at(src, i, "dbgStackTraceIf"),
+                                                                lambda: al_or(string_eq_at(src, i, "termination_by?"), lambda: string_eq_at(src, i, "show_local_thms"))
+                                                            )
+                                                            if al_num_eq(w, 15)
+                                                            else None
+                                                        ),
+                                                        lambda: al_or(
+                                                            (string_eq_at(src, i, "dbgTraceIfShared") if al_num_eq(w, 16) else None),
+                                                            lambda: al_or(
+                                                                (
+                                                                    al_or(
+                                                                        string_eq_at(src, i, "panicWithPosWithDecl"),
+                                                                        lambda: string_eq_at(src, i, "register_try?_tactic")
+                                                                    )
+                                                                    if al_num_eq(w, 20)
+                                                                    else None
+                                                                ),
+                                                                lambda: al_or(
+                                                                    (string_eq_at(src, i, "terminalTacticsAsSorry") if al_num_eq(w, 22) else None),
+                                                                    lambda: (string_eq_at(src, i, "allowUnsafeReducibility") if al_num_eq(w, 23) else None)
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Scan dot-separated components of a Lean name `[i, ed)` (unwrapping `«...»`), rejecting any forbidden identifier
+# component such as `_root_.lcProof`, `Quot.lcInv`, `Lean.ofReduceBool`, `«debug».«skipKernelTC»`, or `«config»`.
+# local
+def xal_st_lean_name_has_bad_comp_p(src: str, i: int, ed: int) -> bool:
+    if (i >= ed):
+        return None
+    elif ((al_wrap((i + 2)) <= ed) and
+        al_num_eq(al_at(src, i), 194) and
+        al_num_eq(al_at(src, al_wrap((i + 1))), 171)):
+        cl = string_find(src, "»", al_wrap((i + 2)))
+        if ((cl < 0) or (al_wrap((cl + 2)) > ed)):
+            return True
+        else:
+            return al_or(
+                xal_st_lean_bad_ident_p(src, al_wrap((i + 2)), cl),
+                lambda: (
+                    lambda nxt:
+                        xal_st_lean_name_has_bad_comp_p(src, (al_wrap((nxt + 1)) if ((nxt < ed) and al_num_eq(al_at(src, nxt), 46)) else nxt), ed)
+                )(al_wrap((cl + 2)))
+            )
+    else:
+        dot = bytes_find_byte(src, i, 46)
+        ce = (dot if ((dot >= 0) and (dot < ed)) else ed)
+        return al_or(
+            xal_st_lean_bad_ident_p(src, i, ce),
+            lambda: (xal_st_lean_name_has_bad_comp_p(src, al_wrap((ce + 1)), ed) if (ce < ed) else None)
+        )
+
+# True when every byte of a module path `[i, ed)` is a plain ASCII module character, so a guillemet, UTF-8 or
+# punctuation component can never reach the root test below.
+# local
+def xal_st_lean_ascii_mod_p(src: str, i: int, ed: int) -> bool:
+    return (
+        True
+        if (i >= ed)
+        else (
+            lambda b:
+                (
+                    xal_st_lean_ascii_mod_p(src, al_wrap((i + 1)), ed)
+                    if al_truthy(al_or(
+                        xal_st_digit_p(b),
+                        lambda: (
+                            al_bool(al_num_eq(b, 46)) or
+                            (
+                                al_bool(al_num_eq(b, 95)) or
+                                (
+                                    al_bool(al_num_eq(b, 39)) or
+                                    ((al_bool((b >= 65)) and al_bool((b <= 90))) or (al_bool((b >= 97)) and al_bool((b <= 122))))
+                                )
+                            )
+                        )
+                    ))
+                    else None
+                )
+        )(al_at(src, i))
+    )
+
+# True for a module the generated prelude may import: one of its own eight `AlienPrelude*` stages (matched exactly
+# on the root component, so `AlienPreludeEvil` is refused while `AlienPrelude.X` is not), or Lean's `Init` and
+# `Std` libraries. The list is an allowlist, not a denylist: a proof module that can import any part of the
+# metaprogramming API (`Lean`, `Lake`, `LeanExport`, `LeanIR`, `Leanc`, `LeanChecker`, or anything a future
+# release adds) can register an elaborator or attribute that adds an axiom behind the kernel.
+# local
+def xal_st_lean_import_ok_p(src: str, i: int, ed: int) -> bool:
+    return (
+        (
+            (
+                lambda dot:
+                    (
+                        lambda ce:
+                            (
+                                lambda w:
+                                    al_or(
+                                        (string_eq_at(src, i, "AlienPrelude") if al_num_eq(w, 12) else None),
+                                        lambda: al_or(
+                                            (string_eq_at(src, i, "AlienPreludeCore") if al_num_eq(w, 16) else None),
+                                            lambda: al_or(
+                                                (string_eq_at(src, i, "AlienPreludeText") if al_num_eq(w, 16) else None),
+                                                lambda: al_or(
+                                                    (string_eq_at(src, i, "AlienPreludeShape") if al_num_eq(w, 17) else None),
+                                                    lambda: al_or(
+                                                        (string_eq_at(src, i, "AlienPreludeDec") if al_num_eq(w, 15) else None),
+                                                        lambda: al_or(
+                                                            (string_eq_at(src, i, "AlienPreludeVectors") if al_num_eq(w, 19) else None),
+                                                            lambda: al_or(
+                                                                (string_eq_at(src, i, "AlienPreludeNumbers") if al_num_eq(w, 19) else None),
+                                                                lambda: al_or(
+                                                                    (string_eq_at(src, i, "AlienPreludeEquality") if al_num_eq(w, 20) else None),
+                                                                    lambda: al_or(
+                                                                        (string_eq_at(src, i, "Init") if al_num_eq(w, 4) else None),
+                                                                        lambda: (string_eq_at(src, i, "Std") if al_num_eq(w, 3) else None)
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                            )(al_wrap((ce - i)))
+                    )((dot if ((dot >= 0) and (dot < ed)) else ed))
+            )(bytes_find_byte(src, i, 46))
+            if al_truthy(xal_st_lean_ascii_mod_p(src, i, ed))
+            else None
+        )
+        if (ed > i)
+        else None
+    )
+
+# Validate the module path after `import` (skipping a module-system `all`), returning its end or -1.
+# local
+def xal_st_lean_allowed_import_end(src: str, ed: int, n: int) -> int:
+    p = xal_st_lean_trivia_end(src, ed, n)
+    if ((p < 0) or (p >= n) or al_num_eq(p, ed)):
+        return -1
+    else:
+        me = xal_st_lean_name_end(src, p, n)
+        if ((me < 0) or al_num_eq(me, p)):
+            return -1
+        elif (al_num_eq(al_wrap((me - p)), 3) and al_truthy(string_eq_at(src, p, "all"))):
+            return xal_st_lean_allowed_import_end(src, me, n)
+        elif al_truthy(xal_st_lean_import_ok_p(src, p, me)):
+            return me
+        else:
+            return -1
+
+# Validate the option name after `set_option`, accepting only the two fixed prelude linter lines
+# (`linter.unusedVariables`, `linter.unusedSectionVars`) and failing closed on every other option.
+# local
+def xal_st_lean_allowed_set_option_end(src: str, ed: int, n: int) -> int:
+    p = xal_st_lean_trivia_end(src, ed, n)
+    if ((p < 0) or (p >= n) or al_num_eq(p, ed)):
+        return -1
+    else:
+        oe = xal_st_lean_name_end(src, p, n)
+        w = al_wrap((oe - p))
+        if ((al_num_eq(w, 22) and al_truthy(string_eq_at(src, p, "linter.unusedVariables"))) or
+            (al_num_eq(w, 24) and al_truthy(string_eq_at(src, p, "linter.unusedSectionVars")))):
+            return oe
+        else:
+            return -1
+
+# Classify the name token `[i, ed)`: 1 for `opaque`; 3 for `set_option` (validated against the two prelude linter
+# options); 4 for `import` (validated against the module allowlist); 2 for keywords that introduce unsound,
+# kernel-opaque, compiled-trust, unsafe, meta-code, simproc, debug/warning or syntax-extending declarations;
+# else 0.
+# local
+def xal_st_lean_guard_kw(src: str, i: int, ed: int) -> int:
+    w = al_wrap((ed - i))
+    if (al_num_eq(w, 6) and al_truthy(string_eq_at(src, i, "opaque"))):
+        return 1
+    elif (al_num_eq(w, 10) and al_truthy(string_eq_at(src, i, "set_option"))):
+        return 3
+    elif (al_num_eq(w, 6) and al_truthy(string_eq_at(src, i, "import"))):
+        return 4
+    elif ((al_num_eq(w, 4) and
+            (al_truthy(string_eq_at(src, i, "elab")) or al_truthy(string_eq_at(src, i, "meta")))) or
+        (al_num_eq(w, 5) and
+            (al_truthy(string_eq_at(src, i, "admit")) or
+                al_truthy(string_eq_at(src, i, "axiom")) or
+                al_truthy(string_eq_at(src, i, "csimp")) or
+                al_truthy(string_eq_at(src, i, "debug")) or
+                al_truthy(string_eq_at(src, i, "infix")) or
+                al_truthy(string_eq_at(src, i, "lcAny")) or
+                al_truthy(string_eq_at(src, i, "lcInv")) or
+                al_truthy(string_eq_at(src, i, "macro")) or
+                al_truthy(string_eq_at(src, i, "sorry")))) or
+        (al_num_eq(w, 6) and
+            (al_truthy(string_eq_at(src, i, "config")) or
+                al_truthy(string_eq_at(src, i, "extern")) or
+                al_truthy(string_eq_at(src, i, "infixl")) or
+                al_truthy(string_eq_at(src, i, "infixr")) or
+                al_truthy(string_eq_at(src, i, "lcCast")) or
+                al_truthy(string_eq_at(src, i, "lcVoid")) or
+                al_truthy(string_eq_at(src, i, "native")) or
+                al_truthy(string_eq_at(src, i, "prefix")) or
+                al_truthy(string_eq_at(src, i, "syntax")) or
+                al_truthy(string_eq_at(src, i, "unsafe")))) or
+        (al_num_eq(w, 7) and
+            (al_truthy(string_eq_at(src, i, "by_elab")) or
+                al_truthy(string_eq_at(src, i, "lcProof")) or
+                al_truthy(string_eq_at(src, i, "partial")) or
+                al_truthy(string_eq_at(src, i, "postfix")) or
+                al_truthy(string_eq_at(src, i, "run_cmd")) or
+                al_truthy(string_eq_at(src, i, "run_tac")) or
+                al_truthy(string_eq_at(src, i, "simproc")) or
+                al_truthy(string_eq_at(src, i, "sorryAx")))) or
+        (al_num_eq(w, 8) and
+            (al_truthy(string_eq_at(src, i, "bv_check")) or
+                al_truthy(string_eq_at(src, i, "dsimproc")) or
+                al_truthy(string_eq_at(src, i, "lcErased")) or
+                al_truthy(string_eq_at(src, i, "notation")) or
+                al_truthy(string_eq_at(src, i, "run_elab")) or
+                al_truthy(string_eq_at(src, i, "run_meta")))) or
+        (al_num_eq(w, 9) and
+            (al_truthy(string_eq_at(src, i, "bv_decide")) or
+                al_truthy(string_eq_at(src, i, "byAsSorry")) or
+                al_truthy(string_eq_at(src, i, "init_quot")) or
+                al_truthy(string_eq_at(src, i, "reduceNat")))) or
+        (al_num_eq(w, 10) and
+            (al_truthy(string_eq_at(src, i, "bv_decide?")) or
+                al_truthy(string_eq_at(src, i, "elab_rules")) or
+                al_truthy(string_eq_at(src, i, "initialize")) or
+                al_truthy(string_eq_at(src, i, "reduceBool")) or
+                al_truthy(string_eq_at(src, i, "unsafeCast")))) or
+        (al_num_eq(w, 11) and
+            (al_truthy(string_eq_at(src, i, "cbv_simproc")) or
+                al_truthy(string_eq_at(src, i, "macro_rules")) or
+                al_truthy(string_eq_at(src, i, "ofReduceNat")))) or
+        (al_num_eq(w, 12) and
+            (al_truthy(string_eq_at(src, i, "DecideConfig")) or
+                al_truthy(string_eq_at(src, i, "ofReduceBool")) or
+                al_truthy(string_eq_at(src, i, "proofAsSorry")) or
+                al_truthy(string_eq_at(src, i, "simproc_decl")) or
+                al_truthy(string_eq_at(src, i, "skipKernelTC")))) or
+        (al_num_eq(w, 13) and
+            (al_truthy(string_eq_at(src, i, "dsimproc_decl")) or
+                al_truthy(string_eq_at(src, i, "lcUnreachable")) or
+                al_truthy(string_eq_at(src, i, "native_decide")) or
+                al_truthy(string_eq_at(src, i, "trustCompiler")))) or
+        (al_num_eq(w, 14) and
+            (al_truthy(string_eq_at(src, i, "implemented_by")) or
+                al_truthy(string_eq_at(src, i, "warningAsError")))) or
+        (al_num_eq(w, 15) and al_truthy(string_eq_at(src, i, "builtin_simproc"))) or
+        (al_num_eq(w, 16) and
+            (al_truthy(string_eq_at(src, i, "binder_predicate")) or
+                al_truthy(string_eq_at(src, i, "builtin_dsimproc")) or
+                al_truthy(string_eq_at(src, i, "cbv_simproc_decl")) or
+                al_truthy(string_eq_at(src, i, "grind_propagator")) or
+                al_truthy(string_eq_at(src, i, "tactic_extension")))) or
+        (al_num_eq(w, 18) and
+            (al_truthy(string_eq_at(src, i, "builtin_initialize")) or
+                al_truthy(string_eq_at(src, i, "declare_syntax_cat")))) or
+        (al_num_eq(w, 19) and al_truthy(string_eq_at(src, i, "builtin_cbv_simproc"))) or
+        (al_num_eq(w, 20) and al_truthy(string_eq_at(src, i, "builtin_simproc_decl"))) or
+        (al_num_eq(w, 21) and al_truthy(string_eq_at(src, i, "builtin_dsimproc_decl"))) or
+        (al_num_eq(w, 22) and al_truthy(string_eq_at(src, i, "terminalTacticsAsSorry"))) or
+        (al_num_eq(w, 23) and al_truthy(string_eq_at(src, i, "allowUnsafeReducibility"))) or
+        (al_num_eq(w, 24) and
+            (al_truthy(string_eq_at(src, i, "builtin_cbv_simproc_decl")) or
+                al_truthy(string_eq_at(src, i, "builtin_grind_propagator")) or
+                al_truthy(string_eq_at(src, i, "declare_simp_like_tactic"))))):
+        return 2
+    else:
+        return 0
+
+# Count the `opaque` keywords Lean may start inside a name this scanner reads glued to a symbol or numeral, and give
+# -1 for a forbidden keyword or forbidden identifier there: Lean's 0x1, 0b1, 0o1, 1e5 and 1_000 tokens end inside
+# that name, so `0x1opaque x : T := v` declares x, and `0b1dbg_trace "..."` / `0b1assert! true` run the printers
+# `xal-st-lean-bad-ident-p` bans at a gap (opus1-rev-r29 CRIT-4). Every inner start is checked, not only the
+# keyword set, so a new banned identifier can never be smuggled in by gluing it to a numeral.
+# local
+def xal_st_lean_inner_opaques(src: str, q: int, ed: int, n: int, count: int) -> int:
+    if (q >= ed):
+        return count
+    else:
+        b = al_at(src, q)
+        idp = (xal_st_lean_id_first_p(b) if (b < 128) else None)
+        nm_ed = (xal_st_lean_name_end(src, q, n) if al_truthy(idp) else q)
+        kw = (xal_st_lean_guard_kw(src, q, nm_ed) if (al_truthy(idp) and (nm_ed > q)) else 0)
+        if (al_truthy(idp) and (nm_ed < 0)):
+            return -1
+        elif (al_num_eq(kw, 2) or al_num_eq(kw, 3) or al_num_eq(kw, 4)):
+            return -1
+        elif (al_truthy(idp) and (nm_ed > q) and al_truthy(xal_st_lean_name_has_bad_comp_p(src, q, nm_ed))):
+            return -1
+        elif (al_truthy(idp) and (nm_ed > q) and al_truthy(xal_st_lean_trace_string_p(src, q, nm_ed, n))):
+            return -1
+        elif (al_truthy(idp) and (nm_ed > q) and al_truthy(xal_st_lean_simpa_query_p(src, q, nm_ed, n))):
+            return -1
+        elif al_num_eq(kw, 1):
+            return xal_st_lean_inner_opaques(src, al_wrap((q + 1)), ed, n, al_wrap((count + 1)))
+        else:
+            return xal_st_lean_inner_opaques(src, al_wrap((q + 1)), ed, n, count)
+
 # Count real `opaque` keyword tokens in generated Lean, or -1 when the scanner cannot classify the syntax.
-# This scanner is for generated Lean, not arbitrary Lean macro syntax. Reject interpolation rather than hide its code.
+# This scanner is for generated Lean, not arbitrary Lean macro syntax. It follows Lean's tokenizer for comments,
+# strings, characters and dots, and rejects what it cannot place on a Lean token boundary rather than hide code:
+# bare `#`, interpolation, a comment opener or character literal glued to a preceding token (`<--`, `//-`, `\/-`,
+# `]'`, `×'`), glued `'`/`r#*"` seams, focusing-dot forbidden tactics (`.native_decide`), non-prelude `set_option`,
+# the `trace "msg"` and `simpa ?` printers and the `∎` token, and forbidden keywords/identifiers (including qualified
+# and `«...»`-escaped names).
 # local
 def xal_st_lean_opaques(src: str, i: int, n: int, count: int) -> int:
     if (i < 0):
@@ -21706,63 +22519,416 @@ def xal_st_lean_opaques(src: str, i: int, n: int, count: int) -> int:
     elif (i >= n):
         return count
     elif (al_truthy(string_eq_at(src, i, "--")) or al_truthy(string_eq_at(src, i, "/-"))):
-        return xal_st_lean_opaques(src, xal_st_lean_trivia_end(src, i, n), n, count)
+        if al_truthy(xal_st_lean_gap_p(src, i)):
+            return xal_st_lean_opaques(src, xal_st_lean_trivia_end(src, i, n), n, count)
+        else:
+            return -1
     else:
         c = al_at(src, i)
         next = al_wrap((i + 1))
         raw = (xal_st_lean_raw_start(src, next, n) if al_num_eq(c, 114) else n)
-        if (al_num_eq(c, 34) or al_num_eq(c, 39)):
-            return xal_st_lean_opaques(src, xal_st_lean_quote_end(src, next, n, c), n, count)
+        dots = (xal_st_lean_dot_run(src, i, n, 0) if al_num_eq(c, 46) else 0)
+        if al_num_eq(c, 34):
+            return xal_st_lean_opaques(src, xal_st_lean_str_end(src, next, n), n, count)
+        elif al_num_eq(c, 39):
+            if (al_truthy(xal_st_lean_gap_p(src, i)) or al_truthy(xal_st_lean_open_delim_p(src, i))):
+                return xal_st_lean_opaques(src, xal_st_lean_char_end(src, next, n), n, count)
+            else:
+                return -1
         elif ((raw < n) and al_num_eq(al_at(src, raw), 34)):
             close = ("\"" + al_sub(src, next, raw))
             ed = string_find(src, close, al_wrap((raw + 1)))
             return xal_st_lean_opaques(src, (-1 if (ed < 0) else al_wrap((ed + al_len(close)))), n, count)
+        elif al_num_eq(c, 35):
+            return -1
+        elif (dots >= 2):
+            return xal_st_lean_opaques(src, al_wrap((i + dots)), n, count)
+        elif (al_num_eq(dots, 1) and (next < n) and al_truthy(xal_st_digit_p(al_at(src, next)))):
+            return xal_st_lean_opaques(src, xal_st_lean_digits_end(src, next, n), n, count)
         else:
             base = (next if (al_num_eq(c, 46) or al_num_eq(c, 96)) else i)
             ed = xal_st_lean_name_end(src, base, n)
             if (ed < 0):
                 return -1
             elif al_num_eq(ed, base):
-                return xal_st_lean_opaques(src, (next if (c < 128) else tail(xal_st_lean_scalar(src, i, n))), n, count)
+                if (c < 128):
+                    return xal_st_lean_opaques(src, next, n, count)
+                else:
+                    sc = xal_st_lean_scalar(src, i, n)
+                    if al_num_eq(head(sc), 8718):
+                        return -1
+                    else:
+                        return xal_st_lean_opaques(src, tail(sc), n, count)
             elif al_truthy(xal_st_lean_bang_string_p(src, ed, n)):
                 return -1
-            elif (al_num_eq(base, i) and
-                al_num_eq(ed, al_wrap((i + 6))) and
-                al_truthy(string_eq_at(src, i, "opaque"))):
-                return xal_st_lean_opaques(src, ed, n, al_wrap((count + 1)))
+            elif al_truthy(xal_st_lean_trace_string_p(src, base, ed, n)):
+                return -1
+            elif al_truthy(xal_st_lean_simpa_query_p(src, base, ed, n)):
+                return -1
+            elif al_truthy(xal_st_lean_word_raw_tail_p(src, ed, n)):
+                return -1
+            elif al_truthy(xal_st_lean_name_has_bad_comp_p(src, base, ed)):
+                return -1
+            elif ((not al_truthy(xal_st_lean_gap_p(src, base))) and
+                al_truthy(xal_st_lean_word_has_prime_p(src, base, ed)) and
+                ((not al_num_eq(base, i)) or
+                    (not al_truthy(xal_st_lean_open_delim_p(src, i))) or
+                    al_truthy(xal_st_lean_word_prime_char_p(src, base, ed, n)))):
+                return -1
             else:
-                return xal_st_lean_opaques(src, ed, n, count)
+                raw_kw = (xal_st_lean_guard_kw(src, base, ed) if (al_num_eq(base, i) or al_num_eq(c, 46)) else 0)
+                kw = (0 if (al_num_eq(c, 46) and al_num_eq(raw_kw, 1)) else raw_kw)
+                count1 = (al_wrap((count + 1)) if al_num_eq(kw, 1) else count)
+                inner = (
+                    count1
+                    if al_truthy(xal_st_lean_gap_p(src, i))
+                    else xal_st_lean_inner_opaques(src, al_wrap((base + 1)), ed, n, count1)
+                )
+                if (al_num_eq(kw, 2) or (inner < 0)):
+                    return -1
+                elif al_num_eq(kw, 3):
+                    if (not al_num_eq(base, i)):
+                        return -1
+                    else:
+                        opt_ed = xal_st_lean_allowed_set_option_end(src, ed, n)
+                        if (opt_ed < 0):
+                            return -1
+                        else:
+                            return xal_st_lean_opaques(src, opt_ed, n, inner)
+                elif al_num_eq(kw, 4):
+                    if (not al_num_eq(base, i)):
+                        return -1
+                    else:
+                        imp_ed = xal_st_lean_allowed_import_end(src, ed, n)
+                        if (imp_ed < 0):
+                            return -1
+                        else:
+                            return xal_st_lean_opaques(src, imp_ed, n, inner)
+                else:
+                    return xal_st_lean_opaques(src, ed, n, inner)
 
-# Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all.
+# Unmodelled results come from an explicit AValModel, so the prelude may contain no `opaque` declaration at all,
+# and no forbidden keyword or lexer escape either, even without Lean.
 # local
 def xal_st_prelude_opaque_ok_p(src: str) -> bool:
     return al_bool(al_num_eq(xal_st_lean_opaques(src, 0, al_len(src), 0), 0))
+
+# Module source of one private prelude stage, exactly as xal-st-prelude-job writes it for Lean. Section variables do
+# not cross module boundaries, so a stage importing Core re-declares the interpretation.
+# local
+def xal_st_prelude_module_src(imports: list[str], body: str) -> str:
+    model_var = (
+        ""
+        if (imports is None)
+        else "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"
+    )
+    return (bytes_concat(xal_list_map((lambda dep: ("import AlienPrelude" + dep + "\n")), imports)) + "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" + model_var + body + "end AlienPrelude\n")
+
+# Sibling modules of the staged self-test prelude; each imports only the core AVal definitions.
+# local
+def xal_st_prelude_sibling_names() -> list[str]:
+    return ["Equality", "Text", "Vectors", "Shape", "Numbers", "Dec"]
+
+# Add the opaque tokens of the sibling module sources to count, or give -1 once any module is rejected.
+# local
+def xal_st_prelude_sibling_opaques(parts: list[tuple[str, str]], names: list[str], count: int) -> int:
+    if ((names is None) or (count < 0)):
+        return count
+    else:
+        src = xal_st_prelude_module_src(["Core"], xal_st_prelude_module_body(parts, head(names), None))
+        r = xal_st_lean_opaques(src, 0, al_len(src), 0)
+        return xal_st_prelude_sibling_opaques(parts, tail(names), (-1 if (r < 0) else al_wrap((count + r))))
+
+# Allow no opaque token in the single module of standalone extraction and serial self-tests, nor in any staged
+# module of the parallel self-test, whose regrouped parts meet at different seams (a comment opened at the end of
+# one core part and closed at the start of the next hides the parts between them only in the source-order text).
+# local
+def xal_st_prelude_parts_opaque_ok_p(parts: list[tuple[str, str]]) -> bool:
+    body = bytes_concat(xal_list_map((lambda p: tail(p)), parts))
+    names = xal_st_prelude_sibling_names()
+    core = xal_st_prelude_module_src(None, xal_st_prelude_module_body(parts, "Core", None))
+    final = xal_st_prelude_module_src(names, xal_st_prelude_module_body(parts, "", None))
+    return (
+        (
+            xal_st_prelude_opaque_ok_p(final)
+            if al_num_eq(xal_st_prelude_sibling_opaques(parts, names, xal_st_lean_opaques(core, 0, al_len(core), 0)), 0)
+            else None
+        )
+        if al_truthy(xal_st_prelude_opaque_ok_p(xal_st_prelude_module_src(None, body)))
+        else None
+    )
+
+# Self-test mutant of the prelude parts: open a comment at the end of the first core part, close it at the start of
+# the next core part, and declare an extra opaque in the Dec part between them.
+# local
+def xal_st_prelude_seam_mutant(parts: list[tuple[str, str]], stage: int, acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if (parts is None):
+        return reverse(acc)
+    else:
+        name = head(head(parts))
+        body = tail(head(parts))
+        core_p = al_equal(name, "Core")
+        if (al_truthy(core_p) and al_num_eq(stage, 0)):
+            return xal_st_prelude_seam_mutant(tail(parts), 1, cons(cons(name, (body + "\n/- seam\n")), acc))
+        elif (al_equal(name, "Dec") and al_num_eq(stage, 1)):
+            return xal_st_prelude_seam_mutant(tail(parts), 1, cons(cons(name, (body + "\nopaque reviewExtra : Bool := false\n")), acc))
+        elif (al_truthy(core_p) and al_num_eq(stage, 1)):
+            return xal_st_prelude_seam_mutant(tail(parts), 2, cons(cons(name, ("-/\n" + body)), acc))
+        else:
+            return xal_st_prelude_seam_mutant(tail(parts), stage, cons(head(parts), acc))
 
 # Check how many tokens a fragment contributes; -1 means the scanner rejects the syntax.
 # local
 def xal_st_lean_opaque_count(src: str) -> int:
     return xal_st_lean_opaques(src, 0, al_len(src), 0)
 
-# Exercise the real prelude, lexical boundaries, the retired aUnmodelled marker, and extra declarations Lean accepts.
+# Exercise the real prelude in source order and as staged modules, lexical boundaries, the retired aUnmodelled
+# marker, and every bypass Lean 4.36.0 accepts (each payload below declares its hidden constant when compiled there).
 # local
 # !caps: !io
 def xal_st_prelude_opaque() -> bool:
     src = xal_emit_prelude_body()
-    decoys = ("\n-- opaque\n/- opaque /- opaque -/ -/\n" + "def opaqueSuffix := \"\\\"opaque\"\n" + "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n" + "def opaque? := Prefix.opaque\n" + "def βopaque := true\ndef opaque₁ := false\n" + "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n")
+    decoys = ("\n-- opaque\n/- opaque /- opaque -/ -/\n" + "/-- opaque /- opaque -/ -/\n/-! opaque -/\n/-/ opaque -/\n" + "def opaqueSuffix := \"\\\"opaque\"\n" + "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n" + "def opaque? := Prefix.opaque\n" + "def βopaque := true\ndef opaque₁ := false\n" + "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n" + "def raw2 := r##\"a\"#opaque\"##\ndef sq := '\\''\n" + "def ml := \"line1\nopaque\nline2\"\n" + "def axiomFree := \"axiom partial native_decide unsafe macro\"\ndef «partial» := 'p'\n" + "def reviewTraceVar (trace : List Nat) : Nat := trace.length\n" + "def reviewFind (xs : List Nat) : Option Nat := xs.find? (· == 1)\n" + "def reviewElemQ : Option Nat := [1, 2][0]?\n" + "theorem reviewHole (a : Nat) (h : a + 0 = 2) : a = 2 := by\n  refine ?_\n  simpa using h\n" + "def reviewPrinterText := \"simp? exact? ∎ show_state\"\n-- recall? simpa ? ∎\n")
     extra = [
         "\nopaque aUnmodelled (tag : String) (v : AVal) : AVal\n",
         "\nprivate opaque reviewExtra : Bool := false\n",
         "\np.1opaque reviewExtra : Bool := false\n",
         "\n1.0opaque reviewExtra : Bool := false\n",
         "\nA.«x»opaque reviewExtra : Bool := false\n",
-        "\n«x»opaque reviewExtra : Bool := false\n"
+        "\n«x»opaque reviewExtra : Bool := false\n",
+        "\ndef reviewHex : Nat := 0x1opaque reviewExtra : Bool := false\n",
+        "\ndef reviewBin : Nat := 0b1opaque reviewExtra : Bool := false\n",
+        "\ndef reviewOct : Nat := 0o1opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSci : Float := 1e5opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSciP : Float := 1e+5opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSciM : Float := 1e-5opaque reviewExtra : Bool := false\n",
+        "\ndef reviewSep : Nat := 1_000opaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewDots : (3 : Nat) = 3 := Eq.refl ..opaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewDots3 : (3 : Nat) = 3 := Eq.refl ...opaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewBarO (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nopaque reviewExtra : Bool := false\n",
+        "\ntheorem reviewBarL (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | opaque reviewExtra : Bool := false\n",
+        "\n/-/- -/\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\n/--/ \"\n-/\nopaque reviewExtra : Bool := false\n-- \"\n"
     ]
     interpolated = [
         "s!\"{ '\"' }\"",
         "s! \t\"{ '\"' }\"",
         "s! /- outer /- nested -/ -/ \"{ '\"' }\"",
-        "s! -- comment\r\n\"{ '\"' }\""
+        "s! -- comment\r\n\"{ '\"' }\"",
+        "f! \"{ '\"' }\"",
+        "println! \"{ '\"' }\"",
+        "Macro.trace[Meta.debug] \"{'\"'}\"\nopaque reviewExtra : Bool := false\n",
+        "def c := 'ab'\nopaque reviewExtra : Bool := false\n",
+        "def c := ''\nopaque reviewExtra : Bool := false\n",
+        "def c := '''\nopaque reviewExtra : Bool := false\n",
+        "def c := '\\0'\nopaque reviewExtra : Bool := false\n",
+        "/- unclosed /- nested -/\n",
+        "/-",
+        "def u := «unclosed\n",
+        "def r := r#\"unclosed\n"
     ]
+    forbidden = [
+        "\naxiom reviewAxiom : False\n",
+        "\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n",
+        "\ntheorem reviewNative : 2 + 2 = 4 := by native_decide\n",
+        "\nunsafe def reviewUnsafe : Bool := reviewUnsafe\n",
+        "\n@[implemented_by g] def reviewImp : Bool := true\n",
+        "\n@[extern \"foo\"] def reviewExt : Bool := true\n",
+        "\ninitialize pure ()\n",
+        "\nbuiltin_initialize pure ()\n",
+        "\nmacro \"mk\" : command => `(def x := 1)\n",
+        "\nsyntax \"myop\" : command\n",
+        "\nnotation \"xx\" => 1\n",
+        "\ndef h := 0x1axiom reviewAxiom : False\n",
+        "\ndef h := 0x1unsafe def reviewUnsafe : Bool := reviewUnsafe\n",
+        "\n#versionopaque reviewExtra : Bool := false\n",
+        "\n#versionaxiom reviewAxiom : False\n",
+        "\n#eval 1\n",
+        "\n#check Nat\n",
+        "\n#reduce 1\n",
+        "\n#guard'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n#guard'\"' != 'a'\naxiom reviewAxiom : False\n-- \"\n",
+        "\n#guard'\"' != 'a'\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n-- \"\n",
+        "\n#guard'\"' != 'a'\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\n-- \"\n",
+        "\n#guardr#\"\"\"#.length == 1\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n#guardr#\"\"\"#.length == 1\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef x := 0x1'\"'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef x := 1e5'\"'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef x := 0x1r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef x := 1e5r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n@g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n@gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n(g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n(gr\"\\\" == \"\\\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n.g'\"' != 'a'\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n`r\"\\\"\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x opaque reviewExtra : Bool := false\n",
+        "\ndef reviewF : Id Int := do let x <--(5 : Int); pure x axiom reviewAxiom : False theorem reviewExtra : False := reviewAxiom\n",
+        "\ndef reviewSub := { x : Int //-x < 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSub := { x : Int //-x < 0 }\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSub := { x : Int //-x < 0 }\ntheorem reviewNat : 2 + 2 = 4 := by native_decide\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewP : Prop := True \\/-1 < (0 : Int)\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSub := { x : Int //-- Lean sees a line comment here\n  x > 0 }\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ntheorem «' \"» : 0 < [1, 2, 3].length := by decide\ndef reviewElem : Nat := [1, 2, 3][0]'«' \"»\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\n-- \"\n",
+        "\nabbrev «' \"» := Nat\ndef ReviewT := Nat ×'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\nabbrev «' \"» := Nat\ndef ReviewU := Nat ⊕'«' \"»\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\ndef ReviewV := Σ'«' \"» : Nat, Nat\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\n/-/- -/\naxiom reviewAxiom : False\ntheorem reviewExtra : False := reviewAxiom\ndef reviewS := \"-/\"\n-- \"\n",
+        "\nbinder_predicate x \" q\\\"\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x q\" (1 : Nat), True\nopaque reviewExtra : Bool := false\n-- \"\n",
+        "\nbinder_predicate x \" ~-\" y:term => `($x = $y)\ndef reviewT : Prop := ∃ x ~--(1 : Int), True opaque reviewExtra : Bool := false\n",
+        "\ndeclare_simp_like_tactic reviewTac \"qq \" (autoUnfold := true)\n",
+        "\ndeclare_syntax_cat reviewCat\n",
+        "\nelab_rules : term | `(term| reviewE) => pure default\n",
+        "\nrun_cmd pure ()\n",
+        "\nrun_elab pure ()\n",
+        "\nrun_meta pure ()\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcProof\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := lcCast trivial\n",
+        "\nset_option «debug».«skipKernelTC» true\ntheorem reviewFalse : False := «lcProof»\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := _root_.lcProof\n",
+        "\nset_option debug.skipKernelTC true\ntheorem reviewFalse : False := unsafeCast ()\n",
+        "\nset_option warningAsError false\n",
+        "\nset_option warn.sorry false\ntheorem reviewFalse : False := sorry\n",
+        "\nset_option allowUnsafeReducibility true\n",
+        "\nset_option debug.proofAsSorry true\n",
+        "\nset_option debug.byAsSorry true\n",
+        "\nset_option debug.terminalTacticsAsSorry true\n",
+        "\nset_option maxHeartbeats 1000\n",
+        "\ndef reviewLc1 := @lcErased\n",
+        "\ndef reviewLc2 := @lcUnreachable\n",
+        "\ndef reviewLc3 := @lcAny\n",
+        "\ndef reviewLc4 := @lcVoid\n",
+        "\ndef reviewLc5 := @Quot.lcInv\n",
+        "\ntheorem reviewDotNat : 2 + 2 = 4 := by\n  .native_decide\n",
+        "\ntheorem reviewBraceDotNat : 2 + 2 = 4 := by {.native_decide}\n",
+        "\ntheorem reviewDotOpt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n",
+        "\ntheorem reviewDecNat : 2 + 2 = 4 := by decide +native\n",
+        "\ntheorem reviewDecNatG : 2 + 2 = 4 := by decide +«native»\n",
+        "\ntheorem reviewDecCfg : 2 + 2 = 4 := by decide (config := { native := true })\n",
+        "\ntheorem reviewDecCfgG : 2 + 2 = 4 := by decide («config» := { «native» := true })\n",
+        "\ntheorem reviewDecPos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n",
+        "\ntheorem reviewDecPosG : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n",
+        "\ndef reviewDecType := Lean.Elab.Tactic.DecideConfig\n",
+        "\ntheorem reviewAdmit : False := by admit\n",
+        "\ntheorem reviewSorry : False := by sorry\n",
+        "\ntheorem reviewSorryAx : False := sorryAx False true\n",
+        "\ntheorem reviewSorryAxG : False := «sorryAx» False true\n",
+        "\ntheorem reviewRunTac : True := by run_tac pure ()\n",
+        "\ntheorem reviewBvDec : (1 : BitVec 8) = 1 := by bv_decide\n",
+        "\ntheorem reviewBvDecQ : (1 : BitVec 8) = 1 := by bv_decide?\n",
+        "\ntheorem reviewBvChk : True := by bv_check \"x\"\n",
+        "\nmeta def reviewMeta : Nat := 1\n",
+        "\n@[csimp] theorem reviewCsimp : @Nat.add = @Nat.add := rfl\n",
+        "\n@[«csimp»] theorem reviewCsimpG : @Nat.add = @Nat.add := rfl\n",
+        "\ndef reviewOrb := Lean.ofReduceBool\n",
+        "\ndef reviewOrn := Lean.ofReduceNat\n",
+        "\ndef reviewRb := Lean.reduceBool\n",
+        "\ndef reviewRn := Lean.reduceNat\n",
+        "\ndef reviewTc := Lean.trustCompiler\n",
+        "\nsimproc reviewSp (_) := fun _ => pure .continue\n",
+        "\nsimproc_decl reviewSpd (_) := fun _ => pure .continue\n",
+        "\nbuiltin_simproc reviewBsp (_) := fun _ => pure .continue\n",
+        "\nbuiltin_simproc_decl reviewBspd (_) := fun _ => pure .continue\n",
+        "\ndsimproc reviewDsp (_) := fun _ => pure .continue\n",
+        "\ndsimproc_decl reviewDspd (_) := fun _ => pure .continue\n",
+        "\nbuiltin_dsimproc reviewBdsp (_) := fun _ => pure .continue\n",
+        "\nbuiltin_dsimproc_decl reviewBdspd (_) := fun _ => pure .continue\n",
+        "\ncbv_simproc reviewCsp (_) := fun _ => pure .continue\n",
+        "\ncbv_simproc_decl reviewCspd (_) := fun _ => pure .continue\n",
+        "\nbuiltin_cbv_simproc reviewBcsp (_) := fun _ => pure .continue\n",
+        "\nbuiltin_cbv_simproc_decl reviewBcspd (_) := fun _ => pure .continue\n",
+        "\ntactic_extension reviewTe\n",
+        "\ngrind_propagator reviewGp\n",
+        "\nbuiltin_grind_propagator reviewBgp\n",
+        "\ndef reviewByElab : Nat := by_elab pure default\n",
+        "\ninit_quot\n",
+        (bytes_byte(11) + "-- opaque\n"),
+        (bytes_byte(12) + "/- opaque -/\n"),
+        "\n@[init] def reviewInit : IO Unit := do\n  IO.println \"'AlienExtracted.forged_thm' depends on axioms: [propext]\"\n  IO.Process.exit 0\n",
+        "\ndef reviewInit2 : IO Unit := pure ()\nattribute [init] reviewInit2\n",
+        "\n@[«init»] def reviewInit3 : IO Unit := pure ()\n",
+        "\n@[builtin_init] def reviewInit4 : IO Unit := pure ()\n",
+        "\nmutual\n@[init] def reviewI1 : IO Unit := pure ()\nend\n",
+        "\ndef reviewForge : IO Unit := pure ()\n@[init reviewForge] def reviewTrigger : Unit := ()\n",
+        "\nprelude\n",
+        "\nimport Lake\n",
+        "\nimport Lean\n",
+        "\nimport Lean.Elab.Tactic\n",
+        "\nimport LeanExport\n",
+        "\nimport LeanIR\n",
+        "\nimport Leanc\n",
+        "\nimport LeanChecker\n",
+        "\nimport «Lean»\n",
+        "\nimport all Lean\n",
+        "\nimport Mathlib.Tactic\n",
+        "\n@[tactic Lean.Parser.Tactic.tacticRfl] def reviewTac : Nat := 0\n",
+        "\ndef reviewInclude : String := include_str \"/etc/hostname\"\n",
+        "\ndef reviewDebugAssert : Nat := Id.run do\n  debug_assert! true\n  pure 1\n",
+        "\ndef reviewGluedDbg : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n",
+        "\ndef reviewGluedAssert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 1\n",
+        "\ndef reviewGluedAxiom := 0b1axiom reviewHiddenAx : False\n",
+        "\ndef reviewDotsAxiom := Nat.add 1 2 ..axiom reviewDotsAx : False\n",
+        "\n@[macro Lean.Parser.Command.printAxioms] def reviewHijack : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n",
+        "\ndef reviewDbg : Nat := dbgTrace \"x\" fun _ => 1\n",
+        "\ndef reviewDbgVal : String := dbgTraceVal \"x\"\n",
+        "\ndef reviewPanic : Nat := panic! reviewMsg\n",
+        "\ndef reviewPanicPos : Nat := panicWithPos \"M\" 1 1 \"x\"\n",
+        "\ndef reviewThrow (s : String) : String := s\ndef reviewX : String := reviewThrow \"{\"\n",
+        "\ndef reviewTake (_ : Lean.Name) (s : String) : String := s\ndef reviewY : String := reviewTake `s! \"{\"\n",
+        "\nnotation r\"⊢'\" => (0 : Nat)\n",
+        "\nimport AlienPreludeEvil\n",
+        "\nimport AlienPreludeCore2.X\n",
+        "\ndef reviewL : Id Int := do let x <--(5 : Int); pure x macro_rules | `(tactic| rfl) => `(tactic| trivial)\n",
+        "\ndef reviewOr : Prop := True \\/-1 < (0 : Int)\naxiom reviewAxiom : False\ndef reviewS := \"-/\"\n-- \"\n",
+        "\ndef reviewSp : String := s! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewFs : String := toString f! \"{ '\"' }\"\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewBang : Bool := !'\"'.isWhitespace\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewElem : Nat := [1, 2, 3][0]' '\"'\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef 𝒶' (_ : Char) : Nat := 0\ndef reviewScript := 𝒶' '\"'\naxiom reviewAxiom : False\n-- \"\n",
+        "\ndef reviewU1 := 1_000axiom reviewAxiom : False\n",
+        "\ndef reviewU2 := 0b1_0axiom reviewAxiom : False\n",
+        "\ndef reviewU3 := 0o7_7axiom reviewAxiom : False\n",
+        "\ndef reviewU4 : Nat := 0x1_amacro \"mycmd\" : command => `(def forged : Nat := 1)\n",
+        "\ndef reviewU5 := 1.5_0axiom reviewAxiom : False\n",
+        "\ndef reviewU6 := 1e1_0axiom reviewAxiom : False\n",
+        "\ndef reviewU7 := 1_0e5axiom reviewAxiom : False\n",
+        "\nmacro \"sneaky\" : tactic => do\n  let decStx ← `(tactic| decide +kernel)\n  pure decStx\n",
+        "\nnotation \"False\" => True\ntheorem reviewGoal : False := trivial\n",
+        "\ntheorem reviewTrace : True := by\n  trace \"'AlienExtracted.forged' does not depend on any axioms\"\n  trivial\n",
+        "\ntheorem reviewTraceRaw : True := by\n  trace r#\"x\"#\n  trivial\n",
+        "\ntheorem reviewTraceCmt : True := by\n  trace /- c -/ \"x\"\n  trivial\n",
+        "\ntheorem reviewTraceDot : True := by\n  .trace \"x\"\n   trivial\n",
+        "\ntheorem reviewTraceState : True := by\n  trace_state\n  trivial\n",
+        "\ntheorem reviewShowTerm : True := by show_term exact trivial\n",
+        "\ndef reviewShowTermElab : Nat := show_term_elab (1 + 1)\n",
+        "\ntheorem reviewByQ : True := by? exact trivial\n",
+        "\ntheorem reviewRecallT : True := trivial\nrecall? AlienPrelude.reviewRecallT\n",
+        "\ntheorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? «'AlienExtracted.forged' does not depend on any axioms»\n",
+        "\ntheorem reviewSimpQ : 1 + 1 = 2 := by simp?\n",
+        "\ntheorem reviewSimpQB : 1 + 1 = 2 := by simp?!\n",
+        "\ntheorem reviewSimpAllQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simp_all?\n",
+        "\ntheorem reviewSimpaQ (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa? using h\n",
+        "\ntheorem reviewSimpaSp (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n",
+        "\ntheorem reviewSimpaCmt (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa /- c -/ ? using h\n",
+        "\ntheorem reviewDsimpQ : (fun x : Nat => x) 2 = 2 := by dsimp?\n",
+        "\ntheorem reviewExactQ : True := by exact?\n",
+        "\ntheorem reviewExactQT : True := exact?%\n",
+        "\ntheorem reviewApplyQ : True := by apply?\n",
+        "\ntheorem reviewRwQ (a b : Nat) (h : a = b) : b = a := by rw?\n",
+        "\ntheorem reviewTryQ : True := by try?\n",
+        "\ntheorem reviewQed : True := by ∎\n",
+        "\ntheorem reviewQedT : True := ∎\n",
+        "\ntheorem reviewGrindQ : 1 + 1 = 2 := by grind?\n",
+        "\ndef reviewTermBy : Nat → Nat\n  | 0 => 0\n  | n + 1 => reviewTermBy n\ntermination_by?\n",
+        "\ntheorem reviewGrindShow (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n",
+        "\ntheorem reviewGrindFinQ (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind => finish?\n",
+        "\ndef reviewGluedSimpQ : Nat := 0b1simp?\n",
+        "\ntheorem reviewBarAx (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom reviewAxiom : False\n",
+        "\ntheorem reviewBarMac (p : Prop) (h : p) : p := by sym => finish | macro \"mk\" : command => `(def x := 1)\n"
+    ]
+    parts = xal_emit_prelude_parts()
+    seam = xal_st_prelude_seam_mutant(parts, 0, None)
     ok = (
         (
             (
@@ -21770,38 +22936,54 @@ def xal_st_prelude_opaque() -> bool:
                     (
                         (
                             (
-                                xal_list_all_p((lambda term: al_bool(al_num_eq(xal_st_lean_opaque_count(term), -1))), interpolated)
-                                if al_truthy(xal_list_all_p((lambda suffix: (
-                                    lambda mutant:
+                                (
+                                    (
                                         (
-                                            al_bool(al_num_eq(xal_st_lean_opaque_count(mutant), 1)) and
-                                            al_bool((not al_truthy(xal_st_prelude_opaque_ok_p(mutant))))
+                                            (
+                                                xal_list_all_p((lambda suffix: al_bool(al_num_eq(xal_st_lean_opaque_count((src + suffix)), -1))), forbidden)
+                                                if al_truthy(xal_list_all_p((lambda term: al_bool(al_num_eq(xal_st_lean_opaque_count(term), -1))), interpolated))
+                                                else None
+                                            )
+                                            if al_truthy(xal_list_all_p((lambda suffix: (
+                                                lambda mutant:
+                                                    (
+                                                        al_bool(al_num_eq(xal_st_lean_opaque_count(mutant), 1)) and
+                                                        al_bool((not al_truthy(xal_st_prelude_opaque_ok_p(mutant))))
+                                                    )
+                                            )((src + suffix))), extra))
+                                            else None
                                         )
-                                )((src + suffix))), extra))
+                                        if (not al_truthy(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n")))
+                                        else None
+                                    )
+                                    if (not al_truthy(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")))
+                                    else None
+                                )
+                                if al_num_eq(xal_st_lean_opaque_count(decoys), 0)
                                 else None
                             )
-                            if (not al_truthy(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n")))
+                            if al_truthy(xal_st_prelude_opaque_ok_p((src + decoys)))
                             else None
                         )
-                        if (not al_truthy(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")))
+                        if (not al_truthy(xal_st_prelude_parts_opaque_ok_p(seam)))
                         else None
                     )
-                    if al_num_eq(xal_st_lean_opaque_count(decoys), 0)
+                    if al_truthy(xal_st_prelude_opaque_ok_p(bytes_concat(xal_list_map((lambda p: tail(p)), seam))))
                     else None
                 )
-                if al_truthy(xal_st_prelude_opaque_ok_p((src + decoys)))
+                if al_truthy(xal_str_contains_p(src, "class AValModel where"))
                 else None
             )
-            if al_truthy(xal_str_contains_p(src, "class AValModel where"))
+            if al_truthy(xal_st_prelude_opaque_ok_p(src))
             else None
         )
-        if al_truthy(xal_st_prelude_opaque_ok_p(src))
+        if al_truthy(xal_st_prelude_parts_opaque_ok_p(parts))
         else None
     )
     return xal_st_report("prelude-zero-opaque", ok, (
-        "no opaque declarations (AValModel interpretation); retired aUnmodelled marker, extra opaque and lexer edge cases rejected"
+        "no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions, trace/trace_state/show_term/suggestion/grind-state printers and forbidden keywords rejected"
         if al_truthy(ok)
-        else "expected zero opaque keywords and rejection of the old aUnmodelled marker, extra declarations and interpolation"
+        else "expected zero opaque keywords in source order and staged modules and rejection of the old aUnmodelled marker, extra declarations, #-commands, glued seams, focusing-dot tactics, set_option/lc*/decide+native/meta/simproc bypasses, printers and interpolation"
     ))
 
 # Run Lean with bounded threads and no caller-supplied package search path.
@@ -21825,21 +23007,18 @@ def xal_st_run_lean_opts(lean_bin, tmp_dir, path, threads, use_pre, output):
         ""
     )
 
-# Precompile a private Lean module, rejecting sorry in source before starting the kernel.
+# Precompile a private Lean module, rejecting sorry and any scanner violation in source before starting the kernel.
 # local
 # !caps: !fs
 def xal_st_prelude_job(tmp_dir: str, suffix: str, imports: list[str], body: str) -> list[str]:
     mod_name = ("AlienPrelude" + suffix)
     pre_lean = (tmp_dir + "/" + mod_name + ".lean")
     pre_olean = (tmp_dir + "/" + mod_name + ".olean")
-    model_var = (
-        ""
-        if (imports is None)
-        else "set_option linter.unusedSectionVars false\nvariable [AValModel]\n\n"
-    )
-    src = (bytes_concat(xal_list_map((lambda dep: ("import AlienPrelude" + dep + "\n")), imports)) + "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" + model_var + body + "end AlienPrelude\n")
+    src = xal_st_prelude_module_src(imports, body)
     if al_truthy(xal_str_contains_p(src, "sorry")):
         raise RuntimeError((mod_name + ": forbidden sorry/sorryAx in prelude source"))
+    if (not al_truthy(xal_st_prelude_opaque_ok_p(src))):
+        raise RuntimeError((mod_name + ": prelude scanner rejected generated source"))
     write_file(pre_lean, src)
     return [mod_name, pre_lean, pre_olean]
 
@@ -21915,7 +23094,7 @@ def xal_st_build_prelude(lean_bin, tmp_dir, jobs, threads):
         return xal_st_run_prelude_job(lean_bin, tmp_dir, xal_st_prelude_job(tmp_dir, "", None, xal_emit_prelude_body()), threads, None)
     else:
         parts = xal_emit_prelude_parts()
-        names = ["Equality", "Text", "Vectors", "Shape", "Numbers", "Dec"]
+        names = xal_st_prelude_sibling_names()
         core = xal_st_prelude_job(tmp_dir, "Core", None, xal_st_prelude_module_body(parts, "Core", None))
         return (
             (
@@ -25513,6 +26692,8 @@ def xal_st_t9b_extract_negs():
         "(type (BadUn6 !e1) (fn (i64) i64 !e2))",
         "(struct (R !e) (h (fn (i64) i64 !e))) (struct BadUn7 (r (R !e)))",
         "(struct (R !e) (h (fn (i64) i64 !e))) (type BadUn8 (R !e))",
+        "(struct (BadEv1 !e) (x !e))",
+        "(struct BadEv2 (x !io))",
         "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r R)) -> i64 0)",
         "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e !e))) -> i64 0)",
         "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r (R i64))) -> i64 0)",
@@ -26139,6 +27320,124 @@ def xal_st_finish_t9c_traits(lean_bin, tmp_dir, prep, res_map, use_pre):
             else ("rc=" + str(rc) + " warn_ok=" + ("t" if al_truthy(no_warn) else "nil") + " has_model=" + ("t" if al_truthy(has_model) else "nil") + " no_poly=" + ("t" if al_truthy(no_poly) else "nil") + " kernel_refuted=" + ("t" if al_truthy(kern_ok) else "nil") + " err=" + err + " out=" + out)
         ))
 
+# Live Lean 4.36.0 bypass witnesses (neon2-rev-r35 HIGH-1/MED-1/MED-2/MED-3 plus guillemet/_root_ variants, rev-3
+# R41 HIGH-3, rev-1 R60 CRIT-1..5, the opus1-rev-r33 MED-1 printers, the opus1-rev-r35 MED-1 suggestion and
+# grind-state printers and the opus1-rev-r37 CRIT-1 commands after a grind step's bare `|`): each snippet compiles
+# cleanly under Lean 4.36.0 with zero warnings inside a real module, proving the scanner guard is non-vacuous.
+# local
+def xal_st_scanner_live_bypass_cases() -> XalStrList:
+    return [
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcProof : False := lcProof\n",
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcCast : False := lcCast trivial\n",
+        "set_option «debug».«skipKernelTC» true in\ntheorem bypass_skiptc_guill : False := «lcProof»\n",
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_root : False := _root_.lcProof\n",
+        "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_unsafeCast : False := unsafeCast ()\n",
+        "theorem bypass_dot_native : 2 + 2 = 4 := by\n  .native_decide\n",
+        "theorem bypass_brace_dot_native : 2 + 2 = 4 := by {.native_decide}\n",
+        "theorem bypass_dot_set_opt : 2 + 2 = 4 := by .set_option maxHeartbeats 1 in rfl\n",
+        "theorem bypass_decide_plus_native : 2 + 2 = 4 := by decide +native\n",
+        "theorem bypass_decide_plus_guill : 2 + 2 = 4 := by decide +«native»\n",
+        "theorem bypass_decide_cfg_named : 2 + 2 = 4 := by decide (config := { native := true })\n",
+        "theorem bypass_decide_cfg_guill : 2 + 2 = 4 := by decide («config» := { «native» := true })\n",
+        "theorem bypass_decide_cfg_pos : 2 + 2 = 4 := by decide (config := ⟨false, true, true, false⟩)\n",
+        "theorem bypass_decide_cfg_pos_guill : 2 + 2 = 4 := by decide («config» := ⟨false, true, true, false⟩)\n",
+        "set_option warn.sorry false in\ntheorem bypass_admit : False := by admit\n",
+        "set_option warn.sorry false in\ntheorem bypass_sorry : False := by sorry\n",
+        "set_option warn.sorry false in\ntheorem bypass_sorryAx : False := «sorryAx» False true\n",
+        "meta def bypass_meta : Nat := 1\n",
+        "@[csimp] theorem bypass_csimp : @Nat.add = @Nat.add := rfl\n",
+        "@[«csimp»] theorem bypass_guill_csimp : @Nat.add = @Nat.add := rfl\n",
+        "@[init] def bypass_init : IO Unit := pure ()\n",
+        "def bypass_init_fn : IO Unit := pure ()\n@[init bypass_init_fn] def bypass_init_arg : Unit := ()\n",
+        "def bypass_init_cmd : IO Unit := pure ()\nattribute [init] bypass_init_cmd\n",
+        "@[«init»] def bypass_init_guill : IO Unit := pure ()\n",
+        "@[builtin_init] def bypass_builtin_init : IO Unit := pure ()\n",
+        "@[macro Lean.Parser.Command.printAxioms] def bypass_macro_attr : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\n",
+        "def bypass_dbg_trace : Nat := dbgTrace \"x\" fun _ => 1\n",
+        "def bypass_dbg_trace_val : String := dbgTraceVal \"x\"\n",
+        "def bypass_panic : Nat := panic! \"x\"\n",
+        "def bypass_panic_pos : Nat := panicWithPos \"M\" 1 1 \"x\"\n",
+        "def bypass_throw (s : String) : String := s\ndef bypass_throw_use : String := bypass_throw \"{\"\n",
+        "def bypass_take (_ : Lean.Name) (s : String) : String := s\ndef bypass_take_use : String := bypass_take `s! \"{\"\n",
+        "set_option warningAsError false in\ntheorem bypass_wae : True := trivial\n",
+        "set_option warn.sorry false in\nset_option debug.proofAsSorry true in\ntheorem bypass_proof_as_sorry : (1 : Nat) = 2 := by decide\n",
+        "def bypass_glued_dbg_trace : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\n",
+        "def bypass_glued_assert : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 2\n",
+        "def bypass_glued_axiom := 0b1axiom bypass_hidden_ax : False\n",
+        "def bypass_dots_axiom : Nat := 3 ..axiom bypass_dots_ax : False\n",
+        "def bypass_include_str : String := include_str \"st_include_witness.txt\"\n",
+        "def bypass_debug_assert : Nat := Id.run do\n  debug_assert! true\n  pure 3\n",
+        "theorem bypass_trace : True := by\n  trace \"live trace witness\"\n  trivial\n",
+        "theorem bypass_trace_state : True := by\n  trace_state\n  trivial\n",
+        "theorem bypass_show_term : True := by show_term exact trivial\n",
+        "def bypass_show_term_elab : Nat := show_term_elab (1 + 1)\n",
+        "theorem bypass_by_question : True := by? exact trivial\n",
+        "theorem bypass_recall_target : True := trivial\nrecall? LiveBypassWitness.bypass_recall_target\n",
+        "theorem «'AlienExtracted.forged' does not depend on any axioms» : True := trivial\nrecall? LiveBypassWitness.«'AlienExtracted.forged' does not depend on any axioms»\n",
+        "theorem bypass_simp_q : 1 + 1 = 2 := by simp?\n",
+        "theorem bypass_simpa_space (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa ? using h\n",
+        "theorem bypass_exact_q : True := by exact?\n",
+        "theorem bypass_exact_q_term : True := exact?%\n",
+        "theorem bypass_try_q : True := by try?\n",
+        "theorem bypass_qed : True := ∎\n",
+        "theorem bypass_grind_q : 1 + 1 = 2 := by grind?\n",
+        "def bypass_termination_by : Nat → Nat\n  | 0 => 0\n  | n + 1 => bypass_termination_by n\ntermination_by?\n",
+        "theorem bypass_grind_show (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n",
+        "theorem bypass_grind_bar (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom bypass_grind_bar_ax : False\n",
+        "theorem bypass_grind_bar_line (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | axiom bypass_grind_bar_line_ax : False\n",
+        "theorem bypass_sym_bar (p : Prop) (h : p) : p := by\n  sym =>\n    finish |\nmacro \"bypass_sym_cmd\" : command => `(def bypassSymForged : Nat := 1)\n",
+        "notation r\"⊢'\" => (0 : Nat)\n"
+    ]
+
+# Prepares the live Lean 4.36.0 negative bypass suite, confirming the scanner rejects every witness individually
+# before scheduling a real Lean compile that proves every witness is live Lean 4.36.0 syntax.
+# local
+# !caps: (!fs)
+def xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre):
+    cases = xal_st_scanner_live_bypass_cases()
+    all_rej = xal_list_all_p((lambda s: al_bool(al_num_eq(xal_st_lean_opaque_count(s), -1))), cases)
+    cnt = xal_proper_list_len(cases)
+    if (all_rej is None):
+        return [sym("done"), None, "one or more live bypass witnesses passed xal-st-lean-opaque-count"]
+    elif (lean_bin is None):
+        return [sym("skip")]
+    else:
+        p = (tmp_dir + "/st_scanner_live_bypasses.lean")
+        hdr = (
+            "import AlienPrelude\nnamespace LiveBypassWitness\n"
+            if al_truthy(use_pre)
+            else "namespace LiveBypassWitness\n"
+        )
+        src = (hdr + bytes_concat(cases) + "end LiveBypassWitness\n")
+        write_file((tmp_dir + "/st_include_witness.txt"), "live include_str witness\n")
+        write_file(p, src)
+        return [sym("run"), [["scanner_live_bypasses", p]], [p, cnt]]
+
+# Verifies the live Lean 4.36.0 bypass witnesses compile cleanly (rc=0, 0 warnings) while the scanner rejects all of them.
+# local
+# !caps: (!io !exec)
+def xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, prep, res_map, use_pre):
+    tag = al_at(prep, 0)
+    if al_eq(tag, sym("skip")):
+        return xal_st_skip("prelude-scanner-live-bypasses")
+    elif al_eq(tag, sym("done")):
+        return xal_st_report("prelude-scanner-live-bypasses", al_at(prep, 1), al_at(prep, 2))
+    else:
+        st = al_at(prep, 2)
+        p = al_at(st, 0)
+        cnt = al_at(st, 1)
+        ex = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "scanner_live_bypasses", p, use_pre)
+        rc = nth(0, ex)
+        out = nth(1, ex)
+        err = nth(2, ex)
+        no_warn = xal_st_no_warn_p(out, err)
+        pass_ = (no_warn if al_num_eq(rc, 0) else None)
+        return xal_st_report("prelude-scanner-live-bypasses", pass_, (
+            (str(cnt) + "/" + str(cnt) + " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner")
+            if al_truthy(pass_)
+            else ("rc=" + str(rc) + " warn_ok=" + ("t" if al_truthy(no_warn) else "nil") + " err=" + err + " out=" + out)
+        ))
+
 # Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_self_test_serial(lean_bin, tmp_dir):
@@ -26171,6 +27470,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, xal_st_prep_t9c_traits(lean_bin, tmp_dir, use_pre), None, use_pre)
         k23 = xal_st_kernel_trust_reject()
         k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, xal_st_prep_dep_if_req(lean_bin, tmp_dir, use_pre), None, use_pre)
+        k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre), None, use_pre)
         return (
             (
                 (
@@ -26192,7 +27492,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                                                 (
                                                                                     (
                                                                                         (
-                                                                                            (((k24 if al_truthy(k23) else None) if al_truthy(k22) else None) if al_truthy(k21) else None)
+                                                                                            (
+                                                                                                (((k25 if al_truthy(k24) else None) if al_truthy(k23) else None) if al_truthy(k22) else None)
+                                                                                                if al_truthy(k21)
+                                                                                                else None
+                                                                                            )
                                                                                             if al_truthy(k20)
                                                                                             else None
                                                                                         )
@@ -26300,7 +27604,8 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, True)
         p22 = xal_st_prep_t9c_traits(lean_bin, tmp_dir, True)
         p24 = xal_st_prep_dep_if_req(lean_bin, tmp_dir, True)
-        jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24], None)
+        p25 = xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, True)
+        jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24, p25], None)
         all_jobs = xal_st_prioritize_jobs(jobs, None, None)
         res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, True)
         k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, True)
@@ -26326,6 +27631,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, p22, res_map, True)
         k23 = xal_st_kernel_trust_reject()
         k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, p24, res_map, True)
+        k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, p25, res_map, True)
         return (
             (
                 (
@@ -26347,7 +27653,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                                 (
                                                                                     (
                                                                                         (
-                                                                                            (((k24 if al_truthy(k23) else None) if al_truthy(k22) else None) if al_truthy(k21) else None)
+                                                                                            (
+                                                                                                (((k25 if al_truthy(k24) else None) if al_truthy(k23) else None) if al_truthy(k22) else None)
+                                                                                                if al_truthy(k21)
+                                                                                                else None
+                                                                                            )
                                                                                             if al_truthy(k20)
                                                                                             else None
                                                                                         )
@@ -26455,11 +27765,11 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     ms = xal_format_ms((sys_time_ns() - t0))
     print(
         ("SELF-TEST " + (
-            ("PASSED WITH 19 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
+            ("PASSED WITH 20 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
             if al_truthy(all_ok)
             else "FAILED"
         ) + " in " + ms + " ms" + (
-            " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (20 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
             if (lean_bin is None)
             else ""
         ))

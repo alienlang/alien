@@ -1431,6 +1431,14 @@
       (and (equal (ed-encode-point (ed-scalarmult k tbl t)) (ed-encode-point (ed-scalarmult k tbl nil)))
            (equal (ed-encode-point (ed-scalarmult lb tbl t)) (ed-encode-point (ed-identity))))))
 
+  ;; ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+  ;; y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
+  ;; or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
+  (def- ed-decode-self-check () -> bool
+    (and (not (null (ed-decode-point (cat (bytes-byte 3) (zero-bytes 31)))))
+         (null (ed-decode-point
+                 (decimal-to-le32 "57896044618658097711785492504343953926634992332820282019728792003956564819952")))))
+
   ;; Encode Ed25519 point to 32 bytes.
   (def- ed-encode-point ((pt (list Field))) -> str
     (let* ((x (nth 0 pt)) (y (nth 1 pt)) (z (nth 2 pt))
@@ -2403,7 +2411,7 @@
            (null (tls-strip-inner (cat (zero-bytes 16385) (bytes-byte 23)) 16385))
            (null (tls-shared-secret priv (zero-key))) (null (tls-shared-secret priv (cat (bytes-byte 1) (zero-bytes 31))))
            (equal (tls-hrr-random) (sha256 "HelloRetryRequest"))
-           (ed-window-self-check) (tls-post-hs-self-check) (https-self-check) (tls-cert-msg-self-check)
+           (ed-window-self-check) (ed-decode-self-check) (tls-post-hs-self-check) (https-self-check) (tls-cert-msg-self-check)
            (tls-aes-alpn-self-check) (x509-self-check))))
 
   ;; Pack four big-endian 32-bit words, for fixed test vectors.

@@ -6608,10 +6608,11 @@ pub fn xar_st_t9b_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
 }
 
 /// Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
-/// their headers and must still erase a declared `!e`, a concrete capability `!io`, and `!pure`, while keeping a
-/// `!Node` uniqueness argument and a real value type parameter.
+/// their headers and must still erase a declared `!e`, a concrete capability `!io`, `!pure`, and `()` across
+/// functions AND `struct`/`data`/`type` declarations (including single-field structs), while keeping `!Node`
+/// uniqueness arguments, real value type parameters, and Python's `Annotated` import for generic `(vec a 4)`.
 pub fn xar_st_t9b_ext_src() -> Val {
-    concat("(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n", "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n", "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n", "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n", "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n", "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n")
+    concat("(struct (ExtBox1 !e) (r (ExtRouter !e)))\n", "(data (ExtWrap !e) (MkW (r (ExtRouter !e))))\n", "(type (ExtAlias !e) (ExtRouter !e))\n", "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n", "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n", "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n", "(def t9b-ext-empty ((r (ExtRouter ()))) -> i64 (ExtRouter-tag r))\n", "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n", "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n", "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n")
 }
 
 /// Render the external-constructor fixture into one target view, so the erasure assertions cover all 8 targets
@@ -6629,16 +6630,19 @@ pub fn xar_st_t9b_ext_view(src: Val, forms: Val, lang: Val) -> Val {
     }
 }
 
-/// Assert that an imported or external type constructor erases its effect argument on every target, so no view
-/// can name an undeclared generic parameter, while uniqueness arguments and value type parameters survive.
+/// Assert that an imported or external type constructor erases its effect argument on every target (across functions,
+/// single-field structs, data variants, and type aliases), and that generic `(vec a 4)` imports `Annotated` in Python.
 pub fn xar_st_t9b_ext_ok() -> Val {
     let src = xar_st_t9b_ext_src();
     let pres = xar_parse_lisp(src);
-    if head(pres).is_none() {
+    let poly_src = "(def (t9b-poly-vec a) ((v (vec a 4))) -> i64 (len v))\n";
+    let poly_pres = xar_parse_lisp(poly_src);
+    if (head(pres).is_none() || head(poly_pres).is_none()) {
         None
     } else {
         let forms = tail(pres);
         let py = xar_st_t9b_ext_view(src, forms, "py");
+        let py_poly = xar_st_t9b_ext_view(poly_src, tail(poly_pres), "py");
         let js = xar_st_t9b_ext_view(src, forms, "js");
         let ts = xar_st_t9b_ext_view(src, forms, "ts");
         let rs = xar_st_t9b_ext_view(src, forms, "rust");
@@ -6646,85 +6650,123 @@ pub fn xar_st_t9b_ext_ok() -> Val {
         let erl_out = xar_st_t9b_ext_view(src, forms, "erl");
         let cpp_out = xar_st_t9b_ext_view(src, forms, "cpp");
         let cmp = xar_st_t9b_ext_view(src, forms, "compact");
-        if al_truthy(xar_st_m_has_none(py, "Extrouter[E]", "Extbox[A, E]")) {
-            if al_truthy(xar_st_m_has_none(js, "Extrouter<E>", "Extbox<A, E>")) {
-                if al_truthy(xar_st_m_has_none(ts, "Extrouter<E>", "<A, E>")) {
-                    if al_truthy(xar_st_m_has_none(rs, "Extrouter<E>", "<A, E>")) {
-                        if al_truthy(xar_st_m_has_none(go_out, "Extrouter[E]", "[A any, E any]")) {
-                            if (!(al_truthy(xar_str_contains_p(erl_out, "extrouter(e())")))) {
-                                if al_truthy(xar_st_m_has_none(cpp_out, "Extrouter<E>", "typename A, typename E")) {
+        if al_truthy(xar_st_m_has_none(py, "Extrouter[E]", "Extrouter[Any]", "Extbox[A, E]")) {
+            if al_truthy(xar_st_m_has_none(js, "Extrouter<E>", "Extrouter<unknown>", "Extbox<A, E>")) {
+                if al_truthy(xar_st_m_has_none(ts, "Extrouter<E>", "Extrouter<unknown>", "<A, E>")) {
+                    if al_truthy(xar_st_m_has_none(rs, "Extrouter<E>", "Extrouter<Val>", "<A, E>")) {
+                        if al_truthy(xar_st_m_has_none(go_out, "Extrouter[E]", "Extrouter[any]", "[A any, E any]")) {
+                            if al_truthy(xar_st_m_has_none(erl_out, "extrouter(e())", "extrouter(any())")) {
+                                if al_truthy(xar_st_m_has_none(cpp_out, "Extrouter<E>", "Extrouter<AlVal>", "typename A, typename E")) {
                                     if al_truthy(xar_has_all(
-                                            py,
-                                            "def t9b_ext_var(r: Extrouter) -> int:",
-                                            "def t9b_ext_io(r: Extrouter) -> int:",
-                                            "def t9b_ext_pure(r: Extrouter) -> int:",
-                                            "def t9b_ext_ret(r: Extrouter) -> Extrouter:",
-                                            "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:",
-                                            "def t9b_ext_uniq(r: Extrouter[Node]) -> int:"
+                                            py_poly,
+                                            "from typing import Annotated",
+                                            "def t9b_poly_vec[A](v: Annotated[list[A], 4]) -> int:"
                                         )) {
                                         if al_truthy(xar_has_all(
-                                                js,
-                                                "/** @param {Extrouter} r @caps !e @returns {bigint} */",
-                                                "/** @param {Extrouter} r @caps !io @returns {bigint} */",
-                                                "/** @param {Extrouter} r @returns {bigint} */",
-                                                "/** @param {Extrouter} r @caps !e @returns {Extrouter} */",
-                                                "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */",
-                                                "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */"
+                                                py,
+                                                "class ExtBox1:\n    r: Extrouter",
+                                                "type ExtAlias = Extrouter",
+                                                "def t9b_ext_var(r: Extrouter) -> int:",
+                                                "def t9b_ext_io(r: Extrouter) -> int:",
+                                                "def t9b_ext_pure(r: Extrouter) -> int:",
+                                                "def t9b_ext_empty(r: Extrouter) -> int:",
+                                                "def t9b_ext_ret(r: Extrouter) -> Extrouter:",
+                                                "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:",
+                                                "def t9b_ext_uniq(r: Extrouter[Node]) -> int:"
                                             )) {
                                             if al_truthy(xar_has_all(
-                                                    ts,
-                                                    "export function t9bExtVar(r: Extrouter): bigint {",
-                                                    "export function t9bExtIo(r: Extrouter): bigint {",
-                                                    "export function t9bExtPure(r: Extrouter): bigint {",
-                                                    "export function t9bExtRet(r: Extrouter): Extrouter {",
-                                                    "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {",
-                                                    "export function t9bExtUniq(r: Extrouter<Node>): bigint {"
+                                                    js,
+                                                    "/** @typedef {{ tag: \"MkW\", r: Extrouter }} ExtWrap */",
+                                                    "/** @typedef {Extrouter} ExtAlias */",
+                                                    "/** @param {Extrouter} r @caps !e @returns {bigint} */",
+                                                    "/** @param {Extrouter} r @caps !io @returns {bigint} */",
+                                                    "/** @param {Extrouter} r @returns {bigint} */",
+                                                    "/** @param {Extrouter} r @caps !e @returns {Extrouter} */",
+                                                    "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */",
+                                                    "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */"
                                                 )) {
                                                 if al_truthy(xar_has_all(
-                                                        rs,
-                                                        "pub fn t9b_ext_var(r: Extrouter) -> i64 {",
-                                                        "pub fn t9b_ext_io(r: Extrouter) -> i64 {",
-                                                        "pub fn t9b_ext_pure(r: Extrouter) -> i64 {",
-                                                        "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {",
-                                                        "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {",
-                                                        "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {"
+                                                        ts,
+                                                        "export interface ExtBox1 {\n  readonly r: Extrouter;\n}",
+                                                        "export type ExtWrap = { tag: \"MkW\"; r: Extrouter };",
+                                                        "export type ExtAlias = Extrouter;",
+                                                        "export function t9bExtVar(r: Extrouter): bigint {",
+                                                        "export function t9bExtIo(r: Extrouter): bigint {",
+                                                        "export function t9bExtPure(r: Extrouter): bigint {",
+                                                        "export function t9bExtEmpty(r: Extrouter): bigint {",
+                                                        "export function t9bExtRet(r: Extrouter): Extrouter {",
+                                                        "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {",
+                                                        "export function t9bExtUniq(r: Extrouter<Node>): bigint {"
                                                     )) {
                                                     if al_truthy(xar_has_all(
-                                                            go_out,
-                                                            "func t9bExtVar(r Extrouter) int64 {",
-                                                            "func t9bExtIo(r Extrouter) int64 {",
-                                                            "func t9bExtPure(r Extrouter) int64 {",
-                                                            "func t9bExtRet(r Extrouter) Extrouter {",
-                                                            "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {",
-                                                            "func t9bExtUniq(r Extrouter[Node]) int64 {"
+                                                            rs,
+                                                            "pub struct ExtBox1 {\n    pub r: Extrouter,\n}",
+                                                            "pub fn make_extbox1(r: Extrouter) -> ExtBox1 {",
+                                                            "pub enum ExtWrap {\n    MkW(Extrouter),\n}",
+                                                            "pub type ExtAlias = Extrouter;",
+                                                            "pub fn t9b_ext_var(r: Extrouter) -> i64 {",
+                                                            "pub fn t9b_ext_io(r: Extrouter) -> i64 {",
+                                                            "pub fn t9b_ext_pure(r: Extrouter) -> i64 {",
+                                                            "pub fn t9b_ext_empty(r: Extrouter) -> i64 {",
+                                                            "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {",
+                                                            "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {",
+                                                            "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {"
                                                         )) {
                                                         if al_truthy(xar_has_all(
-                                                                erl_out,
-                                                                "% -spec t9b_ext_var(extrouter()) -> integer().",
-                                                                "% -spec t9b_ext_io(extrouter()) -> integer().",
-                                                                "% -spec t9b_ext_pure(extrouter()) -> integer().",
-                                                                "% -spec t9b_ext_ret(extrouter()) -> extrouter().",
-                                                                "% -spec t9b_ext_val(extbox(A)) -> extbox(A).",
-                                                                "% -spec t9b_ext_uniq(extrouter(node())) -> integer()."
+                                                                go_out,
+                                                                "type ExtBox1 struct {\n\tR Extrouter\n}",
+                                                                "func makeExtbox1(r Extrouter) ExtBox1 {",
+                                                                "type ExtAlias = Extrouter",
+                                                                "func t9bExtVar(r Extrouter) int64 {",
+                                                                "func t9bExtIo(r Extrouter) int64 {",
+                                                                "func t9bExtPure(r Extrouter) int64 {",
+                                                                "func t9bExtEmpty(r Extrouter) int64 {",
+                                                                "func t9bExtRet(r Extrouter) Extrouter {",
+                                                                "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {",
+                                                                "func t9bExtUniq(r Extrouter[Node]) int64 {"
                                                             )) {
                                                             if al_truthy(xar_has_all(
-                                                                    cpp_out,
-                                                                    "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {",
-                                                                    "[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {",
-                                                                    "[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {",
-                                                                    "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {",
-                                                                    "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {",
-                                                                    "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {"
+                                                                    erl_out,
+                                                                    "make_extbox1(R) -> #extbox1{r = R}.",
+                                                                    "%% -type extwrap() :: {mkw, extrouter()}.",
+                                                                    "%% -type extalias() :: extrouter().",
+                                                                    "% -spec t9b_ext_var(extrouter()) -> integer().",
+                                                                    "% -spec t9b_ext_io(extrouter()) -> integer().",
+                                                                    "% -spec t9b_ext_pure(extrouter()) -> integer().",
+                                                                    "% -spec t9b_ext_empty(extrouter()) -> integer().",
+                                                                    "% -spec t9b_ext_ret(extrouter()) -> extrouter().",
+                                                                    "% -spec t9b_ext_val(extbox(A)) -> extbox(A).",
+                                                                    "% -spec t9b_ext_uniq(extrouter(node())) -> integer()."
                                                                 )) {
-                                                                xar_has_all(
-                                                                    cmp,
-                                                                    "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))",
-                                                                    "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))",
-                                                                    "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))",
-                                                                    "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)",
-                                                                    "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)",
-                                                                    "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)"
-                                                                )
+                                                                if al_truthy(xar_has_all(
+                                                                        cpp_out,
+                                                                        "struct ExtBox1 {\n  Extrouter r;\n};",
+                                                                        "[[nodiscard]] inline ExtBox1 make_extbox1(Extrouter r) {",
+                                                                        "using ExtAlias = Extrouter;",
+                                                                        "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {",
+                                                                        "[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {",
+                                                                        "[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {",
+                                                                        "[[nodiscard]] int64_t t9b_ext_empty(Extrouter r) {",
+                                                                        "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {",
+                                                                        "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {",
+                                                                        "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {"
+                                                                    )) {
+                                                                    xar_has_all(
+                                                                        cmp,
+                                                                        "(struct (ExtBox1 !e) (r (ExtRouter !e)))",
+                                                                        "(data (ExtWrap !e) (MkW (r (ExtRouter !e))))",
+                                                                        "(type (ExtAlias !e) (ExtRouter !e))",
+                                                                        "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))",
+                                                                        "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))",
+                                                                        "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))",
+                                                                        "(def t9b-ext-empty ((r (ExtRouter ()))) -> i64 (ExtRouter-tag r))",
+                                                                        "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)",
+                                                                        "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)",
+                                                                        "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)"
+                                                                    )
+                                                                } else {
+                                                                    None
+                                                                }
                                                             } else {
                                                                 None
                                                             }
