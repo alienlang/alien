@@ -993,25 +993,38 @@ def xar_erl_render_type(ty0, env, stbl, tpset):
         return "any()"
 
 # Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list.
-def xar_erl_collect_funs_loop(forms, curmod, kw, stbl, funs, vars, exps, exp_seen):
+def xar_erl_collect_funs_loop(forms, curmod, mod_ctx, kw, stbl, funs, vars, exps, exp_seen):
     if (forms is None):
         return (funs, vars, reverse(exps))
     else:
         f = head(forms)
         rem = tail(forms)
         if (not (pairp(f) and symbolp(head(f)))):
-            return xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs, vars, exps, exp_seen)
+            return xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs, vars, exps, exp_seen)
         else:
             hn = str(head(f))
             flen = xar_proper_list_len(f)
-            if (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f)))):
+            if al_equal(hn, "import"):
+                return xar_erl_collect_funs_loop(rem, curmod, xar_mod_ctx_apply_import(mod_ctx, f, stbl), kw, stbl, funs, vars, exps, exp_seen)
+            elif (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f)))):
                 mlow = string_downcase(str(head(tail(f))))
-                f1, v1, e1 = xar_erl_collect_funs_loop(tail(tail(f)), mlow, kw, stbl, funs, vars, None, exp_seen)
+                f1, v1, e1 = xar_erl_collect_funs_loop(tail(tail(f)), mlow, xar_mod_ctx_empty(mlow), kw, stbl, funs, vars, None, exp_seen)
                 exps2 = xar_rev_append(e1, exps)
                 seen2 = xar_erl_add_seen_list(e1, exp_seen)
-                return xar_erl_collect_funs_loop(rem, curmod, kw, stbl, f1, v1, exps2, seen2)
+                return xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, f1, v1, exps2, seen2)
             elif al_truthy(xar_impl_form_p(f)):
-                return xar_erl_collect_funs_loop(xar_append_fast(xar_impl_expansion_defs(f, stbl), rem), curmod, kw, stbl, funs, vars, exps, exp_seen)
+                traw, _ty = xar_impl_hdr(f)
+                tkey = xar_resolve_trait_key_ctx(traw, mod_ctx, stbl)
+                tmod = xar_key_mod(tkey)
+                mems, fwds = xar_impl_expansion_parts_in(f, tkey, curmod, stbl)
+                f1, v1, e1 = xar_erl_collect_funs_loop(mems, curmod, mod_ctx, kw, stbl, funs, vars, None, exp_seen)
+                exps1 = xar_rev_append(e1, exps)
+                seen1 = xar_erl_add_seen_list(e1, exp_seen)
+                if (fwds is None):
+                    return xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, f1, v1, exps1, seen1)
+                else:
+                    f2, v2, e2 = xar_erl_collect_funs_loop(fwds, tmod, xar_mod_ctx_empty(tmod), kw, stbl, f1, v1, None, seen1)
+                    return xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, f2, v2, xar_rev_append(e2, exps1), xar_erl_add_seen_list(e2, seen1))
             elif ((flen >= 3) and
                 (((al_equal(hn, "def") or
                             al_equal(hn, "defun") or
@@ -1032,7 +1045,7 @@ def xar_erl_collect_funs_loop(forms, curmod, kw, stbl, funs, vars, exps, exp_see
                 funs1 = (map_put(funs0, ("__var_macro_" + key), fix_k) if (fix_k >= 0) else funs0)
                 is_pub = xar_str_eq2(hn, "def", "defun")
                 add_exp = (al_bool((not (ea_key in exp_seen))) if al_truthy(is_pub) else None)
-                return xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs1, vars, (cons(ea_key, exps) if al_truthy(add_exp) else exps), (map_put(exp_seen, ea_key, True) if al_truthy(add_exp) else exp_seen))
+                return xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs1, vars, (cons(ea_key, exps) if al_truthy(add_exp) else exps), (map_put(exp_seen, ea_key, True) if al_truthy(add_exp) else exp_seen))
             elif (al_equal(hn, "defvar") and (flen >= 2) and symbolp(head(tail(f)))):
                 raw = str(head(tail(f)))
                 low = string_downcase(raw)
@@ -1041,9 +1054,9 @@ def xar_erl_collect_funs_loop(forms, curmod, kw, stbl, funs, vars, exps, exp_see
                 ea_key = (ename + "/0")
                 funs1 = map_put(funs, ("__def_" + ea_key), True)
                 vars1 = map_put(vars, key, ename)
-                return xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs1, vars1, exps, exp_seen)
+                return xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs1, vars1, exps, exp_seen)
             else:
-                return xar_erl_collect_funs_loop(rem, curmod, kw, stbl, funs, vars, exps, exp_seen)
+                return xar_erl_collect_funs_loop(rem, curmod, mod_ctx, kw, stbl, funs, vars, exps, exp_seen)
 
 # Insert a list of exported `name/arity` keys into the export deduplication map.
 def xar_erl_add_seen_list(xs, m):
@@ -2957,9 +2970,10 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
         else ""
     )
     bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None)
+    benv = [{}, {}, kw, cm, xar_erl_env_aliases(env0), xar_erl_env_unqual(env0)]
     req_cmt = (
         ("% requires: " + xar_sanitize_comment(
-            xar_bounds_note(xar_pascal_tparams(tparams, kw, None), bounds, stbl, kw, None),
+            xar_bounds_note_in(xar_pascal_tparams(tparams, kw, None), bounds, benv, stbl, kw, "py", None),
             None
         ) + "\n")
         if al_truthy(xar_any_bounds_p(bounds))
@@ -3844,7 +3858,7 @@ def xar_erl_trait_callbacks(ms, env, stbl, kw, tpset, acc: XarStrlist) -> str:
     else:
         mraw, params, has_ret, ret = xar_trait_method_parts(head(ms))
         return xar_erl_trait_callbacks(tail(ms), env, stbl, kw, tpset, cons(
-            ("% -callback " + xar_erl_flat_fn_name(mraw, None, kw, stbl) + "(" + xar_erl_trait_ptys(params, env, stbl, tpset, None) + ") -> " + (xar_erl_render_type(ret, env, stbl, tpset) if al_truthy(has_ret) else "any()") + ".\n"),
+            ("% -callback " + xar_erl_flat_fn_name(mraw, xar_erl_env_curmod(env), kw, stbl) + "(" + xar_erl_trait_ptys(params, env, stbl, tpset, None) + ") -> " + (xar_erl_render_type(ret, env, stbl, tpset) if al_truthy(has_ret) else "any()") + ".\n"),
             acc
         ))
 
@@ -3853,7 +3867,14 @@ def xar_erl_trait_callbacks(ms, env, stbl, kw, tpset, acc: XarStrlist) -> str:
 def xar_erl_render_trait(f, env, stbl, doc, annotate):
     traw, tyvar = xar_trait_hdr(f)
     kw = xar_erl_env_kw(env)
-    tname = al_map_get_or(stbl, ("__trait_pascal_" + string_downcase(traw)), traw)
+    cm = xar_erl_env_curmod(env)
+    tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl)
+    tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xar_key_base(tkey))
+    tname = (
+        (xar_erl_mod_atom(cm, kw) + "__" + tbase)
+        if ((not (cm is None)) and (not al_truthy(xar_erl_is_single_mod_p(cm, stbl))))
+        else tbase
+    )
     tpset = (None if al_equal(tyvar, "") else xar_tparam_strs_to_set([tyvar], {}))
     stbl_tp = xar_stbl_with_tpset(stbl, tpset)
     ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
@@ -3973,20 +3994,23 @@ def xar_erl_type_guard(ty, vn: str, env, stbl) -> str:
     else:
         return ""
 
-# Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
-def xar_erl_split_guarded(impls, vn: str, env, stbl, acc_g, acc_u):
-    if (impls is None):
+# Split Erlang impl records into those with a guard and those without, resolving each impl's target
+# type in its own module scope so the unguarded catch-all lands last.
+def xar_erl_split_guarded(recs, vn: str, env, stbl, acc_g, acc_u):
+    if (recs is None):
         return (reverse(acc_g), reverse(acc_u))
     else:
-        _tr, ty = xar_impl_hdr(head(impls))
-        if al_num_eq(al_len(xar_erl_type_guard(ty, vn, env, stbl)), 0):
-            return xar_erl_split_guarded(tail(impls), vn, env, stbl, acc_g, cons(head(impls), acc_u))
+        rec = head(recs)
+        ienv = xar_erl_env_with_mod(env, xar_impl_rec_mod(rec), xar_impl_rec_al(rec), xar_impl_rec_uq(rec))
+        _tr, ty = xar_impl_hdr(xar_impl_rec_form(rec))
+        if al_num_eq(al_len(xar_erl_type_guard(ty, vn, ienv, stbl)), 0):
+            return xar_erl_split_guarded(tail(recs), vn, env, stbl, acc_g, cons(rec, acc_u))
         else:
-            return xar_erl_split_guarded(tail(impls), vn, env, stbl, cons(head(impls), acc_g), acc_u)
+            return xar_erl_split_guarded(tail(recs), vn, env, stbl, cons(rec, acc_g), acc_u)
 
-# Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause.
-def xar_erl_order_impls(impls, vn: str, env, stbl):
-    g, u = xar_erl_split_guarded(impls, vn, env, stbl, None, None)
+# Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+def xar_erl_order_impls(recs, vn: str, env, stbl):
+    g, u = xar_erl_split_guarded(recs, vn, env, stbl, None, None)
     if (u is None):
         return g
     else:
@@ -4000,33 +4024,37 @@ def xar_erl_param_vars(params, acc: XarStrlist) -> XarStrlist:
         psym, _ht, _ty = xar_split_typed_item(head(params))
         return xar_erl_param_vars(tail(params), cons(xar_erl_var_base(str(psym)), acc))
 
-# Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
-# the function is total.
-def xar_erl_dispatch_clauses(nm: str, mlow: str, impls, vars: XarStrlist, vn: str, env, kw, stbl, acc: XarStrlist) -> str:
-    if (impls is None):
+# Emit the guarded clauses of an Erlang trait-method dispatcher, resolving each impl record's guard
+# and helper function in that impl's own module scope.
+def xar_erl_dispatch_clauses(nm: str, tkey: str, mlow: str, recs, vars: XarStrlist, vn: str, env, kw, stbl, acc: XarStrlist) -> str:
+    if (recs is None):
         return bytes_concat(reverse(acc))
     else:
-        traw, ty = xar_impl_hdr(head(impls))
-        last = al_bool((tail(impls) is None))
-        g = ("" if al_truthy(last) else xar_erl_type_guard(ty, vn, env, stbl))
-        call = (xar_erl_flat_fn_name((xar_impl_base_raw(traw, ty) + "-" + mlow), stbl.get("__erl_disp_mod"), kw, stbl) + "(" + string_join(vars, ", ") + ")")
+        rec = head(recs)
+        f = xar_impl_rec_form(rec)
+        imod = xar_impl_rec_mod(rec)
+        ienv = xar_erl_env_with_mod(env, imod, xar_impl_rec_al(rec), xar_impl_rec_uq(rec))
+        _traw, ty = xar_impl_hdr(f)
+        last = al_bool((tail(recs) is None))
+        g = ("" if al_truthy(last) else xar_erl_type_guard(ty, vn, ienv, stbl))
+        call = (xar_erl_flat_fn_name((xar_impl_base_raw_in(tkey, imod, ty) + "-" + mlow), imod, kw, stbl) + "(" + string_join(vars, ", ") + ")")
         head_2 = (nm + "(" + string_join(vars, ", ") + ")" + ("" if al_num_eq(al_len(g), 0) else (" when " + g)) + " ->\n    " + call + (".\n\n" if al_truthy(last) else ";\n"))
-        return xar_erl_dispatch_clauses(nm, mlow, tail(impls), vars, vn, env, kw, stbl, cons(head_2, acc))
+        return xar_erl_dispatch_clauses(nm, tkey, mlow, tail(recs), vars, vn, env, kw, stbl, cons(head_2, acc))
 
-# Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
-# function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
-def xar_erl_trait_dispatchers(mlows, tlow, impls, env, stbl, acc: XarStrlist) -> str:
+# Render the Erlang dispatchers of a trait's multi-impl methods under the trait's declaring module.
+def xar_erl_trait_dispatchers(mlows, tkey: str, recs, env, stbl, acc: XarStrlist) -> str:
     if (mlows is None):
         return bytes_concat(reverse(acc))
     else:
         mlow = head(mlows)
+        tmod = xar_key_mod(tkey)
         kw = xar_erl_env_kw(env)
-        defs = xar_filter(impls, (lambda i: xar_impl_has_member_p(i, mlow)))
-        return xar_erl_trait_dispatchers(tail(mlows), tlow, impls, env, stbl, (
+        defs = xar_filter(recs, (lambda r: xar_impl_has_member_p(xar_impl_rec_form(r), mlow)))
+        return xar_erl_trait_dispatchers(tail(mlows), tkey, recs, env, stbl, (
             acc
             if ((defs is None) or
                 (tail(defs) is None) or
-                (not al_truthy(xar_trait_owns_method_p(tlow, mlow, stbl))))
+                (not al_truthy(xar_trait_owns_method_p(tkey, mlow, stbl))))
             else (
                 lambda d:
                     (
@@ -4043,16 +4071,16 @@ def xar_erl_trait_dispatchers(mlows, tlow, impls, env, stbl, acc: XarStrlist) ->
                                                                 ("% " + xar_sanitize_comment(
                                                                     ("Alien resolves trait method " + mlow + " statically; this view dispatches on the implementing argument."),
                                                                     None
-                                                                ) + "\n" + xar_erl_dispatch_clauses(xar_erl_flat_fn_name(mlow, xar_erl_env_curmod(env), kw, stbl), mlow, ordered, vars, (("X" if (vars is None) else head(vars)) if al_equal(vn, "") else vn), env, kw, stbl, None)),
+                                                                ) + "\n" + xar_erl_dispatch_clauses(xar_erl_flat_fn_name(mlow, tmod, kw, stbl), tkey, mlow, ordered, vars, (("X" if (vars is None) else head(vars)) if al_equal(vn, "") else vn), env, kw, stbl, None)),
                                                                 acc
                                                             )
                                                     )(([head(defs)] if al_equal(vn, "") else xar_erl_order_impls(defs, vn, env, stbl)))
                                             )(("" if ((didx < 0) or (didx >= xar_proper_list_len(vars))) else nth(didx, vars)))
-                                    )(xar_trait_dispatch_idx(mlow, xar_trait_form_of(tlow, stbl)))
+                                    )(xar_trait_dispatch_idx(mlow, xar_trait_form_of(tkey, stbl)))
                             )(xar_erl_param_vars(params, None))
                     )(*(xar_def_sig_parts(d)))
             )(head(xar_filter(
-                    xar_impl_members(head(defs)),
+                    xar_impl_members(xar_impl_rec_form(head(defs))),
                     (lambda m: al_equal(string_downcase(xar_impl_member_name(m)), mlow))
                 )))
         ))
@@ -4064,25 +4092,33 @@ def xar_erl_render_impl_defs(ds, env, stbl, annotate, acc: XarStrlist) -> str:
     else:
         return xar_erl_render_impl_defs(tail(ds), env, stbl, annotate, cons(xar_erl_render_defun(head(ds), None, None, env, stbl, "", annotate), acc))
 
-# Render a Wave-T9C impl in Erlang: the per-impl functions plus, at the trait's last impl, the
-# monomorphic forwarders a bare trait-method call resolves through.
+# Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
+# last impl, the monomorphic forwarders under the trait's declaring module.
 def xar_erl_render_impl(f, env, stbl, doc, annotate):
     traw, ty = xar_impl_hdr(f)
-    tlow = string_downcase(traw)
-    tname = al_map_get_or(stbl, ("__trait_pascal_" + tlow), traw)
-    impls = xar_trait_impls(tlow, stbl)
-    is_last = xar_impl_is_last_p(f, impls)
-    ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
-    defs = xar_append_fast(
-        xar_impl_renamed_members(f),
-        (xar_trait_forwarder_defs(tlow, stbl) if al_truthy(is_last) else None)
+    cm = xar_erl_env_curmod(env)
+    kw = xar_erl_env_kw(env)
+    tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl)
+    tmod = xar_key_mod(tkey)
+    tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xar_key_base(tkey))
+    tname = (
+        (xar_erl_mod_atom(tmod, kw) + "__" + tbase)
+        if ((not (tmod is None)) and (not al_truthy(xar_erl_is_single_mod_p(tmod, stbl))))
+        else tbase
     )
+    recs = xar_trait_impl_recs(tkey, stbl)
+    impls = xar_trait_impls(tkey, stbl)
+    is_last = xar_impl_is_last_rec_p(f, cm, recs)
+    ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
+    mems = xar_impl_renamed_members_in(f, tkey, cm)
+    fwds = (xar_trait_forwarder_defs(tkey, stbl) if al_truthy(is_last) else None)
+    fwd_env = xar_erl_env_with_mod(env, tmod, xar_erl_env_aliases(env), xar_erl_env_unqual(env))
     disp = (
-        xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tlow, stbl), impls), tlow, impls, env, map_put(stbl, "__erl_disp_mod", xar_erl_env_curmod(env)), None)
+        xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tkey, stbl), impls), tkey, recs, env, stbl, None)
         if al_truthy(is_last)
         else ""
     )
-    return (doc + ann + "% " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_erl_render_impl_defs(defs, env, stbl, annotate, None) + disp)
+    return (doc + ann + "% " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_erl_render_impl_defs(mems, env, stbl, annotate, None) + xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None) + disp)
 
 # Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
 # records, functions, `al_toplevel/0`, and selective helpers.
@@ -4171,7 +4207,7 @@ def xar_render_erl_program_docs(forms, annotate, cases, docs):
                                                                                                                     )(xar_erl_compute_safe_types(ta_entries, stbl, ta_seen))
                                                                                                             )(*(xar_erl_collect_type_aliases_loop(forms, env0, stbl, "t:", 0, xar_erl_builtin_type_set(), {}, None)))
                                                                                                     )(xar_erl_env_make({}, {}, kw, None, {}, {}, funs, vars))
-                                                                                            )(*(xar_erl_collect_funs_loop(forms, None, kw, stbl, {}, {}, None, {})))
+                                                                                            )(*(xar_erl_collect_funs_loop(forms, None, xar_mod_ctx_empty(None), kw, stbl, {}, {}, None, {})))
                                                                                     )(("% [Alien pure view (erlang) | " + str(df) + " fns, " + str(st) + " structs | " + str(ef) + " effectful]\n" + ("" if (eff is None) else ("% effects: " + eff + "\n"))))
                                                                             )(xar_format_effects(stats))
                                                                     )(("alien_mod" if (smod is None) else xar_erl_mod_atom(smod, kw)))

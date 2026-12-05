@@ -1196,13 +1196,37 @@
          (if (not (null tpfx))
            (let ((kw (xar-env-kw env)))
              (cat tpfx "." (xar-sanitize-ident mem "ts" kw)))
-           (xar-sanitize-ident raw lang (xar-env-kw env)))))
+           (let* ((kw (xar-env-kw env))
+                  (low (string-downcase raw))
+                  (cm (xar-env-curmod env))
+                  (uq (xar-env-unqual env))
+                  (has-tr (and (not (null stbl)) (has stbl "__has_traits")))
+                  (tm (if (or (null uq) (not has-tr)) nil (get uq low)))
+                  (cm-tkey (if (and has-tr (not (null cm))) (xar-method-trait (cat cm "/" low) stbl) nil))
+                  (cm-ext-fwd (and (not (null cm-tkey))
+                                   (let ((recs (xar-trait-impl-recs cm-tkey stbl)))
+                                     (and (not (null recs))
+                                          (not (equal (xar-impl-rec-mod (xar-list-last recs)) cm)))))))
+             (cond
+               ((and (not (null tm)) (xar-inline-mod-p tm stbl))
+                (cat (xar-fmt-mod-path tm "ts" kw) "." (xar-sanitize-ident raw "ts" kw)))
+               (cm-ext-fwd
+                (cat (xar-fmt-mod-path cm "ts" kw) "." (xar-sanitize-ident raw "ts" kw)))
+               (t (xar-sanitize-ident raw lang kw)))))))
       ((equal lang "rust")
-       (let ((id (xar-sanitize-ident raw lang (xar-env-kw env)))
-             (tv (if qual-bound (xar-cur-bound-tv (string-downcase raw) stbl) nil)))
+       (let* ((kw (xar-env-kw env))
+              (id (xar-sanitize-ident raw lang kw))
+              (tv (if qual-bound (xar-cur-bound-tv-in raw env stbl) nil))
+              (cm (xar-env-curmod env)))
          (cond
-           ((not (null tv)) (cat tv "::" id))
+           ((not (null tv)) (cat tv "::" (xar-sanitize-ident (xar-key-base raw) lang kw)))
            ((equal id "_") "_wild")
+           ((and (not (null cm)) (not (null stbl)) (has stbl "__has_traits")
+                 (fx< (bytes-find-byte raw 0 47) 0)
+                 (not (xar-mod-has-def-p cm (string-downcase raw) stbl))
+                 (bind (tl mlow) (xar-method-trait-in raw env stbl)
+                   (and (not (null tl)) (null (xar-key-mod tl)) (xar-trait-owns-method-p tl mlow stbl))))
+            (cat "crate::" id))
            (t id))))
       (t (xar-sanitize-ident raw lang (xar-env-kw env))))))
 
@@ -1658,51 +1682,62 @@
     ((equal (car xs) s) t)
     (t (xar-str-in-list-p s (cdr xs)))))
 
-;; Index one parameter's constraints by trait, preserving every parameter that carries the same trait
-;; in declaration order so multi-parameter Rust call sites can pick the matching bound.
-(def xar-bounds-add-traits (cs (tvname str) acc)
+;; Index one parameter's constraints by canonical trait key, preserving every parameter that carries
+;; the same trait in declaration order so multi-parameter Rust call sites can pick the matching bound.
+(def xar-bounds-add-traits (cs (tvname str) env stbl acc)
   (if (null cs)
     acc
-    (xar-bounds-add-traits (cdr cs) tvname
-      (let* ((k (string-downcase (car cs)))
+    (xar-bounds-add-traits (cdr cs) tvname env stbl
+      (let* ((k (xar-resolve-trait-key-env (car cs) env stbl))
              (prev (map-get-or acc k nil)))
         (if (xar-str-in-list-p tvname prev)
           acc
           (put acc k (xar-append-fast prev (list tvname))))))))
 
-;; Walk a declaration's parameters and constraint lists in lockstep, building `trait -> rendered
+;; Walk a declaration's parameters and constraint lists in lockstep, building `trait-key -> rendered
 ;; parameter list`.
-(def xar-stbl-bounds-map (tps bounds tpset acc)
+(def xar-stbl-bounds-map (tps bounds tpset env stbl acc)
   (if (null tps)
     acc
     (let ((tv (map-get-or tpset (car tps) (car tps)))
           (cs (if (null bounds) nil (car bounds))))
-      (xar-stbl-bounds-map (cdr tps) (if (null bounds) nil (cdr bounds)) tpset
-        (if (null cs) acc (xar-bounds-add-traits cs tv acc))))))
+      (xar-stbl-bounds-map (cdr tps) (if (null bounds) nil (cdr bounds)) tpset env stbl
+        (if (null cs) acc (xar-bounds-add-traits cs tv env stbl acc))))))
 
-;; Attach the enclosing declaration's Wave-T9C bounds to a symbol-table copy, the lookup a Rust call
-;; site uses to qualify a trait method as `A::m(..)` instead of a free function.
-(def xar-stbl-with-bounds (stbl tps bounds tpset)
-  (let ((m (xar-stbl-bounds-map tps bounds tpset (map))))
+;; Attach the enclosing declaration's Wave-T9C bounds to a symbol-table copy, resolving each trait
+;; name in `env` so Rust call sites qualify module-scoped trait methods as `A::m(..)` too.
+(def xar-stbl-with-bounds-in (stbl env tps bounds tpset)
+  (let ((m (xar-stbl-bounds-map tps bounds tpset env stbl (map))))
     (if (fx= (len (map-keys m)) 0)
       stbl
       (put (if (null stbl) (map) stbl) "__cur_bounds" m))))
 
-;; All rendered type parameters in scope whose bound declares a trait method, in declaration order.
-(def xar-cur-bound-tvs ((mlow str) stbl)
+;; Attach top-level Wave-T9C bounds to a symbol-table copy when no module scope is active.
+(def xar-stbl-with-bounds (stbl tps bounds tpset)
+  (xar-stbl-with-bounds-in stbl nil tps bounds tpset))
+
+;; All rendered type parameters in scope whose bound declares a trait method resolved in `env`, in declaration order.
+(def xar-cur-bound-tvs-in ((raw str) env stbl)
   (if (null stbl)
     nil
     (let ((bm (get stbl "__cur_bounds")))
       (if (null bm)
         nil
-        (let ((tl (xar-method-trait mlow stbl)))
+        (bind (tl _mlow) (xar-method-trait-in raw env stbl)
           (if (null tl) nil (get bm tl)))))))
 
-;; Unambiguous rendered type parameter whose bound declares a trait method, or `nil` when zero or
-;; several type parameters share that trait.
-(def xar-cur-bound-tv ((mlow str) stbl)
-  (let ((tvs (xar-cur-bound-tvs mlow stbl)))
+;; All rendered type parameters in scope whose bound declares a bare trait method, in declaration order.
+(def xar-cur-bound-tvs ((mlow str) stbl)
+  (xar-cur-bound-tvs-in mlow nil stbl))
+
+;; Unambiguous rendered type parameter whose bound declares a trait method resolved in `env`, or `nil`.
+(def xar-cur-bound-tv-in ((raw str) env stbl)
+  (let ((tvs (xar-cur-bound-tvs-in raw env stbl)))
     (if (and (pairp tvs) (null (cdr tvs))) (car tvs) nil)))
+
+;; Unambiguous rendered type parameter whose bound declares a bare trait method, or `nil`.
+(def xar-cur-bound-tv ((mlow str) stbl)
+  (xar-cur-bound-tv-in mlow nil stbl))
 
 ;; Record typed parameter raw type expressions into `acc`, clearing untyped names so shadowing stays
 ;; accurate when Rust resolves trait dispatch arguments.
@@ -1999,26 +2034,29 @@
         t
         (xar-rust-any-idx-concrete-p (cdr idxs) args nargs tpset stbl)))))
 
-;; Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
-;; actual dispatch arguments, or `nil` when the call should stay unqualified.
-(def xar-rust-call-bound-tv ((raw str) args stbl)
-  (let* ((mlow (string-downcase raw))
-         (tvs (xar-cur-bound-tvs mlow stbl)))
+;; Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site resolved in `env`
+;; from its actual dispatch arguments, or `nil` when the call should stay unqualified.
+(def xar-rust-call-bound-tv-in ((raw str) args env stbl)
+  (let ((tvs (xar-cur-bound-tvs-in raw env stbl)))
     (if (null tvs)
       nil
-      (let* ((tpset (xar-eff-tpset nil stbl))
-             (tl (xar-method-trait mlow stbl))
-             (tf (if (null tl) nil (xar-trait-form-of tl stbl)))
-             (idxs (xar-trait-dispatch-idxs mlow tf))
-             (nargs (xar-proper-list-len args))
-             (hit (xar-rust-pick-tv-from-idxs idxs args nargs tpset tvs stbl)))
-        (cond
-          ((not (null hit)) hit)
-          ((null (cdr tvs))
-           (if (xar-rust-any-idx-concrete-p idxs args nargs tpset stbl)
-             nil
-             (car tvs)))
-          (t (xar-rust-pick-tv-from-args args tpset tvs stbl)))))))
+      (bind (tl mlow) (xar-method-trait-in raw env stbl)
+        (let* ((tpset (xar-eff-tpset nil stbl))
+               (tf (if (null tl) nil (xar-trait-form-of tl stbl)))
+               (idxs (xar-trait-dispatch-idxs mlow tf))
+               (nargs (xar-proper-list-len args))
+               (hit (xar-rust-pick-tv-from-idxs idxs args nargs tpset tvs stbl)))
+          (cond
+            ((not (null hit)) hit)
+            ((null (cdr tvs))
+             (if (xar-rust-any-idx-concrete-p idxs args nargs tpset stbl)
+               nil
+               (car tvs)))
+            (t (xar-rust-pick-tv-from-args args tpset tvs stbl))))))))
+
+;; Pick the Rust type parameter qualifying a bare trait-method call site without module context.
+(def xar-rust-call-bound-tv ((raw str) args stbl)
+  (xar-rust-call-bound-tv-in raw args nil stbl))
 
 ;; Prepare arguments for a Rust bound-qualified trait call: borrow `(fn ...)`-typed identifiers with
 ;; `&` (since `impl Fn` is not `Clone` and `&F` implements `Fn`), and `.clone()` other identifiers.
@@ -2181,6 +2219,23 @@
                      (fx>= (xar-proper-list-len d) 3)
                      (xar-fn-hdr-p (cadr d))))))
 
+;; Flatten a type expression into a lowercase dashed label resolved in `env`/`stbl`, qualifying
+;; any inline-module type with its owning module (`Pt` inside `module m` -> `"m-pt"`, `geo/Color`
+;; -> `"geo-color"`) so impl-record labels never collide across modules defining same-named types.
+(def xar-ty-expr-label-in (ty env stbl) -> str
+  (cond
+    ((symbolp ty)
+     (let ((raw (str ty)))
+       (if (or (null env) (null stbl))
+         (string-downcase raw)
+         (bind (tmod mem) (xar-resolve-mod-sym raw t env stbl)
+           (if (null tmod)
+             (string-downcase raw)
+             (cat (xar-slash-to-dash tmod) "-" (string-downcase mem)))))))
+    ((null ty) "nil")
+    ((pairp ty) (string-join (xar-map-list ty (lambda (x) (xar-ty-expr-label-in x env stbl))) "-"))
+    (t (string-downcase (str ty)))))
+
 ;; Flatten a type expression into a lowercase dashed label (`i64`, `point`, `list-i64`) used to build
 ;; per-impl function and type names that stay injective across impls of one trait.
 (def xar-ty-expr-label (ty) -> str
@@ -2208,8 +2263,42 @@
 (def xar-label-ident ((s str)) -> str
   (xar-label-ident-loop s 0 (len s) nil))
 
-;; Dashed base name of one impl (`ord-i64`), the stem every target derives its impl function,
-;; object, class or dictionary names from.
+;; Module prefix of a canonical slash-qualified key (`"m/ord"` -> `"m"`), or `nil` for a bare key.
+(def xar-key-mod ((k str))
+  (let* ((n (len k))
+         (sl (xar-last-slash-loop k 0 n -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+      (sub k 0 sl)
+      nil)))
+
+;; Unqualified base segment of a canonical key (`"m/ord"` -> `"ord"`, `"ord"` -> `"ord"`).
+(def xar-key-base ((k str)) -> str
+  (let* ((n (len k))
+         (sl (xar-last-slash-loop k 0 n -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+      (sub k (fx+ sl 1) n)
+      k)))
+
+;; Replace `/` bytes with `-` in a canonical trait key so cross-module impl helper names stay bare identifiers.
+(def xar-slash-to-dash-loop ((s str) (i i64) (n i64) (acc xar-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xar-slash-to-dash-loop s (fx+ i 1) n
+      (cons (if (fx= (at s i) 47) "-" (sub s i (fx+ i 1))) acc))))
+
+;; Dash-separated spelling of a canonical trait key (`"m/ord"` -> `"m-ord"`).
+(def xar-slash-to-dash ((s str)) -> str
+  (xar-slash-to-dash-loop s 0 (len s) nil))
+
+;; Dashed base name of one impl (`ord-i64` in its declaring module, `m-ord-box` for cross-module impls),
+;; the stem every target derives its impl function names from.
+(def xar-impl-base-raw-in ((tkey str) impl-mod ty) -> str
+  (let* ((tmod (xar-key-mod tkey))
+         (tbase (xar-key-base tkey))
+         (tstem (if (or (null tmod) (equal tmod impl-mod)) tbase (xar-slash-to-dash tkey))))
+    (cat tstem "-" (xar-ty-expr-label ty))))
+
+;; Dashed base name of one impl without module context (`ord-i64`).
 (def xar-impl-base-raw (trait-raw ty) -> str
   (cat (string-downcase trait-raw) "-" (xar-ty-expr-label ty)))
 
@@ -2227,8 +2316,13 @@
   (let ((hdr (cadr d)))
     (if (symbolp hdr) (str hdr) (str (car hdr)))))
 
-;; All renamed member definitions of an impl, the form list every target renders in place of the
-;; `impl` block itself.
+;; All renamed member definitions of an impl using canonical trait key `tkey` and enclosing module `impl-mod`.
+(def xar-impl-renamed-members-in (f (tkey str) impl-mod)
+  (bind (_traw ty) (xar-impl-hdr f)
+    (let ((base (xar-impl-base-raw-in tkey impl-mod ty)))
+      (xar-map-list (xar-impl-members f) (lambda (d) (xar-impl-member-rename base d))))))
+
+;; All renamed member definitions of an impl without module context.
 (def xar-impl-renamed-members (f)
   (bind (traw ty) (xar-impl-hdr f)
     (let ((base (xar-impl-base-raw traw ty)))
@@ -2243,73 +2337,105 @@
       (xar-param-syms (cdr params) (cons psym acc)))))
 
 ;; Build the synthesized `(def cmp (params) -> R (ord-i64-cmp x y))` forwarder for one trait method
-;; with a single impl, so ordinary function renderers emit it with the right types and spec.
+;; with a single impl record, qualifying the callee with the impl's module when it differs from the trait's module.
+(def xar-make-forwarder-def-in ((mlow str) (tkey str) rec)
+  (let* ((impl (xar-impl-rec-form rec))
+         (imod (xar-impl-rec-mod rec))
+         (tmod (xar-key-mod tkey)))
+    (bind (_traw ty) (xar-impl-hdr impl)
+      (let* ((d (car (xar-filter (xar-impl-members impl)
+                       (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow)))))
+             (fn-base (cat (xar-impl-base-raw-in tkey imod ty) "-" mlow))
+             (fn (sym (if (and (not (null imod)) (not (equal imod tmod)))
+                        (cat imod "/" fn-base)
+                        fn-base))))
+        (bind (params has-ret ret) (xar-def-sig-parts d)
+          (let ((call (cons fn (xar-param-syms params nil))))
+            (if has-ret
+              (list 'def (sym mlow) params (sym "->") ret call)
+              (list 'def (sym mlow) params call))))))))
+
+;; Build a synthesized forwarder definition for a bare impl form without module context.
 (def xar-make-forwarder-def ((mlow str) impl)
-  (bind (traw ty) (xar-impl-hdr impl)
-    (let ((d (car (xar-filter (xar-impl-members impl)
-                    (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow)))))
-          (fn (sym (cat (xar-impl-base-raw traw ty) "-" mlow))))
-      (bind (params has-ret ret) (xar-def-sig-parts d)
-        (let ((call (cons fn (xar-param-syms params nil))))
-          (if has-ret
-            (list 'def (sym mlow) params (sym "->") ret call)
-            (list 'def (sym mlow) params call)))))))
+  (xar-make-forwarder-def-in mlow (bind (traw _ty) (xar-impl-hdr impl) (string-downcase traw)) (vec impl nil (map) (map))))
 
 ;; Collect one synthesized forwarder per trait method that exactly one impl provides and that the
-;; program does not already define as an ordinary function.
-(def xar-trait-fwd-defs-loop (mlows tlow impls stbl acc)
+;; trait owns in its module.
+(def xar-trait-fwd-defs-loop (mlows tkey recs stbl acc)
   (if (null mlows)
     (reverse acc)
     (let* ((mlow (car mlows))
-           (defs (xar-filter impls (lambda (i) (xar-impl-has-member-p i mlow)))))
-      (xar-trait-fwd-defs-loop (cdr mlows) tlow impls stbl
-        (if (or (null defs) (not (null (cdr defs))) (not (xar-trait-owns-method-p tlow mlow stbl)))
+           (defs (xar-filter recs (lambda (r) (xar-impl-has-member-p (xar-impl-rec-form r) mlow)))))
+      (xar-trait-fwd-defs-loop (cdr mlows) tkey recs stbl
+        (if (or (null defs) (not (null (cdr defs))) (not (xar-trait-owns-method-p tkey mlow stbl)))
           acc
-          (cons (xar-make-forwarder-def mlow (car defs)) acc))))))
+          (cons (xar-make-forwarder-def-in mlow tkey (car defs)) acc))))))
 
 ;; Synthesized monomorphic forwarder definitions of a trait.
-(def xar-trait-forwarder-defs ((tlow str) stbl)
-  (let ((tf (xar-trait-form-of tlow stbl))
-        (impls (xar-trait-impls tlow stbl)))
-    (xar-trait-fwd-defs-loop (xar-trait-method-lows tf impls) tlow impls stbl nil)))
+(def xar-trait-forwarder-defs ((tkey str) stbl)
+  (let ((tf (xar-trait-form-of tkey stbl))
+        (recs (xar-trait-impl-recs tkey stbl)))
+    (xar-trait-fwd-defs-loop (xar-trait-method-lows tf (xar-trait-impls tkey stbl)) tkey recs stbl nil)))
 
 ;; Collect one synthesized definition per trait method that several impls provide, so the name and
 ;; arity of a dispatching forwarder are registered even where its clauses are emitted by hand.
-(def xar-trait-disp-defs-loop (mlows tlow impls stbl acc)
+(def xar-trait-disp-defs-loop (mlows tkey recs stbl acc)
   (if (null mlows)
     (reverse acc)
     (let* ((mlow (car mlows))
-           (defs (xar-filter impls (lambda (i) (xar-impl-has-member-p i mlow)))))
-      (xar-trait-disp-defs-loop (cdr mlows) tlow impls stbl
-        (if (or (null defs) (null (cdr defs)) (not (xar-trait-owns-method-p tlow mlow stbl)))
+           (defs (xar-filter recs (lambda (r) (xar-impl-has-member-p (xar-impl-rec-form r) mlow)))))
+      (xar-trait-disp-defs-loop (cdr mlows) tkey recs stbl
+        (if (or (null defs) (null (cdr defs)) (not (xar-trait-owns-method-p tkey mlow stbl)))
           acc
-          (cons (xar-make-forwarder-def mlow (car defs)) acc))))))
+          (cons (xar-make-forwarder-def-in mlow tkey (car defs)) acc))))))
 
 ;; Synthesized definitions standing in for a trait's multi-impl dispatchers.
-(def xar-trait-dispatch-defs ((tlow str) stbl)
-  (let ((tf (xar-trait-form-of tlow stbl))
-        (impls (xar-trait-impls tlow stbl)))
-    (xar-trait-disp-defs-loop (xar-trait-method-lows tf impls) tlow impls stbl nil)))
+(def xar-trait-dispatch-defs ((tkey str) stbl)
+  (let ((tf (xar-trait-form-of tkey stbl))
+        (recs (xar-trait-impl-recs tkey stbl)))
+    (xar-trait-disp-defs-loop (xar-trait-method-lows tf (xar-trait-impls tkey stbl)) tkey recs stbl nil)))
 
-;; Definitions one impl contributes to a target: its per-impl members plus, at the last impl of the
-;; trait, the monomorphic forwarders covering every impl.
+;; Return `(values impl-member-defs forwarder-defs)` for an impl resolved under canonical trait key `tkey`
+;; and enclosing module `impl-mod`, so callers register impl helpers in `impl-mod` and forwarders in `tmod`.
+(def xar-impl-expansion-parts-in (f (tkey str) impl-mod stbl)
+  (let* ((mems (xar-impl-renamed-members-in f tkey impl-mod))
+         (recs (xar-trait-impl-recs tkey stbl))
+         (fwds (if (xar-impl-is-last-rec-p f impl-mod recs)
+                 (xar-append-fast (xar-trait-forwarder-defs tkey stbl) (xar-trait-dispatch-defs tkey stbl))
+                 nil)))
+    (values mems fwds)))
+
+;; Definitions one impl contributes to a target without module context.
 (def xar-impl-expansion-defs (f stbl)
   (bind (traw _ty) (xar-impl-hdr f)
-    (let ((tlow (string-downcase traw)))
-      (xar-append-fast (xar-impl-renamed-members f)
-        (if (xar-impl-is-last-p f (xar-trait-impls tlow stbl))
-          (xar-append-fast (xar-trait-forwarder-defs tlow stbl) (xar-trait-dispatch-defs tlow stbl))
-          nil)))))
+    (bind (mems fwds) (xar-impl-expansion-parts-in f (string-downcase traw) nil stbl)
+      (xar-append-fast mems fwds))))
 
-;; Replace every `impl` block by the per-impl definitions it expands to, for the name-collection
-;; passes that only need to know which top-level functions a program defines.
-(def xar-expand-impl-forms (forms acc)
+;; Replace every `impl` block by its canonical per-impl member definitions in `mod-ctx`/`stbl`,
+;; tracking `(import ...)` forms in source order so aliased or unqualified trait impls resolve cleanly.
+(def xar-expand-impl-forms-ctx (forms mod-ctx stbl acc)
   (if (null forms)
     (reverse acc)
-    (xar-expand-impl-forms (cdr forms)
-      (if (xar-impl-form-p (car forms))
-        (xar-rev-append (xar-impl-renamed-members (car forms)) acc)
-        (cons (car forms) acc)))))
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "import") (not (null stbl)))
+         (xar-expand-impl-forms-ctx (cdr forms) (xar-mod-ctx-apply-import mod-ctx f stbl) stbl (cons f acc)))
+        ((xar-impl-form-p f)
+         (bind (traw _ty) (xar-impl-hdr f)
+           (let* ((cm (if (null mod-ctx) nil (get mod-ctx "__curmod")))
+                  (tkey (if (null stbl) (string-downcase traw) (xar-resolve-trait-key-ctx traw mod-ctx stbl))))
+             (xar-expand-impl-forms-ctx (cdr forms) mod-ctx stbl
+               (xar-rev-append (xar-impl-renamed-members-in f tkey cm) acc)))))
+        (t (xar-expand-impl-forms-ctx (cdr forms) mod-ctx stbl (cons f acc)))))))
+
+;; Replace every `impl` block by its canonical per-impl member definitions in scope `env`/`stbl` for name collection.
+(def xar-expand-impl-forms-in (forms env stbl acc)
+  (let ((mctx (if (null env) (xar-mod-ctx-empty nil) (xar-env-to-mod-ctx env))))
+    (xar-expand-impl-forms-ctx forms mctx stbl acc)))
+
+;; Replace every `impl` block by the per-impl definitions it expands to without module context.
+(def xar-expand-impl-forms (forms acc)
+  (xar-expand-impl-forms-in forms nil nil acc))
 
 ;; Parameter list, return marker and return type of a definition, the pieces a generated forwarder or
 ;; interface method reuses verbatim.
@@ -3673,25 +3799,166 @@
            (xar-prescan-data-variants tlow (cdr variants) st0 cases mod-pfx)))
         (t (xar-prescan-data-variants tlow (cdr variants) stbl cases mod-pfx))))))
 
-;; Index every method header of a trait to its owning trait so a bare call or a constrained generic
-;; can be resolved back to the declaration that names it.
-(def xar-prescan-trait-methods (tlow ms stbl)
-  (if (null ms)
-    stbl
-    (let ((k (cat "__trait_of_" (string-downcase (str (car (car ms)))))))
-      (xar-prescan-trait-methods tlow (cdr ms)
-        (if (has stbl k) stbl (put stbl k tlow))))))
+;; Extract the `(impl ...)` form from a prescanned impl record vector `#(form impl-mod aliases unqual)`.
+(def xar-impl-rec-form (r)
+  (if (vecp r) (at r 0) r))
 
-;; Register a Wave-T9C `trait` declaration: the form itself (so renderers read its method headers),
-;; its PascalCase base and its method index.
-(def xar-prescan-trait (f stbl cases)
+;; Extract the enclosing inline module name (or `nil`) from a prescanned impl record.
+(def xar-impl-rec-mod (r)
+  (if (vecp r) (at r 1) nil))
+
+;; Extract the import-alias map from a prescanned impl record.
+(def xar-impl-rec-al (r)
+  (if (vecp r) (at r 2) (map)))
+
+;; Extract the unqualified-import map from a prescanned impl record.
+(def xar-impl-rec-uq (r)
+  (if (vecp r) (at r 3) (map)))
+
+;; Rebuild a scope env matching the module and import scope where impl record `r` was written.
+(def xar-impl-rec-env (r env)
+  (vec (map) (map) (xar-env-kw env) (xar-impl-rec-mod r) (xar-impl-rec-al r) (xar-impl-rec-uq r)))
+
+;; Extract alias (`__al_*`) or unqualified-import (`__uq_*`) submaps from a prescan `mod-ctx` map.
+(def xar-ctx-extract-pfx-loop (ks mod-ctx (pfx str) (plen i64) acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xar-ctx-extract-pfx-loop (cdr ks) mod-ctx pfx plen
+        (if (and (fx> (len k) plen) (equal (sub k 0 plen) pfx))
+          (put acc (sub k plen (len k)) (get mod-ctx k))
+          acc)))))
+
+;; Extract the alias map (`alias -> mod`) from a prescan `mod-ctx`.
+(def xar-ctx-aliases (mod-ctx)
+  (if (null mod-ctx) (map) (xar-ctx-extract-pfx-loop (map-keys mod-ctx) mod-ctx "__al_" 5 (map))))
+
+;; Extract the unqualified-import map (`sym -> mod`) from a prescan `mod-ctx`.
+(def xar-ctx-unqual (mod-ctx)
+  (if (null mod-ctx) (map) (xar-ctx-extract-pfx-loop (map-keys mod-ctx) mod-ctx "__uq_" 5 (map))))
+
+;; Resolve a surface trait name (`Ord`, `m/Ord`, `o/Ord`) to its canonical key (`"ord"` or `"m/ord"`).
+(def xar-resolve-trait-key-raw ((traw str) curmod aliases unqual stbl) -> str
+  (let* ((n (len traw))
+         (sl (xar-last-slash-loop traw 0 n -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+      (let* ((pfx (string-downcase (sub traw 0 sl)))
+             (mem (string-downcase (sub traw (fx+ sl 1) n)))
+             (tm (if (null aliases) pfx (get-or aliases pfx pfx))))
+        (cat tm "/" mem))
+      (let* ((low (string-downcase traw))
+             (uq-m (if (null unqual) nil (get unqual low))))
+        (cond
+          ((and (not (null curmod)) (not (null stbl)) (has stbl (cat "__trait_" curmod "/" low)))
+           (cat curmod "/" low))
+          ((and (not (null uq-m)) (not (null stbl)) (has stbl (cat "__trait_" uq-m "/" low)))
+           (cat uq-m "/" low))
+          ((and (not (null stbl)) (has stbl (cat "__trait_" low)))
+           low)
+          ((and (not (null uq-m)) (not (null stbl)) (xar-inline-mod-p uq-m stbl))
+           (cat uq-m "/" low))
+          (t low))))))
+
+;; Resolve a surface trait name in a rendering scope `env` to its canonical trait key.
+(def xar-resolve-trait-key-env ((traw str) env stbl) -> str
+  (if (null env)
+    (xar-resolve-trait-key-raw traw nil nil nil stbl)
+    (xar-resolve-trait-key-raw traw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env) stbl)))
+
+;; Resolve a surface trait name in a prescan `mod-ctx` to its canonical trait key.
+(def xar-resolve-trait-key-ctx ((traw str) mod-ctx stbl) -> str
+  (if (null mod-ctx)
+    (xar-resolve-trait-key-raw traw nil nil nil stbl)
+    (let* ((n (len traw))
+           (sl (xar-last-slash-loop traw 0 n -1)))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+        (let* ((pfx (string-downcase (sub traw 0 sl)))
+               (mem (string-downcase (sub traw (fx+ sl 1) n)))
+               (tm (get-or mod-ctx (cat "__al_" pfx) pfx)))
+          (cat tm "/" mem))
+        (let* ((low (string-downcase traw))
+               (cm (get mod-ctx "__curmod"))
+               (uq-m (get mod-ctx (cat "__uq_" low))))
+          (cond
+            ((and (not (null cm)) (not (null stbl)) (has stbl (cat "__trait_" cm "/" low)))
+             (cat cm "/" low))
+            ((and (not (null uq-m)) (not (null stbl)) (has stbl (cat "__trait_" uq-m "/" low)))
+             (cat uq-m "/" low))
+            ((and (not (null stbl)) (has stbl (cat "__trait_" low)))
+             low)
+            ((and (not (null uq-m)) (not (null stbl)) (xar-inline-mod-p uq-m stbl))
+             (cat uq-m "/" low))
+            (t low)))))))
+
+;; Resolve a surface method call head (`cmp`, `m/cmp`, `o/cmp`) in `env` to `(values canonical-trait-key bare-method-low)`.
+(def xar-method-trait-in ((raw str) env stbl)
+  (if (null stbl)
+    (values nil (string-downcase raw))
+    (let* ((n (len raw))
+           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
+                 -1
+                 (xar-last-slash-loop raw 0 n -1))))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+        (let* ((pfx (string-downcase (sub raw 0 sl)))
+               (mem (string-downcase (sub raw (fx+ sl 1) n)))
+               (al (if (null env) nil (xar-env-aliases env)))
+               (tm (if (null al) pfx (get-or al pfx pfx))))
+          (values (get stbl (cat "__trait_of_" tm "/" mem)) mem))
+        (let* ((low (string-downcase raw))
+               (cm (if (null env) nil (xar-env-curmod env)))
+               (uq (if (null env) nil (xar-env-unqual env)))
+               (tm (if (null uq) nil (get uq low)))
+               (hit-cm (if (null cm) nil (get stbl (cat "__trait_of_" cm "/" low))))
+               (hit-uq (if (null tm) nil (get stbl (cat "__trait_of_" tm "/" low)))))
+          (cond
+            ((not (null hit-cm)) (values hit-cm low))
+            ((not (null hit-uq)) (values hit-uq low))
+            (t (values (get stbl (cat "__trait_of_" low)) low))))))))
+
+;; Record each trait method's owning canonical trait key, module def entry, and lowercased name list.
+(def xar-prescan-trait-methods ((tkey str) mod-pfx ms stbl macc)
+  (if (null ms)
+    (put stbl (cat "__trait_methods_" tkey) (reverse macc))
+    (let* ((mlow (string-downcase (str (car (car ms)))))
+           (mkey (if (null mod-pfx) mlow (cat mod-pfx "/" mlow)))
+           (k (cat "__trait_of_" mkey))
+           (s1 (if (has stbl k) stbl (put stbl k tkey)))
+           (s2 (xar-mod-put-def s1 mod-pfx mlow)))
+      (xar-prescan-trait-methods tkey mod-pfx (cdr ms) s2 (cons mlow macc)))))
+
+;; Register a Wave-T9C `trait` declaration under its canonical key (`ord` or `m/ord`), its PascalCase
+;; base, its method index, and its enclosing module's definition table.
+(def xar-prescan-trait (f stbl cases mod-pfx)
   (bind (traw _tv) (xar-trait-hdr f)
     (let* ((tlow (string-downcase traw))
-           (s0 (put (put (put (put stbl (cat "__trait_" tlow) f)
-                              (cat "__trait_pascal_" tlow) (xar-pascal-base-for traw cases))
+           (tkey (if (null mod-pfx) tlow (cat mod-pfx "/" tlow)))
+           (s0 (put (put (put (put (xar-mod-put-def stbl mod-pfx tlow)
+                                   (cat "__trait_" tkey) f)
+                              (cat "__trait_pascal_" tkey) (xar-pascal-base-for traw cases))
                          "__has_traits" t)
                     "__has_trait_decl" t)))
-      (xar-prescan-trait-methods tlow (xar-trait-methods f) s0))))
+      (xar-prescan-trait-methods tkey mod-pfx (xar-trait-methods f) s0 nil))))
+
+;; Add a list of lowercased method names into an inline module's export map `exps`.
+(def xar-put-exp-list (ms exps)
+  (if (null ms) exps (xar-put-exp-list (cdr ms) (put exps (car ms) t))))
+
+;; Extend `__mod_exps_<mpfx>` with the methods of every exported trait declared in `mpfx`, matching
+;; the compiler rule that `(export Ord)` exports `Ord`'s methods with it.
+(def xar-prescan-expand-trait-exps-loop (ks (mpfx str) stbl exps)
+  (if (null ks)
+    exps
+    (let ((ms (get stbl (cat "__trait_methods_" mpfx "/" (car ks)))))
+      (xar-prescan-expand-trait-exps-loop (cdr ks) mpfx stbl
+        (if (null ms) exps (xar-put-exp-list ms exps))))))
+
+;; Apply trait-method export expansion to `__mod_exps_<mpfx>` after a module body finishes Pass 1.
+(def xar-prescan-expand-trait-exps (stbl (mpfx str))
+  (let ((exps (get stbl (cat "__mod_exps_" mpfx))))
+    (if (null exps)
+      stbl
+      (put stbl (cat "__mod_exps_" mpfx)
+        (xar-prescan-expand-trait-exps-loop (map-keys exps) mpfx stbl exps)))))
 
 ;; Register the per-impl function names an impl expands into, so module-scope resolution and name
 ;; mangling treat them exactly like hand-written top-level definitions.
@@ -3702,40 +3969,87 @@
       (xar-prescan-impl-names (cdr ds)
         (xar-mod-put-def stbl mod-pfx (string-downcase fraw)) mod-pfx))))
 
-;; Append one `impl` form to its trait's implementation list and register its expanded member names.
-(def xar-prescan-impl (f stbl mod-pfx)
+;; Append one `impl` record (carrying its source module and import context) to its canonical trait's
+;; implementation list and register its expanded member names in `mod-pfx`.
+(def xar-prescan-impl-ctx (f stbl mod-ctx mod-pfx)
   (bind (traw _ty) (xar-impl-hdr f)
-    (let* ((tlow (string-downcase traw))
-           (k (cat "__impls_" tlow))
+    (let* ((tkey (xar-resolve-trait-key-ctx traw mod-ctx stbl))
+           (k (cat "__impls_" tkey))
            (prev (map-get-or stbl k nil))
-           (s0 (put (put stbl k (xar-append-fast prev (list f))) "__has_traits" t)))
-      (xar-prescan-impl-names (xar-impl-renamed-members f) s0 mod-pfx))))
+           (rec (vec f mod-pfx (xar-ctx-aliases mod-ctx) (xar-ctx-unqual mod-ctx)))
+           (s0 (put (put stbl k (xar-append-fast prev (list rec))) "__has_traits" t)))
+      (xar-prescan-impl-names (xar-impl-renamed-members-in f tkey mod-pfx) s0 mod-pfx))))
 
-;; Trait declaration form registered under a lowercased trait name, or `nil`.
-(def xar-trait-form-of (tlow stbl)
-  (if (null stbl) nil (get stbl (cat "__trait_" tlow))))
+;; Trait declaration form registered under a canonical trait key (`"ord"` or `"m/ord"`), or `nil`.
+(def xar-trait-form-of (tkey stbl)
+  (if (null stbl) nil (get stbl (cat "__trait_" tkey))))
 
-;; Impl forms registered for a trait, in source order.
-(def xar-trait-impls (tlow stbl)
-  (if (null stbl) nil (map-get-or stbl (cat "__impls_" tlow) nil)))
+;; Impl records `#(form impl-mod aliases unqual)` registered for a canonical trait key, in source order.
+(def xar-trait-impl-recs (tkey stbl)
+  (if (null stbl) nil (map-get-or stbl (cat "__impls_" tkey) nil)))
 
-;; Lowercased name of the trait declaring a method, or `nil` when the call names an ordinary function.
-(def xar-method-trait (mlow stbl)
-  (if (null stbl) nil (get stbl (cat "__trait_of_" mlow))))
+;; Impl AST forms registered for a canonical trait key, in source order.
+(def xar-trait-impls (tkey stbl)
+  (xar-map-list (xar-trait-impl-recs tkey stbl) (lambda (r) (xar-impl-rec-form r))))
 
-;; True when a trait may own the monomorphic forwarder of a method name: the program must not define
-;; that name as an ordinary function, and no earlier trait may declare the same method.
-(def xar-trait-owns-method-p ((tlow str) (mlow str) stbl) -> bool
-  (and (not (has stbl (cat "__def_name_" mlow)))
-       (let ((owner (xar-method-trait mlow stbl)))
-         (or (null owner) (equal owner tlow)))))
+;; True when `(f, impl-mod)` is the last registered impl record in `recs`.
+(def xar-impl-is-last-rec-p (f impl-mod recs) -> bool
+  (cond
+    ((null recs) t)
+    ((null (cdr recs))
+     (and (equal f (xar-impl-rec-form (car recs)))
+          (equal impl-mod (xar-impl-rec-mod (car recs)))))
+    (t (xar-impl-is-last-rec-p f impl-mod (cdr recs)))))
 
 ;; Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
 (def- xar-core-m-type-hdr-p (hdr) -> bool
   (or (symbolp hdr) (and (pairp hdr) (symbolp (car hdr)))))
 
-;; Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
-;; trait is declared in another compilation unit.
+;; True when `(f, impl-mod)` is the last impl record in `recs` that belongs to module `want-mod`.
+(def xar-impl-is-last-in-mod-p (f impl-mod want-mod recs) -> bool
+  (let ((in-mod (xar-filter recs (lambda (r) (equal (xar-impl-rec-mod r) want-mod)))))
+    (and (not (null in-mod)) (xar-impl-is-last-rec-p f impl-mod in-mod))))
+
+;; True when `recs` contains at least one impl record written inside `want-mod`.
+(def xar-trait-has-impl-in-mod-p (want-mod recs) -> bool
+  (not (null (xar-filter recs (lambda (r) (equal (xar-impl-rec-mod r) want-mod))))))
+
+;; Lowercased canonical trait key declaring a method key (`"cmp"` or `"m/cmp"`), or `nil`.
+(def xar-method-trait (mkey stbl)
+  (if (null stbl) nil (get stbl (cat "__trait_of_" mkey))))
+
+;; True when a trait `tkey` may own the monomorphic forwarder of method `mlow` in its declaring module:
+;; that module must not define `mlow` as an ordinary function, and no earlier trait in that module
+;; may declare the same method.
+(def xar-trait-owns-method-p ((tkey str) (mlow str) stbl) -> bool
+  (let* ((tmod (xar-key-mod tkey))
+         (mkey (if (null tmod) mlow (cat tmod "/" mlow))))
+    (and (not (has stbl (cat "__def_name_" mkey)))
+         (let ((owner (xar-method-trait mkey stbl)))
+           (or (null owner) (equal owner tkey))))))
+
+;; Rendered trait name for a target identifier namespace, honoring module qualification in Py/JS
+;; (`M__Ord`), TS (`Ord` / `m.Ord`), and Rust (`Ord` / `crate::m::Ord` / `crate::Ord`).
+(def xar-trait-pascal-in ((traw str) env stbl kw (lang str)) -> str
+  (let* ((tkey (xar-resolve-trait-key-env traw env stbl))
+         (tmod (xar-key-mod tkey))
+         (tbase (xar-key-base tkey))
+         (hit (if (null stbl) nil (get stbl (cat "__trait_pascal_" tkey))))
+         (pbase (xar-fix-ident-head (if (null hit) (xar-pascal-loop tbase 0 (len tbase) t nil) hit) kw))
+         (cm (if (null env) nil (xar-env-curmod env))))
+    (cond
+      ((and (null tmod) (equal lang "rust") (not (null cm)))
+       (cat "crate::" pbase))
+      ((null tmod) pbase)
+      ((xar-str-eq2 lang "py" "js")
+       (xar-fix-ident-head (cat (xar-mod-pascal-pfx tmod kw) "__" pbase) kw))
+      ((equal lang "ts")
+       (if (equal cm tmod) pbase (cat (xar-fmt-mod-path tmod "ts" kw) "." pbase)))
+      ((equal lang "rust")
+       (if (equal cm tmod) pbase (cat "crate::" (xar-fmt-mod-path tmod "rust" kw) "::" pbase)))
+      (t pbase))))
+
+;; Rendered trait name without module scope (falls back to raw spelling for external traits).
 (def xar-trait-pascal (traw stbl kw) -> str
   (let* ((tlow (string-downcase traw))
          (hit (if (null stbl) nil (get stbl (cat "__trait_pascal_" tlow)))))
@@ -3757,21 +4071,23 @@
                     (mroot (car (xar-split-dot-loop mpfx 0 (len mpfx) 0 nil)))
                     (s0 (put (put stbl (cat "__inline_mod_" mpfx) t)
                              (cat "__inline_mod_root_" mroot) t))
-                    (s1 (xar-prescan-type-hdrs-loop (cddr f) s0 cases mpfx)))
-               (xar-prescan-type-hdrs-loop rem s1 cases mod-pfx)))
+                    (s1 (xar-prescan-type-hdrs-loop (cddr f) s0 cases mpfx))
+                    (s2 (xar-prescan-expand-trait-exps s1 mpfx)))
+               (xar-prescan-type-hdrs-loop rem s2 cases mod-pfx)))
             ((and (equal hn "export") (not (null mod-pfx)))
              (xar-prescan-type-hdrs-loop rem (xar-prescan-mod-exps (cdr f) stbl mod-pfx) cases mod-pfx))
             ((xar-trait-form-p f)
-             (xar-prescan-type-hdrs-loop rem (xar-prescan-trait f stbl cases) cases mod-pfx))
+             (xar-prescan-type-hdrs-loop rem (xar-prescan-trait f stbl cases mod-pfx) cases mod-pfx))
             ((xar-impl-form-p f)
-             (xar-prescan-type-hdrs-loop rem (xar-prescan-impl f stbl mod-pfx) cases mod-pfx))
+             (xar-prescan-type-hdrs-loop rem (put stbl "__has_traits" t) cases mod-pfx))
             ((and (or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
                   (pairp (cdr f)) (xar-fn-hdr-p (cadr f)))
              (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
-               (xar-prescan-type-hdrs-loop rem
-                 (put (xar-mod-put-def stbl mod-pfx (string-downcase fraw))
-                   (cat "__def_name_" (string-downcase fraw)) t)
-                 cases mod-pfx)))
+               (let* ((low (string-downcase fraw))
+                      (dkey (if (null mod-pfx) low (cat mod-pfx "/" low))))
+                 (xar-prescan-type-hdrs-loop rem
+                   (put (xar-mod-put-def stbl mod-pfx low) (cat "__def_name_" dkey) t)
+                   cases mod-pfx))))
             ((and (equal hn "type") (pairp (cdr f)) (pairp (cddr f)) (xar-core-m-type-hdr-p (cadr f)))
              (bind (_tsym traw tps) (xar-split-type-hdr (cadr f))
                (let* ((tlow (string-downcase traw))
@@ -3883,6 +4199,8 @@
                (xar-prescan-type-fields-loop rem s1 mod-ctx mod-pfx)))
             ((equal hn "import")
              (xar-prescan-type-fields-loop rem stbl (xar-mod-ctx-apply-import mod-ctx f stbl) mod-pfx))
+            ((xar-impl-form-p f)
+             (xar-prescan-type-fields-loop rem (xar-prescan-impl-ctx f stbl mod-ctx mod-pfx) mod-ctx mod-pfx))
             ((and (xar-str-eq2 hn "defstruct" "struct") (pairp (cdr f)) (xar-core-m-type-hdr-p (cadr f)))
              (bind (_ssym sname tps) (xar-split-type-hdr (cadr f))
                (let* ((slow (string-downcase sname))
@@ -3939,9 +4257,11 @@
                 ((xar-trait-form-p f)
                  (xar-prescan-top-loop-mod rem df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx))
                 ((xar-impl-form-p f)
-                 (let ((mres (xar-prescan-top-loop-mod (xar-impl-renamed-members f)
-                               df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx)))
-                   (xar-core-m-prescan-resume rem mres cases mod-ctx mod-pfx)))
+                 (bind (traw _ty) (xar-impl-hdr f)
+                   (let* ((tkey (xar-resolve-trait-key-ctx traw mod-ctx stbl))
+                          (mres (xar-prescan-top-loop-mod (xar-impl-renamed-members-in f tkey mod-pfx)
+                                  df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx)))
+                     (xar-core-m-prescan-resume rem mres cases mod-ctx mod-pfx))))
                 ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
                  (let ((tps0 (if (and (pairp (cdr f)) (xar-fn-hdr-p (cadr f)))
                                (bind (_fs _fr ts) (xar-split-fn-hdr (cadr f)) ts)

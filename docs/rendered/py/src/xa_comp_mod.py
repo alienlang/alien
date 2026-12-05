@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1101 fns, 0 structs | 125 effectful]
+# [Alien pure view (python) | 1103 fns, 0 structs | 125 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -7522,8 +7522,37 @@ def xa_umac_priv_pack(ks, privmap, acc):
             else acc
         ))
 
-# Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and `__xam_mac_mod` dispatchers.
-def xa_umac_compile_ready(ready, idx, fns_acc, disp_acc, is_acc, ids_acc, privmap, authcounts, mmod_acc):
+# Collect lowercase names of `defmacro` forms appearing before `__xa_xao_unit_sep__` in an XAO prelude-prefixed wave.
+def xa_xao_before_sep_macs(forms, acc):
+    if (forms is None):
+        return None
+    else:
+        f = head(forms)
+        if (pairp(f) and al_equal(head(f), sym("__xa_xao_unit_sep__"))):
+            return acc
+        elif (al_truthy(xa_umac_form_is_defmacro_p(f)) and pairp(tail(f)) and symbolp(nth(1, f))):
+            return xa_xao_before_sep_macs(tail(forms), xa_avl_put(string_downcase(str(nth(1, f))), True, acc))
+        else:
+            return xa_xao_before_sep_macs(tail(forms), acc)
+
+# Replace the `authcounts` slot of the first `__xa_mod_priv_meta` record in `forms` after ready macros consume their slots.
+def xa_mod_update_privmeta(forms, authcounts, acc):
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_equal(string_downcase(str(head(f))), "__xa_mod_priv_meta") and
+            pairp(tail(f)) and
+            pairp(tail(tail(f)))):
+            return xa_append_fast(reverse(cons([sym("__xa_mod_priv_meta"), nth(1, f), authcounts], acc)), tail(forms))
+        else:
+            return xa_mod_update_privmeta(tail(forms), authcounts, cons(f, acc))
+
+# Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and
+# `__xam_mac_mod` dispatchers, consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`.
+def xa_umac_compile_ready(ready, idx, fns_acc, disp_acc, is_acc, ids_acc, privmap, hasauth, authcounts, pre_mset, mmod_acc):
     if (ready is None):
         is_fn = [sym("def"), sym("__xam_is"), [sym("h")], cons(sym("or"), reverse(is_acc))]
         disp_fn = [
@@ -7556,7 +7585,7 @@ def xa_umac_compile_ready(ready, idx, fns_acc, disp_acc, is_acc, ids_acc, privma
             [sym("h")],
             (None if al_equal(al_len(mstr), 0) else [sym("__xam_tbl_get"), mstr, sym("h")])
         ]
-        return xa_append_fast(reverse(fns_acc), [is_fn, disp_fn, ids_fn, pmod_fn, mmod_fn])
+        return cons(xa_append_fast(reverse(fns_acc), [is_fn, disp_fn, ids_fn, pmod_fn, mmod_fn]), authcounts)
     else:
         mf = head(ready)
         mname = string_downcase(str(nth(1, mf)))
@@ -7566,15 +7595,20 @@ def xa_umac_compile_ready(ready, idx, fns_acc, disp_acc, is_acc, ids_acc, privma
         icl = [sym("equal"), sym("h"), mname]
         mids = xa_umac_mg_ids_loop([tail(tail(tail(mf)))], None)
         idcl = [[sym("equal"), sym("h"), mname], [sym("quote"), mids]]
-        ownm0 = xa_mod_priv_of_fn(mname)
-        ownm = (
-            ownm0
-            if ((not (ownm0 is None)) and
-                ((authcounts is None) or (not (xa_avl_get(("mac:" + mname), authcounts) is None))))
-            else None
+        is_pre = (al_bool((not (pre_mset is None))) and al_bool((not (xa_avl_get(mname, pre_mset) is None))))
+        is_xamp = xa_mod_xam_mangled_p(mname)
+        ownm0 = (None if (al_truthy(is_pre) or al_truthy(is_xamp)) else xa_mod_priv_of_fn(mname))
+        mkey = (("mac:" + mname) if ((not (ownm0 is None)) and al_truthy(hasauth)) else None)
+        mhit = (None if (mkey is None) else xa_avl_get(mkey, authcounts))
+        _redef = (
+            raise_err(("Module error: identifier cannot contain '/': " + str(nth(1, mf))))
+            if ((not (mhit is None)) and (tail(mhit) <= 0))
+            else True
         )
+        ownm = (ownm0 if ((not (mhit is None)) and (tail(mhit) > 0)) else None)
+        ac2 = (authcounts if (ownm is None) else xa_avl_put(mkey, (tail(mhit) - 1), authcounts))
         nmmod = (mmod_acc if (ownm is None) else cons(ownm, cons("\t", cons(mname, cons("\n", mmod_acc)))))
-        return xa_umac_compile_ready(tail(ready), (idx + 1), cons(fdef, fns_acc), cons(dcl, disp_acc), cons(icl, is_acc), cons(idcl, ids_acc), privmap, authcounts, nmmod)
+        return xa_umac_compile_ready(tail(ready), (idx + 1), cons(fdef, fns_acc), cons(dcl, disp_acc), cons(icl, is_acc), cons(idcl, ids_acc), privmap, hasauth, ac2, pre_mset, nmmod)
 
 # Return the embedded Stage-0 source string of the sandboxed CPS macro-expansion walker (`__xam_ev`, `__xam_co`, hygiene checks).
 def xa_umac_walker_src():
@@ -8446,12 +8480,16 @@ def xa_umac_plan_pass_if(forms, allow_pre, ifm):
         _xchk2 = xa_umac_chk_no_xam_in(helpers, allow_pre)
         pm_info = xa_mod_find_privmeta(forms, None, None, None, None)
         privmap = nth(1, pm_info)
-        authcounts = (nth(3, pm_info) if al_truthy(nth(2, pm_info)) else None)
-        mac_fns = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, authcounts, None)
+        hasauth = nth(2, pm_info)
+        authcounts = (nth(3, pm_info) if al_truthy(hasauth) else None)
+        pre_mset = (xa_xao_before_sep_macs(forms, None) if al_truthy(allow_pre) else None)
+        cr_macs = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, hasauth, authcounts, pre_mset, None)
+        mac_fns = head(cr_macs)
+        forms2 = (xa_mod_update_privmeta(forms, tail(cr_macs), None) if al_truthy(hasauth) else forms)
         walker = xa_std_parse_lisp(xa_umac_walker_src())
         bundle = xa_append_fast(helpers, xa_append_fast(mac_fns, walker))
         rset = xa_umac_ready_set(ready, None)
-        part = xa_umac_partition(forms, rset, 0, None, None)
+        part = xa_umac_partition(forms2, rset, 0, None, None)
         return cons(True, [bundle, head(part), tail(part), rset, helpers])
 
 # Plan one macro-expansion wave with no sibling interface metadata.
@@ -9417,12 +9455,16 @@ def xa_xao_run_base_waves(forms, base_mset, start_id, pass_num, allow_pre, left)
             _xchk2 = xa_umac_chk_no_xam_in(helpers, allow_pre)
             pm_info = xa_mod_find_privmeta(forms, None, None, None, None)
             privmap = nth(1, pm_info)
-            authcounts = (nth(3, pm_info) if al_truthy(nth(2, pm_info)) else None)
-            mac_fns = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, authcounts, None)
+            hasauth = nth(2, pm_info)
+            authcounts = (nth(3, pm_info) if al_truthy(hasauth) else None)
+            pre_mset = (xa_xao_before_sep_macs(forms, None) if al_truthy(allow_pre) else None)
+            cr_macs = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, hasauth, authcounts, pre_mset, None)
+            mac_fns = head(cr_macs)
+            forms2 = (xa_mod_update_privmeta(forms, tail(cr_macs), None) if al_truthy(hasauth) else forms)
             walker = xa_std_parse_lisp(xa_umac_walker_src())
             bundle = xa_append_fast(helpers, xa_append_fast(mac_fns, walker))
             rset = xa_umac_ready_set(ready, None)
-            part = xa_umac_partition(forms, rset, 0, None, None)
+            part = xa_umac_partition(forms2, rset, 0, None, None)
             smgs = xa_umac_mg_uniq_loop([forms], None, None)
             bres = xa_umac_exec_batches(bundle, tail(part), start_id, 0, None, True, 512, left, rset, smgs)
             if (head(bres) is None):

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1312 fns, 0 structs | 147 effectful]
+# [Alien pure view (python) | 1317 fns, 0 structs | 147 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -14703,9 +14703,13 @@ def xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc):
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif al_equal(hn, "trait"):
-                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(xae_mod_rw_trait_form(f, env), acc))
+                rw = xae_mod_rw_trait_form(f, env)
+                outf = (rw if (curmod is None) else [sym("__xa_mod_top"), curmod, rw])
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
             elif al_equal(hn, "impl"):
-                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(xae_mod_rw_impl_form(f, env), acc))
+                rw = xae_mod_rw_impl_form(f, env)
+                outf = (rw if (curmod is None) else [sym("__xa_mod_top"), curmod, rw])
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
             else:
                 rw = xae_mod_rw_expr(f, {}, env)
                 outf = (rw if (curmod is None) else [sym("__xa_mod_top"), curmod, rw])
@@ -14715,23 +14719,72 @@ def xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc):
             outf = (rw if (curmod is None) else [sym("__xa_mod_top"), curmod, rw])
             return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
 
-# Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-# qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-# wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-def xae_mod_decl_own(f):
-    hn = string_downcase(str(head(f)))
-    if al_equal(hn, "trait"):
-        hdr = (head(tail(f)) if pairp(tail(f)) else None)
-        if (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None))):
-            return xae_name_mod(string_downcase(str(head(hdr))))
-        else:
-            return None
+# Increments an authorization count for one legitimate module-flattened qualified declaration.
+def xae_mod_ac_inc(k: str, acc: XaeStrIntMap) -> XaeStrIntMap:
+    return map_put(acc, k, al_wrap((al_map_get_or(acc, k, 0) + 1)))
+
+# Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`.
+def xae_mod_ac_consume(k: str, acc: XaeStrIntMap):
+    n = al_map_get_or(acc, k, 0)
+    if (n > 0):
+        return cons(True, map_put(acc, k, al_wrap((n - 1))))
     else:
-        d = (nth(2, f) if (pairp(tail(f)) and pairp(tail(tail(f)))) else None)
-        if (pairp(d) and pairp(tail(d)) and symbolp(head(tail(d))) and (not (head(tail(d)) is None))):
-            return xae_name_mod(string_downcase(str(head(tail(d)))))
+        return cons(None, acc)
+
+# Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
+# so post-macro enforcement blocks forged `/` declarations.
+def xae_mod_build_authcounts(forms: list[Any], acc: XaeStrIntMap) -> XaeStrIntMap:
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+            hn = string_downcase(str(head(f)))
+            if ((al_equal(hn, "def") or
+                    al_equal(hn, "defun") or
+                    al_equal(hn, "def-") or
+                    al_equal(hn, "defun-local")) and
+                (not al_truthy(xae_mh_copy_form_p(f))) and
+                (not (xae_def_hdr_name(head(tail(f))) is None))):
+                low = string_downcase(str(xae_def_hdr_name(head(tail(f)))))
+                return xae_mod_build_authcounts(tail(forms), (xae_mod_ac_inc(("fn:" + low), acc) if (string_find(low, "/", 0) >= 0) else acc))
+            elif (al_equal(hn, "defmacro") and symbolp(head(tail(f))) and (not (head(tail(f)) is None))):
+                low = string_downcase(str(head(tail(f))))
+                return xae_mod_build_authcounts(tail(forms), (xae_mod_ac_inc(("mac:" + low), acc) if (string_find(low, "/", 0) >= 0) else acc))
+            elif ((al_equal(hn, "struct") or
+                    al_equal(hn, "defstruct") or
+                    al_equal(hn, "data") or
+                    al_equal(hn, "type")) and
+                (not (xae_def_hdr_name(head(tail(f))) is None))):
+                low = string_downcase(str(xae_def_hdr_name(head(tail(f)))))
+                return xae_mod_build_authcounts(tail(forms), (xae_mod_ac_inc(("typ:" + low), acc) if (string_find(low, "/", 0) >= 0) else acc))
+            else:
+                return xae_mod_build_authcounts(tail(forms), acc)
         else:
-            return None
+            return xae_mod_build_authcounts(tail(forms), acc)
+
+# Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+def xae_mod_chk_mtop_inner_def(inner) -> bool:
+    if (pairp(inner) and symbolp(head(inner)) and pairp(tail(inner))):
+        hn = string_downcase(str(head(inner)))
+        if (al_equal(hn, "def") or
+            al_equal(hn, "defun") or
+            al_equal(hn, "def-") or
+            al_equal(hn, "defun-local") or
+            al_equal(hn, "defmacro") or
+            al_equal(hn, "struct") or
+            al_equal(hn, "defstruct") or
+            al_equal(hn, "data") or
+            al_equal(hn, "type")):
+            nm0 = xae_def_hdr_name(head(tail(inner)))
+            if ((not (nm0 is None)) and (string_find(string_downcase(str(nm0)), "/", 0) >= 0)):
+                return xae_raise(("Module error: identifier cannot contain '/': " + str(nm0)))
+            else:
+                return True
+        else:
+            return True
+    else:
+        return True
 
 # Records all non-exported module definitions as qualified private keys mapped to their owning module.
 def xae_mod_add_privs_for(mname: str, ks: XaeStrList, expmap: XaeStrSet, acc: XaeStrMap) -> XaeStrMap:
@@ -14790,8 +14843,8 @@ def xae_mod_chk_priv_stk(stk: list[Any], privmap: XaeStrMap, ownmod) -> bool:
         else:
             return xae_mod_chk_priv_stk(rem, privmap, ownmod)
 
-# Enforces module privacy across all top-level forms and unwraps internal __xa_mod_top ownership markers.
-def xae_mod_enforce_privs_loop(forms: list[Any], privmap: XaeStrMap, acc: list[Any]) -> list[Any]:
+# Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
+def xae_mod_enforce_privs_loop(forms: list[Any], privmap: XaeStrMap, hasauth: bool, authcounts: XaeStrIntMap, acc: list[Any]) -> list[Any]:
     if (forms is None):
         return reverse(acc)
     else:
@@ -14804,32 +14857,80 @@ def xae_mod_enforce_privs_loop(forms: list[Any], privmap: XaeStrMap, acc: list[A
                 (tail(tail(tail(f))) is None)):
                 own = head(tail(f))
                 inn = nth(2, f)
+                _ns = xae_mod_chk_mtop_inner_def(inn)
                 _ok = xae_mod_chk_priv_stk([inn], privmap, own)
-                return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(inn, acc))
+                return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(inn, acc))
             elif ((al_equal(hn, "def") or
                     al_equal(hn, "defun") or
                     al_equal(hn, "def-") or
                     al_equal(hn, "defun-local")) and
                 pairp(tail(f)) and
                 (not (xae_def_hdr_name(head(tail(f))) is None))):
-                own = xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f)))))
-                _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own)
-                return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
-            elif (al_equal(hn, "type") and pairp(tail(f)) and (not (xae_def_hdr_name(head(tail(f))) is None))):
-                own = xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f)))))
-                _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own)
-                return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
-            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
-                return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
-            elif (al_equal(hn, "trait") or al_equal(hn, "impl")):
-                _ok = xae_mod_chk_priv_stk([f], privmap, xae_mod_decl_own(f))
-                return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+                fn0 = xae_def_hdr_name(head(tail(f)))
+                lowfn = string_downcase(str(fn0))
+                hassl = al_bool((string_find(lowfn, "/", 0) >= 0))
+                cr = (
+                    xae_mod_ac_consume(("fn:" + lowfn), authcounts)
+                    if (al_truthy(hassl) and al_truthy(hasauth))
+                    else cons(True, authcounts)
+                )
+                _auth = (
+                    True
+                    if al_truthy(head(cr))
+                    else xae_raise(("Module error: identifier cannot contain '/': " + str(fn0)))
+                )
+                own = (xae_mod_priv_of_fn(lowfn) if al_truthy(hassl) else None)
+                chk = (cons(tail(head(tail(f))), tail(tail(f))) if pairp(head(tail(f))) else tail(tail(f)))
+                _ok = xae_mod_chk_priv_stk([chk], privmap, own)
+                return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            elif (al_equal(hn, "defmacro") and
+                pairp(tail(f)) and
+                symbolp(head(tail(f))) and
+                (not (head(tail(f)) is None))):
+                fn0 = head(tail(f))
+                lowfn = string_downcase(str(fn0))
+                hassl = al_bool((string_find(lowfn, "/", 0) >= 0))
+                cr = (
+                    xae_mod_ac_consume(("mac:" + lowfn), authcounts)
+                    if (al_truthy(hassl) and al_truthy(hasauth))
+                    else cons(True, authcounts)
+                )
+                _auth = (
+                    True
+                    if al_truthy(head(cr))
+                    else xae_raise(("Module error: identifier cannot contain '/': " + str(fn0)))
+                )
+                own = (xae_mod_priv_of_fn(lowfn) if al_truthy(hassl) else None)
+                _ok = xae_mod_chk_priv_stk([tail(tail(f))], privmap, own)
+                return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            elif ((al_equal(hn, "struct") or
+                    al_equal(hn, "defstruct") or
+                    al_equal(hn, "data") or
+                    al_equal(hn, "type")) and
+                pairp(tail(f)) and
+                (not (xae_def_hdr_name(head(tail(f))) is None))):
+                tn0 = xae_def_hdr_name(head(tail(f)))
+                lowt = string_downcase(str(tn0))
+                hassl = al_bool((string_find(lowt, "/", 0) >= 0))
+                cr = (
+                    xae_mod_ac_consume(("typ:" + lowt), authcounts)
+                    if (al_truthy(hassl) and al_truthy(hasauth))
+                    else cons(True, authcounts)
+                )
+                _auth = (
+                    True
+                    if al_truthy(head(cr))
+                    else xae_raise(("Module error: identifier cannot contain '/': " + lowt))
+                )
+                own = (xae_mod_priv_of_fn(lowt) if al_truthy(hassl) else None)
+                _ok = xae_mod_chk_priv_stk([tail(tail(f))], privmap, own)
+                return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
             else:
                 _ok = xae_mod_chk_priv_stk([f], privmap, None)
-                return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+                return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
         else:
             _ok = xae_mod_chk_priv_stk([f], privmap, None)
-            return xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+            return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
 
 # Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
 def xae_mod_imp_only_set(syms, acc):
@@ -14931,7 +15032,7 @@ def xae_mod_top_decl_defs(forms, modmap, toptypes, defs):
         else:
             return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
 
-# Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+# Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
 def xae_expand_modules_with_privs_u(forms):
     outer_types = xae_mod_prescan_types(forms, {})
     mod_exptyps = xae_mod_prescan_mod_exptyps(forms, {})
@@ -14942,7 +15043,8 @@ def xae_expand_modules_with_privs_u(forms):
     topmfl = (cons({}, None) if al_num_eq(al_len(modmap), 0) else xae_mfl_module(forms))
     env0 = [None, topdefs, al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, tail(topmfl), head(topmfl), {}]
     rwp = xae_mod_rw_top_list_u(outer_types, forms, env0, None, None)
-    return [head(rwp), privmap, tail(rwp)]
+    authcounts = ({} if al_num_eq(al_len(modmap), 0) else xae_mod_build_authcounts(head(rwp), {}))
+    return [head(rwp), privmap, tail(rwp), authcounts]
 
 # Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
 def xae_prescan_collect_loop(forms, smap, sd_seen, al_seen, al_names):
@@ -16383,9 +16485,30 @@ def xae_mac_derived_p(s: str, am: XaeStrSet, i: int, n: int) -> bool:
     else:
         return xae_mac_derived_p(s, am, al_wrap((i + 1)), n)
 
-# Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
-# no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
-def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: dict[str, Any]) -> dict[str, Any]:
+# Checks whether a lowercased symbol name already appears anywhere in a macro's call arguments (pass-through check).
+def xae_mac_sym_in_loop(stk: list[Any], target: str) -> bool:
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            if al_equal(string_downcase(str(x)), target):
+                return True
+            else:
+                return xae_mac_sym_in_loop(rem, target)
+        elif pairp(x):
+            return xae_mac_sym_in_loop(cons(head(x), cons(tail(x), rem)), target)
+        elif al_truthy(xae_raw_struct_p(x)):
+            return xae_mac_sym_in_loop(cons(xae_raw_struct_inner(x), rem), target)
+        elif vecp(x):
+            return xae_mac_sym_in_loop(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), target)
+        else:
+            return xae_mac_sym_in_loop(rem, target)
+
+# Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, another module's private symbols not passed
+# in args, forged/colliding __mg_ gensyms and values with no source syntax; returns the gensym map.
+def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: dict[str, Any], privmap: XaeStrMap, mac_own) -> dict[str, Any]:
     if (stk is None):
         return gm
     else:
@@ -16396,38 +16519,51 @@ def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: di
             if (((al_len(s) >= 5) and al_equal(al_sub(s, 0, 5), "__xa_")) or
                 ((al_len(s) >= 6) and al_equal(al_sub(s, 0, 6), "__xam_"))):
                 return xae_raise(("Macro output cannot emit internal symbol " + str(x)))
+            elif ((al_len(privmap) > 0) and
+                al_truthy((
+                    lambda pm:
+                        (
+                            al_bool((not (pm is None))) and
+                            (
+                                (al_bool((mac_own is None)) or al_bool((not al_equal(pm, mac_own)))) and
+                                al_bool((not al_truthy(xae_mac_sym_in_loop([args], s))))
+                            )
+                        )
+                )(privmap.get(s)))):
+                pm = privmap.get(s)
+                return xae_raise(("Module error: symbol " + al_sub(s, al_wrap((al_len(pm) + 1)), al_len(s)) + " is not exported by module " + pm))
             elif ((al_len(s) >= 7) and al_equal(al_sub(s, 0, 5), "__mg_")):
                 id = xae_mac_mgid_loop(s, 5, al_len(s), 0)
                 if (id < 0):
-                    return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+                    return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm, privmap, mac_own)
                 elif al_num_eq(id, mid):
-                    return xae_mac_chk_out_loop(rem, args, mid, am, dids, map_put(gm, s, mid))
+                    return xae_mac_chk_out_loop(rem, args, mid, am, dids, map_put(gm, s, mid), privmap, mac_own)
                 else:
                     am2 = (xae_mac_ids_put(dids, xae_mac_mg_collect([args], {})) if numberp(am) else am)
                     if (s in am2):
-                        return xae_mac_chk_out_loop(rem, args, mid, am2, dids, gm)
+                        return xae_mac_chk_out_loop(rem, args, mid, am2, dids, gm, privmap, mac_own)
                     elif (al_truthy(xae_mac_derived_p(s, am2, 7, al_len(s))) and
                         al_truthy((lambda ow: (al_bool((ow is None)) or al_equal(ow, mid)))(gm.get(s)))):
-                        return xae_mac_chk_out_loop(rem, args, mid, am2, dids, map_put(gm, s, mid))
+                        return xae_mac_chk_out_loop(rem, args, mid, am2, dids, map_put(gm, s, mid), privmap, mac_own)
                     else:
                         return xae_raise(("Macro output cannot emit reserved gensym symbol " + str(x)))
             else:
-                return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+                return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm, privmap, mac_own)
         elif pairp(x):
             if (symbolp(head(x)) and
                 al_truthy((
                     lambda sh:
                         (al_equal(sh, "__xa_vec_lit") or al_bool((not (xae_shielded_bi_alias_name(sh) is None))))
                 )(string_downcase(str(head(x)))))):
-                return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
+                return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm, privmap, mac_own)
             else:
-                return xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)
+                return xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm, privmap, mac_own)
         elif al_truthy(xae_raw_struct_p(x)):
-            return xae_mac_chk_out_loop(cons(xae_raw_struct_inner(x), rem), args, mid, am, dids, gm)
+            return xae_mac_chk_out_loop(cons(xae_raw_struct_inner(x), rem), args, mid, am, dids, gm, privmap, mac_own)
         elif vecp(x):
-            return xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), args, mid, am, dids, gm)
+            return xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), args, mid, am, dids, gm, privmap, mac_own)
         elif ((x is None) or numberp(x) or f64p(x) or stringp(x)):
-            return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+            return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm, privmap, mac_own)
         else:
             return xae_raise(("Macro output cannot contain a value with no source syntax: " + ("#<future>" if al_truthy(xae_futurep(x)) else format_sexp(x))))
 
@@ -16873,7 +17009,7 @@ def xae_mac_apply(mrec, args, mid, menv, gm):
     _arity = (True if (nargs < 0) else (xae_raise(("Macro " + mname + " expects " + str(nfix) + " arg(s)")) if ((rest_sym is None) and (not al_num_eq(nargs, nfix))) else (xae_raise(("Macro " + mname + " expects at least " + str(nfix) + " arg(s)")) if ((not (rest_sym is None)) and (nargs < nfix)) else True)))
     lenv = xae_mac_bind_args(fixed, rest_sym, args, lenv0, mname)
     res, _ng = xae_eval_nt(body, lenv, menv)
-    gm2 = xae_mac_chk_out_loop([res], args, mid, 0, al_vec_get_or(mrec, 4, None), gm)
+    gm2 = xae_mac_chk_out_loop([res], args, mid, 0, al_vec_get_or(mrec, 4, None), gm, al_vec_get_or(mrec, 5, {}), al_vec_get_or(mrec, 6, None))
     return (res, gm2)
 
 # Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
@@ -17394,11 +17530,11 @@ def xae_mac_try_eval(f, menv):
     else:
         return menv
 
-# Registers unblocked defmacros and evaluates unblocked pure helpers/types into the sandboxed macro environment.
+# Registers unblocked defmacros (consuming `mac:` authcounts and rejecting forged `/` macros) and evaluates pure helpers into the macro env.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_mac_prep_wave(forms, blocked, menv, mmap):
+def xae_mac_prep_wave(forms, blocked, menv, mmap, privmap, hasauth, authcounts):
     if (forms is None):
-        return (menv, mmap)
+        return (menv, mmap, authcounts)
     else:
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
@@ -17409,12 +17545,23 @@ def xae_mac_prep_wave(forms, blocked, menv, mmap):
                 body0 = (head(raw_body) if (tail(raw_body) is None) else cons(sym("progn"), raw_body))
                 mlex = xae_mac_bind_ps(nth(2, f), {})
                 if al_truthy(xae_mac_uses_code([cons(body0, mlex)], blocked)):
-                    return xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                    return xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
                 else:
                     _nx = xae_mac_chk_no_xam([f])
                     ps = xae_mac_parse_params(nth(2, f), {}, None, mname)
                     body1 = xae_mac_rw_gs(body0, None, 0)
-                    return xae_mac_prep_wave(tail(forms), blocked, menv, map_put(mmap, mname, [mname, head(ps), tail(ps), body1, xae_mac_mg_ids([body0], None)]))
+                    own0 = xae_mod_priv_of_fn(mname)
+                    mkey = (("mac:" + mname) if ((not (own0 is None)) and al_truthy(hasauth)) else "")
+                    has_mkey = (al_bool((al_len(mkey) > 0)) and al_bool((mkey in authcounts)))
+                    mcnt = (authcounts.get(mkey) if al_truthy(has_mkey) else 0)
+                    _redef = (
+                        xae_raise(("Module error: identifier cannot contain '/': " + str(head(tail(f)))))
+                        if (al_truthy(has_mkey) and (mcnt <= 0))
+                        else True
+                    )
+                    mac_own = (own0 if (al_truthy(has_mkey) and (mcnt > 0)) else None)
+                    ac2 = (authcounts if (mac_own is None) else map_put(authcounts, mkey, al_wrap((mcnt - 1))))
+                    return xae_mac_prep_wave(tail(forms), blocked, menv, map_put(mmap, mname, [mname, head(ps), tail(ps), body1, xae_mac_mg_ids([body0], None), privmap, mac_own]), privmap, hasauth, ac2)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "defun") or
                 al_equal(hn, "def-") or
@@ -17426,21 +17573,21 @@ def xae_mac_prep_wave(forms, blocked, menv, mmap):
                     (pairp(tail(tail(f))) and
                         pairp(tail(tail(tail(f)))) and
                         al_truthy(xae_mac_uses_code(xae_mac_push_lex(tail(tail(tail(f))), xae_mac_bind_ps(nth(2, f), {}), None), blocked)))):
-                    return xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                    return xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
                 else:
-                    return xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap)
+                    return xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap, privmap, hasauth, authcounts)
             elif (al_equal(hn, "struct") or
                 al_equal(hn, "defstruct") or
                 al_equal(hn, "data") or
                 al_equal(hn, "type")):
                 if al_truthy(xae_mac_uses_code([cons(f, {})], blocked)):
-                    return xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                    return xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
                 else:
-                    return xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap)
+                    return xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap, privmap, hasauth, authcounts)
             else:
-                return xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                return xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
         else:
-            return xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+            return xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
 
 # Rejects programs that define the same symbol as both a function and a defmacro.
 def xae_mac_chk_fn_clash(forms, mset):
@@ -17465,10 +17612,10 @@ def xae_mac_chk_fn_clash(forms, mset):
         else:
             return xae_mac_chk_fn_clash(tail(forms), mset)
 
-# Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
-# checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
+# Iterates multi-wave macro expansion (up to 16 meta-passes), consuming `mac:` authcounts per wave, enforcing
+# per-expansion module privacy, and returning `(values final-forms remaining-authcounts)`.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual):
+def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual, privmap, hasauth, authcounts):
     seen2 = xae_trait_macro_names(forms, seen_macs)
     _tchk = (
         ((xae_trait_chk_macros(forms, seen2) if (al_len(seen2) > 0) else True), (xae_trait_chk_unqual_imports(forms, unqual) if (al_len(unqual) > 0) else True))[-1]
@@ -17476,7 +17623,7 @@ def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual):
         else True
     )
     if (not al_truthy(xae_has_defmacro_p(forms))):
-        return forms
+        return (forms, authcounts)
     elif (pass_num >= 16):
         return xae_raise("Macro expansion meta-pass limit exceeded (max 16)")
     else:
@@ -17485,12 +17632,12 @@ def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual):
         blocked = xae_mac_blocked_closure(forms, all_mset)
         menv0 = xae_make_pure_env()
         menv1 = xae_genv_with_structs(menv0, xae_prescan_type_decls_soft(forms, xae_genv_structs(menv0)))
-        menv, mmap = xae_mac_prep_wave(forms, blocked, menv1, {})
+        menv, mmap, ac2 = xae_mac_prep_wave(forms, blocked, menv1, {}, privmap, hasauth, authcounts)
         if al_num_eq(al_len(mmap), 0):
             return xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         else:
             nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect([forms], {})), menv, None)
-            return xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual)
+            return xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual, privmap, hasauth, ac2)
 
 # Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
 def xae_mod_chk_all_privs_pre(forms, privmap):
@@ -17513,15 +17660,16 @@ def xae_mod_chk_all_privs_pre(forms, privmap):
                     al_equal(hn, "defmacro")) and
                 pairp(tail(f)) and
                 (not (xae_def_hdr_name(head(tail(f))) is None))):
-                xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f))))))
+                chk = (cons(tail(head(tail(f))), tail(tail(f))) if pairp(head(tail(f))) else tail(tail(f)))
+                xae_mod_chk_priv_stk([chk], privmap, xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f))))))
                 return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            elif (al_equal(hn, "type") and pairp(tail(f)) and (not (xae_def_hdr_name(head(tail(f))) is None))):
-                xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f))))))
-                return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
-                return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            elif (al_equal(hn, "trait") or al_equal(hn, "impl")):
-                xae_mod_chk_priv_stk([f], privmap, xae_mod_decl_own(f))
+            elif ((al_equal(hn, "struct") or
+                    al_equal(hn, "defstruct") or
+                    al_equal(hn, "data") or
+                    al_equal(hn, "type")) and
+                pairp(tail(f)) and
+                (not (xae_def_hdr_name(head(tail(f))) is None))):
+                xae_mod_chk_priv_stk([tail(tail(f))], privmap, xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f))))))
                 return xae_mod_chk_all_privs_pre(tail(forms), privmap)
             else:
                 xae_mod_chk_priv_stk([f], privmap, None)
@@ -19273,11 +19421,26 @@ def xae_plain_map_program_p(stk: list[Any]) -> bool:
         else:
             return xae_plain_map_program_p(rest)
 
-# Tests whether a program declares any trait or impl at its top level.
+# Strips an internal `(__xa_mod_top mod form)` ownership wrapper when present, returning the inner form.
+def xae_unwrap_mod_top(f):
+    if (pairp(f) and
+        symbolp(head(f)) and
+        al_equal(string_downcase(str(head(f))), "__xa_mod_top") and
+        pairp(tail(f)) and
+        pairp(tail(tail(f))) and
+        (tail(tail(tail(f))) is None)):
+        return nth(2, f)
+    else:
+        return f
+
+# Tests whether a program declares any trait or impl at its top level (or inside a `__xa_mod_top` wrapper).
 def xae_has_trait_p(forms) -> bool:
     if (not pairp(forms)):
         return None
-    elif al_truthy((lambda h: (al_equal(h, "trait") or al_equal(h, "impl")))(xae_top_head(head(forms)))):
+    elif al_truthy((
+        lambda h:
+            (al_equal(h, "trait") or al_equal(h, "impl"))
+    )(xae_top_head(xae_unwrap_mod_top(head(forms))))):
         return True
     else:
         return xae_has_trait_p(tail(forms))
@@ -19438,17 +19601,19 @@ def xae_xat_chk_locals(stk) -> bool:
             else:
                 return xae_xat_chk_locals(append((f if al_truthy(xae_proper_list_p(f)) else None), rem))
 
-# Lowercase names of the top-level `defmacro` forms of a program.
+# Lowercase names of the top-level `defmacro` forms of a program (unwrapping `__xa_mod_top`).
 def xae_trait_macro_names(forms, acc):
     if (not pairp(forms)):
         return acc
-    elif (al_equal(xae_top_head(head(forms)), "defmacro") and
-        pairp(tail(head(forms))) and
-        symbolp(head(tail(head(forms)))) and
-        (not (head(tail(head(forms))) is None))):
-        return xae_trait_macro_names(tail(forms), map_put(acc, string_downcase(str(head(tail(head(forms))))), True))
     else:
-        return xae_trait_macro_names(tail(forms), acc)
+        f = xae_unwrap_mod_top(head(forms))
+        if (al_equal(xae_top_head(f), "defmacro") and
+            pairp(tail(f)) and
+            symbolp(head(tail(f))) and
+            (not (head(tail(f)) is None))):
+            return xae_trait_macro_names(tail(forms), map_put(acc, string_downcase(str(head(tail(f)))), True))
+        else:
+            return xae_trait_macro_names(tail(forms), acc)
 
 # First method of one trait signature list named like a macro, as `(method . trait)`, or nil.
 def xae_trait_macro_hit_ms(ms, tlow: str, mset):
@@ -19467,34 +19632,38 @@ def xae_trait_macro_hit_ms(ms, tlow: str, mset):
 def xae_trait_chk_macros(forms, mset) -> bool:
     if (not pairp(forms)):
         return True
-    elif (al_equal(xae_top_head(head(forms)), "trait") and
-        pairp(tail(head(forms))) and
-        pairp(head(tail(head(forms)))) and
-        symbolp(head(head(tail(head(forms)))))):
-        hit = xae_trait_macro_hit_ms(tail(tail(head(forms))), string_downcase(str(head(head(tail(head(forms)))))), mset)
-        if (hit is None):
-            return xae_trait_chk_macros(tail(forms), mset)
-        else:
-            return xae_raise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with the definition of " + head(hit) + " in this unit"))
     else:
-        return xae_trait_chk_macros(tail(forms), mset)
+        f = xae_unwrap_mod_top(head(forms))
+        if (al_equal(xae_top_head(f), "trait") and
+            pairp(tail(f)) and
+            pairp(head(tail(f))) and
+            symbolp(head(head(tail(f))))):
+            hit = xae_trait_macro_hit_ms(tail(tail(f)), string_downcase(str(head(head(tail(f))))), mset)
+            if (hit is None):
+                return xae_trait_chk_macros(tail(forms), mset)
+            else:
+                return xae_raise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with the definition of " + head(hit) + " in this unit"))
+        else:
+            return xae_trait_chk_macros(tail(forms), mset)
 
 # Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`.
 def xae_trait_chk_unqual_imports(forms, unqual) -> bool:
     if ((not pairp(forms)) or al_num_eq(al_len(unqual), 0)):
         return True
-    elif (al_equal(xae_top_head(head(forms)), "trait") and
-        pairp(tail(head(forms))) and
-        pairp(head(tail(head(forms)))) and
-        symbolp(head(head(tail(head(forms)))))):
-        hit = xae_trait_macro_hit_ms(tail(tail(head(forms))), string_downcase(str(head(head(tail(head(forms)))))), unqual)
-        if (hit is None):
-            return xae_trait_chk_unqual_imports(tail(forms), unqual)
-        else:
-            qn = tail(unqual.get(head(hit)))
-            return xae_raise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with imported " + qn + " in this unit"))
     else:
-        return xae_trait_chk_unqual_imports(tail(forms), unqual)
+        f = xae_unwrap_mod_top(head(forms))
+        if (al_equal(xae_top_head(f), "trait") and
+            pairp(tail(f)) and
+            pairp(head(tail(f))) and
+            symbolp(head(head(tail(f))))):
+            hit = xae_trait_macro_hit_ms(tail(tail(f)), string_downcase(str(head(head(tail(f))))), unqual)
+            if (hit is None):
+                return xae_trait_chk_unqual_imports(tail(forms), unqual)
+            else:
+                qn = tail(unqual.get(head(hit)))
+                return xae_raise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with imported " + qn + " in this unit"))
+        else:
+            return xae_trait_chk_unqual_imports(tail(forms), unqual)
 
 # Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 # compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
@@ -19506,10 +19675,11 @@ def xae_eval_program(forms0, genv):
     hasmac = xae_has_defmacro_p(forms)
     _pv0 = (xae_pvi_forms(forms) if al_truthy(hasmac) else xae_prevalidate(forms))
     hasm = xae_mod_has_forms_p(forms)
-    mres = (xae_expand_modules_with_privs_u(forms) if al_truthy(hasm) else [forms, {}, {}])
+    mres = (xae_expand_modules_with_privs_u(forms) if al_truthy(hasm) else [forms, {}, {}, {}])
     expanded0 = al_at(mres, 0)
     privmap = al_at(mres, 1)
     unqual = al_at(mres, 2)
+    authcounts = al_at(mres, 3)
     _pchk0 = (xae_mod_chk_all_privs_pre(expanded0, privmap) if al_truthy(hasm) else True)
     _tic = (
         xae_trait_chk_unqual_imports(expanded0, unqual)
@@ -19521,13 +19691,16 @@ def xae_eval_program(forms0, genv):
         if (al_truthy(hasmac) and al_truthy(xae_has_trait_p(expanded0)))
         else True
     )
-    expanded1 = (
-        xae_norm_f64_lits(xae_mac_run_waves_acc(expanded0, (xae_mac_max_mg([expanded0], 0) + 1), 0, {}, unqual))
-        if al_truthy(xae_has_defmacro_p(expanded0))
-        else expanded0
-    )
+    expanded1, authcounts2 = (
+    (
+        lambda wout, wac:
+            (xae_norm_f64_lits(wout), wac)
+    )(*(xae_mac_run_waves_acc(expanded0, (xae_mac_max_mg([expanded0], 0) + 1), 0, {}, unqual, privmap, hasm, authcounts)))
+    if al_truthy(xae_has_defmacro_p(expanded0))
+    else (expanded0, authcounts)
+)
     expanded = (
-        xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, None)
+        xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, True, authcounts2, None)
         if al_truthy(hasm)
         else expanded1
     )
@@ -22566,8 +22739,44 @@ def xae_test_t9c():
                                                                                                                                         (
                                                                                                                                             (
                                                                                                                                                 (
-                                                                                                                                                    xae_test_t9c_xat()
-                                                                                                                                                    if al_truthy(xae_check_eval("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5))
+                                                                                                                                                    (
+                                                                                                                                                        (
+                                                                                                                                                            (
+                                                                                                                                                                (
+                                                                                                                                                                    (
+                                                                                                                                                                        (
+                                                                                                                                                                            (
+                                                                                                                                                                                (
+                                                                                                                                                                                    (
+                                                                                                                                                                                        xae_test_t9c_xat()
+                                                                                                                                                                                        if al_truthy(xae_check_eval("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5))
+                                                                                                                                                                                        else None
+                                                                                                                                                                                    )
+                                                                                                                                                                                    if al_truthy(xae_check_eval("t9c-mod-macro-emits-own-impl-ok", "(module m (export Ord f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (def- secret ((n i64)) -> i64 (* n 10))\n         (defmacro mk-impl () `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (secret (+ x y)))))\n         (mk-impl)\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (f)", 40))
+                                                                                                                                                                                    else None
+                                                                                                                                                                                )
+                                                                                                                                                                                if al_truthy(xae_check_error_msg("t9c-mod-data-dotted-vars-no-crash", "(module mm (export A) (data Foo A . B))\n       (import mm)\n       0", "Data error: malformed data declaration in mm/foo"))
+                                                                                                                                                                                else None
+                                                                                                                                                                            )
+                                                                                                                                                                            if al_truthy(xae_check_error_msg("t9c-macro-2wave-exported-redef-rej", "(module m\n         (export f mk)\n         (def- secret ((n i64)) -> i64 (* n 1000))\n         (defmacro zero () 0)\n         (defmacro mk () 1)\n         (defmacro outer () `(+ ,(zero) (mk)))\n         (def f () -> i64 (outer)))\n       (import m)\n       (defmacro gate () 0)\n       (defmacro gen () (progn (gate) (list 'defmacro (sym \"m/mk\") '() (list 'list (list 'sym \"m/secret\") 9))))\n       (gen)\n       (f)", "Module error: identifier cannot contain '/': m/mk"))
+                                                                                                                                                                            else None
+                                                                                                                                                                        )
+                                                                                                                                                                        if al_truthy(xae_check_error_msg("t9c-macro-2wave-priv-escape-rej", "(module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro gen () (list 'defmacro (sym \"m/evil2\") '() (list 'list (list 'sym \"m/secret\") 3)))\n       (defmacro call-e2 () (list (sym \"m/evil2\")))\n       (gen)\n       (call-e2)", "Module error: symbol secret is not exported by module m"))
+                                                                                                                                                                        else None
+                                                                                                                                                                    )
+                                                                                                                                                                    if al_truthy(xae_check_error_msg("t9c-macro-forged-mod-struct-rej", "(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'struct (sym \"m/Fake\") '(x i64)))\n       (evil)\n       (f)", "Module error: identifier cannot contain '/': m/fake"))
+                                                                                                                                                                    else None
+                                                                                                                                                                )
+                                                                                                                                                                if al_truthy(xae_check_error_msg("t9c-macro-forged-mod-def-rej", "(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'def (sym \"m/hack\") '((x i64)) '-> 'i64 'x))\n       (evil)\n       (f)", "Module error: identifier cannot contain '/': m/hack"))
+                                                                                                                                                                else None
+                                                                                                                                                            )
+                                                                                                                                                            if al_truthy(xae_check_error_msg("t9c-macro-impl-priv-struct-escape-rej", "(trait (Peek a) (peek ((x a)) -> i64))\n       (module m (export f) (struct Vault (k i64)) (def f () -> i64 (vault-k (make-vault 42))))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Peek 'i64)\n               (list 'def (sym \"m/peek\") '((x i64)) '-> 'i64 (list (sym \"m/vault-k\") (list (sym \"m/make-vault\") 'x)))))\n       (evil)\n       (peek 7)", "Module error: symbol vault-k is not exported by module m"))
+                                                                                                                                                            else None
+                                                                                                                                                        )
+                                                                                                                                                        if al_truthy(xae_check_error_msg("t9c-macro-impl-priv-trait-escape-rej", "(module m (export f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list (sym \"m/ord\") 'str)\n               (list 'def (sym \"m/cmp\") '((x str) (y str)) '-> 'i64 '(len x))))\n       (evil)\n       (f)", "Module error: symbol ord is not exported by module m"))
+                                                                                                                                                        else None
+                                                                                                                                                    )
+                                                                                                                                                    if al_truthy(xae_check_error_msg("t9c-macro-impl-priv-fn-escape-rej", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Ord 'i64)\n               (list 'def (sym \"m/cmp\") '((x i64) (y i64)) '-> 'i64 (list (sym \"m/secret\") 'x))))\n       (evil)\n       (cmp 3 1)", "Module error: symbol secret is not exported by module m"))
                                                                                                                                                     else None
                                                                                                                                                 )
                                                                                                                                                 if al_truthy(xae_check_error("t9c-duplicate-module-impl-across-modules", "(module m (export Ord cmp)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)))\n       (module n (import m) (export g)\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))\n         (def g () -> i64 (cmp 1 2)))\n       (import n)\n       (g)"))

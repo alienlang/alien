@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -795,7 +795,7 @@ pub fn xar_go_seed_def_names(forms: Val, rmap: Val, kw: Val, curmod: Val, stbl: 
 
 /// Seed a Go scope environment with top-level definition names and used-identifier reservations before rendering.
 pub fn xar_go_env_seed_top_defs(forms0: Val, env: Val, stbl: Val) -> Val {
-    let forms = xar_expand_impl_forms(forms0, None);
+    let forms = xar_expand_impl_forms_in(forms0, env, stbl, None);
     let kw = xar_env_kw(env);
     let cm = xar_env_curmod(env);
     let u1 = xar_go_collect_top_defs(forms, kw, cm, stbl, xar_env_used(env));
@@ -2719,7 +2719,7 @@ pub fn xar_go_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) -
     let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
     let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
     let tdecl = if al_truthy(xar_any_bounds_p(bounds)) {
-        xar_go_tparams_decl_b(tvars, bounds, stbl, kw, None)
+        xar_go_tparams_decl_b(tvars, bounds, env0, stbl, kw, None)
     } else {
         xar_go_fmt_tparams_decl(tvars, None)
     };
@@ -2806,14 +2806,28 @@ pub fn xar_go_fmt_tparams_decl(tvars: Val, acc: Val) -> Val {
     }
 }
 
-/// Exported Go name of a trait, honoring the declaration's own casing.
+/// Exported Go name of a trait resolved in `env`, prefixing non-sole inline modules (`M__Ord`)
+/// and honoring the declaration's own casing.
+pub fn xar_go_trait_name_in(traw: String, env: Val, stbl: Val, kw: Val) -> String {
+    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+    let tmod = xar_key_mod(tkey);
+    let tbase = xar_key_base(tkey);
+    let pbase = xar_go_pascal_ident(al_map_get_or(stbl, concat("__trait_pascal_", tkey), tbase), kw);
+    if ((!tmod.is_none()) && (!(al_truthy(xar_go_sole_mod_p(tmod, stbl))))) {
+        xar_go_fix_head(concat(xar_go_mod_pascal_pfx(tmod, kw), "__", pbase), kw)
+    } else {
+        pbase
+    }
+}
+
+/// Exported Go name of a trait without module scope.
 pub fn xar_go_trait_name(traw: String, stbl: Val, kw: Val) -> String {
-    xar_go_pascal_ident(al_map_get_or(stbl, concat("__trait_pascal_", string_downcase(traw)), traw), kw)
+    xar_go_trait_name_in(traw, None, stbl, kw)
 }
 
 /// Go constraint one type parameter carries: the trait interface applied to the parameter itself, or
 /// an inline interface when a parameter is constrained by several traits.
-pub fn xar_go_bound_str(cs: Val, tv: String, stbl: Val, kw: Val, acc: XarStrlist) -> String {
+pub fn xar_go_bound_str(cs: Val, tv: String, env: Val, stbl: Val, kw: Val, acc: XarStrlist) -> String {
     if cs.is_none() {
         if tail(acc).is_none() {
             head(acc)
@@ -2821,8 +2835,8 @@ pub fn xar_go_bound_str(cs: Val, tv: String, stbl: Val, kw: Val, acc: XarStrlist
             concat("interface { ", string_join(reverse(acc), "; "), " }")
         }
     } else {
-        let tlow = string_downcase(head(cs));
-        let tf = xar_trait_form_of(tlow, stbl);
+        let tkey = xar_resolve_trait_key_env(head(cs), env, stbl);
+        let tf = xar_trait_form_of(tkey, stbl);
         let gen = if tf.is_none() {
             None
         } else {
@@ -2831,14 +2845,14 @@ pub fn xar_go_bound_str(cs: Val, tv: String, stbl: Val, kw: Val, acc: XarStrlist
                 (!(tyv == ""))
             }
         };
-        let nm = xar_go_trait_name(head(cs), stbl, kw);
-        xar_go_bound_str(tail(cs), tv, stbl, kw, cons((if al_truthy(gen) { concat(nm, "[", tv, "]") } else { nm }), acc))
+        let nm = xar_go_trait_name_in(head(cs), env, stbl, kw);
+        xar_go_bound_str(tail(cs), tv, env, stbl, kw, cons((if al_truthy(gen) { concat(nm, "[", tv, "]") } else { nm }), acc))
     }
 }
 
-/// Format a Go type parameter list carrying Wave-T9C bounds, falling back to `any` where a parameter
-/// is unconstrained.
-pub fn xar_go_tparams_decl_b(tvars: Val, bounds: Val, stbl: Val, kw: Val, acc: XarStrlist) -> String {
+/// Format a Go type parameter list carrying Wave-T9C bounds resolved in `env`, falling back to `any`
+/// where a parameter is unconstrained.
+pub fn xar_go_tparams_decl_b(tvars: Val, bounds: Val, env: Val, stbl: Val, kw: Val, acc: XarStrlist) -> String {
     if tvars.is_none() {
         if acc.is_none() {
             ""
@@ -2847,8 +2861,8 @@ pub fn xar_go_tparams_decl_b(tvars: Val, bounds: Val, stbl: Val, kw: Val, acc: X
         }
     } else {
         let cs = (if bounds.is_none() { None } else { head(bounds) });
-        xar_go_tparams_decl_b(tail(tvars), (if bounds.is_none() { None } else { tail(bounds) }), stbl, kw, cons(
-            concat(head(tvars), " ", (if cs.is_none() { "any" } else { xar_go_bound_str(cs, head(tvars), stbl, kw, None) })),
+        xar_go_tparams_decl_b(tail(tvars), (if bounds.is_none() { None } else { tail(bounds) }), env, stbl, kw, cons(
+            concat(head(tvars), " ", (if cs.is_none() { "any" } else { xar_go_bound_str(cs, head(tvars), env, stbl, kw, None) })),
             acc
         ))
     }
@@ -2894,7 +2908,7 @@ pub fn xar_go_trait_methods(ms: Val, env: Val, stbl: Val, kw: Val, tpset: Val, a
 pub fn xar_go_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
     let (traw, tyvar) = xar_trait_hdr(f);
     let kw = xar_env_kw(env);
-    let tname = xar_go_trait_name(traw, stbl, kw);
+    let tname = xar_go_trait_name_in(traw, env, stbl, kw);
     let tv = (if (tyvar == "") { "" } else { xar_go_pascal_ident(tyvar, kw) });
     let tpset = (if (tyvar == "") { None } else { map_put(HashMap::new(), tyvar, tv) });
     let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
@@ -2902,16 +2916,20 @@ pub fn xar_go_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
     concat("// ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", "type ", tname, (if (tv == "") { "" } else { concat("[", tv, " any]") }), " interface {\n", body, "}\n\n")
 }
 
-/// Resolve a per-impl function name in Go, applying the flattened inline-module prefix when the impl
-/// lives inside a non-sole module so dictionary methods and forwarders match the emitted definition.
-pub fn xar_go_mod_fn_name(raw: String, env: Val, stbl: Val, kw: Val) -> String {
-    let cm = xar_env_curmod(env);
+/// Resolve a per-impl or forwarder function name in Go for module `mod`, applying the flattened
+/// inline-module prefix when `mod` is non-nil and not the sole package module.
+pub fn xar_go_mod_fn_name_for(raw: String, mod_: Val, stbl: Val, kw: Val) -> String {
     let base = xar_go_sanitize_ident(raw, kw);
-    if ((!cm.is_none()) && (!(al_truthy(xar_go_sole_mod_p(cm, stbl))))) {
-        xar_go_fix_head(concat(xar_go_mod_flat_pfx(cm, kw), "__", base), kw)
+    if ((!mod_.is_none()) && (!(al_truthy(xar_go_sole_mod_p(mod_, stbl))))) {
+        xar_go_fix_head(concat(xar_go_mod_flat_pfx(mod_, kw), "__", base), kw)
     } else {
         base
     }
+}
+
+/// Resolve a per-impl function name in Go using the active scope's enclosing module.
+pub fn xar_go_mod_fn_name(raw: String, env: Val, stbl: Val, kw: Val) -> String {
+    xar_go_mod_fn_name_for(raw, xar_env_curmod(env), stbl, kw)
 }
 
 /// Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
@@ -2961,27 +2979,31 @@ pub fn xar_go_assert_args(fnames: XarStrlist, params: Val, env: Val, stbl: Val, 
     }
 }
 
-/// Emit one type-asserted `if` clause per impl in a Go multi-impl forwarder, adding a `len(...)`
-/// check for length-indexed vector impls and leaving the last impl unguarded.
-pub fn xar_go_forwarder_clauses(defs: Val, mlow: String, fnames: XarStrlist, vn: String, env: Val, stbl: Val, kw: Val, acc: XarStrlist) -> String {
-    if defs.is_none() {
+/// Emit one type-asserted `if` clause per impl record in a Go multi-impl forwarder, resolving each
+/// impl's helper function and target type in that impl's own module scope.
+pub fn xar_go_forwarder_clauses(recs: Val, tkey: String, mlow: String, fnames: XarStrlist, vn: String, env: Val, stbl: Val, kw: Val, acc: XarStrlist) -> String {
+    if recs.is_none() {
         bytes_concat(reverse(acc))
     } else {
-        let (traw, ty) = xar_impl_hdr(head(defs));
-        let last = tail(defs).is_none();
+        let rec = head(recs);
+        let f = xar_impl_rec_form(rec);
+        let imod = xar_impl_rec_mod(rec);
+        let ienv = xar_impl_rec_env(rec, env);
+        let (_traw, ty) = xar_impl_hdr(f);
+        let last = tail(recs).is_none();
         let d = head(xar_filter(
-            xar_impl_members(head(defs)),
+            xar_impl_members(f),
             (|m| {
                 (string_downcase(xar_impl_member_name(m)) == mlow)
             })
         ));
-        let fn_ = xar_go_mod_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), env, stbl, kw);
-        let gty = xar_go_render_type(ty, kw, env, stbl);
+        let fn_ = xar_go_mod_fn_name_for(concat(xar_impl_base_raw_in(tkey, imod, ty), "-", mlow), imod, stbl, kw);
+        let gty = xar_go_render_type(ty, kw, ienv, stbl);
         let vlen = xar_ty_sized_len(ty);
         let lchk = (if (vlen >= 0) { concat(" && len(", vn, ".(", gty, ")) == ", vlen.to_string()) } else { "" });
         let (params, _hr, _rt) = xar_def_sig_parts(d);
-        let call = concat(fn_, "(", xar_go_assert_args(fnames, params, env, stbl, kw, None), ")");
-        xar_go_forwarder_clauses(tail(defs), mlow, fnames, vn, env, stbl, kw, cons(
+        let call = concat(fn_, "(", xar_go_assert_args(fnames, params, ienv, stbl, kw, None), ")");
+        xar_go_forwarder_clauses(tail(recs), tkey, mlow, fnames, vn, env, stbl, kw, cons(
             if al_truthy(last) {
                 concat("\treturn ", call, "\n")
             } else {
@@ -2992,50 +3014,58 @@ pub fn xar_go_forwarder_clauses(defs: Val, mlow: String, fnames: XarStrlist, vn:
     }
 }
 
-/// Check whether every impl in `defs` renders the same Go return type for `mlow`; return that common
-/// type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
-pub fn xar_go_common_ret_type(defs: Val, mlow: String, cur: String, env: Val, stbl: Val, kw: Val) -> String {
-    if defs.is_none() {
+/// Check whether every impl record in `recs` renders the same Go return type for `mlow`; return that
+/// common type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
+pub fn xar_go_common_ret_type(recs: Val, mlow: String, cur: String, env: Val, stbl: Val, kw: Val) -> String {
+    if recs.is_none() {
         cur
     } else {
+        let rec = head(recs);
+        let f = xar_impl_rec_form(rec);
+        let ienv = xar_impl_rec_env(rec, env);
         let d = head(xar_filter(
-            xar_impl_members(head(defs)),
+            xar_impl_members(f),
             (|m| {
                 (string_downcase(xar_impl_member_name(m)) == mlow)
             })
         ));
         let (_p, has_ret, ret) = xar_def_sig_parts(d);
-        let rty = (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, env, stbl) } else { "any" });
+        let rty = (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, ienv, stbl) } else { "any" });
         if (cur == "") {
-            xar_go_common_ret_type(tail(defs), mlow, rty, env, stbl, kw)
+            xar_go_common_ret_type(tail(recs), mlow, rty, env, stbl, kw)
         } else if (xar_strip_blk_cmts(cur) == xar_strip_blk_cmts(rty)) {
-            xar_go_common_ret_type(tail(defs), mlow, cur, env, stbl, kw)
+            xar_go_common_ret_type(tail(recs), mlow, cur, env, stbl, kw)
         } else {
             "any"
         }
     }
 }
 
-/// Emit the Go monomorphic forwarders of a trait: one package-level function per method, forwarding
-/// to the single impl or asserting the implementing argument's type across several impls.
-pub fn xar_go_trait_forwarders(mlows: Val, tlow: Val, tf: Val, impls: Val, env: Val, stbl: Val, kw: Val, acc: XarStrlist) -> String {
+/// Emit the Go monomorphic forwarders of a trait: one package-level function per method (prefixed with
+/// the trait's declaring module when non-sole), forwarding to the single impl or asserting types across several.
+pub fn xar_go_trait_forwarders(mlows: Val, tkey: String, tf: Val, recs: Val, env: Val, stbl: Val, kw: Val, acc: XarStrlist) -> String {
     if mlows.is_none() {
         bytes_concat(reverse(acc))
     } else {
         let mlow = head(mlows);
+        let tmod = xar_key_mod(tkey);
         let defs = xar_filter(
-            impls,
-            (|i| {
-                xar_impl_has_member_p(i, mlow)
+            recs,
+            (|r| {
+                xar_impl_has_member_p(xar_impl_rec_form(r), mlow)
             })
         );
-        let skip = (defs.is_none() || (!(al_truthy(xar_trait_owns_method_p(tlow, mlow, stbl)))));
-        xar_go_trait_forwarders(tail(mlows), tlow, tf, impls, env, stbl, kw, if al_truthy(skip) {
+        let skip = (defs.is_none() || (!(al_truthy(xar_trait_owns_method_p(tkey, mlow, stbl)))));
+        xar_go_trait_forwarders(tail(mlows), tkey, tf, recs, env, stbl, kw, if al_truthy(skip) {
             acc
         } else {
             {
+                let r0 = head(defs);
+                let f0 = xar_impl_rec_form(r0);
+                let m0 = xar_impl_rec_mod(r0);
+                let e0 = xar_impl_rec_env(r0, env);
                 let d = head(xar_filter(
-                    xar_impl_members(head(defs)),
+                    xar_impl_members(f0),
                     (|m| {
                         (string_downcase(xar_impl_member_name(m)) == mlow)
                     })
@@ -3050,28 +3080,29 @@ pub fn xar_go_trait_forwarders(mlows: Val, tlow: Val, tf: Val, impls: Val, env: 
                     })
                 );
                 let vn = (if ((didx < 0) || (didx >= xar_proper_list_len(names))) { "" } else { nth(didx, names) });
-                let ordered = (if tail(defs).is_none() { defs } else { (if (vn == "") { vec![head(defs)] } else { defs }) });
+                let ordered = (if tail(defs).is_none() { defs } else { (if (vn == "") { vec![r0] } else { defs }) });
                 let single = tail(ordered).is_none();
                 let ret_s = if al_truthy(single) {
-                    (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, env, stbl) } else { "any" })
+                    (if al_truthy(has_ret) { xar_go_render_ret_type(ret, kw, e0, stbl) } else { "any" })
                 } else {
                     xar_go_common_ret_type(ordered, mlow, "", env, stbl, kw)
                 };
+                let fwd_nm = xar_go_mod_fn_name_for(mlow, tmod, stbl, kw);
                 cons(
                     concat("// ", xar_sanitize_comment(
                         concat("Alien resolves trait method ", mlow, " statically; this view forwards to the impls."),
                         None
-                    ), "\n", "func ", xar_go_sanitize_ident(mlow, kw), "(", if al_truthy(single) {
-                        xar_go_sig_params(params, env, stbl, kw, None, None)
+                    ), "\n", "func ", fwd_nm, "(", if al_truthy(single) {
+                        xar_go_sig_params(params, e0, stbl, kw, None, None)
                     } else {
                         xar_go_any_params(params, kw, None)
                     }, ") ", ret_s, " {\n", if al_truthy(single) {
                         concat("\treturn ", {
-                            let (traw, ty) = xar_impl_hdr(head(ordered));
-                            xar_go_mod_fn_name(concat(xar_impl_base_raw(traw, ty), "-", mlow), env, stbl, kw)
+                            let (_traw, ty) = xar_impl_hdr(f0);
+                            xar_go_mod_fn_name_for(concat(xar_impl_base_raw_in(tkey, m0, ty), "-", mlow), m0, stbl, kw)
                         }, "(", vars, ")\n")
                     } else {
-                        xar_go_forwarder_clauses(ordered, mlow, names, vn, env, stbl, kw, None)
+                        xar_go_forwarder_clauses(ordered, tkey, mlow, names, vn, env, stbl, kw, None)
                     }, "}\n\n"),
                     acc
                 )
@@ -3080,19 +3111,56 @@ pub fn xar_go_trait_forwarders(mlows: Val, tlow: Val, tf: Val, impls: Val, env: 
     }
 }
 
+/// Flatten an impl target type into a Go label resolved in `env`/`stbl`, qualifying non-sole module
+/// types (`m-pt` -> `MPt`, `n-pt` -> `NPt`) so Go impl dict types never collide across modules.
+pub fn xar_go_impl_ty_label(ty: Val, env: Val, stbl: Val) -> String {
+    if symbolp(ty) {
+        let raw = ty.to_string();
+        if (env.is_none() || stbl.is_none()) {
+            string_downcase(raw)
+        } else {
+            let (tmod, mem) = xar_resolve_mod_sym(raw, true, env, stbl);
+            if tmod.is_none() {
+                string_downcase(raw)
+            } else if al_truthy(xar_go_sole_mod_p(tmod, stbl)) {
+                string_downcase(mem)
+            } else {
+                concat(xar_slash_to_dash(tmod), "-", string_downcase(mem))
+            }
+        }
+    } else if ty.is_none() {
+        "nil"
+    } else if pairp(ty) {
+        string_join(
+            xar_map_list(
+                ty,
+                (|x| {
+                    xar_go_impl_ty_label(x, env, stbl)
+                })
+            ),
+            "-"
+        )
+    } else {
+        string_downcase(ty.to_string())
+    }
+}
+
 /// Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
-/// methods, a compile-time conformance check (when the trait is declared in this unit), and the
-/// monomorphic forwarders.
+/// methods (prefixed by the trait's and target type's modules when non-sole), a compile-time conformance
+/// check, and the monomorphic forwarders.
 pub fn xar_go_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
     let (traw, ty) = xar_impl_hdr(f);
     let kw = xar_env_kw(env);
-    let tlow = string_downcase(traw);
-    let tname = xar_go_trait_name(traw, stbl, kw);
-    let base = xar_impl_base_raw(traw, ty);
-    let recv = xar_go_pascal_ident(base, kw);
+    let cm = xar_env_curmod(env);
+    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+    let tname = xar_go_trait_name_in(traw, env, stbl, kw);
+    let base = xar_impl_base_raw_in(tkey, cm, ty);
+    let ty_part = xar_go_pascal_ident(xar_go_impl_ty_label(ty, env, stbl), kw);
+    let recv = xar_go_fix_head(concat(tname, ty_part), kw);
     let ds = xar_impl_members(f);
-    let bodies = xar_go_render_impl_bodies(xar_impl_renamed_members(f), env, stbl, None);
-    let tf = xar_trait_form_of(tlow, stbl);
+    let bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(f, tkey, cm), env, stbl, None);
+    let tf = xar_trait_form_of(tkey, stbl);
+    let recs = xar_trait_impl_recs(tkey, stbl);
     let gen = if tf.is_none() {
         None
     } else {
@@ -3107,8 +3175,8 @@ pub fn xar_go_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
     } else {
         concat("var _ ", tname, (if al_truthy(gen) { concat("[", tystr, "]") } else { "" }), " = ", recv, "{}\n\n")
     };
-    let fwd = if al_truthy(xar_impl_is_last_p(f, xar_trait_impls(tlow, stbl))) {
-        xar_go_trait_forwarders(xar_trait_method_lows(tf, xar_trait_impls(tlow, stbl)), tlow, tf, xar_trait_impls(tlow, stbl), env, stbl, kw, None)
+    let fwd = if al_truthy(xar_impl_is_last_rec_p(f, cm, recs)) {
+        xar_go_trait_forwarders(xar_trait_method_lows(tf, xar_trait_impls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, None)
     } else {
         ""
     };

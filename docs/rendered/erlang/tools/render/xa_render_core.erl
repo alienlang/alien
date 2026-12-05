@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 383 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 418 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_filter_loop/3, xar_filter/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in_opt/5, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_fresh/4, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_ty_is_unique_p/1, xar_tparam_elt_name/1, xar_sym_raw_strs/2, xar_tparam_elt_constraints/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_tparam_constrained_p/1, xar_fn_hdr_p/1, xar_hdr_constraints_loop/2, xar_hdr_constraints/1, xar_tparam_bounds/3, xar_any_bounds_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_str_in_list_p/2, xar_bounds_add_traits/3, xar_stbl_bounds_map/4, xar_stbl_with_bounds/4, xar_cur_bound_tvs/2, xar_cur_bound_tv/2, xar_stbl_put_param_tys_loop/2, xar_stbl_with_param_tys/2, xar_ty_is_fn_p/1, xar_ty_sized_len/1, xar_list_last/1, xar_infer_arg_ty/2, xar_stbl_let_tys_loop/3, xar_stbl_letstar_tys_loop/2, xar_stbl_let_tys/4, xar_stbl_lambda_tys/3, xar_stbl_mvlet_tys_loop/4, xar_stbl_mvlet_tys/4, xar_stbl_pat_tys_fields/5, xar_stbl_pat_tys_or/5, xar_stbl_pat_tys_loop/5, xar_stbl_clear_match_scrut/1, xar_stbl_pat_tys/4, xar_trait_dispatch_idxs_loop/4, xar_trait_dispatch_idxs/2, xar_ty_match_bound_tv/3, xar_rust_pick_tv_from_idxs/6, xar_rust_pick_tv_from_args/4, xar_rust_arg_is_concrete_p/3, xar_rust_any_idx_concrete_p/5, xar_rust_call_bound_tv/3, xar_rust_clone_bound_args_typed/4, xar_rust_coerce_trait_str_args/4, xar_stbl_with_evset/2, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_trait_form_p/1, xar_trait_hdr/1, xar_trait_methods/1, xar_strip_rest_marker/2, xar_trait_method_parts/1, xar_impl_form_p/1, xar_impl_hdr/1, xar_impl_members/1, xar_ty_expr_label/1, xar_label_ident_loop/4, xar_label_ident/1, xar_impl_base_raw/2, xar_impl_member_rename/2, xar_impl_member_name/1, xar_impl_renamed_members/1, xar_param_syms/2, xar_make_forwarder_def/2, xar_trait_fwd_defs_loop/5, xar_trait_forwarder_defs/2, xar_trait_disp_defs_loop/5, xar_trait_dispatch_defs/2, xar_impl_expansion_defs/2, xar_expand_impl_forms/2, xar_def_sig_parts/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_field_tys_loop/3, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_data_var_raws/2, xar_prescan_data_variants/5, xar_prescan_trait_methods/3, xar_prescan_trait/3, xar_prescan_impl_names/3, xar_prescan_impl/3, xar_trait_form_of/2, xar_trait_impls/2, xar_method_trait/2, xar_trait_owns_method_p/3, xar_trait_pascal/3, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/2, xar_sized_vec_form_p/2, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_banner/2]).
+-export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_filter_loop/3, xar_filter/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in_opt/5, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_fresh/4, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_ty_is_unique_p/1, xar_tparam_elt_name/1, xar_sym_raw_strs/2, xar_tparam_elt_constraints/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_tparam_constrained_p/1, xar_fn_hdr_p/1, xar_hdr_constraints_loop/2, xar_hdr_constraints/1, xar_tparam_bounds/3, xar_any_bounds_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_str_in_list_p/2, xar_bounds_add_traits/5, xar_stbl_bounds_map/6, xar_stbl_with_bounds_in/5, xar_stbl_with_bounds/4, xar_cur_bound_tvs_in/3, xar_cur_bound_tvs/2, xar_cur_bound_tv_in/3, xar_cur_bound_tv/2, xar_stbl_put_param_tys_loop/2, xar_stbl_with_param_tys/2, xar_ty_is_fn_p/1, xar_ty_sized_len/1, xar_list_last/1, xar_infer_arg_ty/2, xar_stbl_let_tys_loop/3, xar_stbl_letstar_tys_loop/2, xar_stbl_let_tys/4, xar_stbl_lambda_tys/3, xar_stbl_mvlet_tys_loop/4, xar_stbl_mvlet_tys/4, xar_stbl_pat_tys_fields/5, xar_stbl_pat_tys_or/5, xar_stbl_pat_tys_loop/5, xar_stbl_clear_match_scrut/1, xar_stbl_pat_tys/4, xar_trait_dispatch_idxs_loop/4, xar_trait_dispatch_idxs/2, xar_ty_match_bound_tv/3, xar_rust_pick_tv_from_idxs/6, xar_rust_pick_tv_from_args/4, xar_rust_arg_is_concrete_p/3, xar_rust_any_idx_concrete_p/5, xar_rust_call_bound_tv_in/4, xar_rust_call_bound_tv/3, xar_rust_clone_bound_args_typed/4, xar_rust_coerce_trait_str_args/4, xar_stbl_with_evset/2, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_trait_form_p/1, xar_trait_hdr/1, xar_trait_methods/1, xar_strip_rest_marker/2, xar_trait_method_parts/1, xar_impl_form_p/1, xar_impl_hdr/1, xar_impl_members/1, xar_ty_expr_label_in/3, xar_ty_expr_label/1, xar_label_ident_loop/4, xar_label_ident/1, xar_key_mod/1, xar_key_base/1, xar_slash_to_dash_loop/4, xar_slash_to_dash/1, xar_impl_base_raw_in/3, xar_impl_base_raw/2, xar_impl_member_rename/2, xar_impl_member_name/1, xar_impl_renamed_members_in/3, xar_impl_renamed_members/1, xar_param_syms/2, xar_make_forwarder_def_in/3, xar_make_forwarder_def/2, xar_trait_fwd_defs_loop/5, xar_trait_forwarder_defs/2, xar_trait_disp_defs_loop/5, xar_trait_dispatch_defs/2, xar_impl_expansion_parts_in/4, xar_impl_expansion_defs/2, xar_expand_impl_forms_ctx/4, xar_expand_impl_forms_in/4, xar_expand_impl_forms/2, xar_def_sig_parts/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_field_tys_loop/3, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_data_var_raws/2, xar_prescan_data_variants/5, xar_impl_rec_form/1, xar_impl_rec_mod/1, xar_impl_rec_al/1, xar_impl_rec_uq/1, xar_impl_rec_env/2, xar_ctx_extract_pfx_loop/5, xar_ctx_aliases/1, xar_ctx_unqual/1, xar_resolve_trait_key_raw/5, xar_resolve_trait_key_env/3, xar_resolve_trait_key_ctx/3, xar_method_trait_in/3, xar_prescan_trait_methods/5, xar_prescan_trait/4, xar_put_exp_list/2, xar_prescan_expand_trait_exps_loop/4, xar_prescan_expand_trait_exps/2, xar_prescan_impl_names/3, xar_prescan_impl_ctx/4, xar_trait_form_of/2, xar_trait_impl_recs/2, xar_trait_impls/2, xar_impl_is_last_rec_p/3, xar_impl_is_last_in_mod_p/4, xar_trait_has_impl_in_mod_p/2, xar_method_trait/2, xar_trait_owns_method_p/3, xar_trait_pascal_in/5, xar_trait_pascal/3, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/2, xar_sized_vec_form_p/2, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_banner/2]).
 -export_type([xar_strlist/0, xar_strset/0, xar_strmap/0, xar_parseres/0, xar_mapfn/2, xar_pred/1]).
 
 %% Shared type aliases for common renderer containers and pure higher-order callbacks.
@@ -1922,19 +1922,69 @@ xar_env_lookup_in_opt(Raw, Env, Stbl, Lang, QualBound) ->
                     true ->
                         Kw_1 = xar_env_kw(Env),
                         (Tpfx ++ "." ++ xar_sanitize_ident(Mem_1, "ts", Kw_1));
-                    false -> xar_sanitize_ident(Raw, Lang, xar_env_kw(Env))
+                    false ->
+                        Kw_2 = xar_env_kw(Env),
+                        Low = string:lowercase(Raw),
+                        Cm = xar_env_curmod(Env),
+                        Uq = xar_env_unqual(Env),
+                        HasTr = ((not (Stbl =:= nil orelse Stbl =:= [])) andalso maps:is_key("__has_traits", Stbl)),
+                        Tm = case ((Uq =:= nil orelse Uq =:= []) orelse (not al_truthy(HasTr))) of
+                            true -> nil;
+                            false -> maps:get(Low, Uq, nil)
+                        end,
+                        CmTkey = case (al_truthy(HasTr) andalso (not (Cm =:= nil orelse Cm =:= []))) of
+                            true -> xar_method_trait((Cm ++ "/" ++ Low), Stbl);
+                            false -> nil
+                        end,
+                        CmExtFwd = case (not (CmTkey =:= nil orelse CmTkey =:= [])) of
+                            true ->
+                                begin
+                                    Recs = xar_trait_impl_recs(CmTkey, Stbl),
+                                    ((not (Recs =:= nil orelse Recs =:= [])) andalso
+                                        (not (xar_impl_rec_mod(xar_list_last(Recs)) =:= Cm)))
+                                end;
+                            false -> nil
+                        end,
+                        case ((not (Tm =:= nil orelse Tm =:= [])) andalso al_truthy(xar_inline_mod_p(Tm, Stbl))) of
+                            true -> (xar_fmt_mod_path(Tm, "ts", Kw_2) ++ "." ++ xar_sanitize_ident(Raw, "ts", Kw_2));
+                            false -> case al_truthy(CmExtFwd) of
+                                true -> (xar_fmt_mod_path(Cm, "ts", Kw_2) ++ "." ++ xar_sanitize_ident(Raw, "ts", Kw_2));
+                                false -> xar_sanitize_ident(Raw, Lang, Kw_2)
+                            end
+                        end
                 end;
                 false -> case (Lang =:= "rust") of
-                    true -> Id = xar_sanitize_ident(Raw, Lang, xar_env_kw(Env)),
+                    true -> Kw_3 = xar_env_kw(Env),
+                    Id = xar_sanitize_ident(Raw, Lang, Kw_3),
                     Tv = case al_truthy(QualBound) of
-                        true -> xar_cur_bound_tv(string:lowercase(Raw), Stbl);
+                        true -> xar_cur_bound_tv_in(Raw, Env, Stbl);
                         false -> nil
                     end,
+                    Cm_1 = xar_env_curmod(Env),
                     case (not (Tv =:= nil orelse Tv =:= [])) of
-                        true -> (Tv ++ "::" ++ Id);
+                        true -> (Tv ++ "::" ++ xar_sanitize_ident(xar_key_base(Raw), Lang, Kw_3));
                         false -> case (Id =:= "_") of
                             true -> "_wild";
-                            false -> Id
+                            false -> case ((not (Cm_1 =:= nil orelse Cm_1 =:= [])) andalso
+                                (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                                maps:is_key("__has_traits", Stbl) andalso
+                                (bytes_find_byte(Raw, 0, 47) < 0) andalso
+                                (not al_truthy(xar_mod_has_def_p(Cm_1, string:lowercase(Raw), Stbl))) andalso
+                                al_truthy(begin
+                                    {values, Tl, Mlow} = xar_method_trait_in(Raw, Env, Stbl),
+                                    case (not (Tl =:= nil orelse Tl =:= [])) of
+                                        true ->
+                                            case al_null(xar_key_mod(Tl)) of
+                                                true ->
+                                                    xar_trait_owns_method_p(Tl, Mlow, Stbl);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                                end)) of
+                                true -> ("crate::" ++ Id);
+                                false -> Id
+                            end
                         end
                     end;
                     false -> xar_sanitize_ident(Raw, Lang, xar_env_kw(Env))
@@ -2705,18 +2755,20 @@ xar_str_in_list_p(S, Xs) ->
         end
     end.
 
-%% Index one parameter's constraints by trait, preserving every parameter that carries the same trait
-%% in declaration order so multi-parameter Rust call sites can pick the matching bound.
-% -spec xar_bounds_add_traits(any(), string(), any()) -> any().
-xar_bounds_add_traits(Cs, Tvname, Acc) ->
+%% Index one parameter's constraints by canonical trait key, preserving every parameter that carries
+%% the same trait in declaration order so multi-parameter Rust call sites can pick the matching bound.
+% -spec xar_bounds_add_traits(any(), string(), any(), any(), any()) -> any().
+xar_bounds_add_traits(Cs, Tvname, Env, Stbl, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Acc;
         false ->
             xar_bounds_add_traits(
                 al_cdr(Cs),
                 Tvname,
+                Env,
+                Stbl,
                 begin
-                    K = string:lowercase(al_car(Cs)),
+                    K = xar_resolve_trait_key_env(al_car(Cs), Env, Stbl),
                     Prev = al_map_get_or(Acc, K, nil),
                     case al_truthy(xar_str_in_list_p(Tvname, Prev)) of
                         true -> Acc;
@@ -2726,9 +2778,9 @@ xar_bounds_add_traits(Cs, Tvname, Acc) ->
             )
     end.
 
-%% Walk a declaration's parameters and constraint lists in lockstep, building `trait -> rendered
+%% Walk a declaration's parameters and constraint lists in lockstep, building `trait-key -> rendered
 %% parameter list`.
-xar_stbl_bounds_map(Tps, Bounds, Tpset, Acc) ->
+xar_stbl_bounds_map(Tps, Bounds, Tpset, Env, Stbl, Acc) ->
     case (Tps =:= nil orelse Tps =:= []) of
         true -> Acc;
         false ->
@@ -2744,17 +2796,19 @@ xar_stbl_bounds_map(Tps, Bounds, Tpset, Acc) ->
                     false -> al_cdr(Bounds)
                 end,
                 Tpset,
+                Env,
+                Stbl,
                 case (Cs =:= nil orelse Cs =:= []) of
                     true -> Acc;
-                    false -> xar_bounds_add_traits(Cs, Tv, Acc)
+                    false -> xar_bounds_add_traits(Cs, Tv, Env, Stbl, Acc)
                 end
             )
     end.
 
-%% Attach the enclosing declaration's Wave-T9C bounds to a symbol-table copy, the lookup a Rust call
-%% site uses to qualify a trait method as `A::m(..)` instead of a free function.
-xar_stbl_with_bounds(Stbl, Tps, Bounds, Tpset) ->
-    M = xar_stbl_bounds_map(Tps, Bounds, Tpset, #{}),
+%% Attach the enclosing declaration's Wave-T9C bounds to a symbol-table copy, resolving each trait
+%% name in `env` so Rust call sites qualify module-scoped trait methods as `A::m(..)` too.
+xar_stbl_with_bounds_in(Stbl, Env, Tps, Bounds, Tpset) ->
+    M = xar_stbl_bounds_map(Tps, Bounds, Tpset, Env, Stbl, #{}),
     case (al_len(maps:keys(M)) =:= 0) of
         true -> Stbl;
         false ->
@@ -2764,9 +2818,13 @@ xar_stbl_with_bounds(Stbl, Tps, Bounds, Tpset) ->
 end, "__cur_bounds", M)
     end.
 
-%% All rendered type parameters in scope whose bound declares a trait method, in declaration order.
-% -spec xar_cur_bound_tvs(string(), any()) -> any().
-xar_cur_bound_tvs(Mlow, Stbl) ->
+%% Attach top-level Wave-T9C bounds to a symbol-table copy when no module scope is active.
+xar_stbl_with_bounds(Stbl, Tps, Bounds, Tpset) ->
+    xar_stbl_with_bounds_in(Stbl, nil, Tps, Bounds, Tpset).
+
+%% All rendered type parameters in scope whose bound declares a trait method resolved in `env`, in declaration order.
+% -spec xar_cur_bound_tvs_in(string(), any(), any()) -> any().
+xar_cur_bound_tvs_in(Raw, Env, Stbl) ->
     case (Stbl =:= nil orelse Stbl =:= []) of
         true -> nil;
         false ->
@@ -2774,7 +2832,7 @@ xar_cur_bound_tvs(Mlow, Stbl) ->
             case (Bm =:= nil orelse Bm =:= []) of
                 true -> nil;
                 false ->
-                    Tl = xar_method_trait(Mlow, Stbl),
+                    {values, Tl, _Mlow} = xar_method_trait_in(Raw, Env, Stbl),
                     case (Tl =:= nil orelse Tl =:= []) of
                         true -> nil;
                         false -> maps:get(Tl, Bm, nil)
@@ -2782,15 +2840,24 @@ xar_cur_bound_tvs(Mlow, Stbl) ->
             end
     end.
 
-%% Unambiguous rendered type parameter whose bound declares a trait method, or `nil` when zero or
-%% several type parameters share that trait.
-% -spec xar_cur_bound_tv(string(), any()) -> any().
-xar_cur_bound_tv(Mlow, Stbl) ->
-    Tvs = xar_cur_bound_tvs(Mlow, Stbl),
+%% All rendered type parameters in scope whose bound declares a bare trait method, in declaration order.
+% -spec xar_cur_bound_tvs(string(), any()) -> any().
+xar_cur_bound_tvs(Mlow, Stbl) ->
+    xar_cur_bound_tvs_in(Mlow, nil, Stbl).
+
+%% Unambiguous rendered type parameter whose bound declares a trait method resolved in `env`, or `nil`.
+% -spec xar_cur_bound_tv_in(string(), any(), any()) -> any().
+xar_cur_bound_tv_in(Raw, Env, Stbl) ->
+    Tvs = xar_cur_bound_tvs_in(Raw, Env, Stbl),
     case ((is_list(Tvs) andalso Tvs =/= []) andalso al_null(al_cdr(Tvs))) of
         true -> al_car(Tvs);
         false -> nil
     end.
+
+%% Unambiguous rendered type parameter whose bound declares a bare trait method, or `nil`.
+% -spec xar_cur_bound_tv(string(), any()) -> any().
+xar_cur_bound_tv(Mlow, Stbl) ->
+    xar_cur_bound_tv_in(Mlow, nil, Stbl).
 
 %% Record typed parameter raw type expressions into `acc`, clearing untyped names so shadowing stays
 %% accurate when Rust resolves trait dispatch arguments.
@@ -3320,17 +3387,16 @@ xar_rust_any_idx_concrete_p(Idxs, Args, Nargs, Tpset, Stbl) ->
             end
     end.
 
-%% Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
-%% actual dispatch arguments, or `nil` when the call should stay unqualified.
-% -spec xar_rust_call_bound_tv(string(), any(), any()) -> any().
-xar_rust_call_bound_tv(Raw, Args, Stbl) ->
-    Mlow = string:lowercase(Raw),
-    Tvs = xar_cur_bound_tvs(Mlow, Stbl),
+%% Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site resolved in `env`
+%% from its actual dispatch arguments, or `nil` when the call should stay unqualified.
+% -spec xar_rust_call_bound_tv_in(string(), any(), any(), any()) -> any().
+xar_rust_call_bound_tv_in(Raw, Args, Env, Stbl) ->
+    Tvs = xar_cur_bound_tvs_in(Raw, Env, Stbl),
     case (Tvs =:= nil orelse Tvs =:= []) of
         true -> nil;
         false ->
+            {values, Tl, Mlow} = xar_method_trait_in(Raw, Env, Stbl),
             Tpset = xar_eff_tpset(nil, Stbl),
-            Tl = xar_method_trait(Mlow, Stbl),
             Tf = case (Tl =:= nil orelse Tl =:= []) of
                 true -> nil;
                 false -> xar_trait_form_of(Tl, Stbl)
@@ -3349,6 +3415,11 @@ xar_rust_call_bound_tv(Raw, Args, Stbl) ->
                 end
             end
     end.
+
+%% Pick the Rust type parameter qualifying a bare trait-method call site without module context.
+% -spec xar_rust_call_bound_tv(string(), any(), any()) -> any().
+xar_rust_call_bound_tv(Raw, Args, Stbl) ->
+    xar_rust_call_bound_tv_in(Raw, Args, nil, Stbl).
 
 %% Prepare arguments for a Rust bound-qualified trait call: borrow `(fn ...)`-typed identifiers with
 %% `&` (since `impl Fn` is not `Clone` and `&F` implements `Fn`), and `.clone()` other identifiers.
@@ -3652,6 +3723,31 @@ xar_impl_members(F) ->
             end end
     ).
 
+%% Flatten a type expression into a lowercase dashed label resolved in `env`/`stbl`, qualifying
+%% any inline-module type with its owning module (`Pt` inside `module m` -> `"m-pt"`, `geo/Color`
+%% -> `"geo-color"`) so impl-record labels never collide across modules defining same-named types.
+% -spec xar_ty_expr_label_in(any(), any(), any()) -> string().
+xar_ty_expr_label_in(Ty, Env, Stbl) ->
+    case is_atom(Ty) of
+        true -> Raw = al_str(Ty),
+        case ((Env =:= nil orelse Env =:= []) orelse (Stbl =:= nil orelse Stbl =:= [])) of
+            true -> string:lowercase(Raw);
+            false ->
+                {values, Tmod, Mem} = xar_resolve_mod_sym(Raw, true, Env, Stbl),
+                case (Tmod =:= nil orelse Tmod =:= []) of
+                    true -> string:lowercase(Raw);
+                    false -> (xar_slash_to_dash(Tmod) ++ "-" ++ string:lowercase(Mem))
+                end
+        end;
+        false -> case (Ty =:= nil orelse Ty =:= []) of
+            true -> "nil";
+            false -> case (is_list(Ty) andalso Ty =/= []) of
+                true -> string_join(xar_map_list(Ty, fun(X) -> xar_ty_expr_label_in(X, Env, Stbl) end), "-");
+                false -> string:lowercase(al_str(Ty))
+            end
+        end
+    end.
+
 %% Flatten a type expression into a lowercase dashed label (`i64`, `point`, `list-i64`) used to build
 %% per-impl function and type names that stay injective across impls of one trait.
 % -spec xar_ty_expr_label(any()) -> string().
@@ -3693,8 +3789,61 @@ xar_label_ident_loop(S, I, N, Acc) ->
 xar_label_ident(S) ->
     xar_label_ident_loop(S, 0, al_len(S), nil).
 
-%% Dashed base name of one impl (`ord-i64`), the stem every target derives its impl function,
-%% object, class or dictionary names from.
+%% Module prefix of a canonical slash-qualified key (`"m/ord"` -> `"m"`), or `nil` for a bare key.
+% -spec xar_key_mod(string()) -> any().
+xar_key_mod(K) ->
+    N = al_len(K),
+    Sl = xar_last_slash_loop(K, 0, N, -1),
+    case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N)) of
+        true -> al_sub(K, 0, Sl);
+        false -> nil
+    end.
+
+%% Unqualified base segment of a canonical key (`"m/ord"` -> `"ord"`, `"ord"` -> `"ord"`).
+% -spec xar_key_base(string()) -> string().
+xar_key_base(K) ->
+    N = al_len(K),
+    Sl = xar_last_slash_loop(K, 0, N, -1),
+    case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N)) of
+        true -> al_sub(K, al_wrap((Sl + 1)), N);
+        false -> K
+    end.
+
+%% Replace `/` bytes with `-` in a canonical trait key so cross-module impl helper names stay bare identifiers.
+% -spec xar_slash_to_dash_loop(string(), integer(), integer(), xar_strlist()) -> string().
+xar_slash_to_dash_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_slash_to_dash_loop(
+                S,
+                al_wrap((I + 1)),
+                N,
+                al_cons(case (al_at(S, I) =:= 47) of
+                    true -> "-";
+                    false -> al_sub(S, I, al_wrap((I + 1)))
+                end, Acc)
+            )
+    end.
+
+%% Dash-separated spelling of a canonical trait key (`"m/ord"` -> `"m-ord"`).
+% -spec xar_slash_to_dash(string()) -> string().
+xar_slash_to_dash(S) ->
+    xar_slash_to_dash_loop(S, 0, al_len(S), nil).
+
+%% Dashed base name of one impl (`ord-i64` in its declaring module, `m-ord-box` for cross-module impls),
+%% the stem every target derives its impl function names from.
+% -spec xar_impl_base_raw_in(string(), any(), any()) -> string().
+xar_impl_base_raw_in(Tkey, ImplMod, Ty) ->
+    Tmod = xar_key_mod(Tkey),
+    Tbase = xar_key_base(Tkey),
+    Tstem = case ((Tmod =:= nil orelse Tmod =:= []) orelse (Tmod =:= ImplMod)) of
+        true -> Tbase;
+        false -> xar_slash_to_dash(Tkey)
+    end,
+    (Tstem ++ "-" ++ xar_ty_expr_label(Ty)).
+
+%% Dashed base name of one impl without module context (`ord-i64`).
 % -spec xar_impl_base_raw(any(), any()) -> string().
 xar_impl_base_raw(TraitRaw, Ty) ->
     (string:lowercase(TraitRaw) ++ "-" ++ xar_ty_expr_label(Ty)).
@@ -3723,8 +3872,14 @@ xar_impl_member_name(D) ->
         false -> al_str(al_car(Hdr))
     end.
 
-%% All renamed member definitions of an impl, the form list every target renders in place of the
-%% `impl` block itself.
+%% All renamed member definitions of an impl using canonical trait key `tkey` and enclosing module `impl-mod`.
+% -spec xar_impl_renamed_members_in(any(), string(), any()) -> any().
+xar_impl_renamed_members_in(F, Tkey, ImplMod) ->
+    {values, _Traw, Ty} = xar_impl_hdr(F),
+    Base = xar_impl_base_raw_in(Tkey, ImplMod, Ty),
+    xar_map_list(xar_impl_members(F), fun(D) -> xar_impl_member_rename(Base, D) end).
+
+%% All renamed member definitions of an impl without module context.
 xar_impl_renamed_members(F) ->
     {values, Traw, Ty} = xar_impl_hdr(F),
     Base = xar_impl_base_raw(Traw, Ty),
@@ -3741,15 +3896,22 @@ xar_param_syms(Params, Acc) ->
     end.
 
 %% Build the synthesized `(def cmp (params) -> R (ord-i64-cmp x y))` forwarder for one trait method
-%% with a single impl, so ordinary function renderers emit it with the right types and spec.
-% -spec xar_make_forwarder_def(string(), any()) -> any().
-xar_make_forwarder_def(Mlow, Impl) ->
-    {values, Traw, Ty} = xar_impl_hdr(Impl),
+%% with a single impl record, qualifying the callee with the impl's module when it differs from the trait's module.
+% -spec xar_make_forwarder_def_in(string(), string(), any()) -> any().
+xar_make_forwarder_def_in(Mlow, Tkey, Rec) ->
+    Impl = xar_impl_rec_form(Rec),
+    Imod = xar_impl_rec_mod(Rec),
+    Tmod = xar_key_mod(Tkey),
+    {values, _Traw, Ty} = xar_impl_hdr(Impl),
     D = al_car(xar_filter(
     xar_impl_members(Impl),
     fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
 )),
-    Fn = al_sym((xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow)),
+    FnBase = (xar_impl_base_raw_in(Tkey, Imod, Ty) ++ "-" ++ Mlow),
+    Fn = al_sym(case ((not (Imod =:= nil orelse Imod =:= [])) andalso (not (Imod =:= Tmod))) of
+    true -> (Imod ++ "/" ++ FnBase);
+    false -> FnBase
+end),
     {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
     Call = al_cons(Fn, xar_param_syms(Params, nil)),
     case al_truthy(HasRet) of
@@ -3757,91 +3919,155 @@ xar_make_forwarder_def(Mlow, Impl) ->
         false -> [def, al_sym(Mlow), Params, Call]
     end.
 
+%% Build a synthesized forwarder definition for a bare impl form without module context.
+% -spec xar_make_forwarder_def(string(), any()) -> any().
+xar_make_forwarder_def(Mlow, Impl) ->
+    xar_make_forwarder_def_in(
+        Mlow,
+        begin
+            {values, Traw, _Ty} = xar_impl_hdr(Impl),
+            string:lowercase(Traw)
+        end,
+        al_vec([Impl, nil, #{}, #{}])
+    ).
+
 %% Collect one synthesized forwarder per trait method that exactly one impl provides and that the
-%% program does not already define as an ordinary function.
-xar_trait_fwd_defs_loop(Mlows, Tlow, Impls, Stbl, Acc) ->
+%% trait owns in its module.
+xar_trait_fwd_defs_loop(Mlows, Tkey, Recs, Stbl, Acc) ->
     case (Mlows =:= nil orelse Mlows =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Mlow = al_car(Mlows),
-            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            Defs = xar_filter(Recs, fun(R) -> xar_impl_has_member_p(xar_impl_rec_form(R), Mlow) end),
             xar_trait_fwd_defs_loop(
                 al_cdr(Mlows),
-                Tlow,
-                Impls,
+                Tkey,
+                Recs,
                 Stbl,
                 case ((Defs =:= nil orelse Defs =:= []) orelse
                     (not al_null(al_cdr(Defs))) orelse
-                    (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))) of
+                    (not al_truthy(xar_trait_owns_method_p(Tkey, Mlow, Stbl)))) of
                     true -> Acc;
-                    false -> al_cons(xar_make_forwarder_def(Mlow, al_car(Defs)), Acc)
+                    false -> al_cons(xar_make_forwarder_def_in(Mlow, Tkey, al_car(Defs)), Acc)
                 end
             )
     end.
 
 %% Synthesized monomorphic forwarder definitions of a trait.
 % -spec xar_trait_forwarder_defs(string(), any()) -> any().
-xar_trait_forwarder_defs(Tlow, Stbl) ->
-    Tf = xar_trait_form_of(Tlow, Stbl),
-    Impls = xar_trait_impls(Tlow, Stbl),
-    xar_trait_fwd_defs_loop(xar_trait_method_lows(Tf, Impls), Tlow, Impls, Stbl, nil).
+xar_trait_forwarder_defs(Tkey, Stbl) ->
+    Tf = xar_trait_form_of(Tkey, Stbl),
+    Recs = xar_trait_impl_recs(Tkey, Stbl),
+    xar_trait_fwd_defs_loop(
+        xar_trait_method_lows(Tf, xar_trait_impls(Tkey, Stbl)),
+        Tkey,
+        Recs,
+        Stbl,
+        nil
+    ).
 
 %% Collect one synthesized definition per trait method that several impls provide, so the name and
 %% arity of a dispatching forwarder are registered even where its clauses are emitted by hand.
-xar_trait_disp_defs_loop(Mlows, Tlow, Impls, Stbl, Acc) ->
+xar_trait_disp_defs_loop(Mlows, Tkey, Recs, Stbl, Acc) ->
     case (Mlows =:= nil orelse Mlows =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Mlow = al_car(Mlows),
-            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            Defs = xar_filter(Recs, fun(R) -> xar_impl_has_member_p(xar_impl_rec_form(R), Mlow) end),
             xar_trait_disp_defs_loop(
                 al_cdr(Mlows),
-                Tlow,
-                Impls,
+                Tkey,
+                Recs,
                 Stbl,
                 case ((Defs =:= nil orelse Defs =:= []) orelse
                     al_null(al_cdr(Defs)) orelse
-                    (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))) of
+                    (not al_truthy(xar_trait_owns_method_p(Tkey, Mlow, Stbl)))) of
                     true -> Acc;
-                    false -> al_cons(xar_make_forwarder_def(Mlow, al_car(Defs)), Acc)
+                    false -> al_cons(xar_make_forwarder_def_in(Mlow, Tkey, al_car(Defs)), Acc)
                 end
             )
     end.
 
 %% Synthesized definitions standing in for a trait's multi-impl dispatchers.
 % -spec xar_trait_dispatch_defs(string(), any()) -> any().
-xar_trait_dispatch_defs(Tlow, Stbl) ->
-    Tf = xar_trait_form_of(Tlow, Stbl),
-    Impls = xar_trait_impls(Tlow, Stbl),
-    xar_trait_disp_defs_loop(xar_trait_method_lows(Tf, Impls), Tlow, Impls, Stbl, nil).
-
-%% Definitions one impl contributes to a target: its per-impl members plus, at the last impl of the
-%% trait, the monomorphic forwarders covering every impl.
-xar_impl_expansion_defs(F, Stbl) ->
-    {values, Traw, _Ty} = xar_impl_hdr(F),
-    Tlow = string:lowercase(Traw),
-    xar_append_fast(
-        xar_impl_renamed_members(F),
-        case al_truthy(xar_impl_is_last_p(F, xar_trait_impls(Tlow, Stbl))) of
-            true -> xar_append_fast(xar_trait_forwarder_defs(Tlow, Stbl), xar_trait_dispatch_defs(Tlow, Stbl));
-            false -> nil
-        end
+xar_trait_dispatch_defs(Tkey, Stbl) ->
+    Tf = xar_trait_form_of(Tkey, Stbl),
+    Recs = xar_trait_impl_recs(Tkey, Stbl),
+    xar_trait_disp_defs_loop(
+        xar_trait_method_lows(Tf, xar_trait_impls(Tkey, Stbl)),
+        Tkey,
+        Recs,
+        Stbl,
+        nil
     ).
 
-%% Replace every `impl` block by the per-impl definitions it expands to, for the name-collection
-%% passes that only need to know which top-level functions a program defines.
-xar_expand_impl_forms(Forms, Acc) ->
+%% Return `(values impl-member-defs forwarder-defs)` for an impl resolved under canonical trait key `tkey`
+%% and enclosing module `impl-mod`, so callers register impl helpers in `impl-mod` and forwarders in `tmod`.
+% -spec xar_impl_expansion_parts_in(any(), string(), any(), any()) -> any().
+xar_impl_expansion_parts_in(F, Tkey, ImplMod, Stbl) ->
+    Mems = xar_impl_renamed_members_in(F, Tkey, ImplMod),
+    Recs = xar_trait_impl_recs(Tkey, Stbl),
+    Fwds = case al_truthy(xar_impl_is_last_rec_p(F, ImplMod, Recs)) of
+        true -> xar_append_fast(xar_trait_forwarder_defs(Tkey, Stbl), xar_trait_dispatch_defs(Tkey, Stbl));
+        false -> nil
+    end,
+    {values, Mems, Fwds}.
+
+%% Definitions one impl contributes to a target without module context.
+xar_impl_expansion_defs(F, Stbl) ->
+    {values, Traw, _Ty} = xar_impl_hdr(F),
+    {values, Mems, Fwds} = xar_impl_expansion_parts_in(F, string:lowercase(Traw), nil, Stbl),
+    xar_append_fast(Mems, Fwds).
+
+%% Replace every `impl` block by its canonical per-impl member definitions in `mod-ctx`/`stbl`,
+%% tracking `(import ...)` forms in source order so aliased or unqualified trait impls resolve cleanly.
+xar_expand_impl_forms_ctx(Forms, ModCtx, Stbl, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            xar_expand_impl_forms(
-                al_cdr(Forms),
-                case al_truthy(xar_impl_form_p(al_car(Forms))) of
-                    true -> xar_rev_append(xar_impl_renamed_members(al_car(Forms)), Acc);
-                    false -> al_cons(al_car(Forms), Acc)
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (al_str(al_car(F)) =:= "import") andalso
+                (not (Stbl =:= nil orelse Stbl =:= []))) of
+                true -> xar_expand_impl_forms_ctx(
+                    al_cdr(Forms),
+                    xar_mod_ctx_apply_import(ModCtx, F, Stbl),
+                    Stbl,
+                    al_cons(F, Acc)
+                );
+                false -> case al_truthy(xar_impl_form_p(F)) of
+                    true -> {values, Traw, _Ty} = xar_impl_hdr(F),
+                    Cm = case (ModCtx =:= nil orelse ModCtx =:= []) of
+                        true -> nil;
+                        false -> maps:get("__curmod", ModCtx, nil)
+                    end,
+                    Tkey = case (Stbl =:= nil orelse Stbl =:= []) of
+                        true -> string:lowercase(Traw);
+                        false -> xar_resolve_trait_key_ctx(Traw, ModCtx, Stbl)
+                    end,
+                    xar_expand_impl_forms_ctx(
+                        al_cdr(Forms),
+                        ModCtx,
+                        Stbl,
+                        xar_rev_append(xar_impl_renamed_members_in(F, Tkey, Cm), Acc)
+                    );
+                    false -> xar_expand_impl_forms_ctx(al_cdr(Forms), ModCtx, Stbl, al_cons(F, Acc))
                 end
-            )
+            end
     end.
+
+%% Replace every `impl` block by its canonical per-impl member definitions in scope `env`/`stbl` for name collection.
+xar_expand_impl_forms_in(Forms, Env, Stbl, Acc) ->
+    Mctx = case (Env =:= nil orelse Env =:= []) of
+        true -> xar_mod_ctx_empty(nil);
+        false -> xar_env_to_mod_ctx(Env)
+    end,
+    xar_expand_impl_forms_ctx(Forms, Mctx, Stbl, Acc).
+
+%% Replace every `impl` block by the per-impl definitions it expands to without module context.
+xar_expand_impl_forms(Forms, Acc) ->
+    xar_expand_impl_forms_in(Forms, nil, nil, Acc).
 
 %% Parameter list, return marker and return type of a definition, the pieces a generated forwarder or
 %% interface method reuses verbatim.
@@ -6326,30 +6552,289 @@ end ++ Key_1), true),
             end
     end.
 
-%% Index every method header of a trait to its owning trait so a bare call or a constrained generic
-%% can be resolved back to the declaration that names it.
-xar_prescan_trait_methods(Tlow, Ms, Stbl) ->
-    case (Ms =:= nil orelse Ms =:= []) of
-        true -> Stbl;
+%% Extract the `(impl ...)` form from a prescanned impl record vector `#(form impl-mod aliases unqual)`.
+xar_impl_rec_form(R) ->
+    case (is_tuple(R) andalso element(1, R) =:= al_vec) of
+        true -> al_at(R, 0);
+        false -> R
+    end.
+
+%% Extract the enclosing inline module name (or `nil`) from a prescanned impl record.
+xar_impl_rec_mod(R) ->
+    case (is_tuple(R) andalso element(1, R) =:= al_vec) of
+        true -> al_at(R, 1);
+        false -> nil
+    end.
+
+%% Extract the import-alias map from a prescanned impl record.
+xar_impl_rec_al(R) ->
+    case (is_tuple(R) andalso element(1, R) =:= al_vec) of
+        true -> al_at(R, 2);
+        false -> #{}
+    end.
+
+%% Extract the unqualified-import map from a prescanned impl record.
+xar_impl_rec_uq(R) ->
+    case (is_tuple(R) andalso element(1, R) =:= al_vec) of
+        true -> al_at(R, 3);
+        false -> #{}
+    end.
+
+%% Rebuild a scope env matching the module and import scope where impl record `r` was written.
+xar_impl_rec_env(R, Env) ->
+    al_vec([#{}, #{}, xar_env_kw(Env), xar_impl_rec_mod(R), xar_impl_rec_al(R), xar_impl_rec_uq(R)]).
+
+%% Extract alias (`__al_*`) or unqualified-import (`__uq_*`) submaps from a prescan `mod-ctx` map.
+% -spec xar_ctx_extract_pfx_loop(any(), any(), string(), integer(), any()) -> any().
+xar_ctx_extract_pfx_loop(Ks, ModCtx, Pfx, Plen, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
         false ->
-            K = ("__trait_of_" ++ string:lowercase(al_str(al_car(al_car(Ms))))),
-            xar_prescan_trait_methods(
-                Tlow,
-                al_cdr(Ms),
-                case maps:is_key(K, Stbl) of
-                    true -> Stbl;
-                    false -> al_put(Stbl, K, Tlow)
+            K = al_car(Ks),
+            xar_ctx_extract_pfx_loop(
+                al_cdr(Ks),
+                ModCtx,
+                Pfx,
+                Plen,
+                case ((al_len(K) > Plen) andalso (al_sub(K, 0, Plen) =:= Pfx)) of
+                    true -> al_put(Acc, al_sub(K, Plen, al_len(K)), maps:get(K, ModCtx, nil));
+                    false -> Acc
                 end
             )
     end.
 
-%% Register a Wave-T9C `trait` declaration: the form itself (so renderers read its method headers),
-%% its PascalCase base and its method index.
-xar_prescan_trait(F, Stbl, Cases) ->
+%% Extract the alias map (`alias -> mod`) from a prescan `mod-ctx`.
+xar_ctx_aliases(ModCtx) ->
+    case (ModCtx =:= nil orelse ModCtx =:= []) of
+        true -> #{};
+        false -> xar_ctx_extract_pfx_loop(maps:keys(ModCtx), ModCtx, "__al_", 5, #{})
+    end.
+
+%% Extract the unqualified-import map (`sym -> mod`) from a prescan `mod-ctx`.
+xar_ctx_unqual(ModCtx) ->
+    case (ModCtx =:= nil orelse ModCtx =:= []) of
+        true -> #{};
+        false -> xar_ctx_extract_pfx_loop(maps:keys(ModCtx), ModCtx, "__uq_", 5, #{})
+    end.
+
+%% Resolve a surface trait name (`Ord`, `m/Ord`, `o/Ord`) to its canonical key (`"ord"` or `"m/ord"`).
+% -spec xar_resolve_trait_key_raw(string(), any(), any(), any(), any()) -> string().
+xar_resolve_trait_key_raw(Traw, Curmod, Aliases, Unqual, Stbl) ->
+    N = al_len(Traw),
+    Sl = xar_last_slash_loop(Traw, 0, N, -1),
+    case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N)) of
+        true ->
+            Pfx = string:lowercase(al_sub(Traw, 0, Sl)),
+            Mem = string:lowercase(al_sub(Traw, al_wrap((Sl + 1)), N)),
+            Tm = case (Aliases =:= nil orelse Aliases =:= []) of
+                true -> Pfx;
+                false -> al_map_get_or(Aliases, Pfx, Pfx)
+            end,
+            (Tm ++ "/" ++ Mem);
+        false ->
+            Low = string:lowercase(Traw),
+            UqM = case (Unqual =:= nil orelse Unqual =:= []) of
+                true -> nil;
+                false -> maps:get(Low, Unqual, nil)
+            end,
+            case ((not (Curmod =:= nil orelse Curmod =:= [])) andalso
+                (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                maps:is_key(("__trait_" ++ Curmod ++ "/" ++ Low), Stbl)) of
+                true -> (Curmod ++ "/" ++ Low);
+                false -> case ((not (UqM =:= nil orelse UqM =:= [])) andalso
+                    (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                    maps:is_key(("__trait_" ++ UqM ++ "/" ++ Low), Stbl)) of
+                    true -> (UqM ++ "/" ++ Low);
+                    false -> case ((not (Stbl =:= nil orelse Stbl =:= [])) andalso maps:is_key(("__trait_" ++ Low), Stbl)) of
+                        true -> Low;
+                        false -> case ((not (UqM =:= nil orelse UqM =:= [])) andalso
+                            (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                            al_truthy(xar_inline_mod_p(UqM, Stbl))) of
+                            true -> (UqM ++ "/" ++ Low);
+                            false -> Low
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Resolve a surface trait name in a rendering scope `env` to its canonical trait key.
+% -spec xar_resolve_trait_key_env(string(), any(), any()) -> string().
+xar_resolve_trait_key_env(Traw, Env, Stbl) ->
+    case (Env =:= nil orelse Env =:= []) of
+        true -> xar_resolve_trait_key_raw(Traw, nil, nil, nil, Stbl);
+        false ->
+            xar_resolve_trait_key_raw(
+                Traw,
+                xar_env_curmod(Env),
+                xar_env_aliases(Env),
+                xar_env_unqual(Env),
+                Stbl
+            )
+    end.
+
+%% Resolve a surface trait name in a prescan `mod-ctx` to its canonical trait key.
+% -spec xar_resolve_trait_key_ctx(string(), any(), any()) -> string().
+xar_resolve_trait_key_ctx(Traw, ModCtx, Stbl) ->
+    case (ModCtx =:= nil orelse ModCtx =:= []) of
+        true -> xar_resolve_trait_key_raw(Traw, nil, nil, nil, Stbl);
+        false ->
+            N = al_len(Traw),
+            Sl = xar_last_slash_loop(Traw, 0, N, -1),
+            case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N)) of
+                true ->
+                    Pfx = string:lowercase(al_sub(Traw, 0, Sl)),
+                    Mem = string:lowercase(al_sub(Traw, al_wrap((Sl + 1)), N)),
+                    Tm = al_map_get_or(ModCtx, ("__al_" ++ Pfx), Pfx),
+                    (Tm ++ "/" ++ Mem);
+                false ->
+                    Low = string:lowercase(Traw),
+                    Cm = maps:get("__curmod", ModCtx, nil),
+                    UqM = maps:get(("__uq_" ++ Low), ModCtx, nil),
+                    case ((not (Cm =:= nil orelse Cm =:= [])) andalso
+                        (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                        maps:is_key(("__trait_" ++ Cm ++ "/" ++ Low), Stbl)) of
+                        true -> (Cm ++ "/" ++ Low);
+                        false -> case ((not (UqM =:= nil orelse UqM =:= [])) andalso
+                            (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                            maps:is_key(("__trait_" ++ UqM ++ "/" ++ Low), Stbl)) of
+                            true -> (UqM ++ "/" ++ Low);
+                            false -> case ((not (Stbl =:= nil orelse Stbl =:= [])) andalso maps:is_key(("__trait_" ++ Low), Stbl)) of
+                                true -> Low;
+                                false -> case ((not (UqM =:= nil orelse UqM =:= [])) andalso
+                                    (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                                    al_truthy(xar_inline_mod_p(UqM, Stbl))) of
+                                    true -> (UqM ++ "/" ++ Low);
+                                    false -> Low
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Resolve a surface method call head (`cmp`, `m/cmp`, `o/cmp`) in `env` to `(values canonical-trait-key bare-method-low)`.
+% -spec xar_method_trait_in(string(), any(), any()) -> any().
+xar_method_trait_in(Raw, Env, Stbl) ->
+    case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> {values, nil, string:lowercase(Raw)};
+        false ->
+            N = al_len(Raw),
+            Sl = case ((Raw =:= "/") orelse (Raw =:= "fx/") orelse (Raw =:= "f64/")) of
+                true -> -1;
+                false -> xar_last_slash_loop(Raw, 0, N, -1)
+            end,
+            case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N)) of
+                true ->
+                    Pfx = string:lowercase(al_sub(Raw, 0, Sl)),
+                    Mem = string:lowercase(al_sub(Raw, al_wrap((Sl + 1)), N)),
+                    Al = case (Env =:= nil orelse Env =:= []) of
+                        true -> nil;
+                        false -> xar_env_aliases(Env)
+                    end,
+                    Tm = case (Al =:= nil orelse Al =:= []) of
+                        true -> Pfx;
+                        false -> al_map_get_or(Al, Pfx, Pfx)
+                    end,
+                    {values, maps:get(("__trait_of_" ++ Tm ++ "/" ++ Mem), Stbl, nil), Mem};
+                false ->
+                    Low = string:lowercase(Raw),
+                    Cm = case (Env =:= nil orelse Env =:= []) of
+                        true -> nil;
+                        false -> xar_env_curmod(Env)
+                    end,
+                    Uq = case (Env =:= nil orelse Env =:= []) of
+                        true -> nil;
+                        false -> xar_env_unqual(Env)
+                    end,
+                    Tm_1 = case (Uq =:= nil orelse Uq =:= []) of
+                        true -> nil;
+                        false -> maps:get(Low, Uq, nil)
+                    end,
+                    HitCm = case (Cm =:= nil orelse Cm =:= []) of
+                        true -> nil;
+                        false -> maps:get(("__trait_of_" ++ Cm ++ "/" ++ Low), Stbl, nil)
+                    end,
+                    HitUq = case (Tm_1 =:= nil orelse Tm_1 =:= []) of
+                        true -> nil;
+                        false -> maps:get(("__trait_of_" ++ Tm_1 ++ "/" ++ Low), Stbl, nil)
+                    end,
+                    case (not (HitCm =:= nil orelse HitCm =:= [])) of
+                        true -> {values, HitCm, Low};
+                        false -> case (not (HitUq =:= nil orelse HitUq =:= [])) of
+                            true -> {values, HitUq, Low};
+                            false -> {values, maps:get(("__trait_of_" ++ Low), Stbl, nil), Low}
+                        end
+                    end
+            end
+    end.
+
+%% Record each trait method's owning canonical trait key, module def entry, and lowercased name list.
+% -spec xar_prescan_trait_methods(string(), any(), any(), any(), any()) -> any().
+xar_prescan_trait_methods(Tkey, ModPfx, Ms, Stbl, Macc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> al_put(Stbl, ("__trait_methods_" ++ Tkey), lists:reverse(Macc));
+        false ->
+            Mlow = string:lowercase(al_str(al_car(al_car(Ms)))),
+            Mkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                true -> Mlow;
+                false -> (ModPfx ++ "/" ++ Mlow)
+            end,
+            K = ("__trait_of_" ++ Mkey),
+            S1 = case maps:is_key(K, Stbl) of
+                true -> Stbl;
+                false -> al_put(Stbl, K, Tkey)
+            end,
+            S2 = xar_mod_put_def(S1, ModPfx, Mlow),
+            xar_prescan_trait_methods(Tkey, ModPfx, al_cdr(Ms), S2, al_cons(Mlow, Macc))
+    end.
+
+%% Register a Wave-T9C `trait` declaration under its canonical key (`ord` or `m/ord`), its PascalCase
+%% base, its method index, and its enclosing module's definition table.
+xar_prescan_trait(F, Stbl, Cases, ModPfx) ->
     {values, Traw, _Tv} = xar_trait_hdr(F),
     Tlow = string:lowercase(Traw),
-    S0 = al_put(al_put(al_put(al_put(Stbl, ("__trait_" ++ Tlow), F), ("__trait_pascal_" ++ Tlow), xar_pascal_base_for(Traw, Cases)), "__has_traits", true), "__has_trait_decl", true),
-    xar_prescan_trait_methods(Tlow, xar_trait_methods(F), S0).
+    Tkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+        true -> Tlow;
+        false -> (ModPfx ++ "/" ++ Tlow)
+    end,
+    S0 = al_put(al_put(al_put(al_put(xar_mod_put_def(Stbl, ModPfx, Tlow), ("__trait_" ++ Tkey), F), ("__trait_pascal_" ++ Tkey), xar_pascal_base_for(Traw, Cases)), "__has_traits", true), "__has_trait_decl", true),
+    xar_prescan_trait_methods(Tkey, ModPfx, xar_trait_methods(F), S0, nil).
+
+%% Add a list of lowercased method names into an inline module's export map `exps`.
+xar_put_exp_list(Ms, Exps) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Exps;
+        false -> xar_put_exp_list(al_cdr(Ms), al_put(Exps, al_car(Ms), true))
+    end.
+
+%% Extend `__mod_exps_<mpfx>` with the methods of every exported trait declared in `mpfx`, matching
+%% the compiler rule that `(export Ord)` exports `Ord`'s methods with it.
+% -spec xar_prescan_expand_trait_exps_loop(any(), string(), any(), any()) -> any().
+xar_prescan_expand_trait_exps_loop(Ks, Mpfx, Stbl, Exps) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Exps;
+        false ->
+            Ms = maps:get(("__trait_methods_" ++ Mpfx ++ "/" ++ al_car(Ks)), Stbl, nil),
+            xar_prescan_expand_trait_exps_loop(
+                al_cdr(Ks),
+                Mpfx,
+                Stbl,
+                case (Ms =:= nil orelse Ms =:= []) of
+                    true -> Exps;
+                    false -> xar_put_exp_list(Ms, Exps)
+                end
+            )
+    end.
+
+%% Apply trait-method export expansion to `__mod_exps_<mpfx>` after a module body finishes Pass 1.
+% -spec xar_prescan_expand_trait_exps(any(), string()) -> any().
+xar_prescan_expand_trait_exps(Stbl, Mpfx) ->
+    Exps = maps:get(("__mod_exps_" ++ Mpfx), Stbl, nil),
+    case (Exps =:= nil orelse Exps =:= []) of
+        true -> Stbl;
+        false -> al_put(Stbl, ("__mod_exps_" ++ Mpfx), xar_prescan_expand_trait_exps_loop(maps:keys(Exps), Mpfx, Stbl, Exps))
+    end.
 
 %% Register the per-impl function names an impl expands into, so module-scope resolution and name
 %% mangling treat them exactly like hand-written top-level definitions.
@@ -6361,47 +6846,44 @@ xar_prescan_impl_names(Ds, Stbl, ModPfx) ->
             xar_prescan_impl_names(al_cdr(Ds), xar_mod_put_def(Stbl, ModPfx, string:lowercase(Fraw)), ModPfx)
     end.
 
-%% Append one `impl` form to its trait's implementation list and register its expanded member names.
-xar_prescan_impl(F, Stbl, ModPfx) ->
+%% Append one `impl` record (carrying its source module and import context) to its canonical trait's
+%% implementation list and register its expanded member names in `mod-pfx`.
+xar_prescan_impl_ctx(F, Stbl, ModCtx, ModPfx) ->
     {values, Traw, _Ty} = xar_impl_hdr(F),
-    Tlow = string:lowercase(Traw),
-    K = ("__impls_" ++ Tlow),
+    Tkey = xar_resolve_trait_key_ctx(Traw, ModCtx, Stbl),
+    K = ("__impls_" ++ Tkey),
     Prev = al_map_get_or(Stbl, K, nil),
-    S0 = al_put(al_put(Stbl, K, xar_append_fast(Prev, [F])), "__has_traits", true),
-    xar_prescan_impl_names(xar_impl_renamed_members(F), S0, ModPfx).
+    Rec = al_vec([F, ModPfx, xar_ctx_aliases(ModCtx), xar_ctx_unqual(ModCtx)]),
+    S0 = al_put(al_put(Stbl, K, xar_append_fast(Prev, [Rec])), "__has_traits", true),
+    xar_prescan_impl_names(xar_impl_renamed_members_in(F, Tkey, ModPfx), S0, ModPfx).
 
-%% Trait declaration form registered under a lowercased trait name, or `nil`.
-xar_trait_form_of(Tlow, Stbl) ->
+%% Trait declaration form registered under a canonical trait key (`"ord"` or `"m/ord"`), or `nil`.
+xar_trait_form_of(Tkey, Stbl) ->
     case (Stbl =:= nil orelse Stbl =:= []) of
         true -> nil;
-        false -> maps:get(("__trait_" ++ Tlow), Stbl, nil)
+        false -> maps:get(("__trait_" ++ Tkey), Stbl, nil)
     end.
 
-%% Impl forms registered for a trait, in source order.
-xar_trait_impls(Tlow, Stbl) ->
+%% Impl records `#(form impl-mod aliases unqual)` registered for a canonical trait key, in source order.
+xar_trait_impl_recs(Tkey, Stbl) ->
     case (Stbl =:= nil orelse Stbl =:= []) of
         true -> nil;
-        false -> al_map_get_or(Stbl, ("__impls_" ++ Tlow), nil)
+        false -> al_map_get_or(Stbl, ("__impls_" ++ Tkey), nil)
     end.
 
-%% Lowercased name of the trait declaring a method, or `nil` when the call names an ordinary function.
-xar_method_trait(Mlow, Stbl) ->
-    case (Stbl =:= nil orelse Stbl =:= []) of
-        true -> nil;
-        false -> maps:get(("__trait_of_" ++ Mlow), Stbl, nil)
-    end.
+%% Impl AST forms registered for a canonical trait key, in source order.
+xar_trait_impls(Tkey, Stbl) ->
+    xar_map_list(xar_trait_impl_recs(Tkey, Stbl), fun(R) -> xar_impl_rec_form(R) end).
 
-%% True when a trait may own the monomorphic forwarder of a method name: the program must not define
-%% that name as an ordinary function, and no earlier trait may declare the same method.
-% -spec xar_trait_owns_method_p(string(), string(), any()) -> boolean().
-xar_trait_owns_method_p(Tlow, Mlow, Stbl) ->
-    case (not maps:is_key(("__def_name_" ++ Mlow), Stbl)) of
-        true ->
-            begin
-                Owner = xar_method_trait(Mlow, Stbl),
-                ((Owner =:= nil orelse Owner =:= []) orelse (Owner =:= Tlow))
-            end;
-        false -> nil
+%% True when `(f, impl-mod)` is the last registered impl record in `recs`.
+% -spec xar_impl_is_last_rec_p(any(), any(), any()) -> boolean().
+xar_impl_is_last_rec_p(F, ImplMod, Recs) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> true;
+        false -> case al_null(al_cdr(Recs)) of
+            true -> ((F =:= xar_impl_rec_form(al_car(Recs))) andalso (ImplMod =:= xar_impl_rec_mod(al_car(Recs))));
+            false -> xar_impl_is_last_rec_p(F, ImplMod, al_cdr(Recs))
+        end
     end.
 
 %% Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
@@ -6410,8 +6892,95 @@ xar_trait_owns_method_p(Tlow, Mlow, Stbl) ->
 xar_core_m_type_hdr_p(Hdr) ->
     (is_atom(Hdr) orelse ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr)))).
 
-%% Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
-%% trait is declared in another compilation unit.
+%% True when `(f, impl-mod)` is the last impl record in `recs` that belongs to module `want-mod`.
+% -spec xar_impl_is_last_in_mod_p(any(), any(), any(), any()) -> boolean().
+xar_impl_is_last_in_mod_p(F, ImplMod, WantMod, Recs) ->
+    InMod = xar_filter(Recs, fun(R) -> (xar_impl_rec_mod(R) =:= WantMod) end),
+    case (not (InMod =:= nil orelse InMod =:= [])) of
+        true ->
+            xar_impl_is_last_rec_p(F, ImplMod, InMod);
+        false -> nil
+    end.
+
+%% True when `recs` contains at least one impl record written inside `want-mod`.
+% -spec xar_trait_has_impl_in_mod_p(any(), any()) -> boolean().
+xar_trait_has_impl_in_mod_p(WantMod, Recs) ->
+    (not al_null(xar_filter(Recs, fun(R) -> (xar_impl_rec_mod(R) =:= WantMod) end))).
+
+%% Lowercased canonical trait key declaring a method key (`"cmp"` or `"m/cmp"`), or `nil`.
+xar_method_trait(Mkey, Stbl) ->
+    case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false -> maps:get(("__trait_of_" ++ Mkey), Stbl, nil)
+    end.
+
+%% True when a trait `tkey` may own the monomorphic forwarder of method `mlow` in its declaring module:
+%% that module must not define `mlow` as an ordinary function, and no earlier trait in that module
+%% may declare the same method.
+% -spec xar_trait_owns_method_p(string(), string(), any()) -> boolean().
+xar_trait_owns_method_p(Tkey, Mlow, Stbl) ->
+    Tmod = xar_key_mod(Tkey),
+    Mkey = case (Tmod =:= nil orelse Tmod =:= []) of
+        true -> Mlow;
+        false -> (Tmod ++ "/" ++ Mlow)
+    end,
+    case (not maps:is_key(("__def_name_" ++ Mkey), Stbl)) of
+        true ->
+            begin
+                Owner = xar_method_trait(Mkey, Stbl),
+                ((Owner =:= nil orelse Owner =:= []) orelse (Owner =:= Tkey))
+            end;
+        false -> nil
+    end.
+
+%% Rendered trait name for a target identifier namespace, honoring module qualification in Py/JS
+%% (`M__Ord`), TS (`Ord` / `m.Ord`), and Rust (`Ord` / `crate::m::Ord` / `crate::Ord`).
+% -spec xar_trait_pascal_in(string(), any(), any(), any(), string()) -> string().
+xar_trait_pascal_in(Traw, Env, Stbl, Kw, Lang) ->
+    Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
+    Tmod = xar_key_mod(Tkey),
+    Tbase = xar_key_base(Tkey),
+    Hit = case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false -> maps:get(("__trait_pascal_" ++ Tkey), Stbl, nil)
+    end,
+    Pbase = xar_fix_ident_head(
+        case (Hit =:= nil orelse Hit =:= []) of
+            true -> xar_pascal_loop(Tbase, 0, al_len(Tbase), true, nil);
+            false -> Hit
+        end,
+        Kw
+    ),
+    Cm = case (Env =:= nil orelse Env =:= []) of
+        true -> nil;
+        false -> xar_env_curmod(Env)
+    end,
+    case ((Tmod =:= nil orelse Tmod =:= []) andalso
+        (Lang =:= "rust") andalso
+        (not (Cm =:= nil orelse Cm =:= []))) of
+        true -> ("crate::" ++ Pbase);
+        false -> case (Tmod =:= nil orelse Tmod =:= []) of
+            true -> Pbase;
+            false -> case al_truthy(xar_str_eq2(Lang, "py", "js")) of
+                true -> xar_fix_ident_head((xar_mod_pascal_pfx(Tmod, Kw) ++ "__" ++ Pbase), Kw);
+                false -> case (Lang =:= "ts") of
+                    true -> case (Cm =:= Tmod) of
+                        true -> Pbase;
+                        false -> (xar_fmt_mod_path(Tmod, "ts", Kw) ++ "." ++ Pbase)
+                    end;
+                    false -> case (Lang =:= "rust") of
+                        true -> case (Cm =:= Tmod) of
+                            true -> Pbase;
+                            false -> ("crate::" ++ xar_fmt_mod_path(Tmod, "rust", Kw) ++ "::" ++ Pbase)
+                        end;
+                        false -> Pbase
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rendered trait name without module scope (falls back to raw spelling for external traits).
 % -spec xar_trait_pascal(any(), any(), any()) -> string().
 xar_trait_pascal(Traw, Stbl, Kw) ->
     Tlow = string:lowercase(Traw),
@@ -6444,20 +7013,26 @@ xar_prescan_type_hdrs_loop(Forms, Stbl, Cases, ModPfx) ->
                         Mroot = al_car(xar_split_dot_loop(Mpfx, 0, al_len(Mpfx), 0, nil)),
                         S0 = al_put(al_put(Stbl, ("__inline_mod_" ++ Mpfx), true), ("__inline_mod_root_" ++ Mroot), true),
                         S1 = xar_prescan_type_hdrs_loop(al_cdr(al_cdr(F)), S0, Cases, Mpfx),
-                        xar_prescan_type_hdrs_loop(Rem, S1, Cases, ModPfx);
+                        S2 = xar_prescan_expand_trait_exps(S1, Mpfx),
+                        xar_prescan_type_hdrs_loop(Rem, S2, Cases, ModPfx);
                         false -> case ((Hn =:= "export") andalso (not (ModPfx =:= nil orelse ModPfx =:= []))) of
                             true -> xar_prescan_type_hdrs_loop(Rem, xar_prescan_mod_exps(al_cdr(F), Stbl, ModPfx), Cases, ModPfx);
                             false -> case al_truthy(xar_trait_form_p(F)) of
-                                true -> xar_prescan_type_hdrs_loop(Rem, xar_prescan_trait(F, Stbl, Cases), Cases, ModPfx);
+                                true -> xar_prescan_type_hdrs_loop(Rem, xar_prescan_trait(F, Stbl, Cases, ModPfx), Cases, ModPfx);
                                 false -> case al_truthy(xar_impl_form_p(F)) of
-                                    true -> xar_prescan_type_hdrs_loop(Rem, xar_prescan_impl(F, Stbl, ModPfx), Cases, ModPfx);
+                                    true -> xar_prescan_type_hdrs_loop(Rem, al_put(Stbl, "__has_traits", true), Cases, ModPfx);
                                     false -> case (((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) andalso
                                         al_pairp(al_cdr(F)) andalso
                                         al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
                                         true -> {values, _Fsym, Fraw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(F))),
+                                        Low = string:lowercase(Fraw),
+                                        Dkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                            true -> Low;
+                                            false -> (ModPfx ++ "/" ++ Low)
+                                        end,
                                         xar_prescan_type_hdrs_loop(
                                             Rem,
-                                            al_put(xar_mod_put_def(Stbl, ModPfx, string:lowercase(Fraw)), ("__def_name_" ++ string:lowercase(Fraw)), true),
+                                            al_put(xar_mod_put_def(Stbl, ModPfx, Low), ("__def_name_" ++ Dkey), true),
                                             Cases,
                                             ModPfx
                                         );
@@ -6649,24 +7224,27 @@ xar_prescan_type_fields_loop(Forms, Stbl, ModCtx, ModPfx) ->
                         xar_prescan_type_fields_loop(Rem, S1, ModCtx, ModPfx);
                         false -> case (Hn =:= "import") of
                             true -> xar_prescan_type_fields_loop(Rem, Stbl, xar_mod_ctx_apply_import(ModCtx, F, Stbl), ModPfx);
-                            false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
-                                al_pairp(al_cdr(F)) andalso
-                                al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
-                                true -> {values, _Ssym, Sname, Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                Slow = string:lowercase(Sname),
-                                Tpset = xar_tparam_strs_to_set(Tps, #{}),
-                                Fields = xar_struct_fields_ctx(F, Stbl, Tpset, ModCtx),
-                                Fnames = xar_field_names_loop(Fields, nil),
-                                Ftys = xar_field_tys_loop(Fields, Tpset, nil),
-                                St0 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                    true -> al_put(al_put(al_put(Stbl, Sname, Fnames), Slow, Fnames), ("__ftys_" ++ Slow), Ftys);
-                                    false ->
-                                        Qlow = (ModPfx ++ "/" ++ Slow),
-                                        Md0 = al_map_get_or(Stbl, ("__mod_defs_" ++ ModPfx), #{}),
-                                        al_put(al_put(al_put(al_put(Stbl, (ModPfx ++ "/" ++ Sname), Fnames), Qlow, Fnames), ("__ftys_" ++ Qlow), Ftys), ("__mod_defs_" ++ ModPfx), xar_mod_add_struct_def_names(Md0, Slow, Fnames))
-                                end,
-                                xar_prescan_type_fields_loop(Rem, St0, ModCtx, ModPfx);
-                                false -> xar_prescan_type_fields_loop(Rem, Stbl, ModCtx, ModPfx)
+                            false -> case al_truthy(xar_impl_form_p(F)) of
+                                true -> xar_prescan_type_fields_loop(Rem, xar_prescan_impl_ctx(F, Stbl, ModCtx, ModPfx), ModCtx, ModPfx);
+                                false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
+                                    al_pairp(al_cdr(F)) andalso
+                                    al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
+                                    true -> {values, _Ssym, Sname, Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                    Slow = string:lowercase(Sname),
+                                    Tpset = xar_tparam_strs_to_set(Tps, #{}),
+                                    Fields = xar_struct_fields_ctx(F, Stbl, Tpset, ModCtx),
+                                    Fnames = xar_field_names_loop(Fields, nil),
+                                    Ftys = xar_field_tys_loop(Fields, Tpset, nil),
+                                    St0 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                        true -> al_put(al_put(al_put(Stbl, Sname, Fnames), Slow, Fnames), ("__ftys_" ++ Slow), Ftys);
+                                        false ->
+                                            Qlow = (ModPfx ++ "/" ++ Slow),
+                                            Md0 = al_map_get_or(Stbl, ("__mod_defs_" ++ ModPfx), #{}),
+                                            al_put(al_put(al_put(al_put(Stbl, (ModPfx ++ "/" ++ Sname), Fnames), Qlow, Fnames), ("__ftys_" ++ Qlow), Ftys), ("__mod_defs_" ++ ModPfx), xar_mod_add_struct_def_names(Md0, Slow, Fnames))
+                                    end,
+                                    xar_prescan_type_fields_loop(Rem, St0, ModCtx, ModPfx);
+                                    false -> xar_prescan_type_fields_loop(Rem, Stbl, ModCtx, ModPfx)
+                                end
                             end
                         end
                     end
@@ -6748,8 +7326,10 @@ xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, Mod
                                         false -> case al_truthy(xar_trait_form_p(F)) of
                                             true -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx);
                                             false -> case al_truthy(xar_impl_form_p(F)) of
-                                                true -> Mres_1 = xar_prescan_top_loop_mod(
-                                                    xar_impl_renamed_members(F),
+                                                true -> {values, Traw, _Ty} = xar_impl_hdr(F),
+                                                Tkey = xar_resolve_trait_key_ctx(Traw, ModCtx, Stbl),
+                                                Mres_1 = xar_prescan_top_loop_mod(
+                                                    xar_impl_renamed_members_in(F, Tkey, ModPfx),
                                                     Df,
                                                     St,
                                                     Ef,

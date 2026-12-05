@@ -672,25 +672,40 @@
 ;; ---- Prescan functions, exports, defvars ----
 
 ;; Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list.
-(def xar-erl-collect-funs-loop (forms curmod kw stbl funs vars exps exp-seen)
+(def xar-erl-collect-funs-loop (forms curmod mod-ctx kw stbl funs vars exps exp-seen)
   (if (null forms)
     (values funs vars (reverse exps))
     (let ((f (car forms)) (rem (cdr forms)))
       (if (not (and (pairp f) (symbolp (car f))))
-        (xar-erl-collect-funs-loop rem curmod kw stbl funs vars exps exp-seen)
+        (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs vars exps exp-seen)
         (let ((hn (str (car f)))
               (flen (xar-proper-list-len f)))
           (cond
+            ((equal hn "import")
+             (xar-erl-collect-funs-loop rem curmod (xar-mod-ctx-apply-import mod-ctx f stbl)
+               kw stbl funs vars exps exp-seen))
             ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
              (let ((mlow (string-downcase (str (cadr f)))))
                (bind (f1 v1 e1)
-                   (xar-erl-collect-funs-loop (cddr f) mlow kw stbl funs vars nil exp-seen)
+                   (xar-erl-collect-funs-loop (cddr f) mlow (xar-mod-ctx-empty mlow) kw stbl funs vars nil exp-seen)
                  (let ((exps2 (xar-rev-append e1 exps))
                        (seen2 (xar-erl-add-seen-list e1 exp-seen)))
-                   (xar-erl-collect-funs-loop rem curmod kw stbl f1 v1 exps2 seen2)))))
+                   (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl f1 v1 exps2 seen2)))))
             ((xar-impl-form-p f)
-             (xar-erl-collect-funs-loop (xar-append-fast (xar-impl-expansion-defs f stbl) rem)
-               curmod kw stbl funs vars exps exp-seen))
+             (bind (traw _ty) (xar-impl-hdr f)
+               (let* ((tkey (xar-resolve-trait-key-ctx traw mod-ctx stbl))
+                      (tmod (xar-key-mod tkey)))
+                 (bind (mems fwds) (xar-impl-expansion-parts-in f tkey curmod stbl)
+                   (bind (f1 v1 e1)
+                       (xar-erl-collect-funs-loop mems curmod mod-ctx kw stbl funs vars nil exp-seen)
+                     (let ((exps1 (xar-rev-append e1 exps))
+                           (seen1 (xar-erl-add-seen-list e1 exp-seen)))
+                       (if (null fwds)
+                         (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl f1 v1 exps1 seen1)
+                         (bind (f2 v2 e2)
+                             (xar-erl-collect-funs-loop fwds tmod (xar-mod-ctx-empty tmod) kw stbl f1 v1 nil seen1)
+                           (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl f2 v2
+                             (xar-rev-append e2 exps1) (xar-erl-add-seen-list e2 seen1))))))))))
             ((and (fx>= flen 3)
                   (or (and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                            (xar-fn-hdr-p (cadr f)))
@@ -708,7 +723,7 @@
                       (funs1 (if (fx>= fix-k 0) (put funs0 (cat "__var_macro_" key) fix-k) funs0))
                       (is-pub (xar-str-eq2 hn "def" "defun"))
                       (add-exp (and is-pub (not (has exp-seen ea-key)))))
-                 (xar-erl-collect-funs-loop rem curmod kw stbl funs1 vars
+                 (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs1 vars
                    (if add-exp (cons ea-key exps) exps)
                    (if add-exp (put exp-seen ea-key t) exp-seen)))))
             ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
@@ -719,8 +734,8 @@
                     (ea-key (cat ename "/0"))
                     (funs1 (put funs (cat "__def_" ea-key) t))
                     (vars1 (put vars key ename)))
-               (xar-erl-collect-funs-loop rem curmod kw stbl funs1 vars1 exps exp-seen)))
-            (t (xar-erl-collect-funs-loop rem curmod kw stbl funs vars exps exp-seen))))))))
+               (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs1 vars1 exps exp-seen)))
+            (t (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs vars exps exp-seen))))))))
 
 ;; Insert a list of exported `name/arity` keys into the export deduplication map.
 (def xar-erl-add-seen-list (xs m)
@@ -2203,10 +2218,11 @@
                                         (if has-ret ret-ty "any()") ".\n")
                                    ""))
                        (bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
+                       (benv (vec (map) (map) kw cm (xar-erl-env-aliases env0) (xar-erl-env-unqual env0)))
                        (req-cmt (if (xar-any-bounds-p bounds)
                                   (cat "% requires: "
                                     (xar-sanitize-comment
-                                      (xar-bounds-note (xar-pascal-tparams tparams kw nil) bounds stbl kw nil) nil)
+                                      (xar-bounds-note-in (xar-pascal-tparams tparams kw nil) bounds benv stbl kw "py" nil) nil)
                                     "\n")
                                   ""))
                        (loc-cmt (cond
@@ -2896,7 +2912,7 @@
     (bytes-concat (reverse acc))
     (bind (mraw params has-ret ret) (xar-trait-method-parts (car ms))
       (xar-erl-trait-callbacks (cdr ms) env stbl kw tpset
-        (cons (cat "% -callback " (xar-erl-flat-fn-name mraw nil kw stbl)
+        (cons (cat "% -callback " (xar-erl-flat-fn-name mraw (xar-erl-env-curmod env) kw stbl)
                 "(" (xar-erl-trait-ptys params env stbl tpset nil) ") -> "
                 (if has-ret (xar-erl-render-type ret env stbl tpset) "any()") ".\n")
           acc)))))
@@ -2906,7 +2922,12 @@
 (def xar-erl-render-trait (f env stbl doc annotate)
   (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-erl-env-kw env))
-           (tname (map-get-or stbl (cat "__trait_pascal_" (string-downcase traw)) traw))
+           (cm (xar-erl-env-curmod env))
+           (tkey (xar-resolve-trait-key-raw traw cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
+           (tbase (map-get-or stbl (cat "__trait_pascal_" tkey) (xar-key-base tkey)))
+           (tname (if (and (not (null cm)) (not (xar-erl-is-single-mod-p cm stbl)))
+                    (cat (xar-erl-mod-atom cm kw) "__" tbase)
+                    tbase))
            (tpset (if (equal tyvar "") nil (xar-tparam-strs-to-set (list tyvar) (map))))
            (stbl-tp (xar-stbl-with-tpset stbl tpset))
            (ann (if annotate (xar-erl-annotate-line f) "")))
@@ -3014,18 +3035,21 @@
               (string-join chks " orelse ") ")")))))
       (t ""))))
 
-;; Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
-(def xar-erl-split-guarded (impls (vn str) env stbl acc-g acc-u)
-  (if (null impls)
+;; Split Erlang impl records into those with a guard and those without, resolving each impl's target
+;; type in its own module scope so the unguarded catch-all lands last.
+(def xar-erl-split-guarded (recs (vn str) env stbl acc-g acc-u)
+  (if (null recs)
     (values (reverse acc-g) (reverse acc-u))
-    (bind (_tr ty) (xar-impl-hdr (car impls))
-      (if (fx= (len (xar-erl-type-guard ty vn env stbl)) 0)
-        (xar-erl-split-guarded (cdr impls) vn env stbl acc-g (cons (car impls) acc-u))
-        (xar-erl-split-guarded (cdr impls) vn env stbl (cons (car impls) acc-g) acc-u)))))
+    (let* ((rec (car recs))
+           (ienv (xar-erl-env-with-mod env (xar-impl-rec-mod rec) (xar-impl-rec-al rec) (xar-impl-rec-uq rec))))
+      (bind (_tr ty) (xar-impl-hdr (xar-impl-rec-form rec))
+        (if (fx= (len (xar-erl-type-guard ty vn ienv stbl)) 0)
+          (xar-erl-split-guarded (cdr recs) vn env stbl acc-g (cons rec acc-u))
+          (xar-erl-split-guarded (cdr recs) vn env stbl (cons rec acc-g) acc-u))))))
 
-;; Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause.
-(def xar-erl-order-impls (impls (vn str) env stbl)
-  (bind (g u) (xar-erl-split-guarded impls vn env stbl nil nil)
+;; Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+(def xar-erl-order-impls (recs (vn str) env stbl)
+  (bind (g u) (xar-erl-split-guarded recs vn env stbl nil nil)
     (if (null u) g (xar-append-fast g (list (car u))))))
 
 ;; Erlang variable names of a parameter list, the arguments a dispatch clause threads through.
@@ -3035,44 +3059,48 @@
     (bind (psym _ht _ty) (xar-split-typed-item (car params))
       (xar-erl-param-vars (cdr params) (cons (xar-erl-var-base (str psym)) acc)))))
 
-;; Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
-;; the function is total.
-(def xar-erl-dispatch-clauses ((nm str) (mlow str) impls (vars xar-StrList) (vn str) env kw stbl (acc xar-StrList)) -> str
-  (if (null impls)
+;; Emit the guarded clauses of an Erlang trait-method dispatcher, resolving each impl record's guard
+;; and helper function in that impl's own module scope.
+(def xar-erl-dispatch-clauses ((nm str) (tkey str) (mlow str) recs (vars xar-StrList) (vn str) env kw stbl (acc xar-StrList)) -> str
+  (if (null recs)
     (bytes-concat (reverse acc))
-    (bind (traw ty) (xar-impl-hdr (car impls))
-      (let* ((last (null (cdr impls)))
-             (g (if last "" (xar-erl-type-guard ty vn env stbl)))
-             (call (cat (xar-erl-flat-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) (get stbl "__erl_disp_mod") kw stbl)
-                     "(" (string-join vars ", ") ")"))
-             (head (cat nm "(" (string-join vars ", ") ")"
-                     (if (fx= (len g) 0) "" (cat " when " g))
-                     " ->\n    " call (if last ".\n\n" ";\n"))))
-        (xar-erl-dispatch-clauses nm mlow (cdr impls) vars vn env kw stbl (cons head acc))))))
+    (let* ((rec (car recs))
+           (f (xar-impl-rec-form rec))
+           (imod (xar-impl-rec-mod rec))
+           (ienv (xar-erl-env-with-mod env imod (xar-impl-rec-al rec) (xar-impl-rec-uq rec))))
+      (bind (_traw ty) (xar-impl-hdr f)
+        (let* ((last (null (cdr recs)))
+               (g (if last "" (xar-erl-type-guard ty vn ienv stbl)))
+               (call (cat (xar-erl-flat-fn-name (cat (xar-impl-base-raw-in tkey imod ty) "-" mlow) imod kw stbl)
+                       "(" (string-join vars ", ") ")"))
+               (head (cat nm "(" (string-join vars ", ") ")"
+                       (if (fx= (len g) 0) "" (cat " when " g))
+                       " ->\n    " call (if last ".\n\n" ";\n"))))
+          (xar-erl-dispatch-clauses nm tkey mlow (cdr recs) vars vn env kw stbl (cons head acc)))))))
 
-;; Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
-;; function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
-(def xar-erl-trait-dispatchers (mlows tlow impls env stbl (acc xar-StrList)) -> str
+;; Render the Erlang dispatchers of a trait's multi-impl methods under the trait's declaring module.
+(def xar-erl-trait-dispatchers (mlows (tkey str) recs env stbl (acc xar-StrList)) -> str
   (if (null mlows)
     (bytes-concat (reverse acc))
     (let* ((mlow (car mlows))
+           (tmod (xar-key-mod tkey))
            (kw (xar-erl-env-kw env))
-           (defs (xar-filter impls (lambda (i) (xar-impl-has-member-p i mlow)))))
-      (xar-erl-trait-dispatchers (cdr mlows) tlow impls env stbl
-        (if (or (null defs) (null (cdr defs)) (not (xar-trait-owns-method-p tlow mlow stbl)))
+           (defs (xar-filter recs (lambda (r) (xar-impl-has-member-p (xar-impl-rec-form r) mlow)))))
+      (xar-erl-trait-dispatchers (cdr mlows) tkey recs env stbl
+        (if (or (null defs) (null (cdr defs)) (not (xar-trait-owns-method-p tkey mlow stbl)))
           acc
-          (let ((d (car (xar-filter (xar-impl-members (car defs))
+          (let ((d (car (xar-filter (xar-impl-members (xar-impl-rec-form (car defs)))
                           (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow))))))
             (bind (params _hr _rt) (xar-def-sig-parts d)
               (let* ((vars (xar-erl-param-vars params nil))
-                     (didx (xar-trait-dispatch-idx mlow (xar-trait-form-of tlow stbl)))
+                     (didx (xar-trait-dispatch-idx mlow (xar-trait-form-of tkey stbl)))
                      (vn (if (or (fx< didx 0) (fx>= didx (xar-proper-list-len vars))) "" (nth didx vars)))
                      (ordered (if (equal vn "") (list (car defs)) (xar-erl-order-impls defs vn env stbl))))
                 (cons (cat "% " (xar-sanitize-comment
                                   (cat "Alien resolves trait method " mlow
                                     " statically; this view dispatches on the implementing argument.") nil) "\n"
-                        (xar-erl-dispatch-clauses (xar-erl-flat-fn-name mlow (xar-erl-env-curmod env) kw stbl)
-                          mlow ordered vars (if (equal vn "") (if (null vars) "X" (car vars)) vn) env kw stbl nil))
+                        (xar-erl-dispatch-clauses (xar-erl-flat-fn-name mlow tmod kw stbl)
+                          tkey mlow ordered vars (if (equal vn "") (if (null vars) "X" (car vars)) vn) env kw stbl nil))
                   acc)))))))))
 
 ;; Render every definition one impl expands to with the ordinary Erlang function renderer.
@@ -3082,24 +3110,33 @@
     (xar-erl-render-impl-defs (cdr ds) env stbl annotate
       (cons (xar-erl-render-defun (car ds) nil nil env stbl "" annotate) acc))))
 
-;; Render a Wave-T9C impl in Erlang: the per-impl functions plus, at the trait's last impl, the
-;; monomorphic forwarders a bare trait-method call resolves through.
+;; Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
+;; last impl, the monomorphic forwarders under the trait's declaring module.
 (def xar-erl-render-impl (f env stbl doc annotate)
   (bind (traw ty) (xar-impl-hdr f)
-    (let* ((tlow (string-downcase traw))
-           (tname (map-get-or stbl (cat "__trait_pascal_" tlow) traw))
-           (impls (xar-trait-impls tlow stbl))
-           (is-last (xar-impl-is-last-p f impls))
+    (let* ((cm (xar-erl-env-curmod env))
+           (kw (xar-erl-env-kw env))
+           (tkey (xar-resolve-trait-key-raw traw cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
+           (tmod (xar-key-mod tkey))
+           (tbase (map-get-or stbl (cat "__trait_pascal_" tkey) (xar-key-base tkey)))
+           (tname (if (and (not (null tmod)) (not (xar-erl-is-single-mod-p tmod stbl)))
+                    (cat (xar-erl-mod-atom tmod kw) "__" tbase)
+                    tbase))
+           (recs (xar-trait-impl-recs tkey stbl))
+           (impls (xar-trait-impls tkey stbl))
+           (is-last (xar-impl-is-last-rec-p f cm recs))
            (ann (if annotate (xar-erl-annotate-line f) ""))
-           (defs (xar-append-fast (xar-impl-renamed-members f)
-                   (if is-last (xar-trait-forwarder-defs tlow stbl) nil)))
+           (mems (xar-impl-renamed-members-in f tkey cm))
+           (fwds (if is-last (xar-trait-forwarder-defs tkey stbl) nil))
+           (fwd-env (xar-erl-env-with-mod env tmod (xar-erl-env-aliases env) (xar-erl-env-unqual env)))
            (disp (if is-last
                    (xar-erl-trait-dispatchers
-                     (xar-trait-method-lows (xar-trait-form-of tlow stbl) impls) tlow impls env
-                     (put stbl "__erl_disp_mod" (xar-erl-env-curmod env)) nil)
+                     (xar-trait-method-lows (xar-trait-form-of tkey stbl) impls) tkey recs env stbl nil)
                    "")))
       (cat doc ann "% " (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") nil) "\n"
-        (xar-erl-render-impl-defs defs env stbl annotate nil) disp))))
+        (xar-erl-render-impl-defs mems env stbl annotate nil)
+        (xar-erl-render-impl-defs fwds fwd-env stbl annotate nil)
+        disp))))
 
 ;; Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
 ;; records, functions, `al_toplevel/0`, and selective helpers.
@@ -3120,7 +3157,7 @@
                                  (str st) " structs | "
                                  (str ef) " effectful]\n"
                                  (if (null eff) "" (cat "% effects: " eff "\n")))))
-               (bind (funs vars exps) (xar-erl-collect-funs-loop forms nil kw stbl (map) (map) nil (map))
+               (bind (funs vars exps) (xar-erl-collect-funs-loop forms nil (xar-mod-ctx-empty nil) kw stbl (map) (map) nil (map))
                  (let ((env0 (xar-erl-env-make (map) (map) kw nil (map) (map) funs vars)))
                    (bind (ta-entries ta-seen) (xar-erl-collect-type-aliases-loop forms env0 stbl "t:" 0 (xar-erl-builtin-type-set) (map) nil)
                      (let ((safe-keys (xar-erl-compute-safe-types ta-entries stbl ta-seen)))

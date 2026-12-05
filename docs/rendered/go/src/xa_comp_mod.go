@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1101 fns, 0 structs | 125 effectful]
+// [Alien pure view (go) | 1103 fns, 0 structs | 125 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -9361,8 +9361,46 @@ func xaUmacPrivPack(ks any, privmap any, acc any) any {
 	}
 }
 
-// Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and `__xam_mac_mod` dispatchers.
-func xaUmacCompileReady(ready any, idx any, fnsAcc any, dispAcc any, isAcc any, idsAcc any, privmap any, authcounts any, mmodAcc any) any {
+// Collect lowercase names of `defmacro` forms appearing before `__xa_xao_unit_sep__` in an XAO prelude-prefixed wave.
+func xaXaoBeforeSepMacs(forms any, acc any) any {
+	if (forms == nil) {
+		return nil
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && alEqual(alHead(f), alSym("__xa_xao_unit_sep__"))) {
+			return acc
+		} else if (alTruthy(xaUmacFormIsDefmacroP(f)) && pairp(alTail(f)) && symbolp(nth(1, f))) {
+			return xaXaoBeforeSepMacs(alTail(forms), xaAvlPut(stringDowncase(alStr(nth(1, f))), true, acc))
+		} else {
+			return xaXaoBeforeSepMacs(alTail(forms), acc)
+		}
+	}
+}
+
+// Replace the `authcounts` slot of the first `__xa_mod_priv_meta` record in `forms` after ready macros consume their slots.
+func xaModUpdatePrivmeta(forms any, authcounts any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "__xa_mod_priv_meta") &&
+			pairp(alTail(f)) &&
+			pairp(alTail(alTail(f)))) {
+			return xaAppendFast(
+				reverse(alCons([]any{alSym("__xa_mod_priv_meta"), nth(1, f), authcounts}, acc)),
+				alTail(forms),
+			)
+		} else {
+			return xaModUpdatePrivmeta(alTail(forms), authcounts, alCons(f, acc))
+		}
+	}
+}
+
+// Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and
+// `__xam_mac_mod` dispatchers, consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`.
+func xaUmacCompileReady(ready any, idx any, fnsAcc any, dispAcc any, isAcc any, idsAcc any, privmap any, hasauth any, authcounts any, preMset any, mmodAcc any) any {
 	if (ready == nil) {
 		isFn := []any{alSym("def"), alSym("__xam_is"), []any{alSym("h")}, alCons(alSym("or"), reverse(isAcc))}
 		dispFn := []any{
@@ -9392,7 +9430,7 @@ func xaUmacCompileReady(ready any, idx any, fnsAcc any, dispAcc any, isAcc any, 
 			[]any{alSym("h")},
 			func() any { if alEqual(alLen(mstr), 0) { return nil }; return []any{alSym("__xam_tbl_get"), mstr, alSym("h")} }(),
 		}
-		return xaAppendFast(reverse(fnsAcc), []any{isFn, dispFn, idsFn, pmodFn, mmodFn})
+		return alCons(xaAppendFast(reverse(fnsAcc), []any{isFn, dispFn, idsFn, pmodFn, mmodFn}), authcounts)
 	} else {
 		mf := alHead(ready)
 		mname := stringDowncase(alStr(nth(1, mf)))
@@ -9402,15 +9440,14 @@ func xaUmacCompileReady(ready any, idx any, fnsAcc any, dispAcc any, isAcc any, 
 		icl := []any{alSym("equal"), alSym("h"), mname}
 		mids := xaUmacMgIdsLoop([]any{alTail(alTail(alTail(mf)))}, nil)
 		idcl := []any{[]any{alSym("equal"), alSym("h"), mname}, []any{alSym("quote"), mids}}
-		ownm0 := xaModPrivOfFn(mname)
-		ownm := func() any {
-			if ((!(ownm0 == nil)) &&
-				((authcounts == nil) || (!(xaAvlGet(alCat("mac:", mname), authcounts) == nil)))) {
-				return ownm0
-			} else {
-				return nil
-			}
-		}()
+		isPre := ((!(preMset == nil)) && (!(xaAvlGet(mname, preMset) == nil)))
+		isXamp := xaModXamMangledP(mname)
+		ownm0 := func() any { if (alTruthy(isPre) || alTruthy(isXamp)) { return nil }; return xaModPrivOfFn(mname) }()
+		mkey := func() any { if ((!(ownm0 == nil)) && alTruthy(hasauth)) { return alCat("mac:", mname) }; return nil }()
+		mhit := func() any { if (mkey == nil) { return nil }; return xaAvlGet(mkey, authcounts) }()
+		_redef := func() any { if ((!(mhit == nil)) && (alTail(mhit) <= 0)) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", alStr(nth(1, mf)))) }() }; return true }()
+		ownm := func() any { if ((!(mhit == nil)) && (alTail(mhit) > 0)) { return ownm0 }; return nil }()
+		ac2 := func() any { if (ownm == nil) { return authcounts }; return xaAvlPut(mkey, (alTail(mhit) - 1), authcounts) }()
 		nmmod := func() any { if (ownm == nil) { return mmodAcc }; return alCons(ownm, alCons("\t", alCons(mname, alCons("\n", mmodAcc)))) }()
 		return xaUmacCompileReady(
 			alTail(ready),
@@ -9420,7 +9457,9 @@ func xaUmacCompileReady(ready any, idx any, fnsAcc any, dispAcc any, isAcc any, 
 			alCons(icl, isAcc),
 			alCons(idcl, idsAcc),
 			privmap,
-			authcounts,
+			hasauth,
+			ac2,
+			preMset,
 			nmmod,
 		)
 	}
@@ -10214,12 +10253,16 @@ func xaUmacPlanPassIf(forms any, allowPre any, ifm any) any {
 		_xchk2 := xaUmacChkNoXamIn(helpers, allowPre)
 		pmInfo := xaModFindPrivmeta(forms, nil, nil, nil, nil)
 		privmap := nth(1, pmInfo)
-		authcounts := func() any { if alTruthy(nth(2, pmInfo)) { return nth(3, pmInfo) }; return nil }()
-		macFns := xaUmacCompileReady(ready, 0, nil, nil, nil, nil, privmap, authcounts, nil)
+		hasauth := nth(2, pmInfo)
+		authcounts := func() any { if alTruthy(hasauth) { return nth(3, pmInfo) }; return nil }()
+		preMset := func() any { if alTruthy(allowPre) { return xaXaoBeforeSepMacs(forms, nil) }; return nil }()
+		crMacs := xaUmacCompileReady(ready, 0, nil, nil, nil, nil, privmap, hasauth, authcounts, preMset, nil)
+		macFns := alHead(crMacs)
+		forms2 := func() any { if alTruthy(hasauth) { return xaModUpdatePrivmeta(forms, alTail(crMacs), nil) }; return forms }()
 		walker := xaStdParseLisp(xaUmacWalkerSrc())
 		bundle := xaAppendFast(helpers, xaAppendFast(macFns, walker))
 		rset := xaUmacReadySet(ready, nil)
-		part := xaUmacPartition(forms, rset, 0, nil, nil)
+		part := xaUmacPartition(forms2, rset, 0, nil, nil)
 		return alCons(true, []any{bundle, alHead(part), alTail(part), rset, helpers})
 	}
 }
@@ -11470,12 +11513,16 @@ func xaXaoRunBaseWaves(forms any, baseMset any, startId any, passNum any, allowP
 			_xchk2 := xaUmacChkNoXamIn(helpers, allowPre)
 			pmInfo := xaModFindPrivmeta(forms, nil, nil, nil, nil)
 			privmap := nth(1, pmInfo)
-			authcounts := func() any { if alTruthy(nth(2, pmInfo)) { return nth(3, pmInfo) }; return nil }()
-			macFns := xaUmacCompileReady(ready, 0, nil, nil, nil, nil, privmap, authcounts, nil)
+			hasauth := nth(2, pmInfo)
+			authcounts := func() any { if alTruthy(hasauth) { return nth(3, pmInfo) }; return nil }()
+			preMset := func() any { if alTruthy(allowPre) { return xaXaoBeforeSepMacs(forms, nil) }; return nil }()
+			crMacs := xaUmacCompileReady(ready, 0, nil, nil, nil, nil, privmap, hasauth, authcounts, preMset, nil)
+			macFns := alHead(crMacs)
+			forms2 := func() any { if alTruthy(hasauth) { return xaModUpdatePrivmeta(forms, alTail(crMacs), nil) }; return forms }()
 			walker := xaStdParseLisp(xaUmacWalkerSrc())
 			bundle := xaAppendFast(helpers, xaAppendFast(macFns, walker))
 			rset := xaUmacReadySet(ready, nil)
-			part := xaUmacPartition(forms, rset, 0, nil, nil)
+			part := xaUmacPartition(forms2, rset, 0, nil, nil)
 			smgs := xaUmacMgUniqLoop([]any{forms}, nil, nil)
 			bres := xaUmacExecBatches(bundle, alTail(part), startId, 0, nil, true, 512, left, rset, smgs)
 			if (alHead(bres) == nil) {

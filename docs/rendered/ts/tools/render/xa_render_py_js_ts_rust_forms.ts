@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1650,17 +1650,17 @@ export function xarRenderDefunEnvEx(form: unknown, isLocal: unknown, isMacro: un
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
   const bounds = xarTparamBounds(tparams, cmap, null);
   const hasBounds = xarAnyBoundsP(bounds);
-  const bnote = (al_truthy(hasBounds) ? xarBoundsNote(tvars, bounds, stbl, kw, null) : "");
+  const bnote = (al_truthy(hasBounds) ? xarBoundsNoteIn(tvars, bounds, env0, stbl, kw, lang, null) : "");
   const stblTp0 = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
-  const stblTp1 = (al_truthy(hasBounds) ? xarStblWithBounds(stblTp0, tparams, bounds, tpset) : stblTp0);
+  const stblTp1 = (al_truthy(hasBounds) ? xarStblWithBoundsIn(stblTp0, env0, tparams, bounds, tpset) : stblTp0);
   const stblTp = (
     (al_equal(lang, "rust") && al_truthy(hasBounds))
       ? xarStblWithParamTys(stblTp1, params)
       : stblTp1
   );
-  const tgenPy = xarPyTgen(tvars, bounds, stbl, kw, null);
-  const tgenTs = xarBrTgen(tvars, bounds, stbl, kw, "ts", null);
-  const tgenRs = xarBrTgen(tvars, bounds, stbl, kw, "rust", null);
+  const tgenPy = xarPyTgen(tvars, bounds, env0, stbl, kw, null);
+  const tgenTs = xarBrTgen(tvars, bounds, env0, stbl, kw, "ts", null);
+  const tgenRs = xarBrTgen(tvars, bounds, env0, stbl, kw, "rust", null);
   const tgenBr = (al_equal(lang, "rust") ? tgenRs : tgenTs);
   const reqCmt = (
     (al_truthy(hasBounds) && al_equal(lang, "py") && al_truthy(xarMultiBoundP(bounds)))
@@ -1971,14 +1971,14 @@ export function xarTraitNote(tname: string): string {
 }
 
 /**
- * Join one parameter's Wave-T9C constraints with a target separator, rendering each trait name the
- * way that target spells the trait itself.
+ * Join one parameter's Wave-T9C constraints with a target separator, rendering each trait name in `env`
+ * the way that target spells the trait itself.
  */
-export function xarBoundsJoin(cs: unknown, stbl: unknown, kw: unknown, sep: string, acc: XarStrlist): string {
+export function xarBoundsJoin(cs: unknown, env: unknown, stbl: unknown, kw: unknown, lang: string, sep: string, acc: XarStrlist): string {
   if ((cs === null)) {
     return stringJoin(reverse(acc), sep);
   } else {
-    return xarBoundsJoin(tail(cs), stbl, kw, sep, cons(xarTraitPascal(head(cs), stbl, kw), acc));
+    return xarBoundsJoin(tail(cs), env, stbl, kw, lang, sep, cons(xarTraitPascalIn(head(cs), env, stbl, kw, lang), acc));
   }
 }
 
@@ -1986,7 +1986,7 @@ export function xarBoundsJoin(cs: unknown, stbl: unknown, kw: unknown, sep: stri
  * Render a Python PEP 695 type-parameter list, carrying a single constraint as the parameter's bound
  * (Python has no intersection bound, so several constraints stay in the `requires` comment).
  */
-export function xarPyTgen(tvars: unknown, bounds: unknown, stbl: unknown, kw: unknown, acc: XarStrlist): string {
+export function xarPyTgen(tvars: unknown, bounds: unknown, env: unknown, stbl: unknown, kw: unknown, acc: XarStrlist): string {
   if ((tvars === null)) {
     if ((acc === null)) {
       return "";
@@ -1995,10 +1995,10 @@ export function xarPyTgen(tvars: unknown, bounds: unknown, stbl: unknown, kw: un
     }
   } else {
     const cs = ((bounds === null) ? null : head(bounds));
-    return xarPyTgen(tail(tvars), ((bounds === null) ? null : tail(bounds)), stbl, kw, cons(
+    return xarPyTgen(tail(tvars), ((bounds === null) ? null : tail(bounds)), env, stbl, kw, cons(
       (
         ((!(cs === null)) && (tail(cs) === null))
-          ? (head(tvars) + ": " + xarTraitPascal(head(cs), stbl, kw))
+          ? (head(tvars) + ": " + xarTraitPascalIn(head(cs), env, stbl, kw, "py"))
           : head(tvars)
       ),
       acc
@@ -2010,7 +2010,7 @@ export function xarPyTgen(tvars: unknown, bounds: unknown, stbl: unknown, kw: un
  * Render a TypeScript (`A extends Ord & Eq`) or Rust (`A: Ord + Eq`) angle-bracket type-parameter
  * list from the declaration's constraints.
  */
-export function xarBrTgen(tvars: unknown, bounds: unknown, stbl: unknown, kw: unknown, lang: string, acc: XarStrlist): string {
+export function xarBrTgen(tvars: unknown, bounds: unknown, env: unknown, stbl: unknown, kw: unknown, lang: string, acc: XarStrlist): string {
   if ((tvars === null)) {
     if ((acc === null)) {
       return "";
@@ -2023,27 +2023,29 @@ export function xarBrTgen(tvars: unknown, bounds: unknown, stbl: unknown, kw: un
     const txt = (
       (cs === null)
         ? head(tvars)
-        : (head(tvars) + (al_truthy(isTs) ? " extends " : ": ") + xarBoundsJoin(cs, stbl, kw, (al_truthy(isTs) ? " & " : " + "), null) + (al_truthy(isTs) ? "" : " + Clone"))
+        : (head(tvars) + (al_truthy(isTs) ? " extends " : ": ") + xarBoundsJoin(cs, env, stbl, kw, lang, (al_truthy(isTs) ? " & " : " + "), null) + (al_truthy(isTs) ? "" : " + Clone"))
     );
-    return xarBrTgen(tail(tvars), ((bounds === null) ? null : tail(bounds)), stbl, kw, lang, cons(txt, acc));
+    return xarBrTgen(tail(tvars), ((bounds === null) ? null : tail(bounds)), env, stbl, kw, lang, cons(txt, acc));
   }
 }
 
-/**
- * Spell a declaration's constraints as `A: Ord, B: Show` for the comment and JSDoc tags targets
- * without a bound syntax rely on.
- */
-export function xarBoundsNote(tvars: unknown, bounds: unknown, stbl: unknown, kw: unknown, acc: XarStrlist): string {
+/** Spell a declaration's constraints as `A: Ord, B: Show` in `env` for comment and JSDoc tags. */
+export function xarBoundsNoteIn(tvars: unknown, bounds: unknown, env: unknown, stbl: unknown, kw: unknown, lang: string, acc: XarStrlist): string {
   if ((tvars === null)) {
     return stringJoin(reverse(acc), ", ");
   } else {
     const cs = ((bounds === null) ? null : head(bounds));
-    return xarBoundsNote(tail(tvars), ((bounds === null) ? null : tail(bounds)), stbl, kw, (
+    return xarBoundsNoteIn(tail(tvars), ((bounds === null) ? null : tail(bounds)), env, stbl, kw, lang, (
       (cs === null)
         ? acc
-        : cons((head(tvars) + ": " + xarBoundsJoin(cs, stbl, kw, " + ", null)), acc)
+        : cons((head(tvars) + ": " + xarBoundsJoin(cs, env, stbl, kw, lang, " + ", null)), acc)
     ));
   }
+}
+
+/** Spell a declaration's constraints as `A: Ord, B: Show` without module scope. */
+export function xarBoundsNote(tvars: unknown, bounds: unknown, stbl: unknown, kw: unknown, acc: XarStrlist): string {
+  return xarBoundsNoteIn(tvars, bounds, null, stbl, kw, "py", acc);
 }
 
 /**
@@ -2061,13 +2063,33 @@ export function xarMultiBoundP(bounds: unknown): boolean {
 }
 
 /**
+ * Emit `export let <m>: any;` stubs inside a TS trait's namespace when its forwarder will be
+ * assigned from another module's namespace (`(a as any).show = ...`), ensuring the namespace is
+ * instantiated at runtime and `<m>` is a declared member.
+ */
+export function xarTsExtFwdDecls(mlows: unknown, tkey: string, stbl: unknown, kw: unknown, acc: XarStrlist): string {
+  if ((mlows === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const mlow = head(mlows);
+    return xarTsExtFwdDecls(tail(mlows), tkey, stbl, kw, (
+      al_truthy(xarTraitOwnsMethodP(tkey, mlow, stbl))
+        ? cons(("export let " + xarSanitizeIdent(mlow, "ts", kw) + ": any;\n"), acc)
+        : acc
+    ));
+  }
+}
+
+/**
  * Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
  * TypeScript interface or a Rust trait.
  */
 export function xarRenderTraitEnv(f: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
   const [traw, tyvar] = xarTraitHdr(f);
   const kw = xarEnvKw(env);
-  const tname = xarTraitPascal(traw, stbl, kw);
+  const cm = xarEnvCurmod(env);
+  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+  const tname = xarTraitPascalIn(traw, env, stbl, kw, lang);
   const ms = xarTraitMethods(f);
   const note = xarSanitizeComment(xarTraitNote(tname), true);
   const [stblTp, tv] = xarTraitTpStbl(tyvar, lang, kw, stbl);
@@ -2077,10 +2099,31 @@ export function xarRenderTraitEnv(f: unknown, env: unknown, stbl: unknown, lang:
   } else if (al_equal(lang, "js")) {
     return ("/**\n * " + note + "\n" + (al_equal(tv, "") ? "" : (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + body + " */\n\n");
   } else if (al_equal(lang, "ts")) {
-    return ("/** " + note + " */\n" + "export interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + " = unknown>")) + " {\n" + body + "}\n\n");
+    const recs = xarTraitImplRecs(tkey, stbl);
+    const lmod = ((recs === null) ? null : xarImplRecMod(xarListLast(recs)));
+    const extDecls = (
+      ((!(cm === null)) && (!(lmod === null)) && (!(al_equal(lmod, cm))))
+        ? xarTsExtFwdDecls(xarTraitMethodLows(f, xarTraitImpls(tkey, stbl)), tkey, stbl, kw, null)
+        : ""
+    );
+    return ("/** " + note + " */\n" + "export interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + " = unknown>")) + " {\n" + body + "}\n\n" + ((al_len(extDecls) === 0n) ? "" : (extDecls + "\n")));
   } else {
-    return ("// " + note + "\n" + "pub trait " + tname + " {\n" + body + "}\n\n");
+    const recs = xarTraitImplRecs(tkey, stbl);
+    const fwd = (
+      ((!(recs === null)) && (!(al_truthy(xarTraitHasImplInModP(cm, recs)))))
+        ? xarRustTraitForwarders(tkey, env, stbl)
+        : ""
+    );
+    return ("// " + note + "\n" + "pub trait " + tname + " {\n" + body + "}\n\n" + fwd);
   }
+}
+
+/**
+ * Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
+ * keeping impl-record labels distinct across modules that implement one trait for same-named types.
+ */
+export function xarImplTyLabelIn(ty: unknown, env: unknown, stbl: unknown): string {
+  return xarLabelIdent(xarTyExprLabelIn(ty, env, stbl));
 }
 
 /**
@@ -2091,7 +2134,23 @@ export function xarImplTyLabel(ty: unknown): string {
   return xarLabelIdent(xarTyExprLabel(ty));
 }
 
-/** Name of the object, class or dictionary one impl renders to (`Ord_i64`). */
+/** Name of the object, class or dictionary one impl renders to (`Ord_i64`, `M__Ord_i64`, `A__Show_m_pt`). */
+export function xarImplLabelIn(tkey: string, tname: string, ty: unknown, env: unknown, stbl: unknown, kw: unknown, lang: string): string {
+  const tmod = xarKeyMod(tkey);
+  const tbase = xarKeyBase(tkey);
+  const stem = (
+    (al_equal(lang, "ts") && (!(tmod === null)) && (!(al_equal(xarEnvCurmod(env), tmod))))
+      ? (() => {
+        const hit = ((stbl === null) ? null : stbl.get(("__trait_pascal_" + tkey)));
+        const pbase = xarFixIdentHead(((hit === null) ? xarPascalLoop(tbase, 0n, al_len(tbase), true, null) : hit), kw);
+        return xarFixIdentHead((xarModPascalPfx(tmod, kw) + "__" + pbase), kw);
+      })()
+      : tname
+  );
+  return (stem + "_" + xarImplTyLabelIn(ty, env, stbl));
+}
+
+/** Name of the object, class or dictionary one impl renders to without module context (`Ord_i64`). */
 export function xarImplLabel(tname: string, ty: unknown): string {
   return (tname + "_" + xarImplTyLabel(ty));
 }
@@ -2121,26 +2180,36 @@ export function xarRenderImplRustItems(ds: unknown, env: unknown, stbl: unknown,
   }
 }
 
+/** Rendered name of one per-impl function defined in `imod`, as referenced from `emit-mod`. */
+export function xarImplFnNameFor(raw: string, imod: unknown, emitMod: unknown, lang: string, kw: unknown): string {
+  const base = xarSanitizeIdent(raw, lang, kw);
+  if ((al_truthy(xarStrEq2(lang, "py", "js")) && (!(imod === null)))) {
+    return xarFixIdentHead((xarModFlatPfx(imod, lang, kw) + "__" + base), kw);
+  } else if ((al_equal(lang, "ts") && (!(imod === null)) && (!(al_equal(imod, emitMod))))) {
+    return (xarFmtModPath(imod, "ts", kw) + "." + base);
+  } else {
+    return base;
+  }
+}
+
 /**
  * Rendered name of one per-impl function in a target, resolved through the active scope so a trait
  * inside an inline module gets the same flattened module prefix its definitions carry.
  */
 export function xarImplFnName(raw: string, env: unknown, stbl: unknown, lang: unknown, kw: unknown): string {
-  if ((env === null)) {
-    return xarSanitizeIdent(raw, lang, kw);
-  } else {
-    return xarEnvLookupIn(raw, env, stbl, lang);
-  }
+  const cm = ((env === null) ? null : xarEnvCurmod(env));
+  return xarImplFnNameFor(raw, cm, cm, lang, kw);
 }
 
-/** Pair every impl member with its per-impl function name for the forwarder and dispatch emitters. */
-export function xarImplMemberNames(f: unknown, env: unknown, lang: unknown, kw: unknown, acc: XarStrlist): XarStrlist {
-  const [traw, ty] = xarImplHdr(f);
-  const base = xarImplBaseRaw(traw, ty);
+/** Pair every impl member with its canonical per-impl function name in `env` for the impl dictionary. */
+export function xarImplMemberNamesIn(f: unknown, tkey: string, env: unknown, lang: unknown, kw: unknown): XarStrlist {
+  const [_traw, ty] = xarImplHdr(f);
+  const cm = ((env === null) ? null : xarEnvCurmod(env));
+  const base = xarImplBaseRawIn(tkey, cm, ty);
   return xarMapList(
     xarImplMembers(f),
     ((d) => {
-      return xarImplFnName((base + "-" + stringDowncase(xarImplMemberName(d))), env, null, lang, kw);
+      return xarImplFnNameFor((base + "-" + stringDowncase(xarImplMemberName(d))), cm, cm, lang, kw);
     })
   );
 }
@@ -2438,10 +2507,11 @@ export function xarTsSortFieldNames(fnames: unknown, kw: unknown, acc: unknown):
  * used to detect indistinguishable structural interfaces across multi-impl trait dispatchers.
  */
 export function xarTsEntryStructSig(e: unknown, env: unknown, stbl: unknown): unknown {
+  const eenv = al_vec_get_or(e, 5n, env);
   const tlab = al_at(e, 1n);
-  const tkey = xarImplResolveTkey(tlab, env, stbl);
+  const tkey = xarImplResolveTkey(tlab, eenv, stbl);
   if (((!(tkey === null)) && stbl.has(("__is_struct_" + tkey)))) {
-    const kw = ((env === null) ? null : xarEnvKw(env));
+    const kw = ((eenv === null) ? null : xarEnvKw(eenv));
     const fnames = stbl.get(tkey);
     const sorted = xarTsSortFieldNames(fnames, kw, null);
     return ("S:" + stringJoin(sorted, ","));
@@ -2493,8 +2563,9 @@ export function xarTsAmbigClauses(nm: string, ambigs: unknown, vn: string, env: 
   } else {
     const g = head(ambigs);
     const e = al_at(g, 0n);
+    const eenv = al_vec_get_or(e, 5n, env);
     const names = stringJoin(al_at(g, 1n), ", ");
-    const test = xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, "ts", al_at(e, 2n), env, stbl);
+    const test = xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, "ts", al_at(e, 2n), eenv, stbl);
     const msg = xarEscapeStr(("ambiguous TypeScript struct dispatch for " + nm + ": " + names + " share identical fields (Alien resolves this statically)"));
     return xarTsAmbigClauses(nm, tail(ambigs), vn, env, stbl, cons(("  if (" + test + ") {\n    throw new Error(" + msg + ");\n  }\n"), acc));
   }
@@ -2609,7 +2680,8 @@ export function xarSplitTestable(entries: unknown, lang: string, vn: string, env
     return [reverse(accT), reverse(accU)];
   } else {
     const e = head(entries);
-    const tst = xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, lang, al_at(e, 2n), env, stbl);
+    const eenv = al_vec_get_or(e, 5n, env);
+    const tst = xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, lang, al_at(e, 2n), eenv, stbl);
     if ((al_len(tst) === 0n)) {
       return xarSplitTestable(tail(entries), lang, vn, env, stbl, accT, cons(e, accU));
     } else {
@@ -2642,23 +2714,28 @@ export function xarImplHasMemberP(f: unknown, mlow: string): boolean {
 }
 
 /**
- * Collect `(function-name head-label rendered-type sized-len elem-head)` for every impl that defines
- * one trait method, preserving container heads, element heads, and vector sizes for dispatch.
+ * Collect `(function-name head-label rendered-type sized-len elem-head impl-env)` for every impl record
+ * defining one trait method, using each impl's own module scope for function names and type guards.
  */
-export function xarImplEntriesFor(mlow: string, impls: unknown, lang: unknown, kw: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
-  if ((impls === null)) {
+export function xarImplEntriesFor(mlow: string, tkey: string, recs: unknown, lang: unknown, kw: unknown, env: unknown, emitMod: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((recs === null)) {
     return reverse(acc);
   } else {
-    const [traw, ty] = xarImplHdr(head(impls));
-    return xarImplEntriesFor(mlow, tail(impls), lang, kw, env, stbl, (
-      al_truthy(xarImplHasMemberP(head(impls), mlow))
+    const rec = head(recs);
+    const f = xarImplRecForm(rec);
+    const imod = xarImplRecMod(rec);
+    const ienv = xarImplRecEnv(rec, env);
+    const [_traw, ty] = xarImplHdr(f);
+    return xarImplEntriesFor(mlow, tkey, tail(recs), lang, kw, env, emitMod, stbl, (
+      al_truthy(xarImplHasMemberP(f, mlow))
         ? cons(
           [
-            xarImplFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), env, null, lang, kw),
+            xarImplFnNameFor((xarImplBaseRawIn(tkey, imod, ty) + "-" + mlow), imod, emitMod, lang, kw),
             xarTyHeadLabel(ty),
-            xarRenderTypeIn(ty, lang, kw, env, xarStblRustDyn(stbl, lang)),
+            xarRenderTypeIn(ty, lang, kw, ienv, xarStblRustDyn(stbl, lang)),
             xarTySizedLen(ty),
-            xarTyElemHead(ty)
+            xarTyElemHead(ty),
+            ienv
           ],
           acc
         )
@@ -2753,11 +2830,12 @@ export function xarForwarderClauses(entries: unknown, pstr: string, vn: string, 
     return bytesConcat(reverse(acc));
   } else {
     const e = head(entries);
+    const eenv = al_vec_get_or(e, 5n, env);
     const last = (al_bool((!al_truthy(forceGuard))) && al_bool((tail(entries) === null)));
     const test = (
       al_truthy(last)
         ? ""
-        : xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, lang, al_at(e, 2n), env, stbl)
+        : xarImplTypeTestEx(al_at(e, 1n), al_at(e, 3n), al_at(e, 4n), vn, lang, al_at(e, 2n), eenv, stbl)
     );
     const call = (al_at(e, 0n) + "(" + pstr + ")");
     return xarForwarderClauses(tail(entries), pstr, vn, lang, forceGuard, env, stbl, cons(
@@ -2778,11 +2856,13 @@ export function xarForwarderClauses(entries: unknown, pstr: string, vn: string, 
 /**
  * Render the monomorphic forwarder for one trait method: a direct alias when a single impl provides
  * it, a first-argument type dispatch when several do, and fail-closed errors in TypeScript whenever
- * multiple struct impls share identical erased field-name sets.
+ * multiple struct impls share identical erased field-name sets; `ts-lhs` when non-empty emits an
+ * assignment `(mod as any).nm = ...` for cross-namespace TypeScript impls.
  */
-export function xarRenderForwarder(nm: string, entries0: unknown, pns: XarStrlist, lang: string, didx: bigint, env: unknown, stbl: unknown): string {
+export function xarRenderForwarderEx(nm: string, entries0: unknown, pns: XarStrlist, lang: string, didx: bigint, tsLhs: string, env: unknown, stbl: unknown): string {
   const note = "Alien resolves this trait method statically; this view forwards to the impls.";
   const vn = (((didx < 0n) || (didx >= xarProperListLen(pns))) ? "" : nth(didx, pns));
+  const useAssign = (al_equal(lang, "ts") && al_bool((al_len(tsLhs) > 0n)));
   if ((al_equal(lang, "ts") && (!(al_equal(vn, ""))) && pairp(tail(entries0)))) {
     const sigmap = xarTsCollectStructSigs(entries0, env, stbl, new Map());
     const [okEntries, ambigs] = xarTsSplitAmbigStructs(entries0, sigmap, env, stbl, new Map(), null, null);
@@ -2796,15 +2876,27 @@ export function xarRenderForwarder(nm: string, entries0: unknown, pns: XarStrlis
           ? ("  throw new Error(" + xarEscapeStr(("no matching impl for " + nm)) + ");\n")
           : ("  return " + al_at(head(unt), 0n) + "(" + pstr + ");\n")
       );
-      return ("// " + note + "\nexport function " + nm + "(" + xarTsAnyParams(pns, null) + "): any {\n" + okCode + ambCode + tailCode + "}\n\n");
+      if (al_truthy(useAssign)) {
+        return ("// " + note + "\n" + tsLhs + " = function(" + xarTsAnyParams(pns, null) + "): any {\n" + okCode + ambCode + tailCode + "};\n\n");
+      } else {
+        return ("// " + note + "\nexport function " + nm + "(" + xarTsAnyParams(pns, null) + "): any {\n" + okCode + ambCode + tailCode + "}\n\n");
+      }
     } else {
       const entries = xarOrderEntries(entries0, lang, vn, env, stbl);
       if ((tail(entries) === null)) {
-        return ("// " + note + "\nexport const " + nm + " = " + al_at(head(entries), 0n) + ";\n\n");
+        if (al_truthy(useAssign)) {
+          return ("// " + note + "\n" + tsLhs + " = " + al_at(head(entries), 0n) + ";\n\n");
+        } else {
+          return ("// " + note + "\nexport const " + nm + " = " + al_at(head(entries), 0n) + ";\n\n");
+        }
       } else {
         const pstr = stringJoin(pns, ", ");
         const body = xarForwarderClauses(entries, pstr, vn, lang, null, env, stbl, null);
-        return ("// " + note + "\nexport function " + nm + "(" + xarTsAnyParams(pns, null) + "): any {\n" + body + "}\n\n");
+        if (al_truthy(useAssign)) {
+          return ("// " + note + "\n" + tsLhs + " = function(" + xarTsAnyParams(pns, null) + "): any {\n" + body + "};\n\n");
+        } else {
+          return ("// " + note + "\nexport function " + nm + "(" + xarTsAnyParams(pns, null) + "): any {\n" + body + "}\n\n");
+        }
       }
     }
   } else {
@@ -2812,6 +2904,8 @@ export function xarRenderForwarder(nm: string, entries0: unknown, pns: XarStrlis
     if ((tail(entries) === null)) {
       if (al_equal(lang, "py")) {
         return ("# " + note + "\n" + nm + " = " + al_at(head(entries), 0n) + "\n\n");
+      } else if (al_truthy(useAssign)) {
+        return ("// " + note + "\n" + tsLhs + " = " + al_at(head(entries), 0n) + ";\n\n");
       } else if (al_equal(lang, "ts")) {
         return ("// " + note + "\nexport const " + nm + " = " + al_at(head(entries), 0n) + ";\n\n");
       } else {
@@ -2822,6 +2916,8 @@ export function xarRenderForwarder(nm: string, entries0: unknown, pns: XarStrlis
       const body = xarForwarderClauses(entries, pstr, vn, lang, null, env, stbl, null);
       if (al_equal(lang, "py")) {
         return ("# " + note + "\ndef " + nm + "(" + pstr + "):\n" + body + "\n");
+      } else if (al_truthy(useAssign)) {
+        return ("// " + note + "\n" + tsLhs + " = function(" + xarTsAnyParams(pns, null) + "): any {\n" + body + "};\n\n");
       } else if (al_equal(lang, "ts")) {
         return ("// " + note + "\nexport function " + nm + "(" + xarTsAnyParams(pns, null) + "): any {\n" + body + "}\n\n");
       } else {
@@ -2867,33 +2963,68 @@ export function xarTraitMethodLows(tf: unknown, impls: unknown): unknown {
 }
 
 /**
- * Emit every monomorphic forwarder of a trait once all its impls are known, skipping any method
- * name the program already defines as an ordinary top-level function.
+ * Qualified forwarder identifier for a trait method in Py/JS (`m__cmp` when declared in module `m`),
+ * or bare identifier in TS/Rust where the enclosing namespace qualifies it.
  */
-export function xarRenderTraitForwardersLoop(mlows: unknown, tlow: unknown, tf: unknown, impls: unknown, env: unknown, stbl: unknown, lang: unknown, kw: unknown, acc: XarStrlist): string {
-  if ((mlows === null)) {
-    return bytesConcat(reverse(acc));
+export function xarTraitFwdIdent(mlow: string, tmod: unknown, lang: string, kw: unknown): string {
+  const base = xarSanitizeIdent(mlow, lang, kw);
+  if (((!(tmod === null)) && al_truthy(xarStrEq2(lang, "py", "js")))) {
+    return xarFixIdentHead((xarModFlatPfx(tmod, lang, kw) + "__" + base), kw);
   } else {
-    const mlow = head(mlows);
-    const entries = xarImplEntriesFor(mlow, impls, lang, kw, env, stbl, null);
-    const skip = (al_bool((entries === null)) || al_bool((!(al_truthy(xarTraitOwnsMethodP(tlow, mlow, stbl))))));
-    const code = (
-      al_truthy(skip)
-        ? ""
-        : xarRenderForwarder(xarSanitizeIdent(mlow, lang, kw), entries, xarForwarderParams(mlow, tf, impls, env, stbl, lang, kw), lang, xarTraitDispatchIdx(mlow, tf), env, stbl)
-    );
-    return xarRenderTraitForwardersLoop(tail(mlows), tlow, tf, impls, env, stbl, lang, kw, ((al_len(code) === 0n) ? acc : cons(code, acc)));
+    return base;
   }
 }
 
 /**
- * Monomorphic forwarders for one trait, emitted beside its last impl so bare trait-method calls
- * resolve in the targets that have no overloading and no trait bounds.
+ * Emit every monomorphic forwarder of a trait once all its impls are known, skipping any method
+ * name the trait's module already defines as an ordinary function.
  */
-export function xarRenderTraitForwarders(tlow: string, env: unknown, stbl: unknown, lang: unknown): string {
-  const tf = xarTraitFormOf(tlow, stbl);
-  const impls = xarTraitImpls(tlow, stbl);
-  return xarRenderTraitForwardersLoop(xarTraitMethodLows(tf, impls), tlow, tf, impls, env, stbl, lang, xarEnvKw(env), null);
+export function xarRenderTraitForwardersLoop(mlows: unknown, tkey: string, tf: unknown, recs: unknown, impls: unknown, env: unknown, emitMod: unknown, tsAssign: boolean, stbl: unknown, lang: unknown, kw: unknown, acc: XarStrlist): string {
+  if ((mlows === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const mlow = head(mlows);
+    const tmod = xarKeyMod(tkey);
+    const entries = xarImplEntriesFor(mlow, tkey, recs, lang, kw, env, emitMod, stbl, null);
+    const skip = (al_bool((entries === null)) || al_bool((!(al_truthy(xarTraitOwnsMethodP(tkey, mlow, stbl))))));
+    const nm = xarTraitFwdIdent(mlow, tmod, lang, kw);
+    const tsLhs = (
+      (al_truthy(tsAssign) && (!(tmod === null)))
+        ? ("(" + xarFmtModPath(tmod, "ts", kw) + " as any)." + nm)
+        : ""
+    );
+    const code = (
+      al_truthy(skip)
+        ? ""
+        : xarRenderForwarderEx(nm, entries, xarForwarderParams(mlow, tf, impls, env, stbl, lang, kw), lang, xarTraitDispatchIdx(mlow, tf), tsLhs, env, stbl)
+    );
+    return xarRenderTraitForwardersLoop(tail(mlows), tkey, tf, recs, impls, env, emitMod, tsAssign, stbl, lang, kw, ((al_len(code) === 0n) ? acc : cons(code, acc)));
+  }
+}
+
+/**
+ * Monomorphic forwarders for one trait, emitted beside its last impl so bare and qualified
+ * trait-method calls resolve in Py/JS/TS across both same-module and cross-module impls.
+ */
+export function xarRenderTraitForwarders(tkey: string, env: unknown, stbl: unknown, lang: unknown): string {
+  const tf = xarTraitFormOf(tkey, stbl);
+  const recs = xarTraitImplRecs(tkey, stbl);
+  const impls = xarTraitImpls(tkey, stbl);
+  const kw = xarEnvKw(env);
+  const tmod = xarKeyMod(tkey);
+  const cm = xarEnvCurmod(env);
+  const tsWrapNs = (al_equal(lang, "ts") && (al_bool((cm === null)) && al_bool((!(tmod === null)))));
+  const tsAssign = (
+    al_equal(lang, "ts") &&
+    (al_bool((!(cm === null))) && (al_bool((!(tmod === null))) && al_bool((!(al_equal(cm, tmod))))))
+  );
+  const emitMod = cm;
+  const body = xarRenderTraitForwardersLoop(xarTraitMethodLows(tf, impls), tkey, tf, recs, impls, env, emitMod, tsAssign, stbl, lang, kw, null);
+  if ((al_truthy(tsWrapNs) && (al_len(body) > 0n))) {
+    return ("export namespace " + xarFmtModPath(tmod, "ts", kw) + " {\n" + xarIndentBlock(body, "  ") + "}\n\n");
+  } else {
+    return body;
+  }
 }
 
 /**
@@ -2901,15 +3032,15 @@ export function xarRenderTraitForwarders(tlow: string, env: unknown, stbl: unkno
  * trait so a bare trait-method call resolves for every impl, and a concrete forwarder when only an
  * impl is in scope.
  */
-export function xarRustTraitFwdLoop(mlows: unknown, tlow: string, tf: unknown, impls: unknown, env: unknown, stbl: unknown, kw: unknown, acc: XarStrlist): string {
+export function xarRustTraitFwdLoop(mlows: unknown, tkey: string, tf: unknown, recs: unknown, env: unknown, stbl: unknown, kw: unknown, acc: XarStrlist): string {
   if ((mlows === null)) {
     return bytesConcat(reverse(acc));
   } else {
     const mlow = head(mlows);
     const defs = xarFilter(
-      impls,
-      ((i) => {
-        return xarImplHasMemberP(i, mlow);
+      recs,
+      ((r) => {
+        return xarImplHasMemberP(xarImplRecForm(r), mlow);
       })
     );
     const decls = (
@@ -2922,7 +3053,7 @@ export function xarRustTraitFwdLoop(mlows: unknown, tlow: string, tf: unknown, i
           })
         )
     );
-    return xarRustTraitFwdLoop(tail(mlows), tlow, tf, impls, env, stbl, kw, (((defs === null) || (!(al_truthy(xarTraitOwnsMethodP(tlow, mlow, stbl))))) ? acc : ((!(decls === null)) ? cons(xarRustGenericForwarder(mlow, head(decls), tf, tlow, env, stbl, kw), acc) : ((!(tail(defs) === null)) ? acc : cons(xarRustConcreteForwarder(mlow, head(defs), env, stbl, kw), acc)))));
+    return xarRustTraitFwdLoop(tail(mlows), tkey, tf, recs, env, stbl, kw, (((defs === null) || (!(al_truthy(xarTraitOwnsMethodP(tkey, mlow, stbl))))) ? acc : ((!(decls === null)) ? cons(xarRustGenericForwarder(mlow, head(decls), tf, tkey, env, stbl, kw), acc) : ((!(tail(defs) === null)) ? acc : cons(xarRustConcreteForwarder(mlow, tkey, head(defs), env, stbl, kw), acc)))));
   }
 }
 
@@ -2930,12 +3061,12 @@ export function xarRustTraitFwdLoop(mlows: unknown, tlow: string, tf: unknown, i
  * Emit the generic Rust forwarder of one declared trait method, taking its implementing arguments as
  * a bounded type parameter and calling the method through that bound.
  */
-export function xarRustGenericForwarder(mlow: string, decl: unknown, tf: unknown, tlow: string, env: unknown, stbl: unknown, kw: unknown): string {
+export function xarRustGenericForwarder(mlow: string, decl: unknown, tf: unknown, tkey: string, env: unknown, stbl: unknown, kw: unknown): string {
   const [_tr, tyvar] = xarTraitHdr(tf);
   const tv = (al_equal(tyvar, "") ? "A" : xarPascalIdent(tyvar, kw));
   const tvlow = (al_equal(tyvar, "") ? "a" : tyvar);
   const stblTp = xarStblWithTpset(stbl, mapPut(new Map(), tvlow, tv));
-  const tname = xarTraitPascal(tlow, stbl, kw);
+  const tname = xarTraitPascalIn(tkey, env, stbl, kw, "rust");
   const nm = xarSanitizeIdent(mlow, "rust", kw);
   const [_m, params, hasRet, ret] = xarTraitMethodParts(decl);
   const [pn, pt] = xarPrepStructFieldsIn(params, env, stblTp, "rust", kw, null, null);
@@ -2949,10 +3080,11 @@ export function xarRustGenericForwarder(mlow: string, decl: unknown, tf: unknown
  * Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
  * per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
  */
-export function xarRustConcreteForwarder(mlow: string, impl: unknown, env: unknown, stbl: unknown, kw: unknown): string {
-  const [traw, ty] = xarImplHdr(impl);
-  const tlow = stringDowncase(traw);
-  const hasTrait = al_bool((!(xarTraitFormOf(tlow, stbl) === null)));
+export function xarRustConcreteForwarder(mlow: string, tkey: string, rec: unknown, env: unknown, stbl: unknown, kw: unknown): string {
+  const impl = xarImplRecForm(rec);
+  const imod = xarImplRecMod(rec);
+  const [_traw, ty] = xarImplHdr(impl);
+  const hasTrait = al_bool((!(xarTraitFormOf(tkey, stbl) === null)));
   const d = head(xarFilter(
     xarImplMembers(impl),
     ((m) => {
@@ -2960,12 +3092,12 @@ export function xarRustConcreteForwarder(mlow: string, impl: unknown, env: unkno
     })
   ));
   const tystr = xarRenderTypeIn(ty, "rust", kw, env, xarStblRustDyn(stbl, "rust"));
-  const tname = xarTraitPascal(traw, stbl, kw);
+  const tname = xarTraitPascalIn(tkey, env, stbl, kw, "rust");
   const nm = xarSanitizeIdent(mlow, "rust", kw);
   const target = (
     al_truthy(hasTrait)
       ? ("<" + tystr + " as " + tname + ">::" + nm)
-      : xarImplFnName((xarImplBaseRaw(traw, ty) + "-" + mlow), env, stbl, "rust", kw)
+      : xarImplFnNameFor((xarImplBaseRawIn(tkey, imod, ty) + "-" + mlow), imod, imod, "rust", kw)
   );
   const [params, hasRet, ret] = xarDefSigParts(d);
   const [pn, pt] = xarPrepStructFieldsIn(params, env, stbl, "rust", kw, null, null);
@@ -2975,11 +3107,12 @@ export function xarRustConcreteForwarder(mlow: string, impl: unknown, env: unkno
   ) + "\n" + "pub fn " + nm + "(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", null) + ") -> " + (al_truthy(hasRet) ? xarRenderTypeIn(ret, "rust", kw, env, stbl) : "Val") + " {\n    " + target + "(" + stringJoin(pn, ", ") + ")\n}\n\n");
 }
 
-/** Monomorphic Rust forwarders for one trait, emitted beside its last impl. */
-export function xarRustTraitForwarders(tlow: string, env: unknown, stbl: unknown): string {
-  const tf = xarTraitFormOf(tlow, stbl);
-  const impls = xarTraitImpls(tlow, stbl);
-  return xarRustTraitFwdLoop(xarTraitMethodLows(tf, impls), tlow, tf, impls, env, stbl, xarEnvKw(env), null);
+/** Monomorphic Rust forwarders for one trait, emitted in the trait's declaring module. */
+export function xarRustTraitForwarders(tkey: string, env: unknown, stbl: unknown): string {
+  const tf = xarTraitFormOf(tkey, stbl);
+  const recs = xarTraitImplRecs(tkey, stbl);
+  const impls = xarTraitImpls(tkey, stbl);
+  return xarRustTraitFwdLoop(xarTraitMethodLows(tf, impls), tkey, tf, recs, env, stbl, xarEnvKw(env), null);
 }
 
 /**
@@ -3004,18 +3137,26 @@ export function xarTrimTrailingBlank(s: string): string {
 export function xarRenderImplEnv(f: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
   const [traw, ty] = xarImplHdr(f);
   const kw = xarEnvKw(env);
-  const tlow = stringDowncase(traw);
-  const hasTrait = al_bool((!(xarTraitFormOf(tlow, stbl) === null)));
-  const tname = xarTraitPascal(traw, stbl, kw);
-  const label = xarImplLabel(tname, ty);
+  const cm = xarEnvCurmod(env);
+  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+  const tmod = xarKeyMod(tkey);
+  const hasTrait = al_bool((!(xarTraitFormOf(tkey, stbl) === null)));
+  const tname = xarTraitPascalIn(traw, env, stbl, kw, lang);
+  const label = xarImplLabelIn(tkey, tname, ty, env, stbl, kw, lang);
   const ds = xarImplMembers(f);
-  const renamed = xarImplRenamedMembers(f);
-  const nms = xarImplMemberNames(f, env, lang, kw, null);
+  const renamed = xarImplRenamedMembersIn(f, tkey, cm);
+  const nms = xarImplMemberNamesIn(f, tkey, env, lang, kw);
   const tbl = xarImplMemberTable(ds, nms, lang, kw, null);
   const tystr = xarRenderTypeIn(ty, lang, kw, env, xarStblRustDyn(stbl, lang));
   const note = xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), true);
-  const isLast = xarImplIsLastP(f, xarTraitImpls(tlow, stbl));
-  const fwd = ((!al_truthy(isLast)) ? "" : (al_equal(lang, "rust") ? xarRustTraitForwarders(tlow, env, stbl) : xarRenderTraitForwarders(tlow, env, stbl, lang)));
+  const recs = xarTraitImplRecs(tkey, stbl);
+  const isLast = xarImplIsLastRecP(f, cm, recs);
+  const rsEmitFwd = (
+    al_truthy(hasTrait)
+      ? (al_equal(cm, tmod) ? xarImplIsLastInModP(f, cm, tmod, recs) : null)
+      : isLast
+  );
+  const fwd = (al_equal(lang, "rust") ? (al_truthy(rsEmitFwd) ? xarRustTraitForwarders(tkey, env, stbl) : "") : ((!al_truthy(isLast)) ? "" : xarRenderTraitForwarders(tkey, env, stbl, lang)));
   if (al_equal(lang, "py")) {
     const bodies = xarRenderImplBodies(renamed, env, stbl, lang, null);
     return (bodies + "# " + note + "\nclass " + label + ":\n" + ((tbl === null) ? "    pass\n" : xarImplPyBinds(tbl, null)) + "\n" + fwd);
@@ -3405,6 +3546,26 @@ export function xarTsRenderExtImportSeen(args: unknown, stbl: unknown, seen: unk
   }
 }
 
+/** Format `:only` import symbols for Rust, preserving PascalCase for traits declared in inline module `mlow`. */
+export function xarRustOnlySyms(xs: unknown, mlow: string, stbl: unknown, kw: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    const raw = al_str(head(xs));
+    const low = stringDowncase(raw);
+    const tkey = (mlow + "/" + low);
+    const nm = (
+      ((!(stbl === null)) && stbl.has(("__trait_" + tkey)))
+        ? (() => {
+          const hit = stbl.get(("__trait_pascal_" + tkey));
+          return xarFixIdentHead(((hit === null) ? xarPascalLoop(raw, 0n, al_len(raw), true, null) : hit), kw);
+        })()
+        : xarSanitizeIdent(raw, "rust", kw)
+    );
+    return xarRustOnlySyms(tail(xs), mlow, stbl, kw, cons(nm, acc));
+  }
+}
+
 /**
  * Render an `(import ...)` form per target (eliding flattened inline-module imports in Py/JS,
  * emitting `use crate::...` in Rust, and honoring disambiguated TS external import aliases).
@@ -3476,7 +3637,12 @@ export function xarRenderImportIn(args: unknown, lang: unknown, stbl: unknown): 
         const mp = (al_truthy(xarInlineModP(mlow, stbl)) ? ("crate::" + mp0) : mp0);
         if ((!(onlyL === null))) {
           const acmt = (al_truthy(hasAl) ? (" // as " + xarSanitizeComment(al_str(alias), null)) : "");
-          return ("use " + mp + "::{" + stringJoin(onlyL, ", ") + "};" + acmt + "\n\n");
+          const rsOnly = (
+            (al_truthy(xarInlineModP(mlow, stbl)) && (!(stbl === null)) && stbl.has("__has_traits"))
+              ? xarRustOnlySyms(onlys, mlow, stbl, kw, null)
+              : onlyL
+          );
+          return ("use " + mp + "::{" + stringJoin(rsOnly, ", ") + "};" + acmt + "\n\n");
         } else if (al_truthy(hasAl)) {
           return ("use " + mp + " as " + xarSanitizeIdent(al_str(alias), "rust", kw) + ";\n\n");
         } else {
@@ -3606,14 +3772,19 @@ export function xarSeedDefNamesLoop(forms: unknown, rmap: unknown, lang: unknown
 
 /**
  * Populate a scope environment's `used` set and builtin-shadowing `rmap` from all definitions in a
- * form list.
+ * form list, using canonical module-aware impl member names when `stbl` is supplied.
  */
-export function xarEnvSeedTopDefs(forms0: unknown, env: unknown, lang: unknown): unknown {
-  const forms = xarExpandImplForms(forms0, null);
+export function xarEnvSeedTopDefsIn(forms0: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
+  const forms = xarExpandImplFormsIn(forms0, env, stbl, null);
   const kw = xarEnvKw(env);
   const u1 = xarCollectTopDefsLoop(forms, lang, kw, xarEnvCurmod(env), xarEnvUsed(env));
   const rm = xarSeedDefNamesLoop(forms, xarEnvRmap(env), lang, kw, xarEnvCurmod(env));
   return [rm, u1, kw, xarEnvCurmod(env), xarEnvAliases(env), xarEnvUnqual(env)];
+}
+
+/** Populate a scope environment's `used` set and builtin-shadowing `rmap` without a symbol table. */
+export function xarEnvSeedTopDefs(forms0: unknown, env: unknown, lang: unknown): unknown {
+  return xarEnvSeedTopDefsIn(forms0, env, null, lang);
 }
 
 /** Decide whether a parsed declaration form accepts an attached docblock (`def*`, `struct`, `defstruct`, `data`, `type`, `module`, `defmacro`). */
@@ -3781,7 +3952,7 @@ export function xarRenderModuleEnv(form: unknown, env: unknown, stbl: unknown, l
   const mlow = stringDowncase(mname);
   const body = tail(tail(form));
   const menv0 = xarEnvWithMod(xarEnvWithUsed(xarEnvEmptyS(lang, stbl), xarEnvUsed(env)), mlow, new Map(), new Map());
-  const menv = xarEnvSeedTopDefs(body, menv0, lang);
+  const menv = xarEnvSeedTopDefsIn(body, menv0, stbl, lang);
   const bstr = xarRenderTopLoopEnv(body, stbl, lang, annotate, menv, docmap, docPfx, 0n, null);
   if (al_equal(lang, "py")) {
     return ("# module " + xarSanitizeComment(mname, null) + "\n\n" + bstr);
