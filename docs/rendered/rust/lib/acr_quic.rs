@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 248 fns, 23 structs | 46 effectful]
+// [Alien pure view (rust) | 257 fns, 23 structs | 46 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic {
-    // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
+    // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
 
     use acr_net::*;
 
@@ -83,6 +83,16 @@ pub mod acr_quic {
     /// Build n zero bytes for padding, nonces and HKDF inputs.
     // local
     fn zeros(n: i64) -> String {
+        if (n <= 0) {
+            ""
+        } else {
+            zeros_pos(n)
+        }
+    }
+
+    /// n > 0 zero bytes built from 8-byte chunks.
+    // local
+    fn zeros_pos(n: i64) -> String {
         rep_loop((n >> 3), bytes_u64(0), vec![(&bytes_u64(0)[0..(n & 7)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)])
     }
 
@@ -337,14 +347,14 @@ pub mod acr_quic {
 
     /// Recover a full packet number from its truncated nbits encoding (RFC 9000 Appendix A.3).
     pub fn quic_pn_decode(largest: i64, truncated: i64, nbits: i64) -> i64 {
-        let expected = al_wrap((largest + 1));
-        let win = al_wrap((1 << (nbits & 63)));
+        let expected = (if (largest < 0) { 0 } else { (if (largest >= vlq_ceiling()) { vlq_ceiling() } else { al_wrap((largest + 1)) }) });
+        let win = al_wrap((1 << (imax(1, imin(32, nbits)) & 63)));
         let hwin = (win >> 1);
         let mask = al_wrap((win - 1));
         let cand = (al_wrap((expected - (expected & mask))) | truncated);
         if ((cand <= al_wrap((expected - hwin))) && (cand < al_wrap((vlq_ceiling() - win)))) {
             al_wrap((cand + win))
-        } else if ((cand > al_wrap((expected + hwin))) && (cand >= win)) {
+        } else if ((al_wrap((cand - hwin)) > expected) && (cand >= win)) {
             al_wrap((cand - win))
         } else {
             cand
@@ -498,12 +508,15 @@ pub mod acr_quic {
             } else {
                 let gap = nth(0, head(r));
                 let rl = nth(1, head(r));
-                let hi = al_wrap((al_wrap((prev_lo - gap)) - 2));
-                let lo = al_wrap((hi - rl));
-                if ((hi < 0) || (lo < 0)) {
+                if ((gap < 0) || (prev_lo < 2) || (gap > al_wrap((prev_lo - 2)))) {
                     None
                 } else {
-                    dec_ack_ranges(s, tail(r), end, al_wrap((n - 1)), lo, cons(cons(hi, lo), acc))
+                    let hi = al_wrap((al_wrap((prev_lo - gap)) - 2));
+                    if ((rl < 0) || (rl > hi)) {
+                        None
+                    } else {
+                        dec_ack_ranges(s, tail(r), end, al_wrap((n - 1)), al_wrap((hi - rl)), cons(cons(hi, al_wrap((hi - rl))), acc))
+                    }
                 }
             }
         }
@@ -550,7 +563,7 @@ pub mod acr_quic {
         } else {
             let n = vlq_at(s, p);
             let q = al_wrap((p + vlq_size_at(s, p)));
-            if (al_wrap((q + n)) > end) {
+            if ((n < 0) || (n > al_wrap((end - q)))) {
                 None
             } else {
                 cons(
@@ -581,7 +594,7 @@ pub mod acr_quic {
                 } else {
                     let n = (if al_truthy(has_len) { vlq_at(s, p2) } else { al_wrap((end - p2)) });
                     let p3 = (if al_truthy(has_len) { al_wrap((p2 + vlq_size_at(s, p2))) } else { p2 });
-                    if ((al_wrap((p3 + n)) > end) || (al_wrap((off + n)) > vlq_ceiling())) {
+                    if ((n < 0) || (n > al_wrap((end - p3))) || (off > al_wrap((vlq_ceiling() - n)))) {
                         None
                     } else {
                         cons(
@@ -654,7 +667,7 @@ pub mod acr_quic {
                 None
             } else {
                 let rs = dec_lenbytes(s, al_wrap((p + vlq_size_at(s, p))), end);
-                if rs.is_none() {
+                if (rs.is_none() || (vlq_at(s, p) > al_wrap((vlq_ceiling() - head(rs).len())))) {
                     None
                 } else {
                     cons(acr_quic::QFrame::FCrypto(vlq_at(s, p), head(rs)), tail(rs))
@@ -940,7 +953,7 @@ pub mod acr_quic {
                     } else {
                         let plen = vlq_at(s, tail(tk));
                         let pnoff = al_wrap((tail(tk) + vlq_size_at(s, tail(tk))));
-                        if (al_wrap((pnoff + plen)) > n) {
+                        if ((plen < 0) || (plen > al_wrap((n - pnoff)))) {
                             None
                         } else {
                             make_qhdr(
@@ -959,9 +972,28 @@ pub mod acr_quic {
         }
     }
 
+    /// True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18).
+    // local
+    fn reserved_set(long: bool, b0: i64) -> bool {
+        (!((b0 & (if al_truthy(long) { 12 } else { 24 })) == 0))
+    }
+
     /// Remove header protection and authenticate the packet; nil on any failure, including nonzero
-    /// reserved bits after unmasking.
+    /// reserved bits after unmasking and a short header Key Phase of 1 (key updates are not implemented).
     pub fn quic_unprotect(pkt: String, h: QHdr, k: QKeys, largest: i64) -> Option<QPacket> {
+        let up = unprotect_any(pkt, h, k, largest);
+        if (up.is_none() || al_truthy(reserved_set(qhdr_long(h), qpacket_first(up)))) {
+            None
+        } else {
+            up
+        }
+    }
+
+    /// Header protection removal and AEAD authentication leaving the reserved bits to the caller, which
+    /// must close with PROTOCOL_VIOLATION when they are set (RFC 9000 Section 17.2); a short header with
+    /// Key Phase 1 is dropped before decryption since this endpoint never holds next-phase keys.
+    // local
+    fn unprotect_any(pkt: String, h: QHdr, k: QKeys, largest: i64) -> Option<QPacket> {
         let pnoff = qhdr_pnoff(h);
         let end = qhdr_end(h);
         let long = qhdr_long(h);
@@ -973,17 +1005,21 @@ pub mod acr_quic {
             let pnlen = al_wrap(((b0 & 3) + 1));
             let pnraw = xor_bytes((&pkt[pnoff..al_wrap((pnoff + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&mask[1..al_wrap((1 + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
             let pn = quic_pn_decode(largest, be_int(pnraw, 0, 0), al_wrap((8 * pnlen)));
-            let hdr = concat(b1(b0), (&pkt[1..pnoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pnraw);
-            let pt = tls::aead_decrypt(
-                qkeys_key(k),
-                pn_nonce(qkeys_iv(k), pn),
-                hdr,
-                (&pkt[al_wrap((pnoff + pnlen))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            );
-            if (pt.is_none() || (!((b0 & (if al_truthy(long) { 12 } else { 24 })) == 0))) {
+            if ((!al_truthy(long)) && ((b0 & 4) == 4)) {
                 None
             } else {
-                make_qpacket(pn, pt, b0)
+                let hdr = concat(b1(b0), (&pkt[1..pnoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pnraw);
+                let pt = tls::aead_decrypt(
+                    qkeys_key(k),
+                    pn_nonce(qkeys_iv(k), pn),
+                    hdr,
+                    (&pkt[al_wrap((pnoff + pnlen))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                );
+                if pt.is_none() {
+                    None
+                } else {
+                    make_qpacket(pn, pt, b0)
+                }
             }
         }
     }
@@ -1268,7 +1304,8 @@ pub mod acr_quic {
     }
 
     /// Complete connection actor state; born, rx-bytes, tx-bytes and validated drive the server
-    /// handshake timeout and the RFC 9000 Section 8.1 anti-amplification limit.
+    /// handshake timeout and the RFC 9000 Section 8.1 anti-amplification limit, and path-resps counts
+    /// queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue.
     pub struct QConn {
         pub client: bool,
         pub fd: i64,
@@ -1312,10 +1349,11 @@ pub mod acr_quic {
         pub rx_bytes: i64,
         pub tx_bytes: i64,
         pub validated: bool,
+        pub path_resps: i64,
     }
 
-    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, QStream>, sendq: Vec<i64>, new_streams: Vec<i64>, flow: QFlow, cc: QCong, cnt: QCnt, hs: QHs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool) -> QConn {
-        QConn { client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated }
+    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, QStream>, sendq: Vec<i64>, new_streams: Vec<i64>, flow: QFlow, cc: QCong, cnt: QCnt, hs: QHs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool, path_resps: i64) -> QConn {
+        QConn { client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps }
     }
 
     /// Fresh packet number space with the given keys.
@@ -1423,7 +1461,8 @@ pub mod acr_quic {
             now,
             0,
             0,
-            client
+            client,
+            0
         )
     }
 
@@ -1762,11 +1801,12 @@ pub mod acr_quic {
 
     /// Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
     /// trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-    /// held (ok nil when an insert would exceed it).
+    /// held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
+    /// buffered chunk or spends the chunk cap.
     // local
     fn reasm_insert(chunks: HashMap<i64, String>, rxo: i64, off: i64, d: String, cap: i64) -> RxIns {
         let end = al_wrap((off + d.len()));
-        if (end <= rxo) {
+        if ((d.len() == 0) || (end <= rxo)) {
             make_rxins(chunks, rxo, None, true)
         } else if (off <= rxo) {
             let head_2 = (&d[al_wrap((rxo - off))..d.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
@@ -1861,7 +1901,8 @@ pub mod acr_quic {
         }
     }
 
-    /// Apply and authenticate the peer's transport parameters (RFC 9000 Section 7.3).
+    /// Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
+    /// not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
     // local
     fn apply_peer_tp(c: QConn, m: HashMap<i64, String>) -> QConn {
         let fl = qconn_flow(c);
@@ -1873,8 +1914,13 @@ pub mod acr_quic {
         let mu = tp_get(m, 9, 0);
         let cid_ok = (m.contains_key(15) && (m.get(15) == qconn_dcid(c)));
         let odcid_ok = ((!al_truthy(qconn_client(c))) || (m.contains_key(0) && (m.get(0) == qconn_odcid(c))));
+        let role_ok = if al_truthy(qconn_client(c)) {
+            (!m.contains_key(16))
+        } else {
+            (!(m.contains_key(0) || m.contains_key(2) || m.contains_key(13) || m.contains_key(16)))
+        };
         let bad = ((md < 0) || ((bl < 0) || ((br < 0) || ((uni < 0) || ((mb < 0) || (mu < 0))))));
-        if (al_truthy(bad) || (!al_truthy(cid_ok)) || (!al_truthy(odcid_ok))) {
+        if (al_truthy(bad) || (!al_truthy(cid_ok)) || (!al_truthy(odcid_ok)) || (!al_truthy(role_ok))) {
             fail(c, 8, "transport parameter error")
         } else {
             qconn_with_flow(
@@ -2174,10 +2220,11 @@ pub mod acr_quic {
     fn on_crypto(c: QConn, i: i64, off: i64, d: String) -> QConn {
         let sp = cspace(c, i);
         let rxo = qspace_crypto_rx_off(sp);
-        let end = al_wrap((off + d.len()));
-        if (end > al_wrap((rxo + 65536))) {
+        if (off < 0) {
+            fail(c, 7, "negative CRYPTO offset")
+        } else if (off > al_wrap((al_wrap((rxo + 65536)) - d.len()))) {
             fail(c, 13, "CRYPTO buffer exceeded")
-        } else if (end <= rxo) {
+        } else if (off <= al_wrap((rxo - d.len()))) {
             c
         } else {
             let ins = reasm_insert(qspace_crypto_rx(sp), rxo, off, d, crypto_chunk_cap());
@@ -2659,13 +2706,23 @@ pub mod acr_quic {
     // local
     fn stream_rx(c: QConn, sid: i64, off: i64, d: String, fin: bool) -> QConn {
         let st = qconn_streams(c).get(sid);
-        let end = al_wrap((off + d.len()));
         let rxfin = qstream_rx_fin(st);
         let high = qstream_rx_high(st);
         let fl = qconn_flow(c);
-        if (qstream_rx_reset(st) >= 0) {
+        let end = if ((off < 0) || (off > al_wrap((qstream_rx_max(st) - d.len())))) {
+            -1
+        } else {
+            al_wrap((off + d.len()))
+        };
+        if (off < 0) {
+            fail(c, 7, "negative STREAM offset")
+        } else if ((qstream_rx_reset(st) >= 0) && (off > al_wrap((rxfin - d.len())))) {
+            fail(c, 6, "data beyond reset final size")
+        } else if ((qstream_rx_reset(st) >= 0) && al_truthy(fin) && (!(al_wrap((off + d.len())) == rxfin))) {
+            fail(c, 6, "final size changed after reset")
+        } else if (qstream_rx_reset(st) >= 0) {
             c
-        } else if (end > qstream_rx_max(st)) {
+        } else if (end < 0) {
             fail(c, 3, "stream flow control exceeded")
         } else if ((rxfin >= 0) && (end > rxfin)) {
             fail(c, 6, "data beyond final size")
@@ -2769,7 +2826,11 @@ pub mod acr_quic {
             let fl = qconn_flow(c);
             let rxd = al_wrap((qflow_rx_data(fl) + imax(0, al_wrap((final_ - qstream_rx_high(st))))));
             if (qstream_rx_reset(st) >= 0) {
-                c
+                if (final_ == qstream_rx_fin(st)) {
+                    c
+                } else {
+                    fail(c, 6, "reset final size changed")
+                }
             } else if (final_ < qstream_rx_high(st)) {
                 fail(c, 6, "reset final size below received data")
             } else if ((qstream_rx_fin(st) >= 0) && (!(final_ == qstream_rx_fin(st)))) {
@@ -2829,6 +2890,74 @@ pub mod acr_quic {
         }
     }
 
+    /// Validate a STOP_SENDING or MAX_STREAM_DATA frame, both about our sending part of sid: a receive-only
+    /// (peer unidirectional) stream or an unopened local stream is STREAM_STATE_ERROR (RFC 9000 Sections
+    /// 19.5 and 19.10), and an unopened peer bidirectional stream is opened implicitly (Section 3.2).
+    // local
+    fn send_part_frame(c: QConn, sid: i64, what: String) -> QConn {
+        let local = local_sid(c, sid);
+        let uni = uni_sid(sid);
+        let fl = qconn_flow(c);
+        let idx = (sid >> 2);
+        if (al_truthy(uni) && (!al_truthy(local))) {
+            fail(c, 5, concat(what, " on receive-only stream"))
+        } else if qconn_streams(c).contains_key(sid) {
+            c
+        } else if al_truthy(local) {
+            if (idx < (if al_truthy(uni) { qflow_next_uni(fl) } else { qflow_next_bidi(fl) })) {
+                c
+            } else {
+                fail(c, 5, concat(what, " on unopened stream"))
+            }
+        } else if (idx < qflow_peer_bidi_count(fl)) {
+            c
+        } else if (idx >= qflow_our_max_bidi(fl)) {
+            fail(c, 4, "stream limit exceeded")
+        } else {
+            open_peer_streams(c, None, qflow_peer_bidi_count(fl), idx)
+        }
+    }
+
+    /// Most PATH_RESPONSE frames queued at once; further PATH_CHALLENGEs are dropped until one is sent.
+    // local
+    fn max_path_resps() -> i64 {
+        8
+    }
+
+    /// Answer a PATH_CHALLENGE by prepending its PATH_RESPONSE (O(1), sent first) while fewer than
+    /// max-path-resps responses are queued.
+    // local
+    fn on_path_challenge(c: QConn, d: String) -> QConn {
+        if (qconn_path_resps(c) >= max_path_resps()) {
+            c
+        } else {
+            let sp = cspace(c, 2);
+            qconn_with_path_resps(
+                cset(c, 2, qspace_with_pending(sp, cons(acr_quic::QFrame::FPathResponse(d), qspace_pending(sp)))),
+                al_wrap((qconn_path_resps(c) + 1))
+            )
+        }
+    }
+
+    /// Number of PATH_RESPONSE frames among fs.
+    // local
+    fn count_path_resps(fs: Vec<QFrame>, acc: i64) -> i64 {
+        if fs.is_none() {
+            acc
+        } else {
+            count_path_resps(tail(fs), {
+                match head(fs) {
+                    acr_quic::QFrame::FPathResponse(_) => {
+                        al_wrap((acc + 1))
+                    }
+                    _ => {
+                        acc
+                    }
+                }
+            })
+        }
+    }
+
     /// Process an application-space-only frame.
     // local
     fn on_app_frame(c: QConn, f: QFrame) -> QConn {
@@ -2840,7 +2969,12 @@ pub mod acr_quic {
                 on_reset(c, sid, code, final_)
             }
             acr_quic::QFrame::FStopSending(sid, code) => {
-                reset_local(c, sid, code)
+                let c1 = send_part_frame(c, sid, "STOP_SENDING");
+                if al_truthy(conn_done(c1)) {
+                    c1
+                } else {
+                    reset_local(c1, sid, code)
+                }
             }
             acr_quic::QFrame::FMaxData(n) => {
                 let fl = qconn_flow(c);
@@ -2851,7 +2985,12 @@ pub mod acr_quic {
                 }
             }
             acr_quic::QFrame::FMaxStreamData(sid, n) => {
-                on_max_stream_data(c, sid, n)
+                let c1 = send_part_frame(c, sid, "MAX_STREAM_DATA");
+                if al_truthy(conn_done(c1)) {
+                    c1
+                } else {
+                    on_max_stream_data(c1, sid, n)
+                }
             }
             acr_quic::QFrame::FMaxStreams(bidi, n) => {
                 let fl = qconn_flow(c);
@@ -2865,7 +3004,7 @@ pub mod acr_quic {
                 )
             }
             acr_quic::QFrame::FPathChallenge(d) => {
-                queue_frame(c, 2, acr_quic::QFrame::FPathResponse(d))
+                on_path_challenge(c, d)
             }
             acr_quic::QFrame::FNewToken(_) => {
                 if al_truthy(qconn_client(c)) {
@@ -2931,46 +3070,52 @@ pub mod acr_quic {
     }
 
     /// Record an authenticated packet and process its frames; a server treats an authenticated Handshake
-    /// packet as client address validation (RFC 9000 Section 8.1).
+    /// packet as client address validation (RFC 9000 Section 8.1). Set reserved bits are PROTOCOL_VIOLATION
+    /// and a duplicate is only re-acknowledged when it is ack-eliciting and not below the replay floor.
     // local
     fn accept_packet(c: QConn, i: i64, h: QHdr, up: QPacket, now: i64) -> QConn {
         let sp = cspace(c, i);
         let pn = qpacket_pn(up);
-        if al_truthy(quic_pn_window_dup(qspace_rx_ranges(sp), qspace_rx_floor(sp), pn)) {
-            cset(c, i, qspace_with_ack_pending(sp, true))
-        } else {
-            let fs = quic_decode_frames(qpacket_payload(up));
-            if fs.is_none() {
-                fail(c, 7, "frame encoding error")
+        let fs = quic_decode_frames(qpacket_payload(up));
+        if al_truthy(reserved_set(qhdr_long(h), qpacket_first(up))) {
+            fail(c, 10, "reserved header bits set")
+        } else if al_truthy(quic_pn_window_dup(qspace_rx_ranges(sp), qspace_rx_floor(sp), pn)) {
+            if ((pn >= qspace_rx_floor(sp)) && (!fs.is_none()) && al_truthy(frames_eliciting(fs))) {
+                cset(c, i, qspace_with_ack_pending(sp, true))
             } else {
-                let win = quic_pn_window_add(qspace_rx_ranges(sp), qspace_rx_floor(sp), pn);
-                let sp2 = qspace_with_ack_pending(
-                    qspace_with_largest_rx(
-                        qspace_with_rx_floor(qspace_with_rx_ranges(sp, head(win)), tail(win)),
-                        imax(pn, qspace_largest_rx(sp))
-                    ),
-                    al_or(qspace_ack_pending(sp), || frames_eliciting(fs))
-                );
-                let c1 = cset(c, i, sp2);
-                let c2 = if (al_truthy(qconn_client(c1)) && (i < 2) && (qconn_dcid(c1) == qconn_odcid(c1))) {
-                    qconn_with_dcid(c1, qhdr_scid(h))
-                } else {
-                    c1
-                };
-                let cnt = qconn_cnt(c2);
-                let c3 = qconn_with_last_rx(qconn_with_cnt(c2, qcnt_with_recv(cnt, al_wrap((qcnt_recv(cnt) + 1)))), now);
-                let c3v = (if (i == 1) { qconn_with_validated(c3, true) } else { c3 });
-                let c4 = frames_loop(c3v, i, fs, now);
-                if ((!al_truthy(qconn_client(c4))) && (i == 1) && al_truthy(keys_ok(qspace_tx(qconn_sp0(c4))))) {
-                    discard_space(c4, 0)
-                } else {
-                    c4
-                }
+                c
+            }
+        } else if fs.is_none() {
+            fail(c, 7, "frame encoding error")
+        } else {
+            let win = quic_pn_window_add(qspace_rx_ranges(sp), qspace_rx_floor(sp), pn);
+            let sp2 = qspace_with_ack_pending(
+                qspace_with_largest_rx(
+                    qspace_with_rx_floor(qspace_with_rx_ranges(sp, head(win)), tail(win)),
+                    imax(pn, qspace_largest_rx(sp))
+                ),
+                al_or(qspace_ack_pending(sp), || frames_eliciting(fs))
+            );
+            let c1 = cset(c, i, sp2);
+            let c2 = if (al_truthy(qconn_client(c1)) && (i < 2) && (qconn_dcid(c1) == qconn_odcid(c1))) {
+                qconn_with_dcid(c1, qhdr_scid(h))
+            } else {
+                c1
+            };
+            let cnt = qconn_cnt(c2);
+            let c3 = qconn_with_last_rx(qconn_with_cnt(c2, qcnt_with_recv(cnt, al_wrap((qcnt_recv(cnt) + 1)))), now);
+            let c3v = (if (i == 1) { qconn_with_validated(c3, true) } else { c3 });
+            let c4 = frames_loop(c3v, i, fs, now);
+            if ((!al_truthy(qconn_client(c4))) && (i == 1) && al_truthy(keys_ok(qspace_tx(qconn_sp0(c4))))) {
+                discard_space(c4, 0)
+            } else {
+                c4
             }
         }
     }
 
-    /// Decrypt and process one packet (pkt starts at the packet; h parsed from it).
+    /// Decrypt and process one packet (pkt starts at the packet; h parsed from it); a client drops server
+    /// Initials with a non-empty token (RFC 9000 Section 17.2.2).
     // local
     fn on_packet(c: QConn, pkt: String, h: QHdr, now: i64) -> QConn {
         let i = (if (!al_truthy(qhdr_long(h))) { 2 } else { (if (qhdr_ptype(h) == 0) { 0 } else { (if (qhdr_ptype(h) == 2) { 1 } else { -1 }) }) });
@@ -2979,7 +3124,9 @@ pub mod acr_quic {
             (dcid == qconn_scid(c)) ||
             ((!al_truthy(qconn_client(c))) && ((i < 2) && (dcid == qconn_odcid(c))))
         );
-        if ((i < 0) || (!al_truthy(dcid_ok))) {
+        if ((i < 0) ||
+            (!al_truthy(dcid_ok)) ||
+            (al_truthy(qconn_client(c)) && (i == 0) && (qhdr_token(h).len() > 0))) {
             c
         } else {
             let sp = cspace(c, i);
@@ -2990,7 +3137,7 @@ pub mod acr_quic {
                     c
                 }
             } else if al_truthy(keys_ok(qspace_rx(sp))) {
-                let up = quic_unprotect(pkt, h, qspace_rx(sp), qspace_largest_rx(sp));
+                let up = unprotect_any(pkt, h, qspace_rx(sp), qspace_largest_rx(sp));
                 if up.is_none() {
                     c
                 } else {
@@ -3013,7 +3160,8 @@ pub mod acr_quic {
         }
     }
 
-    /// Process every coalesced packet in a datagram.
+    /// Process every coalesced packet in a datagram; a packet that would not advance strictly past its
+    /// packet number offset (or past the datagram) ends processing, so the loop always terminates.
     // local
     fn pkt_loop(c: QConn, d: String, now: i64) -> QConn {
         if ((d.len() == 0) || al_truthy(conn_done(c))) {
@@ -3024,7 +3172,11 @@ pub mod acr_quic {
                 c
             } else {
                 let end = qhdr_end(h);
-                pkt_loop(on_packet(c, (&d[0..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), h, now), (&d[end..d.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), now)
+                if ((end <= qhdr_pnoff(h)) || (end <= 0) || (end > d.len())) {
+                    c
+                } else {
+                    pkt_loop(on_packet(c, (&d[0..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), h, now), (&d[end..d.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), now)
+                }
             }
         }
     }
@@ -3077,8 +3229,9 @@ pub mod acr_quic {
 
     /// Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
     /// starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-    /// contiguous-offset accept-queue), the buffered/chunk/offset fields totalled over every stream plus
-    /// the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept.
+    /// contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
+    /// stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
+    /// and app-pending the number of frames queued in the application space.
     pub fn quic_debug_frames(cfg: QuicConfig, client: bool, i: i64, fs: Vec<QFrame>) -> Vec<i64> {
         let c0 = new_conn(client, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None);
         let c = frames_loop((if (i == 2) { qconn_with_state(c0, 1) } else { c0 }), i, fs, 0);
@@ -3093,8 +3246,36 @@ pub mod acr_quic {
             al_wrap((nth(0, tot) + map_bytes(cr, map_keys(cr), 0))),
             al_wrap((nth(1, tot) + cr.len())),
             al_wrap((nth(2, tot) + qspace_crypto_rx_off(sp))),
-            qconn_new_streams(c).len()
+            qconn_new_streams(c).len(),
+            qspace_pending(qconn_sp2(c)).len()
         ]
+    }
+
+    /// Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
+    /// after each and clearing ack-pending as a flush would.
+    // local
+    fn debug_dgrams_loop(c: QConn, i: i64, ds: Vec<String>, acc: Vec<Vec<i64>>) -> Vec<Vec<i64>> {
+        if ds.is_none() {
+            reverse(acc)
+        } else {
+            let c1 = on_dgram(c, head(ds), qconn_ip(c), qconn_port(c), 0);
+            let sp = cspace(c1, i);
+            debug_dgrams_loop(cset(c1, i, qspace_with_ack_pending(sp, None)), i, tail(ds), cons(
+                vec![
+                    qconn_err_code(c1),
+                    (if al_truthy(qspace_ack_pending(sp)) { 1 } else { 0 }),
+                    qcnt_recv(qconn_cnt(c1))
+                ],
+                acc
+            ))
+        }
+    }
+
+    /// Test hook: run raw datagrams through the receive path of a fresh connection (scid "ourscid1",
+    /// original DCID "origdcid", Initial keys only) and report (err-code ack-pending recv-count) of space i
+    /// after each datagram.
+    pub fn quic_debug_dgrams(cfg: QuicConfig, client: bool, i: i64, ds: Vec<String>) -> Vec<Vec<i64>> {
+        debug_dgrams_loop(new_conn(client, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None), i, ds, None)
     }
 
     /// ACK frame for the received ranges of a space.
@@ -3193,7 +3374,8 @@ pub mod acr_quic {
             let tp = take_pending(qspace_pending(sp1), room, None);
             let taken = head(tp);
             let used = quic_encode_frames(taken).len();
-            let c1 = cset(c, i, qspace_with_pending(sp1, tail(tp)));
+            let c0 = cset(c, i, qspace_with_pending(sp1, tail(tp)));
+            let c1 = qconn_with_path_resps(c0, imax(0, al_wrap((qconn_path_resps(c0) - count_path_resps(taken, 0)))));
             if ((i == 2) && (qconn_state(c) == 1)) {
                 let fr = fill_streams(c1, al_wrap((room - used)), None, 0);
                 cons(head(fr), append(ack, reverse(taken), reverse(tail(fr))))
@@ -3739,7 +3921,8 @@ pub mod acr_quic {
         }
     }
 
-    /// Connection actor event loop (tail-recursive recv-match).
+    /// Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
+    /// reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
     // local
     // !caps: (!io !actors)
     fn conn_loop(c: QConn) -> Symbol {
@@ -3758,7 +3941,7 @@ pub mod acr_quic {
             Some(__xar_m) => {
                 match __xar_m {
                     acr_quic::QMsg::QDgram(d, ip, port) => {
-                        conn_step(drain_dgrams(on_dgram(c, d, ip, port, now), 0))
+                        conn_step(drain_dgrams(on_dgram(c, d, ip, port, sys_time_ns()), 0))
                     }
                     acr_quic::QMsg::QOpen(reply, tag, bidi) => {
                         let r = api_open(c, bidi);
@@ -3773,7 +3956,7 @@ pub mod acr_quic {
                     acr_quic::QMsg::QRecv(reply, tag, sid, tmo) => {
                         conn_step(qconn_with_reads(
                             c,
-                            append(qconn_reads(c), vec![make_qpend(reply, tag, sid, deadline_after(now, tmo))])
+                            append(qconn_reads(c), vec![make_qpend(reply, tag, sid, deadline_after(sys_time_ns(), tmo))])
                         ))
                     }
                     acr_quic::QMsg::QReset(reply, tag, sid, code) => {
@@ -3784,13 +3967,13 @@ pub mod acr_quic {
                     acr_quic::QMsg::QAcceptStream(reply, tag, tmo) => {
                         conn_step(qconn_with_accepts(
                             c,
-                            append(qconn_accepts(c), vec![make_qpend(reply, tag, -1, deadline_after(now, tmo))])
+                            append(qconn_accepts(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo))])
                         ))
                     }
                     acr_quic::QMsg::QWaitReady(reply, tag, tmo) => {
                         conn_step(qconn_with_readys(
                             c,
-                            append(qconn_readys(c), vec![make_qpend(reply, tag, -1, deadline_after(now, tmo))])
+                            append(qconn_readys(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo))])
                         ))
                     }
                     acr_quic::QMsg::QClose(reply, tag, code, reason) => {
@@ -3800,7 +3983,7 @@ pub mod acr_quic {
                         } else {
                             conn_step(qconn_with_close_reason(
                                 qconn_with_close_code(
-                                    qconn_with_close_req(c, make_qpend(reply, tag, -1, deadline_after(now, 2000))),
+                                    qconn_with_close_req(c, make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), 2000))),
                                     code
                                 ),
                                 reason
@@ -4110,7 +4293,7 @@ pub mod acr_quic {
         }
     }
 
-    /// Endpoint event loop; after QStop it waits for every server connection actor to exit, force-killing
+    /// Endpoint event loop (message arms re-read the clock after waking); after QStop it waits for every server connection actor to exit, force-killing
     /// lingering ones at each soft deadline (up to 10 rounds of 2 s), and closes the shared socket only
     /// once every connection actor and the reader confirmed their exit with :DOWN.
     // local
@@ -4153,7 +4336,7 @@ pub mod acr_quic {
                         ep_loop(ep_route(ep, d, ip, port), rd)
                     } else if matches!(__xar_m, acr_quic::QMsg::QConnUp(..)) {
                         let p = __xar_m.conn;
-                        ep_loop(ep_service(qep_with_ready(ep, append(qep_ready(ep), vec![p])), qep_waiters(ep), None, now), rd)
+                        ep_loop(ep_service(qep_with_ready(ep, append(qep_ready(ep), vec![p])), qep_waiters(ep), None, sys_time_ns()), rd)
                     } else if matches!(__xar_m, acr_quic::QMsg::QConnDown(..)) {
                         let cids = __xar_m.cids;
                         ep_loop(qep_with_conns(ep, ep_forget(qep_conns(ep), cids)), rd)
@@ -4169,12 +4352,13 @@ pub mod acr_quic {
                         let reply = __xar_m.reply;
                         let tag = __xar_m.tag;
                         let tmo = __xar_m.tmo;
-                        ep_loop(ep_service(ep, append(qep_waiters(ep), vec![make_qpend(reply, tag, -1, deadline_after(now, tmo))]), None, now), rd)
+                        let t1 = sys_time_ns();
+                        ep_loop(ep_service(ep, append(qep_waiters(ep), vec![make_qpend(reply, tag, -1, deadline_after(t1, tmo))]), None, t1), rd)
                     } else if matches!(__xar_m, acr_quic::QMsg::QStop(..)) {
                         let reply = __xar_m.reply;
                         let tag = __xar_m.tag;
                         ep_close_all(map_keys(qep_live(ep)), None);
-                        ep_loop(qep_with_stopping(ep, make_qpend(reply, tag, -1, deadline_after(now, 3000))), rd)
+                        ep_loop(qep_with_stopping(ep, make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), 3000))), rd)
                     } else {
                         ep_loop(ep, rd)
                     }

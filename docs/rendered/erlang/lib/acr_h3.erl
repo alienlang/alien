@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 96 fns, 8 structs | 24 effectful]
+% [Alien pure view (erlang) | 105 fns, 8 structs | 24 effectful]
 % effects: spawn=6
 -module(acr_h3).
--export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_control_check/1, h3_uni_check/2, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_connect/4, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
+-export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_connect/4, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
 
 %% An HTTP/3 request as seen by handlers (headers exclude pseudo-header fields).
 -record(h3request, {method, path, authority, headers, body}).
@@ -384,7 +384,8 @@ enc_fields(Ns, Vs, Fs, Acc) ->
 qpack_encode_field_section(Fields) ->
     (bytes_byte(0) ++ bytes_byte(0) ++ enc_fields(st_names(), st_values(), Fields, nil)).
 
-%% Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors.
+%% Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors; the
+%% never-index N bit (0x20 of a name reference, 0x10 of a literal name) is accepted either way.
 % local
 % -spec dec_field(list(string()), list(string()), string(), integer()) -> {{string(), string()}, integer()} | nil.
 dec_field(Ns, Vs, S, Off) ->
@@ -395,7 +396,7 @@ dec_field(Ns, Vs, S, Off) ->
             true -> nil;
             false -> al_cons(al_cons(al_at(Ns, al_car(R)), al_at(Vs, al_car(R))), al_cdr(R))
         end;
-        false -> case ((B band 240) =:= 80) of
+        false -> case ((B band 208) =:= 80) of
             true -> R_1 = qpack_decode_int(S, Off, 4),
             case ((R_1 =:= nil orelse R_1 =:= []) orelse (al_car(R_1) < 0) orelse (al_car(R_1) >= 99)) of
                 true -> nil;
@@ -422,32 +423,56 @@ dec_field(Ns, Vs, S, Off) ->
         end
     end.
 
-%% Decode field lines until the end of the section.
+%% Advertised SETTINGS_MAX_FIELD_SECTION_SIZE: the most uncompressed field section bytes accepted,
+%% counted as name + value + 32 per field line (RFC 9114 Section 4.2.2).
 % local
-% -spec dec_fields(list(string()), list(string()), string(), integer(), list({string(), string()})) -> list({string(), string()}) | nil.
-dec_fields(Ns, Vs, S, Off, Acc) ->
+% -spec max_field_section_size() -> integer().
+max_field_section_size() ->
+    65536.
+
+%% Most field lines accepted in one field section.
+% local
+% -spec max_field_lines() -> integer().
+max_field_lines() ->
+    1024.
+
+%% Decode field lines until the end of the section, failing as soon as the decoded size (size so far)
+%% or the line count passes its limit, so a small encoded block cannot expand without bound.
+% local
+% -spec dec_fields(list(string()), list(string()), string(), integer(), integer(), integer(), list({string(), string()})) -> list({string(), string()}) | nil.
+dec_fields(Ns, Vs, S, Off, Size, N, Acc) ->
     case (Off >= al_len(S)) of
         true -> lists:reverse(Acc);
         false ->
             R = dec_field(Ns, Vs, S, Off),
             case (R =:= nil orelse R =:= []) of
                 true -> nil;
-                false -> dec_fields(Ns, Vs, S, al_cdr(R), al_cons(al_car(R), Acc))
+                false ->
+                    Sz = al_wrap((Size + al_wrap((32 + al_wrap((al_len(al_car(al_car(R))) + al_len(al_cdr(al_car(R))))))))),
+                    case ((Sz > max_field_section_size()) orelse (N >= max_field_lines())) of
+                        true -> nil;
+                        false -> dec_fields(Ns, Vs, S, al_cdr(R), Sz, al_wrap((N + 1)), al_cons(al_car(R), Acc))
+                    end
             end
     end.
 
-%% Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, and an
-%% empty section decodes to the empty list (callers require at least one pseudo-header).
+%% Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, as is a
+%% Sign bit of 1, whose Base would be negative (RFC 9204 Section 4.5.1.2); any Delta Base with Sign 0 is
+%% allowed since the section references no dynamic entry. Sections larger than the advertised
+%% field section size are rejected, and an empty section decodes to the empty list.
 % -spec qpack_decode_field_section(string()) -> list({string(), string()}) | nil.
 qpack_decode_field_section(S) ->
     Ric = qpack_decode_int(S, 0, 8),
-    case ((Ric =:= nil orelse Ric =:= []) orelse (not (al_car(Ric) =:= 0))) of
+    case ((Ric =:= nil orelse Ric =:= []) orelse
+        (not (al_car(Ric) =:= 0)) orelse
+        (al_cdr(Ric) >= al_len(S)) orelse
+        ((al_at(S, al_cdr(Ric)) band 128) =:= 128)) of
         true -> nil;
         false ->
             Base = qpack_decode_int(S, al_cdr(Ric), 7),
             case (Base =:= nil orelse Base =:= []) of
                 true -> nil;
-                false -> dec_fields(st_names(), st_values(), S, al_cdr(Base), nil)
+                false -> dec_fields(st_names(), st_values(), S, al_cdr(Base), 0, 0, nil)
             end
     end.
 
@@ -606,25 +631,26 @@ make_frame(Ft, P) ->
         end
     end.
 
-%% Status of the frame at off: 1 complete, 0 incomplete, -1 malformed.
+%% Status of the frame at off: 1 complete, 0 incomplete, -1 malformed (a varint that does not decode
+%% although 8 bytes are present); bounds use subtraction so a huge length cannot wrap.
 % local
 % -spec frame_status(string(), integer()) -> integer().
 frame_status(S, Off) ->
     T1 = acr_quic:quic_vlq_decode(S, Off),
     case (T1 =:= nil orelse T1 =:= []) of
         true ->
-            case (al_wrap((Off + 8)) < al_len(S)) of
+            case (8 =< al_wrap((al_len(S) - Off))) of
                 true -> -1;
                 false -> 0
             end;
         false ->
             L1 = acr_quic:quic_vlq_decode(S, al_cdr(T1)),
             case (L1 =:= nil orelse L1 =:= []) of
-                true -> case (al_wrap((al_cdr(T1) + 8)) < al_len(S)) of
+                true -> case (8 =< al_wrap((al_len(S) - al_cdr(T1)))) of
                     true -> -1;
                     false -> 0
                 end;
-                false -> case (al_wrap((al_cdr(L1) + al_car(L1))) > al_len(S)) of
+                false -> case ((al_car(L1) < 0) orelse (al_car(L1) > al_wrap((al_len(S) - al_cdr(L1))))) of
                     true -> 0;
                     false -> 1
                 end
@@ -644,14 +670,14 @@ frame_at(S, Off) ->
         true -> nil;
         false ->
             P0 = al_cdr(L1),
-            P1 = al_wrap((P0 + al_car(L1))),
-            F = case (P1 > al_len(S)) of
+            N = al_car(L1),
+            F = case ((N < 0) orelse (N > al_wrap((al_len(S) - P0)))) of
                 true -> nil;
-                false -> make_frame(al_car(T1), al_sub(S, P0, P1))
+                false -> make_frame(al_car(T1), al_sub(S, P0, al_wrap((P0 + N))))
             end,
             case (F =:= nil orelse F =:= []) of
                 true -> nil;
-                false -> al_cons(F, P1)
+                false -> al_cons(F, al_wrap((P0 + N)))
             end
     end.
 
@@ -805,15 +831,50 @@ name_ok(N) ->
         false -> token_lower(N, 0)
     end.
 
-%% True when s contains NUL, CR or LF, which make a field malformed (RFC 9114 Section 4.2).
+%% True for a byte allowed in a field value: HTAB, SP, VCHAR or obs-text (RFC 9110 Section 5.5).
+% local
+% -spec value_byte(integer()) -> boolean().
+value_byte(B) ->
+    ((B =:= 9) orelse ((B >= 32) andalso (B =< 126)) orelse (B >= 128)).
+
+%% True when s[i..] holds only field value bytes.
+% local
+% -spec value_bytes(string(), integer()) -> boolean().
+value_bytes(S, I) ->
+    case (I >= al_len(S)) of
+        true -> true;
+        false -> case al_truthy(value_byte(al_at(S, I))) of
+            true -> value_bytes(S, al_wrap((I + 1)));
+            false -> nil
+        end
+    end.
+
+%% True when b is SP or HTAB.
+% local
+% -spec ows_byte(integer()) -> boolean().
+ows_byte(B) ->
+    ((B =:= 32) orelse (B =:= 9)).
+
+%% True when s is not a valid field-content sequence: a control byte (NUL, CR, LF and other CTLs, DEL)
+%% or leading/trailing SP/HTAB makes the field malformed (RFC 9114 Sections 4.2 and 10.3).
 % local
 % -spec has_ctl(string()) -> boolean().
 has_ctl(S) ->
-    ((bytes_find_byte(S, 0, 0) >= 0) orelse
-        (bytes_find_byte(S, 0, 10) >= 0) orelse
-        (bytes_find_byte(S, 0, 13) >= 0)).
+    case (not al_truthy(value_bytes(S, 0))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (al_len(S) > 0) of
+                true ->
+                    case ows_byte(al_at(S, 0)) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ows_byte(al_at(S, al_wrap((al_len(S) - 1))))
+                    end;
+                false -> nil
+            end
+    end.
 
-%% True when field names are lowercase RFC 9110 tokens, no value contains NUL/CR/LF and every
+%% True when field names are lowercase RFC 9110 tokens, every value is valid field-content and every
 %% pseudo-header precedes the regular fields.
 % local
 % -spec fields_valid(list({string(), string()}), boolean()) -> boolean().
@@ -1122,8 +1183,20 @@ final_response(Fs) ->
             end
     end.
 
-%% Parse a complete response stream (interim 1xx blocks skipped; head suppresses the content-length
-%% body comparison) into an H3Response, or nil when malformed.
+%% True for a final response that never has content: any response to HEAD, 204 and 304 (RFC 9110
+%% Section 6.4.1); its DATA must be empty and its content-length is not compared with the body.
+% local
+% -spec no_content(integer(), boolean()) -> boolean().
+no_content(Status, Head) ->
+    case Head of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Status =:= 204) orelse (Status =:= 304))
+    end.
+
+%% Parse a complete response stream (interim 1xx blocks skipped; HEAD, 204 and 304 responses must
+%% carry no DATA bytes and skip the content-length body comparison) into an H3Response, or nil when
+%% malformed.
 % -spec h3_parse_response(string(), boolean()) -> h3response() | nil.
 h3_parse_response(Wire, Head) ->
     Fs = h3_decode_frames(Wire),
@@ -1139,7 +1212,8 @@ h3_parse_response(Wire, Head) ->
                     Status = parse_status(h3_header_get(Fields, ":status")),
                     case ((Body =:= nil orelse Body =:= []) orelse
                         (Status < 0) orelse
-                        (not al_truthy(length_ok(Fields, al_len(Body), (not al_truthy(Head)))))) of
+                        (al_truthy(no_content(Status, Head)) andalso (al_len(Body) > 0)) orelse
+                        (not al_truthy(length_ok(Fields, al_len(Body), (not al_truthy(no_content(Status, Head))))))) of
                         true -> nil;
                         false -> make_h3response(Status, regular_fields(Fields, nil), Body)
                     end
@@ -1167,22 +1241,76 @@ user_headers(Hs, Acc) ->
             )
     end.
 
-%% Wire form of a response: HEADERS (with :status and content-length) and DATA frames.
+%% Wire form of a response: HEADERS (with :status and content-length) and DATA frames; 204 and 304
+%% responses carry neither content-length nor DATA (RFC 9110 Sections 8.6, 15.3.5, 15.4.5) and HEAD
+%% responses keep content-length without DATA.
 % local
 % -spec response_wire(h3response(), boolean()) -> string().
 response_wire(R, Head) ->
     Body = h3response_body(R),
+    St = h3response_status(R),
+    Bare = ((St =:= 204) orelse (St =:= 304)),
     Fields = append(
-        [al_cons(":status", al_str(h3response_status(R)))],
+        [al_cons(":status", al_str(St))],
         user_headers(lower_headers(h3response_headers(R), nil), nil),
-        [al_cons("content-length", al_str(al_len(Body)))]
+        case al_truthy(Bare) of
+            true -> nil;
+            false -> [al_cons("content-length", al_str(al_len(Body)))]
+        end
     ),
     h3_encode_frames(
-        al_cons({h3headers, qpack_encode_field_section(Fields)}, case al_truthy(Head) of
+        al_cons({h3headers, qpack_encode_field_section(Fields)}, case (al_truthy(Head) orelse al_truthy(Bare)) of
             true -> nil;
             false -> data_frames(Body, 0, nil)
         end)
     ).
+
+%% H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
+%% 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
+%% SETTINGS, GOAWAY, MAX_PUSH_ID) are H3_FRAME_UNEXPECTED (261), as is a client's PUSH_PROMISE; a
+%% server's PUSH_PROMISE is H3_ID_ERROR (264) since push is never enabled, and a frame truncated by the
+%% end of the stream is H3_FRAME_ERROR (262). Returns 0 when every frame is permitted.
+% local
+% -spec request_frame_code(string(), integer(), boolean()) -> integer().
+request_frame_code(S, Off, FromServer) ->
+    case (Off >= al_len(S)) of
+        true -> 0;
+        false ->
+            T1 = acr_quic:quic_vlq_decode(S, Off),
+            L1 = case (T1 =:= nil orelse T1 =:= []) of
+                true -> nil;
+                false -> acr_quic:quic_vlq_decode(S, al_cdr(T1))
+            end,
+            Ft = case (T1 =:= nil orelse T1 =:= []) of
+                true -> -1;
+                false -> al_car(T1)
+            end,
+            case ((Ft =:= 2) orelse
+                (Ft =:= 3) orelse
+                (Ft =:= 4) orelse
+                (Ft =:= 6) orelse
+                (Ft =:= 7) orelse
+                (Ft =:= 8) orelse
+                (Ft =:= 9) orelse
+                (Ft =:= 13)) of
+                true -> 261;
+                false -> case (Ft =:= 5) of
+                    true -> case al_truthy(FromServer) of
+                        true -> 264;
+                        false -> 261
+                    end;
+                    false -> case ((L1 =:= nil orelse L1 =:= []) orelse (al_car(L1) > al_wrap((al_len(S) - al_cdr(L1))))) of
+                        true -> 262;
+                        false -> request_frame_code(S, al_wrap((al_cdr(L1) + al_car(L1))), FromServer)
+                    end
+                end
+            end
+    end.
+
+%% Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0.
+% -spec h3_request_frame_check(string(), boolean()) -> integer().
+h3_request_frame_check(Wire, FromServer) ->
+    request_frame_code(Wire, 0, FromServer).
 
 %% Read a stream to FIN within deadline-ns, refusing more than limit bytes; nil on error or timeout.
 % local
@@ -1269,12 +1397,14 @@ declared_len(Buf) ->
         false -> al_car(L1)
     end.
 
-%% Apply the control stream rules (RFC 9114 Section 6.2.1, 7.2) to the first frame in buf: SETTINGS
-%% must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame payload
-%% over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded, however the bytes were delivered.
+%% Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
+%% SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame
+%% payload over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded. A GOAWAY id may never exceed
+%% the previous one (last, -1 = none) and a client (the receiving side is a client) needs a
+%% client-initiated bidirectional stream id in GOAWAY (else H3_ID_ERROR) and never accepts MAX_PUSH_ID.
 % local
-% -spec control_next(string(), boolean()) -> h3ctlstep().
-control_next(Buf, Got) ->
+% -spec control_next(string(), boolean(), boolean(), integer()) -> h3ctlstep().
+control_next(Buf, Got, Client, Last) ->
     St = frame_status(Buf, 0),
     case (St < 0) of
         true -> make_h3ctlstep(262, 0, -1, nil);
@@ -1292,17 +1422,23 @@ control_next(Buf, Got) ->
                                 true -> make_h3ctlstep(261, 0, -1, nil);
                                 false -> make_h3ctlstep(1, Nx, -1, true)
                             end;
-                            {h3goaway, Id} -> case al_truthy(Got) of
-                                true -> make_h3ctlstep(1, Nx, Id, nil);
-                                false -> make_h3ctlstep(266, 0, -1, nil)
+                            {h3goaway, Id} -> case (not al_truthy(Got)) of
+                                true -> make_h3ctlstep(266, 0, -1, nil);
+                                false -> case ((al_truthy(Client) andalso (not ((Id band 3) =:= 0))) orelse ((Last >= 0) andalso (Id > Last))) of
+                                    true -> make_h3ctlstep(264, 0, -1, nil);
+                                    false -> make_h3ctlstep(1, Nx, Id, nil)
+                                end
                             end;
                             {h3unknown, _, _} -> case al_truthy(Got) of
                                 true -> make_h3ctlstep(1, Nx, -1, nil);
                                 false -> make_h3ctlstep(266, 0, -1, nil)
                             end;
-                            {h3maxpushid, _} -> case al_truthy(Got) of
-                                true -> make_h3ctlstep(1, Nx, -1, nil);
-                                false -> make_h3ctlstep(266, 0, -1, nil)
+                            {h3maxpushid, _} -> case (not al_truthy(Got)) of
+                                true -> make_h3ctlstep(266, 0, -1, nil);
+                                false -> case al_truthy(Client) of
+                                    true -> make_h3ctlstep(261, 0, -1, nil);
+                                    false -> make_h3ctlstep(1, Nx, -1, nil)
+                                end
                             end;
                             {h3cancelpush, _} -> case al_truthy(Got) of
                                 true -> make_h3ctlstep(1, Nx, -1, nil);
@@ -1325,9 +1461,9 @@ control_next(Buf, Got) ->
 
 %% Fold control-next over a whole buffer, returning the first H3 error code or 0.
 % local
-% -spec ctl_check(string(), boolean()) -> integer().
-ctl_check(Buf, Got) ->
-    S = control_next(Buf, Got),
+% -spec ctl_check(string(), boolean(), boolean(), integer()) -> integer().
+ctl_check(Buf, Got, Client, Last) ->
+    S = control_next(Buf, Got, Client, Last),
     case (h3ctlstep_code(S) =:= 1) of
         true ->
             ctl_check(
@@ -1336,16 +1472,26 @@ ctl_check(Buf, Got) ->
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
                         h3ctlstep_settings(S)
+                end,
+                Client,
+                case (h3ctlstep_goaway(S) >= 0) of
+                    true -> h3ctlstep_goaway(S);
+                    false -> Last
                 end
             );
         false -> h3ctlstep_code(S)
     end.
 
-%% Test hook: run the control stream rules over bytes received after the stream type; returns the
-%% H3 error code the connection would close with, or 0 when the bytes are acceptable so far.
+%% Test hook: run the control stream rules a server applies to a client's control stream bytes
+%% (after the stream type); returns the H3 error code the connection would close with, or 0.
 % -spec h3_control_check(string()) -> integer().
 h3_control_check(Buf) ->
-    ctl_check(Buf, nil).
+    ctl_check(Buf, nil, nil, -1).
+
+%% Test hook: the control stream rules a client applies to a server's control stream bytes.
+% -spec h3_control_check_client(string()) -> integer().
+h3_control_check_client(Buf) ->
+    ctl_check(Buf, nil, true, -1).
 
 %% H3 error for a new peer unidirectional stream of type ty given the critical types already seen:
 %% push streams and duplicate control/QPACK streams are H3_STREAM_CREATION_ERROR (259), else 0.
@@ -1383,9 +1529,9 @@ critical_closed(C) ->
 %% the connection with the H3 error from control-next, and the stream ending closes it with 260.
 % local
 % !caps: (!io !actors)
-% -spec control_loop(acr_quic:quicconn(), integer(), string(), boolean(), pid()) -> atom().
-control_loop(C, Sid, Buf, GotSettings, Owner) ->
-    S = control_next(Buf, GotSettings),
+% -spec control_loop(acr_quic:quicconn(), integer(), string(), boolean(), pid(), boolean(), integer()) -> atom().
+control_loop(C, Sid, Buf, GotSettings, Owner, Client, Last) ->
+    S = control_next(Buf, GotSettings, Client, Last),
     Code = h3ctlstep_code(S),
     case (Code >= 256) of
         true -> acr_quic:quic_close(C, Code, "control stream error"),
@@ -1404,14 +1550,19 @@ control_loop(C, Sid, Buf, GotSettings, Owner) ->
                     _ ->
                         h3ctlstep_settings(S)
                 end,
-                Owner
+                Owner,
+                Client,
+                case (h3ctlstep_goaway(S) >= 0) of
+                    true -> h3ctlstep_goaway(S);
+                    false -> Last
+                end
             );
             false -> R = acr_quic:quic_stream_recv(C, Sid, 30000),
             case (R =:= nil orelse R =:= []) of
                 true -> critical_closed(C);
                 false -> case al_truthy(al_cdr(R)) of
                     true -> critical_closed(C);
-                    false -> control_loop(C, Sid, (Buf ++ al_car(R)), GotSettings, Owner)
+                    false -> control_loop(C, Sid, (Buf ++ al_car(R)), GotSettings, Owner, Client, Last)
                 end
             end
         end
@@ -1458,8 +1609,8 @@ claim_type(Owner, Ty) ->
 %% are unknown and drained); control and QPACK streams are registered with the owner first.
 % local
 % !caps: (!io !actors)
-% -spec uni_stream(acr_quic:quicconn(), integer(), pid(), string()) -> atom().
-uni_stream(C, Sid, Owner, Buf) ->
+% -spec uni_stream(acr_quic:quicconn(), integer(), pid(), string(), boolean()) -> atom().
+uni_stream(C, Sid, Owner, Buf, Client) ->
     Ty = acr_quic:quic_vlq_decode(Buf, 0),
     case ((Ty =:= nil orelse Ty =:= []) andalso (al_len(Buf) >= 8)) of
         true -> drain_loop(C, Sid);
@@ -1467,7 +1618,7 @@ uni_stream(C, Sid, Owner, Buf) ->
             true -> R = acr_quic:quic_stream_recv(C, Sid, 30000),
             case ((R =:= nil orelse R =:= []) orelse (al_truthy(al_cdr(R)) andalso (al_len(al_car(R)) =:= 0))) of
                 true -> closed;
-                false -> uni_stream(C, Sid, Owner, (Buf ++ al_car(R)))
+                false -> uni_stream(C, Sid, Owner, (Buf ++ al_car(R)), Client)
             end;
             false -> case (al_car(Ty) > 3) of
                 true -> drain_loop(C, Sid);
@@ -1479,7 +1630,7 @@ uni_stream(C, Sid, Owner, Buf) ->
                         true -> acr_quic:quic_close(C, Code, "unidirectional stream not allowed"),
                         error;
                         false -> case (al_car(Ty) =:= 0) of
-                            true -> control_loop(C, Sid, Rest, nil, Owner);
+                            true -> control_loop(C, Sid, Rest, nil, Owner, Client, -1);
                             false -> critical_drain(C, Sid)
                         end
                     end
@@ -1488,24 +1639,31 @@ uni_stream(C, Sid, Owner, Buf) ->
         end
     end.
 
-%% Request stream actor: parse, run the handler, write the response with FIN.
+%% Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
+%% appear on a request stream closes the connection with its H3 error code.
 % local
 % !caps: (!io !actors !dyn)
 % -spec request_actor(acr_quic:quicconn(), integer(), fun((h3request()) -> h3response())) -> atom().
 request_actor(C, Sid, Handler) ->
     Wire = read_to_fin(C, Sid, nil, 0, 16777216, al_wrap((sys_time_ns() + 30000000000))),
-    Req = case (Wire =:= nil orelse Wire =:= []) of
+    Code = case (Wire =:= nil orelse Wire =:= []) of
+        true -> 0;
+        false -> request_frame_code(Wire, 0, nil)
+    end,
+    Req = case ((Wire =:= nil orelse Wire =:= []) orelse (Code > 0)) of
         true -> nil;
         false -> h3_parse_request(Wire)
     end,
-    case (Req =:= nil orelse Req =:= []) of
-        true ->
-            acr_quic:quic_stream_reset(C, Sid, 270),
+    case (Code > 0) of
+        true -> acr_quic:quic_close(C, Code, "frame not allowed on request stream"),
+        error;
+        false -> case (Req =:= nil orelse Req =:= []) of
+            true -> acr_quic:quic_stream_reset(C, Sid, 270),
             malformed;
-        false ->
-            Resp = Handler(Req),
+            false -> Resp = Handler(Req),
             acr_quic:quic_stream_send(C, Sid, response_wire(Resp, (h3request_method(Req) =:= "HEAD")), true),
             served
+        end
     end.
 
 %% Remove one entry from a request tracking map if present.
@@ -1544,7 +1702,7 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed) ->
                 true -> case (sid >= 0) of
                 true -> Me = self(),
                 P = case ((sid band 2) =:= 2) of
-                    true -> spawn(fun() -> al_apply(fun() -> uni_stream(C, sid, Me, "") end, nil) end);
+                    true -> spawn(fun() -> al_apply(fun() -> uni_stream(C, sid, Me, "", nil) end, nil) end);
                     false -> spawn(fun() -> al_apply(fun() -> request_actor(C, sid, Handler) end, nil) end)
                 end,
                 Ntag = sys_time_ns(),
@@ -1734,8 +1892,9 @@ acr_h3_stop(S) ->
         nil
     end.
 
-%% Client helper actor: read server unidirectional streams, register critical stream types and
-%% remember the GOAWAY id (-1 = none); once the QUIC connection is gone (negative accept reply, :DOWN
+%% Client helper actor: read server unidirectional streams (a server-initiated bidirectional stream is
+%% H3_STREAM_CREATION_ERROR, RFC 9114 Section 6.1), register critical stream types and remember the
+%% GOAWAY id (-1 = none, validated by control-next); once the QUIC connection is gone (negative accept reply, :DOWN
 %% of the monitored QUIC actor, or a failed liveness check on the idle timeout) it stops polling.
 % local
 % !caps: (!io !actors)
@@ -1751,15 +1910,18 @@ client_ctl(C, Tag, Goaway, Claimed) ->
             case (tg =:= Tag) of
                 true -> case ((sid < 0) andalso (not al_truthy(conn_open(C)))) of
                 true -> client_ctl_closed(Goaway);
-                false ->
-                    Ntag = sys_time_ns(),
+                false -> case ((sid >= 0) andalso ((sid band 2) =:= 0)) of
+                    true -> acr_quic:quic_close(C, 259, "server-initiated bidirectional stream"),
+                    client_ctl_closed(Goaway);
+                    false -> Ntag = sys_time_ns(),
                     Me = self(),
                     case (sid >= 0) of
-                        true -> spawn(fun() -> al_apply(fun() -> uni_stream(C, sid, Me, "") end, nil) end);
+                        true -> spawn(fun() -> al_apply(fun() -> uni_stream(C, sid, Me, "", true) end, nil) end);
                         false -> nil
                     end,
                     acr_quic:quic_accept_stream_async(C, Ntag, 1000),
                     client_ctl(C, Ntag, Goaway, Claimed)
+                end
             end;
                 false -> error(invalid_message)
             end;
@@ -1866,7 +2028,8 @@ acr_h3_client_polling(Cl) ->
     end.
 
 %% Send one request on a new bidirectional stream and wait up to tmo ms for the full response.
-%% Returns nil after GOAWAY, on stream errors, malformed responses or timeout.
+%% Returns nil after GOAWAY, on stream errors, malformed responses or timeout; a frame that may not
+%% appear on a request stream also closes the connection with its H3 error code.
 % !caps: (!io !actors)
 % -spec acr_h3_request(h3client(), string(), string(), list({string(), string()}), string(), integer()) -> h3response() | nil.
 acr_h3_request(Cl, Method, Path, Headers, Body, Tmo) ->
@@ -1893,9 +2056,17 @@ acr_h3_request(Cl, Method, Path, Headers, Body, Tmo) ->
                 true -> nil;
                 false ->
                     Resp = read_to_fin(C, Sid, nil, 0, 67108864, al_wrap((sys_time_ns() + al_wrap((Tmo * 1000000))))),
+                    Code = case (Resp =:= nil orelse Resp =:= []) of
+                        true -> 0;
+                        false -> request_frame_code(Resp, 0, true)
+                    end,
                     case (Resp =:= nil orelse Resp =:= []) of
                         true -> nil;
-                        false -> h3_parse_response(Resp, (Method =:= "HEAD"))
+                        false -> case (Code > 0) of
+                            true -> acr_quic:quic_close(C, Code, "frame not allowed on request stream"),
+                            nil;
+                            false -> h3_parse_response(Resp, (Method =:= "HEAD"))
+                        end
                     end
             end
     end.
