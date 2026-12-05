@@ -3833,7 +3833,13 @@ func xaAirRtW2pLockCodecRoutines() any {
 								},
 								[]any{alSym("call-void"), "rt_w2p_msg_free", []any{alSym("and"), alSym("enc"), -8}},
 							},
-							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8, 4096},
+							[]any{
+								alSym("store"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), alSym("cur")},
+								8,
+								[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+							},
 							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 16, 0},
 							[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("cur")},
 							[]any{alSym("set!"), alSym("cur"), alSym("nxt")},
@@ -11340,6 +11346,45 @@ func xaAirRtW2pLockCodecRoutines() any {
 							[]any{alSym("call-void"), "rt_spin_lock", alSym("slk")},
 						},
 						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("ci"),
+									alSym("i64"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sc"), 2152}},
+										0,
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<"), alSym("ci"), 64},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{
+											alSym("i64->ptr"),
+											[]any{alSym("+"), []any{alSym("+"), alSym("sc"), 2160}, []any{alSym("shl"), alSym("ci"), 3}},
+										},
+										0,
+										alSym("bm"),
+									},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sc"), 2152}},
+										0,
+										[]any{alSym("+"), alSym("ci"), 1},
+									},
+								},
+							},
+						},
+						[]any{
 							alSym("store"),
 							alSym("i64"),
 							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("bm"), 16128}},
@@ -17080,7 +17125,7 @@ func xaAirRtW2pPoolRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("sc"), alSym("i64"), []any{alSym("call"), "rt_perm_alloc", 2160}}},
+				[]any{[]any{alSym("sc"), alSym("i64"), []any{alSym("call"), "rt_perm_alloc", 2672}}},
 				[]any{alSym("if"), []any{alSym("=="), alSym("sc"), 0}, []any{alSym("ret"), 0}},
 				[]any{
 					alSym("let-mv"),
@@ -19142,7 +19187,13 @@ func xaAirRtW2pPoolRoutines() any {
 							},
 							[]any{alSym("call-void"), "rt_w2p_msg_free", []any{alSym("and"), alSym("enc"), -8}},
 						},
-						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 8, 4096},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), alSym("blk")},
+							8,
+							[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+						},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 16, 0},
 						[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("blk")},
 					},
@@ -23877,7 +23928,13 @@ func xaAirRtW2pPoolRoutines() any {
 										[]any{alSym("!="), alSym("wreg"), 0},
 										[]any{alSym("call-void"), "rt_w1s_fut_weak_unreg", alSym("blk")},
 									},
-									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 8, 4096},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), alSym("blk")},
+										8,
+										[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+									},
 									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 16, 0},
 									[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("blk")},
 									[]any{
@@ -25349,18 +25406,37 @@ func xaAirRtW2pActorRoutines() any {
 							},
 						},
 						[]any{
+							alSym("pgz"),
+							alSym("i64"),
+							[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+						},
+						[]any{
 							alSym("cap_sz0"),
 							alSym("i64"),
 							[]any{
-								alSym("and"),
-								[]any{alSym("+"), []any{alSym("+"), alSym("n_used"), alSym("o_used")}, 4095},
-								-4096,
+								alSym("if"),
+								[]any{alSym("=="), []any{alSym("arch-id")}, 1},
+								[]any{
+									alSym("and"),
+									[]any{alSym("+"), []any{alSym("+"), alSym("n_used"), alSym("o_used")}, 16383},
+									-16384,
+								},
+								[]any{
+									alSym("and"),
+									[]any{alSym("+"), []any{alSym("+"), alSym("n_used"), alSym("o_used")}, 4095},
+									-4096,
+								},
 							},
 						},
 						[]any{
 							alSym("cap_sz"),
 							alSym("i64"),
-							[]any{alSym("if"), []any{alSym("u<"), alSym("cap_sz0"), 4096}, 4096, alSym("cap_sz0")},
+							[]any{
+								alSym("if"),
+								[]any{alSym("u<"), alSym("cap_sz0"), alSym("pgz")},
+								alSym("pgz"),
+								alSym("cap_sz0"),
+							},
 						},
 						[]any{alSym("tot_map"), alSym("i64"), []any{alSym("shl"), alSym("cap_sz"), 1}},
 						[]any{
@@ -25547,7 +25623,24 @@ func xaAirRtW2pActorRoutines() any {
 									[]any{
 										alSym("keep_end"),
 										alSym("i64"),
-										[]any{alSym("and"), []any{alSym("+"), alSym("final_bump"), 4095}, -4096},
+										[]any{
+											alSym("+"),
+											alSym("m"),
+											[]any{
+												alSym("if"),
+												[]any{alSym("=="), []any{alSym("arch-id")}, 1},
+												[]any{
+													alSym("and"),
+													[]any{alSym("+"), []any{alSym("-"), alSym("final_bump"), alSym("m")}, 16383},
+													-16384,
+												},
+												[]any{
+													alSym("and"),
+													[]any{alSym("+"), []any{alSym("-"), alSym("final_bump"), alSym("m")}, 4095},
+													-4096,
+												},
+											},
+										},
 									},
 									[]any{alSym("unmap_beg"), alSym("i64"), alSym("keep_end")},
 									[]any{
@@ -32502,6 +32595,37 @@ func xaAirRtW2pPoolGrowRoutines() any {
 														},
 													},
 													[]any{
+														alSym("android"),
+														[]any{
+															alSym("let*"),
+															[]any{
+																[]any{alSym("hout"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}},
+																[]any{
+																	alSym("rc"),
+																	alSym("i64"),
+																	[]any{
+																		alSym("call"),
+																		"rt_pal_thread_spawn_tc",
+																		[]any{alSym("sym-addr"), "rt_pool_worker_entry"},
+																		0,
+																		alSym("tc"),
+																		alSym("hout"),
+																	},
+																},
+															},
+															[]any{
+																alSym("set!"),
+																alSym("tid"),
+																[]any{
+																	alSym("if"),
+																	[]any{alSym("<"), alSym("rc"), 0},
+																	alSym("rc"),
+																	[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hout")}, 0},
+																},
+															},
+														},
+													},
+													[]any{
 														alSym("portable"),
 														[]any{
 															alSym("set!"),
@@ -32556,6 +32680,28 @@ func xaAirRtW2pPoolGrowRoutines() any {
 													[]any{alSym("static"), []any{alSym("progn")}},
 													[]any{
 														alSym("linux"),
+														[]any{
+															alSym("let"),
+															[]any{
+																[]any{
+																	alSym("ep"),
+																	alSym("ptr"),
+																	[]any{
+																		alSym("i64->ptr"),
+																		[]any{
+																			alSym("+"),
+																			[]any{alSym("sym-addr"), "rt_lib_pool_thr"},
+																			[]any{alSym("shl"), alSym("nw"), 4},
+																		},
+																	},
+																},
+															},
+															[]any{alSym("store"), alSym("i64"), alSym("ep"), 0, alSym("tid")},
+															[]any{alSym("store"), alSym("i64"), alSym("ep"), 8, alSym("tc")},
+														},
+													},
+													[]any{
+														alSym("android"),
 														[]any{
 															alSym("let"),
 															[]any{
