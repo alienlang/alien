@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Return the canonical PAL open-flag bit for the named flag (for cross-target translation).
 pub fn xa_pal_open_flag_bit(name: Val) -> Val {
@@ -115,7 +123,7 @@ pub fn xa_air_rt_pal_ext_names_loop(stk: Val, acc: Val) -> Val {
                     pairp(tail(f))
                 )
             );
-            let nm = (if (!al_truthy(ext_p)) { None } else { (if stringp(nth(1, f)) { nth(1, f) } else { (if (pairp(tail(tail(f))) && stringp(nth(2, f))) { nth(2, f) } else { None }) }) });
+            let nm = (if (!al_truthy(&(ext_p))) { None } else { (if stringp(nth(1, f)) { nth(1, f) } else { (if (pairp(tail(tail(f))) && stringp(nth(2, f))) { nth(2, f) } else { None }) }) });
             let acc2 = (if (stringp(nm) && (xa_air_rt_pal_str_in_p(nm, acc)).is_none()) { cons(nm, acc) } else { acc });
             xa_air_rt_pal_ext_names_loop(xa_rev_prepend(tail(f), rest), acc2)
         } else if pairp(f) {
@@ -12428,7 +12436,8 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
                     ]
                 ],
                 vec![sym("tc-store"), sym("ffi-saved-hp"), vec![sym("hp-get")]],
-                vec![sym("tc-store"), sym("ffi-saved-hl"), vec![sym("hl-get")]]
+                vec![sym("tc-store"), sym("ffi-saved-hl"), vec![sym("hl-get")]],
+                vec![sym("tc-store"), sym("ffi-tramp-prev"), 1]
             ]
         ],
         vec![

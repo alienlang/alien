@@ -145,7 +145,7 @@ func alPut(m any, k, v any) any {
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alApply(fn any, args any) any { _ = args; return fn }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
@@ -1362,21 +1362,21 @@ func xaireF32Fma(a float64, b float64, c float64) float64 {
 func xaireFcmp(pred string, a float64, b float64) bool {
 	ord := ((a == a) && (b == b))
 	if (alEqual(pred, "eq") || alEqual(pred, "oeq") || alEqual(pred, "==")) {
-		return alAnd(ord, func() any { return (a == b) })
+		return (alTruthy(ord) && (a == b))
 	} else if (alEqual(pred, "ne") || alEqual(pred, "une") || alEqual(pred, "!=")) {
 		return ((!alTruthy(ord)) || (!(a == b)))
 	} else if alEqual(pred, "one") {
-		return alAnd(ord, func() any { return (!(a == b)) })
+		return (alTruthy(ord) && (!(a == b)))
 	} else if alEqual(pred, "ueq") {
 		return ((!alTruthy(ord)) || (a == b))
 	} else if (alEqual(pred, "lt") || alEqual(pred, "olt") || alEqual(pred, "<")) {
-		return alAnd(ord, func() any { return (a < b) })
+		return (alTruthy(ord) && (a < b))
 	} else if (alEqual(pred, "le") || alEqual(pred, "ole") || alEqual(pred, "<=")) {
-		return alAnd(ord, func() any { return ((a < b) || (a == b)) })
+		return (alTruthy(ord) && ((a < b) || (a == b)))
 	} else if (alEqual(pred, "gt") || alEqual(pred, "ogt") || alEqual(pred, ">")) {
-		return alAnd(ord, func() any { return (a > b) })
+		return (alTruthy(ord) && (a > b))
 	} else if (alEqual(pred, "ge") || alEqual(pred, "oge") || alEqual(pred, ">=")) {
-		return alAnd(ord, func() any { return ((a > b) || (a == b)) })
+		return (alTruthy(ord) && ((a > b) || (a == b)))
 	} else if alEqual(pred, "ult") {
 		return ((!alTruthy(ord)) || (a < b))
 	} else if alEqual(pred, "ule") {
@@ -1390,7 +1390,7 @@ func xaireFcmp(pred string, a float64, b float64) bool {
 	} else if alEqual(pred, "uno") {
 		return (!alTruthy(ord))
 	} else {
-		return alAnd(ord, func() any { return (a == b) })
+		return (alTruthy(ord) && (a == b))
 	}
 }
 

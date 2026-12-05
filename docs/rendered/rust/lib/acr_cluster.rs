@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -75,7 +83,7 @@ pub mod acr_cluster {
     // !caps: !actors
     fn __acr_rt_demonitor(ref_: i64) -> bool {
         let _s = self_();
-        if al_truthy(pidp(_s)) {
+        if al_truthy(&(pidp(_s))) {
             (ref_ >= 0)
         } else {
             None
@@ -171,7 +179,7 @@ pub mod acr_cluster {
     // local
     fn local_watch_key(p: ServicePid, nid: i64) -> String {
         let key = format_sexp(p);
-        if al_truthy(string_eq_at(key, 0, "#<pid:0.")) {
+        if al_truthy(&(string_eq_at(key, 0, "#<pid:0."))) {
             concat("#<pid:", nid.to_string(), (&key[7..key.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else {
             key
@@ -259,7 +267,7 @@ pub mod acr_cluster {
             if (pairp(ent) &&
                 stringp(head(ent)) &&
                 pairp(tail(ent)) &&
-                al_truthy(pidp(head(tail(ent)))) &&
+                al_truthy(&(pidp(head(tail(ent))))) &&
                 tail(tail(ent)).is_none()) {
                 reg_merge_alist(tail(entries), nid, reg_bind_name(head(ent), head(tail(ent)), nid, state))
             } else {
@@ -274,10 +282,10 @@ pub mod acr_cluster {
     // !caps: !actors
     fn reg_track_peer(peer_nid: i64, peer_reg: RegistryPid, peers: HashMap<i64, RegistryPid>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> (HashMap<i64, RegistryPid>, HashMap<i64, i64>, HashMap<i64, i64>) {
         let had_old = node_rmons.contains_key(peer_nid);
-        let old_ref = (if al_truthy(had_old) { node_rmons.get(peer_nid) } else { 0 });
-        let _dm = (if al_truthy(had_old) { demonitor(old_ref) } else { None });
-        let peer_rmons1 = (if al_truthy(had_old) { map_del(peer_rmons, old_ref) } else { peer_rmons });
-        let node_rmons1 = (if al_truthy(had_old) { map_del(node_rmons, peer_nid) } else { node_rmons });
+        let old_ref = (if al_truthy(&(had_old)) { node_rmons.get(peer_nid) } else { 0 });
+        let _dm = (if al_truthy(&(had_old)) { demonitor(old_ref) } else { None });
+        let peer_rmons1 = (if al_truthy(&(had_old)) { map_del(peer_rmons, old_ref) } else { peer_rmons });
+        let node_rmons1 = (if al_truthy(&(had_old)) { map_del(node_rmons, peer_nid) } else { node_rmons });
         let peers1 = map_put(peers, peer_nid, peer_reg);
         let mref = monitor(peer_reg);
         if numberp(mref) {
@@ -308,7 +316,7 @@ pub mod acr_cluster {
         let names = al_at(state, 0);
         let __xar_m = recv();
         if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-register")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
-            (|reply_to, nm, tp| (al_truthy(pidp(reply_to)) && stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
+            (|reply_to, nm, tp| (al_truthy(&(pidp(reply_to))) && stringp(nm) && al_truthy(&(pidp(tp)))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
             let reply_to = head(tail(__xar_m));
             let nm = head(tail(tail(__xar_m)));
             let tp = head(tail(tail(tail(__xar_m))));
@@ -317,56 +325,56 @@ pub mod acr_cluster {
             reg_send(reply_to, vec![sym("reg-ok"), nm, true]);
             reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-whereis")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-            (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            (|reply_to, nm| (al_truthy(&(pidp(reply_to))) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let reply_to = head(tail(__xar_m));
             let nm = head(tail(tail(__xar_m)));
             let res = al_map_get_or(names, nm, None);
             reg_send(reply_to, vec![sym("whereis-reply"), nm, res]);
             reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-unregister")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-            (|reply_to, nm| (al_truthy(pidp(reply_to)) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            (|reply_to, nm| (al_truthy(&(pidp(reply_to))) && stringp(nm)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let reply_to = head(tail(__xar_m));
             let nm = head(tail(tail(__xar_m)));
             let old_pid = al_map_get_or(names, nm, None);
             let upd = reg_unbind_name(nm, state);
-            if al_truthy(pidp(old_pid)) {
+            if al_truthy(&(pidp(old_pid))) {
                 broadcast_peers(peers, vec![sym("peer-unreg"), nm, old_pid]);
             }
             reg_send(reply_to, vec![sym("unreg-ok"), nm, pidp(old_pid)]);
             reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-nodes")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-            (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
+            (|reply_to| al_truthy(&(pidp(reply_to))))(head(tail(__xar_m)))) {
             let reply_to = head(tail(__xar_m));
             reg_send(reply_to, vec![sym("nodes-reply"), cons(my_nid, map_keys(peers))]);
             reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-add-peer")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && tail(tail(tail(tail(tail(__xar_m))))).is_none()))))) &&
-            (|waiter, peer_nid, peer_host, peer_reg| (al_truthy(pidp(waiter)) && al_truthy(pid_on_node(waiter, my_nid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
+            (|waiter, peer_nid, peer_host, peer_reg| (al_truthy(&(pidp(waiter))) && al_truthy(&(pid_on_node(waiter, my_nid)))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
             let waiter = head(tail(__xar_m));
             let peer_nid = head(tail(tail(__xar_m)));
             let peer_host = head(tail(tail(tail(__xar_m))));
             let peer_reg = head(tail(tail(tail(tail(__xar_m)))));
-            if (al_truthy(wire_id_ok(peer_nid, 1, 4294967294)) &&
+            if (al_truthy(&(wire_id_ok(peer_nid, 1, 4294967294))) &&
                 (!(peer_nid == my_nid)) &&
                 stringp(peer_host) &&
-                al_truthy(pidp(peer_reg)) &&
+                al_truthy(&(pidp(peer_reg))) &&
                 (!(peer_reg == self_())) &&
-                al_truthy(pid_on_node(peer_reg, peer_nid)) &&
-                al_truthy(reg_send(peer_reg, vec![sym("peer-hello"), my_nid, peer_host, my_port, self_(), names_to_alist(names), waiter]))) {
+                al_truthy(&(pid_on_node(peer_reg, peer_nid))) &&
+                al_truthy(&(reg_send(peer_reg, vec![sym("peer-hello"), my_nid, peer_host, my_port, self_(), names_to_alist(names), waiter])))) {
                 reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, map_put(pending, format_sexp(waiter), pending_peer(peer_nid, peer_reg)))
             } else {
                 reg_send(waiter, vec![sym("peer-connected"), None]);
                 reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
             }
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-cancel-peer")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-            (|waiter| (al_truthy(pidp(waiter)) && al_truthy(pid_on_node(waiter, my_nid))))(head(tail(__xar_m)))) {
+            (|waiter| (al_truthy(&(pidp(waiter))) && al_truthy(&(pid_on_node(waiter, my_nid)))))(head(tail(__xar_m)))) {
             let waiter = head(tail(__xar_m));
             reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, map_del(pending, format_sexp(waiter)))
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-confirm-peer")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-            (|waiter| (al_truthy(pidp(waiter)) && al_truthy(pid_on_node(waiter, my_nid))))(head(tail(__xar_m)))) {
+            (|waiter| (al_truthy(&(pidp(waiter))) && al_truthy(&(pid_on_node(waiter, my_nid)))))(head(tail(__xar_m)))) {
             let waiter = head(tail(__xar_m));
             let key = format_sexp(waiter);
             let attempt = al_map_get_or(pending, key, None);
-            if (vecp(attempt) && al_truthy(al_at(attempt, 2))) {
+            if (vecp(attempt) && al_truthy(&(al_at(attempt, 2)))) {
                 let pupd = reg_track_peer(al_at(attempt, 0), al_at(attempt, 1), peers, peer_rmons, node_rmons);
                 let mupd = reg_merge_alist(al_at(attempt, 3), my_nid, state);
                 reg_loop(my_nid, my_port, mupd, al_at(pupd, 0), al_at(pupd, 1), al_at(pupd, 2), map_del(pending, key))
@@ -374,15 +382,15 @@ pub mod acr_cluster {
                 reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
             }
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-hello")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && (is_pair(tail(tail(tail(tail(tail(__xar_m)))))) && (is_pair(tail(tail(tail(tail(tail(tail(__xar_m))))))) && tail(tail(tail(tail(tail(tail(tail(__xar_m))))))).is_none()))))))) &&
-            (|from_nid, from_host, from_port, from_reg, from_alist, waiter| (al_truthy(wire_id_ok(from_nid, 1, 4294967294)) &&
+            (|from_nid, from_host, from_port, from_reg, from_alist, waiter| (al_truthy(&(wire_id_ok(from_nid, 1, 4294967294))) &&
                 (!(from_nid == my_nid)) &&
                 stringp(from_host) &&
-                al_truthy(wire_id_ok(from_port, 0, 65535)) &&
-                al_truthy(pidp(from_reg)) &&
-                al_truthy(pid_on_node(from_reg, from_nid)) &&
+                al_truthy(&(wire_id_ok(from_port, 0, 65535))) &&
+                al_truthy(&(pidp(from_reg))) &&
+                al_truthy(&(pid_on_node(from_reg, from_nid))) &&
                 (pairp(from_alist) || from_alist.is_none()) &&
-                al_truthy(pidp(waiter)) &&
-                al_truthy(pid_on_node(waiter, from_nid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))), head(tail(tail(tail(tail(tail(__xar_m)))))), head(tail(tail(tail(tail(tail(tail(__xar_m))))))))) {
+                al_truthy(&(pidp(waiter))) &&
+                al_truthy(&(pid_on_node(waiter, from_nid)))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))), head(tail(tail(tail(tail(tail(__xar_m)))))), head(tail(tail(tail(tail(tail(tail(__xar_m))))))))) {
             let from_nid = head(tail(__xar_m));
             let from_host = head(tail(tail(__xar_m)));
             let from_port = head(tail(tail(tail(__xar_m))));
@@ -396,7 +404,7 @@ pub mod acr_cluster {
                     })
                 );
             }
-            if al_truthy(reg_send(from_reg, vec![sym("peer-hello-ack"), my_nid, self_(), names_to_alist(names), waiter])) {
+            if al_truthy(&(reg_send(from_reg, vec![sym("peer-hello-ack"), my_nid, self_(), names_to_alist(names), waiter]))) {
                 let pupd = reg_track_peer(from_nid, from_reg, peers, peer_rmons, node_rmons);
                 let mupd = reg_merge_alist(from_alist, my_nid, state);
                 reg_loop(my_nid, my_port, mupd, al_at(pupd, 0), al_at(pupd, 1), al_at(pupd, 2), pending)
@@ -404,10 +412,10 @@ pub mod acr_cluster {
                 reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
             }
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-hello-ack")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && (is_pair(tail(tail(tail(tail(__xar_m))))) && tail(tail(tail(tail(tail(__xar_m))))).is_none()))))) &&
-            (|from_nid, from_reg, from_alist, waiter| (al_truthy(wire_id_ok(from_nid, 1, 4294967294)) &&
-                al_truthy(pidp(from_reg)) &&
+            (|from_nid, from_reg, from_alist, waiter| (al_truthy(&(wire_id_ok(from_nid, 1, 4294967294))) &&
+                al_truthy(&(pidp(from_reg))) &&
                 (pairp(from_alist) || from_alist.is_none()) &&
-                al_truthy(pidp(waiter))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
+                al_truthy(&(pidp(waiter)))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))), head(tail(tail(tail(tail(__xar_m))))))) {
             let from_nid = head(tail(__xar_m));
             let from_reg = head(tail(tail(__xar_m)));
             let from_alist = head(tail(tail(tail(__xar_m))));
@@ -415,26 +423,26 @@ pub mod acr_cluster {
             let key = format_sexp(waiter);
             let attempt = al_map_get_or(pending, key, None);
             if (vecp(attempt) &&
-                (!(al_truthy(al_at(attempt, 2)))) &&
+                (!(al_truthy(&(al_at(attempt, 2))))) &&
                 (from_nid == al_at(attempt, 0)) &&
                 (from_reg == al_at(attempt, 1)) &&
-                al_truthy(reg_send(waiter, vec![sym("peer-connected"), true]))) {
+                al_truthy(&(reg_send(waiter, vec![sym("peer-connected"), true])))) {
                 reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, map_put(pending, key, vec![from_nid, from_reg, true, from_alist]))
             } else {
                 reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
             }
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-reg")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-            (|nm, tp| (stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            (|nm, tp| (stringp(nm) && al_truthy(&(pidp(tp)))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let nm = head(tail(__xar_m));
             let tp = head(tail(tail(__xar_m)));
             reg_loop(my_nid, my_port, reg_bind_name(nm, tp, my_nid, state), peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("peer-unreg")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-            (|nm, tp| (stringp(nm) && al_truthy(pidp(tp))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            (|nm, tp| (stringp(nm) && al_truthy(&(pidp(tp)))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let nm = head(tail(__xar_m));
             let tp = head(tail(tail(__xar_m)));
             reg_loop(my_nid, my_port, (if (al_map_get_or(names, nm, None) == tp) { reg_unbind_name(nm, state) } else { state }), peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-            (|dead_pid, _reason| al_truthy(pidp(dead_pid)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+            (|dead_pid, _reason| al_truthy(&(pidp(dead_pid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
             let dead_pid = head(tail(__xar_m));
             let _reason = head(tail(tail(__xar_m)));
             let key = local_watch_key(dead_pid, my_nid);
@@ -443,7 +451,7 @@ pub mod acr_cluster {
             let upd = evict_names_loop(victims, retired, peers);
             reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym(":down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
-            (|ref_, dead_pid, _reason| (numberp(ref_) && al_truthy(pidp(dead_pid))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
+            (|ref_, dead_pid, _reason| (numberp(ref_) && al_truthy(&(pidp(dead_pid)))))(head(tail(__xar_m)), head(tail(tail(__xar_m))), head(tail(tail(tail(__xar_m)))))) {
             let ref_ = head(tail(__xar_m));
             let dead_pid = head(tail(tail(__xar_m)));
             let _reason = head(tail(tail(tail(__xar_m))));
@@ -454,9 +462,9 @@ pub mod acr_cluster {
                 rmon_names.contains_key(ref_) &&
                 ((al_map_get_or(name_rmons, nm, None) == ref_) && (al_map_get_or(names, nm, None) == dead_pid))
             );
-            let rmon_names1 = (if al_truthy(evict_nm) { map_del(rmon_names, ref_) } else { rmon_names });
-            let names1 = (if al_truthy(evict_nm) { map_del(names, nm) } else { names });
-            let name_rmons1 = (if al_truthy(evict_nm) { map_del(name_rmons, nm) } else { name_rmons });
+            let rmon_names1 = (if al_truthy(&(evict_nm)) { map_del(rmon_names, ref_) } else { rmon_names });
+            let names1 = (if al_truthy(&(evict_nm)) { map_del(names, nm) } else { names });
+            let name_rmons1 = (if al_truthy(&(evict_nm)) { map_del(name_rmons, nm) } else { name_rmons });
             let pnid = al_map_get_or(peer_rmons, ref_, -1);
             let evict_peer = (
                 (pnid >= 0) &&
@@ -465,12 +473,12 @@ pub mod acr_cluster {
                     (al_map_get_or(peers, pnid, None) == dead_pid)
                 )
             );
-            let peer_rmons1 = (if al_truthy(evict_peer) { map_del(peer_rmons, ref_) } else { peer_rmons });
-            let peers1 = (if al_truthy(evict_peer) { map_del(peers, pnid) } else { peers });
-            let node_rmons1 = (if al_truthy(evict_peer) { map_del(node_rmons, pnid) } else { node_rmons });
+            let peer_rmons1 = (if al_truthy(&(evict_peer)) { map_del(peer_rmons, ref_) } else { peer_rmons });
+            let peers1 = (if al_truthy(&(evict_peer)) { map_del(peers, pnid) } else { peers });
+            let node_rmons1 = (if al_truthy(&(evict_peer)) { map_del(node_rmons, pnid) } else { node_rmons });
             reg_loop(my_nid, my_port, vec![names1, rmon_names1, name_rmons1, al_at(state, 3)], peers1, peer_rmons1, node_rmons1, pending)
         } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("cmd-stop")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-            (|reply_to| al_truthy(pidp(reply_to)))(head(tail(__xar_m)))) {
+            (|reply_to| al_truthy(&(pidp(reply_to))))(head(tail(__xar_m)))) {
             let reply_to = head(tail(__xar_m));
             demonitor_map_refs(map_keys(al_at(state, 2)), al_at(state, 2));
             demonitor_map_refs(map_keys(node_rmons), node_rmons);
@@ -560,7 +568,7 @@ pub mod acr_cluster {
             (peer_node_id > 4294967294) ||
             (peer_node_id == clusternode_node_id(cluster)) ||
             (peer_reg_pid == reg) ||
-            (!(al_truthy(pid_on_node(peer_reg_pid, peer_node_id))))) {
+            (!(al_truthy(&(pid_on_node(peer_reg_pid, peer_node_id)))))) {
             None
         } else {
             let _dial = node_connect(peer_node_id, host, peer_port);
@@ -590,7 +598,7 @@ pub mod acr_cluster {
                     }
                 }
             };
-            send_wire(reg, vec![(if al_truthy(ok) { sym("cmd-confirm-peer") } else { sym("cmd-cancel-peer") }), waiter]);
+            send_wire(reg, vec![(if al_truthy(&(ok)) { sym("cmd-confirm-peer") } else { sym("cmd-cancel-peer") }), waiter]);
             ok
         }
     }
@@ -607,7 +615,7 @@ pub mod acr_cluster {
         cluster_reg_rpc(cluster, vec![sym("cmd-whereis"), self_(), name], (vec![sym("whereis-reply"), nm, res])(
             _when,
             (nm == name),
-            (if al_truthy(pidp(res)) { res } else { None })
+            (if al_truthy(&(pidp(res))) { res } else { None })
         ), None)
     }
 
@@ -674,7 +682,7 @@ pub mod acr_cluster {
                 tls::acr_tls_read(conn, ms)
             }
         };
-        debug_assert!(al_truthy(pair(tls::tlsconnection, r)));
+        debug_assert!(al_truthy(&(pair(tls::tlsconnection, r))));
         result
     }
 
@@ -924,7 +932,7 @@ pub mod acr_cluster {
         } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
             let p = head(tail(__xar_m));
             let fds = tlsaccstate_fds(st);
-            if (al_truthy(pidp(p)) && fds.contains_key(p)) {
+            if (al_truthy(&(pidp(p))) && fds.contains_key(p)) {
                 let fd = fds.get(p);
                 net::acr_tcp_close(fd);
                 tls_acc_remove(st, fd)
@@ -944,7 +952,7 @@ pub mod acr_cluster {
     // local
     // !caps: (!io !actors)
     fn tls_acc_drain(st: TlsAccState, wait_ms: i64) -> TlsAccState {
-        if al_truthy(tlsaccstate_stop(st)) {
+        if al_truthy(&(tlsaccstate_stop(st))) {
             st
         } else {
             let m = recv_timeout(wait_ms);
@@ -1073,7 +1081,7 @@ pub mod acr_cluster {
     // !caps: (!io !fs-ro !actors !try !e)
     fn tls_accept_loop(lfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String, fast_errs: i64, st0: TlsAccState) -> bool {
         let st = tls_acc_drain(st0, 0);
-        if al_truthy(tlsaccstate_stop(st)) {
+        if al_truthy(&(tlsaccstate_stop(st))) {
             tls_stop_acceptor(lfd, st)
         } else {
             let live = tls_reap_expired(st);
@@ -1081,7 +1089,7 @@ pub mod acr_cluster {
             let fd = net::acr_tcp_accept_opt(lfd, tls_accept_poll_ms());
             let st2 = tls_acc_drain(live, 0);
             let elapsed = al_wrap((sys_time_ns() - t0));
-            if al_truthy(tlsaccstate_stop(st2)) {
+            if al_truthy(&(tlsaccstate_stop(st2))) {
                 if (!fd.is_none()) {
                     net::acr_tcp_close(fd);
                 }
@@ -1205,7 +1213,7 @@ pub mod acr_cluster {
                 }
             }
         };
-        debug_assert!(al_truthy(pair(tls::tlsconnection, str)));
+        debug_assert!(al_truthy(&(pair(tls::tlsconnection, str))));
         result
     }
 

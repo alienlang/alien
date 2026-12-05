@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 759 fns, 0 structs | 191 effectful]
+// [Alien pure view (go) | 763 fns, 0 structs | 191 effectful]
 // effects: sys-exec=37, spawn=8, pmap=2
 package alien
 
@@ -1612,12 +1612,7 @@ func xalIsIntSlice(s string, start int64, end int64) bool {
 	if (start >= end) {
 		return nil
 	} else if (alAt(s, start) == 45) {
-		return alAnd(
-			(alWrap((start + 1)) < end),
-			func() any {
-				return xalAllDigitsSlice(s, alWrap((start + 1)), end)
-			},
-		)
+		return ((alWrap((start + 1)) < end) && alTruthy(xalAllDigitsSlice(s, alWrap((start + 1)), end)))
 	} else {
 		return xalAllDigitsSlice(s, start, end)
 	}
@@ -1663,7 +1658,7 @@ func xalObjHasLocalPfx(objId string) bool {
 // Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels).
 func xalBodySuffixP(sym string) bool {
 	n := alLen(sym)
-	return alAnd((n >= 5), func() any { return stringEqAt(sym, alWrap((n - 5)), "_body") })
+	return ((n >= 5) && alTruthy(stringEqAt(sym, alWrap((n - 5)), "_body")))
 }
 
 // Every compiler-emitted public function has a corresponding closure.
@@ -1682,27 +1677,15 @@ func xalBodyNameClosures(defs []XalStrIntPair, acc XalStrSet) XalStrSet {
 
 // Test whether a symbol belongs exclusively to this object unit via its obj-id prefix.
 func xalIsPrivateSym(sym string, objId string, hasPfx bool) bool {
-	return alAnd(hasPfx, func() any { return stringEqAt(sym, 0, objId) })
+	return (alTruthy(hasPfx) && alTruthy(stringEqAt(sym, 0, objId)))
 }
 
 // Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries).
 func xalIsPrivateTextSym(sym string, bodyClosures XalStrSet) bool {
-	return alOr(
-		stringEqAt(sym, 0, "xbody:"),
-		func() any {
-			return alAnd(
-				stringEqAt(sym, 0, "xfn:"),
-				func() any {
-					return alAnd(
-						xalBodySuffixP(sym),
-						func() any {
-							return (!(alHas(bodyClosures, alCat("xclo:", xalSliceOpt(sym, 4, alLen(sym))))))
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(stringEqAt(sym, 0, "xbody:")) ||
+		(alTruthy(stringEqAt(sym, 0, "xfn:")) &&
+			alTruthy(xalBodySuffixP(sym)) &&
+			(!(alHas(bodyClosures, alCat("xclo:", xalSliceOpt(sym, 4, alLen(sym))))))))
 }
 
 // Split defs into (global-defs-bin, updated-loc-map) where loc-map[sym] = 0x80000000 | (sec<<29) | off
@@ -2305,19 +2288,16 @@ func xalValidateBtblBin(bin string, pos int64, n int64, clen int64) bool {
 		clo := bytesU32At(bin, pos)
 		name := bytesU32At(bin, alWrap((pos + 4)))
 		if ((!(clo == 4294967295)) && (!(name == 4294967295))) {
-			return alAnd(
-				(alWrap((clo + 16)) <= clen),
-				func() any {
-					return alAnd((name < clen), func() any { return xalValidateBtblBin(bin, alWrap((pos + 8)), n, clen) })
-				},
-			)
+			return ((alWrap((clo + 16)) <= clen) &&
+				(name < clen) &&
+				alTruthy(xalValidateBtblBin(bin, alWrap((pos + 8)), n, clen)))
 		} else {
 			p1 := xalBtblFieldEnd(bin, pos, n, clen, 16)
 			if (p1 < 0) {
 				return nil
 			} else {
 				p2 := xalBtblFieldEnd(bin, p1, n, clen, 1)
-				return alAnd((p2 >= 0), func() any { return xalValidateBtblBin(bin, p2, n, clen) })
+				return ((p2 >= 0) && alTruthy(xalValidateBtblBin(bin, p2, n, clen)))
 			}
 		}
 	}
@@ -2347,17 +2327,9 @@ func xalValidateCchkBin(bin string, pos int64, end int64) bool {
 			if (npos > end) {
 				return nil
 			} else {
-				return alAnd(
-					(bytesU32At(bin, alWrap((vpos + 4))) == 0),
-					func() any {
-						return alAnd(
-							xalCchkMaskValidP(bytesU32At(bin, vpos)),
-							func() any {
-								return xalValidateCchkBin(bin, npos, end)
-							},
-						)
-					},
-				)
+				return ((bytesU32At(bin, alWrap((vpos + 4))) == 0) &&
+					alTruthy(xalCchkMaskValidP(bytesU32At(bin, vpos))) &&
+					alTruthy(xalValidateCchkBin(bin, npos, end)))
 			}
 		}
 	}
@@ -3164,7 +3136,7 @@ func xalXao1Finish(st []any, sawEnd bool) any {
 
 // Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
 func xalXao1SecLenOk(v int64, ok bool) bool {
-	return alAnd(ok, func() any { return ((v >= 0) && (v <= 268435456)) })
+	return (alTruthy(ok) && (v >= 0) && (v <= 268435456))
 }
 
 // Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state.
@@ -3468,12 +3440,14 @@ func xalIsLispWs(c int64) bool {
 
 // Check whether a byte delimits a Lisp atom token in the signature scanner.
 func xalIsLispDelim(c int64) bool {
-	return alOr(
-		xalIsLispWs(c),
-		func() any {
-			return ((c == 40) || (c == 41) || (c == 34) || (c == 39) || (c == 59) || (c == 44) || (c == 96))
-		},
-	)
+	return (alTruthy(xalIsLispWs(c)) ||
+		(c == 40) ||
+		(c == 41) ||
+		(c == 34) ||
+		(c == 39) ||
+		(c == 59) ||
+		(c == 44) ||
+		(c == 96))
 }
 
 // Skip a double-quoted Lisp string literal while respecting backslash escapes.
@@ -5861,7 +5835,7 @@ func xalMapFxKeysEq(ks XalIntList, m1 XalIdxIntMap, m2 XalIdxIntMap) bool {
 
 // Test structural equality of two per-object veneer-count maps for fixed-point convergence.
 func xalMapFxEq(m1 XalIdxIntMap, m2 XalIdxIntMap) bool {
-	return alAnd((alLen(m1) == alLen(m2)), func() any { return xalMapFxKeysEq(mapKeys(m1), m1, m2) })
+	return ((alLen(m1) == alLen(m2)) && alTruthy(xalMapFxKeysEq(mapKeys(m1), m1, m2)))
 }
 
 // Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
@@ -9171,12 +9145,8 @@ func xalBadRelSegsP(s string, n int64, start int64) bool {
 	if (slash < 0) {
 		return xalBadPlanSegmentP(s, start, n)
 	} else {
-		return alOr(
-			xalBadPlanSegmentP(s, start, slash),
-			func() any {
-				return xalBadRelSegsP(s, n, alWrap((slash + 1)))
-			},
-		)
+		return (alTruthy(xalBadPlanSegmentP(s, start, slash)) ||
+			alTruthy(xalBadRelSegsP(s, n, alWrap((slash + 1)))))
 	}
 }
 
@@ -9191,19 +9161,11 @@ func xalValidPlanPathP(p string, cacheDir string) bool {
 		return (!(alTruthy(xalBadRelSegsP(p, pn, 0))))
 	} else {
 		start := func() any { if (alAt(cacheDir, alWrap((cn - 1))) == 47) { return cn }; return alWrap((cn + 1)) }()
-		return alAnd(
-			(start < pn),
-			func() any {
-				return alAnd(
-					stringEqAt(p, 0, cacheDir),
-					func() any {
-						return ((alAt(p, alWrap((start - 1))) == 47) &&
-							(bytesFindByte(p, start, 47) < 0) &&
-							(!(alTruthy(xalBadPlanSegmentP(p, start, pn)))))
-					},
-				)
-			},
-		)
+		return ((start < pn) &&
+			alTruthy(stringEqAt(p, 0, cacheDir)) &&
+			(alAt(p, alWrap((start - 1))) == 47) &&
+			(bytesFindByte(p, start, 47) < 0) &&
+			(!(alTruthy(xalBadPlanSegmentP(p, start, pn)))))
 	}
 }
 
@@ -9791,8 +9753,9 @@ func xalXifTraitCtrsP(cs any) bool {
 }
 
 // Check the method list of a __xa_trait_meta record: each entry is
-// `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)])` with a declared
-// return type; the fifth slot carries the method's contracts to impls in sibling units.
+// `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)] [<default-p>])`
+// with a declared return type; the fifth slot carries the method's contracts to impls in sibling units and the
+// optional Wave-T11 sixth slot marks a method the trait declares a default body for.
 func xalXifTraitMethodsP(ms any) bool {
 	if (ms == nil) {
 		return true
@@ -9800,14 +9763,67 @@ func xalXifTraitMethodsP(ms any) bool {
 		m := alHead(ms)
 		if (pairp(m) &&
 			alTruthy(xalXifProperListP(m)) &&
-			((xalListLen(m) == 4) ||
-				((xalListLen(m) == 5) && pairp(nth(4, m)) && alTruthy(xalXifTraitCtrsP(nth(4, m))))) &&
+			alTruthy(xalXifTraitMethodShapeP(m)) &&
 			stringp(nth(0, m)) &&
 			(alLen(nth(0, m)) > 0) &&
 			alTruthy(xalXifTraitParamsP(nth(1, m))) &&
 			(!(nth(2, m) == nil)) &&
 			alTruthy(xalXifStrListP(nth(3, m)))) {
 			return xalXifTraitMethodsP(alTail(ms))
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Check the slot count and optional tail slots of one trait method entry: 4 bare slots, a 5th carrying the
+// method's contract clauses, or a Wave-T11 6th marking a method the trait declares a default body for (whose
+// contract slot may be empty).
+func xalXifTraitMethodShapeP(m any) bool {
+	n := xalListLen(m)
+	if (n == 4) {
+		return true
+	} else if (n == 5) {
+		return (pairp(nth(4, m)) && alTruthy(xalXifTraitCtrsP(nth(4, m))))
+	} else if (n == 6) {
+		return (((nth(4, m) == nil) || (pairp(nth(4, m)) && alTruthy(xalXifTraitCtrsP(nth(4, m))))) &&
+			((nth(5, m) == nil) || alEqual(nth(5, m), true)))
+	} else {
+		return nil
+	}
+}
+
+// Check the optional Wave-T11 supertrait slot of a __xa_trait_meta record: a proper list of non-empty lowercased
+// trait names, so `(trait (Ord a) :super (Eq a) ...)` publishes the supertraits an impl of `Ord` also owes.
+func xalXifTraitSupersP(ss any) bool {
+	if (ss == nil) {
+		return true
+	} else if pairp(ss) {
+		if (stringp(alHead(ss)) && (alLen(alHead(ss)) > 0)) {
+			return xalXifTraitSupersP(alTail(ss))
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Check the optional Wave-T11 constraint slot of a __xa_impl_meta record: a proper list of
+// `("<tparam>" "<trait>" ...)` entries, the obligations a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`
+// places on its type arguments.
+func xalXifImplConstraintsP(cs any) bool {
+	if (cs == nil) {
+		return true
+	} else if pairp(cs) {
+		c := alHead(cs)
+		if (pairp(c) &&
+			alTruthy(xalXifProperListP(c)) &&
+			(xalListLen(c) >= 2) &&
+			alTruthy(xalXifStrListP(c))) {
+			return xalXifImplConstraintsP(alTail(cs))
 		} else {
 			panic("non-exhaustive")
 		}
@@ -9849,231 +9865,263 @@ func xalXifValidMetaP(m string) bool {
 		return nil
 	} else {
 		fs := alAt(r, 1)
-		return alAnd(
-			pairp(fs),
-			func() any {
+		return (pairp(fs) &&
+			(alTail(fs) == nil) &&
+			alTruthy(func() any {
+				f := alHead(fs)
 				return alAnd(
-					(alTail(fs) == nil),
+					pairp(f),
 					func() any {
-						return func() any {
-							f := alHead(fs)
-							return alAnd(
-								pairp(f),
-								func() any {
-									return alAnd(
-										xalXifProperListP(f),
-										func() any {
-											return alAnd(
-												symbolp(alHead(f)),
-												func() any {
-													return func() any {
-														h := stringDowncase(alStr(alHead(f)))
-														if alEqual(h, "__xa_struct_meta") {
-															return alAnd(
-																(xalListLen(f) >= 4),
-																func() any {
-																	return alAnd(
-																		stringp(nth(1, f)),
-																		func() any {
-																			return alAnd(
-																				(alLen(nth(1, f)) > 0),
-																				func() any {
-																					return alAnd(
-																						numberp(nth(2, f)),
-																						func() any {
-																							return alAnd(
-																								(!(f64p(nth(2, f)))),
-																								func() any {
-																									return alAnd((nth(2, f) >= 0), func() any { return xalXifProperListP(nth(3, f)) })
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														} else if alEqual(h, "__xa_data_meta") {
-															return alAnd(
-																(xalListLen(f) >= 4),
-																func() any {
-																	return alAnd(
-																		stringp(nth(1, f)),
-																		func() any {
-																			return alAnd(
-																				(alLen(nth(1, f)) > 0),
-																				func() any {
-																					return alAnd(
-																						numberp(nth(2, f)),
-																						func() any {
-																							return alAnd((!(f64p(nth(2, f)))), func() any { return xalXifProperListP(nth(3, f)) })
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														} else if alEqual(h, "__xa_data_base") {
-															return ((xalListLen(f) == 3) &&
-																stringp(nth(1, f)) &&
-																(alLen(nth(1, f)) > 0) &&
-																numberp(nth(2, f)) &&
-																(!(f64p(nth(2, f)))) &&
-																(nth(2, f) >= 1000) &&
-																(nth(2, f) < 6401000) &&
-																(alMod(alWrap((nth(2, f) - 1000)), 64) == 0))
-														} else if alEqual(h, "__xa_type_meta") {
-															return alAnd(
-																(xalListLen(f) == 5),
-																func() any {
-																	return alAnd(
-																		stringp(nth(1, f)),
-																		func() any {
-																			return alAnd(
-																				(alLen(nth(1, f)) > 0),
-																				func() any {
-																					return alAnd(
-																						numberp(nth(2, f)),
-																						func() any {
-																							return alAnd(
-																								(!(f64p(nth(2, f)))),
-																								func() any {
-																									return alAnd(
-																										(nth(2, f) >= 0),
-																										func() any {
-																											return alAnd(xalXifStrListP(nth(3, f)), func() any { return (xalListLen(nth(3, f)) == nth(2, f)) })
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														} else if alEqual(h, "__xa_trait_meta") {
-															return alAnd(
-																(xalListLen(f) == 5),
-																func() any {
-																	return alAnd(
-																		stringp(nth(1, f)),
-																		func() any {
-																			return alAnd(
-																				(alLen(nth(1, f)) > 0),
-																				func() any {
-																					return alAnd(
-																						stringp(nth(2, f)),
-																						func() any {
-																							return alAnd(
-																								(alLen(nth(2, f)) > 0),
-																								func() any {
-																									return alAnd(
-																										stringp(nth(3, f)),
-																										func() any {
-																											return alAnd(
-																												(alLen(nth(3, f)) > 0),
-																												func() any {
-																													return alAnd(
-																														xalXifProperListP(nth(4, f)),
-																														func() any {
-																															return alAnd(pairp(nth(4, f)), func() any { return xalXifTraitMethodsP(nth(4, f)) })
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														} else if alEqual(h, "__xa_impl_meta") {
-															return alAnd(
-																(xalListLen(f) == 4),
-																func() any {
-																	return alAnd(
-																		stringp(nth(1, f)),
-																		func() any {
-																			return alAnd(
-																				(alLen(nth(1, f)) > 0),
-																				func() any {
-																					return alAnd(
-																						stringp(nth(2, f)),
-																						func() any {
-																							return alAnd(
-																								(alLen(nth(2, f)) > 0),
-																								func() any {
-																									return alAnd(
-																										xalXifProperListP(nth(3, f)),
-																										func() any {
-																											return alAnd(pairp(nth(3, f)), func() any { return xalXifImplMethodsP(nth(3, f)) })
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														} else if alEqual(h, "__xa_mod_meta") {
-															return alAnd(
-																(xalListLen(f) == 6),
-																func() any {
-																	return alAnd(
-																		stringp(nth(1, f)),
-																		func() any {
-																			return alAnd(
-																				(alLen(nth(1, f)) > 0),
-																				func() any {
-																					return alAnd(
-																						xalXifStrListP(nth(2, f)),
-																						func() any {
-																							return alAnd(
-																								xalXifTypListP(nth(3, f)),
-																								func() any {
-																									return alAnd(xalXifStrListP(nth(4, f)), func() any { return xalXifStrListP(nth(5, f)) })
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														} else {
-															return nil
-														}
-													}()
-												},
-											)
-										},
-									)
-								},
-							)
-						}()
+						return alAnd(
+							xalXifProperListP(f),
+							func() any {
+								return alAnd(
+									symbolp(alHead(f)),
+									func() any {
+										return func() any {
+											h := stringDowncase(alStr(alHead(f)))
+											if alEqual(h, "__xa_struct_meta") {
+												return alAnd(
+													(xalListLen(f) >= 4),
+													func() any {
+														return alAnd(
+															stringp(nth(1, f)),
+															func() any {
+																return alAnd(
+																	(alLen(nth(1, f)) > 0),
+																	func() any {
+																		return alAnd(
+																			numberp(nth(2, f)),
+																			func() any {
+																				return alAnd(
+																					(!(f64p(nth(2, f)))),
+																					func() any {
+																						return alAnd((nth(2, f) >= 0), func() any { return xalXifProperListP(nth(3, f)) })
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											} else if alEqual(h, "__xa_data_meta") {
+												return alAnd(
+													(xalListLen(f) >= 4),
+													func() any {
+														return alAnd(
+															stringp(nth(1, f)),
+															func() any {
+																return alAnd(
+																	(alLen(nth(1, f)) > 0),
+																	func() any {
+																		return alAnd(
+																			numberp(nth(2, f)),
+																			func() any {
+																				return alAnd((!(f64p(nth(2, f)))), func() any { return xalXifProperListP(nth(3, f)) })
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											} else if alEqual(h, "__xa_data_base") {
+												return ((xalListLen(f) == 3) &&
+													stringp(nth(1, f)) &&
+													(alLen(nth(1, f)) > 0) &&
+													numberp(nth(2, f)) &&
+													(!(f64p(nth(2, f)))) &&
+													(nth(2, f) >= 1000) &&
+													(nth(2, f) < 6401000) &&
+													(alMod(alWrap((nth(2, f) - 1000)), 64) == 0))
+											} else if alEqual(h, "__xa_type_meta") {
+												return alAnd(
+													(xalListLen(f) == 5),
+													func() any {
+														return alAnd(
+															stringp(nth(1, f)),
+															func() any {
+																return alAnd(
+																	(alLen(nth(1, f)) > 0),
+																	func() any {
+																		return alAnd(
+																			numberp(nth(2, f)),
+																			func() any {
+																				return alAnd(
+																					(!(f64p(nth(2, f)))),
+																					func() any {
+																						return alAnd(
+																							(nth(2, f) >= 0),
+																							func() any {
+																								return alAnd(xalXifStrListP(nth(3, f)), func() any { return (xalListLen(nth(3, f)) == nth(2, f)) })
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											} else if alEqual(h, "__xa_trait_meta") {
+												return alAnd(
+													(xalListLen(f) >= 5),
+													func() any {
+														return alAnd(
+															(xalListLen(f) <= 6),
+															func() any {
+																return alAnd(
+																	stringp(nth(1, f)),
+																	func() any {
+																		return alAnd(
+																			(alLen(nth(1, f)) > 0),
+																			func() any {
+																				return alAnd(
+																					stringp(nth(2, f)),
+																					func() any {
+																						return alAnd(
+																							(alLen(nth(2, f)) > 0),
+																							func() any {
+																								return alAnd(
+																									stringp(nth(3, f)),
+																									func() any {
+																										return alAnd(
+																											(alLen(nth(3, f)) > 0),
+																											func() any {
+																												return alAnd(
+																													xalXifProperListP(nth(4, f)),
+																													func() any {
+																														return alAnd(
+																															pairp(nth(4, f)),
+																															func() any {
+																																return alAnd(
+																																	xalXifTraitMethodsP(nth(4, f)),
+																																	func() any {
+																																		return alOr(
+																																			(xalListLen(f) == 5),
+																																			func() any {
+																																				return alAnd(xalXifProperListP(nth(5, f)), func() any { return xalXifTraitSupersP(nth(5, f)) })
+																																			},
+																																		)
+																																	},
+																																)
+																															},
+																														)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											} else if alEqual(h, "__xa_impl_meta") {
+												return alAnd(
+													(xalListLen(f) >= 4),
+													func() any {
+														return alAnd(
+															(xalListLen(f) <= 5),
+															func() any {
+																return alAnd(
+																	stringp(nth(1, f)),
+																	func() any {
+																		return alAnd(
+																			(alLen(nth(1, f)) > 0),
+																			func() any {
+																				return alAnd(
+																					stringp(nth(2, f)),
+																					func() any {
+																						return alAnd(
+																							(alLen(nth(2, f)) > 0),
+																							func() any {
+																								return alAnd(
+																									xalXifProperListP(nth(3, f)),
+																									func() any {
+																										return alAnd(
+																											pairp(nth(3, f)),
+																											func() any {
+																												return alAnd(
+																													xalXifImplMethodsP(nth(3, f)),
+																													func() any {
+																														return alOr(
+																															(xalListLen(f) == 4),
+																															func() any {
+																																return alAnd(xalXifProperListP(nth(4, f)), func() any { return xalXifImplConstraintsP(nth(4, f)) })
+																															},
+																														)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											} else if alEqual(h, "__xa_mod_meta") {
+												return alAnd(
+													(xalListLen(f) == 6),
+													func() any {
+														return alAnd(
+															stringp(nth(1, f)),
+															func() any {
+																return alAnd(
+																	(alLen(nth(1, f)) > 0),
+																	func() any {
+																		return alAnd(
+																			xalXifStrListP(nth(2, f)),
+																			func() any {
+																				return alAnd(
+																					xalXifTypListP(nth(3, f)),
+																					func() any {
+																						return alAnd(xalXifStrListP(nth(4, f)), func() any { return xalXifStrListP(nth(5, f)) })
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											} else {
+												return nil
+											}
+										}()
+									},
+								)
+							},
+						)
 					},
 				)
-			},
-		)
+			}()))
 	}
 }
 
@@ -10090,22 +10138,8 @@ func xalXifSymListP(xs any) bool {
 
 // Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
 func xalXifHdrTparamP(x any) bool {
-	return alOr(
-		(symbolp(x) && (!(x == nil))),
-		func() any {
-			return alAnd(
-				pairp(x),
-				func() any {
-					return alAnd(
-						xalXifProperListP(x),
-						func() any {
-							return alAnd(pairp(alTail(x)), func() any { return xalXifSymListP(x) })
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((symbolp(x) && (!(x == nil))) ||
+		(pairp(x) && alTruthy(xalXifProperListP(x)) && pairp(alTail(x)) && alTruthy(xalXifSymListP(x))))
 }
 
 // Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
@@ -10150,81 +10184,73 @@ func xalXifValidStubArP(name string, ar int64, stub string) bool {
 		return nil
 	} else {
 		fs := alAt(r, 1)
-		return alAnd(
-			pairp(fs),
-			func() any {
+		return (pairp(fs) &&
+			(alTail(fs) == nil) &&
+			alTruthy(func() any {
+				f := alHead(fs)
 				return alAnd(
-					(alTail(fs) == nil),
+					pairp(f),
 					func() any {
-						return func() any {
-							f := alHead(fs)
-							return alAnd(
-								pairp(f),
-								func() any {
-									return alAnd(
-										xalXifProperListP(f),
-										func() any {
-											return alAnd(
-												symbolp(alHead(f)),
-												func() any {
-													return alAnd(
-														func() any {
-															h := stringDowncase(alStr(alHead(f)))
-															return (alEqual(h, "def") || alEqual(h, "defun"))
-														}(),
-														func() any {
-															return alAnd(
-																pairp(alTail(f)),
-																func() any {
-																	return alAnd(
-																		pairp(alTail(alTail(f))),
-																		func() any {
-																			return alAnd(
-																				pairp(alTail(alTail(alTail(f)))),
-																				func() any {
-																					return alAnd(
-																						xalXifProperListP(nth(2, f)),
-																						func() any {
-																							return alAnd(
-																								((ar < 0) || (xalXifParamCount(nth(2, f), 0) == ar)),
-																								func() any {
-																									return func() any {
-																										hdr := nth(1, f)
-																										if (symbolp(hdr) && (!(hdr == nil))) {
-																											return alEqual(stringDowncase(alStr(hdr)), stringDowncase(name))
-																										} else if (pairp(hdr) &&
-																											symbolp(alHead(hdr)) &&
-																											(!(alHead(hdr) == nil)) &&
-																											pairp(alTail(hdr)) &&
-																											alTruthy(xalXifHdrTparamListP(alTail(hdr)))) {
-																											return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
-																										} else {
-																											return nil
-																										}
-																									}()
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						}()
+						return alAnd(
+							xalXifProperListP(f),
+							func() any {
+								return alAnd(
+									symbolp(alHead(f)),
+									func() any {
+										return alAnd(
+											func() any {
+												h := stringDowncase(alStr(alHead(f)))
+												return (alEqual(h, "def") || alEqual(h, "defun"))
+											}(),
+											func() any {
+												return alAnd(
+													pairp(alTail(f)),
+													func() any {
+														return alAnd(
+															pairp(alTail(alTail(f))),
+															func() any {
+																return alAnd(
+																	pairp(alTail(alTail(alTail(f)))),
+																	func() any {
+																		return alAnd(
+																			xalXifProperListP(nth(2, f)),
+																			func() any {
+																				return alAnd(
+																					((ar < 0) || (xalXifParamCount(nth(2, f), 0) == ar)),
+																					func() any {
+																						return func() any {
+																							hdr := nth(1, f)
+																							if (symbolp(hdr) && (!(hdr == nil))) {
+																								return alEqual(stringDowncase(alStr(hdr)), stringDowncase(name))
+																							} else if (pairp(hdr) &&
+																								symbolp(alHead(hdr)) &&
+																								(!(alHead(hdr) == nil)) &&
+																								pairp(alTail(hdr)) &&
+																								alTruthy(xalXifHdrTparamListP(alTail(hdr)))) {
+																								return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
+																							} else {
+																								return nil
+																							}
+																						}()
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
 					},
 				)
-			},
-		)
+			}()))
 	}
 }
 
@@ -11118,12 +11144,8 @@ func xalXifOneFieldHitSib(nstr string, sigs XalVecList, tparams any, self int64,
 			p2 := func() any { if (pairp(ps) && pairp(alTail(ps))) { return alHead(alTail(ps)) }; return nil }()
 			if (symbolp(p2) && (!(p2 == nil))) {
 				tok := stringDowncase(alStr(p2))
-				return alAnd(
-					(!(alTruthy(xalXifStrInList(tok, tparams)))),
-					func() any {
-						return xalXifHasSibIdx(xalXifTrigIdxs(tok, tmap), self)
-					},
-				)
+				return ((!(alTruthy(xalXifStrInList(tok, tparams)))) &&
+					alTruthy(xalXifHasSibIdx(xalXifTrigIdxs(tok, tmap), self)))
 			} else {
 				panic("non-exhaustive")
 			}
@@ -11148,22 +11170,10 @@ func xalXifSdMetaNeedsP(m string, sigs XalVecList, self int64, tmap map[string]X
 			if alTruthy(xalXifSymsHitSib(xalXifSymsLoop([]any{rawftypes}, nil), tparams, self, tmap)) {
 				return true
 			} else {
-				return alAnd(
-					(nf == 2),
-					func() any {
-						return alAnd(
-							alEqual(ftypes, []any{0, 0}),
-							func() any {
-								return alAnd(
-									alEqual(rawftypes, []any{0, 0}),
-									func() any {
-										return xalXifOneFieldHitSib(nstr, sigs, tparams, self, tmap)
-									},
-								)
-							},
-						)
-					},
-				)
+				return ((nf == 2) &&
+					alEqual(ftypes, []any{0, 0}) &&
+					alEqual(rawftypes, []any{0, 0}) &&
+					alTruthy(xalXifOneFieldHitSib(nstr, sigs, tparams, self, tmap)))
 			}
 		}
 	} else if alTruthy(stringEqAt(m, 0, "(__xa_data_meta")) {
@@ -12859,52 +12869,16 @@ func xalMacSkipStr(s string, i int64, n int64) int64 {
 
 // Test whether index i begins a delimiter-terminated case-insensitive 'defmacro' keyword.
 func xalMacMatchAtP(s string, i int64, n int64) bool {
-	return alAnd(
-		(alWrap((i + 8)) <= n),
-		func() any {
-			return alAnd(
-				(xalMacTolower(alAt(s, i)) == 100),
-				func() any {
-					return alAnd(
-						(xalMacTolower(alAt(s, alWrap((i + 1)))) == 101),
-						func() any {
-							return alAnd(
-								(xalMacTolower(alAt(s, alWrap((i + 2)))) == 102),
-								func() any {
-									return alAnd(
-										(xalMacTolower(alAt(s, alWrap((i + 3)))) == 109),
-										func() any {
-											return alAnd(
-												(xalMacTolower(alAt(s, alWrap((i + 4)))) == 97),
-												func() any {
-													return alAnd(
-														(xalMacTolower(alAt(s, alWrap((i + 5)))) == 99),
-														func() any {
-															return alAnd(
-																(xalMacTolower(alAt(s, alWrap((i + 6)))) == 114),
-																func() any {
-																	return alAnd(
-																		(xalMacTolower(alAt(s, alWrap((i + 7)))) == 111),
-																		func() any {
-																			return alOr((alWrap((i + 8)) == n), func() any { return xalMacDelimP(alAt(s, alWrap((i + 8)))) })
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((alWrap((i + 8)) <= n) &&
+		(xalMacTolower(alAt(s, i)) == 100) &&
+		(xalMacTolower(alAt(s, alWrap((i + 1)))) == 101) &&
+		(xalMacTolower(alAt(s, alWrap((i + 2)))) == 102) &&
+		(xalMacTolower(alAt(s, alWrap((i + 3)))) == 109) &&
+		(xalMacTolower(alAt(s, alWrap((i + 4)))) == 97) &&
+		(xalMacTolower(alAt(s, alWrap((i + 5)))) == 99) &&
+		(xalMacTolower(alAt(s, alWrap((i + 6)))) == 114) &&
+		(xalMacTolower(alAt(s, alWrap((i + 7)))) == 111) &&
+		((alWrap((i + 8)) == n) || alTruthy(xalMacDelimP(alAt(s, alWrap((i + 8)))))))
 }
 
 // Decode a backslash escape inside a '|...|' escaped symbol during defmacro prescanning.
@@ -13001,20 +12975,12 @@ func xalMayHaveDefmacroLoop(s string, i int64, n int64, prevDelim bool) bool {
 // A vertical bar keeps the slow path: escapes can spell defmacro without that byte substring.
 // local
 func xalMayHaveDefmacroP(s *string) bool {
-	return alAnd(
-		s,
-		func() any {
-			return alAnd(
-				((bytesFindByte(s, 0, 124) >= 0) || (stringFind(stringDowncase(s), "defmacro", 0) >= 0)),
-				func() any {
-					return func() any {
-						n := alLen(s)
-						return xalMayHaveDefmacroLoop(s, xalSkipShebang(s, n), n, true)
-					}()
-				},
-			)
-		},
-	)
+	return (alTruthy(s) &&
+		((bytesFindByte(s, 0, 124) >= 0) || (stringFind(stringDowncase(s), "defmacro", 0) >= 0)) &&
+		alTruthy(func() any {
+			n := alLen(s)
+			return xalMayHaveDefmacroLoop(s, xalSkipShebang(s, n), n, true)
+		}()))
 }
 
 // Check all TOCTOU-verified manifest sources (reusing in-memory src-map when present) to see if any unit contains a defmacro.
@@ -16366,7 +16332,58 @@ func xalRunSelfTestT9cTypes() any {
 		} else if ((!alTruthy(m2)) || alEqual(k1, k2)) {
 			return "Self-test failed: xal-iface-header-key missed a trait method signature change"
 		} else {
+			return xalRunSelfTestT11Types()
+		}
+	}
+}
+
+// Verify Wave-T11 linking support: `int`/`num` primitive types survive an XIF1 stub round trip, a
+// `__xa_trait_meta` may carry the `:super` supertrait slot and a default-method marker on a method entry, a
+// `__xa_impl_meta` may carry the constraint slot of a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`, and
+// XSG8 scanning keeps both an impl method clause and a trait's default method out of the top-level table.
+func xalRunSelfTestT11Types() any {
+	stubInt := "(def t11-f ((x int) (y num)) -> int nil)"
+	stubIntOr := "(def t11-g ((x (or int str)) (y (? num))) -> (or int f64) nil)"
+	metaSuper := alCat("(__xa_trait_meta \"ord\" \"Ord\" \"a\" ", "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil) ", "(\"lt\" ((\"x\" a) (\"y\" a)) bool nil nil t)) (\"eq\"))")
+	metaSuperBad := alCat("(__xa_trait_meta \"ord\" \"Ord\" \"a\" ", "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) (5))")
+	metaSuperDotted := alCat("(__xa_trait_meta \"ord\" \"Ord\" \"a\" ", "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) . \"eq\")")
+	metaImplCon := alCat("(__xa_impl_meta \"ord\" \"list\" ", "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\" \"ord\")))")
+	metaImplConBad := alCat("(__xa_impl_meta \"ord\" \"list\" ", "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\")))")
+	metaMethodOver := alCat("(__xa_trait_meta \"ord\" \"Ord\" \"a\" ", "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil nil t 9)))")
+	srcT11 := alCat("(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> int)\n", "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n", "(impl (Ord int) (def cmp ((x int) (y int)) -> int (fx- x y)))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((x (list a)) (y (list a))) -> int 0))\n", "(def (t11-max (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n")
+	sigT11 := xalScanSigs(srcT11)
+	dfT11 := alAt(sigT11, 0)
+	xifT11 := alCat("XIF1\nT ord eq cmp lt t11-max\n", "M ", metaSuper, "\n", "M ", metaImplCon, "\n", "S t11-f 2 ", stubInt, "\n")
+	rec, perr := xalXifParse(xifT11)
+	if alTruthy(perr) {
+		return alCat("Self-test failed: T11 interface parse: ", perr)
+	} else if (!(alTruthy(xalXifValidStubP("t11-f", stubInt)) && alTruthy(xalXifValidStubP("t11-g", stubIntOr)))) {
+		return "Self-test failed: XIF1 rejected an int/num stub"
+	} else if (!alTruthy(xalXifValidMetaP(metaSuper))) {
+		return "Self-test failed: XIF1 rejected a T11 trait meta with a :super slot or a default-method marker"
+	} else if (!alTruthy(xalXifValidMetaP(metaImplCon))) {
+		return "Self-test failed: XIF1 rejected a T11 parameterized impl meta"
+	} else if (alTruthy(xalXifValidMetaP(metaSuperBad)) ||
+		alTruthy(xalXifValidMetaP(metaSuperDotted)) ||
+		alTruthy(xalXifValidMetaP(metaImplConBad)) ||
+		alTruthy(xalXifValidMetaP(metaMethodOver))) {
+		return "Self-test failed: XIF1 accepted a malformed T11 trait/impl meta"
+	} else if (!((xalListLen(alAt(rec, 2)) == 1) &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 0), "t11-f") &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 2), stubInt))) {
+		return "Self-test failed: XIF1 did not round-trip an int/num stub"
+	} else if (!(alMapGetOr(dfT11, "t11-max", -1) == 2)) {
+		return "Self-test failed: XSG8 sig scan miscounted a T11 trait-constrained generic def"
+	} else if alHas(dfT11, "cmp") {
+		return "Self-test failed: XSG8 sig scan exported a T11 impl method clause as a top-level definition"
+	} else if alHas(dfT11, "lt") {
+		return "Self-test failed: XSG8 sig scan exported a trait default method as a top-level definition"
+	} else {
+		k3, m3 := xalIfaceHeaderKey(srcT11, "c3")
+		if alTruthy(m3) {
 			return nil
+		} else {
+			return "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free"
 		}
 	}
 }
