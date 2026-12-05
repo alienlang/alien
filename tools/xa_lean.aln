@@ -1036,6 +1036,38 @@
       (equal s "f32-vec") (equal s "i32-vec")
       (equal s "u8-vec")))
 
+;; Recognizes packed numeric vector base type names supporting length-indexed `(T N)` syntax.
+(def- xal-packed-vec-base-p ((s str)) -> bool
+  (or (equal s "i64-vec") (equal s "i32-vec") (equal s "u8-vec")
+      (equal s "f64-vec") (equal s "f32-vec")))
+
+;; Validates a length-indexed vector bound: exact non-negative integer literal <= 1048576.
+(def- xal-vec-len-lit-p (n) -> bool
+  (and (numberp n)
+       (not (f64p n))
+       (xal-is-int-str (str n))
+       (>= n 0)
+       (<= n 1048576)))
+
+;; Returns the exact length literal of a length-indexed packed numeric vector type, or nil otherwise.
+(def- xal-packed-vec-type-len (ty)
+  (if (and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
+           (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t))
+           (xal-packed-vec-base-p (xal-unbang-type-str (car ty)))
+           (xal-vec-len-lit-p (cadr ty)))
+    (cadr ty)
+    nil))
+
+;; Returns the exact length literal of any length-indexed vector type (`(vec T N)` or packed), or nil otherwise.
+(def- xal-vec-type-len (ty)
+  (cond
+    ((and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 3)
+          (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t))
+          (equal (xal-unbang-type-str (car ty)) "vec")
+          (xal-vec-len-lit-p (nth 2 ty)))
+     (nth 2 ty))
+    (t (xal-packed-vec-type-len ty))))
+
 ;; Lowercases a type name and strips a valid leading linear-ownership '!' sigil.
 (def xal-unbang-type-str (sym)
   (let ((s (string-downcase (if (symbolp sym) (str sym) sym))))
@@ -1085,8 +1117,9 @@
 (def xal-struct-raw-i64-p (srec)
   (let ((ftypes (at srec 2))
         (has-t (at srec 3))
-        (tparams (at srec 4)))
-    (and has-t (null tparams) (pairp ftypes)
+        (tparams (at srec 4))
+        (eparams (if (fx>= (len srec) 6) (at srec 5) nil)))
+    (and has-t (null tparams) (null eparams) (pairp ftypes)
          (fx<= (xal-proper-list-len ftypes) 6)
          (xal-all-i64-types-p ftypes))))
 
@@ -1094,8 +1127,9 @@
 (def xal-struct-raw-f64-p (srec)
   (let ((ftypes (at srec 2))
         (has-t (at srec 3))
-        (tparams (at srec 4)))
-    (and has-t (null tparams) (pairp ftypes)
+        (tparams (at srec 4))
+        (eparams (if (fx>= (len srec) 6) (at srec 5) nil)))
+    (and has-t (null tparams) (null eparams) (pairp ftypes)
          (fx<= (xal-proper-list-len ftypes) 6)
          (xal-list-all-p (lambda (ty) (xal-f64-type-p ty)) ftypes))))
 
@@ -1267,10 +1301,11 @@
      (or (xal-type-has-impure-fn-p (car ty))
          (xal-type-has-impure-fn-p (cdr ty))))))
 
-;; Checks that a type expression is admissible in pure Lean extraction (no `future` or concrete impure `fn` caps).
+;; Checks that a type expression is admissible in pure Lean extraction (no `future`, concrete impure `fn` caps, or impure effect instantiations).
 (def xal-type-pure-ok-p (ty)
   (and (not (xal-type-has-future-p ty))
-       (not (xal-type-has-impure-fn-p ty))))
+       (not (xal-type-has-impure-fn-p ty))
+       (not (xal-eff-has-concrete-cap-p ty))))
 
 ;; Verifies pure-type admissibility across a list of optional type expressions (nil entries are untyped).
 (def xal-opt-types-pure-ok-p (tys)
@@ -1423,7 +1458,63 @@
      (xal-or-member-list-eff-p (cdr xs) tmap epset t))
     (t nil)))
 
-;; Recognizes valid built-in, nullable, union, parameterized pid, tuple, future, effect-annotated fn, and user Alien type expressions.
+;; Converts a header's ordered parameter list into a `tmap` entry (`0` for arity-0, else `'type`/`'eff` kind list).
+(def- xal-tmap-entry-from-params-loop (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (xal-tmap-entry-from-params-loop (cdr ps)
+      (cons (if (xal-eff-var-sym-p (car ps)) 'eff 'type) acc))))
+
+;; Encodes a type declaration's header parameter list as `0` or an ordered `'type`/`'eff` kind list.
+(def- xal-tmap-entry-from-params (all-params)
+  (if (null all-params)
+    0
+    (xal-tmap-entry-from-params-loop all-params nil)))
+
+;; Tests whether a `tmap` entry denotes an arity-0 type or bound type parameter.
+(def- xal-tmap-entry-is-zero-p (ent)
+  (and (numberp ent) (fx= ent 0)))
+
+;; Returns the total parameter arity of a `tmap` entry (`0` for arity-0, list length for generic, `-1` if absent).
+(def- xal-tmap-entry-arity (ent)
+  (cond
+    ((numberp ent) ent)
+    ((pairp ent) (xal-proper-list-len ent))
+    (t -1)))
+
+;; Validates positional type and effect arguments against a generic declaration's `'type`/`'eff` kind list.
+(def- xal-check-type-app-args-eff-p (args kinds tmap epset)
+  (cond
+    ((and (null args) (null kinds)) t)
+    ((or (null args) (null kinds) (not (pairp args)) (not (pairp kinds))) nil)
+    ((eq (car kinds) 'eff)
+     (if (xal-fn-eff-spec-valid-p (car args) epset)
+       (xal-check-type-app-args-eff-p (cdr args) (cdr kinds) tmap epset)
+       nil))
+    ((xal-type-expr-p-with-eff (car args) tmap epset nil t)
+     (xal-check-type-app-args-eff-p (cdr args) (cdr kinds) tmap epset))
+    (t nil)))
+
+;; Filters only value-type arguments from a use-site argument list matching a declaration's ordered header params.
+(def- xal-filter-type-args (targs all-params acc)
+  (cond
+    ((or (null targs) (null all-params)) (reverse acc))
+    ((xal-eff-var-sym-p (car all-params))
+     (xal-filter-type-args (cdr targs) (cdr all-params) acc))
+    (t
+     (xal-filter-type-args (cdr targs) (cdr all-params) (cons (car targs) acc)))))
+
+;; Verifies that no effect-position argument in a generic type application contains a concrete impure capability.
+(def- xal-eff-args-pure-p (targs all-params)
+  (cond
+    ((or (null targs) (null all-params)) t)
+    ((xal-eff-var-sym-p (car all-params))
+     (if (xal-eff-has-concrete-cap-p (car targs))
+       nil
+       (xal-eff-args-pure-p (cdr targs) (cdr all-params))))
+    (t (xal-eff-args-pure-p (cdr targs) (cdr all-params)))))
+
+;; Recognizes valid built-in, nullable, union, parameterized pid, length-indexed vec, tuple, future, effect-annotated fn, and user Alien type expressions.
 (def xal-type-expr-p-with-eff (expr tmap epset allow-bang in-arg)
   (cond
     ((null expr) (null in-arg))
@@ -1434,7 +1525,7 @@
         (and allow-bang (xal-known-type-sym-p expr)))
        (t
         (or (xal-known-type-sym-p expr)
-            (and (not (null tmap)) (has tmap expr) (fx= (get tmap expr) 0))))))
+            (and (not (null tmap)) (has tmap expr) (xal-tmap-entry-is-zero-p (get tmap expr)))))))
     ((and (pairp expr)
        (xal-proper-list-p expr)
        (symbolp (car expr))
@@ -1450,11 +1541,27 @@
           (and allow-bang
                (cond
                  ((equal s "vec")
-                  (and (fx= n 1) (xal-type-expr-p-with-eff (car args) tmap epset nil t)))
+                  (cond
+                    ((fx= n 1) (xal-type-expr-p-with-eff (car args) tmap epset nil t))
+                    ((fx= n 2)
+                     (and (xal-type-expr-p-with-eff (car args) tmap epset nil t)
+                          (xal-vec-len-lit-p (cadr args))))
+                    (t nil)))
+                 ((xal-packed-vec-base-p s)
+                  (and (fx= n 1) (xal-vec-len-lit-p (car args))))
                  ((equal s "map")
                   (and (fx= n 2) (xal-type-expr-list-eff-p args tmap epset nil)))
                  (t nil))))
-         ((or (equal s "list") (equal s "vec") (equal s "pvec") (equal s "?") (equal s "future") (equal s "pid"))
+         ((equal s "vec")
+          (cond
+            ((fx= n 1) (xal-type-expr-p-with-eff (car args) tmap epset nil t))
+            ((fx= n 2)
+             (and (xal-type-expr-p-with-eff (car args) tmap epset nil t)
+                  (xal-vec-len-lit-p (cadr args))))
+            (t nil)))
+         ((xal-packed-vec-base-p s)
+          (and (fx= n 1) (xal-vec-len-lit-p (car args))))
+         ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future") (equal s "pid"))
           (and (fx= n 1) (xal-type-expr-p-with-eff (car args) tmap epset nil t)))
          ((equal s "or")
           (and (fx>= n 2) (xal-or-member-list-eff-p args tmap epset nil)))
@@ -1467,7 +1574,7 @@
          ((equal s "struct")
           (and (fx= n 1) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t))
                (not (xal-known-type-sym-p (car args)))
-               (not (null tmap)) (has tmap (car args)) (fx= (get tmap (car args)) 0)))
+               (not (null tmap)) (has tmap (car args)) (xal-tmap-entry-is-zero-p (get tmap (car args)))))
          ((or (equal s "fn") (equal s "function"))
           (and (or (fx= n 2) (fx= n 3))
                (xal-proper-list-p (car args))
@@ -1475,8 +1582,9 @@
                (xal-type-expr-p-with-eff (cadr args) tmap epset nil t)
                (or (fx= n 2) (xal-fn-eff-spec-valid-p (nth 2 args) epset))))
          (t
-          (let ((nt (if (null tmap) 0 (get-or tmap hd 0))))
-            (and (fx> nt 0) (fx= n nt) (xal-type-expr-list-eff-p args tmap epset nil)))))))
+          (let ((ent (if (null tmap) nil (get tmap hd))))
+            (and (pairp ent) (fx= n (xal-proper-list-len ent))
+                 (xal-check-type-app-args-eff-p args ent tmap epset)))))))
     (t nil)))
 
 ;; Validates that a `&rest` parameter's expanded type annotation is `list` or `(list T)` with a valid non-unique element type.
@@ -1559,13 +1667,18 @@
         ((not (symbolp t0)) (cons t0 p0))
         (t
          (let* ((ts (string-downcase (str t0)))
-                (nt (if (or (null tmap) (not (has tmap t0))) 0 (get tmap t0))))
+                (ent (if (or (null tmap) (not (has tmap t0))) nil (get tmap t0)))
+                (nt (xal-tmap-entry-arity ent)))
            (cond
              ((or (equal ts "values") (equal ts "fn") (equal ts "function")
                   (equal ts "struct") (equal ts "?") (equal ts "tuple") (equal ts "or")) (cons rawret nil))
              ((fx> nt 0)
               (cond
-                ((and (fx= nt 1) (not mres) (xal-type-expr-p-with-eff p0 tmap epset nil t)) (cons rawret nil))
+                ((and (fx= nt 1) (not mres) (pairp ent)
+                      (if (eq (car ent) 'eff)
+                        (xal-fn-eff-spec-valid-p p0 epset)
+                        (xal-type-expr-p-with-eff p0 tmap epset nil t)))
+                 (cons rawret nil))
                 (mres (cons t0 p0))
                 (t (cons rawret nil))))
              ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec") (equal ts "future") (equal ts "pid"))
@@ -1675,14 +1788,14 @@
     (t
      (cons nil (cat "Type error: invalid function name " (format-sexp hdr))))))
 
-;; Parses a plain `Alias` or generic `(Alias tp1 tp2 ...)` type alias header, rejecting reserved/builtin names and bad tparams.
+;; Parses a plain `Alias` or generic `(Alias tp1 !e ...)` type alias header, returning `(t . (vec name all-params tparams eparams))`.
 (def xal-parse-type-alias-header-checked (hdr)
   (cond
     ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t)) (not (eq hdr '_)))
      (let ((s (string-downcase (str hdr))))
        (if (or (fx= (len s) 0) (fx= (at s 0) 33) (xal-reserved-type-name-p hdr))
          (cons nil (cat "Type error: invalid type alias name " (str hdr)))
-         (cons t (cons hdr nil)))))
+         (cons t (vec hdr nil nil nil)))))
     ((pairp hdr)
      (if (not (xal-proper-list-p hdr))
        (cons nil (cat "Type error: malformed type alias header " (format-sexp hdr)))
@@ -1695,8 +1808,8 @@
            ((null (cdr hdr))
             (cons nil (cat "Type error: generic type alias " (str nm) " expects at least 1 type parameter")))
            (t
-            (xal-let-ok ((tps (xal-parse-tparams-checked (cdr hdr) (str nm) (map) nil)))
-              (cons t (cons nm tps))))))))
+            (xal-let-ok ((te (xal-parse-defun-tparams-checked (cdr hdr) (str nm) (map) (map) nil nil)))
+              (cons t (vec nm (cdr hdr) (car te) (cdr te)))))))))
     (t
      (cons nil (cat "Type error: invalid type alias header " (format-sexp hdr))))))
 
@@ -1780,21 +1893,23 @@
               (not (fx= (at s 0) 33))
               (not (xal-reserved-type-name-p nm))))))
 
-;; Parses a struct or data header (`Name` or `(Name T1 T2 ...)`) into (type-name . type-params).
+;; Parses a struct or data header (`Name` or `(Name T1 !e ...)`) into `(vec name all-params tparams eparams)` or nil.
 (def xal-parse-type-header (hdr)
   (cond
     ((xal-type-decl-name-valid-p hdr)
-     (cons hdr nil))
+     (vec hdr nil nil nil))
     ((and (pairp hdr)
        (xal-proper-list-p hdr)
        (fx>= (xal-proper-list-len hdr) 2)
-       (xal-type-decl-name-valid-p (car hdr))
-       (xal-check-tparams-loop (cdr hdr) (map)))
-     (cons (car hdr) (cdr hdr)))
+       (xal-type-decl-name-valid-p (car hdr)))
+     (let ((te (xal-parse-defun-tparams-checked (cdr hdr) (str (car hdr)) (map) (map) nil nil)))
+       (if (car te)
+         (vec (car hdr) (cdr hdr) (car (cdr te)) (cdr (cdr te)))
+         nil)))
     (t nil)))
 
-;; Pre-scans top-level struct/data forms to map each user type name to its generic arity.
-(def xal-collect-type-names-loop ((forms (list any)) (tmap xal-SymIntUMap)) -> xal-SymIntUMap
+;; Pre-scans top-level struct/data forms to map each user type name to its generic param-kind entry.
+(def xal-collect-type-names-loop ((forms (list any)) (tmap xal-SymAnyUMap)) -> xal-SymAnyUMap
   (if (null forms)
     tmap
     (let ((f (car forms)))
@@ -1806,7 +1921,7 @@
         (let ((hdr (xal-parse-type-header (cadr f))))
           (if (not (null hdr))
             (xal-collect-type-names-loop (cdr forms)
-              (put tmap (car hdr) (xal-proper-list-len (cdr hdr))))
+              (put tmap (at hdr 0) (xal-tmap-entry-from-params (at hdr 1))))
             (xal-collect-type-names-loop (cdr forms) tmap)))
         (xal-collect-type-names-loop (cdr forms) tmap)))))
 
@@ -1829,7 +1944,7 @@
          (t f0))))
     (t r2)))
 
-;; Returns nil or (vec sname fields ftypes has-t tparams)
+;; Returns nil or (vec sname fields ftypes has-t tparams eparams all-params)
 (def xal-parse-defstruct-form-with (f tmap)
   (if (and (pairp f)
         (or (xaln-tag-p f 'defstruct) (xaln-tag-p f 'struct))
@@ -1837,16 +1952,18 @@
     (let ((hdr (xal-parse-type-header (cadr f))))
       (if (null hdr)
         nil
-        (let* ((sn (car hdr))
-               (tparams (cdr hdr))
+        (let* ((sn (at hdr 0))
+               (all-params (at hdr 1))
+               (tparams (at hdr 2))
+               (eparams (at hdr 3))
                (r2 (cddr f))
                (raw (xal-defstruct-raw-fields-with r2 tmap tparams))
                (pres (xal-parse-param-list raw)))
           (if (or (null (car pres)) (not (null (at (cdr pres) 3))))
             nil
             (let* ((info (cdr pres))
-                   (has-t (or (at info 2) (not (null tparams)))))
-              (vec sn (at info 0) (at info 1) has-t tparams))))))
+                   (has-t (or (at info 2) (not (null all-params)))))
+              (vec sn (at info 0) (at info 1) has-t tparams eparams all-params))))))
     nil))
 
 ;; Parses a defstruct/struct declaration without an external user-type map.
@@ -1875,14 +1992,14 @@
         (cons nil nil)
         (xal-parse-data-variants-loop (cdr vs) (cons vr acc))))))
 
-;; Returns nil or (vec tname variants tparams) where each variant is (vec vname fields ftypes)
+;; Returns nil or (vec tname variants tparams eparams all-params) where each variant is (vec vname fields ftypes)
 (def xal-parse-data-form (f)
   (if (and (pairp f) (xaln-tag-p f 'data) (fx>= (xal-proper-list-len f) 2))
     (let ((hdr (xal-parse-type-header (cadr f))))
       (if (null hdr)
         nil
         (xal-let-ok-nil ((vres (xal-parse-data-variants-loop (cddr f) nil)))
-          (vec (car hdr) vres (cdr hdr)))))
+          (vec (at hdr 0) vres (at hdr 2) (at hdr 3) (at hdr 1)))))
     nil))
 
 ;; Finds the index of the final `/` byte in a module-qualified identifier string.
@@ -2002,13 +2119,17 @@
 (def xal-check-opt-types-valid-p (tys tmap)
   (xal-check-opt-types-valid-with-p tys tmap t))
 
-;; Validates all field type annotations across every variant of a parsed data declaration (rejecting `!` fields).
-(def xal-check-variants-types-valid-p (vs tmap)
+;; Validates all field type annotations across every variant of a parsed data declaration under declared effect vars (rejecting `!` fields).
+(def xal-check-variants-types-valid-eff-p (vs tmap epset)
   (cond
     ((null vs) t)
-    ((xal-check-opt-types-valid-with-p (at (car vs) 2) tmap nil)
-     (xal-check-variants-types-valid-p (cdr vs) tmap))
+    ((xal-check-opt-types-valid-eff-p (at (car vs) 2) tmap epset nil nil)
+     (xal-check-variants-types-valid-eff-p (cdr vs) tmap epset))
     (t nil)))
+
+;; Validates all field type annotations across every variant of a parsed data declaration (rejecting `!` fields).
+(def xal-check-variants-types-valid-p (vs tmap)
+  (xal-check-variants-types-valid-eff-p vs tmap nil))
 
 ;; Collects all type parameters declared by generic structs and data types into tmap for defun signature validation.
 (def xal-collect-all-tparams-tmap (parsed tmap)
@@ -2023,17 +2144,49 @@
          (xal-collect-all-tparams-tmap (cdr parsed) (xal-tmap-with-tparams tmap (at (at it 2) 2))))
         (t (xal-collect-all-tparams-tmap (cdr parsed) tmap))))))
 
-;; Builds an identity substitution map `{tp -> tp}` so active generic type parameters shadow global aliases.
+;; Builds an identity substitution map `{tp -> tp, "!e" -> !e}` so active generic type and effect parameters shadow globals.
 (def xal-ta-id-subst (tps acc)
   (if (null tps)
     acc
-    (xal-ta-id-subst (cdr tps) (put acc (car tps) (car tps)))))
+    (let ((p (car tps)))
+      (if (xal-eff-var-sym-p p)
+        (xal-ta-id-subst (cdr tps) (put acc (string-downcase (str p)) p))
+        (xal-ta-id-subst (cdr tps) (put acc p p))))))
 
-;; Zips alias type parameters with expanded argument types into a substitution map for alias body instantiation.
+;; Zips alias type and effect parameters with expanded argument values into a substitution map.
 (def xal-ta-bind-subst (tps args acc)
   (if (or (null tps) (null args))
     acc
-    (xal-ta-bind-subst (cdr tps) (cdr args) (put acc (car tps) (car args)))))
+    (let ((p (car tps)))
+      (if (xal-eff-var-sym-p p)
+        (xal-ta-bind-subst (cdr tps) (cdr args) (put acc (string-downcase (str p)) (car args)))
+        (xal-ta-bind-subst (cdr tps) (cdr args) (put acc p (car args)))))))
+
+;; Substitutes effect variables across elements of a parenthesized effect list, flattening nested lists and dropping pure identities.
+(def- xal-ta-subst-eff-list (xs subst acc)
+  (if (null xs)
+    (if (null acc) nil (reverse acc))
+    (let ((sv (xal-ta-subst-eff (car xs) subst)))
+      (cond
+        ((or (null sv) (and (symbolp sv) (equal (string-downcase (str sv)) "!pure")))
+         (xal-ta-subst-eff-list (cdr xs) subst acc))
+        ((and (pairp sv) (xal-proper-list-p sv))
+         (xal-ta-subst-eff-list (cdr xs) subst (xal-rev-append (reverse sv) acc)))
+        (t
+         (xal-ta-subst-eff-list (cdr xs) subst (cons sv acc)))))))
+
+;; Substitutes bound effect variables inside an effect specifier (`()`, `!pure`, `!cap`, `!e`, or `(!c1 !e ...)`).
+(def- xal-ta-subst-eff (eff subst)
+  (cond
+    ((null eff) nil)
+    ((symbolp eff)
+     (let ((low (string-downcase (str eff))))
+       (if (and (not (null subst)) (has subst low))
+         (get subst low)
+         eff)))
+    ((and (pairp eff) (xal-proper-list-p eff))
+     (xal-ta-subst-eff-list eff subst nil))
+    (t eff)))
 
 ;; Charges the node count of a substituted type tree against the expansion budget, returning -1 on exhaustion.
 (def xal-ta-charge-size (stk budget)
@@ -2046,6 +2199,23 @@
        (if (pairp x)
          (xal-ta-charge-size (cons (car x) (cons (cdr x) rem)) (fx- budget 1))
          (xal-ta-charge-size rem (fx- budget 1)))))))
+
+;; Expands positional type and effect arguments according to a declaration's `'type`/`'eff` kind list under a shared budget.
+(def- xal-ta-expand-app-args-budget (args kinds taenv subst active depth budget acc)
+  (cond
+    ((or (null args) (null kinds)) (cons t (cons (reverse acc) budget)))
+    ((eq (car kinds) 'eff)
+     (let ((raw (car args)))
+       (if (not (xal-fn-eff-spec-shape-p raw))
+         (cons nil (cat "Type error: invalid effect argument " (format-sexp raw)))
+         (let* ((se (xal-ta-subst-eff raw subst))
+                (b2 (xal-ta-charge-size (list se) budget)))
+           (if (fx< b2 0)
+             (cons nil "Type error: type alias expansion limit exceeded")
+             (xal-ta-expand-app-args-budget (cdr args) (cdr kinds) taenv subst active depth b2 (cons se acc)))))))
+    (t
+     (xal-let-ok ((er (xal-ta-expand-type-budget (car args) taenv subst active depth budget)))
+       (xal-ta-expand-app-args-budget (cdr args) (cdr kinds) taenv subst active depth (cdr er) (cons (car er) acc))))))
 
 ;; Expands type aliases across a list of type expressions while threading the remaining expansion budget.
 (def xal-ta-expand-type-list-budget (xs amap subst active depth budget acc)
@@ -2160,117 +2330,127 @@
              (xal-ta-flatten-or (cdr xs) (cons cm non-nil-rev) has-nil))))))))
 
 ;; Expands type aliases in one type expression with a shared step/node budget, rejecting cycles, arity errors, and DoS blowups.
-(def xal-ta-expand-type-budget (ty amap subst active depth budget)
-  (cond
-    ((fx<= budget 0)
-     (cons nil "Type error: type alias expansion limit exceeded"))
-    ((fx<= depth 0)
-     (cons nil "Type error: type alias expansion depth exceeded"))
-    ((null ty) (cons t (cons nil (fx- budget 1))))
-    ((symbolp ty)
-     (let ((b1 (fx- budget 1)))
-       (cond
-         ((and (not (null subst)) (has subst ty))
-          (let* ((val (get subst ty))
-                 (b2 (xal-ta-charge-size (list val) b1)))
-            (if (fx< b2 0)
-              (cons nil "Type error: type alias expansion limit exceeded")
-              (cons t (cons val b2)))))
-         ((and (not (null amap)) (has amap ty))
-          (let* ((arec (get amap ty))
-                 (atps (at arec 1))
-                 (atarget (at arec 2)))
-            (cond
-              ((not (null atps))
-               (cons nil (cat "Type error: type alias " (str ty) " expects "
-                              (str (xal-proper-list-len atps)) " type arguments, got 0")))
-              ((has active ty)
-               (cons nil (cat "Type error: cyclic type alias involving " (str ty))))
-              (t
-               (xal-ta-expand-type-budget atarget amap (map) (put active ty t) (fx- depth 1) b1)))))
-         (t (cons t (cons ty b1))))))
-    ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty))
-          (not (null (car ty))) (not (xaln-tag-p ty t)))
-     (let* ((hd (car ty))
-            (args (cdr ty))
-            (n (xal-proper-list-len args))
-            (s (xal-unbang-type-str hd))
-            (b1 (fx- budget 1)))
-       (cond
-         ((equal s "?")
-          (if (not (fx= n 1))
-            (cons nil (cat "Type error: nullable type ? expects 1 type argument, got " (str n)))
-            (xal-let-ok ((er (xal-ta-expand-type-budget (car args) amap subst active depth b1)))
-              (cons t (cons (xal-ta-make-opt (car er)) (cdr er))))))
-         ((equal s "pid")
-          (if (not (fx= n 1))
-            (cons nil (cat "Type error: pid type expects 1 type argument, got " (str n)))
-            (xal-let-ok ((er (xal-ta-expand-type-budget (car args) amap subst active depth b1)))
-              (cons t (cons (list 'pid (car er)) (cdr er))))))
-         ((equal s "or")
-          (if (fx< n 2)
-            (cons nil (cat "Type error: union type or expects at least 2 type arguments, got " (str n)))
-            (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args amap subst active depth b1 nil))
-                         (flat (xal-ta-flatten-or (car eargs) nil nil)))
-              (let ((has-nil (car flat))
-                    (mems (cdr flat)))
-                (cond
-                  ((null mems)
-                   (cons nil "Type error: union type or cannot contain only nil"))
-                  (has-nil
-                   (if (null (cdr mems))
-                     (cons t (cons (xal-ta-make-opt (car mems)) (cdr eargs)))
-                     (cons t (cons (list '? (cons 'or mems)) (cdr eargs)))))
-                  ((null (cdr mems))
-                   (cons t (cons (car mems) (cdr eargs))))
-                  (t
-                   (cons t (cons (cons 'or mems) (cdr eargs)))))))))
-         ((equal s "tuple")
-          (if (fx< n 1)
-            (cons nil "Type error: tuple type expects at least 1 type argument")
-            (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args amap subst active depth b1 nil)))
-              (cons t (cons (cons hd (car eargs)) (cdr eargs))))))
-         ((equal s "values")
-          (if (fx< n 1)
-            (cons nil "Type error: values type expects at least 1 type argument")
-            (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args amap subst active depth b1 nil)))
-              (cons t (cons (cons hd (car eargs)) (cdr eargs))))))
-         ((equal s "future")
-          (if (not (fx= n 1))
-            (cons nil (cat "Type error: future type expects 1 type argument, got " (str n)))
-            (xal-let-ok ((er (xal-ta-expand-type-budget (car args) amap subst active depth b1)))
-              (cons t (cons (list hd (car er)) (cdr er))))))
-         ((or (equal s "fn") (equal s "function"))
-          (if (and (or (fx= n 2) (fx= n 3)) (xal-proper-list-p (car args)))
-            (xal-let-ok ((ep (xal-ta-expand-type-list-budget (car args) amap subst active depth b1 nil))
-                         (er (xal-ta-expand-type-budget (cadr args) amap subst active depth (cdr ep))))
-              (if (fx= n 2)
-                (cons t (cons (list hd (car ep) (car er)) (cdr er)))
-                (cons t (cons (list hd (car ep) (car er) (nth 2 args)) (cdr er)))))
-            (cons nil (cat "Type error: malformed function type " (format-sexp ty)))))
-         ((and (not (null subst)) (has subst hd))
-          (cons nil (cat "Type error: type parameter " (str hd) " cannot take type arguments")))
-         ((and (not (null amap)) (has amap hd))
-          (let* ((arec (get amap hd))
-                 (atps (at arec 1))
-                 (atarget (at arec 2))
-                 (expected (xal-proper-list-len atps)))
-            (cond
-              ((fx= expected 0)
-               (cons nil (cat "Type error: type alias " (str hd) " takes no type arguments")))
-              ((not (fx= n expected))
-               (cons nil (cat "Type error: type alias " (str hd) " expects "
-                              (str expected) " type arguments, got " (str n))))
-              ((has active hd)
-               (cons nil (cat "Type error: cyclic type alias involving " (str hd))))
-              (t
-               (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args amap subst active (fx- depth 1) b1 nil)))
-                 (let ((subst2 (xal-ta-bind-subst atps (car eargs) (map))))
-                   (xal-ta-expand-type-budget atarget amap subst2 (put active hd t) (fx- depth 1) (cdr eargs))))))))
-         (t
-          (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args amap subst active depth b1 nil)))
-            (cons t (cons (cons hd (car eargs)) (cdr eargs))))))))
-    (t (cons t (cons ty (fx- budget 1))))))
+(def xal-ta-expand-type-budget (ty taenv subst active depth budget)
+  (let ((amap (if (pairp taenv) (car taenv) taenv))
+        (tmap (if (pairp taenv) (cdr taenv) nil)))
+    (cond
+      ((fx<= budget 0)
+       (cons nil "Type error: type alias expansion limit exceeded"))
+      ((fx<= depth 0)
+       (cons nil "Type error: type alias expansion depth exceeded"))
+      ((null ty) (cons t (cons nil (fx- budget 1))))
+      ((symbolp ty)
+       (let ((b1 (fx- budget 1)))
+         (cond
+           ((and (not (null subst)) (has subst ty))
+            (let* ((val (get subst ty))
+                   (b2 (xal-ta-charge-size (list val) b1)))
+              (if (fx< b2 0)
+                (cons nil "Type error: type alias expansion limit exceeded")
+                (cons t (cons val b2)))))
+           ((and (not (null amap)) (has amap ty))
+            (let* ((arec (get amap ty))
+                   (atps (at arec 1))
+                   (atarget (at arec 2)))
+              (cond
+                ((not (null atps))
+                 (cons nil (cat "Type error: type alias " (str ty) " expects "
+                                (str (xal-proper-list-len atps)) " type arguments, got 0")))
+                ((has active ty)
+                 (cons nil (cat "Type error: cyclic type alias involving " (str ty))))
+                (t
+                 (xal-ta-expand-type-budget atarget taenv (map) (put active ty t) (fx- depth 1) b1)))))
+           (t (cons t (cons ty b1))))))
+      ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty))
+            (not (null (car ty))) (not (xaln-tag-p ty t)))
+       (let* ((hd (car ty))
+              (args (cdr ty))
+              (n (xal-proper-list-len args))
+              (s (xal-unbang-type-str hd))
+              (b1 (fx- budget 1)))
+         (cond
+           ((equal s "?")
+            (if (not (fx= n 1))
+              (cons nil (cat "Type error: nullable type ? expects 1 type argument, got " (str n)))
+              (xal-let-ok ((er (xal-ta-expand-type-budget (car args) taenv subst active depth b1)))
+                (cons t (cons (xal-ta-make-opt (car er)) (cdr er))))))
+           ((equal s "pid")
+            (if (not (fx= n 1))
+              (cons nil (cat "Type error: pid type expects 1 type argument, got " (str n)))
+              (xal-let-ok ((er (xal-ta-expand-type-budget (car args) taenv subst active depth b1)))
+                (cons t (cons (list 'pid (car er)) (cdr er))))))
+           ((equal s "or")
+            (if (fx< n 2)
+              (cons nil (cat "Type error: union type or expects at least 2 type arguments, got " (str n)))
+              (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil))
+                           (flat (xal-ta-flatten-or (car eargs) nil nil)))
+                (let ((has-nil (car flat))
+                      (mems (cdr flat)))
+                  (cond
+                    ((null mems)
+                     (cons nil "Type error: union type or cannot contain only nil"))
+                    (has-nil
+                     (if (null (cdr mems))
+                       (cons t (cons (xal-ta-make-opt (car mems)) (cdr eargs)))
+                       (cons t (cons (list '? (cons 'or mems)) (cdr eargs)))))
+                    ((null (cdr mems))
+                     (cons t (cons (car mems) (cdr eargs))))
+                    (t
+                     (cons t (cons (cons 'or mems) (cdr eargs)))))))))
+           ((equal s "tuple")
+            (if (fx< n 1)
+              (cons nil "Type error: tuple type expects at least 1 type argument")
+              (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil)))
+                (cons t (cons (cons hd (car eargs)) (cdr eargs))))))
+           ((equal s "values")
+            (if (fx< n 1)
+              (cons nil "Type error: values type expects at least 1 type argument")
+              (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil)))
+                (cons t (cons (cons hd (car eargs)) (cdr eargs))))))
+           ((equal s "future")
+            (if (not (fx= n 1))
+              (cons nil (cat "Type error: future type expects 1 type argument, got " (str n)))
+              (xal-let-ok ((er (xal-ta-expand-type-budget (car args) taenv subst active depth b1)))
+                (cons t (cons (list hd (car er)) (cdr er))))))
+           ((or (equal s "fn") (equal s "function"))
+            (if (and (or (fx= n 2) (fx= n 3)) (xal-proper-list-p (car args)))
+              (xal-let-ok ((ep (xal-ta-expand-type-list-budget (car args) taenv subst active depth b1 nil))
+                           (er (xal-ta-expand-type-budget (cadr args) taenv subst active depth (cdr ep))))
+                (if (fx= n 2)
+                  (cons t (cons (list hd (car ep) (car er)) (cdr er)))
+                  (let* ((se (xal-ta-subst-eff (nth 2 args) subst))
+                         (b2 (xal-ta-charge-size (list se) (cdr er))))
+                    (if (fx< b2 0)
+                      (cons nil "Type error: type alias expansion limit exceeded")
+                      (cons t (cons (list hd (car ep) (car er) se) b2))))))
+              (cons nil (cat "Type error: malformed function type " (format-sexp ty)))))
+           ((and (not (null subst)) (has subst hd))
+            (cons nil (cat "Type error: type parameter " (str hd) " cannot take type arguments")))
+           ((and (not (null amap)) (has amap hd))
+            (let* ((arec (get amap hd))
+                   (atps (at arec 1))
+                   (atarget (at arec 2))
+                   (expected (xal-proper-list-len atps)))
+              (cond
+                ((fx= expected 0)
+                 (cons nil (cat "Type error: type alias " (str hd) " takes no type arguments")))
+                ((not (fx= n expected))
+                 (cons nil (cat "Type error: type alias " (str hd) " expects "
+                                (str expected) " type arguments, got " (str n))))
+                ((has active hd)
+                 (cons nil (cat "Type error: cyclic type alias involving " (str hd))))
+                (t
+                 (xal-let-ok ((eargs (xal-ta-expand-app-args-budget args (xal-tmap-entry-from-params atps) taenv subst active (fx- depth 1) b1 nil)))
+                   (let ((subst2 (xal-ta-bind-subst atps (car eargs) (map))))
+                     (xal-ta-expand-type-budget atarget taenv subst2 (put active hd t) (fx- depth 1) (cdr eargs))))))))
+           (t
+            (let ((ent (if (null tmap) nil (get tmap hd))))
+              (if (and (pairp ent) (fx= n (xal-proper-list-len ent)))
+                (xal-let-ok ((eargs (xal-ta-expand-app-args-budget args ent taenv subst active depth b1 nil)))
+                  (cons t (cons (cons hd (car eargs)) (cdr eargs))))
+                (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil)))
+                  (cons t (cons (cons hd (car eargs)) (cdr eargs))))))))))
+      (t (cons t (cons ty (fx- budget 1)))))))
 
 ;; Expands type aliases in one type expression under a fresh 4096-node expansion budget.
 (def xal-ta-expand-type (ty amap subst active depth)
@@ -2435,7 +2615,7 @@
           (xal-ta-expand-data-vars (cdr vs) amap subst depth (cons (cons (car v) ef) acc)))
         (xal-ta-expand-data-vars (cdr vs) amap subst depth (cons v acc))))))
 
-;; Pre-scans top-level forms to validate `def`/`type` headers and index type aliases, `struct`/`data` arities, and Wave 1 tparams.
+;; Pre-scans top-level forms to validate `def`/`type` headers and index type aliases, `struct`/`data` param kinds, and Wave 1 tparams.
 (def xal-ta-collect-loop (forms amap aorder base-tmap all-tmap sd-tparams)
   (if (null forms)
     (cons t (vec amap (reverse aorder) base-tmap all-tmap (xal-tmap-with-tparams all-tmap sd-tparams)))
@@ -2447,9 +2627,11 @@
              (if (not (and (xal-proper-list-p f) (fx= (xal-proper-list-len f) 3)))
                (cons nil "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))")
                (xal-let-ok ((hr (xal-parse-type-alias-header-checked (cadr f))))
-                 (let* ((aname (car hr))
-                        (atps (cdr hr))
-                        (ar (xal-proper-list-len atps)))
+                 (let* ((aname (at hr 0))
+                        (all-ps (at hr 1))
+                        (vtps (at hr 2))
+                        (eps (at hr 3))
+                        (ar (xal-tmap-entry-from-params all-ps)))
                    (cond
                      ((has amap aname)
                       (cons nil (cat "Type error: duplicate type alias " (str aname))))
@@ -2457,7 +2639,7 @@
                       (cons nil (cat "Type error: type alias " (str aname) " conflicts with type declaration")))
                      (t
                       (xal-ta-collect-loop (cdr forms)
-                        (put amap aname (vec aname atps (nth 2 f)))
+                        (put amap aname (vec aname all-ps (nth 2 f) vtps eps))
                         (cons aname aorder)
                         base-tmap
                         (put all-tmap aname ar)
@@ -2467,9 +2649,9 @@
                (let ((hdr (xal-parse-type-header (cadr f))))
                  (if (null hdr)
                    (cons nil (cat "Type error: invalid " hn " header " (format-sexp (cadr f))))
-                   (let ((tn (car hdr))
-                         (tps (cdr hdr))
-                         (ar (xal-proper-list-len (cdr hdr))))
+                   (let ((tn (at hdr 0))
+                         (tps (at hdr 2))
+                         (ar (xal-tmap-entry-from-params (at hdr 1))))
                      (if (has amap tn)
                        (cons nil (cat "Type error: type alias " (str tn) " conflicts with type declaration"))
                        (xal-ta-collect-loop (cdr forms) amap aorder
@@ -2485,26 +2667,31 @@
              (xal-ta-collect-loop (cdr forms) amap aorder base-tmap all-tmap sd-tparams))))
         (xal-ta-collect-loop (cdr forms) amap aorder base-tmap all-tmap sd-tparams)))))
 
-;; Validates every declared type alias for direct/mutual cycles, arity errors, and well-formed expanded targets.
-(def xal-ta-validate-all (aorder amap base-tmap)
+;; Validates every declared type alias for direct/mutual cycles, arity errors, undeclared effect vars, and well-formed expanded targets.
+(def xal-ta-validate-all (aorder amap base-tmap all-tmap)
   (if (null aorder)
     (cons t nil)
     (let* ((aname (car aorder))
            (arec (get amap aname))
-           (atps (at arec 1))
+           (all-ps (at arec 1))
            (atarget (at arec 2))
-           (id-subst (xal-ta-id-subst atps (map))))
-      (xal-let-ok ((et (xal-ta-expand-type atarget amap id-subst (put (map) aname t) 64)))
+           (vtps (at arec 3))
+           (eps (at arec 4))
+           (epset (if (null eps) nil (xal-mod-str-list-to-map eps (map))))
+           (id-subst (xal-ta-id-subst all-ps (map)))
+           (taenv (cons amap all-tmap)))
+      (xal-let-ok ((et (xal-ta-expand-type atarget taenv id-subst (put (map) aname t) 64)))
         (if (and (not (null et)) (not (eq et t)) (not (eq et '_))
-                 (xal-type-expr-p et (xal-tmap-with-tparams base-tmap atps)))
-          (xal-ta-validate-all (cdr aorder) amap base-tmap)
+                 (xal-type-expr-p-with-eff et (xal-tmap-with-tparams base-tmap vtps) epset t nil))
+          (xal-ta-validate-all (cdr aorder) amap base-tmap all-tmap)
           (cons nil (cat "Type error: invalid target type in type alias " (str aname))))))))
 
 ;; Rewrites all top-level declarations and expressions with type aliases expanded, dropping `(type ...)` forms.
 (def xal-ta-rw-forms-loop (forms amap all-tmap wave1-tmap acc)
   (if (null forms)
     (cons t (reverse acc))
-    (let ((f (car forms)))
+    (let ((f (car forms))
+          (taenv (cons amap all-tmap)))
       (if (and (pairp f) (xal-proper-list-p f) (symbolp (car f)) (not (null (car f))))
         (let ((hn (string-downcase (str (car f)))))
           (cond
@@ -2516,10 +2703,11 @@
              (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
                (if (null hdr)
                  (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))
-                 (let* ((tparams (cdr hdr))
-                        (subst (xal-ta-id-subst tparams (map)))
+                 (let* ((all-ps (at hdr 1))
+                        (tparams (at hdr 2))
+                        (subst (xal-ta-id-subst all-ps (map)))
                         (fields (xal-defstruct-raw-fields-with (cddr f) all-tmap tparams)))
-                   (xal-let-ok ((ef (xal-ta-expand-struct-fields fields amap subst 64 nil)))
+                   (xal-let-ok ((ef (xal-ta-expand-struct-fields fields taenv subst 64 nil)))
                      (let ((nf (if (and (pairp ef) (null (cdr ef)) (pairp (car ef)))
                                  (list (car f) (cadr f) ef)
                                  (cons (car f) (cons (cadr f) ef)))))
@@ -2528,8 +2716,8 @@
              (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
                (if (null hdr)
                  (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))
-                 (let ((subst (xal-ta-id-subst (cdr hdr) (map))))
-                   (xal-let-ok ((ev (xal-ta-expand-data-vars (cddr f) amap subst 64 nil)))
+                 (let ((subst (xal-ta-id-subst (at hdr 1) (map))))
+                   (xal-let-ok ((ev (xal-ta-expand-data-vars (cddr f) taenv subst 64 nil)))
                      (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap
                        (cons (cons 'data (cons (cadr f) ev)) acc)))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
@@ -2539,10 +2727,10 @@
                  (let* ((tparams (at hr 1))
                         (eparams (at hr 2))
                         (epset (if (null eparams) nil (xal-mod-str-list-to-map eparams (map))))
-                        (subst (xal-ta-id-subst tparams (map)))
+                        (subst (xal-ta-id-subst (xal-append-fast tparams eparams) (map)))
                         (tmap-fn (if (null tparams) wave1-tmap (xal-tmap-with-tparams all-tmap tparams)))
                         (res-is-tp (xal-tparams-has-name-p tparams "result")))
-                   (xal-let-ok ((ep (xal-ta-expand-params (nth 2 f) amap subst 64 nil)))
+                   (xal-let-ok ((ep (xal-ta-expand-params (nth 2 f) taenv subst 64 nil)))
                      (let* ((sig (xal-mod-split-defun-sig (cddr (cdr f))))
                             (hasret (at sig 0))
                             (hascap (at sig 2))
@@ -2551,26 +2739,26 @@
                                           (let* ((rr (xal-split-ret-refinement-in (at sig 1) tmap-fn epset res-is-tp))
                                                  (rt0 (car rr))
                                                  (rp0 (cdr rr)))
-                                            (xal-let-ok ((ert (xal-ta-expand-type rt0 amap subst (map) 64)))
+                                            (xal-let-ok ((ert (xal-ta-expand-type rt0 taenv subst (map) 64)))
                                               (if (null rp0)
                                                 (cons t ert)
-                                                (xal-let-ok ((erp (xal-ta-expand-expr rp0 amap subst 64)))
+                                                (xal-let-ok ((erp (xal-ta-expand-expr rp0 taenv subst 64)))
                                                   (cons t (list ert erp))))))
                                           (cons t nil)))
-                                    (eb (xal-ta-expand-expr-list (at sig 4) amap subst 64 nil)))
+                                    (eb (xal-ta-expand-expr-list (at sig 4) taenv subst 64 nil)))
                          (let* ((withcap (if hascap (cons rawcap eb) eb))
                                 (nrest (if hasret (cons '-> (cons er withcap)) withcap))
                                 (nf (cons (car f) (cons (cadr f) (cons ep nrest)))))
                            (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons nf acc))))))))))
             ((or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
              (if (xal-law-form-valid-p f)
-               (xal-let-ok ((el (xal-ta-expand-expr (nth 3 f) amap (map) 64))
-                            (er (xal-ta-expand-expr (nth 4 f) amap (map) 64)))
+               (xal-let-ok ((el (xal-ta-expand-expr (nth 3 f) taenv (map) 64))
+                            (er (xal-ta-expand-expr (nth 4 f) taenv (map) 64)))
                  (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap
                    (cons (list (car f) (cadr f) (nth 2 f) el er) acc)))
                (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))))
             (t
-             (xal-let-ok ((ex (xal-ta-expand-expr f amap (map) 64)))
+             (xal-let-ok ((ex (xal-ta-expand-expr f taenv (map) 64)))
                (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons ex acc))))))
         (xal-ta-rw-forms-loop (cdr forms) amap all-tmap wave1-tmap (cons f acc))))))
 
@@ -2615,7 +2803,7 @@
           (wave1-tmap (at col 4)))
       (if (and (null aorder) (not (xal-has-norm-type-sym-loop (list forms))))
         (cons t forms)
-        (xal-let-ok ((_ok (xal-ta-validate-all aorder amap base-tmap)))
+        (xal-let-ok ((_ok (xal-ta-validate-all aorder amap base-tmap all-tmap)))
           (xal-ta-rw-forms-loop forms amap all-tmap wave1-tmap nil))))))
 
 ;; Checks whether a lowercased parameter name already occurs among a function's fixed parameter symbols.
@@ -2675,9 +2863,11 @@
                   (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))))))
         ((eq tag 'struct)
          (let* ((srec (at it 2))
-                (tm2 (xal-tmap-with-tparams tmap (at srec 4))))
+                (tm2 (xal-tmap-with-tparams tmap (at srec 4)))
+                (seps (if (fx>= (len srec) 6) (at srec 5) nil))
+                (sepset (if (null seps) nil (xal-mod-str-list-to-map seps (map)))))
            (cond
-             ((not (xal-check-opt-types-valid-with-p (at srec 2) tm2 nil))
+             ((not (xal-check-opt-types-valid-eff-p (at srec 2) tm2 sepset nil nil))
               (cons nil (cat "invalid type annotation in struct " (str (at srec 0)))))
              ((not (xal-opt-types-pure-ok-p (at srec 2)))
               (cons nil (cat "purity violation in struct " (str (at srec 0))
@@ -2685,9 +2875,11 @@
              (t (xal-verify-purity-with-parsed (cdr parsed) tmap fn-tmap allowed effects vmap)))))
         ((eq tag 'data)
          (let* ((darec (at it 2))
-                (tm2 (xal-tmap-with-tparams tmap (at darec 2))))
+                (tm2 (xal-tmap-with-tparams tmap (at darec 2)))
+                (deps (if (fx>= (len darec) 4) (at darec 3) nil))
+                (depset (if (null deps) nil (xal-mod-str-list-to-map deps (map)))))
            (cond
-             ((not (xal-check-variants-types-valid-p (at darec 1) tm2))
+             ((not (xal-check-variants-types-valid-eff-p (at darec 1) tm2 depset))
               (cons nil (cat "invalid type annotation in data " (str (at darec 0)))))
              ((not (xal-variants-types-pure-ok-p (at darec 1)))
               (cons nil (cat "purity violation in data " (str (at darec 0))
@@ -3984,6 +4176,26 @@
       "@[simp] def aIsTuple (n : Nat) : AVal -> Bool\n"
       "  | AVal.vec xs => decide (xs.length = n)\n"
       "  | _ => false\n"
+      "-- Plain-vec length guard matching AOT's subtag-104 check (rejects rawStruct subtags 120/152;\n"
+      "-- boxed structs are subtag-104 vectors of nf + 1 elements incl. their slot-0 tag, matching aIsTuple and vec-len).\n"
+      "@[simp] def aIsVecLen (n : Nat) : AVal -> Bool\n"
+      "  | AVal.vec xs => decide (xs.length = n)\n"
+      "  | _ => false\n"
+      "@[simp] def aIsI64VecLen (n : Nat) : AVal -> Bool\n"
+      "  | AVal.i64vec xs => decide (xs.length = n)\n"
+      "  | _ => false\n"
+      "@[simp] def aIsI32VecLen (n : Nat) : AVal -> Bool\n"
+      "  | AVal.i32vec xs => decide (xs.length = n)\n"
+      "  | _ => false\n"
+      "@[simp] def aIsU8VecLen (n : Nat) : AVal -> Bool\n"
+      "  | AVal.u8vec xs => decide (xs.length = n)\n"
+      "  | _ => false\n"
+      "@[simp] def aIsF64VecLen (n : Nat) : AVal -> Bool\n"
+      "  | AVal.f64vec xs => decide (xs.length = n)\n"
+      "  | _ => false\n"
+      "@[simp] def aIsF32VecLen (n : Nat) : AVal -> Bool\n"
+      "  | AVal.f32vec xs => decide (xs.length = n)\n"
+      "  | _ => false\n"
       "@[simp] def aIsRawStruct (kind : Nat) (tag : String) (nf : Nat) : AVal -> Bool\n"
       "  | AVal.rawStruct k t fs => decide (k = kind ∧ t = tag ∧ fs.length = nf)\n"
       "  | _ => false\n"
@@ -4201,7 +4413,7 @@
       "    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by\n"
       "  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n"
       "@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=\n"
-      "  if start < 0 || start > Int.ofNat xs.length then -1\n"
+      "  if start < 0 || start >= Int.ofNat xs.length then -1\n"
       "  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)\n"
       "@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat\n"
       "@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length\n"
@@ -4453,7 +4665,7 @@
       "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
       "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList "
       "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr "
-      "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen "
+      "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen "
       "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat "
       "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits "
       "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s "
@@ -5185,7 +5397,31 @@
             (cat "(aIsTuple " (str (xal-proper-list-len args)) ")"))
            ((equal s "list") "aIsList")
            ((equal s "pair") "aIsPair")
-           ((or (equal s "vec") (equal s "vector")) "aIsVec")
+           ((equal s "vec")
+            (if (and (fx= (xal-proper-list-len args) 2) (xal-vec-len-lit-p (cadr args)))
+              (cat "(aIsVecLen " (str (cadr args)) ")")
+              "aIsVec"))
+           ((equal s "vector") "aIsVec")
+           ((equal s "i64-vec")
+            (if (and (fx= (xal-proper-list-len args) 1) (xal-vec-len-lit-p (car args)))
+              (cat "(aIsI64VecLen " (str (car args)) ")")
+              "aIsI64Vec"))
+           ((equal s "i32-vec")
+            (if (and (fx= (xal-proper-list-len args) 1) (xal-vec-len-lit-p (car args)))
+              (cat "(aIsI32VecLen " (str (car args)) ")")
+              "aIsI32Vec"))
+           ((equal s "u8-vec")
+            (if (and (fx= (xal-proper-list-len args) 1) (xal-vec-len-lit-p (car args)))
+              (cat "(aIsU8VecLen " (str (car args)) ")")
+              "aIsU8Vec"))
+           ((equal s "f64-vec")
+            (if (and (fx= (xal-proper-list-len args) 1) (xal-vec-len-lit-p (car args)))
+              (cat "(aIsF64VecLen " (str (car args)) ")")
+              "aIsF64Vec"))
+           ((equal s "f32-vec")
+            (if (and (fx= (xal-proper-list-len args) 1) (xal-vec-len-lit-p (car args)))
+              (cat "(aIsF32VecLen " (str (car args)) ")")
+              "aIsF32Vec"))
            ((equal s "pvec") "aIsPvec")
            ((equal s "map") "aIsMap")
            ((equal s "struct")
@@ -5260,6 +5496,7 @@
            ((or (equal s "fn") (equal s "function") (equal s "future"))
             (cat "(" unm-fn " " (xal-lean-str (cat "guard-" s)) " " val-expr " " body-expr ")"))
            ((or (equal s "list") (equal s "pair") (equal s "vec") (equal s "vector") (equal s "pvec") (equal s "map")
+                (xal-packed-vec-base-p s)
                 (and (not (null smap)) (has smap hd))
                 (and (not (null dmap)) (has dmap hd)))
             (let ((p (xal-aval-type-pred-fn inner tenv)))
@@ -5789,6 +6026,14 @@
         (cons nil nil)
         (xal-type-kind-list (cdr tys) tp-env smap dmap allow-aval (cons k acc))))))
 
+;; Returns the ordered header parameter list (type + effect params) of a parsed struct record.
+(def- xal-srec-all-params (srec)
+  (if (fx>= (len srec) 7) (at srec 6) (at srec 4)))
+
+;; Returns the ordered header parameter list (type + effect params) of a parsed data record.
+(def- xal-darec-all-params (darec)
+  (if (fx>= (len darec) 5) (at darec 4) (at darec 2)))
+
 ;; Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 (def xal-type-kind-in (ty tp-env smap dmap allow-aval)
   (cond
@@ -5807,9 +6052,9 @@
                ((equal s "i32-vec") 'i32vec)
                ((equal s "u8-vec") 'u8vec)
                ((equal s "list") (list 'list 'aval))
-               ((and (not (null dmap)) (has dmap ty) (null (at (get dmap ty) 2)))
+               ((and (not (null dmap)) (has dmap ty) (null (xal-darec-all-params (get dmap ty))))
                 (list 'data ty nil))
-               ((and (not (null smap)) (has smap ty) (at (get smap ty) 3) (null (at (get smap ty) 4)))
+               ((and (not (null smap)) (has smap ty) (at (get smap ty) 3) (null (xal-srec-all-params (get smap ty))))
                 (list 'struct ty nil))
                (t (if allow-aval 'aval nil))))))))
     ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)))
@@ -5821,22 +6066,32 @@
          ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
           (let ((ik (xal-type-kind-in (car targs) tp-env smap dmap t)))
             (list 'list (if (null ik) 'aval ik))))
-         ((or (and (or (equal hs "vec") (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
+         ((and (equal hs "i64-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'i64vec)
+         ((and (equal hs "f64-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'f64vec)
+         ((and (equal hs "f32-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'f32vec)
+         ((and (equal hs "i32-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'i32vec)
+         ((and (equal hs "u8-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'u8vec)
+         ((or (and (equal hs "vec") (or (fx= tlen 1) (fx= tlen 2)))
+              (and (or (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
               (and (or (equal hs "map") (equal hs "pair")) (fx= tlen 2))
               (and (or (equal hs "tuple") (equal hs "values")) (fx>= tlen 1))
               (and (equal hs "or") (fx>= tlen 2)))
           (if allow-aval 'aval nil))
          ((and (not (null dmap)) (has dmap hd))
-          (let ((tps (at (get dmap hd) 2)))
-            (if (and (not (null tps)) (fx= tlen (xal-proper-list-len tps)))
-              (xal-let-ok-nil ((ksr (xal-type-kind-list targs tp-env smap dmap allow-aval nil)))
-                (list 'data hd ksr))
+          (let ((all-ps (xal-darec-all-params (get dmap hd))))
+            (if (and (not (null all-ps)) (fx= tlen (xal-proper-list-len all-ps))
+                     (xal-eff-args-pure-p targs all-ps))
+              (let ((vtargs (xal-filter-type-args targs all-ps nil)))
+                (xal-let-ok-nil ((ksr (xal-type-kind-list vtargs tp-env smap dmap allow-aval nil)))
+                  (list 'data hd ksr)))
               nil)))
          ((and (not (null smap)) (has smap hd) (at (get smap hd) 3))
-          (let ((tps (at (get smap hd) 4)))
-            (if (and (not (null tps)) (fx= tlen (xal-proper-list-len tps)))
-              (xal-let-ok-nil ((ksr (xal-type-kind-list targs tp-env smap dmap allow-aval nil)))
-                (list 'struct hd ksr))
+          (let ((all-ps (xal-srec-all-params (get smap hd))))
+            (if (and (not (null all-ps)) (fx= tlen (xal-proper-list-len all-ps))
+                     (xal-eff-args-pure-p targs all-ps))
+              (let ((vtargs (xal-filter-type-args targs all-ps nil)))
+                (xal-let-ok-nil ((ksr (xal-type-kind-list vtargs tp-env smap dmap allow-aval nil)))
+                  (list 'struct hd ksr)))
               nil)))
          (t (if allow-aval 'aval nil)))))
     (t (if allow-aval 'aval nil))))
@@ -5852,10 +6107,11 @@
     (let ((k (xal-type-kind-in ty tp-env smap dmap t)))
       (if (null k) 'aval k))))
 
-;; Detects whether a struct/variant field type is erased to `AVal` in `_typed` despite enforcing a runtime field guard.
+;; Detects whether a struct/variant field type is erased to `AVal` or drops a length guard in `_typed` despite enforcing a runtime field guard.
 (def xal-aval-field-guarded-p (ty tps tp-env smap dmap)
   (cond
     ((null ty) nil)
+    ((not (null (xal-vec-type-len ty))) t)
     ((symbolp ty)
      (if (and (not (null tps)) (not (null (member ty tps))))
        nil
@@ -5936,9 +6192,9 @@
            ((or (equal s "f32-vec") (equal s "f64-vec"))
             (if top-p "List Float" "(List Float)"))
            ((equal s "list") (if top-p "List AVal" "(List AVal)"))
-           ((and (not (null smap)) (has smap ty) (null (at (get smap ty) 4)))
+           ((and (not (null smap)) (has smap ty) (null (xal-srec-all-params (get smap ty))))
             (xal-lean-type-ident ty))
-           ((and (not (null dmap)) (has dmap ty) (null (at (get dmap ty) 2)))
+           ((and (not (null dmap)) (has dmap ty) (null (xal-darec-all-params (get dmap ty))))
             (xal-lean-type-ident ty))
            (t "AVal")))))
     ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)))
@@ -5950,19 +6206,34 @@
          ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
           (let ((inner (cat "List " (xal-type-to-lean-inner (car targs) tpset smap dmap nil))))
             (if top-p inner (cat "(" inner ")"))))
-         ((or (and (or (equal hs "vec") (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
+         ((and (or (equal hs "i64-vec") (equal hs "i32-vec") (equal hs "u8-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+          (if top-p "List Int" "(List Int)"))
+         ((and (or (equal hs "f32-vec") (equal hs "f64-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+          (if top-p "List Float" "(List Float)"))
+         ((or (and (equal hs "vec") (or (fx= tlen 1) (fx= tlen 2)))
+              (and (or (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
               (and (or (equal hs "map") (equal hs "pair")) (fx= tlen 2))
               (and (or (equal hs "tuple") (equal hs "values")) (fx>= tlen 1))
               (and (equal hs "or") (fx>= tlen 2)))
           "AVal")
-         ((or (and (not (null dmap)) (has dmap hd)
-                   (fx= tlen (xal-proper-list-len (at (get dmap hd) 2))))
-              (and (not (null smap)) (has smap hd) (at (get smap hd) 3)
-                   (fx= tlen (xal-proper-list-len (at (get smap hd) 4)))))
+         ((and (not (null dmap)) (has dmap hd)
+               (fx= tlen (xal-proper-list-len (xal-darec-all-params (get dmap hd)))))
           (let* ((base (xal-lean-type-ident hd))
-                 (astrs (xal-type-to-lean-args targs tpset smap dmap nil))
-                 (inner (cat base " " (xal-join astrs " "))))
-            (if top-p inner (cat "(" inner ")"))))
+                 (vtargs (xal-filter-type-args targs (xal-darec-all-params (get dmap hd)) nil))
+                 (astrs (xal-type-to-lean-args vtargs tpset smap dmap nil)))
+            (if (null astrs)
+              base
+              (let ((inner (cat base " " (xal-join astrs " "))))
+                (if top-p inner (cat "(" inner ")"))))))
+         ((and (not (null smap)) (has smap hd) (at (get smap hd) 3)
+               (fx= tlen (xal-proper-list-len (xal-srec-all-params (get smap hd)))))
+          (let* ((base (xal-lean-type-ident hd))
+                 (vtargs (xal-filter-type-args targs (xal-srec-all-params (get smap hd)) nil))
+                 (astrs (xal-type-to-lean-args vtargs tpset smap dmap nil)))
+            (if (null astrs)
+              base
+              (let ((inner (cat base " " (xal-join astrs " "))))
+                (if top-p inner (cat "(" inner ")"))))))
          (t "AVal"))))
     (t "AVal")))
 
@@ -5985,9 +6256,9 @@
        (let ((s (xal-unbang-type-str ty)))
          (cond
            ((or (equal s "f64") (equal s "float") (equal s "f32-vec") (equal s "f64-vec")) (values nil memo))
-           ((and (not (null smap)) (has smap ty) (at (get smap ty) 3) (null (at (get smap ty) 4)))
+           ((and (not (null smap)) (has smap ty) (at (get smap ty) 3) (null (xal-srec-all-params (get smap ty))))
             (xal-decl-decidable-eq-memo 'struct (get smap ty) smap dmap (fx- depth 1) memo))
-           ((and (not (null dmap)) (has dmap ty) (null (at (get dmap ty) 2)))
+           ((and (not (null dmap)) (has dmap ty) (null (xal-darec-all-params (get dmap ty))))
             (xal-decl-decidable-eq-memo 'data (get dmap ty) smap dmap (fx- depth 1) memo))
            (t (values t memo))))))
     ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)))
@@ -5998,23 +6269,30 @@
        (cond
          ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
           (xal-type-decidable-eq-memo (car targs) tpset smap dmap (fx- depth 1) memo))
-         ((or (and (or (equal hs "vec") (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
+         ((and (or (equal hs "f32-vec") (equal hs "f64-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+          (values nil memo))
+         ((and (or (equal hs "i64-vec") (equal hs "i32-vec") (equal hs "u8-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+          (values t memo))
+         ((or (and (equal hs "vec") (or (fx= tlen 1) (fx= tlen 2)))
+              (and (or (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
               (and (or (equal hs "map") (equal hs "pair")) (fx= tlen 2))
               (and (or (equal hs "tuple") (equal hs "values")) (fx>= tlen 1))
               (and (equal hs "or") (fx>= tlen 2)))
           (values t memo))
          ((and (not (null smap)) (has smap hd) (at (get smap hd) 3)
-               (fx= tlen (xal-proper-list-len (at (get smap hd) 4))))
-          (bind (ok next) (xal-decl-decidable-eq-memo 'struct (get smap hd) smap dmap (fx- depth 1) memo)
-            (if ok
-              (xal-all-decidable-eq-memo targs tpset smap dmap (fx- depth 1) next)
-              (values nil next))))
+               (fx= tlen (xal-proper-list-len (xal-srec-all-params (get smap hd)))))
+          (let ((vtargs (xal-filter-type-args targs (xal-srec-all-params (get smap hd)) nil)))
+            (bind (ok next) (xal-decl-decidable-eq-memo 'struct (get smap hd) smap dmap (fx- depth 1) memo)
+              (if ok
+                (xal-all-decidable-eq-memo vtargs tpset smap dmap (fx- depth 1) next)
+                (values nil next)))))
          ((and (not (null dmap)) (has dmap hd)
-               (fx= tlen (xal-proper-list-len (at (get dmap hd) 2))))
-          (bind (ok next) (xal-decl-decidable-eq-memo 'data (get dmap hd) smap dmap (fx- depth 1) memo)
-            (if ok
-              (xal-all-decidable-eq-memo targs tpset smap dmap (fx- depth 1) next)
-              (values nil next))))
+               (fx= tlen (xal-proper-list-len (xal-darec-all-params (get dmap hd)))))
+          (let ((vtargs (xal-filter-type-args targs (xal-darec-all-params (get dmap hd)) nil)))
+            (bind (ok next) (xal-decl-decidable-eq-memo 'data (get dmap hd) smap dmap (fx- depth 1) memo)
+              (if ok
+                (xal-all-decidable-eq-memo vtargs tpset smap dmap (fx- depth 1) next)
+                (values nil next)))))
          (t (values t memo)))))
     (t (values t memo))))
 
@@ -6801,6 +7079,13 @@
                      (ml (if (>= (car ra) (car rb)) (car ra) (car rb)))
                      (ex (if (not (null (cdr ra))) (cdr ra) (cdr rb))))
                 (cons ml ex)))
+             ((and (symbolp hd) (has (xal-vt-get-map-k vt 14) hd))
+              (let* ((ent (get (xal-vt-get-map-k vt 14) hd))
+                     (fn-len (car ent))
+                     (pvlens (cdr ent)))
+                (if (and (not (null fn-len)) (xal-call-vlens-ok-p (cdr vexpr) pvlens vt nil))
+                  (cons fn-len fn-len)
+                  (cons 0 nil))))
              (t (cons 0 nil)))))))
     (t (cons 0 nil))))
 
@@ -7352,9 +7637,20 @@
           (xal-unify-type-term (car fargs) (cadr arg-k) tps tp-env smap dmap))
          ((and (pairp arg-k)
             (or (xaln-tag-p arg-k 'data) (xaln-tag-p arg-k 'struct))
-            (xaln-tag-p ft (cadr arg-k))
-            (fx= (xal-proper-list-len fargs) (xal-proper-list-len (xal-kind-targs arg-k))))
-          (xal-unify-typelist fargs (xal-kind-targs arg-k) tps tp-env smap dmap))
+            (xaln-tag-p ft (cadr arg-k)))
+          (let* ((nm (cadr arg-k))
+                 (all-ps (cond
+                           ((and (xaln-tag-p arg-k 'data) (not (null dmap)) (has dmap nm))
+                            (xal-darec-all-params (get dmap nm)))
+                           ((and (xaln-tag-p arg-k 'struct) (not (null smap)) (has smap nm))
+                            (xal-srec-all-params (get smap nm)))
+                           (t nil)))
+                 (vfargs (if (and (not (null all-ps)) (fx= (xal-proper-list-len fargs) (xal-proper-list-len all-ps)))
+                           (xal-filter-type-args fargs all-ps nil)
+                           fargs)))
+            (if (fx= (xal-proper-list-len vfargs) (xal-proper-list-len (xal-kind-targs arg-k)))
+              (xal-unify-typelist vfargs (xal-kind-targs arg-k) tps tp-env smap dmap)
+              (cons nil nil))))
          (t (cons nil nil)))))
     (t
      (let ((fk (xal-field-type-kind-in ft nil smap dmap)))
@@ -7625,6 +7921,141 @@
           (xal-collect-let-bound-set (cdr binds) (if (null vs) acc (put acc vs t))))
         (xal-collect-let-bound-set (cdr binds) acc)))))
 
+;; Extracts a parallel list of packed-vector exact lengths (`nil` or `N`) from a parameter type list.
+(def- xal-param-vlens-list (ptypes acc)
+  (if (null ptypes)
+    (reverse acc)
+    (xal-param-vlens-list (cdr ptypes) (cons (xal-packed-vec-type-len (car ptypes)) acc))))
+
+;; Collects `(param . N)` pairs for parameters annotated with length-indexed packed numeric vectors.
+(def- xal-vlen-param-facts (params ptypes acc)
+  (if (or (null params) (null ptypes))
+    (reverse acc)
+    (let ((vl (xal-packed-vec-type-len (car ptypes))))
+      (xal-vlen-param-facts (cdr params) (cdr ptypes)
+        (if (null vl) acc (cons (cons (car params) vl) acc))))))
+
+;; Seeds exact vector lengths for length-indexed packed-vector parameters into `vt`.
+(def- xal-vt-mark-vlen-params (vfacts vt)
+  (if (null vfacts)
+    vt
+    (xal-vt-mark-vlen-params (cdr vfacts)
+      (xal-vt-mark-vlen-exact vt (car (car vfacts)) (cdr (car vfacts))))))
+
+;; Emits auto-discharged `(_h_vlenN : x.length = K := by ...)` binders on `_typed` definitions.
+(def- xal-vlen-typed-binders (vfacts idx acc)
+  (if (null vfacts)
+    (reverse acc)
+    (let* ((vf (car vfacts))
+           (lv (xal-lean-var (car vf)))
+           (nstr (str (cdr vf))))
+      (xal-vlen-typed-binders (cdr vfacts) (fx+ idx 1)
+        (cons (cat "(_h_vlen" (str idx) " : " lv ".length = " nstr
+                   " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))")
+              acc)))))
+
+;; Emits `(_h_vlenN : x.length = K)` hypothesis binders on `_spec` theorems.
+(def- xal-vlen-spec-binders (vfacts idx acc)
+  (if (null vfacts)
+    (reverse acc)
+    (let* ((vf (car vfacts))
+           (lv (xal-lean-var (car vf)))
+           (nstr (str (cdr vf))))
+      (xal-vlen-spec-binders (cdr vfacts) (fx+ idx 1)
+        (cons (cat "(_h_vlen" (str idx) " : " lv ".length = " nstr ")") acc)))))
+
+;; Generates ordered `_h_vlen0`, `_h_vlen1`, ... hypothesis names passed from `_spec` to `_typed`.
+(def- xal-vlen-arg-names (vfacts idx acc)
+  (if (null vfacts)
+    (reverse acc)
+    (xal-vlen-arg-names (cdr vfacts) (fx+ idx 1) (cons (cat "_h_vlen" (str idx)) acc))))
+
+;; Threads `let`/`let*` exact vector-length facts across bindings for return-length verification.
+(def- xal-exact-vlen-let-binds (binds vt vt-cur tsigs seq-p bound-set)
+  (if (null binds)
+    vt-cur
+    (let* ((b (car binds))
+           (lp (if (and (pairp b) (fx= (xal-proper-list-len b) 2))
+                 (xal-let-lhs-parts (car b))
+                 nil)))
+      (if (null lp)
+        vt-cur
+        (let* ((vsym (at lp 0))
+               (rhs (cadr b))
+               (ev-vt (if seq-p vt-cur vt))
+               (vt1 (xal-vt-clear-nz vt-cur vsym))
+               (vt2 (xal-vt-bind-i64vec-info-in vt1 vsym rhs ev-vt bound-set))
+               (ex (xal-expr-exact-vec-len rhs ev-vt tsigs))
+               (vt3 (if (null ex) vt2 (xal-vt-mark-vlen-exact vt2 vsym ex))))
+          (xal-exact-vlen-let-binds (cdr binds) vt vt3 tsigs seq-p bound-set))))))
+
+;; Returns the statically verified exact length of a packed-vector expression, or nil if unknown.
+(def- xal-expr-exact-vec-len (expr vt tsigs)
+  (cond
+    ((symbolp expr) (cdr (xal-vec-known-len-range expr vt)))
+    ((and (pairp expr) (xal-proper-list-p expr) (symbolp (car expr)))
+     (let* ((hd (car expr))
+            (args (cdr expr))
+            (alen (xal-proper-list-len args)))
+       (cond
+         ((or (and (fx= alen 2) (not (null (xal-vec-make-max hd))))
+              (and (fx= alen 1) (not (null (xal-vec-from-list-max hd)))))
+          (cdr (xal-vec-known-len-range expr vt)))
+         ((or (and (or (eq hd 'i64-vec-set) (eq hd 'i32-vec-set)
+                       (eq hd 'u8-vec-set) (eq hd 'f32-vec-set))
+                   (fx= alen 3))
+              (and (eq hd 'f32-vec-scale) (fx= alen 2)))
+          (xal-expr-exact-vec-len (car args) vt tsigs))
+         ((and (or (eq hd 'i32-vec-add) (eq hd 'f32-vec-add)) (fx= alen 2))
+          (let ((la (xal-expr-exact-vec-len (nth 0 args) vt tsigs))
+                (lb (xal-expr-exact-vec-len (nth 1 args) vt tsigs)))
+            (if (and (not (null la)) (not (null lb)) (= la lb)) la nil)))
+         ((or (eq hd 'progn) (eq hd 'with-arena))
+          (xal-progn-exact-vec-len args vt tsigs))
+         ((and (eq hd 'if) (fx= alen 3))
+          (let* ((cond-e (nth 0 args))
+                 (lt (xal-expr-exact-vec-len (nth 1 args) (xal-vt-add-nz-from-pred cond-e vt) tsigs))
+                 (lf (xal-expr-exact-vec-len (nth 2 args) (xal-vt-add-nz-from-pred (list 'not cond-e) vt) tsigs)))
+            (if (and (not (null lt)) (not (null lf)) (= lt lf)) lt nil)))
+         ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx>= alen 2) (xal-proper-list-p (car args)))
+          (let* ((seq-p (eq hd 'let*))
+                 (bset (if seq-p nil (xal-collect-let-bound-set (car args) (map))))
+                 (vt2 (xal-exact-vlen-let-binds (car args) vt vt tsigs seq-p bset)))
+            (xal-progn-exact-vec-len (cdr args) vt2 tsigs)))
+         ((and (not (null tsigs)) (has tsigs hd))
+          (let* ((sig (get tsigs hd))
+                 (rvl (at sig 3))
+                 (pvlens (at sig 2)))
+            (if (and (not (null rvl)) (xal-call-vlens-ok-p args pvlens vt tsigs))
+              rvl
+              nil)))
+         ((has (xal-vt-get-map-k vt 14) hd)
+          (let* ((ent (get (xal-vt-get-map-k vt 14) hd))
+                 (rvl (car ent))
+                 (pvlens (cdr ent)))
+            (if (and (not (null rvl)) (xal-call-vlens-ok-p args pvlens vt tsigs))
+              rvl
+              nil)))
+         (t nil))))
+    (t nil)))
+
+;; Returns the statically verified exact length of the final expression in a `progn` body, or nil.
+(def- xal-progn-exact-vec-len (exprs vt tsigs)
+  (cond
+    ((null exprs) nil)
+    ((null (cdr exprs)) (xal-expr-exact-vec-len (car exprs) vt tsigs))
+    (t (xal-progn-exact-vec-len (cdr exprs) vt tsigs))))
+
+;; Verifies that every call argument for a length-indexed callee parameter has the exact required length.
+(def- xal-call-vlens-ok-p (args pvlens vt tsigs)
+  (cond
+    ((and (null args) (null pvlens)) t)
+    ((or (null args) (null pvlens)) nil)
+    ((null (car pvlens)) (xal-call-vlens-ok-p (cdr args) (cdr pvlens) vt tsigs))
+    ((equal (xal-expr-exact-vec-len (car args) vt tsigs) (car pvlens))
+     (xal-call-vlens-ok-p (cdr args) (cdr pvlens) vt tsigs))
+    (t nil)))
+
 ;; Type-checks and translates `let`/`let*` bindings while propagating fix61, vector-length, and interval facts.
 (def xal-typed-let-binds-in (binds vt tsigs tenv seq-p bound-set pnames vstrs vt-cur)
   (if (null binds)
@@ -7637,12 +8068,16 @@
         (let* ((vsym (at lp 0))
                (has-ty (at lp 1))
                (vty (at lp 2))
+               (req-vl (if has-ty (xal-packed-vec-type-len vty) nil))
                (ek (if (null has-ty) nil (xal-type-kind vty (xal-tenv-smap tenv) (xal-tenv-dmap tenv)))))
           (if (and has-ty (null ek))
             (cons nil nil)
             (let* ((ev-vt (if seq-p vt-cur vt))
-                   (r (xal-typed-expr (cadr b) ev-vt tsigs tenv nil ek)))
-              (if (or (null r) (and (not (null ek)) (not (equal (car r) ek))))
+                   (r (xal-typed-expr (cadr b) ev-vt tsigs tenv nil ek))
+                   (rhs-vl (xal-expr-exact-vec-len (cadr b) ev-vt tsigs)))
+              (if (or (null r)
+                      (and (not (null ek)) (not (equal (car r) ek)))
+                      (and (not (null req-vl)) (not (equal rhs-vl req-vl))))
                 (cons nil nil)
                 (let* ((vt1 (xal-vt-put-var vt-cur vsym (car r)))
                        (vt2a
@@ -7650,7 +8085,8 @@
                                (xal-fix61-expr-p (cadr b) ev-vt))
                            (xal-vt-mark-fix vt1 vsym)
                            vt1))
-                       (vt2 (xal-vt-bind-i64vec-info-in vt2a vsym (cadr b) ev-vt bound-set)))
+                       (vt2b (xal-vt-bind-i64vec-info-in vt2a vsym (cadr b) ev-vt bound-set))
+                       (vt2 (if (null rhs-vl) vt2b (xal-vt-mark-vlen-exact vt2b vsym rhs-vl))))
                   (xal-typed-let-binds-in (cdr binds) vt tsigs tenv seq-p bound-set
                     (cons (xal-lean-var vsym) pnames)
                     (cons (cdr r) vstrs)
@@ -9268,10 +9704,12 @@
                        (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
                        (not (eq (cadr (xal-strip-utd (car r0))) sn)))
                    nil
-                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map)))
-                          (fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
-                          (fk (if (null tps) fk0 (xal-utd-kind fk0))))
-                     (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))
+                   (let ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map))))
+                     (if (xal-aval-field-guarded-p (at opinfo 3) tps tp-env smap dmap)
+                       nil
+                       (let* ((fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
+                              (fk (if (null tps) fk0 (xal-utd-kind fk0))))
+                         (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))))
               ((and (eq okind 'set) (fx= len 2))
                (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil nil)))
                  (if (or (null r0)
@@ -9291,14 +9729,17 @@
               (t nil))))
          ((has tsigs hd)
           (let* ((sig (get tsigs hd))
-                 (rk (car sig))
-                 (pks (cdr sig)))
-            (xal-let-ok-nil ((ra (xal-typed-call-args args pks vt tsigs tenv nil)))
-              (let ((cname (cat (xal-lean-ident hd) "_typed"))
-                    (astrs ra))
-                (cons rk (if (null astrs)
-                           cname
-                           (cat "(" cname " " (xal-join astrs " ") ")")))))))
+                 (rk (at sig 0))
+                 (pks (at sig 1))
+                 (pvlens (at sig 2)))
+            (if (not (xal-call-vlens-ok-p args pvlens vt tsigs))
+              nil
+              (xal-let-ok-nil ((ra (xal-typed-call-args args pks vt tsigs tenv nil)))
+                (let ((cname (cat (xal-lean-ident hd) "_typed"))
+                      (astrs ra))
+                  (cons rk (if (null astrs)
+                             cname
+                             (cat "(" cname " " (xal-join astrs " ") ")"))))))))
          (t nil))))))
 
 ;; Contract Prop / Term Translator for <name>_spec theorem emission
@@ -10052,10 +10493,12 @@
                        (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
                        (not (eq (cadr (xal-strip-utd (car r0))) sn)))
                    nil
-                   (let* ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map)))
-                          (fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
-                          (fk (if (null tps) fk0 (xal-utd-kind fk0))))
-                     (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))
+                   (let ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map))))
+                     (if (xal-aval-field-guarded-p (at opinfo 3) tps tp-env smap dmap)
+                       nil
+                       (let* ((fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
+                              (fk (if (null tps) fk0 (xal-utd-kind fk0))))
+                         (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))))
               ((and (eq okind 'set) (fx= len 2))
                (let ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv nil)))
                  (if (or (null r0)
@@ -10075,14 +10518,17 @@
               (t nil))))
          ((has tsigs hd)
           (let* ((sig (get tsigs hd))
-                 (rk (car sig))
-                 (pks (cdr sig)))
-            (xal-let-ok-nil ((ra (xal-contract-call-args args pks vt tsigs tenv nil)))
-              (let ((cname (cat (xal-lean-ident hd) "_typed"))
-                    (astrs ra))
-                (cons rk (if (null astrs)
-                           cname
-                           (cat "(" cname " " (xal-join astrs " ") ")")))))))
+                 (rk (at sig 0))
+                 (pks (at sig 1))
+                 (pvlens (at sig 2)))
+            (if (not (xal-call-vlens-ok-p args pvlens vt tsigs))
+              nil
+              (xal-let-ok-nil ((ra (xal-contract-call-args args pks vt tsigs tenv nil)))
+                (let ((cname (cat (xal-lean-ident hd) "_typed"))
+                      (astrs ra))
+                  (cons rk (if (null astrs)
+                             cname
+                             (cat "(" cname " " (xal-join astrs " ") ")"))))))))
          (t nil))))))
 
 ;; Translates a list of contract predicates into Lean `Prop` strings without threading refinements between siblings.
@@ -10287,8 +10733,8 @@
                        acc)))
           (xal-collect-typed-callees-loop work1 cg nf tsigs visited1 acc1))))))
 
-;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its `requires`.
-(def xal-try-emit-spec-theorem (lname nm params pkinds reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
+;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
+(def xal-try-emit-spec-theorem (lname nm params pkinds vfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
   (if (null ens)
     ""
     (let ((rparams (xal-contract-req-params reqs 0 vt0 tsigs tenv nil)))
@@ -10306,14 +10752,17 @@
                                (car eprops)
                                (xal-fold-infix "∧" (cdr eprops) (car eprops))))
                    (tpstr (xal-fmt-typed-params-loop params pkinds nil))
-                   (rstrs (cdr rparams))
+                   (vlstrs (xal-vlen-spec-binders vfacts 0 nil))
+                   (rstrs (xal-append-fast vlstrs (cdr rparams)))
                    (all-binders
                      (cond
                        ((null rstrs) tpstr)
                        ((fx= (len tpstr) 0) (xal-join rstrs " "))
                        (t (cat tpstr " " (xal-join rstrs " ")))))
                    (pnames (xal-fmt-param-names params nil))
-                   (rnames (if has-reqs (xal-join (xal-rec-req-names reqs 0 nil) " ") ""))
+                   (vlnames (xal-vlen-arg-names vfacts 0 nil))
+                   (reqnames (if has-reqs (xal-rec-req-names reqs 0 nil) nil))
+                   (rnames (xal-join (xal-append-fast vlnames reqnames) " "))
                    (call-args (cond
                                 ((and (fx= (len pnames) 0) (fx= (len rnames) 0)) "")
                                 ((fx= (len pnames) 0) rnames)
@@ -10341,6 +10790,44 @@
                    "    " ens-prop " := by\n"
                    proof-tac
                    "#print axioms " lname "_spec\n\n"))))))))
+
+;; Emits a `@[simp] private theorem __xal_vlen_<name>` recording the exact return length of a non-recursive length-indexed vector helper.
+(def- xal-try-emit-vlen-theorem (lname nm params pkinds vfacts reqs ret-vlen vt0 tsigs tenv cg nf has-reqs)
+  (let ((rparams (xal-contract-req-params reqs 0 vt0 tsigs tenv nil)))
+    (if (null (car rparams))
+      ""
+      (let* ((tpstr (xal-fmt-typed-params-loop params pkinds nil))
+             (vlstrs (xal-vlen-spec-binders vfacts 0 nil))
+             (rstrs (xal-append-fast vlstrs (cdr rparams)))
+             (all-binders
+               (cond
+                 ((null rstrs) tpstr)
+                 ((fx= (len tpstr) 0) (xal-join rstrs " "))
+                 (t (cat tpstr " " (xal-join rstrs " ")))))
+             (pnames (xal-fmt-param-names params nil))
+             (vlnames (xal-vlen-arg-names vfacts 0 nil))
+             (reqnames (if has-reqs (xal-rec-req-names reqs 0 nil) nil))
+             (rnames (xal-join (xal-append-fast vlnames reqnames) " "))
+             (call-args (cond
+                          ((and (fx= (len pnames) 0) (fx= (len rnames) 0)) "")
+                          ((fx= (len pnames) 0) rnames)
+                          ((fx= (len rnames) 0) pnames)
+                          (t (cat pnames " " rnames))))
+             (call-rhs (if (fx= (len call-args) 0)
+                         (cat lname "_typed")
+                         (cat lname "_typed " call-args)))
+             (sig-binders (if (fx= (len all-binders) 0)
+                            ""
+                            (cat " " all-binders)))
+             (unfold-callees (if (null cg)
+                               (list (cat lname "_typed"))
+                               (xal-collect-typed-callees-loop
+                                 (get cg nm)
+                                 cg nf tsigs (put (map) nm t) (list (cat lname "_typed"))))))
+        (cat "set_option linter.unusedSimpArgs false in\n"
+             "@[simp] private theorem __xal_vlen_" lname sig-binders " :\n"
+             "    (" call-rhs ").length = " (str ret-vlen) " := by\n"
+             "  dsimp only [" (xal-join unfold-callees ", ") "]; repeat (first | rfl | (split <;> try dsimp only) | omega | simp_all)\n\n")))))
 
 ;; Translates a single `decreases` expression into a Lean well-founded termination measure (`.toNat` or `sizeOf`).
 (def xal-dec-atom (expr vt tsigs tenv)
@@ -10407,6 +10894,15 @@
     m
     (xal-map-del-syms (if (has m (car syms)) (del m (car syms)) m) (cdr syms))))
 
+;; Extracts a `{fn-sym -> (ret-len . param-vlens)}` map from `tsigs` for return-length propagation in `vt` key 14.
+(def- xal-tsigs-ret-vlens-loop (ks tsigs acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (sig (get tsigs k))
+           (vl (at sig 3)))
+      (xal-tsigs-ret-vlens-loop (cdr ks) tsigs (if (null vl) acc (put acc k (cons vl (at sig 2))))))))
+
 ;; Emits a native `<name>_typed` companion (and optional `<name>_spec` theorem); fails closed if a contracted fn cannot lower.
 (def xal-try-emit-typed-defun (d tsigs tenv cg nf is-rec in-mutual)
   (let* ((nm (at d 0))
@@ -10442,7 +10938,12 @@
             (if (not rec-ok)
               (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
               (let* ((allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
-                     (vt0 (xal-typed-bind-vars params pkinds (map) allow-big))
+                     (vfacts (xal-vlen-param-facts params ptypes nil))
+                     (param-vlens (xal-param-vlens-list ptypes nil))
+                     (ret-vlen (xal-packed-vec-type-len ret-ty))
+                     (fn-vlens (if (null tsigs) (map) (xal-tsigs-ret-vlens-loop (map-keys tsigs) tsigs (map))))
+                     (vt0a (xal-vt-mark-vlen-params vfacts (xal-typed-bind-vars params pkinds (map) allow-big)))
+                     (vt0 (if (null (map-keys fn-vlens)) vt0a (put vt0a 14 fn-vlens)))
                      (has-reqs (not (null reqs)))
                      (rr-res (if has-reqs
                                (xal-rec-req-binders reqs 0 vt0 tsigs tenv1 nil)
@@ -10450,18 +10951,23 @@
                 (if (null (car rr-res))
                   (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
                   (let* ((vt (xal-vt-add-nz-from-preds reqs vt0))
-                         (tsigs-body (put tsigs nm (cons ret-k pkinds)))
+                         (tsigs-body (put tsigs nm (vec ret-k pkinds param-vlens ret-vlen)))
                          (bres (xal-typed-progn body vt tsigs-body tenv1 ret-k)))
                     ;; The return guard re-validates the declared top-level type, so an unvalidated result of that
                     ;; kind is admissible; `bool` results are never checked and must be canonical.
-                    (if (or (null bres) (not (xal-kind-boundary-ok-p (car bres) ret-k nil)))
+                    ;; A length-indexed packed-vector return type additionally requires the body's exact length to match.
+                    (if (or (null bres)
+                            (not (xal-kind-boundary-ok-p (car bres) ret-k nil))
+                            (and (not (null ret-vlen))
+                                 (not (equal (xal-progn-exact-vec-len body vt tsigs-body) ret-vlen))))
                       (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
                       (let* ((measure (if (null decs) "" (xal-emit-termination-by decs vt tsigs-body tenv1)))
                              (term-str (if is-rec measure "")))
                         (if (null measure)
                           (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
                           (let* ((tpstr (xal-fmt-typed-params-loop params pkinds nil))
-                                 (rrstrs (cdr rr-res))
+                                 (vlstrs (xal-vlen-typed-binders vfacts 0 nil))
+                                 (rrstrs (xal-append-fast vlstrs (cdr rr-res)))
                                  (all-pstr
                                    (cond
                                      ((null rrstrs) tpstr)
@@ -10473,14 +10979,20 @@
                                  (tdef (if (fx= (len all-pstr) 0)
                                          (cat "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
                                          (cat "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
+                                 (vlen-thm (if (and (not is-rec) (not has-reqs) (not (null ret-vlen)))
+                                             (xal-try-emit-vlen-theorem lname nm params pkinds vfacts reqs ret-vlen vt0 tsigs-body tenv1 cg nf has-reqs)
+                                             ""))
                                  ;; V-06: the compiled `decreases` check traps unless every int measure is >= 0 on
                                  ;; entry, so the spec theorem also proves that (recursive or not) under the requires.
                                  (mens (xal-dec-nonneg-obligations decs vt0 tsigs-body tenv1 nil))
                                  (spec-ens (xal-append-fast ens mens))
-                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs)))
+                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds vfacts reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs))
+                                 (tsigs-out (if (and (not (null ret-vlen)) (fx= (len vlen-thm) 0))
+                                              (put tsigs nm (vec ret-k pkinds param-vlens nil))
+                                              tsigs-body)))
                             (if (and (not (null spec-ens)) (fx= (len spec-thm) 0))
                               (vec nil fail-msg tsigs)
-                              (vec t (cat tdef spec-thm) tsigs-body))))))))))))))))
+                              (vec t (cat tdef vlen-thm spec-thm) tsigs-out))))))))))))))))
 
 ;; Attaches (or clears) a declaration's generic type-parameter list in `tenv` so only in-scope type params skip guards.
 (def xal-tenv-with-tparams (tenv tps)
@@ -11201,9 +11713,14 @@
                               (not (null (at d 7))) (not (null (at d 8)))))
                    (xal-reg-sibling-name (cat lname "_typed") (cat "typed " (str nm) "_typed") top1 sib1)
                    (cons t sib1)))
+           (sib3 (if (and (or (null (at d 12)) (not (null (at d 6)))
+                              (not (null (at d 7))) (not (null (at d 8))))
+                          (not (null (xal-packed-vec-type-len (at d 4)))))
+                   (xal-reg-sibling-name (cat "__xal_vlen_" lname) (cat "vlen lemma __xal_vlen_" (str nm)) top1 sib2)
+                   (cons t sib2)))
            (r3 (if (not (null (at d 7)))
-                 (xal-reg-sibling-name (cat lname "_spec") (cat "spec theorem " (str nm) "_spec") top1 sib2)
-                 (cons t sib2))))
+                 (xal-reg-sibling-name (cat lname "_spec") (cat "spec theorem " (str nm) "_spec") top1 sib3)
+                 (cons t sib3))))
         (xal-check-defuns-collisions (cdr defuns) top1 r3)))))
 
 ;; Checks all `law`/`verify-theorem` names (`law_<id>`) and binder lists for post-sanitization Lean collisions.
@@ -11442,7 +11959,7 @@
   (xal-check-div0-loop (xal-collect-match-stk-loop forms tmap nil)))
 
 ;; Soundness audit for i64-vec-make / i64-vec-ref / i64-vec-set across BOTH typed & untyped defs
-;; Seeds `vt` with known parameter types and 61-bit fixnum facts for the standalone typed-vector safety audit.
+;; Seeds `vt` with known parameter types, 61-bit fixnum facts, and length-indexed vector lengths for the standalone typed-vector safety audit.
 (def xal-bind-i64-params-only ((params xal-SymList) (ptypes (list any)) (vt (map any any)) smap dmap (allow-big bool)) -> (map any any)
   (if (null params)
     vt
@@ -11452,8 +11969,21 @@
            (vt0 (if (null k) vt (put vt p k)))
            (vt1 (if (and (eq k 'int) (null allow-big))
                   (xal-vt-mark-fix vt0 p)
-                  vt0)))
-      (xal-bind-i64-params-only (cdr params) (if (pairp ptypes) (cdr ptypes) nil) vt1 smap dmap allow-big))))
+                  vt0))
+           (vlen (if (null pt) nil (xal-packed-vec-type-len pt)))
+           (vt2 (if (null vlen) vt1 (xal-vt-mark-vlen-exact vt1 p vlen))))
+      (xal-bind-i64-params-only (cdr params) (if (pairp ptypes) (cdr ptypes) nil) vt2 smap dmap allow-big))))
+
+;; Seeds length-indexed packed-vector facts for typed `lambda` parameters during the typed-vector safety audit.
+(def- xal-bind-lambda-vlen-params (raw vt)
+  (if (null raw)
+    vt
+    (let ((p (car raw)))
+      (if (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2) (symbolp (car p)))
+        (let ((vl (xal-packed-vec-type-len (cadr p))))
+          (xal-bind-lambda-vlen-params (cdr raw)
+            (if (null vl) vt (xal-vt-mark-vlen-exact vt (car p) vl))))
+        (xal-bind-lambda-vlen-params (cdr raw) vt)))))
 
 ;; Collects all bound variable symbols from a list of `match` sub-patterns so stale `vt` facts can be cleared.
 (def xal-collect-pat-vars-list (pats vmap acc)
@@ -11612,7 +12142,8 @@
               (xal-check-i64vec-list (cdr (cddr expr)) vt1 fn-name vmap))))
          ((and (eq hd 'lambda) (pairp (cdr expr)))
           (let* ((vt1 (if (xal-proper-list-p (cadr expr))
-                        (xal-vt-clear-syms vt (xal-extract-bind-syms (cadr expr) nil))
+                        (xal-bind-lambda-vlen-params (cadr expr)
+                          (xal-vt-clear-syms vt (xal-extract-bind-syms (cadr expr) nil)))
                         vt))
                  (rest (cddr expr))
                  (body (if (and (pairp rest) (xal-arrow-sym-p (car rest)) (pairp (cdr rest)) (pairp (cddr rest)))
@@ -11682,8 +12213,31 @@
         (t
          (xal-has-vec-safe-op-loop rem))))))
 
+;; One pass verifying non-recursive zero-`requires` defuns whose bodies statically match their declared packed-vector return length.
+(def- xal-collect-defun-ret-vlens-pass (defuns smap dmap acc changed)
+  (if (null defuns)
+    (cons changed acc)
+    (let* ((d (car defuns))
+           (nm (at d 0))
+           (vl (xal-packed-vec-type-len (at d 4))))
+      (if (or (null vl) (has acc nm) (not (null (at d 6))) (not (null (at d 12))))
+        (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap acc changed)
+        (let* ((vt0a (xal-bind-i64-params-only (at d 1) (at d 3) (map) smap dmap nil))
+               (vt0 (if (null (map-keys acc)) vt0a (put vt0a 14 acc))))
+          (if (equal (xal-progn-exact-vec-len (at d 2) vt0 nil) vl)
+            (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap
+              (put acc nm (cons vl (xal-param-vlens-list (at d 3) nil))) t)
+            (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap acc changed)))))))
+
+;; Fixed-point collection of `{fn-sym -> (ret-len . param-vlens)}` only for zero-`requires` defuns with verified body length.
+(def- xal-collect-defun-ret-vlens (defuns smap dmap acc)
+  (let ((res (xal-collect-defun-ret-vlens-pass defuns smap dmap acc nil)))
+    (if (car res)
+      (xal-collect-defun-ret-vlens defuns smap dmap (cdr res))
+      (cdr res))))
+
 ;; Runs the typed-vector soundness audit across every pure function's preconditions, body, postconditions, and measures.
-(def xal-check-i64vec-defuns (defuns smap dmap vmap)
+(def- xal-check-i64vec-defuns-loop (defuns smap dmap vmap fn-vlens)
   (if (null defuns)
     (cons t nil)
     (let* ((d (car defuns))
@@ -11693,7 +12247,7 @@
            (decs (at d 8))
            (stk (xal-rev-append reqs (xal-rev-append ens (xal-rev-append decs body)))))
       (if (not (xal-has-vec-safe-op-loop stk))
-        (xal-check-i64vec-defuns (cdr defuns) smap dmap vmap)
+        (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens)
         (let* ((nm (str (at d 0)))
                (params (at d 1))
                (ptypes (at d 3))
@@ -11703,12 +12257,17 @@
                (dmap1 (xal-map-del-syms dmap fn-tparams))
                (ret-k (xal-type-kind ret-ty smap1 dmap1))
                (allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
-               (vt0 (xal-bind-i64-params-only params ptypes (map) smap1 dmap1 allow-big)))
+               (vt0a (xal-bind-i64-params-only params ptypes (map) smap1 dmap1 allow-big))
+               (vt0 (if (null (map-keys fn-vlens)) vt0a (put vt0a 14 fn-vlens))))
           (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
                        (rb (xal-check-i64vec-list body vt nm vmap))
                        (re (xal-check-i64vec-list ens vt nm vmap))
                        (rd (xal-check-i64vec-list decs vt nm vmap)))
-            (xal-check-i64vec-defuns (cdr defuns) smap dmap vmap)))))))
+            (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens)))))))
+
+;; Entry point running the typed-vector soundness audit across all pure functions with verified return-length propagation.
+(def xal-check-i64vec-defuns (defuns smap dmap vmap)
+  (xal-check-i64vec-defuns-loop defuns smap dmap vmap (xal-collect-defun-ret-vlens defuns smap dmap (map))))
 
 ;; Verify typed-vector safety across both sides of every parsed `law`, `bidi-law`, or `verify-theorem`.
 (def xal-check-i64vec-laws (laws vmap)
@@ -11872,7 +12431,7 @@
             (let ((hdr (xal-parse-type-header (cadr f))))
               (if (not (null hdr))
                 (xal-mod-collect-body-tnames (cdr body)
-                  (put tmap (car hdr) (xal-proper-list-len (cdr hdr))))
+                  (put tmap (at hdr 0) (xal-tmap-entry-from-params (at hdr 1))))
                 (xal-mod-collect-body-tnames (cdr body) tmap)))
             (xal-mod-collect-body-tnames (cdr body) tmap)))
         (xal-mod-collect-body-tnames (cdr body) tmap)))))
@@ -11962,10 +12521,10 @@
              (if (not (and (xal-proper-list-p f) (fx= (xal-proper-list-len f) 3)))
                (cons nil (cat "Type error: malformed type alias in module " mname))
                (xal-let-ok ((hr (xal-parse-type-alias-header-checked (cadr f)))
-                            (aname (xal-mod-check-no-slash-sym (car hr) (cat "type alias in module " mname))))
+                            (aname (xal-mod-check-no-slash-sym (at hr 0) (cat "type alias in module " mname))))
                  (xal-mod-scan-body (cdr body) mname body-tmap exps
                    (put defmap aname t)
-                   (put typmap aname (xal-proper-list-len (cdr hr)))
+                   (put typmap aname (xal-tmap-entry-from-params (at hr 1)))
                    adtset imps))))
             ((or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
              (if (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 5))
@@ -11978,8 +12537,8 @@
                (let ((hdr (xal-parse-type-header (cadr f))))
                  (if (null hdr)
                    (cons nil (cat "Module error: invalid struct header in module " mname))
-                   (xal-let-ok ((sname (xal-mod-check-no-slash-sym (car hdr) (cat "struct in module " mname))))
-                     (let* ((tparams (cdr hdr))
+                   (xal-let-ok ((sname (xal-mod-check-no-slash-sym (at hdr 0) (cat "struct in module " mname))))
+                     (let* ((tparams (at hdr 2))
                             (fields (xal-defstruct-raw-fields-with (cddr f) body-tmap tparams))
                             (pres (xal-parse-param-list fields)))
                        (if (or (null (car pres)) (not (null (at (cdr pres) 3))))
@@ -11987,19 +12546,18 @@
                          (let ((d0 (put (put (put defmap (cat sname "-p") t) (cat "make-" sname) t) sname t)))
                            (xal-let-ok ((dr (xal-mod-add-struct-defs sname fields d0)))
                              (xal-mod-scan-body (cdr body) mname body-tmap exps dr
-                               (put typmap sname (xal-proper-list-len tparams)) adtset imps))))))))))
+                               (put typmap sname (xal-tmap-entry-from-params (at hdr 1))) adtset imps))))))))))
             ((equal hn "data")
              (if (not (and (xal-proper-list-p f) (pairp (cdr f))))
                (cons nil (cat "Module error: invalid data type in module " mname))
                (let ((hdr (xal-parse-type-header (cadr f))))
                  (if (null hdr)
                    (cons nil (cat "Module error: invalid data header in module " mname))
-                   (xal-let-ok ((tname (xal-mod-check-no-slash-sym (car hdr) (cat "data type in module " mname))))
-                     (let* ((tparams (cdr hdr))
-                            (d0 (put (put defmap (cat tname "-p") t) tname t)))
+                   (xal-let-ok ((tname (xal-mod-check-no-slash-sym (at hdr 0) (cat "data type in module " mname))))
+                     (let ((d0 (put (put defmap (cat tname "-p") t) tname t)))
                        (xal-let-ok ((vr (xal-mod-add-data-vars tname (cddr f) d0 adtset mname)))
                          (xal-mod-scan-body (cdr body) mname body-tmap exps (car vr)
-                           (put typmap tname (xal-proper-list-len tparams)) (cdr vr) imps))))))))
+                           (put typmap tname (xal-tmap-entry-from-params (at hdr 1))) (cdr vr) imps))))))))
             (t
              (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps))))
         (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps)))))
@@ -12063,29 +12621,29 @@
              (if (not (and (xal-proper-list-p f) (fx= (xal-proper-list-len f) 3)))
                (cons nil "Type error: malformed type alias")
                (xal-let-ok ((hr (xal-parse-type-alias-header-checked (cadr f)))
-                            (aname (xal-mod-check-no-slash-sym (car hr) "type alias")))
+                            (aname (xal-mod-check-no-slash-sym (at hr 0) "type alias")))
                  (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs
-                   (put toptypes aname (xal-proper-list-len (cdr hr))) topadt))))
+                   (put toptypes aname (xal-tmap-entry-from-params (at hr 1))) topadt))))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (if (not (and (xal-proper-list-p f) (pairp (cdr f))))
                (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt)
                (let ((hdr (xal-parse-type-header (cadr f))))
                  (if (null hdr)
                    (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt)
-                   (xal-let-ok ((sr (xal-mod-check-no-slash-sym (car hdr) "struct")))
+                   (xal-let-ok ((sr (xal-mod-check-no-slash-sym (at hdr 0) "struct")))
                      (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs
-                       (put toptypes sr (xal-proper-list-len (cdr hdr))) topadt))))))
+                       (put toptypes sr (xal-tmap-entry-from-params (at hdr 1))) topadt))))))
             ((equal hn "data")
              (if (not (and (xal-proper-list-p f) (pairp (cdr f))))
                (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt)
                (let ((hdr (xal-parse-type-header (cadr f))))
                  (if (null hdr)
                    (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt)
-                   (xal-let-ok ((tr (xal-mod-check-no-slash-sym (car hdr) "data"))
+                   (xal-let-ok ((tr (xal-mod-check-no-slash-sym (at hdr 0) "data"))
                                 (vr (xal-mod-add-data-vars tr (cddr f) topdefs topadt "")))
                      (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order
                        (car vr)
-                       (put toptypes tr (xal-proper-list-len (cdr hdr)))
+                       (put toptypes tr (xal-tmap-entry-from-params (at hdr 1)))
                        (cdr vr)))))))
             (t
              (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt))))
@@ -12395,6 +12953,19 @@
      (xal-mod-or-member-list-p (cdr xs) env t))
     (t nil)))
 
+;; Validates positional type and effect arguments in module-flattening visibility against a declaration's param-kind list.
+(def- xal-mod-check-type-app-args-p (args kinds env)
+  (cond
+    ((and (null args) (null kinds)) t)
+    ((or (null args) (null kinds) (not (pairp args)) (not (pairp kinds))) nil)
+    ((eq (car kinds) 'eff)
+     (if (xal-fn-eff-spec-shape-p (car args))
+       (xal-mod-check-type-app-args-p (cdr args) (cdr kinds) env)
+       nil))
+    ((xal-mod-type-expr-p-with (car args) env nil t)
+     (xal-mod-check-type-app-args-p (cdr args) (cdr kinds) env))
+    (t nil)))
+
 ;; Recognizes built-in and module-visible user type expressions while enforcing `!` and type-arg placement rules.
 (def xal-mod-type-expr-p-with (expr env allow-bang in-arg)
   (cond
@@ -12407,7 +12978,7 @@
        (t
         (let ((ar (xal-mod-type-arity-sym expr env)))
           (or (xal-known-type-sym-p expr)
-              (and (not (null ar)) (fx= ar 0)))))))
+              (xal-tmap-entry-is-zero-p ar))))))
     ((and (pairp expr)
        (xal-proper-list-p expr)
        (symbolp (car expr))
@@ -12423,11 +12994,27 @@
           (and allow-bang
                (cond
                  ((equal s "vec")
-                  (and (fx= n 1) (xal-mod-type-expr-p-with (car args) env nil t)))
+                  (cond
+                    ((fx= n 1) (xal-mod-type-expr-p-with (car args) env nil t))
+                    ((fx= n 2)
+                     (and (xal-mod-type-expr-p-with (car args) env nil t)
+                          (xal-vec-len-lit-p (cadr args))))
+                    (t nil)))
+                 ((xal-packed-vec-base-p s)
+                  (and (fx= n 1) (xal-vec-len-lit-p (car args))))
                  ((equal s "map")
                   (and (fx= n 2) (xal-mod-type-expr-list-p args env nil)))
                  (t nil))))
-         ((or (equal s "list") (equal s "vec") (equal s "pvec") (equal s "?") (equal s "future") (equal s "pid"))
+         ((equal s "vec")
+          (cond
+            ((fx= n 1) (xal-mod-type-expr-p-with (car args) env nil t))
+            ((fx= n 2)
+             (and (xal-mod-type-expr-p-with (car args) env nil t)
+                  (xal-vec-len-lit-p (cadr args))))
+            (t nil)))
+         ((xal-packed-vec-base-p s)
+          (and (fx= n 1) (xal-vec-len-lit-p (car args))))
+         ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future") (equal s "pid"))
           (and (fx= n 1) (xal-mod-type-expr-p-with (car args) env nil t)))
          ((equal s "or")
           (and (fx>= n 2) (xal-mod-or-member-list-p args env nil)))
@@ -12440,8 +13027,7 @@
          ((equal s "struct")
           (and (fx= n 1) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t))
                (not (xal-known-type-sym-p (car args)))
-               (let ((ar (xal-mod-type-arity-sym (car args) env)))
-                 (and (not (null ar)) (fx= ar 0)))))
+               (xal-tmap-entry-is-zero-p (xal-mod-type-arity-sym (car args) env))))
          ((or (equal s "fn") (equal s "function"))
           (and (or (fx= n 2) (fx= n 3))
                (xal-proper-list-p (car args))
@@ -12450,8 +13036,8 @@
                (or (fx= n 2) (xal-fn-eff-spec-shape-p (nth 2 args)))))
          (t
           (let ((ar (xal-mod-type-arity-sym hd env)))
-            (and (not (null ar)) (fx> ar 0) (fx= n ar)
-                 (xal-mod-type-expr-list-p args env nil)))))))
+            (and (pairp ar) (fx= n (xal-proper-list-len ar))
+                 (xal-mod-check-type-app-args-p args ar env)))))))
     (t nil)))
 
 ;; Recognizes top-level built-in and module-visible user type expressions so return refinements split accurately.
@@ -12846,11 +13432,16 @@
               nil
               (or mres (xal-ret-pred-head-p p0))))
            (t
-            (let ((ar (xal-mod-type-arity-sym t0 env)))
+            (let* ((ent (xal-mod-type-arity-sym t0 env))
+                   (ar (xal-tmap-entry-arity ent)))
               (cond
-                ((and (not (null ar)) (fx> ar 0))
+                ((fx> ar 0)
                  (cond
-                   ((and (fx= ar 1) (not mres) (xal-mod-type-expr-p-with p0 env nil t)) nil)
+                   ((and (fx= ar 1) (not mres) (pairp ent)
+                         (if (eq (car ent) 'eff)
+                           (xal-fn-eff-spec-shape-p p0)
+                           (xal-mod-type-expr-p-with p0 env nil t)))
+                    nil)
                    (mres t)
                    (t nil)))
                 (t t)))))))
@@ -13004,7 +13595,7 @@
              (if (not (and (xal-proper-list-p f) (fx= (xal-proper-list-len f) 3)))
                (cons nil "Type error: malformed type alias")
                (xal-let-ok ((hr (xal-parse-type-alias-header-checked (cadr f))))
-                 (let* ((tpset (xal-mod-str-list-to-map (cdr hr) (map)))
+                 (let* ((tpset (xal-mod-str-list-to-map (at hr 2) (map)))
                         (nhdr (xal-mod-rw-top-hdr (cadr f) curmod)))
                    (xal-let-ok ((tr (xal-mod-rw-type (nth 2 f) tpset env)))
                      (xal-mod-rw-top-list (cdr forms) env stk
@@ -13019,10 +13610,11 @@
              (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
                (if (null hdr)
                  (cons nil "Module error: invalid struct definition")
-                 (let* ((tpset (xal-mod-str-list-to-map (cdr hdr) (map)))
+                 (let* ((tparams (at hdr 2))
+                        (tpset (xal-mod-str-list-to-map tparams (map)))
                         (all-tm (xal-mod-all-types-env env))
                         (sym-tm (xal-mod-to-sym-tmap (map-keys all-tm) all-tm (map)))
-                        (fields (xal-defstruct-raw-fields-with (cddr f) sym-tm (cdr hdr)))
+                        (fields (xal-defstruct-raw-fields-with (cddr f) sym-tm tparams))
                         (nhdr (xal-mod-rw-top-hdr (cadr f) curmod)))
                    (xal-let-ok ((fr (xal-mod-rw-struct-fields fields tpset env nil)))
                      (xal-mod-rw-top-list (cdr forms) env stk
@@ -13031,7 +13623,7 @@
              (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
                (if (null hdr)
                  (cons nil "Module error: invalid data definition")
-                 (let* ((tpset (xal-mod-str-list-to-map (cdr hdr) (map)))
+                 (let* ((tpset (xal-mod-str-list-to-map (at hdr 2) (map)))
                         (nhdr (xal-mod-rw-top-hdr (cadr f) curmod)))
                    (xal-let-ok ((vr (xal-mod-rw-data-vars (cddr f) curmod tpset env nil)))
                      (xal-mod-rw-top-list (cdr forms) env stk
@@ -16077,7 +16669,7 @@
                           "(def (bad i64) ((x i64)) -> i64 x)"
                           "(def (bad !io) ((x i64)) -> i64 x)"
                           "(def (bad !vec) ((x i64)) -> i64 x)"
-                          "(type (Bad !a) i64)"
+                          "(type (Bad !io) i64)"
                           "(def (bad a/b) ((x i64)) -> i64 x)"
                           "(def (bad 123) ((x i64)) -> i64 x)"
                           "(def (bad a . b) ((x a)) -> a x)"
@@ -16670,9 +17262,9 @@
     "(def bad-e5 ((f (fn (i64) i64 (!io !e)))) -> i64 !io 0)"
     "(def bad-e6 ((f (fn (i64) i64 (!pure !io)))) -> i64 !io 0)"
     "(type BadE7 (fn (i64) i64 !e))"
-    "(struct (BadE8 !e) (x i64))"
-    "(data (BadE9 !e) (MkE9 (x i64)))"
-    "(type (BadE10 !e) i64)"
+    "(struct (BadE8 !io) (x i64))"
+    "(data (BadE9 !pure) (MkE9 (x i64)))"
+    "(type (BadE10 !vec) i64)"
     "(def (bad-e11 !io) ((x i64)) -> i64 x)"
     "(def (bad-e12 !pure) ((x i64)) -> i64 x)"
     "(def (bad-e13 !vec) ((x i64)) -> i64 x)"
@@ -17458,6 +18050,324 @@
                   " kernel_refuted=" (if kern-ok "t" "nil")
                   " err=" err " out=" out))))))))
 
+;; Positive Wave-T9B effect-parameterized types and length-indexed vector parity source for live Lean 4.36.0.
+(def- xal-st-t9b-pos-src ()
+  (cat
+    "(type (Handler9 !e) (fn (i64) i64 !e))\n"
+    "(type (DualHandler9 !a !b) (pair (Handler9 !a) (Handler9 !b)))\n"
+    "(type PureHandler9 (Handler9 !pure))\n"
+    "(type EmptyHandler9 (Handler9 ()))\n"
+    "(type IoHandler9 (Handler9 !io))\n"
+    "(type I64V4 (i64-vec 4))\n"
+    "(type UI64V4 (!i64-vec 4))\n"
+    "(type PlainV3 (vec i64 3))\n"
+    "(type ZeroV (i64-vec 0))\n"
+    "(type MaxV (u8-vec 1048576))\n"
+    "(struct (Router9 !e) (handler (fn (i64) i64 !e)))\n"
+    "(defstruct (TaggedRouter9 !e) (tag i64) (handler (Handler9 !e)))\n"
+    "(struct (PureBox9 !e) (val i64))\n"
+    "(data (Pipe9 a !e) (PNone9) (PVal9 (v a)) (PStep9 (f (fn (a) a !e))))\n"
+    "(data (RevPipe9 !e a) (RPNone9) (RPVal9 (v a)) (RPStep9 (f (fn (a) a !e))))\n"
+    "(type (PipeAlias9 a !e) (Pipe9 a !e))\n"
+    "(type IoRouter9 (Router9 !io))\n"
+    "(module T9BMod\n"
+    "  (export MHandler MRouter make-MRouter MRouter-p MRouter-tag MVec4 m-get3 m-run-io)\n"
+    "  (type (MHandler !e) (fn (i64) i64 !e))\n"
+    "  (type MVec4 (i64-vec 4))\n"
+    "  (struct (MRouter !e) (tag i64) (h (MHandler !e)))\n"
+    "  (def m-get3 ((v MVec4)) -> i64 (ensures (= result (i64-vec-ref v 3))) (i64-vec-ref v 3))\n"
+    "  (def m-run-io ((r (MRouter !io))) -> i64 !io (funcall (mrouter-h r) 1)))\n"
+    "(import T9BMod :as t9b)\n"
+    "(def (router-id9 !e) ((r (Router9 !e))) -> (Router9 !e) r)\n"
+    "(def (router-mk9 !e) ((h (Handler9 !e))) -> (Router9 !e) (make-router9 h))\n"
+    "(def (router-get9 !e) ((r (Router9 !e))) -> (Handler9 !e) (router9-handler r))\n"
+    "(def router-pure-id ((r (Router9 !pure))) -> (Router9 ()) r)\n"
+    "(def (dual-id9 !a !b) ((d (DualHandler9 !a !b))) -> (DualHandler9 !a !b) d)\n"
+    "(def (tagged-tag9 !e) ((r (TaggedRouter9 !e))) -> i64 (taggedrouter9-tag r))\n"
+    "(def (purebox-get9 !e) ((b (PureBox9 !e))) -> i64 (purebox9-val b))\n"
+    "(def (pipe-tag9 a !e) ((p (Pipe9 a !e))) -> i64 (match p ((PNone9) 0) ((PVal9 _) 1) ((PStep9 _) 2)))\n"
+    "(def (revpipe-tag9 !e a) ((p (RevPipe9 !e a))) -> i64 (match p ((RPNone9) 0) ((RPVal9 _) 1) ((RPStep9 _) 2)))\n"
+    "(def (pipe-alias-tag9 a !e) ((p (PipeAlias9 a !e))) -> i64 (pipe-tag9 p))\n"
+    "(def run-io-router ((r (Router9 !io))) -> i64 !io (funcall (router9-handler r) 1))\n"
+    "(def run-io-pipe ((p (Pipe9 i64 !io))) -> i64 !io (match p ((PNone9) 0) ((PVal9 n) n) ((PStep9 f) (funcall f 1))))\n"
+    "(def run-io-alias ((h IoHandler9) (r IoRouter9)) -> i64 !io (funcall h (funcall (router9-handler r) 1)))\n"
+    "(def get3-bare ((v (i64-vec 4))) -> i64 (i64-vec-ref v 3))\n"
+    "(def get3-spec ((v (i64-vec 4))) -> i64 (ensures (= result (i64-vec-ref v 3))) (i64-vec-ref v 3))\n"
+    "(def len4-i64 ((v I64V4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n"
+    "(def len4-uniq ((v UI64V4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n"
+    "(def set-get3-i64 ((v (i64-vec 4)) (x i64)) -> i64 (ensures (= result x)) (i64-vec-ref (i64-vec-set v 3 x) 3))\n"
+    "(def set-preserves-other ((v (i64-vec 4)) (x i64)) -> i64 (ensures (= result (i64-vec-ref v 1))) (i64-vec-ref (i64-vec-set v 3 x) 1))\n"
+    "(def mk4-i64 () -> (i64-vec 4) (ensures (= (i64-vec-len result) 4)) (i64-vec-make 4 7))\n"
+    "(def mk-req4 ((n i64)) -> (i64-vec 4) (requires (= n 4)) (ensures (= (i64-vec-len result) 4)) (i64-vec-make n 0))\n"
+    "(def set0-i64 ((v (i64-vec 4))) -> (i64-vec 4) (ensures (= (i64-vec-len result) 4)) (i64-vec-set v 0 99))\n"
+    "(def compose-get3 ((v (i64-vec 4))) -> i64 (ensures (= result (i64-vec-ref v 3))) (get3-bare (set0-i64 v)))\n"
+    "(def compose-mk4 () -> i64 (ensures (= result 7)) (get3-bare (mk4-i64)))\n"
+    "(def i32-add4 ((a (i32-vec 4)) (b (i32-vec 4))) -> (i32-vec 4) (ensures (= (i32-vec-len result) 4)) (i32-vec-add a b))\n"
+    "(def i32-dot4 ((a (i32-vec 4)) (b (i32-vec 4))) -> i64 (ensures (= result (i32-vec-dot a b))) (i32-vec-dot a b))\n"
+    "(def u8-last4 ((v (u8-vec 4))) -> i64 (ensures (and (>= result 0) (<= result 255))) (u8-vec-ref v 3))\n"
+    "(def u8-find-end ((v (u8-vec 4))) -> i64 (ensures (= result -1)) (u8-vec-find v 65 4))\n"
+    "(def f32-len4 ((v (f32-vec 4))) -> i64 (ensures (= result 4)) (f32-vec-len v))\n"
+    "(def f32-add4 ((a (f32-vec 4)) (b (f32-vec 4))) -> (f32-vec 4) (ensures (= (f32-vec-len result) 4)) (f32-vec-add a b))\n"
+    "(def f64-len4 ((v (f64-vec 4))) -> i64 (ensures (= result 4)) (len v))\n"
+    "(def zero-len ((v ZeroV)) -> i64 (ensures (= result 0)) (i64-vec-len v))\n"
+    "(def max-len ((v MaxV)) -> i64 (ensures (= result 1048576)) (u8-vec-len v))\n"
+    "(def let-vlen4 ((v (i64-vec 4))) -> i64 (ensures (= result (i64-vec-ref v 2))) (let (((w (i64-vec 4)) v)) (i64-vec-ref w 2)))\n"
+    "(def use-mod-v4 ((v t9b/MVec4)) -> i64 (ensures (= result (i64-vec-ref v 3))) (t9b/m-get3 v))\n"
+    "(def plain-v3 ((v PlainV3)) -> i64 (vec-ref v 2))\n"
+    "(def plain-uv3 ((v (!vec i64 3))) -> i64 (vec-ref v 2))\n"
+    "(def opt-v4 ((v (? (i64-vec 4)))) -> i64 (if (null v) 0 (i64-vec-len v)))\n"
+    "(def union-v48 ((v (or (i64-vec 4) (i64-vec 8)))) -> i64 (i64-vec-len v))\n"
+    "(struct VBox9 (v (i64-vec 4)) (fv (f32-vec 2)) (pv (vec i64 3)))\n"
+    "(data VData9 (MkVD9 (v (i64-vec 4))))\n"
+    "(def lam-v4 ((v (i64-vec 4))) -> i64 ((lambda ((x (i64-vec 4))) -> i64 (i64-vec-ref x 3)) v))\n"
+    "(law law-t9b-purebox () (purebox-get9 (make-purebox9 42)) 42)\n"
+    "(law law-t9b-pipe-none () (pipe-tag9 (PNone9)) 0)\n"
+    "(law law-t9b-pipe-val () (pipe-tag9 (PVal9 7)) 1)\n"
+    "(law law-t9b-revpipe-val () (revpipe-tag9 (RPVal9 9)) 1)\n"
+    "(law law-t9b-pipe-alias () (pipe-alias-tag9 (PNone9)) 0)\n"
+    "(law law-t9b-get3 () (get3-bare (i64-vec-make 4 11)) 11)\n"
+    "(law law-t9b-plain-v3 () (plain-v3 (vec 10 20 30)) 30)\n"
+    "(law law-t9b-plain-uv3 () (plain-uv3 (vec 10 20 30)) 30)\n"
+    "(law law-t9b-opt-v4-nil () (opt-v4 nil) 0)\n"
+    "(law law-t9b-opt-v4-ok () (opt-v4 (i64-vec-make 4 1)) 4)\n"
+    "(law law-t9b-union-v4 () (union-v48 (i64-vec-make 4 1)) 4)\n"
+    "(law law-t9b-union-v8 () (union-v48 (i64-vec-make 8 1)) 8)\n"
+    "(law law-t9b-vbox () (get3-bare (vbox9-v (make-vbox9 (i64-vec-make 4 9) (f32-vec-make 2 0) (vec 1 2 3)))) 9)\n"
+    "(law law-t9b-vdata () (match (MkVD9 (i64-vec-make 4 5)) ((MkVD9 v) (i64-vec-len v)) (_ 0)) 4)\n"
+    "(law law-t9b-lam-v4 () (lam-v4 (i64-vec-make 4 17)) 17)\n"))
+
+;; Extraction-time rejections for Wave-T9B: forbidden effect binders, undeclared `!e`, impure instantiations, indirect calls, and invalid vector lengths.
+(def- xal-st-t9b-extract-negs ()
+  (list
+    ;; Concrete capabilities forbidden as header binders
+    "(struct (Bad1 !io) (x i64))"
+    "(struct (Bad2 !dyn) (x i64))"
+    "(struct (Bad3 !fs) (x i64))"
+    "(struct (Bad4 !fs-ro) (x i64))"
+    "(struct (Bad5 !net) (x i64))"
+    "(struct (Bad6 !exec) (x i64))"
+    "(struct (Bad7 !actors) (x i64))"
+    "(struct (Bad8 !jit) (x i64))"
+    "(struct (Bad9 !try) (x i64))"
+    "(struct (Bad10 !pure) (x i64))"
+    "(defstruct (Bad11 !io) (x i64))"
+    "(data (Bad12 !fs) (Mk12 (x i64)))"
+    "(data (Bad13 !pure) (Mk13 (x i64)))"
+    "(type (Bad14 !net) i64)"
+    "(type (Bad15 !dyn) i64)"
+    ;; Unique-container sigils forbidden as header binders
+    "(struct (BadU1 !vec) (x i64))"
+    "(struct (BadU2 !map) (x i64))"
+    "(struct (BadU3 !i64-vec) (x i64))"
+    "(struct (BadU4 !f64-vec) (x i64))"
+    "(data (BadU5 !f32-vec) (MkU5))"
+    "(data (BadU6 !i32-vec) (MkU6))"
+    "(type (BadU7 !u8-vec) i64)"
+    ;; Duplicates, slashes, and bare `!` in headers
+    "(struct (BadD1 !e !e) (x i64))"
+    "(struct (BadD2 !e !E) (x i64))"
+    "(data (BadD3 a !e !e) (MkD3 (x a)))"
+    "(type (BadD4 !e !e) (fn (i64) i64 !e))"
+    "(struct (BadSl1 !a/b) (x i64))"
+    "(data (BadSl2 !a/b) (MkSl2))"
+    "(type (BadSl3 !a/b) i64)"
+    "(struct (BadB1 !) (x i64))"
+    "(data (BadB2 !) (MkB2))"
+    "(type (BadB3 !) i64)"
+    ;; Undeclared `!e` in field, variant, or alias body
+    "(struct BadUn1 (h (fn (i64) i64 !e)))"
+    "(struct (BadUn2 !e1) (h (fn (i64) i64 !e2)))"
+    "(data BadUn3 (MkUn3 (f (fn (i64) i64 !e))))"
+    "(data (BadUn4 a !e1) (MkUn4 (f (fn (a) a !e2))))"
+    "(type BadUn5 (fn (i64) i64 !e))"
+    "(type (BadUn6 !e1) (fn (i64) i64 !e2))"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (struct BadUn7 (r (R !e)))"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (type BadUn8 (R !e))"
+    ;; Arity and kind mismatch at use sites
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r R)) -> i64 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e !e))) -> i64 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r (R i64))) -> i64 0)"
+    "(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P i64))) -> i64 0)"
+    "(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P !e i64))) -> i64 0)"
+    "(type (H !e) (fn (i64) i64 !e)) (def f ((h (H i64))) -> i64 0)"
+    ;; Fail closed on impure instantiation and indirect calls through effect-parameterized fields
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r (R !io))) -> i64 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def f () -> (R !fs) nil)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R (!io !e)))) -> i64 0)"
+    "(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def f ((p (P i64 !net))) -> i64 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((x (or (R !io) i64))) -> i64 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def f ((x (? (R !dyn)))) -> i64 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (struct BadWrap (r (R !io)))"
+    "(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (data BadWrapD (Mk (p (P i64 !exec))))"
+    "(type (H !e) (fn (i64) i64 !e)) (def f ((h (H !io))) -> i64 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 !e (funcall (r-h r) 1))"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 ((r-h r) 1))"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 (let ((g (r-h r))) (g 1)))"
+    "(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P i64 !e))) -> i64 (match p ((PN) 0) ((PS g) (g 1))))"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def bad-c ((r (R !pure))) -> i64 (ensures (= result 1)) (progn (r-h r) 1))"
+    ;; Length-indexed vector invalid bounds, non-integers, oversized, arity, and nested !unique
+    "(def bad-v1 ((v (vec i64 -1))) -> i64 0)"
+    "(def bad-v2 ((v (!vec i64 -1))) -> i64 0)"
+    "(def bad-v3 ((v (i64-vec -1))) -> i64 0)"
+    "(def bad-v4 ((v (i32-vec -1))) -> i64 0)"
+    "(def bad-v5 ((v (u8-vec -1))) -> i64 0)"
+    "(def bad-v6 ((v (f64-vec -1))) -> i64 0)"
+    "(def bad-v7 ((v (f32-vec -1))) -> i64 0)"
+    "(def bad-v8 ((v (!i64-vec -1))) -> i64 0)"
+    "(def bad-v9 ((v (vec i64 1048577))) -> i64 0)"
+    "(def bad-v10 ((v (i64-vec 1048577))) -> i64 0)"
+    "(def bad-v11 ((v (u8-vec 2000000))) -> i64 0)"
+    "(def bad-v12 ((v (i64-vec 9999999999999999999999999))) -> i64 0)"
+    "(def bad-v13 ((v (vec i64 n))) -> i64 0)"
+    "(def bad-v14 ((v (i64-vec n))) -> i64 0)"
+    "(def bad-v15 ((v (i64-vec \"4\"))) -> i64 0)"
+    "(def bad-v16 ((v (i64-vec (4)))) -> i64 0)"
+    "(def bad-v17 ((v (vec i64 (+ 2 2)))) -> i64 0)"
+    "(def bad-v18 ((v (i64-vec nil))) -> i64 0)"
+    "(def bad-v19 ((v (i64-vec t))) -> i64 0)"
+    "(def bad-v20 ((v (i64-vec))) -> i64 0)"
+    "(def bad-v21 ((v (i64-vec 4 5))) -> i64 0)"
+    "(def bad-v22 ((v (vec i64 4 5))) -> i64 0)"
+    "(def bad-v23 ((v (!i64-vec))) -> i64 0)"
+    "(def bad-vu1 ((v (list (!i64-vec 4)))) -> i64 0)"
+    "(def bad-vu2 ((v (or (!i64-vec 4) str))) -> i64 0)"
+    "(def bad-vu3 ((v (? (!vec i64 4)))) -> i64 0)"
+    "(struct BadVUS (v (!i64-vec 4)))"
+    "(data BadVUD (MkVUD (v (!vec i64 4))))"
+    "(def bad-vul () (lambda ((v (!i64-vec 4))) 0))"
+    "(def bad-vub (x) (bind ((v (!i64-vec 4))) (values x) 0))"
+    ;; Bounds, return-length, call-length, let-length, and guarded struct-field soundness rejections
+    "(def bad-oob ((v (i64-vec 4))) -> i64 (i64-vec-ref v 4))"
+    "(def bad-neg ((v (i64-vec 4))) -> i64 (i64-vec-ref v -1))"
+    "(def bad-z ((v (i64-vec 0))) -> i64 (i64-vec-ref v 0))"
+    "(def bad-add ((a (i32-vec 4)) (b (i32-vec 5))) -> i32-vec (i32-vec-add a b))"
+    "(def bad-ret ((v (i64-vec 3))) -> (i64-vec 4) (ensures (= (i64-vec-len result) 3)) v)"
+    "(def get3 ((v (i64-vec 4))) -> i64 (i64-vec-ref v 3)) (def bad-call ((v (i64-vec 3))) -> i64 (ensures (= result 0)) (get3 v))"
+    "(def bad-let ((xs i64-vec)) -> i64 (ensures (= result 0)) (let (((w (i64-vec 4)) xs)) 0))"
+    "(struct VB (v (i64-vec 4))) (def bad-box ((xs i64-vec)) -> i64 (ensures (= result 0)) (let ((b (make-vb xs))) 0))"
+    "(def bad-cv ((v (vec i64 4))) -> i64 (ensures (>= result 0)) 0)"
+    ;; Adversarial review regression: never trust unverified or requires-guarded callee return lengths
+    "(def mk ((n i64)) -> (i64-vec 4) (requires (= n 4)) (ensures (= (i64-vec-len result) 4)) (i64-vec-make n 0)) (def use ((n i64)) -> i64 (ensures (= result 0)) (i64-vec-ref (mk n) 3))"
+    "(def bad-mk ((v (i64-vec 3))) -> (i64-vec 4) v) (def use ((v (i64-vec 3))) -> i64 (i64-vec-ref (bad-mk v) 3))"
+    "(def set0 ((v (i64-vec 4))) -> (i64-vec 4) (i64-vec-set v 0 99)) (def bad-use ((v (i64-vec 3))) -> i64 (i64-vec-ref (set0 v) 3))"
+    "(def mk ((n i64)) -> (i64-vec 4) (requires (= n 4)) (ensures (= (i64-vec-len result) 4)) (i64-vec-make n 0)) (def get3 ((v (i64-vec 4))) -> i64 (i64-vec-ref v 3)) (def use ((n i64)) -> i64 (ensures (= result 0)) (get3 (mk n)))"
+    "(def rec-mk ((n i64)) -> (i64-vec 4) (if (<= n 0) (i64-vec-make 3 0) (rec-mk (- n 1)))) (def use ((n i64)) -> i64 (i64-vec-ref (rec-mk n) 3))"))
+
+;; Wave-T9B unsound laws and specs that MUST extract cleanly and be REFUTED by the live Lean 4.36.0 kernel.
+(def- xal-st-t9b-kernel-negs ()
+  (list
+    ;; Effect-parameterized struct and data runtime guards
+    "(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 0) (law bogus-r-int () (f 42) 0)"
+    "(struct (R !e) (h (fn (i64) i64 !e))) (law bogus-r-ctor () (r-p (make-r 42)) t)"
+    "(struct (PureB !e) (x i64)) (def (f !e) ((b (PureB !e))) -> i64 (pureb-x b)) (law bogus-pb-str () (f (make-pureb \"bad\")) 0)"
+    "(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P i64 !e))) -> i64 (match p ((PN) 0) ((PS _) 1))) (law bogus-p-int () (f 42) 0)"
+    "(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (law bogus-p-ctor () (match (PS 42) ((PS _) 1) (_ 0)) 1)"
+    ;; Length-indexed vector parameter, return, nullable, union, struct, data, and lambda runtime guards
+    "(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-short () (f (i64-vec-make 3 0)) 0)"
+    "(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-long () (f (i64-vec-make 5 0)) 0)"
+    "(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-wrongty () (f (vec 1 2 3 4)) 0)"
+    "(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-forall (v) (f v) 0)"
+    "(def f ((v (i32-vec 4))) -> i64 0) (law bogus-i32-short () (f (i32-vec-make 3 0)) 0)"
+    "(def f ((v (u8-vec 4))) -> i64 0) (law bogus-u8-long () (f (u8-vec-make 5 0)) 0)"
+    "(def f ((v (f32-vec 4))) -> i64 0) (law bogus-f32-short () (f (f32-vec-make 3 0)) 0)"
+    "(def f ((v (f64-vec 4))) -> i64 0) (law bogus-f64-wrong () (f (i64-vec-make 4 0)) 0)"
+    "(def f ((v (vec i64 4))) -> i64 0) (law bogus-vec-short () (f (vec 1 2 3)) 0)"
+    "(def f ((v (vec i64 4))) -> i64 0) (law bogus-vec-long () (f (vec 1 2 3 4 5)) 0)"
+    "(struct R3 (a i64) (b i64) (c i64)) (def f ((v (vec any 4))) -> i64 0) (law bogus-vec-raw () (f (make-r3 1 2 3)) 0)"
+    "(def f (v) -> (i64-vec 4) v) (law bogus-ret-i64-short () (i64-vec-len (f (i64-vec-make 3 0))) 3)"
+    "(def f (v) -> (vec i64 4) v) (law bogus-ret-vec-short () (vec-len (f (vec 1 2 3))) 3)"
+    "(def f ((v (? (i64-vec 4)))) -> i64 (if (null v) 0 1)) (law bogus-opt-v4-short () (f (i64-vec-make 3 0)) 1)"
+    "(def f ((v (or (i64-vec 4) (i64-vec 8)))) -> i64 0) (law bogus-union-v6 () (f (i64-vec-make 6 0)) 0)"
+    "(struct VB (v (i64-vec 4))) (law bogus-struct-v3 () (vb-p (make-vb (i64-vec-make 3 0))) t)"
+    "(struct VB (v (i64-vec 4))) (law bogus-struct-upd-v3 () (vb-p (vb-with-v (make-vb (i64-vec-make 4 0)) (i64-vec-make 3 0))) t)"
+    "(data VD (MkVD (v (i64-vec 4)))) (law bogus-data-v3 () (match (MkVD (i64-vec-make 3 0)) ((MkVD _) 1) (_ 0)) 1)"
+    "(law bogus-lam-v3 () ((lambda ((v (i64-vec 4))) 0) (i64-vec-make 3 0)) 0)"
+    "(law bogus-lam-ret-v3 () (i64-vec-len ((lambda (v) -> (i64-vec 4) v) (i64-vec-make 3 0))) 3)"
+    ;; Non-vacuity of generated `_spec` length hypotheses (false claims must be refuted by Lean kernel)
+    "(def bad-len ((v (i64-vec 4))) -> i64 (ensures (= result 5)) (i64-vec-len v))"
+    "(def bad-elem ((v (i64-vec 4))) -> i64 (ensures (= result 42)) (i64-vec-ref v 3))"
+    "(def bad-set ((v (i64-vec 4)) (x i64)) -> i64 (ensures (= result (+ x 1))) (i64-vec-ref (i64-vec-set v 3 x) 3))"))
+
+;; Prepares the Wave-T9B effect-parameter and length-indexed vector parity self-test (positive file, rejections, and kernel negatives).
+(def- xal-st-prep-t9b-types (lean-bin tmp-dir use-pre) !fs
+  (let* ((negs (xal-st-t9b-extract-negs))
+         (f64-negs (list "(def bad-vf1 ((v (i64-vec 4.0))) -> i64 0)"
+                         "(def bad-vf2 ((v (vec i64 3.5))) -> i64 0)"))
+         (all-rej (and (xal-st-all-rejected-p negs) (xal-st-all-parse-fail-p f64-negs)))
+         (rej-cnt (fx+ (xal-proper-list-len negs) (xal-proper-list-len f64-negs)))
+         (pres (xal-parse-lisp (xal-st-t9b-pos-src))))
+    (cond
+      ((null all-rej)
+       (vec 'done nil "T9B negative extraction parity case was not rejected"))
+      ((null (car pres))
+       (vec 'done nil (cdr pres)))
+      ((null lean-bin) (vec 'skip))
+      (t
+       (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "T9BParityTest" use-pre)
+         (if (null ok)
+           (vec 'done nil (cat "T9B positive suite failed to extract: " lean-code))
+           (let* ((p (cat tmp-dir "/t9b_parity.lean"))
+                  (has-model (and (xal-str-contains-p lean-code "aIsVecLen 3")
+                                  (xal-str-contains-p lean-code "aIsI64VecLen 4")
+                                  (xal-str-contains-p lean-code "aIsI32VecLen 4")
+                                  (xal-str-contains-p lean-code "aIsU8VecLen 4")
+                                  (xal-str-contains-p lean-code "aIsF32VecLen 4")
+                                  (xal-str-contains-p lean-code "aIsF64VecLen 4")
+                                  (xal-str-contains-p lean-code ".length = 4")
+                                  (xal-str-contains-p lean-code "def get3_bare_typed")
+                                  (xal-str-contains-p lean-code "theorem get3_spec_spec")
+                                  (xal-str-contains-p lean-code "theorem len4_i64_spec")
+                                  (xal-str-contains-p lean-code "theorem set_get3_i64_spec")
+                                  (xal-str-contains-p lean-code "theorem compose_get3_spec")
+                                  (xal-str-contains-p lean-code "theorem compose_mk4_spec")
+                                  (xal-str-contains-p lean-code "theorem i32_add4_spec")
+                                  (xal-str-contains-p lean-code "theorem u8_last4_spec")
+                                  (xal-str-contains-p lean-code "theorem f32_add4_spec")
+                                  (xal-str-contains-p lean-code "theorem f64_len4_spec")
+                                  (xal-str-contains-p lean-code "theorem use_mod_v4_spec")))
+                  (no-eff-io (and (not (xal-str-contains-p lean-code "def run_io_router"))
+                                  (not (xal-str-contains-p lean-code "def run_io_pipe"))
+                                  (not (xal-str-contains-p lean-code "def run_io_alias"))
+                                  (not (xal-str-contains-p lean-code "def t9bmod_m_run_io"))))
+                  (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
+                  (nr (progn
+                        (write-file p lean-code)
+                        (xal-st-prep-neg-batches (xal-st-t9b-kernel-negs) tmp-dir "T9BNeg" 0 nil nil))))
+             (vec 'run (cons (list "t9b_parity" p) (car nr))
+                  (vec p dcnt rej-cnt no-sorry-src has-model no-eff-io (cdr nr))))))))))
+
+;; Checks live Lean 4.36.0 kernel results for the Wave-T9B suite (positive proofs + kernel negatives refuted, 0 sorry, 0 warnings).
+(def- xal-st-finish-t9b-types (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "t9b-types-parity-lean4"))
+      ((eq tag 'done) (xal-st-report "t9b-types-parity-lean4" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (p (at st 0))
+              (dcnt (at st 1))
+              (rej-cnt (at st 2))
+              (no-sorry-src (at st 3))
+              (has-model (at st 4))
+              (no-eff-io (at st 5))
+              (nkeys (at st 6))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "t9b_parity" p use-pre))
+              (rc (nth 0 ex))
+              (out (nth 1 ex))
+              (err (nth 2 ex))
+              (no-sorry-ax (xal-st-no-sorry-ax-p out err))
+              (no-warn (xal-st-no-warn-p out err))
+              (kern-ok (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map nkeys use-pre))
+              (pass (and (fx= rc 0) no-sorry-src no-sorry-ax no-warn has-model no-eff-io kern-ok)))
+         (xal-st-report "t9b-types-parity-lean4" pass
+           (if pass
+             (cat "exit=0 sorry=0 warnings=0 defuns=" (str dcnt) " rejected=" (str rej-cnt)
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-t9b-kernel-negs))))
+             (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil")
+                  " has_model=" (if has-model "t" "nil") " no_eff_io=" (if no-eff-io "t" "nil")
+                  " kernel_refuted=" (if kern-ok "t" "nil")
+                  " err=" err " out=" out))))))))
+
 ;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec !actors !try)
   (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 1 1)))
@@ -17483,8 +18393,9 @@
              (k17 (xal-st-finish-t7-types lean-bin tmp-dir (xal-st-prep-t7-types lean-bin tmp-dir use-pre) nil use-pre))
              (k18 (xal-st-finish-r6 lean-bin tmp-dir (xal-st-prep-r6 lean-bin tmp-dir use-pre) nil use-pre))
              (k19 (xal-st-finish-w8 lean-bin tmp-dir (xal-st-prep-w8 lean-bin tmp-dir use-pre) nil use-pre))
-             (k20 (xal-st-finish-t9a-types lean-bin tmp-dir (xal-st-prep-t9a-types lean-bin tmp-dir use-pre) nil use-pre)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20)))))
+             (k20 (xal-st-finish-t9a-types lean-bin tmp-dir (xal-st-prep-t9a-types lean-bin tmp-dir use-pre) nil use-pre))
+             (k21 (xal-st-finish-t9b-types lean-bin tmp-dir (xal-st-prep-t9b-types lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21)))))
 
 ;; Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
 (def xal-run-self-test-parallel (lean-bin tmp-dir njobs threads) (!io !fs !exec !actors !try)
@@ -17508,8 +18419,9 @@
              (p18 (xal-st-prep-r6 lean-bin tmp-dir t))
              (p19 (xal-st-prep-w8 lean-bin tmp-dir t))
              (p20 (xal-st-prep-t9a-types lean-bin tmp-dir t))
+             (p21 (xal-st-prep-t9b-types lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (all-jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p15 p4 p7 p17 p6 p2 p5 p13 p18) nil))
+             (all-jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p15 p4 p7 p17 p6 p2 p5 p13 p18) nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
              (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map t))
@@ -17529,8 +18441,9 @@
              (k17 (xal-st-finish-t7-types lean-bin tmp-dir p17 res-map t))
              (k18 (xal-st-finish-r6 lean-bin tmp-dir p18 res-map t))
              (k19 (xal-st-finish-w8 lean-bin tmp-dir p19 res-map t))
-             (k20 (xal-st-finish-t9a-types lean-bin tmp-dir p20 res-map t)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20)))))
+             (k20 (xal-st-finish-t9a-types lean-bin tmp-dir p20 res-map t))
+             (k21 (xal-st-finish-t9b-types lean-bin tmp-dir p21 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21)))))
 
 ;; Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 (def- xal-st-cpus () -> i64 (!fs-ro !exec)
@@ -17556,8 +18469,8 @@
                         (xal-run-self-test-parallel lean-bin tmp-dir njobs threads))))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 16 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (16 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
+      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 17 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
+                  (if (null lean-bin) " (17 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
       (if all-ok 0 1))))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.
