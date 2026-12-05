@@ -4,6 +4,8 @@
 ;;; proves tc-r15 2-root GC model LIVE on Linux (-O1 == -O2 == --gc-size 65536), and exercises SysV FFI v2 LIVE
 ;;; with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror (16-arg extern-c/export-c, callbacks, reentrant GC).
 
+(import exp.sh :as sh)
+
 ;; Record one test check into (pass fail skip) counters and print PASS/FAIL line.
 (def w4-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
   (if ok
@@ -311,8 +313,8 @@
 
 ;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
 (def xa-cli-main () (!io !fs !exec)
-  (let* ((dir "/tmp/alien-mt2-2db0613c/scratch/w4/test_run")
-         (_ (w4-exec (list "/bin/mkdir" "-p" dir)))
+  (let* ((dir (sh/mktemp-dir "alien-w4-coff"))
+         (_ (if (null dir) (error "win64_coff_test: cannot create a private temp dir") t))
          (_ (print "=== W4 Win64 COFF, tc-r15 & x64 FFI v2 Test Suite ==="))
          (st0 (list 0 0 0))
          (st1 (w4-test-fail-closed st0))
