@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2143 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2164 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9207,9 +9207,11 @@ pub fn xa_chk_param_list_p(ps: Val) -> Val {
     }
 }
 
-/// Recognizes the `&rest` variadic marker in a `defun`/`lambda` parameter list.
+/// Recognizes the `&rest` variadic marker in a `defun`/`lambda` parameter list. Every reader and
+/// `string-to-symbol` fold ASCII case on interning, so `&REST` and `|&Rest|` are this very symbol and one
+/// identity test replaces the per-symbol string copies the whole-program `&rest` scans used to pay.
 pub fn xa_rest_marker_p(p: Val) -> Val {
-    (symbolp(p) && ((!p.is_none()) && (string_downcase(p.to_string()) == "&rest")))
+    al_eq(p, sym("&rest"))
 }
 
 /// Returns the 0-based position of the `&rest` marker in a parameter list (names or specs), or `-1`.
@@ -17631,7 +17633,9 @@ pub fn xa_pub_std_name_p(nm: Val) -> Val {
 }
 
 /// Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points
-/// (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding.
+/// (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding. Raw `#(...)` vectors in
+/// data-built forms (`xa-jit-call` input, not yet normalized) are searched too, since a quasiquoted vector
+/// template evaluates its `,`/`,@` elements.
 pub fn xa_forms_use_std_p(stk: Val) -> Val {
     if stk.is_none() {
         None
@@ -17639,6 +17643,8 @@ pub fn xa_forms_use_std_p(stk: Val) -> Val {
         let x = head(stk);
         if pairp(x) {
             xa_forms_use_std_p(cons(head(x), cons(tail(x), tail(stk))))
+        } else if vecp(x) {
+            xa_forms_use_std_p(cons(xa_qq_vec_to_list(x, (x.len() - 1), None), tail(stk)))
         } else if (symbolp(x) && al_truthy(xa_pub_std_name_p(string_downcase(x.to_string())))) {
             true
         } else if (symbolp(x) && al_truthy(xa_std_twin_name_p(string_downcase(x.to_string())))) {
@@ -18973,26 +18979,34 @@ pub fn xa_scan_record_fntype(fname: Val, ptypes: Val, rtype: Val, hastyp: Val, m
 }
 
 /// Records the 0-based `&rest` marker position of a variadic function under `" ?rest:<name>"` and marks
-/// `" ?has_gen"` so its raw signature is kept and the precise checker drives its call sites. A later
-/// non-variadic redefinition of the same name clears the entry instead of leaving the stale one behind,
-/// so the redefinition's call sites stop packing a rest list the new parameter list has no slot for.
+/// `" ?has_gen"` so its raw signature is kept and the precise checker drives its call sites, plus
+/// `" ?has_rest"` so `xa-rest-any-p` lets every later `&rest` lookup run. A later non-variadic
+/// redefinition of the same name clears the entry instead of leaving the stale one behind, so the
+/// redefinition's call sites stop packing a rest list the new parameter list has no slot for.
 pub fn xa_scan_record_rest(fname: Val, rawps: Val, mod_: Val) -> Val {
     let ridx = xa_rest_marker_idx(rawps, 0);
     let tt = xa_cmod_typtbl(mod_);
     let ft = (if tt.is_none() { None } else { head(tt) });
     let st = (if tt.is_none() { None } else { head(tail(tt)) });
-    let key = concat(" ?rest:", fname);
     if (ridx >= 0) {
         let __th_1 = st;
-        let __th_2 = xa_sb_put(key, ridx, __th_1);
+        let __th_2 = xa_sb_put(concat(" ?rest:", fname), ridx, __th_1);
         let __th_3 = xa_sb_put(" ?has_gen", true, __th_2);
-        let __th_4 = vec![ft, __th_3];
-        xa_cmod_set_typtbl(mod_, __th_4)
-    } else if al_truthy(xa_sb_has_p(key, st)) {
-        xa_cmod_set_typtbl(mod_, vec![ft, map_del(st, key)])
+        let __th_4 = xa_sb_put(" ?has_rest", true, __th_3);
+        let __th_5 = vec![ft, __th_4];
+        xa_cmod_set_typtbl(mod_, __th_5)
+    } else if (al_truthy(xa_rest_any_p(st)) && al_truthy(xa_sb_has_p(concat(" ?rest:", fname), st))) {
+        xa_cmod_set_typtbl(mod_, vec![ft, map_del(st, concat(" ?rest:", fname))])
     } else {
         mod_
     }
+}
+
+/// True when a module's struct table may hold a `" ?rest:<name>"` entry: the scanner recorded a variadic
+/// definition (`" ?has_rest"`) or an imported variadic sibling was registered (`" ?rest_ext"`). Without either,
+/// the `&rest` lookups are skipped, so a module without `&rest` builds no `" ?rest:"` key strings at all.
+pub fn xa_rest_any_p(st: Val) -> Val {
+    al_or(xa_sb_has_p(" ?has_rest", st), || xa_sb_has_p(" ?rest_ext", st))
 }
 
 /// Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs, or functions.
@@ -22956,7 +22970,11 @@ pub fn xa_typ_chk_call(hn: Val, args: Val, expr: Val, env: Val, exp: Val, rem: V
             if (!fhit.is_none()) {
                 let ptypes = head(fhit);
                 if ((xa_list_len(args) == xa_list_len(ptypes)) &&
-                    (xa_sb_get(concat(" ?rest:", hn), nth(2, state))).is_none()) {
+                    (if al_truthy(xa_rest_any_p(nth(2, state))) {
+                        xa_sb_get(concat(" ?rest:", hn), nth(2, state))
+                    } else {
+                        None
+                    }).is_none()) {
                     xa_typ_chk_fn_args(hn, args, ptypes, env, state)
                 } else {
                     true
@@ -24147,6 +24165,126 @@ pub fn xa_gtyp_het_compat_g_p(h: Val, g: Val, subst: Val) -> Val {
     }
 }
 
+/// Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
+/// the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
+/// element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+/// (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
+/// generalization, erasure and effect-binding walkers would have to rewrite.
+pub fn xa_gtyp_mk_het_list(ts: Val, subst: Val) -> Val {
+    let ds = xa_gtyp_het_distinct(ts, subst, None, 0);
+    if ds.is_none() {
+        vec!["h", "list"]
+    } else {
+        vec!["h", "list", ds]
+    }
+}
+
+/// Collects the distinct (`equal`) dereferenced element types of a heterogeneous list literal, or `nil` once
+/// more than `xa-gtyp-or-lim` of them turn up or one of them is not closed.
+pub fn xa_gtyp_het_distinct(ts: Val, subst: Val, acc: Val, n: Val) -> Val {
+    if ts.is_none() {
+        reverse(acc)
+    } else {
+        let d = xa_gtyp_deref(head(ts), subst);
+        if al_truthy(xa_gtyp_or_member_p(d, acc)) {
+            xa_gtyp_het_distinct(tail(ts), subst, acc, n)
+        } else if (n >= xa_gtyp_or_lim()) {
+            None
+        } else if (xa_gtyp_het_closed_p(vec![d], subst, 0)).is_none() {
+            None
+        } else {
+            xa_gtyp_het_distinct(tail(ts), subst, cons(d, acc), (n + 1))
+        }
+    }
+}
+
+/// Explicit-stack test that a type term is closed and first-order within a 64-node budget: no gradual `any`,
+/// unbound unification variable, rigid skolem, generalized binding or function type (whose effects an
+/// effect-polymorphic callee would have to bind) at any depth. Bound variables are followed through `subst`.
+pub fn xa_gtyp_het_closed_p(stk: Val, subst: Val, n: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let t0 = xa_gtyp_deref(head(stk), subst);
+        let rem = tail(stk);
+        if (n > 64) {
+            None
+        } else if t0.is_none() {
+            None
+        } else if stringp(t0) {
+            if ((t0 == "fn") || (t0 == "__het__")) {
+                None
+            } else {
+                xa_gtyp_het_closed_p(rem, subst, (n + 1))
+            }
+        } else if pairp(t0).is_none() {
+            None
+        } else if ((head(t0) == "g") || (head(t0) == "m")) {
+            let s1 = xa_rev_prepend(nth(2, t0), rem);
+            let lits = xa_nth_safe(3, t0);
+            xa_gtyp_het_closed_p((if pairp(lits) { xa_rev_prepend(lits, s1) } else { s1 }), subst, (n + 1))
+        } else if (head(t0) == "h") {
+            let lits = xa_nth_safe(2, t0);
+            xa_gtyp_het_closed_p((if pairp(lits) { xa_rev_prepend(lits, rem) } else { rem }), subst, (n + 1))
+        } else if ((head(t0) == "or") || (head(t0) == "values")) {
+            xa_gtyp_het_closed_p(xa_rev_prepend(nth(1, t0), rem), subst, (n + 1))
+        } else if (head(t0) == "?") {
+            xa_gtyp_het_closed_p(cons(nth(1, t0), rem), subst, (n + 1))
+        } else if (head(t0) == "u") {
+            xa_gtyp_het_closed_p(cons(nth(1, t0), cons(nth(2, t0), rem)), subst, (n + 1))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when a heterogeneous list type records its element types. Only a literal (`xa-gtyp-mk-het-list`) or a
+/// branch join of two literals records them; a type-variable binding or a container-literal element join
+/// strips them (`xa-gtyp-strip-vec-tp`), so a recorded list always covers every element the value can hold.
+pub fn xa_gtyp_het_list_elems_p(h: Val) -> Val {
+    ((nth(1, h) == "list") && pairp(xa_nth_safe(2, h)))
+}
+
+/// Tests whether a dereferenced element type is a closed union or a nullable closed union.
+pub fn xa_gtyp_or_elem_type_p(d: Val, subst: Val) -> Val {
+    al_or(
+        xa_gtyp_or_p(d),
+        || if pairp(d) {
+            (if (head(d) == "?") { xa_gtyp_or_p(xa_gtyp_deref(nth(1, d), subst)) } else { None })
+        } else {
+            None
+        }
+    )
+}
+
+/// True when a heterogeneous list literal type meets `(list E)` with a closed-union element `E`: the unifier
+/// then checks every recorded element type against `E` on its own (`(list 1 "a")` into `(list (or i64 str))`).
+pub fn xa_gtyp_het_or_elem_p(h: Val, g: Val, subst: Val) -> Val {
+    if al_truthy(xa_gtyp_het_list_elems_p(h)) {
+        if (nth(1, g) == "list") {
+            if (xa_list_len(nth(2, g)) == 1) {
+                xa_gtyp_or_elem_type_p(xa_gtyp_deref(head(nth(2, g)), subst), subst)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Branch join of two heterogeneous list types: the result records the element types of both sides, or none
+/// when either side records none.
+pub fn xa_gtyp_het_list_join(h1: Val, h2: Val, subst: Val) -> Val {
+    if (al_truthy(xa_gtyp_het_list_elems_p(h1)) && al_truthy(xa_gtyp_het_list_elems_p(h2))) {
+        xa_gtyp_mk_het_list(xa_append_fast(nth(2, h1), nth(2, h2)), subst)
+    } else {
+        vec!["h", "list"]
+    }
+}
+
 /// Tests whether every rigid effect variable string in `evs1` appears in `evs2`.
 pub fn xa_gtyp_evars_subset_p(evs1: Val, evs2: Val) -> Val {
     if evs1.is_none() {
@@ -24217,7 +24355,8 @@ pub fn xa_gtyp_vec_any_p(tp: Val, subst: Val) -> Val {
     )
 }
 
-/// Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")`.
+/// Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")` or a
+/// heterogeneous list type that records its element types.
 pub fn xa_gtyp_has_vec_tp_p(stk: Val) -> Val {
     if stk.is_none() {
         None
@@ -24235,7 +24374,13 @@ pub fn xa_gtyp_has_vec_tp_p(stk: Val) -> Val {
             xa_gtyp_has_vec_tp_p(s2)
         } else if (head(t0) == "h") {
             let lits = xa_nth_safe(2, t0);
-            xa_gtyp_has_vec_tp_p((if pairp(lits) { xa_rev_prepend(lits, rem) } else { rem }))
+            if pairp(lits).is_none() {
+                xa_gtyp_has_vec_tp_p(rem)
+            } else if (nth(1, t0) == "list") {
+                true
+            } else {
+                xa_gtyp_has_vec_tp_p(xa_rev_prepend(lits, rem))
+            }
         } else if (head(t0) == "values") {
             xa_gtyp_has_vec_tp_p(xa_rev_prepend(nth(1, t0), rem))
         } else if (head(t0) == "or") {
@@ -24252,8 +24397,9 @@ pub fn xa_gtyp_has_vec_tp_p(stk: Val) -> Val {
     }
 }
 
-/// Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term,
-/// preserving `"fn"` effect annotations, `"?"` / `"values"` flags, and `"g"` / `"h"` literal slot lists.
+/// Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term and
+/// dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
+/// `"values"` flags, and `"g"` / `"h"` vector literal slot lists.
 pub fn xa_gtyp_strip_vec_tp_ev(t0: Val, kstk: Val) -> Val {
     if (!pairp(t0)) {
         xa_gtyp_strip_vec_tp_cont(t0, kstk)
@@ -24271,6 +24417,8 @@ pub fn xa_gtyp_strip_vec_tp_ev(t0: Val, kstk: Val) -> Val {
         } else {
             xa_gtyp_strip_vec_tp_ev(head(as_), cons(vec![0, head(t0), nth(1, t0), None, tail(as_), lits], kstk))
         }
+    } else if ((head(t0) == "h") && (nth(1, t0) == "list")) {
+        xa_gtyp_strip_vec_tp_cont(vec!["h", "list"], kstk)
     } else if ((head(t0) == "h") && pairp(xa_nth_safe(2, t0))) {
         let lits = nth(2, t0);
         xa_gtyp_strip_vec_tp_ev(head(lits), cons(vec![8, nth(1, t0), None, tail(lits)], kstk))
@@ -24380,7 +24528,9 @@ pub fn xa_gtyp_strip_vec_tp_cont(val: Val, kstk: Val) -> Val {
     }
 }
 
-/// Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers.
+/// Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
+/// together with the element types a heterogeneous list literal records: a type variable or container slot
+/// may later hold other lists, which those element types would not cover.
 pub fn xa_gtyp_strip_vec_tp(tp: Val) -> Val {
     if (!pairp(tp)) {
         tp
@@ -24411,7 +24561,13 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
         let _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()));
         let t1 = xa_gtyp_deref(head(pr), subst);
         let t2 = xa_gtyp_deref(tail(pr), subst);
-        if (t1.is_none() || t2.is_none() || (t1 == "__err__") || (t2 == "__err__")) {
+        if al_eq(t1, sym("xa-gtyp-inv-recheck")) {
+            if al_truthy(xa_gtyp_inv_args_ok_p(nth(0, t2), nth(1, t2), nth(2, t2), subst)) {
+                xa_gtyp_unify_loop_n(rem, subst, n)
+            } else {
+                cons(None, subst)
+            }
+        } else if (t1.is_none() || t2.is_none() || (t1 == "__err__") || (t2 == "__err__")) {
             xa_gtyp_unify_loop_n(rem, subst, n)
         } else if (pairp(t1) && (head(t1) == "uv")) {
             if (pairp(t2) && (head(t2) == "uv") && (nth(1, t1) == nth(1, t2))) {
@@ -24502,8 +24658,17 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
                 cons(None, subst)
             }
         } else if (pairp(t1) && (head(t1) == "h") && pairp(t2) && (head(t2) == "h")) {
-            if (nth(1, t1) == nth(1, t2)) {
+            if (nth(1, t1) == nth(1, t2)).is_none() {
+                cons(None, subst)
+            } else if xa_gtyp_het_list_elems_p(t2).is_none() {
                 xa_gtyp_unify_loop_n(rem, subst, n)
+            } else if al_truthy(xa_gtyp_het_list_elems_p(t1)) {
+                let r = xa_gtyp_unify_or_all(nth(2, t1), nth(2, t2), subst, n);
+                if al_truthy(head(r)) {
+                    xa_gtyp_unify_loop_n(rem, tail(r), n)
+                } else {
+                    cons(None, subst)
+                }
             } else {
                 cons(None, subst)
             }
@@ -24528,6 +24693,8 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
                 } else {
                     cons(None, subst)
                 }
+            } else if al_truthy(xa_gtyp_het_or_elem_p(t1, t2, subst)) {
+                xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(nth(2, t1), head(nth(2, t2)), rem), subst, n)
             } else if al_truthy(xa_gtyp_het_compat_g_p(t1, t2, subst)) {
                 xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
@@ -24577,8 +24744,9 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             ((head(t1) == "g") || (head(t1) == "m")) &&
             ((head(t2) == "g") || (head(t2) == "m"))) {
             if ((nth(1, t1) == nth(1, t2)) && (xa_list_len(nth(2, t1)) == xa_list_len(nth(2, t2)))) {
-                if al_truthy(xa_gtyp_inv_args_ok_p(xa_gtyp_inv_mode(nth(1, t1)), nth(2, t1), nth(2, t2), subst)) {
-                    xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), rem), subst, n)
+                let mode = xa_gtyp_inv_mode(nth(1, t1));
+                if al_truthy(xa_gtyp_inv_args_ok_p(mode, nth(2, t1), nth(2, t2), subst)) {
+                    xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), xa_gtyp_inv_recheck_push(mode, nth(2, t1), nth(2, t2), subst, rem)), subst, n)
                 } else {
                     cons(None, subst)
                 }
@@ -24674,12 +24842,22 @@ pub fn xa_gtyp_or_set_eq_p(as_: Val, bs: Val) -> Val {
     (if (xa_list_len(as_) == xa_list_len(bs)) { xa_gtyp_or_subset_p(as_, bs) } else { None })
 }
 
+/// Tests for an unbound unification variable left by `xa-gtyp-deref`: inference may still bind it to any
+/// type, a closed union included.
+pub fn xa_gtyp_open_uv_p(d: Val) -> Val {
+    (pairp(d) && (head(d) == "uv"))
+}
+
 /// Invariance guard for a container's type argument: a closed union may only meet an identical union
-/// there, because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
+/// there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
+/// is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
+/// sides identical, so union-keyed containers reach every generic builtin and user generic.
 pub fn xa_gtyp_inv_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
     let da = xa_gtyp_deref(a, subst);
     let db = xa_gtyp_deref(b, subst);
-    if (al_truthy(xa_gtyp_or_p(da)) && al_truthy(xa_gtyp_or_p(db))) {
+    if (al_truthy(xa_gtyp_open_uv_p(da)) || al_truthy(xa_gtyp_open_uv_p(db))) {
+        true
+    } else if (al_truthy(xa_gtyp_or_p(da)) && al_truthy(xa_gtyp_or_p(db))) {
         xa_gtyp_or_set_eq_p(nth(1, da), nth(1, db))
     } else if al_truthy(xa_gtyp_or_p(da)) {
         None
@@ -24691,14 +24869,15 @@ pub fn xa_gtyp_inv_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
 }
 
 /// Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-/// may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), while a wider
-/// actual union into a narrower expected element stays rejected.
+/// may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
+/// variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
+/// narrower expected element stays rejected.
 pub fn xa_gtyp_cov_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
     let da = xa_gtyp_deref(a, subst);
     let db = xa_gtyp_deref(b, subst);
     if (al_truthy(xa_gtyp_or_p(da)) && al_truthy(xa_gtyp_or_p(db))) {
         xa_gtyp_or_subset_p(nth(1, da), nth(1, db))
-    } else if al_truthy(xa_gtyp_or_p(da)) {
+    } else if (al_truthy(xa_gtyp_or_p(da)) && xa_gtyp_open_uv_p(db).is_none()) {
         None
     } else {
         true
@@ -24813,6 +24992,59 @@ pub fn xa_gtyp_inv_args_ok_p(mode: Val, as_: Val, bs: Val, subst: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Queues a re-check of an invariant container's arguments under the live substitution, below the argument
+/// pairs so it runs after them. The up-front guard lets an open type variable through, so `(map a a)` against
+/// `(map i64 (or i64 str))` could bind `a` to the union from one position and then accept `i64` against it in
+/// the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
+/// treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
+/// (otherwise the guard's verdict is final). `cov` element positions need none.
+pub fn xa_gtyp_inv_recheck_push(mode: Val, as_: Val, bs: Val, subst: Val, rem: Val) -> Val {
+    if (al_eq(mode, sym("strict")) ||
+        (al_eq(mode, sym("inv")) &&
+            (al_truthy(xa_gtyp_any_open_uv_p(as_, subst)) || al_truthy(xa_gtyp_any_open_uv_p(bs, subst))))) {
+        cons(cons(sym("xa-gtyp-inv-recheck"), vec![mode, as_, bs]), rem)
+    } else {
+        rem
+    }
+}
+
+/// Tests whether any type in `ts` dereferences to an unbound unification variable.
+pub fn xa_gtyp_any_open_uv_p(ts: Val, subst: Val) -> Val {
+    if ts.is_none() {
+        None
+    } else if al_truthy(xa_gtyp_open_uv_p(xa_gtyp_deref(head(ts), subst))) {
+        true
+    } else {
+        xa_gtyp_any_open_uv_p(tail(ts), subst)
+    }
+}
+
+/// True when a join meets two typed pids whose message protocols differ (`(pid i64)` and `(pid str)`, or
+/// `(pid i64)` and `(pid (? i64))`). An element-wise join would widen the protocol to one neither actor
+/// accepts, so branch and container joins keep both as the closed union `(or (pid A) (pid B))`, and `send`
+/// then checks the message against every member.
+pub fn xa_gtyp_pid_split_p(d1: Val, d2: Val, subst: Val) -> Val {
+    (
+        pairp(d1) &&
+        (
+            pairp(d2) &&
+            (
+                (head(d1) == "g") &&
+                (
+                    (head(d2) == "g") &&
+                    (
+                        (nth(1, d1) == nth(1, d2)) &&
+                        (
+                            al_eq(xa_gtyp_inv_mode(nth(1, d1)), sym("strict")) &&
+                            (xa_gtyp_inv_eq_loop(vec![cons(d1, d2)], subst)).is_none()
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`.
@@ -24960,6 +25192,8 @@ pub fn xa_gtyp_meet_param_list(p1: Val, p2: Val, dyn_: Val, acc: Val) -> Val {
 
 /// Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 /// preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, and `"fn"` element-wise, and unifies `"uv"`s.
+/// Two `(pid M)` with differing protocols join to their closed union instead (`xa-gtyp-pid-split-p`), and two
+/// heterogeneous list literal types merge their recorded element types (`xa-gtyp-het-list-join`).
 pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_p: Val) -> Val {
     let n1 = (n + 1);
     let _c = xa_gtyp_size_chk(n1, (4 * xa_gtyp_size_lim()));
@@ -25014,6 +25248,8 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
     } else if ((al_truthy(xa_gtyp_vec_tp_p(d1)) && al_truthy(xa_gtyp_vec_any_p(d2, subst))) ||
         (al_truthy(xa_gtyp_vec_tp_p(d2)) && al_truthy(xa_gtyp_vec_any_p(d1, subst)))) {
         xa_gtyp_join_cont("vec", kstk, dyn_, n1, strict_p)
+    } else if al_truthy(xa_gtyp_pid_split_p(d1, d2, subst)) {
+        xa_gtyp_join_cont(xa_gtyp_mk_or(vec![d1, d2]), kstk, dyn_, n1, strict_p)
     } else if (pairp(d1) &&
         pairp(d2) &&
         (head(d1) == "g") &&
@@ -25090,6 +25326,13 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
         ((head(d1) == "g") || (head(d1) == "m")) &&
         al_truthy(xa_gtyp_het_compat_g_p(d2, d1, head(dyn_)))) {
         xa_gtyp_join_cont(d1, kstk, dyn_, n1, strict_p)
+    } else if (pairp(d1) &&
+        pairp(d2) &&
+        (head(d1) == "h") &&
+        (head(d2) == "h") &&
+        (nth(1, d1) == "list") &&
+        (nth(1, d2) == "list")) {
+        xa_gtyp_join_cont(xa_gtyp_het_list_join(d1, d2, subst), kstk, dyn_, n1, strict_p)
     } else {
         let ur = xa_gtyp_unify_one(d1, d2, dyn_);
         if al_truthy(head(ur)) {
@@ -26214,7 +26457,8 @@ pub fn xa_gtyp_is_vec_like_p(t0: Val) -> Val {
 }
 
 /// Joins a non-empty list of element types under `dyn`, promoting `nil` + `T` to `(? T)`, widening mixed
-/// list-of-lists / vec-of-vecs to `"list"` / `"vec"`, and returning `"__het__"` on unrelated concrete conflicts.
+/// list-of-lists / vec-of-vecs to `"list"` / `"vec"`, keeping typed pids of differing protocols apart as their
+/// closed union, and returning `"__het__"` on unrelated concrete conflicts.
 pub fn xa_gtyp_join_list_loop(xs: Val, acc: Val, hasany: Val, dyn_: Val) -> Val {
     if xs.is_none() {
         cons((if al_truthy(hasany) { None } else { acc }), dyn_)
@@ -26252,11 +26496,37 @@ pub fn xa_gtyp_join_list_loop(xs: Val, acc: Val, hasany: Val, dyn_: Val) -> Val 
                     xa_gtyp_join_list_loop(tail(xs), "list", hasany, dyn_)
                 } else if (al_truthy(xa_gtyp_is_vec_like_p(d1)) && al_truthy(xa_gtyp_is_vec_like_p(d2))) {
                     xa_gtyp_join_list_loop(tail(xs), "vec", hasany, dyn_)
+                } else if (al_truthy(xa_gtyp_typed_pids_p(d1)) && al_truthy(xa_gtyp_typed_pids_p(d2))) {
+                    xa_gtyp_join_list_loop(tail(xs), xa_gtyp_mk_or(vec![d1, d2]), hasany, dyn_)
                 } else {
                     cons("__het__", dyn_)
                 }
             }
         }
+    }
+}
+
+/// Tests whether a dereferenced type is a typed pid `(pid M)`, a closed union of typed pids, or a nullable one
+/// (a `nil` element joined first), so a container literal mixing protocols types its elements as their union
+/// instead of the gradual heterogeneous `any`.
+pub fn xa_gtyp_typed_pids_p(d: Val) -> Val {
+    if al_truthy(xa_gtyp_or_p(d)) {
+        xa_gtyp_typed_pid_all_p(nth(1, d))
+    } else if (pairp(d) && (head(d) == "?") && pairp(tail(d))) {
+        xa_gtyp_typed_pids_p(nth(1, d))
+    } else {
+        (pairp(d) && ((head(d) == "g") && (nth(1, d) == "pid")))
+    }
+}
+
+/// Tests whether every closed-union member is a typed pid `(pid M)`.
+pub fn xa_gtyp_typed_pid_all_p(ms: Val) -> Val {
+    if ms.is_none() {
+        true
+    } else if (pairp(head(ms)) && (head(head(ms)) == "g") && (nth(1, head(ms)) == "pid")) {
+        xa_gtyp_typed_pid_all_p(tail(ms))
+    } else {
+        None
     }
 }
 
@@ -27541,7 +27811,7 @@ pub fn xa_gtyp_eval_bi_poly(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
             let jt = head(jr);
             let dyn1 = tail(jr);
             if (jt == "__het__") {
-                cons(vec!["h", "list"], dyn1)
+                cons(xa_gtyp_mk_het_list(arg_vals, head(dyn1)), dyn1)
             } else if (jt == "__err__") {
                 let gid = tail(dyn1);
                 cons(vec!["g", "list", vec![vec!["uv", gid]]], cons(head(dyn1), (gid + 1)))
@@ -27959,7 +28229,7 @@ pub fn xa_rest_fix_loop(ts: Val, k: Val, i: Val, acc: Val) -> Val {
 /// Types an unannotated `&rest xs` binder as gradual `(list any)` inside the function body, using the
 /// rest index recorded at scan time (the compiled parameter list no longer carries the `&rest` marker).
 pub fn xa_rest_fix_ptypes(fname: Val, st0: Val, ptypes: Val) -> Val {
-    let rhit = xa_sb_get(concat(" ?rest:", fname), st0);
+    let rhit = (if al_truthy(xa_rest_any_p(st0)) { xa_sb_get(concat(" ?rest:", fname), st0) } else { None });
     if rhit.is_none() {
         ptypes
     } else {
@@ -32133,28 +32403,17 @@ pub fn xa_typ_chk_defuns(names: Val, funs: Val, ftypes: Val, stypes: Val, msets:
     }
 }
 
-/// Tests whether `stypes` holds no real type/generic/struct/data metadata (ignoring soft `" ?has_ho"` and `" ?has_ho_strong"` flags).
+/// Tests whether `stypes` holds no real type/generic/struct/data metadata, ignoring the soft `" ?has_ho"` /
+/// `" ?has_ho_strong"` pre-scan flags and the `" ?rest_none"` marker `xa-rstl-lower-cmod` leaves on a module
+/// without `&rest`.
 pub fn xa_typ_st_has_only_ho_p(st: Val) -> Val {
-    if st.is_none() {
-        true
-    } else {
-        if mapp(st) {
-            {
-                let n = st.len();
-                if (n == 0) {
-                    true
-                } else if (n == 1) {
-                    (st.contains_key(" ?has_ho") || st.contains_key(" ?has_ho_strong"))
-                } else if (n == 2) {
-                    (st.contains_key(" ?has_ho") && st.contains_key(" ?has_ho_strong"))
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    }
+    (
+        st.is_none() ||
+        (
+            mapp(st) &&
+            (st.len() == ((if st.contains_key(" ?has_ho") { 1 } else { 0 }) + ((if st.contains_key(" ?has_ho_strong") { 1 } else { 0 }) + (if st.contains_key(" ?rest_none") { 1 } else { 0 }))))
+        )
+    )
 }
 
 /// Fast-path check testing whether both `ftypes` and `stypes` have no type/generic metadata (ignoring HO pre-scan flags).
@@ -49747,8 +50006,9 @@ pub fn xa_rstl_rebuild(shape: Val, args: Val) -> Val {
 }
 
 /// True when a rewritten `apply` tail is syntactically a proper list, so the lowering can skip the runtime
-/// check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, an unshadowed `list` call, and a
-/// quoted proper list are the only shapes proven here.
+/// check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, a `list` call naming the builtin
+/// (no local binder and no module function or global called `list`, see `xa-rstl-mask-user-builtins`), and
+/// a quoted proper list are the only shapes proven here.
 pub fn xa_rstl_tail_proper_p(e: Val, rmap: Val) -> Val {
     if e.is_none() {
         true
@@ -50117,18 +50377,20 @@ pub fn xa_rstl_expr(e: Val, rmap: Val, kstk: Val) -> Val {
     }
 }
 
-/// True when a name is bound by an enclosing binder, so a head spelled `funcall` or `apply` names that
-/// local value instead of the builtin.
+/// True when a name is bound by an enclosing binder or masked as a module definition, so a head spelled
+/// `funcall` or `apply` names that value instead of the builtin.
 pub fn xa_rstl_shadowed_p(nm: Val, rmap: Val) -> Val {
     (!(xa_sb_get(nm, rmap)).is_none())
 }
 
-/// Dispatches one compound form: binding forms rescope the rest map, `funcall`/`apply` resolve their
-/// callee first, and every other head falls through to a plain argument rewrite. A lexically shadowed
-/// `funcall`/`apply` is an ordinary call of the bound value, whose first operand still sits in callee
-/// position, so it neither packs against the builtin's contract nor rejects a `&rest` name there.
+/// Dispatches one compound form: `quote` and `#(...)` literals are data and stay untouched, binding forms
+/// rescope the rest map, an unshadowed `funcall`/`apply` resolves its callee first, and every other head
+/// falls through to a plain argument rewrite. A shadowed `funcall`/`apply` (a local binder, or a module
+/// function masked by `xa-rstl-mask-user-builtins`) names that value, not the builtin: the call is an
+/// ordinary call whose operands are all ordinary arguments, so a `&rest` name among them escapes exactly
+/// as it would into any other function.
 pub fn xa_rstl_form(hd: Val, hn: Val, args: Val, rmap: Val, kstk: Val) -> Val {
-    if (hn == "quote") {
+    if ((hn == "quote") || (hn == "__xa_vec_lit")) {
         xa_rstl_cont(cons(hd, args), kstk)
     } else if (hn == "lambda") {
         if (xa_rest_marker_idx((if pairp(args) { head(args) } else { None }), 0) >= 0) {
@@ -50147,11 +50409,6 @@ pub fn xa_rstl_form(hd: Val, hn: Val, args: Val, rmap: Val, kstk: Val) -> Val {
     } else if (hn == "->>") {
         let _ok = xa_rstl_thread_chk((if pairp(args) { tail(args) } else { None }), rmap);
         xa_rstl_list(args, rmap, cons(vec![1, vec![hd]], kstk))
-    } else if (((hn == "funcall") || (hn == "apply")) &&
-        pairp(args) &&
-        al_truthy(xa_rstl_shadowed_p(hn, rmap)) &&
-        (xa_rstl_k(xa_rstl_get(hn, rmap)) < 0)) {
-        xa_rstl_callee(head(args), rmap, cons(vec![10, hd, tail(args), rmap], kstk))
     } else if (((hn == "funcall") || (hn == "apply")) &&
         pairp(args) &&
         (xa_rstl_shadowed_p(hn, rmap)).is_none() &&
@@ -50236,10 +50493,8 @@ pub fn xa_rstl_cont(val: Val, kstk: Val) -> Val {
                 vec![3, xa_rstl_callee_shape(nth(5, fr), val, nth(2, fr)), nth(3, fr), nth(4, fr), nth(2, fr)],
                 rem
             ))
-        } else if (kind == 9) {
-            xa_rstl_cont(xa_append_fast(nth(1, fr), cons(val, nth(2, fr))), rem)
         } else {
-            xa_rstl_list(nth(2, fr), nth(3, fr), cons(vec![1, vec![nth(1, fr), val]], rem))
+            xa_rstl_cont(xa_append_fast(nth(1, fr), cons(val, nth(2, fr))), rem)
         }
     }
 }
@@ -50263,22 +50518,114 @@ pub fn xa_rstl_collect(names: Val, st0: Val, acc: Val) -> Val {
     }
 }
 
-/// Cheap structural pre-check for a `&rest` marker anywhere in a form, so a module with no variadic
-/// function and no `&rest` lambda skips the rewrite entirely.
+/// Cheap structural pre-check for a `&rest` marker anywhere in code, so a module with no variadic function
+/// and no `&rest` lambda skips the rewrite entirely. `quote` and `#(...)` data are skipped: a datum is never a
+/// parameter list, and `quote` / `__xa_vec_lit` are rejected as binder names, so no parameter list starts
+/// with them. A `quasiquote` template is not data (its unquoted operands are code), so `xa-rstl-has-rest-qq`
+/// searches it whole. Atoms are tested in place by the spine walker below (the inline `eq` is
+/// `xa-rest-marker-p`), so the scan allocates one stack cell per nested list rather than two per cons.
 pub fn xa_rstl_has_rest_loop(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else {
         let e = head(stk);
-        let rem = tail(stk);
-        if al_truthy(xa_rest_marker_p(e)) {
-            true
-        } else if pairp(e) {
-            xa_rstl_has_rest_loop(cons(head(e), cons(tail(e), rem)))
+        if pairp(e).is_none() {
+            if al_eq(e, sym("&rest")) {
+                true
+            } else {
+                xa_rstl_has_rest_loop(tail(stk))
+            }
+        } else if al_truthy(xa_rstl_datum_form_p(e)) {
+            xa_rstl_has_rest_loop(tail(stk))
+        } else if al_eq(head(e), sym("quasiquote")) {
+            xa_rstl_has_rest_qq(tail(e), None, tail(stk))
+        } else if (al_eq(head(e), sym("case")) && pairp(tail(e))) {
+            xa_rstl_has_rest_case(tail(tail(e)), cons(head(tail(e)), tail(stk)))
         } else {
-            xa_rstl_has_rest_loop(rem)
+            xa_rstl_has_rest_spine(e, tail(stk))
         }
     }
+}
+
+/// Searches an unexpanded `quasiquote` template for `xa-rstl-has-rest-loop`, then resumes its stack `stk`.
+/// The pre-check of `xa-air-rest-apply-plp-p` runs before quasiquote expansion, and a `,`/`,@` operand is code
+/// even inside a `quote` or `#(...)` sub-template (`` `#(,x) `` and `` `(quote ,x) `` both evaluate `x`), so
+/// nothing in the template is skipped as a datum: every atom is tested, and nested lists and raw vectors wait on
+/// the template's own worklist `qs`. A `&rest` symbol that is only template data is a harmless false positive.
+pub fn xa_rstl_has_rest_qq(e: Val, qs: Val, stk: Val) -> Val {
+    if pairp(e) {
+        let a = head(e);
+        if (pairp(a) || vecp(a)) {
+            xa_rstl_has_rest_qq(tail(e), cons(a, qs), stk)
+        } else if al_eq(a, sym("&rest")) {
+            true
+        } else {
+            xa_rstl_has_rest_qq(tail(e), qs, stk)
+        }
+    } else if vecp(e) {
+        xa_rstl_has_rest_qq(xa_qq_vec_to_list(e, (e.len() - 1), None), qs, stk)
+    } else if al_eq(e, sym("&rest")) {
+        true
+    } else if pairp(qs) {
+        xa_rstl_has_rest_qq(head(qs), tail(qs), stk)
+    } else {
+        xa_rstl_has_rest_loop(stk)
+    }
+}
+
+/// Walks the clauses of a `case` form for `xa-rstl-has-rest-loop`, mirroring `xa-rstl-case-cls`: a clause head
+/// is a datum, possibly the symbol `quote` (a clause written `'(...)` matches the symbol `quote`), so only that
+/// head is skipped and every body form is pushed as code instead of the clause being skipped as a quoted list.
+pub fn xa_rstl_has_rest_case(cls: Val, stk: Val) -> Val {
+    if pairp(cls).is_none() {
+        if al_eq(cls, sym("&rest")) {
+            true
+        } else {
+            xa_rstl_has_rest_loop(stk)
+        }
+    } else if pairp(head(cls)) {
+        xa_rstl_has_rest_case(tail(cls), xa_rstl_push_forms(tail(head(cls)), stk))
+    } else if al_eq(head(cls), sym("&rest")) {
+        true
+    } else {
+        xa_rstl_has_rest_case(tail(cls), stk)
+    }
+}
+
+/// Pushes every form of a body list (and a dotted tail atom) onto the `xa-rstl-has-rest-loop` stack.
+pub fn xa_rstl_push_forms(xs: Val, stk: Val) -> Val {
+    if pairp(xs) {
+        xa_rstl_push_forms(tail(xs), cons(head(xs), stk))
+    } else if xs.is_none() {
+        stk
+    } else {
+        cons(xs, stk)
+    }
+}
+
+/// Walks one list spine for `xa-rstl-has-rest-loop`: an atom element or dotted tail is tested on the spot and
+/// every nested list is pushed for the outer loop.
+pub fn xa_rstl_has_rest_spine(e: Val, stk: Val) -> Val {
+    if pairp(e) {
+        let a = head(e);
+        if pairp(a) {
+            xa_rstl_has_rest_spine(tail(e), cons(a, stk))
+        } else if al_eq(a, sym("&rest")) {
+            true
+        } else {
+            xa_rstl_has_rest_spine(tail(e), stk)
+        }
+    } else if al_eq(e, sym("&rest")) {
+        true
+    } else {
+        xa_rstl_has_rest_loop(stk)
+    }
+}
+
+/// True for a `(quote ...)` or `(__xa_vec_lit ...)` literal, whose contents are data rather than code.
+pub fn xa_rstl_datum_form_p(e: Val) -> Val {
+    let h = head(e);
+    (al_eq(h, sym("quote")) || al_eq(h, sym("__xa_vec_lit")))
 }
 
 /// True when any function body or top-level form still contains a `&rest` lambda.
@@ -50316,30 +50663,55 @@ pub fn xa_rstl_fn_loop(names: Val, funs: Val, rmap: Val) -> Val {
     }
 }
 
+/// Masks one builtin name the module redefines as a function or global (a variadic user definition keeps its
+/// own rest-map entry).
+pub fn xa_rstl_mask_user_name(nm: Val, funs: Val, globs: Val, rmap: Val) -> Val {
+    if ((al_truthy(xa_sb_has_p(nm, funs)) || al_truthy(xa_sb_has_p(nm, globs))) &&
+        (xa_rstl_get(nm, rmap)).is_none()) {
+        xa_rstl_mask(nm, rmap)
+    } else {
+        rmap
+    }
+}
+
+/// Rest map the rewrite runs with: a module function or global named `list`, `apply` or `funcall` shadows
+/// the builtin, so the name is masked. `xa-rstl-tail-proper-p` then stops taking a `(list ...)` tail of
+/// `apply` as a proven proper list, and a call through a user `apply`/`funcall` is an ordinary call.
+pub fn xa_rstl_mask_user_builtins(funs: Val, globs: Val, rmap: Val) -> Val {
+    xa_rstl_mask_user_name("funcall", funs, globs, xa_rstl_mask_user_name("apply", funs, globs, xa_rstl_mask_user_name("list", funs, globs, rmap)))
+}
+
 /// Lowers every `&rest` function, lambda and call site of a scanned module to fixed arity, leaving the
 /// module unchanged when it declares no variadic function, imports none, and contains no `&rest` lambda.
 /// Imported variadic siblings (` ?rest_ext`, filled from their XIF1 stubs) are collected first so a
 /// cross-unit call packs exactly like a same-file one; the module's own definitions override them. The
-/// pass is idempotent: `" ?rest_lowered"` records that a module's variadic call sites are already packed,
-/// so the safety-net call in `xa-air-l-scan-cmod` never packs a second rest list around the first.
+/// pass runs once per module: `" ?rest_lowered"` records that its variadic call sites are packed, so the
+/// safety-net call in `xa-air-l-scan-cmod` never packs a second rest list around the first, and the soft
+/// `" ?rest_none"` (which `xa-typ-st-has-only-ho-p` ignores, so no typing decision changes) records that the
+/// scan found nothing, so that call does not rescan the module either.
 pub fn xa_rstl_lower_cmod(cmod: Val) -> Val {
-    let names = xa_cmod_xcmfunord(cmod);
-    let funs = xa_cmod_xcmfuns(cmod);
     let tt = xa_cmod_typtbl(cmod);
     let ft = (if tt.is_none() { None } else { head(tt) });
     let st0 = (if tt.is_none() { None } else { head(tail(tt)) });
-    let done = (!(xa_sb_get(" ?rest_lowered", st0)).is_none());
-    let ext = (if al_truthy(done) { None } else { xa_sb_get_val(" ?rest_ext", st0) });
-    let rmap = if al_truthy(done) {
-        None
-    } else {
-        xa_rstl_collect(names, st0, xa_rstl_collect(ext, st0, None))
-    };
-    let tops = xa_cmod_xcmtops(cmod);
-    if (rmap.is_none() && (xa_rstl_any_lam_rest_p(names, funs, tops)).is_none()) {
+    if (al_truthy(xa_sb_has_p(" ?rest_lowered", st0)) || al_truthy(xa_sb_has_p(" ?rest_none", st0))) {
         cmod
     } else {
-        xa_cmod_upd(xa_cmod_set_typtbl(cmod, vec![ft, xa_sb_put(" ?rest_lowered", true, st0)]), _funs, xa_rstl_fn_loop(names, funs, rmap), _tops, xa_rstl_body(tops, rmap))
+        let names = xa_cmod_xcmfunord(cmod);
+        let funs = xa_cmod_xcmfuns(cmod);
+        let tops = xa_cmod_xcmtops(cmod);
+        let rmap = if al_truthy(xa_rest_any_p(st0)) {
+            xa_rstl_collect(names, st0, xa_rstl_collect(xa_sb_get_val(" ?rest_ext", st0), st0, None))
+        } else {
+            None
+        };
+        if ((!rmap.is_none()) || al_truthy(xa_rstl_any_lam_rest_p(names, funs, tops))) {
+            let rmap1 = xa_rstl_mask_user_builtins(funs, xa_cmod_xcmglobs(cmod), rmap);
+            xa_cmod_upd(xa_cmod_set_typtbl(cmod, vec![ft, xa_sb_put(" ?rest_lowered", true, st0)]), _funs, xa_rstl_fn_loop(names, funs, rmap1), _tops, xa_rstl_body(tops, rmap1))
+        } else if st0.is_none() {
+            cmod
+        } else {
+            xa_cmod_set_typtbl(cmod, vec![ft, xa_sb_put(" ?rest_none", true, st0)])
+        }
     }
 }
 

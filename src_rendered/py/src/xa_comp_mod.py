@@ -9827,7 +9827,9 @@ def xa_air_needed_hook_mask(forms, no_std_hooks_p, has_user_std):
         return xa_air_hook_mask_walk(forms, None, 0, (96 if al_truthy(no_std_hooks_p) else 117))
 
 # Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
-# proper-list guard.
+# proper-list guard. Raw `#(...)` vectors are searched too: forms built as data (such as `xa-jit-call`
+# input) reach this pre-check before vector literal normalization, and a quasiquoted vector template
+# evaluates its unquoted elements.
 def xa_air_has_apply_loop(stk):
     if (stk is None):
         return None
@@ -9838,6 +9840,8 @@ def xa_air_has_apply_loop(stk):
             return True
         elif pairp(e):
             return xa_air_has_apply_loop(cons(head(e), cons(tail(e), rem)))
+        elif vecp(e):
+            return xa_air_has_apply_loop(cons(xa_qq_vec_to_list(e, (al_len(e) - 1), None), rem))
         else:
             return xa_air_has_apply_loop(rem)
 

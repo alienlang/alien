@@ -6275,9 +6275,11 @@
           (xa-chk-param-list-p (cdr ps)))
          (t nil))))))
 
-;; Recognizes the `&rest` variadic marker in a `defun`/`lambda` parameter list.
+;; Recognizes the `&rest` variadic marker in a `defun`/`lambda` parameter list. Every reader and
+;; `string-to-symbol` fold ASCII case on interning, so `&REST` and `|&Rest|` are this very symbol and one
+;; identity test replaces the per-symbol string copies the whole-program `&rest` scans used to pay.
 (def xa-rest-marker-p (p)
-  (and (symbolp p) (not (null p)) (equal (string-downcase (str p)) "&rest")))
+  (eq p '&rest))
 
 ;; Returns the 0-based position of the `&rest` marker in a parameter list (names or specs), or `-1`.
 (def xa-rest-marker-idx (ps i)
@@ -12087,7 +12089,9 @@
     (equal nm "try-parse-lisp")))
 
 ;; Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points
-;; (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding.
+;; (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding. Raw `#(...)` vectors in
+;; data-built forms (`xa-jit-call` input, not yet normalized) are searched too, since a quasiquoted vector
+;; template evaluates its `,`/`,@` elements.
 (def xa-forms-use-std-p (stk)
   (if (null stk)
     nil
@@ -12095,6 +12099,7 @@
       (cond
         ((pairp x)
          (xa-forms-use-std-p (cons (car x) (cons (cdr x) (cdr stk)))))
+        ((vecp x) (xa-forms-use-std-p (cons (xa-qq-vec-to-list x (- (vec-len x) 1) nil) (cdr stk))))
         ((and (symbolp x) (xa-pub-std-name-p (string-downcase (str x)))) t)
         ((and (symbolp x) (xa-std-twin-name-p (string-downcase (str x)))) t)
         ((and (symbolp x) (equal (string-downcase (str x)) "unquote-splicing")) t)
@@ -13105,24 +13110,32 @@
       (t mod))))
 
 ;; Records the 0-based `&rest` marker position of a variadic function under `" ?rest:<name>"` and marks
-;; `" ?has_gen"` so its raw signature is kept and the precise checker drives its call sites. A later
-;; non-variadic redefinition of the same name clears the entry instead of leaving the stale one behind,
-;; so the redefinition's call sites stop packing a rest list the new parameter list has no slot for.
+;; `" ?has_gen"` so its raw signature is kept and the precise checker drives its call sites, plus
+;; `" ?has_rest"` so `xa-rest-any-p` lets every later `&rest` lookup run. A later non-variadic
+;; redefinition of the same name clears the entry instead of leaving the stale one behind, so the
+;; redefinition's call sites stop packing a rest list the new parameter list has no slot for.
 (def xa-scan-record-rest (fname rawps mod)
   (let* ((ridx (xa-rest-marker-idx rawps 0))
          (tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt)))
-         (st (if (null tt) nil (car (cdr tt))))
-         (key (cat " ?rest:" fname)))
+         (st (if (null tt) nil (car (cdr tt)))))
     (cond
       ((>= ridx 0)
        (->> st
-         (xa-sb-put key ridx)
+         (xa-sb-put (cat " ?rest:" fname) ridx)
          (xa-sb-put " ?has_gen" t)
+         (xa-sb-put " ?has_rest" t)
          (list ft)
          (xa-cmod-set-typtbl mod)))
-      ((xa-sb-has-p key st) (xa-cmod-set-typtbl mod (list ft (del st key))))
+      ((and (xa-rest-any-p st) (xa-sb-has-p (cat " ?rest:" fname) st))
+       (xa-cmod-set-typtbl mod (list ft (del st (cat " ?rest:" fname)))))
       (t mod))))
+
+;; True when a module's struct table may hold a `" ?rest:<name>"` entry: the scanner recorded a variadic
+;; definition (`" ?has_rest"`) or an imported variadic sibling was registered (`" ?rest_ext"`). Without either,
+;; the `&rest` lookups are skipped, so a module without `&rest` builds no `" ?rest:"` key strings at all.
+(def xa-rest-any-p (st)
+  (or (xa-sb-has-p " ?has_rest" st) (xa-sb-has-p " ?rest_ext" st)))
 
 ;; Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs, or functions.
 (def xa-scan-record-raw-fntype (fname rawptypes rawrtype hasret mod)
@@ -15894,7 +15907,8 @@
                  ((not (null fhit))
                   (let ((ptypes (car fhit)))
                     (if (and (equal (xa-list-len args) (xa-list-len ptypes))
-                          (null (xa-sb-get (cat " ?rest:" hn) (nth 2 state))))
+                          (null (and (xa-rest-any-p (nth 2 state))
+                                  (xa-sb-get (cat " ?rest:" hn) (nth 2 state)))))
                       (xa-typ-chk-fn-args hn args ptypes env state)
                       t)))
                  ((null (xa-sb-has-p hn (nth 5 state)))
@@ -16741,6 +16755,79 @@
             (null (xa-gtyp-deref (nth 1 gargs) subst))))
       (t nil))))
 
+;; Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
+;; the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
+;; element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+;; (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
+;; generalization, erasure and effect-binding walkers would have to rewrite.
+(def xa-gtyp-mk-het-list (ts subst)
+  (let ((ds (xa-gtyp-het-distinct ts subst nil 0)))
+    (if (null ds) (list "h" "list") (list "h" "list" ds))))
+
+;; Collects the distinct (`equal`) dereferenced element types of a heterogeneous list literal, or `nil` once
+;; more than `xa-gtyp-or-lim` of them turn up or one of them is not closed.
+(def xa-gtyp-het-distinct (ts subst acc n)
+  (if (null ts)
+    (reverse acc)
+    (let ((d (xa-gtyp-deref (car ts) subst)))
+      (cond
+        ((xa-gtyp-or-member-p d acc) (xa-gtyp-het-distinct (cdr ts) subst acc n))
+        ((>= n (xa-gtyp-or-lim)) nil)
+        ((null (xa-gtyp-het-closed-p (list d) subst 0)) nil)
+        (t (xa-gtyp-het-distinct (cdr ts) subst (cons d acc) (+ n 1)))))))
+
+;; Explicit-stack test that a type term is closed and first-order within a 64-node budget: no gradual `any`,
+;; unbound unification variable, rigid skolem, generalized binding or function type (whose effects an
+;; effect-polymorphic callee would have to bind) at any depth. Bound variables are followed through `subst`.
+(def xa-gtyp-het-closed-p (stk subst n)
+  (if (null stk)
+    t
+    (let ((t0 (xa-gtyp-deref (car stk) subst))
+          (rem (cdr stk)))
+      (cond
+        ((> n 64) nil)
+        ((null t0) nil)
+        ((stringp t0) (if (or (equal t0 "fn") (equal t0 "__het__")) nil (xa-gtyp-het-closed-p rem subst (+ n 1))))
+        ((null (pairp t0)) nil)
+        ((or (equal (car t0) "g") (equal (car t0) "m"))
+         (let* ((s1 (xa-rev-prepend (nth 2 t0) rem))
+                (lits (xa-nth-safe 3 t0)))
+           (xa-gtyp-het-closed-p (if (pairp lits) (xa-rev-prepend lits s1) s1) subst (+ n 1))))
+        ((equal (car t0) "h")
+         (let ((lits (xa-nth-safe 2 t0)))
+           (xa-gtyp-het-closed-p (if (pairp lits) (xa-rev-prepend lits rem) rem) subst (+ n 1))))
+        ((or (equal (car t0) "or") (equal (car t0) "values"))
+         (xa-gtyp-het-closed-p (xa-rev-prepend (nth 1 t0) rem) subst (+ n 1)))
+        ((equal (car t0) "?") (xa-gtyp-het-closed-p (cons (nth 1 t0) rem) subst (+ n 1)))
+        ((equal (car t0) "u") (xa-gtyp-het-closed-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst (+ n 1)))
+        (t nil)))))
+
+;; True when a heterogeneous list type records its element types. Only a literal (`xa-gtyp-mk-het-list`) or a
+;; branch join of two literals records them; a type-variable binding or a container-literal element join
+;; strips them (`xa-gtyp-strip-vec-tp`), so a recorded list always covers every element the value can hold.
+(def xa-gtyp-het-list-elems-p (h)
+  (and (equal (nth 1 h) "list") (pairp (xa-nth-safe 2 h))))
+
+;; Tests whether a dereferenced element type is a closed union or a nullable closed union.
+(def xa-gtyp-or-elem-type-p (d subst)
+  (or (xa-gtyp-or-p d)
+    (and (pairp d) (equal (car d) "?") (xa-gtyp-or-p (xa-gtyp-deref (nth 1 d) subst)))))
+
+;; True when a heterogeneous list literal type meets `(list E)` with a closed-union element `E`: the unifier
+;; then checks every recorded element type against `E` on its own (`(list 1 "a")` into `(list (or i64 str))`).
+(def xa-gtyp-het-or-elem-p (h g subst)
+  (and (xa-gtyp-het-list-elems-p h)
+    (equal (nth 1 g) "list")
+    (equal (xa-list-len (nth 2 g)) 1)
+    (xa-gtyp-or-elem-type-p (xa-gtyp-deref (car (nth 2 g)) subst) subst)))
+
+;; Branch join of two heterogeneous list types: the result records the element types of both sides, or none
+;; when either side records none.
+(def xa-gtyp-het-list-join (h1 h2 subst)
+  (if (and (xa-gtyp-het-list-elems-p h1) (xa-gtyp-het-list-elems-p h2))
+    (xa-gtyp-mk-het-list (xa-append-fast (nth 2 h1) (nth 2 h2)) subst)
+    (list "h" "list")))
+
 ;; Tests whether every rigid effect variable string in `evs1` appears in `evs2`.
 (def xa-gtyp-evars-subset-p (evs1 evs2)
   (cond
@@ -16783,7 +16870,8 @@
     (and (pairp tp) (equal (car tp) "g") (equal (nth 1 tp) "vec")
          (null (xa-gtyp-deref (car (nth 2 tp)) subst)))))
 
-;; Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")`.
+;; Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")` or a
+;; heterogeneous list type that records its element types.
 (def xa-gtyp-has-vec-tp-p (stk)
   (if (null stk)
     nil
@@ -16799,7 +16887,10 @@
            (xa-gtyp-has-vec-tp-p s2)))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-has-vec-tp-p (if (pairp lits) (xa-rev-prepend lits rem) rem))))
+           (cond
+             ((null (pairp lits)) (xa-gtyp-has-vec-tp-p rem))
+             ((equal (nth 1 t0) "list") t)
+             (t (xa-gtyp-has-vec-tp-p (xa-rev-prepend lits rem))))))
         ((equal (car t0) "values")
          (xa-gtyp-has-vec-tp-p (xa-rev-prepend (nth 1 t0) rem)))
         ((equal (car t0) "or")
@@ -16812,8 +16903,9 @@
          (xa-gtyp-has-vec-tp-p (cons (nth 1 t0) (cons (nth 2 t0) rem))))
         (t (xa-gtyp-has-vec-tp-p rem))))))
 
-;; Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term,
-;; preserving `"fn"` effect annotations, `"?"` / `"values"` flags, and `"g"` / `"h"` literal slot lists.
+;; Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term and
+;; dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
+;; `"values"` flags, and `"g"` / `"h"` vector literal slot lists.
 (def xa-gtyp-strip-vec-tp-ev (t0 kstk)
   (cond
     ((not (pairp t0)) (xa-gtyp-strip-vec-tp-cont t0 kstk))
@@ -16826,6 +16918,7 @@
            (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 7 (car t0) (nth 1 t0) nil nil (cdr lits)) kstk))
            (xa-gtyp-strip-vec-tp-cont t0 kstk))
          (xa-gtyp-strip-vec-tp-ev (car as) (cons (list 0 (car t0) (nth 1 t0) nil (cdr as) lits) kstk)))))
+    ((and (equal (car t0) "h") (equal (nth 1 t0) "list")) (xa-gtyp-strip-vec-tp-cont (list "h" "list") kstk))
     ((and (equal (car t0) "h") (pairp (xa-nth-safe 2 t0)))
      (let ((lits (nth 2 t0)))
        (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 8 (nth 1 t0) nil (cdr lits)) kstk))))
@@ -16910,7 +17003,9 @@
              (xa-gtyp-strip-vec-tp-cont (list "h" (nth 1 fr) (reverse ndone)) rem)
              (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 8 (nth 1 fr) ndone (cdr rest)) rem)))))))))
 
-;; Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers.
+;; Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
+;; together with the element types a heterogeneous list literal records: a type variable or container slot
+;; may later hold other lists, which those element types would not cover.
 (def xa-gtyp-strip-vec-tp (tp)
   (cond
     ((not (pairp tp)) tp)
@@ -16935,6 +17030,10 @@
            (t1 (xa-gtyp-deref (car pr) subst))
            (t2 (xa-gtyp-deref (cdr pr) subst)))
       (cond
+        ((eq t1 'xa-gtyp-inv-recheck)
+         (if (xa-gtyp-inv-args-ok-p (nth 0 t2) (nth 1 t2) (nth 2 t2) subst)
+           (xa-gtyp-unify-loop-n rem subst n)
+           (cons nil subst)))
         ((or (null t1) (null t2) (equal t1 "__err__") (equal t2 "__err__"))
          (xa-gtyp-unify-loop-n rem subst n))
         ((and (pairp t1) (equal (car t1) "uv"))
@@ -16998,9 +17097,13 @@
             (xa-gtyp-unify-loop-n rem subst n))
            (t (cons nil subst))))
         ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "h"))
-         (if (equal (nth 1 t1) (nth 1 t2))
-           (xa-gtyp-unify-loop-n rem subst n)
-           (cons nil subst)))
+         (cond
+           ((null (equal (nth 1 t1) (nth 1 t2))) (cons nil subst))
+           ((null (xa-gtyp-het-list-elems-p t2)) (xa-gtyp-unify-loop-n rem subst n))
+           ((xa-gtyp-het-list-elems-p t1)
+            (let ((r (xa-gtyp-unify-or-all (nth 2 t1) (nth 2 t2) subst n)))
+              (if (car r) (xa-gtyp-unify-loop-n rem (cdr r) n) (cons nil subst))))
+           (t (cons nil subst))))
         ((and (pairp t1) (equal (car t1) "h") (stringp t2))
          (if (xa-gtyp-het-compat-str-p t1 t2)
            (xa-gtyp-unify-loop-n rem subst n)
@@ -17017,6 +17120,8 @@
               (if (and (pairp lits) (equal (xa-list-len lits) (xa-list-len es)))
                 (xa-gtyp-unify-loop-n (xa-gtyp-push-pairs lits es rem) subst n)
                 (cons nil subst))))
+           ((xa-gtyp-het-or-elem-p t1 t2 subst)
+            (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (nth 2 t1) (car (nth 2 t2)) rem) subst n))
            ((xa-gtyp-het-compat-g-p t1 t2 subst)
             (xa-gtyp-unify-loop-n rem subst n))
            (t (cons nil subst))))
@@ -17055,9 +17160,12 @@
          (cond
            ((and (equal (nth 1 t1) (nth 1 t2))
                  (equal (xa-list-len (nth 2 t1)) (xa-list-len (nth 2 t2))))
-            (if (xa-gtyp-inv-args-ok-p (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) (nth 2 t2) subst)
-              (xa-gtyp-unify-loop-n (xa-gtyp-push-pairs (nth 2 t1) (nth 2 t2) rem) subst n)
-              (cons nil subst)))
+            (let ((mode (xa-gtyp-inv-mode (nth 1 t1))))
+              (if (xa-gtyp-inv-args-ok-p mode (nth 2 t1) (nth 2 t2) subst)
+                (xa-gtyp-unify-loop-n
+                  (xa-gtyp-push-pairs (nth 2 t1) (nth 2 t2) (xa-gtyp-inv-recheck-push mode (nth 2 t1) (nth 2 t2) subst rem))
+                  subst n)
+                (cons nil subst))))
            ((and (equal (nth 1 t1) "vec") (equal (nth 1 t2) "tuple"))
             (let ((lits (xa-nth-safe 3 t1))
                   (es (nth 2 t2)))
@@ -17122,26 +17230,35 @@
 (def xa-gtyp-or-set-eq-p (as bs)
   (and (equal (xa-list-len as) (xa-list-len bs)) (xa-gtyp-or-subset-p as bs)))
 
+;; Tests for an unbound unification variable left by `xa-gtyp-deref`: inference may still bind it to any
+;; type, a closed union included.
+(def xa-gtyp-open-uv-p (d)
+  (and (pairp d) (equal (car d) "uv")))
+
 ;; Invariance guard for a container's type argument: a closed union may only meet an identical union
-;; there, because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
+;; there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
+;; is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
+;; sides identical, so union-keyed containers reach every generic builtin and user generic.
 (def xa-gtyp-inv-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
+      ((or (xa-gtyp-open-uv-p da) (xa-gtyp-open-uv-p db)) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-set-eq-p (nth 1 da) (nth 1 db)))
       ((xa-gtyp-or-p da) nil)
       ((xa-gtyp-or-p db) nil)
       (t t))))
 
 ;; Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), while a wider
-;; actual union into a narrower expected element stays rejected.
+;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
+;; variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
+;; narrower expected element stays rejected.
 (def xa-gtyp-cov-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
-      ((xa-gtyp-or-p da) nil)
+      ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))
 
 ;; Explicit-stack structural equality for invariant container arguments: `(pid M)` admits exactly one `M`,
@@ -17215,6 +17332,35 @@
     ((xa-gtyp-inv-arg-mode-ok-p mode (car as) (car bs) subst)
      (xa-gtyp-inv-args-ok-p mode (cdr as) (cdr bs) subst))
     (t nil)))
+
+;; Queues a re-check of an invariant container's arguments under the live substitution, below the argument
+;; pairs so it runs after them. The up-front guard lets an open type variable through, so `(map a a)` against
+;; `(map i64 (or i64 str))` could bind `a` to the union from one position and then accept `i64` against it in
+;; the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
+;; treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
+;; (otherwise the guard's verdict is final). `cov` element positions need none.
+(def xa-gtyp-inv-recheck-push (mode as bs subst rem)
+  (if (or (eq mode 'strict)
+        (and (eq mode 'inv) (or (xa-gtyp-any-open-uv-p as subst) (xa-gtyp-any-open-uv-p bs subst))))
+    (cons (cons 'xa-gtyp-inv-recheck (list mode as bs)) rem)
+    rem))
+
+;; Tests whether any type in `ts` dereferences to an unbound unification variable.
+(def xa-gtyp-any-open-uv-p (ts subst)
+  (cond
+    ((null ts) nil)
+    ((xa-gtyp-open-uv-p (xa-gtyp-deref (car ts) subst)) t)
+    (t (xa-gtyp-any-open-uv-p (cdr ts) subst))))
+
+;; True when a join meets two typed pids whose message protocols differ (`(pid i64)` and `(pid str)`, or
+;; `(pid i64)` and `(pid (? i64))`). An element-wise join would widen the protocol to one neither actor
+;; accepts, so branch and container joins keep both as the closed union `(or (pid A) (pid B))`, and `send`
+;; then checks the message against every member.
+(def xa-gtyp-pid-split-p (d1 d2 subst)
+  (and (pairp d1) (pairp d2) (equal (car d1) "g") (equal (car d2) "g")
+    (equal (nth 1 d1) (nth 1 d2))
+    (eq (xa-gtyp-inv-mode (nth 1 d1)) 'strict)
+    (null (xa-gtyp-inv-eq-loop (list (cons d1 d2)) subst))))
 
 ;; Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`.
 (def xa-gtyp-unify-one (t1 t2 dyn)
@@ -17308,6 +17454,8 @@
 
 ;; Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 ;; preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, and `"fn"` element-wise, and unifies `"uv"`s.
+;; Two `(pid M)` with differing protocols join to their closed union instead (`xa-gtyp-pid-split-p`), and two
+;; heterogeneous list literal types merge their recorded element types (`xa-gtyp-het-list-join`).
 (def xa-gtyp-join-eval (t1 t2 kstk dyn n strict-p)
   (let* ((n1 (+ n 1))
          (_c (xa-gtyp-size-chk n1 (* 4 (xa-gtyp-size-lim))))
@@ -17369,6 +17517,8 @@
       ((or (and (xa-gtyp-vec-tp-p d1) (xa-gtyp-vec-any-p d2 subst))
            (and (xa-gtyp-vec-tp-p d2) (xa-gtyp-vec-any-p d1 subst)))
        (xa-gtyp-join-cont "vec" kstk dyn n1 strict-p))
+      ((xa-gtyp-pid-split-p d1 d2 subst)
+       (xa-gtyp-join-cont (xa-gtyp-mk-or (list d1 d2)) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d1) "g") (equal (car d2) "g")
             (equal (nth 1 d1) (nth 1 d2))
             (equal (xa-list-len (nth 2 d1)) (xa-list-len (nth 2 d2)))
@@ -17413,6 +17563,9 @@
             (or (equal (car d1) "g") (equal (car d1) "m"))
             (xa-gtyp-het-compat-g-p d2 d1 (car dyn)))
        (xa-gtyp-join-cont d1 kstk dyn n1 strict-p))
+      ((and (pairp d1) (pairp d2) (equal (car d1) "h") (equal (car d2) "h")
+            (equal (nth 1 d1) "list") (equal (nth 1 d2) "list"))
+       (xa-gtyp-join-cont (xa-gtyp-het-list-join d1 d2 subst) kstk dyn n1 strict-p))
       (t
        (let ((ur (xa-gtyp-unify-one d1 d2 dyn)))
          (if (car ur)
@@ -18088,7 +18241,8 @@
     (and (pairp t0) (equal (car t0) "g") (or (equal (nth 1 t0) "vec") (equal (nth 1 t0) "tuple")))))
 
 ;; Joins a non-empty list of element types under `dyn`, promoting `nil` + `T` to `(? T)`, widening mixed
-;; list-of-lists / vec-of-vecs to `"list"` / `"vec"`, and returning `"__het__"` on unrelated concrete conflicts.
+;; list-of-lists / vec-of-vecs to `"list"` / `"vec"`, keeping typed pids of differing protocols apart as their
+;; closed union, and returning `"__het__"` on unrelated concrete conflicts.
 (def xa-gtyp-join-list-loop (xs acc hasany dyn)
   (if (null xs)
     (cons (if hasany nil acc) dyn)
@@ -18128,7 +18282,26 @@
                   (xa-gtyp-join-list-loop (cdr xs) "list" hasany dyn))
                  ((and (xa-gtyp-is-vec-like-p d1) (xa-gtyp-is-vec-like-p d2))
                   (xa-gtyp-join-list-loop (cdr xs) "vec" hasany dyn))
+                 ((and (xa-gtyp-typed-pids-p d1) (xa-gtyp-typed-pids-p d2))
+                  (xa-gtyp-join-list-loop (cdr xs) (xa-gtyp-mk-or (list d1 d2)) hasany dyn))
                  (t (cons "__het__" dyn)))))))))))
+
+;; Tests whether a dereferenced type is a typed pid `(pid M)`, a closed union of typed pids, or a nullable one
+;; (a `nil` element joined first), so a container literal mixing protocols types its elements as their union
+;; instead of the gradual heterogeneous `any`.
+(def xa-gtyp-typed-pids-p (d)
+  (cond
+    ((xa-gtyp-or-p d) (xa-gtyp-typed-pid-all-p (nth 1 d)))
+    ((and (pairp d) (equal (car d) "?") (pairp (cdr d))) (xa-gtyp-typed-pids-p (nth 1 d)))
+    (t (and (pairp d) (equal (car d) "g") (equal (nth 1 d) "pid")))))
+
+;; Tests whether every closed-union member is a typed pid `(pid M)`.
+(def xa-gtyp-typed-pid-all-p (ms)
+  (cond
+    ((null ms) t)
+    ((and (pairp (car ms)) (equal (car (car ms)) "g") (equal (nth 1 (car ms)) "pid"))
+     (xa-gtyp-typed-pid-all-p (cdr ms)))
+    (t nil)))
 
 ;; Entry point joining element types of a container literal into a single element type, `nil`, or `"__het__"`.
 (def xa-gtyp-join-list (xs dyn)
@@ -19191,7 +19364,7 @@
               (jt (car jr))
               (dyn1 (cdr jr)))
          (cond
-           ((equal jt "__het__") (cons (list "h" "list") dyn1))
+           ((equal jt "__het__") (cons (xa-gtyp-mk-het-list arg_vals (car dyn1)) dyn1))
            ((equal jt "__err__")
             (let ((gid (cdr dyn1)))
               (cons (list "g" "list" (list (list "uv" gid))) (cons (car dyn1) (+ gid 1)))))
@@ -19555,7 +19728,7 @@
 ;; Types an unannotated `&rest xs` binder as gradual `(list any)` inside the function body, using the
 ;; rest index recorded at scan time (the compiled parameter list no longer carries the `&rest` marker).
 (def xa-rest-fix-ptypes (fname st0 ptypes)
-  (let ((rhit (xa-sb-get (cat " ?rest:" fname) st0)))
+  (let ((rhit (if (xa-rest-any-p st0) (xa-sb-get (cat " ?rest:" fname) st0) nil)))
     (if (null rhit) ptypes (xa-rest-fix-loop ptypes (cdr rhit) 0 nil))))
 
 ;; Continuation step of `xa-gtyp-fresh-uvs-eval` rebuilding instantiated `"g"`, `"m"`, `"h"`, `"values"`, `"?"`, `"fn"`, and `"u"` terms.
@@ -22725,16 +22898,15 @@
             (xa-typ-chk-defuns (cdr names) funs ftypes stypes msets)
             nil))))))
 
-;; Tests whether `stypes` holds no real type/generic/struct/data metadata (ignoring soft `" ?has_ho"` and `" ?has_ho_strong"` flags).
+;; Tests whether `stypes` holds no real type/generic/struct/data metadata, ignoring the soft `" ?has_ho"` /
+;; `" ?has_ho_strong"` pre-scan flags and the `" ?rest_none"` marker `xa-rstl-lower-cmod` leaves on a module
+;; without `&rest`.
 (def xa-typ-st-has-only-ho-p (st)
   (or (null st)
     (and (mapp st)
-      (let ((n (map-len st)))
-        (cond
-          ((equal n 0) t)
-          ((equal n 1) (or (has st " ?has_ho") (has st " ?has_ho_strong")))
-          ((equal n 2) (and (has st " ?has_ho") (has st " ?has_ho_strong")))
-          (t nil))))))
+      (equal (map-len st)
+        (+ (if (has st " ?has_ho") 1 0)
+          (+ (if (has st " ?has_ho_strong") 1 0) (if (has st " ?rest_none") 1 0)))))))
 
 ;; Fast-path check testing whether both `ftypes` and `stypes` have no type/generic metadata (ignoring HO pre-scan flags).
 (def xa-typ-table-empty-p (tt)
@@ -35169,8 +35341,9 @@
     (cons (car (cdr shape)) (cons (cdr (cdr shape)) args))))
 
 ;; True when a rewritten `apply` tail is syntactically a proper list, so the lowering can skip the runtime
-;; check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, an unshadowed `list` call, and a
-;; quoted proper list are the only shapes proven here.
+;; check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, a `list` call naming the builtin
+;; (no local binder and no module function or global called `list`, see `xa-rstl-mask-user-builtins`), and
+;; a quoted proper list are the only shapes proven here.
 (def xa-rstl-tail-proper-p (e rmap)
   (cond
     ((null e) t)
@@ -35294,7 +35467,7 @@
 ;;; rmap) variadic call rebuild; (4 hd clauses rmap) `case` subject; (5 pfx done todo rmap datum)
 ;;; `case` clause bodies; (6 hd vars body rmap) `bind`/`mv-let` initializer; (7 pfx done todo rmap)
 ;;; `cond` clauses; (8 args rmap k apply-p orig) `funcall`/`apply` callee; (9 pre post) splice a
-;;; rewritten initializer back into its `__xa_uniq` tag; (10 hd args rmap) shadowed `funcall`/`apply`.
+;;; rewritten initializer back into its `__xa_uniq` tag.
 
 ;; Rewrites a list of expressions, then hands the rebuilt list to the frame on top of the stack.
 (def xa-rstl-list (xs rmap kstk)
@@ -35442,18 +35615,20 @@
     ((null (symbolp (car e))) (xa-rstl-list e rmap kstk))
     (t (xa-rstl-form (car e) (str (car e)) (cdr e) rmap kstk))))
 
-;; True when a name is bound by an enclosing binder, so a head spelled `funcall` or `apply` names that
-;; local value instead of the builtin.
+;; True when a name is bound by an enclosing binder or masked as a module definition, so a head spelled
+;; `funcall` or `apply` names that value instead of the builtin.
 (def xa-rstl-shadowed-p (nm rmap)
   (not (null (xa-sb-get nm rmap))))
 
-;; Dispatches one compound form: binding forms rescope the rest map, `funcall`/`apply` resolve their
-;; callee first, and every other head falls through to a plain argument rewrite. A lexically shadowed
-;; `funcall`/`apply` is an ordinary call of the bound value, whose first operand still sits in callee
-;; position, so it neither packs against the builtin's contract nor rejects a `&rest` name there.
+;; Dispatches one compound form: `quote` and `#(...)` literals are data and stay untouched, binding forms
+;; rescope the rest map, an unshadowed `funcall`/`apply` resolves its callee first, and every other head
+;; falls through to a plain argument rewrite. A shadowed `funcall`/`apply` (a local binder, or a module
+;; function masked by `xa-rstl-mask-user-builtins`) names that value, not the builtin: the call is an
+;; ordinary call whose operands are all ordinary arguments, so a `&rest` name among them escapes exactly
+;; as it would into any other function.
 (def xa-rstl-form (hd hn args rmap kstk)
   (cond
-    ((equal hn "quote") (xa-rstl-cont (cons hd args) kstk))
+    ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-rstl-cont (cons hd args) kstk))
     ((equal hn "lambda")
      (if (>= (xa-rest-marker-idx (if (pairp args) (car args) nil) 0) 0)
        (xa-rstl-escape-err)
@@ -35469,10 +35644,6 @@
     ((equal hn "->>")
      (let ((_ok (xa-rstl-thread-chk (if (pairp args) (cdr args) nil) rmap)))
        (xa-rstl-list args rmap (cons (list 1 (list hd)) kstk))))
-    ((and (or (equal hn "funcall") (equal hn "apply")) (pairp args)
-       (xa-rstl-shadowed-p hn rmap)
-       (< (xa-rstl-k (xa-rstl-get hn rmap)) 0))
-     (xa-rstl-callee (car args) rmap (cons (list 10 hd (cdr args) rmap) kstk)))
     ((and (or (equal hn "funcall") (equal hn "apply")) (pairp args)
        (null (xa-rstl-shadowed-p hn rmap))
        (>= (xa-rstl-callee-k (car args) rmap) 0)
@@ -35533,11 +35704,8 @@
         ((equal kind 8)
          (xa-rstl-list (nth 1 fr) (nth 2 fr)
            (cons (list 3 (xa-rstl-callee-shape (nth 5 fr) val (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 2 fr)) rem)))
-        ((equal kind 9)
-         (xa-rstl-cont (xa-append-fast (nth 1 fr) (cons val (nth 2 fr))) rem))
         (t
-         (xa-rstl-list (nth 2 fr) (nth 3 fr)
-           (cons (list 1 (list (nth 1 fr) val)) rem)))))))
+         (xa-rstl-cont (xa-append-fast (nth 1 fr) (cons val (nth 2 fr))) rem))))))
 
 ;; Rewrites one top-level expression or function body form list.
 (def xa-rstl-body (body rmap)
@@ -35558,17 +35726,76 @@
           ((null (xa-rstl-get fn acc)) acc)
           (t (xa-rstl-mask fn acc)))))))
 
-;; Cheap structural pre-check for a `&rest` marker anywhere in a form, so a module with no variadic
-;; function and no `&rest` lambda skips the rewrite entirely.
+;; Cheap structural pre-check for a `&rest` marker anywhere in code, so a module with no variadic function
+;; and no `&rest` lambda skips the rewrite entirely. `quote` and `#(...)` data are skipped: a datum is never a
+;; parameter list, and `quote` / `__xa_vec_lit` are rejected as binder names, so no parameter list starts
+;; with them. A `quasiquote` template is not data (its unquoted operands are code), so `xa-rstl-has-rest-qq`
+;; searches it whole. Atoms are tested in place by the spine walker below (the inline `eq` is
+;; `xa-rest-marker-p`), so the scan allocates one stack cell per nested list rather than two per cons.
 (def xa-rstl-has-rest-loop (stk)
   (if (null stk)
     nil
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)))
       (cond
-        ((xa-rest-marker-p e) t)
-        ((pairp e) (xa-rstl-has-rest-loop (cons (car e) (cons (cdr e) rem))))
-        (t (xa-rstl-has-rest-loop rem))))))
+        ((null (pairp e)) (if (eq e '&rest) t (xa-rstl-has-rest-loop (cdr stk))))
+        ((xa-rstl-datum-form-p e) (xa-rstl-has-rest-loop (cdr stk)))
+        ((eq (car e) 'quasiquote) (xa-rstl-has-rest-qq (cdr e) nil (cdr stk)))
+        ((and (eq (car e) 'case) (pairp (cdr e)))
+         (xa-rstl-has-rest-case (cdr (cdr e)) (cons (car (cdr e)) (cdr stk))))
+        (t (xa-rstl-has-rest-spine e (cdr stk)))))))
+
+;; Searches an unexpanded `quasiquote` template for `xa-rstl-has-rest-loop`, then resumes its stack `stk`.
+;; The pre-check of `xa-air-rest-apply-plp-p` runs before quasiquote expansion, and a `,`/`,@` operand is code
+;; even inside a `quote` or `#(...)` sub-template (`` `#(,x) `` and `` `(quote ,x) `` both evaluate `x`), so
+;; nothing in the template is skipped as a datum: every atom is tested, and nested lists and raw vectors wait on
+;; the template's own worklist `qs`. A `&rest` symbol that is only template data is a harmless false positive.
+(def xa-rstl-has-rest-qq (e qs stk)
+  (cond
+    ((pairp e)
+     (let ((a (car e)))
+       (cond
+         ((or (pairp a) (vecp a)) (xa-rstl-has-rest-qq (cdr e) (cons a qs) stk))
+         ((eq a '&rest) t)
+         (t (xa-rstl-has-rest-qq (cdr e) qs stk)))))
+    ((vecp e) (xa-rstl-has-rest-qq (xa-qq-vec-to-list e (- (vec-len e) 1) nil) qs stk))
+    ((eq e '&rest) t)
+    ((pairp qs) (xa-rstl-has-rest-qq (car qs) (cdr qs) stk))
+    (t (xa-rstl-has-rest-loop stk))))
+
+;; Walks the clauses of a `case` form for `xa-rstl-has-rest-loop`, mirroring `xa-rstl-case-cls`: a clause head
+;; is a datum, possibly the symbol `quote` (a clause written `'(...)` matches the symbol `quote`), so only that
+;; head is skipped and every body form is pushed as code instead of the clause being skipped as a quoted list.
+(def xa-rstl-has-rest-case (cls stk)
+  (cond
+    ((null (pairp cls)) (if (eq cls '&rest) t (xa-rstl-has-rest-loop stk)))
+    ((pairp (car cls)) (xa-rstl-has-rest-case (cdr cls) (xa-rstl-push-forms (cdr (car cls)) stk)))
+    ((eq (car cls) '&rest) t)
+    (t (xa-rstl-has-rest-case (cdr cls) stk))))
+
+;; Pushes every form of a body list (and a dotted tail atom) onto the `xa-rstl-has-rest-loop` stack.
+(def xa-rstl-push-forms (xs stk)
+  (cond
+    ((pairp xs) (xa-rstl-push-forms (cdr xs) (cons (car xs) stk)))
+    ((null xs) stk)
+    (t (cons xs stk))))
+
+;; Walks one list spine for `xa-rstl-has-rest-loop`: an atom element or dotted tail is tested on the spot and
+;; every nested list is pushed for the outer loop.
+(def xa-rstl-has-rest-spine (e stk)
+  (cond
+    ((pairp e)
+     (let ((a (car e)))
+       (cond
+         ((pairp a) (xa-rstl-has-rest-spine (cdr e) (cons a stk)))
+         ((eq a '&rest) t)
+         (t (xa-rstl-has-rest-spine (cdr e) stk)))))
+    ((eq e '&rest) t)
+    (t (xa-rstl-has-rest-loop stk))))
+
+;; True for a `(quote ...)` or `(__xa_vec_lit ...)` literal, whose contents are data rather than code.
+(def xa-rstl-datum-form-p (e)
+  (let ((h (car e)))
+    (or (eq h 'quote) (eq h '__xa_vec_lit))))
 
 ;; True when any function body or top-level form still contains a `&rest` lambda.
 (def xa-rstl-any-lam-rest-p (names funs tops)
@@ -35595,25 +35822,46 @@
                (nrec (list (nth 0 frec) (xa-list-len ps) ps nbody)))
           (xa-rstl-fn-loop (cdr names) (xa-sb-put fn nrec funs) rmap))))))
 
+;; Masks one builtin name the module redefines as a function or global (a variadic user definition keeps its
+;; own rest-map entry).
+(def xa-rstl-mask-user-name (nm funs globs rmap)
+  (if (and (or (xa-sb-has-p nm funs) (xa-sb-has-p nm globs)) (null (xa-rstl-get nm rmap)))
+    (xa-rstl-mask nm rmap)
+    rmap))
+
+;; Rest map the rewrite runs with: a module function or global named `list`, `apply` or `funcall` shadows
+;; the builtin, so the name is masked. `xa-rstl-tail-proper-p` then stops taking a `(list ...)` tail of
+;; `apply` as a proven proper list, and a call through a user `apply`/`funcall` is an ordinary call.
+(def xa-rstl-mask-user-builtins (funs globs rmap)
+  (xa-rstl-mask-user-name "funcall" funs globs
+    (xa-rstl-mask-user-name "apply" funs globs (xa-rstl-mask-user-name "list" funs globs rmap))))
+
 ;; Lowers every `&rest` function, lambda and call site of a scanned module to fixed arity, leaving the
 ;; module unchanged when it declares no variadic function, imports none, and contains no `&rest` lambda.
 ;; Imported variadic siblings (` ?rest_ext`, filled from their XIF1 stubs) are collected first so a
 ;; cross-unit call packs exactly like a same-file one; the module's own definitions override them. The
-;; pass is idempotent: `" ?rest_lowered"` records that a module's variadic call sites are already packed,
-;; so the safety-net call in `xa-air-l-scan-cmod` never packs a second rest list around the first.
+;; pass runs once per module: `" ?rest_lowered"` records that its variadic call sites are packed, so the
+;; safety-net call in `xa-air-l-scan-cmod` never packs a second rest list around the first, and the soft
+;; `" ?rest_none"` (which `xa-typ-st-has-only-ho-p` ignores, so no typing decision changes) records that the
+;; scan found nothing, so that call does not rescan the module either.
 (def xa-rstl-lower-cmod (cmod)
-  (let* ((names (xa-cmod-xcmfunord cmod))
-         (funs (xa-cmod-xcmfuns cmod))
-         (tt (xa-cmod-typtbl cmod))
+  (let* ((tt (xa-cmod-typtbl cmod))
          (ft (if (null tt) nil (car tt)))
-         (st0 (if (null tt) nil (car (cdr tt))))
-         (done (not (null (xa-sb-get " ?rest_lowered" st0))))
-         (ext (if done nil (xa-sb-get-val " ?rest_ext" st0)))
-         (rmap (if done nil (xa-rstl-collect names st0 (xa-rstl-collect ext st0 nil))))
-         (tops (xa-cmod-xcmtops cmod)))
-    (if (and (null rmap) (null (xa-rstl-any-lam-rest-p names funs tops)))
+         (st0 (if (null tt) nil (car (cdr tt)))))
+    (if (or (xa-sb-has-p " ?rest_lowered" st0) (xa-sb-has-p " ?rest_none" st0))
       cmod
-      (xa-cmod-upd (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_lowered" t st0)))
-        :funs (xa-rstl-fn-loop names funs rmap)
-        :tops (xa-rstl-body tops rmap)))))
+      (let* ((names (xa-cmod-xcmfunord cmod))
+             (funs (xa-cmod-xcmfuns cmod))
+             (tops (xa-cmod-xcmtops cmod))
+             (rmap (if (xa-rest-any-p st0)
+                     (xa-rstl-collect names st0 (xa-rstl-collect (xa-sb-get-val " ?rest_ext" st0) st0 nil))
+                     nil)))
+        (cond
+          ((or (not (null rmap)) (xa-rstl-any-lam-rest-p names funs tops))
+           (let ((rmap1 (xa-rstl-mask-user-builtins funs (xa-cmod-xcmglobs cmod) rmap)))
+             (xa-cmod-upd (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_lowered" t st0)))
+               :funs (xa-rstl-fn-loop names funs rmap1)
+               :tops (xa-rstl-body tops rmap1))))
+          ((null st0) cmod)
+          (t (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_none" t st0)))))))))
 

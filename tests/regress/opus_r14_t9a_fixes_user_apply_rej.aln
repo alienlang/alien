@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A fix: a top-level `def` named `apply` (or `funcall`) shadows the builtin exactly like a local binder.
+;; The call is an ordinary call of the user function, so the `&rest` function `f` escapes as its first argument
+;; and is rejected; it used to be packed as a builtin `apply` of `f`, returning 2 where `alien-eval` returns 77.
+(def apply (g x y) 77)
+
+(def f (a &rest xs) (len xs))
+
+(def main () (apply f 5 (cons 1 (cons 2 nil))))
