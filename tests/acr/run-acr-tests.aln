@@ -568,6 +568,7 @@
                                     "t35_acr_raft_kv"
                                     "t36_acr_h2"
                                     "t37_acr_observer"
+                                    "t38_acr_quic_h3"
                                     "t39_acr_chaos"
                                     "t40_acr_crdt_swim"
                                     "t41_acr_wire_drivers"
