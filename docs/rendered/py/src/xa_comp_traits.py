@@ -7259,8 +7259,12 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-u8") or
                 al_equal(nm, "ffi-write-u8") or
                 al_equal(nm, "ffi-memcpy") or
+                al_equal(nm, "ffi-copy-at") or
                 al_equal(nm, "ffi-memset") or
                 al_equal(nm, "ffi-read-f64-vec") or
+                al_equal(nm, "ffi-find-json-special") or
+                al_equal(nm, "ffi-skip-json-ws") or
+                al_equal(nm, "ffi-span-eq") or
                 al_equal(nm, "ffi-read-f64-vec-into!") or
                 al_equal(nm, "ffi-write-f64-vec") or
                 al_equal(nm, "ffi-read-i64-vec") or

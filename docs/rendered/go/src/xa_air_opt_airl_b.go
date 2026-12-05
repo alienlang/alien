@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 186 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -408,6 +408,8 @@ func xaAirOptGvnOpP(op any, hi any) any {
 							return alEqual(op, "l.eq")
 						} else if (c2 == 102) {
 							return alEqual(op, "l.fix.word")
+						} else if (c2 == 103) {
+							return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
 						} else if (c2 == 108) {
 							return (alEqual(op, "l.load.imm") || alEqual(op, "l.load"))
 						} else if (c2 == 110) {
@@ -514,6 +516,12 @@ func xaAirOptGvnKey(op any, args any, attrs any, hi any, valtbl any) any {
 		}
 	} else if ((!alTruthy(hi)) && (alEqual(op, "l.eq") || alEqual(op, "l.ne") || alEqual(op, "l.ult"))) {
 		return xaAirOptGvnTestKey(op, a, b)
+	} else if ((!alTruthy(hi)) &&
+		(alEqual(op, "l.gt") || alEqual(op, "l.ge")) &&
+		alEq(atag, alSym("var")) &&
+		alEq(btag, alSym("imm-i")) &&
+		alEqual(xaAirVOpArg1(b), 0)) {
+		return alCat(op, ":i0:", xaAirVOpArg1(a))
 	} else if ((!alTruthy(hi)) &&
 		(alEqual(op, "l.load.imm") || alEqual(op, "l.load")) &&
 		alEq(atag, alSym("imm-type")) &&
@@ -678,6 +686,23 @@ func xaAirOptGvnPrefix(insts any, i any, end any, acc any) any {
 	}
 }
 
+// Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
+// invalidate it (including raw stores that may alias TC), and joins require a common definition.
+func xaAirOptGvnSandboxKey(args any, attrs any) any {
+	a := alHead(args)
+	b := alHead(alTail(args))
+	if ((attrs == nil) &&
+		(alTail(alTail(args)) == nil) &&
+		alEq(xaAirVOpTag(a), alSym("imm-type")) &&
+		alEqual(xaAirVOpArg1(a), "i64") &&
+		alEq(xaAirVOpTag(b), alSym("imm-sym")) &&
+		alEqual(xaAirVOpArg1(b), "sandbox")) {
+		return "l.tc.load:sandbox"
+	} else {
+		return nil
+	}
+}
+
 // Reuses an available definition or materializes a predicate whose outcome is known on this path.
 // local
 func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests any, acc any, chg any, hi any, valtbl any) any {
@@ -701,7 +726,8 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 		id := func() any { if pairp(ic) { return alTail(ic) }; return nil }()
 		ie := func() any { if pairp(id) { return alTail(id) }; return nil }()
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-		eligible := xaAirOptGvnOpP(op, hi)
+		sbLoad := ((!alTruthy(hi)) && alEqual(op, "l.tc.load"))
+		eligible := alOr(sbLoad, func() any { return xaAirOptGvnOpP(op, hi) })
 		dsts := func() any { if alTruthy(eligible) { return dsts0 }; return nil }()
 		one := (pairp(dsts) && (alTail(dsts) == nil))
 		facts := func() any { if (alTruthy(one) && pairp(id)) { return alHead(id) }; return nil }()
@@ -724,7 +750,11 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 				((facts == nil) ||
 					(!(alTruthy(xaAirOptTagsHasP(facts, "unique")) || alTruthy(xaAirOptTagsHasP(facts, "young"))))) &&
 				(!alTruthy(xaAirOptGvnSpecialAttrsP(attrs)))) {
-				return xaAirOptGvnKey(op, iargs, attrs, hi, valtbl)
+				if alTruthy(sbLoad) {
+					return xaAirOptGvnSandboxKey(iargs, attrs)
+				} else {
+					return xaAirOptGvnKey(op, iargs, attrs, hi, valtbl)
+				}
 			} else {
 				return nil
 			}
@@ -755,7 +785,11 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 						},
 					)
 				} else {
-					return (alEqual(op, "l.eq") || alEqual(op, "l.ne") || alEqual(op, "l.ult"))
+					return (alEqual(op, "l.eq") ||
+						alEqual(op, "l.ne") ||
+						alEqual(op, "l.ult") ||
+						alEqual(op, "l.gt") ||
+						alEqual(op, "l.ge"))
 				}
 			}()
 			known := func() any { if (alTruthy(pred) && alTruthy(avNonempty)) { return nth(3, alGet(avM, alCat("?", key))) }; return nil }()
