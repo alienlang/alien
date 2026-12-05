@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 904 fns, 0 structs | 108 effectful]
+// [Alien pure view (rust) | 913 fns, 0 structs | 109 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -18135,7 +18135,8 @@ pub fn xa_obj_cb_fn_names(cbs: Val, acc: Val) -> Val {
 }
 
 /// Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
-/// standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved.
+/// standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
+/// `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 // !caps: (!jit !try)
 pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, mt_opts: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
@@ -18151,13 +18152,19 @@ pub fn xa_air_prep_cmod_mt(forms: Val, caps_str: Val, shk: Val, o2: Val, contrac
     let uforms = xa_expand_user_macros_opts(forms, None);
     let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
     let hmask = xa_air_needed_hook_mask(uforms, true, has_user_std);
-    let need_embed = (if al_truthy(has_user_std) { has_user_std } else { (!((hmask & 96) == 0)) });
+    let needs_plp = xa_air_rest_apply_plp_p(uforms);
+    let need_embed = if al_truthy(has_user_std) {
+        has_user_std
+    } else {
+        (if al_truthy(needs_plp) { needs_plp } else { (!((hmask & 96) == 0)) })
+    };
     let pforms = xa_prep_forms_opts(uforms, need_embed, None);
-    let std_roots0 = xa_air_std_roots(true, hmask, None);
+    let std_roots0a = xa_air_std_roots(true, hmask, None);
+    let std_roots0 = (if al_truthy(needs_plp) { cons("xa-std-proper-list-p", std_roots0a) } else { std_roots0a });
     let mod0a = xa_cmod_new();
     let xcmo2 = vec![o2, None, None, cflags];
     let mod0 = xa_cmod_upd(mod0a, _prof, None, _pure, true, _o2, xcmo2);
-    let mod1 = xa_scan_top_loop_pre(pforms, mod0);
+    let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0));
     let ffi = xa_cmod_ffi(mod1);
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
     let cbs = xa_ffi_collect_callbacks(mod1);
@@ -18255,6 +18262,16 @@ pub fn xa_obj_rt_extra_roots(lib_p: Val, has_ffi_p: Val, bclo_flbls: Val) -> Val
         vec!["rt_init_main_tc"]
     };
     xa_append_fast(bclo_flbls, xa_append_fast(mode_roots, xa_append_fast(ffi_roots, base)))
+}
+
+/// Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
+/// (standalone or inside quoted constants), matching the `--out-elf` root rule.
+pub fn xa_obj_init_rt_roots(cmod: Val) -> Val {
+    if (xa_cmod_xcmbigord(cmod).is_none() && xa_cmod_xcmquos(cmod).is_none()) {
+        None
+    } else {
+        vec!["rt_cstr_to_num"]
+    }
 }
 
 /// Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
@@ -18499,13 +18516,79 @@ pub fn xa_obj_norm_cbs_for_x64_loop(cbs: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks.
+/// Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor.
+pub fn xa_obj_sa_anchor_p(lib_p: Val, exps: Val, cbs: Val) -> Val {
+    ((!al_truthy(lib_p)) && (pairp(exps) || pairp(cbs)))
+}
+
+/// Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent).
+pub fn xa_obj_ir_insert_after(ir: Val, pat: Val, ins: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        panic!("{}", "xa-obj-ir-insert-after: anchor instruction not found");
+    } else if (head(ir) == pat) {
+        xa_rev_prepend(cons(head(ir), acc), xa_append_fast(ins, tail(ir)))
+    } else {
+        xa_obj_ir_insert_after(tail(ir), pat, ins, cons(head(ir), acc))
+    }
+}
+
+/// Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
+/// SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
+/// main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
 pub fn xa_obj_x64_standalone_cb_enter_ir(tc_r15_p: Val) -> Val {
     if al_truthy(tc_r15_p) {
-        vec![vec![0, "rt_lib_enter"], vec![1, 0, 15], vec![21]]
+        vec![
+            vec![0, "rt_lib_enter"],
+            vec![16, 0, "rt_sa_main_tc"],
+            vec![10, 0, 0],
+            vec![5, "e", ".Lrt_sa_enter_fail"],
+            vec![16, 1, "rt_sa_main_sp_hi"],
+            vec![22, 4, 1],
+            vec![5, "ae", ".Lrt_sa_enter_fail"],
+            vec![2, 1, 0, 504],
+            vec![12, 1, 65536],
+            vec![5, "b", ".Lrt_sa_enter_ok"],
+            vec![22, 4, 1],
+            vec![5, "b", ".Lrt_sa_enter_fail"],
+            vec![0, ".Lrt_sa_enter_ok"],
+            vec![21],
+            vec![0, ".Lrt_sa_enter_fail"],
+            vec![4, 0, 0],
+            vec![21]
+        ]
     } else {
         vec![vec![0, "rt_lib_enter"], vec![70, 0, 0], vec![1, 2, 0], vec![21]]
     }
+}
+
+/// Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+pub fn xa_obj_x64_sa_anchor_data() -> Val {
+    vec![vec![50], vec![0, "rt_sa_main_tc"], vec![46, 0], vec![0, "rt_sa_main_sp_hi"], vec![46, 0]]
+}
+
+/// Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
+pub fn xa_obj_a64_sa_anchor_data() -> Val {
+    vec![
+        vec![sym("align8")],
+        vec![sym("lbl"), "rt_sa_main_tc"],
+        vec![sym("u64"), 0],
+        vec![sym("lbl"), "rt_sa_main_sp_hi"],
+        vec![sym("u64"), 0]
+    ]
+}
+
+/// Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
+pub fn xa_obj_x64_sa_anchor_main(main_ir: Val) -> Val {
+    xa_obj_ir_insert_after(main_ir, vec![9, "rt_init_main_tc"], vec![vec![17, "rt_sa_main_tc", 15], vec![17, "rt_sa_main_sp_hi", 4]], None)
+}
+
+/// Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
+pub fn xa_obj_a64_sa_anchor_main(main_ir: Val) -> Val {
+    xa_obj_ir_insert_after(main_ir, vec![sym("bl"), "rt_init_main_tc"], vec![
+        vec![sym("adr-str-x"), 28, 16, "rt_sa_main_tc"],
+        vec![sym("add-i"), 17, 31, 0],
+        vec![sym("adr-str-x"), 17, 16, "rt_sa_main_sp_hi"]
+    ], None)
 }
 
 /// Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
@@ -18518,7 +18601,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
-    let extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls);
+    let extra_roots = xa_append_fast(xa_obj_init_rt_roots(cmod0), xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls));
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -18542,16 +18625,19 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2));
     let exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None);
     let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map);
-    let cb_enter_ir = if ((!al_truthy(lib_p)) && pairp(cbs)) {
-        xa_obj_x64_standalone_cb_enter_ir(tc_r15_p)
+    let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
+    let sa_slots_p = (if al_truthy(sa_p) { (if al_truthy(tc_r15_p) { tc_r15_p } else { win64_p }) } else { None });
+    let cb_enter_ir = if al_truthy(sa_p) {
+        xa_obj_x64_standalone_cb_enter_ir((if al_truthy(tc_r15_p) { tc_r15_p } else { win64_p }))
     } else {
         None
     };
-    let entry_ir = if al_truthy(lib_p) {
-        xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc)
+    let main_ir0 = if al_truthy(lib_p) {
+        None
     } else {
         xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc)
     };
+    let entry_ir = (if al_truthy(lib_p) { xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) } else { (if al_truthy(sa_slots_p) { xa_obj_x64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         cb_enter_ir,
@@ -18564,7 +18650,12 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     ], None);
     let rt_split = xa_rt_bss_split(xa_air_m4b_rt_data_opts(bclo_refs, None), 0, 49);
     let rt_bss_labels = tail(tail(rt_split));
-    let udata = xa_build_user_data(modf);
+    let udata0 = xa_build_user_data(modf);
+    let udata = if al_truthy(sa_slots_p) {
+        xa_append_fast(udata0, xa_obj_x64_sa_anchor_data())
+    } else {
+        udata0
+    };
     let ncode = xa_norm_insts(code_all);
     let ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata));
     let def_m = {
@@ -18604,7 +18695,7 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
-    let extra_roots = xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls);
+    let extra_roots = xa_append_fast(xa_obj_init_rt_roots(cmod0), xa_obj_rt_extra_roots(lib_p, has_ffi, bclo_flbls));
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -18626,7 +18717,9 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let tramp_ir = xa_obj_a64_rt_tramps(apple_p);
     let exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None);
     let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map);
-    let entry_ir = (if al_truthy(lib_p) { xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map)) }) });
+    let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
+    let main_ir0 = (if al_truthy(lib_p) { None } else { (if al_truthy(apple_p) { xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map)) }) });
+    let entry_ir = (if al_truthy(lib_p) { xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) } else { (if al_truthy(sa_p) { xa_obj_a64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         exp_ir,
@@ -18636,7 +18729,8 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None);
-    let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
+    let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
+    let udata = (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
     let rt_split = xa_rt_bss_split(xa_be_a64_rt_data_for_opts(bclo_refs, None), sym("lbl"), sym("zeros"));
     let data_all = xa_append_fast(head(rt_split), udata);
     let exp_csyms = xa_obj_export_c_syms(exps, None);
@@ -18752,30 +18846,59 @@ pub fn xa_obj_abs_path_p(s: Val) -> Val {
     ((s.len() > 0) && (al_at(s, 0) == 47))
 }
 
-/// Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
-/// paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
-pub fn xa_obj_modmap_hdr_ref(modmap_path: Val, hdr_path: Val) -> Val {
-    let mm_dir = xa_obj_path_comps_loop(modmap_path, 0, 0, None);
-    let mm_dir1 = (if pairp(mm_dir) { reverse(tail(reverse(mm_dir))) } else { None });
-    let hc = xa_obj_path_comps_loop(hdr_path, 0, 0, None);
-    let same_anchor = al_eq(xa_obj_abs_path_p(modmap_path), xa_obj_abs_path_p(hdr_path));
-    let pr = xa_obj_drop_common(mm_dir1, hc);
-    let up = head(pr);
-    if (al_truthy(same_anchor) &&
-        (!(al_truthy(xa_sb_has_p("..", xa_obj_list_to_set(up, HashMap::new()))))) &&
-        pairp(tail(pr))) {
-        xa_obj_dotdot_loop(xa_list_len(up), xa_obj_join_comps(tail(pr), ""))
+/// Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list.
+pub fn xa_obj_norm_dots_loop(cs: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        reverse(acc)
+    } else if (head(cs) == "..") {
+        xa_obj_norm_dots_loop(tail(cs), (if pairp(acc) { tail(acc) } else { acc }))
     } else {
-        hdr_path
+        xa_obj_norm_dots_loop(tail(cs), cons(head(cs), acc))
     }
 }
 
-/// Build a membership set from a string list.
-pub fn xa_obj_list_to_set(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        acc
+/// Absolute normalized component list of path p, joining a relative p onto the absolute cwd first.
+pub fn xa_obj_abs_comps(p: Val, cwd: Val) -> Val {
+    xa_obj_norm_dots_loop(if al_truthy(xa_obj_abs_path_p(p)) {
+        xa_obj_path_comps_loop(p, 0, 0, None)
     } else {
-        xa_obj_list_to_set(tail(xs), xa_sb_put(head(xs), true, acc))
+        xa_append_fast(xa_obj_path_comps_loop(cwd, 0, 0, None), xa_obj_path_comps_loop(p, 0, 0, None))
+    }, None)
+}
+
+/// Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
+/// both paths are made absolute against cwd and normalized, then the header is referenced relative to the
+/// modulemap directory, or by its absolute path when cwd is unknown for a relative input.
+pub fn xa_obj_modmap_hdr_ref(modmap_path: Val, hdr_path: Val, cwd: Val) -> Val {
+    let cwd_ok = (if stringp(cwd) { xa_obj_abs_path_p(cwd) } else { None });
+    if ((!al_truthy(cwd_ok)) &&
+        (!(al_truthy(xa_obj_abs_path_p(modmap_path)) && al_truthy(xa_obj_abs_path_p(hdr_path))))) {
+        hdr_path
+    } else {
+        let mm = xa_obj_abs_comps(modmap_path, cwd);
+        let mm_dir = (if pairp(mm) { reverse(tail(reverse(mm))) } else { None });
+        let hc = xa_obj_abs_comps(hdr_path, cwd);
+        let pr = xa_obj_drop_common(mm_dir, hc);
+        if pairp(tail(pr)) {
+            xa_obj_dotdot_loop(xa_list_len(head(pr)), xa_obj_join_comps(tail(pr), ""))
+        } else {
+            concat("/", xa_obj_join_comps(hc, ""))
+        }
+    }
+}
+
+/// Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM).
+// !caps: (!fs-ro !try)
+pub fn xa_obj_safe_cwd() -> Val {
+    let r = xa_try(
+        (|| {
+            sys_getcwd()
+        })
+    );
+    if (al_eq(r[0], sym("ok")) && stringp(r[1])) {
+        r[1]
+    } else {
+        None
     }
 }
 
@@ -18835,7 +18958,7 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
             modmap_path,
             xa_ffi_emit_modulemap(
                 xa_obj_modmap_name(pfx, hdr_path),
-                xa_obj_modmap_hdr_ref(modmap_path, hdr_path)
+                xa_obj_modmap_hdr_ref(modmap_path, hdr_path, xa_obj_safe_cwd())
             )
         )
     } else {

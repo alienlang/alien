@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 538 fns, 0 structs | 203 effectful]
+# [Alien pure view (python) | 540 fns, 0 structs | 204 effectful]
 # effects: sys-exec=62, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1456,6 +1456,7 @@ def xac_print_help() -> int:
     print("                            Android: <arch>-linux-android<N>-clang (NDK); Windows: lld-link or link.exe")
     print("                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)")
     print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar")
+    print("                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)")
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     print("  --check-contracts         Enable runtime requires/ensures contract checks")
@@ -4221,6 +4222,30 @@ def xac_find_win_linker() -> Any:
     else:
         return l1
 
+# Return t when an archiver path names llvm-ar (so Apple archives get `--format=darwin` and a symbol table).
+def xac_llvm_ar_path_p(p: str) -> bool:
+    return al_bool((string_find(p, "llvm-ar", 0) >= 0))
+
+# Locate an archiver that writes a Darwin-format symbol table for Apple --link-staticlib: $LLVM_AR (absolute llvm-ar),
+# llvm-ar in vetted dirs, else the host BSD ar only on a macOS host; nil when none qualifies (GNU ar cannot index Mach-O).
+# !caps: (!fs-ro !exec !try)
+def xac_find_apple_ar() -> Any:
+    ev = xac_getenv("LLVM_AR")
+    p1 = (
+        ev
+        if (stringp(ev) and
+            al_truthy(xac_abs_path_p(ev)) and
+            al_truthy(xac_llvm_ar_path_p(ev)) and
+            al_truthy(xac_regular_file_p(ev)) and
+            al_truthy(xac_executable_p(ev)))
+        else None
+    )
+    p2 = (xac_find_host_bin("llvm-ar") if (p1 is None) else p1)
+    if ((p2 is None) and al_truthy(xac_host_darwin_p())):
+        return xac_find_host_bin("ar")
+    else:
+        return p2
+
 # Return the active link mode label (link-staticlib, link-shared, link-exe) or nil.
 def xac_link_mode(opts: XacOpts) -> Any:
     if (not (opts.get("link-staticlib") is None)):
@@ -4255,6 +4280,15 @@ def xac_preflight_link_tool(opts: XacOpts) -> XacResult[Any]:
     )
     if (mode is None):
         return cons(True, None)
+    elif (al_equal(mode, "link-staticlib") and al_truthy(xac_apple_target_p(opts))):
+        ar = xac_find_apple_ar()
+        if (ar is None):
+            return cons(
+                None,
+                ("--link-staticlib for " + tgt + " requires llvm-ar (Darwin-format archive symbol table; GNU ar cannot index Mach-O):" + " set LLVM_AR=/abs/path/llvm-ar or install llvm-ar on PATH; exact command: " + xac_argv_to_cmdline(xac_build_host_link_argv(opts, "llvm-ar", "<staged>/out.o", dest)))
+            )
+        else:
+            return cons(True, ar)
     elif al_equal(mode, "link-staticlib"):
         ar = xac_find_host_bin("ar")
         if (ar is None):
@@ -4319,7 +4353,11 @@ def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: 
     lib_args = xac_prefix_link_args_loop(al_map_get_or(opts, "link-libs-rev", None), "-l", None)
     apple = xac_apple_target_p(opts)
     android = xac_android_target_p(opts)
-    if (not (opts.get("link-staticlib") is None)):
+    if ((not (opts.get("link-staticlib") is None)) and
+        al_truthy(apple) and
+        al_truthy(xac_llvm_ar_path_p(tool))):
+        return [tool, "rcsD", "--format=darwin", out_path, obj_path]
+    elif (not (opts.get("link-staticlib") is None)):
         return [tool, "rcs", out_path, obj_path]
     elif al_truthy(xac_windows_target_p(opts)):
         return xac_build_win_link_argv(opts, tool, obj_path, out_path)

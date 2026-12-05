@@ -726,14 +726,14 @@ export function xaTgtCapDenyAndroid(): bigint {
   return (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")));
 }
 
-/** Return the browser wasm32-unknown-unknown denied capability bitmask (!fs-ro | !fs-rw | !net | !exec | !actors | !jit). */
+/** Reject capabilities without a runtime implementation on browser wasm32. */
 export function xaTgtCapDenyWasmUnknown(): bigint {
-  return (xaAirCapBit("fs-ro") | (xaAirCapBit("fs-rw") | (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit"))))));
+  return (xaAirCapBit("try") | (xaAirCapBit("fs-ro") | (xaAirCapBit("fs-rw") | (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")))))));
 }
 
-/** Return the wasm32-wasi denied capability bitmask (!net | !exec | !actors | !jit). */
+/** WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask. */
 export function xaTgtCapDenyWasmWasi(): bigint {
-  return (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit"))));
+  return xaTgtCapDenyWasmUnknown();
 }
 
 /** Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil. */
