@@ -1041,6 +1041,8 @@ def xa_air_l_guard_kind_sym(s):
         return "pid"
     elif al_equal(low, "slice"):
         return "slice"
+    elif al_equal(low, "strbuf"):
+        return "strbuf"
     elif (al_equal(low, "closure") or al_equal(low, "fn") or al_equal(low, "function")):
         return "closure"
     elif (al_equal(low, "f64-vec") or
@@ -2379,6 +2381,8 @@ def xa_air_l_pred_kind(hn):
         return "pid"
     elif al_equal(hn, "slicep"):
         return "slice"
+    elif al_equal(hn, "strbufp"):
+        return "strbuf"
     elif al_equal(hn, "functionp"):
         return "closure"
     elif al_equal(hn, "i64-vecp"):
@@ -3351,6 +3355,8 @@ def xa_air_l_tail_retguard_kind(st):
             g0 = head(rguards)
             if (g0 is None):
                 return "any"
+            elif al_equal(g0, "strbuf"):
+                return sym("unsupported")
             elif stringp(g0):
                 return g0
             else:
@@ -6607,7 +6613,7 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 r = xa_air_l_emit1("tv", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), vn], [sym("imm-i"), al_wrap((11 + al_wrap((8 * slot))))]], st)
                 return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
             elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
-                al_num_eq(argc, 3) and
+                (al_num_eq(argc, 3) or al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
                 return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
             else:
@@ -6689,7 +6695,9 @@ def xa_air_l_uniq_sym_base(e, env, st):
 
 # Builtins always allocating a fresh container, mapped to its kind, else nil.
 def xa_air_l_uniq_fresh_base(bn, argc):
-    if al_equal(bn, "vec"):
+    if (al_num_eq(argc, 1) and al_equal(bn, "strbuf-new")):
+        return "strbuf"
+    elif al_equal(bn, "vec"):
         return "vec"
     elif ((al_equal(bn, "make-map") or al_equal(bn, "map")) and al_num_eq(argc, 0)):
         return "map"
@@ -6715,7 +6723,10 @@ def xa_air_l_uniq_fresh_base(bn, argc):
 
 # Argument index of the container an ownership-preserving update builtin returns, else -1.
 def xa_air_l_uniq_upd_idx(bn, argc):
-    if (al_num_eq(argc, 3) and al_equal(bn, "f64-vec-axpy")):
+    if (al_truthy(xa_strbuf_update_p(bn, argc)) or
+        (al_num_eq(argc, 1) and al_equal(bn, "strbuf-clear!"))):
+        return 0
+    elif (al_num_eq(argc, 3) and al_equal(bn, "f64-vec-axpy")):
         return 2
     elif (al_num_eq(argc, 3) and
         (al_equal(bn, "put") or
@@ -6760,10 +6771,17 @@ def xa_air_l_uniq_expr_base(e, env, st):
             else:
                 return None
 
-# In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
+# In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
 def xa_air_l_fbip_upd_lbl(hn, args, env, st):
     bn = xa_bi_name(hn)
-    if al_equal(bn, "put"):
+    if (al_truthy(string_eq_at(bn, 0, "strbuf-")) and
+        (al_truthy(xa_strbuf_update_p(bn, xa_list_len(args))) or
+            (al_equal(bn, "strbuf-clear!") and al_num_eq(xa_list_len(args), 1)))):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "strbuf"):
+            return ("rt_fbip" + al_sub((nth(1, xa_builtin_info(bn))), 4, al_len(nth(1, xa_builtin_info(bn)))))
+        else:
+            return None
+    elif al_equal(bn, "put"):
         ub = xa_air_l_uniq_expr_base(head(args), env, st)
         if al_equal(ub, "map"):
             return "rt_fbip_map_put"
@@ -8971,6 +8989,8 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
         return [sym("__xa_b_mapp"), var_sym]
     elif al_equal(pt, "slice"):
         return [sym("__xa_b_slicep"), var_sym]
+    elif al_equal(pt, "strbuf"):
+        return [sym("__xa_b_strbufp"), var_sym]
     elif al_equal(pt, "pid"):
         return [sym("__xa_b_pidp"), var_sym]
     elif al_equal(pt, "future"):
@@ -8989,8 +9009,8 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
         return None
 
 # Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-# the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
-# scalar `h.check`).
+# the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
+# scalar `h.check`, preserving the entry binding's ownership facts.
 def xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
@@ -9303,6 +9323,7 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
+        "__xa_b_strbufp",
         "__xa_b_pidp",
         "__xa_b_futurep",
         "__xa_b_i64-vecp",
@@ -12549,7 +12570,8 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_symbol_to_string") or
             al_equal(rtn, "rt_b_mmap_file") or
             al_equal(rtn, "rt_b_read_file") or
-            al_equal(rtn, "rt_b_bytes_concat")):
+            al_equal(rtn, "rt_b_bytes_concat") or
+            al_equal(rtn, "rt_b_strbuf_to_str")):
             return "string"
         elif (al_equal(rtn, "rt_b_vec") or al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
             return "vec"
@@ -12569,7 +12591,11 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_bytes_skip_ws") or
             al_equal(rtn, "rt_b_bytes_scan_atom") or
             al_equal(rtn, "rt_b_bytes_find_byte") or
-            al_equal(rtn, "rt_b_bytes_u32_at")):
+            al_equal(rtn, "rt_b_bytes_u32_at") or
+            al_equal(rtn, "rt_b_bytes_find_byte_in") or
+            al_equal(rtn, "rt_b_bytes_find_json_special") or
+            al_equal(rtn, "rt_b_bytes_skip_json_ws") or
+            al_equal(rtn, "rt_b_strbuf_len")):
             return "fix"
         else:
             return None
@@ -13121,6 +13147,8 @@ def xa_air_h2l_kind_spec(k):
         return cons(sym("subtags"), [184])
     elif al_equal(k, "slice"):
         return cons(sym("subtags"), [200])
+    elif al_equal(k, "strbuf"):
+        return cons(sym("subtags"), [208])
     elif al_equal(k, "f64"):
         return cons(sym("subtags"), [216])
     elif al_equal(k, "hnode"):

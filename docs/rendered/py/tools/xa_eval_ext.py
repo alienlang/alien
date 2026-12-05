@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1114 fns, 0 structs | 145 effectful]
+# [Alien pure view (python) | 1115 fns, 0 structs | 145 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -17075,6 +17075,23 @@ def xae_b_bytes_find_byte(args, genv):
     else:
         return xae_raise("Index out of bounds")
 
+# Dispatch bounded scans after checking offsets with native fixnum semantics.
+def xae_b_bounded_scan(args, name, mode):
+    if al_eq(mode, sym("find")):
+        xae_arity4(args, name)
+    else:
+        xae_arity3(args, name)
+    b = (xae_expect_cidx(nth(3, args), name) if al_eq(mode, sym("find")) else 0)
+    s = xae_expect_str(head(args), name)
+    i = xae_expect_cidx(head(tail(args)), name)
+    end = xae_expect_cidx(nth(2, args), name)
+    if al_eq(mode, sym("find")):
+        return bytes_find_byte_in(s, i, end, b)
+    elif al_eq(mode, sym("special")):
+        return bytes_find_json_special(s, i, end)
+    else:
+        return bytes_skip_json_ws(s, i, end)
+
 xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at)
 
 # Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
@@ -17818,6 +17835,14 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
         return xae_b_bytes_scan_atom(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-find-byte")):
         return xae_b_bytes_find_byte(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-find-byte-in")):
+        return xae_b_bounded_scan(arg_vals, "bytes-find-byte-in", sym("find"))
+    elif al_equal(__xar_case_k, sym("bytes-find-json-special")):
+        return xae_b_bounded_scan(arg_vals, "bytes-find-json-special", sym("special"))
+    elif al_equal(__xar_case_k, sym("bytes-skip-json-ws")):
+        return xae_b_bounded_scan(arg_vals, "bytes-skip-json-ws", sym("ws"))
+    elif al_equal(__xar_case_k, sym("bytes-span-eq")):
+        return xae_b_string_eq_at(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-i64-at")):
         return xae_b_bytes_i64_at(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("slice")):
@@ -18477,6 +18502,10 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
         sym("bytes-i64-at"),
+        sym("bytes-find-byte-in"),
+        sym("bytes-find-json-special"),
+        sym("bytes-skip-json-ws"),
+        sym("bytes-span-eq"),
         sym("slice"),
         sym("slicep"),
         sym("slice-len"),

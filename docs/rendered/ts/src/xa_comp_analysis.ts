@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2283 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2284 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -938,6 +938,14 @@ export function xaBuiltinInfoB(name: unknown): unknown {
     return [2n, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"];
   } else if (al_equal(name, "bytes-find-byte")) {
     return [3n, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
+  } else if (al_equal(name, "bytes-find-byte-in")) {
+    return [4n, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
+  } else if (al_equal(name, "bytes-find-json-special")) {
+    return [3n, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
+  } else if (al_equal(name, "bytes-skip-json-ws")) {
+    return [3n, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
+  } else if (al_equal(name, "bytes-span-eq")) {
+    return [3n, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
@@ -1301,7 +1309,25 @@ export function xaBuiltinInfoR(name: unknown): unknown {
 
 /** Builtin table partition (`st*`): string inspection, search, join, and conversion primitives. */
 export function xaBuiltinInfoSt(name: unknown): unknown {
-  if (al_equal(name, "str")) {
+  if (al_equal(name, "strbuf-new")) {
+    return [1n, "rt_b_strbuf_new", "rt_clo_strbuf_new"];
+  } else if (al_equal(name, "strbufp")) {
+    return [1n, "rt_b_strbufp", "rt_clo_strbufp"];
+  } else if (al_equal(name, "strbuf-len")) {
+    return [1n, "rt_b_strbuf_len", "rt_clo_strbuf_len"];
+  } else if (al_equal(name, "strbuf-push-byte!")) {
+    return [2n, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"];
+  } else if (al_equal(name, "strbuf-push-str!")) {
+    return [2n, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
+  } else if (al_equal(name, "strbuf-push-slice!")) {
+    return [4n, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
+  } else if (al_equal(name, "strbuf-push-i64!")) {
+    return [2n, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
+  } else if (al_equal(name, "strbuf-to-str")) {
+    return [1n, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
+  } else if (al_equal(name, "strbuf-clear!")) {
+    return [1n, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
+  } else if (al_equal(name, "str")) {
     return [1n, "rt_b_str", "rt_clo_str"];
   } else if (al_equal(name, "stringp")) {
     return [1n, "rt_b_stringp", "rt_clo_stringp"];
@@ -1821,14 +1847,17 @@ export function xaArityCheck(name: unknown, rng: unknown, argc: unknown): unknow
 /** Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates. */
 export function xaTypeFbipBaseP(s: unknown): unknown {
   return (
-    al_equal(s, "vec") ||
+    al_equal(s, "strbuf") ||
     (
-      al_equal(s, "map") ||
+      al_equal(s, "vec") ||
       (
-        al_equal(s, "i64-vec") ||
+        al_equal(s, "map") ||
         (
-          al_equal(s, "f64-vec") ||
-          (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+          al_equal(s, "i64-vec") ||
+          (
+            al_equal(s, "f64-vec") ||
+            (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+          )
         )
       )
     )
@@ -2096,7 +2125,7 @@ export function xaBuiltinTypeCtorP(s: unknown): unknown {
 
 /** Recognizes reserved built-in type names so generic declarations reject them as type parameter names. */
 export function xaBuiltinTypeNameP(s: unknown): unknown {
-  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
+  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
 }
 
 /** Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name. */
@@ -3105,6 +3134,8 @@ export function xaNormSymType(s: unknown): unknown {
     return "sym";
   } else if (al_equal(s, "slice")) {
     return "slice";
+  } else if (al_equal(s, "strbuf")) {
+    return "strbuf";
   } else if ((al_equal(s, "f64-vec") ||
     al_equal(s, "i64-vec") ||
     al_equal(s, "f32-vec") ||
@@ -3460,7 +3491,7 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len"))) {
       return 1n;
     } else {
       return 0n;
@@ -3472,11 +3503,13 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws"))) {
       return 1n;
     } else {
       return 0n;
     }
+  } else if ((al_equal(argc, 4n) && al_equal(hname, "bytes-find-byte-in"))) {
+    return 1n;
   } else {
     return 0n;
   }
@@ -3484,8 +3517,10 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
 
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 export function xaTypBuiltinRetBool(hname: unknown, argc: unknown): unknown {
-  if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
+  if ((al_equal(argc, 3n) && al_equal(hname, "bytes-span-eq"))) {
+    return "bool";
+  } else if (al_equal(argc, 1n)) {
+    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
       return "bool";
     } else {
       return 0n;
@@ -3506,7 +3541,7 @@ export function xaTypBuiltinRetStr(hname: unknown, argc: unknown): unknown {
   if (al_truthy(xaStrIn(hname, "string-append", "cat"))) {
     return "str";
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file"))) {
+    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str"))) {
       return "str";
     } else {
       return 0n;
@@ -3541,6 +3576,9 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
       const sr = xaTypBuiltinRetStr(hname, argc);
       if ((!(al_equal(sr, 0n)))) {
         return sr;
+      } else if (((al_equal(argc, 1n) && al_truthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
+        al_truthy(xaStrbufUpdateP(hname, argc)))) {
+        return "strbuf";
       } else if (((al_equal(argc, 1n) &&
           al_truthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
         (al_equal(argc, 2n) &&
@@ -23542,6 +23580,18 @@ export function xaTypBuiltinVec3Arg(hn: unknown, argc: unknown, idx: unknown): u
   }
 }
 
+/** Recognize the arity of each strbuf append for typing and ownership transfer. */
+export function xaStrbufUpdateP(hn: unknown, argc: unknown): unknown {
+  return al_or(
+    (
+      al_equal(argc, 2n)
+        ? xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+        : null
+    ),
+    () => (al_equal(argc, 4n) && al_equal(hn, "strbuf-push-slice!"))
+  );
+}
+
 /** Filters builtin signatures by initial byte before checking arity and argument position. */
 export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): unknown {
   if ((al_len(hn) === 0n)) {
@@ -23630,7 +23680,34 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
       case 115n:
       case 116n:
       {
-        if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
+        if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
+          return 1n;
+        } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!")))) {
+          return "strbuf";
+        } else if (al_truthy(xaStrbufUpdateP(hn, argc))) {
+          if (al_equal(idx, 0n)) {
+            return "strbuf";
+          } else if (al_equal(hn, "strbuf-push-i64!")) {
+            return 0n;
+          } else if ((al_equal(idx, 1n) && al_truthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
+            return "str";
+          } else {
+            return 1n;
+          }
+        } else if (((al_equal(argc, 4n) && al_equal(hn, "bytes-find-byte-in")) ||
+          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
+          if (al_equal(idx, 0n)) {
+            return "str";
+          } else {
+            return 1n;
+          }
+        } else if ((al_equal(argc, 3n) && al_equal(hn, "bytes-span-eq"))) {
+          if (al_equal(idx, 1n)) {
+            return 1n;
+          } else {
+            return "str";
+          }
+        } else if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
           (al_equal(argc, 2n) && al_equal(hn, "hmac-sha256")) ||
           (al_equal(argc, 1n) &&
             al_truthy(xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp"))))) {
@@ -27344,6 +27421,8 @@ export function xaGtypPredKindMustP(bn: unknown, k: unknown): unknown {
     return al_equal(k, "sym");
   } else if (al_equal(bn, "slicep")) {
     return al_equal(k, "slice");
+  } else if (al_equal(bn, "strbufp")) {
+    return al_equal(k, "strbuf");
   } else if (al_equal(bn, "pidp")) {
     return al_equal(k, "pid");
   } else if (al_equal(bn, "pairp")) {
@@ -27575,15 +27654,19 @@ export function xaGtypVnPredMatchP(bn: unknown, inner: unknown): unknown {
  * the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
  */
 export function xaGtypNarrowPredBnP(bn: unknown): unknown {
-  return al_or(
-    xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
-    () => al_or(
-      xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
-      () => al_or(
-        xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-        () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
+  return (
+    al_equal(bn, "strbufp")
+      ? true
+      : al_or(
+        xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+        () => al_or(
+          xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+          () => al_or(
+            xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+            () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
+          )
+        )
       )
-    )
   );
 }
 
@@ -27612,6 +27695,7 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
         (al_equal(bn, "numberp") && al_equal(inner, "i64")) ||
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
+        (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
         (al_equal(bn, "pidp") &&
           (al_equal(inner, "pid") ||
             (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pid")))) ||
@@ -27683,6 +27767,12 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
   } else if (al_equal(bn, "slicep")) {
     if (al_truthy(xaGtypNarrowScalarOkP(inner, "slice"))) {
       return cons(true, "slice");
+    } else {
+      return cons(true, "__err__");
+    }
+  } else if (al_equal(bn, "strbufp")) {
+    if (al_truthy(xaGtypNarrowScalarOkP(inner, "strbuf"))) {
+      return cons(true, "strbuf");
     } else {
       return cons(true, "__err__");
     }
@@ -35093,6 +35183,8 @@ export function xaInlineTypeGuardBase(vsym: unknown, pt: unknown, st0: unknown):
     return [sym("__xa_b_mapp"), vsym];
   } else if (al_equal(pt, "slice")) {
     return [sym("__xa_b_slicep"), vsym];
+  } else if (al_equal(pt, "strbuf")) {
+    return [sym("__xa_b_strbufp"), vsym];
   } else if (al_equal(pt, "pid")) {
     return [sym("__xa_b_pidp"), vsym];
   } else if (al_equal(pt, "future")) {
@@ -52356,7 +52448,7 @@ export function xaUqJoinVals(v1: unknown, v2: unknown): unknown {
 
 /** Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership. */
 export function xaUqRo1argP(hn: unknown): unknown {
-  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
+  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "strbuf-len", "strbuf-to-str", "strbufp", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
 }
 
 /**
@@ -52372,7 +52464,9 @@ export function xaUqRo2argP(hn: unknown): unknown {
  * to their `!T` base type.
  */
 export function xaUqFreshProdType(hn: unknown, argc: unknown): unknown {
-  if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
+  if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
+    return "strbuf";
+  } else if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
     return "vec";
   } else if ((al_truthy(xaStrIn(hn, "make-map", "map")) && al_equal(argc, 0n))) {
     return "map";
@@ -52434,7 +52528,9 @@ export function xaUqUpdResultBase(hn: unknown, vbase: unknown): unknown {
  * `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
  */
 export function xaUqUpdTargetIdx(hn: unknown, argc: unknown): unknown {
-  if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
+  if ((al_truthy(xaStrbufUpdateP(hn, argc)) || (al_equal(argc, 1n) && al_equal(hn, "strbuf-clear!")))) {
+    return 0n;
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
     return 2n;
   } else if (((al_equal(argc, 3n) &&
       (al_equal(hn, "put") ||

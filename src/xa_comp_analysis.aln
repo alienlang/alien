@@ -577,6 +577,14 @@
      (list 2 "rt_b_bytes_scan_atom" "rt_clo_bytes_scan_atom"))
     ((equal name "bytes-find-byte")
      (list 3 "rt_b_bytes_find_byte" "rt_clo_bytes_find_byte"))
+    ((equal name "bytes-find-byte-in")
+     (list 4 "rt_b_bytes_find_byte_in" "rt_clo_bytes_find_byte_in"))
+    ((equal name "bytes-find-json-special")
+     (list 3 "rt_b_bytes_find_json_special" "rt_clo_bytes_find_json_special"))
+    ((equal name "bytes-skip-json-ws")
+     (list 3 "rt_b_bytes_skip_json_ws" "rt_clo_bytes_skip_json_ws"))
+    ((equal name "bytes-span-eq")
+     (list 3 "rt_b_string_eq_at" "rt_clo_string_eq_at"))
     ((equal name "bytes-i64-at")
      (list 2 "rt_b_bytes_i64_at" "rt_clo_bytes_i64_at"))
     (t nil)))
@@ -801,6 +809,15 @@
 ;; Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 (def xa-builtin-info-st (name)
   (cond
+    ((equal name "strbuf-new") (list 1 "rt_b_strbuf_new" "rt_clo_strbuf_new"))
+    ((equal name "strbufp") (list 1 "rt_b_strbufp" "rt_clo_strbufp"))
+    ((equal name "strbuf-len") (list 1 "rt_b_strbuf_len" "rt_clo_strbuf_len"))
+    ((equal name "strbuf-push-byte!") (list 2 "rt_b_strbuf_push_byte" "rt_clo_strbuf_push_byte"))
+    ((equal name "strbuf-push-str!") (list 2 "rt_b_strbuf_push_str" "rt_clo_strbuf_push_str"))
+    ((equal name "strbuf-push-slice!") (list 4 "rt_b_strbuf_push_slice" "rt_clo_strbuf_push_slice"))
+    ((equal name "strbuf-push-i64!") (list 2 "rt_b_strbuf_push_i64" "rt_clo_strbuf_push_i64"))
+    ((equal name "strbuf-to-str") (list 1 "rt_b_strbuf_to_str" "rt_clo_strbuf_to_str"))
+    ((equal name "strbuf-clear!") (list 1 "rt_b_strbuf_clear" "rt_clo_strbuf_clear"))
     ((equal name "str") (list 1 "rt_b_str" "rt_clo_str"))
     ((equal name "stringp") (list 1 "rt_b_stringp" "rt_clo_stringp"))
     ((equal name "string-length")
@@ -1095,7 +1112,8 @@
 
 ;; Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates.
 (def xa-type-fbip-base-p (s)
-  (or (equal s "vec")
+  (or (equal s "strbuf")
+    (equal s "vec")
     (equal s "map")
     (equal s "i64-vec")
     (equal s "f64-vec")
@@ -1268,7 +1286,7 @@
 (def xa-builtin-type-name-p (s)
   (xa-str-in s
     "any" "t" "nil" "_" "i64" "int" "fixnum" "f64" "float" "bool" "boolean"
-    "str" "string" "sym" "symbol" "slice" "f64-vec" "i64-vec" "f32-vec"
+    "str" "string" "sym" "symbol" "slice" "strbuf" "f64-vec" "i64-vec" "f32-vec"
     "i32-vec" "u8-vec" "vec" "vector" "pvec" "map" "pid" "pair" "list" "fn"
     "function" "values" "struct" "data" "type" "module" "import"
     "?" "tuple" "future" "or"))
@@ -1971,6 +1989,7 @@
     ((or (equal s "str") (equal s "string")) "str")
     ((or (equal s "sym") (equal s "symbol")) "sym")
     ((equal s "slice") "slice")
+    ((equal s "strbuf") "strbuf")
     ((or (equal s "f64-vec")
        (equal s "i64-vec")
        (equal s "f32-vec")
@@ -2204,7 +2223,7 @@
     ((equal argc 1)
      (if (xa-str-in hname "fx-" "string-length" "char-code" "length" "vec-len" "len"
            "map-len" "pvec-len" "slice-len" "f64-vec-len" "i64-vec-len" "f32-vec-len"
-           "i32-vec-len" "u8-vec-len" "u8-vec-sum")
+           "i32-vec-len" "u8-vec-len" "u8-vec-sum" "strbuf-len")
        1 0))
     ((equal argc 2)
      (if (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
@@ -2212,16 +2231,19 @@
            "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64")
        1 0))
     ((equal argc 3)
-     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes") 1 0))
+     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes"
+                   "bytes-find-json-special" "bytes-skip-json-ws") 1 0))
+    ((and (equal argc 4) (equal hname "bytes-find-byte-in")) 1)
     (t 0)))
 
 ;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 (def xa-typ-builtin-ret-bool (hname argc)
   (cond
+    ((and (equal argc 3) (equal hname "bytes-span-eq")) "bool")
     ((equal argc 1)
      (if (xa-str-in hname "null" "not" "pairp" "numberp" "stringp" "symbolp"
            "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p" "i64-vecp" "f64-vecp" "f32-vecp"
-           "i32-vecp" "u8-vecp" "functionp" "futurep" "unix-close" "ffi-ptr-null?" "shm-ring-close")
+           "i32-vecp" "u8-vecp" "strbufp" "functionp" "futurep" "unix-close" "ffi-ptr-null?" "shm-ring-close")
        "bool" 0))
     ((equal argc 2)
      (if (xa-str-in hname "eq" "equal" "map-has" "has" "slice-eq" "unix-write"
@@ -2236,7 +2258,7 @@
     ((equal argc 1)
      (if (xa-str-in hname "string-downcase" "number-to-string" "sha256"
            "symbol-to-string" "slice-to-string" "f64->str" "bytes-concat"
-           "str" "mmap-file")
+           "str" "mmap-file" "strbuf-to-str")
        "str" 0))
     ((equal argc 2) (if (xa-str-in hname "hmac-sha256" "string-ref" "ffi-read-str") "str" 0))
     ((equal argc 3) (if (xa-str-in hname "substring" "sub") "str" 0))
@@ -2253,6 +2275,8 @@
           (let ((sr (xa-typ-builtin-ret-str hname argc)))
             (cond
               ((not (equal sr 0)) sr)
+              ((or (and (equal argc 1) (xa-str-in hname "strbuf-new" "strbuf-clear!"))
+                   (xa-strbuf-update-p hname argc)) "strbuf")
               ((or (and (equal argc 1) (xa-str-in hname "f64" "f64sqrt" "f64-vec-sum" "f32-vec-sum"))
                    (and (equal argc 2)
                         (xa-str-in hname "f64+" "f64-" "f64*" "f64/"
@@ -15912,6 +15936,11 @@
     ((and (equal argc 2) (equal hn "u8-vec-make")) 1)
     (t nil)))
 
+;; Recognize the arity of each strbuf append for typing and ownership transfer.
+(def xa-strbuf-update-p (hn argc)
+  (or (and (equal argc 2) (xa-str-in hn "strbuf-push-byte!" "strbuf-push-str!" "strbuf-push-i64!"))
+      (and (equal argc 4) (equal hn "strbuf-push-slice!"))))
+
 ;; Filters builtin signatures by initial byte before checking arity and argument position.
 (def xa-typ-builtin-arg-type (hn argc idx)
   (if (fx= (len hn) 0)
@@ -15943,6 +15972,17 @@
       (117 (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))
       ((98 99 104 110 115 116)
        (cond
+         ((and (equal argc 1) (equal hn "strbuf-new")) 1)
+         ((and (equal argc 1) (xa-str-in hn "strbuf-to-str" "strbuf-len" "strbuf-clear!")) "strbuf")
+         ((xa-strbuf-update-p hn argc)
+          (cond ((equal idx 0) "strbuf")
+                ((equal hn "strbuf-push-i64!") 0)
+                ((and (equal idx 1) (xa-str-in hn "strbuf-push-str!" "strbuf-push-slice!")) "str")
+                (t 1)))
+         ((or (and (equal argc 4) (equal hn "bytes-find-byte-in"))
+              (and (equal argc 3) (xa-str-in hn "bytes-find-json-special" "bytes-skip-json-ws")))
+          (if (equal idx 0) "str" 1))
+         ((and (equal argc 3) (equal hn "bytes-span-eq")) (if (equal idx 1) 1 "str"))
          ((or (xa-str-in hn "string-append" "cat")
               (and (equal argc 2) (equal hn "hmac-sha256"))
               (and (equal argc 1) (xa-str-in hn "string-length" "string-downcase" "string-to-symbol" "sha256" "try-parse-lisp"))) "str")
@@ -18449,6 +18489,7 @@
     ((equal bn "numberp") (equal k "i64"))
     ((equal bn "symbolp") (equal k "sym"))
     ((equal bn "slicep") (equal k "slice"))
+    ((equal bn "strbufp") (equal k "strbuf"))
     ((equal bn "pidp") (equal k "pid"))
     ((equal bn "pairp") nil)
     ((equal bn "mapp") (equal k "map"))
@@ -18590,7 +18631,8 @@
 ;; (`len`, `f64-vec-len`, `vec-len`, ...) only reads its argument, so a truthy result says nothing about
 ;; the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 (def xa-gtyp-narrow-pred-bn-p (bn)
-  (or (xa-str-in bn "stringp" "f64p" "numberp" "symbolp" "slicep" "pidp")
+  (or (equal bn "strbufp")
+      (xa-str-in bn "stringp" "f64p" "numberp" "symbolp" "slicep" "pidp")
     (xa-str-in bn "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp")
     (xa-str-in bn "pvecp" "mapp" "pairp" "functionp" "futurep")
     (xa-str-in bn "vecp" "__xa_plain_vec_p")))
@@ -18613,6 +18655,7 @@
                  (and (equal bn "numberp") (equal inner "i64"))
                  (and (equal bn "symbolp") (equal inner "sym"))
                  (and (equal bn "slicep") (equal inner "slice"))
+                 (and (equal bn "strbufp") (equal inner "strbuf"))
                  (and (equal bn "pidp") (or (equal inner "pid") (and (pairp inner) (equal (car inner) "g") (equal (nth 1 inner) "pid"))))
                  (xa-gtyp-vn-pred-match-p bn inner)
                  (and (equal bn "i64-vecp") (equal inner "i64-vec"))
@@ -18643,6 +18686,7 @@
          ((xa-gtyp-narrow-scalar-ok-p inner "sym") (cons t "sym"))
          (t (cons t "__err__"))))
       ((equal bn "slicep") (if (xa-gtyp-narrow-scalar-ok-p inner "slice") (cons t "slice") (cons t "__err__")))
+      ((equal bn "strbufp") (if (xa-gtyp-narrow-scalar-ok-p inner "strbuf") (cons t "strbuf") (cons t "__err__")))
       ((equal bn "pidp")
        (cond
          ((and (pairp inner) (equal (car inner) "g") (equal (nth 1 inner) "pid")) (cons t inner))
@@ -24078,6 +24122,7 @@
     ((equal pt "vec") (list '__xa_b_vecp vsym))
     ((equal pt "map") (list '__xa_b_mapp vsym))
     ((equal pt "slice") (list '__xa_b_slicep vsym))
+    ((equal pt "strbuf") (list '__xa_b_strbufp vsym))
     ((equal pt "pid") (list '__xa_b_pidp vsym))
     ((equal pt "future") (list '__xa_b_futurep vsym))
     ((equal pt "i64-vec") (list '__xa_b_i64-vecp vsym))
@@ -35913,7 +35958,7 @@
     "vecp" "pvecp" "__xa_plain_vec_p" "mapp" "pidp" "slicep" "f64p"
     "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp"
     "len" "length" "vec-len" "i64-vec-len" "f64-vec-len" "f32-vec-len"
-    "i32-vec-len" "u8-vec-len" "map-len" "map-keys"
+    "i32-vec-len" "u8-vec-len" "map-len" "map-keys" "strbuf-len" "strbuf-to-str" "strbufp"
     "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum"))
 
 ;; Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
@@ -35929,6 +35974,7 @@
 ;; to their `!T` base type.
 (def xa-uq-fresh-prod-type (hn argc)
   (cond
+    ((and (equal argc 1) (equal hn "strbuf-new")) "strbuf")
     ((xa-str-in hn "vec" "__xa_par_vec") "vec")
     ((and (xa-str-in hn "make-map" "map") (equal argc 0)) "map")
     ((or (and (equal argc 2) (equal hn "i64-vec-make"))
@@ -35971,6 +36017,7 @@
 ;; `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 (def xa-uq-upd-target-idx (hn argc)
   (cond
+    ((or (xa-strbuf-update-p hn argc) (and (equal argc 1) (equal hn "strbuf-clear!"))) 0)
     ((and (equal argc 3) (equal hn "f64-vec-axpy")) 2)
     ((or
        (and (equal argc 3)

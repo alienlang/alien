@@ -31,72 +31,14 @@
            0))
         (t 0))))
 
-  ;; Scalar fallback for scan-plain; after validating a multi-byte UTF-8 scalar, resumes the 8-byte SWAR loop.
-  (def- scan-plain-scalar ((s str) (i i64) (lim8 i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 92) (fx< b 32)) i)
-          ((fx< b 128) (scan-plain-scalar s (fx+ i 1) lim8 n))
-          ((and (fx>= b 194) (fx<= b 223))
-           (if (and (fx< (fx+ i 1) n)
-                    (fx= (fxand (byte s (fx+ i 1)) 192) 128))
-             (scan-plain-8 s (fx+ i 2) lim8 n)
-             i))
-          ((and (fx>= b 224) (fx<= b 239))
-           (if (and (fx< (fx+ i 2) n)
-                    (let ((b1 (byte s (fx+ i 1))))
-                      (and (fx>= b1 (if (fx= b 224) 160 128))
-                           (fx<= b1 (if (fx= b 237) 159 191))))
-                    (fx= (fxand (byte s (fx+ i 2)) 192) 128))
-             (scan-plain-8 s (fx+ i 3) lim8 n)
-             i))
-          ((and (fx>= b 240) (fx<= b 244))
-           (if (and (fx< (fx+ i 3) n)
-                    (let ((b1 (byte s (fx+ i 1))))
-                      (and (fx>= b1 (if (fx= b 240) 144 128))
-                           (fx<= b1 (if (fx= b 244) 143 191))))
-                    (fx= (fxand (byte s (fx+ i 2)) 192) 128)
-                    (fx= (fxand (byte s (fx+ i 3)) 192) 128))
-             (scan-plain-8 s (fx+ i 4) lim8 n)
-             i))
-          (t i)))))
-
-  ;; Scans 8 plain ASCII bytes per branch using two inlined 32-bit SWAR masks, then 4 bytes and scalar.
-  (def- scan-plain-8 ((s str) (i i64) (lim8 i64) (n i64)) -> i64
-    (cond
-      ((fx<= i lim8)
-       (let* ((w0 (bytes-u32-at s i))
-              (w1 (bytes-u32-at s (fx+ i 4)))
-              (m0 (fxor (fxor w0 (fx- w0 538976288))
-                        (fxor (fx- (fxxor w0 572662306) 16843009)
-                              (fx- (fxxor w0 1549556828) 16843009))))
-              (m1 (fxor (fxor w1 (fx- w1 538976288))
-                        (fxor (fx- (fxxor w1 572662306) 16843009)
-                              (fx- (fxxor w1 1549556828) 16843009)))))
-         (cond
-           ((fx= (fxand (fxor m0 m1) 2155905152) 0)
-            (scan-plain-8 s (fx+ i 8) lim8 n))
-           ((fx= (fxand m0 2155905152) 0)
-            (scan-plain-scalar s (fx+ i 4) lim8 n))
-           (t (scan-plain-scalar s i lim8 n)))))
-      ((fx>= i n) i)
-      ((fx<= (fx+ i 4) n)
-       (let* ((w (bytes-u32-at s i))
-              (m (fxor (fxor w (fx- w 538976288))
-                       (fxor (fx- (fxxor w 572662306) 16843009)
-                             (fx- (fxxor w 1549556828) 16843009)))))
-         (if (fx= (fxand m 2155905152) 0)
-           (scan-plain-scalar s (fx+ i 4) lim8 n)
-           (scan-plain-scalar s i lim8 n))))
-      (t (scan-plain-scalar s i lim8 n))))
-
-  ;; Advances across an unescaped JSON string run, stopping at a special byte, invalid UTF-8, or the end.
+  ;; Bulk-scan ASCII runs and validate non-ASCII separately to preserve RFC 3629 error boundaries.
   (def scan-plain ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (scan-plain-8 s i (fx- n 8) n)))
+    (if (fx>= i n) i
+      (let ((stop (bytes-find-json-special s i n)))
+        (if (or (fx>= stop n) (fx>= stop (len s))) stop
+          (if (fx< (byte s stop) 128) stop
+            (let ((size (utf8-len s stop (if (fx< n (len s)) n (len s)))))
+              (if (fx= size 0) stop (scan-plain s (fx+ stop size) n))))))))
 
   ;; Scalar UTF-8 validation step; resumes the 16-byte ASCII fast loop after each valid multi-byte scalar.
   (def- scan-utf8-scalar ((s str) (i i64) (lim16 i64) (n i64)) -> i64

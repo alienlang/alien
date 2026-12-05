@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1114 fns, 0 structs | 145 effectful]
+// [Alien pure view (rust) | 1115 fns, 0 structs | 145 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19651,6 +19651,26 @@ pub fn xae_b_bytes_find_byte(args: Val, genv: Val) -> Val {
     }
 }
 
+/// Dispatch bounded scans after checking offsets with native fixnum semantics.
+pub fn xae_b_bounded_scan(args: Val, name: Val, mode: Val) -> Val {
+    if al_eq(mode, sym("find")) {
+        xae_arity4(args, name);
+    } else {
+        xae_arity3(args, name);
+    }
+    let b = (if al_eq(mode, sym("find")) { xae_expect_cidx(nth(3, args), name) } else { 0 });
+    let s = xae_expect_str(head(args), name);
+    let i = xae_expect_cidx(head(tail(args)), name);
+    let end = xae_expect_cidx(nth(2, args), name);
+    if al_eq(mode, sym("find")) {
+        bytes_find_byte_in(s, i, end, b)
+    } else if al_eq(mode, sym("special")) {
+        bytes_find_json_special(s, i, end)
+    } else {
+        bytes_skip_json_ws(s, i, end)
+    }
+}
+
 /// Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
 /// in compiled code's order.
 pub fn xae_b_slice(args: Val, genv: Val) -> Val {
@@ -20410,6 +20430,14 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_bytes_scan_atom(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-find-byte") {
         xae_b_bytes_find_byte(arg_vals, genv)
+    } else if __xar_case_k == sym("bytes-find-byte-in") {
+        xae_b_bounded_scan(arg_vals, "bytes-find-byte-in", sym("find"))
+    } else if __xar_case_k == sym("bytes-find-json-special") {
+        xae_b_bounded_scan(arg_vals, "bytes-find-json-special", sym("special"))
+    } else if __xar_case_k == sym("bytes-skip-json-ws") {
+        xae_b_bounded_scan(arg_vals, "bytes-skip-json-ws", sym("ws"))
+    } else if __xar_case_k == sym("bytes-span-eq") {
+        xae_b_string_eq_at(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-i64-at") {
         xae_b_bytes_i64_at(arg_vals, genv)
     } else if __xar_case_k == sym("slice") {
@@ -21090,6 +21118,10 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
         sym("bytes-i64-at"),
+        sym("bytes-find-byte-in"),
+        sym("bytes-find-json-special"),
+        sym("bytes-skip-json-ws"),
+        sym("bytes-span-eq"),
         sym("slice"),
         sym("slicep"),
         sym("slice-len"),
