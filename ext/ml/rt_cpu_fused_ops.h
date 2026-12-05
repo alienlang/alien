@@ -343,9 +343,8 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
     };
 
     if (M == 1) {
-        if (N >= 64 && (double)N * (double)K >= 131072.0) {
-            int64_t strips = (N + 15) / 16;
-            int max_t = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
+        int max_t = rt_f32_gemv_workers(N, K);
+        if (max_t > 1) {
             rt_pool_run(&st->pool, max_t, rt_gemm_epi_gemv_pool_task, &gctx);
         } else {
             rt_gemv_f32_nrange(ap, bp, cp, N, K, trans_b, 0, N);
