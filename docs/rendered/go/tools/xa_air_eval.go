@@ -8129,6 +8129,12 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_i64_to_val expects 1 arg"})
 		}
+	} else if alEqual(rname, "rt_w1d_in_nursery") {
+		if (xaireListLen(vals) == 1) {
+			return alValues(true, []any{xaireMkI64(0)})
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"})
+		}
 	} else if alTruthy(stringEqAt(rname, 0, "rt_b_fx")) {
 		op := xaireRtFxName(rname)
 		if (op == nil) {

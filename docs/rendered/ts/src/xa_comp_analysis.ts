@@ -1163,6 +1163,10 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [2n, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
   } else if (al_equal(name, "ffi-write-i64-vec")) {
     return [3n, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
+  } else if (al_equal(name, "ffi-f64-dot-ptr")) {
+    return [3n, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
+  } else if (al_equal(name, "ffi-f64-dot-norm-ptr")) {
+    return [3n, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
   } else {
     return null;
   }
@@ -3680,7 +3684,8 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
       } else if (((al_equal(argc, 1n) &&
           al_truthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
         (al_equal(argc, 2n) &&
-          al_truthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))))) {
+          al_truthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) ||
+        (al_equal(argc, 3n) && al_equal(hname, "ffi-f64-dot-ptr")))) {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
@@ -25589,7 +25594,9 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||
           al_equal(nm, "ffi-read-i64-vec") ||
-          al_equal(nm, "ffi-write-i64-vec"))) {
+          al_equal(nm, "ffi-write-i64-vec") ||
+          al_equal(nm, "ffi-f64-dot-ptr") ||
+          al_equal(nm, "ffi-f64-dot-norm-ptr"))) {
           return "ffi";
         } else {
           return null;

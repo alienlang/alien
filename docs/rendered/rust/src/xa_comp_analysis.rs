@@ -1114,6 +1114,10 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
     } else if (name == "ffi-write-i64-vec") {
         vec![3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
+    } else if (name == "ffi-f64-dot-ptr") {
+        vec![3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"]
+    } else if (name == "ffi-f64-dot-norm-ptr") {
+        vec![3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"]
     } else {
         None
     }
@@ -3585,7 +3589,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 "strbuf"
             } else if (((argc == 1) && al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
                 ((argc == 2) &&
-                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))) {
+                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) ||
+                ((argc == 3) && (hname == "ffi-f64-dot-ptr"))) {
                 "f64"
             } else if (((argc == 1) && (hname == "f64-vec-from-list")) ||
                 ((argc == 2) && al_truthy(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
@@ -24891,7 +24896,9 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-f64-vec-into!") ||
                     (nm == "ffi-write-f64-vec") ||
                     (nm == "ffi-read-i64-vec") ||
-                    (nm == "ffi-write-i64-vec")) {
+                    (nm == "ffi-write-i64-vec") ||
+                    (nm == "ffi-f64-dot-ptr") ||
+                    (nm == "ffi-f64-dot-norm-ptr")) {
                     "ffi"
                 } else {
                     None

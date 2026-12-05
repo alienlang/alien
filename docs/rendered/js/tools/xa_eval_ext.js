@@ -25978,6 +25978,8 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("ffi-write-f64-vec"):
     case sym("ffi-read-i64-vec"):
     case sym("ffi-write-i64-vec"):
+    case sym("ffi-f64-dot-ptr"):
+    case sym("ffi-f64-dot-norm-ptr"):
     case sym("ffi-alloc-buf"):
     case sym("ffi-free-buf"):
     {
@@ -26949,6 +26951,8 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-write-f64-vec"),
     sym("ffi-read-i64-vec"),
     sym("ffi-write-i64-vec"),
+    sym("ffi-f64-dot-ptr"),
+    sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),
     sym("ffi-free-buf"),
     sym("sys-fd-read-ptr"),
@@ -27048,6 +27052,8 @@ function xaeMakePureEnv() {
     sym("ffi-write-f64-vec"),
     sym("ffi-read-i64-vec"),
     sym("ffi-write-i64-vec"),
+    sym("ffi-f64-dot-ptr"),
+    sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),
     sym("ffi-free-buf"),
     sym("sys-fd-read-ptr"),
