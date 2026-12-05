@@ -870,15 +870,16 @@
 ;; Allocate (or reuse) the table slot of the closure thunk for function `name`, returning (slot . mc).
 (def xa-be-wasm-thunk-slot (name mc)
   (let ((hit (get (get mc "thunks") name)))
-    (if (not (null hit))
-      (cons hit mc)
-      (if (null (xa-be-wasm-fn-info name mc))
-        (error (cat "xa-be-wasm: address of unknown function " (str name)))
-        (let ((k (fx+ (get mc "nthunk") 1)))
-          (cons k (->> mc
-                    (xa-be-wasm-mput "nthunk" k)
-                    (xa-be-wasm-mput "thunks" (put (get mc "thunks") name k))
-                    (xa-be-wasm-mput "thunk-ord" (cons name (get mc "thunk-ord"))))))))))
+    (cond
+      ((not (null hit)) (cons hit mc))
+      ((null (xa-be-wasm-fn-info name mc))
+       (error (cat "xa-be-wasm: address of unknown function " (str name))))
+      (t
+       (let ((k (fx+ (get mc "nthunk") 1)))
+         (cons k (->> mc
+                   (xa-be-wasm-mput "nthunk" k)
+                   (xa-be-wasm-mput "thunks" (put (get mc "thunks") name k))
+                   (xa-be-wasm-mput "thunk-ord" (cons name (get mc "thunk-ord"))))))))))
 
 ;; Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
 (def xa-be-wasm-code-lbl-name (lbl mc)
@@ -988,22 +989,24 @@
 ;; Leaves the primary result on the stack; returns (acc mc pvt info).
 (def xa-be-wasm-emit-call-core (nm cargs fx mc acc)
   (let ((info (xa-be-wasm-fn-info nm mc)))
-    (if (null info)
-      (error (cat "unsupported on wasm32: call to unknown function " (str nm)))
-      (if (xa-be-wasm-variadic-p nm mc)
-        (let* ((r (xa-be-wasm-stage cargs 0 fx mc acc))
-               (a1 (->> (car r)
-                     (xa-obj-wasm-i64-const (xa-list-len cargs))
-                     (xa-be-wasm-argv32 fx)
-                     (xa-obj-wasm-op 173)
-                     (xa-obj-wasm-call (nth 0 info)))))
-          (list (xa-be-wasm-clear-stage (xa-list-len cargs) fx a1) (cdr r) (xa-be-wasm-info-rvt info) info))
-        (let* ((pv (xa-be-wasm-info-pvts info))
-               (_ (if (not (fx= (xa-list-len pv) (xa-list-len cargs)))
-                    (error (cat "xa-be-wasm: arity mismatch calling " (cat (str nm) (cat " from " (str (get fx "name"))))))
-                    t))
-               (r (xa-be-wasm-ops cargs pv fx mc acc)))
-          (list (xa-obj-wasm-call (nth 0 info) (car r)) (cdr r) (xa-be-wasm-info-rvt info) info))))))
+    (cond
+      ((null info)
+       (error (cat "unsupported on wasm32: call to unknown function " (str nm))))
+      ((xa-be-wasm-variadic-p nm mc)
+       (let* ((r (xa-be-wasm-stage cargs 0 fx mc acc))
+              (a1 (->> (car r)
+                    (xa-obj-wasm-i64-const (xa-list-len cargs))
+                    (xa-be-wasm-argv32 fx)
+                    (xa-obj-wasm-op 173)
+                    (xa-obj-wasm-call (nth 0 info)))))
+         (list (xa-be-wasm-clear-stage (xa-list-len cargs) fx a1) (cdr r) (xa-be-wasm-info-rvt info) info)))
+      (t
+       (let* ((pv (xa-be-wasm-info-pvts info))
+              (_ (if (not (fx= (xa-list-len pv) (xa-list-len cargs)))
+                   (error (cat "xa-be-wasm: arity mismatch calling " (cat (str nm) (cat " from " (str (get fx "name"))))))
+                   t))
+              (r (xa-be-wasm-ops cargs pv fx mc acc)))
+         (list (xa-obj-wasm-call (nth 0 info) (car r)) (cdr r) (xa-be-wasm-info-rvt info) info))))))
 
 ;; Lower call / call.u / call.rt: spill live vals, call, receive results, reload.
 (def xa-be-wasm-emit-call (ins bi ii fx mc acc)
@@ -2456,11 +2459,10 @@
 
 ;; Does any block have a backward (or self) edge in block order?
 (def xa-be-wasm-has-back-p (infos i n)
-  (if (fx>= i n)
-    nil
-    (if (xa-be-wasm-any-le (nth 0 (get infos i)) i)
-      t
-      (xa-be-wasm-has-back-p infos (fx+ i 1) n))))
+  (cond
+    ((fx>= i n) nil)
+    ((xa-be-wasm-any-le (nth 0 (get infos i)) i) t)
+    (t (xa-be-wasm-has-back-p infos (fx+ i 1) n))))
 
 ;; Is any element <= i?
 (def xa-be-wasm-any-le (xs i)
@@ -3546,12 +3548,14 @@
     ((null bs)
      (reverse (if (null cur) acc (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc))))
     ((fx= (car bs) 0)
-     (if (null cur)
-       (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil cur-start 0 acc)
-       (if (fx>= (fx+ zrun 1) 64)
-         (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil 0 0
-           (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc))
-         (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (cons 0 cur) cur-start (fx+ zrun 1) acc))))
+     (cond
+       ((null cur)
+        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil cur-start 0 acc))
+       ((fx>= (fx+ zrun 1) 64)
+        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil 0 0
+          (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc)))
+       (t
+        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (cons 0 cur) cur-start (fx+ zrun 1) acc))))
     (t (if (null cur)
          (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (list (car bs)) pos 0 acc)
          (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (cons (car bs) cur) cur-start 0 acc)))))
