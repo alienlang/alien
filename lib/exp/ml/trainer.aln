@@ -353,32 +353,37 @@
       (fill-prefetch-loop (enqueue-one-batch loader) (fx- rem 1))))
 
   ;; Seeks an open AlnDataLoader to exact (epoch, shard-idx, row-cursor) and primes its prefetch queue.
-  (def dataloader-seek ((loader AlnDataLoader) (epoch i64) (shard-idx i64) (row-cursor i64)) -> (pair sym any)
+  (def dataloader-seek ((loader AlnDataLoader) (epoch i64) (shard-idx i64) (row-cursor i64)) -> (pair sym any) !try
     (if (or (fx< epoch 0) (fx< shard-idx 0) (fx< row-cursor 0))
       (cons 'err "dataloader-seek: cursor coordinates must be non-negative")
-      (let* ((shards (alndataloader-shards loader))
-             (n-shards (len shards))
-             (bs (alndataloader-batch-size loader))
-             (seed (alndataloader-seed loader))
-             (shuf (alndataloader-shuffle-p loader))
-             (dl (alndataloader-drop-last-p loader))
-             (sp0 (make-shard-perm seed epoch n-shards shuf))
-             (norm (normalize-cursor-loop shards bs seed shuf dl
-                                          epoch shard-idx row-cursor sp0 (i64-vec-make 0 0) 0))
-             (ep (at norm 0))
-             (sidx (at norm 1))
-             (rc (at norm 2))
-             (sperm (at norm 3))
-             (bperm (at norm 4))
-             (pdepth (alndataloader-prefetch-depth loader))
-             (base (make-alndataloader shards
-                                       (alndataloader-dense-cols loader)
-                                       (alndataloader-jagged-cols loader)
-                                       bs seed shuf dl pdepth
-                                       ep sidx rc sperm bperm nil
-                                       ep sidx rc))
-             (primed (if (fx> pdepth 0) (fill-prefetch-loop base pdepth) base)))
-        (cons 'ok primed))))
+      (let ((tr (xa-try
+                  (lambda () -> (pair sym any)
+                    (let* ((shards (alndataloader-shards loader))
+                           (n-shards (len shards))
+                           (bs (alndataloader-batch-size loader))
+                           (seed (alndataloader-seed loader))
+                           (shuf (alndataloader-shuffle-p loader))
+                           (dl (alndataloader-drop-last-p loader))
+                           (sp0 (make-shard-perm seed epoch n-shards shuf))
+                           (norm (normalize-cursor-loop shards bs seed shuf dl
+                                                        epoch shard-idx row-cursor sp0 (i64-vec-make 0 0) 0))
+                           (ep (at norm 0))
+                           (sidx (at norm 1))
+                           (rc (at norm 2))
+                           (sperm (at norm 3))
+                           (bperm (at norm 4))
+                           (pdepth (alndataloader-prefetch-depth loader))
+                           (base (make-alndataloader shards
+                                                     (alndataloader-dense-cols loader)
+                                                     (alndataloader-jagged-cols loader)
+                                                     bs seed shuf dl pdepth
+                                                     ep sidx rc sperm bperm nil
+                                                     ep sidx rc))
+                           (primed (if (fx> pdepth 0) (fill-prefetch-loop base pdepth) base)))
+                      (cons 'ok primed))))))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (cons 'err (cat "dataloader-seek: failed priming prefetch queue: " (str (at tr 1))))))))
 
   ;; Opens a multi-shard ALNDATA1 dataset with deterministic epoch shuffling and async future prefetching.
   (def dataloader-open ((shard-paths (list str))
@@ -415,41 +420,46 @@
                                                 nil 0 0 0)))
                  (dataloader-seek base 0 0 0)))))))))
 
-  ;; Pops the next prefetched DataBatch (forcing its background future) and schedules the next prefetch.
-  (def dataloader-next ((loader AlnDataLoader)) -> (pair sym any)
-    (let* ((l0 (if (null (alndataloader-queue loader)) (enqueue-one-batch loader) loader))
-           (q (alndataloader-queue l0))
-           (head (car q))
-           (rest (cdr q))
-           (bres (if (eq (car head) 'fut) (force (cdr head)) (cdr head))))
-      (if (eq (car bres) 'err)
-        bres
-        (let* ((batch (cdr bres))
-               (l1 (make-alndataloader (alndataloader-shards l0)
-                                       (alndataloader-dense-cols l0)
-                                       (alndataloader-jagged-cols l0)
-                                       (alndataloader-batch-size l0)
-                                       (alndataloader-seed l0)
-                                       (alndataloader-shuffle-p l0)
-                                       (alndataloader-drop-last-p l0)
-                                       (alndataloader-prefetch-depth l0)
-                                       (alndataloader-prod-epoch l0)
-                                       (alndataloader-prod-shard-idx l0)
-                                       (alndataloader-prod-row-cursor l0)
-                                       (alndataloader-prod-shard-perm l0)
-                                       (alndataloader-prod-batch-perm l0)
-                                       rest
-                                       (databatch-next-epoch batch)
-                                       (databatch-next-shard-idx batch)
-                                       (databatch-next-row-cursor batch)))
-               (l2 (if (fx> (alndataloader-prefetch-depth l1) 0)
-                     (enqueue-one-batch l1)
-                     l1)))
-          (cons 'ok (cons batch l2))))))
+  ;; Pops the next prefetched DataBatch (forcing its background future under xa-try) and schedules the next prefetch.
+  (def dataloader-next ((loader AlnDataLoader)) -> (pair sym any) !try
+    (let ((tr (xa-try
+                (lambda () -> (pair sym any)
+                  (let* ((l0 (if (null (alndataloader-queue loader)) (enqueue-one-batch loader) loader))
+                         (q (alndataloader-queue l0))
+                         (head (car q))
+                         (rest (cdr q))
+                         (bres (if (eq (car head) 'fut) (force (cdr head)) (cdr head))))
+                    (if (eq (car bres) 'err)
+                      bres
+                      (let* ((batch (cdr bres))
+                             (l1 (make-alndataloader (alndataloader-shards l0)
+                                                     (alndataloader-dense-cols l0)
+                                                     (alndataloader-jagged-cols l0)
+                                                     (alndataloader-batch-size l0)
+                                                     (alndataloader-seed l0)
+                                                     (alndataloader-shuffle-p l0)
+                                                     (alndataloader-drop-last-p l0)
+                                                     (alndataloader-prefetch-depth l0)
+                                                     (alndataloader-prod-epoch l0)
+                                                     (alndataloader-prod-shard-idx l0)
+                                                     (alndataloader-prod-row-cursor l0)
+                                                     (alndataloader-prod-shard-perm l0)
+                                                     (alndataloader-prod-batch-perm l0)
+                                                     rest
+                                                     (databatch-next-epoch batch)
+                                                     (databatch-next-shard-idx batch)
+                                                     (databatch-next-row-cursor batch)))
+                             (l2 (if (fx> (alndataloader-prefetch-depth l1) 0)
+                                   (enqueue-one-batch l1)
+                                   l1)))
+                        (cons 'ok (cons batch l2)))))))))
+      (if (eq (at tr 0) 'ok)
+        (at tr 1)
+        (cons 'err (cat "dataloader-next: prefetch read failed: " (str (at tr 1)))))))
 
   ;; Pulls k consecutive micro-batches from loader, returning (ok . (batches . new-loader)).
   (def- dataloader-take-loop ((loader AlnDataLoader) (k i64)
-                              (acc (list DataBatch))) -> (pair sym any)
+                              (acc (list DataBatch))) -> (pair sym any) !try
     (if (fx<= k 0)
       (cons 'ok (cons (reverse acc) loader))
       (let ((nr (dataloader-next loader)))
@@ -1043,7 +1053,10 @@
 
   ;; Waits for a pending async checkpoint future and publishes all shards, manifest.json, and latest atomically.
   (def trainer-wait-checkpoint! ((pending PendingCkpt)) -> (pair sym any) (!fs !try)
-    (let ((enc-res (force (pendingckpt-fut pending))))
+    (let* ((fr (xa-try (lambda () -> (pair sym any) (force (pendingckpt-fut pending)))))
+           (enc-res (if (eq (at fr 0) 'ok)
+                      (at fr 1)
+                      (cons 'err (cat "trainer-wait-checkpoint!: async encode failed: " (str (at fr 1)))))))
       (if (eq (car enc-res) 'err)
         enc-res
         (let* ((payload (cdr enc-res))
@@ -1265,23 +1278,26 @@
                                      cov
                                      (let* ((opt-st (opt/make-adamstate (tc/ckptmanifest-opt-step man)
                                                                         (car mv) (cdr mv)))
-                                            (sc0 (mprec/grad-scaler-init (tc/ckptmanifest-loss-scale man)))
-                                            (scaler (mprec/make-gradscaler
-                                                      (tc/ckptmanifest-loss-scale man)
-                                                      (mprec/gradscaler-growth-factor sc0)
-                                                      (mprec/gradscaler-backoff-factor sc0)
-                                                      (mprec/gradscaler-growth-interval sc0)
-                                                      (tc/ckptmanifest-scaler-good-steps man)
-                                                      (mprec/gradscaler-min-scale sc0)
-                                                      (mprec/gradscaler-max-scale sc0))))
-                                       (cons 'ok (make-loadedckpt params opt-st scaler
-                                                                  (tc/ckptmanifest-step man)
-                                                                  (tc/ckptmanifest-epoch man)
-                                                                  (tc/ckptmanifest-shard-idx man)
-                                                                  (tc/ckptmanifest-row-cursor man)
-                                                                  (tc/ckptmanifest-lr man)
-                                                                  (tc/ckptmanifest-best-eval-loss man)
-                                                                  man)))))))))))))))))))))
+                                            (ls-val (tc/ckptmanifest-loss-scale man)))
+                                       (if (not (and (num/f64-finite-p ls-val) (f64> ls-val 0.0)))
+                                         (cons 'err "trainer-load-checkpoint!: manifest loss_scale must be finite and positive")
+                                         (let* ((sc0 (mprec/grad-scaler-init ls-val))
+                                                (scaler (mprec/make-gradscaler
+                                                          ls-val
+                                                          (mprec/gradscaler-growth-factor sc0)
+                                                          (mprec/gradscaler-backoff-factor sc0)
+                                                          (mprec/gradscaler-growth-interval sc0)
+                                                          (tc/ckptmanifest-scaler-good-steps man)
+                                                          (mprec/gradscaler-min-scale sc0)
+                                                          (mprec/gradscaler-max-scale sc0))))
+                                           (cons 'ok (make-loadedckpt params opt-st scaler
+                                                                      (tc/ckptmanifest-step man)
+                                                                      (tc/ckptmanifest-epoch man)
+                                                                      (tc/ckptmanifest-shard-idx man)
+                                                                      (tc/ckptmanifest-row-cursor man)
+                                                                      (tc/ckptmanifest-lr man)
+                                                                      (tc/ckptmanifest-best-eval-loss man)
+                                                                      man)))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Periodic Evaluation Loop and End-to-End Driver (trainer-run!)
@@ -1405,11 +1421,11 @@
                                           (trainerstate-best-eval-loss state))))
               (cons 'ok (cons (cdr wr) st1))))))))
 
-  ;; Error exit for trainer-loop!: frees state, then publishes the in-flight async checkpoint (a host snapshot of an
-  ;; earlier, successful step) so a later failure never discards it; returns err-res, noting a failed publish.
+  ;; Error exit for trainer-loop!: frees state best-effort, then publishes the in-flight async checkpoint (a host
+  ;; snapshot of an earlier, successful step) so a later failure never discards it; returns err-res, noting any publish failure.
   (def- abort-run! ((sess rt/RtSession) (state TrainerState) (err-res (pair sym any))) -> (pair sym any) (!io !fs !net !try)
     (let* ((pend (trainerstate-pending-ckpt state))
-           (_fr (trainer-free-state! sess state))
+           (_fr (xa-try (lambda () -> any (trainer-free-state! sess state))))
            (fl (if (null pend)
                  (cons 'ok nil)
                  (let ((tr (xa-try (lambda () -> any (trainer-wait-checkpoint! pend)))))
