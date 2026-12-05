@@ -1208,7 +1208,6 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         return true;
     }
     /* CR1-W2 end */
-    /* CR1-W3 begin */
     /* Single-query CPU decode: append K/V to the supplied page, then attend over the prefix. */
     if (strcmp(v, "PAGED_ATTN_APPEND") == 0) {
         if (st->is_cuda || ntoks != 15) {
@@ -1247,6 +1246,7 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         op->kind = POP_PAGED_ATTN_APPEND;
         return true;
     }
+    /* CR1-W3 begin */
     if (strcmp(v, "QGEMM") == 0) {
         if (ntoks != 8 || strlen(toks[1]) >= sizeof(op->sub_op) ||
             !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
@@ -1402,6 +1402,37 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
     return false;
 }
 
+/* PLAN_CREATE alone accepts h:<handle>:<dtype>:<numel>. Check and strip the
+ * annotation once; the generation-checked reference guards the same slot at replay. */
+static bool rt_plan_check_resident_refs(RtState *st, char **toks, int ntoks,
+                                        char *errcode, char *errbuf, size_t errsz) {
+    for (int i = 1; i < ntoks; ++i) {
+        char *tok = toks[i];
+        if (tok[0] != 'h' || tok[1] != ':') continue;
+        char *dtype = strchr(tok + 2, ':');
+        if (!dtype) continue;
+        *dtype++ = '\0';
+        char *count = strchr(dtype, ':');
+        uint64_t h;
+        int64_t numel;
+        RtDtype dt;
+        if (count) *count++ = '\0';
+        if (!count || !rt_parse_u64(tok + 2, &h) || !rt_parse_dtype(dtype, &dt) ||
+            !rt_parse_i64(count, &numel) || numel < 0)
+            return rt_op_err(errcode, errbuf, errsz, "ERR_PARSE", "bad typed resident reference");
+        const RtSlot *s = rt_lookup_handle(st, h);
+        if (!s)
+            return rt_op_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "invalid typed resident handle");
+        if (s->dtype != dt || s->numel != numel) {
+            strcpy(errcode, "BAD_SHAPE");
+            snprintf(errbuf, errsz, "%s expected %s[%lld] for %s (actual dtype=%d, numel=%lld)",
+                     toks[0], dtype, (long long)numel, tok, (int)s->dtype, (long long)s->numel);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
                                int *out_plan_id, char *errcode, char *errbuf, size_t errsz) {
     if (!raw || raw_len == 0 || raw_len > RT_MAX_BLOB_READ_BYTES) {
@@ -1522,6 +1553,10 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         if (ont <= 0) {
             free(last_use); free(is_out); free(copy); rt_plan_free_struct(pl);
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "empty plan op at %llu", (unsigned long long)i);
+            return false;
+        }
+        if (!rt_plan_check_resident_refs(st, toks, ont, errcode, errbuf, errsz)) {
+            free(last_use); free(is_out); free(copy); rt_plan_free_struct(pl);
             return false;
         }
         errbuf[0] = '\0';

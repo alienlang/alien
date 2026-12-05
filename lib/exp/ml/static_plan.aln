@@ -51,8 +51,8 @@
       (cons (cons x (cons y (ordered-tensors params ks nil)))
             (cons (car vg) (ordered-tensors (car update) ks nil)))))
 
-  ;; Captures fixed-shape f32 MiniGPT with the portable eager primitives and stateless SGD.
-  ;; Use the root epoch for plans that outlive an epoch. Fused eager kernels may round differently.
+  ;; Captures f32 MiniGPT SGD, bit-exact with ml-run-with-cpu-fusion! and empty INFO, not fused ml-run!.
+  ;; Capture in the root epoch if replaying after an epoch pop.
   (def capture-train-step-plan! ((sess rt/RtSession) (cfg nn/MiniGptCfg)
                                  (prototypes (map str ten/Tensor)) (batch i64) (seq-len i64)
                                  (ignore-index i64) (lr f64)) -> (pair sym any) (!io !fs !net !try)
@@ -134,10 +134,14 @@
   (def- href ((h i64)) -> str
     (cat "h:" (str h)))
 
-  ;; Formats a projection/norm weight reference. Missing required weights cannot run as h:0.
-  (def- weight ((mw mdl/ModelWeights) (k str)) -> str
+  ;; Checks a borrowed buffer's dtype and extent in PLAN_CREATE, without changing hot replay.
+  (def- checked-ref ((h i64) (dtype str) (n any)) -> str
+    (cat (href h) ":" dtype ":" (str n)))
+
+  ;; Annotates a required f32 weight so even malformed later-layer slots fail at capture.
+  (def- weight ((mw mdl/ModelWeights) (k str) (n any)) -> str
     (let ((h (map-get-or (mdl/modelweights-fp-handles mw) k 0)))
-      (if (fx> h 0) (href h) (error (cat "static decode missing weight: " k)))))
+      (if (fx> h 0) (checked-ref h "f32" n) (error (cat "static decode missing weight: " k)))))
 
   ;; Slices a flat packed input while retaining the original dtype.
   (def- slice-op ((b Code) (x str) (off i64) (n i64)) -> Code
@@ -165,8 +169,20 @@
            (var (bin-op mean "add" (reg mean) (decodeargs-eps args)))
            (scale (un-op var "rsqrt"))
            (unit (bin-op scale "mul" xc (reg scale)))
-           (gain (bin-op unit "mul" (reg unit) (weight mw w-key))))
-      (if (equal b-key "") gain (bin-op gain "add" (reg gain) (weight mw b-key)))))
+           (gain (bin-op unit "mul" (reg unit) (weight mw w-key d))))
+      (if (equal b-key "") gain (bin-op gain "add" (reg gain) (weight mw b-key d)))))
+
+  ;; Describes the packed QGEMM slot extents using the captured projection geometry.
+  (def- quant-projection ((b Code) (mw mdl/ModelWeights) (qw q/QuantWeight) (x str) (n i64) (k i64)) -> Code
+    (let* ((mode (q/quant-run-mode (mdl/modelweights-quant-mode mw) qw))
+           (gs (cond ((eq mode 'q4_g32) 32) ((eq mode 'q4_g64) 64) ((eq mode 'q4_g128) 128) (t 0)))
+           (nw (* n (if (fx= gs 0) k (fx/ k 2))))
+           (ns (* n (if (fx= gs 0) 1 (fx/ k gs)))))
+      (if (or (not (fx= n (q/quantweight-n qw))) (not (fx= k (q/quantweight-k qw)))
+              (and (fx> gs 0) (not (fx= (fxmod k gs) 0))))
+        (error "static decode quantized weight geometry mismatch")
+        (emit b (pr/qgemm-plan-line mode x (checked-ref (q/quantweight-w-handle qw) "u8" nw)
+                                  (checked-ref (q/quantweight-s-handle qw) "f32" ns) 1 n k)))))
 
   ;; Reuses the eager quant mode dispatch with a single-row GEMM/QGEMM and optional bias.
   (def- projection ((b Code) (mw mdl/ModelWeights) (key str) (x str) (n i64) (k i64)) -> Code
@@ -174,11 +190,9 @@
            (bias (map-get-or (mdl/modelweights-fp-handles mw) (cat key ".bias") 0))
            (qw (map-get-or (mdl/modelweights-q-weights mw) wk nil))
            (y (if (null qw)
-                (emit b (cat "GEMM " x " " (weight mw wk) " 1 " (str n) " " (str k) " 0 1"))
-                (emit b (pr/qgemm-plan-line (q/quant-run-mode (mdl/modelweights-quant-mode mw) qw)
-                                          x (href (q/quantweight-w-handle qw))
-                                          (href (q/quantweight-s-handle qw)) 1 n k)))))
-      (if (fx> bias 0) (bin-op y "add" (reg y) (href bias)) y)))
+                (emit b (cat "GEMM " x " " (weight mw wk (* n k)) " 1 " (str n) " " (str k) " 0 1"))
+                (quant-projection b mw qw x n k))))
+      (if (fx> bias 0) (bin-op y "add" (reg y) (checked-ref bias "f32" n)) y)))
 
   ;; Gathers one f64 RoPE table row and repeats it over the Q or K heads by a zero stride.
   (def- rope-row ((b Code) (table str) (pos str) (rows i64) (heads i64) (hd i64)) -> Code
@@ -287,16 +301,16 @@
                                   (if gpt2 (reg ep) (href (nth 3 hs)))
                                   (pr/f32-hex-wire (f64/ 1.0 (f64sqrt (f64 hd)))) (reg c) (reg s)
                                   (reg bt) (reg sl) (reg sm) width bs))
-           (xe (emit ep (cat "GATHER " (weight mw emb) " " (reg tok) " " (str v) " " (str d))))
+           (xe (emit ep (cat "GATHER " (weight mw emb (* v d)) " " (reg tok) " " (str v) " " (str d))))
            (x (if gpt2
-                (let ((pe (emit xe (cat "GATHER " (weight mw "transformer.wpe.weight") " " (reg pos)
+                (let ((pe (emit xe (cat "GATHER " (weight mw "transformer.wpe.weight" (* n-pos d)) " " (reg pos)
                                        " " (str n-pos) " " (str d)))))
                   (bin-op pe "add" (reg xe) (reg pe))) xe))
            (l (decode-layers x mw args gpt2 0 (mdl/infermodelconfig-n-layers cfg)))
            (h (norm-op l (reg l) mw args (if gpt2 "transformer.ln_f.weight" "model.norm.weight")
                        (if gpt2 "transformer.ln_f.bias" "") d))
            (lm (if (or gpt2 (mdl/infermodelconfig-tie-embeddings cfg)) emb "lm_head.weight"))
-           (logits (emit h (cat "GEMM " (reg h) " " (weight mw lm) " 1 " (str v) " " (str d) " 0 1")))
+           (logits (emit h (cat "GEMM " (reg h) " " (weight mw lm (* v d)) " 1 " (str v) " " (str d) " 0 1")))
            (m (emit logits (cat "REDUCE_AXIS max " (reg logits) " 1 " (str v) " 1")))
            (eqs (bin-op m "eq" (reg logits) (reg m)))
            (ids (if gpt2 (emit eqs (cat "ARANGE f32 " (str v))) eqs))
@@ -310,9 +324,7 @@
            (probe (emit sum (cat "CONCAT2 " (reg idx) " " (reg sum) " 1 1 1"))))
       (cons (list (fx- (code-k probe) 1) (fx- (code-k logits) 1)) (reverse (code-lines probe)))))
 
-  ;; Captures one CPU token step for Llama or GPT-2. Weights must remain live until plan teardown.
-  ;; Metadata is i32 [token-id, pos, physical-page, offset-in-page, block-table...] with fixed width.
-  ;; Rejects invalid shapes before any RoPE tables or resident constants can be allocated.
+  ;; Rejects invalid model geometry before allocating RoPE tables and other resident constants.
   (def- valid-decode-config-p ((cfg mdl/InferModelConfig) (arch sym) (n-pos i64) (width i64) (bs i64)) -> bool
     (let ((nh (mdl/infermodelconfig-n-heads cfg)) (nk (mdl/infermodelconfig-n-kv-heads cfg))
           (hd (mdl/infermodelconfig-head-dim cfg)) (d (mdl/infermodelconfig-d-model cfg))
@@ -330,7 +342,8 @@
            (fx> bs 0) (fx<= bs 64) (fx= (fxand bs (fx- bs 1)) 0)
            (<= n-pos (* width bs)))))
 
-  ;; Supply exclusive writable KV pages. This plan does not perform prefix copy-on-write.
+  ;; Captures one CPU Llama/GPT-2 token step with borrowed resident weights and exclusive writable KV pages.
+  ;; Replay binds fixed-width i32 [token-id, pos, physical-page, offset-in-page, block-table...].
   (def capture-decode-plan! ((sess rt/RtSession) (mw mdl/ModelWeights) (n-pos i64) (width i64) (block-size i64))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((cfg (mdl/modelweights-cfg mw)) (arch (mdl/infermodelconfig-arch cfg))
@@ -360,9 +373,8 @@
   (def- kv-bindings ((ks (list i64)) (vs (list i64)) (rev (list i64))) -> (list i64)
     (if (null ks) (reverse rev) (kv-bindings (cdr ks) (cdr vs) (cons (car vs) (cons (car ks) rev)))))
 
-  ;; Runs exactly one PLAN_RUN with caller-owned session buffers and distinct K/V pools of equal capacity.
-  ;; On success the caller owns [greedy-probe, logits]. KV is updated in place. A daemon error after
-  ;; any KV write poisons the session; stop it rather than reusing partially updated pools.
+  ;; Updates distinct same-capacity KV pools in one PLAN_RUN and returns caller-owned [greedy-probe, logits].
+  ;; A failure after any KV write poisons the session; stop it instead of reusing partially updated pools.
   (def run-decode-plan! ((plan DecodePlan) (metadata-h i64) (ks (list i64)) (vs (list i64)))
     -> (pair sym any) (!io !net !try)
     (if (or (fx< metadata-h 1) (not (fx= (length ks) (decodeplan-layers plan)))
