@@ -180,9 +180,10 @@
       h
       (hash-tensor-list (num/hash120-mix-id h (tensor-id (car ts))) (cdr ts))))
 
-  ;; Computes an O(1) 120-bit content address from op-sym, input IDs, and canonical attrs.
+  ;; Computes a 120-bit content address from the operation, inputs, and canonical attrs.
   (def hash-op-id ((op-sym sym) (inputs (list Tensor)) (attrs any)) -> Id120
-    (let* ((h0 (num/hash120-mix-str (num/hash120-init) "op"))
+    ;; (num/hash120-mix-str (num/hash120-init) "op"), precomputed once for all nodes.
+    (let* ((h0 (cons 254461368352339318 276529672599032204))
            (h1 (num/hash120-mix-str h0 (str op-sym)))
            (h2 (num/hash120-mix-int h1 (length inputs)))
            (h3 (hash-tensor-list h2 inputs)))

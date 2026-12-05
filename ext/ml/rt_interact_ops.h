@@ -19,8 +19,9 @@
  *                               in row-major (r, c) order.
  *
  * Computes pairwise dots directly without materializing [B, T+1, T+1].
- * Uses non-contracted ascending-K mul+add so AVX-512F and scalar paths are
- * bit-for-bit identical in f32 and match dlrm-interaction-fwd (BMM + triu gather).
+ * Uses non-contracted ascending-K mul+add so AVX-512F, scalar, and the pure
+ * evaluator agree bit for bit. The general BMM reference can use AVX-512 FMA
+ * and round differently while computing the same interaction.
  * ------------------------------------------------------------------------- */
 
 static inline bool rt_interact_compute_dims(int64_t B, int64_t T, int64_t D,
