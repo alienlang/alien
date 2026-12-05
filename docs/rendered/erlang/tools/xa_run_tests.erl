@@ -2722,7 +2722,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_asn1_test.aln",
         "tests/exp_asn1_scale_test.aln",
         "tests/exp_sketch_test.aln",
-        "tests/exp_sketch_scale_test.aln"
+        "tests/exp_sketch_scale_test.aln",
+        "tests/exp_mime_test.aln",
+        "tests/exp_mime_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3201,6 +3203,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-sketch-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sketch"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-mime-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["mime"]),
             EnvS,
             Wd,
             nil

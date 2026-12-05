@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -73,6 +73,8 @@
 ;;;         throughput timing guard.
 ;;;   asn1     exp.asn1 strict DER, PEM and X.509/SPKI, including AArch64 and native scale/bomb gates.
 ;;;   sketch   exp.sketch strict pure suite, AArch64 and native throughput/size rejection gates.
+;;;   mime     exp.mime pure media types, Accept, Content-Disposition, multipart/form-data and Quoted-Printable suite
+;;;         (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the native 50k-op and bomb gates.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -1253,6 +1255,18 @@
     (run-modes repo-dir alien "exp_sketch >= 5M adds/s and < 1 ms size rejections" "tests/exp_sketch_scale_test.aln"
       (list "--strict-types" "--caps" "io") "SKETCH_SCALE_OK" (list 'o2))))
 
+;; Section mime: strict zero-capability conformance on both backends and native throughput and bomb gates.
+(def run-mime ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.mime compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/mime.aln"
+        "--bin" (sh/path-join tmp-dir "mime_core")) nil nil)
+    (run-modes repo-dir alien "exp_mime --strict-types --caps none" "tests/exp_mime_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_mime" "tests/exp_mime_test.aln")
+    (run-modes repo-dir alien "exp_mime 50k ops in <250 ms and bombs rejected in <1 ms" "tests/exp_mime_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "MIME_SCALE_OK" (list 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1292,8 +1306,9 @@
          (t33 (if (or all-p (equal section "protobuf")) (run-protobuf repo-dir alien tmp-dir t32) t32))
          (t34 (if (or all-p (equal section "dns")) (run-dns repo-dir alien tmp-dir t33) t33))
          (t35 (if (or all-p (equal section "graphql")) (run-graphql repo-dir alien tmp-dir t34) t34))
-         (t36 (if (or all-p (equal section "asn1")) (run-asn1 repo-dir alien tmp-dir t35) t35)))
-    (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36) t36)))
+         (t36 (if (or all-p (equal section "asn1")) (run-asn1 repo-dir alien tmp-dir t35) t35))
+         (t37 (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36) t36)))
+    (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1301,9 +1316,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
