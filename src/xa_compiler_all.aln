@@ -34969,23 +34969,22 @@
     ((stringp raw-ty) (string-downcase raw-ty))
     (t nil)))
 
-;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
-;; unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
-;; `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
-;; i64 overflow error.
+;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
+;; unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
+;; outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
 (def xa-ffi-alien-type-compat-p (ffi-ty norm-ty raw-ty is-ret-p)
   (let ((ratom (xa-ffi-raw-type-atom raw-ty)))
     (cond
       ((and is-ret-p (equal ffi-ty "void")) t)
       ((and (equal norm-ty 0) (or (null ratom) (equal ratom "any"))) t)
       ((equal ffi-ty "i64")
-       (and (equal norm-ty 1)
+       (and (or (equal norm-ty 1) (equal norm-ty "int"))
             (or (null ratom) (equal ratom "int") (equal ratom "i64") (equal ratom "fixnum"))))
       ((or (equal ffi-ty "u64") (equal ffi-ty "c-ptr"))
-       (and (equal norm-ty 1)
+       (and (equal norm-ty "int")
             (or (null ratom) (equal ratom "int"))))
       ((or (equal ffi-ty "i32") (equal ffi-ty "u32"))
-       (and (equal norm-ty 1)
+       (and (or (equal norm-ty 1) (equal norm-ty "int"))
             (or (null ratom) (equal ratom "i64") (equal ratom "int") (equal ratom "fixnum"))))
       ((or (equal ffi-ty "f64") (equal ffi-ty "f32"))
        (equal norm-ty "f64"))
@@ -48350,7 +48349,10 @@
         (let ((tv val (call "rt_intern_buf" (+ (- (val->i64 (data "rt_d_sym_t")) 2) 16) 1)))
           (store val (i64->ptr (sym-addr "rt_val_t")) 0 tv))
         (tc-store ffi-saved-hp (hp-get))
-        (tc-store ffi-saved-hl (hl-get))))
+        (tc-store ffi-saved-hl (hl-get))
+        ;; Standalone main TC is runtime-owned (matches rt_pal_pthread_trampoline_prep / rt_lib_thr_key_set):
+        ;; export-c / callback trampolines must use the reentrant path that preserves outer frames and sets TC[320]=3.
+        (tc-store ffi-tramp-prev 1)))
 
     ;; Run library one-time global initialization on an active Alien TC (called via rt_lib_run_init_on_tc under a catch frame).
     (routine "rt_lib_init_globals_on_tc" () -> ()
@@ -87935,7 +87937,7 @@ sD U2 ^ !sD0 #AA
 tD U34 ^IAoDuDvDsDhC !tD0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @hC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @sD ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @vD ItYfw7bAAAAAoD @uD ItYRwj0i4iAEBAA6 @oD ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA 4eAAAAASJyeXDD #AA
 wD U2 ^ !wD0 #AA
 xD U8 ^IA6AGA !xD0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjnCAAAgUg4DA8///DHqJAAAwvAAAQAgO @GA IVIwP4ocAAAAIFI+AA///fXaItYTojUiJgUiBBBSNCJAAAEAIlYUYg0xBBCAAAEAIdcQQBAAABATL2F8MlYmQEAAAg0xBCUAAAwAAAAAIlYgAGRAAgUgADAAABASJGIiREAAoD @6A ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
-yD U11 ^kAzD0D1D2D3DGA4D5DQC6D7D $10:0B !yD0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @zD MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @0D #4A @1D MtYXozUiYgUjFA @2D #5A @GA IlYRwjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @3D #4A @4D I1YD @5D #6A @oC #7A @7D IlYB @QC lxUikUCgREAAlxUisUCiREAA4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM
+yD U11 ^kAzD0D1D2D3DGA4D5DQC6D7D $10:0B !yD0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @zD MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @0D #4A @1D MtYXozUiYgUjFA @2D #5A @GA IlYRwjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @3D #4A @4D I1YD @5D #6A @oC #7A @7D IlYB @QC lxUikUCgREAAlxUisUCiREAAlh0xEUCuREAABAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w
 8D U6 ^9D+DQC6D7D4D5DbC3DGA2D $5:0B !8D0 VhUilrGAINI7IgUjFA @2D #5A @GA IVIw+JGSBiPAw///3lFSJWA @3D I1YB @4D I1YD @5D #6A @GC #7A @7D IlYB @QC oD @+D oD @9D #XA oD @bC #XA
 /D U2 ^ !/D0 #AA
 AE U2 ^ !AE0 #8A
