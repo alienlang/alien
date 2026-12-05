@@ -368,7 +368,11 @@ static inline size_t fp_split(size_t n, int tid, int nt) {
     return (n / d) * t + ((n % d) * t) / d;
 }
 
-static void fp_run(RtState *st, size_t units, size_t grain, RtPoolTaskFn fn, void *ctx) {
+static inline void fp_run(RtState *st, size_t units, size_t grain, RtPoolTaskFn fn, void *ctx) {
+    if (units <= grain) {
+        fn(ctx, 0, 1);
+        return;
+    }
     size_t nt = units / grain + (units % grain != 0);
     if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
     rt_pool_run(&st->pool, (int)nt, fn, ctx);
@@ -1159,7 +1163,8 @@ static bool fp_verb(const char *v) {
            strcmp(v, "HASH_BUCKET") == 0 || strcmp(v, "HASHED_CROSS") == 0 ||
            strcmp(v, "VOCAB_BUILD") == 0 || strcmp(v, "VOCAB_REMAP") == 0 ||
            strcmp(v, "DENSE_TRANSFORM") == 0 || strcmp(v, "DENSE_STATS") == 0 ||
-           strcmp(v, "QUANTILE_BOUNDARIES") == 0 || strcmp(v, "LIST_SLICE") == 0;
+           strcmp(v, "QUANTILE_BOUNDARIES") == 0 || strcmp(v, "LIST_SLICE") == 0 ||
+           strcmp(v, "LOAD_FEATURE") == 0;
 }
 
 typedef struct {
@@ -1184,6 +1189,35 @@ static int fp_alloc(const FpRpc *r, RtDtype dt, int64_t n) {
     int slot = rt_alloc_slot_ex(r->st, dt, n, false, r->out, r->err, r->errsz);
     if (slot < 0) strcpy(r->code, "ERR_ALLOC");
     return slot;
+}
+
+static inline int rt_hex_nibble(char c);
+
+/* Small host operands are ordinary batch registers, so last-use recycling and
+ * rollback cover them exactly like intermediate compute results. */
+static bool fp_load_feature(const FpRpc *r, char **s, int nt) {
+    RtDtype dt;
+    int64_t n;
+    if (!r->batch || nt < 3 || nt > 4 || !rt_parse_dtype(s[1], &dt) ||
+        (dt != DT_F32 && dt != DT_F64 && dt != DT_I64 && dt != DT_U8) ||
+        !rt_parse_i64(s[2], &n) || n < 0 || n > 4096 / (int64_t)rt_dtype_size(dt))
+        return rt_op_err(r->code, r->err, r->errsz, "ERR_PARSE", "invalid batch feature payload header");
+    size_t bytes = (size_t)n * rt_dtype_size(dt);
+    if ((bytes == 0 && nt != 3) || (bytes != 0 && (nt != 4 || strlen(s[3]) != 2 * bytes)))
+        return rt_op_err(r->code, r->err, r->errsz, "ERR_PARSE", "invalid batch feature payload length");
+    int slot = fp_alloc(r, dt, n);
+    if (slot < 0) return false;
+    uint8_t *dst = r->st->slots[slot].host_ptr;
+    for (size_t i = 0; i < bytes; ++i) {
+        int hi = rt_hex_nibble(s[3][2 * i]), lo = rt_hex_nibble(s[3][2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            rt_free_slot_idx(r->st, slot);
+            *r->out = 0;
+            return rt_op_err(r->code, r->err, r->errsz, "ERR_PARSE", "invalid batch feature payload byte");
+        }
+        dst[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
 }
 
 static bool fp_hash_parse(const char *s, const char *seed, FpHash *alg, uint64_t *out_seed) {
@@ -1247,6 +1281,7 @@ static bool fp_exec(const FpRpc *r, char **s, int nt) {
     RtState *st = r->st;
     if (st->is_cuda) return rt_op_err(r->code, r->err, r->errsz, "ERR_INVALID_ARG", "feature preprocessing requires CPU backend");
     if (strncmp(s[0], "HASH", 4) == 0) return fp_exec_hash(r, s, nt);
+    if (strcmp(s[0], "LOAD_FEATURE") == 0) return fp_load_feature(r, s, nt);
     if (strcmp(s[0], "DENSE_TRANSFORM") == 0) {
         if (nt < 3 || nt - 2 > FP_DENSE_MAX_COLS) goto parse;
         RtSlot *cfg = fp_ref(r, s[1]);
