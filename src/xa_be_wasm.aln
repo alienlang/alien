@@ -1573,6 +1573,17 @@
     ((or (equal nm "getuid") (equal nm "geteuid") (equal nm "getgid") (equal nm "getegid")) 0)
     (t nil)))
 
+;; Format a user-facing diagnostic for an unsupported syscall on wasm32.
+(def xa-be-wasm-unsup-sys-msg (nm wasi)
+  (if (or (equal nm "openat") (equal nm "open") (equal nm "statx") (equal nm "newfstatat")
+          (equal nm "fstat") (equal nm "stat") (equal nm "lstat") (equal nm "unlinkat")
+          (equal nm "unlink") (equal nm "mkdirat") (equal nm "mkdir") (equal nm "renameat")
+          (equal nm "rename") (equal nm "getdents64") (equal nm "readlinkat") (equal nm "getcwd")
+          (equal nm "ftruncate") (equal nm "lseek"))
+    (cat "unsupported on " (if wasi "wasm32-wasi" "wasm32") ": filesystem access ("
+         (cond ((equal nm "openat") "open") ((equal nm "statx") "stat") (t nm)) ")")
+    (cat "unsupported on wasm32: syscall " nm)))
+
 ;; Lower a supported syscall to emulation or a documented probe result.
 (def xa-be-wasm-emit-sys (ins bi ii fx mc acc)
   (let* ((args (xa-air-inst-args ins))
@@ -1587,7 +1598,7 @@
              (a1 (xa-obj-wasm-call (nth 0 info) (car r))))
         (cons (if (pairp dsts) (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx a1) (xa-obj-wasm-drop a1)) (cdr r)))
       (let ((v (xa-be-wasm-sys-const nm)))
-        (if (null v) (error (cat "unsupported on wasm32: syscall " nm))
+        (if (null v) (error (xa-be-wasm-unsup-sys-msg nm (get mc "wasi")))
           (cons (if (pairp dsts)
                   (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx (xa-obj-wasm-i64-const v acc))
                   acc)
@@ -2282,6 +2293,12 @@
         (let ((m2 (xa-be-wasm-unsup-term (xa-air-blk-term b) mc)))
           (if (not (null m2)) m2 (xa-be-wasm-unsup-blks blks (fx+ i 1) n mc)))))))
 
+;; Format a user-facing reason for calling a native-only runtime routine on wasm32.
+(def xa-be-wasm-unsup-rt-msg (nm kind)
+  (if (equal nm "rt_b_xa_try")
+    "xa-try"
+    (cat kind " to native-only routine " (str nm))))
+
 ;; Scan instructions for unsupported constructs.
 (def xa-be-wasm-unsup-insts (insts i n mc)
   (if (fx>= i n)
@@ -2301,7 +2318,7 @@
                      nil)))
                 ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
                  (let ((nm (xa-air-v-callee-name args)))
-                   (if (null (xa-be-wasm-fn-info nm mc)) (cat "call to native-only routine " (str nm)) nil)))
+                   (if (null (xa-be-wasm-fn-info nm mc)) (xa-be-wasm-unsup-rt-msg nm "call") nil)))
                 ((equal op "l.sym.addr")
                  (let ((s (str (xa-air-v-op-arg1 (car args)))))
                    (if (and (null (xa-be-wasm-code-lbl-name s mc)) (not (xa-be-wasm-data-lbl-known-p s mc)))
@@ -2326,7 +2343,7 @@
          nil)
         ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
          (let ((nm (xa-air-v-callee-name args)))
-           (if (null (xa-be-wasm-fn-info nm mc)) (cat "tail call to native-only routine " (str nm)) nil)))
+           (if (null (xa-be-wasm-fn-info nm mc)) (xa-be-wasm-unsup-rt-msg nm "tail call") nil)))
         ((equal op "trap")
          (let ((kind (str (xa-air-v-op-arg1 (car args)))))
            (if (or (equal kind "user") (not (null (xa-be-wasm-fn-info (xa-be-wasm-trap-fn kind) mc))))
@@ -3363,10 +3380,11 @@
 (def xa-be-wasm-ffi-pvts (ps acc)
   (if (null ps) (reverse acc) (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt (cdr (car ps))) acc))))
 
-;; Generate the host helper exports (allocator, ABI version, last error, output capture, exit code, init).
-(def xa-be-wasm-gen-helpers (mc)
+;; Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code).
+(def xa-be-wasm-gen-helpers (mc lib-pfx)
   (let ((scr (xa-be-wasm-scratch))
-        (init (xa-be-wasm-fidx "__wasm_rt_init" mc)))
+        (init (xa-be-wasm-fidx "__wasm_rt_init" mc))
+        (pfx (if (stringp lib-pfx) lib-pfx "")))
     (list
       (list "alien_wasm_alloc" (list 127) (list 127) nil
         (->> nil (xa-obj-wasm-try 127) (xa-obj-wasm-call init) (xa-obj-wasm-local-get 0) (xa-obj-wasm-op 173)
@@ -3377,8 +3395,8 @@
           (xa-obj-wasm-local-get 1) (xa-obj-wasm-op 173)
           (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_ffi_free" mc))
           (xa-obj-wasm-catch (xa-be-wasm-exit-tag)) (xa-obj-wasm-end)))
-      (list "alien_abi_version" nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
-      (list "alien_last_error" nil (list 127) nil
+      (list (cat pfx "alien_abi_version") nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
+      (list (cat pfx "alien_last_error") nil (list 127) nil
         (->> nil
           (xa-obj-wasm-i32-const (xa-be-wasm-lasterr)) (xa-obj-wasm-mem 45 0 0)
           (xa-obj-wasm-if 127) (xa-obj-wasm-i32-const (xa-be-wasm-lasterr))
@@ -3392,14 +3410,16 @@
       (list "alien_out_reset" nil nil nil
         (->> nil (xa-obj-wasm-i32-const scr) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-mem 54 2 0)))
       (list "alien_exit_code" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const (+ scr 8) nil)))
-      (list "alien_lib_init" nil (list 127) nil
+      (list (cat pfx "alien_lib_init") nil (list 127) nil
         (->> nil
           (xa-obj-wasm-try 127)
           (xa-obj-wasm-call init)
           (xa-obj-wasm-i32-const 0)
           (xa-obj-wasm-catch (xa-be-wasm-exit-tag))
           (xa-obj-wasm-i32-const -1)
-          (xa-obj-wasm-end))))))
+          (xa-obj-wasm-end)))
+      (list (cat pfx "alien_lib_thread_detach") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil))
+      (list (cat pfx "alien_lib_shutdown") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil)))))
 
 ;;; ============================================================================
 ;;; 10. Static data image (runtime + user data IR -> linear memory bytes)
@@ -3601,9 +3621,10 @@
 
 ;; Specs (name air-params air-rets) of the generated functions in emission order.
 (def xa-be-wasm-gen-specs (lib-p exps)
-  (let ((base (list (list "xa_init_program" nil nil) (list "__wasm_rt_init" nil nil))))
+  (let ((base (list (list "xa_init_program" nil nil) (list "__wasm_rt_init" nil nil)))
+        (especs (xa-be-wasm-exp-specs exps nil)))
     (xa-append-fast base
-      (if lib-p (xa-be-wasm-exp-specs exps nil) (list (list "__wasm_main" nil nil))))))
+      (if lib-p especs (cons (list "__wasm_main" nil nil) especs)))))
 
 ;; Specs of export-c wrappers.
 (def xa-be-wasm-exp-specs (exps acc)
@@ -3676,7 +3697,7 @@
          (r4 (xa-be-wasm-reg-named stub-specs (cdr r3) (car r3)))
          (gspecs (xa-be-wasm-gen-specs lib-p exps))
          (r5 (xa-be-wasm-reg-named gspecs (cdr r4) (car r4)))
-         (helpers-n 11)
+         (helpers-n 13)
          (gen-base (cdr r4))
          (thunk-base (fx+ (cdr r5) helpers-n))
          (lbl2 (xa-be-wasm-rt-lbl-map rt-lbl-map (map-keys rt-lbl-map)
@@ -3697,10 +3718,11 @@
          (gi (xa-be-wasm-gen-init-program top-fn mc2))
          (mc3 (cdr gi))
          (rti (xa-be-wasm-gen-rt-init mc3))
+         (exp-recs (xa-be-wasm-gen-exports exps mc3 nil))
          (gens (if lib-p
-                 (xa-be-wasm-gen-exports exps mc3 nil)
-                 (list (xa-be-wasm-gen-main (xa-be-wasm-entry-name mc3) mc3))))
-         (helpers (xa-be-wasm-gen-helpers mc3))
+                 exp-recs
+                 (cons (xa-be-wasm-gen-main (xa-be-wasm-entry-name mc3) mc3) exp-recs)))
+         (helpers (xa-be-wasm-gen-helpers mc3 lib-pfx))
          ;; static data layout (may allocate more closure thunks for code labels in data)
          (cm3 (get mc3 "cmod"))
          (udata (xa-norm-insts (xa-build-user-data cm3)))
