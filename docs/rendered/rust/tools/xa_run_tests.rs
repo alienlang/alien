@@ -2410,7 +2410,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/archive.aln",
         "lib/exp/sat.aln",
         "lib/exp/sql.aln",
-        "lib/exp/toml.aln"
+        "lib/exp/toml.aln",
+        "lib/exp/graph.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2481,7 +2482,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_sat_test.aln",
         "tests/exp_sql_test.aln",
         "tests/exp_toml_test.aln",
-        "tests/exp_toml_dos_time.aln"
+        "tests/exp_toml_dos_time.aln",
+        "tests/exp_graph_test.aln"
     ];
     append(
         src_fs,
@@ -2568,6 +2570,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-sat-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sat"]), env_s, wd, None),
         xrt_cmd_job("exp-sql-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sql"]), env_s, wd, None),
         xrt_cmd_job("exp-toml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["toml"]), env_s, wd, None),
+        xrt_cmd_job("exp-graph-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["graph"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),

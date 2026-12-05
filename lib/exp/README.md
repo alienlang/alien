@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (25 top-level modules: 19 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (26 top-level modules: 20 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -220,6 +220,17 @@ Zero-dependency, strict TOML v1.0.0 parser and canonical serializer:
 - **Strict Parser (`toml-parse`, `toml-parse-opts`)**: Full TOML v1.0.0 grammar including bare/quoted/dotted keys, `[table]` and `[[array.of.tables]]`, closed single-line `{ inline = "tables" }`, multiline arrays with comments and trailing commas, all four string forms (`"..."`, `"""..."""`, `'...'`, `'''...'''` with leading-newline trimming, line-ending backslash trimming, `<= 2` trailing quote rule, and strict `\u`/`\U` scalar validation), strict UTF-8 / control-char / lone-`\r` / BOM rejection, full table/dotted-key/inline-table/AOT immutability and redefinition enforcement, O(1)-per-key live active-section accumulation (no quadratic header re-hashing), and `TomlOpts` caps (`max-depth` default `64`, clamped `<= 1024`; `max-keys` default `100,000`; `max-bytes` default `16 MiB`, clamped `<= 64 MiB`).
 - **Canonical Serializer & Accessors (`toml-format`, `toml-format-opts`, `toml-get`, `toml-get-path`, `toml-get-*`, `toml-equal?`)**: Emits canonical, round-trippable TOML v1.0.0 with duplicate-key, UTF-8, and datetime validation, nesting up to `max-parse-depth` (`1024`), and a non-raising `<= 64 MiB` output budget (`toml-parse(toml-format(v)) == v` within default `toml-parse` caps of `16 MiB` / `64` depth / `100,000` keys; larger values round-trip via `toml-parse-opts`).
 - **Tests**: `./tests/run_exp_pkg_test.aln toml` runs the zero-caps compile check, `tests/exp_toml_test.aln` across `-O1`, `-O2`, GC64K, and AArch64 `-O2` (`qemu-aarch64`), and `tests/exp_toml_dos_time.aln` (1 MiB header + 20,000 lines parsed in `< 1 s`).
+
+### `exp.graph` ([`graph.aln`](graph.aln))
+
+Pure graph and network-flow algorithms. Import `(import exp.graph :as g)` and compile with `--lib-dir lib --caps none --strict-types`. All algorithms return `res/Ok` with the result or `res/Err` with a `graph: ...` message.
+
+- **Build**: `graph-directed n edges` and `graph-undirected n edges` take a proper list or boxed vector of `(u v weight)` rows (lists or boxed tuples). Vertices are `0..n-1`, with at most 200,000 vertices, 1,000,000 input edges and weights in `[-2^40, 2^40]`. Parallel edges and self-loops are retained. Undirected edges contribute two arcs, even at a self-loop. Read packed CSR with `graph-offsets`, `graph-to` and `graph-weights`.
+- **Paths**: `graph-bfs`, `graph-dijkstra`, and `graph-bellman-ford` take a graph and source. `paths-distances` uses `(g/graph-infinity)` for unreachable vertices; `paths-parents` uses `-1` for absent predecessors. `graph-reconstruct-path paths target` returns `Ok nil` if unreachable, otherwise the list including both endpoints. Dijkstra rejects any negative weight; Bellman-Ford rejects reachable negative cycles only.
+- **Structure**: `graph-topo-sort` emits the lexicographically smallest order or a closed cycle in its error message. `graph-tarjan-scc` returns `scc-components` in condensation topological order and their zero-based `scc-component-id` for every vertex. `graph-kruskal-mst` requires an undirected graph and returns `mst-weight`, `mst-edges` and `mst-component-count` for a minimum spanning forest, including isolated vertices.
+- **Matching and flow**: `graph-bipartite-matching n-left n-right edges` takes `(left right)` rows, with the same edge limit and at most 200,000 vertices total. It returns `matching-size` and `matching-pairs`. `graph-dinic-max-flow n edges source sink` takes directed `(u v capacity)` rows and distinct endpoints. Capacities range from `0` to `2^63-1`. Read the exact value with `(at (g/flow-value f) 0)`, the cut with `flow-source-side`, and input-order flows with `flow-edge-flows`. It returns an error if the maximum flow itself exceeds `2^63-1`.
+
+Run `./tests/run_exp_pkg_test.aln graph` for native, 64 KiB GC and AArch64 checks.
 
 ## Scripting Extensions (`SCRIPTING.md`)
 
