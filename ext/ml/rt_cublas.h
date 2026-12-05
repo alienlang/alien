@@ -10,6 +10,34 @@ static bool rt_cublas_load_sym(void *h, const char *name, void *dst) {
     return true;
 }
 
+/* (Re)attaches stream's persistent 32 MiB workspace (allocating it on first use, outside
+ * capture): cublasSetStream resets cuBLAS to its default pool, which allocates lazily, so this
+ * runs at handle creation and after every stream switch. If no workspace can be attached the
+ * handle keeps cuBLAS's default pool for that stream. */
+static void rt_cublas_attach_workspace(RtState *st, CUstream stream) {
+    CublasApi *cb = &st->cublas;
+    if (!cb->handle || !cb->cublasSetWorkspace_v2) return;
+    CUdeviceptr ws = 0;
+    for (int i = 0; i < cb->n_ws; ++i) {
+        if (cb->ws[i].stream == stream) { ws = cb->ws[i].ptr; break; }
+    }
+    if (!ws) {
+        if (cb->n_ws >= RT_CUBLAS_MAX_WORKSPACES || st->cu.is_capturing || !st->cu.cuMemAlloc_v2) return;
+        if (st->cu.cuMemAlloc_v2(&ws, RT_CUBLAS_WORKSPACE_BYTES) != CUDA_SUCCESS) return;
+        cb->ws[cb->n_ws].stream = stream;
+        cb->ws[cb->n_ws].ptr = ws;
+        cb->n_ws++;
+    }
+    (void)cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)ws, RT_CUBLAS_WORKSPACE_BYTES);
+}
+
+/* Binds the cuBLAS handle to stream and restores that stream's persistent workspace. */
+static cublasStatus_t rt_cublas_set_stream(RtState *st, CUstream stream) {
+    cublasStatus_t s = st->cublas.cublasSetStream_v2(st->cublas.handle, stream);
+    if (s == CUBLAS_STATUS_SUCCESS) rt_cublas_attach_workspace(st, stream);
+    return s;
+}
+
 static bool rt_cublas_init(RtState *st) {
     memset(&st->cublas, 0, sizeof(st->cublas));
 
@@ -91,8 +119,15 @@ static bool rt_cublas_init(RtState *st) {
         return false;
     }
 
+    /* Persistent 32 MiB VRAM workspace (cublasSetWorkspace_v2, cuBLAS >= 11) attached at handle
+     * creation: with the default pool cuBLAS may allocate workspace lazily on the first GEMM of
+     * a shape, which inside CUDA Graph capture is an illegal/unsafe allocation. Optional: older
+     * libraries (or a failed allocation) keep the default behaviour. */
+    (void)rt_cublas_load_sym(h, "cublasSetWorkspace_v2", &cb.cublasSetWorkspace_v2);
+
     cb.loaded = true;
     st->cublas = cb;
+    rt_cublas_attach_workspace(st, st->cu.stream);
     return true;
 }
 
@@ -101,6 +136,13 @@ static void rt_cublas_shutdown(RtState *st) {
         (void)st->cublas.cublasDestroy_v2(st->cublas.handle);
         st->cublas.handle = NULL;
     }
+    /* The workspace outlives the handle (destroy may still flush work that uses it); every CUDA
+     * Graph that captured a cuBLAS GEMM was destroyed before this runs (rt_cuda_shutdown). */
+    for (int i = 0; i < st->cublas.n_ws; ++i) {
+        if (st->cublas.ws[i].ptr && st->cu.loaded && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(st->cublas.ws[i].ptr);
+        st->cublas.ws[i].ptr = 0;
+    }
+    st->cublas.n_ws = 0;
     if (st->cublas.dl_handle) {
         dlclose(st->cublas.dl_handle);
         st->cublas.dl_handle = NULL;

@@ -27,6 +27,7 @@
 (import exp.ml.runtime :as rt)
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.fuse_rt :as frt)
+(import exp.ml.cuda_fuse_lower :as fzl)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion, list/vector conversion, and SimBuf helpers
@@ -1441,7 +1442,11 @@
            (syncs1 (info-int "syncs1" info-post "cuda_syncs"))
            (batch-ms (parse-nonneg-f64 (map-get-or info-post "last_batch_ms" "-1.0"))))
       (assert-true "cuda_launches incremented > 0" (fx> (fx- launches1 launches0) 0))
-      (assert-true "multi-kernel batch launched >= 14 PTX kernels" (fx>= (fx- launches1 launches0) 14))
+      ;; cuda_fuse_lower (default on) fuses the add..where chain into one kernel; ALIEN_ML_FUSE=0 restores 1 op = 1 launch.
+      (if (fzl/fz-env-flag-on-p (fzl/fz-env-read) "ALIEN_ML_FUSE")
+        (assert-true "fused multi-kernel batch launched 7..13 PTX kernels"
+                     (and (fx>= (fx- launches1 launches0) 7) (fx< (fx- launches1 launches0) 14)))
+        (assert-true "multi-kernel batch launched >= 14 PTX kernels" (fx>= (fx- launches1 launches0) 14)))
       (assert-eq "cuda_syncs increments by ONLY 1 for multi-kernel batch" 1 (fx- syncs1 syncs0))
       (assert-true "last_batch_ms >= 0" (or (f64> batch-ms 0.0) (f64= batch-ms 0.0)))
       (free-rt-tensors! sess outs)
