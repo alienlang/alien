@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 252 fns, 28 structs | 121 effectful]
+// [Alien pure view (ts) | 183 fns, 25 structs | 110 effectful]
 // effects: spawn=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,7 +7,6 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
-const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -59,12 +58,6 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
   if (typeof a === "number" && typeof b === "number") return a / b;
   throw new TypeError("Cannot mix integer and float operands");
 }
-function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
-  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
-  if (b === 0n) throw new Error("division by zero");
-  const m = a % b;
-  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
-}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 import * as net from "./acr_net";
@@ -78,6 +71,10 @@ import * as pb from "./acr_proto";
 import * as sup from "./acr_supervisor";
 
 import * as result from "./result";
+
+import * as gc from "./acr_grpc_codec";
+
+import * as gt from "./acr_grpc_tls";
 
 export namespace acr_grpc {
   // export: grpc-ok, grpc-cancelled, grpc-unknown, grpc-invalid-argument, grpc-deadline-exceeded, grpc-not-found, grpc-already-exists, grpc-permission-denied, grpc-resource-exhausted, grpc-failed-precondition, grpc-aborted, grpc-out-of-range, grpc-unimplemented, grpc-internal, grpc-unavailable, grpc-data-loss, grpc-unauthenticated, grpc-status-name, grpc-code, grpctlsctl, grpctlskeyupdate, grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcreply, make-grpcreply, grpcreply-payload, grpcreply-status, grpcreply-message, grpcreply-trailers, grpcstatus, make-grpcstatus, grpcstatus-status, grpcstatus-message, grpcstatus-trailers, grpcunaryfn, grpcstreamfn, grpcemitter, grpc-emit, grpcroutes, make-grpcroutes, grpcroutes-unary, grpcroutes-stream, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcserveropts, make-grpcserveropts, grpcserveropts-max-recv, grpcserveropts-max-send, grpcserveropts-max-streams, grpcserveropts-max-handler-ms, grpcserveropts-acceptors, grpcserveropts-handshake-ms, grpcserveropts-idle-ms, grpc-max-message, grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpcserver, grpcserver-port, grpc-reply-full, grpc-ok, grpc-error, grpc-status-ok, grpc-status-error, grpc-new-routes, grpc-route-unary, grpc-route-stream, grpc-default-server-opts, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-server-start, grpc-server-start-opts, grpc-server-start-tls, grpc-server-start-tls-opts, gsmsg, gsdispatchof, grpc-dispatch-unary, grpc-dispatch-stream, grpc-server-start-dispatch-opts, grpc-server-start-dispatch-tls-opts, grpc-server-port, grpc-server-stop, grpc-connect, grpc-connect-tls, grpc-call, grpc-call-stream, grpc-call-raw, grpc-rekey, grpc-close
@@ -459,13 +456,6 @@ export namespace acr_grpc {
     readonly watchers: ReadonlyMap<Pid<GsWatchMsg>, boolean>;
   }
 
-  /** Validated request header block: err is "" when well-formed. */
-  export interface GsReqHdrs {
-    readonly err: string;
-    readonly pseudo: ReadonlyMap<string, string>;
-    readonly headers: ReadonlyMap<string, string>;
-  }
-
   /** Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code. */
   export interface GsSet {
     readonly err: bigint;
@@ -478,479 +468,24 @@ export namespace acr_grpc {
     readonly progressed: boolean;
   }
 
-  /** Smaller of two integers. */
-  // local
-  function imin(a: bigint, b: bigint): bigint {
-    if ((a < b)) {
-      return a;
-    } else {
-      return b;
-    }
-  }
-
-  /** Convert a monotonic deadline to a receive timeout without expiring early. */
-  // local
-  function msUntil(deadline: bigint, now: bigint): bigint {
-    if ((deadline <= now)) {
-      return 0n;
-    } else {
-      return ceilDiv(al_wrap((deadline - now)), 1000000n);
-    }
-  }
-
-  /** Emit a flat concatenation of octets, most significant first, for fixed-width wire fields. */
-  // macro
-  export function grpcBeBytes(value: unknown, width: unknown): unknown {
-    const octets = ((self, i, acc) => {
-      if ((i === width)) {
-        return acc;
-      } else {
-        const v = ((i === 0n) ? value : [sym("fxshr"), value, (i * 8n)]);
-        return self(self, (i + 1n), cons([sym("bytes-byte"), [sym("fxand"), v, 255n]], acc));
-      }
-    });
-    return cons(sym("cat"), octets(octets, 0n, null));
-  }
-
-  /** Encode v as 4 big-endian bytes. */
-  // local
-  function u32Be(v: bigint): string {
-    return grpcBeBytes(v, 4n);
-  }
-
-  /** Encode v as 2 big-endian bytes. */
-  // local
-  function u16Be(v: bigint): string {
-    return grpcBeBytes(v, 2n);
-  }
-
-  /** Read a big-endian 16-bit integer at off. */
-  // local
-  function rdU16(s: string, off: bigint): bigint {
-    return (al_wrap((al_at(s, off) << 8n)) | al_at(s, al_wrap((off + 1n))));
-  }
-
-  /** Read a big-endian 32-bit integer at off. */
-  // local
-  function rdU32(s: string, off: bigint): bigint {
-    return (al_wrap((al_at(s, off) << 24n)) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((off + 2n))) << 8n)) | al_at(s, al_wrap((off + 3n))))));
-  }
-
-  /** True when s begins with prefix. */
-  // local
-  function startsWith(s: string, prefix: string): boolean {
-    return (al_bool((al_len(s) >= al_len(prefix))) && al_equal(al_sub(s, 0n, al_len(prefix)), prefix));
-  }
-
-  /** True when s ends with suffix. */
-  // local
-  function endsWith(s: string, suffix: string): boolean {
-    const n = al_len(s);
-    const k = al_len(suffix);
-    return (al_bool((n >= k)) && al_equal(al_sub(s, al_wrap((n - k)), n), suffix));
-  }
-
-  /** Upper-case hexadecimal digit for a nibble. */
-  // local
-  function hexChar(n: bigint): string {
-    return al_sub("0123456789ABCDEF", n, al_wrap((n + 1n)));
-  }
-
-  /** Value of an ASCII hexadecimal digit, or -1. */
-  // local
-  function hexVal(c: bigint): bigint {
-    if (((c >= 48n) && (c <= 57n))) {
-      return al_wrap((c - 48n));
-    } else if (((c >= 65n) && (c <= 70n))) {
-      return al_wrap((c - 55n));
-    } else if (((c >= 97n) && (c <= 102n))) {
-      return al_wrap((c - 87n));
-    } else {
-      return -1n;
-    }
-  }
-
-  /**
-   * Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
-   * or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
-   */
-  // local
-  function pctEncLoop(s: string, i: bigint, n: bigint, acc: readonly string[]): string {
-    if ((i >= n)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const c = al_at(s, i);
-      return pctEncLoop(s, al_wrap((i + 1n)), n, cons(
-        (
-          ((c < 32n) ||
-            (c > 126n) ||
-            (c === 37n) ||
-            ((c === 32n) && ((i === 0n) || (i === al_wrap((n - 1n))))))
-            ? ("%" + hexChar((c >> 4n)) + hexChar((c & 15n)))
-            : al_sub(s, i, al_wrap((i + 1n)))
-        ),
-        acc
-      ));
-    }
-  }
-
   /** Percent-encode a status message for the grpc-message header. */
   export function grpcPctEncode(s: string): string {
-    return pctEncLoop(s, 0n, al_len(s), null);
-  }
-
-  /** Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires. */
-  // local
-  function pctDecLoop(s: string, i: bigint, n: bigint, acc: readonly string[]): string {
-    if ((i >= n)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const c = al_at(s, i);
-      if (((c === 37n) &&
-        (al_wrap((i + 2n)) < n) &&
-        (hexVal(al_at(s, al_wrap((i + 1n)))) >= 0n) &&
-        (hexVal(al_at(s, al_wrap((i + 2n)))) >= 0n))) {
-        return pctDecLoop(s, al_wrap((i + 3n)), n, cons(
-          bytesByte((al_wrap((hexVal(al_at(s, al_wrap((i + 1n)))) << 4n)) | hexVal(al_at(s, al_wrap((i + 2n)))))),
-          acc
-        ));
-      } else {
-        return pctDecLoop(s, al_wrap((i + 1n)), n, cons(al_sub(s, i, al_wrap((i + 1n))), acc));
-      }
-    }
+    return gc.grpcPctEncode(s);
   }
 
   /** Decode a percent-encoded grpc-message value. */
   export function grpcPctDecode(s: string): string {
-    return pctDecLoop(s, 0n, al_len(s), null);
-  }
-
-  /** The standard Base64 alphabet. */
-  // local
-  function b64Alpha(): string {
-    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  }
-
-  /** One Base64 output character for a 6-bit value. */
-  // local
-  function b64Char(v: bigint): string {
-    return al_sub(b64Alpha(), v, al_wrap((v + 1n)));
-  }
-
-  /** Padded Base64 encoding, three input bytes per step. */
-  // local
-  function b64EncLoop(s: string, i: bigint, n: bigint, acc: readonly string[]): string {
-    if ((i >= n)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const r = al_wrap((n - i));
-      const b0 = al_at(s, i);
-      const b1 = ((r > 1n) ? al_at(s, al_wrap((i + 1n))) : 0n);
-      const b2 = ((r > 2n) ? al_at(s, al_wrap((i + 2n))) : 0n);
-      const chunk = (b64Char((b0 >> 2n)) + b64Char((al_wrap(((b0 & 3n) << 4n)) | (b1 >> 4n))) + ((r > 1n) ? b64Char((al_wrap(((b1 & 15n) << 2n)) | (b2 >> 6n))) : "=") + ((r > 2n) ? b64Char((b2 & 63n)) : "="));
-      return b64EncLoop(s, al_wrap((i + 3n)), n, cons(chunk, acc));
-    }
+    return gc.grpcPctDecode(s);
   }
 
   /** Base64-encode binary metadata ("-bin" header values). */
   export function grpcBase64Encode(s: string): string {
-    return b64EncLoop(s, 0n, al_len(s), null);
-  }
-
-  /** Value of a standard RFC 4648 Base64 character, or -1. */
-  // local
-  function b64Val(c: bigint): bigint {
-    if (((c >= 65n) && (c <= 90n))) {
-      return al_wrap((c - 65n));
-    } else if (((c >= 97n) && (c <= 122n))) {
-      return al_wrap((c - 71n));
-    } else if (((c >= 48n) && (c <= 57n))) {
-      return al_wrap((c + 4n));
-    } else if ((c === 43n)) {
-      return 62n;
-    } else if ((c === 47n)) {
-      return 63n;
-    } else {
-      return -1n;
-    }
-  }
-
-  /** Decode Base64 sextets from i, accumulating bits; nil on any invalid character. */
-  // local
-  function b64DecLoop(s: string, i: bigint, n: bigint, bits: bigint, nbits: bigint, acc: readonly string[]): string | null {
-    if ((i >= n)) {
-      if (((nbits >= 6n) || (!((bits & al_wrap((al_wrap((1n << (nbits & 63n))) - 1n))) === 0n)))) {
-        return null;
-      } else {
-        return bytesConcat(reverse(acc));
-      }
-    } else {
-      const v = b64Val(al_at(s, i));
-      if ((v < 0n)) {
-        return null;
-      } else {
-        const b = ((al_wrap((bits << 6n)) | v) & 4095n);
-        const nb = al_wrap((nbits + 6n));
-        if ((nb >= 8n)) {
-          return b64DecLoop(s, al_wrap((i + 1n)), n, b, al_wrap((nb - 8n)), cons(bytesByte(((b >> (al_wrap((nb - 8n)) & 63n)) & 255n)), acc));
-        } else {
-          return b64DecLoop(s, al_wrap((i + 1n)), n, b, nb, acc);
-        }
-      }
-    }
-  }
-
-  /** Strip trailing '=' padding (at most two) before decoding. */
-  // local
-  function b64UnpaddedLen(s: string, n: bigint, k: bigint): bigint {
-    if (((n > 0n) && (k < 2n) && (al_at(s, al_wrap((n - 1n))) === 61n))) {
-      return b64UnpaddedLen(s, al_wrap((n - 1n)), al_wrap((k + 1n)));
-    } else {
-      return n;
-    }
+    return gc.grpcBase64Encode(s);
   }
 
   /** Decode padded or unpadded Base64 (gRPC binary metadata); nil when malformed. */
   export function grpcBase64Decode(s: string): string | null {
-    const n = b64UnpaddedLen(s, al_len(s), 0n);
-    const r = al_mod(n, 4n);
-    const pad = al_wrap((al_len(s) - n));
-    if (((r === 1n) || ((pad > 0n) && ((r < 2n) || (!(pad === al_wrap((4n - r)))))))) {
-      return null;
-    } else {
-      return b64DecLoop(s, 0n, n, 0n, 0n, null);
-    }
-  }
-
-  /** Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit. */
-  // local
-  function parseDigits(s: string, i: bigint, n: bigint, acc: bigint): bigint {
-    if ((i >= n)) {
-      return acc;
-    } else {
-      const c = al_at(s, i);
-      if (((c >= 48n) && (c <= 57n))) {
-        return parseDigits(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
-      } else {
-        return -1n;
-      }
-    }
-  }
-
-  /** Ceiling division for non-negative operands. */
-  // local
-  function ceilDiv(a: bigint, b: bigint): bigint {
-    return al_wrap(al_div(al_wrap((a + al_wrap((b - 1n)))), b));
-  }
-
-  /**
-   * Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
-   * rounding sub-millisecond units up; -1 when malformed.
-   */
-  export function grpcParseTimeout(s: string): bigint {
-    const n = al_len(s);
-    if (((n < 2n) || (n > 9n))) {
-      return -1n;
-    } else {
-      const v = parseDigits(s, 0n, al_wrap((n - 1n)), 0n);
-      const unit = al_at(s, al_wrap((n - 1n)));
-      if ((v < 0n)) {
-        return -1n;
-      } else if ((unit === 72n)) {
-        return al_wrap((v * 3600000n));
-      } else if ((unit === 77n)) {
-        return al_wrap((v * 60000n));
-      } else if ((unit === 83n)) {
-        return al_wrap((v * 1000n));
-      } else if ((unit === 109n)) {
-        return v;
-      } else if ((unit === 117n)) {
-        return ceilDiv(v, 1000n);
-      } else if ((unit === 110n)) {
-        return ceilDiv(v, 1000000n);
-      } else {
-        return -1n;
-      }
-    }
-  }
-
-  /**
-   * Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
-   * one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
-   */
-  export function grpcFormatTimeout(ms: bigint): string {
-    if ((ms <= 0n)) {
-      return "0m";
-    } else if ((ms <= 99999999n)) {
-      return (al_str(ms) + "m");
-    } else {
-      return (al_str(imin(al_wrap((al_wrap(al_div(ms, 1000n)) + ((al_mod(ms, 1000n) === 0n) ? 0n : 1n))), 99999999n)) + "S");
-    }
-  }
-
-  /** Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping). */
-  export function grpcHttpStatusToCode(status: bigint): bigint {
-    if ((status === 400n)) {
-      return 13n;
-    } else if ((status === 401n)) {
-      return 16n;
-    } else if ((status === 403n)) {
-      return 7n;
-    } else if ((status === 404n)) {
-      return 12n;
-    } else if (((status === 429n) || (status === 502n) || (status === 503n) || (status === 504n))) {
-      return 14n;
-    } else {
-      return 2n;
-    }
-  }
-
-  /** True for a valid lowercase metadata name byte: a-z, 0-9, '-', '_', '.'. */
-  // local
-  function mdNameByteOk(c: bigint): boolean {
-    return (
-      (al_bool((c >= 97n)) && al_bool((c <= 122n))) ||
-      (
-        (al_bool((c >= 48n)) && al_bool((c <= 57n))) ||
-        (al_bool((c === 45n)) || (al_bool((c === 95n)) || al_bool((c === 46n))))
-      )
-    );
-  }
-
-  /** Check every byte of a metadata name from i. */
-  // local
-  function mdNameLoop(s: string, i: bigint, n: bigint): boolean {
-    if ((i >= n)) {
-      return true;
-    } else if (al_truthy(mdNameByteOk(al_at(s, i)))) {
-      return mdNameLoop(s, al_wrap((i + 1n)), n);
-    } else {
-      return null;
-    }
-  }
-
-  /** True for a non-empty, lowercase gRPC metadata name. */
-  // local
-  function mdNameOk(s: string): boolean {
-    return ((al_len(s) > 0n) ? mdNameLoop(s, 0n, al_len(s)) : null);
-  }
-
-  /** Check every byte of an ASCII metadata value from i (printable ASCII and space only). */
-  // local
-  function mdValueLoop(s: string, i: bigint, n: bigint): boolean {
-    if ((i >= n)) {
-      return true;
-    } else if (((al_at(s, i) >= 32n) && (al_at(s, i) <= 126n))) {
-      return mdValueLoop(s, al_wrap((i + 1n)), n);
-    } else {
-      return null;
-    }
-  }
-
-  /** True for a printable-ASCII metadata value. */
-  // local
-  function mdValueOk(s: string): boolean {
-    return mdValueLoop(s, 0n, al_len(s));
-  }
-
-  /** Names an application may never set as custom metadata (transport and gRPC-reserved headers). */
-  // local
-  function mdReserved(k: string): boolean {
-    return al_or(
-      startsWith(k, "grpc-"),
-      () => (
-        al_equal(k, "content-type") ||
-        (
-          al_equal(k, "te") ||
-          (
-            al_equal(k, "user-agent") ||
-            (
-              al_equal(k, "host") ||
-              (
-                al_equal(k, "connection") ||
-                (
-                  al_equal(k, "keep-alive") ||
-                  (
-                    al_equal(k, "proxy-connection") ||
-                    (al_equal(k, "transfer-encoding") || (al_equal(k, "upgrade") || al_equal(k, "content-length")))
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    );
-  }
-
-  /**
-   * Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
-   * are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
-   * (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
-   */
-  // local
-  function mdToWire(md: ReadonlyMap<string, string>, keys: readonly string[], acc: readonly [string, string][]): readonly [string, string][] {
-    if ((keys === null)) {
-      return reverse(acc);
-    } else {
-      const k0 = head(keys);
-      const k = stringDowncase(k0);
-      const v0 = md.get(k0);
-      const start = mdLeft(v0, 0n, al_len(v0));
-      const v = (al_truthy(endsWith(k, "-bin")) ? v0 : al_sub(v0, start, mdRight(v0, start, al_len(v0))));
-      if (((!al_truthy(mdNameOk(k))) || al_truthy(mdReserved(k)))) {
-        return mdToWire(md, tail(keys), acc);
-      } else if (al_truthy(endsWith(k, "-bin"))) {
-        return mdToWire(md, tail(keys), cons(cons(k, grpcBase64Encode(v)), acc));
-      } else if (al_truthy(mdValueOk(v))) {
-        return mdToWire(md, tail(keys), cons(cons(k, v), acc));
-      } else {
-        return mdToWire(md, tail(keys), acc);
-      }
-    }
-  }
-
-  /** Trim HTTP optional whitespace from the left of one metadata value. */
-  // local
-  function mdLeft(s: string, i: bigint, end: bigint): bigint {
-    if (((i < end) && ((al_at(s, i) === 32n) || (al_at(s, i) === 9n)))) {
-      return mdLeft(s, al_wrap((i + 1n)), end);
-    } else {
-      return i;
-    }
-  }
-
-  /** Trim HTTP optional whitespace from the right of one metadata value. */
-  // local
-  function mdRight(s: string, start: bigint, end: bigint): bigint {
-    if (((start < end) &&
-      ((al_at(s, al_wrap((end - 1n))) === 32n) || (al_at(s, al_wrap((end - 1n))) === 9n)))) {
-      return mdRight(s, start, al_wrap((end - 1n)));
-    } else {
-      return end;
-    }
-  }
-
-  /** Decode each comma-separated binary metadata occurrence; nil if any occurrence is malformed. */
-  // local
-  function mdBinDecode(s: string, i: bigint, acc: readonly string[]): readonly string[] {
-    const comma = bytesFindByte(s, i, 44n);
-    const end = ((comma < 0n) ? al_len(s) : comma);
-    const start = mdLeft(s, i, end);
-    const v = grpcBase64Decode(al_sub(s, start, mdRight(s, start, end)));
-    if ((v === null)) {
-      return null;
-    } else if ((comma < 0n)) {
-      return reverse(cons(v, acc));
-    } else {
-      return mdBinDecode(s, al_wrap((comma + 1n)), cons(v, acc));
-    }
-  }
-
-  /** Use a key that cannot occur on the wire to retain repeated binary values alongside the first. */
-  // local
-  function mdBinKey(k: string): string {
-    return (":grpc-bin:" + k);
+    return gc.grpcBase64Decode(s);
   }
 
   /**
@@ -958,58 +493,25 @@ export namespace acr_grpc {
    * The ordinary metadata lookup still returns the first occurrence for compatibility.
    */
   export function grpcBinaryMetadataValues(md: ReadonlyMap<string, string>, k: string): readonly string[] {
-    const multi = mdBinKey(k);
-    if (md.has(multi)) {
-      return mdBinDecode(md.get(multi), 0n, null);
-    } else if ((al_truthy(endsWith(k, "-bin")) && md.has(k))) {
-      return [md.get(k)];
-    } else {
-      return null;
-    }
+    return gc.grpcBinaryMetadataValues(md, k);
   }
 
-  /** Decode binary metadata, retaining repeated occurrences and dropping malformed values. */
-  // local
-  function mdFromWire(hdrs: ReadonlyMap<string, string>, keys: readonly string[], acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
-    if ((keys === null)) {
-      return acc;
-    } else {
-      const k = head(keys);
-      const v = hdrs.get(k);
-      if (al_truthy(endsWith(k, "-bin"))) {
-        const ds = mdBinDecode(v, 0n, null);
-        return mdFromWire(hdrs, tail(keys), ((ds === null) ? acc : ((tail(ds) === null) ? mapPut(acc, k, head(ds)) : mapPut(mapPut(acc, k, head(ds)), mdBinKey(k), v))));
-      } else {
-        return mdFromWire(hdrs, tail(keys), mapPut(acc, k, v));
-      }
-    }
+  /**
+   * Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
+   * rounding sub-millisecond units up; -1 when malformed.
+   */
+  export function grpcParseTimeout(s: string): bigint {
+    return gc.grpcParseTimeout(s);
   }
 
-  /** Decode all "-bin" values of a header map. */
-  // local
-  function mdDecode(hdrs: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
-    return mdFromWire(hdrs, mapKeys(hdrs), new Map());
+  /** Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large). */
+  export function grpcFormatTimeout(ms: bigint): string {
+    return gc.grpcFormatTimeout(ms);
   }
 
-  /** Convert a list of header pairs into a map (later duplicates overwrite earlier ones). */
-  // local
-  function pairsToMap(ps: readonly [string, string][], acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
-    if ((ps === null)) {
-      return acc;
-    } else {
-      return pairsToMap(tail(ps), mapPut(acc, head(head(ps)), tail(head(ps))));
-    }
-  }
-
-  /** True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params"). */
-  // local
-  function grpcContentTypeP(ct: string): boolean {
-    const c = stringDowncase(ct);
-    return (
-      al_equal(c, "application/grpc")
-        ? true
-        : al_or(startsWith(c, "application/grpc+"), () => startsWith(c, "application/grpc;"))
-    );
+  /** Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping). */
+  export function grpcHttpStatusToCode(status: bigint): bigint {
+    return gc.grpcHttpStatusToCode(status);
   }
 
   /** Build a unary handler reply. */
@@ -1111,133 +613,28 @@ export namespace acr_grpc {
       clampOpt(grpcserveroptsMaxRecv(o), 4194304n, 1n, grpcMaxMessage()),
       clampOpt(grpcserveroptsMaxSend(o), 4194304n, 1n, grpcMaxMessage()),
       clampOpt(grpcserveroptsMaxStreams(o), 100n, 1n, 2147483647n),
-      ((grpcserveroptsMaxHandlerMs(o) > 0n) ? imin(grpcserveroptsMaxHandlerMs(o), 1000000000n) : 0n),
+      (
+        (grpcserveroptsMaxHandlerMs(o) > 0n)
+          ? gc.imin(grpcserveroptsMaxHandlerMs(o), 1000000000n)
+          : 0n
+      ),
       clampOpt(grpcserveroptsAcceptors(o), 4n, 1n, 256n),
       clampOpt(grpcserveroptsHandshakeMs(o), 10000n, 1n, 86400000n),
       clampOpt(grpcserveroptsIdleMs(o), 15000n, 1n, 86400000n)
     );
   }
 
-  /** A single TLS application direction; each actor owns only its own record keys and sequence. */
-  export interface GrpcTlsDir {
-    readonly secret: string;
-    readonly key: string;
-    readonly iv: string;
-    readonly seqHi: bigint;
-    readonly seqLo: bigint;
-  }
-
-  /** Create an I/O deadline once, not once per record or TCP wait. */
-  // local
-  /** @caps !io */
-  function tlsUntil(ms: bigint): bigint {
-    if ((ms < 0n)) {
-      return -1n;
-    } else {
-      return al_wrap((net.acrMonotonicNs() + al_wrap((imin(ms, 86400000n) * 1000000n))));
-    }
-  }
-
-  /** Get the remaining budget for a record-layer socket operation. */
-  // local
-  /** @caps !io */
-  function tlsLeft(until: bigint): bigint {
-    if ((until < 0n)) {
-      return -1n;
-    } else {
-      return msUntil(until, net.acrMonotonicNs());
-    }
-  }
-
-  /** Reserve the final record number to detect exhaustion before nonce reuse. */
-  // local
-  function tlsDirLive(d: GrpcTlsDir): boolean {
-    return al_bool((!((grpctlsdirSeqHi(d) === 4294967295n) && (grpctlsdirSeqLo(d) === 4294967295n))));
-  }
-
-  /** Advance after exactly one successfully authenticated or transmitted record. */
-  // local
-  function tlsDirNext(d: GrpcTlsDir): GrpcTlsDir {
-    const lo = al_wrap((grpctlsdirSeqLo(d) + 1n));
-    if ((lo > 4294967295n)) {
-      return grpctlsdirWithSeqHi(grpctlsdirWithSeqLo(d, 0n), al_wrap((grpctlsdirSeqHi(d) + 1n)));
-    } else {
-      return grpctlsdirWithSeqLo(d, lo);
-    }
-  }
-
-  /** KeyUpdate installs the next traffic secret and restarts this direction at sequence zero. */
-  // local
-  function tlsDirRotate(d: GrpcTlsDir): GrpcTlsDir {
-    const sec = tls.hkdfExpandLabel(grpctlsdirSecret(d), "traffic upd", "", 32n);
-    return makeGrpctlsdir(
-      sec,
-      tls.hkdfExpandLabel(sec, "key", "", al_len(grpctlsdirKey(d))),
-      tls.hkdfExpandLabel(sec, "iv", "", 12n),
-      0n,
-      0n
-    );
-  }
-
-  /** XOR the TLS static IV and padded sequence number, both exactly twelve bytes. */
-  // local
-  function tlsNonceXor(iv: string, seq: string, i: bigint, acc: readonly string[]): string {
-    if ((i < 0n)) {
-      return bytesConcat(acc);
-    } else {
-      return tlsNonceXor(iv, seq, al_wrap((i - 1n)), cons(bytesByte((al_at(iv, i) ^ al_at(seq, i))), acc));
-    }
-  }
-
-  /** Derive the nonce from the current direction's record sequence. */
-  // local
-  function tlsDirNonce(d: GrpcTlsDir): string {
-    return tlsNonceXor(grpctlsdirIv(d), (u32Be(0n) + u32Be(grpctlsdirSeqHi(d)) + u32Be(grpctlsdirSeqLo(d))), 11n, null);
-  }
-
-  /** Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD. */
-  // local
-  /** @caps !io */
-  function tlsRecordWrite(fd: bigint, d: GrpcTlsDir, typ: bigint, body: string, until: bigint): boolean {
-    if ((!al_truthy(tlsDirLive(d)))) {
-      return null;
-    } else {
-      const key = grpctlsdirKey(d);
-      const nonce = tlsDirNonce(d);
-      const header = (bytesByte(23n) + u16Be(771n) + u16Be(al_wrap((al_len(body) + 17n))));
-      const inner = (body + bytesByte(typ));
-      const wire = (header + (
-        (al_len(key) === 16n)
-          ? tls.aes128GcmEncrypt(key, nonce, header, inner)
-          : tls.aeadEncrypt(key, nonce, header, inner)
-      ));
-      const left = tlsLeft(until);
-      return (al_bool((!(left === 0n))) && al_equal(net.acrTcpWriteOpt(fd, wire, left), al_len(wire)));
-    }
-  }
-
-  /** Emit one KeyUpdate under the old key; return the next write epoch only on success. */
-  // local
-  /** @caps !io */
-  function tlsWriteUpdate(fd: bigint, d: GrpcTlsDir, request: boolean, until: bigint): GrpcTlsDir | null {
-    if (al_truthy(tlsRecordWrite(fd, d, 22n, (bytesByte(24n) + u32Be((al_truthy(request) ? 257n : 256n))), until))) {
-      return tlsDirRotate(d);
-    } else {
-      return null;
-    }
-  }
-
   /** Give each authenticated requested KeyUpdate priority over the next application record. */
   // local
   /** @caps (!io !actors) */
-  function tlsWriteOwed(fd: bigint, d: GrpcTlsDir, until: bigint): GrpcTlsDir | null {
+  function tlsWriteOwed(fd: bigint, d: gt.Grpctlsdir, until: bigint): gt.Grpctlsdir | null {
     const __xar_msg = recvTimeout(0n); // recv-match
     if (__xar_msg === null) {
       return d;
     } else {
       const __xar_m = __xar_msg[1];
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GrpcTlsPeerUpdated")) {
-        const next = tlsWriteUpdate(fd, d, null, until);
+        const next = gt.tlsWriteUpdate(fd, d, null, until);
         if ((next === null)) {
           return null;
         } else {
@@ -1251,15 +648,15 @@ export namespace acr_grpc {
   /** Chunk a transport write into TLS records, sharing the same deadline throughout. */
   // local
   /** @caps (!io !actors) */
-  function tlsWriteData(fd: bigint, d: GrpcTlsDir, data: string, off: bigint, until: bigint): GrpcTlsDir | null {
+  function tlsWriteData(fd: bigint, d: gt.Grpctlsdir, data: string, off: bigint, until: bigint): gt.Grpctlsdir | null {
     if ((off === al_len(data))) {
       return d;
     } else {
-      const end = imin(al_len(data), al_wrap((off + 16384n)));
+      const end = gc.imin(al_len(data), al_wrap((off + 16384n)));
       const ready = tlsWriteOwed(fd, d, until);
       if (((!(ready === null)) &&
-        al_truthy(tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until)))) {
-        return tlsWriteData(fd, tlsDirNext(ready), data, end, until);
+        al_truthy(gt.tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until)))) {
+        return tlsWriteData(fd, gt.tlsDirNext(ready), data, end, until);
       } else {
         return null;
       }
@@ -1272,13 +669,13 @@ export namespace acr_grpc {
    */
   // local
   /** @caps (!io !actors !try) */
-  function tlsWriterLoop(fd: bigint, d: GrpcTlsDir | null, closed: boolean): string {
+  function tlsWriterLoop(fd: bigint, d: gt.Grpctlsdir | null, closed: boolean): string {
     const me = self();
     const __xar_msg = recv(); // recv-match
     if (false) {
-      const next = ((d === null) ? null : tlsWriteData(fd, d, data, 0n, tlsUntil(ms)));
+      const next = ((d === null) ? null : tlsWriteData(fd, d, data, 0n, gt.tlsUntil(ms)));
       const done = (((d === null) || (!(next === null))) ? closed : net.acrTcpClose(fd));
-      if (al_truthy(grpcSend(reply, h2.h2trwriteres(me, ((next === null) ? null : al_len(data)))))) {
+      if (al_truthy(gt.grpcSend(reply, h2.h2trwriteres(me, ((next === null) ? null : al_len(data)))))) {
         return tlsWriterLoop(fd, next, done);
       } else {
         if ((next === null)) {
@@ -1297,7 +694,7 @@ export namespace acr_grpc {
       return tlsWriterUpdate(fd, d, closed, null);
     }
     if (false) {
-      grpcSend(reply, h2.h2trreadres(me, null));
+      gt.grpcSend(reply, h2.h2trreadres(me, null));
       return tlsWriterLoop(fd, d, closed);
     }
     if (false) {
@@ -1305,11 +702,11 @@ export namespace acr_grpc {
         (d === null)
           ? closed
           : (() => {
-            tlsRecordWrite(fd, d, 21n, u16Be(256n), tlsUntil(500n));
+            gt.tlsRecordWrite(fd, d, 21n, gc.u16Be(256n), gt.tlsUntil(500n));
             return net.acrTcpClose(fd);
           })()
       );
-      grpcSend(reply, h2.h2trcloseres(me, done));
+      gt.grpcSend(reply, h2.h2trcloseres(me, done));
       if (al_truthy(done)) {
         return sym("closed");
       } else {
@@ -1322,121 +719,13 @@ export namespace acr_grpc {
   /** An explicit or peer-requested update follows the same failure-to-close rule as application writes. */
   // local
   /** @caps (!io !actors !try) */
-  function tlsWriterUpdate(fd: bigint, d: GrpcTlsDir | null, closed: boolean, request: boolean): string {
+  function tlsWriterUpdate(fd: bigint, d: gt.Grpctlsdir | null, closed: boolean, request: boolean): string {
     if ((d === null)) {
       return tlsWriterLoop(fd, null, closed);
     } else {
-      const next = tlsWriteUpdate(fd, d, request, tlsUntil(1500n));
+      const next = gt.tlsWriteUpdate(fd, d, request, gt.tlsUntil(1500n));
       return tlsWriterLoop(fd, next, ((next === null) ? net.acrTcpClose(fd) : null));
     }
-  }
-
-  /** Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time. */
-  // local
-  /** @caps !io */
-  function tlsReadExact(fd: bigint, n: bigint, until: bigint, acc: readonly string[]): string | null {
-    if ((n === 0n)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const left = tlsLeft(until);
-      const c = ((left === 0n) ? null : net.acrTcpReadOpt(fd, n, left));
-      if (((c === null) || (al_len(c) === 0n))) {
-        return null;
-      } else {
-        return tlsReadExact(fd, al_wrap((n - al_len(c))), until, cons(c, acc));
-      }
-    }
-  }
-
-  /** Remove authenticated padding and reject invalid inner types or oversized content. */
-  // local
-  function tlsInner(s: string, i: bigint): [bigint, string] | null {
-    if ((i < 0n)) {
-      return null;
-    } else {
-      const typ = al_at(s, i);
-      if ((typ === 0n)) {
-        return tlsInner(s, al_wrap((i - 1n)));
-      } else if (((i <= 16384n) && ((typ === 23n) || ((i > 0n) && ((typ === 21n) || (typ === 22n)))))) {
-        return cons(typ, al_sub(s, 0n, i));
-      } else {
-        return null;
-      }
-    }
-  }
-
-  /** Authenticate exactly one encrypted application-epoch record, keeping its type visible. */
-  // local
-  /** @caps !io */
-  function tlsRecordRead(fd: bigint, d: GrpcTlsDir, until: bigint): [bigint, string] | null {
-    const header = (al_truthy(tlsDirLive(d)) ? tlsReadExact(fd, 5n, until, null) : null);
-    if (((header === null) || (!(al_at(header, 0n) === 23n)) || (!(rdU16(header, 1n) === 771n)))) {
-      return null;
-    } else {
-      const n = rdU16(header, 3n);
-      const wire = (((n >= 17n) && (n <= 16640n)) ? tlsReadExact(fd, n, until, null) : null);
-      const key = grpctlsdirKey(d);
-      const nonce = tlsDirNonce(d);
-      const inner = ((wire === null) ? null : ((al_len(key) === 16n) ? tls.aes128GcmDecrypt(key, nonce, header, wire) : tls.aeadDecrypt(key, nonce, header, wire)));
-      if ((inner === null)) {
-        return null;
-      } else {
-        return tlsInner(inner, al_wrap((al_len(inner) - 1n)));
-      }
-    }
-  }
-
-  /** Skip length-prefixed NewSessionTicket extensions, rejecting any truncated extension. */
-  // local
-  function tlsTicketExtensions(msg: string, off: bigint, end: bigint): boolean {
-    if ((off === end)) {
-      return true;
-    } else if ((al_wrap((off + 4n)) > end)) {
-      return null;
-    } else {
-      return tlsTicketExtensions(msg, al_wrap((al_wrap((off + 4n)) + rdU16(msg, al_wrap((off + 2n))))), end);
-    }
-  }
-
-  /** Tickets are deliberately not cached, but must still have well-formed vectors. */
-  // local
-  function tlsTicketOk(msg: string): boolean {
-    const end = al_len(msg);
-    return (
-      (end >= 17n)
-        ? (() => {
-          const ticket = al_wrap((13n + al_at(msg, 12n)));
-          return (
-            (al_wrap((ticket + 2n)) <= end)
-              ? (() => {
-                const n = rdU16(msg, ticket);
-                const ext = al_wrap((al_wrap((ticket + 2n)) + n));
-                return (
-                  (n > 0n)
-                    ? (
-                      (al_wrap((ext + 2n)) <= end)
-                        ? (
-                          (al_wrap((al_wrap((ext + 2n)) + rdU16(msg, ext))) === end)
-                            ? tlsTicketExtensions(msg, al_wrap((ext + 2n)), end)
-                            : null
-                        )
-                        : null
-                    )
-                    : null
-                );
-              })()
-              : null
-          );
-        })()
-        : null
-    );
-  }
-
-  /** A bounded in-progress post-handshake message, with fragments held newest first. */
-  export interface GrpcTlsPost {
-    readonly parts: readonly string[];
-    readonly have: bigint;
-    readonly need: bigint;
   }
 
   /**
@@ -1444,34 +733,34 @@ export namespace acr_grpc {
    * queues exactly one write notification for each update_requested, never for an unrequested update.
    */
   // local
-  /** @caps (!actors !try) */
-  function tlsPostRead(d: GrpcTlsDir, body: string, off: bigint, p: GrpcTlsPost, client: boolean, writer: Pid<GrpcTlsCtl>): [GrpcTlsDir, GrpcTlsPost] | null {
+  /** @caps (!actors !try) @ensures al_truthy(pair(gt.grpctlsdir, gt.grpctlspost)) */
+  function tlsPostRead(d: gt.Grpctlsdir, body: string, off: bigint, p: gt.Grpctlspost, client: boolean, writer: Pid<GrpcTlsCtl>): P {
     if ((off === al_len(body))) {
       return cons(d, p);
     } else {
-      const have = grpctlspostHave(p);
-      const need = grpctlspostNeed(p);
-      const n = imin(al_wrap((need - have)), al_wrap((al_len(body) - off)));
+      const have = gt.grpctlspostHave(p);
+      const need = gt.grpctlspostNeed(p);
+      const n = gc.imin(al_wrap((need - have)), al_wrap((al_len(body) - off)));
       const end = al_wrap((off + n));
-      const parts = cons(al_sub(body, off, end), grpctlspostParts(p));
+      const parts = cons(al_sub(body, off, end), gt.grpctlspostParts(p));
       const total = al_wrap((have + n));
       if ((total < need)) {
-        return cons(d, makeGrpctlspost(parts, total, need));
+        return cons(d, gt.makeGrpctlspost(parts, total, need));
       } else if ((need === 4n)) {
         const hdr = bytesConcat(reverse(parts));
         const typ = al_at(hdr, 0n);
-        const size = al_wrap((4n + (rdU32(hdr, 0n) & 16777215n)));
+        const size = al_wrap((4n + (gc.rdU32(hdr, 0n) & 16777215n)));
         if (((al_truthy(client) && (typ === 4n) && (size >= 17n) && (size <= 131850n)) ||
           ((typ === 24n) && (size === 5n)))) {
-          return tlsPostRead(d, body, end, makeGrpctlspost([hdr], 4n, size), client, writer);
+          return tlsPostRead(d, body, end, gt.makeGrpctlspost([hdr], 4n, size), client, writer);
         } else {
           return null;
         }
       } else {
         const msg = bytesConcat(reverse(parts));
-        const empty = makeGrpctlspost(null, 0n, 4n);
+        const empty = gt.makeGrpctlspost(null, 0n, 4n);
         if ((al_at(msg, 0n) === 4n)) {
-          if (al_truthy(tlsTicketOk(msg))) {
+          if (al_truthy(gt.tlsTicketOk(msg))) {
             return tlsPostRead(d, body, end, empty, client, writer);
           } else {
             return null;
@@ -1480,8 +769,8 @@ export namespace acr_grpc {
           const request = al_at(msg, 4n);
           if (((end === al_len(body)) &&
             (request <= 1n) &&
-            ((request === 0n) || al_truthy(grpcSend(writer, GrpcTlsPeerUpdated()))))) {
-            return cons(tlsDirRotate(d), empty);
+            ((request === 0n) || al_truthy(gt.grpcSend(writer, GrpcTlsPeerUpdated()))))) {
+            return cons(gt.tlsDirRotate(d), empty);
           } else {
             return null;
           }
@@ -1492,13 +781,13 @@ export namespace acr_grpc {
 
   /** Read through post-handshake records while reporting updates immediately, even without HTTP/2 data. */
   // local
-  /** @caps (!io !actors !try) */
-  function tlsReadData(fd: bigint, d: GrpcTlsDir, client: boolean, writer: Pid<GrpcTlsCtl>, until: bigint, p: GrpcTlsPost, budget: bigint): [GrpcTlsDir, string] | null {
-    const r = ((budget > 0n) ? tlsRecordRead(fd, d, until) : null);
+  /** @caps (!io !actors !try) @ensures al_truthy(pair(gt.grpctlsdir, str)) */
+  function tlsReadData(fd: bigint, d: gt.Grpctlsdir, client: boolean, writer: Pid<GrpcTlsCtl>, until: bigint, p: gt.Grpctlspost, budget: bigint): P {
+    const r = ((budget > 0n) ? gt.tlsRecordRead(fd, d, until) : null);
     if ((r === null)) {
       return null;
     } else {
-      const next = tlsDirNext(d);
+      const next = gt.tlsDirNext(d);
       const typ = head(r);
       const body = tail(r);
       if ((typ === 22n)) {
@@ -1508,13 +797,13 @@ export namespace acr_grpc {
         } else {
           return tlsReadData(fd, head(up), client, writer, until, tail(up), al_wrap((budget - 1n)));
         }
-      } else if ((!(grpctlspostHave(p) === 0n))) {
+      } else if ((!(gt.grpctlspostHave(p) === 0n))) {
         return null;
       } else if (((typ === 23n) && (al_len(body) > 0n))) {
         return cons(next, body);
       } else if ((typ === 23n)) {
         return tlsReadData(fd, next, client, writer, until, p, al_wrap((budget - 1n)));
-      } else if (al_equal(body, u16Be(256n))) {
+      } else if (al_equal(body, gc.u16Be(256n))) {
         return cons(next, "");
       } else {
         return null;
@@ -1525,23 +814,23 @@ export namespace acr_grpc {
   /** Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. */
   // local
   /** @caps (!io !actors !try) */
-  function tlsReaderLoop(fd: bigint, d: GrpcTlsDir, buf: string, client: boolean, writer: Pid<GrpcTlsCtl>): string {
+  function tlsReaderLoop(fd: bigint, d: gt.Grpctlsdir, buf: string, client: boolean, writer: Pid<GrpcTlsCtl>): string {
     const me = self();
     const __xar_msg = recv(); // recv-match
     if (false) {
       const r = (
         (al_len(buf) > 0n)
           ? cons(d, buf)
-          : tlsReadData(fd, d, client, writer, tlsUntil(ms), makeGrpctlspost(null, 0n, 4n), 32n)
+          : tlsReadData(fd, d, client, writer, gt.tlsUntil(ms), gt.makeGrpctlspost(null, 0n, 4n), 32n)
       );
       if (((r === null) || (al_len(tail(r)) === 0n))) {
-        grpcSend(reply, h2.h2trreadres(me, ((r === null) ? null : "")));
+        gt.grpcSend(reply, h2.h2trreadres(me, ((r === null) ? null : "")));
         return sym("input-ended");
       } else {
         const data = tail(r);
         const n = al_len(data);
-        const take = ((maxBytes > 0n) ? imin(n, maxBytes) : n);
-        if (al_truthy(grpcSend(reply, h2.h2trreadres(me, al_sub(data, 0n, take))))) {
+        const take = ((maxBytes > 0n) ? gc.imin(n, maxBytes) : n);
+        if (al_truthy(gt.grpcSend(reply, h2.h2trreadres(me, al_sub(data, 0n, take))))) {
           return tlsReaderLoop(fd, head(r), al_sub(data, take, n), client, writer);
         } else {
           return sym("reply-failed");
@@ -1549,11 +838,11 @@ export namespace acr_grpc {
       }
     }
     if (false) {
-      grpcSend(reply, h2.h2trcloseres(me, true));
+      gt.grpcSend(reply, h2.h2trcloseres(me, true));
       return sym("closed");
     }
     if (false) {
-      grpcSend(reply, h2.h2trwriteres(me, null));
+      gt.grpcSend(reply, h2.h2trwriteres(me, null));
       return tlsReaderLoop(fd, d, buf, client, writer);
     }
     return tlsReaderLoop(fd, d, buf, client, writer);
@@ -1568,8 +857,8 @@ export namespace acr_grpc {
   function tlsSplit(conn: tls.Tlsconnection): [h2.H2transport, Pid<GrpcTlsCtl>] {
     const __xar_m = conn;
     if (false) {
-      const c = makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
-      const s = makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
+      const c = gt.makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
+      const s = gt.makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
       const out = (al_truthy(client) ? c : s);
       const in_ = (al_truthy(client) ? s : c);
       const wp = spawn(
@@ -1659,139 +948,16 @@ export namespace acr_grpc {
     return true;
   }
 
-  /** Monitor an actor-backed transport's reader so a blocked read wakes if it exits. */
-  // local
-  /** @caps !actors */
-  function trWatch(tr: h2.H2transport): boolean {
-    const __xar_m = tr;
-    if (false) {
-      monitor(reader);
-      return true;
-    }
-    return null;
-  }
-
-  /** Read up to max-bytes from tr waiting indefinitely; "" on EOF and nil on error. */
-  // local
-  /** @caps (!io !actors) */
-  function trRead(tr: h2.H2transport, maxBytes: bigint): string | null {
-    const __xar_m = tr;
-    if (false) {
-      return net.acrTcpReadOpt(fd, maxBytes, -1n);
-    }
-    if (false) {
-      const me: Pid<h2.H2transportreply> = self();
-      send(reader, h2.h2trread(me, maxBytes, -1n));
-      const __xar_msg = recv(); // recv-match
-      if (false) {
-        if (al_equal(from, reader)) {
-          return data;
-        }
-      }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const p = head(tail(__xar_msg));
-        if (al_equal(p, reader)) {
-          return null;
-        }
-      }
-      return null;
-    }
-    return null;
-  }
-
-  /** Write all bytes under one budget, treating a full writer mailbox as a transport failure. */
-  // local
-  /** @caps (!io !actors !try) */
-  function trWriteAll(tr: h2.H2transport, data: string, tmo: bigint): boolean {
-    const __xar_m = tr;
-    if (false) {
-      const w = net.acrTcpWriteOpt(fd, data, tmo);
-      return (al_bool((!(w === null))) && al_bool((w >= al_len(data))));
-    }
-    if (false) {
-      const me: Pid<h2.H2transportreply> = self();
-      return (
-        al_truthy(grpcSend(writer, h2.h2trwrite(me, data, tmo)))
-          ? (() => {
-            const w = (() => {
-              const __xar_msg = recvTimeout(tmo); // recv-match
-              if (__xar_msg === null) {
-                return null;
-              } else {
-                const __xar_m_2 = __xar_msg[1];
-                if (false) {
-                  if (al_equal(from, writer)) {
-                    return wrote;
-                  }
-                }
-                return null;
-              }
-            })();
-            return (al_bool((!(w === null))) && al_bool((w >= al_len(data))));
-          })()
-          : null
-      );
-    }
-    return null;
-  }
-
-  /** Close the transport and report success only when its socket closure is confirmed. */
-  // local
-  /** @caps (!io !actors !try) */
-  function trClose(tr: h2.H2transport): boolean {
-    const __xar_m = tr;
-    if (false) {
-      return net.acrTcpClose(fd);
-    }
-    if (false) {
-      const me: Pid<h2.H2transportreply> = self();
-      const ok = (
-        al_truthy(grpcSend(writer, h2.h2trclose(me)))
-          ? (() => {
-            const __xar_msg = recvTimeout(5000n); // recv-match
-            if (__xar_msg === null) {
-              return null;
-            } else {
-              const __xar_m_2 = __xar_msg[1];
-              if (false) {
-                if (al_equal(from, writer)) {
-                  return res;
-                }
-              }
-              return null;
-            }
-          })()
-          : null
-      );
-      grpcSend(reader, h2.h2trclose(me));
-      return ok;
-    }
-    return null;
-  }
-
-  /** Catch mailbox-full errors on control paths that must still release ownership. */
-  // local
-  /** @caps (!actors !try) */
-  function grpcSend<M>(to_2: Pid<M>, msg: M): boolean {
-    const r = xaTry(
-      ((): boolean => {
-        send(to_2, msg);
-        return true;
-      })
-    );
-    return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
-  }
-
   /** Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation. */
   // local
   function gsDecodeFrame(buf: string): h2.H2framedecoderes {
     if (((al_len(buf) >= 13n) &&
       (al_at(buf, 0n) === 0n) &&
-      (rdU16(buf, 1n) === 4n) &&
+      (gc.rdU16(buf, 1n) === 4n) &&
       (al_at(buf, 3n) === 8n) &&
-      ((rdU32(buf, 9n) & 2147483647n) === 0n))) {
+      ((gc.rdU32(buf, 9n) & 2147483647n) === 0n))) {
       return h2.h2frameok(
-        h2.makeH2frame(8n, al_at(buf, 4n), (rdU32(buf, 5n) & 2147483647n), al_sub(buf, 9n, 13n)),
+        h2.makeH2frame(8n, al_at(buf, 4n), (gc.rdU32(buf, 5n) & 2147483647n), al_sub(buf, 9n, 13n)),
         al_sub(buf, 13n, al_len(buf))
       );
     } else {
@@ -1814,7 +980,7 @@ export namespace acr_grpc {
   // local
   /** @caps (!actors !try) */
   function gsReaderEnd(coord: Pid<GsMsg>, code: bigint, detail: string): string {
-    if (al_truthy(grpcSend(coord, GsInEnd(code, detail)))) {
+    if (al_truthy(gt.grpcSend(coord, GsInEnd(code, detail)))) {
       return sym("input-ended");
     } else {
       return gsReaderAbort(coord);
@@ -1827,7 +993,7 @@ export namespace acr_grpc {
   function gsReaderLoop(tr: h2.H2transport, buf: string, coord: Pid<GsMsg>): string {
     const __xar_m = gsDecodeFrame(buf);
     if (false) {
-      if ((!(al_truthy(grpcSend(coord, GsInFrame(frame, net.acrMonotonicNs())))))) {
+      if ((!(al_truthy(gt.grpcSend(coord, GsInFrame(frame, net.acrMonotonicNs())))))) {
         return gsReaderAbort(coord);
       } else {
         const __xar_msg = recvTimeout(20000n); // recv-match
@@ -1852,7 +1018,7 @@ export namespace acr_grpc {
       return gsReaderEnd(coord, code, detail);
     }
     if (false) {
-      const chunk = trRead(tr, 65536n);
+      const chunk = gt.trRead(tr, 65536n);
       if (((chunk === null) || (al_len(chunk) === 0n))) {
         return gsReaderEnd(coord, 0n, "eof");
       } else {
@@ -1867,13 +1033,13 @@ export namespace acr_grpc {
   /** @caps (!io !actors !try) */
   function gsReaderPreface(tr: h2.H2transport, buf: string, coord: Pid<GsMsg>): string {
     const pre = h2.acrH2Preface();
-    const n = imin(al_len(buf), 24n);
+    const n = gc.imin(al_len(buf), 24n);
     if ((!(al_equal(al_sub(buf, 0n, n), al_sub(pre, 0n, n))))) {
       return gsReaderEnd(coord, 1n, "invalid connection preface");
     } else if ((al_len(buf) >= 24n)) {
       return gsReaderLoop(tr, al_sub(buf, 24n, al_len(buf)), coord);
     } else {
-      const chunk = trRead(tr, 65536n);
+      const chunk = gt.trRead(tr, 65536n);
       if (((chunk === null) || (al_len(chunk) === 0n))) {
         return gsReaderEnd(coord, 0n, "eof");
       } else {
@@ -1911,7 +1077,7 @@ export namespace acr_grpc {
   // local
   function gsHeaderFrames(sid: bigint, block: string, off: bigint, maxFrame: bigint, es: boolean, first: boolean, acc: readonly string[]): string {
     const n = al_len(block);
-    const take = imin(al_wrap((n - off)), maxFrame);
+    const take = gc.imin(al_wrap((n - off)), maxFrame);
     const last = al_bool((al_wrap((off + take)) >= n));
     const flags = (((al_truthy(first) && al_truthy(es)) ? 1n : 0n) | (al_truthy(last) ? 4n : 0n));
     const frame = h2.acrH2EncodeFrame(
@@ -1939,7 +1105,7 @@ export namespace acr_grpc {
   /** Validated custom trailer pairs from handler metadata (same rules as client metadata). */
   // local
   function gsCustomPairs(md: ReadonlyMap<string, string>): readonly [string, string][] {
-    return mdToWire(md, mapKeys(md), null);
+    return gc.mdToWire(md, mapKeys(md), null);
   }
 
   /** Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata. */
@@ -2062,7 +1228,10 @@ export namespace acr_grpc {
       const head_2 = head(out);
       const off = gsstreamOutOff(s);
       const rem = al_wrap((al_len(head_2) - off));
-      const avail = imin(imin(gsconnConnSendWin(st), gsstreamSendWin(s)), imin(imin(gsconnPeerMaxFrame(st), gsDataFrameMax()), rem));
+      const avail = gc.imin(
+        gc.imin(gsconnConnSendWin(st), gsstreamSendWin(s)),
+        gc.imin(gc.imin(gsconnPeerMaxFrame(st), gsDataFrameMax()), rem)
+      );
       if ((avail <= 0n)) {
         return makeGspass(st, null);
       } else {
@@ -2341,7 +1510,7 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors) */
   function gsAwaitEmit(coord: Pid<GsMsg>, sid: bigint, token: bigint, until: bigint): boolean {
-    const left = msUntil(until, net.acrMonotonicNs());
+    const left = gc.msUntil(until, net.acrMonotonicNs());
     if ((left === 0n)) {
       send(coord, GsEmitCancel(sid, token));
       return null;
@@ -2442,7 +1611,7 @@ export namespace acr_grpc {
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
       const p = head(tail(__xar_msg));
       if (al_equal(p, hp)) {
-        if (al_truthy(grpcSend(coord, GsFinish(sid, 2n, "handler crashed", "", null, new Map())))) {
+        if (al_truthy(gt.grpcSend(coord, GsFinish(sid, 2n, "handler crashed", "", null, new Map())))) {
           null;
         } else {
           sup.exitActor(coord, sym("kill"));
@@ -2483,7 +1652,7 @@ export namespace acr_grpc {
   // local
   /** @caps !e */
   function gsHandlerMd(st: GsConn, hdrs: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
-    const md = mdDecode(mapDel(mapDel(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"));
+    const md = gc.mdDecode(mapDel(mapDel(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"));
     if ((al_len(gsconnPeerCert(st)) === 0n)) {
       return md;
     } else {
@@ -2500,7 +1669,7 @@ export namespace acr_grpc {
   function gsDeadline(st: GsConn, hdrs: ReadonlyMap<string, string>, atNs: bigint): bigint {
     const cap = grpcserveroptsMaxHandlerMs(gsconnOpts(st));
     const tmo = (hdrs.has("grpc-timeout") ? grpcParseTimeout(hdrs.get("grpc-timeout")) : -1n);
-    const eff0 = ((tmo < 0n) ? ((cap > 0n) ? cap : -1n) : ((cap > 0n) ? imin(cap, tmo) : tmo));
+    const eff0 = ((tmo < 0n) ? ((cap > 0n) ? cap : -1n) : ((cap > 0n) ? gc.imin(cap, tmo) : tmo));
     const eff = ((eff0 > 1000000000n) ? 1000000000n : eff0);
     if ((eff < 0n)) {
       return 0n;
@@ -2577,159 +1746,6 @@ export namespace acr_grpc {
     }
   }
 
-  /** Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2). */
-  // local
-  function connSpecificP(k: string): boolean {
-    return (
-      al_equal(k, "connection") ||
-      (
-        al_equal(k, "keep-alive") ||
-        (
-          al_equal(k, "proxy-connection") ||
-          (al_equal(k, "transfer-encoding") || al_equal(k, "upgrade"))
-        )
-      )
-    );
-  }
-
-  /** True when a header value holds no NUL, CR or LF byte. */
-  // local
-  function hvOkLoop(v: string, i: bigint, n: bigint): boolean {
-    if ((i >= n)) {
-      return true;
-    } else if (al_truthy((() => {
-      const c = al_at(v, i);
-      return (al_bool((c === 0n)) || (al_bool((c === 10n)) || al_bool((c === 13n))));
-    })())) {
-      return null;
-    } else {
-      return hvOkLoop(v, al_wrap((i + 1n)), n);
-    }
-  }
-
-  /** True for ASCII SP or HTAB. */
-  // local
-  function wsByteP(c: bigint): boolean {
-    return (al_bool((c === 32n)) || al_bool((c === 9n)));
-  }
-
-  /**
-   * RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-   * SP or HTAB.
-   */
-  // local
-  function hvOk(v: string): boolean {
-    const n = al_len(v);
-    return (
-      al_truthy(hvOkLoop(v, 0n, n))
-        ? (
-          al_bool((n === 0n)) ||
-          al_bool((!(al_truthy(wsByteP(al_at(v, 0n))) || al_truthy(wsByteP(al_at(v, al_wrap((n - 1n))))))))
-        )
-        : null
-    );
-  }
-
-  /** True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte. */
-  // local
-  function hnOkLoop(k: string, i: bigint, n: bigint): boolean {
-    if ((i >= n)) {
-      return true;
-    } else if (al_truthy((() => {
-      const c = al_at(k, i);
-      return (
-        al_bool((c <= 32n)) ||
-        (al_bool((c >= 127n)) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || al_bool((c === 58n))))
-      );
-    })())) {
-      return null;
-    } else {
-      return hnOkLoop(k, al_wrap((i + 1n)), n);
-    }
-  }
-
-  /** A failed header validation result carrying detail d. */
-  // local
-  function makeGsreqhdrsErr(ps: ReadonlyMap<string, string>, hs: ReadonlyMap<string, string>, d: string): GsReqHdrs {
-    return makeGsreqhdrs(d, ps, hs);
-  }
-
-  /** Join each field once, in wire order, keeping cookies' distinct HTTP/2 separator. */
-  // local
-  function gsJoinHdrs(frags: ReadonlyMap<string, readonly string[]>, ks: readonly string[], out: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
-    if ((ks === null)) {
-      return out;
-    } else {
-      const k = head(ks);
-      const parts = frags.get(k);
-      return gsJoinHdrs(frags, tail(ks), mapPut(out, k, bytesConcat(reverse(parts))));
-    }
-  }
-
-  /** Validate decoded fields in wire order; hold duplicates as fragments until the entire list is valid. */
-  // local
-  function gsParseHdrs(pairs: readonly [string, string][], trailersP: boolean, seenReg: boolean, r: GsReqHdrs, frags: ReadonlyMap<string, readonly string[]>): GsReqHdrs {
-    if ((pairs === null)) {
-      return gsreqhdrsWithHeaders(
-        r,
-        (al_truthy(trailersP) ? new Map() : gsJoinHdrs(frags, mapKeys(frags), new Map()))
-      );
-    } else {
-      const k = head(head(pairs));
-      const v = tail(head(pairs));
-      const ps = gsreqhdrsPseudo(r);
-      const hs = gsreqhdrsHeaders(r);
-      if ((al_len(k) === 0n)) {
-        return makeGsreqhdrsErr(ps, hs, "empty header name");
-      } else if ((!al_truthy(hvOk(v)))) {
-        return makeGsreqhdrsErr(ps, hs, "invalid header value");
-      } else if ((al_at(k, 0n) === 58n)) {
-        if (al_truthy(trailersP)) {
-          return makeGsreqhdrsErr(ps, hs, "pseudo-header in trailers");
-        } else if (al_truthy(seenReg)) {
-          return makeGsreqhdrsErr(ps, hs, "pseudo-header after regular header");
-        } else if ((!(al_equal(k, ":method") ||
-          al_equal(k, ":scheme") ||
-          al_equal(k, ":path") ||
-          al_equal(k, ":authority")))) {
-          return makeGsreqhdrsErr(ps, hs, ("unknown pseudo-header " + k));
-        } else if (ps.has(k)) {
-          return makeGsreqhdrsErr(ps, hs, ("duplicate pseudo-header " + k));
-        } else {
-          return gsParseHdrs(tail(pairs), trailersP, null, gsreqhdrsWithPseudo(r, mapPut(ps, k, v)), frags);
-        }
-      } else if ((!(al_truthy(hnOkLoop(k, 0n, al_len(k)))))) {
-        return makeGsreqhdrsErr(ps, hs, "invalid header name");
-      } else if (al_truthy(connSpecificP(k))) {
-        return makeGsreqhdrsErr(ps, hs, ("connection-specific header " + k));
-      } else if ((al_equal(k, "te") && (!(al_equal(v, "trailers"))))) {
-        return makeGsreqhdrsErr(ps, hs, "te other than trailers");
-      } else {
-        const prev = al_map_get_or(frags, k, null);
-        const parts = ((prev === null) ? [v] : cons(v, cons((al_equal(k, "cookie") ? "; " : ", "), prev)));
-        return gsParseHdrs(tail(pairs), trailersP, true, r, (al_truthy(trailersP) ? frags : mapPut(frags, k, parts)));
-      }
-    }
-  }
-
-  /** Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1). */
-  // local
-  function gsReqHdrs(pairs: readonly [string, string][]): GsReqHdrs {
-    const r = gsParseHdrs(pairs, null, null, makeGsreqhdrs("", new Map(), new Map()), new Map());
-    const ps = gsreqhdrsPseudo(r);
-    if ((!(al_equal(gsreqhdrsErr(r), "")))) {
-      return r;
-    } else if ((!(ps.has(":method") && ps.has(":scheme") && ps.has(":path")))) {
-      return gsreqhdrsWithErr(r, "missing required pseudo-header");
-    } else if (((al_len(ps.get(":method")) === 0n) ||
-      (al_len(ps.get(":scheme")) === 0n) ||
-      (al_len(ps.get(":path")) === 0n))) {
-      return gsreqhdrsWithErr(r, "empty required pseudo-header");
-    } else {
-      return r;
-    }
-  }
-
   /**
    * Open a validated new stream: answer HTTP and gRPC protocol errors at once, otherwise record it
    * (dispatching immediately when the HEADERS already ended the stream).
@@ -2737,17 +1753,17 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors !e !try) */
   function gsOpenStream(st: GsConn, sid: bigint, pairs: readonly [string, string][], es: boolean, atNs: bigint): GsConn {
-    const r = gsReqHdrs(pairs);
-    const ps = gsreqhdrsPseudo(r);
-    const hs = gsreqhdrsHeaders(r);
+    const r = gc.gsReqHdrs(pairs);
+    const ps = gc.gsreqhdrsPseudo(r);
+    const hs = gc.gsreqhdrsHeaders(r);
     const path = al_map_get_or(ps, ":path", "");
     const tmoS = al_map_get_or(hs, "grpc-timeout", "");
     const enc = al_map_get_or(hs, "grpc-encoding", "identity");
-    if ((!(al_equal(gsreqhdrsErr(r), "")))) {
+    if ((!(al_equal(gc.gsreqhdrsErr(r), "")))) {
       return gsPush(st, h2.acrH2FrameRstStream(sid, 1n));
     } else if ((!(al_equal(ps.get(":method"), "POST")))) {
       return gsRejectHttp(st, sid, es, 405n);
-    } else if ((!(al_truthy(grpcContentTypeP(al_map_get_or(hs, "content-type", "")))))) {
+    } else if ((!(al_truthy(gc.grpcContentTypeP(al_map_get_or(hs, "content-type", "")))))) {
       return gsRejectHttp(st, sid, es, 415n);
     } else if ((!(al_equal(al_map_get_or(hs, "te", ""), "trailers")))) {
       return gsReject(st, sid, es, 13n, "te: trailers required");
@@ -2789,93 +1805,11 @@ export namespace acr_grpc {
     }
   }
 
-  /** Skip a length-prefixed HPACK literal without decoding its string bytes. */
-  // local
-  function gsHpackSkipStr(block: string, pos: bigint): bigint {
-    const __xar_m = h2.acrH2HpackIntDecode(block, pos, 7n);
-    if (false) {
-      return -1n;
-    }
-    if (false) {
-      if ((size > al_wrap((al_len(block) - start)))) {
-        return -1n;
-      } else {
-        return al_wrap((start + size));
-      }
-    }
-    return null;
-  }
-
-  /** Locate the end of a literal field; indexed fields and size updates end at the prefix integer. */
-  // local
-  function gsHpackFieldEnd(block: string, pos: bigint, prefix: bigint): bigint {
-    const __xar_m = h2.acrH2HpackIntDecode(block, pos, prefix);
-    if (false) {
-      return -1n;
-    }
-    if (false) {
-      if (((prefix === 7n) || (prefix === 5n))) {
-        return next;
-      } else {
-        const val = ((idx === 0n) ? gsHpackSkipStr(block, next) : next);
-        if ((val < 0n)) {
-          return -1n;
-        } else {
-          return gsHpackSkipStr(block, val);
-        }
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
-   * table size updates before retaining any pair. On overflow close the connection.
-   */
-  // local
-  function gsHpackDecode(ctx: h2.Hpackctx, block: string, pos: bigint, size: bigint, count: bigint, upds: bigint, acc: readonly [string, string][]): h2.Hpackdecoderes {
-    if ((pos === al_len(block))) {
-      return h2.hpackok(reverse(acc), ctx);
-    } else {
-      const b = al_at(block, pos);
-      const prefix = ((b >= 128n) ? 7n : ((b >= 64n) ? 6n : ((b >= 32n) ? 5n : 4n)));
-      const next = gsHpackFieldEnd(block, pos, prefix);
-      if ((next < 0n)) {
-        return h2.hpackerr("truncated HPACK representation");
-      } else if (((prefix === 5n) && (count > 0n))) {
-        return h2.hpackerr("HPACK size update after header field");
-      } else if (((prefix === 5n) && (upds >= 32n))) {
-        return h2.hpackerr("too many HPACK dynamic table size updates");
-      } else if (((!(prefix === 5n)) && (count >= 128n))) {
-        return h2.hpackerr("too many decoded header fields");
-      } else {
-        const __xar_m = h2.acrH2HpackDecode(ctx, al_sub(block, pos, next));
-        if (false) {
-          return h2.hpackerr(detail);
-        }
-        if (false) {
-          if ((fields === null)) {
-            return gsHpackDecode(ctx1, block, next, size, count, al_wrap((upds + 1n)), acc);
-          } else {
-            const p = head(fields);
-            const total = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(p)) + al_len(tail(p))))))));
-            if ((total > 65536n)) {
-              return h2.hpackerr("decoded header list exceeds 64 KiB");
-            } else {
-              return gsHpackDecode(ctx1, block, next, total, al_wrap((count + 1n)), upds, cons(p, acc));
-            }
-          }
-        }
-        return null;
-      }
-    }
-  }
-
   /** Decode before admitting the stream, since all header blocks share a dynamic table. */
   // local
   /** @caps (!io !actors !e !try) */
   function gsFinishHeaders(st: GsConn, sid: bigint, block: string, es: boolean, atNs: bigint): GsConn | null {
-    const __xar_m = gsHpackDecode(gsconnDec(st), block, 0n, 0n, 0n, 0n, null);
+    const __xar_m = gc.gsHpackDecode(gsconnDec(st), block, 0n, 0n, 0n, 0n, null);
     if (false) {
       return gsFatal(st, 9n, detail);
     }
@@ -2888,7 +1822,7 @@ export namespace acr_grpc {
           return gsReset(st1, sid, 5n);
         } else if ((!al_truthy(es))) {
           return gsReset(st1, sid, 1n);
-        } else if ((!(al_equal(gsreqhdrsErr(gsParseHdrs(pairs, true, null, makeGsreqhdrs("", new Map(), new Map()), new Map())), "")))) {
+        } else if ((!(al_equal(gc.gsreqhdrsErr(gc.gsParseHdrs(pairs, true, null, gc.makeGsreqhdrs("", new Map(), new Map()), new Map())), "")))) {
           return gsReset(st1, sid, 1n);
         } else {
           const s1 = gsstreamWithRemoteClosed(s, true);
@@ -2913,26 +1847,6 @@ export namespace acr_grpc {
     return null;
   }
 
-  /** Strip PADDED and PRIORITY fields from a validated HEADERS payload. */
-  // local
-  function stripHeaders(flags: bigint, payload: string): string {
-    const padded = al_bool((!((flags & 8n) === 0n)));
-    const prio = al_bool((!((flags & 32n) === 0n)));
-    const pad = (al_truthy(padded) ? al_at(payload, 0n) : 0n);
-    const start = al_wrap(((al_truthy(padded) ? 1n : 0n) + (al_truthy(prio) ? 5n : 0n)));
-    return al_sub(payload, start, al_wrap((al_len(payload) - pad)));
-  }
-
-  /** Strip PADDED bytes from a validated DATA payload. */
-  // local
-  function stripData(flags: bigint, payload: string): string {
-    if (((flags & 8n) === 0n)) {
-      return payload;
-    } else {
-      return al_sub(payload, 1n, al_wrap((al_len(payload) - al_at(payload, 0n))));
-    }
-  }
-
   /** Handle HEADERS: start a CONTINUATION sequence or finish the block now. */
   // local
   /** @caps (!io !actors !e !try) */
@@ -2940,7 +1854,7 @@ export namespace acr_grpc {
     const flags = h2.h2frameFlags(frame);
     const sid = h2.h2frameStreamId(frame);
     const es = al_bool((!((flags & 1n) === 0n)));
-    const block = stripHeaders(flags, h2.h2framePayload(frame));
+    const block = gc.stripHeaders(flags, h2.h2framePayload(frame));
     if (((flags & 4n) === 0n)) {
       return gsconnWithContAt(
         gsconnWithContEs(gsconnWithContChunks(gsconnWithContSid(st, sid), [block]), es),
@@ -2948,16 +1862,6 @@ export namespace acr_grpc {
       );
     } else {
       return gsFinishHeaders(st, sid, block, es, atNs);
-    }
-  }
-
-  /** Sum of fragment lengths. */
-  // local
-  function chunksLen(xs: readonly string[], acc: bigint): bigint {
-    if ((xs === null)) {
-      return acc;
-    } else {
-      return chunksLen(tail(xs), al_wrap((acc + al_len(head(xs)))));
     }
   }
 
@@ -2973,7 +1877,7 @@ export namespace acr_grpc {
       return gsFatal(st, 1n, "expected CONTINUATION");
     } else {
       const chunks = cons(h2.h2framePayload(frame), gsconnContChunks(st));
-      if (((al_len(chunks) > 64n) || (chunksLen(chunks, 0n) > 262144n))) {
+      if (((al_len(chunks) > 64n) || (gc.chunksLen(chunks, 0n) > 262144n))) {
         return gsFatal(st, 11n, "header block too large");
       } else if (((h2.h2frameFlags(frame) & 4n) === 0n)) {
         return gsconnWithContChunks(st, chunks);
@@ -3052,7 +1956,7 @@ export namespace acr_grpc {
         return gsReset(st0, sid, 3n);
       } else {
         const s = ss.get(sid);
-        const data = stripData(flags, payload);
+        const data = gc.stripData(flags, payload);
         const total = al_wrap((gsstreamRecvBytes(s) + al_len(data)));
         if ((total > al_wrap((grpcserveroptsMaxRecv(gsconnOpts(st0)) + 5n)))) {
           return gsReject(st0, sid, es, 8n, "request exceeds max receive message size");
@@ -3109,8 +2013,8 @@ export namespace acr_grpc {
     if ((off >= al_len(p))) {
       return makeGsset(0n, st);
     } else {
-      const id = rdU16(p, off);
-      const v = rdU32(p, al_wrap((off + 2n)));
+      const id = gc.rdU16(p, off);
+      const v = gc.rdU32(p, al_wrap((off + 2n)));
       const next = al_wrap((off + 6n));
       if ((id === 1n)) {
         return gsSettingsLoop(gsconnWithEnc(st, h2.acrH2HpackSetProtoMax(gsconnEnc(st), v)), p, next);
@@ -3227,7 +2131,7 @@ export namespace acr_grpc {
     } else if ((ftype === 7n)) {
       return gsconnWithGoawayIn(st, true);
     } else if ((ftype === 8n)) {
-      return gsOnWindowUpdate(st, sid, (rdU32(payload, 0n) & 2147483647n));
+      return gsOnWindowUpdate(st, sid, (gc.rdU32(payload, 0n) & 2147483647n));
     } else if ((ftype === 9n)) {
       return gsFatal(st, 1n, "unexpected CONTINUATION");
     } else {
@@ -3269,8 +2173,12 @@ export namespace acr_grpc {
     if ((off >= al_len(data))) {
       return true;
     } else {
-      const end = imin(al_len(data), al_wrap((off + gsWriteChunk())));
-      return (al_truthy(trWriteAll(tr, al_sub(data, off, end), ms)) ? gsWriteLoop(tr, data, end, ms) : null);
+      const end = gc.imin(al_len(data), al_wrap((off + gsWriteChunk())));
+      return (
+        al_truthy(gt.trWriteAll(tr, al_sub(data, off, end), ms))
+          ? gsWriteLoop(tr, data, end, ms)
+          : null
+      );
     }
   }
 
@@ -3296,7 +2204,7 @@ export namespace acr_grpc {
     return gsWriteOutMs(st, (
       al_truthy(gsconnGotSettings(st))
         ? gsWriteMs()
-        : msUntil(gsconnPrefaceUntil(st), net.acrMonotonicNs())
+        : gc.msUntil(gsconnPrefaceUntil(st), net.acrMonotonicNs())
     ));
   }
 
@@ -3305,7 +2213,7 @@ export namespace acr_grpc {
   /** @caps (!io !actors !try !e) */
   function gsShutdown(st: GsConn): boolean {
     gsCancelAll(st, mapKeys(gsconnStreams(st)));
-    return trClose(gsconnTr(st));
+    return gt.trClose(gsconnTr(st));
   }
 
   /**
@@ -3368,8 +2276,8 @@ export namespace acr_grpc {
     } else {
       const s = streams.get(head(keys));
       const d = gsstreamDeadline(s);
-      const u1 = ((d > 0n) ? imin(until, d) : until);
-      const u2 = (al_truthy(gsAwaitingP(s)) ? imin(u1, al_wrap((gsstreamRxAt(s) + idleNs))) : u1);
+      const u1 = ((d > 0n) ? gc.imin(until, d) : until);
+      const u2 = (al_truthy(gsAwaitingP(s)) ? gc.imin(u1, al_wrap((gsstreamRxAt(s) + idleNs))) : u1);
       return gsNextDeadline(streams, tail(keys), u2, idleNs);
     }
   }
@@ -3437,7 +2345,7 @@ export namespace acr_grpc {
     const until = (
       al_truthy(gsSendableP(s, mapKeys(ss)))
         ? now
-        : gsNextDeadline(ss, mapKeys(ss), (al_truthy(inCont) ? imin(baseUntil, contUntil) : baseUntil), idleNs)
+        : gsNextDeadline(ss, mapKeys(ss), (al_truthy(inCont) ? gc.imin(baseUntil, contUntil) : baseUntil), idleNs)
     );
     if ((al_truthy(init) && (now >= gsconnPrefaceUntil(s)))) {
       gsShutdown(s);
@@ -3454,7 +2362,7 @@ export namespace acr_grpc {
     } else {
       const s1 = gsconnWithWbuf(s, null);
       const r = (() => {
-        const __xar_msg = recvTimeout(msUntil(until, net.acrMonotonicNs())); // recv-match
+        const __xar_msg = recvTimeout(gc.msUntil(until, net.acrMonotonicNs())); // recv-match
         if (__xar_msg === null) {
           return s1;
         } else {
@@ -3462,7 +2370,7 @@ export namespace acr_grpc {
           if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GsInFrame")) {
             const frame = __xar_m.frame;
             const atNs = __xar_m.atNs;
-            if (al_truthy(grpcSend(reader, GsReadNext()))) {
+            if (al_truthy(gt.grpcSend(reader, GsReadNext()))) {
               return gsOnFrame(gsCheckDeadlines(s1), frame, atNs);
             } else {
               gsShutdown(s1);
@@ -3542,7 +2450,7 @@ export namespace acr_grpc {
     const reader: Pid<GsReadAck> = spawn(
       (() => {
         monitor(me);
-        trWatch(tr);
+        gt.trWatch(tr);
         return gsReaderPreface(tr, "", me);
       }),
       null
@@ -3608,7 +2516,7 @@ export namespace acr_grpc {
     if ((ks === null)) {
       return true;
     } else {
-      if (al_truthy(grpcSend(head(ks), GsStop()))) {
+      if (al_truthy(gt.grpcSend(head(ks), GsStop()))) {
         null;
       } else {
         sup.exitActor(head(ks), sym("kill"));
@@ -3633,7 +2541,7 @@ export namespace acr_grpc {
       } else {
         spawn(
           (() => {
-            return trClose(tr);
+            return gt.trClose(tr);
           }),
           null
         );
@@ -3662,7 +2570,7 @@ export namespace acr_grpc {
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GsMgrAccept")) {
           const acceptor = __xar_m.acceptor;
           const deadline = __xar_m.deadline;
-          grpcSend(acceptor, GsAcceptAcked(deadline, null));
+          gt.grpcSend(acceptor, GsAcceptAcked(deadline, null));
           return gsMgrDrain(m, deadlineNs);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GsMgrAcceptorDone")) {
@@ -3686,7 +2594,7 @@ export namespace acr_grpc {
   /** @caps (!io !actors !e !try) */
   function gsMgrAdmit(m: GsMgr, tr: h2.H2transport, pc: string, acceptor: Pid<GsAcceptAck>, deadline: bigint): GsMgr {
     if (((!(net.acrMonotonicNs() < deadline)) || (al_len(gsmgrConns(m)) >= gsConnCap()))) {
-      grpcSend(acceptor, GsAcceptAcked(deadline, null));
+      gt.grpcSend(acceptor, GsAcceptAcked(deadline, null));
       return m;
     } else {
       const dispatch = gsmgrRoutesDispatch(m);
@@ -3699,9 +2607,9 @@ export namespace acr_grpc {
         null
       );
       monitor(c);
-      if (al_truthy(grpcSend(acceptor, GsAcceptAcked(deadline, true)))) {
+      if (al_truthy(gt.grpcSend(acceptor, GsAcceptAcked(deadline, true)))) {
         null;
-      } else if (al_truthy(grpcSend(c, GsStop()))) {
+      } else if (al_truthy(gt.grpcSend(c, GsStop()))) {
         null;
       } else {
         sup.exitActor(c, sym("kill"));
@@ -3737,7 +2645,7 @@ export namespace acr_grpc {
       const replyTo = __xar_msg.replyTo;
       gsStopConns(mapKeys(gsmgrConns(m)));
       const ok = gsMgrDrain(m, al_wrap((net.acrMonotonicNs() + al_wrap((al_wrap((grpcserveroptsHandshakeMs(gsmgrOpts(m)) + 3000n)) * 1000000n)))));
-      grpcSend(replyTo, GsMgrStopped(ok));
+      gt.grpcSend(replyTo, GsMgrStopped(ok));
       return sym("stopped");
     }
     return null;
@@ -3764,7 +2672,7 @@ export namespace acr_grpc {
   function gsTlsHsOne(fd: bigint, cfg: tls.Tlsservercfg, tmo: bigint, mgr: Pid<GsMgrMsg>, lp: Pid<GsPoolMsg>): string {
     const link = tlsLink(tls.acrTlsAcceptFdOpts(fd, cfg, tmo));
     const me: Pid<GsAcceptAck> = self();
-    grpcSend(lp, GsHsDone(me));
+    gt.grpcSend(lp, GsHsDone(me));
     if ((link === null)) {
       return sym("failed");
     } else {
@@ -3816,7 +2724,7 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors) */
   function gsHsDrain(hs: GsHs, until: bigint): boolean {
-    const left = msUntil(until, net.acrMonotonicNs());
+    const left = gc.msUntil(until, net.acrMonotonicNs());
     if (((al_len(hs) === 0n) || (left === 0n))) {
       return al_bool((al_len(hs) === 0n));
     } else {
@@ -3867,7 +2775,7 @@ export namespace acr_grpc {
     } else if ((net.acrTcpReadOpt(lfd, 0n, 0n) === null)) {
       gsHsCancel(hs1, mapKeys(hs1));
       gsHsDrain(hs1, al_wrap((net.acrMonotonicNs() + 2000000000n)));
-      grpcSend(mgr, GsMgrAcceptorDone());
+      gt.grpcSend(mgr, GsMgrAcceptorDone());
       return sym("stopped");
     } else {
       {
@@ -3890,7 +2798,7 @@ export namespace acr_grpc {
   /** @caps (!io !actors !try) */
   function gsHandoff(mgr: Pid<GsMgrMsg>, tr: h2.H2transport, pc: string): boolean {
     const deadline = al_wrap((net.acrMonotonicNs() + 1000000000n));
-    if ((al_truthy(grpcSend(mgr, GsMgrAccept(tr, pc, self(), deadline))) &&
+    if ((al_truthy(gt.grpcSend(mgr, GsMgrAccept(tr, pc, self(), deadline))) &&
       al_truthy((() => {
         const __xar_msg = recv(); // recv-match
         if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "GsAcceptAcked")) {
@@ -3910,7 +2818,7 @@ export namespace acr_grpc {
       })()))) {
       return true;
     } else {
-      trClose(tr);
+      gt.trClose(tr);
       return null;
     }
   }
@@ -3924,7 +2832,7 @@ export namespace acr_grpc {
       gsHandoff(mgr, h2.h2tcptransport(fd), "");
       return gsTcpAcceptLoop(lfd, mgr);
     } else if ((net.acrTcpReadOpt(lfd, 0n, 0n) === null)) {
-      grpcSend(mgr, GsMgrAcceptorDone());
+      gt.grpcSend(mgr, GsMgrAcceptorDone());
       return sym("stopped");
     } else {
       {
@@ -4015,7 +2923,7 @@ export namespace acr_grpc {
     } else if (((al_len(s) === 0n) || (al_len(s) > 9n))) {
       return -1n;
     } else {
-      return parseDigits(s, 0n, al_len(s), 0n);
+      return gc.parseDigits(s, 0n, al_len(s), 0n);
     }
   }
 
@@ -4194,7 +3102,7 @@ export namespace acr_grpc {
       ["user-agent", "alien-grpc/1.0"]
     ]);
     const b1 = ((timeoutMs > 0n) ? mapPut(base, "grpc-timeout", grpcFormatTimeout(timeoutMs)) : base);
-    return pairsToMap(mdToWire(md, mapKeys(md), null), b1);
+    return gc.pairsToMap(gc.mdToWire(md, mapKeys(md), null), b1);
   }
 
   /** Parse a grpc-status value: a decimal code, or -1 when malformed. */
@@ -4203,7 +3111,7 @@ export namespace acr_grpc {
     if (((al_len(s) === 0n) || (al_len(s) > 2n))) {
       return -1n;
     } else {
-      const v = parseDigits(s, 0n, al_len(s), 0n);
+      const v = gc.parseDigits(s, 0n, al_len(s), 0n);
       if ((v > 16n)) {
         return -1n;
       } else {
@@ -4226,8 +3134,8 @@ export namespace acr_grpc {
   function interpret(res: h2.H2result): GrpcStreamResponse {
     const __xar_m = res;
     if (false) {
-      const headers = mdDecode(hdrs);
-      const trailers = mdDecode(trl);
+      const headers = gc.mdDecode(hdrs);
+      const trailers = gc.mdDecode(trl);
       const src = (((al_len(trl) === 0n) && (al_len(body) === 0n)) ? hdrs : trl);
       const code = parseStatus(al_map_get_or(src, "grpc-status", ""));
       const msg = grpcPctDecode(al_map_get_or(src, "grpc-message", ""));
@@ -4239,7 +3147,7 @@ export namespace acr_grpc {
           headers,
           trailers
         );
-      } else if (((!(al_truthy(grpcContentTypeP(al_map_get_or(hdrs, "content-type", ""))))) &&
+      } else if (((!(al_truthy(gc.grpcContentTypeP(al_map_get_or(hdrs, "content-type", ""))))) &&
         ((code < 0n) || (code === 0n)))) {
         return makeGrpcstreamresponse(2n, "invalid response content-type", null, headers, trailers);
       } else if ((code < 0n)) {
@@ -4309,7 +3217,7 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors) */
   function callH2(client: h2.H2client, path: string, body: string, md: ReadonlyMap<string, string>, timeoutP: boolean, until: bigint): h2.H2result {
-    const left = msUntil(until, net.acrMonotonicNs());
+    const left = gc.msUntil(until, net.acrMonotonicNs());
     if ((left === 0n)) {
       return h2.h2err("request timeout");
     } else {
@@ -4321,7 +3229,7 @@ export namespace acr_grpc {
         body,
         left
       );
-      const remaining = msUntil(until, net.acrMonotonicNs());
+      const remaining = gc.msUntil(until, net.acrMonotonicNs());
       const r = ((remaining === 0n) ? h2.h2err("request timeout") : h2.acrH2Await(handle, remaining));
       const sid = h2.h2streamhandleStreamId(handle);
       {
@@ -4430,7 +3338,7 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors) */
   function callAwait(proxy: Pid<GrpcCallReply>, until: bigint): h2.H2result {
-    const __xar_msg = recvTimeout(msUntil(until, net.acrMonotonicNs())); // recv-match
+    const __xar_msg = recvTimeout(gc.msUntil(until, net.acrMonotonicNs())); // recv-match
     if (__xar_msg === null) {
       return callWindDown(proxy);
     } else {
@@ -4469,13 +3377,13 @@ export namespace acr_grpc {
     if ((!al_truthy(grpcPathOk(path)))) {
       return grpcStreamError(3n, "invalid grpc request path");
     } else {
-      const wait = ((timeoutMs > 0n) ? imin(timeoutMs, 86400000n) : 3600000n);
+      const wait = ((timeoutMs > 0n) ? gc.imin(timeoutMs, 86400000n) : 3600000n);
       const until = al_wrap((net.acrMonotonicNs() + al_wrap((wait * 1000000n))));
       const me: Pid<GrpcCallReply> = self();
       const proxy: Pid<GrpcCallReply> = spawn(
         (() => {
           const r = callH2(grpcclientH2(c), path, body, md, al_bool((timeoutMs > 0n)), until);
-          if ((msUntil(until, net.acrMonotonicNs()) > 0n)) {
+          if ((gc.msUntil(until, net.acrMonotonicNs()) > 0n)) {
             send(me, GrpcCallDone(self(), r));
           }
           return sym("done");
@@ -4541,10 +3449,10 @@ export namespace acr_grpc {
       return h2.acrH2Close(grpcclientH2(c));
     }
     if (false) {
-      const until = tlsUntil(5000n);
+      const until = gt.tlsUntil(5000n);
       monitor(writer);
       const ok = h2.acrH2Close(grpcclientH2(c));
-      const __xar_msg = recvTimeout(tlsLeft(until)); // recv-match
+      const __xar_msg = recvTimeout(gt.tlsLeft(until)); // recv-match
       if (__xar_msg === null) {
         return null;
       } else {

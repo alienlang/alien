@@ -1,0 +1,179 @@
+;;; lib/acr_grpc_tls.aln -- Split-Direction TLS 1.3 Record Layer & Transport I/O for ACR gRPC
+;;; Macro-free internal helper sub-module imported by lib/acr_grpc.aln.
+
+(module acr_grpc_tls
+  (export
+    grpc-send
+    GrpcTlsDir make-grpctlsdir grpctlsdir-secret grpctlsdir-key grpctlsdir-iv
+    grpctlsdir-seq-hi grpctlsdir-seq-lo
+    GrpcTlsPost make-grpctlspost grpctlspost-parts grpctlspost-have grpctlspost-need
+    tls-until tls-left tls-dir-live tls-dir-next tls-dir-rotate
+    tls-record-write tls-write-update tls-record-read tls-ticket-ok
+    tr-watch tr-read tr-write-all tr-close)
+  (import acr_net :as net)
+  (import acr_h2 :as h2)
+  (import acr_tls :as tls)
+  (import acr_grpc_codec :as gc)
+
+  ;; Catch mailbox-full errors on control paths that must still release ownership.
+  (def (grpc-send m) ((to (pid m)) (msg m)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send to msg) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+
+  ;; A single TLS application direction; each actor owns only its own record keys and sequence.
+  (struct GrpcTlsDir (secret str) (key str) (iv str) (seq-hi i64) (seq-lo i64))
+
+  ;; Create an I/O deadline once, not once per record or TCP wait.
+  (def tls-until ((ms i64)) -> i64 !io
+    (if (fx< ms 0) -1 (fx+ (net/acr-monotonic-ns) (fx* (gc/imin ms 86400000) 1000000))))
+
+  ;; Get the remaining budget for a record-layer socket operation.
+  (def tls-left ((until i64)) -> i64 !io
+    (if (fx< until 0) -1 (gc/ms-until until (net/acr-monotonic-ns))))
+
+  ;; Reserve the final record number to detect exhaustion before nonce reuse.
+  (def tls-dir-live ((d GrpcTlsDir)) -> bool
+    (not (and (fx= (grpctlsdir-seq-hi d) 4294967295) (fx= (grpctlsdir-seq-lo d) 4294967295))))
+
+  ;; Advance after exactly one successfully authenticated or transmitted record.
+  (def tls-dir-next ((d GrpcTlsDir)) -> GrpcTlsDir
+    (let ((lo (fx+ (grpctlsdir-seq-lo d) 1)))
+      (if (fx> lo 4294967295)
+        (grpctlsdir-with-seq-hi (grpctlsdir-with-seq-lo d 0) (fx+ (grpctlsdir-seq-hi d) 1))
+        (grpctlsdir-with-seq-lo d lo))))
+
+  ;; KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
+  (def tls-dir-rotate ((d GrpcTlsDir)) -> GrpcTlsDir
+    (let ((sec (tls/hkdf-expand-label (grpctlsdir-secret d) "traffic upd" "" 32)))
+      (make-grpctlsdir sec (tls/hkdf-expand-label sec "key" "" (len (grpctlsdir-key d)))
+        (tls/hkdf-expand-label sec "iv" "" 12) 0 0)))
+
+  ;; XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+  (def- tls-nonce-xor ((iv str) (seq str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (tls-nonce-xor iv seq (fx- i 1) (cons (bytes-byte (fxxor (byte iv i) (byte seq i))) acc))))
+
+  ;; Derive the nonce from the current direction's record sequence.
+  (def- tls-dir-nonce ((d GrpcTlsDir)) -> str
+    (tls-nonce-xor (grpctlsdir-iv d) (cat (gc/u32-be 0) (gc/u32-be (grpctlsdir-seq-hi d)) (gc/u32-be (grpctlsdir-seq-lo d))) 11 nil))
+
+  ;; Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
+  (def tls-record-write ((fd i64) (d GrpcTlsDir) (typ i64) (body str) (until i64)) -> bool !io
+    (if (not (tls-dir-live d)) nil
+      (let* ((key (grpctlsdir-key d))
+             (nonce (tls-dir-nonce d))
+             (header (cat (bytes-byte 23) (gc/u16-be 771) (gc/u16-be (fx+ (len body) 17))))
+             (inner (cat body (bytes-byte typ)))
+             (wire (cat header (if (fx= (len key) 16) (tls/aes128-gcm-encrypt key nonce header inner)
+                                (tls/aead-encrypt key nonce header inner))))
+             (left (tls-left until)))
+        (and (not (fx= left 0)) (equal (net/acr-tcp-write-opt fd wire left) (len wire))))))
+
+  ;; Emit one KeyUpdate under the old key; return the next write epoch only on success.
+  (def tls-write-update ((fd i64) (d GrpcTlsDir) (request bool) (until i64)) -> (? GrpcTlsDir) !io
+    (if (tls-record-write fd d 22 (cat (bytes-byte 24) (gc/u32-be (if request 257 256))) until)
+      (tls-dir-rotate d) nil))
+
+  ;; Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
+  (def- tls-read-exact ((fd i64) (n i64) (until i64) (acc (list str))) -> (? str) !io
+    (if (fx= n 0) (bytes-concat (reverse acc))
+      (let* ((left (tls-left until))
+             (c (if (fx= left 0) nil (net/acr-tcp-read-opt fd n left))))
+        (if (or (null c) (fx= (len c) 0)) nil
+          (tls-read-exact fd (fx- n (len c)) until (cons c acc))))))
+
+  ;; Remove authenticated padding and reject invalid inner types or oversized content.
+  (def- tls-inner ((s str) (i i64)) -> (? (pair i64 str))
+    (if (fx< i 0) nil
+      (let ((typ (byte s i)))
+        (cond
+          ((fx= typ 0) (tls-inner s (fx- i 1)))
+          ((and (fx<= i 16384) (or (fx= typ 23) (and (fx> i 0) (or (fx= typ 21) (fx= typ 22)))))
+           (cons typ (sub s 0 i)))
+          (t nil)))))
+
+  ;; Authenticate exactly one encrypted application-epoch record, keeping its type visible.
+  (def tls-record-read ((fd i64) (d GrpcTlsDir) (until i64)) -> (? (pair i64 str)) !io
+    (let ((header (if (tls-dir-live d) (tls-read-exact fd 5 until nil) nil)))
+      (if (or (null header) (not (fx= (byte header 0) 23)) (not (fx= (gc/rd-u16 header 1) 771))) nil
+        (let* ((n (gc/rd-u16 header 3))
+               (wire (if (and (fx>= n 17) (fx<= n 16640)) (tls-read-exact fd n until nil) nil))
+               (key (grpctlsdir-key d))
+               (nonce (tls-dir-nonce d))
+               (inner (cond
+                        ((null wire) nil)
+                        ((fx= (len key) 16) (tls/aes128-gcm-decrypt key nonce header wire))
+                        (t (tls/aead-decrypt key nonce header wire)))))
+          (if (null inner) nil (tls-inner inner (fx- (len inner) 1)))))))
+
+  ;; Skip length-prefixed NewSessionTicket extensions, rejecting any truncated extension.
+  (def- tls-ticket-extensions ((msg str) (off i64) (end i64)) -> bool
+    (cond
+      ((fx= off end) t)
+      ((fx> (fx+ off 4) end) nil)
+      (t (tls-ticket-extensions msg (fx+ (fx+ off 4) (gc/rd-u16 msg (fx+ off 2))) end))))
+
+  ;; Tickets are deliberately not cached, but must still have well-formed vectors.
+  (def tls-ticket-ok ((msg str)) -> bool
+    (let ((end (len msg)))
+      (and (fx>= end 17)
+           (let ((ticket (fx+ 13 (byte msg 12))))
+             (and (fx<= (fx+ ticket 2) end)
+                  (let* ((n (gc/rd-u16 msg ticket))
+                         (ext (fx+ (fx+ ticket 2) n)))
+                    (and (fx> n 0) (fx<= (fx+ ext 2) end)
+                         (fx= (fx+ (fx+ ext 2) (gc/rd-u16 msg ext)) end)
+                         (tls-ticket-extensions msg (fx+ ext 2) end))))))))
+
+  ;; A bounded in-progress post-handshake message, with fragments held newest first.
+  (struct GrpcTlsPost (parts (list str)) (have i64) (need i64))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Server Transport I/O (TCP or actor-backed transport)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Monitor an actor-backed transport's reader so a blocked read wakes if it exits.
+  (def tr-watch ((tr h2/H2Transport)) -> bool !actors
+    (match tr
+      ((h2/H2ActorTransport reader _w) (monitor reader) t)
+      (_ nil)))
+
+  ;; Read up to max-bytes from tr waiting indefinitely; "" on EOF and nil on error.
+  (def tr-read ((tr h2/H2Transport) (max-bytes i64)) -> (? str) (!io !actors)
+    (match tr
+      ((h2/H2TcpTransport fd) (net/acr-tcp-read-opt fd max-bytes -1))
+      ((h2/H2ActorTransport reader _w)
+       (let (((me (pid h2/H2TransportReply)) (self)))
+         (send reader (h2/H2TrRead me max-bytes -1))
+         (recv-match
+           ((h2/H2TrReadRes from data) :when (equal from reader) data)
+           ((list 'down p _) :when (equal p reader) nil))))))
+
+  ;; Write all bytes under one budget, treating a full writer mailbox as a transport failure.
+  (def tr-write-all ((tr h2/H2Transport) (data str) (tmo i64)) -> bool (!io !actors !try)
+    (match tr
+      ((h2/H2TcpTransport fd)
+       (let ((w (net/acr-tcp-write-opt fd data tmo)))
+         (and (not (null w)) (fx>= w (len data)))))
+      ((h2/H2ActorTransport _r writer)
+       (let (((me (pid h2/H2TransportReply)) (self)))
+         (and (grpc-send writer (h2/H2TrWrite me data tmo))
+              (let ((w (recv-match
+                         ((h2/H2TrWriteRes from wrote) :when (equal from writer) wrote)
+                         ((:after tmo) nil))))
+                (and (not (null w)) (fx>= w (len data)))))))))
+
+  ;; Close the transport and report success only when its socket closure is confirmed.
+  (def tr-close ((tr h2/H2Transport)) -> bool (!io !actors !try)
+    (match tr
+      ((h2/H2TcpTransport fd) (net/acr-tcp-close fd))
+      ((h2/H2ActorTransport reader writer)
+       (let* (((me (pid h2/H2TransportReply)) (self))
+              (ok (and (grpc-send writer (h2/H2TrClose me))
+                       (recv-match
+                         ((h2/H2TrCloseRes from res) :when (equal from writer) res)
+                         ((:after 5000) nil)))))
+         (grpc-send reader (h2/H2TrClose me))
+         ok)))))
