@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 252 fns, 28 structs | 121 effectful]
+# [Alien pure view (python) | 183 fns, 25 structs | 110 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -12,7 +12,6 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
-def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -59,6 +58,10 @@ import acr_proto as pb
 import acr_supervisor as sup
 
 import result
+
+import acr_grpc_codec as gc
+
+import acr_grpc_tls as gt
 
 # gRPC status 0: the call completed successfully.
 def acr_grpc__grpc_ok() -> int:
@@ -465,13 +468,6 @@ class AcrGrpc__GsConn:
     rx_progress: int
     watchers: dict[Pid[AcrGrpc__GsWatchMsg], bool]
 
-# Validated request header block: err is "" when well-formed.
-@dataclass(frozen=True)
-class AcrGrpc__GsReqHdrs:
-    err: str
-    pseudo: dict[str, str]
-    headers: dict[str, str]
-
 # Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 @dataclass(frozen=True)
 class AcrGrpc__GsSet:
@@ -484,464 +480,39 @@ class AcrGrpc__GsPass:
     st: AcrGrpc__GsConn
     progressed: bool
 
-# Smaller of two integers.
-# local
-def acr_grpc__imin(a: int, b: int) -> int:
-    if (a < b):
-        return a
-    else:
-        return b
-
-# Convert a monotonic deadline to a receive timeout without expiring early.
-# local
-def acr_grpc__ms_until(deadline: int, now: int) -> int:
-    if (deadline <= now):
-        return 0
-    else:
-        return acr_grpc__ceil_div(al_wrap((deadline - now)), 1000000)
-
-# Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
-# macro
-def acr_grpc__grpc_be_bytes(value, width):
-    octets = (lambda self, i, acc: (
-        acc
-        if al_num_eq(i, width)
-        else (
-            lambda v:
-                self(self, (i + 1), cons([sym("bytes-byte"), [sym("fxand"), v, 255]], acc))
-        )((value if al_num_eq(i, 0) else [sym("fxshr"), value, (i * 8)]))
-    ))
-    return cons(sym("cat"), octets(octets, 0, None))
-
-# Encode v as 4 big-endian bytes.
-# local
-def acr_grpc__u32_be(v: int) -> str:
-    return acr_grpc__grpc_be_bytes(v, 4)
-
-# Encode v as 2 big-endian bytes.
-# local
-def acr_grpc__u16_be(v: int) -> str:
-    return acr_grpc__grpc_be_bytes(v, 2)
-
-# Read a big-endian 16-bit integer at off.
-# local
-def acr_grpc__rd_u16(s: str, off: int) -> int:
-    return (al_wrap((al_at(s, off) << 8)) | al_at(s, al_wrap((off + 1))))
-
-# Read a big-endian 32-bit integer at off.
-# local
-def acr_grpc__rd_u32(s: str, off: int) -> int:
-    return (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
-
-# True when s begins with prefix.
-# local
-def acr_grpc__starts_with(s: str, prefix: str) -> bool:
-    return (al_bool((al_len(s) >= al_len(prefix))) and al_equal(al_sub(s, 0, al_len(prefix)), prefix))
-
-# True when s ends with suffix.
-# local
-def acr_grpc__ends_with(s: str, suffix: str) -> bool:
-    n = al_len(s)
-    k = al_len(suffix)
-    return (al_bool((n >= k)) and al_equal(al_sub(s, al_wrap((n - k)), n), suffix))
-
-# Upper-case hexadecimal digit for a nibble.
-# local
-def acr_grpc__hex_char(n: int) -> str:
-    return al_sub("0123456789ABCDEF", n, al_wrap((n + 1)))
-
-# Value of an ASCII hexadecimal digit, or -1.
-# local
-def acr_grpc__hex_val(c: int) -> int:
-    if ((c >= 48) and (c <= 57)):
-        return al_wrap((c - 48))
-    elif ((c >= 65) and (c <= 70)):
-        return al_wrap((c - 55))
-    elif ((c >= 97) and (c <= 102)):
-        return al_wrap((c - 87))
-    else:
-        return -1
-
-# Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
-# or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
-# local
-def acr_grpc__pct_enc_loop(s: str, i: int, n: int, acc: list[str]) -> str:
-    if (i >= n):
-        return bytes_concat(reverse(acc))
-    else:
-        c = al_at(s, i)
-        return acr_grpc__pct_enc_loop(s, al_wrap((i + 1)), n, cons(
-            (
-                ("%" + acr_grpc__hex_char((c >> 4)) + acr_grpc__hex_char((c & 15)))
-                if ((c < 32) or
-                    (c > 126) or
-                    al_num_eq(c, 37) or
-                    (al_num_eq(c, 32) and (al_num_eq(i, 0) or al_num_eq(i, al_wrap((n - 1))))))
-                else al_sub(s, i, al_wrap((i + 1)))
-            ),
-            acc
-        ))
-
 # Percent-encode a status message for the grpc-message header.
 def acr_grpc__grpc_pct_encode(s: str) -> str:
-    return acr_grpc__pct_enc_loop(s, 0, al_len(s), None)
-
-# Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires.
-# local
-def acr_grpc__pct_dec_loop(s: str, i: int, n: int, acc: list[str]) -> str:
-    if (i >= n):
-        return bytes_concat(reverse(acc))
-    else:
-        c = al_at(s, i)
-        if (al_num_eq(c, 37) and
-            (al_wrap((i + 2)) < n) and
-            (acr_grpc__hex_val(al_at(s, al_wrap((i + 1)))) >= 0) and
-            (acr_grpc__hex_val(al_at(s, al_wrap((i + 2)))) >= 0)):
-            return acr_grpc__pct_dec_loop(s, al_wrap((i + 3)), n, cons(
-                bytes_byte((al_wrap((acr_grpc__hex_val(al_at(s, al_wrap((i + 1)))) << 4)) | acr_grpc__hex_val(al_at(s, al_wrap((i + 2)))))),
-                acc
-            ))
-        else:
-            return acr_grpc__pct_dec_loop(s, al_wrap((i + 1)), n, cons(al_sub(s, i, al_wrap((i + 1))), acc))
+    return gc.grpc_pct_encode(s)
 
 # Decode a percent-encoded grpc-message value.
 def acr_grpc__grpc_pct_decode(s: str) -> str:
-    return acr_grpc__pct_dec_loop(s, 0, al_len(s), None)
-
-# The standard Base64 alphabet.
-# local
-def acr_grpc__b64_alpha() -> str:
-    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-# One Base64 output character for a 6-bit value.
-# local
-def acr_grpc__b64_char(v: int) -> str:
-    return al_sub(acr_grpc__b64_alpha(), v, al_wrap((v + 1)))
-
-# Padded Base64 encoding, three input bytes per step.
-# local
-def acr_grpc__b64_enc_loop(s: str, i: int, n: int, acc: list[str]) -> str:
-    if (i >= n):
-        return bytes_concat(reverse(acc))
-    else:
-        r = al_wrap((n - i))
-        b0 = al_at(s, i)
-        b1 = (al_at(s, al_wrap((i + 1))) if (r > 1) else 0)
-        b2 = (al_at(s, al_wrap((i + 2))) if (r > 2) else 0)
-        chunk = (acr_grpc__b64_char((b0 >> 2)) + acr_grpc__b64_char((al_wrap(((b0 & 3) << 4)) | (b1 >> 4))) + (acr_grpc__b64_char((al_wrap(((b1 & 15) << 2)) | (b2 >> 6))) if (r > 1) else "=") + (acr_grpc__b64_char((b2 & 63)) if (r > 2) else "="))
-        return acr_grpc__b64_enc_loop(s, al_wrap((i + 3)), n, cons(chunk, acc))
+    return gc.grpc_pct_decode(s)
 
 # Base64-encode binary metadata ("-bin" header values).
 def acr_grpc__grpc_base64_encode(s: str) -> str:
-    return acr_grpc__b64_enc_loop(s, 0, al_len(s), None)
-
-# Value of a standard RFC 4648 Base64 character, or -1.
-# local
-def acr_grpc__b64_val(c: int) -> int:
-    if ((c >= 65) and (c <= 90)):
-        return al_wrap((c - 65))
-    elif ((c >= 97) and (c <= 122)):
-        return al_wrap((c - 71))
-    elif ((c >= 48) and (c <= 57)):
-        return al_wrap((c + 4))
-    elif al_num_eq(c, 43):
-        return 62
-    elif al_num_eq(c, 47):
-        return 63
-    else:
-        return -1
-
-# Decode Base64 sextets from i, accumulating bits; nil on any invalid character.
-# local
-def acr_grpc__b64_dec_loop(s: str, i: int, n: int, bits: int, nbits: int, acc: list[str]) -> str | None:
-    if (i >= n):
-        if ((nbits >= 6) or (not al_num_eq((bits & al_wrap((al_wrap((1 << (nbits & 63))) - 1))), 0))):
-            return None
-        else:
-            return bytes_concat(reverse(acc))
-    else:
-        v = acr_grpc__b64_val(al_at(s, i))
-        if (v < 0):
-            return None
-        else:
-            b = ((al_wrap((bits << 6)) | v) & 4095)
-            nb = al_wrap((nbits + 6))
-            if (nb >= 8):
-                return acr_grpc__b64_dec_loop(s, al_wrap((i + 1)), n, b, al_wrap((nb - 8)), cons(bytes_byte(((b >> (al_wrap((nb - 8)) & 63)) & 255)), acc))
-            else:
-                return acr_grpc__b64_dec_loop(s, al_wrap((i + 1)), n, b, nb, acc)
-
-# Strip trailing '=' padding (at most two) before decoding.
-# local
-def acr_grpc__b64_unpadded_len(s: str, n: int, k: int) -> int:
-    if ((n > 0) and (k < 2) and al_num_eq(al_at(s, al_wrap((n - 1))), 61)):
-        return acr_grpc__b64_unpadded_len(s, al_wrap((n - 1)), al_wrap((k + 1)))
-    else:
-        return n
+    return gc.grpc_base64_encode(s)
 
 # Decode padded or unpadded Base64 (gRPC binary metadata); nil when malformed.
 def acr_grpc__grpc_base64_decode(s: str) -> str | None:
-    n = acr_grpc__b64_unpadded_len(s, al_len(s), 0)
-    r = (n % 4)
-    pad = al_wrap((al_len(s) - n))
-    if (al_num_eq(r, 1) or ((pad > 0) and ((r < 2) or (not al_num_eq(pad, al_wrap((4 - r))))))):
-        return None
-    else:
-        return acr_grpc__b64_dec_loop(s, 0, n, 0, 0, None)
-
-# Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
-# local
-def acr_grpc__parse_digits(s: str, i: int, n: int, acc: int) -> int:
-    if (i >= n):
-        return acc
-    else:
-        c = al_at(s, i)
-        if ((c >= 48) and (c <= 57)):
-            return acr_grpc__parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
-        else:
-            return -1
-
-# Ceiling division for non-negative operands.
-# local
-def acr_grpc__ceil_div(a: int, b: int) -> int:
-    return al_wrap((al_wrap((a + al_wrap((b - 1)))) // b))
-
-# Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
-# rounding sub-millisecond units up; -1 when malformed.
-def acr_grpc__grpc_parse_timeout(s: str) -> int:
-    n = al_len(s)
-    if ((n < 2) or (n > 9)):
-        return -1
-    else:
-        v = acr_grpc__parse_digits(s, 0, al_wrap((n - 1)), 0)
-        unit = al_at(s, al_wrap((n - 1)))
-        if (v < 0):
-            return -1
-        elif al_num_eq(unit, 72):
-            return al_wrap((v * 3600000))
-        elif al_num_eq(unit, 77):
-            return al_wrap((v * 60000))
-        elif al_num_eq(unit, 83):
-            return al_wrap((v * 1000))
-        elif al_num_eq(unit, 109):
-            return v
-        elif al_num_eq(unit, 117):
-            return acr_grpc__ceil_div(v, 1000)
-        elif al_num_eq(unit, 110):
-            return acr_grpc__ceil_div(v, 1000000)
-        else:
-            return -1
-
-# Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
-# one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
-def acr_grpc__grpc_format_timeout(ms: int) -> str:
-    if (ms <= 0):
-        return "0m"
-    elif (ms <= 99999999):
-        return (str(ms) + "m")
-    else:
-        return (str(acr_grpc__imin(al_wrap((al_wrap((ms // 1000)) + (0 if al_num_eq((ms % 1000), 0) else 1))), 99999999)) + "S")
-
-# Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
-def acr_grpc__grpc_http_status_to_code(status: int) -> int:
-    if al_num_eq(status, 400):
-        return 13
-    elif al_num_eq(status, 401):
-        return 16
-    elif al_num_eq(status, 403):
-        return 7
-    elif al_num_eq(status, 404):
-        return 12
-    elif (al_num_eq(status, 429) or
-        al_num_eq(status, 502) or
-        al_num_eq(status, 503) or
-        al_num_eq(status, 504)):
-        return 14
-    else:
-        return 2
-
-# True for a valid lowercase metadata name byte: a-z, 0-9, '-', '_', '.'.
-# local
-def acr_grpc__md_name_byte_ok(c: int) -> bool:
-    return (
-        (al_bool((c >= 97)) and al_bool((c <= 122))) or
-        (
-            (al_bool((c >= 48)) and al_bool((c <= 57))) or
-            (al_bool(al_num_eq(c, 45)) or (al_bool(al_num_eq(c, 95)) or al_bool(al_num_eq(c, 46))))
-        )
-    )
-
-# Check every byte of a metadata name from i.
-# local
-def acr_grpc__md_name_loop(s: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return True
-    elif al_truthy(acr_grpc__md_name_byte_ok(al_at(s, i))):
-        return acr_grpc__md_name_loop(s, al_wrap((i + 1)), n)
-    else:
-        return None
-
-# True for a non-empty, lowercase gRPC metadata name.
-# local
-def acr_grpc__md_name_ok(s: str) -> bool:
-    return (acr_grpc__md_name_loop(s, 0, al_len(s)) if (al_len(s) > 0) else None)
-
-# Check every byte of an ASCII metadata value from i (printable ASCII and space only).
-# local
-def acr_grpc__md_value_loop(s: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return True
-    elif ((al_at(s, i) >= 32) and (al_at(s, i) <= 126)):
-        return acr_grpc__md_value_loop(s, al_wrap((i + 1)), n)
-    else:
-        return None
-
-# True for a printable-ASCII metadata value.
-# local
-def acr_grpc__md_value_ok(s: str) -> bool:
-    return acr_grpc__md_value_loop(s, 0, al_len(s))
-
-# Names an application may never set as custom metadata (transport and gRPC-reserved headers).
-# local
-def acr_grpc__md_reserved(k: str) -> bool:
-    return al_or(
-        acr_grpc__starts_with(k, "grpc-"),
-        lambda: (
-            al_equal(k, "content-type") or
-            (
-                al_equal(k, "te") or
-                (
-                    al_equal(k, "user-agent") or
-                    (
-                        al_equal(k, "host") or
-                        (
-                            al_equal(k, "connection") or
-                            (
-                                al_equal(k, "keep-alive") or
-                                (
-                                    al_equal(k, "proxy-connection") or
-                                    (al_equal(k, "transfer-encoding") or (al_equal(k, "upgrade") or al_equal(k, "content-length")))
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
-
-# Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
-# are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
-# (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
-# local
-def acr_grpc__md_to_wire(md: dict[str, str], keys: list[str], acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    if (keys is None):
-        return reverse(acc)
-    else:
-        k0 = head(keys)
-        k = string_downcase(k0)
-        v0 = md.get(k0)
-        start = acr_grpc__md_left(v0, 0, al_len(v0))
-        v = (
-            v0
-            if al_truthy(acr_grpc__ends_with(k, "-bin"))
-            else al_sub(v0, start, acr_grpc__md_right(v0, start, al_len(v0)))
-        )
-        if ((not al_truthy(acr_grpc__md_name_ok(k))) or al_truthy(acr_grpc__md_reserved(k))):
-            return acr_grpc__md_to_wire(md, tail(keys), acc)
-        elif al_truthy(acr_grpc__ends_with(k, "-bin")):
-            return acr_grpc__md_to_wire(md, tail(keys), cons(cons(k, acr_grpc__grpc_base64_encode(v)), acc))
-        elif al_truthy(acr_grpc__md_value_ok(v)):
-            return acr_grpc__md_to_wire(md, tail(keys), cons(cons(k, v), acc))
-        else:
-            return acr_grpc__md_to_wire(md, tail(keys), acc)
-
-# Trim HTTP optional whitespace from the left of one metadata value.
-# local
-def acr_grpc__md_left(s: str, i: int, end: int) -> int:
-    if ((i < end) and (al_num_eq(al_at(s, i), 32) or al_num_eq(al_at(s, i), 9))):
-        return acr_grpc__md_left(s, al_wrap((i + 1)), end)
-    else:
-        return i
-
-# Trim HTTP optional whitespace from the right of one metadata value.
-# local
-def acr_grpc__md_right(s: str, start: int, end: int) -> int:
-    if ((start < end) and
-        (al_num_eq(al_at(s, al_wrap((end - 1))), 32) or al_num_eq(al_at(s, al_wrap((end - 1))), 9))):
-        return acr_grpc__md_right(s, start, al_wrap((end - 1)))
-    else:
-        return end
-
-# Decode each comma-separated binary metadata occurrence; nil if any occurrence is malformed.
-# local
-def acr_grpc__md_bin_decode(s: str, i: int, acc: list[str]) -> list[str]:
-    comma = bytes_find_byte(s, i, 44)
-    end = (al_len(s) if (comma < 0) else comma)
-    start = acr_grpc__md_left(s, i, end)
-    v = acr_grpc__grpc_base64_decode(al_sub(s, start, acr_grpc__md_right(s, start, end)))
-    if (v is None):
-        return None
-    elif (comma < 0):
-        return reverse(cons(v, acc))
-    else:
-        return acr_grpc__md_bin_decode(s, al_wrap((comma + 1)), cons(v, acc))
-
-# Use a key that cannot occur on the wire to retain repeated binary values alongside the first.
-# local
-def acr_grpc__md_bin_key(k: str) -> str:
-    return (":grpc-bin:" + k)
+    return gc.grpc_base64_decode(s)
 
 # Read all decoded occurrences of a binary metadata key, in wire order.
 # The ordinary metadata lookup still returns the first occurrence for compatibility.
 def acr_grpc__grpc_binary_metadata_values(md: dict[str, str], k: str) -> list[str]:
-    multi = acr_grpc__md_bin_key(k)
-    if (multi in md):
-        return acr_grpc__md_bin_decode(md.get(multi), 0, None)
-    elif (al_truthy(acr_grpc__ends_with(k, "-bin")) and (k in md)):
-        return [md.get(k)]
-    else:
-        return None
+    return gc.grpc_binary_metadata_values(md, k)
 
-# Decode binary metadata, retaining repeated occurrences and dropping malformed values.
-# local
-def acr_grpc__md_from_wire(hdrs: dict[str, str], keys: list[str], acc: dict[str, str]) -> dict[str, str]:
-    if (keys is None):
-        return acc
-    else:
-        k = head(keys)
-        v = hdrs.get(k)
-        if al_truthy(acr_grpc__ends_with(k, "-bin")):
-            ds = acr_grpc__md_bin_decode(v, 0, None)
-            return acr_grpc__md_from_wire(hdrs, tail(keys), (acc if (ds is None) else (map_put(acc, k, head(ds)) if (tail(ds) is None) else map_put(map_put(acc, k, head(ds)), acr_grpc__md_bin_key(k), v))))
-        else:
-            return acr_grpc__md_from_wire(hdrs, tail(keys), map_put(acc, k, v))
+# Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
+# rounding sub-millisecond units up; -1 when malformed.
+def acr_grpc__grpc_parse_timeout(s: str) -> int:
+    return gc.grpc_parse_timeout(s)
 
-# Decode all "-bin" values of a header map.
-# local
-def acr_grpc__md_decode(hdrs: dict[str, str]) -> dict[str, str]:
-    return acr_grpc__md_from_wire(hdrs, map_keys(hdrs), {})
+# Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+def acr_grpc__grpc_format_timeout(ms: int) -> str:
+    return gc.grpc_format_timeout(ms)
 
-# Convert a list of header pairs into a map (later duplicates overwrite earlier ones).
-# local
-def acr_grpc__pairs_to_map(ps: list[tuple[str, str]], acc: dict[str, str]) -> dict[str, str]:
-    if (ps is None):
-        return acc
-    else:
-        return acr_grpc__pairs_to_map(tail(ps), map_put(acc, head(head(ps)), tail(head(ps))))
-
-# True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
-# local
-def acr_grpc__grpc_content_type_p(ct: str) -> bool:
-    c = string_downcase(ct)
-    return (
-        True
-        if al_equal(c, "application/grpc")
-        else al_or(
-            acr_grpc__starts_with(c, "application/grpc+"),
-            lambda: acr_grpc__starts_with(c, "application/grpc;")
-        )
-    )
+# Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
+def acr_grpc__grpc_http_status_to_code(status: int) -> int:
+    return gc.grpc_http_status_to_code(status)
 
 # Build a unary handler reply.
 def acr_grpc__grpc_reply_full(payload: str, status: int, message: str, trailers: dict[str, str]) -> AcrGrpc__GrpcReply:
@@ -1028,7 +599,7 @@ def acr_grpc__gs_norm_opts(o: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServerOpt
         acr_grpc__clamp_opt(acr_grpc__grpcserveropts_max_send(o), 4194304, 1, acr_grpc__grpc_max_message()),
         acr_grpc__clamp_opt(acr_grpc__grpcserveropts_max_streams(o), 100, 1, 2147483647),
         (
-            acr_grpc__imin(acr_grpc__grpcserveropts_max_handler_ms(o), 1000000000)
+            gc.imin(acr_grpc__grpcserveropts_max_handler_ms(o), 1000000000)
             if (acr_grpc__grpcserveropts_max_handler_ms(o) > 0)
             else 0
         ),
@@ -1037,111 +608,10 @@ def acr_grpc__gs_norm_opts(o: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServerOpt
         acr_grpc__clamp_opt(acr_grpc__grpcserveropts_idle_ms(o), 15000, 1, 86400000)
     )
 
-# A single TLS application direction; each actor owns only its own record keys and sequence.
-@dataclass(frozen=True)
-class AcrGrpc__GrpcTlsDir:
-    secret: str
-    key: str
-    iv: str
-    seq_hi: int
-    seq_lo: int
-
-# Create an I/O deadline once, not once per record or TCP wait.
-# local
-# !caps: !io
-def acr_grpc__tls_until(ms: int) -> int:
-    if (ms < 0):
-        return -1
-    else:
-        return al_wrap((net.acr_monotonic_ns() + al_wrap((acr_grpc__imin(ms, 86400000) * 1000000))))
-
-# Get the remaining budget for a record-layer socket operation.
-# local
-# !caps: !io
-def acr_grpc__tls_left(until: int) -> int:
-    if (until < 0):
-        return -1
-    else:
-        return acr_grpc__ms_until(until, net.acr_monotonic_ns())
-
-# Reserve the final record number to detect exhaustion before nonce reuse.
-# local
-def acr_grpc__tls_dir_live(d: AcrGrpc__GrpcTlsDir) -> bool:
-    return al_bool((not (al_num_eq(acr_grpc__grpctlsdir_seq_hi(d), 4294967295) and
-        al_num_eq(acr_grpc__grpctlsdir_seq_lo(d), 4294967295))))
-
-# Advance after exactly one successfully authenticated or transmitted record.
-# local
-def acr_grpc__tls_dir_next(d: AcrGrpc__GrpcTlsDir) -> AcrGrpc__GrpcTlsDir:
-    lo = al_wrap((acr_grpc__grpctlsdir_seq_lo(d) + 1))
-    if (lo > 4294967295):
-        return acr_grpc__grpctlsdir_with_seq_hi(
-            acr_grpc__grpctlsdir_with_seq_lo(d, 0),
-            al_wrap((acr_grpc__grpctlsdir_seq_hi(d) + 1))
-        )
-    else:
-        return acr_grpc__grpctlsdir_with_seq_lo(d, lo)
-
-# KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
-# local
-def acr_grpc__tls_dir_rotate(d: AcrGrpc__GrpcTlsDir) -> AcrGrpc__GrpcTlsDir:
-    sec = tls.hkdf_expand_label(acr_grpc__grpctlsdir_secret(d), "traffic upd", "", 32)
-    return acr_grpc__make_grpctlsdir(
-        sec,
-        tls.hkdf_expand_label(sec, "key", "", al_len(acr_grpc__grpctlsdir_key(d))),
-        tls.hkdf_expand_label(sec, "iv", "", 12),
-        0,
-        0
-    )
-
-# XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-# local
-def acr_grpc__tls_nonce_xor(iv: str, seq: str, i: int, acc: list[str]) -> str:
-    if (i < 0):
-        return bytes_concat(acc)
-    else:
-        return acr_grpc__tls_nonce_xor(iv, seq, al_wrap((i - 1)), cons(bytes_byte((al_at(iv, i) ^ al_at(seq, i))), acc))
-
-# Derive the nonce from the current direction's record sequence.
-# local
-def acr_grpc__tls_dir_nonce(d: AcrGrpc__GrpcTlsDir) -> str:
-    return acr_grpc__tls_nonce_xor(acr_grpc__grpctlsdir_iv(d), (acr_grpc__u32_be(0) + acr_grpc__u32_be(acr_grpc__grpctlsdir_seq_hi(d)) + acr_grpc__u32_be(acr_grpc__grpctlsdir_seq_lo(d))), 11, None)
-
-# Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
-# local
-# !caps: !io
-def acr_grpc__tls_record_write(fd: int, d: AcrGrpc__GrpcTlsDir, typ: int, body: str, until: int) -> bool:
-    if (not al_truthy(acr_grpc__tls_dir_live(d))):
-        return None
-    else:
-        key = acr_grpc__grpctlsdir_key(d)
-        nonce = acr_grpc__tls_dir_nonce(d)
-        header = (bytes_byte(23) + acr_grpc__u16_be(771) + acr_grpc__u16_be(al_wrap((al_len(body) + 17))))
-        inner = (body + bytes_byte(typ))
-        wire = (header + (
-            tls.aes128_gcm_encrypt(key, nonce, header, inner)
-            if al_num_eq(al_len(key), 16)
-            else tls.aead_encrypt(key, nonce, header, inner)
-        ))
-        left = acr_grpc__tls_left(until)
-        return (
-            al_bool((not al_num_eq(left, 0))) and
-            al_equal(net.acr_tcp_write_opt(fd, wire, left), al_len(wire))
-        )
-
-# Emit one KeyUpdate under the old key; return the next write epoch only on success.
-# local
-# !caps: !io
-def acr_grpc__tls_write_update(fd: int, d: AcrGrpc__GrpcTlsDir, request: bool, until: int) -> AcrGrpc__GrpcTlsDir | None:
-    if al_truthy(acr_grpc__tls_record_write(fd, d, 22, (bytes_byte(24) + acr_grpc__u32_be((257 if al_truthy(request) else 256))), until)):
-        return acr_grpc__tls_dir_rotate(d)
-    else:
-        return None
-
 # Give each authenticated requested KeyUpdate priority over the next application record.
 # local
 # !caps: (!io !actors)
-def acr_grpc__tls_write_owed(fd: int, d: AcrGrpc__GrpcTlsDir, until: int) -> AcrGrpc__GrpcTlsDir | None:
+def acr_grpc__tls_write_owed(fd: int, d: gt.Grpctlsdir, until: int) -> gt.Grpctlsdir | None:
     __xar_msg = recv_timeout(0)  # recv-match
     if __xar_msg is None:
         return d
@@ -1149,7 +619,7 @@ def acr_grpc__tls_write_owed(fd: int, d: AcrGrpc__GrpcTlsDir, until: int) -> Acr
         __xar_m = __xar_msg[1]
         match __xar_m:
             case AcrGrpc__GrpcTlsPeerUpdated():
-                next = acr_grpc__tls_write_update(fd, d, None, until)
+                next = gt.tls_write_update(fd, d, None, until)
                 if (next is None):
                     return None
                 else:
@@ -1158,15 +628,15 @@ def acr_grpc__tls_write_owed(fd: int, d: AcrGrpc__GrpcTlsDir, until: int) -> Acr
 # Chunk a transport write into TLS records, sharing the same deadline throughout.
 # local
 # !caps: (!io !actors)
-def acr_grpc__tls_write_data(fd: int, d: AcrGrpc__GrpcTlsDir, data: str, off: int, until: int) -> AcrGrpc__GrpcTlsDir | None:
+def acr_grpc__tls_write_data(fd: int, d: gt.Grpctlsdir, data: str, off: int, until: int) -> gt.Grpctlsdir | None:
     if al_num_eq(off, al_len(data)):
         return d
     else:
-        end = acr_grpc__imin(al_len(data), al_wrap((off + 16384)))
+        end = gc.imin(al_len(data), al_wrap((off + 16384)))
         ready = acr_grpc__tls_write_owed(fd, d, until)
         if ((not (ready is None)) and
-            al_truthy(acr_grpc__tls_record_write(fd, ready, 23, al_sub(data, off, end), until))):
-            return acr_grpc__tls_write_data(fd, acr_grpc__tls_dir_next(ready), data, end, until)
+            al_truthy(gt.tls_record_write(fd, ready, 23, al_sub(data, off, end), until))):
+            return acr_grpc__tls_write_data(fd, gt.tls_dir_next(ready), data, end, until)
         else:
             return None
 
@@ -1174,13 +644,13 @@ def acr_grpc__tls_write_data(fd: int, d: AcrGrpc__GrpcTlsDir, data: str, off: in
 # without attempting another encrypted record at that record number.
 # local
 # !caps: (!io !actors !try)
-def acr_grpc__tls_writer_loop(fd: int, d: AcrGrpc__GrpcTlsDir | None, closed: bool) -> str:
+def acr_grpc__tls_writer_loop(fd: int, d: gt.Grpctlsdir | None, closed: bool) -> str:
     me = self()
     __xar_msg = recv()  # recv-match
     if False:
-        next = (None if (d is None) else acr_grpc__tls_write_data(fd, d, data, 0, acr_grpc__tls_until(ms)))
+        next = (None if (d is None) else acr_grpc__tls_write_data(fd, d, data, 0, gt.tls_until(ms)))
         done = (closed if ((d is None) or (not (next is None))) else net.acr_tcp_close(fd))
-        if al_truthy(acr_grpc__grpc_send(reply, h2.h2trwriteres(me, (None if (next is None) else al_len(data))))):
+        if al_truthy(gt.grpc_send(reply, h2.h2trwriteres(me, (None if (next is None) else al_len(data))))):
             return acr_grpc__tls_writer_loop(fd, next, done)
         else:
             if (next is None):
@@ -1194,15 +664,15 @@ def acr_grpc__tls_writer_loop(fd: int, d: AcrGrpc__GrpcTlsDir | None, closed: bo
     elif isinstance(__xar_msg, AcrGrpc__GrpcTlsPeerUpdated):
         return acr_grpc__tls_writer_update(fd, d, closed, None)
     elif False:
-        acr_grpc__grpc_send(reply, h2.h2trreadres(me, None))
+        gt.grpc_send(reply, h2.h2trreadres(me, None))
         return acr_grpc__tls_writer_loop(fd, d, closed)
     elif False:
         done = (
             closed
             if (d is None)
-            else (acr_grpc__tls_record_write(fd, d, 21, acr_grpc__u16_be(256), acr_grpc__tls_until(500)), net.acr_tcp_close(fd))[-1]
+            else (gt.tls_record_write(fd, d, 21, gc.u16_be(256), gt.tls_until(500)), net.acr_tcp_close(fd))[-1]
         )
-        acr_grpc__grpc_send(reply, h2.h2trcloseres(me, done))
+        gt.grpc_send(reply, h2.h2trcloseres(me, done))
         if al_truthy(done):
             return sym("closed")
         else:
@@ -1213,212 +683,115 @@ def acr_grpc__tls_writer_loop(fd: int, d: AcrGrpc__GrpcTlsDir | None, closed: bo
 # An explicit or peer-requested update follows the same failure-to-close rule as application writes.
 # local
 # !caps: (!io !actors !try)
-def acr_grpc__tls_writer_update(fd: int, d: AcrGrpc__GrpcTlsDir | None, closed: bool, request: bool) -> str:
+def acr_grpc__tls_writer_update(fd: int, d: gt.Grpctlsdir | None, closed: bool, request: bool) -> str:
     if (d is None):
         return acr_grpc__tls_writer_loop(fd, None, closed)
     else:
-        next = acr_grpc__tls_write_update(fd, d, request, acr_grpc__tls_until(1500))
+        next = gt.tls_write_update(fd, d, request, gt.tls_until(1500))
         return acr_grpc__tls_writer_loop(fd, next, (net.acr_tcp_close(fd) if (next is None) else None))
-
-# Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
-# local
-# !caps: !io
-def acr_grpc__tls_read_exact(fd: int, n: int, until: int, acc: list[str]) -> str | None:
-    if al_num_eq(n, 0):
-        return bytes_concat(reverse(acc))
-    else:
-        left = acr_grpc__tls_left(until)
-        c = (None if al_num_eq(left, 0) else net.acr_tcp_read_opt(fd, n, left))
-        if ((c is None) or al_num_eq(al_len(c), 0)):
-            return None
-        else:
-            return acr_grpc__tls_read_exact(fd, al_wrap((n - al_len(c))), until, cons(c, acc))
-
-# Remove authenticated padding and reject invalid inner types or oversized content.
-# local
-def acr_grpc__tls_inner(s: str, i: int) -> tuple[int, str] | None:
-    if (i < 0):
-        return None
-    else:
-        typ = al_at(s, i)
-        if al_num_eq(typ, 0):
-            return acr_grpc__tls_inner(s, al_wrap((i - 1)))
-        elif ((i <= 16384) and
-            (al_num_eq(typ, 23) or ((i > 0) and (al_num_eq(typ, 21) or al_num_eq(typ, 22))))):
-            return cons(typ, al_sub(s, 0, i))
-        else:
-            return None
-
-# Authenticate exactly one encrypted application-epoch record, keeping its type visible.
-# local
-# !caps: !io
-def acr_grpc__tls_record_read(fd: int, d: AcrGrpc__GrpcTlsDir, until: int) -> tuple[int, str] | None:
-    header = (acr_grpc__tls_read_exact(fd, 5, until, None) if al_truthy(acr_grpc__tls_dir_live(d)) else None)
-    if ((header is None) or
-        (not al_num_eq(al_at(header, 0), 23)) or
-        (not al_num_eq(acr_grpc__rd_u16(header, 1), 771))):
-        return None
-    else:
-        n = acr_grpc__rd_u16(header, 3)
-        wire = (acr_grpc__tls_read_exact(fd, n, until, None) if ((n >= 17) and (n <= 16640)) else None)
-        key = acr_grpc__grpctlsdir_key(d)
-        nonce = acr_grpc__tls_dir_nonce(d)
-        inner = (None if (wire is None) else (tls.aes128_gcm_decrypt(key, nonce, header, wire) if al_num_eq(al_len(key), 16) else tls.aead_decrypt(key, nonce, header, wire)))
-        if (inner is None):
-            return None
-        else:
-            return acr_grpc__tls_inner(inner, al_wrap((al_len(inner) - 1)))
-
-# Skip length-prefixed NewSessionTicket extensions, rejecting any truncated extension.
-# local
-def acr_grpc__tls_ticket_extensions(msg: str, off: int, end: int) -> bool:
-    if al_num_eq(off, end):
-        return True
-    elif (al_wrap((off + 4)) > end):
-        return None
-    else:
-        return acr_grpc__tls_ticket_extensions(msg, al_wrap((al_wrap((off + 4)) + acr_grpc__rd_u16(msg, al_wrap((off + 2))))), end)
-
-# Tickets are deliberately not cached, but must still have well-formed vectors.
-# local
-def acr_grpc__tls_ticket_ok(msg: str) -> bool:
-    end = al_len(msg)
-    return (
-        (
-            lambda ticket:
-                (
-                    (
-                        lambda n:
-                            (
-                                lambda ext:
-                                    (
-                                        (
-                                            (
-                                                acr_grpc__tls_ticket_extensions(msg, al_wrap((ext + 2)), end)
-                                                if al_num_eq(al_wrap((al_wrap((ext + 2)) + acr_grpc__rd_u16(msg, ext))), end)
-                                                else None
-                                            )
-                                            if (al_wrap((ext + 2)) <= end)
-                                            else None
-                                        )
-                                        if (n > 0)
-                                        else None
-                                    )
-                            )(al_wrap((al_wrap((ticket + 2)) + n)))
-                    )(acr_grpc__rd_u16(msg, ticket))
-                    if (al_wrap((ticket + 2)) <= end)
-                    else None
-                )
-        )(al_wrap((13 + al_at(msg, 12))))
-        if (end >= 17)
-        else None
-    )
-
-# A bounded in-progress post-handshake message, with fragments held newest first.
-@dataclass(frozen=True)
-class AcrGrpc__GrpcTlsPost:
-    parts: list[str]
-    have: int
-    need: int
 
 # Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
 # queues exactly one write notification for each update_requested, never for an unrequested update.
 # local
 # !caps: (!actors !try)
-def acr_grpc__tls_post_read(d: AcrGrpc__GrpcTlsDir, body: str, off: int, p: AcrGrpc__GrpcTlsPost, client: bool, writer: Pid[AcrGrpc__GrpcTlsCtl]) -> tuple[AcrGrpc__GrpcTlsDir, AcrGrpc__GrpcTlsPost] | None:
+def acr_grpc__tls_post_read(d: gt.Grpctlsdir, body: str, off: int, p: gt.Grpctlspost, client: bool, writer: Pid[AcrGrpc__GrpcTlsCtl]) -> P:
     if al_num_eq(off, al_len(body)):
-        return cons(d, p)
+        result = cons(d, p)
     else:
-        have = acr_grpc__grpctlspost_have(p)
-        need = acr_grpc__grpctlspost_need(p)
-        n = acr_grpc__imin(al_wrap((need - have)), al_wrap((al_len(body) - off)))
+        have = gt.grpctlspost_have(p)
+        need = gt.grpctlspost_need(p)
+        n = gc.imin(al_wrap((need - have)), al_wrap((al_len(body) - off)))
         end = al_wrap((off + n))
-        parts = cons(al_sub(body, off, end), acr_grpc__grpctlspost_parts(p))
+        parts = cons(al_sub(body, off, end), gt.grpctlspost_parts(p))
         total = al_wrap((have + n))
         if (total < need):
-            return cons(d, acr_grpc__make_grpctlspost(parts, total, need))
+            result = cons(d, gt.make_grpctlspost(parts, total, need))
         elif al_num_eq(need, 4):
             hdr = bytes_concat(reverse(parts))
             typ = al_at(hdr, 0)
-            size = al_wrap((4 + (acr_grpc__rd_u32(hdr, 0) & 16777215)))
+            size = al_wrap((4 + (gc.rd_u32(hdr, 0) & 16777215)))
             if ((al_truthy(client) and al_num_eq(typ, 4) and (size >= 17) and (size <= 131850)) or
                 (al_num_eq(typ, 24) and al_num_eq(size, 5))):
-                return acr_grpc__tls_post_read(d, body, end, acr_grpc__make_grpctlspost([hdr], 4, size), client, writer)
+                result = acr_grpc__tls_post_read(d, body, end, gt.make_grpctlspost([hdr], 4, size), client, writer)
             else:
-                return None
+                result = None
         else:
             msg = bytes_concat(reverse(parts))
-            empty = acr_grpc__make_grpctlspost(None, 0, 4)
+            empty = gt.make_grpctlspost(None, 0, 4)
             if al_num_eq(al_at(msg, 0), 4):
-                if al_truthy(acr_grpc__tls_ticket_ok(msg)):
-                    return acr_grpc__tls_post_read(d, body, end, empty, client, writer)
+                if al_truthy(gt.tls_ticket_ok(msg)):
+                    result = acr_grpc__tls_post_read(d, body, end, empty, client, writer)
                 else:
-                    return None
+                    result = None
             else:
                 request = al_at(msg, 4)
                 if (al_num_eq(end, al_len(body)) and
                     (request <= 1) and
-                    (al_num_eq(request, 0) or al_truthy(acr_grpc__grpc_send(writer, AcrGrpc__GrpcTlsPeerUpdated())))):
-                    return cons(acr_grpc__tls_dir_rotate(d), empty)
+                    (al_num_eq(request, 0) or al_truthy(gt.grpc_send(writer, AcrGrpc__GrpcTlsPeerUpdated())))):
+                    result = cons(gt.tls_dir_rotate(d), empty)
                 else:
-                    return None
+                    result = None
+    assert al_truthy(pair(gt.grpctlsdir, gt.grpctlspost)), "ensures"
+    return result
 
 # Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
 # local
 # !caps: (!io !actors !try)
-def acr_grpc__tls_read_data(fd: int, d: AcrGrpc__GrpcTlsDir, client: bool, writer: Pid[AcrGrpc__GrpcTlsCtl], until: int, p: AcrGrpc__GrpcTlsPost, budget: int) -> tuple[AcrGrpc__GrpcTlsDir, str] | None:
-    r = (acr_grpc__tls_record_read(fd, d, until) if (budget > 0) else None)
+def acr_grpc__tls_read_data(fd: int, d: gt.Grpctlsdir, client: bool, writer: Pid[AcrGrpc__GrpcTlsCtl], until: int, p: gt.Grpctlspost, budget: int) -> P:
+    r = (gt.tls_record_read(fd, d, until) if (budget > 0) else None)
     if (r is None):
-        return None
+        result = None
     else:
-        next = acr_grpc__tls_dir_next(d)
+        next = gt.tls_dir_next(d)
         typ = head(r)
         body = tail(r)
         if al_num_eq(typ, 22):
             up = acr_grpc__tls_post_read(next, body, 0, p, client, writer)
             if (up is None):
-                return None
+                result = None
             else:
-                return acr_grpc__tls_read_data(fd, head(up), client, writer, until, tail(up), al_wrap((budget - 1)))
-        elif (not al_num_eq(acr_grpc__grpctlspost_have(p), 0)):
-            return None
+                result = acr_grpc__tls_read_data(fd, head(up), client, writer, until, tail(up), al_wrap((budget - 1)))
+        elif (not al_num_eq(gt.grpctlspost_have(p), 0)):
+            result = None
         elif (al_num_eq(typ, 23) and (al_len(body) > 0)):
-            return cons(next, body)
+            result = cons(next, body)
         elif al_num_eq(typ, 23):
-            return acr_grpc__tls_read_data(fd, next, client, writer, until, p, al_wrap((budget - 1)))
-        elif al_equal(body, acr_grpc__u16_be(256)):
-            return cons(next, "")
+            result = acr_grpc__tls_read_data(fd, next, client, writer, until, p, al_wrap((budget - 1)))
+        elif al_equal(body, gc.u16_be(256)):
+            result = cons(next, "")
         else:
-            return None
+            result = None
+    assert al_truthy(pair(gt.grpctlsdir, str)), "ensures"
+    return result
 
 # Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor.
 # local
 # !caps: (!io !actors !try)
-def acr_grpc__tls_reader_loop(fd: int, d: AcrGrpc__GrpcTlsDir, buf: str, client: bool, writer: Pid[AcrGrpc__GrpcTlsCtl]) -> str:
+def acr_grpc__tls_reader_loop(fd: int, d: gt.Grpctlsdir, buf: str, client: bool, writer: Pid[AcrGrpc__GrpcTlsCtl]) -> str:
     me = self()
     __xar_msg = recv()  # recv-match
     if False:
         r = (
             cons(d, buf)
             if (al_len(buf) > 0)
-            else acr_grpc__tls_read_data(fd, d, client, writer, acr_grpc__tls_until(ms), acr_grpc__make_grpctlspost(None, 0, 4), 32)
+            else acr_grpc__tls_read_data(fd, d, client, writer, gt.tls_until(ms), gt.make_grpctlspost(None, 0, 4), 32)
         )
         if ((r is None) or al_num_eq(al_len(tail(r)), 0)):
-            acr_grpc__grpc_send(reply, h2.h2trreadres(me, (None if (r is None) else "")))
+            gt.grpc_send(reply, h2.h2trreadres(me, (None if (r is None) else "")))
             return sym("input-ended")
         else:
             data = tail(r)
             n = al_len(data)
-            take = (acr_grpc__imin(n, max_bytes) if (max_bytes > 0) else n)
-            if al_truthy(acr_grpc__grpc_send(reply, h2.h2trreadres(me, al_sub(data, 0, take)))):
+            take = (gc.imin(n, max_bytes) if (max_bytes > 0) else n)
+            if al_truthy(gt.grpc_send(reply, h2.h2trreadres(me, al_sub(data, 0, take)))):
                 return acr_grpc__tls_reader_loop(fd, head(r), al_sub(data, take, n), client, writer)
             else:
                 return sym("reply-failed")
     elif False:
-        acr_grpc__grpc_send(reply, h2.h2trcloseres(me, True))
+        gt.grpc_send(reply, h2.h2trcloseres(me, True))
         return sym("closed")
     elif False:
-        acr_grpc__grpc_send(reply, h2.h2trwriteres(me, None))
+        gt.grpc_send(reply, h2.h2trwriteres(me, None))
         return acr_grpc__tls_reader_loop(fd, d, buf, client, writer)
     else:
         return acr_grpc__tls_reader_loop(fd, d, buf, client, writer)
@@ -1430,8 +803,8 @@ def acr_grpc__tls_reader_loop(fd: int, d: AcrGrpc__GrpcTlsDir, buf: str, client:
 def acr_grpc__tls_split(conn: tls.Tlsconnection) -> tuple[h2.H2transport, Pid[AcrGrpc__GrpcTlsCtl]]:
     __xar_m = conn
     if False:
-        c = acr_grpc__make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2))
-        s = acr_grpc__make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2))
+        c = gt.make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2))
+        s = gt.make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2))
         out = (c if al_truthy(client) else s)
         in_ = (s if al_truthy(client) else c)
         wp = spawn((lambda : acr_grpc__tls_writer_loop(fd, out, None)), None)
@@ -1495,110 +868,16 @@ def acr_grpc__grpc_h2_tls_rekey(ctl: Pid[AcrGrpc__GrpcTlsCtl], request_peer: boo
     send(ctl, AcrGrpc__GrpcTlsKeyUpdate(request_peer))
     return True
 
-# Monitor an actor-backed transport's reader so a blocked read wakes if it exits.
-# local
-# !caps: !actors
-def acr_grpc__tr_watch(tr: h2.H2transport) -> bool:
-    __xar_m = tr
-    if False:
-        monitor(reader)
-        return True
-    else:
-        return None
-
-# Read up to max-bytes from tr waiting indefinitely; "" on EOF and nil on error.
-# local
-# !caps: (!io !actors)
-def acr_grpc__tr_read(tr: h2.H2transport, max_bytes: int) -> str | None:
-    __xar_m = tr
-    if False:
-        return net.acr_tcp_read_opt(fd, max_bytes, -1)
-    elif False:
-        me: Pid[h2.H2transportreply] = self()
-        send(reader, h2.h2trread(me, max_bytes, -1))
-        __xar_msg = recv()  # recv-match
-        if (False and al_equal(from_, reader)):
-            return data
-        elif ((is_pair(__xar_msg) and al_equal(head(__xar_msg), sym("down")) and (is_pair(tail(__xar_msg)) and True and (is_pair(tail(tail(__xar_msg))) and True and (tail(tail(tail(__xar_msg))) is None)))) and
-            (lambda p: al_equal(p, reader))(head(tail(__xar_msg)))):
-            p = head(tail(__xar_msg))
-            return None
-        else:
-            return None
-    else:
-        return None
-
-# Write all bytes under one budget, treating a full writer mailbox as a transport failure.
-# local
-# !caps: (!io !actors !try)
-def acr_grpc__tr_write_all(tr: h2.H2transport, data: str, tmo: int) -> bool:
-    __xar_m = tr
-    if False:
-        w = net.acr_tcp_write_opt(fd, data, tmo)
-        return (al_bool((not (w is None))) and al_bool((w >= al_len(data))))
-    elif False:
-        me: Pid[h2.H2transportreply] = self()
-        return (
-            (
-                lambda w:
-                    (al_bool((not (w is None))) and al_bool((w >= al_len(data))))
-            )((
-                    lambda __xar_msg:
-                        (
-                            None
-                            if (__xar_msg is None)
-                            else (lambda __xar_m_2: (wrote if (False and al_equal(from_, writer)) else None))(__xar_msg[1])
-                        )
-                )(recv_timeout(tmo)))
-            if al_truthy(acr_grpc__grpc_send(writer, h2.h2trwrite(me, data, tmo)))
-            else None
-        )
-    else:
-        return None
-
-# Close the transport and report success only when its socket closure is confirmed.
-# local
-# !caps: (!io !actors !try)
-def acr_grpc__tr_close(tr: h2.H2transport) -> bool:
-    __xar_m = tr
-    if False:
-        return net.acr_tcp_close(fd)
-    elif False:
-        me: Pid[h2.H2transportreply] = self()
-        ok = (
-            (
-                lambda __xar_msg:
-                    (
-                        None
-                        if (__xar_msg is None)
-                        else (lambda __xar_m_2: (res if (False and al_equal(from_, writer)) else None))(__xar_msg[1])
-                    )
-            )(recv_timeout(5000))
-            if al_truthy(acr_grpc__grpc_send(writer, h2.h2trclose(me)))
-            else None
-        )
-        acr_grpc__grpc_send(reader, h2.h2trclose(me))
-        return ok
-    else:
-        return None
-
-# Catch mailbox-full errors on control paths that must still release ownership.
-# local
-# !caps: (!actors !try)
-def acr_grpc__grpc_send[M](to: Pid[M], msg: M) -> bool:
-    r = xa_try((lambda : (send(to, msg), True)[-1]))
-    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
-
 # Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation.
 # local
 def acr_grpc__gs_decode_frame(buf: str) -> h2.H2framedecoderes:
     if ((al_len(buf) >= 13) and
         al_num_eq(al_at(buf, 0), 0) and
-        al_num_eq(acr_grpc__rd_u16(buf, 1), 4) and
+        al_num_eq(gc.rd_u16(buf, 1), 4) and
         al_num_eq(al_at(buf, 3), 8) and
-        al_num_eq((acr_grpc__rd_u32(buf, 9) & 2147483647), 0)):
+        al_num_eq((gc.rd_u32(buf, 9) & 2147483647), 0)):
         return h2.h2frameok(
-            h2.make_h2frame(8, al_at(buf, 4), (acr_grpc__rd_u32(buf, 5) & 2147483647), al_sub(buf, 9, 13)),
+            h2.make_h2frame(8, al_at(buf, 4), (gc.rd_u32(buf, 5) & 2147483647), al_sub(buf, 9, 13)),
             al_sub(buf, 13, al_len(buf))
         )
     else:
@@ -1616,7 +895,7 @@ def acr_grpc__gs_reader_abort(coord: Pid[AcrGrpc__GsMsg]) -> str:
 # local
 # !caps: (!actors !try)
 def acr_grpc__gs_reader_end(coord: Pid[AcrGrpc__GsMsg], code: int, detail: str) -> str:
-    if al_truthy(acr_grpc__grpc_send(coord, AcrGrpc__GsInEnd(code, detail))):
+    if al_truthy(gt.grpc_send(coord, AcrGrpc__GsInEnd(code, detail))):
         return sym("input-ended")
     else:
         return acr_grpc__gs_reader_abort(coord)
@@ -1627,7 +906,7 @@ def acr_grpc__gs_reader_end(coord: Pid[AcrGrpc__GsMsg], code: int, detail: str) 
 def acr_grpc__gs_reader_loop(tr: h2.H2transport, buf: str, coord: Pid[AcrGrpc__GsMsg]) -> str:
     __xar_m = acr_grpc__gs_decode_frame(buf)
     if False:
-        if (not al_truthy(acr_grpc__grpc_send(coord, AcrGrpc__GsInFrame(frame, net.acr_monotonic_ns())))):
+        if (not al_truthy(gt.grpc_send(coord, AcrGrpc__GsInFrame(frame, net.acr_monotonic_ns())))):
             return acr_grpc__gs_reader_abort(coord)
         else:
             __xar_msg = recv_timeout(20000)  # recv-match
@@ -1643,7 +922,7 @@ def acr_grpc__gs_reader_loop(tr: h2.H2transport, buf: str, coord: Pid[AcrGrpc__G
     elif False:
         return acr_grpc__gs_reader_end(coord, code, detail)
     elif False:
-        chunk = acr_grpc__tr_read(tr, 65536)
+        chunk = gt.tr_read(tr, 65536)
         if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
             return acr_grpc__gs_reader_end(coord, 0, "eof")
         else:
@@ -1656,13 +935,13 @@ def acr_grpc__gs_reader_loop(tr: h2.H2transport, buf: str, coord: Pid[AcrGrpc__G
 # !caps: (!io !actors !try)
 def acr_grpc__gs_reader_preface(tr: h2.H2transport, buf: str, coord: Pid[AcrGrpc__GsMsg]) -> str:
     pre = h2.acr_h2_preface()
-    n = acr_grpc__imin(al_len(buf), 24)
+    n = gc.imin(al_len(buf), 24)
     if (not al_equal(al_sub(buf, 0, n), al_sub(pre, 0, n))):
         return acr_grpc__gs_reader_end(coord, 1, "invalid connection preface")
     elif (al_len(buf) >= 24):
         return acr_grpc__gs_reader_loop(tr, al_sub(buf, 24, al_len(buf)), coord)
     else:
-        chunk = acr_grpc__tr_read(tr, 65536)
+        chunk = gt.tr_read(tr, 65536)
         if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
             return acr_grpc__gs_reader_end(coord, 0, "eof")
         else:
@@ -1693,7 +972,7 @@ def acr_grpc__gs_push(st: AcrGrpc__GsConn, wire: str) -> AcrGrpc__GsConn:
 # local
 def acr_grpc__gs_header_frames(sid: int, block: str, off: int, max_frame: int, es: bool, first: bool, acc: list[str]) -> str:
     n = al_len(block)
-    take = acr_grpc__imin(al_wrap((n - off)), max_frame)
+    take = gc.imin(al_wrap((n - off)), max_frame)
     last = al_bool((al_wrap((off + take)) >= n))
     flags = ((1 if (al_truthy(first) and al_truthy(es)) else 0) | (4 if al_truthy(last) else 0))
     frame = h2.acr_h2_encode_frame(
@@ -1718,7 +997,7 @@ def acr_grpc__gs_emit_headers(st: AcrGrpc__GsConn, sid: int, pairs: list[tuple[s
 # Validated custom trailer pairs from handler metadata (same rules as client metadata).
 # local
 def acr_grpc__gs_custom_pairs(md: dict[str, str]) -> list[tuple[str, str]]:
-    return acr_grpc__md_to_wire(md, map_keys(md), None)
+    return gc.md_to_wire(md, map_keys(md), None)
 
 # Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata.
 # local
@@ -1822,7 +1101,10 @@ def acr_grpc__gs_send_one(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStream) -
         head_2 = head(out)
         off = acr_grpc__gsstream_out_off(s)
         rem = al_wrap((al_len(head_2) - off))
-        avail = acr_grpc__imin(acr_grpc__imin(acr_grpc__gsconn_conn_send_win(st), acr_grpc__gsstream_send_win(s)), acr_grpc__imin(acr_grpc__imin(acr_grpc__gsconn_peer_max_frame(st), acr_grpc__gs_data_frame_max()), rem))
+        avail = gc.imin(
+            gc.imin(acr_grpc__gsconn_conn_send_win(st), acr_grpc__gsstream_send_win(s)),
+            gc.imin(gc.imin(acr_grpc__gsconn_peer_max_frame(st), acr_grpc__gs_data_frame_max()), rem)
+        )
         if (avail <= 0):
             return acr_grpc__make_gspass(st, None)
         else:
@@ -2075,7 +1357,7 @@ def acr_grpc__grpc_dispatch_stream(coord: Pid[AcrGrpc__GsMsg], sid: int, f: Call
 # local
 # !caps: (!io !actors)
 def acr_grpc__gs_await_emit(coord: Pid[AcrGrpc__GsMsg], sid: int, token: int, until: int) -> bool:
-    left = acr_grpc__ms_until(until, net.acr_monotonic_ns())
+    left = gc.ms_until(until, net.acr_monotonic_ns())
     if al_num_eq(left, 0):
         send(coord, AcrGrpc__GsEmitCancel(sid, token))
         return None
@@ -2143,7 +1425,7 @@ def acr_grpc__gs_watch(coord: Pid[AcrGrpc__GsMsg], sid: int, hp: Pid[AcrGrpc__Gs
         case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, coord)):
             return acr_grpc__gs_kill_handler(hp)
         case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, hp)):
-            if al_truthy(acr_grpc__grpc_send(coord, AcrGrpc__GsFinish(sid, 2, "handler crashed", "", None, {}))):
+            if al_truthy(gt.grpc_send(coord, AcrGrpc__GsFinish(sid, 2, "handler crashed", "", None, {}))):
                 None
             else:
                 sup.exit_actor(coord, sym("kill"))
@@ -2172,7 +1454,7 @@ def acr_grpc__gs_spawn_handler(coord: Pid[AcrGrpc__GsMsg], sid: int, dispatch: A
 # local
 # !caps: !e
 def acr_grpc__gs_handler_md(st: AcrGrpc__GsConn, hdrs: dict[str, str]) -> dict[str, str]:
-    md = acr_grpc__md_decode(map_del(map_del(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"))
+    md = gc.md_decode(map_del(map_del(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"))
     if al_num_eq(al_len(acr_grpc__gsconn_peer_cert(st)), 0):
         return md
     else:
@@ -2185,7 +1467,7 @@ def acr_grpc__gs_handler_md(st: AcrGrpc__GsConn, hdrs: dict[str, str]) -> dict[s
 def acr_grpc__gs_deadline(st: AcrGrpc__GsConn, hdrs: dict[str, str], at_ns: int) -> int:
     cap = acr_grpc__grpcserveropts_max_handler_ms(acr_grpc__gsconn_opts(st))
     tmo = (acr_grpc__grpc_parse_timeout(hdrs.get("grpc-timeout")) if ("grpc-timeout" in hdrs) else -1)
-    eff0 = ((cap if (cap > 0) else -1) if (tmo < 0) else (acr_grpc__imin(cap, tmo) if (cap > 0) else tmo))
+    eff0 = ((cap if (cap > 0) else -1) if (tmo < 0) else (gc.imin(cap, tmo) if (cap > 0) else tmo))
     eff = (1000000000 if (eff0 > 1000000000) else eff0)
     if (eff < 0):
         return 0
@@ -2250,161 +1532,22 @@ def acr_grpc__gs_dispatch(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStream) -
     else:
         return acr_grpc__gs_dispatch_body(st, sid, acr_grpc__gsstream_with_chunks(s, None), bytes_concat(reverse(acr_grpc__gsstream_chunks(s))))
 
-# Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
-# local
-def acr_grpc__conn_specific_p(k: str) -> bool:
-    return (
-        al_equal(k, "connection") or
-        (
-            al_equal(k, "keep-alive") or
-            (
-                al_equal(k, "proxy-connection") or
-                (al_equal(k, "transfer-encoding") or al_equal(k, "upgrade"))
-            )
-        )
-    )
-
-# True when a header value holds no NUL, CR or LF byte.
-# local
-def acr_grpc__hv_ok_loop(v: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return True
-    elif al_truthy((
-        lambda c:
-            (al_bool(al_num_eq(c, 0)) or (al_bool(al_num_eq(c, 10)) or al_bool(al_num_eq(c, 13))))
-    )(al_at(v, i))):
-        return None
-    else:
-        return acr_grpc__hv_ok_loop(v, al_wrap((i + 1)), n)
-
-# True for ASCII SP or HTAB.
-# local
-def acr_grpc__ws_byte_p(c: int) -> bool:
-    return (al_bool(al_num_eq(c, 32)) or al_bool(al_num_eq(c, 9)))
-
-# RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-# SP or HTAB.
-# local
-def acr_grpc__hv_ok(v: str) -> bool:
-    n = al_len(v)
-    return (
-        (
-            al_bool(al_num_eq(n, 0)) or
-            al_bool((not (al_truthy(acr_grpc__ws_byte_p(al_at(v, 0))) or
-                al_truthy(acr_grpc__ws_byte_p(al_at(v, al_wrap((n - 1))))))))
-        )
-        if al_truthy(acr_grpc__hv_ok_loop(v, 0, n))
-        else None
-    )
-
-# True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
-# local
-def acr_grpc__hn_ok_loop(k: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return True
-    elif al_truthy((
-        lambda c:
-            (
-                al_bool((c <= 32)) or
-                (
-                    al_bool((c >= 127)) or
-                    ((al_bool((c >= 65)) and al_bool((c <= 90))) or al_bool(al_num_eq(c, 58)))
-                )
-            )
-    )(al_at(k, i))):
-        return None
-    else:
-        return acr_grpc__hn_ok_loop(k, al_wrap((i + 1)), n)
-
-# A failed header validation result carrying detail d.
-# local
-def acr_grpc__make_gsreqhdrs_err(ps: dict[str, str], hs: dict[str, str], d: str) -> AcrGrpc__GsReqHdrs:
-    return acr_grpc__make_gsreqhdrs(d, ps, hs)
-
-# Join each field once, in wire order, keeping cookies' distinct HTTP/2 separator.
-# local
-def acr_grpc__gs_join_hdrs(frags: dict[str, list[str]], ks: list[str], out: dict[str, str]) -> dict[str, str]:
-    if (ks is None):
-        return out
-    else:
-        k = head(ks)
-        parts = frags.get(k)
-        return acr_grpc__gs_join_hdrs(frags, tail(ks), map_put(out, k, bytes_concat(reverse(parts))))
-
-# Validate decoded fields in wire order; hold duplicates as fragments until the entire list is valid.
-# local
-def acr_grpc__gs_parse_hdrs(pairs: list[tuple[str, str]], trailers_p: bool, seen_reg: bool, r: AcrGrpc__GsReqHdrs, frags: dict[str, list[str]]) -> AcrGrpc__GsReqHdrs:
-    if (pairs is None):
-        return acr_grpc__gsreqhdrs_with_headers(
-            r,
-            ({} if al_truthy(trailers_p) else acr_grpc__gs_join_hdrs(frags, map_keys(frags), {}))
-        )
-    else:
-        k = head(head(pairs))
-        v = tail(head(pairs))
-        ps = acr_grpc__gsreqhdrs_pseudo(r)
-        hs = acr_grpc__gsreqhdrs_headers(r)
-        if al_num_eq(al_len(k), 0):
-            return acr_grpc__make_gsreqhdrs_err(ps, hs, "empty header name")
-        elif (not al_truthy(acr_grpc__hv_ok(v))):
-            return acr_grpc__make_gsreqhdrs_err(ps, hs, "invalid header value")
-        elif al_num_eq(al_at(k, 0), 58):
-            if al_truthy(trailers_p):
-                return acr_grpc__make_gsreqhdrs_err(ps, hs, "pseudo-header in trailers")
-            elif al_truthy(seen_reg):
-                return acr_grpc__make_gsreqhdrs_err(ps, hs, "pseudo-header after regular header")
-            elif (not (al_equal(k, ":method") or
-                al_equal(k, ":scheme") or
-                al_equal(k, ":path") or
-                al_equal(k, ":authority"))):
-                return acr_grpc__make_gsreqhdrs_err(ps, hs, ("unknown pseudo-header " + k))
-            elif (k in ps):
-                return acr_grpc__make_gsreqhdrs_err(ps, hs, ("duplicate pseudo-header " + k))
-            else:
-                return acr_grpc__gs_parse_hdrs(tail(pairs), trailers_p, None, acr_grpc__gsreqhdrs_with_pseudo(r, map_put(ps, k, v)), frags)
-        elif (not al_truthy(acr_grpc__hn_ok_loop(k, 0, al_len(k)))):
-            return acr_grpc__make_gsreqhdrs_err(ps, hs, "invalid header name")
-        elif al_truthy(acr_grpc__conn_specific_p(k)):
-            return acr_grpc__make_gsreqhdrs_err(ps, hs, ("connection-specific header " + k))
-        elif (al_equal(k, "te") and (not al_equal(v, "trailers"))):
-            return acr_grpc__make_gsreqhdrs_err(ps, hs, "te other than trailers")
-        else:
-            prev = al_map_get_or(frags, k, None)
-            parts = ([v] if (prev is None) else cons(v, cons(("; " if al_equal(k, "cookie") else ", "), prev)))
-            return acr_grpc__gs_parse_hdrs(tail(pairs), trailers_p, True, r, (frags if al_truthy(trailers_p) else map_put(frags, k, parts)))
-
-# Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
-# local
-def acr_grpc__gs_req_hdrs(pairs: list[tuple[str, str]]) -> AcrGrpc__GsReqHdrs:
-    r = acr_grpc__gs_parse_hdrs(pairs, None, None, acr_grpc__make_gsreqhdrs("", {}, {}), {})
-    ps = acr_grpc__gsreqhdrs_pseudo(r)
-    if (not al_equal(acr_grpc__gsreqhdrs_err(r), "")):
-        return r
-    elif (not ((":method" in ps) and (":scheme" in ps) and (":path" in ps))):
-        return acr_grpc__gsreqhdrs_with_err(r, "missing required pseudo-header")
-    elif (al_num_eq(al_len(ps.get(":method")), 0) or
-        al_num_eq(al_len(ps.get(":scheme")), 0) or
-        al_num_eq(al_len(ps.get(":path")), 0)):
-        return acr_grpc__gsreqhdrs_with_err(r, "empty required pseudo-header")
-    else:
-        return r
-
 # Open a validated new stream: answer HTTP and gRPC protocol errors at once, otherwise record it
 # (dispatching immediately when the HEADERS already ended the stream).
 # local
 # !caps: (!io !actors !e !try)
 def acr_grpc__gs_open_stream(st: AcrGrpc__GsConn, sid: int, pairs: list[tuple[str, str]], es: bool, at_ns: int) -> AcrGrpc__GsConn:
-    r = acr_grpc__gs_req_hdrs(pairs)
-    ps = acr_grpc__gsreqhdrs_pseudo(r)
-    hs = acr_grpc__gsreqhdrs_headers(r)
+    r = gc.gs_req_hdrs(pairs)
+    ps = gc.gsreqhdrs_pseudo(r)
+    hs = gc.gsreqhdrs_headers(r)
     path = al_map_get_or(ps, ":path", "")
     tmo_s = al_map_get_or(hs, "grpc-timeout", "")
     enc = al_map_get_or(hs, "grpc-encoding", "identity")
-    if (not al_equal(acr_grpc__gsreqhdrs_err(r), "")):
+    if (not al_equal(gc.gsreqhdrs_err(r), "")):
         return acr_grpc__gs_push(st, h2.acr_h2_frame_rst_stream(sid, 1))
     elif (not al_equal(ps.get(":method"), "POST")):
         return acr_grpc__gs_reject_http(st, sid, es, 405)
-    elif (not al_truthy(acr_grpc__grpc_content_type_p(al_map_get_or(hs, "content-type", "")))):
+    elif (not al_truthy(gc.grpc_content_type_p(al_map_get_or(hs, "content-type", "")))):
         return acr_grpc__gs_reject_http(st, sid, es, 415)
     elif (not al_equal(al_map_get_or(hs, "te", ""), "trailers")):
         return acr_grpc__gs_reject(st, sid, es, 13, "te: trailers required")
@@ -2443,78 +1586,11 @@ def acr_grpc__gs_open_stream(st: AcrGrpc__GsConn, sid: int, pairs: list[tuple[st
         else:
             return st1
 
-# Skip a length-prefixed HPACK literal without decoding its string bytes.
-# local
-def acr_grpc__gs_hpack_skip_str(block: str, pos: int) -> int:
-    __xar_m = h2.acr_h2_hpack_int_decode(block, pos, 7)
-    if False:
-        return -1
-    elif False:
-        if (size > al_wrap((al_len(block) - start))):
-            return -1
-        else:
-            return al_wrap((start + size))
-    else:
-        return None
-
-# Locate the end of a literal field; indexed fields and size updates end at the prefix integer.
-# local
-def acr_grpc__gs_hpack_field_end(block: str, pos: int, prefix: int) -> int:
-    __xar_m = h2.acr_h2_hpack_int_decode(block, pos, prefix)
-    if False:
-        return -1
-    elif False:
-        if (al_num_eq(prefix, 7) or al_num_eq(prefix, 5)):
-            return next
-        else:
-            val = (acr_grpc__gs_hpack_skip_str(block, next) if al_num_eq(idx, 0) else next)
-            if (val < 0):
-                return -1
-            else:
-                return acr_grpc__gs_hpack_skip_str(block, val)
-    else:
-        return None
-
-# Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
-# table size updates before retaining any pair. On overflow close the connection.
-# local
-def acr_grpc__gs_hpack_decode(ctx: h2.Hpackctx, block: str, pos: int, size: int, count: int, upds: int, acc: list[tuple[str, str]]) -> h2.Hpackdecoderes:
-    if al_num_eq(pos, al_len(block)):
-        return h2.hpackok(reverse(acc), ctx)
-    else:
-        b = al_at(block, pos)
-        prefix = (7 if (b >= 128) else (6 if (b >= 64) else (5 if (b >= 32) else 4)))
-        next = acr_grpc__gs_hpack_field_end(block, pos, prefix)
-        if (next < 0):
-            return h2.hpackerr("truncated HPACK representation")
-        elif (al_num_eq(prefix, 5) and (count > 0)):
-            return h2.hpackerr("HPACK size update after header field")
-        elif (al_num_eq(prefix, 5) and (upds >= 32)):
-            return h2.hpackerr("too many HPACK dynamic table size updates")
-        elif ((not al_num_eq(prefix, 5)) and (count >= 128)):
-            return h2.hpackerr("too many decoded header fields")
-        else:
-            __xar_m = h2.acr_h2_hpack_decode(ctx, al_sub(block, pos, next))
-            if False:
-                return h2.hpackerr(detail)
-            elif False:
-                if (fields is None):
-                    return acr_grpc__gs_hpack_decode(ctx1, block, next, size, count, al_wrap((upds + 1)), acc)
-                else:
-                    p = head(fields)
-                    total = al_wrap((size + al_wrap((32 + al_wrap((al_len(head(p)) + al_len(tail(p))))))))
-                    if (total > 65536):
-                        return h2.hpackerr("decoded header list exceeds 64 KiB")
-                    else:
-                        return acr_grpc__gs_hpack_decode(ctx1, block, next, total, al_wrap((count + 1)), upds, cons(p, acc))
-            else:
-                return None
-
 # Decode before admitting the stream, since all header blocks share a dynamic table.
 # local
 # !caps: (!io !actors !e !try)
 def acr_grpc__gs_finish_headers(st: AcrGrpc__GsConn, sid: int, block: str, es: bool, at_ns: int) -> AcrGrpc__GsConn | None:
-    __xar_m = acr_grpc__gs_hpack_decode(acr_grpc__gsconn_dec(st), block, 0, 0, 0, 0, None)
+    __xar_m = gc.gs_hpack_decode(acr_grpc__gsconn_dec(st), block, 0, 0, 0, 0, None)
     if False:
         return acr_grpc__gs_fatal(st, 9, detail)
     elif False:
@@ -2526,7 +1602,7 @@ def acr_grpc__gs_finish_headers(st: AcrGrpc__GsConn, sid: int, block: str, es: b
                 return acr_grpc__gs_reset(st1, sid, 5)
             elif (not al_truthy(es)):
                 return acr_grpc__gs_reset(st1, sid, 1)
-            elif (not al_equal(acr_grpc__gsreqhdrs_err(acr_grpc__gs_parse_hdrs(pairs, True, None, acr_grpc__make_gsreqhdrs("", {}, {}), {})), "")):
+            elif (not al_equal(gc.gsreqhdrs_err(gc.gs_parse_hdrs(pairs, True, None, gc.make_gsreqhdrs("", {}, {}), {})), "")):
                 return acr_grpc__gs_reset(st1, sid, 1)
             else:
                 s1 = acr_grpc__gsstream_with_remote_closed(s, True)
@@ -2547,23 +1623,6 @@ def acr_grpc__gs_finish_headers(st: AcrGrpc__GsConn, sid: int, block: str, es: b
     else:
         return None
 
-# Strip PADDED and PRIORITY fields from a validated HEADERS payload.
-# local
-def acr_grpc__strip_headers(flags: int, payload: str) -> str:
-    padded = al_bool((not al_num_eq((flags & 8), 0)))
-    prio = al_bool((not al_num_eq((flags & 32), 0)))
-    pad = (al_at(payload, 0) if al_truthy(padded) else 0)
-    start = al_wrap(((1 if al_truthy(padded) else 0) + (5 if al_truthy(prio) else 0)))
-    return al_sub(payload, start, al_wrap((al_len(payload) - pad)))
-
-# Strip PADDED bytes from a validated DATA payload.
-# local
-def acr_grpc__strip_data(flags: int, payload: str) -> str:
-    if al_num_eq((flags & 8), 0):
-        return payload
-    else:
-        return al_sub(payload, 1, al_wrap((al_len(payload) - al_at(payload, 0))))
-
 # Handle HEADERS: start a CONTINUATION sequence or finish the block now.
 # local
 # !caps: (!io !actors !e !try)
@@ -2571,7 +1630,7 @@ def acr_grpc__gs_on_headers(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) 
     flags = h2.h2frame_flags(frame)
     sid = h2.h2frame_stream_id(frame)
     es = al_bool((not al_num_eq((flags & 1), 0)))
-    block = acr_grpc__strip_headers(flags, h2.h2frame_payload(frame))
+    block = gc.strip_headers(flags, h2.h2frame_payload(frame))
     if al_num_eq((flags & 4), 0):
         return acr_grpc__gsconn_with_cont_at(
             acr_grpc__gsconn_with_cont_es(
@@ -2582,14 +1641,6 @@ def acr_grpc__gs_on_headers(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) 
         )
     else:
         return acr_grpc__gs_finish_headers(st, sid, block, es, at_ns)
-
-# Sum of fragment lengths.
-# local
-def acr_grpc__chunks_len(xs: list[str], acc: int) -> int:
-    if (xs is None):
-        return acc
-    else:
-        return acr_grpc__chunks_len(tail(xs), al_wrap((acc + al_len(head(xs)))))
 
 # Handle a frame while a header block is open: only CONTINUATION on the same stream is legal, and
 # blocks over 64 frames or 256 KiB are refused (ENHANCE_YOUR_CALM).
@@ -2602,7 +1653,7 @@ def acr_grpc__gs_on_continuation(st: AcrGrpc__GsConn, frame: h2.H2frame) -> AcrG
         return acr_grpc__gs_fatal(st, 1, "expected CONTINUATION")
     else:
         chunks = cons(h2.h2frame_payload(frame), acr_grpc__gsconn_cont_chunks(st))
-        if ((al_len(chunks) > 64) or (acr_grpc__chunks_len(chunks, 0) > 262144)):
+        if ((al_len(chunks) > 64) or (gc.chunks_len(chunks, 0) > 262144)):
             return acr_grpc__gs_fatal(st, 11, "header block too large")
         elif al_num_eq((h2.h2frame_flags(frame) & 4), 0):
             return acr_grpc__gsconn_with_cont_chunks(st, chunks)
@@ -2674,7 +1725,7 @@ def acr_grpc__gs_on_data(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) -> 
             return acr_grpc__gs_reset(st0, sid, 3)
         else:
             s = ss.get(sid)
-            data = acr_grpc__strip_data(flags, payload)
+            data = gc.strip_data(flags, payload)
             total = al_wrap((acr_grpc__gsstream_recv_bytes(s) + al_len(data)))
             if (total > al_wrap((acr_grpc__grpcserveropts_max_recv(acr_grpc__gsconn_opts(st0)) + 5))):
                 return acr_grpc__gs_reject(st0, sid, es, 8, "request exceeds max receive message size")
@@ -2728,8 +1779,8 @@ def acr_grpc__gs_settings_loop(st: AcrGrpc__GsConn, p: str, off: int) -> AcrGrpc
     if (off >= al_len(p)):
         return acr_grpc__make_gsset(0, st)
     else:
-        id = acr_grpc__rd_u16(p, off)
-        v = acr_grpc__rd_u32(p, al_wrap((off + 2)))
+        id = gc.rd_u16(p, off)
+        v = gc.rd_u32(p, al_wrap((off + 2)))
         next = al_wrap((off + 6))
         if al_num_eq(id, 1):
             return acr_grpc__gs_settings_loop(acr_grpc__gsconn_with_enc(st, h2.acr_h2_hpack_set_proto_max(acr_grpc__gsconn_enc(st), v)), p, next)
@@ -2834,7 +1885,7 @@ def acr_grpc__gs_on_frame(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) ->
     elif al_num_eq(ftype, 7):
         return acr_grpc__gsconn_with_goaway_in(st, True)
     elif al_num_eq(ftype, 8):
-        return acr_grpc__gs_on_window_update(st, sid, (acr_grpc__rd_u32(payload, 0) & 2147483647))
+        return acr_grpc__gs_on_window_update(st, sid, (gc.rd_u32(payload, 0) & 2147483647))
     elif al_num_eq(ftype, 9):
         return acr_grpc__gs_fatal(st, 1, "unexpected CONTINUATION")
     else:
@@ -2868,10 +1919,10 @@ def acr_grpc__gs_write_loop(tr: h2.H2transport, data: str, off: int, ms: int) ->
     if (off >= al_len(data)):
         return True
     else:
-        end = acr_grpc__imin(al_len(data), al_wrap((off + acr_grpc__gs_write_chunk())))
+        end = gc.imin(al_len(data), al_wrap((off + acr_grpc__gs_write_chunk())))
         return (
             acr_grpc__gs_write_loop(tr, data, end, ms)
-            if al_truthy(acr_grpc__tr_write_all(tr, al_sub(data, off, end), ms))
+            if al_truthy(gt.tr_write_all(tr, al_sub(data, off, end), ms))
             else None
         )
 
@@ -2893,7 +1944,7 @@ def acr_grpc__gs_write_out(st: AcrGrpc__GsConn) -> bool:
     return acr_grpc__gs_write_out_ms(st, (
         acr_grpc__gs_write_ms()
         if al_truthy(acr_grpc__gsconn_got_settings(st))
-        else acr_grpc__ms_until(acr_grpc__gsconn_preface_until(st), net.acr_monotonic_ns())
+        else gc.ms_until(acr_grpc__gsconn_preface_until(st), net.acr_monotonic_ns())
     ))
 
 # Tear the connection down: cancel handlers and close the transport exactly once.
@@ -2901,7 +1952,7 @@ def acr_grpc__gs_write_out(st: AcrGrpc__GsConn) -> bool:
 # !caps: (!io !actors !try !e)
 def acr_grpc__gs_shutdown(st: AcrGrpc__GsConn) -> bool:
     acr_grpc__gs_cancel_all(st, map_keys(acr_grpc__gsconn_streams(st)))
-    return acr_grpc__tr_close(acr_grpc__gsconn_tr(st))
+    return gt.tr_close(acr_grpc__gsconn_tr(st))
 
 # Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
 # reason the connection is going away), and tear down (always nil).
@@ -2961,9 +2012,9 @@ def acr_grpc__gs_next_deadline(streams: dict[int, AcrGrpc__GsStream], keys: list
     else:
         s = streams.get(head(keys))
         d = acr_grpc__gsstream_deadline(s)
-        u1 = (acr_grpc__imin(until, d) if (d > 0) else until)
+        u1 = (gc.imin(until, d) if (d > 0) else until)
         u2 = (
-            acr_grpc__imin(u1, al_wrap((acr_grpc__gsstream_rx_at(s) + idle_ns)))
+            gc.imin(u1, al_wrap((acr_grpc__gsstream_rx_at(s) + idle_ns)))
             if al_truthy(acr_grpc__gs_awaiting_p(s))
             else u1
         )
@@ -3031,7 +2082,7 @@ def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen
     until = (
         now
         if al_truthy(acr_grpc__gs_sendable_p(s, map_keys(ss)))
-        else acr_grpc__gs_next_deadline(ss, map_keys(ss), (acr_grpc__imin(base_until, cont_until) if al_truthy(in_cont) else base_until), idle_ns)
+        else acr_grpc__gs_next_deadline(ss, map_keys(ss), (gc.imin(base_until, cont_until) if al_truthy(in_cont) else base_until), idle_ns)
     )
     if (al_truthy(init) and (now >= acr_grpc__gsconn_preface_until(s))):
         acr_grpc__gs_shutdown(s)
@@ -3057,7 +2108,7 @@ def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen
                             (
                                 (lambda frame, at_ns: (
                                     acr_grpc__gs_on_frame(acr_grpc__gs_check_deadlines(s1), frame, at_ns)
-                                    if al_truthy(acr_grpc__grpc_send(reader, AcrGrpc__GsReadNext()))
+                                    if al_truthy(gt.grpc_send(reader, AcrGrpc__GsReadNext()))
                                     else (acr_grpc__gs_shutdown(s1), None)[-1]
                                 ))(__xar_m.frame, __xar_m.at_ns)
                                 if isinstance(__xar_m, AcrGrpc__GsInFrame)
@@ -3093,7 +2144,7 @@ def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen
                             )
                     )(__xar_msg[1])
                 )
-        )(recv_timeout(acr_grpc__ms_until(until, net.acr_monotonic_ns())))
+        )(recv_timeout(gc.ms_until(until, net.acr_monotonic_ns())))
         if (r is None):
             return sym("closed")
         elif (al_truthy(acr_grpc__gsconn_goaway_in(r)) and al_num_eq(al_len(acr_grpc__gsconn_streams(r)), 0)):
@@ -3111,10 +2162,7 @@ def acr_grpc__gs_conn_run(tr: h2.H2transport, dispatch: AcrGrpc__GsDispatchOf, p
     me: Pid[AcrGrpc__GsMsg] = self()
     now = net.acr_monotonic_ns()
     until = al_wrap((now + 2000000000))
-    reader: Pid[AcrGrpc__GsReadAck] = spawn(
-        (lambda : (monitor(me), acr_grpc__tr_watch(tr), acr_grpc__gs_reader_preface(tr, "", me))[-1]),
-        None
-    )
+    reader: Pid[AcrGrpc__GsReadAck] = spawn((lambda : (monitor(me), gt.tr_watch(tr), acr_grpc__gs_reader_preface(tr, "", me))[-1]), None)
     init = (h2.acr_h2_frame_settings(
         [
             cons(3, acr_grpc__grpcserveropts_max_streams(opts)),
@@ -3178,7 +2226,7 @@ def acr_grpc__gs_stop_conns(ks: list[Pid[AcrGrpc__GsMsg]]) -> bool:
     if (ks is None):
         return True
     else:
-        if al_truthy(acr_grpc__grpc_send(head(ks), AcrGrpc__GsStop())):
+        if al_truthy(gt.grpc_send(head(ks), AcrGrpc__GsStop())):
             None
         else:
             sup.exit_actor(head(ks), sym("kill"))
@@ -3196,7 +2244,7 @@ def acr_grpc__gs_conn_down(conns: AcrGrpc__GsConns, p: Pid[AcrGrpc__GsMsg], reas
         if al_eq(reason, sym("normal")):
             None
         else:
-            spawn((lambda : acr_grpc__tr_close(tr)), None)
+            spawn((lambda : gt.tr_close(tr)), None)
         return map_del(conns, p)
 
 # Drain after stop: refuse late-accepted transports and wait (bounded by deadline-ns) until every
@@ -3219,7 +2267,7 @@ def acr_grpc__gs_mgr_drain(m: AcrGrpc__GsMgr, deadline_ns: int) -> bool:
             __xar_m = __xar_msg[1]
             match __xar_m:
                 case AcrGrpc__GsMgrAccept(_, _, acceptor, deadline):
-                    acr_grpc__grpc_send(acceptor, AcrGrpc__GsAcceptAcked(deadline, None))
+                    gt.grpc_send(acceptor, AcrGrpc__GsAcceptAcked(deadline, None))
                     return acr_grpc__gs_mgr_drain(m, deadline_ns)
                 case AcrGrpc__GsMgrAcceptorDone():
                     return acr_grpc__gs_mgr_drain(acr_grpc__gsmgr_with_loops(m, al_wrap((acr_grpc__gsmgr_loops(m) - 1))), deadline_ns)
@@ -3233,7 +2281,7 @@ def acr_grpc__gs_mgr_drain(m: AcrGrpc__GsMgr, deadline_ns: int) -> bool:
 def acr_grpc__gs_mgr_admit(m: AcrGrpc__GsMgr, tr: h2.H2transport, pc: str, acceptor: Pid[AcrGrpc__GsAcceptAck], deadline: int) -> AcrGrpc__GsMgr:
     if ((not (net.acr_monotonic_ns() < deadline)) or
         (al_len(acr_grpc__gsmgr_conns(m)) >= acr_grpc__gs_conn_cap())):
-        acr_grpc__grpc_send(acceptor, AcrGrpc__GsAcceptAcked(deadline, None))
+        gt.grpc_send(acceptor, AcrGrpc__GsAcceptAcked(deadline, None))
         return m
     else:
         dispatch = acr_grpc__gsmgr_routes_dispatch(m)
@@ -3241,9 +2289,9 @@ def acr_grpc__gs_mgr_admit(m: AcrGrpc__GsMgr, tr: h2.H2transport, pc: str, accep
         opts = acr_grpc__gsmgr_opts(m)
         c: Pid[AcrGrpc__GsMsg] = spawn((lambda : acr_grpc__gs_conn_run(tr, dispatch, paths, opts, pc)), None)
         monitor(c)
-        if al_truthy(acr_grpc__grpc_send(acceptor, AcrGrpc__GsAcceptAcked(deadline, True))):
+        if al_truthy(gt.grpc_send(acceptor, AcrGrpc__GsAcceptAcked(deadline, True))):
             None
-        elif al_truthy(acr_grpc__grpc_send(c, AcrGrpc__GsStop())):
+        elif al_truthy(gt.grpc_send(c, AcrGrpc__GsStop())):
             None
         else:
             sup.exit_actor(c, sym("kill"))
@@ -3265,7 +2313,7 @@ def acr_grpc__gs_mgr_loop(m: AcrGrpc__GsMgr) -> str:
         case AcrGrpc__GsMgrStop(reply_to):
             acr_grpc__gs_stop_conns(map_keys(acr_grpc__gsmgr_conns(m)))
             ok = acr_grpc__gs_mgr_drain(m, al_wrap((net.acr_monotonic_ns() + al_wrap((al_wrap((acr_grpc__grpcserveropts_handshake_ms(acr_grpc__gsmgr_opts(m)) + 3000)) * 1000000)))))
-            acr_grpc__grpc_send(reply_to, AcrGrpc__GsMgrStopped(ok))
+            gt.grpc_send(reply_to, AcrGrpc__GsMgrStopped(ok))
             return sym("stopped")
 
 # Most TLS handshakes in flight at once, matching the live-connection cap; sockets accepted beyond
@@ -3284,7 +2332,7 @@ type AcrGrpc__GsHs = dict[Pid[AcrGrpc__GsAcceptAck], int]
 def acr_grpc__gs_tls_hs_one(fd: int, cfg: tls.Tlsservercfg, tmo: int, mgr: Pid[AcrGrpc__GsMgrMsg], lp: Pid[AcrGrpc__GsPoolMsg]) -> str:
     link = acr_grpc__tls_link(tls.acr_tls_accept_fd_opts(fd, cfg, tmo))
     me: Pid[AcrGrpc__GsAcceptAck] = self()
-    acr_grpc__grpc_send(lp, AcrGrpc__GsHsDone(me))
+    gt.grpc_send(lp, AcrGrpc__GsHsDone(me))
     if (link is None):
         return sym("failed")
     else:
@@ -3323,7 +2371,7 @@ def acr_grpc__gs_hs_cancel(hs: AcrGrpc__GsHs, ks: list[Pid[AcrGrpc__GsAcceptAck]
 # local
 # !caps: (!io !actors)
 def acr_grpc__gs_hs_drain(hs: AcrGrpc__GsHs, until: int) -> bool:
-    left = acr_grpc__ms_until(until, net.acr_monotonic_ns())
+    left = gc.ms_until(until, net.acr_monotonic_ns())
     if (al_num_eq(al_len(hs), 0) or al_num_eq(left, 0)):
         return al_bool(al_num_eq(al_len(hs), 0))
     else:
@@ -3358,7 +2406,7 @@ def acr_grpc__gs_tls_accept_loop(lfd: int, cfg: tls.Tlsservercfg, tmo: int, mgr:
     elif (net.acr_tcp_read_opt(lfd, 0, 0) is None):
         acr_grpc__gs_hs_cancel(hs1, map_keys(hs1))
         acr_grpc__gs_hs_drain(hs1, al_wrap((net.acr_monotonic_ns() + 2000000000)))
-        acr_grpc__grpc_send(mgr, AcrGrpc__GsMgrAcceptorDone())
+        gt.grpc_send(mgr, AcrGrpc__GsMgrAcceptorDone())
         return sym("stopped")
     else:
         __xar_msg = recv_timeout(20)  # recv-match
@@ -3375,7 +2423,7 @@ def acr_grpc__gs_tls_accept_loop(lfd: int, cfg: tls.Tlsservercfg, tmo: int, mgr:
 # !caps: (!io !actors !try)
 def acr_grpc__gs_handoff(mgr: Pid[AcrGrpc__GsMgrMsg], tr: h2.H2transport, pc: str) -> bool:
     deadline = al_wrap((net.acr_monotonic_ns() + 1000000000))
-    if (al_truthy(acr_grpc__grpc_send(mgr, AcrGrpc__GsMgrAccept(tr, pc, self(), deadline))) and
+    if (al_truthy(gt.grpc_send(mgr, AcrGrpc__GsMgrAccept(tr, pc, self(), deadline))) and
         al_truthy((
             lambda __xar_m:
                 (
@@ -3390,7 +2438,7 @@ def acr_grpc__gs_handoff(mgr: Pid[AcrGrpc__GsMgrMsg], tr: h2.H2transport, pc: st
         )(recv()))):
         return True
     else:
-        acr_grpc__tr_close(tr)
+        gt.tr_close(tr)
         return None
 
 # Cleartext h2c accept loop: hand each accepted socket to the manager until the listener closes.
@@ -3402,7 +2450,7 @@ def acr_grpc__gs_tcp_accept_loop(lfd: int, mgr: Pid[AcrGrpc__GsMgrMsg]) -> str:
         acr_grpc__gs_handoff(mgr, h2.h2tcptransport(fd), "")
         return acr_grpc__gs_tcp_accept_loop(lfd, mgr)
     elif (net.acr_tcp_read_opt(lfd, 0, 0) is None):
-        acr_grpc__grpc_send(mgr, AcrGrpc__GsMgrAcceptorDone())
+        gt.grpc_send(mgr, AcrGrpc__GsMgrAcceptorDone())
         return sym("stopped")
     else:
         __xar_msg = recv_timeout(20)  # recv-match
@@ -3471,7 +2519,7 @@ def acr_grpc__gs_hs_ms(topts: dict[str, str], dflt: int) -> int:
     elif (al_num_eq(al_len(s), 0) or (al_len(s) > 9)):
         return -1
     else:
-        return acr_grpc__parse_digits(s, 0, al_len(s), 0)
+        return gc.parse_digits(s, 0, al_len(s), 0)
 
 # Start a TLS 1.3 ALPN h2 gRPC server: cert-der and key (32-byte Ed25519 seed or P-256 scalar per
 # 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
@@ -3600,7 +2648,7 @@ def acr_grpc__call_headers(md: dict[str, str], timeout_ms: int) -> dict[str, str
         if (timeout_ms > 0)
         else base
     )
-    return acr_grpc__pairs_to_map(acr_grpc__md_to_wire(md, map_keys(md), None), b1)
+    return gc.pairs_to_map(gc.md_to_wire(md, map_keys(md), None), b1)
 
 # Parse a grpc-status value: a decimal code, or -1 when malformed.
 # local
@@ -3608,7 +2656,7 @@ def acr_grpc__parse_status(s: str) -> int:
     if (al_num_eq(al_len(s), 0) or (al_len(s) > 2)):
         return -1
     else:
-        v = acr_grpc__parse_digits(s, 0, al_len(s), 0)
+        v = gc.parse_digits(s, 0, al_len(s), 0)
         if (v > 16):
             return -1
         else:
@@ -3625,8 +2673,8 @@ def acr_grpc__grpc_stream_error(code, detail):
 def acr_grpc__interpret(res: h2.H2result) -> AcrGrpc__GrpcStreamResponse:
     __xar_m = res
     if False:
-        headers = acr_grpc__md_decode(hdrs)
-        trailers = acr_grpc__md_decode(trl)
+        headers = gc.md_decode(hdrs)
+        trailers = gc.md_decode(trl)
         src = (hdrs if (al_num_eq(al_len(trl), 0) and al_num_eq(al_len(body), 0)) else trl)
         code = acr_grpc__parse_status(al_map_get_or(src, "grpc-status", ""))
         msg = acr_grpc__grpc_pct_decode(al_map_get_or(src, "grpc-message", ""))
@@ -3638,7 +2686,7 @@ def acr_grpc__interpret(res: h2.H2result) -> AcrGrpc__GrpcStreamResponse:
                 headers,
                 trailers
             )
-        elif ((not al_truthy(acr_grpc__grpc_content_type_p(al_map_get_or(hdrs, "content-type", "")))) and
+        elif ((not al_truthy(gc.grpc_content_type_p(al_map_get_or(hdrs, "content-type", "")))) and
             ((code < 0) or al_num_eq(code, 0))):
             return acr_grpc__make_grpcstreamresponse(2, "invalid response content-type", None, headers, trailers)
         elif (code < 0):
@@ -3716,7 +2764,7 @@ AcrGrpc__GrpcCallReply = AcrGrpc__GrpcCallDone
 # local
 # !caps: (!io !actors)
 def acr_grpc__call_h2(client: h2.H2client, path: str, body: str, md: dict[str, str], timeout_p: bool, until: int) -> h2.H2result:
-    left = acr_grpc__ms_until(until, net.acr_monotonic_ns())
+    left = gc.ms_until(until, net.acr_monotonic_ns())
     if al_num_eq(left, 0):
         return h2.h2err("request timeout")
     else:
@@ -3728,7 +2776,7 @@ def acr_grpc__call_h2(client: h2.H2client, path: str, body: str, md: dict[str, s
             body,
             left
         )
-        remaining = acr_grpc__ms_until(until, net.acr_monotonic_ns())
+        remaining = gc.ms_until(until, net.acr_monotonic_ns())
         r = (h2.h2err("request timeout") if al_num_eq(remaining, 0) else h2.acr_h2_await(handle, remaining))
         sid = h2.h2streamhandle_stream_id(handle)
         __xar_m = r
@@ -3801,7 +2849,7 @@ def acr_grpc__call_wind_down(proxy: Pid[AcrGrpc__GrpcCallReply]) -> h2.H2result:
 # local
 # !caps: (!io !actors)
 def acr_grpc__call_await(proxy: Pid[AcrGrpc__GrpcCallReply], until: int) -> h2.H2result:
-    __xar_msg = recv_timeout(acr_grpc__ms_until(until, net.acr_monotonic_ns()))  # recv-match
+    __xar_msg = recv_timeout(gc.ms_until(until, net.acr_monotonic_ns()))  # recv-match
     if __xar_msg is None:
         return acr_grpc__call_wind_down(proxy)
     else:
@@ -3825,7 +2873,7 @@ def acr_grpc__grpc_call_raw(c: AcrGrpc__GrpcClient, path: str, body: str, md: di
     if (not al_truthy(acr_grpc__grpc_path_ok(path))):
         return acr_grpc__grpc_stream_error(3, "invalid grpc request path")
     else:
-        wait = (acr_grpc__imin(timeout_ms, 86400000) if (timeout_ms > 0) else 3600000)
+        wait = (gc.imin(timeout_ms, 86400000) if (timeout_ms > 0) else 3600000)
         until = al_wrap((net.acr_monotonic_ns() + al_wrap((wait * 1000000))))
         me: Pid[AcrGrpc__GrpcCallReply] = self()
         proxy: Pid[AcrGrpc__GrpcCallReply] = spawn(
@@ -3833,7 +2881,7 @@ def acr_grpc__grpc_call_raw(c: AcrGrpc__GrpcClient, path: str, body: str, md: di
                 lambda r:
                     ((
                         send(me, AcrGrpc__GrpcCallDone(self(), r))
-                        if (acr_grpc__ms_until(until, net.acr_monotonic_ns()) > 0)
+                        if (gc.ms_until(until, net.acr_monotonic_ns()) > 0)
                         else None
                     ), sym("done"))[-1]
             )(acr_grpc__call_h2(acr_grpc__grpcclient_h2(c), path, body, md, al_bool((timeout_ms > 0)), until))),
@@ -3895,10 +2943,10 @@ def acr_grpc__grpc_close(c: AcrGrpc__GrpcClient) -> bool:
     if False:
         return h2.acr_h2_close(acr_grpc__grpcclient_h2(c))
     elif False:
-        until = acr_grpc__tls_until(5000)
+        until = gt.tls_until(5000)
         monitor(writer)
         ok = h2.acr_h2_close(acr_grpc__grpcclient_h2(c))
-        __xar_msg = recv_timeout(acr_grpc__tls_left(until))  # recv-match
+        __xar_msg = recv_timeout(gt.tls_left(until))  # recv-match
         if __xar_msg is None:
             return None
         else:
