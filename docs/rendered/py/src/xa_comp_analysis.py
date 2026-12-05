@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2460 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2461 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6888,7 +6888,9 @@ def xa_mac_recv_stash_expr(qsym, sksym):
     ]
 
 # Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
-# order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+# order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity. The
+# installed view is cached in the view symbol (rsyms 10) and reused while it stays exact (skipping a message keeps
+# its content), so a scan of N messages whose guards all run builds the view once instead of N times.
 def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
     mgsym = nth(0, rsyms)
     qsym = nth(1, rsyms)
@@ -6896,6 +6898,7 @@ def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
     stlsym = nth(5, rsyms)
     q0oksym = nth(7, rsyms)
     mesym = nth(9, rsyms)
+    vwsym = nth(10, rsyms)
     g0 = xa_mac_gensym(gid)
     accsym = head(g0)
     g1 = xa_mac_gensym(tail(g0))
@@ -6930,6 +6933,7 @@ def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
         sym("let"),
         [[sfsym, savedsym], [cursym, postsym], [nsksym, None]],
         [sym("__xa_setq"), q0oksym, None],
+        [sym("__xa_setq"), vwsym, None],
         [
             sym("__xa_while"),
             [
@@ -6962,7 +6966,7 @@ def xa_mac_recv_guard_wrap(rguard, rsyms, gid):
         [sym("if"), mesym, None, [sym("__xa_setq"), mesym, [sym("__xa_b_cons"), mgsym, None]]],
         [
             sym("let"),
-            [[savedsym, build_saved]],
+            [[savedsym, [sym("progn"), [sym("if"), vwsym, None, [sym("__xa_setq"), vwsym, build_saved]], vwsym]]],
             [sym("__xa_recv_stash_put"), savedsym],
             [
                 sym("let"),
@@ -7103,6 +7107,56 @@ def xa_mac_recv_clauses_loop(rcls, rsyms, any_g, allow_adt, stbl, gid, acc, aidx
         new_capbnds = xa_mac_recv_acc_capbnds(caps, capbnds)
         return xa_mac_recv_clauses_loop(tail(rcls), rsyms, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc), (aidx + 1), cons(dentry, dacc), new_capbnds)
 
+# Emits the guarded `recv-match` mailbox drain run after each blocking pull: it invalidates the cached guard view and
+# moves up to 64 + (messages drained so far) further already-queued messages into the scan queue as envelopes, so the
+# view is rebuilt once per batch rather than once per message. Draining stops at an empty mailbox (never blocks).
+def xa_mac_recv_drain_exprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym):
+    return [
+        [sym("__xa_setq"), vwsym, None],
+        [
+            sym("let"),
+            [[dasym, None], [dcsym, 0], [dmsym, True]],
+            [
+                sym("__xa_while"),
+                dmsym,
+                [
+                    sym("if"),
+                    [sym("__xa_b_fx<"), dcsym, [sym("__xa_b_fx+"), dtsym, 64]],
+                    [
+                        sym("let"),
+                        [[dgsym, [sym("__xa_recv_mbox_raw"), 0]]],
+                        [
+                            sym("if"),
+                            [sym("__xa_b_null"), dgsym],
+                            [sym("__xa_setq"), dmsym, None],
+                            [
+                                sym("progn"),
+                                [
+                                    sym("__xa_setq"),
+                                    dasym,
+                                    [sym("__xa_b_cons"), [sym("__xa_b_cons"), [sym("__xa_b_cdr"), dgsym], None], dasym]
+                                ],
+                                [sym("__xa_setq"), dcsym, [sym("__xa_b_fx+"), dcsym, 1]]
+                            ]
+                        ]
+                    ],
+                    [sym("__xa_setq"), dmsym, None]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("__xa_b_null"), dasym],
+                None,
+                [
+                    sym("progn"),
+                    [sym("__xa_setq"), qsym, [sym("__xa_b_reverse"), dasym]],
+                    [sym("__xa_setq"), q0oksym, None],
+                    [sym("__xa_setq"), dtsym, [sym("__xa_b_fx+"), dtsym, dcsym]]
+                ]
+            ]
+        ]
+    ]
+
 # Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
 # position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 def xa_mac_expand_recv_match(rws, stbl, gid):
@@ -7142,10 +7196,22 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
     stlsym = head(g11)
     g12 = xa_mac_gensym(tail(g11))
     mesym = head(g12)
-    rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym]
-    cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None, 1, None, None)
+    g13 = (xa_mac_gensym(tail(g12)) if al_truthy(any_g) else g12)
+    vwsym = (head(g13) if al_truthy(any_g) else None)
+    rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym, vwsym]
+    cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g13), None, 1, None, None)
     match_expr = head(cr)
-    gid_f = nth(1, cr)
+    gd0 = (xa_mac_gensym(nth(1, cr)) if al_truthy(any_g) else None)
+    dtsym = (head(gd0) if al_truthy(any_g) else None)
+    gd1 = (xa_mac_gensym(tail(gd0)) if al_truthy(any_g) else None)
+    dasym = (head(gd1) if al_truthy(any_g) else None)
+    gd2 = (xa_mac_gensym(tail(gd1)) if al_truthy(any_g) else None)
+    dcsym = (head(gd2) if al_truthy(any_g) else None)
+    gd3 = (xa_mac_gensym(tail(gd2)) if al_truthy(any_g) else None)
+    dmsym = (head(gd3) if al_truthy(any_g) else None)
+    gd4 = (xa_mac_gensym(tail(gd3)) if al_truthy(any_g) else None)
+    dgsym = (head(gd4) if al_truthy(any_g) else None)
+    gid_f = (tail(gd4) if al_truthy(any_g) else nth(1, cr))
     dispatch_info = nth(2, cr)
     capture_bnds = nth(3, cr)
     ams = (head(aspec) if al_truthy(hasafter) else None)
@@ -7186,14 +7252,21 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
                 sym("if"),
                 [sym("__xa_b_null"), gotsym],
                 to_act,
-                [
-                    sym("progn"),
-                    [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
-                    [sym("__xa_setq"), mesym, None],
-                    [sym("__xa_setq"), fromqsym, None],
-                    [sym("__xa_setq"), stlsym, None],
-                    [sym("__xa_setq"), hvsym, True]
-                ]
+                xa_append_fast(
+                    [
+                        sym("progn"),
+                        [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
+                        [sym("__xa_setq"), mesym, None],
+                        [sym("__xa_setq"), fromqsym, None],
+                        [sym("__xa_setq"), stlsym, None],
+                        [sym("__xa_setq"), hvsym, True]
+                    ],
+                    (
+                        xa_mac_recv_drain_exprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym)
+                        if al_truthy(any_g)
+                        else None
+                    )
+                )
             ]
         ]
     ]
@@ -7239,7 +7312,7 @@ def xa_mac_expand_recv_match(rws, stbl, gid):
                     [mesym, None],
                     [stlsym, None]
                 ],
-                capture_bnds
+                xa_append_fast(([[vwsym, q0sym], [dtsym, 0]] if al_truthy(any_g) else None), capture_bnds)
             ),
             wloop,
             dispatch
