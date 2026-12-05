@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 219 fns, 0 structs | 90 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 92 effectful]
 # effects: sys-exec=35, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1064,7 +1064,11 @@ def xar_walk_abs_symlink_stack(segs: XarStrList, stk: XarStrList) -> Any:
             next = (("/" + seg) if (stk is None) else (head(stk) + "/" + seg))
             st = xar_try_lstat(next)
             if al_truthy(xar_symlink_stat_p(st)):
-                return next
+                os = (xar_apple_os_symlink_target(next) if (stk is None) else None)
+                if (os is None):
+                    return next
+                else:
+                    return xar_walk_abs_symlink_stack(rem, [os, "/private"])
             else:
                 return xar_walk_abs_symlink_stack(rem, cons(next, stk))
 
@@ -1134,7 +1138,8 @@ def xar_path_symlink_hit(path: Any, proc_env: Any) -> Any:
             else:
                 return xar_check_abs_symlink_hit(xar_path_join(lcwd, clean))
 
-# Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe, falling back to argv0.
+# Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe; without /proc
+# (macOS) fall back to argv0 when absolute or containing '/' (`build/alien-run`, canonicalized against the CWD).
 # !caps: (!fs-ro !try)
 def xar_real_self_exe(argv0: str) -> str:
     lnk = sys_readlink("/proc/self/exe")
@@ -1146,8 +1151,50 @@ def xar_real_self_exe(argv0: str) -> str:
             return rp
         else:
             return argv0
+    elif ((al_len(argv0) > 0) and (string_find(argv0, "/", 0) >= 0)):
+        rp = xar_realpath(argv0)
+        if (stringp(rp) and al_truthy(xar_abs_path_p(rp))):
+            return rp
+        else:
+            return ""
     else:
         return ""
+
+# Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
+# every macOS install ships is a regular file, so every Linux code path stays unchanged.
+# !caps: (!fs-ro !try)
+def xar_host_is_macos_p() -> bool:
+    return (
+        xar_regular_file_p("/System/Library/CoreServices/SystemVersion.plist")
+        if (xar_try_lstat("/proc/self") is None)
+        else None
+    )
+
+# Physical directory ("/private/tmp" or "/private/var") behind the two root-owned Apple OS symlinks /tmp and /var
+# on a macOS host, or nil for every other path, link target or host (which the symlink guards keep refusing).
+# !caps: (!fs-ro !try)
+def xar_apple_os_symlink_target(p: str) -> Any:
+    if ((al_equal(p, "/tmp") or al_equal(p, "/var")) and al_truthy(xar_host_is_macos_p())):
+        r = xa_try((lambda : sys_readlink(p)))
+        tg = (al_at(r, 1) if al_eq(al_at(r, 0), sym("ok")) else None)
+        phys = ("/private" + p)
+        if (stringp(tg) and
+            (al_equal(tg, ("private" + p)) or al_equal(tg, phys)) and
+            (not al_truthy(xar_symlink_stat_p(xar_try_lstat("/private")))) and
+            (not al_truthy(xar_symlink_stat_p(xar_try_lstat(phys)))) and
+            al_truthy(xar_dir_p(phys))):
+            return phys
+        else:
+            return None
+    else:
+        return None
+
+# POSIX shell prelude for macOS-reachable scripts (GNU coreutils on Linux, BSD userland on macOS): `st FMT ARGS`
+# runs GNU `stat -c FMT` or the BSD `stat -f` translation (%a %h %Y %Z %s %f %A), `cm_d` applies a directory mode
+# clearing setgid (GNU 5-digit form), `mv_t` replaces a non-directory (`mv -fT` / `mv -fh`), `cp_mode` copies a
+# mode (`chmod --reference`), `os_lnk` admits only the Apple /tmp and /var root symlinks, `sha256_` hashes stdin.
+def xar_sh_portable_fns() -> str:
+    return "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod \"0$1\" -- \"$2\" 2>/dev/null || chmod \"$1\" -- \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod \"$_cm\" -- \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; "
 
 # Return the canonical directory containing the running executable, or "" when unknown.
 # !caps: (!fs-ro !try)
@@ -1435,10 +1482,16 @@ def xar_parse_stat_lines_loop(lines: XarStrList, acc: Any) -> Any:
             return xar_parse_stat_lines_loop(tail(lines), cons(rec, acc))
 
 # Query authoritative kernel stat metadata (mode/uid/nlink/dev/ino/size/mtime/ctime) for paths in one direct stat call (no shell).
-# !caps: !exec
+# macOS BSD stat prints the same ten fields via `stat [-L] -f` (%Xp hex mode, %l nlink, %z size, %m/%c and %Sm/%Sc).
+# !caps: (!fs-ro !exec !try)
 def xar_stat_batch(follow_p: bool, paths: XarStrList) -> XarResult:
-    flag = ("-Lc" if al_truthy(follow_p) else "-c")
-    cmd = cons("stat", cons(flag, cons("%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z", cons("--", paths))))
+    bsd = xar_host_is_macos_p()
+    flags = ((
+        ["-L", "-f", "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc"]
+        if al_truthy(follow_p)
+        else ["-f", "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc"]
+    ) if al_truthy(bsd) else [("-Lc" if al_truthy(follow_p) else "-c"), "%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z"])
+    cmd = cons("stat", append(flags, cons("--", paths)))
     ex = sys_exec(cmd, "")
     rc = nth(0, ex)
     out = nth(1, ex)
@@ -2628,7 +2681,7 @@ def xar_compute_cache_key(opts: XarOpts, tool_fp: str, src: str, mods: list[XarV
 # Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
 # !caps: !exec
 def xar_ensure_cache_dir_slow(dir: str) -> XarResult:
-    sh_cmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " + "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; set -f; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"")
+    sh_cmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " + "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " + xar_sh_portable_fns() + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then if os_lnk \"$cur\"; then cur=\"/private$cur\"; else printf '%s' \"$cur\"; return 2; fi; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(st '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(st '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(st '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; set -f; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 0600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"")
     ex = sys_exec(xar_safe_sh_argv(sh_cmd, ["_", dir]), "")
     rc = nth(0, ex)
     out = xar_strip_one_nl(nth(1, ex))
@@ -2741,7 +2794,7 @@ def xar_resolve_cache_dir(explicit: Any, repo_root: Any, proc_env: Any, proc_st:
 # Privileged/non-POSIX-mount ownership check verifying cache-dir, entry, and sidecar are owned by current uid with nlink=1.
 # !caps: !exec
 def xar_cache_check_owners_slow(cache_dir: str, entry: str, sidecar: str) -> bool:
-    sh_cmd = ("IFS=' \t\n'; set -f; unset -f '[' test id stat 2>/dev/null; PATH=/usr/bin:/bin; me=$(id -u) || exit 1; " + "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " + "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " + "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0")
+    sh_cmd = ("IFS=' \t\n'; set -f; unset -f '[' test id stat 2>/dev/null; PATH=/usr/bin:/bin; " + xar_sh_portable_fns() + "me=$(id -u) || exit 1; " + "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(st '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " + "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(st '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " + "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(st '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0")
     ex = sys_exec(xar_safe_sh_argv(sh_cmd, ["_", cache_dir, entry, sidecar]), "")
     return al_bool(al_num_eq(nth(0, ex), 0))
 
