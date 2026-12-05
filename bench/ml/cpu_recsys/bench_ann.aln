@@ -13,10 +13,14 @@
 ;;;   (or set ANN_BENCH_SCALE / ANN_BENCH_REPS / ANN_BENCH_THREADS / ANN_BENCH_PY / ANN_BENCH_DIR and run
 ;;;    build/alien -O2 --lib-dir lib --file bench/ml/cpu_recsys/bench_ann.aln --run xa-cli-main)
 ;;; Scales: tiny (20k x 64), small (100k x 128), large (1M x 128).
+;;; --scale base-exact compares the retrieval path available on BASE (pure exp.ml.recsys_models
+;;; topk-dot-retrieve: matmul + argsort) with the new engine's flat and HNSW IP search, interleaved.
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
 (import exp.sjson :as js)
+(import exp.ml.tensor :as ten)
+(import exp.ml.recsys_models :as rm)
 (import exp.ml.runtime :as rt)
 (import exp.ml.ann :as ann)
 (import exp.ml.ann_rt :as art)
@@ -296,12 +300,86 @@
                     (ingest-faiss lines (car a) (cdr a)))))))
       (rounds sess sc idxs qh gt py dir th-s (fx+ r 1) reps (car f) (cdr f)))))
 
-;; Entry point: preflight, dataset, builds, interleaved rounds, report.
+;; Fills n MINSTD-driven values in [-1, 1).
+(def- fill-loop ((i i64) (n i64) (s i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    acc
+    (let ((s2 (ann/ann-minstd-next s)))
+      (fill-loop (fx+ i 1) n s2 (cons (f64- (f64/ (f64 (fxmod s2 2000)) 1000.0) 1.0) acc)))))
+
+;; One interleaved base-exact round: (pure secs, flat secs, hnsw secs) appended to the sample lists.
+(def- base-round ((sess rt/RtSession) (ct ten/Tensor) (qt ten/Tensor) (flat i64) (hn i64) (qh i64) (nq i64)
+                  (k i64) (acc (list (list f64)))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (_p (ten/tensor-to-list (ten/ml-eval-pure (cdr (rm/topk-dot-retrieve qt ct k)))))
+         (t1 (sys-time-ns))
+         (rf (alien-search sess flat qh nq (ann/ann-search-params k 1 16 0) nil))
+         (rh (alien-search sess hn qh nq (ann/ann-search-params k 1 64 0) nil)))
+    (list (cons (f64/ (f64 (fx- t1 t0)) 1e9) (nth 0 acc)) (cons (car rf) (nth 1 acc)) (cons (car rh) (nth 2 acc)))))
+
+;; Runs warmup + reps base-exact rounds.
+(def- base-rounds ((sess rt/RtSession) (ct ten/Tensor) (qt ten/Tensor) (flat i64) (hn i64) (qh i64) (nq i64)
+                   (k i64) (r i64) (reps i64) (acc (list (list f64)))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (if (fx> r reps)
+    acc
+    (let ((nxt (base-round sess ct qt flat hn qh nq k acc)))
+      (base-rounds sess ct qt flat hn qh nq k (fx+ r 1) reps (if (fx= r 0) acc nxt)))))
+
+;; BASE retrieval path (pure topk-dot-retrieve) vs the new engine (flat + HNSW, IP metric), interleaved.
+(def- run-base-exact ((reps i64) (th-s str) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((n 20000)
+         (d 64)
+         (nq 64)
+         (k 10)
+         (cv (fill-loop 0 (fx* n d) 11 nil))
+         (qv (fill-loop 0 (fx* nq d) 99 nil))
+         (ct (ten/tensor-from-f32-list (list n d) cv))
+         (qt (ten/tensor-from-f32-list (list nq d) qv))
+         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (_m (sh/mkdir-p dir))
+         (wrap (sh/path-join dir "rt_threads.sh"))
+         (_w (write-file wrap (cat "#!/bin/sh\nALIEN_ML_THREADS=" th-s " exec " (sh/abs-path rt-bin) " \"$@\"\n")))
+         (_c (sh/exec-cmd (list "chmod" "700" wrap) ""))
+         (sess (assert-ok "rt-start" (rt/rt-start wrap "cpu")))
+         (flat (assert-ok "flat" (art/ann-rt-create sess (ann/ann-flat-spec 'ip d))))
+         (hn (assert-ok "hnsw" (art/ann-rt-create sess (ann/ann-hnsw-spec 'ip d 16 40 1234))))
+         (cf (f32-vec-from-list cv))
+         (_a1 (assert-ok "add" (art/ann-rt-add-vecs sess flat cf n nil)))
+         (_a2 (assert-ok "add" (art/ann-rt-add-vecs sess hn cf n nil)))
+         (qh (assert-ok "q" (rt/rt-upload-f32 sess (f32-vec-from-list qv))))
+         (pure-l (i64-vec-from-list (ten/tensor-to-list (ten/ml-eval-pure (cdr (rm/topk-dot-retrieve qt ct k))))))
+         (flat-l (cdr (alien-search sess flat qh nq (ann/ann-search-params k 1 16 0) t)))
+         (hn-l (cdr (alien-search sess hn qh nq (ann/ann-search-params k 1 64 0) t)))
+         (s (base-rounds sess ct qt flat hn qh nq k 0 reps (list nil nil nil)))
+         (rows (list (cat "### BASE retrieval path vs new ANN engine: n=" (str n) " d=" (str d) " nq=" (str nq)
+                          " k=" (str k) " IP, threads=" th-s ", " (str reps) " interleaved reps")
+                     ""
+                     "| path | R@10 vs pure exact | QPS median [p10, p90] | speedup vs BASE |"
+                     "|---|---|---|---|"
+                     (cat "| BASE pure topk-dot-retrieve (matmul+argsort) | 1.00 | " (qps-cell (nth 0 s) nq) " | 1.00 |")
+                     (cat "| Alien ANN flat (exact) | " (strx/fmt-f64-2 (ann/ann-recall-at-k flat-l k pure-l k nq k)) " | "
+                          (qps-cell (nth 1 s) nq) " | " (strx/fmt-f64-1 (f64/ (pct (nth 0 s) 0.5) (pct (nth 1 s) 0.5))) " |")
+                     (cat "| Alien ANN HNSW M=16 ef=64 | " (strx/fmt-f64-2 (ann/ann-recall-at-k hn-l k pure-l k nq k)) " | "
+                          (qps-cell (nth 2 s) nq) " | " (strx/fmt-f64-1 (f64/ (pct (nth 0 s) 0.5) (pct (nth 2 s) 0.5))) " |")))
+         (text (string-join rows "\n")))
+    (write-file (sh/path-join dir "ann_base_exact.md") (cat text "\n"))
+    (print text)
+    (rt/rt-stop sess)
+    0))
+
+;; Entry point: dispatches the base-exact comparison or a FAISS-paired scale run.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv))
          (scale-name (opt argv "--scale" (sh/getenv "ANN_BENCH_SCALE") "tiny"))
          (reps (opt-int (opt argv "--reps" (sh/getenv "ANN_BENCH_REPS") "7") "reps"))
-         (th (opt-int (opt argv "--threads" (sh/getenv "ANN_BENCH_THREADS") "16") "threads"))
+         (th (opt-int (opt argv "--threads" (sh/getenv "ANN_BENCH_THREADS") "16") "threads")))
+    (if (equal scale-name "base-exact")
+      (run-base-exact reps (str th) (opt argv "--dir" (sh/getenv "ANN_BENCH_DIR") "/tmp/alien-ann-bench-base"))
+      (run-scale argv scale-name reps th))))
+
+;; Scale run: preflight, dataset, builds, interleaved Alien/FAISS rounds, report.
+(def- run-scale ((argv (list str)) (scale-name str) (reps i64) (th i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* (
          (py-opt (opt argv "--py" (sh/getenv "ANN_BENCH_PY") "python3"))
          (dir (opt argv "--dir" (sh/getenv "ANN_BENCH_DIR") (cat "/tmp/alien-ann-bench-" scale-name)))
          (sc (scale-of scale-name))
@@ -329,7 +407,7 @@
            (n (bscale-n sc))
            (nq (bscale-nq sc))
            (ntrain (bscale-ntrain sc))
-           (xraw (read-file (sh/path-join dir "base.f32")))
+           (xraw (mmap-file (sh/path-join dir "base.f32")))
            (xh (assert-ok "upload base" (rt/rt-upload-bytes sess "f32" (fx* n d) xraw)))
            (th-h (assert-ok "upload train" (rt/rt-upload-bytes sess "f32" (fx* ntrain d) (sub xraw 0 (fx* 4 (fx* ntrain d))))))
            (qh (assert-ok "upload queries" (rt/rt-upload-bytes sess "f32" (fx* nq d) (read-file (sh/path-join dir "query.f32")))))
