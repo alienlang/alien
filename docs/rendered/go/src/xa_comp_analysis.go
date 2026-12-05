@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2460 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2461 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -4955,6 +4955,8 @@ func xaCcMutFinishCall(hn any, pvals any, env any, mut any, kstk any, state any)
 			if (tidx >= 0) {
 				tp := nth(tidx, pvals)
 				return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state)
+			} else if (alEqual(bhn, "send") && alEqual(xaListLen(pvals), 2)) {
+				return xaCcMutCont(nil, xaCcMutMark(nth(1, pvals), mut), kstk, state)
 			} else {
 				return xaCcMutCont(nil, mut, kstk, state)
 			}
@@ -8855,7 +8857,9 @@ func xaMacRecvStashExpr(qsym any, sksym any) any {
 }
 
 // Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
-// order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+// order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity. The
+// installed view is cached in the view symbol (rsyms 10) and reused while it stays exact (skipping a message keeps
+// its content), so a scan of N messages whose guards all run builds the view once instead of N times.
 func xaMacRecvGuardWrap(rguard any, rsyms any, gid any) any {
 	mgsym := nth(0, rsyms)
 	qsym := nth(1, rsyms)
@@ -8863,6 +8867,7 @@ func xaMacRecvGuardWrap(rguard any, rsyms any, gid any) any {
 	stlsym := nth(5, rsyms)
 	q0oksym := nth(7, rsyms)
 	mesym := nth(9, rsyms)
+	vwsym := nth(10, rsyms)
 	g0 := xaMacGensym(gid)
 	accsym := alHead(g0)
 	g1 := xaMacGensym(alTail(g0))
@@ -8901,6 +8906,7 @@ func xaMacRecvGuardWrap(rguard any, rsyms any, gid any) any {
 		alSym("let"),
 		[]any{[]any{sfsym, savedsym}, []any{cursym, postsym}, []any{nsksym, nil}},
 		[]any{alSym("__xa_setq"), q0oksym, nil},
+		[]any{alSym("__xa_setq"), vwsym, nil},
 		[]any{
 			alSym("__xa_while"),
 			[]any{
@@ -8950,7 +8956,16 @@ func xaMacRecvGuardWrap(rguard any, rsyms any, gid any) any {
 		},
 		[]any{
 			alSym("let"),
-			[]any{[]any{savedsym, buildSaved}},
+			[]any{
+				[]any{
+					savedsym,
+					[]any{
+						alSym("progn"),
+						[]any{alSym("if"), vwsym, nil, []any{alSym("__xa_setq"), vwsym, buildSaved}},
+						vwsym,
+					},
+				},
+			},
 			[]any{alSym("__xa_recv_stash_put"), savedsym},
 			[]any{
 				alSym("let"),
@@ -9139,6 +9154,61 @@ func xaMacRecvClausesLoop(rcls any, rsyms any, anyG any, allowAdt any, stbl any,
 	}
 }
 
+// Emits the guarded `recv-match` mailbox drain run after each blocking pull: it invalidates the cached guard view and
+// moves up to 64 + (messages drained so far) further already-queued messages into the scan queue as envelopes, so the
+// view is rebuilt once per batch rather than once per message. Draining stops at an empty mailbox (never blocks).
+func xaMacRecvDrainExprs(qsym any, q0oksym any, vwsym any, dtsym any, dasym any, dcsym any, dmsym any, dgsym any) any {
+	return []any{
+		[]any{alSym("__xa_setq"), vwsym, nil},
+		[]any{
+			alSym("let"),
+			[]any{[]any{dasym, nil}, []any{dcsym, 0}, []any{dmsym, true}},
+			[]any{
+				alSym("__xa_while"),
+				dmsym,
+				[]any{
+					alSym("if"),
+					[]any{alSym("__xa_b_fx<"), dcsym, []any{alSym("__xa_b_fx+"), dtsym, 64}},
+					[]any{
+						alSym("let"),
+						[]any{[]any{dgsym, []any{alSym("__xa_recv_mbox_raw"), 0}}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("__xa_b_null"), dgsym},
+							[]any{alSym("__xa_setq"), dmsym, nil},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("__xa_setq"),
+									dasym,
+									[]any{
+										alSym("__xa_b_cons"),
+										[]any{alSym("__xa_b_cons"), []any{alSym("__xa_b_cdr"), dgsym}, nil},
+										dasym,
+									},
+								},
+								[]any{alSym("__xa_setq"), dcsym, []any{alSym("__xa_b_fx+"), dcsym, 1}},
+							},
+						},
+					},
+					[]any{alSym("__xa_setq"), dmsym, nil},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("__xa_b_null"), dasym},
+				nil,
+				[]any{
+					alSym("progn"),
+					[]any{alSym("__xa_setq"), qsym, []any{alSym("__xa_b_reverse"), dasym}},
+					[]any{alSym("__xa_setq"), q0oksym, nil},
+					[]any{alSym("__xa_setq"), dtsym, []any{alSym("__xa_b_fx+"), dtsym, dcsym}},
+				},
+			},
+		},
+	}
+}
+
 // Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
 // position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
@@ -9179,10 +9249,22 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	stlsym := alHead(g11)
 	g12 := xaMacGensym(alTail(g11))
 	mesym := alHead(g12)
-	rsyms := []any{mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym}
-	cr := xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, alTail(g12), nil, 1, nil, nil)
+	g13 := func() any { if alTruthy(anyG) { return xaMacGensym(alTail(g12)) }; return g12 }()
+	vwsym := func() any { if alTruthy(anyG) { return alHead(g13) }; return nil }()
+	rsyms := []any{mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym, vwsym}
+	cr := xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, alTail(g13), nil, 1, nil, nil)
 	matchExpr := alHead(cr)
-	gidF := nth(1, cr)
+	gd0 := func() any { if alTruthy(anyG) { return xaMacGensym(nth(1, cr)) }; return nil }()
+	dtsym := func() any { if alTruthy(anyG) { return alHead(gd0) }; return nil }()
+	gd1 := func() any { if alTruthy(anyG) { return xaMacGensym(alTail(gd0)) }; return nil }()
+	dasym := func() any { if alTruthy(anyG) { return alHead(gd1) }; return nil }()
+	gd2 := func() any { if alTruthy(anyG) { return xaMacGensym(alTail(gd1)) }; return nil }()
+	dcsym := func() any { if alTruthy(anyG) { return alHead(gd2) }; return nil }()
+	gd3 := func() any { if alTruthy(anyG) { return xaMacGensym(alTail(gd2)) }; return nil }()
+	dmsym := func() any { if alTruthy(anyG) { return alHead(gd3) }; return nil }()
+	gd4 := func() any { if alTruthy(anyG) { return xaMacGensym(alTail(gd3)) }; return nil }()
+	dgsym := func() any { if alTruthy(anyG) { return alHead(gd4) }; return nil }()
+	gidF := func() any { if alTruthy(anyG) { return alTail(gd4) }; return nth(1, cr) }()
 	dispatchInfo := nth(2, cr)
 	captureBnds := nth(3, cr)
 	ams := func() any { if alTruthy(hasafter) { return alHead(aspec) }; return nil }()
@@ -9228,14 +9310,17 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 				alSym("if"),
 				[]any{alSym("__xa_b_null"), gotsym},
 				toAct,
-				[]any{
-					alSym("progn"),
-					[]any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_cdr"), gotsym}},
-					[]any{alSym("__xa_setq"), mesym, nil},
-					[]any{alSym("__xa_setq"), fromqsym, nil},
-					[]any{alSym("__xa_setq"), stlsym, nil},
-					[]any{alSym("__xa_setq"), hvsym, true},
-				},
+				xaAppendFast(
+					[]any{
+						alSym("progn"),
+						[]any{alSym("__xa_setq"), mgsym, []any{alSym("__xa_b_cdr"), gotsym}},
+						[]any{alSym("__xa_setq"), mesym, nil},
+						[]any{alSym("__xa_setq"), fromqsym, nil},
+						[]any{alSym("__xa_setq"), stlsym, nil},
+						[]any{alSym("__xa_setq"), hvsym, true},
+					},
+					func() any { if alTruthy(anyG) { return xaMacRecvDrainExprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym) }; return nil }(),
+				),
 			},
 		},
 	}
@@ -9290,7 +9375,10 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 					[]any{mesym, nil},
 					[]any{stlsym, nil},
 				},
-				captureBnds,
+				xaAppendFast(
+					func() any { if alTruthy(anyG) { return []any{[]any{vwsym, q0sym}, []any{dtsym, 0}} }; return nil }(),
+					captureBnds,
+				),
 			),
 			wloop,
 			dispatch,

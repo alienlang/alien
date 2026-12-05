@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 898 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 899 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4004,7 +4004,8 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         cap = nth(1, data)
         in_tail = nth(2, data)
         want_mv = nth(3, data)
-        attrs = (None if (cap is None) else [["cap", cap]])
+        xattrs = xa_air_l_nth_or_nil(data, 4)
+        attrs = (xattrs if (cap is None) else cons(["cap", cap], xattrs))
         st1 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
         mv_rt_p = (al_equal(rt_name, "rt_b_apply") or al_equal(rt_name, "rt_b_funcall"))
         rcnt = xa_air_l_st_retcnt(st1)
@@ -6612,8 +6613,28 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 al_num_eq(argc, 3) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
                 return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_send") and
+                al_num_eq(argc, 2) and
+                (not (xa_air_l_send_move_kind(nth(1, args), env, st) is None))):
+                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [
+                    "rt_b_send",
+                    nth(1, data),
+                    in_tail,
+                    want_mv,
+                    [["send-move", xa_air_l_send_move_kind(nth(1, args), env, st)]]
+                ], kstk, st)
             else:
                 return xa_air_l_eval_args(args, env, tag, data, kstk, st)
+
+# Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+# metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+def xa_air_l_send_move_kind(e, env, st):
+    ub = xa_air_l_uniq_expr_base(e, env, st)
+    if (al_equal(ub, "i64-vec") or al_equal(ub, "f64-vec")):
+        return ub
+    else:
+        return None
 
 # Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 # in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
@@ -8073,26 +8094,30 @@ def xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
         dty = nth(1, d)
         return xa_air_l_reg_dsts_vt(tail(dsts), op, facts, blk_id, idx, map_put(valtbl, dname, [vid, dty, facts, blk_id, idx, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
 
-# Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+# Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+# 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 def xa_air_l_reg_insts_vt(insts, i, n, blk_id, valtbl, valord_rev, vid):
     if (i >= n):
         return [valtbl, valord_rev, vid]
     else:
-        fields = tail(al_vec_ref(insts, i))
-        dsts = head(fields)
+        ins = al_vec_ref(insts, i)
+        ia = (tail(ins) if pairp(ins) else None)
+        dsts = (head(ia) if pairp(ia) else None)
         if (dsts is None):
             return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
         else:
-            tail_2 = tail(fields)
-            op = head(tail_2)
-            facts = head(tail(tail(tail_2)))
+            ib = (tail(ia) if pairp(ia) else None)
+            op = (head(ib) if pairp(ib) else None)
+            ic = (tail(ib) if pairp(ib) else None)
+            id = (tail(ic) if pairp(ic) else None)
+            facts = (head(id) if pairp(id) else None)
             if (tail(dsts) is None):
                 d = head(dsts)
                 dname = head(d)
                 return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, [vid, head(tail(d)), facts, blk_id, i, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
             else:
                 st = xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid)
-                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, head(st), head(tail(st)), nth(2, st))
+                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
 
 # Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 # building `valtbl`, `valord`, and `blkidx`.
@@ -8101,11 +8126,15 @@ def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtb
         return [reverse(blk_acc), valtbl, reverse(valord_rev), blkidx]
     else:
         rb = head(raw_blks)
-        bname = nth(0, rb)
-        bparams = nth(1, rb)
-        insts_vec = xa_air_list_to_vec(nth(2, rb))
-        term = nth(3, rb)
-        battrs0 = head(tail(tail(tail(tail(rb)))))
+        r1 = (tail(rb) if pairp(rb) else None)
+        r2 = (tail(r1) if pairp(r1) else None)
+        r3 = (tail(r2) if pairp(r2) else None)
+        r4 = (tail(r3) if pairp(r3) else None)
+        bname = (head(rb) if pairp(rb) else None)
+        bparams = (head(r1) if pairp(r1) else None)
+        insts_vec = xa_air_list_to_vec((head(r2) if pairp(r2) else None))
+        term = (head(r3) if pairp(r3) else None)
+        battrs0 = head(r4)
         battrs = (
             cons("loop-header", battrs0)
             if (al_truthy(loophdr) and al_equal(bname, self_tgt))
