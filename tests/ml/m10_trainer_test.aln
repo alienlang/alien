@@ -210,7 +210,7 @@
          (man (tc/make-ckptmanifest 3 1 0 4 0.005 512.0 0.42
                                     (list "weights_0000.safetensors")
                                     (list "optim_0000.safetensors")
-                                    sha-m 3 12 1))
+                                    sha-m 3 12 1 2))
          (man-rt (assert-ok "man-rt" (tc/ckpt-manifest-from-json (tc/ckpt-manifest-to-json man))))
          (_ (assert-true "man-step" (fx= (tc/ckptmanifest-step man-rt) 3)))
          (_ (assert-true "man-cursor" (fx= (tc/ckptmanifest-row-cursor man-rt) 4)))

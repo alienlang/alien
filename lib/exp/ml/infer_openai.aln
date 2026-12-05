@@ -75,9 +75,11 @@
   ;; Internal UTF-8, validation, and JSON extraction helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns t iff v is an exact integer (not f64).
+  ;; Returns t iff v is an exact integer inside the 61-bit fixnum range; JSON BigInts are rejected
+  ;; here so fx comparisons downstream can never trap on an attacker-supplied huge integer.
   (def- exact-int-p ((v any)) -> bool
-    (and (numberp v) (not (f64p v))))
+    (and (numberp v) (not (f64p v))
+         (>= v -1152921504606846976) (<= v 1152921504606846975)))
 
   ;; Returns t iff v is absent or JSON null.
   (def- json-absent-or-null-p ((obj (map str any)) (key str)) -> bool
@@ -102,16 +104,12 @@
                (cons 'err (cat "parameter '" key "' must be a finite number")))))
           (t (cons 'err (cat "parameter '" key "' must be a number")))))))
 
-  ;; Filters arbitrary-precision JSON integers before they can reach fixnum operations.
-  (def- request-int-p ((v any)) -> bool
-    (and (exact-int-p v) (>= v -1152921504606846976) (<= v 1152921504606846975)))
-
   ;; Extracts an optional integer representable by the engine's fixnum fields.
   (def- parse-opt-int ((obj (map str any)) (key str) (default-val i64)) -> (pair sym any)
     (if (json-absent-or-null-p obj key)
       (cons 'ok default-val)
       (let ((v (get obj key)))
-        (if (request-int-p v)
+        (if (exact-int-p v)
           (cons 'ok v)
           (cons 'err (cat "parameter '" key "' must be a supported integer"))))))
 
@@ -250,6 +248,8 @@
              (cons 'err "stream_options.include_usage requires stream=true"))
             ((eq (car rjson) 'err) rjson)
             ((eq (car radapt) 'err) radapt)
+            ((and (fx> (len (cdr radapt)) 0) (not (valid-adapter-id-p (cdr radapt))))
+             (cons 'err "parameter 'adapter_id' must be 1..128 characters in [A-Za-z0-9._-] and not . or .."))
             ((eq (car rstop) 'err) rstop)
             (t
              (let* ((scfg (samp/make-samplingconfig
@@ -606,6 +606,12 @@
           (valid-adapter-id-loop s (fx+ i 1) n)
           nil))))
 
+  ;; Returns t iff id is 1..128 safe identifier characters and not the path segments "." or "..".
+  (def- valid-adapter-id-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx> n 0) (fx<= n 128) (not (equal id ".")) (not (equal id ".."))
+           (valid-adapter-id-loop id 0 n))))
+
   ;; Parses optional target_suffixes array of strings for adapter registration.
   (def- parse-suffixes-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (pair sym any)
     (if (fx>= i n)
@@ -638,10 +644,8 @@
                              (cons 'err "target_suffixes must be a non-empty array of strings"))))))
            (cond
              ((eq (car raid) 'err) raid)
-             ((or (fx= (len (cdr raid)) 0)
-                  (fx> (len (cdr raid)) 128)
-                  (not (valid-adapter-id-loop (cdr raid) 0 (len (cdr raid)))))
-              (cons 'err "adapter_id must be 1..128 characters in [A-Za-z0-9._-]"))
+             ((not (valid-adapter-id-p (cdr raid)))
+              (cons 'err "adapter_id must be 1..128 characters in [A-Za-z0-9._-] and not . or .."))
              ((eq (car rpath) 'err) rpath)
              ((fx= (len (cdr rpath)) 0)
               (cons 'err "missing required parameter 'path'"))

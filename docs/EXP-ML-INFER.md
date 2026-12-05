@@ -1,6 +1,7 @@
 # EXP-ML-INFER (M9): Alien-ML Full-Stack Inference, Formally Verified PagedAttention, Quantized Decode, and Closed-Loop Online RLVR
 
 - **Status**: Approved v2.2 (Unanimous 3/3 APPROVE: Opus, Neon, Codex; 0 CRITICAL, 0 HIGH)
+- **Implemented surface**: The acceptance criteria below describe the design, not release status. Run `PATH="$PWD/build:$PATH" ./tests/ml/run_ml_tests.aln m9` from the repository root to exercise the landed RecSys, paging/proofs, quantization, sampling/speculative decoding, Round 4 and Round 5 regressions, serving, and closed-loop RLVR suites, plus the `train_dlrm.aln` and `rlvr_loop_demo.aln` examples. The paging/proof suite checks 35 theorems (18 in `verify_paged_kv.aln` and 17 in `verify_infer.aln`) with native verification and real Lean 4. The standalone `verify` JSON certificate covers all 7 formal ML modules (the five M8 modules plus `verify_paged_kv.aln` and `verify_infer.aln`), and `bench/ml/bench_infer.aln` is the measured inference benchmark.
 - **Target Repo**: `yariv/alien` (strictly scoped to `lib/exp/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`, `bench/ml/`, `docs/`)
 - **Prerequisites (Already Landed on `origin/main`)**:
   - `M0-M7` + Perf R1 (`7f1fd30`..`9e480be`): Pure numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime (`ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, TSan/ASan hardened, `DT_U8` support), reverse-mode AD, fusion, GPT-2 (`hf_gpt2.aln`), Llama-3/Qwen (`hf_llama.aln`), BPE (`bpe.aln`), LoRA (`lora.aln`), `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` (`deftile` certifying tile GPU DSL), and `M8` Full-Stack Verifiability (`0690563`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate).
@@ -108,6 +109,7 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
 - **Shared Deterministic C11 Helper (`rt_quant_compute_scale_f32`)**:
   - Both `QUANT_PACK_W` and `QUANT_PACK_S` invoke the exact same static inline scale helper so 1-ULP scale drift between weight packing and scale extraction is impossible.
   - **Non-finite fail-closed**: Every element in `src_ref` is checked with `isfinite(x)`; any `NaN` or `+/-Inf` immediately fails with `ERR NON_FINITE` (preventing UB in float-to-int casts under UBSan). `-0.0f` is canonicalized to `+0.0f`.
+  - **Minimum positive scale**: If `amax` is nonzero but division by `qmax` rounds to zero, use the smallest positive f32 subnormal as the scale. Only all-zero blocks use the `1.0f` sentinel.
   - **Portable Round-to-Nearest-Even (RNE)**: Implemented via explicit IEEE-754 integer-bit RNE helper `rt_rne_i32(float x)` (independent of ambient `fesetround()` and `roundf` half-away-from-zero), guaranteeing bit-exact agreement with AVX-512 `_mm512_cvtps_epi32` and PTX `cvt.rni.s32.f32`.
 - **Schemes & Canonical `group_size`**:
   1. **`q8_0`** (per-channel symmetric INT8, canonical wire `group_size = 0`):
@@ -132,8 +134,8 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
   - Output: newly allocated contiguous `DT_F32` slot of shape `[M, N]` computing `C[m, n] = sum_{k=0}^{K-1} A[m, k] * dequant(QW, S)[n, k]`.
 - **Three Exact Execution Modes & SIMD Tiers (all respecting `-ffp-contract=off -fno-fast-math`)**:
   1. **`q8_0` (Exact `W8A32` Dequant-GEMM/GEMV)**:
-     - Upcasts `int8_t` weights to `f32`, multiplies by `A[m, k]`, accumulates in `f32` per row `n`, then multiplies by `scale[n]` once per output element!
-     - SIMD tiers: AVX-512F (16-wide `_mm512_cvtepi8_epi32` -> `_mm512_cvtepi32_ps` -> non-contracted `_mm512_add_ps(_mm512_mul_ps(...))`, 4-row unrolled GEMV for small `M`), AVX2 (8-wide), and portable scalar C11.
+     - Upcasts `int8_t` weights to `f32`, multiplies by `A[m, k]`, accumulates in `f32` per row `n`, then multiplies by `scale[n]` once per output element. Retries non-finite results with a wide dot and scale product so intermediate overflow does not hide a finite result.
+     - SIMD tiers: AVX-512F (16-wide signed weight conversion, 4x4 prefill and 1x4 decode tiles), AVX2 (8-wide), and portable scalar C11.
   2. **`q8_vnni` (`W8A8` AVX-512 VNNI `vpdpbusd` over identical `q8_0` packed weights!)**:
      - **Correct `u8 * i8` Hardware Math**: On x86 AVX-512 VNNI, `_mm512_dpbusd_epi32(acc, a_u8, w_i8)` computes unsigned `u8` times signed `i8`.
      - For each activation row `m in [0, M)`:
@@ -148,8 +150,8 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
      - Final output: `C[m, n] = (float)((double)total_dot * (double)a_scale * (double)s_w[n])`.
      - When `__AVX512VNNI__` is unavailable (or forced via `ALIEN_ML_QGEMM_IMPL=scalar|avx2` test override), runs the exact same chunked `u8 * i8 - 128 * w_sum` integer reference loop so `q8_vnni` is bit-identical across scalar/AVX2/AVX-512 VNNI!
   3. **`q4_g32 | q4_g64 | q4_g128` (`W4A32` Groupwise Dequant-GEMM/GEMV)**:
-     - Iterates over groups `g in [0, K/G)`: unpacks `G/2` packed bytes into `G` signed `int32` values `(nib - 8)`, accumulates group dot product against `A[m, g*G .. g*G+G-1]` in `f32`, multiplies by `s_w[n, g]`, and adds into row accumulator `C[m, n]`.
-     - SIMD tiers: AVX-512F (16-wide nibble unpack via `_mm_loadl_epi64` + mask `0x0F` / shift `>> 4`, `sub 8`, `cvtepi32_ps`, 4-row unrolled GEMV across `RtPool`), AVX2 (8-wide), and portable scalar C11.
+     - Each group unpacks `G/2` bytes into `G` signed weights (`nib - 8`). AVX-512F uses `f32` accumulation in the 4x2 prefill and 1x4 decode tiles; the untiled AVX-512F, AVX2, and scalar paths also use `f32`.
+     - A non-finite output is recomputed from the packed weights with `f64` dot products, group scaling, and summation before rounding to `f32`.
 - **Forced Backend Testing**: Support env override `ALIEN_ML_QGEMM_IMPL=auto|avx512|avx2|scalar` in `rt_ops.h` so `m9_quant_paged_test.aln` explicitly tests ALL SIMD paths on the same host and verifies cross-tier equivalence!
 
 #### 3.1.4 Typed KV Pool Allocation, Atomic Transaction & Ragged `PAGED_ATTN`
@@ -184,20 +186,22 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
      - `q_ref`: contiguous `DT_F32` of flat ragged shape **`[total_tokens, n_heads, head_dim]`**.
      - `block_table_ref`: contiguous `DT_I32[batch, max_blocks_per_seq]`, unused tail entries padded with **`-1`**. Pre-validation inspects **ONLY `blk_idx in [0, ceil(seq_lens[b] / block_size))`** and enforces `0 <= block_table[b, blk_idx] < num_blocks` (never reading `-1` padding!).
      - Output: newly allocated contiguous `DT_F32` of shape **`[total_tokens, n_heads, head_dim]`**.
-   - **Exact Algorithm (Unified Ragged Decode + Chunked Prefill + GQA + Online Softmax)**:
+   - Scores at negative infinity have zero mass and do not read `V` in the fallback, even when the masked values are non-finite. A fully masked row produces zeros; a NaN score propagates NaN to that query head.
+   - The `f32` block-online softmax is the fast path, with register-tiled AVX-512F kernels at `D=64` and `D=128` and fused four-query-head GQA kernels at both dimensions. Any non-finite block score, invalid normalizer, or non-finite output retries the affected head with `f64` scaling, normalization, and value accumulation. An overflowed `f32` dot is recomputed in `f64` before applying the scale.
+   - **Indexing and Online Softmax Recurrence**:
      - Compute `q_offsets[b] = sum_{i < b} q_lens[i]`.
      - GQA head map: `kv_head = q_head / (n_heads / n_kv_heads)` (integer division).
-     - Parallelized via `RtPool` over `(token_idx, q_head)` (disjoint output slices, strictly read-only inputs -> 0 TSan races!):
+     - `RtPool` partitions work by `(token_idx, q_head)` or `(token_idx, kv_head)` when it groups query heads. Workers read shared inputs and write disjoint outputs:
        - For sequence `b`, local query index `q_local in [0, q_lens[b])`, absolute query position `q_abs = seq_lens[b] - q_lens[b] + q_local`:
-       - Key window: `k_limit = causal ? (q_abs + 1) : seq_lens[b]` (guaranteed `k_limit >= 1`, so softmax NEVER sees an empty/all-`-inf` window!).
-       - FlashAttention-2 online softmax recurrence (`m = -inf`, `l = 0.0f`, `acc[0..D-1] = 0.0f`):
+       - Key window: `k_limit = causal ? (q_abs + 1) : seq_lens[b]` (guaranteed `k_limit >= 1`).
+       - FlashAttention-2 online softmax recurrence (`m = -inf`, `l = 0`, `acc[0..D-1] = 0`):
          - For `k_pos = 0 .. k_limit - 1`:
            - `phys = block_table[b, k_pos / block_size]`, `off = k_pos % block_size`.
            - `s = dot(q[tok, q_head], k_pool[phys, kv_head, off]) * scale_f32` (AVX-512F/AVX2 dot product).
-           - `m_new = fmaxf(m, s)`; `alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new)`; `p = expf(s - m_new)`.
-           - `l = l * alpha + p`; `acc[d] = acc[d] * alpha + p * v_pool[phys, kv_head, off, d]` for `d in [0..D-1]`.
-           - `m = m_new`.
-         - Final write: `out[tok, q_head, d] = acc[d] / l`.
+           - Skip `s == -inf`; initialize the accumulator from the first remaining score and value.
+           - For later scores, `m_new = max(m, s)`, `alpha = exp(m - m_new)`, and `p = exp(s - m_new)`. Equal scores use weight 1, including equal positive infinities.
+           - `l = l * alpha + p`; `acc[d] = acc[d] * alpha + p * v_pool[phys, kv_head, off, d]`; `m = m_new`.
+         - Final write: `out[tok, q_head, d] = acc[d] / l` for nonzero `l`, or zero for a fully masked row.
 
 ---
 
@@ -381,6 +385,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
   - Every request pins `(weight_version, adapter_id, adapter_version)` at admission (`active_reqs += 1`) and holds that exact pin across prefill, decode, preemption, and recompute until completion, error, or cancel (`active_reqs -= 1`).
   - `infer-publish-weights!` / `infer-publish-lora!`:
     - Validates shapes, dtypes, and non-aliasing (explicitly allowing legal tied `embed_tokens`/`lm_head` aliases!).
+    - Adapter tensors use the canonical `exp.ml.lora` layout (`<weight_key>.lora_A` `[out, r]`, `<weight_key>.lora_B` `[r, in]`, `W_eff = W + (alpha / r) * (A @ B)`) or the PEFT layout (`<module>.lora_A` `[r, in]`, `<module>.lora_B` `[out, r]`, where `weight_key = <module>.weight`). Every tensor must pair with its partner for a real per-layer projection that matches the adapter's target suffixes, and one projection may not mix the two layouts.
     - Creates immutable `version + 1` and marks the old snapshot `retired = true`. Because `CacheNamespace` already includes `(weight_version, adapter_id, adapter_version, quant_mode)`, new requests automatically use `version + 1` and never match old-version Radix entries.
     - **Drain-Ordered Invalidation & Teardown**: `pager-invalidate-namespace` for the retired namespace AND freeing the retired snapshot's handles (deduplicating into a unique set before calling `FREE` so legal tied `embed_tokens`/`lm_head` aliases are never double-freed) execute **immediately if `active_reqs == 0`**, or are **deferred until the last active request pinned to the retired snapshot completes/cancels (`active_reqs` transitions `1 -> 0`)**! This preserves intact Radix ancestry for mid-stream pinned requests and guarantees zero dangling `parent_id`s (and adds retired caller-owned handles to `retired_handles` once drained).
 - **Revision- & Adapter-Grouped Continuous Batching**:
@@ -389,7 +394,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
   - **Multi-Tenant LoRA Packing**: Orders sequences in the batch by `(adapter_id, adapter_version)` so base projections run ONCE across all `total_tokens`, and each distinct active LoRA adapter runs on its contiguous slice `[start_a .. end_a]`!
 - **Safe Preemption & Admission Control**:
   - Reject requests whose `prompt_len + 1 > max_blocks_per_seq * block_size` or exceeds total pool capacity with `400 Bad Request` at admission.
-  - If `pager-prepare-writes` returns `OOM` (after leaf-only Radix eviction), preempt the newest non-pinned running sequence: free its KV blocks via `pager-free-seq`, return it to the front of `waiting_queue` keeping its **full `prompt_ids ++ generated_ids_so_far`, pinned `(weight_version, adapter_version)`, `seen_counts`, `grammar_state`, `philox_step`, and `emitted_count`** (so recompute restores exact KV without re-emitting already-streamed tokens!).
+  - If `pager-prepare-writes` returns `OOM` (after leaf-only Radix eviction), preempt the newest non-pinned running sequence: free its KV blocks via `pager-free-seq`, return it to the front of `waiting_queue` keeping its **full `prompt_ids ++ generated_ids_so_far`, pinned `(weight_version, adapter_version)`, `seen_counts`, `grammar_state`, `philox_step`, and `emitted_count`** (so recompute restores exact KV without re-emitting already-streamed tokens!). The re-queued request keeps the cached-prefix count of its first admission, since a re-admission hit on blocks it computed itself is not prefix reuse.
 
 #### 3.5.2 HuggingFace Weight Normalization (`infer-load-hf!`)
 - Parses real HuggingFace `config.json` via `exp.sjson` using explicit architecture-specific schema mappings into internal `InferModelConfig`:
@@ -418,7 +423,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
     - `POST /v1/adapters` (disabled by default; enabled ONLY with `--allow-adapter-api --adapter-dir <dir>`, strictly rejecting `..`, symlinks/absolute escapes outside `<dir>`, and validating all tensor shapes before publishing!).
   - **Stop-String Trailing Byte Buffer**: Buffers up to `max_stop_bytes - 1` trailing UTF-8 bytes (never splitting a multi-byte UTF-8 sequence across chunks!) before emitting SSE deltas so multi-token stop strings are never partially leaked; matched stop text is stripped from output while `completion_tokens` counts all generated tokens consistently.
   - Emits standard `finish_reason` (`"stop"` | `"length"`), optional final usage chunk when `stream_options.include_usage == true`, and terminal `data: [DONE]\n\n` verified round-trip with `lib/exp/sse.aln`'s `parse-openai-stream`.
-- **`examples/ml/serve_llm.aln`** (`--acr`, `lib/acr_http.aln`):
+- **`examples/ml/serve_llm.aln`** (`--acr`, `lib/acr_http.aln`): The runnable example runs a real Coordinator Actor (bounded FCFS waiting queue with HTTP 429, per-token SSE through the UTF-8 stop-string buffer, acknowledged cancel on client disconnect, monitor-based cleanup of dead handler actors, and live `/health` counters) over a deterministic byte-level generator. It does not wire `infer_engine` into HTTP or expose `/v1/adapters`. The intended integration is:
   - **Coordinator Actor Protocol**:
     - Messages: `(:submit req_id params reply_pid)`, `(:cancel req_id)`, `(:publish_weights ...)`, `(:register_adapter ...)`, `(:shutdown reply_pid)`.
     - Idle -> blocking `receive`; active -> non-blocking mailbox drain before each `sched-step`.
@@ -560,6 +565,9 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
 (def infer-generate-batch! ((eng InferEngine) (prompts (list (list i64))) (adapter-id str) (cfg SamplingConfig) (gram (? GrammarState)) (max-new i64)) -> (pair sym any) (!io !fs !net !try))
 (def infer-fork-rollouts! ((eng InferEngine) (prompt-ids (list i64)) (group-size i64) (adapter-id str) (cfg SamplingConfig) (max-new i64)) -> (pair sym any) (!io !fs !net !try))
 (def infer-step-scheduler! ((eng InferEngine)) -> (pair sym any) (!io !fs !net !try))
+(def infer-submit-request! ((eng InferEngine) (prompt-ids (list i64)) (adapter-id str) (cfg SamplingConfig) (gram (? GrammarState)) (max-new i64)) -> (pair sym any) (!io !fs !net !try))
+(def infer-poll-request ((eng InferEngine) (req-id i64)) -> (pair sym any))
 (def infer-cancel-request! ((eng InferEngine) (req-id i64)) -> (pair sym any) (!io !fs !net !try))
+(def infer-forget-request ((eng InferEngine) (req-id i64)) -> (pair sym any))   ;; drop a finished result once read
 (def infer-engine-teardown! ((eng InferEngine)) -> (pair sym any) (!io !fs !net !try))
 ```
