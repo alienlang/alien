@@ -69021,8 +69021,8 @@
           (ret (i64->val (or p 3))))))
 
     ;; Address of the two-word pending freeze range [lo, hi) of the top-level `--jit-aln` unit's constant slots, 0 0
-    ;; when none is pending. Read and write the cells only through this routine: a load straight from the static data
-    ;; object is folded to its initial zeros.
+    ;; when none is pending. Read and write the cells only through this routine: every `data` reference site gets its
+    ;; own copy of the object, so a second reference would see its own zeros.
     (routine "rt_w2p_jit_cli_frz_cells" () -> (i64)
       (attrs noguard)
       (ret (+ (- (val->i64 (data "rt_d_w2p_jit_cli_frz")) 2) 16)))
