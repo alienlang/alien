@@ -330,10 +330,9 @@ export function xaFfiRawTypeAtom(rawTy: unknown): unknown {
 }
 
 /**
- * Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
- * unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
- * `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
- * i64 overflow error.
+ * Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
+ * unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
+ * outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
  */
 export function xaFfiAlienTypeCompatP(ffiTy: unknown, normTy: unknown, rawTy: unknown, isRetP: unknown): unknown {
   const ratom = xaFfiRawTypeAtom(rawTy);
@@ -343,17 +342,17 @@ export function xaFfiAlienTypeCompatP(ffiTy: unknown, normTy: unknown, rawTy: un
     return true;
   } else if (al_equal(ffiTy, "i64")) {
     return (
-      al_equal(normTy, 1n) &&
+      (al_equal(normTy, 1n) || al_equal(normTy, "int")) &&
       (
         al_bool((ratom === null)) ||
         (al_equal(ratom, "int") || (al_equal(ratom, "i64") || al_equal(ratom, "fixnum")))
       )
     );
   } else if ((al_equal(ffiTy, "u64") || al_equal(ffiTy, "c-ptr"))) {
-    return (al_equal(normTy, 1n) && (al_bool((ratom === null)) || al_equal(ratom, "int")));
+    return (al_equal(normTy, "int") && (al_bool((ratom === null)) || al_equal(ratom, "int")));
   } else if ((al_equal(ffiTy, "i32") || al_equal(ffiTy, "u32"))) {
     return (
-      al_equal(normTy, 1n) &&
+      (al_equal(normTy, 1n) || al_equal(normTy, "int")) &&
       (
         al_bool((ratom === null)) ||
         (al_equal(ratom, "i64") || (al_equal(ratom, "int") || al_equal(ratom, "fixnum")))
