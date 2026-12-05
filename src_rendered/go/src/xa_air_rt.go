@@ -19646,7 +19646,9 @@ func xaAirRtM4bSelftest() any {
 		__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
 		__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
 		__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
-		return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_9)
+		__th_10 := xaSbPut("rt_lib_run_init_on_tc", []any{"rt_lib_run_init_on_tc", nil, 1}, __th_9)
+		__th_11 := xaSbPut("xa_init_program", []any{"xa_init_program", nil, 0}, __th_10)
+		return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
 	}()
 	e2 := func() any {
 		if (alEqual(lmap, loweredLmap) &&
@@ -19657,7 +19659,9 @@ func xaAirRtM4bSelftest() any {
 			alEqual(alTail(xaSbGet("rt_b_xa_jit_sandbox", lmap)), []any{"rt_b_xa_jit_sandbox", nil, -1}) &&
 			alEqual(alTail(xaSbGet("rt_clone_thread", lmap)), []any{"rt_clone_thread", nil, 4}) &&
 			alEqual(alTail(xaSbGet("rt_jit_invoke_tramp", lmap)), []any{"rt_jit_invoke_tramp", nil, 7}) &&
-			alEqual(alTail(xaSbGet("rt_call_clo_vec", lmap)), []any{"rt_call_clo_vec", nil, 2})) {
+			alEqual(alTail(xaSbGet("rt_call_clo_vec", lmap)), []any{"rt_call_clo_vec", nil, 2}) &&
+			alEqual(alTail(xaSbGet("rt_lib_run_init_on_tc", lmap)), []any{"rt_lib_run_init_on_tc", nil, 1}) &&
+			alEqual(alTail(xaSbGet("xa_init_program", lmap)), []any{"xa_init_program", nil, 0})) {
 			return e1
 		} else {
 			return alCons("full fn-lbl-map check failed", e1)
