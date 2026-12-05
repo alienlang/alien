@@ -2206,25 +2206,90 @@ def xa_air_rt_w2s_jit_helpers():
                         [sym("ret"), 0, 0, 0, 0]
                     ],
                     [
-                        sym("let"),
+                        sym("impl"),
                         [
+                            sym("darwin"),
                             [
-                                sym("chunks"),
-                                sym("val"),
-                                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1]], 8]
+                                sym("let"),
+                                [
+                                    [sym("mj"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("base")], 33554344]],
+                                    [
+                                        sym("chunks"),
+                                        sym("val"),
+                                        [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1]], 8]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym("!="), sym("mj"), 0], [sym("u<"), sym("code"), 33488896]],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("!="),
+                                            [
+                                                sym("sys"),
+                                                sym("mmap"),
+                                                [sym("+"), sym("base"), sym("code")],
+                                                [sym("-"), 33488896, sym("code")],
+                                                3,
+                                                50,
+                                                -1,
+                                                0
+                                            ],
+                                            [sym("+"), sym("base"), sym("code")]
+                                        ],
+                                        [sym("ret"), 0, 0, 0, 0]
+                                    ]
+                                ],
+                                [sym("call-void"), "rt_pal_jit_write_protect", 1],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("urc"),
+                                            sym("i64"),
+                                            [sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")]
+                                        ]
+                                    ],
+                                    [sym("call-void"), "rt_pal_jit_write_protect", 0],
+                                    [sym("if"), [sym("!="), sym("urc"), 0], [sym("ret"), 0, 0, 0, 0]]
+                                ],
+                                [sym("call-void"), "rt_pal_jit_icache_invalidate", sym("base"), sym("code")],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("mj"), 0],
+                                    [
+                                        sym("if"),
+                                        [sym("<"), [sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5], 0],
+                                        [sym("ret"), 0, 0, 0, 0]
+                                    ]
+                                ]
                             ]
                         ],
                         [
-                            sym("if"),
-                            [sym("!="), [sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")], 0],
-                            [sym("ret"), 0, 0, 0, 0]
+                            sym("portable"),
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("chunks"),
+                                        sym("val"),
+                                        [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1]], 8]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")], 0],
+                                    [sym("ret"), 0, 0, 0, 0]
+                                ]
+                            ],
+                            [sym("icache-flush"), sym("base"), sym("code")],
+                            [
+                                sym("if"),
+                                [sym("<"), [sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5], 0],
+                                [sym("ret"), 0, 0, 0, 0]
+                            ]
                         ]
-                    ],
-                    [sym("icache-flush"), sym("base"), sym("code")],
-                    [
-                        sym("if"),
-                        [sym("<"), [sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5], 0],
-                        [sym("ret"), 0, 0, 0, 0]
                     ],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("base")], 33554408, sym("roots_lo")],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("base")], 33554416, sym("roots_hi")],
@@ -2239,6 +2304,38 @@ def xa_air_rt_w2s_jit_helpers():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [
+                    sym("darwin"),
+                    [
+                        sym("let"),
+                        [[sym("mj"), sym("i64"), [sym("call"), "rt_pal_jit_alloc", 33554432]]],
+                        [
+                            sym("if"),
+                            [sym("and"), [sym(">"), sym("mj"), 0], [sym("u<="), sym("mj"), -4096]],
+                            [
+                                sym("progn"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("=="),
+                                        [sym("sys"), sym("mmap"), [sym("+"), sym("mj"), 33488896], 65536, 3, 50, -1, 0],
+                                        [sym("+"), sym("mj"), 33488896]
+                                    ],
+                                    [
+                                        sym("progn"),
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mj")], 33554344, 1],
+                                        [sym("ret"), sym("mj")]
+                                    ]
+                                ],
+                                [sym("sys-void"), sym("munmap"), sym("mj"), 33554432]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("portable")]
+            ],
             [
                 sym("if"),
                 [sym("=="), [sym("arch-id")], 0],

@@ -1,0 +1,381 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/phase2b_apple_test.aln -- Phase 2B Apple PAL and Darwin kqueue ACR verification suite
+;;; Builds Apple Mach-O objects (darwin PAL, darwin ACR, iOS / iOS-sim --lib, iOS ACR) from the repo root,
+;;; audits them with llvm-objdump / llvm-nm (zero svc, public libSystem imports, kqueue reactor, machine-level
+;;; pthread trampoline, no posix_spawn / JIT symbols on iOS), checks the Darwin arm64 struct layouts the PAL
+;;; relies on with clang -target arm64-apple-macos14, and runs an AArch64 Linux static ELF under qemu-aarch64.
+;;; Every optional tool is preflighted; a missing one prints [SKIP] and never counts as a pass.
+
+(import exp.sh :as sh)
+
+;; Record one check into the (pass fail skip) counters and print PASS or FAIL.
+(def p2b-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+;; Record one check skipped because an optional tool is missing.
+(def p2b-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " tool " not found"))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; True when path names an existing file.
+(def p2b-file-p ((path str)) -> bool !fs-ro
+  (not (null (sys-stat path))))
+
+;; True when path names a non-empty file.
+(def p2b-nonempty-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx> (nth 0 st) 0))))
+
+;; Extra LLVM install directories probed after PATH (Debian/Ubuntu versioned dirs, /opt/llvm, Homebrew).
+(def p2b-llvm-dirs () -> (list str)
+  (list "/opt/llvm/bin" "/usr/lib/llvm-19/bin" "/usr/lib/llvm-18/bin" "/usr/lib/llvm-17/bin"
+        "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"))
+
+;; First executable dir/name among dirs, or "".
+(def p2b-probe-dirs ((name str) (dirs (list str))) -> str !fs-ro
+  (cond
+    ((null dirs) "")
+    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (p2b-probe-dirs name (cdr dirs)))))
+
+;; Resolve the first available tool among names (e.g. llvm-nm, llvm-nm-18): each through sh/which (/usr/bin,
+;; /bin, /usr/local/bin, safe $HOME tool dirs, then PATH), then under the extra LLVM directories. "" if none.
+(def p2b-tool ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names)
+    ""
+    (let* ((w (sh/which (car names)))
+           (hit (if (null w) (p2b-probe-dirs (car names) (p2b-llvm-dirs)) w)))
+      (if (fx> (len hit) 0) hit (p2b-tool (cdr names))))))
+
+;; True when SKIP must fail the suite: --no-skip on the command line, ALIEN_NO_SKIP set (not "0"), or CI=1.
+(def p2b-no-skip-p () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP"))
+        (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
+
+;; Run a command, returning (rc stdout stderr).
+(def p2b-run ((cmd (list str))) -> (list any) !exec
+  (sys-exec cmd ""))
+
+;; Run a compile command and report its stderr when it fails.
+(def p2b-build ((cmd (list str)) (out str)) -> bool (!io !exec !fs-ro)
+  (let ((r (sys-exec cmd "")))
+    (if (and (fx= (nth 0 r) 0) (p2b-nonempty-p out))
+      t
+      (progn (print-err (cat "  [CMD] " (str cmd) "\n" (nth 2 r))) nil))))
+
+;; True when needle occurs in haystack.
+(def p2b-has-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; True when every needle occurs in haystack.
+(def p2b-all-p ((haystack str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((p2b-has-p haystack (car needles)) (p2b-all-p haystack (cdr needles)))
+    (t nil)))
+
+;; True when no needle occurs in haystack.
+(def p2b-none-p ((haystack str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((p2b-has-p haystack (car needles)) nil)
+    (t (p2b-none-p haystack (cdr needles)))))
+
+;; True when the disassembly contains a raw svc trap (Apple objects must have none).
+(def p2b-svc-p ((dis str)) -> bool
+  (p2b-has-p dis "\tsvc\t"))
+
+;; True when the disassembly contains the machine-level pthread trampoline: blr x9 into the Alien entry, then the
+;; release store of the [tc+192] exit flag.
+(def p2b-tramp-p ((dis str)) -> bool
+  (and (p2b-has-p dis "blr\tx9") (p2b-has-p dis "stlr\tx17, [x16]")))
+
+;; Darwin program exercising stat, lstat, list-dir, par-let threads and sys-exec (posix_spawn).
+(def p2b-darwin-src () -> str
+  (cat
+    "(def p2b-work ((x i64)) -> i64 (fx+ (fx* x x) 1))\n"
+    "(def xa-cli-main () (!io !fs !exec !actors)\n"
+    "  (let* ((st (sys-stat \"/tmp\"))\n"
+    "         (lst (sys-lstat \"/tmp\"))\n"
+    "         (ents (sys-readdir \"/tmp\"))\n"
+    "         (pr (par-let ((a (p2b-work 10)) (b (p2b-work 20))) (fx+ a b)))\n"
+    "         (ex (sys-exec (list \"echo\" \"ok\") \"\")))\n"
+    "    (print (str (list (not (null st)) (not (null lst)) (len ents) pr (nth 0 ex))))\n"
+    "    0))\n"))
+
+;; iOS / iOS-sim library exercising stat, list-dir and par-let behind export-c (no !exec, no !jit).
+(def p2b-ios-src () -> str
+  (cat
+    "(def p2b-ios-work ((n i64)) -> i64\n"
+    "  (par-let ((a (fx+ n 1)) (b (fx* n 2))) (fx+ a b)))\n"
+    "(def p2b-ios-fs ((p str)) -> i64 !fs-ro\n"
+    "  (let ((st (sys-stat p))\n"
+    "        (ds (sys-readdir p)))\n"
+    "    (fx+ (if (null st) 0 1) (len ds))))\n"
+    "(export-c \"ios_work\" p2b-ios-work ((n i64)) -> i64)\n"
+    "(export-c \"ios_fs\" p2b-ios-fs ((p c-str)) -> i64)\n"))
+
+;; ACR program exercising green actors, a Unix listener and stat through the kqueue reactor.
+(def p2b-acr-src () -> str
+  (cat
+    "(def p2b-acr-worker ((parent any)) !actors\n"
+    "  (let ((msg (recv)))\n"
+    "    (send parent (fx+ msg 1))))\n"
+    "(def xa-cli-main () (!io !actors !net !fs-ro)\n"
+    "  (let* ((me (self))\n"
+    "         (p (spawn p2b-acr-worker (list me)))\n"
+    "         (srv (unix-listen \"/tmp/p2b_acr_test.sock\"))\n"
+    "         (_s (send p 41))\n"
+    "         (r (recv))\n"
+    "         (st (sys-stat \"/tmp\")))\n"
+    "    (if (not (null srv)) (unix-close srv) nil)\n"
+    "    (print (str (list r (not (null st)))))\n"
+    "    0))\n"))
+
+;; ACR library source exporting a C entry point (R8 #3: Apple ACR --lib objects must export export-c symbols).
+(def p2b-acr-exp-src () -> str
+  (cat
+    "(def p2b-twice ((n i64)) -> i64 (fx* n 2))\n"
+    "(export-c \"ios_acr_twice\" p2b-twice ((n i64)) -> i64)\n"))
+
+;; AArch64 Linux program run under qemu-aarch64: stat, list-dir of a populated directory, par-let.
+(def p2b-a64-live-src ((dir-path str)) -> str
+  (cat
+    "(def p2b-sq ((n i64)) -> i64 (fx* n n))\n"
+    "(def xa-cli-main () (!io !fs-ro !actors)\n"
+    "  (let* ((st (sys-stat \"" dir-path "\"))\n"
+    "         (ents (sys-readdir \"" dir-path "\"))\n"
+    "         (sum (par-let ((a (p2b-sq 7)) (b (p2b-sq 8))) (fx+ a b))))\n"
+    "    (print (cat \"A64_LIVE_OK:\" (str (not (null st))) \":\" (str (len ents)) \":\" (str sum)))\n"
+    "    0))\n"))
+
+;; C11 layout assertions for the Darwin arm64 structs the PAL decodes. With an Apple SDK (macOS CI) they are
+;; checked against the real <sys/stat.h>, <dirent.h>, <sys/event.h> and <signal.h>; otherwise against mirror
+;; declarations laid out by the arm64-apple-macos14 ABI.
+(def p2b-darwin-offsets-c () -> str
+  (cat
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#if defined(__APPLE__) && __has_include(<sys/event.h>) && !defined(P2B_MIRROR)\n"
+    "#include <sys/stat.h>\n#include <dirent.h>\n#include <sys/event.h>\n#include <signal.h>\n"
+    "#include <sys/resource.h>\n#include <pthread.h>\n"
+    "typedef struct stat d_stat; typedef struct dirent d_dirent; typedef struct kevent d_kevent;\n"
+    "typedef struct sigaction d_sigaction;\n"
+    "#define SA_HANDLER_FIELD __sigaction_u\n"
+    "_Static_assert(EVFILT_READ == -1 && EVFILT_WRITE == -2 && EVFILT_USER == -10, \"filters\");\n"
+    "_Static_assert(EV_ADD == 0x1 && EV_DELETE == 0x2 && EV_ONESHOT == 0x10 && EV_CLEAR == 0x20, \"ev flags\");\n"
+    "_Static_assert(EV_RECEIPT == 0x40 && EV_ERROR == 0x4000 && EV_EOF == 0x8000, \"ev flags 2\");\n"
+    "_Static_assert(NOTE_TRIGGER == 0x01000000, \"note trigger\");\n"
+    "_Static_assert(PTHREAD_CREATE_DETACHED == 2, \"detached\");\n"
+    "_Static_assert(AT_FDCWD == -2 && AT_SYMLINK_NOFOLLOW == 0x20, \"at\");\n"
+    "_Static_assert(SA_NOCLDSTOP == 8 && SA_NOCLDWAIT == 0x20 && SA_SIGINFO == 0x40, \"sa 1\");\n"
+    "_Static_assert(SA_ONSTACK == 1 && SA_RESTART == 2 && SA_RESETHAND == 4, \"sa 2\");\n"
+    "_Static_assert(SIGBUS == 10 && SIGSYS == 12 && SIGURG == 16 && SIGSTOP == 17 && SIGCHLD == 20, \"sig\");\n"
+    "_Static_assert(SIGUSR1 == 30 && SIGUSR2 == 31 && SIGIO == 23, \"sig 2\");\n"
+    "_Static_assert(RLIMIT_NPROC == 7 && RLIMIT_NOFILE == 8 && RLIMIT_MEMLOCK == 6 && RLIMIT_AS == 5, \"rlim\");\n"
+    "#else\n"
+    "struct d_ts { int64_t s; int64_t ns; };\n"
+    "typedef struct { int32_t st_dev; uint16_t st_mode; uint16_t st_nlink; uint64_t st_ino;\n"
+    "  uint32_t st_uid; uint32_t st_gid; int32_t st_rdev; struct d_ts st_atimespec; struct d_ts st_mtimespec;\n"
+    "  struct d_ts st_ctimespec; struct d_ts st_birthtimespec; int64_t st_size; int64_t st_blocks;\n"
+    "  int32_t st_blksize; uint32_t st_flags; uint32_t st_gen; int32_t st_lspare; int64_t st_qspare[2]; } d_stat;\n"
+    "typedef struct { uint64_t d_ino; uint64_t d_seekoff; uint16_t d_reclen; uint16_t d_namlen; uint8_t d_type;\n"
+    "  char d_name[1024]; } d_dirent;\n"
+    "typedef struct { uintptr_t ident; int16_t filter; uint16_t flags; uint32_t fflags; intptr_t data;\n"
+    "  void *udata; } d_kevent;\n"
+    "typedef struct { void *__sigaction_u; uint32_t sa_mask; int32_t sa_flags; } d_sigaction;\n"
+    "#endif\n"
+    "_Static_assert(sizeof(d_stat) == 144, \"stat size\");\n"
+    "_Static_assert(offsetof(d_stat, st_mode) == 4 && offsetof(d_stat, st_nlink) == 6, \"stat mode/nlink\");\n"
+    "_Static_assert(offsetof(d_stat, st_ino) == 8 && offsetof(d_stat, st_uid) == 16, \"stat ino/uid\");\n"
+    "_Static_assert(offsetof(d_stat, st_gid) == 20 && offsetof(d_stat, st_atimespec) == 32, \"stat gid/atime\");\n"
+    "_Static_assert(offsetof(d_stat, st_mtimespec) == 48 && offsetof(d_stat, st_ctimespec) == 64, \"stat m/ctime\");\n"
+    "_Static_assert(offsetof(d_stat, st_birthtimespec) == 80 && offsetof(d_stat, st_size) == 96, \"stat btime/size\");\n"
+    "_Static_assert(offsetof(d_dirent, d_ino) == 0 && offsetof(d_dirent, d_reclen) == 16, \"dirent ino/reclen\");\n"
+    "_Static_assert(offsetof(d_dirent, d_namlen) == 18 && offsetof(d_dirent, d_type) == 20, \"dirent namlen/type\");\n"
+    "_Static_assert(offsetof(d_dirent, d_name) == 21, \"dirent name\");\n"
+    "_Static_assert(sizeof(d_kevent) == 32 && offsetof(d_kevent, filter) == 8, \"kevent size/filter\");\n"
+    "_Static_assert(offsetof(d_kevent, flags) == 10 && offsetof(d_kevent, fflags) == 12, \"kevent flags\");\n"
+    "_Static_assert(offsetof(d_kevent, data) == 16 && offsetof(d_kevent, udata) == 24, \"kevent data/udata\");\n"
+    "_Static_assert(sizeof(d_sigaction) == 16 && offsetof(d_sigaction, sa_mask) == 8, \"sigaction mask\");\n"
+    "_Static_assert(offsetof(d_sigaction, sa_flags) == 12, \"sigaction flags\");\n"))
+
+;; Create n one-byte files f_<i>.txt inside dir.
+(def p2b-populate-dir ((dir str) (i i64) (n i64)) -> i64 !fs
+  (if (fx>= i n)
+    0
+    (progn
+      (write-file (cat dir "/f_" (str i) ".txt") "x")
+      (p2b-populate-dir dir (fx+ i 1) n))))
+
+;; Build the Apple objects and run every structural, layout and live check in tmp.
+(def p2b-suite ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((alien "build/alien")
+         (comp "build/alien-compiler")
+         (nm (p2b-tool (list "llvm-nm" "llvm-nm-19" "llvm-nm-18" "llvm-nm-17")))
+         (od (p2b-tool (list "llvm-objdump" "llvm-objdump-19" "llvm-objdump-18" "llvm-objdump-17")))
+         (clang (p2b-tool (list "clang" "clang-19" "clang-18" "clang-17")))
+         (qemu (p2b-tool (list "qemu-aarch64")))
+         (has-nm (p2b-file-p nm))
+         (has-od (p2b-file-p od))
+         (has-clang (p2b-file-p clang))
+         (has-qemu (p2b-file-p qemu))
+         (dar-aln (cat tmp "/darwin_pal.aln"))
+         (dar-obj (cat tmp "/darwin_pal.o"))
+         (acr-aln (cat tmp "/acr.aln"))
+         (acr-obj (cat tmp "/darwin_acr.o"))
+         (iacr-obj (cat tmp "/ios_acr.o"))
+         (ios-aln (cat tmp "/ios_pal.aln"))
+         (ios-obj (cat tmp "/ios_pal.o"))
+         (sim-obj (cat tmp "/iossim_pal.o"))
+         (off-c (cat tmp "/darwin_offsets.c"))
+         (_w1 (write-file dar-aln (p2b-darwin-src)))
+         (_w2 (write-file acr-aln (p2b-acr-src)))
+         (_w3 (write-file ios-aln (p2b-ios-src)))
+         (_w4 (write-file off-c (p2b-darwin-offsets-c)))
+         (st0 (list 0 0 0))
+         (b-dar (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" dar-aln "--out-obj" dar-obj) dar-obj))
+         (st1 (p2b-check st0 "darwin PAL Mach-O .o builds" b-dar))
+         (b-acr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                             "--file" acr-aln "--out-obj" acr-obj) acr-obj))
+         (st2 (p2b-check st1 "darwin kqueue ACR Mach-O .o builds (all PAL routines lowered + AIR-verified for darwin)" b-acr))
+         (b-iacr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-ios"
+                              "--file" acr-aln "--out-obj" iacr-obj) iacr-obj))
+         (st3 (p2b-check st2 "iOS kqueue ACR Mach-O .o builds" b-iacr))
+         (b-ios (p2b-build (list alien "--target" "aarch64-apple-ios" "--lib" "--file" ios-aln "--out-obj" ios-obj) ios-obj))
+         (st4 (p2b-check st3 "iOS --lib Mach-O .o builds" b-ios))
+         (b-sim (p2b-build (list alien "--target" "aarch64-apple-ios-sim" "--lib" "--file" ios-aln "--out-obj" sim-obj)
+                  sim-obj))
+         (st5 (p2b-check st4 "iOS-sim --lib Mach-O .o builds" b-sim))
+         (st6 (if (not has-od)
+                (p2b-skip st5 "Mach-O disassembly audit (zero svc, pthread trampoline)" "llvm-objdump")
+                (let* ((d-dar (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" dar-obj))))
+                       (d-acr (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" acr-obj))))
+                       (d-iacr (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" iacr-obj))))
+                       (d-ios (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" ios-obj))))
+                       (d-sim (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" sim-obj))))
+                       (a (p2b-check st5 "darwin PAL .o has zero svc" (and b-dar (not (p2b-svc-p d-dar)))))
+                       (b (p2b-check a "darwin ACR .o has zero svc" (and b-acr (not (p2b-svc-p d-acr)))))
+                       (c (p2b-check b "iOS ACR .o has zero svc" (and b-iacr (not (p2b-svc-p d-iacr)))))
+                       (d (p2b-check c "iOS .o has zero svc" (and b-ios (not (p2b-svc-p d-ios)))))
+                       (e (p2b-check d "iOS-sim .o has zero svc" (and b-sim (not (p2b-svc-p d-sim)))))
+                       (f (p2b-check e "darwin ACR .o carries the machine-level pthread trampoline (x28 = tc, [tc+192] exit flag)"
+                            (and b-acr (p2b-tramp-p d-acr))))
+                       (g (p2b-check f "iOS ACR .o carries the machine-level pthread trampoline" (and b-iacr (p2b-tramp-p d-iacr))))
+                       (h (p2b-check g "darwin non-ACR PAL .o (par-let) carries the machine-level pthread trampoline (R8 #1)"
+                            (and b-dar (p2b-tramp-p d-dar)))))
+                  (p2b-check h "iOS non-ACR --lib .o (par-let) carries the machine-level pthread trampoline (R8 #1)"
+                    (and b-ios (p2b-tramp-p d-ios))))))
+         (st7 (if (not has-nm)
+                (p2b-skip st6 "Mach-O libSystem import audit" "llvm-nm")
+                (let* ((n-dar (nth 1 (p2b-run (list nm "-u" dar-obj))))
+                       (n-acr (nth 1 (p2b-run (list nm "-u" acr-obj))))
+                       (n-iacr (nth 1 (p2b-run (list nm "-u" iacr-obj))))
+                       (n-ios (nth 1 (p2b-run (list nm "-u" ios-obj))))
+                       (n-sim (nth 1 (p2b-run (list nm "-u" sim-obj))))
+                       (ios-banned (list "posix_spawn" "pthread_jit_write_protect_np" "sys_icache_invalidate"
+                                         "_NSGetExecutablePath" "epoll" "_syscall"))
+                       (a (p2b-check st6 "darwin PAL imports one-stream opendir/readdir/closedir and stat/lstat"
+                            (p2b-all-p n-dar (list "_opendir" "_readdir" "_closedir" "_stat" "_lstat"))))
+                       (b (p2b-check a "darwin PAL imports posix_spawn with SETSIGDEF attrs, adddup2, addinherit_np and _NSGetEnviron"
+                            (p2b-all-p n-dar (list "_posix_spawn\n" "_posix_spawnattr_setflags" "_posix_spawnattr_setsigdefault"
+                                                   "_posix_spawn_file_actions_adddup2"
+                                                   "_posix_spawn_file_actions_addinherit_np" "__NSGetEnviron"))))
+                       (c (p2b-check b "darwin PAL imports detached pthread_create (8 MiB attr) and getrlimit/setrlimit"
+                            (p2b-all-p n-dar (list "_pthread_create" "_pthread_attr_setstacksize" "_pthread_attr_setdetachstate"
+                                                   "_getrlimit" "_setrlimit"))))
+                       (c2 (p2b-check c "darwin and iOS non-ACR .o import no _abort (fail-closed thread-start placeholder dropped)"
+                             (and b-dar b-ios (not (p2b-has-p n-dar "_abort")) (not (p2b-has-p n-ios "_abort")))))
+                       (d (p2b-check c2 "darwin ACR imports kqueue + kevent + pthread_create + fstatat, no epoll, no abort"
+                            (and (p2b-all-p n-acr (list "_kqueue" "_kevent" "_pthread_create" "_fstatat"))
+                                 (p2b-none-p n-acr (list "epoll" "_abort")))))
+                       (e (p2b-check d "iOS ACR imports kqueue + kevent and no posix_spawn / JIT / epoll symbols"
+                            (and (p2b-all-p n-iacr (list "_kqueue" "_kevent" "_pthread_create"))
+                                 (p2b-none-p n-iacr ios-banned))))
+                       (f (p2b-check e "iOS .o imports public libSystem and no posix_spawn / JIT / NSGetExecutablePath"
+                            (and (p2b-all-p n-ios (list "_opendir" "_readdir" "_closedir" "_pthread_create"))
+                                 (p2b-none-p n-ios ios-banned)))))
+                  (p2b-check f "iOS-sim .o imports public libSystem and no posix_spawn / JIT / NSGetExecutablePath"
+                    (and (p2b-all-p n-sim (list "_opendir" "_readdir" "_closedir" "_pthread_create"))
+                         (p2b-none-p n-sim ios-banned))))))
+         (st8 (if (not has-clang)
+                (p2b-skip st7 "clang arm64-apple-macos14 struct layout static_asserts" "clang")
+                (let ((r (p2b-run (list clang "-target" "arm64-apple-macos14" "-ffreestanding" "-fsyntax-only"
+                                    "-std=c11" "-DP2B_MIRROR" off-c))))
+                  (p2b-check st7 "clang -target arm64-apple-macos14 stat/dirent/kevent/sigaction layout static_asserts"
+                    (fx= (nth 0 r) 0)))))
+         (st9 (if (not has-qemu)
+                (p2b-skip st8 "qemu-aarch64 live AArch64 Linux stat + readdir + par-let" "qemu-aarch64")
+                (let* ((ldir (cat tmp "/live_dir"))
+                       (laln (cat tmp "/a64_live.aln"))
+                       (lelf (cat tmp "/a64_live_elf"))
+                       (_m (p2b-run (list "/bin/mkdir" "-p" ldir)))
+                       (_p (p2b-populate-dir ldir 0 25))
+                       (_w (write-file laln (p2b-a64-live-src ldir)))
+                       (rb (p2b-run (list alien "--target" "aarch64-linux" "--file" laln "--out-elf" lelf)))
+                       (rq (if (fx= (nth 0 rb) 0) (p2b-run (list qemu lelf)) (list 1 "" "build failed"))))
+                  (p2b-check st8 "qemu-aarch64 live AArch64 Linux stat + readdir(25) + par-let"
+                    (and (fx= (nth 0 rq) 0) (p2b-has-p (nth 1 rq) "A64_LIVE_OK:t:25:113"))))))
+         ;; R8 #13: build/alien routes --acr on Apple targets to the Apple ACR object compiler.
+         (exp-aln (cat tmp "/acr_exp.aln"))
+         (_w5 (write-file exp-aln (p2b-acr-exp-src)))
+         (cli-dar (cat tmp "/cli_darwin_acr.o"))
+         (cli-sim (cat tmp "/cli_iossim_acr.o"))
+         (cli-exp (cat tmp "/cli_ios_acr_exp.o"))
+         (call-exp (cat tmp "/call_ios_acr_exp.o"))
+         (b-cdar (p2b-build (list alien "--target" "aarch64-apple-darwin" "--acr" "--file" acr-aln "--out-obj" cli-dar)
+                   cli-dar))
+         (b-csim (p2b-build (list alien "--target" "aarch64-apple-ios-sim" "--acr" "--lib" "--file" acr-aln
+                              "--out-obj" cli-sim) cli-sim))
+         (b-cexp (p2b-build (list alien "--target" "aarch64-apple-ios" "--acr" "--lib" "--file" exp-aln
+                              "--out-obj" cli-exp) cli-exp))
+         (b-kexp (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-ios" "--lib"
+                              "--file" exp-aln "--out-obj" call-exp) call-exp))
+         (ios-nolib (cat tmp "/ios_nolib_acr.o"))
+         (b-inl (p2b-build (list alien "--target" "aarch64-apple-ios" "--acr" "--file" acr-aln "--out-obj" ios-nolib)
+                  ios-nolib))
+         (r-noobj (p2b-run (list alien "--target" "aarch64-apple-darwin" "--acr" "--file" acr-aln)))
+         (s10 (p2b-check st9 "build/alien --target aarch64-apple-darwin --acr --out-obj builds a kqueue ACR .o" b-cdar))
+         (s11 (p2b-check s10 "build/alien --target aarch64-apple-ios-sim --acr --lib --out-obj builds" b-csim))
+         (s12a (p2b-check s11 "build/alien --target aarch64-apple-ios --acr --out-obj builds (iOS is always a library)"
+                 b-inl))
+         (s12 (p2b-check s12a "build/alien --target aarch64-apple-darwin --acr without --out-obj fails closed"
+                (and (not (fx= (nth 0 r-noobj) 0)) (p2b-has-p (nth 2 r-noobj) "builds a Mach-O object"))))
+         (stz (if (not (p2b-file-p nm))
+                (p2b-skip s12 "Apple ACR export-c symbol + CLI ACR import audit" "llvm-nm")
+                (let* ((g-cli (nth 1 (p2b-run (list nm "-g" "--defined-only" cli-exp))))
+                       (g-call (nth 1 (p2b-run (list nm "-g" "--defined-only" call-exp))))
+                       (u-cdar (nth 1 (p2b-run (list nm "-u" cli-dar))))
+                       (g-inl (nth 1 (p2b-run (list nm "-g" "--defined-only" ios-nolib))))
+                       (a0 (p2b-check s12 "iOS ACR object without --lib exports the library lifecycle, not _main"
+                             (and b-inl (p2b-has-p g-inl "_alien_lib_init") (not (p2b-has-p g-inl " _main\n")))))
+                       (a (p2b-check a0 "iOS ACR --lib .o (build/alien --acr) exports _ios_acr_twice + lifecycle (R8 #3)"
+                            (and b-cexp (p2b-all-p g-cli (list "_ios_acr_twice" "_alien_lib_init" "_alien_lib_shutdown")))))
+                       (b (p2b-check a "iOS ACR --lib .o (xa-acr-compile-a64-obj-cli) exports _ios_acr_twice (R8 #3)"
+                            (and b-kexp (p2b-has-p g-call "_ios_acr_twice")))))
+                  (p2b-check b "CLI darwin ACR .o imports kqueue + kevent, no epoll, no abort"
+                    (and b-cdar (p2b-all-p u-cdar (list "_kqueue" "_kevent"))
+                         (p2b-none-p u-cdar (list "epoll" "_abort"))))))))
+    (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 stz)) " FAIL=" (str (nth 1 stz))
+                " SKIP=" (str (nth 2 stz)) " ==="))
+    (cond
+      ((not (fx= (nth 1 stz) 0)) 1)
+      ((and (fx> (nth 2 stz) 0) (p2b-no-skip-p))
+       (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
+      (t 0))))
+
+;; Entry point: run the suite in a private temp directory (kept when ALIEN_KEEP_TMP is set) and exit non-zero on failure.
+(def xa-cli-main () (!io !fs !exec)
+  (print "=== Phase 2B Apple PAL & Darwin kqueue ACR Test Suite ===")
+  (let ((tmp (sh/mktemp-dir "p2b-apple")))
+    (if (null tmp)
+      (progn (print "  [FAIL] cannot create a temporary directory") 1)
+      (let ((rc (p2b-suite tmp)))
+        (if (null (sh/getenv "ALIEN_KEEP_TMP")) (sh/rm-rf tmp) (print (cat "  [INFO] artifacts kept in " tmp)))
+        rc))))

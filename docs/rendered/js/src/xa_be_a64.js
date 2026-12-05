@@ -39850,8 +39850,9 @@ function xaBeA64EmitDarwinMain(entryFnLbl, tgtDesc) {
     const __th_11 = xaBeA64EmitAddOffOnto(29n, 31n, 16n, 17n, __th_10);
     const __th_12 = cons([sym("str-x"), 31n, 29n, 0n], __th_11);
     const __th_13 = cons([sym("stur-x"), 31n, 29n, -8n], __th_12);
-    const __th_14 = cons([sym("bl"), "xa_init_program"], __th_13);
-    return cons([sym("bl"), "rt_freeze_const_globals"], __th_14);
+    const __th_14 = cons([sym("bl"), "rt_sigaction_ign_pipe"], __th_13);
+    const __th_15 = cons([sym("bl"), "xa_init_program"], __th_14);
+    return cons([sym("bl"), "rt_freeze_const_globals"], __th_15);
   })();
   const a5b = (
     (stringp(entryFnLbl) && (al_len(entryFnLbl) > 0n))
