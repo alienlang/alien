@@ -3560,7 +3560,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  /* CR1-W3 end */
                  "host_pool_bytes=%zu cpu_fused=%d "
                  /* CR1-W2 begin */
-                 "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu session_dir=%s cache_dir=%s",
+                 "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu session_dir=%s cache_dir=%s",
                  /* CR1-W2 end */
                  st->is_cuda ? "cuda" : "cpu",
                  st->is_cuda ? st->device_id : 0,
@@ -3584,7 +3584,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->is_cuda ? 0 : 1, /* cpu_fused */
                  /* CR1-W2 begin */
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
-                 rt_tbe_scratch_bytes(st), st->session_dir, st->cache_dir);
+                 rt_tbe_scratch_bytes(st), rt_qgemm_scratch_bytes(st), st->session_dir, st->cache_dir);
                  /* CR1-W2 end */
         send_ok(fd, req_id, payload);
         return true;
