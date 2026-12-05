@@ -1155,10 +1155,14 @@
 ;;; 6. Workload 3: Multicore Parallel Batch (parallel-batch <repo-root> <workers>)
 ;;; ============================================================================
 
-;; Exact 14 files from SPEC.md (ordered largest-first for optimal multicore makespan).
+;; Exact 18 files from SPEC.md (ordered largest-first for optimal multicore makespan).
 (def- bm-batch-rel-files ()
   (list
-    "src/xa_comp_analysis.aln"
+    "src/xa_comp_mac.aln"
+    "src/xa_comp_traits.aln"
+    "src/xa_comp_types.aln"
+    "src/xa_comp_o2.aln"
+    "src/xa_comp_caps.aln"
     "tools/xa_self_test.aln"
     "src/xa_be_a64.aln"
     "src/xa_be_x64.aln"
@@ -1184,7 +1188,7 @@
     (let ((full (bm-path-join root (car rels))))
       (bm-build-jobs-loop root (cdr rels) (bm-push-k full 4 acc)))))
 
-;; Load all 56 snapshot files in the !fs-ro shell, keeping the pmap worker 0-tag pure.
+;; Load all 72 snapshot files in the !fs-ro shell, keeping the pmap worker 0-tag pure.
 (def- bm-load-jobs-loop (paths acc) !fs-ro
   (if (null paths)
     (reverse acc)
@@ -1220,7 +1224,7 @@
           (bm-sum-par-results (pmap bm-par-one-src (bm-load-jobs-loop jobs nil)) 0 0 0))
       (print
         (cat
-          "PAR files=56 defuns=" (str td)
+          "PAR files=72 defuns=" (str td)
           " forms=" (str tf)
           " nodes=" (str tn)))
       0)))

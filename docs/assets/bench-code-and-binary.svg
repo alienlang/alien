@@ -11,31 +11,31 @@
   <text x="36.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Source Size (Total LOC &amp; Est. Tokens)</text>
   <text x="36.0" y="97.0" font-size="10" fill="#57606a">Compact 1-token defaults with gradual types</text>
   <text x="36.0" y="118.0" font-size="10.5" font-weight="700" fill="#1f2328">Alien</text>
-  <text x="388.0" y="118.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#0f766e">1,314 LOC · ~13.0k tok</text>
+  <text x="388.0" y="118.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#0f766e">1,318 LOC · ~13.0k tok</text>
   <rect x="36.0" y="123.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="123.5" width="145.5" height="9.5" rx="3" fill="#0f766e"/>
+  <rect x="36.0" y="123.5" width="145.8" height="9.5" rx="3" fill="#0f766e"/>
   <text x="36.0" y="148.0" font-size="10.5" font-weight="600" fill="#57606a">Erlang</text>
-  <text x="388.0" y="148.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">1,630 LOC · ~16.1k tok</text>
+  <text x="388.0" y="148.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">1,634 LOC · ~16.1k tok</text>
   <rect x="36.0" y="153.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="153.5" width="180.5" height="9.5" rx="3" fill="#be185d"/>
+  <rect x="36.0" y="153.5" width="180.8" height="9.5" rx="3" fill="#be185d"/>
   <text x="36.0" y="178.0" font-size="10.5" font-weight="600" fill="#57606a">Python</text>
-  <text x="388.0" y="178.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">1,637 LOC · ~13.2k tok</text>
+  <text x="388.0" y="178.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">1,641 LOC · ~13.2k tok</text>
   <rect x="36.0" y="183.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="183.5" width="181.3" height="9.5" rx="3" fill="#4f46e5"/>
+  <rect x="36.0" y="183.5" width="181.5" height="9.5" rx="3" fill="#4f46e5"/>
   <text x="36.0" y="208.0" font-size="10.5" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="388.0" y="208.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">1,897 LOC · ~18.1k tok</text>
+  <text x="388.0" y="208.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">1,899 LOC · ~18.2k tok</text>
   <rect x="36.0" y="213.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="213.5" width="210.1" height="9.5" rx="3" fill="#16a34a"/>
   <text x="36.0" y="238.0" font-size="10.5" font-weight="600" fill="#57606a">Rust</text>
-  <text x="388.0" y="238.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">2,454 LOC · ~22.6k tok</text>
+  <text x="388.0" y="238.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">2,458 LOC · ~22.6k tok</text>
   <rect x="36.0" y="243.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="243.5" width="271.8" height="9.5" rx="3" fill="#b45309"/>
+  <rect x="36.0" y="243.5" width="271.9" height="9.5" rx="3" fill="#b45309"/>
   <text x="36.0" y="268.0" font-size="10.5" font-weight="600" fill="#57606a">C11</text>
-  <text x="388.0" y="268.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">2,835 LOC · ~23.5k tok</text>
+  <text x="388.0" y="268.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">2,841 LOC · ~23.6k tok</text>
   <rect x="36.0" y="273.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="273.5" width="314.0" height="9.5" rx="3" fill="#475569"/>
+  <rect x="36.0" y="273.5" width="314.3" height="9.5" rx="3" fill="#475569"/>
   <text x="36.0" y="298.0" font-size="10.5" font-weight="600" fill="#57606a">Go</text>
-  <text x="388.0" y="298.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">3,178 LOC · ~19.0k tok</text>
+  <text x="388.0" y="298.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">3,182 LOC · ~19.0k tok</text>
   <rect x="36.0" y="303.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="303.5" width="352.0" height="9.5" rx="3" fill="#0284c7"/>
   <rect x="36.0" y="356.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
@@ -52,17 +52,17 @@
   <rect x="432.0" y="149.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="432.0" y="149.5" width="4.0" height="9.5" rx="3" fill="#475569"/>
   <text x="432.0" y="172.0" font-size="10.3" font-weight="700" fill="#1f2328">Alien -O1 (static, 0 libc)</text>
-  <text x="784.0" y="172.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#0f766e">689.4 KB</text>
+  <text x="784.0" y="172.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#0f766e">361.0 KB</text>
   <rect x="432.0" y="177.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="432.0" y="177.5" width="22.5" height="9.5" rx="3" fill="#0f766e"/>
+  <rect x="432.0" y="177.5" width="11.8" height="9.5" rx="3" fill="#0f766e"/>
   <text x="432.0" y="200.0" font-size="10.3" font-weight="700" fill="#1f2328">Alien -O2 (static, 0 libc)</text>
-  <text x="784.0" y="200.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#0f766e">693.6 KB</text>
+  <text x="784.0" y="200.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#0f766e">370.2 KB</text>
   <rect x="432.0" y="205.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="432.0" y="205.5" width="22.6" height="9.5" rx="3" fill="#14b8a6"/>
+  <rect x="432.0" y="205.5" width="12.1" height="9.5" rx="3" fill="#14b8a6"/>
   <text x="432.0" y="228.0" font-size="10.3" font-weight="600" fill="#57606a">Go (go1.27.3, dynamic, 1 lib)</text>
   <text x="784.0" y="228.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#1f2328">5.65 MB</text>
   <rect x="432.0" y="233.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="432.0" y="233.5" width="184.3" height="9.5" rx="3" fill="#0284c7"/>
+  <rect x="432.0" y="233.5" width="184.5" height="9.5" rx="3" fill="#0284c7"/>
   <text x="432.0" y="256.0" font-size="10.3" font-weight="600" fill="#57606a">Rust -O (dynamic, 2 libs)</text>
   <text x="784.0" y="256.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#1f2328">10.78 MB</text>
   <rect x="432.0" y="261.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
@@ -74,6 +74,6 @@
   <text x="784.0" y="312.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#1f2328">interpreted (n/a)</text>
   <rect x="432.0" y="317.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="432.0" y="356.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="608.0" y="370.0" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0f766e">Alien static ELF64: 88% smaller vs Go · 94% vs Rust -O</text>
+  <text x="608.0" y="370.0" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0f766e">Alien static ELF64: 93% smaller vs Go · 97% vs Rust -O</text>
   <text x="22" y="410" font-size="9.4" fill="#6e7781">Source: bench/results.json · Node.js (v24.19.0) &amp; Python (CPython 3.12.16) are interpreted · Erlang is BEAM (.beam) · Decimal SI KB/MB</text>
 </svg>
