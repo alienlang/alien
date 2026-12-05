@@ -231,16 +231,24 @@
     (write-file p body)
     p))
 
-;; Declare the package targets with the same deployment versions as the Mach-O slices.
-(def- swift-manifest ((name str) (wrapper str) (tests str) (macos str) (ios str)) -> str
-  (cat "// swift-tools-version: 5.9\nimport PackageDescription\n\n"
-       "let package = Package(\n    name: \"" name "\",\n    platforms: [.macOS(\"" macos "\"), .iOS(\"" ios "\")],\n"
-       "    products: [.library(name: \"" wrapper "\", targets: [\"" wrapper "\"])],\n"
-       "    targets: [\n"
-       "        .binaryTarget(name: \"" name "\", path: \"" name ".xcframework\"),\n"
-       "        .target(name: \"" wrapper "\", dependencies: [\"" name "\"]),\n"
-       "        .testTarget(name: \"" tests "\", dependencies: [\"" wrapper "\"])\n"
-       "    ]\n)\n"))
+;; Find whether any selected slice uses the platform's deployment option (shared by iOS and Simulator).
+(def- slice-platform-p ((slices (list (list str))) (key str)) -> bool
+  (and (not (null slices))
+       (or (equal (nth 2 (car slices)) key) (slice-platform-p (cdr slices) key))))
+
+;; Declare only selected platforms, using the same deployment versions as their Mach-O slices.
+(def- swift-manifest ((name str) (wrapper str) (tests str) (slices (list (list str))) (macos str) (ios str)) -> str
+  (let* ((mac (if (slice-platform-p slices "minos-macos") (list (cat ".macOS(\"" macos "\")")) nil))
+         (phone (if (slice-platform-p slices "minos-ios") (list (cat ".iOS(\"" ios "\")")) nil))
+         (platforms (string-join (append mac phone) ", ")))
+    (cat "// swift-tools-version: 5.9\nimport PackageDescription\n\n"
+         "let package = Package(\n    name: \"" name "\",\n    platforms: [" platforms "],\n"
+         "    products: [.library(name: \"" wrapper "\", targets: [\"" wrapper "\"])],\n"
+         "    targets: [\n"
+         "        .binaryTarget(name: \"" name "\", path: \"" name ".xcframework\"),\n"
+         "        .target(name: \"" wrapper "\", dependencies: [\"" name "\"]),\n"
+         "        .testTarget(name: \"" tests "\", dependencies: [\"" wrapper "\"])\n"
+         "    ]\n)\n")))
 
 ;; Adapt the five lifecycle exports without holding borrowed C error pointers across calls.
 (def- swift-runtime ((name str) (runtime str) (pfx str)) -> str
@@ -289,14 +297,14 @@
        "    }\n}\n"))
 
 ;; Write a complete package source tree; the real build installs its binary directly beside Package.swift.
-(def- write-swift-package ((pkg str) (name str) (opts (map str any))) -> str (!io !fs)
+(def- write-swift-package ((pkg str) (name str) (opts (map str any)) (slices (list (list str)))) -> str (!io !fs)
   (let* ((module-name (get-or opts "swift-module" name))
          (wrapper (cat module-name "Swift"))
          (tests (cat wrapper "Tests"))
          (runtime (cat module-name "Runtime"))
          (src-dir (sh/path-join pkg (cat "Sources/" wrapper)))
          (test-dir (sh/path-join pkg (cat "Tests/" tests)))
-         (manifest (swift-manifest name wrapper tests (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "17.0")))
+         (manifest (swift-manifest name wrapper tests slices (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "17.0")))
          (runtime-file (sh/path-join src-dir (cat runtime ".swift")))
          (test-file (sh/path-join test-dir (cat tests ".swift"))))
     (if (and (sh/mkdir-p src-dir) (sh/mkdir-p test-dir))
@@ -365,7 +373,7 @@
                     (dry (if plan-only nil (print "[SKIP] dry-run static archives: llvm-ar not found")))
                     (t nil)))
               (res (build-slices alien arch opts out slices nil nil nil))
-              (manifest (if (and pkg (null (nth 2 res))) (write-swift-package pkg name opts) ""))
+              (manifest (if (and pkg (null (nth 2 res))) (write-swift-package pkg name opts slices) ""))
               (xcf (sh/path-join (if (and pkg (null (nth 2 res))) (sh/realpath pkg) out) (cat name ".xcframework")))
               (xc-argv (append (list "xcodebuild" "-create-xcframework") (nth 1 res) (list "-output" xcf)))
               (plan (write-plan out name xcf (nth 0 res) xc-argv))
