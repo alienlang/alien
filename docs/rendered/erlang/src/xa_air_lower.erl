@@ -11998,7 +11998,8 @@ xa_air_l_ext_emit_cleanups(Cnt, St) ->
             )
     end.
 
-%% Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+%% Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+%% ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
 xa_air_l_ext_unmarshal_ret(Rty, RawV, St) ->
     case (Rty =:= "void") of
         true -> xa_air_l_emit_nil(St);
@@ -12037,7 +12038,14 @@ xa_air_l_ext_unmarshal_ret(Rty, RawV, St) ->
                                     al_cdr(R1_2)
                                 );
                                 false -> case (Rty =:= "bool") of
-                                    true -> xa_air_l_emit1("rv", "val", "call.rt", [['imm-sym', "rt_ffi_bool_to_val"], [var, RawV]], St);
+                                    true -> R1_3 = xa_air_l_emit1("b1", "i64", "l.and", [[var, RawV], ['imm-i', 255]], St),
+                                    xa_air_l_emit1(
+                                        "rv",
+                                        "val",
+                                        "call.rt",
+                                        [['imm-sym', "rt_ffi_bool_to_val"], [var, al_car(R1_3)]],
+                                        al_cdr(R1_3)
+                                    );
                                     false -> xa_air_l_emit_nil(St)
                                 end
                             end

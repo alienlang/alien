@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 538 fns, 0 structs | 203 effectful]
+// [Alien pure view (go) | 540 fns, 0 structs | 204 effectful]
 // effects: sys-exec=62, io=3
 package alien
 
@@ -1859,6 +1859,7 @@ func xacPrintHelp() int64 {
 	print("                            Android: <arch>-linux-android<N>-clang (NDK); Windows: lld-link or link.exe")
 	print("                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)")
 	print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar")
+	print("                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)")
 	print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
 	print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
 	print("  --check-contracts         Enable runtime requires/ensures contract checks")
@@ -4905,6 +4906,35 @@ func xacFindWinLinker() any {
 	}
 }
 
+// Return t when an archiver path names llvm-ar (so Apple archives get `--format=darwin` and a symbol table).
+func xacLlvmArPathP(p string) bool {
+	return (stringFind(p, "llvm-ar", 0) >= 0)
+}
+
+// Locate an archiver that writes a Darwin-format symbol table for Apple --link-staticlib: $LLVM_AR (absolute llvm-ar),
+// llvm-ar in vetted dirs, else the host BSD ar only on a macOS host; nil when none qualifies (GNU ar cannot index Mach-O).
+// !caps: (!fs-ro !exec !try)
+func xacFindAppleAr() any {
+	ev := xacGetenv("LLVM_AR")
+	p1 := func() any {
+		if (stringp(ev) &&
+			alTruthy(xacAbsPathP(ev)) &&
+			alTruthy(xacLlvmArPathP(ev)) &&
+			alTruthy(xacRegularFileP(ev)) &&
+			alTruthy(xacExecutableP(ev))) {
+			return ev
+		} else {
+			return nil
+		}
+	}()
+	p2 := func() any { if (p1 == nil) { return xacFindHostBin("llvm-ar") }; return p1 }()
+	if ((p2 == nil) && alTruthy(xacHostDarwinP())) {
+		return xacFindHostBin("ar")
+	} else {
+		return p2
+	}
+}
+
 // Return the active link mode label (link-staticlib, link-shared, link-exe) or nil.
 func xacLinkMode(opts XacOpts) any {
 	if (!(alGet(opts, "link-staticlib") == nil)) {
@@ -4946,6 +4976,13 @@ func xacPreflightLinkTool(opts XacOpts) XacResult[any] {
 	)
 	if (mode == nil) {
 		return alCons(true, nil)
+	} else if (alEqual(mode, "link-staticlib") && alTruthy(xacAppleTargetP(opts))) {
+		ar := xacFindAppleAr()
+		if (ar == nil) {
+			return alCons(nil, alCat("--link-staticlib for ", tgt, " requires llvm-ar (Darwin-format archive symbol table; GNU ar cannot index Mach-O):", " set LLVM_AR=/abs/path/llvm-ar or install llvm-ar on PATH; exact command: ", xacArgvToCmdline(xacBuildHostLinkArgv(opts, "llvm-ar", "<staged>/out.o", dest))))
+		} else {
+			return alCons(true, ar)
+		}
 	} else if alEqual(mode, "link-staticlib") {
 		ar := xacFindHostBin("ar")
 		if (ar == nil) {
@@ -5009,7 +5046,9 @@ func xacBuildHostLinkArgv(opts XacOpts, tool string, objPath string, outPath str
 	libArgs := xacPrefixLinkArgsLoop(alMapGetOr(opts, "link-libs-rev", nil), "-l", nil)
 	apple := xacAppleTargetP(opts)
 	android := xacAndroidTargetP(opts)
-	if (!(alGet(opts, "link-staticlib") == nil)) {
+	if ((!(alGet(opts, "link-staticlib") == nil)) && alTruthy(apple) && alTruthy(xacLlvmArPathP(tool))) {
+		return []any{tool, "rcsD", "--format=darwin", outPath, objPath}
+	} else if (!(alGet(opts, "link-staticlib") == nil)) {
 		return []any{tool, "rcs", outPath, objPath}
 	} else if alTruthy(xacWindowsTargetP(opts)) {
 		return xacBuildWinLinkArgv(opts, tool, objPath, outPath)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 538 fns, 0 structs | 203 effectful]
+// [Alien pure view (js) | 540 fns, 0 structs | 204 effectful]
 // effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1821,6 +1821,7 @@ function xacPrintHelp() {
   print("                            Android: <arch>-linux-android<N>-clang (NDK); Windows: lld-link or link.exe");
   print("                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)");
   print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar");
+  print("                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)");
   print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared");
   print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared");
   print("  --check-contracts         Enable runtime requires/ensures contract checks");
@@ -4801,6 +4802,36 @@ function xacFindWinLinker() {
   }
 }
 
+/** Return t when an archiver path names llvm-ar (so Apple archives get `--format=darwin` and a symbol table). */
+/** @param {string} p @returns {boolean} */
+function xacLlvmArPathP(p) {
+  return al_bool((stringFind(p, "llvm-ar", 0n) >= 0n));
+}
+
+/**
+ * Locate an archiver that writes a Darwin-format symbol table for Apple --link-staticlib: $LLVM_AR (absolute llvm-ar),
+ * llvm-ar in vetted dirs, else the host BSD ar only on a macOS host; nil when none qualifies (GNU ar cannot index Mach-O).
+ */
+/** @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacFindAppleAr() {
+  const ev = xacGetenv("LLVM_AR");
+  const p1 = (
+    (stringp(ev) &&
+      al_truthy(xacAbsPathP(ev)) &&
+      al_truthy(xacLlvmArPathP(ev)) &&
+      al_truthy(xacRegularFileP(ev)) &&
+      al_truthy(xacExecutableP(ev)))
+      ? ev
+      : null
+  );
+  const p2 = ((p1 === null) ? xacFindHostBin("llvm-ar") : p1);
+  if (((p2 === null) && al_truthy(xacHostDarwinP()))) {
+    return xacFindHostBin("ar");
+  } else {
+    return p2;
+  }
+}
+
 /** Return the active link mode label (link-staticlib, link-shared, link-exe) or nil. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacLinkMode(opts) {
@@ -4845,6 +4876,16 @@ function xacPreflightLinkTool(opts) {
   );
   if ((mode === null)) {
     return cons(true, null);
+  } else if ((al_equal(mode, "link-staticlib") && al_truthy(xacAppleTargetP(opts)))) {
+    const ar = xacFindAppleAr();
+    if ((ar === null)) {
+      return cons(
+        null,
+        ("--link-staticlib for " + tgt + " requires llvm-ar (Darwin-format archive symbol table; GNU ar cannot index Mach-O):" + " set LLVM_AR=/abs/path/llvm-ar or install llvm-ar on PATH; exact command: " + xacArgvToCmdline(xacBuildHostLinkArgv(opts, "llvm-ar", "<staged>/out.o", dest)))
+      );
+    } else {
+      return cons(true, ar);
+    }
   } else if (al_equal(mode, "link-staticlib")) {
     const ar = xacFindHostBin("ar");
     if ((ar === null)) {
@@ -4923,7 +4964,11 @@ function xacBuildHostLinkArgv(opts, tool, objPath, outPath) {
   const libArgs = xacPrefixLinkArgsLoop(al_map_get_or(opts, "link-libs-rev", null), "-l", null);
   const apple = xacAppleTargetP(opts);
   const android = xacAndroidTargetP(opts);
-  if ((!(opts.get("link-staticlib") === null))) {
+  if (((!(opts.get("link-staticlib") === null)) &&
+    al_truthy(apple) &&
+    al_truthy(xacLlvmArPathP(tool)))) {
+    return [tool, "rcsD", "--format=darwin", outPath, objPath];
+  } else if ((!(opts.get("link-staticlib") === null))) {
     return [tool, "rcs", outPath, objPath];
   } else if (al_truthy(xacWindowsTargetP(opts))) {
     return xacBuildWinLinkArgv(opts, tool, objPath, outPath);

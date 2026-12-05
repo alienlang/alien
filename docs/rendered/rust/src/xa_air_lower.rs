@@ -9847,7 +9847,8 @@ pub fn xa_air_l_ext_emit_cleanups(cnt: Val, st: Val) -> Val {
     }
 }
 
-/// Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+/// Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+/// ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
 pub fn xa_air_l_ext_unmarshal_ret(rty: Val, raw_v: Val, st: Val) -> Val {
     if (rty == "void") {
         xa_air_l_emit_nil(st)
@@ -9868,7 +9869,8 @@ pub fn xa_air_l_ext_unmarshal_ret(rty: Val, raw_v: Val, st: Val) -> Val {
         let r1 = xa_air_l_emit1("fd", "f64", "l.cvt.f64.f32", vec![vec![sym("var"), raw_v]], st);
         xa_air_l_emit1("rv", "val", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_box_f64"], vec![sym("var"), head(r1)]], tail(r1))
     } else if (rty == "bool") {
-        xa_air_l_emit1("rv", "val", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_bool_to_val"], vec![sym("var"), raw_v]], st)
+        let r1 = xa_air_l_emit1("b1", "i64", "l.and", vec![vec![sym("var"), raw_v], vec![sym("imm-i"), 255]], st);
+        xa_air_l_emit1("rv", "val", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_bool_to_val"], vec![sym("var"), head(r1)]], tail(r1))
     } else {
         xa_air_l_emit_nil(st)
     }

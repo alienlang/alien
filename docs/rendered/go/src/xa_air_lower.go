@@ -12436,7 +12436,8 @@ func xaAirLExtEmitCleanups(cnt any, st any) any {
 	}
 }
 
-// Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+// Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+// ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
 func xaAirLExtUnmarshalRet(rty any, rawV any, st any) any {
 	if alEqual(rty, "void") {
 		return xaAirLEmitNil(st)
@@ -12511,12 +12512,19 @@ func xaAirLExtUnmarshalRet(rty any, rawV any, st any) any {
 			alTail(r1),
 		)
 	} else if alEqual(rty, "bool") {
+		r1 := xaAirLEmit1(
+			"b1",
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), rawV}, []any{alSym("imm-i"), 255}},
+			st,
+		)
 		return xaAirLEmit1(
 			"rv",
 			"val",
 			"call.rt",
-			[]any{[]any{alSym("imm-sym"), "rt_ffi_bool_to_val"}, []any{alSym("var"), rawV}},
-			st,
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_bool_to_val"}, []any{alSym("var"), alHead(r1)}},
+			alTail(r1),
 		)
 	} else {
 		return xaAirLEmitNil(st)

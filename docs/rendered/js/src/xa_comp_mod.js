@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 904 fns, 0 structs | 108 effectful]
+// [Alien pure view (js) | 913 fns, 0 structs | 109 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -18230,7 +18230,8 @@ function xaObjCbFnNames(cbs, acc) {
 
 /**
  * Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
- * standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved.
+ * standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
+ * `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
  */
 /** @caps (!jit !try) */
 function xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts) {
@@ -18243,13 +18244,19 @@ function xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts) {
   const uforms = xaExpandUserMacrosOpts(forms, null);
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, true, hasUserStd);
-  const needEmbed = (al_truthy(hasUserStd) ? hasUserStd : al_bool((!((hmask & 96n) === 0n))));
+  const needsPlp = xaAirRestApplyPlpP(uforms);
+  const needEmbed = (
+    al_truthy(hasUserStd)
+      ? hasUserStd
+      : (al_truthy(needsPlp) ? needsPlp : al_bool((!((hmask & 96n) === 0n))))
+  );
   const pforms = xaPrepFormsOpts(uforms, needEmbed, null);
-  const stdRoots0 = xaAirStdRoots(true, hmask, null);
+  const stdRoots0a = xaAirStdRoots(true, hmask, null);
+  const stdRoots0 = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0a) : stdRoots0a);
   const mod0a = xaCmodNew();
   const xcmo2 = [o2, null, null, cflags];
   const mod0 = xaCmodUpd(mod0a, _prof, null, _pure, true, _o2, xcmo2);
-  const mod1 = xaScanTopLoopPre(pforms, mod0);
+  const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0));
   const ffi = xaCmodFfi(mod1);
   const exps = (pairp(ffi) ? tail(ffi) : null);
   const cbs = xaFfiCollectCallbacks(mod1);
@@ -18333,6 +18340,18 @@ function xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls) {
       : ["rt_init_main_tc"]
   );
   return xaAppendFast(bcloFlbls, xaAppendFast(modeRoots, xaAppendFast(ffiRoots, base)));
+}
+
+/**
+ * Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
+ * (standalone or inside quoted constants), matching the `--out-elf` root rule.
+ */
+function xaObjInitRtRoots(cmod) {
+  if (((xaCmodXcmbigord(cmod) === null) && (xaCmodXcmquos(cmod) === null))) {
+    return null;
+  } else {
+    return ["rt_cstr_to_num"];
+  }
 }
 
 /** Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map. */
@@ -18560,13 +18579,81 @@ function xaObjNormCbsForX64Loop(cbs, acc) {
   }
 }
 
-/** Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks. */
+/** Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor. */
+function xaObjSaAnchorP(libP, exps, cbs) {
+  return (al_bool((!al_truthy(libP))) && (pairp(exps) || pairp(cbs)));
+}
+
+/** Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent). */
+function xaObjIrInsertAfter(ir, pat, ins, acc) {
+  if ((ir === null)) {
+    throw new Error("xa-obj-ir-insert-after: anchor instruction not found");
+  } else if (al_equal(head(ir), pat)) {
+    return xaRevPrepend(cons(head(ir), acc), xaAppendFast(ins, tail(ir)));
+  } else {
+    return xaObjIrInsertAfter(tail(ir), pat, ins, cons(head(ir), acc));
+  }
+}
+
+/**
+ * Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
+ * SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
+ * main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+ */
 function xaObjX64StandaloneCbEnterIr(tcR15P) {
   if (al_truthy(tcR15P)) {
-    return [[0n, "rt_lib_enter"], [1n, 0n, 15n], [21n]];
+    return [
+      [0n, "rt_lib_enter"],
+      [16n, 0n, "rt_sa_main_tc"],
+      [10n, 0n, 0n],
+      [5n, "e", ".Lrt_sa_enter_fail"],
+      [16n, 1n, "rt_sa_main_sp_hi"],
+      [22n, 4n, 1n],
+      [5n, "ae", ".Lrt_sa_enter_fail"],
+      [2n, 1n, 0n, 504n],
+      [12n, 1n, 65536n],
+      [5n, "b", ".Lrt_sa_enter_ok"],
+      [22n, 4n, 1n],
+      [5n, "b", ".Lrt_sa_enter_fail"],
+      [0n, ".Lrt_sa_enter_ok"],
+      [21n],
+      [0n, ".Lrt_sa_enter_fail"],
+      [4n, 0n, 0n],
+      [21n]
+    ];
   } else {
     return [[0n, "rt_lib_enter"], [70n, 0n, 0n], [1n, 2n, 0n], [21n]];
   }
+}
+
+/** Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms). */
+function xaObjX64SaAnchorData() {
+  return [[50n], [0n, "rt_sa_main_tc"], [46n, 0n], [0n, "rt_sa_main_sp_hi"], [46n, 0n]];
+}
+
+/** Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms). */
+function xaObjA64SaAnchorData() {
+  return [
+    [sym("align8")],
+    [sym("lbl"), "rt_sa_main_tc"],
+    [sym("u64"), 0n],
+    [sym("lbl"), "rt_sa_main_sp_hi"],
+    [sym("u64"), 0n]
+  ];
+}
+
+/** Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64). */
+function xaObjX64SaAnchorMain(mainIr) {
+  return xaObjIrInsertAfter(mainIr, [9n, "rt_init_main_tc"], [[17n, "rt_sa_main_tc", 15n], [17n, "rt_sa_main_sp_hi", 4n]], null);
+}
+
+/** Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64). */
+function xaObjA64SaAnchorMain(mainIr) {
+  return xaObjIrInsertAfter(mainIr, [sym("bl"), "rt_init_main_tc"], [
+    [sym("adr-str-x"), 28n, 16n, "rt_sa_main_tc"],
+    [sym("add-i"), 17n, 31n, 0n],
+    [sym("adr-str-x"), 17n, 16n, "rt_sa_main_sp_hi"]
+  ], null);
 }
 
 /** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
@@ -18579,7 +18666,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
   const cbs = xaFfiCollectCallbacks(cmod0);
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
-  const extraRoots = xaObjRtExtraRoots(libP, hasFfi, bcloFlbls);
+  const extraRoots = xaAppendFast(xaObjInitRtRoots(cmod0), xaObjRtExtraRoots(libP, hasFfi, bcloFlbls));
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
   const rtLblMap = tail(rtPr);
@@ -18603,12 +18690,11 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const trampIr = reverse(xaAirM4bTrampShaniIr(t2));
   const expIr = xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, null);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
-  const cbEnterIr = (((!al_truthy(libP)) && pairp(cbs)) ? xaObjX64StandaloneCbEnterIr(tcR15P) : null);
-  const entryIr = (
-    al_truthy(libP)
-      ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc)
-      : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc)
-  );
+  const saP = xaObjSaAnchorP(libP, exps, cbs);
+  const saSlotsP = (al_truthy(saP) ? (al_truthy(tcR15P) ? tcR15P : win64P) : null);
+  const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
+  const mainIr0 = (al_truthy(libP) ? null : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc));
+  const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saSlotsP) ? xaObjX64SaAnchorMain(mainIr0) : mainIr0));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
     cbEnterIr,
@@ -18621,7 +18707,8 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   ], null);
   const rtSplit = xaRtBssSplit(xaAirM4bRtDataOpts(bcloRefs, null), 0n, 49n);
   const rtBssLabels = tail(tail(rtSplit));
-  const udata = xaBuildUserData(modf);
+  const udata0 = xaBuildUserData(modf);
+  const udata = (al_truthy(saSlotsP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
   const ncode = xaNormInsts(codeAll);
   const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
   const defM = (() => {
@@ -18657,7 +18744,7 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
   const cbs = xaFfiCollectCallbacks(cmod0);
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
-  const extraRoots = xaObjRtExtraRoots(libP, hasFfi, bcloFlbls);
+  const extraRoots = xaAppendFast(xaObjInitRtRoots(cmod0), xaObjRtExtraRoots(libP, hasFfi, bcloFlbls));
   const rtPr = xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, null);
   const rtMod = head(rtPr);
   const rtLblMap = tail(rtPr);
@@ -18679,7 +18766,9 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const trampIr = xaObjA64RtTramps(appleP);
   const expIr = xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, null);
   const cbIr = xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap);
-  const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))));
+  const saP = xaObjSaAnchorP(libP, exps, cbs);
+  const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))));
+  const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
     expIr,
@@ -18689,7 +18778,8 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
     xaObjFlattenIrsRev(uIrs, null),
     initIr
   ], null);
-  const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
   const rtSplit = xaRtBssSplit(xaBeA64RtDataForOpts(bcloRefs, null), sym("lbl"), sym("zeros"));
   const dataAll = xaAppendFast(head(rtSplit), udata);
   const expCsyms = xaObjExportCSyms(exps, null);
@@ -18804,32 +18894,61 @@ function xaObjAbsPathP(s) {
   return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 47n)));
 }
 
-/**
- * Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
- * paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
- */
-function xaObjModmapHdrRef(modmapPath, hdrPath) {
-  const mmDir = xaObjPathCompsLoop(modmapPath, 0n, 0n, null);
-  const mmDir1 = (pairp(mmDir) ? reverse(tail(reverse(mmDir))) : null);
-  const hc = xaObjPathCompsLoop(hdrPath, 0n, 0n, null);
-  const sameAnchor = al_eq(xaObjAbsPathP(modmapPath), xaObjAbsPathP(hdrPath));
-  const pr = xaObjDropCommon(mmDir1, hc);
-  const up = head(pr);
-  if ((al_truthy(sameAnchor) &&
-    (!(al_truthy(xaSbHasP("..", xaObjListToSet(up, new Map()))))) &&
-    pairp(tail(pr)))) {
-    return xaObjDotdotLoop(xaListLen(up), xaObjJoinComps(tail(pr), ""));
+/** Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list. */
+function xaObjNormDotsLoop(cs, acc) {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(cs), "..")) {
+    return xaObjNormDotsLoop(tail(cs), (pairp(acc) ? tail(acc) : acc));
   } else {
-    return hdrPath;
+    return xaObjNormDotsLoop(tail(cs), cons(head(cs), acc));
   }
 }
 
-/** Build a membership set from a string list. */
-function xaObjListToSet(xs, acc) {
-  if ((xs === null)) {
-    return acc;
+/** Absolute normalized component list of path p, joining a relative p onto the absolute cwd first. */
+function xaObjAbsComps(p, cwd) {
+  return xaObjNormDotsLoop((
+    al_truthy(xaObjAbsPathP(p))
+      ? xaObjPathCompsLoop(p, 0n, 0n, null)
+      : xaAppendFast(xaObjPathCompsLoop(cwd, 0n, 0n, null), xaObjPathCompsLoop(p, 0n, 0n, null))
+  ), null);
+}
+
+/**
+ * Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
+ * both paths are made absolute against cwd and normalized, then the header is referenced relative to the
+ * modulemap directory, or by its absolute path when cwd is unknown for a relative input.
+ */
+function xaObjModmapHdrRef(modmapPath, hdrPath, cwd) {
+  const cwdOk = (stringp(cwd) ? xaObjAbsPathP(cwd) : null);
+  if (((!al_truthy(cwdOk)) &&
+    (!(al_truthy(xaObjAbsPathP(modmapPath)) && al_truthy(xaObjAbsPathP(hdrPath)))))) {
+    return hdrPath;
   } else {
-    return xaObjListToSet(tail(xs), xaSbPut(head(xs), true, acc));
+    const mm = xaObjAbsComps(modmapPath, cwd);
+    const mmDir = (pairp(mm) ? reverse(tail(reverse(mm))) : null);
+    const hc = xaObjAbsComps(hdrPath, cwd);
+    const pr = xaObjDropCommon(mmDir, hc);
+    if (pairp(tail(pr))) {
+      return xaObjDotdotLoop(xaListLen(head(pr)), xaObjJoinComps(tail(pr), ""));
+    } else {
+      return ("/" + xaObjJoinComps(hc, ""));
+    }
+  }
+}
+
+/** Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM). */
+/** @caps (!fs-ro !try) */
+function xaObjSafeCwd() {
+  const r = xaTry(
+    (() => {
+      return sysGetcwd();
+    })
+  );
+  if ((al_eq(al_vec_ref(r, 0n), sym("ok")) && stringp(al_vec_ref(r, 1n)))) {
+    return al_vec_ref(r, 1n);
+  } else {
+    return null;
   }
 }
 
@@ -18884,7 +19003,10 @@ function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, 
     al_truthy(hasMm)
       ? writeFile(
         modmapPath,
-        xaFfiEmitModulemap(xaObjModmapName(pfx, hdrPath), xaObjModmapHdrRef(modmapPath, hdrPath))
+        xaFfiEmitModulemap(
+          xaObjModmapName(pfx, hdrPath),
+          xaObjModmapHdrRef(modmapPath, hdrPath, xaObjSafeCwd())
+        )
       )
       : null
   );
