@@ -220,8 +220,16 @@ static inline __m512i fp_vxfinal(__m512i h) {
     return _mm512_xor_si512(h, _mm512_srli_epi64(h, 32));
 }
 
-/* Vectorized AVX-512 f64 log1p(x) for finite x >= 0 (max_rel ~1.1e-15, low ZMM pressure). */
+/* Vectorized AVX-512 f64 log1p(x) for finite x >= 0 (max_rel ~1.1e-15, low ZMM pressure).
+ * Bit-identical to fp_log1p_f64 across all finite x >= 0 (non-contracted IEEE-754 f64). */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 static inline __m512d fp_vlog1p_pd(__m512d x) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     const __m512d one = _mm512_set1_pd(1.0);
     __m512d u = _mm512_add_pd(one, x);
     __mmask8 small = _mm512_cmp_pd_mask(x, one, _CMP_LT_OQ);
@@ -256,6 +264,9 @@ static inline __m512d fp_vlog1p_pd(__m512d x) {
     __mmask8 tiny = _mm512_cmp_pd_mask(u, one, _CMP_EQ_OQ);
     return _mm512_mask_mov_pd(res, tiny, x);
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 /* Vectorized AVX-512 exact 64-bit unsigned modulo (8 lanes at once) for non-pow2 d <= INT64_MAX. */
 static inline __m512i fp_vfastdiv_rem8(__m512i h, __m512i vd, __m512i vm, __m512i vm_hi, unsigned shift) {
@@ -320,6 +331,54 @@ static inline __m256i fp_m32_rem(__m256i h, __m256i d, __m256i reciprocal) {
     __m256i ge = _mm256_cmpgt_epi32(_mm256_xor_si256(r, sign), _mm256_xor_si256(dm1, sign));
     return _mm256_sub_epi32(r, _mm256_and_si256(ge, d));
 }
+#endif
+
+/* Portable scalar f64 log1p(x) for finite x >= 0, bit-identical to fp_vlog1p_pd
+ * across every finite input, thread count (1T/8T/16T), and AVX-512 vs scalar build. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+static inline double fp_log1p_f64(double x) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    const double one = 1.0;
+    double u = one + x;
+    double c = (x < one) ? (x - (u - one)) : (one - (u - x));
+
+    /* Range reduction: u = 2^k * m with m in [sqrt(0.5), sqrt(2)], |t| <= 0.171573. */
+    uint64_t ui;
+    memcpy(&ui, &u, sizeof(ui));
+    uint64_t adj = ui + UINT64_C(0x00095f619980c433);
+    int64_t k64 = (int64_t)(adj >> 52) - INT64_C(1023);
+    uint64_t mi = ui - ((uint64_t)k64 << 52);
+    double m;
+    memcpy(&m, &mi, sizeof(m));
+    double kd = (double)(int32_t)k64;
+
+    double t = (m - one) / (m + one);
+    double s = t * t;
+    double p = 1.0 / 17.0;
+    p = p * s + (1.0 / 15.0);
+    p = p * s + (1.0 / 13.0);
+    p = p * s + (1.0 / 11.0);
+    p = p * s + (1.0 / 9.0);
+    p = p * s + (1.0 / 7.0);
+    p = p * s + (1.0 / 5.0);
+    p = p * s + (1.0 / 3.0);
+    p = p * s + one;
+    double logm = (t + t) * p;
+
+    double corr = c / u;
+    const double ln2_hi = 0x1.62e42fefa3800p-1;
+    const double ln2_lo = 0x1.ef35793c76730p-45;
+    double lo = (kd * ln2_lo + logm) + corr;
+    double res = kd * ln2_hi + lo;
+    return (u == one) ? x : res;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
 #endif
 
 static inline bool fp_pow2(uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
@@ -689,7 +748,14 @@ typedef struct {
     atomic_bool invalid;
 } FpDenseTask;
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 static void fp_dense_worker(void *ctx, int tid, int nt) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     FpDenseTask *t = ctx;
     size_t begin = fp_split(t->n, tid, nt), end = fp_split(t->n, tid + 1, nt);
     const size_t cols = t->cols;
@@ -699,6 +765,8 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
     const __m512d vzero = _mm512_setzero_pd();
     const __m512d vflt_max = _mm512_set1_pd((double)FLT_MAX);
     const __m512d vflt_neg = _mm512_set1_pd(-(double)FLT_MAX);
+    const __m512i vabs_mask = _mm512_set1_epi64(INT64_C(0x7fffffffffffffff));
+    const __m512i vinf_bits = _mm512_set1_epi64(INT64_C(0x7ff0000000000000));
     for (size_t i0 = begin; i0 < end; i0 += DBLK) {
         size_t cnt = end - i0;
         if (cnt > DBLK) cnt = DBLK;
@@ -714,7 +782,9 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
             const __m512d vden = _mm512_set1_pd(c.denom);
             for (size_t r = 0; r < full8; r += 8) {
                 __m512d x = _mm512_cvtps_pd(_mm256_loadu_ps(src + r));
-                __mmask8 fin = _mm512_cmp_pd_mask(_mm512_sub_pd(x, x), vzero, _CMP_EQ_OQ);
+                /* Bitmask exponent test: avoids (+/-Inf - +/-Inf) FE_INVALID trap. */
+                __mmask8 fin = _mm512_cmplt_epu64_mask(
+                    _mm512_and_si512(_mm512_castpd_si512(x), vabs_mask), vinf_bits);
                 x = _mm512_mask_mov_pd(vfill, fin, x);
                 x = _mm512_mask_mov_pd(x, _mm512_cmp_pd_mask(x, vlo, _CMP_LT_OQ), vlo);
                 x = _mm512_mask_mov_pd(x, _mm512_cmp_pd_mask(x, vhi, _CMP_GT_OQ), vhi);
@@ -738,7 +808,7 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
                 if (!isfinite(x)) x = c.fill;
                 if (x < c.lo) x = c.lo;
                 if (x > c.hi) x = c.hi;
-                if (c.log) x = log1p(x > 0 ? x : 0);
+                if (c.log) x = fp_log1p_f64(x > 0.0 ? x : 0.0);
                 if (c.norm) x = (x - c.center) / c.denom;
                 if (!isfinite(x) || x > FLT_MAX || x < -FLT_MAX) {
                     atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
@@ -789,7 +859,7 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
             if (!isfinite(x)) x = c.fill;
             if (x < c.lo) x = c.lo;
             if (x > c.hi) x = c.hi;
-            if (c.log) x = log1p(x > 0 ? x : 0);
+            if (c.log) x = fp_log1p_f64(x > 0.0 ? x : 0.0);
             if (c.norm) x = (x - c.center) / c.denom;
             if (!isfinite(x) || x > FLT_MAX || x < -FLT_MAX) {
                 atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
@@ -800,6 +870,9 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
     }
 #endif
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 static int fp_cmp_float(const void *a, const void *b) {
     float x = *(const float *)a, y = *(const float *)b;

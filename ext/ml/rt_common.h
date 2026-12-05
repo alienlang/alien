@@ -116,25 +116,35 @@ static inline void rt_sigbus_init(void) {
     pthread_once(&g_rt_sigbus_once, rt_sigbus_install_impl);
 }
 
-static inline int rt_sigbus_arm_after_setjmp(int jmp_ret) {
-    if (jmp_ret == 0) {
-        g_rt_sigbus_armed = 1;
-        return 0;
+/* Strict C11 7.13.1.1p4 compliant SIGBUS guard: sigsetjmp() is tested directly
+ * as `if (sigsetjmp(g_rt_sigbus_jmp, 1) == 0)` (never passed as a call arg).
+ * Signal fences stop the compiler from hoisting/sinking guarded memory accesses
+ * across the arm/disarm stores. Callers must not read non-volatile locals that
+ * were modified inside the try block after a fault (C11 7.13.2.1p3). */
+#define RT_SIGBUS_TRY_BEGIN()                                                \
+    if (sigsetjmp(g_rt_sigbus_jmp, 1) == 0) {                                \
+        g_rt_sigbus_armed = 1;                                               \
+        atomic_signal_fence(memory_order_seq_cst);
+#define RT_SIGBUS_CATCH()                                                    \
+        atomic_signal_fence(memory_order_seq_cst);                           \
+        g_rt_sigbus_armed = 0;                                               \
+    } else {                                                                 \
+        atomic_signal_fence(memory_order_seq_cst);                           \
+        g_rt_sigbus_armed = 0;
+#define RT_SIGBUS_TRY_END()                                                  \
     }
-    g_rt_sigbus_armed = 0;
-    return 1;
-}
-
-#define RT_SIGBUS_TRY() (rt_sigbus_arm_after_setjmp(sigsetjmp(g_rt_sigbus_jmp, 1)))
-#define RT_SIGBUS_END() do { g_rt_sigbus_armed = 0; } while (0)
 
 static inline bool rt_memcpy_sigbus_guarded(void *dst, const void *src, size_t nbytes) {
     if (nbytes == 0) return true;
     rt_sigbus_init();
-    if (RT_SIGBUS_TRY()) return false;
-    memcpy(dst, src, nbytes);
-    RT_SIGBUS_END();
-    return true;
+    volatile bool ok = false;
+    RT_SIGBUS_TRY_BEGIN()
+        memcpy(dst, src, nbytes);
+        ok = true;
+    RT_SIGBUS_CATCH()
+        ok = false;
+    RT_SIGBUS_TRY_END()
+    return ok;
 }
 
 typedef void (*RtPoolTaskFn)(void *ctx, int tid, int nthreads);
@@ -535,6 +545,17 @@ typedef struct {
 
 typedef struct RtCompiledPlan RtCompiledPlan;
 
+#define RT_PLAN_MMAP_MAX_IO_WORDS 16 /* covers RT_PLAN_MAX_IO == 1024 */
+#define RT_PLAN_MMAP_EXT_INLINE 8
+
+typedef struct {
+    int plan_id;
+    int n_ext_handles; /* -1 => >RT_PLAN_MMAP_EXT_INLINE external handles (fallback scan) */
+    bool has_non_tbe_in;
+    uint64_t ext_handles[RT_PLAN_MMAP_EXT_INLINE];
+    uint64_t non_tbe_in_mask[RT_PLAN_MMAP_MAX_IO_WORDS];
+} RtPlanMmapCache;
+
 typedef struct {
     bool is_cuda;
     bool poisoned;
@@ -543,6 +564,7 @@ typedef struct {
     bool deterministic;
     int epoch_depth;
     int active_handles;
+    int active_mmap_handles;
     int free_slot_head;  /* 0 when the recycled slot list is empty */
     int last_new_slot;   /* slot 0 is reserved and the table starts zeroed */
     int active_blobs;
@@ -587,6 +609,7 @@ typedef struct {
     RtKernel kernels[RT_MAX_KERNELS];
     RtCudaGraph cgraphs[RT_MAX_CGRAPHS];
     RtCompiledPlan *plans[RT_MAX_PLANS];
+    RtPlanMmapCache plan_mmap[RT_MAX_PLANS];
     void *streams_state;
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;

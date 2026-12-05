@@ -1409,18 +1409,23 @@
             (t21 (if (or all-p (equal section "m11"))
                    (run-modes repo-dir alien "m11_client_graph_speed_test" "tests/ml/m11_client_graph_speed_test.aln"
                      nil "M11_CLIENT_GRAPH_ALL_PASSED" (ml-modes) t20)
-                   t20)))
+                   t20))
+            (t22 (if (or all-p (equal section "m11") (equal section "m12"))
+                   (run-modes repo-dir alien "m12_featprep_and_mmap_sigbus_r16_test"
+                     "tests/ml/m12_featprep_and_mmap_sigbus_r16_test.aln"
+                     nil "M12_FEATPREP_AND_MMAP_SIGBUS_R16_ALL_PASSED" (ml-modes) t21)
+                   t21)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t21)
-         t21)))))
+         (run-cli repo-dir alien tmp-dir t22)
+         t22)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|cli|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|cli|verify [--cert <path>]|cuda]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "cli" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "cli" "cuda")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
