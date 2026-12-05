@@ -11020,15 +11020,24 @@
     (add-ri 7 2)
     (jmp "rt_fatal_str")))
 
-;; Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload.
+;; Drop the first n elements of list xs (tail-recursive).
+(def xa-air-m4b-drop-n (n xs)
+  (if (or (<= n 0) (null xs)) xs (xa-air-m4b-drop-n (- n 1) (cdr xs))))
+
+;; Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+;; The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+;; to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
 (def xa-air-m4b-patch-r15-try-loop (ir acc)
   (if (null ir)
     (reverse acc)
     (let ((ins (car ir)))
       (cond
-        ((equal ins '(push 15))
-         (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons '(push-i 7) acc)))
-        ((or (equal ins '(mov-gsr 392 15)) (equal ins '(mov-rm 15 5 -32)))
+        ((equal ins (list 18 15))
+         (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons (list 20 7) acc)))
+        ((and (equal ins (list 18 7)) (pairp (cdr ir)) (equal (car (cdr ir)) (list 18 9))
+              (equal (nth 8 ir) (list 9 "rt_arena_unwind_to")) (equal (nth 13 ir) (list 19 7)))
+         (xa-air-m4b-patch-r15-try-loop (xa-air-m4b-drop-n 14 ir) (cons (list 9 "rt_m4b_ur_arena_r15") acc)))
+        ((or (equal ins (list 71 392 15)) (equal ins (list 2 15 5 -32)))
          (xa-air-m4b-patch-r15-try-loop (cdr ir) acc))
         (t
          (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons ins acc)))))))
@@ -11036,7 +11045,23 @@
 ;; Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets).
 (def xa-air-m4b-tramp-try-unwind-ir-opts (acc tc-r15-p)
   (if tc-r15-p
-    (xa-rev-prepend (reverse (xa-air-m4b-patch-r15-try-loop (reverse (xa-air-m4b-tramp-try-unwind-ir nil)) nil)) acc)
+    (xa-asm (xa-rev-prepend (xa-air-m4b-patch-r15-try-loop (reverse (xa-air-m4b-tramp-try-unwind-ir nil)) nil) acc)
+      ;; rt_m4b_ur_arena_r15(rdi=val, r9=catch frame): rt_arena_unwind_to(frame rbp, frame) on a 16-aligned stack,
+      ;; preserving rdi and r9; rbp-framed so the Win64 unwinder never depends on the dynamic `and rsp, -16`.
+      (label "rt_m4b_ur_arena_r15")
+      (push 5)
+      (mov-rr 5 4)
+      (push 7)
+      (push 9)
+      (and-ri 4 -16)
+      (mov-rm 7 9 8)
+      (mov-rr 6 9)
+      (call "rt_arena_unwind_to")
+      (lea-rm 4 5 -16)
+      (pop 9)
+      (pop 7)
+      (pop 5)
+      (ret))
     (xa-air-m4b-tramp-try-unwind-ir acc)))
 
 ;; Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
