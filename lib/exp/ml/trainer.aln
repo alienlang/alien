@@ -1,5 +1,5 @@
-;;; lib/exp/ml/trainer.aln -- Production training engine: async ALNDATA1 prefetcher,
-;;; mixed-precision AMP + gradient accumulation, sharded SHA-256 checkpointing, and driver.
+;;; lib/exp/ml/trainer.aln -- Production trainer for ALNDATA1 and native columnar streams,
+;;; with mixed-precision AMP, gradient accumulation, and sharded SHA-256 checkpointing.
 ;;;
 ;;; Unites data.aln (ALNDATA1 mmap shards), mixed_precision.aln (AutocastPolicy + GradScaler),
 ;;; optim.aln (AdamW + global norm clipping), fuse_rt.aln (ml-compile-fast / PLAN_RUN),
@@ -16,6 +16,8 @@
   (import exp.ml.mixed_precision :as mprec)
   (import exp.ml.ckpt :as ckpt)
   (import exp.ml.data :as mdata)
+  (import exp.ml.parquet :as pq)
+  (import exp.ml.parquet_rt :as pqrt)
   (import exp.ml.recsys :as rec)
   (import exp.ml.runtime :as rt)
   (import exp.ml.exec_rt :as xrt)
@@ -29,6 +31,7 @@
           alndataloader-epoch alndataloader-shard-idx alndataloader-row-cursor
           alndataloader-prefetch-depth
           dataloader-open dataloader-seek dataloader-next
+          ColumnarDataLoader DatasetLoader columnar-dataloader-open
           TrainerOptimCfg make-traineroptimcfg traineroptimcfg-p
           traineroptimcfg-beta1 traineroptimcfg-beta2
           traineroptimcfg-eps traineroptimcfg-weight-decay
@@ -93,6 +96,17 @@
     (epoch i64)
     (shard-idx i64)
     (row-cursor i64))
+
+  ;; Borrows a caller-owned file; uses an absolute row cursor for repeatable checkpoint resume.
+  (struct ColumnarDataLoader
+    (file pqrt/ColumnarFile)
+    (plan pq/ColumnarPlan)
+    (dense-name str)
+    (batch-size i64)
+    (epoch i64)
+    (row i64))
+
+  (type DatasetLoader (or AlnDataLoader ColumnarDataLoader))
 
   ;; Hyperparameters for the AdamW / mixed-precision master-weight optimizer.
   (struct TrainerOptimCfg
@@ -457,12 +471,65 @@
         (at tr 1)
         (cons 'err (cat "dataloader-next: prefetch read failed: " (str (at tr 1)))))))
 
-  ;; Pulls k consecutive micro-batches from loader, returning (ok . (batches . new-loader)).
-  (def- dataloader-take-loop ((loader AlnDataLoader) (k i64)
-                              (acc (list DataBatch))) -> (pair sym any) !try
+  ;; Creates a single-file loader in file order; short physical batches are retained.
+  ;; The caller closes the file after the run; loader snapshots do not own extra handles.
+  (def columnar-dataloader-open ((file pqrt/ColumnarFile) (projections (list pq/ColumnProjection))
+                                 (dense-name str) (batch-size i64)) -> (pair sym any)
+    (if (or (fx<= batch-size 0) (fx> batch-size 1048576) (fx= (pqrt/columnarfile-rows file) 0))
+      (cons 'err "columnar dataset is empty or batch size is out of range")
+      (let ((r (pq/columnar-plan (pqrt/columnarfile-columns file) projections)))
+        (if (eq (car r) 'err) r
+          (let ((plan (cdr r)))
+            (if (and (fx> (pq/columnarplan-dense-width plan) 0)
+                     (or (fx= (len dense-name) 0) (assoc dense-name (pq/columnarplan-outputs plan))))
+              (cons 'err "columnar dense matrix needs a unique output name")
+              (cons 'ok (make-columnardataloader file plan dense-name batch-size 0 0))))))))
+
+  ;; Seeks either dataset to a checkpoint cursor without reading a columnar batch.
+  (def- dataset-seek ((loader DatasetLoader) (epoch i64) (shard i64) (row i64)) -> (pair sym any) !try
+    (if (alndataloader-p loader)
+      (dataloader-seek loader epoch shard row)
+      (let ((file (columnardataloader-file loader)))
+        (if (or (fx< epoch 0) (not (fx= shard 0)) (fx< row 0) (fx>= row (pqrt/columnarfile-rows file)))
+          (cons 'err "invalid single-file columnar checkpoint cursor")
+          (cons 'ok (make-columnardataloader file (columnardataloader-plan loader)
+                      (columnardataloader-dense-name loader) (columnardataloader-batch-size loader) epoch row))))))
+
+  ;; Borrows a batch for the surrounding daemon epoch and rotates at the last row.
+  (def- dataset-next! ((loader DatasetLoader)) -> (pair sym any) (!io !net !try)
+    (if (alndataloader-p loader)
+      (dataloader-next loader)
+      (let* ((file (columnardataloader-file loader))
+             (plan (columnardataloader-plan loader))
+             (want (columnardataloader-batch-size loader))
+             (row (columnardataloader-row loader))
+             (epoch (columnardataloader-epoch loader))
+             (r (pqrt/columnar-read-batch! file plan row want)))
+        (if (eq (car r) 'err) r
+          (let* ((b (cdr r))
+                 (rows (pqrt/columnarbatch-rows b))
+                 (matrix (pqrt/columnarbatch-dense b))
+                 (name (columnardataloader-dense-name loader))
+                 (scalars (pqrt/columnarbatch-scalars b))
+                 (dense (if (null matrix) scalars (put scalars name matrix)))
+                 (end (fx+ row rows))
+                 (wrap (fx= end (pqrt/columnarfile-rows file)))
+                 (ep1 (if wrap (fx+ epoch 1) epoch))
+                 (row1 (if wrap 0 end)))
+            (cons 'ok (cons (make-databatch dense (pqrt/columnarbatch-jagged b) rows epoch 0 row ep1 0 row1)
+                            (make-columnardataloader file plan name want ep1 row1))))))))
+
+  ;; Rejects mixing handles from different daemons before any training work.
+  (def- loader-session-matches-p ((sess rt/RtSession) (loader DatasetLoader)) -> bool
+    (or (alndataloader-p loader)
+        (equal sess (pqrt/columnarfile-session (columnardataloader-file loader)))))
+
+  ;; Pulls k consecutive micro-batches from either loader, returning batches and the new cursor.
+  (def- dataloader-take-loop ((loader DatasetLoader) (k i64)
+                              (acc (list DataBatch))) -> (pair sym any) (!io !net !try)
     (if (fx<= k 0)
       (cons 'ok (cons (reverse acc) loader))
-      (let ((nr (dataloader-next loader)))
+      (let ((nr (dataset-next! loader)))
         (if (eq (car nr) 'err)
           nr
           (let ((pair (cdr nr)))
@@ -1344,53 +1411,47 @@
   ;; 6. Periodic Evaluation Loop and End-to-End Driver (trainer-run!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Evaluates eval-batches from eval-loader inside isolated ml-epochs, returning (ok . (mean-loss . new-loader)).
+  ;; Evaluates each batch in an isolated epoch, which owns columnar inputs as well as intermediates.
   (def- eval-batches-loop! ((sess rt/RtSession)
                             (params (map str ten/Tensor))
                             (policy (? mprec/AutocastPolicy))
-                            (loader AlnDataLoader)
+                            (loader DatasetLoader)
                             (rem i64) (done i64) (loss-sum f64)
                             (eval-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor)))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (if (fx<= rem 0)
       (cons 'ok (cons (if (fx> done 0) (f64/ loss-sum (f64 done)) 0.0) loader))
-      (let ((nr (dataloader-next loader)))
-        (if (eq (car nr) 'err)
-          nr
-          (let* ((pair (cdr nr))
-                 (batch (car pair))
-                 (l1 (cdr pair))
-                 (er (rt/with-ml-epoch sess
-                       (lambda () -> f64
-                         (let* ((l-t (funcall eval-fn params batch policy))
-                                ;; Reading element 0 of a per-example loss would silently skew early stopping.
-                                (_chk (if (fx= (ten/tensor-numel l-t) 1)
-                                        t
-                                        (error "trainer-eval-loop!: eval-fn must return a scalar (1-element) loss")))
-                                (rr (xrt/ml-run! sess (list l-t) nil)))
-                           (if (eq (car rr) 'err)
-                             (error (cdr rr))
-                             (let ((hl (xrt/ml-to-host-list! sess (car (cdr rr)))))
-                               (if (eq (car hl) 'err)
-                                 (error (cdr hl))
-                                 (car (cdr hl)))))))
-                       nil)))
-            (if (eq (car er) 'err)
-              er
-              (eval-batches-loop! sess params policy l1 (fx- rem 1) (fx+ done 1)
-                                  (f64+ loss-sum (cdr er)) eval-fn)))))))
+      (let ((er (rt/with-ml-epoch sess
+                  (lambda () -> (pair f64 DatasetLoader)
+                    (let ((nr (dataset-next! loader)))
+                      (if (eq (car nr) 'err) (error (cdr nr))
+                        (let* ((pair (cdr nr))
+                               (l-t (funcall eval-fn params (car pair) policy))
+                               (_chk (if (fx= (ten/tensor-numel l-t) 1) t
+                                       (error "trainer-eval-loop!: eval-fn must return a scalar (1-element) loss")))
+                               (rr (xrt/ml-run! sess (list l-t) nil)))
+                          (if (eq (car rr) 'err) (error (cdr rr))
+                            (let ((hl (xrt/ml-to-host-list! sess (car (cdr rr)))))
+                              (if (eq (car hl) 'err) (error (cdr hl))
+                                (cons (car (cdr hl)) (cdr pair)))))))))
+                  nil)))
+        (if (eq (car er) 'err) er
+          (let ((v (cdr er)))
+            (eval-batches-loop! sess params policy (cdr v) (fx- rem 1) (fx+ done 1)
+                                (f64+ loss-sum (car v)) eval-fn))))))
 
   ;; Runs a forward-only evaluation pass of eval-batches batches, returning (ok . (mean-loss . new-loader)).
   (def trainer-eval-loop! ((sess rt/RtSession)
                            (params (map str ten/Tensor))
                            (policy (? mprec/AutocastPolicy))
-                           (eval-loader AlnDataLoader)
+                           (eval-loader DatasetLoader)
                            (eval-batches i64)
                            (eval-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor)))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (if (fx<= eval-batches 0)
-      (cons 'ok (cons 0.0 eval-loader))
-      (eval-batches-loop! sess params policy eval-loader eval-batches 0 0.0 eval-fn)))
+    (cond
+      ((not (loader-session-matches-p sess eval-loader)) (cons 'err "columnar eval loader belongs to another session"))
+      ((fx<= eval-batches 0) (cons 'ok (cons 0.0 eval-loader)))
+      (t (eval-batches-loop! sess params policy eval-loader eval-batches 0 0.0 eval-fn))))
 
   ;; Appends one JSONL metric record to path when path is non-empty.
   (def- append-metric-jsonl! ((path str) (m tc/TrainStepMetric)) -> (pair sym any) (!fs !try)
@@ -1479,13 +1540,43 @@
         (cons 'err (cat (str (cdr err-res)) "; pending checkpoint publish also failed: " (str (cdr fl))))
         err-res)))
 
+  ;; Fetches inputs and steps the optimizer, returning the (metric . state) and next loader.
+  (def- dataset-step! ((sess rt/RtSession) (cfg tc/TrainerCfg) (opt-cfg TrainerOptimCfg)
+                        (state TrainerState) (loader DatasetLoader)
+                        (loss (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor))
+                        (hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor)))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((br (dataloader-take-loop loader (tc/trainercfg-grad-accum-steps cfg) nil)))
+      (if (eq (car br) 'err) br
+        (let* ((bpair (cdr br))
+               (sr (trainer-train-step! sess cfg opt-cfg state (car bpair) loss hook)))
+          (if (eq (car sr) 'err) sr
+            (cons 'ok (cons (cdr sr) (cdr bpair))))))))
+
+  ;; Reclaims all streamed micro-batches, including on partial reads or failed training.
+  (def- columnar-step! ((sess rt/RtSession) (cfg tc/TrainerCfg) (opt-cfg TrainerOptimCfg)
+                         (state TrainerState) (loader DatasetLoader)
+                         (loss (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor))
+                         (hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor)))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (rt/with-ml-epoch sess
+      (lambda () -> any
+        (let ((r (dataset-step! sess cfg opt-cfg state loader loss hook)))
+          (if (eq (car r) 'err) (error (cdr r)) (cdr r))))
+      (lambda ((result any)) -> (list i64)
+        (let* ((next (cdr (car result)))
+               (opt (trainerstate-opt-state next)))
+          (append (pytree-rt-handles (trainerstate-params next))
+                  (append (pytree-rt-handles (opt/adamstate-m opt))
+                          (pytree-rt-handles (opt/adamstate-v opt))))))))
+
   ;; Main tail-recursive training loop executing steps, eval, JSONL logging, async ckpts, and early stopping.
   (def- trainer-loop! ((sess rt/RtSession)
                        (cfg tc/TrainerCfg)
                        (opt-cfg TrainerOptimCfg)
                        (state TrainerState)
-                       (train-loader AlnDataLoader)
-                       (eval-loader (? AlnDataLoader))
+                       (train-loader DatasetLoader)
+                       (eval-loader (? DatasetLoader))
                        (eval-batches i64)
                        (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor))
                        (eval-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor))
@@ -1495,17 +1586,15 @@
                        (last-ckpt-dir str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (if (fx>= (trainerstate-step state) (tc/trainercfg-total-steps cfg))
       (cons 'ok (list state (reverse metrics-acc) nil last-ckpt-dir))
-      (let ((br (dataloader-take-loop train-loader (tc/trainercfg-grad-accum-steps cfg) nil)))
-        (if (eq (car br) 'err)
-          (abort-run! sess state br)
-          (let* ((bpair (cdr br))
-                 (batches (car bpair))
-                 (loader1 (cdr bpair))
-                 (sr (trainer-train-step! sess cfg opt-cfg state batches loss-fn grad-hook)))
-            (if (eq (car sr) 'err)
-              (abort-run! sess state sr)
-              (let* ((spair (cdr sr))
-                     (metric (car spair))
+      (let ((sr (if (alndataloader-p train-loader)
+                  (dataset-step! sess cfg opt-cfg state train-loader loss-fn grad-hook)
+                  (columnar-step! sess cfg opt-cfg state train-loader loss-fn grad-hook))))
+        (if (eq (car sr) 'err)
+          (abort-run! sess state sr)
+          (let* ((batch-step (cdr sr))
+                 (loader1 (cdr batch-step))
+                 (spair (car batch-step))
+                 (metric (car spair))
                      (st1 (cdr spair))
                      (cur-step (trainerstate-step st1))
                      (jr (append-metric-jsonl! (tc/trainercfg-metrics-log-path cfg) metric)))
@@ -1604,15 +1693,15 @@
                               (cons 'ok (list st3 (reverse m-acc1) t ldir1))
                               (trainer-loop! sess cfg opt-cfg st3 loader1 el-next eval-batches
                                              loss-fn eval-fn grad-hook num-ckpt-shards
-                                             m-acc1 ldir1)))))))))))))))
+                                             m-acc1 ldir1)))))))))))))
 
   ;; Runs a full end-to-end training job with optional auto-resume, async prefetch, AMP, eval, JSONL logs, and sharded checkpoints.
   (def trainer-run! ((sess rt/RtSession)
                      (cfg tc/TrainerCfg)
                      (opt-cfg TrainerOptimCfg)
                      (init-params (map str ten/Tensor))
-                     (train-loader AlnDataLoader)
-                     (eval-loader (? AlnDataLoader))
+                     (train-loader DatasetLoader)
+                     (eval-loader (? DatasetLoader))
                      (eval-batches i64)
                      (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor))
                      (eval-loss-fn (? (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor)))
@@ -1620,8 +1709,12 @@
                      (num-ckpt-shards i64)
                      (resume-p bool)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((vc (tc/trainer-cfg-validate cfg)))
-      (if (eq (car vc) 'err)
-        vc
+      (cond
+        ((eq (car vc) 'err) vc)
+        ((or (not (loader-session-matches-p sess train-loader))
+             (and (not (null eval-loader)) (not (loader-session-matches-p sess eval-loader))))
+         (cons 'err "columnar loader belongs to another session"))
+        (t
         (let* ((cdir (tc/trainercfg-ckpt-dir cfg))
                (lat-path (sh/path-join cdir "latest"))
                (can-resume (and resume-p
@@ -1639,7 +1732,7 @@
                            (let ((sr (restore-state-from-ckpt! sess cfg lc)))
                              (if (eq (car sr) 'err)
                                sr
-                               (let ((sk (dataloader-seek train-loader
+                               (let ((sk (dataset-seek train-loader
                                                           (loadedckpt-epoch lc)
                                                           (loadedckpt-shard-idx lc)
                                                           (loadedckpt-row-cursor lc))))
@@ -1685,4 +1778,4 @@
                                                         metrics
                                                         (trainerstate-best-eval-loss st-fl)
                                                         stopped-p
-                                                        ldir1)))))))))))))))
+                                                        ldir1))))))))))))))))
