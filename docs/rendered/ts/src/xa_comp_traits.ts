@@ -8830,8 +8830,12 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-read-u8") ||
           al_equal(nm, "ffi-write-u8") ||
           al_equal(nm, "ffi-memcpy") ||
+          al_equal(nm, "ffi-copy-at") ||
           al_equal(nm, "ffi-memset") ||
           al_equal(nm, "ffi-read-f64-vec") ||
+          al_equal(nm, "ffi-find-json-special") ||
+          al_equal(nm, "ffi-skip-json-ws") ||
+          al_equal(nm, "ffi-span-eq") ||
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||
           al_equal(nm, "ffi-read-i64-vec") ||

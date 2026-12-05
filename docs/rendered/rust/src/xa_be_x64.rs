@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 991 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 992 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8333,6 +8333,42 @@ pub fn xa_be_x64_emit_v_store(vty: Val, rem: Val, loc_map: Val, vmap: Val, fr: V
     xa_be_x64_emit(vec![97, tx, 5, tmp0], __th_7)
 }
 
+/// Precompute the 64-bit replicated lane pattern for a compile-time integer v.broadcast constant (i8/i16/i32/i64).
+/// Returns a signed two's-complement i64 suitable for opcode 4 (mov-ri / movabs), or nil for non-integer lanes.
+pub fn xa_be_x64_const_bcast_rep64(ety: Val, imm: Val) -> Val {
+    if (ety == "i8") {
+        let c = al_mod(imm, 256);
+        if (c == 0) {
+            0
+        } else {
+            xa_be_x64_u64_to_i64((c * 72340172838076673))
+        }
+    } else if (ety == "i16") {
+        let c = al_mod(imm, 65536);
+        if (c == 0) {
+            0
+        } else {
+            xa_be_x64_u64_to_i64((c * 281479271743489))
+        }
+    } else if (ety == "i32") {
+        let c = al_mod(imm, 4294967296);
+        if (c == 0) {
+            0
+        } else {
+            xa_be_x64_u64_to_i64((c * 4294967297))
+        }
+    } else if (ety == "i64") {
+        let c = al_mod(imm, 18446744073709551616i128);
+        if (c == 0) {
+            0
+        } else {
+            xa_be_x64_u64_to_i64(c)
+        }
+    } else {
+        None
+    }
+}
+
 /// Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 pub fn xa_be_x64_emit_v_broadcast(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let vi = xa_be_x64_vec_info(d0_ty);
@@ -8341,6 +8377,11 @@ pub fn xa_be_x64_emit_v_broadcast(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map
     let tx = (if (dx >= 0) { dx } else { xa_be_x64_pick_xmm_temp(None) });
     let tmp0 = xa_be_x64_fr_tmp0(fr);
     let tmp1 = xa_be_x64_fr_tmp1(fr);
+    let const_rep = if al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) {
+        xa_be_x64_const_bcast_rep64(ety, xa_air_v_op_arg1(src_op))
+    } else {
+        None
+    };
     let s0 = (if (dx < 0) { xa_be_x64_emit(vec![98, 5, tmp0, tx], st) } else { st });
     let s1 = (if (ety == "f64") { {
         let __th_1 = s0;
@@ -8359,6 +8400,15 @@ pub fn xa_be_x64_emit_v_broadcast(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map
         let __th_9 = xa_be_x64_emit(vec![79, tx, 11], __th_8);
         let __th_10 = xa_be_x64_emit(vec![85, tx, tx], __th_9);
         xa_be_x64_emit(vec![2, t0, 5, tmp1], __th_10)
+    } } else { (if (!const_rep.is_none()) { if (const_rep == 0) {
+        xa_be_x64_emit(vec![168, tx, tx], s0)
+    } else {
+        {
+            let __th_1 = s0;
+            let __th_2 = xa_be_x64_emit(vec![4, 11, const_rep], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![79, tx, 11], __th_2);
+            xa_be_x64_emit(vec![85, tx, tx], __th_3)
+        }
     } } else { (if (ety == "i64") { {
         let __th_1 = s0;
         let __th_2 = xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, data_map, __th_1);
@@ -8389,7 +8439,7 @@ pub fn xa_be_x64_emit_v_broadcast(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map
         let __th_7 = xa_be_x64_emit(vec![79, tx, 11], __th_6);
         let __th_8 = xa_be_x64_emit(vec![85, tx, tx], __th_7);
         xa_be_x64_emit(vec![2, t0, 5, tmp1], __th_8)
-    } }) }) }) });
+    } }) }) }) }) });
     let s2 = xa_be_x64_store_xmm(d0_xloc, tx, fr, s1);
     if (dx < 0) {
         xa_be_x64_emit(vec![97, tx, 5, tmp0], s2)
@@ -30943,8 +30993,8 @@ pub fn xa_be_x64_tramp_save_fprs(i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit leaf-entry argument range checks (rax scratch, no C argument register modified): i64/int outside the 61-bit
-/// fixnum range and u64/c-ptr at or above 2^60 jump to lslow, where the general trampoline marshals them exactly.
+/// Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
+/// branching per argument; all C argument registers remain intact until the single guard branch completes.
 pub fn xa_be_x64_tramp_leaf_chk_args(params: Val, gi: Val, lslow: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
@@ -30956,16 +31006,15 @@ pub fn xa_be_x64_tramp_leaf_chk_args(params: Val, gi: Val, lslow: Val, acc: Val)
             let __th_2 = cons(vec![1, 0, reg], __th_1);
             let __th_3 = cons(vec![34, 0, 3], __th_2);
             let __th_4 = cons(vec![36, 0, 3], __th_3);
-            let __th_5 = cons(vec![22, 0, reg], __th_4);
-            let __th_6 = cons(vec![5, "ne", lslow], __th_5);
+            let __th_5 = cons(vec![27, 0, reg], __th_4);
+            let __th_6 = cons(vec![25, 11, 0], __th_5);
             xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_6)
         } else if ((fty == "u64") || (fty == "c-ptr")) {
             let __th_1 = acc;
             let __th_2 = cons(vec![1, 0, reg], __th_1);
             let __th_3 = cons(vec![35, 0, 60], __th_2);
-            let __th_4 = cons(vec![28, 0, 0], __th_3);
-            let __th_5 = cons(vec![5, "ne", lslow], __th_4);
-            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_5)
+            let __th_4 = cons(vec![25, 11, 0], __th_3);
+            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_4)
         } else {
             xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, acc)
         }
@@ -33335,16 +33384,15 @@ pub fn xa_be_x64_emit_export_c_tramp_leaf(c_sym: Val, alien_fn: Val, params: Val
     let g0 = {
         let __th_1 = vec![vec![0, c_sym]];
         let __th_2 = cons(vec![16, 11, "rt_lib_init_state"], __th_1);
-        let __th_3 = cons(vec![10, 11, 1], __th_2);
-        let __th_4 = cons(vec![5, "ne", l_slow], __th_3);
-        let __th_5 = cons(vec![16, 11, "rt_lib_err_active"], __th_4);
-        let __th_6 = cons(vec![28, 11, 11], __th_5);
-        let __th_7 = cons(vec![5, "ne", l_slow], __th_6);
-        let __th_8 = cons(vec![16, 11, "rt_lib_init_errbuf"], __th_7);
-        let __th_9 = cons(vec![13, 11, 255], __th_8);
-        cons(vec![5, "ne", l_slow], __th_9)
+        let __th_3 = cons(vec![33, 11, 1], __th_2);
+        let __th_4 = cons(vec![16, 10, "rt_lib_err_active"], __th_3);
+        let __th_5 = cons(vec![25, 11, 10], __th_4);
+        let __th_6 = cons(vec![16, 10, "rt_lib_init_errbuf"], __th_5);
+        let __th_7 = cons(vec![31, 10, 255], __th_6);
+        cons(vec![25, 11, 10], __th_7)
     };
-    let g2 = xa_be_x64_tramp_leaf_tag_args(params, 0, xa_be_x64_tramp_leaf_chk_args(params, 0, l_slow, g0));
+    let g1 = cons(vec![5, "ne", l_slow], xa_be_x64_tramp_leaf_chk_args(params, 0, l_slow, g0));
+    let g2 = xa_be_x64_tramp_leaf_tag_args(params, 0, g1);
     if (head(slow) == vec![0, c_sym]) {
         xa_rev_prepend(g2, xa_append_fast(clone, cons(vec![0, l_slow], tail(slow))))
     } else {

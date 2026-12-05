@@ -1251,8 +1251,16 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"}
 	} else if alEqual(name, "ffi-memcpy") {
 		return []any{3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"}
+	} else if alEqual(name, "ffi-find-json-special") {
+		return []any{3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"}
+	} else if alEqual(name, "ffi-skip-json-ws") {
+		return []any{3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"}
 	} else if alEqual(name, "ffi-memset") {
 		return []any{3, "rt_ffi_memset", "rt_clo_ffi_memset"}
+	} else if alEqual(name, "ffi-span-eq") {
+		return []any{3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"}
+	} else if alEqual(name, "ffi-copy-at") {
+		return []any{5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"}
 	} else if alEqual(name, "ffi-read-f64-vec") {
 		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
 	} else if alEqual(name, "ffi-read-f64-vec-into!") {
@@ -3962,6 +3970,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"ffi-write-bytes",
 			"bytes-find-json-special",
 			"bytes-skip-json-ws",
+			"ffi-find-json-special",
+			"ffi-skip-json-ws",
 			"sys-fd-read-ptr",
 			"sys-fd-read-exact-ptr",
 			"sys-fd-write-ptr",
@@ -3980,6 +3990,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 		} else {
 			return 0
 		}
+	} else if (alEqual(argc, 5) && alEqual(hname, "ffi-copy-at")) {
+		return 1
 	} else {
 		return 0
 	}
@@ -3987,7 +3999,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(hname any, argc any) any {
-	if (alEqual(argc, 3) && alEqual(hname, "bytes-span-eq")) {
+	if (alEqual(argc, 3) && alTruthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq"))) {
 		return "bool"
 	} else if alEqual(argc, 1) {
 		if alTruthy(xaStrIn(

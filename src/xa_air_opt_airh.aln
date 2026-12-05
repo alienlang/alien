@@ -205,7 +205,8 @@
     ((or (equal rtn "rt_b_f64") (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub")
          (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div") (equal rtn "rt_b_f64_sqrt")
          (equal rtn "rt_f64_box") (equal rtn "rt_b_f64_vec_ref")
-         (equal rtn "rt_b_f64_vec_sum") (equal rtn "rt_b_f64_vec_dot"))
+         (equal rtn "rt_b_f64_vec_sum") (equal rtn "rt_b_f64_vec_dot")
+         (equal rtn "rt_ffi_read_f64"))
      (list "kind" "f64"))
     ((or (equal rtn "rt_b_f64_to_str") (equal rtn "rt_b_number_to_string")
          (equal rtn "rt_b_substring") (equal rtn "rt_b_str")
@@ -215,7 +216,8 @@
          (equal rtn "rt_b_slice_to_string") (equal rtn "rt_b_format_sexp")
          (equal rtn "rt_b_sha256") (equal rtn "rt_str_range_to_str")
          (equal rtn "rt_b_mmap_file") (equal rtn "rt_b_read_file")
-         (equal rtn "rt_b_bytes_concat"))
+         (equal rtn "rt_b_bytes_concat") (equal rtn "rt_b_bytes_byte")
+         (equal rtn "rt_ffi_read_str"))
      (list "kind" "string"))
     ((or (equal rtn "rt_b_string_length") (equal rtn "rt_b_vec_len")
          (equal rtn "rt_b_char_code") (equal rtn "rt_b_char_code_at")
@@ -223,8 +225,15 @@
          (equal rtn "rt_b_len") (equal rtn "rt_b_length")
          (equal rtn "rt_b_string_find")
          (equal rtn "rt_b_bytes_skip_ws") (equal rtn "rt_b_bytes_scan_atom")
-         (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_u32_at"))
+         (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_u32_at")
+         (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
+         (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_non_ascii")
+         (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_memcpy") (equal rtn "rt_ffi_memset")
+         (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws") (equal rtn "rt_ffi_copy_at"))
      "fix")
+    ((or (equal rtn "rt_ffi_write_i64") (equal rtn "rt_ffi_write_u8") (equal rtn "rt_ffi_write_f64"))
+     (list "tag" 7))
+    ((equal rtn "rt_ffi_read_i64_vec") (list "kind" "i64-vec"))
     ((or (equal rtn "rt_b_make_map") (equal rtn "rt_b_map_put")
          (equal rtn "rt_fbip_map_put") (equal rtn "rt_b_map_from_pairs")
          (equal rtn "rt_b_map_merge") (equal rtn "rt_b_map_del"))
@@ -236,7 +245,8 @@
     ((or (equal rtn "rt_b_f64_vec_from_list") (equal rtn "rt_b_f64_vec_set")
          (equal rtn "rt_fbip_f64_vec_set") (equal rtn "rt_b_f64_vec_add")
          (equal rtn "rt_b_f64_vec_mul") (equal rtn "rt_b_f64_vec_scale")
-         (equal rtn "rt_b_f64_vec_axpy") (equal rtn "rt_fbip_f64_vec_axpy"))
+         (equal rtn "rt_b_f64_vec_axpy") (equal rtn "rt_fbip_f64_vec_axpy")
+         (equal rtn "rt_ffi_read_f64_vec"))
      (list "kind" "f64-vec"))
     (t nil)))
 
@@ -1616,7 +1626,7 @@
 
 ;; Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 ;; safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
-;; into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+;; into a jump passing all return values to the caller's split continuation block.
 (def xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts)
   (if (fx>= b nb)
     (fx>= ret-count 1)
@@ -1638,7 +1648,7 @@
 ;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 ;; `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
 ;; with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-;; per-callee cap and the `<= 6`-block window.
+;; per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
 (def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
   (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn)
     nil
@@ -1647,7 +1657,7 @@
            (valtbl (xa-air-fn-valtbl fn))
            (nrets (xa-list-len (xa-air-fn-rets fn)))
            (pure-p (equal (xa-air-fn-caps fn) 0))
-           (max-insts (if pure-p 320 35)))
+           (max-insts (if pure-p (if (fx> nrets 1) 64 320) 35)))
       (cond
         ((fx= nb 1)
          (let* ((blk0 (vec-ref blocks 0))
@@ -1659,8 +1669,8 @@
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil))))
-        ((and (fx>= nb 2) (fx<= nrets 1)
-              (or (and pure-p (fx<= nb 48)) (fx<= nb 6)))
+        ((and (fx>= nb 2) (fx<= nrets 4)
+              (or (and pure-p (fx<= nb (if (fx> nrets 1) 12 48))) (fx<= nb 6)))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
@@ -1951,8 +1961,16 @@
           (nth 3 cl)
           (fx+ next-bid 1))))))
 
-;; Scans a caller block to inline eligible direct calls (enforcing caps, noinline, unique facts, types, and the 200-inst cap),
-;; splicing single-block leaves inline and splitting the block around cloned multi-block DAG callees.
+;; Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
+(def xa-air-opt-h-inline-post-params (dsts facts acc)
+  (if (null dsts)
+    (reverse acc)
+    (let ((d0 (car dsts)))
+      (xa-air-opt-h-inline-post-params (cdr dsts) nil
+        (cons (list (xa-air-v-dst-name d0) (xa-air-v-dst-type d0) facts) acc)))))
+
+;; Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
+;; types and a caller growth budget of 360 for pure callees or 200 for impure ones.
 (def xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map
                                 cur-bid cur-bname cur-bparams cur-battrs orig-nb
                                 used-names cur-vt cnt used-bnames b-cnt next-bid
@@ -1973,6 +1991,7 @@
                       (pairp args)
                       (eq (xa-air-v-op-tag (car args)) 'imm-sym)
                       (not (xa-air-v-has-attr-p attrs "noinline"))
+                      (not (xa-air-v-has-attr-p attrs "ret-guard"))
                       (not (xa-air-v-has-attr-p attrs "cap"))
                       (not (xa-air-v-has-attr-p attrs "caps"))
                       (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
@@ -1994,16 +2013,11 @@
                (tot-cni (if (fx= cnb 1) (vec-len (xa-air-blk-insts cblk0))
                           (xa-air-opt-h-inline-count-insts-blks cblocks 0 cnb 0)))
                (est-max (fx+ tot-cni (fx+ (xa-list-len cargs) (fx+ (xa-list-len dsts) cnb))))
-               (rets-ok (if (fx= cnb 1)
-                          (fx= (xa-list-len dsts) (xa-list-len (xa-air-term-args (xa-air-blk-term cblk0))))
-                          (and (fx<= (xa-list-len dsts) 1)
-                               (fx= (xa-list-len dsts) (xa-list-len (xa-air-fn-rets callee))))))
                (caller-budget (if (fx= callee-caps 0) 360 200))
                (can-inline
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
                       (fx<= (fx+ added est-max) caller-budget)
                       (xa-air-opt-h-inline-args-match-p cargs cparams cur-vt)
-                      rets-ok
                       (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee)))))
           (cond
             ((null can-inline)
@@ -2059,10 +2073,8 @@
                     (ex2 (nth 5 clb))
                     (post-bid next-bid1)
                     (next-bid2 (fx+ post-bid 1))
-                    (post-params (if (pairp dsts)
-                                   (let ((d0 (car dsts)))
-                                     (list (list (xa-air-v-dst-name d0) (xa-air-v-dst-type d0) (xa-air-inst-facts ins))))
-                                   nil))
+                    (post-params (xa-air-opt-h-inline-post-params dsts
+                                   (if (null (cdr dsts)) (xa-air-inst-facts ins) nil) nil))
                     (net-added (fx+ tot-cni (fx+ bp-emit cnb))))
                (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
                  post-bid post-bn post-params nil orig-nb
