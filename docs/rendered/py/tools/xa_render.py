@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 1468 fns, 0 structs | 105 effectful]
-# effects: sys-exec=53, spawn=1
+# [Alien pure view (python) | 1507 fns, 0 structs | 106 effectful]
+# effects: sys-exec=54, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2181,6 +2181,22 @@ def xar_stbl_with_tpset(stbl, tpset):
     else:
         return map_put(({} if (stbl is None) else stbl), "__cur_tpset", tpset)
 
+# Attach the enclosing function's declared `!e` effect-variable set to an immutable symbol table copy, so a type
+# application on an imported or otherwise unresolved constructor (`(ExtRouter !e)`) still erases its effect
+# argument instead of leaking an undeclared target type parameter.
+def xar_stbl_with_evset(stbl, evset):
+    if (evset is None):
+        return stbl
+    else:
+        return map_put(({} if (stbl is None) else stbl), "__cur_evset", evset)
+
+# Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
+def xar_cur_evset(stbl):
+    if (stbl is None):
+        return None
+    else:
+        return stbl.get("__cur_evset")
+
 # Resolve the active generic type-parameter set from an explicit argument or the symbol table's scoped slot.
 def xar_eff_tpset(tpset, stbl):
     if (not (tpset is None)):
@@ -2235,6 +2251,181 @@ def xar_partition_tparams_loop(tps, acc_t, acc_e):
 # Split a generic header parameter list into `(values value-tparams effect-vars)` preserving declaration order.
 def xar_partition_tparams(tps):
     return xar_partition_tparams_loop(tps, None, None)
+
+# Value (non-effect) parameters of a declared type header, the arity a target type application carries.
+def xar_value_tparams(tps):
+    vtps, _evs = xar_partition_tparams(tps)
+    return vtps
+
+# Recognize a `!`-prefixed symbol in a type-argument position (a static capability `!io`, a declared
+# `!e` effect variable, or a `!Type` uniqueness sigil), which is the only shape an effect argument takes.
+def xar_bang_sym_p(x) -> bool:
+    return (
+        (lambda s: (al_bool((al_len(s) > 1)) and al_bool(al_num_eq(al_at(s, 0), 33))))(str(x))
+        if symbolp(x)
+        else None
+    )
+
+# Lowercased name of a `!`-prefixed symbol with the sigil removed (`!fs-ro` -> `fs-ro`).
+def xar_bang_sym_name(x) -> str:
+    s = str(x)
+    return string_downcase(al_sub(s, 1, al_len(s)))
+
+# Recognize a static capability argument (`!io`, `!fs-ro`, ...) applied to an effect-parameterized type.
+def xar_cap_type_arg_p(x) -> bool:
+    return (xar_cap_name_valid_p(xar_bang_sym_name(x)) if al_truthy(xar_bang_sym_p(x)) else None)
+
+# Recognize an effect argument filling a slot the applied header does not resolve: when the type constructor is
+# imported or otherwise unknown, a `!`-symbol naming one of the enclosing function's declared effect variables is
+# an effect argument, never a value type (a `!Node` uniqueness sigil names no effect variable and stays a value).
+def xar_evset_eff_arg_p(a, tp, evset) -> bool:
+    return (
+        (
+            (al_bool((string_downcase(str(a)) in evset)) if al_truthy(xar_bang_sym_p(a)) else None)
+            if (not (evset is None))
+            else None
+        )
+        if al_equal(tp, "")
+        else None
+    )
+
+# Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
+# (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
+# or a declared effect variable applied to an unresolved (imported or external) constructor.
+def xar_eff_type_arg_p(a, tp, evset) -> bool:
+    tp_eff = (xar_eff_var_str_p(tp) if stringp(tp) else None)
+    if al_truthy(xar_bang_sym_p(a)):
+        return al_or(
+            xar_cap_type_arg_p(a),
+            lambda: (tp_eff if al_truthy(tp_eff) else xar_evset_eff_arg_p(a, tp, evset))
+        )
+    elif (a is None):
+        return tp_eff
+    elif (pairp(a) and al_truthy(xar_proper_list_p(a)) and al_truthy(xar_all_p(a, xar_eff_sym_valid_p))):
+        return True
+    else:
+        return None
+
+# Walk a type application's arguments against the applied declaration's header parameters in
+# lockstep, dropping every argument that fills an `!e` effect slot (or names a capability directly).
+def xar_strip_eff_args_loop(args, tps, evset, acc):
+    if (args is None):
+        return reverse(acc)
+    else:
+        a = head(args)
+        tp = (head(tps) if pairp(tps) else "")
+        rem_tps = (tail(tps) if pairp(tps) else None)
+        if al_truthy(xar_eff_type_arg_p(a, tp, evset)):
+            return xar_strip_eff_args_loop(tail(args), rem_tps, evset, acc)
+        else:
+            return xar_strip_eff_args_loop(tail(args), rem_tps, evset, cons(a, acc))
+
+# Cheap guard: could any argument be an effect spec at all (so the applied header is resolved only
+# for the rare effect-parameterized application)?
+def xar_any_eff_shaped_arg_p(args) -> bool:
+    if (not pairp(args)):
+        return None
+    elif ((head(args) is None) or
+        al_truthy(xar_bang_sym_p(head(args))) or
+        (pairp(head(args)) and
+            al_truthy(xar_proper_list_p(head(args))) and
+            al_truthy(xar_all_p(head(args), xar_eff_sym_valid_p)))):
+        return True
+    else:
+        return xar_any_eff_shaped_arg_p(tail(args))
+
+# Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
+# type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
+# view are untouched.
+def xar_strip_eff_type_args(args, hn, stbl, mod_ctx):
+    if (not al_truthy(xar_any_eff_shaped_arg_p(args))):
+        return args
+    else:
+        return xar_strip_eff_args_loop(args, xar_resolve_type_tparams(hn, stbl, mod_ctx), xar_cur_evset(stbl), None)
+
+# Literal natural-number length of a length-indexed vector annotation, or -1 when the argument is
+# missing, is not an integer literal, is negative, or exceeds i64 (`(vec T n)` with a symbolic `n`
+# stays unindexed).
+def xar_vec_len_lit(x) -> int:
+    if (numberp(x) and (not f64p(x)) and (x >= 0) and (x <= 9223372036854775807)):
+        return x
+    else:
+        return -1
+
+# Declared length of `(vec T N)` / `(pvec T N)`, or -1 for a plain one-argument vector annotation.
+def xar_vec_tail_len(args) -> int:
+    if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+        return xar_vec_len_lit(head(tail(args)))
+    else:
+        return -1
+
+# Declared length of a primitive `(f64-vec N)`-style annotation, or -1 when it carries no literal length.
+def xar_prim_vec_len(args) -> int:
+    if (pairp(args) and (tail(args) is None)):
+        return xar_vec_len_lit(head(args))
+    else:
+        return -1
+
+# Recognize the five length-indexable primitive vector heads (`f64-vec`, `i64-vec`, `f32-vec`, `i32-vec`, `u8-vec`).
+def xar_prim_vec_head_p(nm: str) -> bool:
+    return (
+        al_equal(nm, "f64-vec") or
+        (
+            al_equal(nm, "i64-vec") or
+            (al_equal(nm, "f32-vec") or (al_equal(nm, "i32-vec") or al_equal(nm, "u8-vec")))
+        )
+    )
+
+# `/* len=N */` provenance comment appended to targets whose type system cannot carry the length itself.
+def xar_len_cmt(n: int) -> str:
+    return (" /* len=" + str(n) + " */")
+
+# Element type of a primitive length-indexed vector in Python, JS/TS, or Rust (Rust uses it to build `[T; N]`).
+def xar_prim_vec_elem(nm: str, lang: str) -> str:
+    if al_equal(nm, "f64-vec"):
+        return xar_lang_case(lang, "float", "number", "f64")
+    elif al_equal(nm, "f32-vec"):
+        return xar_lang_case(lang, "float", "number", "f32")
+    elif al_equal(nm, "i64-vec"):
+        return xar_lang_case(lang, "int", "bigint", "i64")
+    elif al_equal(nm, "i32-vec"):
+        return xar_lang_case(lang, "int", "number", "i32")
+    else:
+        return xar_lang_case(lang, "int", "number", "u8")
+
+# Go element type of a primitive length-indexed vector, used to build `[]T /* len=N */`.
+def xar_go_prim_vec_elem(nm: str) -> str:
+    if al_equal(nm, "f64-vec"):
+        return "float64"
+    elif al_equal(nm, "f32-vec"):
+        return "float32"
+    elif al_equal(nm, "i64-vec"):
+        return "int64"
+    elif al_equal(nm, "i32-vec"):
+        return "int32"
+    else:
+        return "uint8"
+
+# C++20 element type of a primitive length-indexed vector, used to build `std::vector<T> /* len=N */`.
+def xar_cpp_prim_vec_elem(nm: str) -> str:
+    if al_equal(nm, "f64-vec"):
+        return "double"
+    elif al_equal(nm, "f32-vec"):
+        return "float"
+    elif al_equal(nm, "i64-vec"):
+        return "int64_t"
+    elif al_equal(nm, "i32-vec"):
+        return "int32_t"
+    else:
+        return "uint8_t"
+
+# Erlang element type of a primitive length-indexed vector: Erlang lists carry no length, so
+# `(f64-vec N)` is the same `list(float())` its unindexed spelling renders as.
+def xar_erl_prim_vec_elem(nm: str) -> str:
+    if (al_equal(nm, "f64-vec") or al_equal(nm, "f32-vec")):
+        return "float()"
+    else:
+        return "integer()"
 
 # Convert a declaration's generic type parameters (excluding `!`-prefixed effect variables) into collision-free target identifiers and a scoped lookup map.
 def xar_disambig_tparams(tps, kw, is_go):
@@ -2460,16 +2651,24 @@ def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
         args = tail(ty)
         n = xar_proper_list_len(args)
         if (al_truthy(isb) and al_equal(hn, "vec")):
-            return (xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx) if al_num_eq(n, 1) else None)
+            return (
+                xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx)
+                if (al_num_eq(n, 1) or (al_num_eq(n, 2) and (xar_vec_tail_len(args) >= 0)))
+                else None
+            )
         elif (al_truthy(isb) and al_equal(hn, "map")):
             return (xar_is_type_expr_list_ctx_p(args, stbl, tpset, mod_ctx) if al_num_eq(n, 2) else None)
+        elif al_truthy(xar_prim_vec_head_p(hn)):
+            return (al_bool(al_num_eq(n, 1)) and al_bool((xar_prim_vec_len(args) >= 0)))
         elif al_truthy(isb):
             return None
-        elif (al_equal(hn, "list") or
-            al_equal(hn, "vec") or
-            al_equal(hn, "pvec") or
-            al_equal(hn, "?") or
-            al_equal(hn, "future")):
+        elif (al_equal(hn, "vec") or al_equal(hn, "pvec")):
+            return (
+                xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx)
+                if (al_num_eq(n, 1) or (al_num_eq(n, 2) and (xar_vec_tail_len(args) >= 0)))
+                else None
+            )
+        elif (al_equal(hn, "list") or al_equal(hn, "?") or al_equal(hn, "future")):
             return (xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx) if al_num_eq(n, 1) else None)
         elif al_truthy(xar_str_eq2(hn, "map", "pair")):
             return (xar_is_type_expr_list_ctx_p(args, stbl, tpset, mod_ctx) if al_num_eq(n, 2) else None)
@@ -2500,11 +2699,13 @@ def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
                 else None
             )
         else:
-            tps = xar_resolve_type_tparams(string_downcase(str(head(ty))), stbl, mod_ctx)
+            lowhd = string_downcase(str(head(ty)))
+            tps = xar_resolve_type_tparams(lowhd, stbl, mod_ctx)
+            vargs = xar_strip_eff_type_args(args, lowhd, stbl, mod_ctx)
             return (
                 (
-                    xar_is_type_expr_list_ctx_p(args, stbl, tpset, mod_ctx)
-                    if al_num_eq(n, xar_proper_list_len(tps))
+                    xar_is_type_expr_list_ctx_p(vargs, stbl, tpset, mod_ctx)
+                    if al_num_eq(xar_proper_list_len(vargs), xar_proper_list_len(xar_value_tparams(tps)))
                     else None
                 )
                 if (not (tps is None))
@@ -2808,7 +3009,7 @@ def xar_render_type_in(ty0, lang, kw, env, stbl):
             return xar_lookup_pascal_in(raw_sym, env, stbl, kw, lang)
     elif (pairp(ty) and symbolp(head(ty))):
         _isb, hn = xar_strip_bang(string_downcase(str(head(ty))))
-        args = tail(ty)
+        args = xar_strip_eff_type_args(tail(ty), hn, stbl, xar_env_to_mod_ctx(env))
         stbl_sub = xar_stbl_rust_dyn(stbl, lang)
         if al_equal(hn, "?"):
             inner = (
@@ -2843,14 +3044,39 @@ def xar_render_type_in(ty0, lang, kw, env, stbl):
                 if pairp(args)
                 else xar_render_type_in(sym("any"), lang, kw, env, stbl_sub)
             )
-            return xar_lang_case(lang, ("list[" + elem + "]"), (
+            vlen = (-1 if al_equal(hn, "list") else xar_vec_tail_len(args))
+            ts_arr = (
                 ("readonly (" + elem + ")[]")
                 if ((al_truthy(xar_str_contains_p(elem, "=>")) or
                         al_truthy(xar_str_contains_p(elem, " | ")) or
+                        al_truthy(xar_str_contains_p(elem, "/*")) or
                         ((al_len(elem) >= 9) and al_equal(al_sub(elem, 0, 9), "readonly "))) and
                     (not al_truthy(xar_paren_wrapped_p(elem))))
                 else ("readonly " + elem + "[]")
-            ), ("Vec<" + elem + ">"))
+            )
+            if (vlen < 0):
+                return xar_lang_case(lang, ("list[" + elem + "]"), ts_arr, ("Vec<" + elem + ">"))
+            elif al_equal(lang, "py"):
+                return ("Annotated[list[" + elem + "], " + str(vlen) + "]")
+            elif al_equal(lang, "js"):
+                return ("Array<" + elem + ">")
+            elif al_equal(lang, "ts"):
+                return (ts_arr + xar_len_cmt(vlen))
+            else:
+                return ("[" + elem + "; " + str(vlen) + "]")
+        elif al_truthy(xar_prim_vec_head_p(hn)):
+            vlen = xar_prim_vec_len(args)
+            base = xar_render_type_in(head(ty), lang, kw, env, stbl)
+            if (vlen < 0):
+                return base
+            elif al_equal(lang, "py"):
+                return ("Annotated[" + base + ", " + str(vlen) + "]")
+            elif al_equal(lang, "js"):
+                return base
+            elif al_equal(lang, "ts"):
+                return (base + xar_len_cmt(vlen))
+            else:
+                return ("[" + xar_prim_vec_elem(hn, lang) + "; " + str(vlen) + "]")
         elif al_equal(hn, "map"):
             kt = (
                 xar_render_type_in(head(args), lang, kw, env, stbl_sub)
@@ -4151,6 +4377,56 @@ def xar_lamvar_call_k(callee, stbl):
         else:
             return hit
 
+# Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
+def xar_sized_vec_push(f, stk):
+    if (not pairp(f)):
+        return stk
+    else:
+        return xar_sized_vec_push(tail(f), cons(head(f), stk))
+
+# Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
+# the element type to reject value forms such as the `(vec 1 2)` vector literal.
+def xar_sized_vec_form_p(f, stbl):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            lambda _isb, hn:
+                                (
+                                    lambda args:
+                                        (al_bool((xar_prim_vec_len(args) >= 0)) if al_truthy(xar_prim_vec_head_p(hn)) else ((xar_is_type_expr_p(head(args), stbl) if (xar_vec_tail_len(args) >= 0) else None) if (al_equal(hn, "vec") or al_equal(hn, "pvec")) else None))
+                                )(tail(f))
+                        )(*(xar_strip_bang(string_downcase(str(head(f))))))
+                        if al_truthy(xar_proper_list_p(f))
+                        else None
+                    )
+                    if (not al_eq(head(f), True))
+                    else None
+                )
+                if (not (head(f) is None))
+                else None
+            )
+            if symbolp(head(f))
+            else None
+        )
+        if pairp(f)
+        else None
+    )
+
+# Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
+# `Annotated` exactly when its `Annotated[list[T], N]` annotations need the name.
+def xar_prescan_sized_vec_loop(stk, stbl):
+    if (not pairp(stk)):
+        return stbl
+    elif (not pairp(head(stk))):
+        return xar_prescan_sized_vec_loop(tail(stk), stbl)
+    elif al_truthy(xar_sized_vec_form_p(head(stk), stbl)):
+        return map_put(stbl, "__has_sized_vec", True)
+    else:
+        return xar_prescan_sized_vec_loop(xar_sized_vec_push(head(stk), tail(stk)), stbl)
+
 # Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
 # and return the summary stats vector.
 def xar_prescan_top_loop(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases):
@@ -4159,7 +4435,8 @@ def xar_prescan_top_loop(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases):
     s2 = xar_prescan_type_fields_loop(forms, s1b, {}, None)
     s3 = xar_prescan_varfns_loop(forms, s2, None)
     s4 = xar_prescan_lamvars_loop(forms, s3)
-    return xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s4, cases, {}, None)
+    s5 = xar_prescan_sized_vec_loop([forms], s4)
+    return xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, {}, None)
 
 # Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
 def xar_prescan_with_cases(forms, cases):
@@ -4237,7 +4514,12 @@ def xar_render_banner(stats, lang):
         if (al_equal(lang, "py") and al_truthy(has_gen))
         else ""
     )
-    return (head_2 + eff_line + int_line + py_dc + py_gen)
+    py_ann = (
+        (("" if ((st > 0) or al_truthy(has_gen)) else "from __future__ import annotations\n") + "from typing import Annotated\n")
+        if (al_equal(lang, "py") and (not (stbl is None)) and ("__has_sized_vec" in stbl))
+        else ""
+    )
+    return (head_2 + eff_line + int_line + py_dc + py_gen + py_ann)
 
 # Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
 def xar_lit_nil(lang):
@@ -9261,8 +9543,8 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
     )
     mod_ctx = xar_env_to_mod_ctx(env0)
     tvars, tpset = xar_disambig_tparams(tparams, kw, None)
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
+    stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
     tgen_py = ("" if (tvars is None) else ("[" + string_join(tvars, ", ") + "]"))
     tgen_br = ("" if (tvars is None) else ("<" + string_join(tvars, ", ") + ">"))
     tmpl_acc = (None if (tvars is None) else [("@template " + string_join(tvars, ", "))])
@@ -13357,7 +13639,7 @@ def xar_go_render_type_tp(ty0, kw, env, stbl, tpset):
             return xar_go_lookup_pascal(raw_sym, env, stbl, kw)
     elif (pairp(ty) and symbolp(head(ty))):
         _isb, hn = xar_strip_bang(string_downcase(str(head(ty))))
-        args = tail(ty)
+        args = xar_strip_eff_type_args(tail(ty), hn, stbl, xar_env_to_mod_ctx(env))
         if al_equal(hn, "?"):
             inner = (xar_go_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "any")
             if (al_equal(inner, "any") or
@@ -13372,7 +13654,19 @@ def xar_go_render_type_tp(ty0, kw, env, stbl, tpset):
             return "any"
         elif (al_equal(hn, "list") or al_equal(hn, "vec") or al_equal(hn, "pvec")):
             elem = (xar_go_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "any")
-            return ("[]" + elem)
+            vlen = (-1 if al_equal(hn, "list") else xar_vec_tail_len(args))
+            if (vlen < 0):
+                return ("[]" + elem)
+            elif al_truthy(xar_str_contains_p(elem, "/* len=")):
+                return ("[]" + xar_len_cmt(vlen) + " " + elem)
+            else:
+                return ("[]" + elem + xar_len_cmt(vlen))
+        elif al_truthy(xar_prim_vec_head_p(hn)):
+            vlen = xar_prim_vec_len(args)
+            if (vlen < 0):
+                return xar_go_render_type_tp(head(ty), kw, env, stbl, tpset)
+            else:
+                return ("[]" + xar_go_prim_vec_elem(hn) + xar_len_cmt(vlen))
         elif al_equal(hn, "map"):
             kt = (xar_go_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "any")
             vt = (
@@ -15374,7 +15668,7 @@ def xar_go_render_defun_env(form, kind_tag, env0, stbl):
     tvars, tpset = xar_disambig_tparams(tparams, kw, True)
     tdecl = xar_go_fmt_tparams_decl(tvars, None)
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
     if (not ((params is None) or pairp(params) or symbolp(params))):
         return ("var " + fn_name + " = " + xar_go_render_expr(params, env0, stbl) + "\n\n")
     else:
@@ -16824,7 +17118,7 @@ def xar_erl_render_type(ty0, env, stbl, tpset):
             return (tatom + "()")
     elif (pairp(ty) and symbolp(head(ty))):
         isb, hn = xar_strip_bang(string_downcase(str(head(ty))))
-        args = tail(ty)
+        args = xar_strip_eff_type_args(tail(ty), hn, stbl, xar_env_to_mod_ctx(env))
         raw_hd = (al_sub(str(head(ty)), 1, al_len(str(head(ty)))) if al_truthy(isb) else str(head(ty)))
         if al_equal(hn, "?"):
             el = (xar_erl_render_type(head(args), env, stbl, eff_tp) if pairp(args) else "any()")
@@ -16837,6 +17131,11 @@ def xar_erl_render_type(ty0, env, stbl, tpset):
         elif (al_equal(hn, "list") or al_equal(hn, "vec") or al_equal(hn, "pvec")):
             el = (xar_erl_render_type(head(args), env, stbl, eff_tp) if pairp(args) else "any()")
             return ("list(" + el + ")")
+        elif al_truthy(xar_prim_vec_head_p(hn)):
+            if (xar_prim_vec_len(args) < 0):
+                return xar_erl_render_type(head(ty), env, stbl, eff_tp)
+            else:
+                return ("list(" + xar_erl_prim_vec_elem(hn) + ")")
         elif al_equal(hn, "map"):
             kt = (xar_erl_render_type(head(args), env, stbl, eff_tp) if pairp(args) else "any()")
             vt = (
@@ -18745,7 +19044,7 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
     mod_ctx = xar_env_to_mod_ctx(xar_env_with_mod(xar_env_empty("py"), cm, xar_erl_env_aliases(env0), xar_erl_env_unqual(env0)))
     tpset = (None if (tparams is None) else xar_tparam_strs_to_set(tparams, {}))
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
     ann = (xar_erl_annotate_line(form) if al_truthy(annotate) else "")
     has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body = xar_split_defun_parts_ev(rest, evset)
     ret_ty_expr, has_rpred, rpred = (
@@ -19223,13 +19522,16 @@ def xar_erl_type_safe_p(ty, env, stbl, tpset, safe_set):
             )
         elif al_equal(hn, "pid"):
             return True
+        elif al_truthy(xar_prim_vec_head_p(hn)):
+            return al_bool((xar_prim_vec_len(args) >= 0))
         else:
             tatom, is_rem = xar_erl_resolve_type_atom(raw_hd, env, stbl)
-            n = xar_proper_list_len(args)
+            vargs = xar_strip_eff_type_args(args, string_downcase(str(head(ty))), stbl, xar_env_to_mod_ctx(env))
+            n = xar_proper_list_len(vargs)
             return (
                 (
                     (
-                        xar_erl_type_safe_list_p(args, env, stbl, tpset, safe_set)
+                        xar_erl_type_safe_list_p(vargs, env, stbl, tpset, safe_set)
                         if ((tatom + "/" + str(n)) in safe_set)
                         else None
                     )
@@ -20705,7 +21007,7 @@ def xar_cpp_render_type_tp(ty0, kw, env, stbl, tpset):
                 return res
     elif (pairp(ty) and symbolp(head(ty))):
         _isb, hn = xar_strip_bang(string_downcase(str(head(ty))))
-        args = tail(ty)
+        args = xar_strip_eff_type_args(tail(ty), hn, stbl, xar_env_to_mod_ctx(env))
         stbl_nobox = (stbl if (box_set is None) else map_put(stbl, "__cpp_box_types", None))
         if al_equal(hn, "?"):
             inner = (xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "AlVal")
@@ -20720,7 +21022,17 @@ def xar_cpp_render_type_tp(ty0, kw, env, stbl, tpset):
             return "AlVal"
         elif (al_equal(hn, "list") or al_equal(hn, "vec") or al_equal(hn, "pvec")):
             elem = (xar_cpp_render_type_tp(head(args), kw, env, stbl_nobox, tpset) if pairp(args) else "AlVal")
-            return ("std::vector<" + elem + ">")
+            vlen = (-1 if al_equal(hn, "list") else xar_vec_tail_len(args))
+            if (vlen < 0):
+                return ("std::vector<" + elem + ">")
+            else:
+                return ("std::vector<" + elem + ">" + xar_len_cmt(vlen))
+        elif al_truthy(xar_prim_vec_head_p(hn)):
+            vlen = xar_prim_vec_len(args)
+            if (vlen < 0):
+                return xar_cpp_render_type_tp(head(ty), kw, env, stbl, tpset)
+            else:
+                return ("std::vector<" + xar_cpp_prim_vec_elem(hn) + ">" + xar_len_cmt(vlen))
         elif al_equal(hn, "map"):
             kt = (xar_cpp_render_type_tp(head(args), kw, env, stbl_nobox, tpset) if pairp(args) else "AlVal")
             vt = (
@@ -24241,7 +24553,7 @@ def xar_cpp_render_defun_proto(form, kind_tag, env0, stbl):
         tvars, tpset = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None)
         tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, True, None)
         evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
-        stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+        stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
         has_ret, raw_ret, _hc, _cs, _rq, _en, _dc, body = xar_split_defun_parts_ev(rest, evset)
         ret_ty_expr, _hrp, _rpred = (
     xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
@@ -24464,7 +24776,7 @@ def xar_cpp_render_defun_env(form, kind_tag, env0, stbl):
     tvars, tpset = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None)
     tdecl = xar_cpp_fmt_tparams_decl_opts(tvars, al_bool((not al_truthy(was_fwd))), None)
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
     if (not ((params is None) or pairp(params) or symbolp(params))):
         return ("inline const auto " + fn_name + " = " + xar_cpp_render_expr(params, env0, stbl) + ";\n\n")
     else:
@@ -32267,7 +32579,408 @@ def xar_st_cpp_regress(td):
             else ("dos=" + ("t" if al_truthy(dos_ok) else "nil") + " txt=" + ("t" if al_truthy(txt_ok) else "nil") + " g++=" + xar_okstr(g_ok, g_err) + " clang++=" + xar_okstr(c_ok, c_err) + " ge=" + g_err + " ce=" + c_err)
         ))
 
-# Dispatch one numbered self-test case (1..41) in an isolated temp directory for `--st-case` worker subprocesses.
+# Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
+# declarations and their `!io` applications, plus all six length-indexed vector annotations.
+def xar_st_t9b_src():
+    return ("(struct (Router !e) (id i64))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(data (Res a !e) (Ok (v a)) (Err (m str)))\n" + "(type RouterIo (Router !io))\n" + "(type RouterPure (Router ()))\n" + "(type RouteIo (Route str i64 !io))\n" + "(type RouteFs (Route str i64 (!io !fs)))\n" + "(type ResIo (Res i64 !io))\n" + "(type Cells (f64-vec 4))\n" + "(type Tags (vec str 3))\n" + "(type Mask (u8-vec 8))\n" + "(type Counts (i64-vec 5))\n" + "(type Mixf (f32-vec 6))\n" + "(type Idx (i32-vec 7))\n" + "(type Grid (vec (vec i64 2) 3))\n" + "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n" + "(def t9b-router-id ((r (Router !io))) -> i64 (Router-id r))\n" + "(def t9b-route-key ((r (Route str i64 !io))) -> str (Route-k r))\n" + "(def t9b-board-cells ((b Board)) -> (f64-vec 4) (Board-cells b))\n" + "(def t9b-tag-count ((ts (vec str 3))) -> i64 (len ts))\n" + "(def t9b-cells-len ((cs (f64-vec 4))) -> i64 (len cs))\n" + "(def t9b-mask-len ((m (u8-vec 8))) -> i64 (len m))\n" + "(def t9b-grid-rows ((g (vec (vec i64 2) 3))) -> i64 (len g))\n" + "(def t9b-demo () -> i64\n" + "  (+ (+ (t9b-tag-count (vec \"a\" \"b\" \"c\")) (t9b-cells-len (vec 1.0 2.0 3.0 4.0)))\n" + "     (t9b-mask-len (vec 1 2 3 4 5 6 7 8))))\n")
+
+# Type-only Wave-T9B source whose Rust view is self-contained, so `rustc` type-checks the erased
+# effect parameters and the `[T; N]` length-indexed arrays for real.
+def xar_st_t9b_rs_src():
+    return ("(struct (Router !e) (id i64))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(data (Res a !e) (Ok (v a)) (Err (m str)))\n" + "(type RouterIo (Router !io))\n" + "(type RouterPure (Router ()))\n" + "(type RouteIo (Route str i64 !io))\n" + "(type RouteFs (Route str i64 (!io !fs)))\n" + "(type ResIo (Res i64 !io))\n" + "(type Cells (f64-vec 4))\n" + "(type Mask (u8-vec 8))\n" + "(type Counts (i64-vec 5))\n" + "(type Mixf (f32-vec 6))\n" + "(type Idx (i32-vec 7))\n" + "(type Tags (vec str 3))\n" + "(type Grid (vec (vec i64 2) 3))\n" + "(def t9b-rs-cells ((c (f64-vec 4))) -> (f64-vec 4) c)\n" + "(def t9b-rs-mask ((m (u8-vec 8))) -> (u8-vec 8) m)\n" + "(def t9b-rs-counts ((c (i64-vec 5))) -> (i64-vec 5) c)\n" + "(def t9b-rs-mix ((m (f32-vec 6))) -> (f32-vec 6) m)\n" + "(def t9b-rs-idx ((i (i32-vec 7))) -> (i32-vec 7) i)\n" + "(def t9b-rs-tags ((ts (vec str 3))) -> (vec str 3) ts)\n" + "(def t9b-rs-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3) g)\n" + "(def t9b-rs-router ((r (Router !io))) -> (Router !io) r)\n" + "(def t9b-rs-route ((r (Route str i64 !io))) -> (Route str i64 !io) r)\n" + "(def t9b-rs-res ((r (Res i64 !io))) -> (Res i64 !io) r)\n")
+
+# Python tail invoking the rendered demo so the length-indexed view runs end to end under python3.
+def xar_st_t9b_py_tail():
+    return "print(t9b_demo())\n"
+
+# Node tail invoking the rendered demo so the JSDoc view runs end to end under node.
+def xar_st_t9b_js_tail():
+    return "console.log(String(t9bDemo()));\n"
+
+# Assert the Python view erases `!e`/`!io` from class and alias type parameters and spells every
+# length-indexed vector as an imported `Annotated[list[T], N]`.
+def xar_st_t9b_py_ok(py):
+    return (
+        (
+            xar_has_all(py, "from typing import Annotated", "class Route(Generic[V, W]):", "type RouterIo = Router", "type RouterPure = Router", "type RouteIo = Route[str, int]", "type RouteFs = Route[str, int]", "type ResIo = Res[int]", "type Cells = Annotated[list[float], 4]", "type Tags = Annotated[list[str], 3]", "type Mask = Annotated[list[int], 8]", "type Counts = Annotated[list[int], 5]", "type Mixf = Annotated[list[float], 6]", "type Idx = Annotated[list[int], 7]", "type Grid = Annotated[list[Annotated[list[int], 2]], 3]", "    cells: Annotated[list[float], 4]", "    tags: Annotated[list[str], 3]", "def t9b_router_id(r: Router) -> int:", "def t9b_route_key(r: Route[str, int]) -> str:", "def t9b_board_cells(b: Board) -> Annotated[list[float], 4]:", "def t9b_grid_rows(g: Annotated[list[Annotated[list[int], 2]], 3]) -> int:")
+            if (not al_truthy(xar_str_contains_p(py, "class Router(Generic")))
+            else None
+        )
+        if (not al_truthy(xar_str_contains_p(py, "Io]")))
+        else None
+    )
+
+# Assert the JSDoc view drops effect arguments from `@typedef` applications and spells a
+# length-indexed `(vec T N)` as `Array<T>` (JSDoc types carry no comments) with typed arrays intact.
+def xar_st_t9b_js_ok(js):
+    return (
+        (
+            xar_has_all(js, "/** @typedef {Router} RouterIo */", "/** @typedef {Route<string, bigint>} RouteIo */", "/** @typedef {Res<bigint>} ResIo */", "/** @typedef {Float64Array} Cells */", "/** @typedef {Array<string>} Tags */", "/** @typedef {Uint8Array} Mask */", "/** @typedef {bigint[]} Counts */", "/** @typedef {Float32Array} Mixf */", "/** @typedef {Int32Array} Idx */", "/** @typedef {Array<Array<bigint>>} Grid */", "@param {Router} r", "@param {Route<string, bigint>} r")
+            if (not al_truthy(xar_str_contains_p(js, "Io>")))
+            else None
+        )
+        if (not al_truthy(xar_str_contains_p(js, "<Io>")))
+        else None
+    )
+
+# Assert the TypeScript view erases effect arguments and carries every vector length in a
+# `/* len=N */` comment, parenthesizing a commented element before the array suffix.
+def xar_st_t9b_ts_ok(ts):
+    return (
+        xar_has_all(ts, "export interface Route<V, W> {", "export type RouterIo = Router;", "export type RouterPure = Router;", "export type RouteIo = Route<string, bigint>;", "export type RouteFs = Route<string, bigint>;", "export type ResIo = Res<bigint>;", "export type Cells = Float64Array /* len=4 */;", "export type Tags = readonly string[] /* len=3 */;", "export type Mask = Uint8Array /* len=8 */;", "export type Counts = bigint[] /* len=5 */;", "export type Mixf = Float32Array /* len=6 */;", "export type Idx = Int32Array /* len=7 */;", "export type Grid = readonly (readonly bigint[] /* len=2 */)[] /* len=3 */;", "  readonly cells: Float64Array /* len=4 */;", "  readonly tags: readonly string[] /* len=3 */;", "export function t9bRouterId(r: Router): bigint {", "export function t9bTagCount(ts: readonly string[] /* len=3 */): bigint {")
+        if (not al_truthy(xar_str_contains_p(ts, "<Io>")))
+        else None
+    )
+
+# Assert the Rust view erases effect parameters from struct and alias generics and lowers every
+# length-indexed vector to a native fixed-size array `[T; N]`.
+def xar_st_t9b_rs_ok(rs, rs_live):
+    return (
+        (
+            xar_has_all(rs_live, "pub type RouterPure = Router;", "pub type RouteFs = Route<String, i64>;", "pub type Mask = [u8; 8];", "pub type Counts = [i64; 5];", "pub type Mixf = [f32; 6];", "pub type Idx = [i32; 7];", "pub fn t9b_rs_cells(c: [f64; 4]) -> [f64; 4] {", "pub fn t9b_rs_mask(m: [u8; 8]) -> [u8; 8] {", "pub fn t9b_rs_grid(g: [[i64; 2]; 3]) -> [[i64; 2]; 3] {", "pub fn t9b_rs_router(r: Router) -> Router {", "pub fn t9b_rs_route(r: Route<String, i64>) -> Route<String, i64> {", "pub fn t9b_rs_res(r: Res<i64>) -> Res<i64> {")
+            if al_truthy(xar_has_all(rs, "pub struct Route<V, W> {", "pub type RouterIo = Router;", "pub type RouteIo = Route<String, i64>;", "pub type ResIo = Res<i64>;", "pub type Cells = [f64; 4];", "pub type Tags = [String; 3];", "pub type Grid = [[i64; 2]; 3];", "    pub cells: [f64; 4],"))
+            else None
+        )
+        if (not al_truthy(xar_str_contains_p(rs, "<Io>")))
+        else None
+    )
+
+# Assert the Go view erases effect arguments from instantiations and documents each slice length in
+# a `/* len=N */` comment, keeping a nested length with its own `[]`.
+def xar_st_t9b_go_ok(go_out):
+    return (
+        xar_has_all(go_out, "type Route[V any, W any] struct {", "type RouterIo = Router", "type RouterPure = Router", "type RouteIo = Route[string, int64]", "type RouteFs = Route[string, int64]", "type ResIo = Res[int64]", "type Cells = []float64 /* len=4 */", "type Tags = []string /* len=3 */", "type Mask = []uint8 /* len=8 */", "type Counts = []int64 /* len=5 */", "type Mixf = []float32 /* len=6 */", "type Idx = []int32 /* len=7 */", "type Grid = [] /* len=3 */ []int64 /* len=2 */", "\tCells []float64 /* len=4 */", "func t9bRouterId(r Router) int64 {", "func t9bCellsLen(cs []float64 /* len=4 */) int64 {")
+        if (not al_truthy(xar_str_contains_p(go_out, "[Io]")))
+        else None
+    )
+
+# Assert the Erlang view erases the effect argument of a record-backed type and emits real `-type`
+# attributes for the length-indexed vectors, whose lists carry no length.
+def xar_st_t9b_erl_ok(erl_out):
+    return (
+        (
+            (
+                xar_has_all(erl_out, "-export_type([cells/0, tags/0, mask/0, counts/0, mixf/0, idx/0, grid/0]).", "-type cells() :: list(float()).", "-type tags() :: list(string()).", "-type mask() :: list(integer()).", "-type counts() :: list(integer()).", "-type mixf() :: list(float()).", "-type idx() :: list(integer()).", "-type grid() :: list(list(integer())).", "%% -type routerio() :: router().", "%% -type routerpure() :: router().", "%% -type routeio() :: route(string(), integer()).", "%% -type routefs() :: route(string(), integer()).", "%% -type resio() :: res(integer()).", "% -spec t9b_router_id(router()) -> integer().", "% -spec t9b_cells_len(list(float())) -> integer().")
+                if (not al_truthy(xar_str_contains_p(erl_out, "%% -type cells")))
+                else None
+            )
+            if (not al_truthy(xar_str_contains_p(erl_out, "f64_vec(")))
+            else None
+        )
+        if (not al_truthy(xar_str_contains_p(erl_out, "router(io())")))
+        else None
+    )
+
+# Assert the C++20 view erases effect arguments from alias templates and documents each
+# `std::vector` length in a non-nesting `/* len=N */` comment.
+def xar_st_t9b_cpp_ok(cpp_out):
+    return (
+        xar_has_all(cpp_out, "using RouterIo = Router;", "using RouterPure = Router;", "using RouteIo = Route<std::string, int64_t>;", "using RouteFs = Route<std::string, int64_t>;", "using ResIo = Res<int64_t>;", "using Cells = std::vector<double> /* len=4 */;", "using Tags = std::vector<std::string> /* len=3 */;", "using Mask = std::vector<uint8_t> /* len=8 */;", "using Counts = std::vector<int64_t> /* len=5 */;", "using Mixf = std::vector<float> /* len=6 */;", "using Idx = std::vector<int32_t> /* len=7 */;", "using Grid = std::vector<std::vector<int64_t> /* len=2 */> /* len=3 */;", "  std::vector<double> /* len=4 */ cells;", "[[nodiscard]] int64_t t9b_router_id(Router r) {")
+        if (not al_truthy(xar_str_contains_p(cpp_out, "Router<")))
+        else None
+    )
+
+# Assert both compact rewriters round-trip every Wave-T9B form verbatim (effect parameters and
+# vector lengths preserved) and still re-read as Alien.
+def xar_st_t9b_cmp_ok(cmp_src, cmp_ast):
+    return (
+        (
+            (
+                xar_has_all(cmp_ast, "(struct (router !e) (id i64))", "(struct (route v w !e) (k v) (val w))", "(type routerio (router !io))", "(type routerpure (router nil))", "(type routeio (route str i64 !io))", "(type routefs (route str i64 (!io !fs)))", "(type cells (f64-vec 4))", "(type grid (vec (vec i64 2) 3))", "(def t9b-tag-count ((ts (vec str 3))) -> i64")
+                if al_truthy(xar_has_all(cmp_src, "(struct (Router !e) (id i64))", "(struct (Route v w !e) (k v) (val w))", "(data (Res a !e) (Ok (v a)) (Err (m str)))", "(type RouterIo (Router !io))", "(type RouterPure (Router ()))", "(type RouteIo (Route str i64 !io))", "(type RouteFs (Route str i64 (!io !fs)))", "(type Cells (f64-vec 4))", "(type Grid (vec (vec i64 2) 3))", "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))", "(def t9b-tag-count ((ts (vec str 3))) -> i64"))
+                else None
+            )
+            if (not (head(xar_parse_lisp(cmp_ast)) is None))
+            else None
+        )
+        if (not (head(xar_parse_lisp(cmp_src)) is None))
+        else None
+    )
+
+# Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
+# their headers and must still erase a declared `!e`, a concrete capability `!io`, and `!pure`, while keeping a
+# `!Node` uniqueness argument and a real value type parameter.
+def xar_st_t9b_ext_src():
+    return ("(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n" + "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n" + "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n" + "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n" + "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n" + "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n")
+
+# Render the external-constructor fixture into one target view, so the erasure assertions cover all 8 targets
+# with no external toolchain and therefore no optional-tool skips.
+def xar_st_t9b_ext_view(src, forms, lang):
+    if al_equal(lang, "go"):
+        o, _a, _b, _c, _d = xar_render_go_program_src(src, forms, None)
+        return o
+    elif al_equal(lang, "compact"):
+        o, _a, _b, _c, _d = xar_render_compact_src(src, forms, {})
+        return o
+    else:
+        o, _a, _b, _c, _d = xar_render_program_src(src, forms, lang, None)
+        return o
+
+# Assert that an imported or external type constructor erases its effect argument on every target, so no view
+# can name an undeclared generic parameter, while uniqueness arguments and value type parameters survive.
+def xar_st_t9b_ext_ok():
+    src = xar_st_t9b_ext_src()
+    pres = xar_parse_lisp(src)
+    if (head(pres) is None):
+        return None
+    else:
+        forms = tail(pres)
+        py = xar_st_t9b_ext_view(src, forms, "py")
+        js = xar_st_t9b_ext_view(src, forms, "js")
+        ts = xar_st_t9b_ext_view(src, forms, "ts")
+        rs = xar_st_t9b_ext_view(src, forms, "rust")
+        go_out = xar_st_t9b_ext_view(src, forms, "go")
+        erl_out = xar_st_t9b_ext_view(src, forms, "erl")
+        cpp_out = xar_st_t9b_ext_view(src, forms, "cpp")
+        cmp = xar_st_t9b_ext_view(src, forms, "compact")
+        return (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        xar_has_all(cmp, "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))", "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))", "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))", "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)", "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)", "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)")
+                                                                                        if al_truthy(xar_has_all(cpp_out, "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {", "[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {", "[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {", "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {", "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {", "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {"))
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_truthy(xar_has_all(erl_out, "% -spec t9b_ext_var(extrouter()) -> integer().", "% -spec t9b_ext_io(extrouter()) -> integer().", "% -spec t9b_ext_pure(extrouter()) -> integer().", "% -spec t9b_ext_ret(extrouter()) -> extrouter().", "% -spec t9b_ext_val(extbox(A)) -> extbox(A).", "% -spec t9b_ext_uniq(extrouter(node())) -> integer()."))
+                                                                                    else None
+                                                                                )
+                                                                                if al_truthy(xar_has_all(go_out, "func t9bExtVar(r Extrouter) int64 {", "func t9bExtIo(r Extrouter) int64 {", "func t9bExtPure(r Extrouter) int64 {", "func t9bExtRet(r Extrouter) Extrouter {", "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {", "func t9bExtUniq(r Extrouter[Node]) int64 {"))
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy(xar_has_all(rs, "pub fn t9b_ext_var(r: Extrouter) -> i64 {", "pub fn t9b_ext_io(r: Extrouter) -> i64 {", "pub fn t9b_ext_pure(r: Extrouter) -> i64 {", "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {", "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {", "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {"))
+                                                                            else None
+                                                                        )
+                                                                        if al_truthy(xar_has_all(ts, "export function t9bExtVar(r: Extrouter): bigint {", "export function t9bExtIo(r: Extrouter): bigint {", "export function t9bExtPure(r: Extrouter): bigint {", "export function t9bExtRet(r: Extrouter): Extrouter {", "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {", "export function t9bExtUniq(r: Extrouter<Node>): bigint {"))
+                                                                        else None
+                                                                    )
+                                                                    if al_truthy(xar_has_all(js, "/** @param {Extrouter} r @caps !e @returns {bigint} */", "/** @param {Extrouter} r @caps !io @returns {bigint} */", "/** @param {Extrouter} r @returns {bigint} */", "/** @param {Extrouter} r @caps !e @returns {Extrouter} */", "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */", "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */"))
+                                                                    else None
+                                                                )
+                                                                if al_truthy(xar_has_all(py, "def t9b_ext_var(r: Extrouter) -> int:", "def t9b_ext_io(r: Extrouter) -> int:", "def t9b_ext_pure(r: Extrouter) -> int:", "def t9b_ext_ret(r: Extrouter) -> Extrouter:", "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:", "def t9b_ext_uniq(r: Extrouter[Node]) -> int:"))
+                                                                else None
+                                                            )
+                                                            if (not al_truthy(xar_str_contains_p(cpp_out, "typename A, typename E")))
+                                                            else None
+                                                        )
+                                                        if (not al_truthy(xar_str_contains_p(cpp_out, "Extrouter<E>")))
+                                                        else None
+                                                    )
+                                                    if (not al_truthy(xar_str_contains_p(erl_out, "extrouter(e())")))
+                                                    else None
+                                                )
+                                                if (not al_truthy(xar_str_contains_p(go_out, "[A any, E any]")))
+                                                else None
+                                            )
+                                            if (not al_truthy(xar_str_contains_p(go_out, "Extrouter[E]")))
+                                            else None
+                                        )
+                                        if (not al_truthy(xar_str_contains_p(rs, "<A, E>")))
+                                        else None
+                                    )
+                                    if (not al_truthy(xar_str_contains_p(rs, "Extrouter<E>")))
+                                    else None
+                                )
+                                if (not al_truthy(xar_str_contains_p(ts, "<A, E>")))
+                                else None
+                            )
+                            if (not al_truthy(xar_str_contains_p(ts, "Extrouter<E>")))
+                            else None
+                        )
+                        if (not al_truthy(xar_str_contains_p(js, "Extbox<A, E>")))
+                        else None
+                    )
+                    if (not al_truthy(xar_str_contains_p(js, "Extrouter<E>")))
+                    else None
+                )
+                if (not al_truthy(xar_str_contains_p(py, "Extbox[A, E]")))
+                else None
+            )
+            if (not al_truthy(xar_str_contains_p(py, "Extrouter[E]")))
+            else None
+        )
+
+# Wave-T9B typing parity: effect-parameterized `struct`/`data`/`type` (`!e` erased in every target
+# type parameter list, preserved in compact), imported or external constructors (`(ExtRouter !e)`),
+# and length-indexed vectors `(vec T N)` / `(f64-vec N)` .. `(u8-vec N)` rendered idiomatically across
+# all 8 targets, with live python3 and node runs (`15`), Node TS stripping, `rustc`, `gofmt`, `erlc`
+# and `g++ -std=c++20` checks.
+# !caps: (!io !fs !exec)
+def xar_st_t9b_types_all_langs(td):
+    src = xar_st_t9b_src()
+    rs_src = xar_st_t9b_rs_src()
+    pres = xar_parse_lisp(src)
+    rs_pres = xar_parse_lisp(rs_src)
+    if ((head(pres) is None) or (head(rs_pres) is None)):
+        return xar_st_report("t9b-types-all-langs", None, "parse error in t9b-types-all-langs fixtures")
+    else:
+        forms = tail(pres)
+        rs_forms = tail(rs_pres)
+        py, _a1, _b1, _c1, _d1 = xar_render_program_src(src, forms, "py", None)
+        js, _a2, _b2, _c2, _d2 = xar_render_program_src(src, forms, "js", None)
+        ts, _a3, _b3, _c3, _d3 = xar_render_program_src(src, forms, "ts", None)
+        rs, _a4, _b4, _c4, _d4 = xar_render_program_src(src, forms, "rust", None)
+        go_out, _a5, _b5, _c5, _d5 = xar_render_go_program_src(src, forms, None)
+        erl_out, _a6, _b6, _c6, _d6 = xar_render_program_src(src, forms, "erl", None)
+        cmp_src, _a7, _b7, _c7, _d7 = xar_render_compact_src(src, forms, {})
+        cmp_ast, _a8, _b8, _c8, _d8 = xar_render_compact(forms, "", {})
+        rs_live, _a9, _b9, _c9, _d9 = xar_render_program_src(rs_src, rs_forms, "rust", None)
+        cpp_out, _a10, _b10, _c10, _d10 = xar_render_program_src(src, forms, "cpp", None)
+        return xar_with_py_js_check(td, "t9bty", py, js, py_syn_ok, py_syn_err, js_syn_ok, js_syn_err, (
+            lambda tsp:
+                (
+                    lambda gp:
+                        (
+                            lambda rsp:
+                                (
+                                    lambda ep:
+                                        (write_file(tsp, ts), write_file(gp, go_out), write_file(rsp, rs_live), write_file(ep, erl_out), (
+                                            lambda ts_ok, ts_err:
+                                                (
+                                                    lambda go_ok, go_err:
+                                                        (
+                                                            lambda rs_ok, rs_err:
+                                                                (
+                                                                    lambda erl_ok, erl_err:
+                                                                        (
+                                                                            lambda cpp_ok, cpp_err:
+                                                                                (xar_safe_unlink(tsp), xar_safe_unlink(gp), xar_safe_unlink(rsp), xar_safe_unlink(ep), xar_safe_unlink(xar_path_join(td, "alien_mod.beam")), (
+                                                                                    lambda nodeb:
+                                                                                        (
+                                                                                            lambda jr:
+                                                                                                (
+                                                                                                    lambda py_run:
+                                                                                                        (
+                                                                                                            lambda js_run:
+                                                                                                                (
+                                                                                                                    lambda py_chk:
+                                                                                                                        (
+                                                                                                                            lambda js_chk:
+                                                                                                                                (
+                                                                                                                                    lambda ts_chk:
+                                                                                                                                        (
+                                                                                                                                            lambda rs_chk:
+                                                                                                                                                (
+                                                                                                                                                    lambda go_chk:
+                                                                                                                                                        (
+                                                                                                                                                            lambda erl_chk:
+                                                                                                                                                                (
+                                                                                                                                                                    lambda cpp_chk:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda cmp_ok:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda ext_ok:
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda ok:
+                                                                                                                                                                                                xar_st_report("t9b-types-all-langs", ok, (
+                                                                                                                                                                                                    "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+                                                                                                                                                                                                    if al_truthy(ok)
+                                                                                                                                                                                                    else ("py-syn=" + xar_okstr(py_syn_ok, py_syn_err) + " js-syn=" + xar_okstr(js_syn_ok, js_syn_err) + " ts=" + xar_okstr(ts_ok, ts_err) + " go=" + xar_okstr(go_ok, go_err) + " rs=" + xar_okstr(rs_ok, rs_err) + " erl=" + xar_okstr(erl_ok, erl_err) + " cpp=" + xar_okstr(cpp_ok, cpp_err) + " py-run=" + ("t" if al_truthy(py_run) else "nil") + " js-run=" + ("t" if al_truthy(js_run) else ("nil(" + head(tail(jr)) + "|" + nth(2, jr) + ")")) + " py=" + ("t" if al_truthy(py_chk) else "nil") + " js=" + ("t" if al_truthy(js_chk) else "nil") + " ts-c=" + ("t" if al_truthy(ts_chk) else "nil") + " rs-c=" + ("t" if al_truthy(rs_chk) else "nil") + " go-c=" + ("t" if al_truthy(go_chk) else "nil") + " erl-c=" + ("t" if al_truthy(erl_chk) else "nil") + " cpp-c=" + ("t" if al_truthy(cpp_chk) else "nil") + " ext=" + ("t" if al_truthy(ext_ok) else "nil") + " cmp=" + ("t" if al_truthy(cmp_ok) else "nil"))
+                                                                                                                                                                                                ))
+                                                                                                                                                                                        )((
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        ((ext_ok if al_truthy(cmp_ok) else None) if al_truthy(cpp_chk) else None)
+                                                                                                                                                                                                                                                        if al_truthy(erl_chk)
+                                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                    if al_truthy(go_chk)
+                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                if al_truthy(rs_chk)
+                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                            if al_truthy(ts_chk)
+                                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                        if al_truthy(js_chk)
+                                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                    if al_truthy(py_chk)
+                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                if al_truthy(js_run)
+                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                            if al_truthy(py_run)
+                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                        if al_truthy(cpp_ok)
+                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                    if al_truthy(erl_ok)
+                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                                if al_truthy(rs_ok)
+                                                                                                                                                                                                                else None
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                            if al_truthy(go_ok)
+                                                                                                                                                                                                            else None
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                        if al_truthy(ts_ok)
+                                                                                                                                                                                                        else None
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                    if al_truthy(js_syn_ok)
+                                                                                                                                                                                                    else None
+                                                                                                                                                                                                )
+                                                                                                                                                                                                if al_truthy(py_syn_ok)
+                                                                                                                                                                                                else None
+                                                                                                                                                                                            ))
+                                                                                                                                                                                )(xar_st_t9b_ext_ok())
+                                                                                                                                                                        )(xar_st_t9b_cmp_ok(cmp_src, cmp_ast))
+                                                                                                                                                                )(xar_st_t9b_cpp_ok(cpp_out))
+                                                                                                                                                        )(xar_st_t9b_erl_ok(erl_out))
+                                                                                                                                                )(xar_st_t9b_go_ok(go_out))
+                                                                                                                                        )(xar_st_t9b_rs_ok(rs, rs_live))
+                                                                                                                                )(xar_st_t9b_ts_ok(ts))
+                                                                                                                        )(xar_st_t9b_js_ok(js))
+                                                                                                                )(xar_st_t9b_py_ok(py))
+                                                                                                        )((al_bool(al_num_eq(head(jr), 0)) and al_equal(xar_trim(head(tail(jr))), "15")))
+                                                                                                )(xar_st_run_py(td, "t9b-types python", py, xar_st_t9b_py_tail(), "15"))
+                                                                                        )((
+                                                                                                (xar_skip("node", "t9b-types node", (td + "/x")), [0, "15", ""])[-1]
+                                                                                                if al_equal(nodeb, "")
+                                                                                                else sys_exec([nodeb, "-"], (js + "\n" + xar_st_t9b_js_tail()))
+                                                                                            ))
+                                                                                )(xar_which_cached("node", td)))[-1]
+                                                                        )(*(xar_st_cpp_check_one(td, "t9b_cpp", cpp_out)))
+                                                                )(*(xar_validate_erl(ep, td)))
+                                                        )(*(xar_validate_rust(rsp, td)))
+                                                )(*(xar_validate_go(gp)))
+                                        )(*(xar_validate_ts(tsp))))[-1]
+                                )(xar_path_join(td, "alien_mod.erl"))
+                        )(xar_path_join(td, "t9b_typing.rs"))
+                )(xar_path_join(td, "t9b_typing.go"))
+        )(xar_path_join(td, "t9b_typing.ts")))
+
+# Dispatch one numbered self-test case (1..42) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -32353,6 +33066,8 @@ def xar_st_run_one(idx, td):
         return xar_st_t9a_fixes(td)
     elif al_equal(__xar_case_k, 41):
         return xar_st_cpp_regress(td)
+    elif al_equal(__xar_case_k, 42):
+        return xar_st_t9b_types_all_langs(td)
     else:
         return None
 
@@ -32457,7 +33172,7 @@ def xar_st_collect(i, n, td, rmap, all_ok, nskip):
                 print(("[FAIL] self-test case " + str(i) + " exited rc=" + str(rc)))
             return xar_st_collect(al_wrap((i + 1)), n, td, rmap, (al_bool(al_num_eq(rc, 0)) if al_truthy(all_ok) else None), al_wrap((nskip + skp)))
 
-# Orchestrate all 41 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+# Orchestrate all 42 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 # time, clean up the temp dir, and return exit code 0 or 1.
 # !caps: (!io !fs !exec !actors !try)
 def xar_run_self_test():
@@ -32475,6 +33190,7 @@ def xar_run_self_test():
             15,
             41,
             40,
+            42,
             38,
             39,
             37,
@@ -32517,7 +33233,7 @@ def xar_run_self_test():
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 41, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 42, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
@@ -32701,8 +33417,8 @@ def xa_cli_main():
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)
-            if ((idx < 1) or (idx > 41)):
-                return xar_err(("invalid --st-case index (expected 1..41): " + sidx))
+            if ((idx < 1) or (idx > 42)):
+                return xar_err(("invalid --st-case index (expected 1..42): " + sidx))
             elif al_truthy(xar_st_run_one(idx, nth(2, args))):
                 return 0
             else:

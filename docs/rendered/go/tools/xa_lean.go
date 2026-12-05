@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 969 fns, 0 structs | 72 effectful]
+// [Alien pure view (go) | 1008 fns, 0 structs | 74 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -1883,6 +1883,66 @@ func xalBangBaseP(s any) any {
 		alEqual(s, "u8-vec"))
 }
 
+// Recognizes packed numeric vector base type names supporting length-indexed `(T N)` syntax.
+// local
+func xalPackedVecBaseP(s string) bool {
+	return (alEqual(s, "i64-vec") ||
+		alEqual(s, "i32-vec") ||
+		alEqual(s, "u8-vec") ||
+		alEqual(s, "f64-vec") ||
+		alEqual(s, "f32-vec"))
+}
+
+// Validates a length-indexed vector bound: exact non-negative integer literal <= 1048576.
+// local
+func xalVecLenLitP(n any) bool {
+	return alAnd(
+		numberp(n),
+		func() any {
+			return alAnd(
+				(!f64p(n)),
+				func() any {
+					return alAnd(xalIsIntStr(alStr(n)), func() any { return ((n >= 0) && (n <= 1048576)) })
+				},
+			)
+		},
+	)
+}
+
+// Returns the exact length literal of a length-indexed packed numeric vector type, or nil otherwise.
+// local
+func xalPackedVecTypeLen(ty any) any {
+	if (pairp(ty) &&
+		alTruthy(xalProperListP(ty)) &&
+		(xalProperListLen(ty) == 2) &&
+		symbolp(alHead(ty)) &&
+		(!(alHead(ty) == nil)) &&
+		(!(alEq(alHead(ty), true))) &&
+		alTruthy(xalPackedVecBaseP(xalUnbangTypeStr(alHead(ty)))) &&
+		alTruthy(xalVecLenLitP(alHead(alTail(ty))))) {
+		return alHead(alTail(ty))
+	} else {
+		return nil
+	}
+}
+
+// Returns the exact length literal of any length-indexed vector type (`(vec T N)` or packed), or nil otherwise.
+// local
+func xalVecTypeLen(ty any) any {
+	if (pairp(ty) &&
+		alTruthy(xalProperListP(ty)) &&
+		(xalProperListLen(ty) == 3) &&
+		symbolp(alHead(ty)) &&
+		(!(alHead(ty) == nil)) &&
+		(!(alEq(alHead(ty), true))) &&
+		alEqual(xalUnbangTypeStr(alHead(ty)), "vec") &&
+		alTruthy(xalVecLenLitP(nth(2, ty)))) {
+		return nth(2, ty)
+	} else {
+		return xalPackedVecTypeLen(ty)
+	}
+}
+
 // Lowercases a type name and strips a valid leading linear-ownership '!' sigil.
 func xalUnbangTypeStr(sym any) any {
 	s := stringDowncase(func() any { if symbolp(sym) { return alStr(sym) }; return sym }())
@@ -1974,6 +2034,7 @@ func xalStructRawI64P(srec any) any {
 	ftypes := alAt(srec, 2)
 	hasT := alAt(srec, 3)
 	tparams := alAt(srec, 4)
+	eparams := func() any { if (alLen(srec) >= 6) { return alAt(srec, 5) }; return nil }()
 	return alAnd(
 		hasT,
 		func() any {
@@ -1981,9 +2042,14 @@ func xalStructRawI64P(srec any) any {
 				(tparams == nil),
 				func() any {
 					return alAnd(
-						pairp(ftypes),
+						(eparams == nil),
 						func() any {
-							return alAnd((xalProperListLen(ftypes) <= 6), func() any { return xalAllI64TypesP(ftypes) })
+							return alAnd(
+								pairp(ftypes),
+								func() any {
+									return alAnd((xalProperListLen(ftypes) <= 6), func() any { return xalAllI64TypesP(ftypes) })
+								},
+							)
 						},
 					)
 				},
@@ -1997,6 +2063,7 @@ func xalStructRawF64P(srec any) any {
 	ftypes := alAt(srec, 2)
 	hasT := alAt(srec, 3)
 	tparams := alAt(srec, 4)
+	eparams := func() any { if (alLen(srec) >= 6) { return alAt(srec, 5) }; return nil }()
 	return alAnd(
 		hasT,
 		func() any {
@@ -2004,16 +2071,21 @@ func xalStructRawF64P(srec any) any {
 				(tparams == nil),
 				func() any {
 					return alAnd(
-						pairp(ftypes),
+						(eparams == nil),
 						func() any {
 							return alAnd(
-								(xalProperListLen(ftypes) <= 6),
+								pairp(ftypes),
 								func() any {
-									return xalListAllP(
-										func(ty any) any {
-											return xalF64TypeP(ty)
+									return alAnd(
+										(xalProperListLen(ftypes) <= 6),
+										func() any {
+											return xalListAllP(
+												func(ty any) any {
+													return xalF64TypeP(ty)
+												},
+												ftypes,
+											)
 										},
-										ftypes,
 									)
 								},
 							)
@@ -2314,9 +2386,11 @@ func xalTypeHasImpureFnP(ty any) any {
 	}
 }
 
-// Checks that a type expression is admissible in pure Lean extraction (no `future` or concrete impure `fn` caps).
+// Checks that a type expression is admissible in pure Lean extraction (no `future`, concrete impure `fn` caps, or impure effect instantiations).
 func xalTypePureOkP(ty any) any {
-	return ((!alTruthy(xalTypeHasFutureP(ty))) && (!alTruthy(xalTypeHasImpureFnP(ty))))
+	return ((!alTruthy(xalTypeHasFutureP(ty))) &&
+		(!alTruthy(xalTypeHasImpureFnP(ty))) &&
+		(!alTruthy(xalEffHasConcreteCapP(ty))))
 }
 
 // Verifies pure-type admissibility across a list of optional type expressions (nil entries are untyped).
@@ -2547,7 +2621,96 @@ func xalOrMemberListEffP(xs any, tmap any, epset any, hasNonNil any) any {
 	}
 }
 
-// Recognizes valid built-in, nullable, union, parameterized pid, tuple, future, effect-annotated fn, and user Alien type expressions.
+// Converts a header's ordered parameter list into a `tmap` entry (`0` for arity-0, else `'type`/`'eff` kind list).
+// local
+func xalTmapEntryFromParamsLoop(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xalTmapEntryFromParamsLoop(
+			alTail(ps),
+			alCons(func() any { if alTruthy(xalEffVarSymP(alHead(ps))) { return alSym("eff") }; return alSym("type") }(), acc),
+		)
+	}
+}
+
+// Encodes a type declaration's header parameter list as `0` or an ordered `'type`/`'eff` kind list.
+// local
+func xalTmapEntryFromParams(allParams any) any {
+	if (allParams == nil) {
+		return 0
+	} else {
+		return xalTmapEntryFromParamsLoop(allParams, nil)
+	}
+}
+
+// Tests whether a `tmap` entry denotes an arity-0 type or bound type parameter.
+// local
+func xalTmapEntryIsZeroP(ent any) any {
+	return (numberp(ent) && (ent == 0))
+}
+
+// Returns the total parameter arity of a `tmap` entry (`0` for arity-0, list length for generic, `-1` if absent).
+// local
+func xalTmapEntryArity(ent any) any {
+	if numberp(ent) {
+		return ent
+	} else if pairp(ent) {
+		return xalProperListLen(ent)
+	} else {
+		return -1
+	}
+}
+
+// Validates positional type and effect arguments against a generic declaration's `'type`/`'eff` kind list.
+// local
+func xalCheckTypeAppArgsEffP(args any, kinds any, tmap any, epset any) any {
+	if ((args == nil) && (kinds == nil)) {
+		return true
+	} else if ((args == nil) || (kinds == nil) || (!pairp(args)) || (!pairp(kinds))) {
+		return nil
+	} else if alEq(alHead(kinds), alSym("eff")) {
+		if alTruthy(xalFnEffSpecValidP(alHead(args), epset)) {
+			return xalCheckTypeAppArgsEffP(alTail(args), alTail(kinds), tmap, epset)
+		} else {
+			return nil
+		}
+	} else if alTruthy(xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true)) {
+		return xalCheckTypeAppArgsEffP(alTail(args), alTail(kinds), tmap, epset)
+	} else {
+		return nil
+	}
+}
+
+// Filters only value-type arguments from a use-site argument list matching a declaration's ordered header params.
+// local
+func xalFilterTypeArgs(targs any, allParams any, acc any) any {
+	if ((targs == nil) || (allParams == nil)) {
+		return reverse(acc)
+	} else if alTruthy(xalEffVarSymP(alHead(allParams))) {
+		return xalFilterTypeArgs(alTail(targs), alTail(allParams), acc)
+	} else {
+		return xalFilterTypeArgs(alTail(targs), alTail(allParams), alCons(alHead(targs), acc))
+	}
+}
+
+// Verifies that no effect-position argument in a generic type application contains a concrete impure capability.
+// local
+func xalEffArgsPureP(targs any, allParams any) any {
+	if ((targs == nil) || (allParams == nil)) {
+		return true
+	} else if alTruthy(xalEffVarSymP(alHead(allParams))) {
+		if alTruthy(xalEffHasConcreteCapP(alHead(targs))) {
+			return nil
+		} else {
+			return xalEffArgsPureP(alTail(targs), alTail(allParams))
+		}
+	} else {
+		return xalEffArgsPureP(alTail(targs), alTail(allParams))
+	}
+}
+
+// Recognizes valid built-in, nullable, union, parameterized pid, length-indexed vec, tuple, future, effect-annotated fn, and user Alien type expressions.
 func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any) any {
 	if (expr == nil) {
 		return (inArg == nil)
@@ -2560,7 +2723,12 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 			return alOr(
 				xalKnownTypeSymP(expr),
 				func() any {
-					return ((!(tmap == nil)) && alHas(tmap, expr) && (alGet(tmap, expr) == 0))
+					return alAnd(
+						(!(tmap == nil)),
+						func() any {
+							return alAnd(alHas(tmap, expr), func() any { return xalTmapEntryIsZeroP(alGet(tmap, expr)) })
+						},
+					)
 				},
 			)
 		}
@@ -2580,7 +2748,20 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 				func() any {
 					return func() any {
 						if alEqual(s, "vec") {
-							return alAnd((n == 1), func() any { return xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true) })
+							if (n == 1) {
+								return xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true)
+							} else if (n == 2) {
+								return alAnd(
+									xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true),
+									func() any {
+										return xalVecLenLitP(alHead(alTail(args)))
+									},
+								)
+							} else {
+								return nil
+							}
+						} else if alTruthy(xalPackedVecBaseP(s)) {
+							return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
 						} else if alEqual(s, "map") {
 							return alAnd((n == 2), func() any { return xalTypeExprListEffP(args, tmap, epset, nil) })
 						} else {
@@ -2589,8 +2770,22 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 					}()
 				},
 			)
+		} else if alEqual(s, "vec") {
+			if (n == 1) {
+				return xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true)
+			} else if (n == 2) {
+				return alAnd(
+					xalTypeExprPWithEff(alHead(args), tmap, epset, nil, true),
+					func() any {
+						return xalVecLenLitP(alHead(alTail(args)))
+					},
+				)
+			} else {
+				return nil
+			}
+		} else if alTruthy(xalPackedVecBaseP(s)) {
+			return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
 		} else if (alEqual(s, "list") ||
-			alEqual(s, "vec") ||
 			alEqual(s, "pvec") ||
 			alEqual(s, "?") ||
 			alEqual(s, "future") ||
@@ -2610,14 +2805,42 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 				},
 			)
 		} else if alEqual(s, "struct") {
-			return ((n == 1) &&
-				symbolp(alHead(args)) &&
-				(!(alHead(args) == nil)) &&
-				(!(alEq(alHead(args), true))) &&
-				(!alTruthy(xalKnownTypeSymP(alHead(args)))) &&
-				(!(tmap == nil)) &&
-				alHas(tmap, alHead(args)) &&
-				(alGet(tmap, alHead(args)) == 0))
+			return alAnd(
+				(n == 1),
+				func() any {
+					return alAnd(
+						symbolp(alHead(args)),
+						func() any {
+							return alAnd(
+								(!(alHead(args) == nil)),
+								func() any {
+									return alAnd(
+										(!(alEq(alHead(args), true))),
+										func() any {
+											return alAnd(
+												(!alTruthy(xalKnownTypeSymP(alHead(args)))),
+												func() any {
+													return alAnd(
+														(!(tmap == nil)),
+														func() any {
+															return alAnd(
+																alHas(tmap, alHead(args)),
+																func() any {
+																	return xalTmapEntryIsZeroP(alGet(tmap, alHead(args)))
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 		} else if (alEqual(s, "fn") || alEqual(s, "function")) {
 			return alAnd(
 				((n == 2) || (n == 3)),
@@ -2641,11 +2864,16 @@ func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any
 				},
 			)
 		} else {
-			nt := func() any { if (tmap == nil) { return 0 }; return alMapGetOr(tmap, hd, 0) }()
+			ent := func() any { if (tmap == nil) { return nil }; return alGet(tmap, hd) }()
 			return alAnd(
-				(nt > 0),
+				pairp(ent),
 				func() any {
-					return alAnd((n == nt), func() any { return xalTypeExprListEffP(args, tmap, epset, nil) })
+					return alAnd(
+						(n == xalProperListLen(ent)),
+						func() any {
+							return xalCheckTypeAppArgsEffP(args, ent, tmap, epset)
+						},
+					)
 				},
 			)
 		}
@@ -2789,7 +3017,8 @@ func xalSplitRetRefinementIn(rawret any, tmap any, epset any, resIsTp any) any {
 			return alCons(t0, p0)
 		} else {
 			ts := stringDowncase(alStr(t0))
-			nt := func() any { if ((tmap == nil) || (!(alHas(tmap, t0)))) { return 0 }; return alGet(tmap, t0) }()
+			ent := func() any { if ((tmap == nil) || (!(alHas(tmap, t0)))) { return nil }; return alGet(tmap, t0) }()
+			nt := xalTmapEntryArity(ent)
 			if (alEqual(ts, "values") ||
 				alEqual(ts, "fn") ||
 				alEqual(ts, "function") ||
@@ -2799,7 +3028,10 @@ func xalSplitRetRefinementIn(rawret any, tmap any, epset any, resIsTp any) any {
 				alEqual(ts, "or")) {
 				return alCons(rawret, nil)
 			} else if (nt > 0) {
-				if ((nt == 1) && (!alTruthy(mres)) && alTruthy(xalTypeExprPWithEff(p0, tmap, epset, nil, true))) {
+				if ((nt == 1) &&
+					(!alTruthy(mres)) &&
+					pairp(ent) &&
+					alTruthy(func() any { if alEq(alHead(ent), alSym("eff")) { return xalFnEffSpecValidP(p0, epset) }; return xalTypeExprPWithEff(p0, tmap, epset, nil, true) }())) {
 					return alCons(rawret, nil)
 				} else if alTruthy(mres) {
 					return alCons(t0, p0)
@@ -3013,14 +3245,14 @@ func xalParseDefunHeaderChecked(hdr any) any {
 	}
 }
 
-// Parses a plain `Alias` or generic `(Alias tp1 tp2 ...)` type alias header, rejecting reserved/builtin names and bad tparams.
+// Parses a plain `Alias` or generic `(Alias tp1 !e ...)` type alias header, returning `(t . (vec name all-params tparams eparams))`.
 func xalParseTypeAliasHeaderChecked(hdr any) any {
 	if (symbolp(hdr) && (!(hdr == nil)) && (!(alEq(hdr, true))) && (!(alEq(hdr, alSym("_"))))) {
 		s := stringDowncase(alStr(hdr))
 		if ((alLen(s) == 0) || (alAt(s, 0) == 33) || alTruthy(xalReservedTypeNameP(hdr))) {
 			return alCons(nil, alCat("Type error: invalid type alias name ", alStr(hdr)))
 		} else {
-			return alCons(true, alCons(hdr, nil))
+			return alCons(true, []any{hdr, nil, nil, nil})
 		}
 	} else if pairp(hdr) {
 		if (!alTruthy(xalProperListP(hdr))) {
@@ -3045,8 +3277,8 @@ func xalParseTypeAliasHeaderChecked(hdr any) any {
 				return alCons(nil, alCat("Type error: generic type alias ", alStr(nm), " expects at least 1 type parameter"))
 			} else {
 				return xalLetOk(
-					(tps(xalParseTparamsChecked(alTail(hdr), alStr(nm), map[any]any{}, nil)))(),
-					alCons(true, alCons(nm, tps)),
+					(te(xalParseDefunTparamsChecked(alTail(hdr), alStr(nm), map[any]any{}, map[any]any{}, nil, nil)))(),
+					alCons(true, []any{nm, alTail(hdr), alHead(te), alTail(te)}),
 				)
 			}
 		}
@@ -3220,23 +3452,34 @@ func xalTypeDeclNameValidP(nm any) any {
 	)
 }
 
-// Parses a struct or data header (`Name` or `(Name T1 T2 ...)`) into (type-name . type-params).
+// Parses a struct or data header (`Name` or `(Name T1 !e ...)`) into `(vec name all-params tparams eparams)` or nil.
 func xalParseTypeHeader(hdr any) any {
 	if alTruthy(xalTypeDeclNameValidP(hdr)) {
-		return alCons(hdr, nil)
+		return []any{hdr, nil, nil, nil}
 	} else if (pairp(hdr) &&
 		alTruthy(xalProperListP(hdr)) &&
 		(xalProperListLen(hdr) >= 2) &&
-		alTruthy(xalTypeDeclNameValidP(alHead(hdr))) &&
-		alTruthy(xalCheckTparamsLoop(alTail(hdr), map[any]any{}))) {
-		return alCons(alHead(hdr), alTail(hdr))
+		alTruthy(xalTypeDeclNameValidP(alHead(hdr)))) {
+		te := xalParseDefunTparamsChecked(
+			alTail(hdr),
+			alStr(alHead(hdr)),
+			map[any]any{},
+			map[any]any{},
+			nil,
+			nil,
+		)
+		if alTruthy(alHead(te)) {
+			return []any{alHead(hdr), alTail(hdr), alHead(alTail(te)), alTail(alTail(te))}
+		} else {
+			return nil
+		}
 	} else {
 		return nil
 	}
 }
 
-// Pre-scans top-level struct/data forms to map each user type name to its generic arity.
-func xalCollectTypeNamesLoop(forms []any, tmap XalSymIntUMap) XalSymIntUMap {
+// Pre-scans top-level struct/data forms to map each user type name to its generic param-kind entry.
+func xalCollectTypeNamesLoop(forms []any, tmap XalSymAnyUMap) XalSymAnyUMap {
 	if (forms == nil) {
 		return tmap
 	} else {
@@ -3248,7 +3491,10 @@ func xalCollectTypeNamesLoop(forms []any, tmap XalSymIntUMap) XalSymIntUMap {
 			(xalProperListLen(f) >= 2)) {
 			hdr := xalParseTypeHeader(alHead(alTail(f)))
 			if (!(hdr == nil)) {
-				return xalCollectTypeNamesLoop(alTail(forms), alPut(tmap, alHead(hdr), xalProperListLen(alTail(hdr))))
+				return xalCollectTypeNamesLoop(
+					alTail(forms),
+					alPut(tmap, alAt(hdr, 0), xalTmapEntryFromParams(alAt(hdr, 1))),
+				)
 			} else {
 				return xalCollectTypeNamesLoop(alTail(forms), tmap)
 			}
@@ -3284,7 +3530,7 @@ func xalDefstructRawFieldsWith(r2 any, tmap any, tparams any) any {
 	}
 }
 
-// Returns nil or (vec sname fields ftypes has-t tparams)
+// Returns nil or (vec sname fields ftypes has-t tparams eparams all-params)
 func xalParseDefstructFormWith(f any, tmap any) any {
 	if (pairp(f) &&
 		(alTruthy(xalnTagP(f, alSym("defstruct"))) || alTruthy(xalnTagP(f, alSym("struct")))) &&
@@ -3293,8 +3539,10 @@ func xalParseDefstructFormWith(f any, tmap any) any {
 		if (hdr == nil) {
 			return nil
 		} else {
-			sn := alHead(hdr)
-			tparams := alTail(hdr)
+			sn := alAt(hdr, 0)
+			allParams := alAt(hdr, 1)
+			tparams := alAt(hdr, 2)
+			eparams := alAt(hdr, 3)
 			r2 := alTail(alTail(f))
 			raw := xalDefstructRawFieldsWith(r2, tmap, tparams)
 			pres := xalParseParamList(raw)
@@ -3302,8 +3550,8 @@ func xalParseDefstructFormWith(f any, tmap any) any {
 				return nil
 			} else {
 				info := alTail(pres)
-				hasT := alOr(alAt(info, 2), func() any { return (!(tparams == nil)) })
-				return []any{sn, alAt(info, 0), alAt(info, 1), hasT, tparams}
+				hasT := alOr(alAt(info, 2), func() any { return (!(allParams == nil)) })
+				return []any{sn, alAt(info, 0), alAt(info, 1), hasT, tparams, eparams, allParams}
 			}
 		}
 	} else {
@@ -3347,7 +3595,7 @@ func xalParseDataVariantsLoop(vs any, acc any) any {
 	}
 }
 
-// Returns nil or (vec tname variants tparams) where each variant is (vec vname fields ftypes)
+// Returns nil or (vec tname variants tparams eparams all-params) where each variant is (vec vname fields ftypes)
 func xalParseDataForm(f any) any {
 	if (pairp(f) && alTruthy(xalnTagP(f, alSym("data"))) && (xalProperListLen(f) >= 2)) {
 		hdr := xalParseTypeHeader(alHead(alTail(f)))
@@ -3356,7 +3604,7 @@ func xalParseDataForm(f any) any {
 		} else {
 			return xalLetOkNil(
 				(vres(xalParseDataVariantsLoop(alTail(alTail(f)), nil)))(),
-				[]any{alHead(hdr), vres, alTail(hdr)},
+				[]any{alAt(hdr, 0), vres, alAt(hdr, 2), alAt(hdr, 3), alAt(hdr, 1)},
 			)
 		}
 	} else {
@@ -3558,15 +3806,20 @@ func xalCheckOptTypesValidP(tys any, tmap any) any {
 	return xalCheckOptTypesValidWithP(tys, tmap, true)
 }
 
-// Validates all field type annotations across every variant of a parsed data declaration (rejecting `!` fields).
-func xalCheckVariantsTypesValidP(vs any, tmap any) any {
+// Validates all field type annotations across every variant of a parsed data declaration under declared effect vars (rejecting `!` fields).
+func xalCheckVariantsTypesValidEffP(vs any, tmap any, epset any) any {
 	if (vs == nil) {
 		return true
-	} else if alTruthy(xalCheckOptTypesValidWithP(alAt(alHead(vs), 2), tmap, nil)) {
-		return xalCheckVariantsTypesValidP(alTail(vs), tmap)
+	} else if alTruthy(xalCheckOptTypesValidEffP(alAt(alHead(vs), 2), tmap, epset, nil, nil)) {
+		return xalCheckVariantsTypesValidEffP(alTail(vs), tmap, epset)
 	} else {
 		return nil
 	}
+}
+
+// Validates all field type annotations across every variant of a parsed data declaration (rejecting `!` fields).
+func xalCheckVariantsTypesValidP(vs any, tmap any) any {
+	return xalCheckVariantsTypesValidEffP(vs, tmap, nil)
 }
 
 // Collects all type parameters declared by generic structs and data types into tmap for defun signature validation.
@@ -3586,21 +3839,71 @@ func xalCollectAllTparamsTmap(parsed any, tmap any) any {
 	}
 }
 
-// Builds an identity substitution map `{tp -> tp}` so active generic type parameters shadow global aliases.
+// Builds an identity substitution map `{tp -> tp, "!e" -> !e}` so active generic type and effect parameters shadow globals.
 func xalTaIdSubst(tps any, acc any) any {
 	if (tps == nil) {
 		return acc
 	} else {
-		return xalTaIdSubst(alTail(tps), alPut(acc, alHead(tps), alHead(tps)))
+		p := alHead(tps)
+		if alTruthy(xalEffVarSymP(p)) {
+			return xalTaIdSubst(alTail(tps), alPut(acc, stringDowncase(alStr(p)), p))
+		} else {
+			return xalTaIdSubst(alTail(tps), alPut(acc, p, p))
+		}
 	}
 }
 
-// Zips alias type parameters with expanded argument types into a substitution map for alias body instantiation.
+// Zips alias type and effect parameters with expanded argument values into a substitution map.
 func xalTaBindSubst(tps any, args any, acc any) any {
 	if ((tps == nil) || (args == nil)) {
 		return acc
 	} else {
-		return xalTaBindSubst(alTail(tps), alTail(args), alPut(acc, alHead(tps), alHead(args)))
+		p := alHead(tps)
+		if alTruthy(xalEffVarSymP(p)) {
+			return xalTaBindSubst(alTail(tps), alTail(args), alPut(acc, stringDowncase(alStr(p)), alHead(args)))
+		} else {
+			return xalTaBindSubst(alTail(tps), alTail(args), alPut(acc, p, alHead(args)))
+		}
+	}
+}
+
+// Substitutes effect variables across elements of a parenthesized effect list, flattening nested lists and dropping pure identities.
+// local
+func xalTaSubstEffList(xs any, subst any, acc any) any {
+	if (xs == nil) {
+		if (acc == nil) {
+			return nil
+		} else {
+			return reverse(acc)
+		}
+	} else {
+		sv := xalTaSubstEff(alHead(xs), subst)
+		if ((sv == nil) || (symbolp(sv) && alEqual(stringDowncase(alStr(sv)), "!pure"))) {
+			return xalTaSubstEffList(alTail(xs), subst, acc)
+		} else if (pairp(sv) && alTruthy(xalProperListP(sv))) {
+			return xalTaSubstEffList(alTail(xs), subst, xalRevAppend(reverse(sv), acc))
+		} else {
+			return xalTaSubstEffList(alTail(xs), subst, alCons(sv, acc))
+		}
+	}
+}
+
+// Substitutes bound effect variables inside an effect specifier (`()`, `!pure`, `!cap`, `!e`, or `(!c1 !e ...)`).
+// local
+func xalTaSubstEff(eff any, subst any) any {
+	if (eff == nil) {
+		return nil
+	} else if symbolp(eff) {
+		low := stringDowncase(alStr(eff))
+		if ((!(subst == nil)) && alHas(subst, low)) {
+			return alGet(subst, low)
+		} else {
+			return eff
+		}
+	} else if (pairp(eff) && alTruthy(xalProperListP(eff))) {
+		return xalTaSubstEffList(eff, subst, nil)
+	} else {
+		return eff
 	}
 }
 
@@ -3618,6 +3921,50 @@ func xalTaChargeSize(stk any, budget any) any {
 		} else {
 			return xalTaChargeSize(rem, alWrap((budget - 1)))
 		}
+	}
+}
+
+// Expands positional type and effect arguments according to a declaration's `'type`/`'eff` kind list under a shared budget.
+// local
+func xalTaExpandAppArgsBudget(args any, kinds any, taenv any, subst any, active any, depth any, budget any, acc any) any {
+	if ((args == nil) || (kinds == nil)) {
+		return alCons(true, alCons(reverse(acc), budget))
+	} else if alEq(alHead(kinds), alSym("eff")) {
+		raw := alHead(args)
+		if (!alTruthy(xalFnEffSpecShapeP(raw))) {
+			return alCons(nil, alCat("Type error: invalid effect argument ", formatSexp(raw)))
+		} else {
+			se := xalTaSubstEff(raw, subst)
+			b2 := xalTaChargeSize([]any{se}, budget)
+			if (b2 < 0) {
+				return alCons(nil, "Type error: type alias expansion limit exceeded")
+			} else {
+				return xalTaExpandAppArgsBudget(
+					alTail(args),
+					alTail(kinds),
+					taenv,
+					subst,
+					active,
+					depth,
+					b2,
+					alCons(se, acc),
+				)
+			}
+		}
+	} else {
+		return xalLetOk(
+			(er(xalTaExpandTypeBudget(alHead(args), taenv, subst, active, depth, budget)))(),
+			xalTaExpandAppArgsBudget(
+				alTail(args),
+				alTail(kinds),
+				taenv,
+				subst,
+				active,
+				depth,
+				alTail(er),
+				alCons(alHead(er), acc),
+			),
+		)
 	}
 }
 
@@ -3816,7 +4163,9 @@ func xalTaFlattenOr(xs any, nonNilRev any, hasNil any) any {
 }
 
 // Expands type aliases in one type expression with a shared step/node budget, rejecting cycles, arity errors, and DoS blowups.
-func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, budget any) any {
+func xalTaExpandTypeBudget(ty any, taenv any, subst any, active any, depth any, budget any) any {
+	amap := func() any { if pairp(taenv) { return alHead(taenv) }; return taenv }()
+	tmap := func() any { if pairp(taenv) { return alTail(taenv) }; return nil }()
 	if (budget <= 0) {
 		return alCons(nil, "Type error: type alias expansion limit exceeded")
 	} else if (depth <= 0) {
@@ -3844,7 +4193,7 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 			} else {
 				return xalTaExpandTypeBudget(
 					atarget,
-					amap,
+					taenv,
 					map[any]any{},
 					alPut(active, ty, true),
 					alWrap((depth - 1)),
@@ -3869,7 +4218,7 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				return alCons(nil, alCat("Type error: nullable type ? expects 1 type argument, got ", alStr(n)))
 			} else {
 				return xalLetOk(
-					(er(xalTaExpandTypeBudget(alHead(args), amap, subst, active, depth, b1)))(),
+					(er(xalTaExpandTypeBudget(alHead(args), taenv, subst, active, depth, b1)))(),
 					alCons(true, alCons(xalTaMakeOpt(alHead(er)), alTail(er))),
 				)
 			}
@@ -3878,7 +4227,7 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				return alCons(nil, alCat("Type error: pid type expects 1 type argument, got ", alStr(n)))
 			} else {
 				return xalLetOk(
-					(er(xalTaExpandTypeBudget(alHead(args), amap, subst, active, depth, b1)))(),
+					(er(xalTaExpandTypeBudget(alHead(args), taenv, subst, active, depth, b1)))(),
 					alCons(true, alCons([]any{alSym("pid"), alHead(er)}, alTail(er))),
 				)
 			}
@@ -3887,7 +4236,7 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				return alCons(nil, alCat("Type error: union type or expects at least 2 type arguments, got ", alStr(n)))
 			} else {
 				return xalLetOk(
-					(eargs(xalTaExpandTypeListBudget(args, amap, subst, active, depth, b1, nil)))(flat(xalTaFlattenOr(alHead(eargs), nil, nil))),
+					(eargs(xalTaExpandTypeListBudget(args, taenv, subst, active, depth, b1, nil)))(flat(xalTaFlattenOr(alHead(eargs), nil, nil))),
 					func() any {
 						hasNil := alHead(flat)
 						mems := alTail(flat)
@@ -3912,7 +4261,7 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				return alCons(nil, "Type error: tuple type expects at least 1 type argument")
 			} else {
 				return xalLetOk(
-					(eargs(xalTaExpandTypeListBudget(args, amap, subst, active, depth, b1, nil)))(),
+					(eargs(xalTaExpandTypeListBudget(args, taenv, subst, active, depth, b1, nil)))(),
 					alCons(true, alCons(alCons(hd, alHead(eargs)), alTail(eargs))),
 				)
 			}
@@ -3921,7 +4270,7 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				return alCons(nil, "Type error: values type expects at least 1 type argument")
 			} else {
 				return xalLetOk(
-					(eargs(xalTaExpandTypeListBudget(args, amap, subst, active, depth, b1, nil)))(),
+					(eargs(xalTaExpandTypeListBudget(args, taenv, subst, active, depth, b1, nil)))(),
 					alCons(true, alCons(alCons(hd, alHead(eargs)), alTail(eargs))),
 				)
 			}
@@ -3930,15 +4279,27 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				return alCons(nil, alCat("Type error: future type expects 1 type argument, got ", alStr(n)))
 			} else {
 				return xalLetOk(
-					(er(xalTaExpandTypeBudget(alHead(args), amap, subst, active, depth, b1)))(),
+					(er(xalTaExpandTypeBudget(alHead(args), taenv, subst, active, depth, b1)))(),
 					alCons(true, alCons([]any{hd, alHead(er)}, alTail(er))),
 				)
 			}
 		} else if (alEqual(s, "fn") || alEqual(s, "function")) {
 			if (((n == 2) || (n == 3)) && alTruthy(xalProperListP(alHead(args)))) {
 				return xalLetOk(
-					(ep(xalTaExpandTypeListBudget(alHead(args), amap, subst, active, depth, b1, nil)))(er(xalTaExpandTypeBudget(alHead(alTail(args)), amap, subst, active, depth, alTail(ep)))),
-					func() any { if (n == 2) { return alCons(true, alCons([]any{hd, alHead(ep), alHead(er)}, alTail(er))) }; return alCons(true, alCons([]any{hd, alHead(ep), alHead(er), nth(2, args)}, alTail(er))) }(),
+					(ep(xalTaExpandTypeListBudget(alHead(args), taenv, subst, active, depth, b1, nil)))(er(xalTaExpandTypeBudget(alHead(alTail(args)), taenv, subst, active, depth, alTail(ep)))),
+					func() any {
+						if (n == 2) {
+							return alCons(true, alCons([]any{hd, alHead(ep), alHead(er)}, alTail(er)))
+						} else {
+							se := xalTaSubstEff(nth(2, args), subst)
+							b2 := xalTaChargeSize([]any{se}, alTail(er))
+							if (b2 < 0) {
+								return alCons(nil, "Type error: type alias expansion limit exceeded")
+							} else {
+								return alCons(true, alCons([]any{hd, alHead(ep), alHead(er), se}, b2))
+							}
+						}
+					}(),
 				)
 			} else {
 				return alCons(nil, alCat("Type error: malformed function type ", formatSexp(ty)))
@@ -3958,12 +4319,23 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				return alCons(nil, alCat("Type error: cyclic type alias involving ", alStr(hd)))
 			} else {
 				return xalLetOk(
-					(eargs(xalTaExpandTypeListBudget(args, amap, subst, active, alWrap((depth - 1)), b1, nil)))(),
+					(eargs(
+						xalTaExpandAppArgsBudget(
+							args,
+							xalTmapEntryFromParams(atps),
+							taenv,
+							subst,
+							active,
+							alWrap((depth - 1)),
+							b1,
+							nil,
+						),
+					))(),
 					func() any {
 						subst2 := xalTaBindSubst(atps, alHead(eargs), map[any]any{})
 						return xalTaExpandTypeBudget(
 							atarget,
-							amap,
+							taenv,
 							subst2,
 							alPut(active, hd, true),
 							alWrap((depth - 1)),
@@ -3973,10 +4345,18 @@ func xalTaExpandTypeBudget(ty any, amap any, subst any, active any, depth any, b
 				)
 			}
 		} else {
-			return xalLetOk(
-				(eargs(xalTaExpandTypeListBudget(args, amap, subst, active, depth, b1, nil)))(),
-				alCons(true, alCons(alCons(hd, alHead(eargs)), alTail(eargs))),
-			)
+			ent := func() any { if (tmap == nil) { return nil }; return alGet(tmap, hd) }()
+			if (pairp(ent) && (n == xalProperListLen(ent))) {
+				return xalLetOk(
+					(eargs(xalTaExpandAppArgsBudget(args, ent, taenv, subst, active, depth, b1, nil)))(),
+					alCons(true, alCons(alCons(hd, alHead(eargs)), alTail(eargs))),
+				)
+			} else {
+				return xalLetOk(
+					(eargs(xalTaExpandTypeListBudget(args, taenv, subst, active, depth, b1, nil)))(),
+					alCons(true, alCons(alCons(hd, alHead(eargs)), alTail(eargs))),
+				)
+			}
 		}
 	} else {
 		return alCons(true, alCons(ty, alWrap((budget - 1))))
@@ -4244,7 +4624,7 @@ func xalTaExpandDataVars(vs any, amap any, subst any, depth any, acc any) any {
 	}
 }
 
-// Pre-scans top-level forms to validate `def`/`type` headers and index type aliases, `struct`/`data` arities, and Wave 1 tparams.
+// Pre-scans top-level forms to validate `def`/`type` headers and index type aliases, `struct`/`data` param kinds, and Wave 1 tparams.
 func xalTaCollectLoop(forms any, amap any, aorder any, baseTmap any, allTmap any, sdTparams any) any {
 	if (forms == nil) {
 		return alCons(true, []any{amap, reverse(aorder), baseTmap, allTmap, xalTmapWithTparams(allTmap, sdTparams)})
@@ -4259,9 +4639,11 @@ func xalTaCollectLoop(forms any, amap any, aorder any, baseTmap any, allTmap any
 					return xalLetOk(
 						hr(xalParseTypeAliasHeaderChecked(alHead(alTail(f))))(),
 						func() any {
-							aname := alHead(hr)
-							atps := alTail(hr)
-							ar := xalProperListLen(atps)
+							aname := alAt(hr, 0)
+							allPs := alAt(hr, 1)
+							vtps := alAt(hr, 2)
+							eps := alAt(hr, 3)
+							ar := xalTmapEntryFromParams(allPs)
 							if alHas(amap, aname) {
 								return alCons(nil, alCat("Type error: duplicate type alias ", alStr(aname)))
 							} else if alHas(baseTmap, aname) {
@@ -4269,7 +4651,7 @@ func xalTaCollectLoop(forms any, amap any, aorder any, baseTmap any, allTmap any
 							} else {
 								return xalTaCollectLoop(
 									alTail(forms),
-									alPut(amap, aname, []any{aname, atps, nth(2, f)}),
+									alPut(amap, aname, []any{aname, allPs, nth(2, f), vtps, eps}),
 									alCons(aname, aorder),
 									baseTmap,
 									alPut(allTmap, aname, ar),
@@ -4285,9 +4667,9 @@ func xalTaCollectLoop(forms any, amap any, aorder any, baseTmap any, allTmap any
 					if (hdr == nil) {
 						return alCons(nil, alCat("Type error: invalid ", hn, " header ", formatSexp(alHead(alTail(f)))))
 					} else {
-						tn := alHead(hdr)
-						tps := alTail(hdr)
-						ar := xalProperListLen(alTail(hdr))
+						tn := alAt(hdr, 0)
+						tps := alAt(hdr, 2)
+						ar := xalTmapEntryFromParams(alAt(hdr, 1))
 						if alHas(amap, tn) {
 							return alCons(nil, alCat("Type error: type alias ", alStr(tn), " conflicts with type declaration"))
 						} else {
@@ -4325,24 +4707,28 @@ func xalTaCollectLoop(forms any, amap any, aorder any, baseTmap any, allTmap any
 	}
 }
 
-// Validates every declared type alias for direct/mutual cycles, arity errors, and well-formed expanded targets.
-func xalTaValidateAll(aorder any, amap any, baseTmap any) any {
+// Validates every declared type alias for direct/mutual cycles, arity errors, undeclared effect vars, and well-formed expanded targets.
+func xalTaValidateAll(aorder any, amap any, baseTmap any, allTmap any) any {
 	if (aorder == nil) {
 		return alCons(true, nil)
 	} else {
 		aname := alHead(aorder)
 		arec := alGet(amap, aname)
-		atps := alAt(arec, 1)
+		allPs := alAt(arec, 1)
 		atarget := alAt(arec, 2)
-		idSubst := xalTaIdSubst(atps, map[any]any{})
+		vtps := alAt(arec, 3)
+		eps := alAt(arec, 4)
+		epset := func() any { if (eps == nil) { return nil }; return xalModStrListToMap(eps, map[any]any{}) }()
+		idSubst := xalTaIdSubst(allPs, map[any]any{})
+		taenv := alCons(amap, allTmap)
 		return xalLetOk(
-			(et(xalTaExpandType(atarget, amap, idSubst, alPut(map[any]any{}, aname, true), 64)))(),
+			(et(xalTaExpandType(atarget, taenv, idSubst, alPut(map[any]any{}, aname, true), 64)))(),
 			func() any {
 				if ((!(et == nil)) &&
 					(!(alEq(et, true))) &&
 					(!(alEq(et, alSym("_")))) &&
-					alTruthy(xalTypeExprP(et, xalTmapWithTparams(baseTmap, atps)))) {
-					return xalTaValidateAll(alTail(aorder), amap, baseTmap)
+					alTruthy(xalTypeExprPWithEff(et, xalTmapWithTparams(baseTmap, vtps), epset, true, nil))) {
+					return xalTaValidateAll(alTail(aorder), amap, baseTmap, allTmap)
 				} else {
 					return alCons(nil, alCat("Type error: invalid target type in type alias ", alStr(aname)))
 				}
@@ -4357,6 +4743,7 @@ func xalTaRwFormsLoop(forms any, amap any, allTmap any, wave1Tmap any, acc any) 
 		return alCons(true, reverse(acc))
 	} else {
 		f := alHead(forms)
+		taenv := alCons(amap, allTmap)
 		if (pairp(f) && alTruthy(xalProperListP(f)) && symbolp(alHead(f)) && (!(alHead(f) == nil))) {
 			hn := stringDowncase(alStr(alHead(f)))
 			if alEqual(hn, "type") {
@@ -4368,11 +4755,12 @@ func xalTaRwFormsLoop(forms any, amap any, allTmap any, wave1Tmap any, acc any) 
 				if (hdr == nil) {
 					return xalTaRwFormsLoop(alTail(forms), amap, allTmap, wave1Tmap, alCons(f, acc))
 				} else {
-					tparams := alTail(hdr)
-					subst := xalTaIdSubst(tparams, map[any]any{})
+					allPs := alAt(hdr, 1)
+					tparams := alAt(hdr, 2)
+					subst := xalTaIdSubst(allPs, map[any]any{})
 					fields := xalDefstructRawFieldsWith(alTail(alTail(f)), allTmap, tparams)
 					return xalLetOk(
-						(ef(xalTaExpandStructFields(fields, amap, subst, 64, nil)))(),
+						(ef(xalTaExpandStructFields(fields, taenv, subst, 64, nil)))(),
 						func() any {
 							nf := func() any { if (pairp(ef) && (alTail(ef) == nil) && pairp(alHead(ef))) { return []any{alHead(f), alHead(alTail(f)), ef} }; return alCons(alHead(f), alCons(alHead(alTail(f)), ef)) }()
 							return xalTaRwFormsLoop(alTail(forms), amap, allTmap, wave1Tmap, alCons(nf, acc))
@@ -4384,9 +4772,9 @@ func xalTaRwFormsLoop(forms any, amap any, allTmap any, wave1Tmap any, acc any) 
 				if (hdr == nil) {
 					return xalTaRwFormsLoop(alTail(forms), amap, allTmap, wave1Tmap, alCons(f, acc))
 				} else {
-					subst := xalTaIdSubst(alTail(hdr), map[any]any{})
+					subst := xalTaIdSubst(alAt(hdr, 1), map[any]any{})
 					return xalLetOk(
-						(ev(xalTaExpandDataVars(alTail(alTail(f)), amap, subst, 64, nil)))(),
+						(ev(xalTaExpandDataVars(alTail(alTail(f)), taenv, subst, 64, nil)))(),
 						xalTaRwFormsLoop(
 							alTail(forms),
 							amap,
@@ -4409,11 +4797,11 @@ func xalTaRwFormsLoop(forms any, amap any, allTmap any, wave1Tmap any, acc any) 
 							tparams := alAt(hr, 1)
 							eparams := alAt(hr, 2)
 							epset := func() any { if (eparams == nil) { return nil }; return xalModStrListToMap(eparams, map[any]any{}) }()
-							subst := xalTaIdSubst(tparams, map[any]any{})
+							subst := xalTaIdSubst(xalAppendFast(tparams, eparams), map[any]any{})
 							tmapFn := func() any { if (tparams == nil) { return wave1Tmap }; return xalTmapWithTparams(allTmap, tparams) }()
 							resIsTp := xalTparamsHasNameP(tparams, "result")
 							return xalLetOk(
-								(ep(xalTaExpandParams(nth(2, f), amap, subst, 64, nil)))(),
+								(ep(xalTaExpandParams(nth(2, f), taenv, subst, 64, nil)))(),
 								func() any {
 									sig := xalModSplitDefunSig(alTail(alTail(alTail(f))))
 									hasret := alAt(sig, 0)
@@ -4427,14 +4815,14 @@ func xalTaRwFormsLoop(forms any, amap any, allTmap any, wave1Tmap any, acc any) 
 													rt0 := alHead(rr)
 													rp0 := alTail(rr)
 													return xalLetOk(
-														(ert(xalTaExpandType(rt0, amap, subst, map[any]any{}, 64)))(),
-														func() any { if (rp0 == nil) { return alCons(true, ert) }; return xalLetOk((erp(xalTaExpandExpr(rp0, amap, subst, 64)))(), alCons(true, []any{ert, erp})) }(),
+														(ert(xalTaExpandType(rt0, taenv, subst, map[any]any{}, 64)))(),
+														func() any { if (rp0 == nil) { return alCons(true, ert) }; return xalLetOk((erp(xalTaExpandExpr(rp0, taenv, subst, 64)))(), alCons(true, []any{ert, erp})) }(),
 													)
 												} else {
 													return alCons(true, nil)
 												}
 											}(),
-										))(eb(xalTaExpandExprList(alAt(sig, 4), amap, subst, 64, nil))),
+										))(eb(xalTaExpandExprList(alAt(sig, 4), taenv, subst, 64, nil))),
 										func() any {
 											withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, eb) }; return eb }()
 											nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(er, withcap)) }; return withcap }()
@@ -4450,7 +4838,7 @@ func xalTaRwFormsLoop(forms any, amap any, allTmap any, wave1Tmap any, acc any) 
 			} else if (alEqual(hn, "law") || alEqual(hn, "bidi-law") || alEqual(hn, "verify-theorem")) {
 				if alTruthy(xalLawFormValidP(f)) {
 					return xalLetOk(
-						(el(xalTaExpandExpr(nth(3, f), amap, map[any]any{}, 64)))(er(xalTaExpandExpr(nth(4, f), amap, map[any]any{}, 64))),
+						(el(xalTaExpandExpr(nth(3, f), taenv, map[any]any{}, 64)))(er(xalTaExpandExpr(nth(4, f), taenv, map[any]any{}, 64))),
 						xalTaRwFormsLoop(
 							alTail(forms),
 							amap,
@@ -4464,7 +4852,7 @@ func xalTaRwFormsLoop(forms any, amap any, allTmap any, wave1Tmap any, acc any) 
 				}
 			} else {
 				return xalLetOk(
-					(ex(xalTaExpandExpr(f, amap, map[any]any{}, 64)))(),
+					(ex(xalTaExpandExpr(f, taenv, map[any]any{}, 64)))(),
 					xalTaRwFormsLoop(alTail(forms), amap, allTmap, wave1Tmap, alCons(ex, acc)),
 				)
 			}
@@ -4533,7 +4921,7 @@ func xalExpandTypeAliases(forms any) any {
 				return alCons(true, forms)
 			} else {
 				return xalLetOk(
-					(_ok(xalTaValidateAll(aorder, amap, baseTmap)))(),
+					(_ok(xalTaValidateAll(aorder, amap, baseTmap, allTmap)))(),
 					xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, nil),
 				)
 			}
@@ -4608,7 +4996,9 @@ func xalVerifyPurityWithParsed(parsed any, tmap any, fnTmap any, allowed any, ef
 		} else if alEq(tag, alSym("struct")) {
 			srec := alAt(it, 2)
 			tm2 := xalTmapWithTparams(tmap, alAt(srec, 4))
-			if (!(alTruthy(xalCheckOptTypesValidWithP(alAt(srec, 2), tm2, nil)))) {
+			seps := func() any { if (alLen(srec) >= 6) { return alAt(srec, 5) }; return nil }()
+			sepset := func() any { if (seps == nil) { return nil }; return xalModStrListToMap(seps, map[any]any{}) }()
+			if (!(alTruthy(xalCheckOptTypesValidEffP(alAt(srec, 2), tm2, sepset, nil, nil)))) {
 				return alCons(nil, alCat("invalid type annotation in struct ", alStr(alAt(srec, 0))))
 			} else if (!(alTruthy(xalOptTypesPureOkP(alAt(srec, 2))))) {
 				return alCons(nil, alCat("purity violation in struct ", alStr(alAt(srec, 0)), ": impure concurrency or effectful function type is unsupported in pure Lean extraction"))
@@ -4618,7 +5008,9 @@ func xalVerifyPurityWithParsed(parsed any, tmap any, fnTmap any, allowed any, ef
 		} else if alEq(tag, alSym("data")) {
 			darec := alAt(it, 2)
 			tm2 := xalTmapWithTparams(tmap, alAt(darec, 2))
-			if (!(alTruthy(xalCheckVariantsTypesValidP(alAt(darec, 1), tm2)))) {
+			deps := func() any { if (alLen(darec) >= 4) { return alAt(darec, 3) }; return nil }()
+			depset := func() any { if (deps == nil) { return nil }; return xalModStrListToMap(deps, map[any]any{}) }()
+			if (!(alTruthy(xalCheckVariantsTypesValidEffP(alAt(darec, 1), tm2, depset)))) {
 				return alCons(nil, alCat("invalid type annotation in data ", alStr(alAt(darec, 0))))
 			} else if (!(alTruthy(xalVariantsTypesPureOkP(alAt(darec, 1))))) {
 				return alCons(nil, alCat("purity violation in data ", alStr(alAt(darec, 0)), ": impure concurrency or effectful function type is unsupported in pure Lean extraction"))
@@ -6563,6 +6955,26 @@ func xalEmitPreludeParts() []struct{ Head string; Tail string } {
 				"@[simp] def aIsTuple (n : Nat) : AVal -> Bool\n",
 				"  | AVal.vec xs => decide (xs.length = n)\n",
 				"  | _ => false\n",
+				"-- Plain-vec length guard matching AOT's subtag-104 check (rejects rawStruct subtags 120/152;\n",
+				"-- boxed structs are subtag-104 vectors of nf + 1 elements incl. their slot-0 tag, matching aIsTuple and vec-len).\n",
+				"@[simp] def aIsVecLen (n : Nat) : AVal -> Bool\n",
+				"  | AVal.vec xs => decide (xs.length = n)\n",
+				"  | _ => false\n",
+				"@[simp] def aIsI64VecLen (n : Nat) : AVal -> Bool\n",
+				"  | AVal.i64vec xs => decide (xs.length = n)\n",
+				"  | _ => false\n",
+				"@[simp] def aIsI32VecLen (n : Nat) : AVal -> Bool\n",
+				"  | AVal.i32vec xs => decide (xs.length = n)\n",
+				"  | _ => false\n",
+				"@[simp] def aIsU8VecLen (n : Nat) : AVal -> Bool\n",
+				"  | AVal.u8vec xs => decide (xs.length = n)\n",
+				"  | _ => false\n",
+				"@[simp] def aIsF64VecLen (n : Nat) : AVal -> Bool\n",
+				"  | AVal.f64vec xs => decide (xs.length = n)\n",
+				"  | _ => false\n",
+				"@[simp] def aIsF32VecLen (n : Nat) : AVal -> Bool\n",
+				"  | AVal.f32vec xs => decide (xs.length = n)\n",
+				"  | _ => false\n",
 				"@[simp] def aIsRawStruct (kind : Nat) (tag : String) (nf : Nat) : AVal -> Bool\n",
 				"  | AVal.rawStruct k t fs => decide (k = kind ∧ t = tag ∧ fs.length = nf)\n",
 				"  | _ => false\n",
@@ -6783,7 +7195,7 @@ func xalEmitPreludeParts() []struct{ Head string; Tail string } {
 				"    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by\n",
 				"  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n",
 				"@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=\n",
-				"  if start < 0 || start > Int.ofNat xs.length then -1\n",
+				"  if start < 0 || start >= Int.ofNat xs.length then -1\n",
 				"  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)\n",
 				"@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat\n",
 				"@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length\n",
@@ -7064,7 +7476,7 @@ func xalEmitPreludeExports() any {
 			"aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
 			"aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
 			"aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ",
-			"aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
+			"aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
 			"aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat ",
 			"aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits ",
 			"aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s ",
@@ -8126,8 +8538,44 @@ func xalAvalTypePredFn(ty any, tenv any) any {
 			return "aIsList"
 		} else if alEqual(s, "pair") {
 			return "aIsPair"
-		} else if (alEqual(s, "vec") || alEqual(s, "vector")) {
+		} else if alEqual(s, "vec") {
+			if ((xalProperListLen(args) == 2) && alTruthy(xalVecLenLitP(alHead(alTail(args))))) {
+				return alCat("(aIsVecLen ", alStr(alHead(alTail(args))), ")")
+			} else {
+				return "aIsVec"
+			}
+		} else if alEqual(s, "vector") {
 			return "aIsVec"
+		} else if alEqual(s, "i64-vec") {
+			if ((xalProperListLen(args) == 1) && alTruthy(xalVecLenLitP(alHead(args)))) {
+				return alCat("(aIsI64VecLen ", alStr(alHead(args)), ")")
+			} else {
+				return "aIsI64Vec"
+			}
+		} else if alEqual(s, "i32-vec") {
+			if ((xalProperListLen(args) == 1) && alTruthy(xalVecLenLitP(alHead(args)))) {
+				return alCat("(aIsI32VecLen ", alStr(alHead(args)), ")")
+			} else {
+				return "aIsI32Vec"
+			}
+		} else if alEqual(s, "u8-vec") {
+			if ((xalProperListLen(args) == 1) && alTruthy(xalVecLenLitP(alHead(args)))) {
+				return alCat("(aIsU8VecLen ", alStr(alHead(args)), ")")
+			} else {
+				return "aIsU8Vec"
+			}
+		} else if alEqual(s, "f64-vec") {
+			if ((xalProperListLen(args) == 1) && alTruthy(xalVecLenLitP(alHead(args)))) {
+				return alCat("(aIsF64VecLen ", alStr(alHead(args)), ")")
+			} else {
+				return "aIsF64Vec"
+			}
+		} else if alEqual(s, "f32-vec") {
+			if ((xalProperListLen(args) == 1) && alTruthy(xalVecLenLitP(alHead(args)))) {
+				return alCat("(aIsF32VecLen ", alStr(alHead(args)), ")")
+			} else {
+				return "aIsF32Vec"
+			}
 		} else if alEqual(s, "pvec") {
 			return "aIsPvec"
 		} else if alEqual(s, "map") {
@@ -8230,6 +8678,7 @@ func xalAvalWrapValGuard(ty any, valExpr any, bodyExpr any, tenv any, allowBig a
 			alEqual(s, "vector") ||
 			alEqual(s, "pvec") ||
 			alEqual(s, "map") ||
+			alTruthy(xalPackedVecBaseP(s)) ||
 			((!(smap == nil)) && alHas(smap, hd)) ||
 			((!(dmap == nil)) && alHas(dmap, hd))) {
 			p := xalAvalTypePredFn(inner, tenv)
@@ -9112,6 +9561,26 @@ func xalTypeKindList(tys any, tpEnv any, smap any, dmap any, allowAval any, acc 
 	}
 }
 
+// Returns the ordered header parameter list (type + effect params) of a parsed struct record.
+// local
+func xalSrecAllParams(srec any) any {
+	if (alLen(srec) >= 7) {
+		return alAt(srec, 6)
+	} else {
+		return alAt(srec, 4)
+	}
+}
+
+// Returns the ordered header parameter list (type + effect params) of a parsed data record.
+// local
+func xalDarecAllParams(darec any) any {
+	if (alLen(darec) >= 5) {
+		return alAt(darec, 4)
+	} else {
+		return alAt(darec, 2)
+	}
+}
+
 // Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 	if (ty == nil) {
@@ -9141,12 +9610,12 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 					return alSym("u8vec")
 				} else if alEqual(s, "list") {
 					return []any{alSym("list"), alSym("aval")}
-				} else if ((!(dmap == nil)) && alHas(dmap, ty) && (alAt(alGet(dmap, ty), 2) == nil)) {
+				} else if ((!(dmap == nil)) && alHas(dmap, ty) && (xalDarecAllParams(alGet(dmap, ty)) == nil)) {
 					return []any{alSym("data"), ty, nil}
 				} else if ((!(smap == nil)) &&
 					alHas(smap, ty) &&
 					alTruthy(alAt(alGet(smap, ty), 3)) &&
-					(alAt(alGet(smap, ty), 4) == nil)) {
+					(xalSrecAllParams(alGet(smap, ty)) == nil)) {
 					return []any{alSym("struct"), ty, nil}
 				} else {
 					if alTruthy(allowAval) {
@@ -9165,8 +9634,18 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 		if (alEqual(stringDowncase(alStr(hd)), "list") && (tlen == 1)) {
 			ik := xalTypeKindIn(alHead(targs), tpEnv, smap, dmap, true)
 			return []any{alSym("list"), func() any { if (ik == nil) { return alSym("aval") }; return ik }()}
-		} else if (((alEqual(hs, "vec") || alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) &&
-				(tlen == 1)) ||
+		} else if (alEqual(hs, "i64-vec") && (tlen == 1) && alTruthy(xalVecLenLitP(alHead(targs)))) {
+			return alSym("i64vec")
+		} else if (alEqual(hs, "f64-vec") && (tlen == 1) && alTruthy(xalVecLenLitP(alHead(targs)))) {
+			return alSym("f64vec")
+		} else if (alEqual(hs, "f32-vec") && (tlen == 1) && alTruthy(xalVecLenLitP(alHead(targs)))) {
+			return alSym("f32vec")
+		} else if (alEqual(hs, "i32-vec") && (tlen == 1) && alTruthy(xalVecLenLitP(alHead(targs)))) {
+			return alSym("i32vec")
+		} else if (alEqual(hs, "u8-vec") && (tlen == 1) && alTruthy(xalVecLenLitP(alHead(targs)))) {
+			return alSym("u8vec")
+		} else if ((alEqual(hs, "vec") && ((tlen == 1) || (tlen == 2))) ||
+			((alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) && (tlen == 1)) ||
 			((alEqual(hs, "map") || alEqual(hs, "pair")) && (tlen == 2)) ||
 			((alEqual(hs, "tuple") || alEqual(hs, "values")) && (tlen >= 1)) ||
 			(alEqual(hs, "or") && (tlen >= 2))) {
@@ -9176,20 +9655,26 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 				return nil
 			}
 		} else if ((!(dmap == nil)) && alHas(dmap, hd)) {
-			tps := alAt(alGet(dmap, hd), 2)
-			if ((!(tps == nil)) && (tlen == xalProperListLen(tps))) {
+			allPs := xalDarecAllParams(alGet(dmap, hd))
+			if ((!(allPs == nil)) &&
+				(tlen == xalProperListLen(allPs)) &&
+				alTruthy(xalEffArgsPureP(targs, allPs))) {
+				vtargs := xalFilterTypeArgs(targs, allPs, nil)
 				return xalLetOkNil(
-					(ksr(xalTypeKindList(targs, tpEnv, smap, dmap, allowAval, nil)))(),
+					(ksr(xalTypeKindList(vtargs, tpEnv, smap, dmap, allowAval, nil)))(),
 					[]any{alSym("data"), hd, ksr},
 				)
 			} else {
 				return nil
 			}
 		} else if ((!(smap == nil)) && alHas(smap, hd) && alTruthy(alAt(alGet(smap, hd), 3))) {
-			tps := alAt(alGet(smap, hd), 4)
-			if ((!(tps == nil)) && (tlen == xalProperListLen(tps))) {
+			allPs := xalSrecAllParams(alGet(smap, hd))
+			if ((!(allPs == nil)) &&
+				(tlen == xalProperListLen(allPs)) &&
+				alTruthy(xalEffArgsPureP(targs, allPs))) {
+				vtargs := xalFilterTypeArgs(targs, allPs, nil)
 				return xalLetOkNil(
-					(ksr(xalTypeKindList(targs, tpEnv, smap, dmap, allowAval, nil)))(),
+					(ksr(xalTypeKindList(vtargs, tpEnv, smap, dmap, allowAval, nil)))(),
 					[]any{alSym("struct"), hd, ksr},
 				)
 			} else {
@@ -9230,10 +9715,12 @@ func xalFieldTypeKindIn(ty any, tpEnv any, smap any, dmap any) any {
 	}
 }
 
-// Detects whether a struct/variant field type is erased to `AVal` in `_typed` despite enforcing a runtime field guard.
+// Detects whether a struct/variant field type is erased to `AVal` or drops a length guard in `_typed` despite enforcing a runtime field guard.
 func xalAvalFieldGuardedP(ty any, tps any, tpEnv any, smap any, dmap any) any {
 	if (ty == nil) {
 		return nil
+	} else if (!(xalVecTypeLen(ty) == nil)) {
+		return true
 	} else if symbolp(ty) {
 		if ((!(tps == nil)) && (!(member(ty, tps) == nil))) {
 			return nil
@@ -9381,9 +9868,9 @@ func xalTypeToLeanInner(ty any, tpset any, smap any, dmap any, topP any) any {
 				} else {
 					return "(List AVal)"
 				}
-			} else if ((!(smap == nil)) && alHas(smap, ty) && (alAt(alGet(smap, ty), 4) == nil)) {
+			} else if ((!(smap == nil)) && alHas(smap, ty) && (xalSrecAllParams(alGet(smap, ty)) == nil)) {
 				return xalLeanTypeIdent(ty)
-			} else if ((!(dmap == nil)) && alHas(dmap, ty) && (alAt(alGet(dmap, ty), 2) == nil)) {
+			} else if ((!(dmap == nil)) && alHas(dmap, ty) && (xalDarecAllParams(alGet(dmap, ty)) == nil)) {
 				return xalLeanTypeIdent(ty)
 			} else {
 				return "AVal"
@@ -9401,24 +9888,60 @@ func xalTypeToLeanInner(ty any, tpset any, smap any, dmap any, topP any) any {
 			} else {
 				return alCat("(", inner, ")")
 			}
-		} else if (((alEqual(hs, "vec") || alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) &&
-				(tlen == 1)) ||
+		} else if ((alEqual(hs, "i64-vec") || alEqual(hs, "i32-vec") || alEqual(hs, "u8-vec")) &&
+			(tlen == 1) &&
+			alTruthy(xalVecLenLitP(alHead(targs)))) {
+			if alTruthy(topP) {
+				return "List Int"
+			} else {
+				return "(List Int)"
+			}
+		} else if ((alEqual(hs, "f32-vec") || alEqual(hs, "f64-vec")) &&
+			(tlen == 1) &&
+			alTruthy(xalVecLenLitP(alHead(targs)))) {
+			if alTruthy(topP) {
+				return "List Float"
+			} else {
+				return "(List Float)"
+			}
+		} else if ((alEqual(hs, "vec") && ((tlen == 1) || (tlen == 2))) ||
+			((alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) && (tlen == 1)) ||
 			((alEqual(hs, "map") || alEqual(hs, "pair")) && (tlen == 2)) ||
 			((alEqual(hs, "tuple") || alEqual(hs, "values")) && (tlen >= 1)) ||
 			(alEqual(hs, "or") && (tlen >= 2))) {
 			return "AVal"
-		} else if (((!(dmap == nil)) && alHas(dmap, hd) && (tlen == xalProperListLen(alAt(alGet(dmap, hd), 2)))) ||
-			((!(smap == nil)) &&
-				alHas(smap, hd) &&
-				alTruthy(alAt(alGet(smap, hd), 3)) &&
-				(tlen == xalProperListLen(alAt(alGet(smap, hd), 4))))) {
+		} else if ((!(dmap == nil)) &&
+			alHas(dmap, hd) &&
+			(tlen == xalProperListLen(xalDarecAllParams(alGet(dmap, hd))))) {
 			base := xalLeanTypeIdent(hd)
-			astrs := xalTypeToLeanArgs(targs, tpset, smap, dmap, nil)
-			inner := alCat(base, " ", xalJoin(astrs, " "))
-			if alTruthy(topP) {
-				return inner
+			vtargs := xalFilterTypeArgs(targs, xalDarecAllParams(alGet(dmap, hd)), nil)
+			astrs := xalTypeToLeanArgs(vtargs, tpset, smap, dmap, nil)
+			if (astrs == nil) {
+				return base
 			} else {
-				return alCat("(", inner, ")")
+				inner := alCat(base, " ", xalJoin(astrs, " "))
+				if alTruthy(topP) {
+					return inner
+				} else {
+					return alCat("(", inner, ")")
+				}
+			}
+		} else if ((!(smap == nil)) &&
+			alHas(smap, hd) &&
+			alTruthy(alAt(alGet(smap, hd), 3)) &&
+			(tlen == xalProperListLen(xalSrecAllParams(alGet(smap, hd))))) {
+			base := xalLeanTypeIdent(hd)
+			vtargs := xalFilterTypeArgs(targs, xalSrecAllParams(alGet(smap, hd)), nil)
+			astrs := xalTypeToLeanArgs(vtargs, tpset, smap, dmap, nil)
+			if (astrs == nil) {
+				return base
+			} else {
+				inner := alCat(base, " ", xalJoin(astrs, " "))
+				if alTruthy(topP) {
+					return inner
+				} else {
+					return alCat("(", inner, ")")
+				}
 			}
 		} else {
 			return "AVal"
@@ -9454,9 +9977,9 @@ func xalTypeDecidableEqMemo(ty any, tpset any, smap any, dmap any, depth any, me
 			} else if ((!(smap == nil)) &&
 				alHas(smap, ty) &&
 				alTruthy(alAt(alGet(smap, ty), 3)) &&
-				(alAt(alGet(smap, ty), 4) == nil)) {
+				(xalSrecAllParams(alGet(smap, ty)) == nil)) {
 				return xalDeclDecidableEqMemo(alSym("struct"), alGet(smap, ty), smap, dmap, alWrap((depth - 1)), memo)
-			} else if ((!(dmap == nil)) && alHas(dmap, ty) && (alAt(alGet(dmap, ty), 2) == nil)) {
+			} else if ((!(dmap == nil)) && alHas(dmap, ty) && (xalDarecAllParams(alGet(dmap, ty)) == nil)) {
 				return xalDeclDecidableEqMemo(alSym("data"), alGet(dmap, ty), smap, dmap, alWrap((depth - 1)), memo)
 			} else {
 				return alValues(true, memo)
@@ -9469,8 +9992,16 @@ func xalTypeDecidableEqMemo(ty any, tpset any, smap any, dmap any, depth any, me
 		hs := xalUnbangTypeStr(alHead(ty))
 		if (alEqual(stringDowncase(alStr(hd)), "list") && (tlen == 1)) {
 			return xalTypeDecidableEqMemo(alHead(targs), tpset, smap, dmap, alWrap((depth - 1)), memo)
-		} else if (((alEqual(hs, "vec") || alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) &&
-				(tlen == 1)) ||
+		} else if ((alEqual(hs, "f32-vec") || alEqual(hs, "f64-vec")) &&
+			(tlen == 1) &&
+			alTruthy(xalVecLenLitP(alHead(targs)))) {
+			return alValues(nil, memo)
+		} else if ((alEqual(hs, "i64-vec") || alEqual(hs, "i32-vec") || alEqual(hs, "u8-vec")) &&
+			(tlen == 1) &&
+			alTruthy(xalVecLenLitP(alHead(targs)))) {
+			return alValues(true, memo)
+		} else if ((alEqual(hs, "vec") && ((tlen == 1) || (tlen == 2))) ||
+			((alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) && (tlen == 1)) ||
 			((alEqual(hs, "map") || alEqual(hs, "pair")) && (tlen == 2)) ||
 			((alEqual(hs, "tuple") || alEqual(hs, "values")) && (tlen >= 1)) ||
 			(alEqual(hs, "or") && (tlen >= 2))) {
@@ -9478,17 +10009,21 @@ func xalTypeDecidableEqMemo(ty any, tpset any, smap any, dmap any, depth any, me
 		} else if ((!(smap == nil)) &&
 			alHas(smap, hd) &&
 			alTruthy(alAt(alGet(smap, hd), 3)) &&
-			(tlen == xalProperListLen(alAt(alGet(smap, hd), 4)))) {
+			(tlen == xalProperListLen(xalSrecAllParams(alGet(smap, hd))))) {
+			vtargs := xalFilterTypeArgs(targs, xalSrecAllParams(alGet(smap, hd)), nil)
 			ok, next := xalDeclDecidableEqMemo(alSym("struct"), alGet(smap, hd), smap, dmap, alWrap((depth - 1)), memo)
 			if alTruthy(ok) {
-				return xalAllDecidableEqMemo(targs, tpset, smap, dmap, alWrap((depth - 1)), next)
+				return xalAllDecidableEqMemo(vtargs, tpset, smap, dmap, alWrap((depth - 1)), next)
 			} else {
 				return alValues(nil, next)
 			}
-		} else if ((!(dmap == nil)) && alHas(dmap, hd) && (tlen == xalProperListLen(alAt(alGet(dmap, hd), 2)))) {
+		} else if ((!(dmap == nil)) &&
+			alHas(dmap, hd) &&
+			(tlen == xalProperListLen(xalDarecAllParams(alGet(dmap, hd))))) {
+			vtargs := xalFilterTypeArgs(targs, xalDarecAllParams(alGet(dmap, hd)), nil)
 			ok, next := xalDeclDecidableEqMemo(alSym("data"), alGet(dmap, hd), smap, dmap, alWrap((depth - 1)), memo)
 			if alTruthy(ok) {
-				return xalAllDecidableEqMemo(targs, tpset, smap, dmap, alWrap((depth - 1)), next)
+				return xalAllDecidableEqMemo(vtargs, tpset, smap, dmap, alWrap((depth - 1)), next)
 			} else {
 				return alValues(nil, next)
 			}
@@ -10620,6 +11155,15 @@ func xalVecKnownLenRange(vexpr any, vt any) any {
 				ml := func() any { if (alHead(ra) >= alHead(rb)) { return alHead(ra) }; return alHead(rb) }()
 				ex := func() any { if (!(alTail(ra) == nil)) { return alTail(ra) }; return alTail(rb) }()
 				return alCons(ml, ex)
+			} else if (symbolp(hd) && alHas(xalVtGetMapK(vt, 14), hd)) {
+				ent := alGet(xalVtGetMapK(vt, 14), hd)
+				fnLen := alHead(ent)
+				pvlens := alTail(ent)
+				if ((!(fnLen == nil)) && alTruthy(xalCallVlensOkP(alTail(vexpr), pvlens, vt, nil))) {
+					return alCons(fnLen, fnLen)
+				} else {
+					return alCons(0, nil)
+				}
 			} else {
 				return alCons(0, nil)
 			}
@@ -11457,9 +12001,23 @@ func xalUnifyTypeTerm(ft any, argK any, tps any, tpEnv any, smap any, dmap any) 
 			return xalUnifyTypeTerm(alHead(fargs), alHead(alTail(argK)), tps, tpEnv, smap, dmap)
 		} else if (pairp(argK) &&
 			(alTruthy(xalnTagP(argK, alSym("data"))) || alTruthy(xalnTagP(argK, alSym("struct")))) &&
-			alTruthy(xalnTagP(ft, alHead(alTail(argK)))) &&
-			(xalProperListLen(fargs) == xalProperListLen(xalKindTargs(argK)))) {
-			return xalUnifyTypelist(fargs, xalKindTargs(argK), tps, tpEnv, smap, dmap)
+			alTruthy(xalnTagP(ft, alHead(alTail(argK))))) {
+			nm := alHead(alTail(argK))
+			allPs := func() any {
+				if (alTruthy(xalnTagP(argK, alSym("data"))) && (!(dmap == nil)) && alHas(dmap, nm)) {
+					return xalDarecAllParams(alGet(dmap, nm))
+				} else if (alTruthy(xalnTagP(argK, alSym("struct"))) && (!(smap == nil)) && alHas(smap, nm)) {
+					return xalSrecAllParams(alGet(smap, nm))
+				} else {
+					return nil
+				}
+			}()
+			vfargs := func() any { if ((!(allPs == nil)) && (xalProperListLen(fargs) == xalProperListLen(allPs))) { return xalFilterTypeArgs(fargs, allPs, nil) }; return fargs }()
+			if (xalProperListLen(vfargs) == xalProperListLen(xalKindTargs(argK))) {
+				return xalUnifyTypelist(vfargs, xalKindTargs(argK), tps, tpEnv, smap, dmap)
+			} else {
+				return alCons(nil, nil)
+			}
 		} else {
 			return alCons(nil, nil)
 		}
@@ -11974,6 +12532,210 @@ func xalCollectLetBoundSet(binds any, acc any) any {
 	}
 }
 
+// Extracts a parallel list of packed-vector exact lengths (`nil` or `N`) from a parameter type list.
+// local
+func xalParamVlensList(ptypes any, acc any) any {
+	if (ptypes == nil) {
+		return reverse(acc)
+	} else {
+		return xalParamVlensList(alTail(ptypes), alCons(xalPackedVecTypeLen(alHead(ptypes)), acc))
+	}
+}
+
+// Collects `(param . N)` pairs for parameters annotated with length-indexed packed numeric vectors.
+// local
+func xalVlenParamFacts(params any, ptypes any, acc any) any {
+	if ((params == nil) || (ptypes == nil)) {
+		return reverse(acc)
+	} else {
+		vl := xalPackedVecTypeLen(alHead(ptypes))
+		return xalVlenParamFacts(
+			alTail(params),
+			alTail(ptypes),
+			func() any { if (vl == nil) { return acc }; return alCons(alCons(alHead(params), vl), acc) }(),
+		)
+	}
+}
+
+// Seeds exact vector lengths for length-indexed packed-vector parameters into `vt`.
+// local
+func xalVtMarkVlenParams(vfacts any, vt any) any {
+	if (vfacts == nil) {
+		return vt
+	} else {
+		return xalVtMarkVlenParams(
+			alTail(vfacts),
+			xalVtMarkVlenExact(vt, alHead(alHead(vfacts)), alTail(alHead(vfacts))),
+		)
+	}
+}
+
+// Emits auto-discharged `(_h_vlenN : x.length = K := by ...)` binders on `_typed` definitions.
+// local
+func xalVlenTypedBinders(vfacts any, idx any, acc any) any {
+	if (vfacts == nil) {
+		return reverse(acc)
+	} else {
+		vf := alHead(vfacts)
+		lv := xalLeanVar(alHead(vf))
+		nstr := alStr(alTail(vf))
+		return xalVlenTypedBinders(
+			alTail(vfacts),
+			alWrap((idx + 1)),
+			alCons(alCat("(_h_vlen", alStr(idx), " : ", lv, ".length = ", nstr, " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))"), acc),
+		)
+	}
+}
+
+// Emits `(_h_vlenN : x.length = K)` hypothesis binders on `_spec` theorems.
+// local
+func xalVlenSpecBinders(vfacts any, idx any, acc any) any {
+	if (vfacts == nil) {
+		return reverse(acc)
+	} else {
+		vf := alHead(vfacts)
+		lv := xalLeanVar(alHead(vf))
+		nstr := alStr(alTail(vf))
+		return xalVlenSpecBinders(
+			alTail(vfacts),
+			alWrap((idx + 1)),
+			alCons(alCat("(_h_vlen", alStr(idx), " : ", lv, ".length = ", nstr, ")"), acc),
+		)
+	}
+}
+
+// Generates ordered `_h_vlen0`, `_h_vlen1`, ... hypothesis names passed from `_spec` to `_typed`.
+// local
+func xalVlenArgNames(vfacts any, idx any, acc any) any {
+	if (vfacts == nil) {
+		return reverse(acc)
+	} else {
+		return xalVlenArgNames(alTail(vfacts), alWrap((idx + 1)), alCons(alCat("_h_vlen", alStr(idx)), acc))
+	}
+}
+
+// Threads `let`/`let*` exact vector-length facts across bindings for return-length verification.
+// local
+func xalExactVlenLetBinds(binds any, vt any, vtCur any, tsigs any, seqP any, boundSet any) any {
+	if (binds == nil) {
+		return vtCur
+	} else {
+		b := alHead(binds)
+		lp := func() any { if (pairp(b) && (xalProperListLen(b) == 2)) { return xalLetLhsParts(alHead(b)) }; return nil }()
+		if (lp == nil) {
+			return vtCur
+		} else {
+			vsym := alAt(lp, 0)
+			rhs := alHead(alTail(b))
+			evVt := func() any { if alTruthy(seqP) { return vtCur }; return vt }()
+			vt1 := xalVtClearNz(vtCur, vsym)
+			vt2 := xalVtBindI64vecInfoIn(vt1, vsym, rhs, evVt, boundSet)
+			ex := xalExprExactVecLen(rhs, evVt, tsigs)
+			vt3 := func() any { if (ex == nil) { return vt2 }; return xalVtMarkVlenExact(vt2, vsym, ex) }()
+			return xalExactVlenLetBinds(alTail(binds), vt, vt3, tsigs, seqP, boundSet)
+		}
+	}
+}
+
+// Returns the statically verified exact length of a packed-vector expression, or nil if unknown.
+// local
+func xalExprExactVecLen(expr any, vt any, tsigs any) any {
+	if symbolp(expr) {
+		return alTail(xalVecKnownLenRange(expr, vt))
+	} else if (pairp(expr) && alTruthy(xalProperListP(expr)) && symbolp(alHead(expr))) {
+		hd := alHead(expr)
+		args := alTail(expr)
+		alen := xalProperListLen(args)
+		if (((alen == 2) && (!(xalVecMakeMax(hd) == nil))) ||
+			((alen == 1) && (!(xalVecFromListMax(hd) == nil)))) {
+			return alTail(xalVecKnownLenRange(expr, vt))
+		} else if (((alEq(hd, alSym("i64-vec-set")) ||
+					alEq(hd, alSym("i32-vec-set")) ||
+					alEq(hd, alSym("u8-vec-set")) ||
+					alEq(hd, alSym("f32-vec-set"))) &&
+				(alen == 3)) ||
+			(alEq(hd, alSym("f32-vec-scale")) && (alen == 2))) {
+			return xalExprExactVecLen(alHead(args), vt, tsigs)
+		} else if ((alEq(hd, alSym("i32-vec-add")) || alEq(hd, alSym("f32-vec-add"))) && (alen == 2)) {
+			la := xalExprExactVecLen(nth(0, args), vt, tsigs)
+			lb := xalExprExactVecLen(nth(1, args), vt, tsigs)
+			if ((!(la == nil)) && (!(lb == nil)) && (la == lb)) {
+				return la
+			} else {
+				return nil
+			}
+		} else if (alEq(hd, alSym("progn")) || alEq(hd, alSym("with-arena"))) {
+			return xalPrognExactVecLen(args, vt, tsigs)
+		} else if (alEq(hd, alSym("if")) && (alen == 3)) {
+			condE := nth(0, args)
+			lt := xalExprExactVecLen(nth(1, args), xalVtAddNzFromPred(condE, vt), tsigs)
+			lf := xalExprExactVecLen(nth(2, args), xalVtAddNzFromPred([]any{alSym("not"), condE}, vt), tsigs)
+			if ((!(lt == nil)) && (!(lf == nil)) && (lt == lf)) {
+				return lt
+			} else {
+				return nil
+			}
+		} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let")) || alEq(hd, alSym("let*"))) &&
+			(alen >= 2) &&
+			alTruthy(xalProperListP(alHead(args)))) {
+			seqP := alEq(hd, alSym("let*"))
+			bset := func() any { if alTruthy(seqP) { return nil }; return xalCollectLetBoundSet(alHead(args), map[any]any{}) }()
+			vt2 := xalExactVlenLetBinds(alHead(args), vt, vt, tsigs, seqP, bset)
+			return xalPrognExactVecLen(alTail(args), vt2, tsigs)
+		} else if ((!(tsigs == nil)) && alHas(tsigs, hd)) {
+			sig := alGet(tsigs, hd)
+			rvl := alAt(sig, 3)
+			pvlens := alAt(sig, 2)
+			if ((!(rvl == nil)) && alTruthy(xalCallVlensOkP(args, pvlens, vt, tsigs))) {
+				return rvl
+			} else {
+				return nil
+			}
+		} else if alHas(xalVtGetMapK(vt, 14), hd) {
+			ent := alGet(xalVtGetMapK(vt, 14), hd)
+			rvl := alHead(ent)
+			pvlens := alTail(ent)
+			if ((!(rvl == nil)) && alTruthy(xalCallVlensOkP(args, pvlens, vt, tsigs))) {
+				return rvl
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Returns the statically verified exact length of the final expression in a `progn` body, or nil.
+// local
+func xalPrognExactVecLen(exprs any, vt any, tsigs any) any {
+	if (exprs == nil) {
+		return nil
+	} else if (alTail(exprs) == nil) {
+		return xalExprExactVecLen(alHead(exprs), vt, tsigs)
+	} else {
+		return xalPrognExactVecLen(alTail(exprs), vt, tsigs)
+	}
+}
+
+// Verifies that every call argument for a length-indexed callee parameter has the exact required length.
+// local
+func xalCallVlensOkP(args any, pvlens any, vt any, tsigs any) any {
+	if ((args == nil) && (pvlens == nil)) {
+		return true
+	} else if ((args == nil) || (pvlens == nil)) {
+		return nil
+	} else if (alHead(pvlens) == nil) {
+		return xalCallVlensOkP(alTail(args), alTail(pvlens), vt, tsigs)
+	} else if alEqual(xalExprExactVecLen(alHead(args), vt, tsigs), alHead(pvlens)) {
+		return xalCallVlensOkP(alTail(args), alTail(pvlens), vt, tsigs)
+	} else {
+		return nil
+	}
+}
+
 // Type-checks and translates `let`/`let*` bindings while propagating fix61, vector-length, and interval facts.
 func xalTypedLetBindsIn(binds any, vt any, tsigs any, tenv any, seqP any, boundSet any, pnames any, vstrs any, vtCur any) any {
 	if (binds == nil) {
@@ -11985,18 +12747,23 @@ func xalTypedLetBindsIn(binds any, vt any, tsigs any, tenv any, seqP any, boundS
 			vsym := alAt(lp, 0)
 			hasTy := alAt(lp, 1)
 			vty := alAt(lp, 2)
+			reqVl := func() any { if alTruthy(hasTy) { return xalPackedVecTypeLen(vty) }; return nil }()
 			ek := func() any { if (hasTy == nil) { return nil }; return xalTypeKind(vty, xalTenvSmap(tenv), xalTenvDmap(tenv)) }()
 			if (alTruthy(hasTy) && (ek == nil)) {
 				return alCons(nil, nil)
 			} else {
 				evVt := func() any { if alTruthy(seqP) { return vtCur }; return vt }()
 				r := xalTypedExpr(alHead(alTail(b)), evVt, tsigs, tenv, nil, ek)
-				if ((r == nil) || ((!(ek == nil)) && (!(alEqual(alHead(r), ek))))) {
+				rhsVl := xalExprExactVecLen(alHead(alTail(b)), evVt, tsigs)
+				if ((r == nil) ||
+					((!(ek == nil)) && (!(alEqual(alHead(r), ek)))) ||
+					((!(reqVl == nil)) && (!(alEqual(rhsVl, reqVl))))) {
 					return alCons(nil, nil)
 				} else {
 					vt1 := xalVtPutVar(vtCur, vsym, alHead(r))
 					vt2a := func() any { if (alTruthy(xalnTagP(r, alSym("int"))) && alTruthy(xalFix61ExprP(alHead(alTail(b)), evVt))) { return xalVtMarkFix(vt1, vsym) }; return vt1 }()
-					vt2 := xalVtBindI64vecInfoIn(vt2a, vsym, alHead(alTail(b)), evVt, boundSet)
+					vt2b := xalVtBindI64vecInfoIn(vt2a, vsym, alHead(alTail(b)), evVt, boundSet)
+					vt2 := func() any { if (rhsVl == nil) { return vt2b }; return xalVtMarkVlenExact(vt2b, vsym, rhsVl) }()
 					return xalTypedLetBindsIn(
 						alTail(binds),
 						vt,
@@ -14466,9 +15233,13 @@ func xalTypedExprCore(expr any, vt any, tsigs any, tenv any, propCtx any, expect
 					return nil
 				} else {
 					tpEnv := xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(alHead(r0))), map[any]any{})
-					fk0 := xalFieldTypeKindIn(alAt(opinfo, 3), tpEnv, smap, dmap)
-					fk := func() any { if (tps == nil) { return fk0 }; return xalUtdKind(fk0) }()
-					return alCons(fk, alCat(alTail(r0), ".", xalLeanIdent(alAt(opinfo, 2))))
+					if alTruthy(xalAvalFieldGuardedP(alAt(opinfo, 3), tps, tpEnv, smap, dmap)) {
+						return nil
+					} else {
+						fk0 := xalFieldTypeKindIn(alAt(opinfo, 3), tpEnv, smap, dmap)
+						fk := func() any { if (tps == nil) { return fk0 }; return xalUtdKind(fk0) }()
+						return alCons(fk, alCat(alTail(r0), ".", xalLeanIdent(alAt(opinfo, 2))))
+					}
 				}
 			} else if (alEq(okind, alSym("set")) && (len_2 == 2)) {
 				r0 := xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, nil)
@@ -14496,16 +15267,21 @@ func xalTypedExprCore(expr any, vt any, tsigs any, tenv any, propCtx any, expect
 			}
 		} else if alHas(tsigs, hd) {
 			sig := alGet(tsigs, hd)
-			rk := alHead(sig)
-			pks := alTail(sig)
-			return xalLetOkNil(
-				(ra(xalTypedCallArgs(args, pks, vt, tsigs, tenv, nil)))(),
-				func() any {
-					cname := alCat(xalLeanIdent(hd), "_typed")
-					astrs := ra
-					return alCons(rk, func() any { if (astrs == nil) { return cname }; return alCat("(", cname, " ", xalJoin(astrs, " "), ")") }())
-				}(),
-			)
+			rk := alAt(sig, 0)
+			pks := alAt(sig, 1)
+			pvlens := alAt(sig, 2)
+			if (!(alTruthy(xalCallVlensOkP(args, pvlens, vt, tsigs)))) {
+				return nil
+			} else {
+				return xalLetOkNil(
+					(ra(xalTypedCallArgs(args, pks, vt, tsigs, tenv, nil)))(),
+					func() any {
+						cname := alCat(xalLeanIdent(hd), "_typed")
+						astrs := ra
+						return alCons(rk, func() any { if (astrs == nil) { return cname }; return alCat("(", cname, " ", xalJoin(astrs, " "), ")") }())
+					}(),
+				)
+			}
 		} else {
 			return nil
 		}
@@ -15636,9 +16412,13 @@ func xalContractTermCore(expr any, vt any, tsigs any, tenv any, expectedK any) a
 					return nil
 				} else {
 					tpEnv := xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(alHead(r0))), map[any]any{})
-					fk0 := xalFieldTypeKindIn(alAt(opinfo, 3), tpEnv, smap, dmap)
-					fk := func() any { if (tps == nil) { return fk0 }; return xalUtdKind(fk0) }()
-					return alCons(fk, alCat(alTail(r0), ".", xalLeanIdent(alAt(opinfo, 2))))
+					if alTruthy(xalAvalFieldGuardedP(alAt(opinfo, 3), tps, tpEnv, smap, dmap)) {
+						return nil
+					} else {
+						fk0 := xalFieldTypeKindIn(alAt(opinfo, 3), tpEnv, smap, dmap)
+						fk := func() any { if (tps == nil) { return fk0 }; return xalUtdKind(fk0) }()
+						return alCons(fk, alCat(alTail(r0), ".", xalLeanIdent(alAt(opinfo, 2))))
+					}
 				}
 			} else if (alEq(okind, alSym("set")) && (len_2 == 2)) {
 				r0 := xalContractTerm(nth(0, args), vt, tsigs, tenv, nil)
@@ -15666,16 +16446,21 @@ func xalContractTermCore(expr any, vt any, tsigs any, tenv any, expectedK any) a
 			}
 		} else if alHas(tsigs, hd) {
 			sig := alGet(tsigs, hd)
-			rk := alHead(sig)
-			pks := alTail(sig)
-			return xalLetOkNil(
-				(ra(xalContractCallArgs(args, pks, vt, tsigs, tenv, nil)))(),
-				func() any {
-					cname := alCat(xalLeanIdent(hd), "_typed")
-					astrs := ra
-					return alCons(rk, func() any { if (astrs == nil) { return cname }; return alCat("(", cname, " ", xalJoin(astrs, " "), ")") }())
-				}(),
-			)
+			rk := alAt(sig, 0)
+			pks := alAt(sig, 1)
+			pvlens := alAt(sig, 2)
+			if (!(alTruthy(xalCallVlensOkP(args, pvlens, vt, tsigs)))) {
+				return nil
+			} else {
+				return xalLetOkNil(
+					(ra(xalContractCallArgs(args, pks, vt, tsigs, tenv, nil)))(),
+					func() any {
+						cname := alCat(xalLeanIdent(hd), "_typed")
+						astrs := ra
+						return alCons(rk, func() any { if (astrs == nil) { return cname }; return alCat("(", cname, " ", xalJoin(astrs, " "), ")") }())
+					}(),
+				)
+			}
 		} else {
 			return nil
 		}
@@ -15993,8 +16778,8 @@ func xalCollectTypedCalleesLoop(work any, cg any, nf any, tsigs any, visited any
 	}
 }
 
-// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its `requires`.
-func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, reqs any, ens any, retK any, vt0 any, tsigs any, tenv any, cg any, nf any, isRec any, hasReqs any) any {
+// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
+func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, vfacts any, reqs any, ens any, retK any, vt0 any, tsigs any, tenv any, cg any, nf any, isRec any, hasReqs any) any {
 	if (ens == nil) {
 		return ""
 	} else {
@@ -16013,7 +16798,8 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, reqs any, 
 				eprops := alTail(epRes)
 				ensProp := func() any { if (alTail(eprops) == nil) { return alHead(eprops) }; return xalFoldInfix("∧", alTail(eprops), alHead(eprops)) }()
 				tpstr := xalFmtTypedParamsLoop(params, pkinds, nil)
-				rstrs := alTail(rparams)
+				vlstrs := xalVlenSpecBinders(vfacts, 0, nil)
+				rstrs := xalAppendFast(vlstrs, alTail(rparams))
 				allBinders := func() any {
 					if (rstrs == nil) {
 						return tpstr
@@ -16024,7 +16810,9 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, reqs any, 
 					}
 				}()
 				pnames := xalFmtParamNames(params, nil)
-				rnames := func() any { if alTruthy(hasReqs) { return xalJoin(xalRecReqNames(reqs, 0, nil), " ") }; return "" }()
+				vlnames := xalVlenArgNames(vfacts, 0, nil)
+				reqnames := func() any { if alTruthy(hasReqs) { return xalRecReqNames(reqs, 0, nil) }; return nil }()
+				rnames := xalJoin(xalAppendFast(vlnames, reqnames), " ")
 				callArgs := func() any {
 					if ((alLen(pnames) == 0) && (alLen(rnames) == 0)) {
 						return ""
@@ -16057,6 +16845,60 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, reqs any, 
 				return alCat("set_option linter.unusedSimpArgs false in\n", "theorem ", lname, "_spec", sigBinders, " :\n", "    let ", letBinder, " := ", callRhs, "\n", "    ", ensProp, " := by\n", proofTac, "#print axioms ", lname, "_spec\n\n")
 			}
 		}
+	}
+}
+
+// Emits a `@[simp] private theorem __xal_vlen_<name>` recording the exact return length of a non-recursive length-indexed vector helper.
+// local
+func xalTryEmitVlenTheorem(lname any, nm any, params any, pkinds any, vfacts any, reqs any, retVlen any, vt0 any, tsigs any, tenv any, cg any, nf any, hasReqs any) any {
+	rparams := xalContractReqParams(reqs, 0, vt0, tsigs, tenv, nil)
+	if (alHead(rparams) == nil) {
+		return ""
+	} else {
+		tpstr := xalFmtTypedParamsLoop(params, pkinds, nil)
+		vlstrs := xalVlenSpecBinders(vfacts, 0, nil)
+		rstrs := xalAppendFast(vlstrs, alTail(rparams))
+		allBinders := func() any {
+			if (rstrs == nil) {
+				return tpstr
+			} else if (alLen(tpstr) == 0) {
+				return xalJoin(rstrs, " ")
+			} else {
+				return alCat(tpstr, " ", xalJoin(rstrs, " "))
+			}
+		}()
+		pnames := xalFmtParamNames(params, nil)
+		vlnames := xalVlenArgNames(vfacts, 0, nil)
+		reqnames := func() any { if alTruthy(hasReqs) { return xalRecReqNames(reqs, 0, nil) }; return nil }()
+		rnames := xalJoin(xalAppendFast(vlnames, reqnames), " ")
+		callArgs := func() any {
+			if ((alLen(pnames) == 0) && (alLen(rnames) == 0)) {
+				return ""
+			} else if (alLen(pnames) == 0) {
+				return rnames
+			} else if (alLen(rnames) == 0) {
+				return pnames
+			} else {
+				return alCat(pnames, " ", rnames)
+			}
+		}()
+		callRhs := func() any { if (alLen(callArgs) == 0) { return alCat(lname, "_typed") }; return alCat(lname, "_typed ", callArgs) }()
+		sigBinders := func() any { if (alLen(allBinders) == 0) { return "" }; return alCat(" ", allBinders) }()
+		unfoldCallees := func() any {
+			if (cg == nil) {
+				return []any{alCat(lname, "_typed")}
+			} else {
+				return xalCollectTypedCalleesLoop(
+					alGet(cg, nm),
+					cg,
+					nf,
+					tsigs,
+					alPut(map[any]any{}, nm, true),
+					[]any{alCat(lname, "_typed")},
+				)
+			}
+		}()
+		return alCat("set_option linter.unusedSimpArgs false in\n", "@[simp] private theorem __xal_vlen_", lname, sigBinders, " :\n", "    (", callRhs, ").length = ", alStr(retVlen), " := by\n", "  dsimp only [", xalJoin(unfoldCallees, ", "), "]; repeat (first | rfl | (split <;> try dsimp only) | omega | simp_all)\n\n")
 	}
 }
 
@@ -16159,6 +17001,23 @@ func xalMapDelSyms(m any, syms any) any {
 	}
 }
 
+// Extracts a `{fn-sym -> (ret-len . param-vlens)}` map from `tsigs` for return-length propagation in `vt` key 14.
+// local
+func xalTsigsRetVlensLoop(ks any, tsigs any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		sig := alGet(tsigs, k)
+		vl := alAt(sig, 3)
+		return xalTsigsRetVlensLoop(
+			alTail(ks),
+			tsigs,
+			func() any { if (vl == nil) { return acc }; return alPut(acc, k, alCons(vl, alAt(sig, 2))) }(),
+		)
+	}
+}
+
 // Emits a native `<name>_typed` companion (and optional `<name>_spec` theorem); fails closed if a contracted fn cannot lower.
 func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any, inMutual any) any {
 	nm := alAt(d, 0)
@@ -16213,7 +17072,12 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 				}
 			} else {
 				allowBig := alAnd(pairp(retK), func() any { return xalnTagP(retK, alSym("struct")) })
-				vt0 := xalTypedBindVars(params, pkinds, map[any]any{}, allowBig)
+				vfacts := xalVlenParamFacts(params, ptypes, nil)
+				paramVlens := xalParamVlensList(ptypes, nil)
+				retVlen := xalPackedVecTypeLen(retTy)
+				fnVlens := func() any { if (tsigs == nil) { return map[any]any{} }; return xalTsigsRetVlensLoop(mapKeys(tsigs), tsigs, map[any]any{}) }()
+				vt0a := xalVtMarkVlenParams(vfacts, xalTypedBindVars(params, pkinds, map[any]any{}, allowBig))
+				vt0 := func() any { if (mapKeys(fnVlens) == nil) { return vt0a }; return alPut(vt0a, 14, fnVlens) }()
 				hasReqs := (!(reqs == nil))
 				rrRes := func() any { if alTruthy(hasReqs) { return xalRecReqBinders(reqs, 0, vt0, tsigs, tenv1, nil) }; return alCons(true, nil) }()
 				if (alHead(rrRes) == nil) {
@@ -16224,9 +17088,11 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 					}
 				} else {
 					vt := xalVtAddNzFromPreds(reqs, vt0)
-					tsigsBody := alPut(tsigs, nm, alCons(retK, pkinds))
+					tsigsBody := alPut(tsigs, nm, []any{retK, pkinds, paramVlens, retVlen})
 					bres := xalTypedProgn(body, vt, tsigsBody, tenv1, retK)
-					if ((bres == nil) || (!(alTruthy(xalKindBoundaryOkP(alHead(bres), retK, nil))))) {
+					if ((bres == nil) ||
+						(!(alTruthy(xalKindBoundaryOkP(alHead(bres), retK, nil)))) ||
+						((!(retVlen == nil)) && (!(alEqual(xalPrognExactVecLen(body, vt, tsigsBody), retVlen))))) {
 						if alTruthy(hasContract) {
 							return []any{nil, failMsg, tsigs}
 						} else {
@@ -16243,7 +17109,8 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 							}
 						} else {
 							tpstr := xalFmtTypedParamsLoop(params, pkinds, nil)
-							rrstrs := alTail(rrRes)
+							vlstrs := xalVlenTypedBinders(vfacts, 0, nil)
+							rrstrs := xalAppendFast(vlstrs, alTail(rrRes))
 							allPstr := func() any {
 								if (rrstrs == nil) {
 									return tpstr
@@ -16256,6 +17123,27 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 							rstr := xalKindLeanType(retK)
 							emitBody := alTail(bres)
 							tdef := func() any { if (alLen(allPstr) == 0) { return alCat("def ", lname, "_typed : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }; return alCat("def ", lname, "_typed ", allPstr, " : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }()
+							vlenThm := func() any {
+								if ((!alTruthy(isRec)) && (!alTruthy(hasReqs)) && (!(retVlen == nil))) {
+									return xalTryEmitVlenTheorem(
+										lname,
+										nm,
+										params,
+										pkinds,
+										vfacts,
+										reqs,
+										retVlen,
+										vt0,
+										tsigsBody,
+										tenv1,
+										cg,
+										nf,
+										hasReqs,
+									)
+								} else {
+									return ""
+								}
+							}()
 							mens := xalDecNonnegObligations(decs, vt0, tsigsBody, tenv1, nil)
 							specEns := xalAppendFast(ens, mens)
 							specThm := xalTryEmitSpecTheorem(
@@ -16263,6 +17151,7 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 								nm,
 								params,
 								pkinds,
+								vfacts,
 								reqs,
 								specEns,
 								retK,
@@ -16274,10 +17163,11 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 								isRec,
 								hasReqs,
 							)
+							tsigsOut := func() any { if ((!(retVlen == nil)) && (alLen(vlenThm) == 0)) { return alPut(tsigs, nm, []any{retK, pkinds, paramVlens, nil}) }; return tsigsBody }()
 							if ((!(specEns == nil)) && (alLen(specThm) == 0)) {
 								return []any{nil, failMsg, tsigs}
 							} else {
-								return []any{true, alCat(tdef, specThm), tsigsBody}
+								return []any{true, alCat(tdef, vlenThm, specThm), tsigsOut}
 							}
 						}
 					}
@@ -17428,7 +18318,25 @@ func xalCheckDefunsCollisions(defuns any, seenTop any, seenSibs any) any {
 						}
 					}(),
 				),
-				r3(func() any { if (!(alAt(d, 7) == nil)) { return xalRegSiblingName(alCat(lname, "_spec"), alCat("spec theorem ", alStr(nm), "_spec"), top1, sib2) }; return alCons(true, sib2) }()),
+				sib3(
+					func() any {
+						if (((alAt(d, 12) == nil) ||
+								(!(alAt(d, 6) == nil)) ||
+								(!(alAt(d, 7) == nil)) ||
+								(!(alAt(d, 8) == nil))) &&
+							(!(xalPackedVecTypeLen(alAt(d, 4)) == nil))) {
+							return xalRegSiblingName(
+								alCat("__xal_vlen_", lname),
+								alCat("vlen lemma __xal_vlen_", alStr(nm)),
+								top1,
+								sib2,
+							)
+						} else {
+							return alCons(true, sib2)
+						}
+					}(),
+				),
+				r3(func() any { if (!(alAt(d, 7) == nil)) { return xalRegSiblingName(alCat(lname, "_spec"), alCat("spec theorem ", alStr(nm), "_spec"), top1, sib3) }; return alCons(true, sib3) }()),
 			),
 			xalCheckDefunsCollisions(alTail(defuns), top1, r3),
 		)
@@ -17789,7 +18697,7 @@ func xalCheckDiv0Forms(forms any, tmap any) any {
 }
 
 // Soundness audit for i64-vec-make / i64-vec-ref / i64-vec-set across BOTH typed & untyped defs
-// Seeds `vt` with known parameter types and 61-bit fixnum facts for the standalone typed-vector safety audit.
+// Seeds `vt` with known parameter types, 61-bit fixnum facts, and length-indexed vector lengths for the standalone typed-vector safety audit.
 func xalBindI64ParamsOnly(params XalSymList, ptypes []any, vt map[any]any, smap any, dmap any, allowBig bool) map[any]any {
 	if (params == nil) {
 		return vt
@@ -17799,14 +18707,35 @@ func xalBindI64ParamsOnly(params XalSymList, ptypes []any, vt map[any]any, smap 
 		k := func() any { if (pt == nil) { return nil }; return xalTypeKind(pt, smap, dmap) }()
 		vt0 := func() any { if (k == nil) { return vt }; return alPut(vt, p, k) }()
 		vt1 := func() any { if (alEq(k, alSym("int")) && (allowBig == nil)) { return xalVtMarkFix(vt0, p) }; return vt0 }()
+		vlen := func() any { if (pt == nil) { return nil }; return xalPackedVecTypeLen(pt) }()
+		vt2 := func() any { if (vlen == nil) { return vt1 }; return xalVtMarkVlenExact(vt1, p, vlen) }()
 		return xalBindI64ParamsOnly(
 			alTail(params),
 			func() any { if pairp(ptypes) { return alTail(ptypes) }; return nil }(),
-			vt1,
+			vt2,
 			smap,
 			dmap,
 			allowBig,
 		)
+	}
+}
+
+// Seeds length-indexed packed-vector facts for typed `lambda` parameters during the typed-vector safety audit.
+// local
+func xalBindLambdaVlenParams(raw any, vt any) any {
+	if (raw == nil) {
+		return vt
+	} else {
+		p := alHead(raw)
+		if (pairp(p) && alTruthy(xalProperListP(p)) && (xalProperListLen(p) == 2) && symbolp(alHead(p))) {
+			vl := xalPackedVecTypeLen(alHead(alTail(p)))
+			return xalBindLambdaVlenParams(
+				alTail(raw),
+				func() any { if (vl == nil) { return vt }; return xalVtMarkVlenExact(vt, alHead(p), vl) }(),
+			)
+		} else {
+			return xalBindLambdaVlenParams(alTail(raw), vt)
+		}
 	}
 }
 
@@ -18053,7 +18982,16 @@ func xalCheckI64vecExpr(expr any, vt any, fnName any, vmap any) any {
 				}(),
 			)
 		} else if (alEq(hd, alSym("lambda")) && pairp(alTail(expr))) {
-			vt1 := func() any { if alTruthy(xalProperListP(alHead(alTail(expr)))) { return xalVtClearSyms(vt, xalExtractBindSyms(alHead(alTail(expr)), nil)) }; return vt }()
+			vt1 := func() any {
+				if alTruthy(xalProperListP(alHead(alTail(expr)))) {
+					return xalBindLambdaVlenParams(
+						alHead(alTail(expr)),
+						xalVtClearSyms(vt, xalExtractBindSyms(alHead(alTail(expr)), nil)),
+					)
+				} else {
+					return vt
+				}
+			}()
 			rest := alTail(alTail(expr))
 			body := func() any {
 				if (pairp(rest) &&
@@ -18156,8 +19094,49 @@ func xalHasVecSafeOpLoop(stk any) any {
 	}
 }
 
+// One pass verifying non-recursive zero-`requires` defuns whose bodies statically match their declared packed-vector return length.
+// local
+func xalCollectDefunRetVlensPass(defuns any, smap any, dmap any, acc any, changed any) any {
+	if (defuns == nil) {
+		return alCons(changed, acc)
+	} else {
+		d := alHead(defuns)
+		nm := alAt(d, 0)
+		vl := xalPackedVecTypeLen(alAt(d, 4))
+		if ((vl == nil) || alHas(acc, nm) || (!(alAt(d, 6) == nil)) || (!(alAt(d, 12) == nil))) {
+			return xalCollectDefunRetVlensPass(alTail(defuns), smap, dmap, acc, changed)
+		} else {
+			vt0a := xalBindI64ParamsOnly(alAt(d, 1), alAt(d, 3), map[any]any{}, smap, dmap, nil)
+			vt0 := func() any { if (mapKeys(acc) == nil) { return vt0a }; return alPut(vt0a, 14, acc) }()
+			if alEqual(xalPrognExactVecLen(alAt(d, 2), vt0, nil), vl) {
+				return xalCollectDefunRetVlensPass(
+					alTail(defuns),
+					smap,
+					dmap,
+					alPut(acc, nm, alCons(vl, xalParamVlensList(alAt(d, 3), nil))),
+					true,
+				)
+			} else {
+				return xalCollectDefunRetVlensPass(alTail(defuns), smap, dmap, acc, changed)
+			}
+		}
+	}
+}
+
+// Fixed-point collection of `{fn-sym -> (ret-len . param-vlens)}` only for zero-`requires` defuns with verified body length.
+// local
+func xalCollectDefunRetVlens(defuns any, smap any, dmap any, acc any) any {
+	res := xalCollectDefunRetVlensPass(defuns, smap, dmap, acc, nil)
+	if alTruthy(alHead(res)) {
+		return xalCollectDefunRetVlens(defuns, smap, dmap, alTail(res))
+	} else {
+		return alTail(res)
+	}
+}
+
 // Runs the typed-vector soundness audit across every pure function's preconditions, body, postconditions, and measures.
-func xalCheckI64vecDefuns(defuns any, smap any, dmap any, vmap any) any {
+// local
+func xalCheckI64vecDefunsLoop(defuns any, smap any, dmap any, vmap any, fnVlens any) any {
 	if (defuns == nil) {
 		return alCons(true, nil)
 	} else {
@@ -18168,7 +19147,7 @@ func xalCheckI64vecDefuns(defuns any, smap any, dmap any, vmap any) any {
 		decs := alAt(d, 8)
 		stk := xalRevAppend(reqs, xalRevAppend(ens, xalRevAppend(decs, body)))
 		if (!alTruthy(xalHasVecSafeOpLoop(stk))) {
-			return xalCheckI64vecDefuns(alTail(defuns), smap, dmap, vmap)
+			return xalCheckI64vecDefunsLoop(alTail(defuns), smap, dmap, vmap, fnVlens)
 		} else {
 			nm := alStr(alAt(d, 0))
 			params := alAt(d, 1)
@@ -18179,17 +19158,29 @@ func xalCheckI64vecDefuns(defuns any, smap any, dmap any, vmap any) any {
 			dmap1 := xalMapDelSyms(dmap, fnTparams)
 			retK := xalTypeKind(retTy, smap1, dmap1)
 			allowBig := alAnd(pairp(retK), func() any { return xalnTagP(retK, alSym("struct")) })
-			vt0 := xalBindI64ParamsOnly(params, ptypes, map[any]any{}, smap1, dmap1, allowBig)
+			vt0a := xalBindI64ParamsOnly(params, ptypes, map[any]any{}, smap1, dmap1, allowBig)
+			vt0 := func() any { if (mapKeys(fnVlens) == nil) { return vt0a }; return alPut(vt0a, 14, fnVlens) }()
 			return xalLetOk(
 				(vt(xalCheckI64vecReqs(reqs, vt0, nm, vmap)))(
 					rb(xalCheckI64vecList(body, vt, nm, vmap)),
 					re(xalCheckI64vecList(ens, vt, nm, vmap)),
 					rd(xalCheckI64vecList(decs, vt, nm, vmap)),
 				),
-				xalCheckI64vecDefuns(alTail(defuns), smap, dmap, vmap),
+				xalCheckI64vecDefunsLoop(alTail(defuns), smap, dmap, vmap, fnVlens),
 			)
 		}
 	}
+}
+
+// Entry point running the typed-vector soundness audit across all pure functions with verified return-length propagation.
+func xalCheckI64vecDefuns(defuns any, smap any, dmap any, vmap any) any {
+	return xalCheckI64vecDefunsLoop(
+		defuns,
+		smap,
+		dmap,
+		vmap,
+		xalCollectDefunRetVlens(defuns, smap, dmap, map[any]any{}),
+	)
 }
 
 // Verify typed-vector safety across both sides of every parsed `law`, `bidi-law`, or `verify-theorem`.
@@ -18447,7 +19438,10 @@ func xalModCollectBodyTnames(body any, tmap any) any {
 				alEqual(hn, "type")) {
 				hdr := xalParseTypeHeader(alHead(alTail(f)))
 				if (!(hdr == nil)) {
-					return xalModCollectBodyTnames(alTail(body), alPut(tmap, alHead(hdr), xalProperListLen(alTail(hdr))))
+					return xalModCollectBodyTnames(
+						alTail(body),
+						alPut(tmap, alAt(hdr, 0), xalTmapEntryFromParams(alAt(hdr, 1))),
+					)
 				} else {
 					return xalModCollectBodyTnames(alTail(body), tmap)
 				}
@@ -18625,14 +19619,14 @@ func xalModScanBody(body any, mname any, bodyTmap any, exps any, defmap any, typ
 					return alCons(nil, alCat("Type error: malformed type alias in module ", mname))
 				} else {
 					return xalLetOk(
-						hr(xalParseTypeAliasHeaderChecked(alHead(alTail(f))))(aname(xalModCheckNoSlashSym(alHead(hr), alCat("type alias in module ", mname)))),
+						hr(xalParseTypeAliasHeaderChecked(alHead(alTail(f))))(aname(xalModCheckNoSlashSym(alAt(hr, 0), alCat("type alias in module ", mname)))),
 						xalModScanBody(
 							alTail(body),
 							mname,
 							bodyTmap,
 							exps,
 							alPut(defmap, aname, true),
-							alPut(typmap, aname, xalProperListLen(alTail(hr))),
+							alPut(typmap, aname, xalTmapEntryFromParams(alAt(hr, 1))),
 							adtset,
 							imps,
 						),
@@ -18656,9 +19650,9 @@ func xalModScanBody(body any, mname any, bodyTmap any, exps any, defmap any, typ
 						return alCons(nil, alCat("Module error: invalid struct header in module ", mname))
 					} else {
 						return xalLetOk(
-							(sname(xalModCheckNoSlashSym(alHead(hdr), alCat("struct in module ", mname))))(),
+							(sname(xalModCheckNoSlashSym(alAt(hdr, 0), alCat("struct in module ", mname))))(),
 							func() any {
-								tparams := alTail(hdr)
+								tparams := alAt(hdr, 2)
 								fields := xalDefstructRawFieldsWith(alTail(alTail(f)), bodyTmap, tparams)
 								pres := xalParseParamList(fields)
 								if ((alHead(pres) == nil) || (!(alAt(alTail(pres), 3) == nil))) {
@@ -18673,7 +19667,7 @@ func xalModScanBody(body any, mname any, bodyTmap any, exps any, defmap any, typ
 											bodyTmap,
 											exps,
 											dr,
-											alPut(typmap, sname, xalProperListLen(tparams)),
+											alPut(typmap, sname, xalTmapEntryFromParams(alAt(hdr, 1))),
 											adtset,
 											imps,
 										),
@@ -18692,9 +19686,8 @@ func xalModScanBody(body any, mname any, bodyTmap any, exps any, defmap any, typ
 						return alCons(nil, alCat("Module error: invalid data header in module ", mname))
 					} else {
 						return xalLetOk(
-							(tname(xalModCheckNoSlashSym(alHead(hdr), alCat("data type in module ", mname))))(),
+							(tname(xalModCheckNoSlashSym(alAt(hdr, 0), alCat("data type in module ", mname))))(),
 							func() any {
-								tparams := alTail(hdr)
 								d0 := alPut(alPut(defmap, alCat(tname, "-p"), true), tname, true)
 								return xalLetOk(
 									(vr(xalModAddDataVars(tname, alTail(alTail(f)), d0, adtset, mname)))(),
@@ -18704,7 +19697,7 @@ func xalModScanBody(body any, mname any, bodyTmap any, exps any, defmap any, typ
 										bodyTmap,
 										exps,
 										alHead(vr),
-										alPut(typmap, tname, xalProperListLen(tparams)),
+										alPut(typmap, tname, xalTmapEntryFromParams(alAt(hdr, 1))),
 										alTail(vr),
 										imps,
 									),
@@ -18829,14 +19822,14 @@ func xalModCollectLoop(forms any, topSymTmap any, modmap any, modOrder any, topd
 					return alCons(nil, "Type error: malformed type alias")
 				} else {
 					return xalLetOk(
-						hr(xalParseTypeAliasHeaderChecked(alHead(alTail(f))))(aname(xalModCheckNoSlashSym(alHead(hr), "type alias"))),
+						hr(xalParseTypeAliasHeaderChecked(alHead(alTail(f))))(aname(xalModCheckNoSlashSym(alAt(hr, 0), "type alias"))),
 						xalModCollectLoop(
 							alTail(forms),
 							topSymTmap,
 							modmap,
 							modOrder,
 							topdefs,
-							alPut(toptypes, aname, xalProperListLen(alTail(hr))),
+							alPut(toptypes, aname, xalTmapEntryFromParams(alAt(hr, 1))),
 							topadt,
 						),
 					)
@@ -18850,14 +19843,14 @@ func xalModCollectLoop(forms any, topSymTmap any, modmap any, modOrder any, topd
 						return xalModCollectLoop(alTail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt)
 					} else {
 						return xalLetOk(
-							(sr(xalModCheckNoSlashSym(alHead(hdr), "struct")))(),
+							(sr(xalModCheckNoSlashSym(alAt(hdr, 0), "struct")))(),
 							xalModCollectLoop(
 								alTail(forms),
 								topSymTmap,
 								modmap,
 								modOrder,
 								topdefs,
-								alPut(toptypes, sr, xalProperListLen(alTail(hdr))),
+								alPut(toptypes, sr, xalTmapEntryFromParams(alAt(hdr, 1))),
 								topadt,
 							),
 						)
@@ -18872,14 +19865,14 @@ func xalModCollectLoop(forms any, topSymTmap any, modmap any, modOrder any, topd
 						return xalModCollectLoop(alTail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt)
 					} else {
 						return xalLetOk(
-							(tr(xalModCheckNoSlashSym(alHead(hdr), "data")))(vr(xalModAddDataVars(tr, alTail(alTail(f)), topdefs, topadt, ""))),
+							(tr(xalModCheckNoSlashSym(alAt(hdr, 0), "data")))(vr(xalModAddDataVars(tr, alTail(alTail(f)), topdefs, topadt, ""))),
 							xalModCollectLoop(
 								alTail(forms),
 								topSymTmap,
 								modmap,
 								modOrder,
 								alHead(vr),
-								alPut(toptypes, tr, xalProperListLen(alTail(hdr))),
+								alPut(toptypes, tr, xalTmapEntryFromParams(alAt(hdr, 1))),
 								alTail(vr),
 							),
 						)
@@ -19326,6 +20319,26 @@ func xalModOrMemberListP(xs any, env any, hasNonNil any) any {
 	}
 }
 
+// Validates positional type and effect arguments in module-flattening visibility against a declaration's param-kind list.
+// local
+func xalModCheckTypeAppArgsP(args any, kinds any, env any) any {
+	if ((args == nil) && (kinds == nil)) {
+		return true
+	} else if ((args == nil) || (kinds == nil) || (!pairp(args)) || (!pairp(kinds))) {
+		return nil
+	} else if alEq(alHead(kinds), alSym("eff")) {
+		if alTruthy(xalFnEffSpecShapeP(alHead(args))) {
+			return xalModCheckTypeAppArgsP(alTail(args), alTail(kinds), env)
+		} else {
+			return nil
+		}
+	} else if alTruthy(xalModTypeExprPWith(alHead(args), env, nil, true)) {
+		return xalModCheckTypeAppArgsP(alTail(args), alTail(kinds), env)
+	} else {
+		return nil
+	}
+}
+
 // Recognizes built-in and module-visible user type expressions while enforcing `!` and type-arg placement rules.
 func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 	if (expr == nil) {
@@ -19337,7 +20350,7 @@ func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 			return alAnd(allowBang, func() any { return xalKnownTypeSymP(expr) })
 		} else {
 			ar := xalModTypeAritySym(expr, env)
-			return alOr(xalKnownTypeSymP(expr), func() any { return ((!(ar == nil)) && (ar == 0)) })
+			return alOr(xalKnownTypeSymP(expr), func() any { return xalTmapEntryIsZeroP(ar) })
 		}
 	} else if (pairp(expr) &&
 		alTruthy(xalProperListP(expr)) &&
@@ -19355,7 +20368,20 @@ func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 				func() any {
 					return func() any {
 						if alEqual(s, "vec") {
-							return alAnd((n == 1), func() any { return xalModTypeExprPWith(alHead(args), env, nil, true) })
+							if (n == 1) {
+								return xalModTypeExprPWith(alHead(args), env, nil, true)
+							} else if (n == 2) {
+								return alAnd(
+									xalModTypeExprPWith(alHead(args), env, nil, true),
+									func() any {
+										return xalVecLenLitP(alHead(alTail(args)))
+									},
+								)
+							} else {
+								return nil
+							}
+						} else if alTruthy(xalPackedVecBaseP(s)) {
+							return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
 						} else if alEqual(s, "map") {
 							return alAnd((n == 2), func() any { return xalModTypeExprListP(args, env, nil) })
 						} else {
@@ -19364,8 +20390,22 @@ func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 					}()
 				},
 			)
+		} else if alEqual(s, "vec") {
+			if (n == 1) {
+				return xalModTypeExprPWith(alHead(args), env, nil, true)
+			} else if (n == 2) {
+				return alAnd(
+					xalModTypeExprPWith(alHead(args), env, nil, true),
+					func() any {
+						return xalVecLenLitP(alHead(alTail(args)))
+					},
+				)
+			} else {
+				return nil
+			}
+		} else if alTruthy(xalPackedVecBaseP(s)) {
+			return alAnd((n == 1), func() any { return xalVecLenLitP(alHead(args)) })
 		} else if (alEqual(s, "list") ||
-			alEqual(s, "vec") ||
 			alEqual(s, "pvec") ||
 			alEqual(s, "?") ||
 			alEqual(s, "future") ||
@@ -19400,10 +20440,7 @@ func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 											return alAnd(
 												(!alTruthy(xalKnownTypeSymP(alHead(args)))),
 												func() any {
-													return func() any {
-														ar := xalModTypeAritySym(alHead(args), env)
-														return ((!(ar == nil)) && (ar == 0))
-													}()
+													return xalTmapEntryIsZeroP(xalModTypeAritySym(alHead(args), env))
 												},
 											)
 										},
@@ -19439,14 +20476,9 @@ func xalModTypeExprPWith(expr any, env any, allowBang any, inArg any) any {
 		} else {
 			ar := xalModTypeAritySym(hd, env)
 			return alAnd(
-				(!(ar == nil)),
+				pairp(ar),
 				func() any {
-					return alAnd(
-						(ar > 0),
-						func() any {
-							return alAnd((n == ar), func() any { return xalModTypeExprListP(args, env, nil) })
-						},
-					)
+					return alAnd((n == xalProperListLen(ar)), func() any { return xalModCheckTypeAppArgsP(args, ar, env) })
 				},
 			)
 		}
@@ -20088,9 +21120,13 @@ func xalModRetIsRefinementP(rawret any, env any) any {
 				return alOr(mres, func() any { return xalRetPredHeadP(p0) })
 			}
 		} else {
-			ar := xalModTypeAritySym(t0, env)
-			if ((!(ar == nil)) && (ar > 0)) {
-				if ((ar == 1) && (!alTruthy(mres)) && alTruthy(xalModTypeExprPWith(p0, env, nil, true))) {
+			ent := xalModTypeAritySym(t0, env)
+			ar := xalTmapEntryArity(ent)
+			if (ar > 0) {
+				if ((ar == 1) &&
+					(!alTruthy(mres)) &&
+					pairp(ent) &&
+					alTruthy(func() any { if alEq(alHead(ent), alSym("eff")) { return xalFnEffSpecShapeP(p0) }; return xalModTypeExprPWith(p0, env, nil, true) }())) {
 					return nil
 				} else if alTruthy(mres) {
 					return true
@@ -20373,7 +21409,7 @@ func xalModRwTopList(forms any, env any, stk any, acc any) any {
 					return xalLetOk(
 						hr(xalParseTypeAliasHeaderChecked(alHead(alTail(f))))(),
 						func() any {
-							tpset := xalModStrListToMap(alTail(hr), map[any]any{})
+							tpset := xalModStrListToMap(alAt(hr, 2), map[any]any{})
 							nhdr := xalModRwTopHdr(alHead(alTail(f)), curmod)
 							return xalLetOk(
 								(tr(xalModRwType(nth(2, f), tpset, env)))(),
@@ -20400,10 +21436,11 @@ func xalModRwTopList(forms any, env any, stk any, acc any) any {
 				if (hdr == nil) {
 					return alCons(nil, "Module error: invalid struct definition")
 				} else {
-					tpset := xalModStrListToMap(alTail(hdr), map[any]any{})
+					tparams := alAt(hdr, 2)
+					tpset := xalModStrListToMap(tparams, map[any]any{})
 					allTm := xalModAllTypesEnv(env)
 					symTm := xalModToSymTmap(mapKeys(allTm), allTm, map[any]any{})
-					fields := xalDefstructRawFieldsWith(alTail(alTail(f)), symTm, alTail(hdr))
+					fields := xalDefstructRawFieldsWith(alTail(alTail(f)), symTm, tparams)
 					nhdr := xalModRwTopHdr(alHead(alTail(f)), curmod)
 					return xalLetOk(
 						(fr(xalModRwStructFields(fields, tpset, env, nil)))(),
@@ -20415,7 +21452,7 @@ func xalModRwTopList(forms any, env any, stk any, acc any) any {
 				if (hdr == nil) {
 					return alCons(nil, "Module error: invalid data definition")
 				} else {
-					tpset := xalModStrListToMap(alTail(hdr), map[any]any{})
+					tpset := xalModStrListToMap(alAt(hdr, 2), map[any]any{})
 					nhdr := xalModRwTopHdr(alHead(alTail(f)), curmod)
 					return xalLetOk(
 						(vr(xalModRwDataVars(alTail(alTail(f)), curmod, tpset, env, nil)))(),
@@ -24412,7 +25449,7 @@ func xalStPrepWave2(leanBin any, tmpDir any, usePre any) any {
 			"(def (bad i64) ((x i64)) -> i64 x)",
 			"(def (bad !io) ((x i64)) -> i64 x)",
 			"(def (bad !vec) ((x i64)) -> i64 x)",
-			"(type (Bad !a) i64)",
+			"(type (Bad !io) i64)",
 			"(def (bad a/b) ((x i64)) -> i64 x)",
 			"(def (bad 123) ((x i64)) -> i64 x)",
 			"(def (bad a . b) ((x a)) -> a x)",
@@ -25042,9 +26079,9 @@ func xalStT7NegSrcs() any {
 		"(def bad-e5 ((f (fn (i64) i64 (!io !e)))) -> i64 !io 0)",
 		"(def bad-e6 ((f (fn (i64) i64 (!pure !io)))) -> i64 !io 0)",
 		"(type BadE7 (fn (i64) i64 !e))",
-		"(struct (BadE8 !e) (x i64))",
-		"(data (BadE9 !e) (MkE9 (x i64)))",
-		"(type (BadE10 !e) i64)",
+		"(struct (BadE8 !io) (x i64))",
+		"(data (BadE9 !pure) (MkE9 (x i64)))",
+		"(type (BadE10 !vec) i64)",
 		"(def (bad-e11 !io) ((x i64)) -> i64 x)",
 		"(def (bad-e12 !pure) ((x i64)) -> i64 x)",
 		"(def (bad-e13 !vec) ((x i64)) -> i64 x)",
@@ -25799,6 +26836,340 @@ func xalStFinishT9aTypes(leanBin any, tmpDir any, prep any, resMap any, usePre a
 	}
 }
 
+// Positive Wave-T9B effect-parameterized types and length-indexed vector parity source for live Lean 4.36.0.
+// local
+func xalStT9bPosSrc() any {
+	return alCat("(type (Handler9 !e) (fn (i64) i64 !e))\n", "(type (DualHandler9 !a !b) (pair (Handler9 !a) (Handler9 !b)))\n", "(type PureHandler9 (Handler9 !pure))\n", "(type EmptyHandler9 (Handler9 ()))\n", "(type IoHandler9 (Handler9 !io))\n", "(type I64V4 (i64-vec 4))\n", "(type UI64V4 (!i64-vec 4))\n", "(type PlainV3 (vec i64 3))\n", "(type ZeroV (i64-vec 0))\n", "(type MaxV (u8-vec 1048576))\n", "(struct (Router9 !e) (handler (fn (i64) i64 !e)))\n", "(defstruct (TaggedRouter9 !e) (tag i64) (handler (Handler9 !e)))\n", "(struct (PureBox9 !e) (val i64))\n", "(data (Pipe9 a !e) (PNone9) (PVal9 (v a)) (PStep9 (f (fn (a) a !e))))\n", "(data (RevPipe9 !e a) (RPNone9) (RPVal9 (v a)) (RPStep9 (f (fn (a) a !e))))\n", "(type (PipeAlias9 a !e) (Pipe9 a !e))\n", "(type IoRouter9 (Router9 !io))\n", "(module T9BMod\n", "  (export MHandler MRouter make-MRouter MRouter-p MRouter-tag MVec4 m-get3 m-run-io)\n", "  (type (MHandler !e) (fn (i64) i64 !e))\n", "  (type MVec4 (i64-vec 4))\n", "  (struct (MRouter !e) (tag i64) (h (MHandler !e)))\n", "  (def m-get3 ((v MVec4)) -> i64 (ensures (= result (i64-vec-ref v 3))) (i64-vec-ref v 3))\n", "  (def m-run-io ((r (MRouter !io))) -> i64 !io (funcall (mrouter-h r) 1)))\n", "(import T9BMod :as t9b)\n", "(def (router-id9 !e) ((r (Router9 !e))) -> (Router9 !e) r)\n", "(def (router-mk9 !e) ((h (Handler9 !e))) -> (Router9 !e) (make-router9 h))\n", "(def (router-get9 !e) ((r (Router9 !e))) -> (Handler9 !e) (router9-handler r))\n", "(def router-pure-id ((r (Router9 !pure))) -> (Router9 ()) r)\n", "(def (dual-id9 !a !b) ((d (DualHandler9 !a !b))) -> (DualHandler9 !a !b) d)\n", "(def (tagged-tag9 !e) ((r (TaggedRouter9 !e))) -> i64 (taggedrouter9-tag r))\n", "(def (purebox-get9 !e) ((b (PureBox9 !e))) -> i64 (purebox9-val b))\n", "(def (pipe-tag9 a !e) ((p (Pipe9 a !e))) -> i64 (match p ((PNone9) 0) ((PVal9 _) 1) ((PStep9 _) 2)))\n", "(def (revpipe-tag9 !e a) ((p (RevPipe9 !e a))) -> i64 (match p ((RPNone9) 0) ((RPVal9 _) 1) ((RPStep9 _) 2)))\n", "(def (pipe-alias-tag9 a !e) ((p (PipeAlias9 a !e))) -> i64 (pipe-tag9 p))\n", "(def run-io-router ((r (Router9 !io))) -> i64 !io (funcall (router9-handler r) 1))\n", "(def run-io-pipe ((p (Pipe9 i64 !io))) -> i64 !io (match p ((PNone9) 0) ((PVal9 n) n) ((PStep9 f) (funcall f 1))))\n", "(def run-io-alias ((h IoHandler9) (r IoRouter9)) -> i64 !io (funcall h (funcall (router9-handler r) 1)))\n", "(def get3-bare ((v (i64-vec 4))) -> i64 (i64-vec-ref v 3))\n", "(def get3-spec ((v (i64-vec 4))) -> i64 (ensures (= result (i64-vec-ref v 3))) (i64-vec-ref v 3))\n", "(def len4-i64 ((v I64V4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n", "(def len4-uniq ((v UI64V4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n", "(def set-get3-i64 ((v (i64-vec 4)) (x i64)) -> i64 (ensures (= result x)) (i64-vec-ref (i64-vec-set v 3 x) 3))\n", "(def set-preserves-other ((v (i64-vec 4)) (x i64)) -> i64 (ensures (= result (i64-vec-ref v 1))) (i64-vec-ref (i64-vec-set v 3 x) 1))\n", "(def mk4-i64 () -> (i64-vec 4) (ensures (= (i64-vec-len result) 4)) (i64-vec-make 4 7))\n", "(def mk-req4 ((n i64)) -> (i64-vec 4) (requires (= n 4)) (ensures (= (i64-vec-len result) 4)) (i64-vec-make n 0))\n", "(def set0-i64 ((v (i64-vec 4))) -> (i64-vec 4) (ensures (= (i64-vec-len result) 4)) (i64-vec-set v 0 99))\n", "(def compose-get3 ((v (i64-vec 4))) -> i64 (ensures (= result (i64-vec-ref v 3))) (get3-bare (set0-i64 v)))\n", "(def compose-mk4 () -> i64 (ensures (= result 7)) (get3-bare (mk4-i64)))\n", "(def i32-add4 ((a (i32-vec 4)) (b (i32-vec 4))) -> (i32-vec 4) (ensures (= (i32-vec-len result) 4)) (i32-vec-add a b))\n", "(def i32-dot4 ((a (i32-vec 4)) (b (i32-vec 4))) -> i64 (ensures (= result (i32-vec-dot a b))) (i32-vec-dot a b))\n", "(def u8-last4 ((v (u8-vec 4))) -> i64 (ensures (and (>= result 0) (<= result 255))) (u8-vec-ref v 3))\n", "(def u8-find-end ((v (u8-vec 4))) -> i64 (ensures (= result -1)) (u8-vec-find v 65 4))\n", "(def f32-len4 ((v (f32-vec 4))) -> i64 (ensures (= result 4)) (f32-vec-len v))\n", "(def f32-add4 ((a (f32-vec 4)) (b (f32-vec 4))) -> (f32-vec 4) (ensures (= (f32-vec-len result) 4)) (f32-vec-add a b))\n", "(def f64-len4 ((v (f64-vec 4))) -> i64 (ensures (= result 4)) (len v))\n", "(def zero-len ((v ZeroV)) -> i64 (ensures (= result 0)) (i64-vec-len v))\n", "(def max-len ((v MaxV)) -> i64 (ensures (= result 1048576)) (u8-vec-len v))\n", "(def let-vlen4 ((v (i64-vec 4))) -> i64 (ensures (= result (i64-vec-ref v 2))) (let (((w (i64-vec 4)) v)) (i64-vec-ref w 2)))\n", "(def use-mod-v4 ((v t9b/MVec4)) -> i64 (ensures (= result (i64-vec-ref v 3))) (t9b/m-get3 v))\n", "(def plain-v3 ((v PlainV3)) -> i64 (vec-ref v 2))\n", "(def plain-uv3 ((v (!vec i64 3))) -> i64 (vec-ref v 2))\n", "(def opt-v4 ((v (? (i64-vec 4)))) -> i64 (if (null v) 0 (i64-vec-len v)))\n", "(def union-v48 ((v (or (i64-vec 4) (i64-vec 8)))) -> i64 (i64-vec-len v))\n", "(struct VBox9 (v (i64-vec 4)) (fv (f32-vec 2)) (pv (vec i64 3)))\n", "(data VData9 (MkVD9 (v (i64-vec 4))))\n", "(def lam-v4 ((v (i64-vec 4))) -> i64 ((lambda ((x (i64-vec 4))) -> i64 (i64-vec-ref x 3)) v))\n", "(law law-t9b-purebox () (purebox-get9 (make-purebox9 42)) 42)\n", "(law law-t9b-pipe-none () (pipe-tag9 (PNone9)) 0)\n", "(law law-t9b-pipe-val () (pipe-tag9 (PVal9 7)) 1)\n", "(law law-t9b-revpipe-val () (revpipe-tag9 (RPVal9 9)) 1)\n", "(law law-t9b-pipe-alias () (pipe-alias-tag9 (PNone9)) 0)\n", "(law law-t9b-get3 () (get3-bare (i64-vec-make 4 11)) 11)\n", "(law law-t9b-plain-v3 () (plain-v3 (vec 10 20 30)) 30)\n", "(law law-t9b-plain-uv3 () (plain-uv3 (vec 10 20 30)) 30)\n", "(law law-t9b-opt-v4-nil () (opt-v4 nil) 0)\n", "(law law-t9b-opt-v4-ok () (opt-v4 (i64-vec-make 4 1)) 4)\n", "(law law-t9b-union-v4 () (union-v48 (i64-vec-make 4 1)) 4)\n", "(law law-t9b-union-v8 () (union-v48 (i64-vec-make 8 1)) 8)\n", "(law law-t9b-vbox () (get3-bare (vbox9-v (make-vbox9 (i64-vec-make 4 9) (f32-vec-make 2 0) (vec 1 2 3)))) 9)\n", "(law law-t9b-vdata () (match (MkVD9 (i64-vec-make 4 5)) ((MkVD9 v) (i64-vec-len v)) (_ 0)) 4)\n", "(law law-t9b-lam-v4 () (lam-v4 (i64-vec-make 4 17)) 17)\n")
+}
+
+// Extraction-time rejections for Wave-T9B: forbidden effect binders, undeclared `!e`, impure instantiations, indirect calls, and invalid vector lengths.
+// local
+func xalStT9bExtractNegs() any {
+	return []any{
+		"(struct (Bad1 !io) (x i64))",
+		"(struct (Bad2 !dyn) (x i64))",
+		"(struct (Bad3 !fs) (x i64))",
+		"(struct (Bad4 !fs-ro) (x i64))",
+		"(struct (Bad5 !net) (x i64))",
+		"(struct (Bad6 !exec) (x i64))",
+		"(struct (Bad7 !actors) (x i64))",
+		"(struct (Bad8 !jit) (x i64))",
+		"(struct (Bad9 !try) (x i64))",
+		"(struct (Bad10 !pure) (x i64))",
+		"(defstruct (Bad11 !io) (x i64))",
+		"(data (Bad12 !fs) (Mk12 (x i64)))",
+		"(data (Bad13 !pure) (Mk13 (x i64)))",
+		"(type (Bad14 !net) i64)",
+		"(type (Bad15 !dyn) i64)",
+		"(struct (BadU1 !vec) (x i64))",
+		"(struct (BadU2 !map) (x i64))",
+		"(struct (BadU3 !i64-vec) (x i64))",
+		"(struct (BadU4 !f64-vec) (x i64))",
+		"(data (BadU5 !f32-vec) (MkU5))",
+		"(data (BadU6 !i32-vec) (MkU6))",
+		"(type (BadU7 !u8-vec) i64)",
+		"(struct (BadD1 !e !e) (x i64))",
+		"(struct (BadD2 !e !E) (x i64))",
+		"(data (BadD3 a !e !e) (MkD3 (x a)))",
+		"(type (BadD4 !e !e) (fn (i64) i64 !e))",
+		"(struct (BadSl1 !a/b) (x i64))",
+		"(data (BadSl2 !a/b) (MkSl2))",
+		"(type (BadSl3 !a/b) i64)",
+		"(struct (BadB1 !) (x i64))",
+		"(data (BadB2 !) (MkB2))",
+		"(type (BadB3 !) i64)",
+		"(struct BadUn1 (h (fn (i64) i64 !e)))",
+		"(struct (BadUn2 !e1) (h (fn (i64) i64 !e2)))",
+		"(data BadUn3 (MkUn3 (f (fn (i64) i64 !e))))",
+		"(data (BadUn4 a !e1) (MkUn4 (f (fn (a) a !e2))))",
+		"(type BadUn5 (fn (i64) i64 !e))",
+		"(type (BadUn6 !e1) (fn (i64) i64 !e2))",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (struct BadUn7 (r (R !e)))",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (type BadUn8 (R !e))",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r R)) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e !e))) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r (R i64))) -> i64 0)",
+		"(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P i64))) -> i64 0)",
+		"(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P !e i64))) -> i64 0)",
+		"(type (H !e) (fn (i64) i64 !e)) (def f ((h (H i64))) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def f ((r (R !io))) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def f () -> (R !fs) nil)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R (!io !e)))) -> i64 0)",
+		"(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def f ((p (P i64 !net))) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def f ((x (or (R !io) i64))) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def f ((x (? (R !dyn)))) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (struct BadWrap (r (R !io)))",
+		"(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (data BadWrapD (Mk (p (P i64 !exec))))",
+		"(type (H !e) (fn (i64) i64 !e)) (def f ((h (H !io))) -> i64 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 !e (funcall (r-h r) 1))",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 ((r-h r) 1))",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 (let ((g (r-h r))) (g 1)))",
+		"(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P i64 !e))) -> i64 (match p ((PN) 0) ((PS g) (g 1))))",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def bad-c ((r (R !pure))) -> i64 (ensures (= result 1)) (progn (r-h r) 1))",
+		"(def bad-v1 ((v (vec i64 -1))) -> i64 0)",
+		"(def bad-v2 ((v (!vec i64 -1))) -> i64 0)",
+		"(def bad-v3 ((v (i64-vec -1))) -> i64 0)",
+		"(def bad-v4 ((v (i32-vec -1))) -> i64 0)",
+		"(def bad-v5 ((v (u8-vec -1))) -> i64 0)",
+		"(def bad-v6 ((v (f64-vec -1))) -> i64 0)",
+		"(def bad-v7 ((v (f32-vec -1))) -> i64 0)",
+		"(def bad-v8 ((v (!i64-vec -1))) -> i64 0)",
+		"(def bad-v9 ((v (vec i64 1048577))) -> i64 0)",
+		"(def bad-v10 ((v (i64-vec 1048577))) -> i64 0)",
+		"(def bad-v11 ((v (u8-vec 2000000))) -> i64 0)",
+		"(def bad-v12 ((v (i64-vec 9999999999999999999999999))) -> i64 0)",
+		"(def bad-v13 ((v (vec i64 n))) -> i64 0)",
+		"(def bad-v14 ((v (i64-vec n))) -> i64 0)",
+		"(def bad-v15 ((v (i64-vec \"4\"))) -> i64 0)",
+		"(def bad-v16 ((v (i64-vec (4)))) -> i64 0)",
+		"(def bad-v17 ((v (vec i64 (+ 2 2)))) -> i64 0)",
+		"(def bad-v18 ((v (i64-vec nil))) -> i64 0)",
+		"(def bad-v19 ((v (i64-vec t))) -> i64 0)",
+		"(def bad-v20 ((v (i64-vec))) -> i64 0)",
+		"(def bad-v21 ((v (i64-vec 4 5))) -> i64 0)",
+		"(def bad-v22 ((v (vec i64 4 5))) -> i64 0)",
+		"(def bad-v23 ((v (!i64-vec))) -> i64 0)",
+		"(def bad-vu1 ((v (list (!i64-vec 4)))) -> i64 0)",
+		"(def bad-vu2 ((v (or (!i64-vec 4) str))) -> i64 0)",
+		"(def bad-vu3 ((v (? (!vec i64 4)))) -> i64 0)",
+		"(struct BadVUS (v (!i64-vec 4)))",
+		"(data BadVUD (MkVUD (v (!vec i64 4))))",
+		"(def bad-vul () (lambda ((v (!i64-vec 4))) 0))",
+		"(def bad-vub (x) (bind ((v (!i64-vec 4))) (values x) 0))",
+		"(def bad-oob ((v (i64-vec 4))) -> i64 (i64-vec-ref v 4))",
+		"(def bad-neg ((v (i64-vec 4))) -> i64 (i64-vec-ref v -1))",
+		"(def bad-z ((v (i64-vec 0))) -> i64 (i64-vec-ref v 0))",
+		"(def bad-add ((a (i32-vec 4)) (b (i32-vec 5))) -> i32-vec (i32-vec-add a b))",
+		"(def bad-ret ((v (i64-vec 3))) -> (i64-vec 4) (ensures (= (i64-vec-len result) 3)) v)",
+		"(def get3 ((v (i64-vec 4))) -> i64 (i64-vec-ref v 3)) (def bad-call ((v (i64-vec 3))) -> i64 (ensures (= result 0)) (get3 v))",
+		"(def bad-let ((xs i64-vec)) -> i64 (ensures (= result 0)) (let (((w (i64-vec 4)) xs)) 0))",
+		"(struct VB (v (i64-vec 4))) (def bad-box ((xs i64-vec)) -> i64 (ensures (= result 0)) (let ((b (make-vb xs))) 0))",
+		"(def bad-cv ((v (vec i64 4))) -> i64 (ensures (>= result 0)) 0)",
+		"(def mk ((n i64)) -> (i64-vec 4) (requires (= n 4)) (ensures (= (i64-vec-len result) 4)) (i64-vec-make n 0)) (def use ((n i64)) -> i64 (ensures (= result 0)) (i64-vec-ref (mk n) 3))",
+		"(def bad-mk ((v (i64-vec 3))) -> (i64-vec 4) v) (def use ((v (i64-vec 3))) -> i64 (i64-vec-ref (bad-mk v) 3))",
+		"(def set0 ((v (i64-vec 4))) -> (i64-vec 4) (i64-vec-set v 0 99)) (def bad-use ((v (i64-vec 3))) -> i64 (i64-vec-ref (set0 v) 3))",
+		"(def mk ((n i64)) -> (i64-vec 4) (requires (= n 4)) (ensures (= (i64-vec-len result) 4)) (i64-vec-make n 0)) (def get3 ((v (i64-vec 4))) -> i64 (i64-vec-ref v 3)) (def use ((n i64)) -> i64 (ensures (= result 0)) (get3 (mk n)))",
+		"(def rec-mk ((n i64)) -> (i64-vec 4) (if (<= n 0) (i64-vec-make 3 0) (rec-mk (- n 1)))) (def use ((n i64)) -> i64 (i64-vec-ref (rec-mk n) 3))",
+	}
+}
+
+// Wave-T9B unsound laws and specs that MUST extract cleanly and be REFUTED by the live Lean 4.36.0 kernel.
+// local
+func xalStT9bKernelNegs() any {
+	return []any{
+		"(struct (R !e) (h (fn (i64) i64 !e))) (def (f !e) ((r (R !e))) -> i64 0) (law bogus-r-int () (f 42) 0)",
+		"(struct (R !e) (h (fn (i64) i64 !e))) (law bogus-r-ctor () (r-p (make-r 42)) t)",
+		"(struct (PureB !e) (x i64)) (def (f !e) ((b (PureB !e))) -> i64 (pureb-x b)) (law bogus-pb-str () (f (make-pureb \"bad\")) 0)",
+		"(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (def (f !e) ((p (P i64 !e))) -> i64 (match p ((PN) 0) ((PS _) 1))) (law bogus-p-int () (f 42) 0)",
+		"(data (P a !e) (PN) (PS (f (fn (a) a !e)))) (law bogus-p-ctor () (match (PS 42) ((PS _) 1) (_ 0)) 1)",
+		"(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-short () (f (i64-vec-make 3 0)) 0)",
+		"(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-long () (f (i64-vec-make 5 0)) 0)",
+		"(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-wrongty () (f (vec 1 2 3 4)) 0)",
+		"(def f ((v (i64-vec 4))) -> i64 0) (law bogus-i64-forall (v) (f v) 0)",
+		"(def f ((v (i32-vec 4))) -> i64 0) (law bogus-i32-short () (f (i32-vec-make 3 0)) 0)",
+		"(def f ((v (u8-vec 4))) -> i64 0) (law bogus-u8-long () (f (u8-vec-make 5 0)) 0)",
+		"(def f ((v (f32-vec 4))) -> i64 0) (law bogus-f32-short () (f (f32-vec-make 3 0)) 0)",
+		"(def f ((v (f64-vec 4))) -> i64 0) (law bogus-f64-wrong () (f (i64-vec-make 4 0)) 0)",
+		"(def f ((v (vec i64 4))) -> i64 0) (law bogus-vec-short () (f (vec 1 2 3)) 0)",
+		"(def f ((v (vec i64 4))) -> i64 0) (law bogus-vec-long () (f (vec 1 2 3 4 5)) 0)",
+		"(struct R3 (a i64) (b i64) (c i64)) (def f ((v (vec any 4))) -> i64 0) (law bogus-vec-raw () (f (make-r3 1 2 3)) 0)",
+		"(def f (v) -> (i64-vec 4) v) (law bogus-ret-i64-short () (i64-vec-len (f (i64-vec-make 3 0))) 3)",
+		"(def f (v) -> (vec i64 4) v) (law bogus-ret-vec-short () (vec-len (f (vec 1 2 3))) 3)",
+		"(def f ((v (? (i64-vec 4)))) -> i64 (if (null v) 0 1)) (law bogus-opt-v4-short () (f (i64-vec-make 3 0)) 1)",
+		"(def f ((v (or (i64-vec 4) (i64-vec 8)))) -> i64 0) (law bogus-union-v6 () (f (i64-vec-make 6 0)) 0)",
+		"(struct VB (v (i64-vec 4))) (law bogus-struct-v3 () (vb-p (make-vb (i64-vec-make 3 0))) t)",
+		"(struct VB (v (i64-vec 4))) (law bogus-struct-upd-v3 () (vb-p (vb-with-v (make-vb (i64-vec-make 4 0)) (i64-vec-make 3 0))) t)",
+		"(data VD (MkVD (v (i64-vec 4)))) (law bogus-data-v3 () (match (MkVD (i64-vec-make 3 0)) ((MkVD _) 1) (_ 0)) 1)",
+		"(law bogus-lam-v3 () ((lambda ((v (i64-vec 4))) 0) (i64-vec-make 3 0)) 0)",
+		"(law bogus-lam-ret-v3 () (i64-vec-len ((lambda (v) -> (i64-vec 4) v) (i64-vec-make 3 0))) 3)",
+		"(def bad-len ((v (i64-vec 4))) -> i64 (ensures (= result 5)) (i64-vec-len v))",
+		"(def bad-elem ((v (i64-vec 4))) -> i64 (ensures (= result 42)) (i64-vec-ref v 3))",
+		"(def bad-set ((v (i64-vec 4)) (x i64)) -> i64 (ensures (= result (+ x 1))) (i64-vec-ref (i64-vec-set v 3 x) 3))",
+	}
+}
+
+// Prepares the Wave-T9B effect-parameter and length-indexed vector parity self-test (positive file, rejections, and kernel negatives).
+// local
+// !caps: !fs
+func xalStPrepT9bTypes(leanBin any, tmpDir any, usePre any) any {
+	negs := xalStT9bExtractNegs()
+	f64Negs := []any{
+		"(def bad-vf1 ((v (i64-vec 4.0))) -> i64 0)",
+		"(def bad-vf2 ((v (vec i64 3.5))) -> i64 0)",
+	}
+	allRej := alAnd(xalStAllRejectedP(negs), func() any { return xalStAllParseFailP(f64Negs) })
+	rejCnt := alWrap((xalProperListLen(negs) + xalProperListLen(f64Negs)))
+	pres := xalParseLisp(xalStT9bPosSrc())
+	if (allRej == nil) {
+		return []any{alSym("done"), nil, "T9B negative extraction parity case was not rejected"}
+	} else if (alHead(pres) == nil) {
+		return []any{alSym("done"), nil, alTail(pres)}
+	} else if (leanBin == nil) {
+		return []any{alSym("skip")}
+	} else {
+		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "T9BParityTest", usePre)
+		if (ok == nil) {
+			return []any{alSym("done"), nil, alCat("T9B positive suite failed to extract: ", leanCode)}
+		} else {
+			p := alCat(tmpDir, "/t9b_parity.lean")
+			hasModel := alAnd(
+				xalStrContainsP(leanCode, "aIsVecLen 3"),
+				func() any {
+					return alAnd(
+						xalStrContainsP(leanCode, "aIsI64VecLen 4"),
+						func() any {
+							return alAnd(
+								xalStrContainsP(leanCode, "aIsI32VecLen 4"),
+								func() any {
+									return alAnd(
+										xalStrContainsP(leanCode, "aIsU8VecLen 4"),
+										func() any {
+											return alAnd(
+												xalStrContainsP(leanCode, "aIsF32VecLen 4"),
+												func() any {
+													return alAnd(
+														xalStrContainsP(leanCode, "aIsF64VecLen 4"),
+														func() any {
+															return alAnd(
+																xalStrContainsP(leanCode, ".length = 4"),
+																func() any {
+																	return alAnd(
+																		xalStrContainsP(leanCode, "def get3_bare_typed"),
+																		func() any {
+																			return alAnd(
+																				xalStrContainsP(leanCode, "theorem get3_spec_spec"),
+																				func() any {
+																					return alAnd(
+																						xalStrContainsP(leanCode, "theorem len4_i64_spec"),
+																						func() any {
+																							return alAnd(
+																								xalStrContainsP(leanCode, "theorem set_get3_i64_spec"),
+																								func() any {
+																									return alAnd(
+																										xalStrContainsP(leanCode, "theorem compose_get3_spec"),
+																										func() any {
+																											return alAnd(
+																												xalStrContainsP(leanCode, "theorem compose_mk4_spec"),
+																												func() any {
+																													return alAnd(
+																														xalStrContainsP(leanCode, "theorem i32_add4_spec"),
+																														func() any {
+																															return alAnd(
+																																xalStrContainsP(leanCode, "theorem u8_last4_spec"),
+																																func() any {
+																																	return alAnd(
+																																		xalStrContainsP(leanCode, "theorem f32_add4_spec"),
+																																		func() any {
+																																			return alAnd(
+																																				xalStrContainsP(leanCode, "theorem f64_len4_spec"),
+																																				func() any {
+																																					return xalStrContainsP(leanCode, "theorem use_mod_v4_spec")
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			noEffIo := ((!(alTruthy(xalStrContainsP(leanCode, "def run_io_router")))) &&
+				(!(alTruthy(xalStrContainsP(leanCode, "def run_io_pipe")))) &&
+				(!(alTruthy(xalStrContainsP(leanCode, "def run_io_alias")))) &&
+				(!(alTruthy(xalStrContainsP(leanCode, "def t9bmod_m_run_io")))))
+			noSorrySrc := (!(alTruthy(xalStrContainsP(leanCode, "sorry"))))
+			nr := func() any {
+				writeFile(p, leanCode)
+				return xalStPrepNegBatches(xalStT9bKernelNegs(), tmpDir, "T9BNeg", 0, nil, nil)
+			}()
+			return []any{
+				alSym("run"),
+				alCons([]any{"t9b_parity", p}, alHead(nr)),
+				[]any{p, dcnt, rejCnt, noSorrySrc, hasModel, noEffIo, alTail(nr)},
+			}
+		}
+	}
+}
+
+// Checks live Lean 4.36.0 kernel results for the Wave-T9B suite (positive proofs + kernel negatives refuted, 0 sorry, 0 warnings).
+// local
+// !caps: (!io !exec)
+func xalStFinishT9bTypes(leanBin any, tmpDir any, prep any, resMap any, usePre any) any {
+	tag := alAt(prep, 0)
+	if alEq(tag, alSym("skip")) {
+		return xalStSkip("t9b-types-parity-lean4")
+	} else if alEq(tag, alSym("done")) {
+		return xalStReport("t9b-types-parity-lean4", alAt(prep, 1), alAt(prep, 2))
+	} else {
+		st := alAt(prep, 2)
+		p := alAt(st, 0)
+		dcnt := alAt(st, 1)
+		rejCnt := alAt(st, 2)
+		noSorrySrc := alAt(st, 3)
+		hasModel := alAt(st, 4)
+		noEffIo := alAt(st, 5)
+		nkeys := alAt(st, 6)
+		ex := xalStGetLeanRes(leanBin, tmpDir, resMap, "t9b_parity", p, usePre)
+		rc := nth(0, ex)
+		out := nth(1, ex)
+		err := nth(2, ex)
+		noSorryAx := xalStNoSorryAxP(out, err)
+		noWarn := xalStNoWarnP(out, err)
+		kernOk := xalStTaNegsRefutedP(leanBin, tmpDir, resMap, nkeys, usePre)
+		pass := alAnd(
+			(rc == 0),
+			func() any {
+				return alAnd(
+					noSorrySrc,
+					func() any {
+						return alAnd(
+							noSorryAx,
+							func() any {
+								return alAnd(
+									noWarn,
+									func() any {
+										return alAnd(hasModel, func() any { return alAnd(noEffIo, func() any { return kernOk }) })
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xalStReport(
+			"t9b-types-parity-lean4",
+			pass,
+			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 warnings=0 defuns=", alStr(dcnt), " rejected=", alStr(rejCnt), " kernel_refuted=", alStr(xalProperListLen(xalStT9bKernelNegs()))) }; return alCat("rc=", alStr(rc), " warn_ok=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " has_model=", func() any { if alTruthy(hasModel) { return "t" }; return "nil" }(), " no_eff_io=", func() any { if alTruthy(noEffIo) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
+		)
+	}
+}
+
 // Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 // !caps: (!io !fs !exec !actors !try)
 func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
@@ -25845,6 +27216,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		k18 := xalStFinishR6(leanBin, tmpDir, xalStPrepR6(leanBin, tmpDir, usePre), nil, usePre)
 		k19 := xalStFinishW8(leanBin, tmpDir, xalStPrepW8(leanBin, tmpDir, usePre), nil, usePre)
 		k20 := xalStFinishT9aTypes(leanBin, tmpDir, xalStPrepT9aTypes(leanBin, tmpDir, usePre), nil, usePre)
+		k21 := xalStFinishT9bTypes(leanBin, tmpDir, xalStPrepT9bTypes(leanBin, tmpDir, usePre), nil, usePre)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -25899,7 +27271,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																				return alAnd(
 																																					k17,
 																																					func() any {
-																																						return alAnd(k18, func() any { return alAnd(k19, func() any { return k20 }) })
+																																						return alAnd(
+																																							k18,
+																																							func() any {
+																																								return alAnd(k19, func() any { return alAnd(k20, func() any { return k21 }) })
+																																							},
+																																						)
 																																					},
 																																				)
 																																			},
@@ -25963,8 +27340,9 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p18 := xalStPrepR6(leanBin, tmpDir, true)
 		p19 := xalStPrepW8(leanBin, tmpDir, true)
 		p20 := xalStPrepT9aTypes(leanBin, tmpDir, true)
+		p21 := xalStPrepT9bTypes(leanBin, tmpDir, true)
 		allJobs := xalStCollectJobs(
-			[]any{p9, p8, p3, p12, p16, p19, p20, p15, p4, p7, p17, p6, p2, p5, p13, p18},
+			[]any{p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18},
 			nil,
 		)
 		resMap := xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, threads, true)
@@ -25987,6 +27365,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k18 := xalStFinishR6(leanBin, tmpDir, p18, resMap, true)
 		k19 := xalStFinishW8(leanBin, tmpDir, p19, resMap, true)
 		k20 := xalStFinishT9aTypes(leanBin, tmpDir, p20, resMap, true)
+		k21 := xalStFinishT9bTypes(leanBin, tmpDir, p21, resMap, true)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -26041,7 +27420,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																				return alAnd(
 																																					k17,
 																																					func() any {
-																																						return alAnd(k18, func() any { return alAnd(k19, func() any { return k20 }) })
+																																						return alAnd(
+																																							k18,
+																																							func() any {
+																																								return alAnd(k19, func() any { return alAnd(k20, func() any { return k21 }) })
+																																							},
+																																						)
 																																					},
 																																				)
 																																			},
@@ -26122,7 +27506,7 @@ func xalRunSelfTestIn(opts map[string]any, tmpDir string) int64 {
 		},
 	)
 	ms := xalFormatMs((sysTimeNs() - t0))
-	print(alCat("SELF-TEST ", func() any { if alTruthy(allOk) { return func() any { if (leanBin == nil) { return "PASSED WITH 16 SKIPPED CHECKS (lean not found)" }; return "ALL PASSED" }() }; return "FAILED" }(), " in ", ms, " ms", func() any { if (leanBin == nil) { return " (16 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" }; return "" }()))
+	print(alCat("SELF-TEST ", func() any { if alTruthy(allOk) { return func() any { if (leanBin == nil) { return "PASSED WITH 17 SKIPPED CHECKS (lean not found)" }; return "ALL PASSED" }() }; return "FAILED" }(), " in ", ms, " ms", func() any { if (leanBin == nil) { return " (17 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" }; return "" }()))
 	if alTruthy(allOk) {
 		return 0
 	} else {

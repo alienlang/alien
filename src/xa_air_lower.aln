@@ -2101,6 +2101,26 @@
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons (car vvr)))))
 
+;; Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
+;; exact length `n`: the AIR kind test, then the element count the header stores at +3. The count load runs on
+;; the refined value, so its offset stays inside that kind's layout window for `xa-air-verify-mod`.
+;; `bok0`/`bfail` are nil for a standalone guard and name the chain's blocks inside a `(or ...)` union guard.
+(def xa-air-l-emit-tvec-retguard (v kind n bok0 bfail st)
+  (let* ((bl (xa-air-l-fresh-blk "tvl_" st))
+         (okr (xa-air-l-guard-ok-blk "tvok_" bok0 (cdr bl)))
+         (trr (xa-air-l-guard-fail-blk "tvtr_" bfail (cdr okr)))
+         (bok (car okr))
+         (btr (car trr))
+         (kr (xa-air-l-emit1 "tvk" "b1" "h.is" (list (list 'imm-kind kind) (list 'var v)) (cdr trr)))
+         (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) btr) (cdr kr)))
+         (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+         (vvr (xa-air-l-emit1 "tvv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" kind))) st2))
+         (lnr (xa-air-l-emit1 "tvln" "i64" "l.load" (list (list 'imm-type "i64") (list 'var (car vvr)) (list 'imm-i 3)) (cdr vvr)))
+         (lck (xa-air-l-emit1 "tvlk" "b1" "l.eq" (list (list 'var (car lnr)) (list 'imm-i n)) (cdr lnr))))
+    (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) bok btr) (cdr lck))
+      (xa-air-l-finish-guard-blks bok btr bfail)
+      (cons (car vvr)))))
+
 ;; Emit a runtime guard validating an ADT value: a plain boxed vector whose slot-0 fixnum tag lies in
 ;; `[base, base + nvars)`. Returns the `vec`-refined value so field reads inside the guarded region stay in bounds.
 (def xa-air-l-emit-adt-retguard (v base nvars bok0 bfail st)
@@ -2195,6 +2215,8 @@
      (xa-air-l-emit-pvec-retguard v nil nil st))
     ((and (pairp gk) (eq (car gk) 'tup))
      (xa-air-l-emit-tup-retguard v (nth 1 gk) nil nil st))
+    ((xa-air-l-gk-tvec-p gk)
+     (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
     (t (cons v st))))
 
 ;; True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
@@ -2204,7 +2226,7 @@
 ;; True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 ;; `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
 (def xa-air-l-gk-head-p (h)
-  (or (eq h 'or) (eq h 'opt) (eq h 'pvec) (eq h 'tup) (eq h 'adt)
+  (or (eq h 'or) (eq h 'opt) (eq h 'pvec) (eq h 'tup) (eq h 'adt) (eq h 'tvec)
       (eq h 'struct) (eq h 'raw-f64-struct) (eq h 'raw-i64-struct)))
 
 ;; Inner descriptor of a nullable guard descriptor, accepting the canonical `(list 'opt inner)` spelling and the
@@ -2254,6 +2276,7 @@
      (xa-air-l-emit-struct-retguard v gk bok bfail st))
     ((eq (car gk) 'pvec) (xa-air-l-emit-pvec-retguard v bok bfail st))
     ((eq (car gk) 'tup) (xa-air-l-emit-tup-retguard v (nth 1 gk) bok bfail st))
+    ((eq (car gk) 'tvec) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
     (t (xa-air-l-emit-guard-jump v bok st))))
 
 ;; Emit a short-circuiting chain of union member tests: the first member that accepts `v` jumps to `bok`, and
@@ -3168,6 +3191,7 @@
                            (cond
                              ((or (eq (car rg0) 'tup) (eq (car rg0) 'struct) (eq (car rg0) 'adt) (eq (car rg0) 'pvec))
                               (list "kind" "vec"))
+                             ((eq (car rg0) 'tvec) (list "kind" (nth 1 rg0)))
                              ((eq (car rg0) 'raw-f64-struct) (list "kind" "raw-f64-struct"))
                              ((eq (car rg0) 'raw-i64-struct) (list "kind" "raw-i64-struct"))
                              (t nil)))
@@ -7355,6 +7379,34 @@
     (xa-air-l-strip-opt-pfx (sub s 4 (len s)))
     s))
 
+;; True when string `s` starts with prefix `p` and carries at least one byte after it.
+(def xa-air-l-vn-pfx-p (s p)
+  (and (fx> (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+;; Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
+;; when the suffix is not a decimal count.
+(def xa-air-l-vn-mk (kind ns)
+  (let ((n (xa-air-l-parse-uint ns)))
+    (if (null n) nil (cons kind n))))
+
+;; Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
+;; `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
+;; plain boxed vector (subtag 104) of exactly `N` elements, exactly the shape `"tup:<N>"` already describes.
+(def xa-air-l-vn-spec (pt)
+  (cond
+    ((not (stringp pt)) nil)
+    ((xa-air-l-vn-pfx-p pt "vecn:") (xa-air-l-vn-mk "vec" (sub pt 5 (len pt))))
+    ((xa-air-l-vn-pfx-p pt "f64vn:") (xa-air-l-vn-mk "f64-vec" (sub pt 6 (len pt))))
+    ((xa-air-l-vn-pfx-p pt "i64vn:") (xa-air-l-vn-mk "i64-vec" (sub pt 6 (len pt))))
+    ((xa-air-l-vn-pfx-p pt "f32vn:") (xa-air-l-vn-mk "f32-vec" (sub pt 6 (len pt))))
+    ((xa-air-l-vn-pfx-p pt "i32vn:") (xa-air-l-vn-mk "i32-vec" (sub pt 6 (len pt))))
+    ((xa-air-l-vn-pfx-p pt "u8vn:") (xa-air-l-vn-mk "u8-vec" (sub pt 5 (len pt))))
+    (t nil)))
+
+;; True for a typed (non plain-vector) length-indexed guard descriptor `(tvec <air-kind> N)`.
+(def xa-air-l-gk-tvec-p (gk)
+  (and (pairp gk) (eq (car gk) 'tvec)))
+
 ;; Synthesize an inline primitive predicate expression for the inner type of an `"opt:<inner>"` guard.
 (def xa-air-l-cmod-prim-guard-expr (var-sym pt)
   (cond
@@ -7378,10 +7430,20 @@
     (t nil)))
 
 ;; Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-;; boxed/raw structs, and ADTs; non-optional `future` uses scalar `h.check`).
+;; the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
+;; scalar `h.check`).
 (def xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
   (cond
     ((not (stringp pt)) nil)
+    ((not (null (xa-air-l-vn-spec pt)))
+     ;; `"vecn:<N>"` reuses the plain-vec + exact-length pair of `"tup:<N>"`; a typed vector checks its own
+     ;; element-kind predicate and then the element count `len` reads from the header.
+     (let ((sp (xa-air-l-vn-spec pt)))
+       (if (equal (car sp) "vec")
+         (list 'and (list '__xa_plain_vec_p var-sym)
+               (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) (cdr sp)))
+         (list 'and (xa-air-l-cmod-prim-guard-expr var-sym (car sp))
+               (list '__xa_b_fx= (list '__xa_b_len var-sym) (cdr sp))))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n)
@@ -7584,6 +7646,7 @@
     "__xa_b_fxshr" "__xa_b_null" "__xa_b_f64p" "__xa_b_stringp" "__xa_b_symbolp" "__xa_b_pairp"
     "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_pidp" "__xa_b_futurep"
     "__xa_b_i64-vecp" "__xa_b_f64-vecp" "__xa_b_f32-vecp" "__xa_b_i32-vecp" "__xa_b_u8-vecp"
+    "__xa_b_len"
     "__xa_b_error" "and" "or" "if" "let" "quote"
     "__air_ret" "__air_tag" "__air_pcnt" "__air_pshf" "__air_proot" "__air_ptail"
     "__xa_plain_vec_p" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
@@ -7622,12 +7685,13 @@
       (xa-typ-stypes-has-ri64-ctor-p fname body st))))
 
 ;; Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
-;; excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:` types (`future` uses scalar `h.check`).
+;; excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:`/length-indexed types (`future` uses scalar `h.check`).
 (def xa-air-l-cmod-type-sym-name (tc allowbig)
   (cond
     ((and allowbig (equal tc 1)) nil)
     ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec")) nil)
     ((equal tc 1) "i64")
+    ((not (null (xa-air-l-vn-spec tc))) nil)
     ((stringp tc)
      (if (or (and (fx>= (len tc) 7) (equal (sub tc 0 7) "struct:"))
              (and (fx>= (len tc) 4) (equal (sub tc 0 4) "adt:"))
@@ -7676,12 +7740,17 @@
          (xa-air-err (cat "air-lower: unknown capability !" raw)))
         (t (xa-air-l-cmod-caps-mask (cdr dcaps) (fxor mask bit)))))))
 
-;; Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, or ADTs.
+;; Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, the
+;; Wave-T9B length-indexed vector descriptors, or ADTs.
 (def xa-air-l-cmod-struct-ret-guard-nonopt (pt cmod)
   (cond
     ((not (stringp pt)) nil)
     ((equal pt "pvec") (list 'pvec))
     ((equal pt "future") "future")
+    ((not (null (xa-air-l-vn-spec pt)))
+     ;; A plain `"vecn:<N>"` is exactly a `tup` check; a typed one keeps its element kind in the descriptor.
+     (let ((sp (xa-air-l-vn-spec pt)))
+       (if (equal (car sp) "vec") (list 'tup (cdr sp)) (list 'tvec (car sp) (cdr sp)))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n) nil (list 'tup n))))
@@ -7963,27 +8032,30 @@
     ((fx> (xa-list-len k) 3) (nth 3 k))
     (t nil)))
 
-;; AIR kind every value of struct/tuple kind `k` has: raw structs keep their subtag kind, the others are plain vectors.
+;; AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
+;; own subtag kind, the others are plain vectors.
 (def xa-air-l-cw-st-base (k)
   (cond
     ((and (eq (car k) 'S) (eq (nth 1 k) 'raw-f64-struct)) "raw-f64-struct")
     ((and (eq (car k) 'S) (eq (nth 1 k) 'raw-i64-struct)) "raw-i64-struct")
+    ((and (eq (car k) 'S) (eq (nth 1 k) 'tvec)) (nth 2 k))
     (t "vec")))
 
-;; Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else
-;; `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately unknown here: no
-;; caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+;; Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
+;; `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
+;; unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
 (def xa-air-l-cw-desc-kind-nonopt (d)
   (cond
     ((stringp d) d)
     ((xa-air-l-gk-or-p d) 'none)
     ((and (pairp d)
           (or (eq (car d) 'raw-f64-struct) (eq (car d) 'raw-i64-struct) (eq (car d) 'struct) (eq (car d) 'adt)
-              (eq (car d) 'pvec) (eq (car d) 'tup)))
+              (eq (car d) 'pvec) (eq (car d) 'tup) (eq (car d) 'tvec)))
      (cons 'S d))
     (t 'none)))
 
-;; Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `opt`), else `'none`.
+;; Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `tvec`, `opt`),
+;; else `'none`.
 (def xa-air-l-cw-desc-kind (d)
   (if (and (pairp d) (eq (car d) 'opt))
     (let ((ik (xa-air-l-cw-desc-kind-nonopt (xa-air-l-gk-opt-inner d))))
@@ -8023,9 +8095,11 @@
          (xa-air-l-cw-join (xa-air-l-cw-st-base a) (xa-air-l-cw-st-base b)))))))
 
 ;; True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
-;; struct kinds).
+;; struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
+;; their own header subtags and fail a plain `vec` check.
 (def xa-air-l-cw-vec-k-p (k)
-  (or (equal k "vec") (equal k "raw-f64-struct") (equal k "raw-i64-struct") (xa-air-l-cw-st-p k)))
+  (or (equal k "vec") (equal k "raw-f64-struct") (equal k "raw-i64-struct")
+      (and (xa-air-l-cw-st-p k) (not (and (eq (car k) 'S) (eq (nth 1 k) 'tvec))))))
 
 ;; True for a multiple-value kind `(mv k0 k1 ...)`.
 (def xa-air-l-cw-mv-p (k)
@@ -8176,6 +8250,8 @@
          (cond
            ((eq k0 'bot) 'bot)
            ((numberp (xa-air-l-cw-st-plain-len k0)) (list 'S 'tup (xa-air-l-cw-st-plain-len k0)))
+           ;; A functional `put` on a length-indexed typed vector keeps both its element kind and its length.
+           ((and (xa-air-l-cw-st-p k0) (eq (car k0) 'S) (eq (nth 1 k0) 'tvec)) k0)
            ((xa-air-l-cw-vec-k-p k0) "vec")
            ((or (equal k0 "map") (equal k0 "i64-vec") (equal k0 "f64-vec") (equal k0 "f32-vec") (equal k0 "i32-vec")
                 (equal k0 "u8-vec"))
@@ -11323,6 +11399,12 @@
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) (car bri) nil fail-blk nil src))
       (xa-air-h2l-open-blk (car bri) nil nil))))
 
+;; Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
+;; `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
+;; length, so the fact holds for every later read of the same value.
+(def xa-air-h2l-emit-const-len (nlen dst st)
+  (xa-air-h2l-emit-dst dst "val" "h.const" (list (list 'imm-i nlen)) nil st))
+
 ;; Lower the length of a typed vector or map (`rt_b_len` on a known one, `rt_b_i64_vec_len`, `rt_b_f64_vec_len`) inline
 ;; as the element count at +3, the runtime's own formula. Unless `known`, the tag-5/subtag-`sub` check comes first and a
 ;; mismatch calls `rtn` (cold) for its result or error.
@@ -11350,7 +11432,20 @@
 ;; against the count at +3, raw element load at +11 (the runtime routines' fast path). Every other case calls `rtn`
 ;; (cold): an unproven kind (`known` nil) failing the subtag check, a negative or out-of-range index, and an i64 element
 ;; outside the fixnum range. An f64 element joins unboxed into `f64-unbox-map`, boxed unless the box is elided.
-(def xa-air-h2l-emit-tvec-ref (ek rtn x-op i-op known const-k known-fix dst facts attrs st)
+;; `inb` (a constant index the vector-shape pass proved below a dominating exact or minimum length, see
+;; `xa-air-h2l-vs-inb-p`) drops the bounds check entirely; with a proven kind and an f64 element that leaves a
+;; single raw load with no cold path at all.
+(def xa-air-h2l-emit-tvec-ref (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
+  (if (and inb known (not (null const-k)) (eq ek 'f64))
+    ;; Proven kind + proven in-bounds constant index: one raw element load, zero checks, zero extra blocks.
+    (let ((er (xa-air-h2l-emit-fresh "f64" "l.load"
+                (list (list 'imm-type "f64") x-op (list 'imm-i (+ 11 (* 8 const-k)))) st)))
+      (cdr (xa-air-h2l-box-f64-to (car er) dst facts attrs (cdr er))))
+    (xa-air-h2l-emit-tvec-ref-chk ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)))
+
+;; Emit the checked form of a typed element read (see `xa-air-h2l-emit-tvec-ref`), skipping only the bounds
+;; comparison when `inb` proves the constant index is inside the vector's length.
+(def xa-air-h2l-emit-tvec-ref-chk (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
   (let* ((src (xa-air-h2l-st-src st))
          (brs (xa-air-h2l-fresh-blk st))
          (sblk (car brs))
@@ -11364,12 +11459,15 @@
                        (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
                   (cons (list 'var (car sr)) (cdr sr)))))
          (ui-op (car uir))
-         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr uir)))
-         (bndr (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
-         (brf (xa-air-h2l-fresh-blk (cdr bndr)))
-         (st3 (->> (cdr brf)
-                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car bndr) (car brf) nil sblk nil src))
-                (xa-air-h2l-open-blk (car brf) nil nil)))
+         (bce (and inb (not (null const-k))))
+         (st3 (if bce
+                (cdr uir)
+                (let* ((lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr uir)))
+                       (bndr (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
+                       (brf (xa-air-h2l-fresh-blk (cdr bndr))))
+                  (->> (cdr brf)
+                    (xa-air-h2l-close-blk (xa-air-h2l-br-term (car bndr) (car brf) nil sblk nil src))
+                    (xa-air-h2l-open-blk (car brf) nil nil)))))
          (ety (if (eq ek 'f64) "f64" "i64"))
          (er (if (not (null const-k))
                (xa-air-h2l-emit-fresh ety "l.load" (list (list 'imm-type ety) x-op (list 'imm-i (+ 11 (* 8 const-k)))) st3)
@@ -12549,6 +12647,8 @@
          (ak2h (xa-air-v-get-attr attrs "k2"))
          (ak2 (if (null ak2h) nil (cdr ak2h))))
     (cond
+      ((and (equal op "h.vec.len") (not (null (xa-air-h2l-vs-len-known dst st0))))
+       (xa-air-h2l-emit-const-len (xa-air-h2l-vs-len-known dst st0) dst st0))
       ((and (equal op "h.vec.len")
             has-a0
             (xa-air-h2l-op-may-be-kind-p (nth 0 args) kmap valtbl blocks "vec"))
@@ -12571,7 +12671,10 @@
                       (and (pairp orig-args) (xa-air-h2l-op-is-kind-p (nth 0 orig-args) kmap "vec"))
                       (and has-a0 (xa-air-h2l-op-is-kind-p (nth 0 args) kmap "vec"))
                       (and has-a0 (not (null (xa-air-h2l-vs-hdr-get (nth 0 args) st0))))))
-              (ck (xa-air-h2l-const-nonneg-idx (nth 1 args) is-i64 b-const 268435454)))
+              (ck0 (xa-air-h2l-const-nonneg-idx (nth 1 args) is-i64 b-const 268435454))
+              ;; A negative constant index the shape pass normalized against a proven exact length reads that
+              ;; slot directly (`v[-1]` of a length-4 vector is `v[3]`).
+              (ck (if (null ck0) (xa-air-h2l-vs-negk dst st0) ck0)))
          (xa-air-h2l-emit-vec-ref (nth 0 args) (nth 1 args) is-i64 kfix1 kvn kv ck dst st0)))
       ((and (equal op "h.str.len")
             has-a0
@@ -12643,6 +12746,10 @@
            ((and (equal cname "rt_b_numberp") (fx= (xa-list-len args) 2)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
             (xa-air-h2l-emit-numberp (nth 1 args) dst st0))
+           ((and (not (null dst)) (not (null (xa-air-h2l-vs-len-known dst st0)))
+                 (or (xa-air-h2l-vs-tlen-rt-p cname) (equal cname "rt_b_len"))
+                 (fx= (xa-list-len args) 2))
+            (xa-air-h2l-emit-const-len (xa-air-h2l-vs-len-known dst st0) dst st0))
            ((and (or (equal cname "rt_b_i64_vec_len") (equal cname "rt_b_f64_vec_len")) (fx= (xa-list-len args) 2)
                  (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
                  (not (null dst))
@@ -12660,11 +12767,13 @@
                    (kf2 (or (equal ak2 "fix") (not (null c2))
                             (xa-air-h2l-op-is-kind-p a1 kmap "fix")
                             (xa-air-h2l-op-known-fix-p a1 valtbl blocks)))
-                   (ck (xa-air-h2l-const-nonneg-idx a1 nil c2 268435454))
+                   (ck1 (xa-air-h2l-const-nonneg-idx a1 nil c2 268435454))
+                   (ck (if (null ck1) (xa-air-h2l-vs-negk dst st0) ck1))
                    (known (if (equal cname "rt_b_at")
                             (not (null tvk0))
-                            (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap (if (eq tvk 'f64) "f64-vec" "i64-vec")))))
-              (xa-air-h2l-emit-tvec-ref tvk cname (nth 1 args) a1 known ck kf2 dst facts attrs st0)))
+                            (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap (if (eq tvk 'f64) "f64-vec" "i64-vec"))))
+                   (inb (and (not (null ck)) (xa-air-h2l-vs-inb-p dst st0))))
+              (xa-air-h2l-emit-tvec-ref tvk cname (nth 1 args) a1 known ck kf2 inb dst facts attrs st0)))
            ((and (equal cname "rt_b_len") (fx= (xa-list-len args) 2)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
             (let* ((a0 (nth 1 args))
@@ -13475,8 +13584,10 @@
 ;;; regions a dominator-tree walk over the AIR-H blocks finds three redundancies before H->L lowering:
 ;;; - a length read (`h.vec.len`, or `rt_b_len`), or a constant-index `h.vec.ref` of a vector the function built with
 ;;;   `h.vec.new`, that a dominating read with the same key already performed is replaced by that read's result (skipped
-;;;   when the function updates containers in place); `rt_b_at` and other element reads are never reused, since a
-;;;   packed float, wide i64 or raw f64 struct element is boxed afresh by each read (`eq` must stay nil);
+;;;   when the function updates containers in place); every length key names the kind its read verified, so a read that
+;;;   must still check a vector kind never reuses a length another kind (or polymorphic `len`) produced; `rt_b_at` and
+;;;   other element reads are never reused, since a packed float, wide i64 or raw f64 struct element is boxed afresh by
+;;;   each read (`eq` must stay nil);
 ;;; - a lower bound on each value's length, from `vec-len`/`len` comparisons on single-predecessor branch edges, exact
 ;;;   `h.vec.new` sizes and completed constant-index reads, drops the plain-vector bounds check of a constant-index read
 ;;;   it covers (the check against the stored length, which equals both `vec-len` and `len` of a plain vector);
@@ -13492,8 +13603,68 @@
   (let ((is-i64 (equal (xa-air-v-op-type io valtbl) "i64")))
     (xa-air-h2l-const-nonneg-idx io is-i64 (if is-i64 nil (xa-air-h2l-const-fixnum io valtbl blocks)) 268435454)))
 
-;; Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N" `rt_b_len`,
-;; "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "V" `h.vec.new` (root = its result, k = its length).
+;; True for the runtime length routines of a vector family whose result is the element count the header stores at
+;; +3: exactly the quantity `vec-len`/`len` return and every element bounds check compares against.
+(def xa-air-h2l-vs-tlen-rt-p (cn)
+  (or (equal cn "rt_b_vec_len") (equal cn "rt_b_f64_vec_len") (equal cn "rt_b_i64_vec_len")
+      (equal cn "rt_b_f32_vec_len") (equal cn "rt_b_i32_vec_len") (equal cn "rt_b_u8_vec_len")))
+
+;; Kind a length routine verifies before returning the count, as the short tag the length keys carry: "gen" for
+;; polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
+;; vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
+;; dominating read produced under one kind never stands in for a read that must still verify a different one.
+(def xa-air-h2l-vs-len-kt (cn)
+  (cond
+    ((equal cn "rt_b_len") "gen")
+    ((equal cn "rt_b_vec_len") "vec")
+    ((equal cn "rt_b_f64_vec_len") "f64v")
+    ((equal cn "rt_b_i64_vec_len") "i64v")
+    ((equal cn "rt_b_f32_vec_len") "f32v")
+    ((equal cn "rt_b_i32_vec_len") "i32v")
+    ((equal cn "rt_b_u8_vec_len") "u8v")
+    (t nil)))
+
+;; Verified kind of a length-read descriptor tag, else nil for the element-read and `h.vec.new` tags. `h.vec.len`
+;; ("L") verifies the plain vector kind exactly as `rt_b_vec_len` ("Nvec") does, so both carry "vec".
+(def xa-air-h2l-vs-tag-kt (tag)
+  (cond
+    ((equal tag "L") "vec")
+    ((equal tag "Ngen") "gen")
+    ((equal tag "Nvec") "vec")
+    ((equal tag "Nf64v") "f64v")
+    ((equal tag "Ni64v") "i64v")
+    ((equal tag "Nf32v") "f32v")
+    ((equal tag "Ni32v") "i32v")
+    ((equal tag "Nu8v") "u8v")
+    (t nil)))
+
+;; Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
+;; each one was established by a routine that proved its vector kind before returning the element count.
+(def xa-air-h2l-vs-kind-tags ()
+  (list "vec" "f64v" "i64v" "f32v" "i32v" "u8v"))
+
+;; True for the runtime element-read routines of a typed vector: a completed read proves the stored count
+;; exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
+(def xa-air-h2l-vs-tref-rt-p (cn)
+  (or (equal cn "rt_b_f64_vec_ref") (equal cn "rt_b_i64_vec_ref") (equal cn "rt_b_f32_vec_ref")
+      (equal cn "rt_b_i32_vec_ref") (equal cn "rt_b_u8_vec_ref")))
+
+;; Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
+;; and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
+(def xa-air-h2l-vs-neg-idx (io valtbl blocks)
+  (let* ((is-i64 (equal (xa-air-v-op-type io valtbl) "i64"))
+         (k (cond
+              ((and is-i64 (eq (xa-air-v-op-tag io) 'imm-i)) (xa-air-v-op-arg1 io))
+              (is-i64 nil)
+              (t (let ((c (xa-air-h2l-const-fixnum io valtbl blocks))) (if (pairp c) (cdr c) nil))))))
+    ;; Generic comparisons: a raw `i64` immediate may be any 64-bit value, far outside the fixnum range.
+    (if (and (numberp k) (null (f64p k)) (< k 0) (> k -268435454)) k nil)))
+
+;; Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N<kind>" a
+;; length routine tagged with the kind it verifies ("Ngen" polymorphic `rt_b_len`, "Nvec", "Nf64v", "Ni64v",
+;; "Nf32v", "Ni32v", "Nu8v"), "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "T" constant-index
+;; typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
+;; (root = its result, k = its length).
 (def xa-air-h2l-vs-desc (op ins subst valtbl blocks)
   (if (not (or (equal op "call.rt") (string-eq-at op 0 "h.vec.")))
     nil
@@ -13508,19 +13679,33 @@
          (if (and (pairp args) (pairp (cdr args)))
            (let ((r (xa-air-h2l-vs-root (car args) subst))
                  (k (xa-air-h2l-vs-const-idx (nth 1 args) valtbl blocks)))
-             (if (or (null r) (null k)) nil (list "R" r k)))
+             (cond
+               ((null r) nil)
+               ((not (null k)) (list "R" r k))
+               (t
+                (let ((nk (xa-air-h2l-vs-neg-idx (nth 1 args) valtbl blocks)))
+                  (if (null nk) nil (list "G" r nk))))))
            nil))
         ((equal op "h.vec.new") (list "V" (car (car dsts)) (xa-list-len args)))
         ((and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
          (let ((cn (str (xa-air-v-op-arg1 (car args)))))
            (cond
-             ((and (equal cn "rt_b_len") (fx= (xa-list-len args) 2))
+             ((and (not (null (xa-air-h2l-vs-len-kt cn))) (fx= (xa-list-len args) 2))
               (let ((r (xa-air-h2l-vs-root (nth 1 args) subst)))
-                (if (null r) nil (list "N" r nil))))
+                (if (null r) nil (list (cat "N" (xa-air-h2l-vs-len-kt cn)) r nil))))
              ((and (equal cn "rt_b_at") (fx= (xa-list-len args) 3))
               (let ((r (xa-air-h2l-vs-root (nth 1 args) subst))
                     (k (xa-air-h2l-vs-const-idx (nth 2 args) valtbl blocks)))
                 (if (or (null r) (null k)) nil (list "A" r k))))
+             ((and (xa-air-h2l-vs-tref-rt-p cn) (fx= (xa-list-len args) 3))
+              (let ((r (xa-air-h2l-vs-root (nth 1 args) subst))
+                    (k (xa-air-h2l-vs-const-idx (nth 2 args) valtbl blocks)))
+                (cond
+                  ((null r) nil)
+                  ((not (null k)) (list "T" r k))
+                  (t
+                   (let ((nk (xa-air-h2l-vs-neg-idx (nth 2 args) valtbl blocks)))
+                     (if (null nk) nil (list "G" r nk)))))))
              (t nil))))
         (t nil)))))
 
@@ -13569,6 +13754,41 @@
   (let ((old (xa-sb-get-val root ml)))
     (if (or (fx< n 1) (and (not (null old)) (fx>= old n))) ml (xa-sb-put root n ml))))
 
+;; Key of the exact-length fact of `root` under verified kind `kt` in the length-fact map (`E|<kt>|<root>`): the
+;; length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
+;; verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
+;; from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
+(def xa-air-h2l-vs-exact-key (root kt)
+  (xa-cat4 "E|" kt "|" root))
+
+;; Record `length(root) == n` as verified under kind `kt` (a `len == N` branch edge, or the exact size of an
+;; `h.vec.new`). A later contradictory fact of the same kind simply replaces this one: it dominates, and two
+;; different exact lengths of one value make the code holding both unreachable.
+(def xa-air-h2l-vs-set-exact (root kt n ml)
+  (if (or (null root) (null kt) (fx< n 0)) ml (xa-sb-put (xa-air-h2l-vs-exact-key root kt) n ml)))
+
+;; Exact length proven for `root` under verified kind `kt`, else nil.
+(def xa-air-h2l-vs-exact-get (root kt ml)
+  (if (or (null root) (null kt)) nil (xa-sb-get-val (xa-air-h2l-vs-exact-key root kt) ml)))
+
+;; Exact length proven for `root` under any kind in `kts`, else nil. Only a read whose own verification is implied
+;; by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
+;; polymorphic `len` would return, and every negative constant index resolves against that same count once the
+;; read's own kind check has passed.
+(def xa-air-h2l-vs-exact-any (root kts ml)
+  (if (or (null root) (null kts))
+    nil
+    (let ((v (xa-air-h2l-vs-exact-get root (car kts) ml)))
+      (if (null v) (xa-air-h2l-vs-exact-any root (cdr kts) ml) v))))
+
+;; Exact length of `root` proven under any kind: the polymorphic fact first, then each vector family's. Only a read
+;; whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
+;; element count `len` returns, and a negative constant index resolves against that count once the read's own kind
+;; check has passed.
+(def xa-air-h2l-vs-exact-any-kind (root ml)
+  (let ((g (xa-air-h2l-vs-exact-get root "gen" ml)))
+    (if (null g) (xa-air-h2l-vs-exact-any root (xa-air-h2l-vs-kind-tags) ml) g)))
+
 ;; Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
 (def xa-air-h2l-vs-bound (rel truth k)
   (cond
@@ -13578,8 +13798,10 @@
     ((and (not truth) (eq rel 'le)) (fx+ k 1))
     (t nil)))
 
-;; Add the length fact of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
-;; length-read results to their roots) with a fixnum constant.
+;; Add the length facts of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
+;; length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
+;; raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
+;; later length reads verifying the same kind, and proves constant indices in bounds).
 (def xa-air-h2l-vs-cond-fact (c-op truth valtbl blocks lenof ml)
   (let ((ins (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-h2l-vs-def-inst (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
     (if (null ins)
@@ -13594,11 +13816,17 @@
                  (rb (if (eq (xa-air-v-op-tag b) 'var) (xa-sb-get-val (xa-air-v-op-arg1 b) lenof) nil))
                  (kb (if (null ra) nil (xa-air-h2l-const-fixnum b valtbl blocks)))
                  (ka (if (or (not (null ra)) (null rb)) nil (xa-air-h2l-const-fixnum a valtbl blocks)))
-                 (n (cond
-                      ((not (null kb)) (xa-air-h2l-vs-bound rel truth (cdr kb)))
-                      ((not (null ka)) (xa-air-h2l-vs-bound (xa-air-h2l-vs-flip rel) truth (cdr ka)))
-                      (t nil))))
-            (if (null n) ml (xa-air-h2l-vs-raise (if (null kb) rb ra) n ml))))))))
+                 (rp (if (null kb) rb ra))
+                 (root (if (null rp) nil (car rp)))
+                 (kt (if (null rp) nil (cdr rp)))
+                 (rel2 (if (null kb) (xa-air-h2l-vs-flip rel) rel))
+                 (kc (if (null kb) ka kb))
+                 (k (if (null kc) nil (cdr kc)))
+                 (n (if (null k) nil (xa-air-h2l-vs-bound rel2 truth k)))
+                 (ml1 (if (or (null n) (null root)) ml (xa-air-h2l-vs-raise root n ml))))
+            (if (and truth (eq rel2 'eq) (not (null k)) (fx>= k 0))
+              (xa-air-h2l-vs-set-exact root kt k ml1)
+              ml1)))))))
 
 ;; Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
 (def xa-air-h2l-vs-edge-fact (p b blocks valtbl lenof ml)
@@ -13636,7 +13864,7 @@
         (if (null kc)
           nil
           (let* ((r (if (null ra) (xa-air-h2l-vs-flip rel) rel))
-                 (m0 (xa-sb-get-val (if (null ra) rb ra) ml))
+                 (m0 (xa-sb-get-val (car (if (null ra) rb ra)) ml))
                  (m (if (null m0) 0 m0))
                  (k (cdr kc)))
             (cond
@@ -13773,6 +14001,15 @@
 (def xa-air-h2l-vs-reuse-p (tag root ml)
   (and (equal tag "R") (not (null (xa-sb-get-val (cat "P|" root) ml)))))
 
+;; Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
+;; family's read, which verified its kind and returned the same element count `len` would. The reverse never
+;; holds, so a typed read only ever reuses its own kind's key.
+(def xa-air-h2l-vs-gen-prev (root kts avail)
+  (if (null kts)
+    nil
+    (let ((v (xa-sb-get-val (xa-air-h2l-vs-key (cat "N" (car kts)) root nil) avail)))
+      (if (null v) (xa-air-h2l-vs-gen-prev root (cdr kts) avail) v))))
+
 (def xa-air-h2l-vs-insts (insts i n subst valtbl blocks data-map cse-ok avail ml plain vne acc)
   (if (fx>= i n)
     (cons (list avail ml plain) acc)
@@ -13786,7 +14023,7 @@
           (if (not (null fwd))
             (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml plain vne
               (vec (xa-sb-put (car (car (xa-air-inst-dsts ins))) fwd (vec-ref acc 0))
-                (vec-ref acc 1) (vec-ref acc 2) (vec-ref acc 3) (vec-ref acc 4)))
+                (vec-ref acc 1) (vec-ref acc 2) (vec-ref acc 3) (vec-ref acc 4) (vec-ref acc 5) (vec-ref acc 6)))
             (let* ((lenof (vec-ref acc 2))
                    (ct (if (fx= (map-len lenof) 0) nil (xa-air-h2l-vs-cmp-truth op ins valtbl blocks lenof ml)))
                    (dsts (xa-air-inst-dsts ins))
@@ -13804,20 +14041,26 @@
                            acc
                            (vec (vec-ref acc 0) (vec-ref acc 1) (vec-ref acc 2)
                              (if (null ct) (vec-ref acc 3) (xa-sb-put (car (car dsts)) ct (vec-ref acc 3)))
-                             pi))))
+                             pi (vec-ref acc 5) (vec-ref acc 6)))))
               (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml nplain nvne nacc))))
         (let* ((tag (nth 0 d))
                (root (nth 1 d))
                (k (nth 2 d))
+               (kt (xa-air-h2l-vs-tag-kt tag))
                (dst (car (car (xa-air-inst-dsts ins))))
                (key (xa-air-h2l-vs-key tag root k))
                (fwd (if (and cse-ok (or (equal tag "R") (equal tag "A"))) (xa-air-h2l-vs-vne-get root k vne) nil))
                (prev (cond
                        ((not (null fwd)) fwd)
-                       ((or (not cse-ok) (equal tag "V") (equal tag "A")
+                       ;; "T" (a typed element read) is never reused: each read boxes a fresh value, exactly as "A".
+                       ((or (not cse-ok) (equal tag "V") (equal tag "A") (equal tag "T") (equal tag "G")
                             (and (equal tag "R") (not (xa-air-h2l-vs-reuse-p tag root ml)))) nil)
-                       (t (xa-sb-get-val key avail))))
-               (lenof (if (or (equal tag "L") (equal tag "N")) (xa-sb-put dst root (vec-ref acc 2)) (vec-ref acc 2)))
+                       ((not (null (xa-sb-get-val key avail))) (xa-sb-get-val key avail))
+                       ;; A length key names the kind its read verified, so only a polymorphic `len` (whose own
+                       ;; check any family's implies) may fall back to another length key of the same value.
+                       ((equal tag "Ngen") (xa-air-h2l-vs-gen-prev root (xa-air-h2l-vs-kind-tags) avail))
+                       (t nil)))
+               (lenof (if (null kt) (vec-ref acc 2) (xa-sb-put dst (cons root kt) (vec-ref acc 2))))
                (pi (if (and (not (equal tag "V")) (xa-sb-has-p root plain))
                      (xa-sb-put dst t (vec-ref acc 4))
                      (vec-ref acc 4))))
@@ -13827,15 +14070,35 @@
                     (ev (if (and cse-ok (fx<= k 12)) (xa-air-h2l-vs-vn-args vargs subst (vec-ref acc 0) nil) nil))
                     (nvne (if (null ev) vne (xa-sb-put root ev vne))))
                (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail
-                 (xa-sb-put (cat "P|" root) 1 (xa-air-h2l-vs-raise root k ml))
+                 (xa-sb-put (cat "P|" root) 1 (xa-air-h2l-vs-set-exact root "vec" k (xa-air-h2l-vs-raise root k ml)))
                  (xa-sb-put root t plain) nvne acc)))
             ((not (null prev))
              (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml plain vne
-               (vec (xa-sb-put dst prev (vec-ref acc 0)) (vec-ref acc 1) lenof (vec-ref acc 3) pi)))
-            ((or (equal tag "L") (equal tag "N"))
-             (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok
-               (if cse-ok (xa-sb-put key dst avail) avail) ml plain vne
-               (vec (vec-ref acc 0) (vec-ref acc 1) lenof (vec-ref acc 3) pi)))
+               (vec (xa-sb-put dst prev (vec-ref acc 0)) (vec-ref acc 1) lenof (vec-ref acc 3) pi (vec-ref acc 5)
+                 (vec-ref acc 6))))
+            ((not (null kt))
+             ;; A length read folds to a constant only against an exact length proven under the very kind this
+             ;; read verifies (a polymorphic `len` also accepts any family's fact): folding replaces the read,
+             ;; its kind check included, so a fact established for another kind would drop that check.
+             (let* ((ex (if (equal kt "gen")
+                          (xa-air-h2l-vs-exact-any-kind root ml)
+                          (xa-air-h2l-vs-exact-get root kt ml)))
+                    (lenk (if (null ex) (vec-ref acc 5) (xa-sb-put dst ex (vec-ref acc 5)))))
+               (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok
+                 (if cse-ok (xa-sb-put key dst avail) avail) ml plain vne
+                 (vec (vec-ref acc 0) (vec-ref acc 1) lenof (vec-ref acc 3) pi lenk (vec-ref acc 6)))))
+            ((equal tag "G")
+             ;; Negative constant index on a value of proven exact length `E`: it reads element `E + k`, in
+             ;; bounds whenever `E + k >= 0`. The read keeps its own kind check, which is what makes a fact of
+             ;; any kind usable here. Without an exact length nothing is recorded and the read keeps its
+             ;; runtime index resolution.
+             (let* ((ex (xa-air-h2l-vs-exact-any-kind root ml))
+                    (nk (if (null ex) nil (fx+ ex k)))
+                    (ok (and (not (null nk)) (fx>= nk 0)))
+                    (inb (if ok (xa-sb-put dst t (vec-ref acc 1)) (vec-ref acc 1)))
+                    (negk (if ok (xa-sb-put dst nk (vec-ref acc 6)) (vec-ref acc 6))))
+               (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml plain vne
+                 (vec (vec-ref acc 0) inb lenof (vec-ref acc 3) pi (vec-ref acc 5) negk))))
             (t
              ;; A completed element read proves the length exceeds `k`; an `at` read ("A") only under the `A|` key.
              (let* ((akey (cat "A|" root))
@@ -13847,7 +14110,7 @@
                  (if (and cse-ok (xa-air-h2l-vs-reuse-p tag root ml)) (xa-sb-put key dst avail) avail)
                  (xa-air-h2l-vs-raise (if (equal tag "A") akey root) (fx+ k 1) ml)
                  plain vne
-                 (vec (vec-ref acc 0) inb lenof (vec-ref acc 3) pi))))))))))
+                 (vec (vec-ref acc 0) inb lenof (vec-ref acc 3) pi (vec-ref acc 5) (vec-ref acc 6)))))))))))
 
 ;; Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 ;; plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
@@ -13879,9 +14142,10 @@
            (preds-m (nth 0 cr))
            (idom (nth 2 cr))
            (acc (xa-air-h2l-vs-walk (nth 1 cr) blocks idom preds-m subst valtbl data-map (eq cls 'ok) (map)
-                  (vec (map) (map) (map) (map) (map))))
+                  (vec (map) (map) (map) (map) (map) (map) (map))))
            (cse (vec-ref acc 0)))
-      (cons cse (vec cse (vec-ref acc 1) (map) (map) idom (vec-ref acc 3) (map) (map) (vec-ref acc 4))))))
+      (cons cse (vec cse (vec-ref acc 1) (map) (map) idom (vec-ref acc 3) (map) (map) (vec-ref acc 4)
+                  (vec-ref acc 5) (vec-ref acc 6))))))
 
 ;; True when vector read `dst` operates on a value proven to be a plain subtag-104 boxed vector.
 (def xa-air-h2l-vs-plain-p (dst st)
@@ -13910,6 +14174,18 @@
             (cdr subr)
             (xa-air-h2l-st-set-vs (cdr subr)
               (xa-air-h2l-vs-with vs 2 (xa-sb-put (xa-air-v-op-arg1 v-op) (car subr) (vec-ref vs 2))))))))))
+
+;; Exact constant length a dominating fact proved for the vector whose length read produced `dst`, else nil:
+;; the length folds to that constant instead of reloading the header count.
+(def xa-air-h2l-vs-len-known (dst st)
+  (let ((vs (xa-air-h2l-st-vs st)))
+    (if (or (null vs) (null dst)) nil (xa-sb-get-val dst (vec-ref vs 9)))))
+
+;; Non-negative index a negative constant index normalized to (`E + k` for a value of proven exact length
+;; `E`), else nil: the read lowers as that constant index, with no runtime index resolution.
+(def xa-air-h2l-vs-negk (dst st)
+  (let ((vs (xa-air-h2l-st-vs st)))
+    (if (or (null vs) (null dst)) nil (xa-sb-get-val dst (vec-ref vs 10)))))
 
 ;; True when element read `dst` was proven in bounds of the plain-vector length.
 (def xa-air-h2l-vs-inb-p (dst st)
@@ -14089,7 +14365,8 @@
 (def xa-air-h2l-vs-with (vs i v)
   (vec (if (fx= i 0) v (vec-ref vs 0)) (if (fx= i 1) v (vec-ref vs 1)) (if (fx= i 2) v (vec-ref vs 2))
     (if (fx= i 3) v (vec-ref vs 3)) (if (fx= i 4) v (vec-ref vs 4)) (if (fx= i 5) v (vec-ref vs 5))
-    (if (fx= i 6) v (vec-ref vs 6)) (if (fx= i 7) v (vec-ref vs 7)) (if (fx= i 8) v (vec-ref vs 8))))
+    (if (fx= i 6) v (vec-ref vs 6)) (if (fx= i 7) v (vec-ref vs 7)) (if (fx= i 8) v (vec-ref vs 8))
+    (if (fx= i 9) v (vec-ref vs 9)) (if (fx= i 10) v (vec-ref vs 10))))
 
 ;; Add each skipped read's `result -> reused result` pair to the refine/check substitution map.
 (def xa-air-h2l-vs-merge-subst (ks cse subst)
