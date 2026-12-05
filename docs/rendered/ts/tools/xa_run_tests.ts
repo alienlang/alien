@@ -2673,6 +2673,7 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("exp-template-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["template"]), envS, wd, null),
     xrtCmdJob("exp-glob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["glob"]), envS, wd, null),
     xrtCmdJob("exp-cbor-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cbor"]), envS, wd, null),
+    xrtCmdJob("exp-msgpack-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["msgpack"]), envS, wd, null),
     xrtCmdJob("exp-xml-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["xml"]), envS, wd, null),
     xrtCmdJob("exp-cidr-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cidr"]), envS, wd, null),
     xrtCmdJob("exp-jsonpath-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["jsonpath"]), envS, wd, null),
