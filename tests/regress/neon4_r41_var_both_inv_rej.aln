@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R41 Mission 1: generic struct using A in both covariant and contravariant fields is invariant in A.
+(struct (Both A) (get-fn (fn () A !pure)) (put-fn (fn (A) i64 !pure)))
+
+(def bad ((m (Both i64))) -> (Both (? i64)) m)
+
+(def main () -> i64 0)

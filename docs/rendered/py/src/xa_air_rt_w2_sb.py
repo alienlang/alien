@@ -240,6 +240,7 @@ def xa_air_rt_w2s_guard_routines():
                     [sym("store"), sym("val"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69744]], 0, [None]],
                     [sym("if"), [sym("!="), sym("jht"), 0], [sym("sys-void"), sym("munmap"), sym("jht"), sym("jhsz")]]
                 ],
+                [sym("tc-store"), sym("is-major"), 0],
                 [sym("tc-store"), sym("mv-count"), 0],
                 [
                     sym("let"),

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R43 MED-1: effect-polymorphic forwarder over contravariant Sink3 rejects binding !e to both !io and !pure.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct (Sink3 a) (f (fn (a) i64 !pure)))
+
+(def (fwds !e) ((x (Sink3 (fn (i64) i64 !e))) (y (Sink3 (fn (i64) i64 !e)))) -> (Sink3 (fn (i64) i64 !e)) y)
+
+(def esc ((sio (Sink3 (fn (i64) i64 !io))) (spure (Sink3 (fn (i64) i64 !pure))) (r (Router !io))) -> i64 !io
+  (funcall (Sink3-f (fwds sio spure)) (Router-h r)))
+
+(def main () -> i64 0)
