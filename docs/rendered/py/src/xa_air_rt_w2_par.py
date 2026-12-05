@@ -13202,6 +13202,18 @@ def xa_air_rt_w2p_pool_routines():
                                 ],
                                 [sym("break")]
                             ]
+                        ],
+                        [
+                            sym("android"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("!="),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0],
+                                    0
+                                ],
+                                [sym("break")]
+                            ]
                         ]
                     ],
                     [
@@ -13553,6 +13565,18 @@ def xa_air_rt_w2p_pool_routines():
                                                         ],
                                                         [
                                                             sym("linux"),
+                                                            [
+                                                                sym("if"),
+                                                                [
+                                                                    sym("=="),
+                                                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0],
+                                                                    0
+                                                                ],
+                                                                [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128, sym("ws2"), 0, 0, 0]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            sym("android"),
                                                             [
                                                                 sym("if"),
                                                                 [
@@ -13927,6 +13951,7 @@ def xa_air_rt_w2p_pool_routines():
                                             [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("descs"), [sym("*"), sym("i"), 40]]]],
                                             [sym("blk"), sym("i64"), [sym("load"), sym("i64"), sym("dp"), 0]],
                                             [sym("tc"), sym("i64"), [sym("+"), sym("blk"), 2097152]],
+                                            [sym("hout"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
                                             [
                                                 sym("tid"),
                                                 sym("i64"),
@@ -13936,8 +13961,30 @@ def xa_air_rt_w2p_pool_routines():
                                                     [sym("sym-addr"), "rt_pool_worker_entry"],
                                                     0,
                                                     sym("tc"),
-                                                    [sym("ptr->i64"), [sym("alloca"), 8]]
+                                                    sym("hout")
                                                 ]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym(">="), sym("tid"), 0],
+                                            [
+                                                sym("let"),
+                                                [
+                                                    [
+                                                        sym("ep"),
+                                                        sym("ptr"),
+                                                        [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_lib_pool_thr"], [sym("shl"), sym("i"), 4]]]
+                                                    ]
+                                                ],
+                                                [
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    sym("ep"),
+                                                    0,
+                                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hout")], 0]
+                                                ],
+                                                [sym("store"), sym("i64"), sym("ep"), 8, sym("tc")]
                                             ]
                                         ],
                                         [

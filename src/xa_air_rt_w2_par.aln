@@ -4768,7 +4768,8 @@
               (ret payload))))))
 
     ;; Worker thread entrypoint (arg unused). Parking after a new L0 job trims its dead heap (rt_w2p_pool_park_trim);
-    ;; on Linux --lib/.o alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins its pthread.
+    ;; on Linux --lib/.o and Android alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins
+    ;; its pthread.
     (routine "rt_pool_worker_entry" ((arg i64)) -> ()
       (attrs noguard)
       (let ((l0_gen_seen i64 0) (trim_gen i64 (if (!= (tc-load old-start) 0) 0 -1)))
@@ -4776,6 +4777,8 @@
           (impl
             (static (progn))
             (linux
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break)))
+            (android
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break))))
           (let ((l0_gen i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0))
                 (did_work i64 0))
@@ -4867,6 +4870,9 @@
                           (impl
                             (static (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))
                             (linux
+                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+                            (android
                               (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
                                 (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
                             (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))))
@@ -4992,7 +4998,7 @@
                       (store i64 dp 32 oe)))))
               (set! i (+ i 1)))
             ;; Pass 2: pure back-to-back thread starts (zero mmap/mprotect contention with active workers); Linux
-            ;; --lib/.o records each {pthread_t, tc} in rt_lib_pool_thr for alien_lib_shutdown to join.
+            ;; --lib/.o and Android record each {pthread_t, tc} in rt_lib_pool_thr for alien_lib_shutdown to join.
             (set! i 0)
             (while (< i nw)
               (impl
@@ -5026,7 +5032,13 @@
                   (let* ((dp ptr (i64->ptr (+ descs (* i 40))))
                          (blk i64 (load i64 dp 0))
                          (tc i64 (+ blk 2097152))
-                         (tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc (ptr->i64 (alloca 8)))))
+                         (hout i64 (ptr->i64 (alloca 8)))
+                         (tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc hout)))
+                    ;; Joinable worker: record {pthread_t, tc} for rt_lib_stop_pool (alien_lib_shutdown joins it).
+                    (if (>= tid 0)
+                      (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl i 4)))))
+                        (store i64 ep 0 (load i64 (i64->ptr hout) 0))
+                        (store i64 ep 8 tc)))
                     (if (< tid 0)
                       (let ((k i64 i))
                         (while (< k nw)

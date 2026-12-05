@@ -44500,12 +44500,16 @@
           (ret 0))
         (portable (ret 0))))
 
-    ;; Blocking join of a Linux --lib/.o runtime thread that already left Alien code (no-op elsewhere; host-ABI safe).
+    ;; Blocking join of a Linux --lib/.o runtime thread or an Android joinable pool worker (Bionic pthread_t) that
+    ;; already left Alien code (no-op elsewhere; host-ABI safe).
     (routine "rt_pal_thread_join" ((h i64)) -> ()
       (attrs noguard no-tc)
       (impl
         (static (ret))
         (linux
+          (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
+          (ret))
+        (android
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
         (portable (ret))))
@@ -44585,9 +44589,10 @@
           (ret 0))
         (portable (ret 0))))
 
-    ;; GC-safe worker thread spawn on Apple and Android: detached thread with an 8 MiB pthread stack, 32-byte start packet
-    ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
-    ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Returns 0 or -PAL_E*.
+    ;; GC-safe worker thread spawn on Apple and Android: detached thread (Android pool workers stay joinable, *out_tid
+    ;; = pthread_t) with an 8 MiB pthread stack, 32-byte start packet {entry_fn, arg, tc, flags}, launching the
+    ;; machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir, xa-air-rt-pal-x64-pthread-tramp-ir)
+    ;; so pthread owns and reclaims the stack on exit. Returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn_tc" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -44649,8 +44654,11 @@
                   (call-ext-raw-void "free" 0 pkt)
                   (ret (- 0 (call "rt_pal_map_os_errno" rc1)))))
               ;; Bionic PTHREAD_CREATE_DETACHED is 1 (libSystem uses 2); Bionic reclaims the 8 MiB stack and thread
-              ;; record when the start routine returns. sizeof(pthread_attr_t) is 56 on LP64 Bionic (alloca 64).
-              (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 1)
+              ;; record when the start routine returns. Pool workers stay joinable (the default): rt_pool_ensure_init
+              ;; records their pthread_t in rt_lib_pool_thr and alien_lib_shutdown joins them (rt_lib_stop_pool), so
+              ;; no worker is still in library code once it returns. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
+              (if (!= entry_fn (sym-addr "rt_pool_worker_entry"))
+                (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 1))
               (let ((rc2 i64 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))
                 (if (!= rc2 0)
                   (progn
@@ -46949,7 +46957,7 @@
 
     ;; Stop, join and unmap the persistent work-steal pool: raise rt_pool_stop, wake parked workers, join each
     ;; recorded {pthread_t, tc} in rt_lib_pool_thr, free its heaps/TC/stack, the caller steal scratch, and reset the
-    ;; pool so nothing of it survives alien_lib_shutdown (Linux --lib/.o; no-TC).
+    ;; pool so nothing of it survives alien_lib_shutdown (Linux --lib/.o and Android; no-TC).
     (routine "rt_lib_stop_pool" () -> ()
       (attrs noguard no-tc)
       (impl
@@ -46982,10 +46990,39 @@
             (call-void "rt_lib_free_scratch" sc)
             (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
           (ret))
+        ;; Android: the same stop on the joinable Bionic pool workers rt_pool_ensure_init recorded.
+        (android
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0)
+            (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
+                  (tab i64 (sym-addr "rt_lib_pool_thr"))
+                  (i i64 0))
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 1)
+              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
+              (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
+              (if (> nw 8) (set! nw 8))
+              (while (< i nw)
+                (let* ((ep ptr (i64->ptr (+ tab (shl i 4))))
+                       (h i64 (load i64 ep 0))
+                       (tc i64 (load i64 ep 8)))
+                  (if (!= h 0)
+                    (progn
+                      (call-void "rt_pal_thread_join" h)
+                      (call-void "rt_lib_tc_free" tc)
+                      (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
+                  (store i64 ep 0 0)
+                  (store i64 ep 8 0))
+                (set! i (+ i 1)))
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
+              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 0)))
+          (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
+            (call-void "rt_lib_free_scratch" sc)
+            (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
+          (ret))
         (portable (ret))))
 
-    ;; Stop every library-created thread for alien_lib_shutdown and the failed-init rollback (Linux --lib/.o; host
-    ;; thread, no TC): raise rt_lib_stopping, wake parked actors and shut the node listener so they unwind through their
+    ;; Stop every library-created thread for alien_lib_shutdown and the failed-init rollback (Linux --lib/.o and Android;
+    ;; host thread, no TC): raise rt_lib_stopping, wake parked actors and shut the node listener so they unwind through their
     ;; normal exit paths, wait up to ~5 s for rt_lib_thr_live to drain, join and unmap them, close the listener, then
     ;; stop the pool. Returns 0, or -1 (stopping cleared, library still usable) when a runtime thread does not exit in
     ;; time.
@@ -47020,6 +47057,13 @@
               (progn
                 (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
                 (sys-void close lfd2))))
+          (call-void "rt_lib_stop_pool")
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
+          (ret 0))
+        ;; Android: actor and node threads are compile-time denied (!actors), so the joinable pool workers are the
+        ;; only library-created threads; rt_lib_stop_pool joins every one before shutdown frees anything.
+        (android
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
           (call-void "rt_lib_stop_pool")
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
@@ -47119,9 +47163,9 @@
 ;; Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
 ;; packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
 ;; x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
-;; ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
-;; free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple and Android objects
-;; only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
+;; ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+;; (store-release, last: a reaper or shutdown that sees it may free the TC and delete rt_lib_tc_key) and returns NULL.
+;; Appended to Apple and Android objects only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
 (def xa-air-rt-pal-a64-pthread-tramp-ir ()
   (list
     (list 'lbl "rt_pal_pthread_trampoline")
@@ -47150,12 +47194,12 @@
     (list 'str-x 31 29 0)
     (list 'stur-x 31 29 -8)
     (list 'blr 9)
+    (list 'ldr-x 0 31 24)
+    (list 'bl "rt_pal_pthread_trampoline_fini")
     (list 'ldr-x 16 31 16)
     (list 'add-i 16 16 192)
     (list 'movz 17 1 0)
     (list 'stlr-x 17 16)
-    (list 'ldr-x 0 31 24)
-    (list 'bl "rt_pal_pthread_trampoline_fini")
     (list 'add-i 31 31 48)
     (list 'ldp-post 27 28 31 2)
     (list 'ldp-post 25 26 31 2)
@@ -47169,9 +47213,9 @@
 ;; Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
 ;; start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
 ;; sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
-;; ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (a plain x86-64 store is a release
-;; store; the reaper may free the TC only after this), clears the --lib TLS binding, restores the callee-saved
-;; registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+;; ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+;; (a plain x86-64 store is a release store; last, since a reaper or shutdown that sees it may free the TC and delete
+;; rt_lib_tc_key), restores the callee-saved registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
 (def xa-air-rt-pal-x64-pthread-tramp-ir ()
   (list
     (list 0 "rt_pal_pthread_trampoline")
@@ -47192,11 +47236,11 @@
     (list 20 0)
     (list 59 0)
     (list 11 4 16)
+    (list 2 7 4 24)
+    (list 9 "rt_pal_pthread_trampoline_fini")
     (list 2 10 4 16)
     (list 4 11 1)
     (list 3 10 192 11)
-    (list 2 7 4 24)
-    (list 9 "rt_pal_pthread_trampoline_fini")
     (list 11 4 40)
     (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
     (list 163 0 0)
@@ -79117,7 +79161,8 @@
               (ret payload))))))
 
     ;; Worker thread entrypoint (arg unused). Parking after a new L0 job trims its dead heap (rt_w2p_pool_park_trim);
-    ;; on Linux --lib/.o alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins its pthread.
+    ;; on Linux --lib/.o and Android alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins
+    ;; its pthread.
     (routine "rt_pool_worker_entry" ((arg i64)) -> ()
       (attrs noguard)
       (let ((l0_gen_seen i64 0) (trim_gen i64 (if (!= (tc-load old-start) 0) 0 -1)))
@@ -79125,6 +79170,8 @@
           (impl
             (static (progn))
             (linux
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break)))
+            (android
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break))))
           (let ((l0_gen i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0))
                 (did_work i64 0))
@@ -79216,6 +79263,9 @@
                           (impl
                             (static (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))
                             (linux
+                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+                            (android
                               (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
                                 (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
                             (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))))
@@ -79341,7 +79391,7 @@
                       (store i64 dp 32 oe)))))
               (set! i (+ i 1)))
             ;; Pass 2: pure back-to-back thread starts (zero mmap/mprotect contention with active workers); Linux
-            ;; --lib/.o records each {pthread_t, tc} in rt_lib_pool_thr for alien_lib_shutdown to join.
+            ;; --lib/.o and Android record each {pthread_t, tc} in rt_lib_pool_thr for alien_lib_shutdown to join.
             (set! i 0)
             (while (< i nw)
               (impl
@@ -79375,7 +79425,13 @@
                   (let* ((dp ptr (i64->ptr (+ descs (* i 40))))
                          (blk i64 (load i64 dp 0))
                          (tc i64 (+ blk 2097152))
-                         (tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc (ptr->i64 (alloca 8)))))
+                         (hout i64 (ptr->i64 (alloca 8)))
+                         (tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc hout)))
+                    ;; Joinable worker: record {pthread_t, tc} for rt_lib_stop_pool (alien_lib_shutdown joins it).
+                    (if (>= tid 0)
+                      (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl i 4)))))
+                        (store i64 ep 0 (load i64 (i64->ptr hout) 0))
+                        (store i64 ep 8 tc)))
                     (if (< tid 0)
                       (let ((k i64 i))
                         (while (< k nw)

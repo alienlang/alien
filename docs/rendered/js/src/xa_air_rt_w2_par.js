@@ -13488,6 +13488,18 @@ function xaAirRtW2pPoolRoutines() {
                 ],
                 [sym("break")]
               ]
+            ],
+            [
+              sym("android"),
+              [
+                sym("if"),
+                [
+                  sym("!="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0n],
+                  0n
+                ],
+                [sym("break")]
+              ]
             ]
           ],
           [
@@ -13848,6 +13860,18 @@ function xaAirRtW2pPoolRoutines() {
                             ],
                             [
                               sym("linux"),
+                              [
+                                sym("if"),
+                                [
+                                  sym("=="),
+                                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0n],
+                                  0n
+                                ],
+                                [sym("sys-void"), sym("futex"), [sym("sym-addr"), "rt_pool_wake_seq"], 128n, sym("ws2"), 0n, 0n, 0n]
+                              ]
+                            ],
+                            [
+                              sym("android"),
                               [
                                 sym("if"),
                                 [
@@ -14222,6 +14246,7 @@ function xaAirRtW2pPoolRoutines() {
                       [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("descs"), [sym("*"), sym("i"), 40n]]]],
                       [sym("blk"), sym("i64"), [sym("load"), sym("i64"), sym("dp"), 0n]],
                       [sym("tc"), sym("i64"), [sym("+"), sym("blk"), 2097152n]],
+                      [sym("hout"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8n]]],
                       [
                         sym("tid"),
                         sym("i64"),
@@ -14231,8 +14256,30 @@ function xaAirRtW2pPoolRoutines() {
                           [sym("sym-addr"), "rt_pool_worker_entry"],
                           0n,
                           sym("tc"),
-                          [sym("ptr->i64"), [sym("alloca"), 8n]]
+                          sym("hout")
                         ]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym(">="), sym("tid"), 0n],
+                      [
+                        sym("let"),
+                        [
+                          [
+                            sym("ep"),
+                            sym("ptr"),
+                            [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_lib_pool_thr"], [sym("shl"), sym("i"), 4n]]]
+                          ]
+                        ],
+                        [
+                          sym("store"),
+                          sym("i64"),
+                          sym("ep"),
+                          0n,
+                          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hout")], 0n]
+                        ],
+                        [sym("store"), sym("i64"), sym("ep"), 8n, sym("tc")]
                       ]
                     ],
                     [
