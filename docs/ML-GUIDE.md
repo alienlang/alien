@@ -54,6 +54,33 @@ Pure modules (autograd, layers, optimizer math, kernel parser/verifier, SIMT sim
 
 ---
 
+## Streaming Parquet and Arrow IPC on CPU
+
+Use [`exp.ml.parquet_rt`](../lib/exp/ml/parquet_rt.aln) to open an immutable,
+regular file with `columnar-open!`. Build a plan with
+[`exp.ml.parquet`](../lib/exp/ml/parquet.aln)'s `columnar-plan` against the
+returned schema. A plan can combine raw numeric tensors, a packed f32 dense
+matrix with optional FeatPrep transforms, and i64 CSR bags with optional
+modulo or hashing. Outputs are daemon-backed and require no Python or
+intermediate export.
+
+Call `columnar-read-batch!` with an absolute row cursor. Advance by the returned
+row count, not the requested size: physical groups and Parquet's 65,536-row
+decode windows can produce a short batch. A zero-row batch is EOF. Release
+batches with `columnar-free-batch!` or in a daemon epoch, then close the reader
+with `columnar-close!`. [`exp.ml.trainer`](../lib/exp/ml/trainer.aln)'s
+`columnar-dataloader-open` wraps this sequence for train/eval and resumes from
+the checkpoint's absolute row cursor without converting to ALNDATA1.
+
+Supported inputs are Parquet PLAIN or dictionary pages (uncompressed or
+Snappy) and uncompressed Arrow IPC V4/V5 files or streams without dictionaries.
+Supported projections use signed numeric or byte/string leaves, including
+one-level lists for CSR. Unsigned leaves and null scalar values or list items
+are not projectable. Null lists with empty spans produce empty bags. Large
+Parquet row groups are read in bounded windows; see the runtime client module
+for page, batch, and memory limits. Do not modify input files while a reader is
+open.
+
 ## Architecture at a Glance: PyTorch + Triton + NCCL vs. Alien-ML
 
 ```text
