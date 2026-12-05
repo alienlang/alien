@@ -1150,7 +1150,8 @@
       ((> level 9) 9)
       (t level)))
 
-  ;; Compresses data to a raw DEFLATE stream (RFC 1951) at level 0 (stored blocks only) to 9 (best).
+  ;; Compresses data to a raw DEFLATE stream (RFC 1951) at level 0 (stored blocks only) to 9 (best). Each 16 KiB
+  ;; block adds at most 42 bits to the input, so inputs up to 64 MiB minus 24 KiB always fit one string.
   (def deflate-compress-level ((data str) (level i64)) -> str
     (let ((lv (norm-level level)))
       (if (fx= lv 0)

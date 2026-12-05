@@ -328,8 +328,29 @@
       ((f64= (car xs) v) xs)
       (t (f64-member v (cdr xs)))))
 
-  ;; Shrink candidates of a double toward 0.0: NaN to 0.0, infinities to 0.0 and the nearest finite extreme, finite
-  ;; values to 0.0, their truncation, and their half.
+  ;; Collects the cuts ip.frac[0..k) followed by expo, for k = 0 .. (len frac) - 1, that are strictly closer to 0.0 than
+  ;; x, fewest fraction digits first.
+  (def- f64-cuts-loop ((x f64) (ip str) (frac str) (expo str) (k i64) (acc (list f64))) -> (list f64)
+    (if (fx>= k (len frac))
+      (reverse acc)
+      (let ((c (f64 (cat ip (if (fx= k 0) "" (cat "." (sub frac 0 k))) expo))))
+        (f64-cuts-loop x ip frac expo (fx+ k 1) (if (f64< (f64-abs c) (f64-abs x)) (cons c acc) acc)))))
+
+  ;; The finite double x (printed as s) with its shortest decimal significand cut to fewer fraction digits and parsed
+  ;; back: 1.5454 gives 1.0 1.5 1.54 1.545 and 8.98e+307 gives 8e+307 8.9e+307. Each prints shorter than x.
+  (def- f64-digit-cuts ((x f64) (s str)) -> (list f64)
+    (let* ((e (string-find s "e" 0))
+           (mant (if (fx< e 0) s (sub s 0 e)))
+           (dot (string-find mant "." 0)))
+      (if (fx< dot 0)
+        nil
+        (f64-cuts-loop x (sub mant 0 dot) (sub mant (fx+ dot 1) (len mant)) (if (fx< e 0) "" (sub s e (len s))) 0
+                       nil))))
+
+  ;; Shrink candidates of a double toward 0.0: NaN to 0.0, infinities to 0.0 and the nearest finite extreme; a finite
+  ;; value to 0.0, then its decimal digit cuts (fewest digits first, the integer part among them), then its half
+  ;; when that prints no longer. Every candidate is strictly closer to 0.0 and never prints longer, so shrinking
+  ;; stops at a locally simplest value instead of halving 1.5 down through 1e-300 until the budget runs out.
   (def shrink-f64 ((x f64)) -> (list f64)
     (cond
       ((not (f64= x x)) (list 0.0))
@@ -337,8 +358,10 @@
       ((f64> x 1.7976931348623157e+308) (list 0.0 1.7976931348623157e+308))
       ((f64< x -1.7976931348623157e+308) (list 0.0 -1.7976931348623157e+308))
       (t
-       (let ((tr (if (f64< (f64-abs x) 4503599627370496.0) (f64 (f64->int x)) x)))
-         (f64-distinct (list 0.0 tr (f64* x 0.5)) x nil)))))
+       (let* ((s (str x))
+              (h (f64* x 0.5)))
+         (f64-distinct (cons 0.0 (append (f64-digit-cuts x s) (if (fx<= (len (str h)) (len s)) (list h) nil))) x
+                       nil)))))
 
   ;; Double tree shrinking toward 0.0.
   (def- rose-f64 ((x f64)) -> (Rose f64)
