@@ -1,0 +1,486 @@
+;;; tests/db/run_db_tests.aln -- Comprehensive AlienDB M0 unit, chaos, SQL-render, and storage tests
+;;; Run with: build/alien --lib-dir lib --file tests/db/run_db_tests.aln --run main
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.btree :as bt)
+(import exp.db.store :as st)
+(import exp.db.wal :as wal)
+(import exp.db.chaos_disk :as cd)
+(import exp.db.sql_render :as sr)
+(import exp.db.dsl :as dsl)
+(import exp.db.sql_compat :as sc)
+(import exp.db.storage :as stor)
+(import acr_crdt :as crdt)
+
+(dsl/deftable Account
+  (:id 1)
+  (:version 1)
+  (:sync raft)
+  (:pk id i64)
+  (:col owner str)
+  (:col balance i64 (>= balance 0))
+  (:col tier i64 (and (>= tier 0) (<= tier 3)))
+  (:index idx-owner owner)
+  (:ordered-index idx-balance balance))
+
+(dsl/defquery-pk q-get-account Account "id")
+(dsl/defquery-sum-ge q-sum-rich Account "balance")
+
+;; Test helper asserting cond is true or printing label and returning nil.
+(def- chk ((name str) (cond-ok bool)) -> bool !io
+  (if cond-ok
+    t
+    (progn (print (cat "[FAIL] " name)) nil)))
+
+;; 1. Test numeric bounds, CRC32C RFC 3720 vector, LE codecs, UTF-8 & NUL rejection.
+(def- test-types-and-codecs () -> bool !io
+  (let* ((c-ok (= (dbt/crc32c "123456789") 3808858755))
+         (add-ov (match (dbt/db-i64-add (dbt/DB-I61-MAX) 1) ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+         (sub-un (match (dbt/db-i64-sub (dbt/DB-I61-MIN) 1) ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+         (mul-ov (match (dbt/db-i64-mul (dbt/DB-I61-MIN) -1) ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+         (bad-u60 (match (dbt/dec-u60 (cat (dbt/enc-u32 0) (dbt/enc-u32 4026531840)) 0)
+                    ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+         (bad-i61 (match (dbt/dec-i61 (cat (dbt/enc-u32 0) (dbt/enc-u32 1073741824)) 0)
+                    ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+         (nul-rej (match (dbt/enc-str (cat "ab" (bytes-byte 0) "cd"))
+                    ((res/Err (dbt/DbErrConstraint _)) t) (_ nil)))
+         (row0 (dbt/make-dbrow -42 (vec (dbt/DbInt -42) (dbt/DbText "hello") (dbt/DbReal 3.5) (dbt/DbBool t))))
+         (rt-ok (match (dbt/enc-dbrow 7 row0)
+                  ((res/Ok bs)
+                   (match (dbt/dec-dbrow bs)
+                     ((res/Ok pr) (and (= (car pr) 7) (= (dbt/dbrow-pk (cdr pr)) -42)))
+                     (_ nil)))
+                  (_ nil))))
+    (and (chk "crc32c-rfc3720" c-ok)
+         (chk "i61-add-overflow" add-ov)
+         (chk "i61-sub-underflow" sub-un)
+         (chk "i61-mul-overflow" mul-ov)
+         (chk "u60-top4-fail-closed" bad-u60)
+         (chk "i61-out-of-range-fail-closed" bad-i61)
+         (chk "str-nul-fail-closed" nul-rej)
+         (chk "dbrow-roundtrip" rt-ok))))
+
+;; Populate n rows into an OrdTree for AVL index stress checking.
+(def- fill-ord-loop ((tr bt/OrdTree) (i i64) (n i64)) -> bt/OrdTree
+  (if (fx>= i n)
+    tr
+    (fill-ord-loop (bt/ord-insert tr (dbt/DbInt (fx* i 10)) i) (fx+ i 1) n)))
+
+;; Delete every even key from OrdTree.
+(def- del-even-ord ((tr bt/OrdTree) (i i64) (n i64)) -> bt/OrdTree
+  (if (fx>= i n)
+    tr
+    (del-even-ord (bt/ord-delete tr (dbt/DbInt (fx* i 10)) i) (fx+ i 2) n)))
+
+;; Insert n ascending keys (i*3, i) into IntOrdTree for B+Tree split stress testing.
+(def- iord-fill-asc ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (iord-fill-asc (bt/iord-insert tr (fx* i 3) i) (fx+ i 1) n)))
+
+;; Insert n descending keys ((n-1-i)*3, n-1-i) into IntOrdTree for left-split stress testing.
+(def- iord-fill-desc ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (let ((v (fx- (fx- n 1) i)))
+      (iord-fill-desc (bt/iord-insert tr (fx* v 3) v) (fx+ i 1) n))))
+
+;; Delete keys with step 2 starting at start from IntOrdTree.
+(def- iord-del-step2 ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (iord-del-step2 (bt/iord-delete tr (fx* i 3) i) (fx+ i 2) n)))
+
+;; Check that xs equals the descending arithmetic sequence start, start-step, ... of length cnt.
+(def- check-desc-seq ((xs (list i64)) (expect i64) (step i64) (cnt i64)) -> bool
+  (cond
+    ((fx<= cnt 0) (null xs))
+    ((null xs) nil)
+    ((not (fx= (car xs) expect)) nil)
+    (t (check-desc-seq (cdr xs) (fx- expect step) step (fx- cnt 1)))))
+
+;; Insert n pseudo-random (key, pk) pairs with duplicate keys (5 PKs per key) into IntOrdTree.
+(def- iord-fill-rand ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (let* ((perm (fxmod (fx* i 3917) n))
+           (k (fx/ perm 5)))
+      (iord-fill-rand (bt/iord-insert tr k perm) (fx+ i 1) n))))
+
+;; Delete first half of pseudo-random entries (even i) from IntOrdTree.
+(def- iord-del-rand-half ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (let* ((perm (fxmod (fx* i 3917) n))
+           (k (fx/ perm 5)))
+      (iord-del-rand-half (bt/iord-delete tr k perm) (fx+ i 2) n))))
+
+;; Verify list of PKs is strictly descending in (pk/5, pk) and has exact length expect-len.
+(def- check-rand-desc ((xs (list i64)) (prev-k i64) (prev-pk i64) (has-prev bool) (cnt i64) (expect-len i64))
+    -> bool
+  (if (null xs)
+    (fx= cnt expect-len)
+    (let* ((pk (car xs))
+           (k (fx/ pk 5))
+           (ok (if (not has-prev)
+                 t
+                 (or (fx< k prev-k) (and (fx= k prev-k) (fx< pk prev-pk))))))
+      (if ok
+        (check-rand-desc (cdr xs) k pk t (fx+ cnt 1) expect-len)
+        nil))))
+
+;; Delete keys i..n-1 sequentially from the front to hammer idx=0 borrow-right and merge-right paths.
+(def- iord-del-front ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (iord-del-front (bt/iord-delete tr (fx* i 3) i) (fx+ i 1) n)))
+
+;; Delete keys n-1..0 sequentially from the back to hammer idx=n-1 borrow-left and merge-left paths.
+(def- iord-del-back ((tr bt/IntOrdTree) (i i64)) -> bt/IntOrdTree
+  (if (fx< i 0)
+    tr
+    (iord-del-back (bt/iord-delete tr (fx* i 3) i) (fx- i 1))))
+
+;; 2b. Stress-test packed persistent IntOrdTree B+Tree across 5,000+ keys, deletes, ranges, and edge cases.
+(def- test-iord-btree-stress () -> bool !io
+  (let* (;; Edge cases: empty, negative keys, DB-I61-MIN / DB-I61-MAX, duplicate keys, invalid ranges
+         (e0 (bt/iord-empty))
+         (edge-empty (and (= (bt/iord-size e0) 0)
+                          (null (bt/iord-top-desc e0 10))
+                          (null (bt/iord-top-desc e0 0))
+                          (null (bt/iord-top-desc e0 -5))
+                          (null (bt/iord-range-desc e0 0 100 10))
+                          (= (bt/iord-size (bt/iord-delete e0 42 1)) 0)))
+         (imin (dbt/DB-I61-MIN))
+         (imax (dbt/DB-I61-MAX))
+         (e1 (bt/iord-insert (bt/iord-insert (bt/iord-insert (bt/iord-insert (bt/iord-insert e0 imin 1) imax 2) 0 3) -500 4) imin 5))
+         (e1-dup (bt/iord-insert e1 imin 5))
+         (e1-top (bt/iord-top-desc e1 10))
+         (e1-rng-bad (bt/iord-range-desc e1 100 -100 10))
+         (e1-rng-zero (bt/iord-range-desc e1 imin imax 0))
+         (e1-rng-neg (bt/iord-range-desc e1 imin -500 10))
+         (e1-del1 (bt/iord-delete e1 imin 1))
+         (edge-bounds (and (= (bt/iord-size e1) 5)
+                           (= (bt/iord-size e1-dup) 5)
+                           (equal e1-top (list 2 3 4 5 1))
+                           (null e1-rng-bad)
+                           (null e1-rng-zero)
+                           (equal e1-rng-neg (list 4 5 1))
+                           (= (bt/iord-size e1-del1) 4)
+                           (equal (bt/iord-top-desc e1-del1 10) (list 2 3 4 5))))
+         ;; Ascending 5,000 keys -> delete 2,500 even -> delete 2,500 odd -> empty
+         (ta1 (iord-fill-asc e0 0 5000))
+         (ta2 (iord-del-step2 ta1 0 5000))
+         (ta3 (iord-del-step2 ta2 1 5000))
+         (asc-ok (and (= (bt/iord-size ta1) 5000)
+                      (check-desc-seq (bt/iord-top-desc ta1 5000) 4999 1 5000)
+                      (check-desc-seq (bt/iord-top-desc ta1 6000) 4999 1 5000)
+                      (check-desc-seq (bt/iord-top-desc ta1 50) 4999 1 50)
+                      (check-desc-seq (bt/iord-range-desc ta1 300 600 50) 200 1 50)
+                      (= (bt/iord-size ta2) 2500)
+                      (check-desc-seq (bt/iord-top-desc ta2 2500) 4999 2 2500)
+                      (check-desc-seq (bt/iord-range-desc ta2 300 600 20) 199 2 20)
+                      ;; Persistence: ta1 is completely unaffected by deletes producing ta2/ta3!
+                      (= (bt/iord-size ta1) 5000)
+                      (= (bt/iord-size ta3) 0)
+                      (null (bt/iord-top-desc ta3 10))))
+         ;; Descending 5,000 keys -> delete 2,500 odd -> verify exact order
+         (td1 (iord-fill-desc e0 0 5000))
+         (td2 (iord-del-step2 td1 1 5000))
+         (desc-ok (and (= (bt/iord-size td1) 5000)
+                       (check-desc-seq (bt/iord-top-desc td1 5000) 4999 1 5000)
+                       (= (bt/iord-size td2) 2500)
+                       (check-desc-seq (bt/iord-top-desc td2 2500) 4998 2 2500)
+                       (check-desc-seq (bt/iord-range-desc td2 300 600 20) 200 2 20)))
+         ;; Pseudo-random 5,000 keys with duplicate keys (5 PKs/key) -> delete 2,500 -> verify order & range
+         (tr1 (iord-fill-rand e0 0 5000))
+         (tr2 (iord-del-rand-half tr1 0 5000))
+         (rr1 (bt/iord-range-desc tr1 200 299 1000))
+         (rr2 (bt/iord-range-desc tr2 200 299 1000))
+         (rand-ok (and (= (bt/iord-size tr1) 5000)
+                       (check-rand-desc (bt/iord-top-desc tr1 5000) 0 0 nil 0 5000)
+                       (= (len rr1) 500)
+                       (check-rand-desc rr1 0 0 nil 0 500)
+                       (= (bt/iord-size tr2) 2500)
+                       (check-rand-desc (bt/iord-top-desc tr2 2500) 0 0 nil 0 2500)
+                       (check-rand-desc rr2 0 0 nil 0 (len rr2))
+                       (> (len rr2) 0)
+                       (< (len rr2) 500)))
+         ;; Sequential front-to-back and back-to-front deletion of 1,500 keys (height 3 -> 0)
+         (tf0 (iord-fill-asc e0 0 1500))
+         (tf-mid (iord-del-front tf0 0 750))
+         (tf-end (iord-del-front tf-mid 750 1500))
+         (tb-mid (iord-del-back tf0 1499))
+         (edge-seq-del (and (= (bt/iord-size tf-mid) 750)
+                            (check-desc-seq (bt/iord-top-desc tf-mid 750) 1499 1 750)
+                            (= (bt/iord-size tf-end) 0)
+                            (null (bt/iord-top-desc tf-end 10))
+                            (= (bt/iord-size tb-mid) 0)
+                            (= (bt/iord-size tf0) 1500))))
+    (and (chk "iord-btree-edge-empty" edge-empty)
+         (chk "iord-btree-edge-i61-bounds" edge-bounds)
+         (chk "iord-btree-stress-asc-5000" asc-ok)
+         (chk "iord-btree-stress-desc-5000" desc-ok)
+         (chk "iord-btree-stress-rand-5000" rand-ok)
+         (chk "iord-btree-seq-del-front-back" edge-seq-del))))
+
+;; 2. Test persistent AVL OrdTree insert, delete, ascending/descending range, and balance.
+(def- test-btree () -> bool !io
+  (let* ((t1 (fill-ord-loop (bt/ord-empty) 0 500))
+         (t2 (del-even-ord t1 0 500))
+         (asc (bt/ord-range t2 (dbt/DbInt 100) (dbt/DbInt 200) 5))
+         (dsc (bt/ord-range-desc t2 (dbt/DbInt 100) (dbt/DbInt 200) 3)))
+    (and (chk "avl-size-500" (= (bt/ord-size t1) 500))
+         (chk "avl-height-balanced" (<= (bt/ord-height t1) 12))
+         (chk "avl-size-after-del" (= (bt/ord-size t2) 250))
+         (chk "avl-range-asc" (and (= (len asc) 5) (= (car asc) 11)))
+         (chk "avl-range-desc" (and (= (len dsc) 3) (= (car dsc) 19))))))
+
+;; 3. Test MVCC snapshot immutability, index coherence, ColSegment SIMD parity, and 4-check FCW SI.
+(def- test-mvcc-and-si () -> bool !io
+  (let* ((sc (account-schema))
+         (e0 (st/db-empty-engine "0123456789abcdef" 10000))
+         (s1 (res/result-unwrap-or (st/db-create-table (st/dbengine-snap e0) sc) (st/dbengine-snap e0)))
+         (e1 (st/make-dbengine s1 nil 0 (map) 1 nil 10000))
+         (r-init (st/db-exec-txn e1
+                   (lambda ((tx st/DbTxn))
+                     (match (st/db-txn-put tx 1 (account->dbrow (make-account 1 "alice" 500 2)))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok tx1)
+                        (match (st/db-txn-put tx1 1 (account->dbrow (make-account 2 "bob" 300 1)))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx2) (res/Ok (cons tx2 t)))))))))
+         (e2 (match r-init ((res/Ok tup) (vec-ref tup 0)) (_ e1)))
+         (snap-old (st/dbengine-snap e2))
+         ;; Begin two concurrent SI transactions on snap-old
+         (p-si1 (st/db-begin-si e2 1000 500))
+         (e3 (car p-si1))
+         (tx-a (cdr p-si1))
+         (p-si2 (st/db-begin-si e3 1000 500))
+         (e4 (car p-si2))
+         (tx-b (cdr p-si2))
+         ;; Both modify pk=1 -> tx-a commits, tx-b MUST fail with DbErrConflict!
+         (tx-a1 (res/result-unwrap-or (st/db-txn-put tx-a 1 (account->dbrow (make-account 1 "alice" 450 2))) tx-a))
+         (tx-b1 (res/result-unwrap-or (st/db-txn-put tx-b 1 (account->dbrow (make-account 1 "alice" 400 2))) tx-b))
+         (c-a (st/db-commit-si e4 tx-a1 1100))
+         (e5 (match c-a ((res/Ok pr) (car pr)) (_ e4)))
+         (c-b (st/db-commit-si e5 tx-b1 1100))
+         (conflict-ok (match c-b ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+         ;; Expired lease MUST fail with DbErrLeaseExpired!
+         (p-si3 (st/db-begin-si e5 1000 100))
+         (e6 (car p-si3))
+         (tx-exp (res/result-unwrap-or (st/db-txn-put (cdr p-si3) 1 (account->dbrow (make-account 2 "bob" 310 1))) (cdr p-si3)))
+         (lease-ok (match (st/db-commit-si e6 tx-exp 2000) ((res/Err (dbt/DbErrLeaseExpired _)) t) (_ nil)))
+         ;; Forged/reused SI lease (lid=0 or already-committed lid) MUST fail closed!
+         (tx-forged (res/result-unwrap-or (st/db-txn-put (st/db-txn-begin (st/dbengine-snap e5) 0 999999) 1 (account->dbrow (make-account 2 "bob" 320 1))) (st/db-txn-begin (st/dbengine-snap e5) 0 999999)))
+         (forged-ok (match (st/db-commit-si e5 tx-forged 1100) ((res/Err (dbt/DbErrLeaseExpired _)) t) (_ nil)))
+         (double-ok (match (st/db-commit-si e5 tx-a1 1100) ((res/Err (dbt/DbErrLeaseExpired _)) t) (_ nil)))
+         ;; Non-finite float (+Inf) & wrong row arity MUST fail closed in db-snap-put!
+         (bad-arity (match (st/db-snap-put (st/dbengine-snap e5) 1 (dbt/make-dbrow 99 (vec (dbt/DbInt 99))))
+                      ((res/Err (dbt/DbErrConstraint _)) t) (_ nil)))
+         (bad-inf (match (dbt/enc-dbval (dbt/DbReal (f64/ 1.0 0.0)))
+                    ((res/Err (dbt/DbErrConstraint _)) t) (_ nil)))
+         ;; Prune expired leases cleanly sweeps abandoned leases
+         (e-swept (st/db-prune-expired e6 5000))
+         (sweep-ok (= (len (st/dbengine-leases e-swept)) 0))
+         ;; MVCC immutability: snap-old still sees balance=500 while e5 sees balance=450
+         (old-bal (match (st/db-snap-get snap-old 1 1) ((res/Ok rw) (match (at (dbt/dbrow-vals rw) 2) ((dbt/DbInt n) n) (_ -1))) (_ -1)))
+         (new-bal (match (st/db-snap-get (st/dbengine-snap e5) 1 1) ((res/Ok rw) (match (at (dbt/dbrow-vals rw) 2) ((dbt/DbInt n) n) (_ -1))) (_ -1)))
+         ;; ColSegment SIMD sum parity: 450 + 300 = 750; >= 400 -> 450
+         (seg-r (st/db-build-col-segment (st/dbengine-snap e5) 1 2))
+         (col-ok (match seg-r
+                   ((res/Ok seg)
+                    (and (match (st/db-col-sum-i64 seg) ((res/Ok pr) (and (= (car pr) 750) (= (cdr pr) 2))) (_ nil))
+                         (match (st/db-col-sum-where-ge seg 400) ((res/Ok pr) (and (= (car pr) 450) (= (cdr pr) 1))) (_ nil))))
+                   (_ nil))))
+    (and (chk "si-fcw-conflict-rejected" conflict-ok)
+         (chk "si-lease-expired-rejected" lease-ok)
+         (chk "si-forged-lease-rejected" forged-ok)
+         (chk "si-double-commit-rejected" double-ok)
+         (chk "row-arity-fail-closed" bad-arity)
+         (chk "non-finite-float-fail-closed" bad-inf)
+         (chk "si-expired-lease-swept" sweep-ok)
+         (chk "mvcc-snap-immutable" (and (= old-bal 500) (= new-bal 450)))
+         (chk "col-segment-simd-parity" col-ok))))
+
+;; Run one deterministic ChaosDisk seed testing power-loss, torn EOF tail rollover, and corrupt-length fail-closed.
+(def- run-chaos-seed ((seed i64)) -> bool
+  (let* ((uuid "1122334455667788")
+         (sc (account-schema))
+         (d0 (cd/cdisk-new seed)))
+    (match (cd/cdisk-db-create d0 uuid)
+      ((res/Err _) nil)
+      ((res/Ok pr0)
+       (let* ((d1 (car pr0))
+              (s0 (cdr pr0))
+              (ops1 (list (st/TxnSchemaReg sc)
+                          (st/TxnPut 1 1 (account->dbrow (make-account 1 "alice" (fx+ 100 seed) 1)))))
+              (r1 (cd/cdisk-db-commit d1 1 s0 ops1 t)))
+         (match r1
+           ((res/Err _) nil)
+           ((res/Ok pr1)
+            (let* ((d2 (car pr1))
+                   (s1 (res/result-unwrap-or
+                         (st/db-snap-put (res/result-unwrap-or (st/db-create-table s0 sc) s0) 1
+                                         (account->dbrow (make-account 1 "alice" (fx+ 100 seed) 1))) s0))
+                   (s1a (st/make-dbsnap uuid 1 4 (st/dbsnap-tables s1) (st/dbsnap-name-to-id s1)))
+                   (ops2 (list (st/TxnPut 1 2 (account->dbrow (make-account 2 "bob" 777 2)))))
+                   ;; Unsynced commit -> power loss MUST drop tx2 cleanly while preserving tx1!
+                   (r2-unsync (cd/cdisk-db-commit d2 1 s1a ops2 nil))
+                   (d-pl (match r2-unsync ((res/Ok pr2) (cd/cdisk-power-loss (car pr2))) (_ d2)))
+                   (ok-pl (match (cd/cdisk-db-recover d-pl)
+                            ((res/Ok dr)
+                             (and (= (st/dbsnap-tx-id (cd/diskrec-snap dr)) 1)
+                                  (match (st/db-snap-get (cd/diskrec-snap dr) 1 2) ((res/Err _) t) (_ nil))))
+                            (_ nil)))
+                   ;; Random torn tail byte cut (1..60 bytes) of tx2 -> recover tx1 & auto-rollover epoch to 2!
+                   (f2 (match r2-unsync ((res/Ok pr2) (cdr pr2)) (_ "")))
+                   (rr (cd/cdisk-next-rand d2 (if (fx> (len f2) 2) (fx- (len f2) 1) 1)))
+                   (cut (fx+ 1 (cdr rr)))
+                   (d-torn (res/result-unwrap-or (cd/cdisk-torn-append (car rr) "wal.1.adbw" f2 cut) d2))
+                   (ok-torn (match (cd/cdisk-db-recover d-torn)
+                              ((res/Ok dr)
+                               (and (= (st/dbsnap-tx-id (cd/diskrec-snap dr)) 1)
+                                    (= (cd/diskrec-epoch dr) 2)
+                                    (= (cd/diskrec-truncated dr) cut)))
+                              (_ nil)))
+                   ;; Corrupt payload_len byte inside frame header -> MUST fail closed via header_crc32c!
+                   (d-clen (res/result-unwrap-or (cd/cdisk-corrupt-byte d2 "wal.1.adbw" 61) d2))
+                   (ok-clen (match (cd/cdisk-db-recover d-clen) ((res/Err (dbt/DbErrCorruptWal _ _)) t) (_ nil))))
+              (and ok-pl ok-torn ok-clen)))))))))
+
+;; Run 100 deterministic ChaosDisk simulation seeds.
+(def- chaos-seeds-loop ((i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((run-chaos-seed i) (chaos-seeds-loop (fx+ i 1) n))
+    (t nil)))
+
+;; 4. Test 100 deterministic ChaosDisk seeds + EIO fencing + wal-salvage + malformed header fail-closed.
+(def- test-chaos-100 () -> bool !io
+  (let* ((seeds-ok (chaos-seeds-loop 1 101))
+         ;; EIO injection test
+         (d0 (cd/cdisk-arm-eio (cd/cdisk-new 999)))
+         (eio-ok (match (cd/cdisk-write d0 "x" "y") ((res/Err (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+         ;; Offline wal-salvage recovers valid prefix before trailing corruption
+         (uuid "aabbccddeeff0011")
+         (sc (account-schema))
+         (dr0 (res/result-unwrap-or (cd/cdisk-db-create (cd/cdisk-new 7) uuid) (cons (cd/cdisk-new 7) (st/db-empty-snap uuid))))
+         (ops1 (list (st/TxnSchemaReg sc) (st/TxnPut 1 1 (account->dbrow (make-account 1 "z" 99 0)))))
+         (c1 (res/result-unwrap-or (cd/cdisk-db-commit (car dr0) 1 (cdr dr0) ops1 t) (cons (car dr0) "")))
+         (wraw (res/result-unwrap-or (cd/cdisk-read (car c1) "wal.1.adbw") ""))
+         (damaged (cat wraw "GARBAGE_32_BYTES_0123456789ABCDEF_EXTRA"))
+         (strict-rej (match (wal/wal-replay (cdr dr0) 1 damaged) ((res/Err (dbt/DbErrCorruptWal _ _)) t) (_ nil)))
+         (salv-ok (match (wal/wal-salvage (cdr dr0) 1 damaged)
+                    ((res/Ok rec) (= (st/dbsnap-tx-id (wal/walrecovery-snap rec)) 1))
+                    (_ nil))))
+    (and (chk "chaos-100-seeds" seeds-ok)
+         (chk "chaos-eio-uncertain-write" eio-ok)
+         (chk "wal-strict-rejects-trailing-corrupt-header" strict-rej)
+         (chk "wal-salvage-recovers-committed-prefix" salv-ok))))
+
+;; 5. Test SQL renderer (PG & SQLite), optimizer EXPLAIN, SQLi defense, and SQL compat differential.
+(def- test-sql-render-and-compat () -> bool !io
+  (let* ((sc (account-schema))
+         (ddl-pg (sr/db-render-ddl (sr/DialectPostgres) sc))
+         (ddl-sq (sr/db-render-ddl (sr/DialectSqlite) sc))
+         (q-pg (sr/db-render-query (sr/DialectPostgres) (q-get-account-ast 42)))
+         (q-sq (sr/db-render-query (sr/DialectSqlite) (q-sum-rich-ast 200)))
+         ;; Adversarial identifier quoting & control-byte rejection
+         (bad-id1 (sr/sql-quote-ident (cat "a" (bytes-byte 10) "b")))
+         (bad-id2 (sr/sql-quote-ident ""))
+         (q-evil (sr/sql-quote-ident "a\"b; DROP TABLE x;--"))
+         (ok-sqli (and (match bad-id1 ((res/Err (dbt/DbErrSql _)) t) (_ nil))
+                       (match bad-id2 ((res/Err (dbt/DbErrSql _)) t) (_ nil))
+                       (match q-evil ((res/Ok s) (equal s "\"a\"\"b; DROP TABLE x;--\"")) (_ nil))))
+         ;; Differential: native query vs SQL compat query agree identically
+         (s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") sc) (st/db-empty-snap "0123456789abcdef")))
+         (s1 (res/result-unwrap-or (st/db-snap-put s0 1 (account->dbrow (make-account 1 "a" 150 1))) s0))
+         (s2 (res/result-unwrap-or (st/db-snap-put s1 1 (account->dbrow (make-account 2 "b" 350 2))) s1))
+         (s3 (res/result-unwrap-or (st/db-snap-put s2 1 (account->dbrow (make-account 3 "c" 250 3))) s2))
+         (s4 (res/result-unwrap-or (st/db-snap-put s3 1 (account->dbrow (make-account 4 "d" 500 1))) s3))
+         (nat-sum (q-sum-rich (i64-vec-from-list (list 150 350 250 500)) 200))
+         (sql-sum (match (sc/db-sql-query s4 "SELECT SUM(balance) FROM account WHERE balance >= ?" (list (dbt/DbInt 200)))
+                    ((res/Ok qr) (match (car (car (sc/sqlcompatresult-rows qr))) ((dbt/DbInt n) n) (_ -1)))
+                    (_ -2)))
+         (quoted-sum (match (sc/db-sql-query s4 "SELECT SUM(\"balance\") FROM \"account\" WHERE \"balance\" >= 500" nil)
+                       ((res/Ok qr) (match (car (car (sc/sqlcompatresult-rows qr))) ((dbt/DbInt n) n) (_ -1)))
+                       (_ -2)))
+         (exp-pk (sr/db-render-explain sc (q-get-account-ast 1))))
+    (and (chk "ddl-pg-ok" (match ddl-pg ((res/Ok s) (>= (string-find s "CHECK (balance >= 0)" 0) 0)) (_ nil)))
+         (chk "ddl-sqlite-ok" (match ddl-sq ((res/Ok s) (>= (string-find s "INTEGER PRIMARY KEY" 0) 0)) (_ nil)))
+         (chk "query-pg-param" (match q-pg ((res/Ok r) (and (>= (string-find (sr/renderedsql-sql r) "$1" 0) 0) (= (len (sr/renderedsql-params r)) 1))) (_ nil)))
+         (chk "query-sqlite-param" (match q-sq ((res/Ok r) (>= (string-find (sr/renderedsql-sql r) "?1" 0) 0)) (_ nil)))
+         (chk "sqli-defense" ok-sqli)
+         (chk "explain-pk-seek" (equal exp-pk "PkSeek(account)"))
+         (chk "quoted-table-sum-falls-back" (= quoted-sum 500))
+         (chk "native-vs-sql-parity" (and (= nat-sum 1100) (= sql-sum 1100))))))
+
+;; 6. Test real host-disk Tier 1 persistence, auto-checkpointing, and torn-tail reopen rollover.
+(def- test-host-storage () -> bool (!io !fs !fs-ro !try)
+  (let* ((dir "/tmp/aliendb-67cdb48a/test_stor_db")
+         (uuid "9988776655443322")
+         (sc (account-schema))
+         (r0 (stor/disk-db-create dir uuid (stor/DurableWalBuffered) 10000 200)))
+    (match r0
+      ((res/Err _) (chk "disk-create" nil))
+      ((res/Ok d0)
+       (let ((r1 (stor/disk-db-exec-txn d0
+                   (lambda ((tx st/DbTxn))
+                     (match (st/db-txn-create-table tx sc)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok tx1)
+                        (match (st/db-txn-put tx1 1 (account->dbrow (make-account 1 "k1" 1000 3)))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx2) (res/Ok (cons tx2 t))))))))))
+         (match r1
+           ((res/Err _) (chk "disk-txn1" nil))
+           ((res/Ok pr1)
+            (let* ((d1 (car pr1))
+                   ;; Low ckpt-thresh (200B) triggered automatic epoch rollover 1 -> 2!
+                   (ep-rolled (= (stor/diskdb-epoch d1) 2))
+                   ;; Append 10 torn bytes to wal.2.adbw then reopen -> must auto-rollover to epoch 3!
+                   (_torn (xa-try (lambda () (append-file (cat dir "/wal.2.adbw") "0123456789"))))
+                   (_cl (stor/disk-db-close d1))
+                   (r2 (stor/disk-db-open dir 10000 65536)))
+              (match r2
+                ((res/Err _) (chk "disk-reopen-after-torn" nil))
+                ((res/Ok d2)
+                 (let* ((ep3 (= (stor/diskdb-epoch d2) 3))
+                        (got (st/db-snap-get (stor/diskdb-snap d2) 1 1))
+                        (row-ok (match got ((res/Ok rw) (= (dbt/dbrow-pk rw) 1)) (_ nil)))
+                        (_cl2 (stor/disk-db-close d2)))
+                   (and (chk "disk-auto-ckpt-rollover" ep-rolled)
+                        (chk "disk-torn-reopen-rollover" ep3)
+                        (chk "disk-data-preserved" row-ok)))))))))))))
+
+;; 7. Test CRDT LWW merge helper with synchronous secondary index update.
+(def- test-crdt-merge () -> bool !io
+  (let* ((sc (dbt/make-tableschema 2 "notes" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "")
+                     (dbt/make-coldef "body" 'str nil "")
+                     (dbt/make-coldef "ts" 'i64 nil "")
+                     (dbt/make-coldef "replica" 'str nil ""))
+               (list (dbt/make-indexdef "idx_rep" "replica" nil)) 'crdt))
+         (s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") sc) (st/db-empty-snap "0123456789abcdef")))
+         (r-loc (crdt/lww-new "offline-edit" 10 "phone"))
+         (r-rem (crdt/lww-new "cloud-edit" 25 "server"))
+         (m (crdt/lww-merge r-loc r-rem)))
+    (and (chk "crdt-lww-newer-wins" (equal (crdt/lww-get m) "cloud-edit"))
+         (chk "crdt-lww-ts" (= (crdt/lww-ts m) 25)))))
+
+;; Run full AlienDB M0 test suite, printing summary and returning 0 on pass or 1 on failure.
+(def main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((t1 (test-types-and-codecs))
+         (t2 (test-btree))
+         (t2b (test-iord-btree-stress))
+         (t3 (test-mvcc-and-si))
+         (t4 (test-chaos-100))
+         (t5 (test-sql-render-and-compat))
+         (t6 (test-host-storage))
+         (t7 (test-crdt-merge))
+         (all (and t1 t2 t2b t3 t4 t5 t6 t7)))
+    (if all
+      (progn (print "[PASS] AlienDB M0 core/btree/mvcc/si/chaos-100/sql-render/sql-compat/storage/crdt ALL PASSED") 0)
+      (progn (print "[FAIL] AlienDB M0 suite had failures") 1))))

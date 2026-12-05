@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 2 rule 4: `!e` of `(Sink !e)` sits inside the PARAMETER type of a stored callback, a
+;; contravariant position, so the whole parameter stays invariant and never widens.
+(struct (Sink !e) (accept (fn ((fn (i64) i64 !e)) i64)))
+
+(def bad ((s (Sink !pure))) -> (Sink !io) s)
+
+(def main () -> i64 0)

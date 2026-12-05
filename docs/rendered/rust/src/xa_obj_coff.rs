@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -28,7 +36,7 @@ pub fn xa_obj_coff_patch_u32(m: Val, off: Val, val: Val) -> Val {
 
 /// Record a little-endian 64-bit inline relocation patch into byte patch-map m at offset off.
 pub fn xa_obj_coff_patch_u64(m: Val, off: Val, val: Val) -> Val {
-    let u = (if (val < 0) { (val + bigint("18446744073709551616")) } else { val });
+    let u = (if (val < 0) { (val + 18446744073709551616i128) } else { val });
     let lo = al_mod(u, 4294967296);
     let hi = al_mod(al_div((u - lo), 4294967296), 4294967296);
     let m1 = xa_obj_coff_patch_u32(m, off, lo);
@@ -90,7 +98,7 @@ pub fn xa_obj_coff_push_sym(name: Val, val: Val, sec_num: Val, sym_type: Val, sc
     let soff = nth(1, ir);
     let nstr_rev = nth(2, ir);
     let nstr_off = nth(3, ir);
-    let a1 = if al_truthy(inline_p) {
+    let a1 = if al_truthy(&(inline_p)) {
         xa_obj_coff_push_name8(name, acc)
     } else {
         xa_obj_elf_push_u32(soff, xa_obj_elf_push_u32(0, acc))
@@ -134,8 +142,8 @@ pub fn xa_obj_coff_push_fhdr(nsec: Val, sym_off: Val, nsyms: Val, acc: Val) -> V
 /// Push a 40-byte COFF Section Header, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
 pub fn xa_obj_coff_push_shdr(name: Val, raw_sz: Val, raw_ptr: Val, rel_ptr: Val, nrelocs: Val, chars: Val, acc: Val) -> Val {
     let ovfl_p = (nrelocs >= 65535);
-    let nr16 = (if al_truthy(ovfl_p) { 65535 } else { nrelocs });
-    let ch = (if al_truthy(ovfl_p) { (chars + 16777216) } else { chars });
+    let nr16 = (if al_truthy(&(ovfl_p)) { 65535 } else { nrelocs });
+    let ch = (if al_truthy(&(ovfl_p)) { (chars + 16777216) } else { chars });
     let __th_1 = acc;
     let __th_2 = xa_obj_coff_push_name8(name, __th_1);
     let __th_3 = xa_obj_elf_push_u32(0, __th_2);
@@ -157,7 +165,7 @@ pub fn xa_obj_coff_has_post_fp_rsp_p(ops: Val, seen_fp: Val) -> Val {
         let kind = nth(0, head(ops));
         if al_eq(kind, sym("set-fpreg")) {
             xa_obj_coff_has_post_fp_rsp_p(tail(ops), true)
-        } else if (al_truthy(seen_fp) && (al_eq(kind, sym("push-nonvol")) || al_eq(kind, sym("alloc")))) {
+        } else if (al_truthy(&(seen_fp)) && (al_eq(kind, sym("push-nonvol")) || al_eq(kind, sym("alloc")))) {
             true
         } else {
             xa_obj_coff_has_post_fp_rsp_p(tail(ops), seen_fp)
@@ -181,7 +189,7 @@ pub fn xa_obj_coff_pick_fpreg_loop(ops: Val) -> Val {
 
 /// Determine (frame-reg . frame-off) for a function's UNWIND_INFO header.
 pub fn xa_obj_coff_pick_fpreg(ops_asc: Val) -> Val {
-    if al_truthy(xa_obj_coff_has_post_fp_rsp_p(ops_asc, None)) {
+    if al_truthy(&(xa_obj_coff_has_post_fp_rsp_p(ops_asc, None))) {
         cons(0, 0)
     } else {
         xa_obj_coff_pick_fpreg_loop(ops_asc)
@@ -196,7 +204,7 @@ pub fn xa_obj_coff_encode_uop(op: Val, use_fp_p: Val, slots_rev: Val) -> Val {
         let reg = (nth(2, op) & 15);
         cons((off | al_wrap(((0 | al_wrap((reg << 4))) << 8))), slots_rev)
     } else if al_eq(kind, sym("set-fpreg")) {
-        if al_truthy(use_fp_p) {
+        if al_truthy(&(use_fp_p)) {
             cons((off | al_wrap((3 << 8))), slots_rev)
         } else {
             slots_rev
@@ -270,7 +278,7 @@ pub fn xa_obj_coff_build_unwind_loop(entries: Val, xrev: Val, xoff: Val, prev: V
         let slots = xa_obj_coff_encode_uops_loop(reverse(ops_asc), use_fp_p, None);
         let ncodes = xa_list_len(slots);
         let odd_p = ((ncodes & 1) == 1);
-        let uinfo_sz = al_wrap((4 + al_wrap(((if al_truthy(odd_p) { al_wrap((ncodes + 1)) } else { ncodes }) * 2))));
+        let uinfo_sz = al_wrap((4 + al_wrap(((if al_truthy(&(odd_p)) { al_wrap((ncodes + 1)) } else { ncodes }) * 2))));
         let x1 = {
             let __th_1 = xrev;
             let __th_2 = cons(1, __th_1);
@@ -279,7 +287,7 @@ pub fn xa_obj_coff_build_unwind_loop(entries: Val, xrev: Val, xoff: Val, prev: V
             let __th_5 = cons(((freg & 15) | al_wrap(((foff & 15) << 4))), __th_4);
             xa_obj_coff_push_u16_list(slots, __th_5)
         };
-        let x2 = (if al_truthy(odd_p) { xa_obj_elf_push_u16(0, x1) } else { x1 });
+        let x2 = (if al_truthy(&(odd_p)) { xa_obj_elf_push_u16(0, x1) } else { x1 });
         let p1 = {
             let __th_1 = prev;
             let __th_2 = xa_obj_elf_push_u32(fn_start, __th_1);
@@ -349,7 +357,7 @@ pub fn xa_obj_coff_filter_locals(locals: Val, gset: Val, acc: Val) -> Val {
     } else {
         let s = head(locals);
         let nm = xa_obj_sym_name(s);
-        if (al_truthy(xa_obj_dot_lbl_p(nm)) || gset.contains_key(nm)) {
+        if (al_truthy(&(xa_obj_dot_lbl_p(nm))) || gset.contains_key(nm)) {
             xa_obj_coff_filter_locals(tail(locals), gset, acc)
         } else {
             xa_obj_coff_filter_locals(tail(locals), gset, cons(s, acc))

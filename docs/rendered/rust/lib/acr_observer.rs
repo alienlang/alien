@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -371,7 +379,7 @@ pub mod acr_observer {
         if xs.is_none() {
             bytes_concat(reverse(acc))
         } else {
-            let next_acc = (if al_truthy(first) { cons(head(xs), acc) } else { cons(head(xs), cons(sep, acc)) });
+            let next_acc = (if al_truthy(&(first)) { cons(head(xs), acc) } else { cons(head(xs), cons(sep, acc)) });
             join_str_loop(tail(xs), sep, None, next_acc)
         }
     }
@@ -570,7 +578,7 @@ pub mod acr_observer {
     // local
     fn find_unique_query_param_loop(q: String, pos: i64, qlen: i64, key: String, klen: i64, prefix: String, plen: i64, found: bool, val: String) -> QueryParamRes {
         if (pos >= qlen) {
-            if al_truthy(found) {
+            if al_truthy(&(found)) {
                 acr_observer::QueryParamRes::QpFound(val)
             } else {
                 acr_observer::QueryParamRes::QpMissing
@@ -588,11 +596,11 @@ pub mod acr_observer {
                 (seg_len == klen) &&
                 ((&q[pos..seg_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == key)
             );
-            if (al_truthy(is_kv) || al_truthy(is_bare)) {
-                if al_truthy(found) {
+            if (al_truthy(&(is_kv)) || al_truthy(&(is_bare))) {
+                if al_truthy(&(found)) {
                     acr_observer::QueryParamRes::QpDuplicate
                 } else {
-                    find_unique_query_param_loop(q, next_pos, qlen, key, klen, prefix, plen, true, if al_truthy(is_kv) {
+                    find_unique_query_param_loop(q, next_pos, qlen, key, klen, prefix, plen, true, if al_truthy(&(is_kv)) {
                         (&q[al_wrap((pos + plen))..seg_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                     } else {
                         ""
@@ -928,17 +936,17 @@ pub mod acr_observer {
     /// Serialize an ObsSummary record into a JSON object string.
     // local
     fn summary_to_json(s: ObsSummary, node_name: String, allow_kill: bool) -> String {
-        obs_json_object("node"(json_str(node_name)), "live"(obssummary_live(s).to_string()), "dead"(obssummary_dead(s).to_string()), "crashes"(obssummary_crashes(s).to_string()), "total_registered"(obssummary_total_registered(s).to_string()), "total_messages"(obssummary_total_messages(s).to_string()), "total_events"(obssummary_total_events(s).to_string()), "event_count"(obssummary_event_count(s).to_string()), "event_cap"(obssummary_event_cap(s).to_string()), "uptime_ms"(obssummary_uptime_ms(s).to_string()), "throughput_per_sec"(obssummary_throughput_per_sec(s).to_string()), "supervisors"(obssummary_supervisors(s).to_string()), "ws_clients"(obssummary_ws_clients(s).to_string()), "allow_kill"((if al_truthy(allow_kill) { "true" } else { "false" })))
+        obs_json_object("node"(json_str(node_name)), "live"(obssummary_live(s).to_string()), "dead"(obssummary_dead(s).to_string()), "crashes"(obssummary_crashes(s).to_string()), "total_registered"(obssummary_total_registered(s).to_string()), "total_messages"(obssummary_total_messages(s).to_string()), "total_events"(obssummary_total_events(s).to_string()), "event_count"(obssummary_event_count(s).to_string()), "event_cap"(obssummary_event_cap(s).to_string()), "uptime_ms"(obssummary_uptime_ms(s).to_string()), "throughput_per_sec"(obssummary_throughput_per_sec(s).to_string()), "supervisors"(obssummary_supervisors(s).to_string()), "ws_clients"(obssummary_ws_clients(s).to_string()), "allow_kill"((if al_truthy(&(allow_kill)) { "true" } else { "false" })))
     }
 
     /// Serialize one ObsProcess record into a JSON object string with live uptime calculation.
     // local
     fn process_to_json(p: ObsProcess, now_ms: i64) -> String {
         let alive_p = al_eq(obsprocess_status(p), sym("alive"));
-        let end_ms = (if al_truthy(alive_p) { now_ms } else { obsprocess_exited_ms(p) });
+        let end_ms = (if al_truthy(&(alive_p)) { now_ms } else { obsprocess_exited_ms(p) });
         let up0 = al_wrap((end_ms - obsprocess_registered_ms(p)));
         let up_ms = (if (up0 < 0) { 0 } else { up0 });
-        obs_json_object("id"(obsprocess_id(p).to_string()), "pid"(json_str(concat("pid#", obsprocess_id(p).to_string()))), "name"(json_str(obsprocess_name(p))), "status"(json_str((if al_truthy(alive_p) { "alive" } else { "dead" }))), "role"(json_str(obsprocess_role(p))), "tags"(json_str_list_loop(obsprocess_tags(p), None)), "msg_count"(obsprocess_msg_count(p).to_string()), "latency_us"(obsprocess_latency_us(p).to_string()), "uptime_ms"(up_ms.to_string()), "registered_ms"(obsprocess_registered_ms(p).to_string()), "exited_ms"(obsprocess_exited_ms(p).to_string()), "exit_reason"(json_str(obsprocess_exit_reason(p))))
+        obs_json_object("id"(obsprocess_id(p).to_string()), "pid"(json_str(concat("pid#", obsprocess_id(p).to_string()))), "name"(json_str(obsprocess_name(p))), "status"(json_str((if al_truthy(&(alive_p)) { "alive" } else { "dead" }))), "role"(json_str(obsprocess_role(p))), "tags"(json_str_list_loop(obsprocess_tags(p), None)), "msg_count"(obsprocess_msg_count(p).to_string()), "latency_us"(obsprocess_latency_us(p).to_string()), "uptime_ms"(up_ms.to_string()), "registered_ms"(obsprocess_registered_ms(p).to_string()), "exited_ms"(obsprocess_exited_ms(p).to_string()), "exit_reason"(json_str(obsprocess_exit_reason(p))))
     }
 
     /// Serialize a list of ObsProcess records into a JSON array string.
@@ -1141,7 +1149,7 @@ pub mod acr_observer {
             let inflight = al_map_get_or(subs, sub, 0);
             if (inflight >= 64) {
                 ws_broadcast_loop(tail(keys), subs, payload)
-            } else if al_truthy(try_send_ws(sub, acr_observer::WsSubCmd::WsPushJson(payload))) {
+            } else if al_truthy(&(try_send_ws(sub, acr_observer::WsSubCmd::WsPushJson(payload)))) {
                 ws_broadcast_loop(tail(keys), map_put(subs, sub, al_wrap((inflight + 1))), payload)
             } else {
                 ws_broadcast_loop(tail(keys), map_del(subs, sub), payload)
@@ -1194,7 +1202,7 @@ pub mod acr_observer {
     // !caps: !actors
     fn __acr_rt_demonitor(ref_: i64) -> bool {
         let _s = self_();
-        if al_truthy(pidp(_s)) {
+        if al_truthy(&(pidp(_s))) {
             (ref_ >= 0)
         } else {
             None
@@ -1227,7 +1235,7 @@ pub mod acr_observer {
     fn ensure_monitored(mon: HashMap<ObsTargetPid, i64>, target: ObsTargetPid, my_node: i64) -> HashMap<ObsTargetPid, i64> {
         if mon.contains_key(target) {
             mon
-        } else if al_truthy(is_remote_pid_p(target, my_node)) {
+        } else if al_truthy(&(is_remote_pid_p(target, my_node))) {
             let mref = monitor(target);
             map_put(mon, target, (if numberp(mref) { al_wrap((mref + 0)) } else { 0 }))
         } else {
@@ -1294,7 +1302,7 @@ pub mod acr_observer {
                 if procs0.contains_key(id) {
                     let p = procs0.get(id);
                     let was_alive = al_eq(obsprocess_status(p), sym("alive"));
-                    if (!al_truthy(was_alive)) {
+                    if (!al_truthy(&(was_alive))) {
                         st0
                     } else {
                         let p2 = make_obsprocess(
@@ -1311,9 +1319,13 @@ pub mod acr_observer {
                             rstr
                         );
                         let dq = evict_dead_loop(map_put(procs0, id, p2), p2id, obsstate_dead_head(st0), cons(id, obsstate_dead_tail(st0)), al_wrap((obsstate_dead_count(st0) + 1)), al_wrap((obsstate_dead_q_len(st0) + 1)), obsstate_max_dead(st0));
-                        let ev_kind = (if al_truthy(is_crash) { "crash" } else { "exit" });
+                        let ev_kind = (if al_truthy(&(is_crash)) { "crash" } else { "exit" });
                         let pr = ring_push(obsstate_ring(st0), now_ms, ev_kind, id, obsprocess_name(p), rstr, 0);
-                        let new_crashes = (if al_truthy(is_crash) { al_wrap((obsstate_crashes(st0) + 1)) } else { obsstate_crashes(st0) });
+                        let new_crashes = if al_truthy(&(is_crash)) {
+                            al_wrap((obsstate_crashes(st0) + 1))
+                        } else {
+                            obsstate_crashes(st0)
+                        };
                         let next_st = make_obsstate(
                             obsstate_start_ns(st0),
                             obsstate_opts(st0),
@@ -1361,7 +1373,7 @@ pub mod acr_observer {
                 } else {
                     let sn2 = obssupnode_with_health(sn, "dead");
                     let sdq = evict_dead_sups_loop(map_put(sups0, sid, sn2), sp2id, obsstate_sup_dead_head(st1), cons(sid, obsstate_sup_dead_tail(st1)), al_wrap((obsstate_sup_dead_count(st1) + 1)), al_wrap((obsstate_sup_dead_q_len(st1) + 1)), obsstate_max_dead_sups(st1));
-                    let pr = ring_push(obsstate_ring(st1), now_ms, (if al_truthy(is_crash) { "crash" } else { "exit" }), sid, obssupnode_name(sn), concat("supervisor:", rstr), 0);
+                    let pr = ring_push(obsstate_ring(st1), now_ms, (if al_truthy(&(is_crash)) { "crash" } else { "exit" }), sid, obssupnode_name(sn), concat("supervisor:", rstr), 0);
                     let next_st = make_obsstate(
                         obsstate_start_ns(st1),
                         obsstate_opts(st1),
@@ -1407,11 +1419,11 @@ pub mod acr_observer {
         let p2id = obsstate_pid_to_id(st);
         let procs0 = obsstate_procs(st);
         let existing = p2id.contains_key(target);
-        let id = (if al_truthy(existing) { p2id.get(target) } else { obsstate_next_id(st) });
-        let next_id = (if al_truthy(existing) { obsstate_next_id(st) } else { al_wrap((id + 1)) });
-        let old_p = (if (al_truthy(existing) && procs0.contains_key(id)) { procs0.get(id) } else { None });
+        let id = (if al_truthy(&(existing)) { p2id.get(target) } else { obsstate_next_id(st) });
+        let next_id = (if al_truthy(&(existing)) { obsstate_next_id(st) } else { al_wrap((id + 1)) });
+        let old_p = (if (al_truthy(&(existing)) && procs0.contains_key(id)) { procs0.get(id) } else { None });
         let was_dead = ((!old_p.is_none()) && (!(al_eq(obsprocess_status(old_p), sym("alive")))));
-        let proc = if al_truthy(was_dead) {
+        let proc = if al_truthy(&(was_dead)) {
             make_obsprocess(
                 id,
                 target,
@@ -1428,7 +1440,7 @@ pub mod acr_observer {
         } else {
             make_obsprocess(id, target, name, sym("alive"), role, tags, 0, 0, now_ms, 0, "")
         };
-        let mon1 = if al_truthy(was_dead) {
+        let mon1 = if al_truthy(&(was_dead)) {
             obsstate_monitored(st)
         } else {
             ensure_monitored(obsstate_monitored(st), target, obsstate_my_node(st))
@@ -1479,22 +1491,22 @@ pub mod acr_observer {
             let id = p2id.get(target);
             let procs0 = obsstate_procs(st);
             let has_p = procs0.contains_key(id);
-            let old_p = (if al_truthy(has_p) { procs0.get(id) } else { None });
+            let old_p = (if al_truthy(&(has_p)) { procs0.get(id) } else { None });
             let pname = (if old_p.is_none() { "" } else { obsprocess_name(old_p) });
             let was_dead = ((!old_p.is_none()) && (!(al_eq(obsprocess_status(old_p), sym("alive")))));
-            let dc1 = if (al_truthy(was_dead) && (obsstate_dead_count(st) > 0)) {
+            let dc1 = if (al_truthy(&(was_dead)) && (obsstate_dead_count(st) > 0)) {
                 al_wrap((obsstate_dead_count(st) - 1))
             } else {
                 obsstate_dead_count(st)
             };
-            let procs1 = (if al_truthy(has_p) { map_del(procs0, id) } else { procs0 });
+            let procs1 = (if al_truthy(&(has_p)) { map_del(procs0, id) } else { procs0 });
             let p2id1 = map_del(p2id, target);
             let dq = compact_dead_queue(procs1, p2id1, obsstate_dead_head(st), obsstate_dead_tail(st), dc1, obsstate_dead_q_len(st), obsstate_max_dead(st));
             let still_tracked = (
                 obsstate_sup_pid_to_id(st).contains_key(target) ||
                 obsstate_ws_subs(st).contains_key(as_ws_sub_key(target))
             );
-            let mon1 = if al_truthy(still_tracked) {
+            let mon1 = if al_truthy(&(still_tracked)) {
                 obsstate_monitored(st)
             } else {
                 unwatch_target(obsstate_monitored(st), target)
@@ -1593,9 +1605,9 @@ pub mod acr_observer {
         let sp2id = obsstate_sup_pid_to_id(st);
         let sups0 = obsstate_sups(st);
         let existing = sp2id.contains_key(sup_pid);
-        let sid = (if al_truthy(existing) { sp2id.get(sup_pid) } else { obsstate_next_sup_id(st) });
-        let next_sid = (if al_truthy(existing) { obsstate_next_sup_id(st) } else { al_wrap((sid + 1)) });
-        let old_sn = (if (al_truthy(existing) && sups0.contains_key(sid)) { sups0.get(sid) } else { None });
+        let sid = (if al_truthy(&(existing)) { sp2id.get(sup_pid) } else { obsstate_next_sup_id(st) });
+        let next_sid = (if al_truthy(&(existing)) { obsstate_next_sup_id(st) } else { al_wrap((sid + 1)) });
+        let old_sn = (if (al_truthy(&(existing)) && sups0.contains_key(sid)) { sups0.get(sid) } else { None });
         let was_dead = ((!old_sn.is_none()) && (obssupnode_health(old_sn) == "dead"));
         let node = make_obssupnode(
             sid,
@@ -1605,9 +1617,9 @@ pub mod acr_observer {
             parent_id,
             children,
             restarts,
-            (if al_truthy(was_dead) { "dead" } else { health })
+            (if al_truthy(&(was_dead)) { "dead" } else { health })
         );
-        let mon1 = if al_truthy(was_dead) {
+        let mon1 = if al_truthy(&(was_dead)) {
             obsstate_monitored(st)
         } else {
             ensure_monitored(obsstate_monitored(st), sup_pid, obsstate_my_node(st))
@@ -1658,22 +1670,22 @@ pub mod acr_observer {
             let sid = sp2id.get(sup_pid);
             let sups0 = obsstate_sups(st);
             let has_sn = sups0.contains_key(sid);
-            let old_sn = (if al_truthy(has_sn) { sups0.get(sid) } else { None });
+            let old_sn = (if al_truthy(&(has_sn)) { sups0.get(sid) } else { None });
             let sname = (if old_sn.is_none() { "" } else { obssupnode_name(old_sn) });
             let was_dead = ((!old_sn.is_none()) && (obssupnode_health(old_sn) == "dead"));
-            let sdc1 = if (al_truthy(was_dead) && (obsstate_sup_dead_count(st) > 0)) {
+            let sdc1 = if (al_truthy(&(was_dead)) && (obsstate_sup_dead_count(st) > 0)) {
                 al_wrap((obsstate_sup_dead_count(st) - 1))
             } else {
                 obsstate_sup_dead_count(st)
             };
-            let sups1 = (if al_truthy(has_sn) { map_del(sups0, sid) } else { sups0 });
+            let sups1 = (if al_truthy(&(has_sn)) { map_del(sups0, sid) } else { sups0 });
             let sp2id1 = map_del(sp2id, sup_pid);
             let sdq = compact_dead_sup_queue(sups1, sp2id1, obsstate_sup_dead_head(st), obsstate_sup_dead_tail(st), sdc1, obsstate_sup_dead_q_len(st), obsstate_max_dead_sups(st));
             let still_tracked = (
                 obsstate_pid_to_id(st).contains_key(sup_pid) ||
                 obsstate_ws_subs(st).contains_key(as_ws_sub_key(sup_pid))
             );
-            let mon1 = if al_truthy(still_tracked) {
+            let mon1 = if al_truthy(&(still_tracked)) {
                 obsstate_monitored(st)
             } else {
                 unwatch_target(obsstate_monitored(st), sup_pid)
@@ -1736,10 +1748,10 @@ pub mod acr_observer {
     // local
     // !caps: (!io !actors !try)
     fn handle_kill_by_id(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, id: i64, origin: String) -> ObsState {
-        if (!al_truthy(obsopts_allow_kill(obsstate_opts(st)))) {
+        if (!al_truthy(&(obsopts_allow_kill(obsstate_opts(st))))) {
             try_send_reply(reply_to, acr_observer::ObsReply::ObsKillReply(ref_, 403, "{\"ok\":false,\"error\":\"kill_disabled\"}"));
             st
-        } else if (!(al_truthy(allowed_origin_p(origin, obsstate_http_port(st))))) {
+        } else if (!(al_truthy(&(allowed_origin_p(origin, obsstate_http_port(st)))))) {
             try_send_reply(reply_to, acr_observer::ObsReply::ObsKillReply(ref_, 403, "{\"ok\":false,\"error\":\"forbidden_origin\"}"));
             st
         } else if (!obsstate_procs(st).contains_key(id)) {
@@ -1787,7 +1799,7 @@ pub mod acr_observer {
         if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_truthy(pidp(p)) && symbolp(reason)) {
+            if (al_truthy(&(pidp(p))) && symbolp(reason)) {
                 obs_engine_loop(handle_down_notice(st, p, reason))
             } else {
                 obs_engine_loop(st)
@@ -1795,7 +1807,7 @@ pub mod acr_observer {
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_truthy(pidp(p)) && symbolp(reason)) {
+            if (al_truthy(&(pidp(p))) && symbolp(reason)) {
                 obs_engine_loop(handle_down_notice(st, p, reason))
             } else {
                 obs_engine_loop(st)
@@ -1804,7 +1816,7 @@ pub mod acr_observer {
             let _ref = head(tail(__xar_msg));
             let p = head(tail(tail(__xar_msg)));
             let reason = head(tail(tail(tail(__xar_msg))));
-            if (al_truthy(pidp(p)) && symbolp(reason)) {
+            if (al_truthy(&(pidp(p))) && symbolp(reason)) {
                 obs_engine_loop(handle_down_notice(st, p, reason))
             } else {
                 obs_engine_loop(st)
@@ -1980,12 +1992,12 @@ pub mod acr_observer {
             let sub = __xar_msg.sub;
             let subs0 = obsstate_ws_subs(st);
             let already = subs0.contains_key(sub);
-            let mon1 = if al_truthy(already) {
+            let mon1 = if al_truthy(&(already)) {
                 obsstate_monitored(st)
             } else {
                 ensure_monitored(obsstate_monitored(st), as_target_pid(sub), obsstate_my_node(st))
             };
-            let subs1 = (if al_truthy(already) { subs0 } else { map_put(subs0, sub, 0) });
+            let subs1 = (if al_truthy(&(already)) { subs0 } else { map_put(subs0, sub, 0) });
             let next_st = obsstate_with_monitored(obsstate_with_ws_subs(st, subs1), mon1);
             try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, true));
             obs_engine_loop(next_st)
@@ -2004,7 +2016,7 @@ pub mod acr_observer {
             let subs1 = (if subs0.contains_key(sub) { map_del(subs0, sub) } else { subs0 });
             let st1 = obsstate_with_ws_subs(st, subs1);
             let tpid = as_target_pid(sub);
-            let mon1 = if al_truthy(target_still_tracked_p(st1, tpid)) {
+            let mon1 = if al_truthy(&(target_still_tracked_p(st1, tpid))) {
                 obsstate_monitored(st1)
             } else {
                 unwatch_target(obsstate_monitored(st1), tpid)
@@ -2130,7 +2142,7 @@ pub mod acr_observer {
     // local
     // !caps: (!actors !try)
     fn rpc_json_opt(engine: Pid<ObsCmd>, ref_: i64, cmd: ObsCmd, timeout_ms: i64) -> Option<String> {
-        if (!(al_truthy(try_send_engine(engine, cmd)))) {
+        if (!(al_truthy(&(try_send_engine(engine, cmd))))) {
             None
         } else {
             let rep = await_obs_reply_opt(ref_, timeout_ms);
@@ -2166,8 +2178,8 @@ pub mod acr_observer {
     // local
     fn render_dashboard_html(opts: ObsOpts, ws_port: i64, kill_token: String) -> String {
         let safe_node = obs_html_escape(obsopts_node_name(opts));
-        let kill_flag = (if al_truthy(obsopts_allow_kill(opts)) { "true" } else { "false" });
-        let js_token = json_str((if al_truthy(obsopts_allow_kill(opts)) { kill_token } else { "" }));
+        let kill_flag = (if al_truthy(&(obsopts_allow_kill(opts))) { "true" } else { "false" });
+        let js_token = json_str((if al_truthy(&(obsopts_allow_kill(opts))) { kill_token } else { "" }));
         bytes_concat(
             vec![
                 "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">",
@@ -2337,11 +2349,11 @@ pub mod acr_observer {
     // local
     // !caps: (!io !actors !try)
     fn handle_http_kill<W>(engine: Pid<ObsCmd>, opts: ObsOpts, kill_token: String, query: String, origin: String, req_tok: String) -> HashMap<Symbol, W> {
-        if (!al_truthy(obsopts_allow_kill(opts))) {
+        if (!al_truthy(&(obsopts_allow_kill(opts)))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"kill_disabled\"}")
-        } else if (!al_truthy(origin_loopback_syntax_p(origin))) {
+        } else if (!al_truthy(&(origin_loopback_syntax_p(origin)))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_origin\"}")
-        } else if (!(al_truthy(const_time_eq_p(req_tok, kill_token)))) {
+        } else if (!(al_truthy(&(const_time_eq_p(req_tok, kill_token))))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"invalid_token\"}")
         } else {
             match parse_unique_query_param(query, "pid") {
@@ -2357,7 +2369,7 @@ pub mod acr_observer {
                         http_json_resp(400, "{\"ok\":false,\"error\":\"invalid_pid\"}")
                     } else {
                         let ref_ = next_rpc_ref();
-                        if (!(al_truthy(try_send_engine(engine, acr_observer::ObsCmd::ObsKillById(self_(), ref_, id, origin))))) {
+                        if (!(al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsKillById(self_(), ref_, id, origin)))))) {
                             http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
                         } else {
                             let rep = await_obs_reply_opt(ref_, 1500);
@@ -2416,7 +2428,7 @@ pub mod acr_observer {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
             acr_observer::WsSubCmd::WsPushJson(payload) => {
-                if al_truthy(ws::acr_ws_send_text(conn, payload)) {
+                if al_truthy(&(ws::acr_ws_send_text(conn, payload))) {
                     try_send_engine(engine, acr_observer::ObsCmd::ObsWsAck(self_()));
                     ws_pusher_loop(conn, engine)
                 } else {
@@ -2474,12 +2486,12 @@ pub mod acr_observer {
                 }
             }
         };
-        if al_truthy(pusher_dead) {
+        if al_truthy(&(pusher_dead)) {
             sym("pusher-dead")
         } else {
             let msg = ws::acr_ws_recv_timeout(conn, 2000);
             if (!msg.is_none()) {
-                if al_truthy(ws_handle_incoming(conn, engine, msg)) {
+                if al_truthy(&(ws_handle_incoming(conn, engine, msg))) {
                     ws_recv_loop(conn, engine, pusher)
                 } else {
                     sym("done")
@@ -2489,7 +2501,7 @@ pub mod acr_observer {
                 let probe = ws::acr_ws_recv_timeout(conn, 60);
                 let dt_ms = al_div((sys_time_ns() - t0), 1000000);
                 if (!probe.is_none()) {
-                    if al_truthy(ws_handle_incoming(conn, engine, probe)) {
+                    if al_truthy(&(ws_handle_incoming(conn, engine, probe))) {
                         ws_recv_loop(conn, engine, pusher)
                     } else {
                         sym("done")
@@ -2508,7 +2520,7 @@ pub mod acr_observer {
     // !caps: (!io !actors !try)
     fn query_engine_http_port(engine: Pid<ObsCmd>) -> i64 {
         let ref_ = next_rpc_ref();
-        if (!(al_truthy(try_send_engine(engine, acr_observer::ObsCmd::ObsGetHttpPort(self_(), ref_))))) {
+        if (!(al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsGetHttpPort(self_(), ref_)))))) {
             -1
         } else {
             let rep = await_obs_reply_opt(ref_, 1500);
@@ -2538,7 +2550,7 @@ pub mod acr_observer {
         if (http_port < 0) {
             ws::acr_ws_close(conn, 1011, "engine unavailable");
             sym("unavailable")
-        } else if ((!(path == "/ws")) || (!(al_truthy(allowed_origin_p(origin, http_port))))) {
+        } else if ((!(path == "/ws")) || (!(al_truthy(&(allowed_origin_p(origin, http_port)))))) {
             ws::acr_ws_close(conn, 1008, "forbidden origin or path");
             sym("forbidden")
         } else {
@@ -2550,11 +2562,11 @@ pub mod acr_observer {
             );
             let _mon = monitor(pusher);
             let aref = next_rpc_ref();
-            if (al_truthy(try_send_engine(engine, acr_observer::ObsCmd::ObsWsAttach(self_(), aref, pusher))) &&
+            if (al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsWsAttach(self_(), aref, pusher)))) &&
                 (!(await_obs_reply_opt(aref, 1500)).is_none())) {
                 let sref = next_rpc_ref();
                 let snap = rpc_json_opt(engine, sref, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), sref), 1500);
-                if ((!snap.is_none()) && al_truthy(ws::acr_ws_send_text(conn, snap))) {
+                if ((!snap.is_none()) && al_truthy(&(ws::acr_ws_send_text(conn, snap)))) {
                     ws_recv_loop(conn, engine, pusher);
                 }
             }
@@ -2603,10 +2615,10 @@ pub mod acr_observer {
     pub fn observer_start_opts_with_token(port: i64, opts: ObsOpts, kill_token: String) -> Option<Observer> {
         if ((port < 0) || (port > 65535)) {
             None
-        } else if (al_truthy(obsopts_allow_kill(opts)) && (kill_token.len() <= 0)) {
+        } else if (al_truthy(&(obsopts_allow_kill(opts))) && (kill_token.len() <= 0)) {
             None
         } else {
-            let active_token = (if al_truthy(obsopts_allow_kill(opts)) { kill_token } else { "" });
+            let active_token = (if al_truthy(&(obsopts_allow_kill(opts))) { kill_token } else { "" });
             let start_ns = sys_time_ns();
             let me = self_();
             let specs = vec![
@@ -2654,7 +2666,7 @@ pub mod acr_observer {
                         }
                     }
                 };
-                let ws_srv = if al_truthy(obsopts_ws_enabled(opts)) {
+                let ws_srv = if al_truthy(&(obsopts_ws_enabled(opts))) {
                     ws::acr_ws_serve_opts(
                         0,
                         (|conn: ws::Wsconn| -> Symbol {
@@ -2717,7 +2729,7 @@ pub mod acr_observer {
         if ((port < 0) || (port > 65535)) {
             None
         } else {
-            let tok = (if al_truthy(obsopts_allow_kill(opts)) { generate_kill_token() } else { "" });
+            let tok = (if al_truthy(&(obsopts_allow_kill(opts))) { generate_kill_token() } else { "" });
             observer_start_opts_with_token(port, opts, tok)
         }
     }

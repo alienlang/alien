@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 759 fns, 0 structs | 191 effectful]
+# [Alien pure view (python) | 763 fns, 0 structs | 191 effectful]
 # effects: sys-exec=37, spawn=8, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -7206,8 +7206,9 @@ def xal_xif_trait_ctrs_p(cs) -> bool:
         return None
 
 # Check the method list of a __xa_trait_meta record: each entry is
-# `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)])` with a declared
-# return type; the fifth slot carries the method's contracts to impls in sibling units.
+# `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)] [<default-p>])`
+# with a declared return type; the fifth slot carries the method's contracts to impls in sibling units and the
+# optional Wave-T11 sixth slot marks a method the trait declares a default body for.
 def xal_xif_trait_methods_p(ms) -> bool:
     if (ms is None):
         return True
@@ -7215,16 +7216,66 @@ def xal_xif_trait_methods_p(ms) -> bool:
         m = head(ms)
         if (pairp(m) and
             al_truthy(xal_xif_proper_list_p(m)) and
-            (al_num_eq(xal_list_len(m), 4) or
-                (al_num_eq(xal_list_len(m), 5) and
-                    pairp(nth(4, m)) and
-                    al_truthy(xal_xif_trait_ctrs_p(nth(4, m))))) and
+            al_truthy(xal_xif_trait_method_shape_p(m)) and
             stringp(nth(0, m)) and
             (al_len(nth(0, m)) > 0) and
             al_truthy(xal_xif_trait_params_p(nth(1, m))) and
             (not (nth(2, m) is None)) and
             al_truthy(xal_xif_str_list_p(nth(3, m)))):
             return xal_xif_trait_methods_p(tail(ms))
+        else:
+            return None
+    else:
+        return None
+
+# Check the slot count and optional tail slots of one trait method entry: 4 bare slots, a 5th carrying the
+# method's contract clauses, or a Wave-T11 6th marking a method the trait declares a default body for (whose
+# contract slot may be empty).
+def xal_xif_trait_method_shape_p(m) -> bool:
+    n = xal_list_len(m)
+    if al_num_eq(n, 4):
+        return True
+    elif al_num_eq(n, 5):
+        return (xal_xif_trait_ctrs_p(nth(4, m)) if pairp(nth(4, m)) else None)
+    elif al_num_eq(n, 6):
+        return (
+            (al_bool((nth(5, m) is None)) or al_equal(nth(5, m), True))
+            if al_truthy((
+                True
+                if (nth(4, m) is None)
+                else (xal_xif_trait_ctrs_p(nth(4, m)) if pairp(nth(4, m)) else None)
+            ))
+            else None
+        )
+    else:
+        return None
+
+# Check the optional Wave-T11 supertrait slot of a __xa_trait_meta record: a proper list of non-empty lowercased
+# trait names, so `(trait (Ord a) :super (Eq a) ...)` publishes the supertraits an impl of `Ord` also owes.
+def xal_xif_trait_supers_p(ss) -> bool:
+    if (ss is None):
+        return True
+    elif pairp(ss):
+        if (stringp(head(ss)) and (al_len(head(ss)) > 0)):
+            return xal_xif_trait_supers_p(tail(ss))
+        else:
+            return None
+    else:
+        return None
+
+# Check the optional Wave-T11 constraint slot of a __xa_impl_meta record: a proper list of
+# `("<tparam>" "<trait>" ...)` entries, the obligations a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`
+# places on its type arguments.
+def xal_xif_impl_constraints_p(cs) -> bool:
+    if (cs is None):
+        return True
+    elif pairp(cs):
+        c = head(cs)
+        if (pairp(c) and
+            al_truthy(xal_xif_proper_list_p(c)) and
+            (xal_list_len(c) >= 2) and
+            al_truthy(xal_xif_str_list_p(c))):
+            return xal_xif_impl_constraints_p(tail(cs))
         else:
             return None
     else:
@@ -7359,29 +7410,45 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                                 (
                                                                     (
                                                                         (
-                                                                            (xal_xif_trait_methods_p(nth(4, f)) if pairp(nth(4, f)) else None)
-                                                                            if al_truthy(xal_xif_proper_list_p(nth(4, f)))
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            True
+                                                                                            if al_num_eq(xal_list_len(f), 5)
+                                                                                            else (xal_xif_trait_supers_p(nth(5, f)) if al_truthy(xal_xif_proper_list_p(nth(5, f))) else None)
+                                                                                        )
+                                                                                        if al_truthy(xal_xif_trait_methods_p(nth(4, f)))
+                                                                                        else None
+                                                                                    )
+                                                                                    if pairp(nth(4, f))
+                                                                                    else None
+                                                                                )
+                                                                                if al_truthy(xal_xif_proper_list_p(nth(4, f)))
+                                                                                else None
+                                                                            )
+                                                                            if (al_len(nth(3, f)) > 0)
                                                                             else None
                                                                         )
-                                                                        if (al_len(nth(3, f)) > 0)
+                                                                        if stringp(nth(3, f))
                                                                         else None
                                                                     )
-                                                                    if stringp(nth(3, f))
+                                                                    if (al_len(nth(2, f)) > 0)
                                                                     else None
                                                                 )
-                                                                if (al_len(nth(2, f)) > 0)
+                                                                if stringp(nth(2, f))
                                                                 else None
                                                             )
-                                                            if stringp(nth(2, f))
+                                                            if (al_len(nth(1, f)) > 0)
                                                             else None
                                                         )
-                                                        if (al_len(nth(1, f)) > 0)
+                                                        if stringp(nth(1, f))
                                                         else None
                                                     )
-                                                    if stringp(nth(1, f))
+                                                    if (xal_list_len(f) <= 6)
                                                     else None
                                                 )
-                                                if al_num_eq(xal_list_len(f), 5)
+                                                if (xal_list_len(f) >= 5)
                                                 else None
                                             ) if al_equal(h, "__xa_trait_meta") else ((
                                                 (
@@ -7389,23 +7456,39 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                         (
                                                             (
                                                                 (
-                                                                    (xal_xif_impl_methods_p(nth(3, f)) if pairp(nth(3, f)) else None)
-                                                                    if al_truthy(xal_xif_proper_list_p(nth(3, f)))
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    True
+                                                                                    if al_num_eq(xal_list_len(f), 4)
+                                                                                    else (xal_xif_impl_constraints_p(nth(4, f)) if al_truthy(xal_xif_proper_list_p(nth(4, f))) else None)
+                                                                                )
+                                                                                if al_truthy(xal_xif_impl_methods_p(nth(3, f)))
+                                                                                else None
+                                                                            )
+                                                                            if pairp(nth(3, f))
+                                                                            else None
+                                                                        )
+                                                                        if al_truthy(xal_xif_proper_list_p(nth(3, f)))
+                                                                        else None
+                                                                    )
+                                                                    if (al_len(nth(2, f)) > 0)
                                                                     else None
                                                                 )
-                                                                if (al_len(nth(2, f)) > 0)
+                                                                if stringp(nth(2, f))
                                                                 else None
                                                             )
-                                                            if stringp(nth(2, f))
+                                                            if (al_len(nth(1, f)) > 0)
                                                             else None
                                                         )
-                                                        if (al_len(nth(1, f)) > 0)
+                                                        if stringp(nth(1, f))
                                                         else None
                                                     )
-                                                    if stringp(nth(1, f))
+                                                    if (xal_list_len(f) <= 5)
                                                     else None
                                                 )
-                                                if al_num_eq(xal_list_len(f), 4)
+                                                if (xal_list_len(f) >= 4)
                                                 else None
                                             ) if al_equal(h, "__xa_impl_meta") else ((
                                                 (
@@ -11988,7 +12071,56 @@ def xal_run_self_test_t9c_types():
         elif ((not al_truthy(m2)) or al_equal(k1, k2)):
             return "Self-test failed: xal-iface-header-key missed a trait method signature change"
         else:
+            return xal_run_self_test_t11_types()
+
+# Verify Wave-T11 linking support: `int`/`num` primitive types survive an XIF1 stub round trip, a
+# `__xa_trait_meta` may carry the `:super` supertrait slot and a default-method marker on a method entry, a
+# `__xa_impl_meta` may carry the constraint slot of a parameterized `(impl ((a Ord)) (Ord (list a)) ...)`, and
+# XSG8 scanning keeps both an impl method clause and a trait's default method out of the top-level table.
+def xal_run_self_test_t11_types():
+    stub_int = "(def t11-f ((x int) (y num)) -> int nil)"
+    stub_int_or = "(def t11-g ((x (or int str)) (y (? num))) -> (or int f64) nil)"
+    meta_super = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil) " + "(\"lt\" ((\"x\" a) (\"y\" a)) bool nil nil t)) (\"eq\"))")
+    meta_super_bad = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) (5))")
+    meta_super_dotted = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil)) . \"eq\")")
+    meta_impl_con = ("(__xa_impl_meta \"ord\" \"list\" " + "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\" \"ord\")))")
+    meta_impl_con_bad = ("(__xa_impl_meta \"ord\" \"list\" " + "((\"cmp\" \"__xat_impl_ord_list_cmp\")) ((\"a\")))")
+    meta_method_over = ("(__xa_trait_meta \"ord\" \"Ord\" \"a\" " + "((\"cmp\" ((\"x\" a) (\"y\" a)) int nil nil t 9)))")
+    src_t11 = ("(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> int)\n" + "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n" + "(impl (Ord int) (def cmp ((x int) (y int)) -> int (fx- x y)))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((x (list a)) (y (list a))) -> int 0))\n" + "(def (t11-max (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n")
+    sig_t11 = xal_scan_sigs(src_t11)
+    df_t11 = al_at(sig_t11, 0)
+    xif_t11 = ("XIF1\nT ord eq cmp lt t11-max\n" + "M " + meta_super + "\n" + "M " + meta_impl_con + "\n" + "S t11-f 2 " + stub_int + "\n")
+    rec, perr = xal_xif_parse(xif_t11)
+    if al_truthy(perr):
+        return ("Self-test failed: T11 interface parse: " + perr)
+    elif (not (al_truthy(xal_xif_valid_stub_p("t11-f", stub_int)) and
+        al_truthy(xal_xif_valid_stub_p("t11-g", stub_int_or)))):
+        return "Self-test failed: XIF1 rejected an int/num stub"
+    elif (not al_truthy(xal_xif_valid_meta_p(meta_super))):
+        return "Self-test failed: XIF1 rejected a T11 trait meta with a :super slot or a default-method marker"
+    elif (not al_truthy(xal_xif_valid_meta_p(meta_impl_con))):
+        return "Self-test failed: XIF1 rejected a T11 parameterized impl meta"
+    elif (al_truthy(xal_xif_valid_meta_p(meta_super_bad)) or
+        al_truthy(xal_xif_valid_meta_p(meta_super_dotted)) or
+        al_truthy(xal_xif_valid_meta_p(meta_impl_con_bad)) or
+        al_truthy(xal_xif_valid_meta_p(meta_method_over))):
+        return "Self-test failed: XIF1 accepted a malformed T11 trait/impl meta"
+    elif (not (al_num_eq(xal_list_len(al_at(rec, 2)), 1) and
+        al_equal(al_at(head(al_at(rec, 2)), 0), "t11-f") and
+        al_equal(al_at(head(al_at(rec, 2)), 2), stub_int))):
+        return "Self-test failed: XIF1 did not round-trip an int/num stub"
+    elif (not al_num_eq(al_map_get_or(df_t11, "t11-max", -1), 2)):
+        return "Self-test failed: XSG8 sig scan miscounted a T11 trait-constrained generic def"
+    elif ("cmp" in df_t11):
+        return "Self-test failed: XSG8 sig scan exported a T11 impl method clause as a top-level definition"
+    elif ("lt" in df_t11):
+        return "Self-test failed: XSG8 sig scan exported a trait default method as a top-level definition"
+    else:
+        k3, m3 = xal_iface_header_key(src_t11, "c3")
+        if al_truthy(m3):
             return None
+        else:
+            return "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free"
 
 # Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 # pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 659 fns, 0 structs | 246 effectful]
+// [Alien pure view (ts) | 665 fns, 0 structs | 246 effectful]
 // effects: sys-exec=66, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2762,6 +2762,7 @@ export function xacAppendRunFlags(baseCmd: XacStrList, opts: XacOpts): XacStrLis
 export function xacCompilerModules(): XacStrList {
   return [
     "xa_ir_asm.aln",
+    "xa_ir_asm_enc.aln",
     "xa_obj_elf.aln",
     "xa_obj_macho.aln",
     "xa_obj_coff.aln",
@@ -2769,13 +2770,27 @@ export function xacCompilerModules(): XacStrList {
     "xa_stdlib.aln",
     "xa_stdlib_embed.aln",
     "xa_air.aln",
+    "xa_air_fmt.aln",
+    "xa_air_verify.aln",
+    "xa_air_selftest.aln",
     "xa_air_lower.aln",
     "xa_ffi_abi.aln",
     "xa_air_rt.aln",
+    "xa_air_rt_expand.aln",
+    "xa_air_rt_core.aln",
+    "xa_air_rt_core_str.aln",
+    "xa_air_rt_link.aln",
     "xa_air_rt_pal.aln",
     "xa_air_rt_pal_win.aln",
     "xa_air_rt_w1_num.aln",
+    "xa_air_rt_w1_num_big.aln",
     "xa_air_rt_w1_data.aln",
+    "xa_air_rt_w1_data_hamt_a.aln",
+    "xa_air_rt_w1_data_hamt_b.aln",
+    "xa_air_rt_w1_data_str.aln",
+    "xa_air_rt_w1_data_pvec.aln",
+    "xa_air_rt_w1_data_bytes.aln",
+    "xa_air_rt_w1_data_poly.aln",
     "xa_air_rt_w1_sys.aln",
     "xa_air_rt_w2_sb.aln",
     "xa_air_rt_w2_par.aln",
@@ -2788,10 +2803,18 @@ export function xacCompilerModules(): XacStrList {
     "xa_air_rt_x64_tmpl_par.aln",
     "xa_air_rt_x64_tmpl_pal.aln",
     "xa_air_opt.aln",
+    "xa_air_opt_airh.aln",
+    "xa_air_opt_airl_a.aln",
+    "xa_air_opt_airl_b.aln",
+    "xa_air_opt_selftest.aln",
     "xa_air_ra.aln",
+    "xa_air_ra_live.aln",
+    "xa_air_ra_alloc.aln",
+    "xa_air_ra_emit.aln",
     "xa_be_x64.aln",
     "xa_be_a64.aln",
     "xa_be_wasm.aln",
+    "xa_be_wasm_isel.aln",
     "xa_comp_mac.aln",
     "xa_comp_traits.aln",
     "xa_comp_types.aln",
@@ -2804,6 +2827,7 @@ export function xacCompilerModules(): XacStrList {
     "xa_acr_links.aln",
     "xa_acr_runtime.aln",
     "xa_acr_dirty_io.aln",
+    "xa_acr_dirty_io_pool.aln",
     "xa_acr_reactor.aln",
     "xa_acr_par.aln",
     "xa_acr_pass.aln",
@@ -4892,9 +4916,19 @@ export function xacRunBuilt(opts: XacOpts, binPath: string, tmpBin: boolean, use
   }
 }
 
-/** Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64). */
+/** Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64. */
 export function xacAcrObjTargetP(opts: XacOpts): boolean {
-  return al_or(xacAppleTargetP(opts), () => xacAndroidTargetP(opts));
+  return al_or(
+    xacAppleTargetP(opts),
+    () => al_or(
+      xacAndroidTargetP(opts),
+      () => (
+        al_truthy(xacEffectiveLibP(opts))
+          ? (al_equal(xacTargetName(opts), "x86-64-linux") ? true : xacA64TargetP(opts))
+          : null
+      )
+    )
+  );
 }
 
 /** Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android). */
@@ -4913,7 +4947,8 @@ export function xacAcrObjKind(opts: XacOpts): string {
  */
 export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: string): XacStrList {
   const entry = (
-    al_equal(xacTargetName(opts), "x86-64-linux-android")
+    (al_equal(xacTargetName(opts), "x86-64-linux-android") ||
+      al_equal(xacTargetName(opts), "x86-64-linux"))
       ? "xa-acr-compile-x64-obj-cli"
       : "xa-acr-compile-a64-obj-cli"
   );
@@ -4921,7 +4956,9 @@ export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: str
   const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
   const r2 = xacPushOptKv(r1, "--lib-prefix", opts.get("lib-prefix"));
   const r2a = xacPushOptKv(r2, "--gc-size", opts.get("gc-size"));
-  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2a);
+  const r2b = xacPushOptKv(r2a, "--emit-header", opts.get("emit-header"));
+  const r2c = xacPushOptKv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
+  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2c);
   const r4 = xacPushOptKv(r3, "--file", opts.get("file"));
   return reverse(r4);
 }
@@ -10401,58 +10438,67 @@ export function xacKnownPrimTypeP(sym_2: unknown): boolean {
       (
         al_equal(s, "int") ||
         (
-          al_equal(s, "fixnum") ||
+          al_equal(s, "integer") ||
           (
-            al_equal(s, "f64") ||
+            al_equal(s, "fixnum") ||
             (
-              al_equal(s, "float") ||
+              al_equal(s, "num") ||
               (
-                al_equal(s, "bool") ||
+                al_equal(s, "number") ||
                 (
-                  al_equal(s, "boolean") ||
+                  al_equal(s, "f64") ||
                   (
-                    al_equal(s, "str") ||
+                    al_equal(s, "float") ||
                     (
-                      al_equal(s, "string") ||
+                      al_equal(s, "bool") ||
                       (
-                        al_equal(s, "sym") ||
+                        al_equal(s, "boolean") ||
                         (
-                          al_equal(s, "symbol") ||
+                          al_equal(s, "str") ||
                           (
-                            al_equal(s, "slice") ||
+                            al_equal(s, "string") ||
                             (
-                              al_equal(s, "f64-vec") ||
+                              al_equal(s, "sym") ||
                               (
-                                al_equal(s, "i64-vec") ||
+                                al_equal(s, "symbol") ||
                                 (
-                                  al_equal(s, "f32-vec") ||
+                                  al_equal(s, "slice") ||
                                   (
-                                    al_equal(s, "i32-vec") ||
+                                    al_equal(s, "f64-vec") ||
                                     (
-                                      al_equal(s, "u8-vec") ||
+                                      al_equal(s, "i64-vec") ||
                                       (
-                                        al_equal(s, "vec") ||
+                                        al_equal(s, "f32-vec") ||
                                         (
-                                          al_equal(s, "vector") ||
+                                          al_equal(s, "i32-vec") ||
                                           (
-                                            al_equal(s, "pvec") ||
+                                            al_equal(s, "u8-vec") ||
                                             (
-                                              al_equal(s, "map") ||
+                                              al_equal(s, "vec") ||
                                               (
-                                                al_equal(s, "pid") ||
+                                                al_equal(s, "vector") ||
                                                 (
-                                                  al_equal(s, "any") ||
+                                                  al_equal(s, "pvec") ||
                                                   (
-                                                    al_equal(s, "val") ||
+                                                    al_equal(s, "map") ||
                                                     (
-                                                      al_equal(s, "list") ||
+                                                      al_equal(s, "pid") ||
                                                       (
-                                                        al_equal(s, "pair") ||
+                                                        al_equal(s, "any") ||
                                                         (
-                                                          al_equal(s, "fn") ||
+                                                          al_equal(s, "val") ||
                                                           (
-                                                            al_equal(s, "function") ||
-                                                            (al_equal(s, "values") || (al_equal(s, "struct") || al_equal(s, "future")))
+                                                            al_equal(s, "list") ||
+                                                            (
+                                                              al_equal(s, "pair") ||
+                                                              (
+                                                                al_equal(s, "fn") ||
+                                                                (
+                                                                  al_equal(s, "function") ||
+                                                                  (al_equal(s, "values") || (al_equal(s, "struct") || al_equal(s, "future")))
+                                                                )
+                                                              )
+                                                            )
                                                           )
                                                         )
                                                       )
@@ -11122,10 +11168,89 @@ export function xacIsImplFormP(f: unknown): boolean {
   );
 }
 
-/** Method clauses of an impl declaration (its def forms), or nil for any other form. */
+/**
+ * Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+ * whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+ */
+export function xacImplConstrainedP(f: unknown): boolean {
+  return (al_truthy(xacIsImplFormP(f)) ? pairp(head(head(tail(f)))) : null);
+}
+
+/**
+ * Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
+ * for any other form.
+ */
 export function xacImplClauses(f: unknown): unknown {
-  if (al_truthy(xacIsImplFormP(f))) {
+  if ((!al_truthy(xacIsImplFormP(f)))) {
+    return null;
+  } else if (al_truthy(xacImplConstrainedP(f))) {
+    if (pairp(tail(tail(f)))) {
+      return tail(tail(tail(f)));
+    } else {
+      return null;
+    }
+  } else {
     return tail(tail(f));
+  }
+}
+
+/**
+ * Test whether a form introduces a trait default method: the `def` and `defun` heads a `(trait ...)` body may
+ * use. The private `def-` and `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in
+ * `src/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
+ * here as a default method the compiler then rejects.
+ */
+export function xacDefClauseP(m: unknown): boolean {
+  return (
+    pairp(m)
+      ? (
+        symbolp(head(m))
+          ? (() => {
+            const h = stringDowncase(al_str(head(m)));
+            return (al_equal(h, "def") || al_equal(h, "defun"));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification. */
+export function xacSuperKwP(x: unknown): boolean {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(al_str(x)), ":super")));
+}
+
+/**
+ * Test whether a top-level form is a `(trait (Ord a) ...)` declaration, whose Wave-T11 body may carry default
+ * `(def ...)` methods the contract and spec scanners must still see.
+ */
+export function xacIsTraitFormP(f: unknown): boolean {
+  return (
+    pairp(f) &&
+    (symbolp(head(f)) && (al_equal(stringDowncase(al_str(head(f))), "trait") && pairp(tail(f))))
+  );
+}
+
+/**
+ * Collect the default `(def ...)` methods of a trait body, skipping bare method signatures and every
+ * `:super <spec>` pair.
+ */
+export function xacTraitDefsLoop(ms: unknown, acc: unknown): unknown {
+  if ((!pairp(ms))) {
+    return reverse(acc);
+  } else if (al_truthy(xacSuperKwP(head(ms)))) {
+    return xacTraitDefsLoop((pairp(tail(ms)) ? tail(tail(ms)) : null), acc);
+  } else if (al_truthy(xacDefClauseP(head(ms)))) {
+    return xacTraitDefsLoop(tail(ms), cons(head(ms), acc));
+  } else {
+    return xacTraitDefsLoop(tail(ms), acc);
+  }
+}
+
+/** Default method clauses of a trait declaration, or nil for any other form. */
+export function xacTraitClauses(f: unknown): unknown {
+  if (al_truthy(xacIsTraitFormP(f))) {
+    return xacTraitDefsLoop(tail(tail(f)), null);
   } else {
     return null;
   }
@@ -11153,6 +11278,9 @@ export function xacCountContractsLoop(forms: readonly unknown[], acc: bigint, cu
       return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps);
     } else if (al_truthy(xacIsImplFormP(f))) {
       const subCnt = xacCountContractsLoop(xacImplClauses(f), 0n, curMod, baseTmap, tmap, mexps, mtyps);
+      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps);
+    } else if (al_truthy(xacIsTraitFormP(f))) {
+      const subCnt = xacCountContractsLoop(xacTraitClauses(f), 0n, curMod, baseTmap, tmap, mexps, mtyps);
       return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps);
     } else {
       return xacCountContractsLoop(rem, (al_truthy(xacDefunHasEnsuresWith(f, tmap)) ? (acc + 1n) : acc), curMod, baseTmap, tmap, mexps, mtyps);
@@ -11668,6 +11796,9 @@ export function xacCountNativeLoop(forms: readonly unknown[], sAcc: bigint, lAcc
       return xacCountNativeLoop(rem, sAcc, (lAcc + 1n), curMod, baseTmap, tmap, mexps, mtyps);
     } else if (al_truthy(xacIsImplFormP(f))) {
       const sub = xacCountNativeLoop(xacImplClauses(f), 0n, 0n, curMod, baseTmap, tmap, mexps, mtyps);
+      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps);
+    } else if (al_truthy(xacIsTraitFormP(f))) {
+      const sub = xacCountNativeLoop(xacTraitClauses(f), 0n, 0n, curMod, baseTmap, tmap, mexps, mtyps);
       return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps);
     } else {
       return xacCountNativeLoop(rem, (al_truthy(xacDefunHasAnyContractWith(f, tmap)) ? (sAcc + 1n) : sAcc), lAcc, curMod, baseTmap, tmap, mexps, mtyps);
@@ -13721,13 +13852,11 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
     ((!(opts.get("manifest") === null)) ||
-      (!(opts.get("emit-header") === null)) ||
-      (!(opts.get("emit-modulemap") === null)) ||
       (!(opts.get("minos") === null)) ||
       (!(opts.get("sdk-version") === null))))) {
     return cons(
       "compile",
-      ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" + " --out-obj build)")
+      ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" + " -O2")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
     (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck"))))) {

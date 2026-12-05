@@ -377,7 +377,10 @@
          (steps (sql/sql-exec-each db1 "INSERT INTO t VALUES (3, 'z'); INSERT INTO t VALUES (4, 'x'); INSERT INTO t VALUES (5, 'w')"))
          (steps2 (sql/sql-exec-each db1 "INSERT INTO t VALUES (6, 'v'); SELEC oops; INSERT INTO t VALUES (7, 'u')"))
          (res (sql/sql-exec db1 "SELECT b AS name, a + 1 FROM t ORDER BY a; UPDATE t SET b = upper(b)"))
-         (rs (match res ((r/Ok x) (sql/sqlrun-results x)) ((r/Err _e) nil))))
+         (rs (match res ((r/Ok x) (sql/sqlrun-results x)) ((r/Err _e) nil)))
+         (bulk-db (run (sql/sql-open-limits 2 20) "CREATE TABLE bulk_t (a INTEGER)"))
+         (bulk-over (sql/sql-bulk-insert bulk-db "bulk_t"
+                      (list (vec (sql/sql-int 1)) (vec (sql/sql-int 2)) (vec (sql/sql-int 3))))))
     (->> tl
       (ck "fresh db has no tables" "0" (str (length (sql/sql-table-names db0))))
       (ck "table names" "t" (string-join (sql/sql-table-names db1) ","))
@@ -400,6 +403,7 @@
       (ck "column names of star and aliases" "a,b,x,a" (match (sql/sql-query db1 "SELECT *, b AS x, t.a FROM t") ((r/Ok x) (string-join (sql/sqlresult-columns x) ",")) ((r/Err e) e)))
       (ck "VALUES column names" "column1,column2" (match (sql/sql-query db0 "VALUES (1, 2)") ((r/Ok x) (string-join (sql/sqlresult-columns x) ",")) ((r/Err e) e)))
       (ck "insert change count" "3" (match (sql/sql-query db1 "INSERT INTO t VALUES (10, 'p'), (11, 'q'), (12, 'r')") ((r/Ok x) (str (sql/sqlresult-changes x))) ((r/Err e) e)))
+      (ckb "bulk insert enforces max-rows" (match bulk-over ((r/Err e) (equal e "sql: bulk insert would exceed max-rows limit")) (_ nil)))
       (ck "delete change count" "2" (match (sql/sql-query db1 "DELETE FROM t") ((r/Ok x) (str (sql/sqlresult-changes x))) ((r/Err e) e)))
       (ck "value text" "NULL|12|1.5|abc|1" (string-join (list (sql/sql-value-text (sql/sql-null)) (sql/sql-value-text (sql/sql-int 12)) (sql/sql-value-text (sql/sql-real 1.5)) (sql/sql-value-text (sql/sql-text "abc")) (sql/sql-value-text (sql/sql-bool t))) "|"))
       (ck "value typeof" "null|integer|real|text|integer" (string-join (list (sql/sql-value-typeof (sql/sql-null)) (sql/sql-value-typeof (sql/sql-int 1)) (sql/sql-value-typeof (sql/sql-real 1.0)) (sql/sql-value-typeof (sql/sql-text "")) (sql/sql-value-typeof (sql/sql-bool nil))) "|"))

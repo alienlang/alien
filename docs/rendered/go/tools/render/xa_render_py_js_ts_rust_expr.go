@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -157,6 +157,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
@@ -254,13 +255,17 @@ func xarLitFalse(lang any) any {
 }
 
 // Integer literal: exact in every target.  In JS/TS every Alien integer is a BigInt (`123n`) so arithmetic
-// never silently loses precision; beyond i64 (Rust) it is rendered as a bigint(...) call.
+// never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
+// `compile_error!`, so a too-wide literal never compiles to a wrong value.
 func xarRenderIntLit(q any, lang any) any {
 	if alTruthy(xarStrEq2(lang, "js", "ts")) {
 		return alCat(alStr(q), "n")
 	} else if alEqual(lang, "rust") {
-		if ((q > 9223372036854775807) || (q < -9223372036854775808)) {
-			return alCat("bigint(\"", alStr(q), "\")")
+		if ((q > alBigInt("170141183460469231731687303715884105727")) ||
+			(q < alBigInt("-170141183460469231731687303715884105728"))) {
+			return alCat("compile_error!(\"Alien integer literal ", alStr(q), " exceeds the Rust view's i128 range\")")
+		} else if ((q > 9223372036854775807) || (q < -9223372036854775808)) {
+			return alCat(alStr(q), "i128")
 		} else {
 			return alStr(q)
 		}
@@ -330,9 +335,13 @@ func xarStaticBoolP(expr any, env any) any {
 }
 
 // Wrap a rendered expression in `al_truthy(...)` to enforce Alien truthiness (only `nil` is false;
-// `0`, `""`, `[]` are truthy).
+// `0`, `""`, `[]` are truthy). Rust takes it by reference so the operand stays usable afterwards.
 func xarTruthyCall(s any, lang any) any {
-	return alCat("al_truthy(", s, ")")
+	if alEqual(lang, "rust") {
+		return alCat("al_truthy(&(", s, "))")
+	} else {
+		return alCat("al_truthy(", s, ")")
+	}
 }
 
 // Negate a rendered boolean condition using Python `not` or JS/TS/Rust `!`.
@@ -755,8 +764,8 @@ func xarPreludeJs(used any, ts any) any {
 	}(), func() any { if alHas(used, "al_at") { return alCat("function al_at(v", a, ", i", a, ")", r, " { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "  if (v === null) return null;\n", "  const b = typeof v === \"string\" ? al_bytes(v) : v; // strings are byte strings (UTF-8)\n", "  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);\n", "  if (k < 0 || k >= b.length) throw new Error(\"Index out of bounds\");\n", "  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("function al_len(v", a, ")", r, " { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)\n", "  return BigInt(typeof v === \"string\" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("function al_sub(s", a, ", i", a, ", j", a, ")", r, " { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)\n", "  if (typeof s !== \"string\") return s.slice(al_idx(i), al_idx(j));\n", "  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return alCat("function al_vec_ref(v", a, ", i", a, ")", r, " { // negative i counts from the end; out of range is an error\n", "  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);\n", "  if (k < 0 || k >= v.length) throw new Error(\"Index out of bounds\");\n", "  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_get_or") { return alCat("function al_map_get_or(m", a, ", k", a, ", d", a, ")", r, " { // preserves nil values when key is present\n", "  if (!(m instanceof Map)) throw new TypeError(\"map-get-or: expected map\");\n", "  return m.has(k) ? m.get(k) : d;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_get_or") { return alCat("function al_vec_get_or(v", a, ", i", a, ", d", a, ")", r, " { // negative i counts from the end; out of range returns default\n", "  if (!Array.isArray(v)) throw new TypeError(\"vec-get-or: expected vec\");\n", "  const idx = al_idx(i);\n", "  const k = idx < 0 ? v.length + idx : idx;\n", "  return (k >= 0 && k < v.length) ? v[k] : d;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_list_head_or") { return alCat("function al_list_head_or(xs", a, ", d", a, ")", r, " { // head of list or default\n", "  if (xs === null || xs === undefined) return d;\n", "  if (!Array.isArray(xs)) throw new TypeError(\"list-head-or: expected list\");\n", "  return xs.length === 0 ? d : xs[0];\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("function al_int(x", a, ")", r, " { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "  if (typeof x === \"bigint\") return x;\n", "  if (typeof x === \"number\") { if (!Number.isFinite(x)) throw new RangeError(\"int of a non-finite float\"); return BigInt(Math.trunc(x)); }\n", "  if (typeof x === \"string\") { const m = /^[ \\t\\n\\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }\n", "  throw new TypeError(\"int: unsupported operand\");\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("function al_div(a", a, ", b", a, ")", r, " { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error\n", "  if (typeof a === \"bigint\" && typeof b === \"bigint\") {\n", "    if (b === 0n) throw new Error(\"division by zero\");\n", "    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;\n", "  }\n", "  if (typeof a === \"number\" && typeof b === \"number\") return a / b;\n", "  throw new TypeError(\"Cannot mix integer and float operands\");\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("function al_mod(a", a, ", b", a, ")", r, " { // integer floored modulo: result has the sign of b\n", "  if (typeof a !== \"bigint\" || typeof b !== \"bigint\") throw new TypeError(\"mod expects integer operands\");\n", "  if (b === 0n) throw new Error(\"division by zero\");\n", "  const m = a % b;\n", "  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_wrap") { return alCat("const al_wrap = (x", a, ")", r, " => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)\n") }; return "" }())
 }
 
-// Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
-// in the view.
+// Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
+// `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
 func xarPreludeRust(used any) any {
 	return alCat(func() any {
 		if (alHas(used, "al_truthy") ||
@@ -772,7 +781,7 @@ func xarPreludeRust(used any) any {
 		} else {
 			return ""
 		}
-	}(), func() any { if alHas(used, "al_div") { return "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_mod") { return "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_wrap") { return "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" }; return "" }())
+	}(), func() any { if alHas(used, "al_truthy") { return alCat("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n", "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n", "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n", "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n", "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n", "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n", "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n", "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n") }; return "" }(), func() any { if alHas(used, "al_or") { return "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n" }; return "" }(), func() any { if alHas(used, "al_div") { return "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_mod") { return "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_wrap") { return "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" }; return "" }())
 }
 
 // Definitions for exactly the al_* helpers that BODY calls (empty when none).
@@ -1772,75 +1781,10 @@ func xarPjtrMCallList(fn string, args any, env any, stbl any, lang any) string {
 	return alCat(fn, "(", stringJoin(xarRenderExprList(args, env, stbl, lang, nil), ", "), ")")
 }
 
-// Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
-// forms, ADT constructors, or user calls.
-func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
-	hd := alHead(expr)
-	args := alTail(expr)
-	hn := alStr(hd)
-	n := xarProperListLen(args)
-	if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
-		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
-		vals := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()
-		fn := xarEnvLookupInOpt(hn, env, stbl, lang, nil)
-		return alCat(fn, "(", stringJoin(vals, ", "), ")")
-	} else if alEqual(hn, "quote") {
-		if pairp(args) {
-			return xarRenderQuote(alHead(args), lang)
-		} else {
-			return xarLitNil(lang)
-		}
-	} else if alEqual(hn, "quasiquote") {
-		if pairp(args) {
-			return xarRenderQq(alHead(args), env, stbl, lang, 1)
-		} else {
-			return xarLitNil(lang)
-		}
-	} else if (alEqual(hn, "unquote") && (n == 1)) {
-		return alCat("unquote(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
-	} else if (alEqual(hn, "unquote-splicing") && (n == 1)) {
-		return alCat("unquote_splicing(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
-	} else if alEqual(hn, "->>") {
-		return xarRenderExpr(xarDesugarThread(args, env), env, stbl, lang)
-	} else if alEqual(hn, "__xa_vec_lit") {
-		inner := stringJoin(xarRenderExprList(args, env, stbl, lang, nil), ", ")
-		if alEqual(lang, "rust") {
-			return alCat("vec![", inner, "]")
-		} else {
-			return alCat("[", inner, "]")
-		}
-	} else if alTruthy(xarStrEq2(hn, "and", "or")) {
-		return xarRenderAndor(hn, args, env, stbl, lang)
-	} else if (alEqual(hn, "eq") && (n == 2)) {
-		return xarPjtrMCallList("al_eq", args, env, stbl, lang)
-	} else if (alEqual(hn, "equal") &&
-		(n == 2) &&
-		(alEqual(lang, "py") || alTruthy(xarStrEq2(lang, "js", "ts")))) {
-		return xarPjtrMCallList("al_equal", args, env, stbl, lang)
-	} else if (alEqual(hn, "f64/") && alEqual(lang, "py") && (n >= 2)) {
-		vals := xarPyFloatVals(args, xarRenderExprList(args, env, stbl, lang, nil), nil)
-		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
-	} else if (alEqual(hn, "/") && (n >= 2)) {
-		vals := xarRenderExprList(args, env, stbl, lang, nil)
-		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
-	} else if (alEqual(hn, "fx/") && (n >= 2) && (!(alEqual(lang, "py")))) {
-		vals := xarRenderExprList(args, env, stbl, lang, nil)
-		return xarFxWrap(xarRenderHelperFold("al_div", alTail(vals), alHead(vals)))
-	} else if (alTruthy(xarStrEq2(hn, "mod", "fxmod")) && (n >= 2) && (!(alEqual(lang, "py")))) {
-		vals := xarRenderExprList(args, env, stbl, lang, nil)
-		return xarRenderHelperFold("al_mod", alTail(vals), alHead(vals))
-	} else if alTruthy(xarRawBoolCallP(hn, n)) {
-		return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang)
-	} else if alTruthy(xarInfixOp(hn, lang)) {
-		return xarRenderInfix(hn, args, env, stbl, lang)
-	} else if (alEqual(hn, "if") && (n >= 2)) {
-		return xarFmtCondExpr(
-			xarRenderCond(alHead(args), env, stbl, lang),
-			xarRenderExpr(alHead(alTail(args)), env, stbl, lang),
-			func() any { if (n >= 3) { return xarRenderExpr(alHead(alTail(alTail(args))), env, stbl, lang) }; return xarLitNil(lang) }(),
-			lang,
-		)
-	} else if (alTruthy(xarPjtrMStrIn(
+// Render typed arrays, indexing, maps and scalar conversions for the shared targets.
+// local
+func xarRenderPrimitiveCall(expr any, hd any, hn string, args any, n int64, env any, stbl any, lang string) string {
+	if (alTruthy(xarPjtrMStrIn(
 			hn,
 			"vec-ref",
 			"at",
@@ -2004,7 +1948,15 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		} else {
 			return alCat("al_int(", x, ")")
 		}
-	} else if (alEqual(hn, "car") && (n == 1)) {
+	} else {
+		return xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang)
+	}
+}
+
+// Render compound and constructor calls before falling back to the scoped function.
+// local
+func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env any, stbl any, lang string) string {
+	if (alEqual(hn, "car") && (n == 1)) {
 		return alCat("head(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
 	} else if (alEqual(hn, "cdr") && (n == 1)) {
 		return alCat("tail(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
@@ -2130,6 +2082,78 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 			}
 		}()
 		return xarFmtDelim(alCat(fn, "("), ")", vals, xarLangUnit(lang), nil, 100)
+	}
+}
+
+// Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls.
+func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
+	hd := alHead(expr)
+	args := alTail(expr)
+	hn := alStr(hd)
+	n := xarProperListLen(args)
+	if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
+		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
+		vals := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()
+		fn := xarEnvLookupInOpt(hn, env, stbl, lang, nil)
+		return alCat(fn, "(", stringJoin(vals, ", "), ")")
+	} else if alEqual(hn, "quote") {
+		if pairp(args) {
+			return xarRenderQuote(alHead(args), lang)
+		} else {
+			return xarLitNil(lang)
+		}
+	} else if alEqual(hn, "quasiquote") {
+		if pairp(args) {
+			return xarRenderQq(alHead(args), env, stbl, lang, 1)
+		} else {
+			return xarLitNil(lang)
+		}
+	} else if (alEqual(hn, "unquote") && (n == 1)) {
+		return alCat("unquote(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
+	} else if (alEqual(hn, "unquote-splicing") && (n == 1)) {
+		return alCat("unquote_splicing(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
+	} else if alEqual(hn, "->>") {
+		return xarRenderExpr(xarDesugarThread(args, env), env, stbl, lang)
+	} else if alEqual(hn, "__xa_vec_lit") {
+		inner := stringJoin(xarRenderExprList(args, env, stbl, lang, nil), ", ")
+		if alEqual(lang, "rust") {
+			return alCat("vec![", inner, "]")
+		} else {
+			return alCat("[", inner, "]")
+		}
+	} else if alTruthy(xarStrEq2(hn, "and", "or")) {
+		return xarRenderAndor(hn, args, env, stbl, lang)
+	} else if (alEqual(hn, "eq") && (n == 2)) {
+		return xarPjtrMCallList("al_eq", args, env, stbl, lang)
+	} else if (alEqual(hn, "equal") &&
+		(n == 2) &&
+		(alEqual(lang, "py") || alTruthy(xarStrEq2(lang, "js", "ts")))) {
+		return xarPjtrMCallList("al_equal", args, env, stbl, lang)
+	} else if (alEqual(hn, "f64/") && alEqual(lang, "py") && (n >= 2)) {
+		vals := xarPyFloatVals(args, xarRenderExprList(args, env, stbl, lang, nil), nil)
+		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
+	} else if (alEqual(hn, "/") && (n >= 2)) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
+	} else if (alEqual(hn, "fx/") && (n >= 2) && (!(alEqual(lang, "py")))) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return xarFxWrap(xarRenderHelperFold("al_div", alTail(vals), alHead(vals)))
+	} else if (alTruthy(xarStrEq2(hn, "mod", "fxmod")) && (n >= 2) && (!(alEqual(lang, "py")))) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return xarRenderHelperFold("al_mod", alTail(vals), alHead(vals))
+	} else if alTruthy(xarRawBoolCallP(hn, n)) {
+		return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang)
+	} else if alTruthy(xarInfixOp(hn, lang)) {
+		return xarRenderInfix(hn, args, env, stbl, lang)
+	} else if (alEqual(hn, "if") && (n >= 2)) {
+		return xarFmtCondExpr(
+			xarRenderCond(alHead(args), env, stbl, lang),
+			xarRenderExpr(alHead(alTail(args)), env, stbl, lang),
+			func() any { if (n >= 3) { return xarRenderExpr(alHead(alTail(alTail(args))), env, stbl, lang) }; return xarLitNil(lang) }(),
+			lang,
+		)
+	} else {
+		return xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang)
 	}
 }
 

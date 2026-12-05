@@ -13,6 +13,7 @@
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.cpu_emit :as cpu)
   (import exp.ml.ptx_emit :as ptx)
+  (import exp.ml.runtime_build :as builder)
   (export RtSession rtsession-p rtsession-backend rtsession-dir
           rtsession-shm-handle rtsession-shm-cap rtsession-has-cpu-fused
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
@@ -111,6 +112,7 @@
           t
           (has-ws-or-ctl-loop s (fx+ i 1) n)))))
 
+  ;; Rejects whitespace and control bytes in single-token wire fields.
   (def- has-ws-or-ctl-p ((s str)) -> bool
     (has-ws-or-ctl-loop s 0 (len s)))
 
@@ -131,50 +133,51 @@
         ((fx= (byte s 0) 45) (and (fx> n 1) (all-digits-loop s 1 n)))
         (t (all-digits-loop s 0 n)))))
 
-  ;; Formats a scalar value for the V1 wire protocol (0x-prefixed hex IEEE bits for floats, dec for ints).
+  ;; Preserves the float's IEEE bits in a fixed-width hex token for the requested wire width.
+  (def- scalar-float-hex ((dt sym) (fv f64)) -> str
+    (cond
+      ((eq dt 'f16) (u16-to-hex4 (bc/f16-to-bits fv)))
+      ((eq dt 'bf16) (u16-to-hex4 (bc/bf16-to-bits fv)))
+      ((eq dt 'f32) (u32-to-hex8 (bc/f32-to-bits fv)))
+      (t
+       (let ((bits (bc/f64-to-bits fv)))
+         (cat (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))))
+
+  ;; Coerces numeric float inputs and rejects nonnumeric values before wire encoding.
+  (def- format-float-scalar ((dt sym) (val any)) -> (pair sym any)
+    (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
+      (if (null fv)
+        (cons 'err (cat "invalid " (symbol-to-string dt) " scalar value: " (str val)))
+        (cons 'ok (cat "0x" (scalar-float-hex dt fv))))))
+
+  ;; Canonicalizes recognized boolean spellings and reports invalid string tokens.
+  (def- format-bool-scalar ((val any)) -> (pair sym any)
+    (cond
+      ((null val) (cons 'ok "0"))
+      ((numberp val) (cons 'ok (if (fx= val 0) "0" "1")))
+      ((not (stringp val)) (cons 'ok "1"))
+      ((or (equal val "0") (equal val "false")) (cons 'ok "0"))
+      ((or (equal val "1") (equal val "true")) (cons 'ok "1"))
+      (t (cons 'err (cat "invalid bool scalar value: " val)))))
+
+  ;; Keeps valid decimal tokens, including values outside the client's fixnum range.
+  (def- format-int-scalar ((dt str) (val any)) -> (pair sym any)
+    (cond
+      ((numberp val) (cons 'ok (str val)))
+      ((and (stringp val) (not (has-ws-or-ctl-p val))
+            (or (not (null (s/parse-int-strict val))) (valid-int-token-p val)))
+       (cons 'ok val))
+      (t (cons 'err (cat "invalid scalar value for " dt ": " (str val))))))
+
+  ;; Selects the V1 wire encoding for scalar kernel arguments and FILL values.
   (def- format-scalar-val ((dt str) (val any)) -> (pair sym any)
     (cond
-      ((equal dt "f16")
-       (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
-         (if (null fv)
-           (cons 'err (cat "invalid f16 scalar value: " (str val)))
-           (cons 'ok (cat "0x" (u16-to-hex4 (bc/f16-to-bits fv)))))))
-      ((equal dt "bf16")
-       (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
-         (if (null fv)
-           (cons 'err (cat "invalid bf16 scalar value: " (str val)))
-           (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits fv)))))))
-      ((equal dt "f32")
-       (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
-         (if (null fv)
-           (cons 'err (cat "invalid f32 scalar value: " (str val)))
-           (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits fv)))))))
-      ((equal dt "f64")
-       (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
-         (if (null fv)
-           (cons 'err (cat "invalid f64 scalar value: " (str val)))
-           (let ((bits (bc/f64-to-bits fv)))
-             (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits))))))))
-      ((equal dt "bool")
-       (cond
-         ((null val) (cons 'ok "0"))
-         ((numberp val) (cons 'ok (if (fx= val 0) "0" "1")))
-         ((stringp val)
-          (cond
-            ((or (equal val "0") (equal val "false")) (cons 'ok "0"))
-            ((or (equal val "1") (equal val "true")) (cons 'ok "1"))
-            (t (cons 'err (cat "invalid bool scalar value: " val)))))
-         (t (cons 'ok "1"))))
-      (t
-       (cond
-         ((numberp val) (cons 'ok (str val)))
-         ((stringp val)
-          (if (and (not (has-ws-or-ctl-p val))
-                   (or (not (null (s/parse-int-strict val)))
-                       (valid-int-token-p val)))
-            (cons 'ok val)
-            (cons 'err (cat "invalid scalar value for " dt ": " val))))
-         (t (cons 'err (cat "invalid scalar value for " dt ": " (str val))))))))
+      ((equal dt "f16") (format-float-scalar 'f16 val))
+      ((equal dt "bf16") (format-float-scalar 'bf16 val))
+      ((equal dt "f32") (format-float-scalar 'f32 val))
+      ((equal dt "f64") (format-float-scalar 'f64 val))
+      ((equal dt "bool") (format-bool-scalar val))
+      (t (format-int-scalar dt val))))
 
   ;; Formats a prefix and integer list as "<pfx> <count> <x0> <x1> ..." in a single pass.
   (def- format-prefixed-ints-loop ((xs (list i64)) (n i64) (acc (list str))) -> (pair i64 (list str))
@@ -376,163 +379,9 @@
   ;; Daemon build, startup, shutdown, and V1 RPC transport
   ;; ---------------------------------------------------------------------------
 
-  ;; Filters directory entry names to C source and header files (*.c and *.h).
-  (def- filter-c-h-files ((entries (list str)) (acc (list str))) -> (list str)
-    (if (null entries)
-      acc
-      (let ((e (car entries)))
-        (if (or (s/ends-with e ".c") (s/ends-with e ".h") (s/ends-with e ".m"))
-          (filter-c-h-files (cdr entries) (cons e acc))
-          (filter-c-h-files (cdr entries) acc)))))
-
-  ;; Hashes each sorted source file in src-dir into a deterministic manifest entry list.
-  (def- hash-rt-sources-loop ((src-dir str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
-    (if (null files)
-      (reverse acc)
-      (let* ((fname (car files))
-             (fpath (sh/path-join src-dir fname)))
-        (if (sh/file-p fpath)
-          (let* ((content (read-file fpath))
-                 (digest (s/bytes-to-hex (sha256 content)))
-                 (entry (string-join (list fname (str (len content)) digest) ":")))
-            (hash-rt-sources-loop src-dir (cdr files) (cons entry acc)))
-          (hash-rt-sources-loop src-dir (cdr files) acc)))))
-
-  ;; Returns t iff a /proc/cpuinfo flag names an ISA extension that -march=native code may use.
-  (def- isa-flag-p ((f str)) -> bool
-    (or (s/starts-with f "avx") (s/starts-with f "sse") (s/starts-with f "amx")
-        (s/starts-with f "bmi") (s/starts-with f "sve") (s/starts-with f "asimd")
-        (equal f "fma") (equal f "f16c") (equal f "popcnt") (equal f "movbe") (equal f "adx")
-        (equal f "aes") (equal f "pclmulqdq") (equal f "gfni") (equal f "vaes")
-        (equal f "vpclmulqdq") (equal f "sha_ni") (equal f "abm") (equal f "fphp")
-        (equal f "atomics") (equal f "sha2") (equal f "sha3") (equal f "i8mm") (equal f "bf16")))
-
-  ;; Keeps the ISA-extension flags of a cpuinfo flag list, in order.
-  (def- filter-isa-flags ((fs (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null fs) (reverse acc))
-      ((isa-flag-p (car fs)) (filter-isa-flags (cdr fs) (cons (car fs) acc)))
-      (t (filter-isa-flags (cdr fs) acc))))
-
-  ;; Returns the first cpuinfo line listing CPU flags (x86 "flags", AArch64 "Features"), or "".
-  (def- cpuinfo-flags-line ((lines (list str))) -> str
-    (cond
-      ((null lines) "")
-      ((or (s/starts-with (car lines) "flags") (s/starts-with (car lines) "Features")) (car lines))
-      (t (cpuinfo-flags-line (cdr lines)))))
-
-  ;; Fingerprints the host's ISA extensions so a -march=native daemon cached in a shared tree is
-  ;; rebuilt, never reused (SIGILL), on a host whose CPU lacks an extension it was built for.
-  (def- host-isa-tag () -> str !fs-ro
-    (if (not (sh/file-p "/proc/cpuinfo"))
-      "isa=unknown"
-      (let* ((line (cpuinfo-flags-line (s/split-lines (read-file "/proc/cpuinfo"))))
-             (isa (s/sort-strings (filter-isa-flags (s/split-ws line) nil))))
-        (cat "isa=" (string-join isa ",")))))
-
-  ;; Computes a deterministic SHA-256 hex digest over all ext/ml/*.c and *.h sources, build mode and host ISA.
-  (def- compute-rt-src-hash ((src-dir str) (asan-p bool)) -> str !fs-ro
-    (let* ((entries (sys-readdir src-dir))
-           (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
-           (mode-tag (cat (if asan-p
-                            "rt-v3:asan=1:no-recover:-march=native-ffp-contract=off"
-                            "rt-v3:asan=0:-O3-march=native-ffp-contract=off")
-                          ":"
-                          (host-isa-tag)))
-           (parts (cons mode-tag (hash-rt-sources-loop src-dir c-h-files nil))))
-      (s/bytes-to-hex (sha256 (string-join parts "\n")))))
-
-  ;; Tries compiling src-path into out-path with the first working compiler in ccs.
-  ;; Non-ASan builds prefer -O3 -march=native -ffp-contract=off -fno-fast-math and fall back to -O2;
-  ;; ASan builds make UBSan reports fatal so a sanitizer gate cannot pass with a printed report, and
-  ;; also prefer -march=native so the sanitized daemon exercises the same AVX2/AVX-512 kernels.
-  (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!fs-ro !exec)
-    (if (null ccs)
-      (cons 'err (cat "rt-build-daemon failed: " last-err))
-      (let* ((cc (car ccs))
-             (mtl (darwin-metal-link-args cc src-path out-path)))
-        (if asan-p
-          (let* ((asan-flags (append (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                           "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src-path)
-                                     mtl (list "-o" out-path "-pthread" "-ldl" "-lm")))
-                 (res (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-march=native") asan-flags) "")))
-            (if (fx= (at res 0) 0)
-              (cons 'ok out-path)
-              (let ((res-fb (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g") asan-flags) "")))
-                (if (fx= (at res-fb 0) 0)
-                  (cons 'ok out-path)
-                  (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))
-          (let* ((argv-opt (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                         "-Wall" "-Wextra" "-Werror" src-path)
-                                   mtl (list "-o" out-path "-pthread" "-ldl" "-lm")))
-                 (res-opt (sh/exec-cmd argv-opt "")))
-            (if (fx= (at res-opt 0) 0)
-              (cons 'ok out-path)
-              (let* ((argv-fb (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                            "-Wall" "-Wextra" "-Werror" src-path)
-                                      mtl (list "-o" out-path "-pthread" "-ldl" "-lm")))
-                     (res-fb (sh/exec-cmd argv-fb "")))
-                (if (fx= (at res-fb 0) 0)
-                  (cons 'ok out-path)
-                  (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))))))
-
-  ;; On Darwin, compiles ext/ml/rt_metal_ops.m (ARC) next to the daemon and returns the extra link
-  ;; arguments (object, -framework Metal, -framework Foundation); nil on other hosts.
-  (def- darwin-metal-link-args ((cc str) (src-path str) (out-path str)) -> (list str) (!fs-ro !exec)
-    (let ((u (sh/which "uname"))
-          (m-src (cat (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c"))) "rt_metal_ops.m")))
-      (if (or (null u) (not (s/contains (at (sh/exec-cmd (list (str u) "-s") "") 1) "Darwin")) (not (sh/file-p m-src)))
-        nil
-        (let* ((obj (cat out-path ".rt_metal_ops.o"))
-               (res (sh/exec-cmd (list cc "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
-                                       "-Werror" "-c" m-src "-o" obj) "")))
-          (if (fx= (at res 0) 0) (list obj "-framework" "Metal" "-framework" "Foundation") nil)))))
-
-  ;; Collects available C11 compilers (preferring fbcode clang.par for ASan/UBSan if present).
-  (def- find-c-compilers ((asan-p bool)) -> (list str) (!fs-ro !exec)
-    (let* ((g (sh/which "gcc"))
-           (c (sh/which "cc"))
-           (cl (sh/which "clang"))
-           (fbcl "/usr/local/fbcode/platform010/bin/clang.par")
-           (base (append (if (null g) nil (list g))
-                         (append (if (null c) nil (list c))
-                                 (if (null cl) nil (list cl))))))
-      (cond
-        ((and asan-p (sh/file-p fbcl)) (cons fbcl base))
-        ((sh/file-p fbcl) (append base (list fbcl)))
-        (t base))))
-
-  ;; Compiles ext/ml/alien_ml_rt.c into out-or-repo-dir (binary path or repo root) via cc/gcc/clang,
-  ;; reusing the existing binary when its content-hash sidecar matches all ext/ml/*.c and *.h inputs.
+  ;; Builds or validates the cached daemon at a binary path or under a repository root.
   (def rt-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let* ((is-repo (and (sh/dir-p out-or-repo)
-                         (sh/file-p (sh/path-join out-or-repo "ext/ml/alien_ml_rt.c"))))
-           (src-dir (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml"))
-           (src-path (sh/path-join src-dir "alien_ml_rt.c"))
-           (bdir (if is-repo (sh/path-join out-or-repo "ext/ml/build") ""))
-           (out-path (if is-repo
-                       (sh/path-join bdir (if asan-p "alien-ml-rt-asan" "alien-ml-rt"))
-                       out-or-repo))
-           (sidecar-path (if is-repo
-                           (sh/path-join bdir (if asan-p ".rt_src_asan.sha256" ".rt_src.sha256"))
-                           (cat out-or-repo ".rt_src.sha256"))))
-      (if (not (sh/file-p src-path))
-        (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
-        (let ((src-hash (compute-rt-src-hash src-dir asan-p)))
-          (if (and (sh/file-p out-path)
-                   (sh/exec-p out-path)
-                   (sh/file-p sidecar-path)
-                   (equal (s/trim (read-file sidecar-path)) src-hash))
-            (cons 'ok out-path)
-            (let ((ccs (find-c-compilers asan-p)))
-              (if (null ccs)
-                (cons 'err "rt-build-daemon: no C11 compiler found")
-                (let* ((_mk (if is-repo (sh/mkdir-p bdir) nil))
-                       (res (try-compile-daemon ccs src-path out-path asan-p "no compiler succeeded")))
-                  (if (eq (car res) 'ok)
-                    (let ((_wr (write-file sidecar-path (cat src-hash "\n"))))
-                      res)
-                    res)))))))))
+    (builder/build-daemon out-or-repo asan-p))
 
   ;; Closes child stdin and reaps a failed daemon process without deadlocking.
   (def- cleanup-failed-proc ((ph i64)) -> any (!exec !try)
@@ -947,6 +796,50 @@
                        ru)
                      ru))))))))))
 
+  ;; Decodes inline hex bytes and verifies the daemon's declared byte count.
+  (def- decode-inline-download ((payload str)) -> (pair sym any)
+    (let* ((parts (s/split-ws payload))
+           (count (len parts)))
+      (if (or (fx= count 2) (fx= count 3))
+        (let ((rnb (parse-i64-res (nth 1 parts) "rt-download-bytes")))
+          (cond
+            ((eq (car rnb) 'err) rnb)
+            ((fx= count 2)
+             (if (fx= (cdr rnb) 0)
+               (cons 'ok "")
+               (cons 'err "rt-download-bytes: missing inline hex payload")))
+            (t
+             (let ((decoded (s/hex-to-bytes (nth 2 parts))))
+               (if (or (null decoded) (not (fx= (len decoded) (cdr rnb))))
+                 (cons 'err "rt-download-bytes: invalid inline hex payload")
+                 (cons 'ok decoded))))))
+        (cons 'err (cat "rt-download-bytes: malformed INLINE payload: " payload)))))
+
+  ;; Maps the blob before acknowledging it, then checks the mapping result and size.
+  (def- map-download-blob ((sess RtSession) (blob-id str) (abs-path str) (nbytes i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((mm (xa-try (lambda () (mmap-file abs-path))))
+           (_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+      (if (not (eq (at mm 0) 'ok))
+        (cons 'err (cat "rt-download-bytes: mmap-file failed: " (str (at mm 1))))
+        (let ((data (at mm 1)))
+          (if (not (fx= (len data) nbytes))
+            (cons 'err (cat "rt-download-bytes: size mismatch: expected "
+                            (str nbytes) " got " (str (len data))))
+            (cons 'ok data))))))
+
+  ;; Validates blob metadata and acknowledges even a zero or invalid byte count.
+  (def- decode-blob-download ((sess RtSession) (payload str)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((parts (s/split-ws payload)))
+      (if (not (fx= (len parts) 4))
+        (cons 'err (cat "rt-download-bytes: malformed BLOB payload: " payload))
+        (let* ((blob-id (nth 1 parts))
+               (abs-path (nth 2 parts))
+               (rnb (parse-i64-res (nth 3 parts) "rt-download-bytes")))
+          (if (or (eq (car rnb) 'err) (fx= (cdr rnb) 0))
+            (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+              (if (eq (car rnb) 'err) rnb (cons 'ok "")))
+            (map-download-blob sess blob-id abs-path (cdr rnb)))))))
+
   ;; Downloads a buffer handle via DOWNLOAD_INLINE (inline hex or blob mmap fallback).
   (def- rt-download-bytes-rpc ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
     (let ((rd (rt-rpc-checked sess (cat "DOWNLOAD_INLINE " (str h)))))
@@ -954,48 +847,8 @@
         rd
         (let ((payload (cdr rd)))
           (cond
-            ((s/starts-with payload "INLINE ")
-             (let ((parts (s/split-ws payload)))
-               (cond
-                 ((fx= (len parts) 2)
-                  (let ((rnb (parse-i64-res (nth 1 parts) "rt-download-bytes")))
-                    (cond
-                      ((eq (car rnb) 'err) rnb)
-                      ((fx= (cdr rnb) 0) (cons 'ok ""))
-                      (t (cons 'err "rt-download-bytes: missing inline hex payload")))))
-                 ((fx= (len parts) 3)
-                  (let ((rnb (parse-i64-res (nth 1 parts) "rt-download-bytes")))
-                    (if (eq (car rnb) 'err)
-                      rnb
-                      (let* ((nbytes (cdr rnb))
-                             (decoded (s/hex-to-bytes (nth 2 parts))))
-                        (if (or (null decoded) (not (fx= (len decoded) nbytes)))
-                          (cons 'err "rt-download-bytes: invalid inline hex payload")
-                          (cons 'ok decoded))))))
-                 (t (cons 'err (cat "rt-download-bytes: malformed INLINE payload: " payload))))))
-            ((s/starts-with payload "BLOB ")
-             (let ((parts (s/split-ws payload)))
-               (if (not (fx= (len parts) 4))
-                 (cons 'err (cat "rt-download-bytes: malformed BLOB payload: " payload))
-                 (let* ((blob-id (nth 1 parts))
-                        (abs-path (nth 2 parts))
-                        (rnb (parse-i64-res (nth 3 parts) "rt-download-bytes")))
-                   (if (eq (car rnb) 'err)
-                     (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                       rnb)
-                     (let ((nbytes (cdr rnb)))
-                       (if (fx= nbytes 0)
-                         (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                           (cons 'ok ""))
-                         (let* ((mm (xa-try (lambda () (mmap-file abs-path))))
-                                (_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                           (if (not (eq (at mm 0) 'ok))
-                             (cons 'err (cat "rt-download-bytes: mmap-file failed: " (str (at mm 1))))
-                             (let ((data (at mm 1)))
-                               (if (not (fx= (len data) nbytes))
-                                 (cons 'err (cat "rt-download-bytes: size mismatch: expected "
-                                                 (str nbytes) " got " (str (len data))))
-                                 (cons 'ok data))))))))))))
+            ((s/starts-with payload "INLINE ") (decode-inline-download payload))
+            ((s/starts-with payload "BLOB ") (decode-blob-download sess payload))
             (t (cons 'err (cat "rt-download-bytes: malformed DOWNLOAD_INLINE payload: " payload))))))))
 
   ;; Downloads a buffer handle to a binary-safe byte string via SHM binary fast path or DOWNLOAD_INLINE fallback.
@@ -1263,35 +1116,39 @@
         ((or (equal ks "w") (equal ks "mut") (equal ks "slice-mut")) (cons 'ok "w"))
         (t (cons 'err (cat "rt-kernel-launch: invalid arg kind: " ks))))))
 
+  ;; Validates a preformatted argument as one nonempty V1 token.
+  (def- check-launch-token ((arg str)) -> (pair sym any)
+    (if (or (fx= (len arg) 0) (has-ws-or-ctl-p arg))
+      (cons 'err "rt-kernel-launch: invalid whitespace or control character in arg")
+      (cons 'ok arg)))
+
+  ;; Combines a validated dtype with the wire encoding of its scalar or slice value.
+  (def- format-launch-value ((pfx str) (dt str) (val any)) -> (pair sym any)
+    (cond
+      ((equal pfx "s")
+       (let ((rv (format-scalar-val dt val)))
+         (if (eq (car rv) 'err) rv (cons 'ok (cat "s:" dt ":" (cdr rv))))))
+      ((numberp val) (cons 'ok (cat pfx ":" dt ":" (str val))))
+      (t (cons 'err (cat "rt-kernel-launch: slice handle must be integer, got " (str val))))))
+
+  ;; Validates the argument kind and dtype before formatting the supplied value.
+  (def- format-launch-spec ((kind any) (dtype any) (val any)) -> (pair sym any)
+    (let ((rk (arg-kind-prefix kind))
+          (dt (sym-or-str dtype)))
+      (cond
+        ((eq (car rk) 'err) rk)
+        ((or (fx= (len dt) 0) (has-ws-or-ctl-p dt))
+         (cons 'err (cat "rt-kernel-launch: invalid dtype token: " dt)))
+        (t (format-launch-value (cdr rk) dt val)))))
+
   ;; Formats one kernel launch argument (preformatted str, 3-list, or 3-vec) as a V1 token.
   (def- format-launch-arg ((arg any)) -> (pair sym any)
     (cond
-      ((stringp arg)
-       (if (or (fx= (len arg) 0) (has-ws-or-ctl-p arg))
-         (cons 'err "rt-kernel-launch: invalid whitespace or control character in arg")
-         (cons 'ok arg)))
+      ((stringp arg) (check-launch-token arg))
       ((and (pairp arg) (fx= (len arg) 3))
-       (let ((rk (arg-kind-prefix (nth 0 arg)))
-             (dt (sym-or-str (nth 1 arg)))
-             (val (nth 2 arg)))
-         (cond
-           ((eq (car rk) 'err) rk)
-           ((or (fx= (len dt) 0) (has-ws-or-ctl-p dt))
-            (cons 'err (cat "rt-kernel-launch: invalid dtype token: " dt)))
-           (t
-            (let ((pfx (cdr rk)))
-              (cond
-                ((equal pfx "s")
-                 (let ((rv (format-scalar-val dt val)))
-                   (if (eq (car rv) 'err)
-                     rv
-                     (cons 'ok (cat "s:" dt ":" (cdr rv))))))
-                ((numberp val) (cons 'ok (cat pfx ":" dt ":" (str val))))
-                (t
-                 (cons 'err (cat "rt-kernel-launch: slice handle must be integer, got "
-                                 (str val))))))))))
+       (format-launch-spec (nth 0 arg) (nth 1 arg) (nth 2 arg)))
       ((and (vecp arg) (fx= (len arg) 3))
-       (format-launch-arg (list (at arg 0) (at arg 1) (at arg 2))))
+       (format-launch-spec (at arg 0) (at arg 1) (at arg 2)))
       (t
        (cons 'err (cat "rt-kernel-launch: expected arg spec (kind dtype val) or str, got "
                        (str arg))))))

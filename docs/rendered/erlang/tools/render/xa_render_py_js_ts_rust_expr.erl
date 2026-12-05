@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 172 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_lit_nil/1, xar_lit_true/1, xar_lit_false/1, xar_render_int_lit/2, xar_bool_head_p/1, xar_static_bool_p/2, xar_truthy_call/2, xar_not_str/2, xar_cond_op/2, xar_render_cond_list/5, xar_cmp_head_p/1, xar_wrap_al_bool/2, xar_raw_bool_call_p/2, xar_py_num_eq_chain/2, xar_render_raw_bool_call/6, xar_render_cond/4, xar_atom_expr_p/1, xar_all_static_bool_p/2, xar_fmt_cond_expr/4, xar_andor_value_str/9, xar_render_andor_tail/5, xar_render_andor/5, xar_fx_wrap/1, xar_fx_wrap_op_p/1, xar_helper_names/0, xar_helpers_used_loop/3, xar_prelude_py/1, xar_prelude_js/2, xar_prelude_rust/1, xar_drop_name/2, xar_render_prelude/2, xar_wrap_recv/1, xar_f64_lit/2, xar_num_lit/2, xar_finite_f64_p/1, xar_render_quote_list/3, xar_fold_cons_pair/2, xar_render_quote/2, xar_render_qq_list/7, xar_render_qq/5, xar_render_expr_list/5, xar_infix_op/2, xar_render_infix/5, xar_render_helper_fold/3, xar_render_infix_raw/5, xar_render_cond_expr_loop/4, xar_render_progn_expr/4, xar_py_bind_unique/4, xar_py_let_expr_prep/6, xar_py_fmt_iife_lambda/3, xar_py_let_expr/4, xar_py_letstar_expr/4, xar_py_mvlet_expr/5, xar_case_default_p/1, xar_case_keys/1, xar_py_case_key_cond/3, xar_py_case_key_checks/4, xar_py_case_expr_loop/4, xar_fmt_untyped_params/4, xar_any_nonnull_p/1, xar_fmt_ts_lambda_params/4, xar_fmt_rust_lambda_params/4, xar_render_lambda_expr/5, xar_render_compound_expr/4, xar_render_map_pairs/3, xar_render_map_expr/4, xar_wrap_rust_box_args/3, xar_special_head_p/1, xar_thread_bad_head_p/1, xar_thread_step_ok_p/1, xar_thread_used_loop/2, xar_thread_fresh/3, xar_thread_apply_step/2, xar_desugar_thread_steps/6, xar_desugar_thread/2, xar_py_float_vals/3, xar_render_builtin_expr/4, xar_varfn_fixed_k/3, xar_rust_pack_args_loop/3, xar_rust_pack_args/2, xar_varfn_call_k/4, xar_resolve_adt_var_bare/3, xar_adt_var_qual_p/4, xar_resolve_adt_var/3, xar_adt_ctor_head_p/3, xar_adt_zero_field_in_p/3, xar_stbl_resolve_key/3, xar_stbl_has_in_p/3, xar_stbl_get_fields_in/3, xar_stbl_get_field_tys_in/3, xar_render_expr/4, xar_pat_expr_cond_in/4, xar_pat_collect_binds_in/6, xar_pat_collect_list_binds_in/6, xar_pat_collect_vec_binds_in/7, xar_pat_collect_struct_binds_in/7, xar_pat_bind_vars_in/4, xar_pats_bind_vars_in/4, xar_map_same_keys_loop/2, xar_map_same_keys_p/2, xar_or_same_vars_loop/4, xar_or_same_vars_in_p/3, xar_shared_add_vars/3, xar_pat_has_or_binds_in_p/3, xar_pats_has_or_binds_in_p/3, xar_pat_cart_prepend_one/3, xar_pat_cart_prepend/3, xar_pat_expand_args/3, xar_pat_wrap_head/3, xar_pat_expand_or_list/4, xar_pat_expand_ors_in/3, xar_or_plain_clauses/3, xar_negate_cond_list/3, xar_prepend_prev_negs/3, xar_split_match_clause/1, xar_split_recv_clauses/2, xar_pat_is_adt_in_p/3, xar_pats_any_adt_in_p/3, xar_match_adt_in_p/3, xar_py_wrap_pat_guard/4, xar_py_match_expr_or_alts/9, xar_py_match_expr_loop/5, xar_py_recv_match_expr/3, xar_py_wrap_pat_binds/4, xar_py_pat_binds_prep/4, xar_py_pat_is_var_in_p/3, xar_py_pat_has_binds_in_p/3, xar_py_pats_any_bind_in_p/3, xar_py_cons_flatten/4, xar_py_pat_can_match_in_p/4, xar_py_pats_can_match_in_p/4, xar_py_pats_can_match_or_in_p/4, xar_py_pats_no_quote_p/1, xar_py_match_all_ok_loop/4, xar_py_match_all_ok_in_p/3, xar_py_fresh_temp/2, xar_str_list_has_p/2, xar_py_star_norm_lines/3, xar_py_star_guard_args/2, xar_py_compile_pat_in/7, xar_py_compile_pat_list_in/8, xar_py_compile_pat/5, xar_render_py_match_clauses/7, xar_rust_and_parts/1, xar_rust_keep_nontrivial/2, xar_emit_pat_binds/5, xar_collect_guard_bind_parts/5, xar_render_guard_with_binds/5, xar_if_pat_cond/6, xar_render_if_match_or_guarded/14, xar_fmt_if_hdr/4, xar_render_js_ret_match_clauses/8, xar_render_if_match_clauses/10, xar_rust_pat_ok_in_p/4, xar_rust_pats_ok_in_p/4, xar_rust_match_all_ok_in_p/3, xar_rust_compile_pat_in/4, xar_rust_struct_pat_items/7, xar_rust_compile_struct_pat/7, xar_rust_compile_pat_list_in/5, xar_rust_compile_pat/3, xar_render_rust_match_clauses/8]).
 
@@ -73,14 +73,19 @@ xar_lit_false(Lang) ->
     end.
 
 %% Integer literal: exact in every target.  In JS/TS every Alien integer is a BigInt (`123n`) so arithmetic
-%% never silently loses precision; beyond i64 (Rust) it is rendered as a bigint(...) call.
+%% never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
+%% `compile_error!`, so a too-wide literal never compiles to a wrong value.
 xar_render_int_lit(Q, Lang) ->
     case al_truthy(xar_str_eq2(Lang, "js", "ts")) of
         true -> (al_str(Q) ++ "n");
         false -> case (Lang =:= "rust") of
-            true -> case ((Q > 9223372036854775807) orelse (Q < -9223372036854775808)) of
-                true -> ("bigint(\"" ++ al_str(Q) ++ "\")");
-                false -> al_str(Q)
+            true -> case ((Q > 170141183460469231731687303715884105727) orelse
+                (Q < -170141183460469231731687303715884105728)) of
+                true -> ("compile_error!(\"Alien integer literal " ++ al_str(Q) ++ " exceeds the Rust view's i128 range\")");
+                false -> case ((Q > 9223372036854775807) orelse (Q < -9223372036854775808)) of
+                    true -> (al_str(Q) ++ "i128");
+                    false -> al_str(Q)
+                end
             end;
             false -> al_str(Q)
         end
@@ -118,9 +123,12 @@ xar_static_bool_p(Expr, Env) ->
     end.
 
 %% Wrap a rendered expression in `al_truthy(...)` to enforce Alien truthiness (only `nil` is false;
-%% `0`, `""`, `[]` are truthy).
+%% `0`, `""`, `[]` are truthy). Rust takes it by reference so the operand stays usable afterwards.
 xar_truthy_call(S, Lang) ->
-    ("al_truthy(" ++ S ++ ")").
+    case (Lang =:= "rust") of
+        true -> ("al_truthy(&(" ++ S ++ "))");
+        false -> ("al_truthy(" ++ S ++ ")")
+    end.
 
 %% Negate a rendered boolean condition using Python `not` or JS/TS/Rust `!`.
 xar_not_str(S, Lang) ->
@@ -592,8 +600,8 @@ end ++ case maps:is_key("al_wrap", Used) of
     false -> ""
 end).
 
-%% Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
-%% in the view.
+%% Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
+%% `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
 xar_prelude_rust(Used) ->
     (case (maps:is_key("al_truthy", Used) orelse
     maps:is_key("al_or", Used) orelse
@@ -605,6 +613,12 @@ xar_prelude_rust(Used) ->
     maps:is_key("al_vec_get_or", Used) orelse
     maps:is_key("al_list_head_or", Used)) of
     true -> ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" ++ "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" ++ "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" ++ "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n");
+    false -> ""
+end ++ case maps:is_key("al_truthy", Used) of
+    true -> ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" ++ "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" ++ "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" ++ "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" ++ "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" ++ "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" ++ "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" ++ "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n");
+    false -> ""
+end ++ case maps:is_key("al_or", Used) of
+    true -> "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n";
     false -> ""
 end ++ case maps:is_key("al_div", Used) of
     true -> "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n";
@@ -1650,8 +1664,306 @@ xar_py_float_vals(Args, Vals, Acc) ->
 xar_pjtr_m_call_list(Fn, Args, Env, Stbl, Lang) ->
     (Fn ++ "(" ++ string_join(xar_render_expr_list(Args, Env, Stbl, Lang, nil), ", ") ++ ")").
 
-%% Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
-%% forms, ADT constructors, or user calls.
+%% Render typed arrays, indexing, maps and scalar conversions for the shared targets.
+% local
+% -spec xar_render_primitive_call(any(), any(), string(), any(), integer(), any(), any(), string()) -> string().
+xar_render_primitive_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang) ->
+    case (al_truthy(xar_pjtr_m_str_in(
+            Hn,
+            ["vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"]
+        )) andalso
+        (N =:= 2)) of
+        true -> V0 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+        I = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
+        LitOk = case is_number(al_car(al_cdr(Args))) of
+            true ->
+                case (al_car(al_cdr(Args)) >= 0) of true -> xar_str_eq2(Lang, "py", "rust"); false -> nil end;
+            false -> nil
+        end,
+        case (Hn =:= "at") of
+            true -> ("al_at(" ++ V0 ++ ", " ++ I ++ ")");
+            false -> case al_truthy(LitOk) of
+                true -> (xar_wrap_recv(V0) ++ "[" ++ I ++ "]");
+                false -> ("al_vec_ref(" ++ V0 ++ ", " ++ I ++ ")")
+            end
+        end;
+        false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"])) andalso
+            (N =:= 2)) of
+            true -> Cnt = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+            Fill = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
+            JsCtor = xar_pjtr_m_str_case(
+                Hn,
+                [("f32-vec-make")("Float32Array"), ("i32-vec-make")("Int32Array"), ("u8-vec-make")("Uint8Array"), else_(nil)]
+            ),
+            xar_lang_case(
+                Lang,
+                ("([" ++ Fill ++ "] * " ++ xar_wrap_recv(Cnt) ++ ")"),
+                case (JsCtor =:= nil orelse JsCtor =:= []) of
+                    true -> ("new Array(al_idx(" ++ Cnt ++ ")).fill(" ++ Fill ++ ")");
+                    false ->
+                        ("new " ++ JsCtor ++ "(al_idx(" ++ Cnt ++ ")).fill(" ++ case al_truthy(xar_str_eq2(Hn, "u8-vec-make", "i32-vec-make")) of
+                    true -> ("Number(" ++ Fill ++ ")");
+                    false -> Fill
+                end ++ ")")
+                end,
+                ("vec![" ++ Fill ++ "; (" ++ Cnt ++ ") as usize]")
+            );
+            false -> case (al_truthy(xar_pjtr_m_str_in(
+                    Hn,
+                    ["i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list"]
+                )) andalso
+                (N =:= 1)) of
+                true -> Xs = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+                JsCtor_1 = xar_pjtr_m_str_case(
+                    Hn,
+                    [("f64-vec-from-list")("Float64Array"), ("f32-vec-from-list")("Float32Array"), ("i32-vec-from-list")("Int32Array"), ("u8-vec-from-list")("Uint8Array"), else_(nil)]
+                ),
+                xar_lang_case(
+                    Lang,
+                    case (Hn =:= "f64-vec-from-list") of
+                        true -> ("[float(_x) for _x in " ++ Xs ++ "]");
+                        false -> ("list(" ++ Xs ++ ")")
+                    end,
+                    case (JsCtor_1 =:= nil orelse JsCtor_1 =:= []) of
+                        true -> ("[..." ++ Xs ++ "]");
+                        false -> case al_truthy(xar_pjtr_m_str_in(Hn, ["f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list"])) of
+                            true -> (JsCtor_1 ++ ".from(" ++ Xs ++ ", Number)");
+                            false -> ("new " ++ JsCtor_1 ++ "(" ++ Xs ++ ")")
+                        end
+                    end,
+                    (xar_wrap_recv(Xs) ++ ".clone()")
+                );
+                false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"])) andalso
+                    (N =:= 1)) of
+                    true -> V = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+                    xar_lang_case(
+                        Lang,
+                        ("sum(" ++ V ++ ")"),
+                        case (Hn =:= "i64-vec-sum") of
+                            true -> (xar_wrap_recv(V) ++ ".reduce((a, b) => a + b, 0n)");
+                            false -> case al_truthy(xar_str_eq2(Hn, "i32-vec-sum", "u8-vec-sum")) of
+                                true -> (xar_wrap_recv(V) ++ ".reduce((a, b) => a + BigInt(b), 0n)");
+                                false -> (xar_wrap_recv(V) ++ ".reduce((a, b) => a + b, 0)")
+                            end
+                        end,
+                        (xar_wrap_recv(V) ++ ".iter().sum()")
+                    );
+                    false -> case (al_truthy(xar_str_eq2(Hn, "map-get", "get")) andalso (N =:= 2)) of
+                        true -> (xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)) ++ ".get(" ++ xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang) ++ ")");
+                        false -> case (al_truthy(xar_str_eq2(Hn, "map-get-or", "get-or")) andalso (N =:= 3)) of
+                            true -> xar_pjtr_m_call_list("al_map_get_or", Args, Env, Stbl, Lang);
+                            false -> case (al_truthy(xar_str_eq2(Hn, "vec-get-or", "pvec-get-or")) andalso (N =:= 3)) of
+                                true -> xar_pjtr_m_call_list("al_vec_get_or", Args, Env, Stbl, Lang);
+                                false -> case ((Hn =:= "list-head-or") andalso (N =:= 2)) of
+                                    true -> xar_pjtr_m_call_list("al_list_head_or", Args, Env, Stbl, Lang);
+                                    false -> case (al_truthy(xar_str_eq2(Hn, "map-put", "put")) andalso (N =:= 3)) of
+                                        true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-put", Env, Lang), Args, Env, Stbl, Lang);
+                                        false -> case (al_truthy(xar_str_eq2(Hn, "map-del", "del")) andalso (N =:= 2)) of
+                                            true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-del", Env, Lang), Args, Env, Stbl, Lang);
+                                            false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["slice", "substring", "sub"])) andalso (N =:= 3)) of
+                                                true -> S = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
+                                                I_1 = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
+                                                J = xar_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl, Lang),
+                                                case (Lang =:= "rust") of
+                                                    true -> ("(&" ++ S ++ "[" ++ I_1 ++ ".." ++ J ++ "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)");
+                                                    false -> ("al_sub(" ++ S ++ ", " ++ I_1 ++ ", " ++ J ++ ")")
+                                                end;
+                                                false -> case (al_truthy(xar_str_eq2(Hn, "char-code-at", "byte")) andalso (N =:= 2)) of
+                                                    true -> ("al_at(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ", " ++ xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang) ++ ")");
+                                                    false -> case (al_truthy(xar_pjtr_m_str_in(
+                                                            Hn,
+                                                            ["string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"]
+                                                        )) andalso
+                                                        (N =:= 1)) of
+                                                        true -> X = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+                                                        case (Lang =:= "rust") of
+                                                            true -> (xar_wrap_recv(X) ++ ".len()");
+                                                            false -> ("al_len(" ++ X ++ ")")
+                                                        end;
+                                                        false -> case al_truthy(xar_str_eq2(Hn, "string-append", "cat")) of
+                                                            true -> Vals = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                            case (Lang =:= "rust") of
+                                                                true -> ("concat(" ++ string_join(Vals, ", ") ++ ")");
+                                                                false -> case (Vals =:= nil orelse Vals =:= []) of
+                                                                    true -> "\"\"";
+                                                                    false -> case al_null(al_cdr(Vals)) of
+                                                                        true -> al_car(Vals);
+                                                                        false -> ("(" ++ string_join(Vals, " + ") ++ ")")
+                                                                    end
+                                                                end
+                                                            end;
+                                                            false -> case ((Hn =:= "str") andalso (N =:= 1)) of
+                                                                true -> X_1 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+                                                                xar_lang_case(
+                                                                    Lang,
+                                                                    ("str(" ++ X_1 ++ ")"),
+                                                                    ("al_str(" ++ X_1 ++ ")"),
+                                                                    (xar_wrap_recv(X_1) ++ ".to_string()")
+                                                                );
+                                                                false -> case (al_truthy(xar_str_eq2(Hn, "string-to-symbol", "sym")) andalso (N =:= 1)) of
+                                                                    true -> (xar_env_lookup_str("string-to-symbol", Env, Lang) ++ "(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
+                                                                    false -> case ((Hn =:= "int") andalso (N =:= 1)) of
+                                                                        true -> X_2 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
+                                                                        case (Lang =:= "rust") of
+                                                                            true -> ("(" ++ xar_wrap_recv(X_2) ++ " as i64)");
+                                                                            false -> ("al_int(" ++ X_2 ++ ")")
+                                                                        end;
+                                                                        false -> xar_render_compound_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang)
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Render compound and constructor calls before falling back to the scoped function.
+% local
+% -spec xar_render_compound_call(any(), any(), string(), any(), integer(), any(), any(), string()) -> string().
+xar_render_compound_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang) ->
+    case ((Hn =:= "car") andalso (N =:= 1)) of
+        true -> ("head(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
+        false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
+            true -> ("tail(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
+            false -> case ((Hn =:= "cadr") andalso (N =:= 1)) of
+                true -> ("head(tail(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ "))");
+                false -> case ((Hn =:= "cddr") andalso (N =:= 1)) of
+                    true -> ("tail(tail(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ "))");
+                    false -> case ((Hn =:= "list") andalso (N =:= 0)) of
+                        true -> xar_lit_nil(Lang);
+                        false -> case al_truthy(xar_str_eq2(Hn, "list", "vec")) of
+                            true -> xar_fmt_delim(
+                                case (Lang =:= "rust") of
+                                    true -> "vec![";
+                                    false -> "["
+                                end,
+                                "]",
+                                xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                xar_lang_unit(Lang),
+                                nil,
+                                100
+                            );
+                            false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
+                                true -> xar_lang_case(Lang, "{}", "new Map()", "Map::new()");
+                                false -> case (Hn =:= "map") of
+                                    true -> xar_render_map_expr(Args, Env, Stbl, Lang);
+                                    false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
+                                        true -> F = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
+                                        Vals0 = xar_render_expr_list(al_cdr(Args), Env, Stbl, Lang, nil),
+                                        RestVals = case (Lang =:= "rust") of
+                                            true -> xar_rust_pack_args(Vals0, xar_lamvar_call_k(al_car(Args), Stbl));
+                                            false -> Vals0
+                                        end,
+                                        (F ++ "(" ++ string_join(RestVals, ", ") ++ ")");
+                                        false -> case ((Hn =:= "apply") andalso (N =:= 2)) of
+                                            true -> F_1 = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
+                                            A = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
+                                            xar_lang_case(
+                                                Lang,
+                                                (F_1 ++ "(*" ++ xar_wrap_recv(A) ++ ")"),
+                                                (F_1 ++ "(..." ++ xar_wrap_recv(A) ++ ")"),
+                                                ("apply(" ++ F_1 ++ ", " ++ A ++ ")")
+                                            );
+                                            false -> case (Hn =:= "values") of
+                                                true -> Vals = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                case (xar_proper_list_len(Vals) =:= 1) of
+                                                    true -> al_car(Vals);
+                                                    false -> case al_truthy(xar_str_eq2(Lang, "js", "ts")) of
+                                                        true -> ("[" ++ string_join(Vals, ", ") ++ "]");
+                                                        false -> ("(" ++ string_join(Vals, ", ") ++ ")")
+                                                    end
+                                                end;
+                                                false -> case al_truthy(xar_pjtr_m_str_in(
+                                                    Hn,
+                                                    ["let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val"]
+                                                )) of
+                                                    true -> xar_render_compound_expr(Expr, Env, Stbl, Lang);
+                                                    false -> case al_truthy(xar_pjtr_m_str_in(
+                                                        Hn,
+                                                        ["mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close"]
+                                                    )) of
+                                                        true -> xar_pjtr_m_call_list(xar_env_lookup_str(Hn, Env, Lang), Args, Env, Stbl, Lang);
+                                                        false -> case al_truthy(xar_adt_ctor_head_p(Hn, Env, Stbl)) of
+                                                            true -> {values, AdtKey, BaseKey, Vmem, Tmod} = xar_resolve_adt_var(Hn, Env, Stbl),
+                                                            Kw = xar_env_kw(Env),
+                                                            Vname = xar_lookup_pascal_in(Hn, Env, Stbl, Kw, Lang),
+                                                            EnumRaw = maps:get(AdtKey, Stbl, nil),
+                                                            EnumKey = case (Tmod =:= nil orelse Tmod =:= []) of
+                                                                true -> EnumRaw;
+                                                                false -> (Tmod ++ "/" ++ EnumRaw)
+                                                            end,
+                                                            Ctor = case (Lang =:= "rust") of
+                                                                true -> (xar_lookup_pascal_in(EnumKey, Env, Stbl, Kw, Lang) ++ "::" ++ Vname);
+                                                                false -> Vname
+                                                            end,
+                                                            Vals0_1 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                            Vals_1 = case (Lang =:= "rust") of
+                                                                true -> xar_wrap_rust_box_args(Vals0_1, maps:get(("__adt_self_" ++ BaseKey), Stbl, nil), nil);
+                                                                false -> Vals0_1
+                                                            end,
+                                                            case ((Lang =:= "rust") andalso (Vals_1 =:= nil orelse Vals_1 =:= [])) of
+                                                                true -> Ctor;
+                                                                false -> xar_fmt_delim((Ctor ++ "("), ")", Vals_1, xar_lang_unit(Lang), nil, 100)
+                                                            end;
+                                                            false -> RawHd = al_str(Hd),
+                                                            Btv = case (Lang =:= "rust") of
+                                                                true -> xar_rust_call_bound_tv_in(RawHd, Args, Env, Stbl);
+                                                                false -> nil
+                                                            end,
+                                                            Fn = case (not (Btv =:= nil orelse Btv =:= [])) of
+                                                                true -> (Btv ++ "::" ++ xar_sanitize_ident(xar_key_base(RawHd), "rust", xar_env_kw(Env)));
+                                                                false -> xar_env_lookup_in_opt(RawHd, Env, Stbl, Lang, nil)
+                                                            end,
+                                                            Vals0_2 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                            Vals1 = case (Lang =:= "rust") of
+                                                                true -> xar_rust_pack_args(Vals0_2, xar_varfn_call_k(RawHd, Env, Stbl, Lang));
+                                                                false -> Vals0_2
+                                                            end,
+                                                            Vals_2 = case (not (Btv =:= nil orelse Btv =:= [])) of
+                                                                true -> xar_rust_clone_bound_args_typed(Args, Vals1, Stbl, nil);
+                                                                false -> case ((Lang =:= "rust") andalso
+                                                                    (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                                                                    maps:is_key("__has_traits", Stbl) andalso
+                                                                    al_null(maps:get(RawHd, xar_env_rmap(Env), nil)) andalso
+                                                                    al_truthy(begin
+                                                                        {values, Tl, Mlow} = xar_method_trait_in(RawHd, Env, Stbl),
+                                                                        case (not (Tl =:= nil orelse Tl =:= [])) of
+                                                                            true ->
+                                                                                xar_trait_owns_method_p(Tl, Mlow, Stbl);
+                                                                            false -> nil
+                                                                        end
+                                                                    end)) of
+                                                                    true -> xar_rust_coerce_trait_str_args(Args, Vals1, Stbl, nil);
+                                                                    false -> Vals1
+                                                                end
+                                                            end,
+                                                            xar_fmt_delim((Fn ++ "("), ")", Vals_2, xar_lang_unit(Lang), nil, 100)
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls.
 xar_render_builtin_expr(Expr, Env, Stbl, Lang) ->
     Hd = al_car(Expr),
     Args = al_cdr(Expr),
@@ -1722,294 +2034,7 @@ xar_render_builtin_expr(Expr, Env, Stbl, Lang) ->
                                                                             end,
                                                                             Lang
                                                                         );
-                                                                        false -> case (al_truthy(xar_pjtr_m_str_in(
-                                                                                Hn,
-                                                                                ["vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"]
-                                                                            )) andalso
-                                                                            (N =:= 2)) of
-                                                                            true -> V0 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                            I = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
-                                                                            LitOk = case is_number(al_car(al_cdr(Args))) of
-                                                                                true ->
-                                                                                    case (al_car(al_cdr(Args)) >= 0) of true -> xar_str_eq2(Lang, "py", "rust"); false -> nil end;
-                                                                                false -> nil
-                                                                            end,
-                                                                            case (Hn =:= "at") of
-                                                                                true -> ("al_at(" ++ V0 ++ ", " ++ I ++ ")");
-                                                                                false -> case al_truthy(LitOk) of
-                                                                                    true -> (xar_wrap_recv(V0) ++ "[" ++ I ++ "]");
-                                                                                    false -> ("al_vec_ref(" ++ V0 ++ ", " ++ I ++ ")")
-                                                                                end
-                                                                            end;
-                                                                            false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"])) andalso
-                                                                                (N =:= 2)) of
-                                                                                true -> Cnt = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                                Fill = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
-                                                                                JsCtor = xar_pjtr_m_str_case(
-                                                                                    Hn,
-                                                                                    [("f32-vec-make")("Float32Array"), ("i32-vec-make")("Int32Array"), ("u8-vec-make")("Uint8Array"), else_(nil)]
-                                                                                ),
-                                                                                xar_lang_case(
-                                                                                    Lang,
-                                                                                    ("([" ++ Fill ++ "] * " ++ xar_wrap_recv(Cnt) ++ ")"),
-                                                                                    case (JsCtor =:= nil orelse JsCtor =:= []) of
-                                                                                        true -> ("new Array(al_idx(" ++ Cnt ++ ")).fill(" ++ Fill ++ ")");
-                                                                                        false ->
-                                                                                            ("new " ++ JsCtor ++ "(al_idx(" ++ Cnt ++ ")).fill(" ++ case al_truthy(xar_str_eq2(Hn, "u8-vec-make", "i32-vec-make")) of
-                                                                                        true -> ("Number(" ++ Fill ++ ")");
-                                                                                        false -> Fill
-                                                                                    end ++ ")")
-                                                                                    end,
-                                                                                    ("vec![" ++ Fill ++ "; (" ++ Cnt ++ ") as usize]")
-                                                                                );
-                                                                                false -> case (al_truthy(xar_pjtr_m_str_in(
-                                                                                        Hn,
-                                                                                        ["i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list"]
-                                                                                    )) andalso
-                                                                                    (N =:= 1)) of
-                                                                                    true -> Xs = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                                    JsCtor_1 = xar_pjtr_m_str_case(
-                                                                                        Hn,
-                                                                                        [("f64-vec-from-list")("Float64Array"), ("f32-vec-from-list")("Float32Array"), ("i32-vec-from-list")("Int32Array"), ("u8-vec-from-list")("Uint8Array"), else_(nil)]
-                                                                                    ),
-                                                                                    xar_lang_case(
-                                                                                        Lang,
-                                                                                        case (Hn =:= "f64-vec-from-list") of
-                                                                                            true -> ("[float(_x) for _x in " ++ Xs ++ "]");
-                                                                                            false -> ("list(" ++ Xs ++ ")")
-                                                                                        end,
-                                                                                        case (JsCtor_1 =:= nil orelse JsCtor_1 =:= []) of
-                                                                                            true -> ("[..." ++ Xs ++ "]");
-                                                                                            false -> case al_truthy(xar_pjtr_m_str_in(Hn, ["f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list"])) of
-                                                                                                true -> (JsCtor_1 ++ ".from(" ++ Xs ++ ", Number)");
-                                                                                                false -> ("new " ++ JsCtor_1 ++ "(" ++ Xs ++ ")")
-                                                                                            end
-                                                                                        end,
-                                                                                        (xar_wrap_recv(Xs) ++ ".clone()")
-                                                                                    );
-                                                                                    false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"])) andalso
-                                                                                        (N =:= 1)) of
-                                                                                        true -> V = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                                        xar_lang_case(
-                                                                                            Lang,
-                                                                                            ("sum(" ++ V ++ ")"),
-                                                                                            case (Hn =:= "i64-vec-sum") of
-                                                                                                true -> (xar_wrap_recv(V) ++ ".reduce((a, b) => a + b, 0n)");
-                                                                                                false -> case al_truthy(xar_str_eq2(Hn, "i32-vec-sum", "u8-vec-sum")) of
-                                                                                                    true -> (xar_wrap_recv(V) ++ ".reduce((a, b) => a + BigInt(b), 0n)");
-                                                                                                    false -> (xar_wrap_recv(V) ++ ".reduce((a, b) => a + b, 0)")
-                                                                                                end
-                                                                                            end,
-                                                                                            (xar_wrap_recv(V) ++ ".iter().sum()")
-                                                                                        );
-                                                                                        false -> case (al_truthy(xar_str_eq2(Hn, "map-get", "get")) andalso (N =:= 2)) of
-                                                                                            true -> (xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)) ++ ".get(" ++ xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang) ++ ")");
-                                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "map-get-or", "get-or")) andalso (N =:= 3)) of
-                                                                                                true -> xar_pjtr_m_call_list("al_map_get_or", Args, Env, Stbl, Lang);
-                                                                                                false -> case (al_truthy(xar_str_eq2(Hn, "vec-get-or", "pvec-get-or")) andalso (N =:= 3)) of
-                                                                                                    true -> xar_pjtr_m_call_list("al_vec_get_or", Args, Env, Stbl, Lang);
-                                                                                                    false -> case ((Hn =:= "list-head-or") andalso (N =:= 2)) of
-                                                                                                        true -> xar_pjtr_m_call_list("al_list_head_or", Args, Env, Stbl, Lang);
-                                                                                                        false -> case (al_truthy(xar_str_eq2(Hn, "map-put", "put")) andalso (N =:= 3)) of
-                                                                                                            true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-put", Env, Lang), Args, Env, Stbl, Lang);
-                                                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "map-del", "del")) andalso (N =:= 2)) of
-                                                                                                                true -> xar_pjtr_m_call_list(xar_env_lookup_str("map-del", Env, Lang), Args, Env, Stbl, Lang);
-                                                                                                                false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["slice", "substring", "sub"])) andalso (N =:= 3)) of
-                                                                                                                    true -> S = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
-                                                                                                                    I_1 = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
-                                                                                                                    J = xar_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl, Lang),
-                                                                                                                    case (Lang =:= "rust") of
-                                                                                                                        true -> ("(&" ++ S ++ "[" ++ I_1 ++ ".." ++ J ++ "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)");
-                                                                                                                        false -> ("al_sub(" ++ S ++ ", " ++ I_1 ++ ", " ++ J ++ ")")
-                                                                                                                    end;
-                                                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "char-code-at", "byte")) andalso (N =:= 2)) of
-                                                                                                                        true -> ("al_at(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ", " ++ xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang) ++ ")");
-                                                                                                                        false -> case (al_truthy(xar_pjtr_m_str_in(
-                                                                                                                                Hn,
-                                                                                                                                ["string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"]
-                                                                                                                            )) andalso
-                                                                                                                            (N =:= 1)) of
-                                                                                                                            true -> X = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                                                                            case (Lang =:= "rust") of
-                                                                                                                                true -> (xar_wrap_recv(X) ++ ".len()");
-                                                                                                                                false -> ("al_len(" ++ X ++ ")")
-                                                                                                                            end;
-                                                                                                                            false -> case al_truthy(xar_str_eq2(Hn, "string-append", "cat")) of
-                                                                                                                                true -> Vals_5 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                                case (Lang =:= "rust") of
-                                                                                                                                    true -> ("concat(" ++ string_join(Vals_5, ", ") ++ ")");
-                                                                                                                                    false -> case (Vals_5 =:= nil orelse Vals_5 =:= []) of
-                                                                                                                                        true -> "\"\"";
-                                                                                                                                        false -> case al_null(al_cdr(Vals_5)) of
-                                                                                                                                            true -> al_car(Vals_5);
-                                                                                                                                            false -> ("(" ++ string_join(Vals_5, " + ") ++ ")")
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end;
-                                                                                                                                false -> case ((Hn =:= "str") andalso (N =:= 1)) of
-                                                                                                                                    true -> X_1 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                                                                                    xar_lang_case(
-                                                                                                                                        Lang,
-                                                                                                                                        ("str(" ++ X_1 ++ ")"),
-                                                                                                                                        ("al_str(" ++ X_1 ++ ")"),
-                                                                                                                                        (xar_wrap_recv(X_1) ++ ".to_string()")
-                                                                                                                                    );
-                                                                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "string-to-symbol", "sym")) andalso (N =:= 1)) of
-                                                                                                                                        true -> (xar_env_lookup_str("string-to-symbol", Env, Lang) ++ "(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
-                                                                                                                                        false -> case ((Hn =:= "int") andalso (N =:= 1)) of
-                                                                                                                                            true -> X_2 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                                                                                            case (Lang =:= "rust") of
-                                                                                                                                                true -> ("(" ++ xar_wrap_recv(X_2) ++ " as i64)");
-                                                                                                                                                false -> ("al_int(" ++ X_2 ++ ")")
-                                                                                                                                            end;
-                                                                                                                                            false -> case ((Hn =:= "car") andalso (N =:= 1)) of
-                                                                                                                                                true -> ("head(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
-                                                                                                                                                false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
-                                                                                                                                                    true -> ("tail(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
-                                                                                                                                                    false -> case ((Hn =:= "cadr") andalso (N =:= 1)) of
-                                                                                                                                                        true -> ("head(tail(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ "))");
-                                                                                                                                                        false -> case ((Hn =:= "cddr") andalso (N =:= 1)) of
-                                                                                                                                                            true -> ("tail(tail(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ "))");
-                                                                                                                                                            false -> case ((Hn =:= "list") andalso (N =:= 0)) of
-                                                                                                                                                                true -> xar_lit_nil(Lang);
-                                                                                                                                                                false -> case al_truthy(xar_str_eq2(Hn, "list", "vec")) of
-                                                                                                                                                                    true -> xar_fmt_delim(
-                                                                                                                                                                        case (Lang =:= "rust") of
-                                                                                                                                                                            true -> "vec![";
-                                                                                                                                                                            false -> "["
-                                                                                                                                                                        end,
-                                                                                                                                                                        "]",
-                                                                                                                                                                        xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                                                                        xar_lang_unit(Lang),
-                                                                                                                                                                        nil,
-                                                                                                                                                                        100
-                                                                                                                                                                    );
-                                                                                                                                                                    false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
-                                                                                                                                                                        true -> xar_lang_case(Lang, "{}", "new Map()", "Map::new()");
-                                                                                                                                                                        false -> case (Hn =:= "map") of
-                                                                                                                                                                            true -> xar_render_map_expr(Args, Env, Stbl, Lang);
-                                                                                                                                                                            false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
-                                                                                                                                                                                true -> F = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
-                                                                                                                                                                                Vals0_1 = xar_render_expr_list(al_cdr(Args), Env, Stbl, Lang, nil),
-                                                                                                                                                                                RestVals = case (Lang =:= "rust") of
-                                                                                                                                                                                    true -> xar_rust_pack_args(Vals0_1, xar_lamvar_call_k(al_car(Args), Stbl));
-                                                                                                                                                                                    false -> Vals0_1
-                                                                                                                                                                                end,
-                                                                                                                                                                                (F ++ "(" ++ string_join(RestVals, ", ") ++ ")");
-                                                                                                                                                                                false -> case ((Hn =:= "apply") andalso (N =:= 2)) of
-                                                                                                                                                                                    true -> F_1 = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
-                                                                                                                                                                                    A = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
-                                                                                                                                                                                    xar_lang_case(
-                                                                                                                                                                                        Lang,
-                                                                                                                                                                                        (F_1 ++ "(*" ++ xar_wrap_recv(A) ++ ")"),
-                                                                                                                                                                                        (F_1 ++ "(..." ++ xar_wrap_recv(A) ++ ")"),
-                                                                                                                                                                                        ("apply(" ++ F_1 ++ ", " ++ A ++ ")")
-                                                                                                                                                                                    );
-                                                                                                                                                                                    false -> case (Hn =:= "values") of
-                                                                                                                                                                                        true -> Vals_6 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                                                                                        case (xar_proper_list_len(Vals_6) =:= 1) of
-                                                                                                                                                                                            true -> al_car(Vals_6);
-                                                                                                                                                                                            false -> case al_truthy(xar_str_eq2(Lang, "js", "ts")) of
-                                                                                                                                                                                                true -> ("[" ++ string_join(Vals_6, ", ") ++ "]");
-                                                                                                                                                                                                false -> ("(" ++ string_join(Vals_6, ", ") ++ ")")
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end;
-                                                                                                                                                                                        false -> case al_truthy(xar_pjtr_m_str_in(
-                                                                                                                                                                                            Hn,
-                                                                                                                                                                                            ["let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val"]
-                                                                                                                                                                                        )) of
-                                                                                                                                                                                            true -> xar_render_compound_expr(Expr, Env, Stbl, Lang);
-                                                                                                                                                                                            false -> case al_truthy(xar_pjtr_m_str_in(
-                                                                                                                                                                                                Hn,
-                                                                                                                                                                                                ["mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close"]
-                                                                                                                                                                                            )) of
-                                                                                                                                                                                                true -> xar_pjtr_m_call_list(xar_env_lookup_str(Hn, Env, Lang), Args, Env, Stbl, Lang);
-                                                                                                                                                                                                false -> case al_truthy(xar_adt_ctor_head_p(Hn, Env, Stbl)) of
-                                                                                                                                                                                                    true -> {values, AdtKey, BaseKey, Vmem, Tmod} = xar_resolve_adt_var(Hn, Env, Stbl),
-                                                                                                                                                                                                    Kw = xar_env_kw(Env),
-                                                                                                                                                                                                    Vname = xar_lookup_pascal_in(Hn, Env, Stbl, Kw, Lang),
-                                                                                                                                                                                                    EnumRaw = maps:get(AdtKey, Stbl, nil),
-                                                                                                                                                                                                    EnumKey = case (Tmod =:= nil orelse Tmod =:= []) of
-                                                                                                                                                                                                        true -> EnumRaw;
-                                                                                                                                                                                                        false -> (Tmod ++ "/" ++ EnumRaw)
-                                                                                                                                                                                                    end,
-                                                                                                                                                                                                    Ctor = case (Lang =:= "rust") of
-                                                                                                                                                                                                        true -> (xar_lookup_pascal_in(EnumKey, Env, Stbl, Kw, Lang) ++ "::" ++ Vname);
-                                                                                                                                                                                                        false -> Vname
-                                                                                                                                                                                                    end,
-                                                                                                                                                                                                    Vals0_2 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                                                                                                    Vals_7 = case (Lang =:= "rust") of
-                                                                                                                                                                                                        true -> xar_wrap_rust_box_args(Vals0_2, maps:get(("__adt_self_" ++ BaseKey), Stbl, nil), nil);
-                                                                                                                                                                                                        false -> Vals0_2
-                                                                                                                                                                                                    end,
-                                                                                                                                                                                                    case ((Lang =:= "rust") andalso (Vals_7 =:= nil orelse Vals_7 =:= [])) of
-                                                                                                                                                                                                        true -> Ctor;
-                                                                                                                                                                                                        false -> xar_fmt_delim((Ctor ++ "("), ")", Vals_7, xar_lang_unit(Lang), nil, 100)
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                    false -> RawHd = al_str(Hd),
-                                                                                                                                                                                                    Btv = case (Lang =:= "rust") of
-                                                                                                                                                                                                        true -> xar_rust_call_bound_tv_in(RawHd, Args, Env, Stbl);
-                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                    end,
-                                                                                                                                                                                                    Fn_1 = case (not (Btv =:= nil orelse Btv =:= [])) of
-                                                                                                                                                                                                        true -> (Btv ++ "::" ++ xar_sanitize_ident(xar_key_base(RawHd), "rust", xar_env_kw(Env)));
-                                                                                                                                                                                                        false -> xar_env_lookup_in_opt(RawHd, Env, Stbl, Lang, nil)
-                                                                                                                                                                                                    end,
-                                                                                                                                                                                                    Vals0_3 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                                                                                                    Vals1 = case (Lang =:= "rust") of
-                                                                                                                                                                                                        true -> xar_rust_pack_args(Vals0_3, xar_varfn_call_k(RawHd, Env, Stbl, Lang));
-                                                                                                                                                                                                        false -> Vals0_3
-                                                                                                                                                                                                    end,
-                                                                                                                                                                                                    Vals_8 = case (not (Btv =:= nil orelse Btv =:= [])) of
-                                                                                                                                                                                                        true -> xar_rust_clone_bound_args_typed(Args, Vals1, Stbl, nil);
-                                                                                                                                                                                                        false -> case ((Lang =:= "rust") andalso
-                                                                                                                                                                                                            (not (Stbl =:= nil orelse Stbl =:= [])) andalso
-                                                                                                                                                                                                            maps:is_key("__has_traits", Stbl) andalso
-                                                                                                                                                                                                            al_null(maps:get(RawHd, xar_env_rmap(Env), nil)) andalso
-                                                                                                                                                                                                            al_truthy(begin
-                                                                                                                                                                                                                {values, Tl, Mlow} = xar_method_trait_in(RawHd, Env, Stbl),
-                                                                                                                                                                                                                case (not (Tl =:= nil orelse Tl =:= [])) of
-                                                                                                                                                                                                                    true ->
-                                                                                                                                                                                                                        xar_trait_owns_method_p(Tl, Mlow, Stbl);
-                                                                                                                                                                                                                    false -> nil
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end)) of
-                                                                                                                                                                                                            true -> xar_rust_coerce_trait_str_args(Args, Vals1, Stbl, nil);
-                                                                                                                                                                                                            false -> Vals1
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end,
-                                                                                                                                                                                                    xar_fmt_delim((Fn_1 ++ "("), ")", Vals_8, xar_lang_unit(Lang), nil, 100)
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end
-                                                                                                                                                                                    end
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end
-                                                                                                                                                                end
-                                                                                                                                                            end
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                                end
-                                                                                                                                            end
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
+                                                                        false -> xar_render_primitive_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang)
                                                                     end
                                                                 end
                                                             end
