@@ -7,7 +7,7 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
 ## Table of Contents
 
 1. [Compiler Architecture & Self-Hosting](#compiler-architecture--self-hosting)
-   - [48-Module Source Layout (`src/`)](#48-module-source-layout-src)
+   - [Compiler Source Layout (`src/`)](#compiler-source-layout-src)
    - [Bootstrap & Stage-2 == Stage-3 Fixed Point](#bootstrap--stage-2--stage-3-fixed-point)
    - [Typechecker & Frontend Pipeline](#typechecker--frontend-pipeline)
    - [Toolchain Support: Traits & Constrained Generics (`alien-render`, `alien-fmt`)](#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)
@@ -41,9 +41,9 @@ Alien compiles pure S-expression ASTs through one portable SSA pipeline (AIR) in
 
 Compiled Alien binaries and the compiler itself require **only the Linux kernel**. Day-to-day developer tooling (incremental XAO cache, script/test runners) additionally assumes a POSIX shell and standard coreutils/findutils. There are exactly two exceptions in the entire repo: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` ([`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)) needs only `lean` (zero `python3`; failing closed without `lean`). See [CLI & Tooling](cli-and-tooling.md) for the full dependency matrix.
 
-### 48-Module Source Layout (`src/`)
+### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **48 modular `.aln` files** (37 core modules plus 11 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **57 modular `.aln` files** (45 core modules plus 12 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -77,7 +77,8 @@ The compiler source is organized into **48 modular `.aln` files** (37 core modul
 | | `src/xa_acr_a64_switch.aln` | AArch64 green-context switch (`rt_acr_a64_ctx_switch`, TC pinned in `x28`) |
 | | `src/xa_acr_links.aln` | Links, exit trapping and exit signals for supervision trees |
 | | `src/xa_acr_runtime.aln` | M:N preemptive scheduler: per-actor heaps and guarded stacks, work-stealing, `(stack, TC)` pooling, mailboxes and builtin closures |
-| | `src/xa_acr_dirty_io.aln` | Bounded dirty I/O worker pool for blocking filesystem builtins |
+| | `src/xa_acr_dirty_io.aln` | Dirty I/O ABI wrappers, static state, and manifest |
+| | `src/xa_acr_dirty_io_pool.aln` | Dirty I/O worker pools and job handlers |
 | | `src/xa_acr_reactor.aln` | Single `epoll` + `eventfd2` reactor thread for non-blocking Unix-domain, IPv4/IPv6 TCP and UDP socket I/O |
 | | `src/xa_acr_par.aln` | Structured parallelism on green actors: `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run` and `par-let` run as ACR actors instead of stock OS worker threads |
 | | `src/xa_acr_pass.aln` | AIR-L audit, actor rewrite, preemption poll insertion, and the post-RA x86-64 machine-CFG preemption verifier |
@@ -106,7 +107,7 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
 - `make compiler` (`build/alien-compiler`) always verifies `cmp stage2 stage3` on cache miss and stores the SHA-256-checked binary in `.build_cache/` (`NO_CACHE=1` forces full re-verification).
 - The Stage-0 VM runs the same AIR pipeline as the native compiler. Because x86-64 runtime routines come preassembled from the [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) shards, the VM never re-lowers the runtime.
 - After Stage-1 exists, `gcc`, `as`, `ld`, `libc`, and Python are never used to compile the compiler or tools.
-- **Stage-0 compliance gate (`alien-test` Phase 0)**: scans every compiler defun and checks that the 48 modules concatenate to exactly `src/xa_compiler_all.aln` (`48-mod==all`) and that the embedded stdlib matches its source (`stdlib==embed`), with zero non-tail direct self-recursion, every definition in the `xa-` namespace, and no name collisions with the tool sources in `tools/`. It also lints the `tests/regress/` corpus the way Phase 23 prepares it (a valid first-line `;; regress:` header with a strict mode list, and a `NAME.expected` per case), so a malformed case fails this fast gate instead of only a full corpus run.
+- **Stage-0 compliance gate (`alien-test` Phase 0)**: scans every compiler defun and checks that the compiler modules concatenate to exactly `src/xa_compiler_all.aln` and that the embedded stdlib matches its source (`stdlib==embed`), with zero non-tail direct self-recursion, every definition in the `xa-` namespace, and no name collisions with the tool sources in `tools/`. It also lints the `tests/regress/` corpus the way Phase 23 prepares it (a valid first-line `;; regress:` header with a strict mode list, and a `NAME.expected` per case), so a malformed case fails this fast gate instead of only a full corpus run.
 - **Macro expansion under Stage-0**: the compiler's own `defmacro`s expand through the same sandboxed walker during the cold bootstrap. [`xa-umac-scratch-caps`](../src/xa_comp_mod.aln#L6415) passes the non-forgeable `xa-macro-scratch-caps` vector (its only effect: the scratch compile drops `--strict-types`) on native hosts and `"none"` on the Stage-0 VM, whose interpreted `xa-jit-sandbox` accepts only caps strings and never type-checks; [`xa-umac-stage0-host-p`](../src/xa_comp_mod.aln#L6410) tells them apart by the VM's 2-slot `xa-jit-sandbox-stats` results.
 - **Stage-0 C VM & Phase 0 full typing/effect syntax**: Both [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) and Phase 0 of `alien-test` support `(type ...)` aliases, explicit function-level type and effect parameters `(def (name a b !e) ...)`, 3-arg `(fn (A ...) R eff)`, nullable `(? T)`, fixed-arity `(tuple ...)`, parameterized `(future T)`, `(values ...)`, typed `lambda` (params + `-> RetType`) and typed `bind`/`mv-let` binders (rejecting `!` unique annotations on `lambda`/`bind`), parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(!vec T)`, `(!map K V)`), and typed `let`/`let*` annotations so compiler modules ([`src/`](../src/)) can adopt them while remaining cold-bootstrappable.
 

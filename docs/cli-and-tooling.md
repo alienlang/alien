@@ -188,7 +188,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 |---|---|
 | `--file <path>` | Input `.aln` source file to compile, execute, verify, render, format, or extract. |
 | `--aln-manifest <path>` | Manifest file listing `.aln` sources to compile, instead of `--file`. |
-| `--assemble [dir]` | Writes all 48 compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. |
+| `--assemble [dir]` | Writes all compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. |
 | `--jit-aln <path>` | Run in-process W^X JIT directly via the native compiler (no temp ELF). Cannot be combined with `--file` or `--aln-manifest`. The compiler binary must carry the JIT capability ELF `PT_NOTE`; with `--target aarch64-linux`, pass an AArch64 compiler binary (`--compiler`), run natively or via `qemu-aarch64` (`--safe-jit` on AArch64 requires a native AArch64 host). |
 | `--sandbox` | Run `--jit-aln` in the Tier 1 hardened in-process sandbox. |
 | `--safe-jit` | Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`). |
