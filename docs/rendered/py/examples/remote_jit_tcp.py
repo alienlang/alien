@@ -52,8 +52,9 @@ type AstWorkStack = list[AstWorkItem]
 type PayloadMap = dict[str, Any]
 
 # Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
-# The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
-# integers, and sandbox results that no closed union over the typed scalars could describe.
+# The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs and sandbox results that
+# no type describes, so this file is deliberately not `--strict-types` clean. The arbitrary-precision
+# integers it also carries would now fit the exact `int` type, but the AST and result fields would not.
 @dataclass(frozen=True)
 class JitReq:
     reply_pid: JitPid
@@ -128,7 +129,9 @@ def ast_bounded_p(form, max_nodes: int, max_depth: int) -> bool:
     return ast_bounded_loop([[form, 0]], max_nodes, max_depth)
 
 # Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
-# so malformed requests are dropped before reaching the JIT sandbox.
+# so malformed requests are dropped before reaching the JIT sandbox. Parameters stay gradual on purpose:
+# a peer can put any value on the wire (field guards run at construction, not on receive), so an annotation
+# here would trap where this returns nil. `fixnump` proves the 61-bit range before the `fx` port comparisons.
 # local
 def valid_req_fields_p(reply_pid, reply_port, code, fn_name) -> bool:
     return (
@@ -150,7 +153,7 @@ def valid_req_fields_p(reply_pid, reply_port, code, fn_name) -> bool:
                 if (reply_port >= 1024)
                 else None
             )
-            if numberp(reply_port)
+            if al_truthy(fixnump(reply_port))
             else None
         )
         if al_truthy(pidp(reply_pid))

@@ -57,8 +57,9 @@ export type PayloadMap = ReadonlyMap<string, unknown>;
 
 /**
  * Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
- * The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
- * integers, and sandbox results that no closed union over the typed scalars could describe.
+ * The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs and sandbox results that
+ * no type describes, so this file is deliberately not `--strict-types` clean. The arbitrary-precision
+ * integers it also carries would now fit the exact `int` type, but the AST and result fields would not.
  */
 export type JitMsg = { _tag: "JitReq"; replyPid: JitPid; replyPort: Port; code: readonly unknown[]; fnName: string; payload: PayloadMap } | { _tag: "JitResp"; tag: string; worker: JitPid; ans: unknown } | { _tag: "JitBye" };
 export function JitReq(replyPid: JitPid, replyPort: Port, code: readonly unknown[], fnName: string, payload: PayloadMap): JitMsg { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }
@@ -130,14 +131,16 @@ function astBoundedP(form: unknown, maxNodes: bigint, maxDepth: bigint): boolean
 
 /**
  * Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
- * so malformed requests are dropped before reaching the JIT sandbox.
+ * so malformed requests are dropped before reaching the JIT sandbox. Parameters stay gradual on purpose:
+ * a peer can put any value on the wire (field guards run at construction, not on receive), so an annotation
+ * here would trap where this returns nil. `fixnump` proves the 61-bit range before the `fx` port comparisons.
  */
 // local
 function validReqFieldsP(replyPid: unknown, replyPort: unknown, code: unknown, fnName: unknown): boolean {
   return (
     al_truthy(pidp(replyPid))
       ? (
-        numberp(replyPort)
+        al_truthy(fixnump(replyPort))
           ? (
             (replyPort >= 1024n)
               ? (

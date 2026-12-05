@@ -1,0 +1,144 @@
+;;; tests/exp_jsonpath_diff_dos_time.aln -- Times exp.jsonpath jpatch-diff on inputs that used to cost quadratic or
+;;; depth-multiplied time
+;;;
+;;; Diffing {} against 100,000 members that share one value (and renaming 50,000 such members) used to append each
+;;; name to a growing candidate list (quadratic: about 21 s and 5 s), and every array level re-interned its whole
+;;; subtree (a 1000-level chain or a 500-level object/array alternation around a 20,000-element array took about
+;;; 11 s and 3 s). Replacing an element by one of another kind must not build id trees for the pair either: [0] against
+;;; [a 65,537-element array of 10-int arrays] (either way round) must take under 1 ms (building and dropping the trees
+;;; took 0.1 to 0.5 s) and [0] against a 65,536-element one less than diffing two copies of it. A container of more than
+;;; 65,536 children takes a fresh id without being walked, so one holding an element 1024 or 1025 levels deep must
+;;; still diff to its single operation (walking it failed with the nesting error). Each diff must now finish within its
+;;; limit (best of up to 3 runs, stopping at the first one under the limit), and its patch must reproduce the target
+;;; exactly with the expected number of operations. Run with `--strict-types --caps io`.
+
+(import exp.jsonpath :as jp)
+(import result :as res)
+
+;; Object with members "<p>1" ... "<p>k" all holding v.
+(def- same-obj ((p str) (k i64) (v jp/JVal) (acc (map str jp/JVal))) -> jp/JVal
+  (if (fx<= k 0) (jp/JObj acc) (same-obj p (fx- k 1) v (put acc (cat p (str k)) v))))
+
+;; List of the k integers start+1 ... start+k prepended to acc.
+(def- ints ((k i64) (start i64) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (fx<= k 0) acc (ints (fx- k 1) start (cons (jp/JInt (fx+ start k)) acc))))
+
+;; Wraps leaf in d single-element arrays.
+(def- chain ((d i64) (leaf jp/JVal)) -> jp/JVal
+  (if (fx<= d 0) leaf (chain (fx- d 1) (jp/JArr (vec leaf)))))
+
+;; List of k copies of v prepended to acc.
+(def- copies ((v jp/JVal) (k i64) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (fx<= k 0) acc (copies v (fx- k 1) (cons v acc))))
+
+;; One-element array holding v.
+(def- one ((v jp/JVal)) -> jp/JVal
+  (jp/JArr (vec v)))
+
+;; Object with members "k1" ... "kk" holding their numbers (-1 for member "k<hit>") and member "deep" holding deep.
+(def- num-obj ((k i64) (hit i64) (deep jp/JVal) (acc (map str jp/JVal))) -> jp/JVal
+  (if (fx<= k 0)
+    (jp/JObj (put acc "deep" deep))
+    (num-obj (fx- k 1) hit deep (put acc (cat "k" (str k)) (jp/JInt (if (fx= k hit) -1 k))))))
+
+;; Wraps leaf in d levels alternating {"k": ...} objects and single-element arrays.
+(def- alt ((d i64) (leaf jp/JVal)) -> jp/JVal
+  (cond
+    ((fx<= d 0) leaf)
+    ((fx= (fxand d 1) 0) (alt (fx- d 1) (jp/JObj (map "k" leaf))))
+    (t (alt (fx- d 1) (jp/JArr (vec leaf))))))
+
+;; Patch caps large enough to replay any diff built here.
+(def- big-opts () -> jp/JPatchOpts
+  (res/result-unwrap-or (jp/jpatch-opts 10000000 2000 1000000000) (jp/default-jpatch-opts)))
+
+;; True when diff(a, b) has exactly nops operations and replays on a into a value identical to b.
+(def- diff-ok? ((a jp/JVal) (b jp/JVal) (nops i64)) -> bool
+  (match (jp/jpatch-diff a b)
+    ((res/Err _) nil)
+    ((res/Ok ops)
+     (and (fx= (len ops) nops)
+          (match (jp/jpatch-apply-opts a ops (big-opts))
+            ((res/Ok v) (jp/jval-identical? v b))
+            ((res/Err _) nil))))))
+
+;; Wall time of one diff in microseconds, or -1 when it fails.
+(def- diff-us ((a jp/JVal) (b jp/JVal)) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (r (jp/jpatch-diff a b))
+         (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+    (match r
+      ((res/Ok _) us)
+      ((res/Err _) -1))))
+
+;; Best time over at most k runs, stopping at the first run under limit-us (-1 when a run fails).
+(def- best-us ((a jp/JVal) (b jp/JVal) (limit-us i64) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let ((us (diff-us a b)))
+      (cond
+        ((fx< us 0) -1)
+        ((fx< us limit-us) us)
+        (t (best-us a b limit-us (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)))))))
+
+;; Checks one diff for correctness, then times it, appending "label=us" to the report or a failure line.
+(def- check ((label str) (a jp/JVal) (b jp/JVal) (nops i64) (limit-us i64) (acc (pair str str))) -> (pair str str) !io
+  (if (not (diff-ok? a b nops))
+    (cons (car acc) (cat (cdr acc) "FAIL: " label " diff does not reproduce the target with " (str nops) " ops\n"))
+    (let ((us (best-us a b limit-us 3 -1)))
+      (cond
+        ((fx< us 0) (cons (car acc) (cat (cdr acc) "FAIL: " label " diff failed\n")))
+        ((fx>= us limit-us) (cons (car acc) (cat (cdr acc) "FAIL: " label " took " (str us) " us (limit " (str limit-us) ")\n")))
+        (t (cons (cat (car acc) " " label "=" (str us)) (cdr acc)))))))
+
+;; Best times of diff(a, b) and of the reference diff(b, c) (3 runs each), measured again up to k times until the first
+;; is the smaller one (-1 when a diff fails).
+(def- race-us ((a jp/JVal) (b jp/JVal) (c jp/JVal) (k i64)) -> (pair i64 i64) !io
+  (let ((us (best-us a b 0 3 -1))
+        (ref (best-us b c 0 3 -1)))
+    (if (or (fx< us 0) (fx< ref 0) (fx< us ref) (fx<= k 1)) (cons us ref) (race-us a b c (fx- k 1)))))
+
+;; Checks one diff for correctness, then checks that it runs faster than the reference diff(b, c), appending
+;; "label=us/ref-us" to the report or a failure line.
+(def- check-faster ((label str) (a jp/JVal) (b jp/JVal) (nops i64) (c jp/JVal) (acc (pair str str))) -> (pair str str) !io
+  (if (not (diff-ok? a b nops))
+    (cons (car acc) (cat (cdr acc) "FAIL: " label " diff does not reproduce the target with " (str nops) " ops\n"))
+    (let* ((r (race-us a b c 3))
+           (us (car r))
+           (ref (cdr r)))
+      (cond
+        ((or (fx< us 0) (fx< ref 0)) (cons (car acc) (cat (cdr acc) "FAIL: " label " diff failed\n")))
+        ((fx< us ref) (cons (cat (car acc) " " label "=" (str us) "/" (str ref)) (cdr acc)))
+        (t (cons (car acc)
+                 (cat (cdr acc) "FAIL: " label " took " (str us) " us, not under the " (str ref) " us of the reference diff\n")))))))
+
+;; Diffs around containers of more than 65,536 children and pairs of different kinds, whose id trees used to be built
+;; (or walked into past the nesting limit) only to be dropped.
+(def- check-wide ((acc (pair str str))) -> (pair str str) !io
+  (let* ((zero (jp/JInt 0))
+         (ten (jp/jval-array (ints 10 0 nil)))
+         (wide (jp/jval-array (copies ten 65537 nil)))
+         (d1024 (chain 1024 zero))
+         (x1024 (jp/jval-array (ints 65536 0 (list d1024))))
+         (y1024 (jp/jval-array (cons (jp/JInt -1) (ints 65535 1 (list d1024))))))
+    (->> acc
+      (check "int2arr65537" (one zero) (one wide) 1 1000)
+      (check "arr65537to_int" (one wide) (one zero) 1 1000)
+      (check "deep1025in65537" (one (jp/jval-array (ints 65536 0 (list (chain 1025 zero))))) (one zero) 1 1000)
+      (check "deep1024in65537" (one x1024) (one y1024) 1 1000000)
+      (check "deep1024obj65537" (one (num-obj 65536 0 d1024 (map))) (one (num-obj 65536 1 d1024 (map))) 1 2000000)
+      (check-faster "int2arr65536" (one zero) (one (jp/jval-array (copies ten 65536 nil))) 1
+                    (one (jp/jval-array (copies ten 65536 nil)))))))
+
+;; Runs the diff timings and prints JPATH_DIFF_DOS_OK with the measured times.
+(def main () -> str !io
+  (let* ((zero (jp/JInt 0))
+         (pa (jp/jval-array (ints 20000 0 nil)))
+         (pb (jp/jval-array (ints 19999 0 (list (jp/JInt -1)))))
+         (r (->> (cons "" "")
+              (check "adds100k" (jp/JObj (map)) (same-obj "k" 100000 zero (map)) 100000 2000000)
+              (check "renames50k" (same-obj "a" 50000 zero (map)) (same-obj "b" 50000 zero (map)) 50000 2000000)
+              (check "chain1000" (chain 1000 pa) (chain 1000 pb) 1 1000000)
+              (check "alt500" (alt 500 pa) (alt 500 pb) 1 1000000)
+              (check-wide))))
+    (if (equal (cdr r) "") (cat "JPATH_DIFF_DOS_OK best_us:" (car r)) (cdr r))))

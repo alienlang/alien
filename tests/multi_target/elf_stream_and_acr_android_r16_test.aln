@@ -197,7 +197,8 @@
          (unit-bin (sh/path-join tdir "r16_elf_unit_bin"))
          (s40-x64 (sh/path-join tdir "synth_40m_x64.o"))
          (s40-a64 (sh/path-join tdir "synth_40m_a64.o"))
-         (base-src (cat (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_obj_elf.aln")))
+         (base-src (cat (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
+                        (read-file "src/xa_obj_elf.aln")))
          (_w (write-file unit-src
                (cat base-src "\n" (elf-unit-script-body)
                     "\n(def main () !io (print (r16-check-elf-stream)) 0)\n"
@@ -213,7 +214,8 @@
                 (skip st1 "stage0_vm runs streaming xa-obj-elf-emit" "cc not found")
                 (let* ((s0-bin (sh/path-join tdir "stage0_vm"))
                        (s0-src (sh/path-join tdir "r16_s0_elf.aln"))
-                       (_ws0 (write-file s0-src (cat (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_obj_elf.aln") "\n" (elf-unit-script-body))))
+                       (_ws0 (write-file s0-src (cat (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
+                                                     (read-file "src/xa_obj_elf.aln") "\n" (elf-unit-script-body))))
                        (bc (sh/exec-cmd (list cc "-O1" "-std=c11" "-o" s0-bin "tools/bootstrap/stage0_vm.c" "-lm") ""))
                        (sr (if (ok-p bc) (sh/exec-cmd (list "timeout" "60" s0-bin s0-src "(r16-check-elf-stream)") "") bc)))
                   (chk st1 (and (ok-p sr) (s/contains (at sr 1) "R16_ELF_STREAM_UNIT_OK"))
