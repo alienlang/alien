@@ -4077,6 +4077,7 @@ def xae_parse_tparams_loop(ps, nstr, seen, acc):
                 base = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
                 if (al_num_eq(al_len(base), 0) or
                     al_equal(base, "pure") or
+                    al_equal(base, "unique") or
                     al_truthy(xae_cap_name_valid_p(base)) or
                     al_truthy(xae_type_fbip_base_p(base))):
                     return xae_raise(("Type error: invalid effect parameter " + raw + " in " + nstr))
@@ -4149,6 +4150,7 @@ def xae_parse_fn_tparams_loop(ps, nstr, seen, tpacc, epacc, cacc):
                 base = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
                 if (al_num_eq(al_len(base), 0) or
                     al_equal(base, "pure") or
+                    al_equal(base, "unique") or
                     al_truthy(xae_cap_name_valid_p(base)) or
                     al_truthy(xae_type_fbip_base_p(base))):
                     return xae_raise(("Type error: invalid effect parameter " + raw + " in " + nstr))

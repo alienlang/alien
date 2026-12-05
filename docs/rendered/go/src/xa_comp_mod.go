@@ -20976,6 +20976,7 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 				"rt_ffi_cleanup_unwind",
 				"rt_ffi_cleanup_pop_one",
 				"rt_ffi_set_last_err",
+				"rt_ffi_clear_last_err",
 				"rt_ffi_set_last_err_val",
 			}
 		} else {

@@ -6841,6 +6841,22 @@ func xaireCallByteOp(spec XaaeAnyList, args XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(true, []any{xaireWrapArena(text, astk)})
 		}
+	} else if alEq(op, alSym("find-in")) {
+		okByte, n := xaireDerefMem(nth(3, args), dgen, mem)
+		if (okByte == nil) {
+			return alValues(nil, n)
+		} else if (!alTruthy(xaireFixnumP(n))) {
+			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+		} else {
+			ok, v := xaireDerefMem(alHead(args), dgen, mem)
+			if (ok == nil) {
+				return alValues(nil, v)
+			} else if (!stringp(v)) {
+				return alValues(nil, []any{alSym("trap"), "type", "Expected string"})
+			} else {
+				return xaireByteIndexed(op, nth(3, spec), v, alTail(args), dgen, astk, mem)
+			}
+		}
 	} else {
 		ok, v := xaireDerefMem(alHead(args), dgen, mem)
 		if (ok == nil) {

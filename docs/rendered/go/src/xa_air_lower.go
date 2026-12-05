@@ -9719,12 +9719,15 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 		return "vec"
 	} else if ((alEqual(bn, "make-map") || alEqual(bn, "map")) && (argc == 0)) {
 		return "map"
-	} else if (((argc == 2) && alEqual(bn, "i64-vec-make")) ||
+	} else if (((argc == 2) && (alEqual(bn, "i64-vec-make") || alEqual(bn, "ffi-read-i64-vec"))) ||
 		((argc == 1) && alEqual(bn, "i64-vec-from-list"))) {
 		return "i64-vec"
 	} else if (((argc == 1) && alEqual(bn, "f64-vec-from-list")) ||
 		((argc == 2) &&
-			(alEqual(bn, "f64-vec-add") || alEqual(bn, "f64-vec-mul") || alEqual(bn, "f64-vec-scale")))) {
+			(alEqual(bn, "f64-vec-add") ||
+				alEqual(bn, "f64-vec-mul") ||
+				alEqual(bn, "f64-vec-scale") ||
+				alEqual(bn, "ffi-read-f64-vec")))) {
 		return "f64-vec"
 	} else if (((argc == 1) && alEqual(bn, "f32-vec-from-list")) ||
 		((argc == 2) &&
@@ -9734,7 +9737,10 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 		((argc == 2) && (alEqual(bn, "i32-vec-make") || alEqual(bn, "i32-vec-add")))) {
 		return "i32-vec"
 	} else if (((argc == 1) && alEqual(bn, "u8-vec-from-list")) ||
-		((argc == 2) && alEqual(bn, "u8-vec-make"))) {
+		((argc == 2) &&
+			(alEqual(bn, "u8-vec-make") ||
+				alEqual(bn, "ffi-read-bytes") ||
+				alEqual(bn, "sys-fd-read-bytes")))) {
 		return "u8-vec"
 	} else {
 		return nil
