@@ -11,7 +11,7 @@
   (import exp.ml.serve_quant :as sq)
   (export PtTensor pttensor-dtype pttensor-shape pttensor-data
           PtCheckpoint ptcheckpoint-tensors ptcheckpoint-metadata ptcheckpoint-bytes
-          parse-safetensors read-checkpoint! read-json! import-bundle! tensor-floats)
+          parse-safetensors read-checkpoint! read-json! import-bundle! import-bundle-checked! tensor-floats)
 
   ;; Keeps tensor payloads as offset views into the original file snapshot.
   (struct PtTensor (dtype str) (shape (list i64)) (data slice))
@@ -132,7 +132,7 @@
   ;; Completes aggregate coverage checks after all descriptors have been checked.
   (def- finish-layout ((layout Layout) (meta (map str any)) (base i64) (size i64)) -> (pair sym any)
     (let* ((ends (layout-ends layout))
-           (r (boundaries (sx/sort-ints (map-keys ends)) ends 0 (fx- size base) (map))))
+           (r (boundaries (sx/sort-i64s (map-keys ends)) ends 0 (fx- size base) (map))))
       (cond
         ((eq (car r) 'err) r)
         ((not (empty-boundaries-p (layout-empty layout) (cdr r))) (err "safetensors: invalid empty tensor offset"))
@@ -393,7 +393,7 @@
   (def- join-rows ((ks (list str)) (groups (map str (map i64 str))) (ts (map str PtTensor))
                    (ws (map str Weight))) -> (pair sym any)
     (if (null ks) (cons 'ok ws)
-      (let* ((k (car ks)) (g (get groups k)) (r (row-weight (sx/sort-ints (map-keys g)) g ts 0 0 nil)))
+      (let* ((k (car ks)) (g (get groups k)) (r (row-weight (sx/sort-i64s (map-keys g)) g ts 0 0 nil)))
         (cond
           ((has ws k) (err (cat "both whole and row-wise weights supplied for " k)))
           ((eq (car r) 'err) r)
@@ -497,7 +497,7 @@
 
   ;; Splits numeric PyTorch table names from named tables for deterministic order (2 before 10).
   (def- table-order ((ks (list str)) (idx (list i64)) (names (list str))) -> (list str)
-    (if (null ks) (prepend-numbers (reverse (sx/sort-ints idx)) (sx/sort-strings names))
+    (if (null ks) (prepend-numbers (reverse (sx/sort-i64s idx)) (sx/sort-strings names))
       (let* ((k (car ks)) (n (if (sx/starts-with k "sparse.") (sub k 7 (len k)) "")) (i (row-offset n)))
         (cond
           ((equal n "") (table-order (cdr ks) idx names))
@@ -571,6 +571,23 @@
                (checked (if (eq (car typed) 'err) typed (rs/validate-model-raw-shapes arch (cdr typed) shapes))))
           (if (eq (car checked) 'err) checked (cons 'ok (cons cfg (cdr typed))))))))
 
+  ;; Tests the IEEE exponent directly, without decoding or allocating a float per weight.
+  (def- finite-words-p ((data slice) (lo i64) (end i64) (step i64) (mask i64)) -> bool
+    (or (fx>= lo end)
+        (let ((bits (fxor (slice-ref data lo) (fxshl (slice-ref data (fx+ lo 1)) 8))))
+          (and (not (fx= (fxand bits mask) mask))
+               (finite-words-p data (fx+ lo step) end step mask)))))
+
+  ;; Rejects NaN and Inf in every source, including fragments and cross factors, before staging.
+  (def- finite-sources ((ks (list str)) (ts (map str PtTensor))) -> (pair sym any)
+    (if (null ks) (cons 'ok nil)
+      (let* ((key (car ks)) (tensor (get ts key)) (dtype (pttensor-dtype tensor))
+             (step (width dtype)) (data (pttensor-data tensor))
+             (mask (if (equal dtype "F16") 31744 32640)))
+        (if (finite-words-p data (fx- step 2) (slice-len data) step mask)
+          (finite-sources (cdr ks) ts)
+          (err (cat "non-finite model weight: " key))))))
+
   ;; Widens 16-bit floats exactly, preserving their IEEE representation through the F32 codec.
   (def- widen-loop ((tensor PtTensor) (i i64) (n i64) (buf !strbuf)) -> str
     (if (fx= i n) (strbuf-to-str buf)
@@ -600,8 +617,11 @@
     (cond
       ((fx= r n) (strbuf-to-str buf))
       ((fx= c m) (cross-bytes u v (fx+ r 1) 0 n m rank buf))
-      (t (let ((x (if (null v) (float-at u (fx+ (fx* c n) r)) (cross-dot u v r c n rank 0 0.0))))
-           (cross-bytes u v r (fx+ c 1) n m rank (strbuf-push-str! buf (bytes-u32 (bc/f32-rounded-to-bits x))))))))
+      (t (let* ((x (if (null v) (float-at u (fx+ (fx* c n) r)) (cross-dot u v r c n rank 0 0.0)))
+                (bits (bc/f32-rounded-to-bits x)))
+           (if (fx= (fxand bits 2139095040) 2139095040)
+             (error "non-finite transformed F32 cross weight")
+             (cross-bytes u v r (fx+ c 1) n m rank (strbuf-push-str! buf (bytes-u32 bits))))))))
 
   ;; Encodes one output tensor using the selected import transformation.
   (def- weight-bytes ((w Weight) (ts (map str PtTensor))) -> str
@@ -651,11 +671,6 @@
         (if (not (sh/write-atomic (sh/path-join dir name) raw 420)) (err (cat "cannot write " name))
           (emit-shards! (cdr ks) ws ts dir (fx+ i 1) (cons entry entries) (fx+ bytes (len raw)))))))
 
-  ;; Requires an absent output path, including dangling symlinks, in a trusted parent directory.
-  (def- new-dir! ((dir str)) -> bool (!fs !fs-ro !try)
-    (let ((r (xa-try (lambda () (and (null (sys-lstat dir)) (sys-mkdir dir))))))
-      (and (eq (at r 0) 'ok) (at r 1))))
-
   ;; Formats source-to-serving provenance for every canonical tensor, including all row fragments.
   (def- provenance ((ks (list str)) (ws (map str Weight)) (acc (map str any))) -> (map str any)
     (if (null ks) acc
@@ -667,18 +682,11 @@
   (def- arch-tag ((arch sym)) -> str
     (cond ((eq arch 'dlrm) "DLRM") ((eq arch 'dcnv2) "DCNV2") ((eq arch 'mmoe) "MMOE") (t "HSTU")))
 
-  ;; Publishes the receipt before the manifest, so incomplete writes never advertise a loadable bundle.
-  (def- publish! ((out str) (arch sym) (quant str) (cfg (map str any)) (receipt (map str any))
-                   (shards (vec any))) -> (pair sym any) (!fs !try)
-    (let* ((manifest (put (put (put (put (put (put (put (map) "format" "alien-infer-v1-sharded")
-        "version" 1) "arch" (arch-tag arch)) "model_type" (str arch)) "config" cfg)
-        "preferred_quant" quant) "weights_shards" shards)))
-      (cond
-        ((not (sh/write-atomic (sh/path-join out "import-receipt.json") (json/encode receipt) 420))
-         (err "cannot write import-receipt.json"))
-        ((not (sh/write-atomic (sh/path-join out "manifest.json") (json/encode manifest) 420))
-         (err "cannot publish manifest.json"))
-        (t (cons 'ok receipt)))))
+  ;; Makes the staged bundle loadable by the verifier, but keeps it private until commit.
+  (def- write-manifest! ((tmp str) (arch sym) (quant str) (cfg (map str any)) (shards (vec any))) -> bool (!fs !try)
+    (let ((manifest (map "format" "alien-infer-v1-sharded" "version" 1 "arch" (arch-tag arch)
+                         "model_type" (str arch) "config" cfg "preferred_quant" quant "weights_shards" shards)))
+      (sh/write-atomic (sh/path-join tmp "manifest.json") (json/encode manifest) 420)))
 
   ;; Separates disk size from estimated daemon-resident quantized weights.
   (def- receipt-for ((ck PtCheckpoint) (keys (list str)) (ws (map str Weight)) (arch sym) (quant str)
@@ -690,39 +698,63 @@
          "resident_compression_ratio" (f64/ (f64 (car sizes)) (f64 (cdr sizes)))
          "mapping" (provenance keys ws (map))))
 
-  ;; Emits the bundle into a private sibling before publishing the complete directory.
-  (def- write-bundle! ((ck PtCheckpoint) (ws (map str Weight)) (tmp str) (arch sym) (quant str)
-                        (cfg (map str any)) (order (list str)) (sizes (pair i64 i64))) -> (pair sym any) (!fs !try)
+  ;; Writes the verifier's report before the single rename that exposes the bundle at out.
+  (def- (write-and-publish! !e) ((ck PtCheckpoint) (ws (map str Weight)) (tmp str) (out str) (arch sym) (quant str)
+                                (cfg (map str any)) (order (list str)) (sizes (pair i64 i64))
+                                (verify (fn (str) (pair sym any) !e))) -> (pair sym any) (!fs !fs-ro !try !e)
     (let ((r (emit-shards! order ws (ptcheckpoint-tensors ck) tmp 0 nil 0)))
-      (if (eq (car r) 'err) r
-        (let ((receipt (receipt-for ck order ws arch quant (cdr (cdr r)) sizes)))
-          (publish! tmp arch quant cfg receipt (car (cdr r)))))))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (write-manifest! tmp arch quant cfg (car (cdr r)))) (err "cannot write staged manifest.json"))
+        (t (let ((v (funcall verify tmp)))
+             (if (eq (car v) 'err) v
+               (let* ((receipt (receipt-for ck order ws arch quant (cdr (cdr r)) sizes))
+                      (report (put receipt "verification" (cdr v))))
+                 (cond
+                   ((not (sh/write-atomic (sh/path-join tmp "import-receipt.json") (json/encode report) 420))
+                    (err "cannot write import-receipt.json"))
+                   ((or (sys-lstat out) (not (sys-rename tmp out))) (err "cannot publish output"))
+                   (t (cons 'ok report))))))))))
 
-  ;; Reports failure without publishing partial files to the requested output path.
-  (def- commit-bundle! ((ck PtCheckpoint) (ws (map str Weight)) (out str) (arch sym) (quant str)
-                         (cfg (map str any)) (order (list str)) (sizes (pair i64 i64))) -> (pair sym any) (!fs !fs-ro !try)
-    (let* ((parent (sh/dirname out)) (tmp (sh/path-join parent (cat ".alien-import-" (sh/rand-hex 12)))))
-      (if (or (null out) (equal out "") (sx/ends-with out "/") (sys-lstat out) (not (new-dir! tmp)))
-        (err "output must be a new directory with an existing parent")
-        (let ((w (xa-try (lambda () (write-bundle! ck ws tmp arch quant cfg order sizes)))))
-          (cond
-            ((not (eq (at w 0) 'ok)) (err (cat "bundle write failed in " tmp ": " (str (at w 1)))))
-            ((eq (car (at w 1)) 'err) (err (cat (cdr (at w 1)) "; unfinished bundle at " tmp)))
-            ((or (sys-lstat out) (not (sys-rename tmp out))) (err (cat "cannot publish output; finished bundle at " tmp)))
-            (t (at w 1)))))))
+  ;; Cleans only the mode-0700 sibling we created, preserving the primary failure diagnostic.
+  (def- discard-stage! ((rm str) (tmp str) (failure (pair sym any))) -> (pair sym any) !exec
+    (let ((r (sys-exec (list rm "-rf" "--" tmp) "")))
+      (if (fx= (at r 0) 0) failure
+        (err (cat (str (cdr failure)) "; cannot remove staging directory " tmp ": " (at r 2))))))
 
-  ;; Validates the entire import before creating the directory and writing one shard at a time.
-  (def- emit-bundle! ((ck PtCheckpoint) (ws (map str Weight)) (h (map str any)) (out str) (arch sym)
-                       (quant str) (engine sym)) -> (pair sym any) (!fs !fs-ro !try)
+  ;; Owns the staged directory in the caller's trusted output parent until successful rename or cleanup.
+  (def- (commit-bundle! !e) ((ck PtCheckpoint) (ws (map str Weight)) (out str) (arch sym) (quant str)
+                            (cfg (map str any)) (order (list str)) (sizes (pair i64 i64))
+                            (verify (fn (str) (pair sym any) !e))) -> (pair sym any) (!fs !fs-ro !exec !try !e)
+    (let ((mktemp (sh/sys-which "mktemp")) (rm (sh/sys-which "rm")))
+      (cond
+        ((or (equal out "") (sx/ends-with out "/") (fx>= (string-find out (bytes-byte 0) 0) 0) (sys-lstat out))
+         (err "output must be a new directory with an existing parent"))
+        ((null mktemp) (err "mktemp not found; cannot create private staging directory"))
+        ((null rm) (err "rm not found; cannot clean up private staging directory"))
+        (t (let* ((template (sh/path-join (sh/dirname out) ".alien-import-XXXXXXXXXXXX"))
+                  (made (sys-exec (list mktemp "-d" "--" template) "")))
+             (if (not (fx= (at made 0) 0)) (err (cat "cannot create staging directory: " (at made 2)))
+               (let* ((tmp (sx/rstrip-nl (at made 1)))
+                      (w (xa-try (lambda () (write-and-publish! ck ws tmp out arch quant cfg order sizes verify))))
+                      (r (if (eq (at w 0) 'ok) (at w 1) (err (str (at w 1))))))
+                 (if (eq (car r) 'ok) r (discard-stage! rm tmp r)))))))))
+
+  ;; Validates geometry and finite input weights before creating any staged files.
+  (def- (emit-bundle! !e) ((ck PtCheckpoint) (ws (map str Weight)) (h (map str any)) (out str) (arch sym)
+                          (quant str) (engine sym) (verify (fn (str) (pair sym any) !e)))
+    -> (pair sym any) (!fs !fs-ro !exec !try !e)
     (let* ((ks (sx/sort-strings (map-keys ws))) (shapes (shape-map ks ws (map)))
-           (c (validated-config arch shapes h)))
+           (c (validated-config arch shapes h)) (ts (ptcheckpoint-tensors ck)))
       (cond
         ((eq (car c) 'err) c)
         ((or (fx> (len ks) 4096) (not (weights-fit-p ks ws))) (err "bundle tensor count or shard size exceeds serving limits"))
-        (t (let* ((cfg (car (cdr c))) (typed (cdr (cdr c)))
-                  (order (append (table-keys (rs/model-table-names arch typed) nil) (dense-keys ks nil)))
-                  (sizes (rs/model-param-memory-bytes arch typed shapes engine)))
-             (commit-bundle! ck ws out arch quant cfg order sizes))))))
+        (t (let ((finite (finite-sources (map-keys ts) ts)))
+             (if (eq (car finite) 'err) finite
+               (let* ((cfg (car (cdr c))) (typed (cdr (cdr c)))
+                      (order (append (table-keys (rs/model-table-names arch typed) nil) (dense-keys ks nil)))
+                      (sizes (rs/model-param-memory-bytes arch typed shapes engine)))
+                 (commit-bundle! ck ws out arch quant cfg order sizes verify))))))))
 
   ;; Checks one EBC fragment against the declared row count before adding the explicit source alias.
   (def- ebc-source ((raw any) (offset any) (base str) (shape (list i64)) (split bool)
@@ -816,8 +848,10 @@
       (let ((meta (map-get-or (ptcheckpoint-metadata ck) "alien_import" nil)))
         (if (null meta) (cons 'ok (map)) (json/decode meta)))))
 
-  ;; Converts a checked checkpoint into a v2.5 bundle with requested daemon quantization and JSON receipt.
-  (def import-bundle! ((ck PtCheckpoint) (arch sym) (quant str) (out str) (hints any)) -> (pair sym any) (!fs !fs-ro !try)
+  ;; Converts a checkpoint and invokes a verifier on its private staging path before publishing.
+  ;; The verifier returns (ok . report) for the receipt or (err . diagnostic) to abort the import.
+  (def (import-bundle-checked! !e) ((ck PtCheckpoint) (arch sym) (quant str) (out str) (hints any)
+                                    (verify (fn (str) (pair sym any) !e))) -> (pair sym any) (!fs !fs-ro !exec !try !e)
     (let ((engine (sq/engine-from-string quant)) (h (resolve-hints ck hints)))
       (cond
         ((not (or (eq arch 'dlrm) (eq arch 'dcnv2) (eq arch 'mmoe) (eq arch 'hstu))) (err "unsupported architecture"))
@@ -840,4 +874,8 @@
                        ((eq (car r) 'err) r)
                        ((not (expected-shapes-p (map-keys expected) (cdr r) expected))
                         (err "merged row shards do not cover the declared EBC table"))
-                       (t (emit-bundle! ck (cdr r) (nth 0 v) out arch quant engine)))))))))))))
+                       (t (emit-bundle! ck (cdr r) (nth 0 v) out arch quant engine verify))))))))))))
+
+  ;; Imports without a parity request, leaving the verification report empty.
+  (def import-bundle! ((ck PtCheckpoint) (arch sym) (quant str) (out str) (hints any)) -> (pair sym any) (!fs !fs-ro !exec !try)
+    (import-bundle-checked! ck arch quant out hints (lambda ((tmp str)) -> (pair sym any) (cons 'ok (map))))))
