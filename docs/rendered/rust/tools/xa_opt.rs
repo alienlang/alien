@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 815 fns, 0 structs | 72 effectful]
-// effects: sys-exec=26
+// [Alien pure view (rust) | 818 fns, 0 structs | 73 effectful]
+// effects: sys-exec=25
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8568,6 +8568,7 @@ pub fn xao_ematch_rule_dir(dr: Vec<Val>, empty_env: XaoSymIntMap, eg: Vec<Val>, 
         let nids = xao_eg_opnids(eg).get(head(tail(pat)));
         if (nids.is_none() ||
             (!(al_truthy(xao_all_match_literals_p(al_at(dr, 10), hc)))) ||
+            (!(al_truthy(xao_match_heads_present_p(al_at(dr, 11), xao_eg_opnids(eg))))) ||
             al_truthy(xao_pat_uses_shadow_p(pat, shadow)) ||
             al_truthy(xao_pat_uses_shadow_p(repl, shadow))) {
             None
@@ -8660,7 +8661,36 @@ pub fn xao_all_match_literals_p(keys: Vec<Val>, hc: XaoHconsMap) -> bool {
     }
 }
 
-/// Pack one directed rewrite rule with its precomputed arity and literal keys for fast dispatch.
+/// Record operators required by nested application patterns, not heads from the replacement.
+// local
+fn xao_dir_match_heads(pats: Vec<Val>, acc: XaoSymList) -> XaoSymList {
+    if pats.is_none() {
+        acc
+    } else {
+        let p = head(pats);
+        if al_eq(head(p), sym("papp")) {
+            xao_dir_match_heads(tail(pats), xao_dir_match_heads(head(tail(tail(p))), cons(head(tail(p)), acc)))
+        } else {
+            xao_dir_match_heads(tail(pats), acc)
+        }
+    }
+}
+
+/// A nested application cannot match unless its head occurs in some canonical e-node.
+// local
+fn xao_match_heads_present_p(heads: XaoSymList, opnids: XaoOpnidsMap) -> bool {
+    if heads.is_none() {
+        true
+    } else {
+        if opnids.contains_key(head(heads)) {
+            xao_match_heads_present_p(tail(heads), opnids)
+        } else {
+            None
+        }
+    }
+}
+
+/// Pack one directed rewrite rule with its precomputed arity, literal keys and nested heads.
 pub fn xao_make_dir_rule(ridx: i64, tier: i64, pat: Val, repl: Val, rname: Symbol, dir: Symbol, is_bidi: bool, pure_vars: XaoSymList, reqs: XaoReqList) -> Vec<Val> {
     let pargs = (if al_eq(head(pat), sym("papp")) { head(tail(tail(pat))) } else { None });
     vec![
@@ -8674,7 +8704,8 @@ pub fn xao_make_dir_rule(ridx: i64, tier: i64, pat: Val, repl: Val, rname: Symbo
         pure_vars,
         reqs,
         xao_proper_list_len(pargs),
-        xao_dir_literal_keys(pargs, None)
+        xao_dir_literal_keys(pargs, None),
+        xao_dir_match_heads(pargs, None)
     ]
 }
 
@@ -18004,8 +18035,27 @@ pub fn xao_st_test_opt_e2e_lean(laws: Val, tmp_dir: Val, rules_result: Val) -> V
     }
 }
 
-/// E2E parity for one program: compile the source and its guarded-optimized print-back with the sibling compiler, run
-/// main in both, and require the same compile and run exit codes and the same output.
+/// Compile both sides independently and wait for both exit codes before running either binary.
+// local
+// !caps: !exec
+fn xao_st_compile_parity(comp: String, sp: String, op: String, sb: String, ob: String) -> i64 {
+    head(sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            concat("\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$2\" --out-elf \"$4\" & orig=$!; ", "\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$3\" --out-elf \"$5\"; opt_rc=$?; ", "wait \"$orig\" || exit 101; [ \"$opt_rc\" = 0 ] || exit 102"),
+            "sh",
+            comp,
+            sp,
+            op,
+            sb,
+            ob
+        ],
+        ""
+    ))
+}
+
+/// E2E parity for one program: compile both versions, then require identical run exit codes and output.
 // !caps: (!io !fs !exec !try)
 pub fn xao_st_e2e_pair(comp: Val, tmp_dir: Val, tag: Val, src: Val, laws: Val) -> Val {
     let pres = xao_parse_program(src);
@@ -18019,18 +18069,11 @@ pub fn xao_st_e2e_pair(comp: Val, tmp_dir: Val, tag: Val, src: Val, laws: Val) -
         let ob = xao_path_join(tmp_dir, concat(tag, "-opt.elf"));
         let _w1 = write_file(sp, src);
         let _w2 = write_file(op, xao_format_out(oforms));
-        let c1 = sys_exec(
-            vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
-            ""
-        );
-        let c2 = sys_exec(
-            vec![comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
-            ""
-        );
-        if (!(head(c1) == 0)) {
+        let rc = xao_st_compile_parity(comp, sp, op, sb, ob);
+        if (rc == 101) {
             cons(None, concat(tag, ": original failed to compile"))
-        } else if (!(head(c2) == 0)) {
-            cons(None, concat(tag, ": optimized output failed to compile"))
+        } else if (!(rc == 0)) {
+            cons(None, concat(tag, ": optimized output or compile driver failed (exit ", rc.to_string(), ")"))
         } else {
             let r1 = sys_exec(vec![sb, "--call", "main"], "");
             let r2 = sys_exec(vec![ob, "--call", "main"], "");

@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 815 fns, 0 structs | 72 effectful]
-// effects: sys-exec=26
+// [Alien pure view (js) | 818 fns, 0 structs | 73 effectful]
+// effects: sys-exec=25
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9189,6 +9189,7 @@ function xaoEmatchRuleDir(dr, emptyEnv, eg, shadow) {
     const nids = xaoEgOpnids(eg).get(head(tail(pat)));
     if (((nids === null) ||
       (!(al_truthy(xaoAllMatchLiteralsP(al_at(dr, 10n), hc)))) ||
+      (!(al_truthy(xaoMatchHeadsPresentP(al_at(dr, 11n), xaoEgOpnids(eg))))) ||
       al_truthy(xaoPatUsesShadowP(pat, shadow)) ||
       al_truthy(xaoPatUsesShadowP(repl, shadow)))) {
       return null;
@@ -9291,7 +9292,34 @@ function xaoAllMatchLiteralsP(keys, hc) {
   return ((keys === null) ? true : (hc.has(head(keys)) ? xaoAllMatchLiteralsP(tail(keys), hc) : null));
 }
 
-/** Pack one directed rewrite rule with its precomputed arity and literal keys for fast dispatch. */
+/** Record operators required by nested application patterns, not heads from the replacement. */
+// local
+/** @param {readonly unknown[]} pats @param {XaoSymList} acc @returns {XaoSymList} */
+function xaoDirMatchHeads(pats, acc) {
+  if ((pats === null)) {
+    return acc;
+  } else {
+    const p = head(pats);
+    if (al_eq(head(p), sym("papp"))) {
+      return xaoDirMatchHeads(tail(pats), xaoDirMatchHeads(head(tail(tail(p))), cons(head(tail(p)), acc)));
+    } else {
+      return xaoDirMatchHeads(tail(pats), acc);
+    }
+  }
+}
+
+/** A nested application cannot match unless its head occurs in some canonical e-node. */
+// local
+/** @param {XaoSymList} heads @param {XaoOpnidsMap} opnids @returns {boolean} */
+function xaoMatchHeadsPresentP(heads, opnids) {
+  return (
+    (heads === null)
+      ? true
+      : (opnids.has(head(heads)) ? xaoMatchHeadsPresentP(tail(heads), opnids) : null)
+  );
+}
+
+/** Pack one directed rewrite rule with its precomputed arity, literal keys and nested heads. */
 /** @param {bigint} ridx @param {bigint} tier @param {string} rname @param {string} dir @param {boolean} isBidi @param {XaoSymList} pureVars @param {XaoReqList} reqs @returns {readonly unknown[]} */
 function xaoMakeDirRule(ridx, tier, pat, repl, rname, dir, isBidi, pureVars, reqs) {
   const pargs = (al_eq(head(pat), sym("papp")) ? head(tail(tail(pat))) : null);
@@ -9306,7 +9334,8 @@ function xaoMakeDirRule(ridx, tier, pat, repl, rname, dir, isBidi, pureVars, req
     pureVars,
     reqs,
     xaoProperListLen(pargs),
-    xaoDirLiteralKeys(pargs, null)
+    xaoDirLiteralKeys(pargs, null),
+    xaoDirMatchHeads(pargs, null)
   ];
 }
 
@@ -18702,10 +18731,27 @@ function xaoStTestOptE2eLean(laws, tmpDir, rulesResult) {
   }
 }
 
-/**
- * E2E parity for one program: compile the source and its guarded-optimized print-back with the sibling compiler, run
- * main in both, and require the same compile and run exit codes and the same output.
- */
+/** Compile both sides independently and wait for both exit codes before running either binary. */
+// local
+/** @param {string} comp @param {string} sp @param {string} op @param {string} sb @param {string} ob @caps !exec @returns {bigint} */
+function xaoStCompileParity(comp, sp, op, sb, ob) {
+  return head(sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      ("\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$2\" --out-elf \"$4\" & orig=$!; " + "\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$3\" --out-elf \"$5\"; opt_rc=$?; " + "wait \"$orig\" || exit 101; [ \"$opt_rc\" = 0 ] || exit 102"),
+      "sh",
+      comp,
+      sp,
+      op,
+      sb,
+      ob
+    ],
+    ""
+  ));
+}
+
+/** E2E parity for one program: compile both versions, then require identical run exit codes and output. */
 /** @caps (!io !fs !exec !try) */
 function xaoStE2ePair(comp, tmpDir, tag, src, laws) {
   const pres = xaoParseProgram(src);
@@ -18719,18 +18765,11 @@ function xaoStE2ePair(comp, tmpDir, tag, src, laws) {
     const ob = xaoPathJoin(tmpDir, (tag + "-opt.elf"));
     const _w1 = writeFile(sp, src);
     const _w2 = writeFile(op, xaoFormatOut(oforms));
-    const c1 = sysExec(
-      [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
-      ""
-    );
-    const c2 = sysExec(
-      [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
-      ""
-    );
-    if ((!(head(c1) === 0n))) {
+    const rc = xaoStCompileParity(comp, sp, op, sb, ob);
+    if ((rc === 101n)) {
       return cons(null, (tag + ": original failed to compile"));
-    } else if ((!(head(c2) === 0n))) {
-      return cons(null, (tag + ": optimized output failed to compile"));
+    } else if ((!(rc === 0n))) {
+      return cons(null, (tag + ": optimized output or compile driver failed (exit " + String(rc) + ")"));
     } else {
       const r1 = sysExec([sb, "--call", "main"], "");
       const r2 = sysExec([ob, "--call", "main"], "");

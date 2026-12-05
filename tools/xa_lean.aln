@@ -18397,6 +18397,16 @@
              (k21 (xal-st-finish-t9b-types lean-bin tmp-dir (xal-st-prep-t9b-types lean-bin tmp-dir use-pre) nil use-pre)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21)))))
 
+;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+(def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
+  (if (null jobs)
+    (xal-rev-append heavy (reverse rest))
+    (let* ((job (car jobs))
+           (key (car job)))
+      (if (or (equal key "fid_pos") (equal key "types_audit") (equal key "w8_audit") (equal key "t9b_parity"))
+        (xal-st-prioritize-jobs (cdr jobs) (cons job heavy) rest)
+        (xal-st-prioritize-jobs (cdr jobs) heavy (cons job rest))))))
+
 ;; Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
 (def xal-run-self-test-parallel (lean-bin tmp-dir njobs threads) (!io !fs !exec !actors !try)
   (let ((pre-ok (xal-st-build-prelude lean-bin tmp-dir njobs threads)))
@@ -18420,8 +18430,8 @@
              (p19 (xal-st-prep-w8 lean-bin tmp-dir t))
              (p20 (xal-st-prep-t9a-types lean-bin tmp-dir t))
              (p21 (xal-st-prep-t9b-types lean-bin tmp-dir t))
-             ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (all-jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p15 p4 p7 p17 p6 p2 p5 p13 p18) nil))
+             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p15 p4 p7 p17 p6 p2 p5 p13 p18) nil))
+             (all-jobs (xal-st-prioritize-jobs jobs nil nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
              (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map t))
@@ -18461,8 +18471,10 @@
   (let* ((t0 (sys-time-ns))
          (lean-bin (xal-resolve-lean (get-or opts "lean" nil)))
          (cpus (if (null lean-bin) 1 (xal-st-cpus)))
-         (njobs (xal-min2 cpus (xal-min2 8 (get-or opts "jobs" 8))))
-         (threads (xal-min2 3 (fx/ cpus njobs)))
+         (cap (if (fx>= cpus 48) 12 8))
+         (njobs (xal-min2 cpus (xal-min2 cap (get-or opts "jobs" 12))))
+         ;; Keep the previous aggregate budget (8 x 3) when adding more processes.
+         (threads (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs)))
          (all-ok (and (xal-st-prelude-opaque)
                       (if (or (null lean-bin) (fx<= njobs 1))
                         (xal-run-self-test-serial lean-bin tmp-dir)
@@ -18502,15 +18514,15 @@
     (print "  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     (print "  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     (print "  --lean <path>        Explicit lean4 binary path for --self-test")
-    (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 and CPU affinity)")
+    (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
     (print "  --stats              Print LEAN stats line")
     (print "  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
     (print "  --help, -h           Show this help message")
     0))
 
-;; Build the default CLI options map with an affinity-bounded eight-worker request.
+;; Default to a wide-host worker request; execution applies the affinity and thread caps.
 (def xal-default-opts () -> (map str any)
-  (put (put (map) "module" "AlienExtracted") "jobs" 8))
+  (put (put (map) "module" "AlienExtracted") "jobs" 12))
 
 ;; Consumes a required string argument following a CLI flag and resumes argument parsing.
 (def xal-take-str ((flag str) (rest xal-StrList) (opts (map str any)) (key str)) -> xal-ResPair
