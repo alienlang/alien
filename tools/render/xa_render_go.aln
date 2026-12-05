@@ -603,7 +603,7 @@
 
 ;; Seed a Go scope environment with top-level definition names and used-identifier reservations before rendering.
 (def xar-go-env-seed-top-defs (forms0 env stbl)
-  (let* ((forms (xar-expand-impl-forms forms0 nil))
+  (let* ((forms (xar-expand-impl-forms-in forms0 env stbl nil))
          (kw (xar-env-kw env))
          (cm (xar-env-curmod env))
          (u1 (xar-go-collect-top-defs forms kw cm stbl (xar-env-used env)))
@@ -2337,7 +2337,7 @@
         (bind (tvars tpset) (xar-disambig-tparams tparams kw t)
           (let* ((bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
                  (tdecl (if (xar-any-bounds-p bounds)
-                          (xar-go-tparams-decl-b tvars bounds stbl kw nil)
+                          (xar-go-tparams-decl-b tvars bounds env0 stbl kw nil)
                           (xar-go-fmt-tparams-decl tvars nil)))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
                  (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
@@ -2414,33 +2414,44 @@
     (if (null acc) "" (cat "[" (string-join (reverse acc) ", ") "]"))
     (xar-go-fmt-tparams-decl (cdr tvars) (cons (cat (car tvars) " any") acc))))
 
-;; Exported Go name of a trait, honoring the declaration's own casing.
+;; Exported Go name of a trait resolved in `env`, prefixing non-sole inline modules (`M__Ord`)
+;; and honoring the declaration's own casing.
+(def xar-go-trait-name-in ((traw str) env stbl kw) -> str
+  (let* ((tkey (xar-resolve-trait-key-env traw env stbl))
+         (tmod (xar-key-mod tkey))
+         (tbase (xar-key-base tkey))
+         (pbase (xar-go-pascal-ident (map-get-or stbl (cat "__trait_pascal_" tkey) tbase) kw)))
+    (if (and (not (null tmod)) (not (xar-go-sole-mod-p tmod stbl)))
+      (xar-go-fix-head (cat (xar-go-mod-pascal-pfx tmod kw) "__" pbase) kw)
+      pbase)))
+
+;; Exported Go name of a trait without module scope.
 (def xar-go-trait-name ((traw str) stbl kw) -> str
-  (xar-go-pascal-ident (map-get-or stbl (cat "__trait_pascal_" (string-downcase traw)) traw) kw))
+  (xar-go-trait-name-in traw nil stbl kw))
 
 ;; Go constraint one type parameter carries: the trait interface applied to the parameter itself, or
 ;; an inline interface when a parameter is constrained by several traits.
-(def xar-go-bound-str (cs (tv str) stbl kw (acc xar-StrList)) -> str
+(def xar-go-bound-str (cs (tv str) env stbl kw (acc xar-StrList)) -> str
   (if (null cs)
     (if (null (cdr acc)) (car acc) (cat "interface { " (string-join (reverse acc) "; ") " }"))
-    (let* ((tlow (string-downcase (car cs)))
-           (tf (xar-trait-form-of tlow stbl))
+    (let* ((tkey (xar-resolve-trait-key-env (car cs) env stbl))
+           (tf (xar-trait-form-of tkey stbl))
            (gen (if (null tf)
                   nil
                   (bind (_tr tyv) (xar-trait-hdr tf) (not (equal tyv "")))))
-           (nm (xar-go-trait-name (car cs) stbl kw)))
-      (xar-go-bound-str (cdr cs) tv stbl kw
+           (nm (xar-go-trait-name-in (car cs) env stbl kw)))
+      (xar-go-bound-str (cdr cs) tv env stbl kw
         (cons (if gen (cat nm "[" tv "]") nm) acc)))))
 
-;; Format a Go type parameter list carrying Wave-T9C bounds, falling back to `any` where a parameter
-;; is unconstrained.
-(def xar-go-tparams-decl-b (tvars bounds stbl kw (acc xar-StrList)) -> str
+;; Format a Go type parameter list carrying Wave-T9C bounds resolved in `env`, falling back to `any`
+;; where a parameter is unconstrained.
+(def xar-go-tparams-decl-b (tvars bounds env stbl kw (acc xar-StrList)) -> str
   (if (null tvars)
     (if (null acc) "" (cat "[" (string-join (reverse acc) ", ") "]"))
     (let ((cs (if (null bounds) nil (car bounds))))
-      (xar-go-tparams-decl-b (cdr tvars) (if (null bounds) nil (cdr bounds)) stbl kw
+      (xar-go-tparams-decl-b (cdr tvars) (if (null bounds) nil (cdr bounds)) env stbl kw
         (cons (cat (car tvars) " "
-                (if (null cs) "any" (xar-go-bound-str cs (car tvars) stbl kw nil)))
+                (if (null cs) "any" (xar-go-bound-str cs (car tvars) env stbl kw nil)))
           acc)))))
 
 ;; Format the `name Type` parameters of a Go trait method or generated forwarder.
@@ -2475,7 +2486,7 @@
 (def xar-go-render-trait-env (f env stbl)
   (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
-           (tname (xar-go-trait-name traw stbl kw))
+           (tname (xar-go-trait-name-in traw env stbl kw))
            (tv (if (equal tyvar "") "" (xar-go-pascal-ident tyvar kw)))
            (tpset (if (equal tyvar "") nil (put (map) tyvar tv)))
            (stbl-tp (xar-stbl-with-tpset stbl tpset))
@@ -2483,14 +2494,17 @@
       (cat "// " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
         "type " tname (if (equal tv "") "" (cat "[" tv " any]")) " interface {\n" body "}\n\n"))))
 
-;; Resolve a per-impl function name in Go, applying the flattened inline-module prefix when the impl
-;; lives inside a non-sole module so dictionary methods and forwarders match the emitted definition.
-(def xar-go-mod-fn-name ((raw str) env stbl kw) -> str
-  (let ((cm (xar-env-curmod env))
-        (base (xar-go-sanitize-ident raw kw)))
-    (if (and (not (null cm)) (not (xar-go-sole-mod-p cm stbl)))
-      (xar-go-fix-head (cat (xar-go-mod-flat-pfx cm kw) "__" base) kw)
+;; Resolve a per-impl or forwarder function name in Go for module `mod`, applying the flattened
+;; inline-module prefix when `mod` is non-nil and not the sole package module.
+(def xar-go-mod-fn-name-for ((raw str) mod stbl kw) -> str
+  (let ((base (xar-go-sanitize-ident raw kw)))
+    (if (and (not (null mod)) (not (xar-go-sole-mod-p mod stbl)))
+      (xar-go-fix-head (cat (xar-go-mod-flat-pfx mod kw) "__" base) kw)
       base)))
+
+;; Resolve a per-impl function name in Go using the active scope's enclosing module.
+(def xar-go-mod-fn-name ((raw str) env stbl kw) -> str
+  (xar-go-mod-fn-name-for raw (xar-env-curmod env) stbl kw))
 
 ;; Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
 ;; the rendered body.
@@ -2527,56 +2541,68 @@
         (xar-go-assert-args (cdr fnames) (cdr params) env stbl kw
           (cons (if has-ty (cat nm ".(" (xar-go-render-type ty kw env stbl) ")") nm) acc))))))
 
-;; Emit one type-asserted `if` clause per impl in a Go multi-impl forwarder, adding a `len(...)`
-;; check for length-indexed vector impls and leaving the last impl unguarded.
-(def xar-go-forwarder-clauses (defs (mlow str) (fnames xar-StrList) (vn str) env stbl kw (acc xar-StrList)) -> str
-  (if (null defs)
+;; Emit one type-asserted `if` clause per impl record in a Go multi-impl forwarder, resolving each
+;; impl's helper function and target type in that impl's own module scope.
+(def xar-go-forwarder-clauses (recs (tkey str) (mlow str) (fnames xar-StrList) (vn str) env stbl kw (acc xar-StrList)) -> str
+  (if (null recs)
     (bytes-concat (reverse acc))
-    (bind (traw ty) (xar-impl-hdr (car defs))
-      (let* ((last (null (cdr defs)))
-             (d (car (xar-filter (xar-impl-members (car defs))
-                       (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow)))))
-             (fn (xar-go-mod-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) env stbl kw))
-             (gty (xar-go-render-type ty kw env stbl))
-             (vlen (xar-ty-sized-len ty))
-             (lchk (if (fx>= vlen 0) (cat " && len(" vn ".(" gty ")) == " (str vlen)) "")))
-        (bind (params _hr _rt) (xar-def-sig-parts d)
-          (let ((call (cat fn "(" (xar-go-assert-args fnames params env stbl kw nil) ")")))
-            (xar-go-forwarder-clauses (cdr defs) mlow fnames vn env stbl kw
-              (cons (if last
-                      (cat "\treturn " call "\n")
-                      (cat "\tif _, ok := " vn ".(" gty "); ok" lchk " {\n"
-                        "\t\treturn " call "\n\t}\n"))
-                acc))))))))
+    (let* ((rec (car recs))
+           (f (xar-impl-rec-form rec))
+           (imod (xar-impl-rec-mod rec))
+           (ienv (xar-impl-rec-env rec env)))
+      (bind (_traw ty) (xar-impl-hdr f)
+        (let* ((last (null (cdr recs)))
+               (d (car (xar-filter (xar-impl-members f)
+                         (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow)))))
+               (fn (xar-go-mod-fn-name-for (cat (xar-impl-base-raw-in tkey imod ty) "-" mlow) imod stbl kw))
+               (gty (xar-go-render-type ty kw ienv stbl))
+               (vlen (xar-ty-sized-len ty))
+               (lchk (if (fx>= vlen 0) (cat " && len(" vn ".(" gty ")) == " (str vlen)) "")))
+          (bind (params _hr _rt) (xar-def-sig-parts d)
+            (let ((call (cat fn "(" (xar-go-assert-args fnames params ienv stbl kw nil) ")")))
+              (xar-go-forwarder-clauses (cdr recs) tkey mlow fnames vn env stbl kw
+                (cons (if last
+                        (cat "\treturn " call "\n")
+                        (cat "\tif _, ok := " vn ".(" gty "); ok" lchk " {\n"
+                          "\t\treturn " call "\n\t}\n"))
+                  acc)))))))))
 
-;; Check whether every impl in `defs` renders the same Go return type for `mlow`; return that common
-;; type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
-(def xar-go-common-ret-type (defs (mlow str) (cur str) env stbl kw) -> str
-  (if (null defs)
+;; Check whether every impl record in `recs` renders the same Go return type for `mlow`; return that
+;; common type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
+(def xar-go-common-ret-type (recs (mlow str) (cur str) env stbl kw) -> str
+  (if (null recs)
     cur
-    (let ((d (car (xar-filter (xar-impl-members (car defs))
-                    (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow))))))
+    (let* ((rec (car recs))
+           (f (xar-impl-rec-form rec))
+           (ienv (xar-impl-rec-env rec env))
+           (d (car (xar-filter (xar-impl-members f)
+                     (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow))))))
       (bind (_p has-ret ret) (xar-def-sig-parts d)
-        (let ((rty (if has-ret (xar-go-render-ret-type ret kw env stbl) "any")))
+        (let ((rty (if has-ret (xar-go-render-ret-type ret kw ienv stbl) "any")))
           (cond
-            ((equal cur "") (xar-go-common-ret-type (cdr defs) mlow rty env stbl kw))
+            ((equal cur "") (xar-go-common-ret-type (cdr recs) mlow rty env stbl kw))
             ((equal (xar-strip-blk-cmts cur) (xar-strip-blk-cmts rty))
-             (xar-go-common-ret-type (cdr defs) mlow cur env stbl kw))
+             (xar-go-common-ret-type (cdr recs) mlow cur env stbl kw))
             (t "any")))))))
 
-;; Emit the Go monomorphic forwarders of a trait: one package-level function per method, forwarding
-;; to the single impl or asserting the implementing argument's type across several impls.
-(def xar-go-trait-forwarders (mlows tlow tf impls env stbl kw (acc xar-StrList)) -> str
+;; Emit the Go monomorphic forwarders of a trait: one package-level function per method (prefixed with
+;; the trait's declaring module when non-sole), forwarding to the single impl or asserting types across several.
+(def xar-go-trait-forwarders (mlows (tkey str) tf recs env stbl kw (acc xar-StrList)) -> str
   (if (null mlows)
     (bytes-concat (reverse acc))
     (let* ((mlow (car mlows))
-           (defs (xar-filter impls (lambda (i) (xar-impl-has-member-p i mlow))))
-           (skip (or (null defs) (not (xar-trait-owns-method-p tlow mlow stbl)))))
-      (xar-go-trait-forwarders (cdr mlows) tlow tf impls env stbl kw
+           (tmod (xar-key-mod tkey))
+           (defs (xar-filter recs (lambda (r) (xar-impl-has-member-p (xar-impl-rec-form r) mlow))))
+           (skip (or (null defs) (not (xar-trait-owns-method-p tkey mlow stbl)))))
+      (xar-go-trait-forwarders (cdr mlows) tkey tf recs env stbl kw
         (if skip
           acc
-          (let ((d (car (xar-filter (xar-impl-members (car defs))
-                          (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow))))))
+          (let* ((r0 (car defs))
+                 (f0 (xar-impl-rec-form r0))
+                 (m0 (xar-impl-rec-mod r0))
+                 (e0 (xar-impl-rec-env r0 env))
+                 (d (car (xar-filter (xar-impl-members f0)
+                           (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow))))))
             (bind (params has-ret ret) (xar-def-sig-parts d)
               (let* ((vars (xar-go-sig-args params kw nil))
                      (didx (xar-trait-dispatch-idx mlow tf))
@@ -2587,48 +2613,69 @@
                            (nth didx names)))
                      (ordered (cond
                                 ((null (cdr defs)) defs)
-                                ((equal vn "") (list (car defs)))
+                                ((equal vn "") (list r0))
                                 (t defs)))
                      (single (null (cdr ordered)))
                      (ret-s (if single
-                              (if has-ret (xar-go-render-ret-type ret kw env stbl) "any")
-                              (xar-go-common-ret-type ordered mlow "" env stbl kw))))
+                              (if has-ret (xar-go-render-ret-type ret kw e0 stbl) "any")
+                              (xar-go-common-ret-type ordered mlow "" env stbl kw)))
+                     (fwd-nm (xar-go-mod-fn-name-for mlow tmod stbl kw)))
                 (cons (cat "// " (xar-sanitize-comment
                                    (cat "Alien resolves trait method " mlow
                                      " statically; this view forwards to the impls.") nil) "\n"
-                        "func " (xar-go-sanitize-ident mlow kw) "("
-                        (if single (xar-go-sig-params params env stbl kw nil nil) (xar-go-any-params params kw nil))
+                        "func " fwd-nm "("
+                        (if single (xar-go-sig-params params e0 stbl kw nil nil) (xar-go-any-params params kw nil))
                         ") " ret-s " {\n"
                         (if single
                           (cat "\treturn "
-                            (bind (traw ty) (xar-impl-hdr (car ordered))
-                              (xar-go-mod-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) env stbl kw))
+                            (bind (_traw ty) (xar-impl-hdr f0)
+                              (xar-go-mod-fn-name-for (cat (xar-impl-base-raw-in tkey m0 ty) "-" mlow) m0 stbl kw))
                             "(" vars ")\n")
-                          (xar-go-forwarder-clauses ordered mlow names vn env stbl kw nil))
+                          (xar-go-forwarder-clauses ordered tkey mlow names vn env stbl kw nil))
                         "}\n\n")
                   acc)))))))))
 
+;; Flatten an impl target type into a Go label resolved in `env`/`stbl`, qualifying non-sole module
+;; types (`m-pt` -> `MPt`, `n-pt` -> `NPt`) so Go impl dict types never collide across modules.
+(def xar-go-impl-ty-label (ty env stbl) -> str
+  (cond
+    ((symbolp ty)
+     (let ((raw (str ty)))
+       (if (or (null env) (null stbl))
+         (string-downcase raw)
+         (bind (tmod mem) (xar-resolve-mod-sym raw t env stbl)
+           (cond
+             ((null tmod) (string-downcase raw))
+             ((xar-go-sole-mod-p tmod stbl) (string-downcase mem))
+             (t (cat (xar-slash-to-dash tmod) "-" (string-downcase mem))))))))
+    ((null ty) "nil")
+    ((pairp ty) (string-join (xar-map-list ty (lambda (x) (xar-go-impl-ty-label x env stbl))) "-"))
+    (t (string-downcase (str ty)))))
+
 ;; Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
-;; methods, a compile-time conformance check (when the trait is declared in this unit), and the
-;; monomorphic forwarders.
+;; methods (prefixed by the trait's and target type's modules when non-sole), a compile-time conformance
+;; check, and the monomorphic forwarders.
 (def xar-go-render-impl-env (f env stbl)
   (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
-           (tlow (string-downcase traw))
-           (tname (xar-go-trait-name traw stbl kw))
-           (base (xar-impl-base-raw traw ty))
-           (recv (xar-go-pascal-ident base kw))
+           (cm (xar-env-curmod env))
+           (tkey (xar-resolve-trait-key-env traw env stbl))
+           (tname (xar-go-trait-name-in traw env stbl kw))
+           (base (xar-impl-base-raw-in tkey cm ty))
+           (ty-part (xar-go-pascal-ident (xar-go-impl-ty-label ty env stbl) kw))
+           (recv (xar-go-fix-head (cat tname ty-part) kw))
            (ds (xar-impl-members f))
-           (bodies (xar-go-render-impl-bodies (xar-impl-renamed-members f) env stbl nil))
-           (tf (xar-trait-form-of tlow stbl))
+           (bodies (xar-go-render-impl-bodies (xar-impl-renamed-members-in f tkey cm) env stbl nil))
+           (tf (xar-trait-form-of tkey stbl))
+           (recs (xar-trait-impl-recs tkey stbl))
            (gen (if (null tf) nil (bind (_tr tyv) (xar-trait-hdr tf) (not (equal tyv "")))))
            (tystr (xar-go-render-type ty kw env stbl))
            (conf (if (null tf)
                    ""
                    (cat "var _ " tname (if gen (cat "[" tystr "]") "") " = " recv "{}\n\n")))
-           (fwd (if (xar-impl-is-last-p f (xar-trait-impls tlow stbl))
-                  (xar-go-trait-forwarders (xar-trait-method-lows tf (xar-trait-impls tlow stbl))
-                    tlow tf (xar-trait-impls tlow stbl) env stbl kw nil)
+           (fwd (if (xar-impl-is-last-rec-p f cm recs)
+                  (xar-go-trait-forwarders (xar-trait-method-lows tf (xar-trait-impls tkey stbl))
+                    tkey tf recs env stbl kw nil)
                   "")))
       (cat bodies
         "// " (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") nil) "\n"

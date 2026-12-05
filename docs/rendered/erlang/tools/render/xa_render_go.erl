@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_go_tabs_loop/2, xar_go_indent/1, xar_go_hex_byte/1, xar_go_escape_str_loop/5, xar_go_escape_str/1, xar_go_fix_utf8_loop/5, xar_go_fix_utf8/1, xar_go_kw_map/0, xar_go_helper_names/0, xar_go_internal_names/0, xar_go_san_special/1, xar_go_san_loop/5, xar_go_fix_head/2, xar_go_sanitize_ident_base/2, xar_go_ucfirst/1, xar_go_field_name/2, xar_go_user_defs_loop/2, xar_go_build_mangle/2, xar_go_detect_sole_mod/1, xar_go_last_dot_seg/1, xar_go_pkg_clean_loop/4, xar_go_pkg_name/2, xar_go_sole_mod_p/2, xar_go_mod_flat_segs/3, xar_go_mod_flat_pfx/2, xar_go_mod_pascal_segs/3, xar_go_mod_pascal_pfx/2, xar_go_lookup_pascal/4, xar_go_env_lookup/3, xar_go_collect_mod_flat_defs/5, xar_go_collect_top_defs/5, xar_go_seed_def_names/5, xar_go_env_seed_top_defs/3, xar_go_render_type_tp/5, xar_go_render_ret_type_tp/5, xar_go_any_tuple/2, xar_go_expr_values_arity/1, xar_go_int_lit/1, xar_go_num_lit/1, xar_go_render_quote_list/2, xar_go_render_qq_list/5, xar_go_wrap_recv/1, xar_go_render_cond/3, xar_go_render_andor/4, xar_go_infix_op/1, xar_go_cmp_op_p/1, xar_go_render_infix_raw/4, xar_go_render_infix/4, xar_go_render_map_pairs/2, xar_go_render_map_expr/3, xar_go_struct_lit_fields/4, xar_go_render_adt_lit_ty/5, xar_go_render_call_args/5, xar_go_render_iife/3, xar_go_render_lambda_expr/4, xar_go_render_ret_expr/3, xar_go_render_user_call/4, xar_go_render_builtin_expr/3, xar_go_render_expr/3, xar_go_pat_list/4, xar_go_pat_vec/7, xar_go_pat_struct_fields/9, xar_go_pat_struct/6, xar_go_pat_quote_eq/2, xar_go_pat_cond/4, xar_go_pat_collect_vec_binds/6, xar_go_pat_collect_struct_binds/9, xar_go_pat_collect_binds/5, xar_go_pat_struct_fields_direct/6, xar_go_pat_collect_struct_binds_direct/6, xar_go_match_struct_pat_info/4, xar_go_emit_pat_binds/4, xar_go_guard_bind_stmts/3, xar_go_render_guard_with_binds/4, xar_go_emit_nil_fallback/3, xar_go_render_ret_match_or_guarded/14, xar_go_render_ret_match_clauses/9, xar_go_render_match_or_guarded/14, xar_go_render_match_clauses/10, xar_go_call_stmt_p/1, xar_go_emit_ret_str/4, xar_go_emit_pass/3, xar_go_emit_let_line/5, xar_go_let_prep_loop/5, xar_go_emit_let_bnds/3, xar_go_letstar_emit_loop/5, xar_go_mvlet_bind_loop/4, xar_go_emit_mvlet/5, xar_go_render_if_chain/10, xar_go_render_cond_chain/8, xar_go_switch_keys_list/2, xar_go_render_switch_clauses/8, xar_go_render_case_stmt/7, xar_go_render_match_stmt/7, xar_go_render_recv_match_stmt/6, xar_go_render_stmts/7, xar_go_record_param_types/3, xar_go_fmt_params/4, xar_go_render_defun_env/4, xar_go_pascal_tparams/3, xar_go_fmt_tparams_decl/2, xar_go_trait_name/3, xar_go_bound_str/5, xar_go_tparams_decl_b/5, xar_go_sig_params/6, xar_go_sig_args/3, xar_go_trait_methods/6, xar_go_render_trait_env/3, xar_go_mod_fn_name/4, xar_go_impl_methods/7, xar_go_any_params/3, xar_go_assert_args/6, xar_go_forwarder_clauses/8, xar_go_common_ret_type/6, xar_go_trait_forwarders/8, xar_go_render_impl_env/3, xar_go_render_impl_bodies/4, xar_go_fmt_tparams_use/1, xar_go_prep_struct_fields/10, xar_go_struct_field_lines/3, xar_go_ctor_inits/3, xar_go_render_defstruct_env/3, xar_go_render_data_variants/9, xar_go_render_data_env/3, xar_go_render_type_alias_env/3, xar_go_render_import/2, xar_go_render_module_env/6, xar_go_render_top_form/7, xar_go_render_top_loop/8, xar_go_prelude_code/1, xar_go_render_prelude/1, xar_go_render_banner/2, xar_go_extract_param_tys/3, xar_go_prescan_data_variants/9, xar_go_prescan_extras/4, xar_render_go_program_full/4, xar_render_go_program/3, xar_render_go_program_src/3, al_toplevel/0]).
+-export([xar_go_tabs_loop/2, xar_go_indent/1, xar_go_hex_byte/1, xar_go_escape_str_loop/5, xar_go_escape_str/1, xar_go_fix_utf8_loop/5, xar_go_fix_utf8/1, xar_go_kw_map/0, xar_go_helper_names/0, xar_go_internal_names/0, xar_go_san_special/1, xar_go_san_loop/5, xar_go_fix_head/2, xar_go_sanitize_ident_base/2, xar_go_ucfirst/1, xar_go_field_name/2, xar_go_user_defs_loop/2, xar_go_build_mangle/2, xar_go_detect_sole_mod/1, xar_go_last_dot_seg/1, xar_go_pkg_clean_loop/4, xar_go_pkg_name/2, xar_go_sole_mod_p/2, xar_go_mod_flat_segs/3, xar_go_mod_flat_pfx/2, xar_go_mod_pascal_segs/3, xar_go_mod_pascal_pfx/2, xar_go_lookup_pascal/4, xar_go_env_lookup/3, xar_go_collect_mod_flat_defs/5, xar_go_collect_top_defs/5, xar_go_seed_def_names/5, xar_go_env_seed_top_defs/3, xar_go_render_type_tp/5, xar_go_render_ret_type_tp/5, xar_go_any_tuple/2, xar_go_expr_values_arity/1, xar_go_int_lit/1, xar_go_num_lit/1, xar_go_render_quote_list/2, xar_go_render_qq_list/5, xar_go_wrap_recv/1, xar_go_render_cond/3, xar_go_render_andor/4, xar_go_infix_op/1, xar_go_cmp_op_p/1, xar_go_render_infix_raw/4, xar_go_render_infix/4, xar_go_render_map_pairs/2, xar_go_render_map_expr/3, xar_go_struct_lit_fields/4, xar_go_render_adt_lit_ty/5, xar_go_render_call_args/5, xar_go_render_iife/3, xar_go_render_lambda_expr/4, xar_go_render_ret_expr/3, xar_go_render_user_call/4, xar_go_render_builtin_expr/3, xar_go_render_expr/3, xar_go_pat_list/4, xar_go_pat_vec/7, xar_go_pat_struct_fields/9, xar_go_pat_struct/6, xar_go_pat_quote_eq/2, xar_go_pat_cond/4, xar_go_pat_collect_vec_binds/6, xar_go_pat_collect_struct_binds/9, xar_go_pat_collect_binds/5, xar_go_pat_struct_fields_direct/6, xar_go_pat_collect_struct_binds_direct/6, xar_go_match_struct_pat_info/4, xar_go_emit_pat_binds/4, xar_go_guard_bind_stmts/3, xar_go_render_guard_with_binds/4, xar_go_emit_nil_fallback/3, xar_go_render_ret_match_or_guarded/14, xar_go_render_ret_match_clauses/9, xar_go_render_match_or_guarded/14, xar_go_render_match_clauses/10, xar_go_call_stmt_p/1, xar_go_emit_ret_str/4, xar_go_emit_pass/3, xar_go_emit_let_line/5, xar_go_let_prep_loop/5, xar_go_emit_let_bnds/3, xar_go_letstar_emit_loop/5, xar_go_mvlet_bind_loop/4, xar_go_emit_mvlet/5, xar_go_render_if_chain/10, xar_go_render_cond_chain/8, xar_go_switch_keys_list/2, xar_go_render_switch_clauses/8, xar_go_render_case_stmt/7, xar_go_render_match_stmt/7, xar_go_render_recv_match_stmt/6, xar_go_render_stmts/7, xar_go_record_param_types/3, xar_go_fmt_params/4, xar_go_render_defun_env/4, xar_go_pascal_tparams/3, xar_go_fmt_tparams_decl/2, xar_go_trait_name_in/4, xar_go_trait_name/3, xar_go_bound_str/6, xar_go_tparams_decl_b/6, xar_go_sig_params/6, xar_go_sig_args/3, xar_go_trait_methods/6, xar_go_render_trait_env/3, xar_go_mod_fn_name_for/4, xar_go_mod_fn_name/4, xar_go_impl_methods/7, xar_go_any_params/3, xar_go_assert_args/6, xar_go_forwarder_clauses/9, xar_go_common_ret_type/6, xar_go_trait_forwarders/8, xar_go_impl_ty_label/3, xar_go_render_impl_env/3, xar_go_render_impl_bodies/4, xar_go_fmt_tparams_use/1, xar_go_prep_struct_fields/10, xar_go_struct_field_lines/3, xar_go_ctor_inits/3, xar_go_render_defstruct_env/3, xar_go_render_data_variants/9, xar_go_render_data_env/3, xar_go_render_type_alias_env/3, xar_go_render_import/2, xar_go_render_module_env/6, xar_go_render_top_form/7, xar_go_render_top_loop/8, xar_go_prelude_code/1, xar_go_render_prelude/1, xar_go_render_banner/2, xar_go_extract_param_tys/3, xar_go_prescan_data_variants/9, xar_go_prescan_extras/4, xar_render_go_program_full/4, xar_render_go_program/3, xar_render_go_program_src/3, al_toplevel/0]).
 
 %% Builtin dispatch `cond` shared by the Go, Erlang and C++20 shards: a row `(helper arity name...)` becomes
 %% `((and <hn names> <n arity>) (call-fn pre suf call-args...))`, any other clause passes through unchanged.
@@ -766,7 +766,7 @@ xar_go_seed_def_names(Forms, Rmap, Kw, Curmod, Stbl) ->
 
 %% Seed a Go scope environment with top-level definition names and used-identifier reservations before rendering.
 xar_go_env_seed_top_defs(Forms0, Env, Stbl) ->
-    Forms = xar_expand_impl_forms(Forms0, nil),
+    Forms = xar_expand_impl_forms_in(Forms0, Env, Stbl, nil),
     Kw = xar_env_kw(Env),
     Cm = xar_env_curmod(Env),
     U1 = xar_go_collect_top_defs(Forms, Kw, Cm, Stbl, xar_env_used(Env)),
@@ -3179,7 +3179,7 @@ xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
     Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
     Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
-        true -> xar_go_tparams_decl_b(Tvars, Bounds, Stbl, Kw, nil);
+        true -> xar_go_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil);
         false -> xar_go_fmt_tparams_decl(Tvars, nil)
     end,
     Evset = case (Evars =:= nil orelse Evars =:= []) of
@@ -3294,15 +3294,28 @@ xar_go_fmt_tparams_decl(Tvars, Acc) ->
         false -> xar_go_fmt_tparams_decl(al_cdr(Tvars), al_cons((al_car(Tvars) ++ " any"), Acc))
     end.
 
-%% Exported Go name of a trait, honoring the declaration's own casing.
+%% Exported Go name of a trait resolved in `env`, prefixing non-sole inline modules (`M__Ord`)
+%% and honoring the declaration's own casing.
+% -spec xar_go_trait_name_in(string(), any(), any(), any()) -> string().
+xar_go_trait_name_in(Traw, Env, Stbl, Kw) ->
+    Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
+    Tmod = xar_key_mod(Tkey),
+    Tbase = xar_key_base(Tkey),
+    Pbase = xar_go_pascal_ident(al_map_get_or(Stbl, ("__trait_pascal_" ++ Tkey), Tbase), Kw),
+    case ((not (Tmod =:= nil orelse Tmod =:= [])) andalso (not al_truthy(xar_go_sole_mod_p(Tmod, Stbl)))) of
+        true -> xar_go_fix_head((xar_go_mod_pascal_pfx(Tmod, Kw) ++ "__" ++ Pbase), Kw);
+        false -> Pbase
+    end.
+
+%% Exported Go name of a trait without module scope.
 % -spec xar_go_trait_name(string(), any(), any()) -> string().
 xar_go_trait_name(Traw, Stbl, Kw) ->
-    xar_go_pascal_ident(al_map_get_or(Stbl, ("__trait_pascal_" ++ string:lowercase(Traw)), Traw), Kw).
+    xar_go_trait_name_in(Traw, nil, Stbl, Kw).
 
 %% Go constraint one type parameter carries: the trait interface applied to the parameter itself, or
 %% an inline interface when a parameter is constrained by several traits.
-% -spec xar_go_bound_str(any(), string(), any(), any(), xar_strlist()) -> string().
-xar_go_bound_str(Cs, Tv, Stbl, Kw, Acc) ->
+% -spec xar_go_bound_str(any(), string(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_bound_str(Cs, Tv, Env, Stbl, Kw, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true ->
             case al_null(al_cdr(Acc)) of
@@ -3310,18 +3323,19 @@ xar_go_bound_str(Cs, Tv, Stbl, Kw, Acc) ->
                 false -> ("interface { " ++ string_join(lists:reverse(Acc), "; ") ++ " }")
             end;
         false ->
-            Tlow = string:lowercase(al_car(Cs)),
-            Tf = xar_trait_form_of(Tlow, Stbl),
+            Tkey = xar_resolve_trait_key_env(al_car(Cs), Env, Stbl),
+            Tf = xar_trait_form_of(Tkey, Stbl),
             Gen = case (Tf =:= nil orelse Tf =:= []) of
                 true -> nil;
                 false ->
                     {values, _Tr, Tyv} = xar_trait_hdr(Tf),
                     (not (Tyv =:= ""))
             end,
-            Nm = xar_go_trait_name(al_car(Cs), Stbl, Kw),
+            Nm = xar_go_trait_name_in(al_car(Cs), Env, Stbl, Kw),
             xar_go_bound_str(
                 al_cdr(Cs),
                 Tv,
+                Env,
                 Stbl,
                 Kw,
                 al_cons(case al_truthy(Gen) of
@@ -3331,10 +3345,10 @@ xar_go_bound_str(Cs, Tv, Stbl, Kw, Acc) ->
             )
     end.
 
-%% Format a Go type parameter list carrying Wave-T9C bounds, falling back to `any` where a parameter
-%% is unconstrained.
-% -spec xar_go_tparams_decl_b(any(), any(), any(), any(), xar_strlist()) -> string().
-xar_go_tparams_decl_b(Tvars, Bounds, Stbl, Kw, Acc) ->
+%% Format a Go type parameter list carrying Wave-T9C bounds resolved in `env`, falling back to `any`
+%% where a parameter is unconstrained.
+% -spec xar_go_tparams_decl_b(any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_tparams_decl_b(Tvars, Bounds, Env, Stbl, Kw, Acc) ->
     case (Tvars =:= nil orelse Tvars =:= []) of
         true ->
             case (Acc =:= nil orelse Acc =:= []) of
@@ -3352,11 +3366,12 @@ xar_go_tparams_decl_b(Tvars, Bounds, Stbl, Kw, Acc) ->
                     true -> nil;
                     false -> al_cdr(Bounds)
                 end,
+                Env,
                 Stbl,
                 Kw,
                 al_cons((al_car(Tvars) ++ " " ++ case (Cs =:= nil orelse Cs =:= []) of
                     true -> "any";
-                    false -> xar_go_bound_str(Cs, al_car(Tvars), Stbl, Kw, nil)
+                    false -> xar_go_bound_str(Cs, al_car(Tvars), Env, Stbl, Kw, nil)
                 end), Acc)
             )
     end.
@@ -3415,7 +3430,7 @@ xar_go_trait_methods(Ms, Env, Stbl, Kw, Tpset, Acc) ->
 xar_go_render_trait_env(F, Env, Stbl) ->
     {values, Traw, Tyvar} = xar_trait_hdr(F),
     Kw = xar_env_kw(Env),
-    Tname = xar_go_trait_name(Traw, Stbl, Kw),
+    Tname = xar_go_trait_name_in(Traw, Env, Stbl, Kw),
     Tv = case (Tyvar =:= "") of
         true -> "";
         false -> xar_go_pascal_ident(Tyvar, Kw)
@@ -3431,16 +3446,20 @@ xar_go_render_trait_env(F, Env, Stbl) ->
     false -> ("[" ++ Tv ++ " any]")
 end ++ " interface {\n" ++ Body ++ "}\n\n").
 
-%% Resolve a per-impl function name in Go, applying the flattened inline-module prefix when the impl
-%% lives inside a non-sole module so dictionary methods and forwarders match the emitted definition.
-% -spec xar_go_mod_fn_name(string(), any(), any(), any()) -> string().
-xar_go_mod_fn_name(Raw, Env, Stbl, Kw) ->
-    Cm = xar_env_curmod(Env),
+%% Resolve a per-impl or forwarder function name in Go for module `mod`, applying the flattened
+%% inline-module prefix when `mod` is non-nil and not the sole package module.
+% -spec xar_go_mod_fn_name_for(string(), any(), any(), any()) -> string().
+xar_go_mod_fn_name_for(Raw, Mod, Stbl, Kw) ->
     Base = xar_go_sanitize_ident(Raw, Kw),
-    case ((not (Cm =:= nil orelse Cm =:= [])) andalso (not al_truthy(xar_go_sole_mod_p(Cm, Stbl)))) of
-        true -> xar_go_fix_head((xar_go_mod_flat_pfx(Cm, Kw) ++ "__" ++ Base), Kw);
+    case ((not (Mod =:= nil orelse Mod =:= [])) andalso (not al_truthy(xar_go_sole_mod_p(Mod, Stbl)))) of
+        true -> xar_go_fix_head((xar_go_mod_flat_pfx(Mod, Kw) ++ "__" ++ Base), Kw);
         false -> Base
     end.
+
+%% Resolve a per-impl function name in Go using the active scope's enclosing module.
+% -spec xar_go_mod_fn_name(string(), any(), any(), any()) -> string().
+xar_go_mod_fn_name(Raw, Env, Stbl, Kw) ->
+    xar_go_mod_fn_name_for(Raw, xar_env_curmod(Env), Stbl, Kw).
 
 %% Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
 %% the rendered body.
@@ -3504,30 +3523,32 @@ xar_go_assert_args(Fnames, Params, Env, Stbl, Kw, Acc) ->
             )
     end.
 
-%% Emit one type-asserted `if` clause per impl in a Go multi-impl forwarder, adding a `len(...)`
-%% check for length-indexed vector impls and leaving the last impl unguarded.
-% -spec xar_go_forwarder_clauses(any(), string(), xar_strlist(), string(), any(), any(), any(), xar_strlist()) -> string().
-xar_go_forwarder_clauses(Defs, Mlow, Fnames, Vn, Env, Stbl, Kw, Acc) ->
-    case (Defs =:= nil orelse Defs =:= []) of
+%% Emit one type-asserted `if` clause per impl record in a Go multi-impl forwarder, resolving each
+%% impl's helper function and target type in that impl's own module scope.
+% -spec xar_go_forwarder_clauses(any(), string(), string(), xar_strlist(), string(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_forwarder_clauses(Recs, Tkey, Mlow, Fnames, Vn, Env, Stbl, Kw, Acc) ->
+    case (Recs =:= nil orelse Recs =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
         false ->
-            {values, Traw, Ty} = xar_impl_hdr(al_car(Defs)),
-            Last = al_null(al_cdr(Defs)),
-            D = al_car(xar_filter(
-    xar_impl_members(al_car(Defs)),
-    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
-)),
-            Fn = xar_go_mod_fn_name((xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow), Env, Stbl, Kw),
-            Gty = xar_go_render_type(Ty, Kw, Env, Stbl),
+            Rec = al_car(Recs),
+            F = xar_impl_rec_form(Rec),
+            Imod = xar_impl_rec_mod(Rec),
+            Ienv = xar_impl_rec_env(Rec, Env),
+            {values, _Traw, Ty} = xar_impl_hdr(F),
+            Last = al_null(al_cdr(Recs)),
+            D = al_car(xar_filter(xar_impl_members(F), fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end)),
+            Fn = xar_go_mod_fn_name_for((xar_impl_base_raw_in(Tkey, Imod, Ty) ++ "-" ++ Mlow), Imod, Stbl, Kw),
+            Gty = xar_go_render_type(Ty, Kw, Ienv, Stbl),
             Vlen = xar_ty_sized_len(Ty),
             Lchk = case (Vlen >= 0) of
                 true -> (" && len(" ++ Vn ++ ".(" ++ Gty ++ ")) == " ++ al_str(Vlen));
                 false -> ""
             end,
             {values, Params, _Hr, _Rt} = xar_def_sig_parts(D),
-            Call = (Fn ++ "(" ++ xar_go_assert_args(Fnames, Params, Env, Stbl, Kw, nil) ++ ")"),
+            Call = (Fn ++ "(" ++ xar_go_assert_args(Fnames, Params, Ienv, Stbl, Kw, nil) ++ ")"),
             xar_go_forwarder_clauses(
-                al_cdr(Defs),
+                al_cdr(Recs),
+                Tkey,
                 Mlow,
                 Fnames,
                 Vn,
@@ -3541,57 +3562,59 @@ xar_go_forwarder_clauses(Defs, Mlow, Fnames, Vn, Env, Stbl, Kw, Acc) ->
             )
     end.
 
-%% Check whether every impl in `defs` renders the same Go return type for `mlow`; return that common
-%% type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
+%% Check whether every impl record in `recs` renders the same Go return type for `mlow`; return that
+%% common type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
 % -spec xar_go_common_ret_type(any(), string(), string(), any(), any(), any()) -> string().
-xar_go_common_ret_type(Defs, Mlow, Cur, Env, Stbl, Kw) ->
-    case (Defs =:= nil orelse Defs =:= []) of
+xar_go_common_ret_type(Recs, Mlow, Cur, Env, Stbl, Kw) ->
+    case (Recs =:= nil orelse Recs =:= []) of
         true -> Cur;
         false ->
-            D = al_car(xar_filter(
-    xar_impl_members(al_car(Defs)),
-    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
-)),
+            Rec = al_car(Recs),
+            F = xar_impl_rec_form(Rec),
+            Ienv = xar_impl_rec_env(Rec, Env),
+            D = al_car(xar_filter(xar_impl_members(F), fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end)),
             {values, _P, HasRet, Ret} = xar_def_sig_parts(D),
             Rty = case al_truthy(HasRet) of
-                true -> xar_go_render_ret_type(Ret, Kw, Env, Stbl);
+                true -> xar_go_render_ret_type(Ret, Kw, Ienv, Stbl);
                 false -> "any"
             end,
             case (Cur =:= "") of
-                true -> xar_go_common_ret_type(al_cdr(Defs), Mlow, Rty, Env, Stbl, Kw);
+                true -> xar_go_common_ret_type(al_cdr(Recs), Mlow, Rty, Env, Stbl, Kw);
                 false -> case (xar_strip_blk_cmts(Cur) =:= xar_strip_blk_cmts(Rty)) of
-                    true -> xar_go_common_ret_type(al_cdr(Defs), Mlow, Cur, Env, Stbl, Kw);
+                    true -> xar_go_common_ret_type(al_cdr(Recs), Mlow, Cur, Env, Stbl, Kw);
                     false -> "any"
                 end
             end
     end.
 
-%% Emit the Go monomorphic forwarders of a trait: one package-level function per method, forwarding
-%% to the single impl or asserting the implementing argument's type across several impls.
-% -spec xar_go_trait_forwarders(any(), any(), any(), any(), any(), any(), any(), xar_strlist()) -> string().
-xar_go_trait_forwarders(Mlows, Tlow, Tf, Impls, Env, Stbl, Kw, Acc) ->
+%% Emit the Go monomorphic forwarders of a trait: one package-level function per method (prefixed with
+%% the trait's declaring module when non-sole), forwarding to the single impl or asserting types across several.
+% -spec xar_go_trait_forwarders(any(), string(), any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_trait_forwarders(Mlows, Tkey, Tf, Recs, Env, Stbl, Kw, Acc) ->
     case (Mlows =:= nil orelse Mlows =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             Mlow = al_car(Mlows),
-            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            Tmod = xar_key_mod(Tkey),
+            Defs = xar_filter(Recs, fun(R) -> xar_impl_has_member_p(xar_impl_rec_form(R), Mlow) end),
             Skip = ((Defs =:= nil orelse Defs =:= []) orelse
-                (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))),
+                (not al_truthy(xar_trait_owns_method_p(Tkey, Mlow, Stbl)))),
             xar_go_trait_forwarders(
                 al_cdr(Mlows),
-                Tlow,
+                Tkey,
                 Tf,
-                Impls,
+                Recs,
                 Env,
                 Stbl,
                 Kw,
                 case al_truthy(Skip) of
                     true -> Acc;
                     false ->
-                        D = al_car(xar_filter(
-                    xar_impl_members(al_car(Defs)),
-                    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
-                )),
+                        R0 = al_car(Defs),
+                        F0 = xar_impl_rec_form(R0),
+                        M0 = xar_impl_rec_mod(R0),
+                        E0 = xar_impl_rec_env(R0, Env),
+                        D = al_car(xar_filter(xar_impl_members(F0), fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end)),
                         {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
                         Vars = xar_go_sig_args(Params, Kw, nil),
                         Didx = xar_trait_dispatch_idx(Mlow, Tf),
@@ -3603,7 +3626,7 @@ xar_go_trait_forwarders(Mlows, Tlow, Tf, Impls, Env, Stbl, Kw, Acc) ->
                         Ordered = case al_null(al_cdr(Defs)) of
                             true -> Defs;
                             false -> case (Vn =:= "") of
-                                true -> [al_car(Defs)];
+                                true -> [R0];
                                 false -> Defs
                             end
                         end,
@@ -3611,42 +3634,73 @@ xar_go_trait_forwarders(Mlows, Tlow, Tf, Impls, Env, Stbl, Kw, Acc) ->
                         RetS = case al_truthy(Single) of
                             true ->
                                 case al_truthy(HasRet) of
-                                    true -> xar_go_render_ret_type(Ret, Kw, Env, Stbl);
+                                    true -> xar_go_render_ret_type(Ret, Kw, E0, Stbl);
                                     false -> "any"
                                 end;
                             false -> xar_go_common_ret_type(Ordered, Mlow, "", Env, Stbl, Kw)
                         end,
+                        FwdNm = xar_go_mod_fn_name_for(Mlow, Tmod, Stbl, Kw),
                         al_cons(("// " ++ xar_sanitize_comment(
                     ("Alien resolves trait method " ++ Mlow ++ " statically; this view forwards to the impls."),
                     nil
-                ) ++ "\n" ++ "func " ++ xar_go_sanitize_ident(Mlow, Kw) ++ "(" ++ case al_truthy(Single) of
-                    true -> xar_go_sig_params(Params, Env, Stbl, Kw, nil, nil);
+                ) ++ "\n" ++ "func " ++ FwdNm ++ "(" ++ case al_truthy(Single) of
+                    true -> xar_go_sig_params(Params, E0, Stbl, Kw, nil, nil);
                     false -> xar_go_any_params(Params, Kw, nil)
                 end ++ ") " ++ RetS ++ " {\n" ++ case al_truthy(Single) of
                     true ->
                         ("\treturn " ++ begin
-                    {values, Traw, Ty} = xar_impl_hdr(al_car(Ordered)),
-                    xar_go_mod_fn_name((xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow), Env, Stbl, Kw)
+                    {values, _Traw, Ty} = xar_impl_hdr(F0),
+                    xar_go_mod_fn_name_for((xar_impl_base_raw_in(Tkey, M0, Ty) ++ "-" ++ Mlow), M0, Stbl, Kw)
                 end ++ "(" ++ Vars ++ ")\n");
-                    false -> xar_go_forwarder_clauses(Ordered, Mlow, Names, Vn, Env, Stbl, Kw, nil)
+                    false -> xar_go_forwarder_clauses(Ordered, Tkey, Mlow, Names, Vn, Env, Stbl, Kw, nil)
                 end ++ "}\n\n"), Acc)
                 end
             )
     end.
 
+%% Flatten an impl target type into a Go label resolved in `env`/`stbl`, qualifying non-sole module
+%% types (`m-pt` -> `MPt`, `n-pt` -> `NPt`) so Go impl dict types never collide across modules.
+% -spec xar_go_impl_ty_label(any(), any(), any()) -> string().
+xar_go_impl_ty_label(Ty, Env, Stbl) ->
+    case is_atom(Ty) of
+        true -> Raw = al_str(Ty),
+        case ((Env =:= nil orelse Env =:= []) orelse (Stbl =:= nil orelse Stbl =:= [])) of
+            true -> string:lowercase(Raw);
+            false ->
+                {values, Tmod, Mem} = xar_resolve_mod_sym(Raw, true, Env, Stbl),
+                case (Tmod =:= nil orelse Tmod =:= []) of
+                    true -> string:lowercase(Raw);
+                    false -> case al_truthy(xar_go_sole_mod_p(Tmod, Stbl)) of
+                        true -> string:lowercase(Mem);
+                        false -> (xar_slash_to_dash(Tmod) ++ "-" ++ string:lowercase(Mem))
+                    end
+                end
+        end;
+        false -> case (Ty =:= nil orelse Ty =:= []) of
+            true -> "nil";
+            false -> case (is_list(Ty) andalso Ty =/= []) of
+                true -> string_join(xar_map_list(Ty, fun(X) -> xar_go_impl_ty_label(X, Env, Stbl) end), "-");
+                false -> string:lowercase(al_str(Ty))
+            end
+        end
+    end.
+
 %% Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
-%% methods, a compile-time conformance check (when the trait is declared in this unit), and the
-%% monomorphic forwarders.
+%% methods (prefixed by the trait's and target type's modules when non-sole), a compile-time conformance
+%% check, and the monomorphic forwarders.
 xar_go_render_impl_env(F, Env, Stbl) ->
     {values, Traw, Ty} = xar_impl_hdr(F),
     Kw = xar_env_kw(Env),
-    Tlow = string:lowercase(Traw),
-    Tname = xar_go_trait_name(Traw, Stbl, Kw),
-    Base = xar_impl_base_raw(Traw, Ty),
-    Recv = xar_go_pascal_ident(Base, Kw),
+    Cm = xar_env_curmod(Env),
+    Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
+    Tname = xar_go_trait_name_in(Traw, Env, Stbl, Kw),
+    Base = xar_impl_base_raw_in(Tkey, Cm, Ty),
+    TyPart = xar_go_pascal_ident(xar_go_impl_ty_label(Ty, Env, Stbl), Kw),
+    Recv = xar_go_fix_head((Tname ++ TyPart), Kw),
     Ds = xar_impl_members(F),
-    Bodies = xar_go_render_impl_bodies(xar_impl_renamed_members(F), Env, Stbl, nil),
-    Tf = xar_trait_form_of(Tlow, Stbl),
+    Bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(F, Tkey, Cm), Env, Stbl, nil),
+    Tf = xar_trait_form_of(Tkey, Stbl),
+    Recs = xar_trait_impl_recs(Tkey, Stbl),
     Gen = case (Tf =:= nil orelse Tf =:= []) of
         true -> nil;
         false ->
@@ -3662,13 +3716,13 @@ xar_go_render_impl_env(F, Env, Stbl) ->
     false -> ""
 end ++ " = " ++ Recv ++ "{}\n\n")
     end,
-    Fwd = case al_truthy(xar_impl_is_last_p(F, xar_trait_impls(Tlow, Stbl))) of
+    Fwd = case al_truthy(xar_impl_is_last_rec_p(F, Cm, Recs)) of
         true ->
             xar_go_trait_forwarders(
-                xar_trait_method_lows(Tf, xar_trait_impls(Tlow, Stbl)),
-                Tlow,
+                xar_trait_method_lows(Tf, xar_trait_impls(Tkey, Stbl)),
+                Tkey,
                 Tf,
-                xar_trait_impls(Tlow, Stbl),
+                Recs,
                 Env,
                 Stbl,
                 Kw,

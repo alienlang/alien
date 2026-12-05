@@ -374,7 +374,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9932)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9967)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -561,7 +561,7 @@ Rendered Python/JS/TS/Rust/Go/Erlang/C++20 (plus `compact`, all 8 targets) prese
 
 - **Safe stdlib lookup helpers ([`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L482), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L487), [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L494))**: Emitted for the 6 pure stdlib helpers ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) with runtime container/index type guards matching Alien's strict error semantics (preserving `nil` values when a map key is present and supporting negative vector indices).
 
-- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L347) / [`alTruthy`](../tools/render/xa_render_go.aln#L2865))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L347) / [`alTruthy`](../tools/render/xa_render_go.aln#L2912))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
 - **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L507), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L516))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
 - **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L432))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.

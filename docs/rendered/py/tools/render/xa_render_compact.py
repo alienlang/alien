@@ -1998,7 +1998,7 @@ def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
                                                 stbl,
                                                 lang,
                                                 annotate,
-                                                xar_env_seed_top_defs(forms, xar_env_empty_s(lang, stbl), lang),
+                                                xar_env_seed_top_defs_in(forms, xar_env_empty_s(lang, stbl), stbl, lang),
                                                 docmap,
                                                 "t:",
                                                 0,

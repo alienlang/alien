@@ -2312,7 +2312,7 @@ function xarRenderProgramDispatch(forms, lang, annotate, cases, docmap) {
         stbl,
         lang,
         annotate,
-        xarEnvSeedTopDefs(forms, xarEnvEmptyS(lang, stbl), lang),
+        xarEnvSeedTopDefsIn(forms, xarEnvEmptyS(lang, stbl), stbl, lang),
         docmap,
         "t:",
         0n,

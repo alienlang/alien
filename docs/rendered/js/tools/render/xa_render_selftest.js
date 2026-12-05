@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 198 fns, 0 structs | 108 effectful]
-// effects: sys-exec=58, spawn=1
+// [Alien pure view (js) | 202 fns, 0 structs | 112 effectful]
+// effects: sys-exec=60, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7789,11 +7789,187 @@ function xarStT10MultiImplTraits(td) {
       )
       : null
   );
-  return xarStReport("t10-multi-impl-traits", ok, (
+  const okT10 = xarStReport("t10-multi-impl-traits", ok, (
     al_truthy(ok)
       ? "sym+bool, struct+struct, multi-ADT+i64, bool+str, module-ADT, and TS identical-field fail-closed dispatch verified across Py/JS/TS/Erl/C++20"
       : (al_at(r1, 1n) + " " + al_at(r2, 1n) + " " + al_at(r3, 1n) + " " + al_at(r4, 1n) + " " + al_at(r5, 1n) + " " + al_at(r6, 1n))
   ));
+  const okMod = xarStT9cModTraits(td);
+  return (al_truthy(okT10) ? okMod : null);
+}
+
+/** Validate and execute a rendered Go program with `go build` (printing `goCheck(7, 2)`), reporting `[SKIP]` if `go` is absent. */
+/** @param {string} tag @param {string} src @param {string} tail_2 @param {string} want @caps (!io !fs !exec) */
+function xarStRunGoEx(td, tag, src, tail_2, want) {
+  const gob = xarWhichCached("go", (td + "/x"));
+  if (al_equal(gob, "")) {
+    xarSkip("go", (tag + " go build"), (td + "/x"));
+    return true;
+  } else {
+    const pkgLine = "package alien\n";
+    const pos = stringFind(src, pkgLine, 0n);
+    const mainHdr = "package main\nimport \"fmt\"\nfunc main() { fmt.Println(goCheck(7, 2)) }\n";
+    const full0 = (
+      (pos >= 0n)
+        ? (al_sub(src, 0n, pos) + mainHdr + al_sub(src, al_wrap((pos + al_len(pkgLine))), al_len(src)))
+        : src
+    );
+    const full = ((al_len(tail_2) > 0n) ? (full0 + "\n" + tail_2 + "\n") : full0);
+    const gp = xarPathJoin(td, (tag + "_main.go"));
+    const bin = xarPathJoin(td, (tag + "_bin"));
+    writeFile(gp, full);
+    const bres = sysExec([gob, "build", "-o", bin, gp], "");
+    xarSafeUnlink(gp);
+    if ((!(head(bres) === 0n))) {
+      xarSafeUnlink(bin);
+      return null;
+    } else {
+      const rres = sysExec([bin], "");
+      xarSafeUnlink(bin);
+      return (al_bool((head(rres) === 0n)) && al_equal(xarTrim(head(tail(rres))), want));
+    }
+  }
+}
+
+/** Validate and execute a rendered Go program without extra helper shims. */
+/** @param {string} tag @param {string} src @param {string} want @caps (!io !fs !exec) */
+function xarStRunGo(td, tag, src, want) {
+  return xarStRunGoEx(td, tag, src, "", want);
+}
+
+/**
+ * Verify same-named struct impls across modules (`m/Pt` and `n/Pt` implementing `a/Show`) across
+ * Python, JS, TS, Erlang, and Go with live execution and zero impl-record label collisions.
+ */
+/** @caps (!io !fs !exec) */
+function xarStT9cSameStruct(td) {
+  const sSameSt = ("(module a\n" + "  (export Show show)\n" + "  (trait (Show a) (show ((x a)) -> i64)))\n" + "(module m\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (x i64))\n" + "  (def mk ((x i64)) -> Pt (make-pt x))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (pt-x p) 1000))))\n" + "(module n\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (u i64) (v i64))\n" + "  (def mk ((y i64)) -> Pt (make-pt y y))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (+ (pt-u p) (pt-v p)) 100))))\n" + "(import a)\n" + "(import m :as mm)\n" + "(import n :as nn)\n" + "(def main () -> (list i64) (list (show (mm/mk 3)) (show (nn/mk 4))))\n");
+  const sGoSt = ("(module a\n" + "  (export Show show)\n" + "  (trait (Show a) (show ((x a)) -> i64)))\n" + "(module m\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (x i64))\n" + "  (def mk ((x i64)) -> Pt (make-pt x))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (pt-x p) 1000))))\n" + "(module n\n" + "  (import a)\n" + "  (export Pt mk)\n" + "  (struct Pt (u i64) (v i64))\n" + "  (def mk ((y i64)) -> Pt (make-pt y y))\n" + "  (impl (Show Pt) (def show ((p Pt)) -> i64 (+ (+ (pt-u p) (pt-v p)) 100))))\n" + "(import a)\n" + "(import m :as mm)\n" + "(import n :as nn)\n" + "(def go-check ((a i64) (b i64)) -> i64 (+ (* 1000 (show (mm/mk a))) (show (nn/mk b))))\n");
+  const pSt = xarParseLisp(sSameSt);
+  const pGo = xarParseLisp(sGoSt);
+  if (((head(pSt) === null) || (head(pGo) === null))) {
+    return [null, "same_struct=parse-err"];
+  } else {
+    return xarStMRenderSrc(sSameSt, tail(pSt), py("py")(js("js"), ts("ts"), erl("erl")), (() => {
+      const [goSrc, _a, _b, _c, _d] = xarRenderGoProgramSrc(sGoSt, tail(pGo), null);
+      const fg = xarPathJoin(td, "t9c_same_struct.go");
+      writeFile(fg, goSrc);
+      const [okGf, _eGf] = xarValidateGo(fg);
+      xarSafeUnlink(fg);
+      const okPyTxt = xarHasAll(py, "class A__Show_m_pt:", "class A__Show_n_pt:");
+      const okPyRun = xarStRunPy(td, "t9c_st_py", py, "m__make_pt = M__Pt\nn__make_pt = N__Pt\nm__pt_x = lambda p: p.x\nn__pt_u = lambda p: p.u\nn__pt_v = lambda p: p.v\nprint(main())", "[1003, 108]");
+      const okJsTxt = xarHasAll(js, "const A__Show_m_pt =", "const A__Show_n_pt =");
+      const okJsRun = xarStRunJs(td, "t9c_st_js", js, "const m__makePt=x=>new M__Pt(x), n__makePt=(u,v)=>new N__Pt(u,v), m__ptX=p=>p.x, n__ptU=p=>p.u, n__ptV=p=>p.v; console.log(main().map(String).join(','));", "1003,108");
+      const okTsRun = xarStRunTs(td, "t9c_st_ts", ts, "const makePt=(a:bigint,b?:bigint):any=>b===undefined?{x:a}:{u:a,v:b}, ptX=(p:any)=>p.x, ptU=(p:any)=>p.u, ptV=(p:any)=>p.v; console.log(main().map(String).join(','));", "1003,108");
+      const okErlRun = xarStRunErl(td, "t9c_st_erl", erl, "alien_mod:main()", "[1003,108]");
+      const okGoTxt = xarHasAll(goSrc, "type A__ShowMPt struct{}", "type A__ShowNPt struct{}");
+      const okGoRun = xarStRunGoEx(td, "t9c_st_go", goSrc, "func m__ptX(p M__Pt) int64 { return p.X }\nfunc n__ptU(p N__Pt) int64 { return p.U }\nfunc n__ptV(p N__Pt) int64 { return p.V }", "1007104");
+      const ok = (
+        al_truthy(okPyTxt)
+          ? (
+            al_truthy(okPyRun)
+              ? (
+                al_truthy(okJsTxt)
+                  ? (
+                    al_truthy(okJsRun)
+                      ? (
+                        al_truthy(okTsRun)
+                          ? (al_truthy(okErlRun) ? (al_truthy(okGf) ? (al_truthy(okGoTxt) ? okGoRun : null) : null) : null)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      return [
+        ok,
+        ("same_struct=" + ((al_truthy(okPyTxt) && al_truthy(okPyRun)) ? "P" : "p") + ((al_truthy(okJsTxt) && al_truthy(okJsRun)) ? "J" : "j") + (al_truthy(okTsRun) ? "T" : "t") + (al_truthy(okErlRun) ? "E" : "e") + ((al_truthy(okGf) && al_truthy(okGoTxt) && al_truthy(okGoRun)) ? "G" : "g"))
+      ];
+    })());
+  }
+}
+
+/**
+ * Self-test case 46: module-scoped traits, same-name traits across modules, cross-module caller impls
+ * through constrained generics (C++20 prototype hoisting), and same-named struct impls across modules
+ * across all 7 targets (Python, JS, TS, Rust, Go, C++20, and Erlang) with live execution checks.
+ */
+/** @caps (!io !fs !exec) */
+function xarStT9cModTraits(td) {
+  const sExp = ("(module m\n" + "  (export Ord)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "  (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y)))))\n" + "(import m)\n" + "(def main () -> (list i64) (list (cmp 7 2) (m/cmp 2 7) (cmp \"abc\" \"z\")))\n");
+  const sSame = ("(module m\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))\n" + "(module n\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x y))))\n" + "(import m :as mm)\n" + "(import n :as nn)\n" + "(def main () -> (list i64) (list (mm/cmp 7 2) (nn/cmp 7 2)))\n");
+  const sCross = ("(module m\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))\n" + "(import m :only (Ord cmp))\n" + "(struct Box (w i64))\n" + "(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 (- (box-w x) (box-w y))))\n" + "(def main () -> (list i64) (list (cmp 9 4) (m/cmp 1 3) (cmp (make-box 7) (make-box 2))))\n");
+  const sCallerGen = ("(module m\n" + "  (export Ord twice)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "  (def (twice (a Ord)) ((x a) (y a)) -> i64 (+ (cmp x y) (cmp x y))))\n" + "(import m)\n" + "(struct Box (w i64))\n" + "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n" + "(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 (- (box-w x) (box-w y))))\n" + "(def main () -> (list i64) (list (twice 5 2) (twice \"abcd\" \"z\") (twice (make-box 7) (make-box 2))))\n");
+  const sGo = ("(module m\n" + "  (export Ord)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "  (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y)))))\n" + "(module n\n" + "  (export Ord cmp)\n" + "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x y))))\n" + "(import m)\n" + "(import n :as nn)\n" + "(def go-check ((a i64) (b i64)) -> i64 (+ (* 100 (cmp a b)) (+ (* 10 (m/cmp b a)) (+ (cmp \"abc\" \"z\") (nn/cmp a b)))))\n");
+  const cppVecI64 = ("#include <iostream>\n" + "int main() { auto v = main_(); for (size_t i = 0; i < v.size(); ++i) std::cout << (i ? \",\" : \"\") << v[i]; std::cout << \"\\n\"; return 0; }");
+  const r1 = xarStT10Run5(td, "t9c_mod_exp", sExp, "print(main())", "console.log(main().map(String).join(','));", "console.log(main().map(String).join(','));", cppVecI64, "[5, -5, 2]", "5,-5,2", "[5,-5,2]", "5,-5,2");
+  const r2 = xarStT10Run5(td, "t9c_mod_same", sSame, "print(main())", "console.log(main().map(String).join(','));", "console.log(main().map(String).join(','));", cppVecI64, "[5, 9]", "5,9", "[5,9]", "5,9");
+  const r3 = xarStT10Run5(td, "t9c_mod_cross", sCross, "make_box = Box\nbox_w = lambda b: b.w\nprint(main())", "const makeBox=(w)=>new Box(w), boxW=b=>b.w; console.log(main().map(String).join(','));", "const makeBox=(w:bigint):Box=>({w}), boxW=(b:Box)=>b.w; console.log(main().map(String).join(','));", cppVecI64, "[5, -2, 5]", "5,-2,5", "[5,-2,5]", "5,-2,5");
+  const r4 = xarStT10Run5(td, "t9c_mod_caller_gen", sCallerGen, "make_box = Box\nbox_w = lambda b: b.w\nprint(main())", "const makeBox=(w)=>new Box(w), boxW=b=>b.w; console.log(main().map(String).join(','));", "const makeBox=(w:bigint):Box=>({w}), boxW=(b:Box)=>b.w; console.log(main().map(String).join(','));", cppVecI64, "[6, 6, 10]", "6,6,10", "[6,6,10]", "6,6,10");
+  const r5 = xarStT9cSameStruct(td);
+  const pSame = xarParseLisp(sSame);
+  const pCross = xarParseLisp(sCross);
+  const pGo = xarParseLisp(sGo);
+  if (((head(pSame) === null) || (head(pCross) === null) || (head(pGo) === null))) {
+    return xarStReport("t9c-mod-traits", null, "parse error in t9c-mod-traits fixtures");
+  } else {
+    const [rsSame, _a1, _b1, _c1, _d1] = xarRenderProgramSrc(sSame, tail(pSame), "rust", null);
+    const [rsCross, _a2, _b2, _c2, _d2] = xarRenderProgramSrc(sCross, tail(pCross), "rust", null);
+    const [goSrc, _a3, _b3, _c3, _d3] = xarRenderGoProgramSrc(sGo, tail(pGo), null);
+    const fr = xarPathJoin(td, "t9c_mod_same.rs");
+    const fg = xarPathJoin(td, "t9c_mod_traits.go");
+    writeFile(fr, rsSame);
+    writeFile(fg, goSrc);
+    const [okRs, eRs] = xarValidateRust(fr, td);
+    const [okGf, eGf] = xarValidateGo(fg);
+    xarSafeUnlink(fr);
+    xarSafeUnlink(fg);
+    const okGoRun = xarStRunGo(td, "t9c_mod_go", goSrc, "461");
+    const okRsTxt = xarHasAll(rsCross, "use crate::m::{Ord, cmp};", "impl crate::m::Ord for Box {");
+    const okGoTxt = xarHasAll(
+      goSrc,
+      "type M__Ord[A any] interface {",
+      "type N__Ord[A any] interface {",
+      "type M__OrdI64 struct{}",
+      "type N__OrdI64 struct{}",
+      "func m__cmp(",
+      "func n__cmp("
+    );
+    const ok = (
+      al_truthy(al_at(r1, 0n))
+        ? (
+          al_truthy(al_at(r2, 0n))
+            ? (
+              al_truthy(al_at(r3, 0n))
+                ? (
+                  al_truthy(al_at(r4, 0n))
+                    ? (
+                      al_truthy(al_at(r5, 0n))
+                        ? (
+                          al_truthy(okRs)
+                            ? (al_truthy(okGf) ? (al_truthy(okGoRun) ? (al_truthy(okRsTxt) ? okGoTxt : null) : null) : null)
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xarStReport("t9c-mod-traits", ok, (
+      al_truthy(ok)
+        ? "module-scoped traits (export, same-name m/n, cross-module impl, caller-side generic C++20, same-named struct impls) verified live across Py/JS/TS/Erl/C++20 + rustc + gofmt + go build"
+        : (al_at(r1, 1n) + " " + al_at(r2, 1n) + " " + al_at(r3, 1n) + " " + al_at(r4, 1n) + " " + al_at(r5, 1n) + " rs=" + xarOkstr(okRs, eRs) + " gofmt=" + xarOkstr(okGf, eGf) + " go-run=" + (al_truthy(okGoRun) ? "t" : "nil") + " rs-txt=" + (al_truthy(okRsTxt) ? "t" : "nil") + " go-txt=" + (al_truthy(okGoTxt) ? "t" : "nil"))
+    ));
+  }
 }
 
 /** Dispatch one numbered self-test case (1..45) in an isolated temp directory for `--st-case` worker subprocesses. */

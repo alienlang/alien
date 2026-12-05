@@ -2109,8 +2109,8 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		}
 	} else {
 		rawHd := alStr(hd)
-		btv := func() any { if alEqual(lang, "rust") { return xarRustCallBoundTv(rawHd, args, stbl) }; return nil }()
-		fn := func() any { if (!(btv == nil)) { return alCat(btv, "::", xarSanitizeIdent(rawHd, "rust", xarEnvKw(env))) }; return xarEnvLookupInOpt(rawHd, env, stbl, lang, nil) }()
+		btv := func() any { if alEqual(lang, "rust") { return xarRustCallBoundTvIn(rawHd, args, env, stbl) }; return nil }()
+		fn := func() any { if (!(btv == nil)) { return alCat(btv, "::", xarSanitizeIdent(xarKeyBase(rawHd), "rust", xarEnvKw(env))) }; return xarEnvLookupInOpt(rawHd, env, stbl, lang, nil) }()
 		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
 		vals1 := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang)) }; return vals0 }()
 		vals := func() any {
@@ -2121,8 +2121,7 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 				alHas(stbl, "__has_traits") &&
 				(alGet(xarEnvRmap(env), rawHd) == nil) &&
 				alTruthy(func() any {
-					mlow := stringDowncase(rawHd)
-					tl := xarMethodTrait(mlow, stbl)
+					tl, mlow := xarMethodTraitIn(rawHd, env, stbl)
 					return alAnd((!(tl == nil)), func() any { return xarTraitOwnsMethodP(tl, mlow, stbl) })
 				}())) {
 				return xarRustCoerceTraitStrArgs(args, vals1, stbl, nil)

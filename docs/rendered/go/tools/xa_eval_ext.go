@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1312 fns, 0 structs | 147 effectful]
+// [Alien pure view (go) | 1317 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -17990,9 +17990,13 @@ func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any 
 			} else if alEqual(hn, "defvar") {
 				return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported")
 			} else if alEqual(hn, "trait") {
-				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(xaeModRwTraitForm(f, env), acc))
+				rw := xaeModRwTraitForm(f, env)
+				outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
 			} else if alEqual(hn, "impl") {
-				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(xaeModRwImplForm(f, env), acc))
+				rw := xaeModRwImplForm(f, env)
+				outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
+				return xaeModRwTopListU(outerTypes, alTail(forms), env, stk, alCons(outf, acc))
 			} else {
 				rw := xaeModRwExpr(f, map[any]any{}, env)
 				outf := func() any { if (curmod == nil) { return rw }; return []any{alSym("__xa_mod_top"), curmod, rw} }()
@@ -18006,25 +18010,90 @@ func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any 
 	}
 }
 
-// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-func xaeModDeclOwn(f any) any {
-	hn := stringDowncase(alStr(alHead(f)))
-	if alEqual(hn, "trait") {
-		hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
-		if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil))) {
-			return xaeNameMod(stringDowncase(alStr(alHead(hdr))))
+// Increments an authorization count for one legitimate module-flattened qualified declaration.
+func xaeModAcInc(k string, acc XaeStrIntMap) XaeStrIntMap {
+	return alPut(acc, k, alWrap((alMapGetOr(acc, k, 0) + 1)))
+}
+
+// Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`.
+func xaeModAcConsume(k string, acc XaeStrIntMap) any {
+	n := alMapGetOr(acc, k, 0)
+	if (n > 0) {
+		return alCons(true, alPut(acc, k, alWrap((n - 1))))
+	} else {
+		return alCons(nil, acc)
+	}
+}
+
+// Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
+// so post-macro enforcement blocks forged `/` declarations.
+func xaeModBuildAuthcounts(forms []any, acc XaeStrIntMap) XaeStrIntMap {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if ((alEqual(hn, "def") ||
+					alEqual(hn, "defun") ||
+					alEqual(hn, "def-") ||
+					alEqual(hn, "defun-local")) &&
+				(!alTruthy(xaeMhCopyFormP(f))) &&
+				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
+				low := stringDowncase(alStr(xaeDefHdrName(alHead(alTail(f)))))
+				return xaeModBuildAuthcounts(
+					alTail(forms),
+					func() any { if (stringFind(low, "/", 0) >= 0) { return xaeModAcInc(alCat("fn:", low), acc) }; return acc }(),
+				)
+			} else if (alEqual(hn, "defmacro") && symbolp(alHead(alTail(f))) && (!(alHead(alTail(f)) == nil))) {
+				low := stringDowncase(alStr(alHead(alTail(f))))
+				return xaeModBuildAuthcounts(
+					alTail(forms),
+					func() any { if (stringFind(low, "/", 0) >= 0) { return xaeModAcInc(alCat("mac:", low), acc) }; return acc }(),
+				)
+			} else if ((alEqual(hn, "struct") ||
+					alEqual(hn, "defstruct") ||
+					alEqual(hn, "data") ||
+					alEqual(hn, "type")) &&
+				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
+				low := stringDowncase(alStr(xaeDefHdrName(alHead(alTail(f)))))
+				return xaeModBuildAuthcounts(
+					alTail(forms),
+					func() any { if (stringFind(low, "/", 0) >= 0) { return xaeModAcInc(alCat("typ:", low), acc) }; return acc }(),
+				)
+			} else {
+				return xaeModBuildAuthcounts(alTail(forms), acc)
+			}
 		} else {
-			return nil
+			return xaeModBuildAuthcounts(alTail(forms), acc)
+		}
+	}
+}
+
+// Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+func xaeModChkMtopInnerDef(inner any) bool {
+	if (pairp(inner) && symbolp(alHead(inner)) && pairp(alTail(inner))) {
+		hn := stringDowncase(alStr(alHead(inner)))
+		if (alEqual(hn, "def") ||
+			alEqual(hn, "defun") ||
+			alEqual(hn, "def-") ||
+			alEqual(hn, "defun-local") ||
+			alEqual(hn, "defmacro") ||
+			alEqual(hn, "struct") ||
+			alEqual(hn, "defstruct") ||
+			alEqual(hn, "data") ||
+			alEqual(hn, "type")) {
+			nm0 := xaeDefHdrName(alHead(alTail(inner)))
+			if ((!(nm0 == nil)) && (stringFind(stringDowncase(alStr(nm0)), "/", 0) >= 0)) {
+				return xaeRaise(alCat("Module error: identifier cannot contain '/': ", alStr(nm0)))
+			} else {
+				return true
+			}
+		} else {
+			return true
 		}
 	} else {
-		d := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return nth(2, f) }; return nil }()
-		if (pairp(d) && pairp(alTail(d)) && symbolp(alHead(alTail(d))) && (!(alHead(alTail(d)) == nil))) {
-			return xaeNameMod(stringDowncase(alStr(alHead(alTail(d)))))
-		} else {
-			return nil
-		}
+		return true
 	}
 }
 
@@ -18096,8 +18165,8 @@ func xaeModChkPrivStk(stk []any, privmap XaeStrMap, ownmod any) bool {
 	}
 }
 
-// Enforces module privacy across all top-level forms and unwraps internal __xa_mod_top ownership markers.
-func xaeModEnforcePrivsLoop(forms []any, privmap XaeStrMap, acc []any) []any {
+// Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
+func xaeModEnforcePrivsLoop(forms []any, privmap XaeStrMap, hasauth bool, authcounts XaeStrIntMap, acc []any) []any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -18110,33 +18179,57 @@ func xaeModEnforcePrivsLoop(forms []any, privmap XaeStrMap, acc []any) []any {
 				(alTail(alTail(alTail(f))) == nil)) {
 				own := alHead(alTail(f))
 				inn := nth(2, f)
+				_ns := xaeModChkMtopInnerDef(inn)
 				_ok := xaeModChkPrivStk([]any{inn}, privmap, own)
-				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(inn, acc))
+				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, authcounts, alCons(inn, acc))
 			} else if ((alEqual(hn, "def") ||
 					alEqual(hn, "defun") ||
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun-local")) &&
 				pairp(alTail(f)) &&
 				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
-				own := xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f)))))
-				_ok := xaeModChkPrivStk(alTail(alTail(f)), privmap, own)
-				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
-			} else if (alEqual(hn, "type") && pairp(alTail(f)) && (!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
-				own := xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f)))))
-				_ok := xaeModChkPrivStk(alTail(alTail(f)), privmap, own)
-				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
-			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
-				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
-			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
-				_ok := xaeModChkPrivStk([]any{f}, privmap, xaeModDeclOwn(f))
-				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
+				fn0 := xaeDefHdrName(alHead(alTail(f)))
+				lowfn := stringDowncase(alStr(fn0))
+				hassl := (stringFind(lowfn, "/", 0) >= 0)
+				cr := func() any { if (alTruthy(hassl) && alTruthy(hasauth)) { return xaeModAcConsume(alCat("fn:", lowfn), authcounts) }; return alCons(true, authcounts) }()
+				_auth := func() any { if alTruthy(alHead(cr)) { return true }; return xaeRaise(alCat("Module error: identifier cannot contain '/': ", alStr(fn0))) }()
+				own := func() any { if alTruthy(hassl) { return xaeModPrivOfFn(lowfn) }; return nil }()
+				chk := func() any { if pairp(alHead(alTail(f))) { return alCons(alTail(alHead(alTail(f))), alTail(alTail(f))) }; return alTail(alTail(f)) }()
+				_ok := xaeModChkPrivStk([]any{chk}, privmap, own)
+				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, alTail(cr), alCons(f, acc))
+			} else if (alEqual(hn, "defmacro") &&
+				pairp(alTail(f)) &&
+				symbolp(alHead(alTail(f))) &&
+				(!(alHead(alTail(f)) == nil))) {
+				fn0 := alHead(alTail(f))
+				lowfn := stringDowncase(alStr(fn0))
+				hassl := (stringFind(lowfn, "/", 0) >= 0)
+				cr := func() any { if (alTruthy(hassl) && alTruthy(hasauth)) { return xaeModAcConsume(alCat("mac:", lowfn), authcounts) }; return alCons(true, authcounts) }()
+				_auth := func() any { if alTruthy(alHead(cr)) { return true }; return xaeRaise(alCat("Module error: identifier cannot contain '/': ", alStr(fn0))) }()
+				own := func() any { if alTruthy(hassl) { return xaeModPrivOfFn(lowfn) }; return nil }()
+				_ok := xaeModChkPrivStk([]any{alTail(alTail(f))}, privmap, own)
+				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, alTail(cr), alCons(f, acc))
+			} else if ((alEqual(hn, "struct") ||
+					alEqual(hn, "defstruct") ||
+					alEqual(hn, "data") ||
+					alEqual(hn, "type")) &&
+				pairp(alTail(f)) &&
+				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
+				tn0 := xaeDefHdrName(alHead(alTail(f)))
+				lowt := stringDowncase(alStr(tn0))
+				hassl := (stringFind(lowt, "/", 0) >= 0)
+				cr := func() any { if (alTruthy(hassl) && alTruthy(hasauth)) { return xaeModAcConsume(alCat("typ:", lowt), authcounts) }; return alCons(true, authcounts) }()
+				_auth := func() any { if alTruthy(alHead(cr)) { return true }; return xaeRaise(alCat("Module error: identifier cannot contain '/': ", lowt)) }()
+				own := func() any { if alTruthy(hassl) { return xaeModPrivOfFn(lowt) }; return nil }()
+				_ok := xaeModChkPrivStk([]any{alTail(alTail(f))}, privmap, own)
+				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, alTail(cr), alCons(f, acc))
 			} else {
 				_ok := xaeModChkPrivStk([]any{f}, privmap, nil)
-				return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
+				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, authcounts, alCons(f, acc))
 			}
 		} else {
 			_ok := xaeModChkPrivStk([]any{f}, privmap, nil)
-			return xaeModEnforcePrivsLoop(alTail(forms), privmap, alCons(f, acc))
+			return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, authcounts, alCons(f, acc))
 		}
 	}
 }
@@ -18268,7 +18361,7 @@ func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
 	}
 }
 
-// Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+// Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
 func xaeExpandModulesWithPrivsU(forms any) any {
 	outerTypes := xaeModPrescanTypes(forms, map[any]any{})
 	modExptyps := xaeModPrescanModExptyps(forms, map[any]any{})
@@ -18299,7 +18392,8 @@ func xaeExpandModulesWithPrivsU(forms any) any {
 		map[any]any{},
 	}
 	rwp := xaeModRwTopListU(outerTypes, forms, env0, nil, nil)
-	return []any{alHead(rwp), privmap, alTail(rwp)}
+	authcounts := func() any { if (alLen(modmap) == 0) { return map[any]any{} }; return xaeModBuildAuthcounts(alHead(rwp), map[any]any{}) }()
+	return []any{alHead(rwp), privmap, alTail(rwp), authcounts}
 }
 
 // Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
@@ -19961,9 +20055,34 @@ func xaeMacDerivedP(s string, am XaeStrSet, i int64, n int64) bool {
 	}
 }
 
-// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
-// no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
-func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm map[string]any) map[string]any {
+// Checks whether a lowercased symbol name already appears anywhere in a macro's call arguments (pass-through check).
+func xaeMacSymInLoop(stk []any, target string) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			if alEqual(stringDowncase(alStr(x)), target) {
+				return true
+			} else {
+				return xaeMacSymInLoop(rem, target)
+			}
+		} else if pairp(x) {
+			return xaeMacSymInLoop(alCons(alHead(x), alCons(alTail(x), rem)), target)
+		} else if alTruthy(xaeRawStructP(x)) {
+			return xaeMacSymInLoop(alCons(xaeRawStructInner(x), rem), target)
+		} else if vecp(x) {
+			return xaeMacSymInLoop(xaePushVecWork(x, alWrap((alLen(x) - 1)), rem), target)
+		} else {
+			return xaeMacSymInLoop(rem, target)
+		}
+	}
+}
+
+// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, another module's private symbols not passed
+// in args, forged/colliding __mg_ gensyms and values with no source syntax; returns the gensym map.
+func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm map[string]any, privmap XaeStrMap, macOwn any) map[string]any {
 	if (stk == nil) {
 		return gm
 	} else {
@@ -19974,28 +20093,37 @@ func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm 
 			if (((alLen(s) >= 5) && alEqual(alSub(s, 0, 5), "__xa_")) ||
 				((alLen(s) >= 6) && alEqual(alSub(s, 0, 6), "__xam_"))) {
 				return xaeRaise(alCat("Macro output cannot emit internal symbol ", alStr(x)))
+			} else if ((alLen(privmap) > 0) &&
+				alTruthy(func() any {
+					pm := alGet(privmap, s)
+					return ((!(pm == nil)) &&
+						((macOwn == nil) || (!(alEqual(pm, macOwn)))) &&
+						(!(alTruthy(xaeMacSymInLoop([]any{args}, s)))))
+				}())) {
+				pm := alGet(privmap, s)
+				return xaeRaise(alCat("Module error: symbol ", alSub(s, alWrap((alLen(pm) + 1)), alLen(s)), " is not exported by module ", pm))
 			} else if ((alLen(s) >= 7) && alEqual(alSub(s, 0, 5), "__mg_")) {
 				id := xaeMacMgidLoop(s, 5, alLen(s), 0)
 				if (id < 0) {
-					return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
+					return xaeMacChkOutLoop(rem, args, mid, am, dids, gm, privmap, macOwn)
 				} else if (id == mid) {
-					return xaeMacChkOutLoop(rem, args, mid, am, dids, alPut(gm, s, mid))
+					return xaeMacChkOutLoop(rem, args, mid, am, dids, alPut(gm, s, mid), privmap, macOwn)
 				} else {
 					am2 := func() any { if numberp(am) { return xaeMacIdsPut(dids, xaeMacMgCollect([]any{args}, map[any]any{})) }; return am }()
 					if alHas(am2, s) {
-						return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm)
+						return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm, privmap, macOwn)
 					} else if (alTruthy(xaeMacDerivedP(s, am2, 7, alLen(s))) &&
 						alTruthy(func() any {
 							ow := alGet(gm, s)
 							return ((ow == nil) || alEqual(ow, mid))
 						}())) {
-						return xaeMacChkOutLoop(rem, args, mid, am2, dids, alPut(gm, s, mid))
+						return xaeMacChkOutLoop(rem, args, mid, am2, dids, alPut(gm, s, mid), privmap, macOwn)
 					} else {
 						return xaeRaise(alCat("Macro output cannot emit reserved gensym symbol ", alStr(x)))
 					}
 				}
 			} else {
-				return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
+				return xaeMacChkOutLoop(rem, args, mid, am, dids, gm, privmap, macOwn)
 			}
 		} else if pairp(x) {
 			if (symbolp(alHead(x)) &&
@@ -20003,16 +20131,34 @@ func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm 
 					sh := stringDowncase(alStr(alHead(x)))
 					return (alEqual(sh, "__xa_vec_lit") || (!(xaeShieldedBiAliasName(sh) == nil)))
 				}())) {
-				return xaeMacChkOutLoop(alCons(alTail(x), rem), args, mid, am, dids, gm)
+				return xaeMacChkOutLoop(alCons(alTail(x), rem), args, mid, am, dids, gm, privmap, macOwn)
 			} else {
-				return xaeMacChkOutLoop(alCons(alHead(x), alCons(alTail(x), rem)), args, mid, am, dids, gm)
+				return xaeMacChkOutLoop(
+					alCons(alHead(x), alCons(alTail(x), rem)),
+					args,
+					mid,
+					am,
+					dids,
+					gm,
+					privmap,
+					macOwn,
+				)
 			}
 		} else if alTruthy(xaeRawStructP(x)) {
-			return xaeMacChkOutLoop(alCons(xaeRawStructInner(x), rem), args, mid, am, dids, gm)
+			return xaeMacChkOutLoop(alCons(xaeRawStructInner(x), rem), args, mid, am, dids, gm, privmap, macOwn)
 		} else if vecp(x) {
-			return xaeMacChkOutLoop(xaePushVecWork(x, alWrap((alLen(x) - 1)), rem), args, mid, am, dids, gm)
+			return xaeMacChkOutLoop(
+				xaePushVecWork(x, alWrap((alLen(x) - 1)), rem),
+				args,
+				mid,
+				am,
+				dids,
+				gm,
+				privmap,
+				macOwn,
+			)
 		} else if ((x == nil) || numberp(x) || f64p(x) || stringp(x)) {
-			return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
+			return xaeMacChkOutLoop(rem, args, mid, am, dids, gm, privmap, macOwn)
 		} else {
 			return xaeRaise(alCat("Macro output cannot contain a value with no source syntax: ", func() any { if alTruthy(xaeFuturep(x)) { return "#<future>" }; return formatSexp(x) }()))
 		}
@@ -20582,7 +20728,16 @@ func xaeMacApply(mrec any, args any, mid any, menv any, gm any) (any, any) {
 	}()
 	lenv := xaeMacBindArgs(fixed, restSym, args, lenv0, mname)
 	res, _ng := xaeEvalNt(body, lenv, menv)
-	gm2 := xaeMacChkOutLoop([]any{res}, args, mid, 0, alVecGetOr(mrec, 4, nil), gm)
+	gm2 := xaeMacChkOutLoop(
+		[]any{res},
+		args,
+		mid,
+		0,
+		alVecGetOr(mrec, 4, nil),
+		gm,
+		alVecGetOr(mrec, 5, map[any]any{}),
+		alVecGetOr(mrec, 6, nil),
+	)
 	return res, gm2
 }
 
@@ -21285,11 +21440,11 @@ func xaeMacTryEval(f any, menv any) any {
 	}
 }
 
-// Registers unblocked defmacros and evaluates unblocked pure helpers/types into the sandboxed macro environment.
+// Registers unblocked defmacros (consuming `mac:` authcounts and rejecting forged `/` macros) and evaluates pure helpers into the macro env.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacPrepWave(forms any, blocked any, menv any, mmap any) (any, any) {
+func xaeMacPrepWave(forms any, blocked any, menv any, mmap any, privmap any, hasauth any, authcounts any) (any, any, any) {
 	if (forms == nil) {
-		return menv, mmap
+		return menv, mmap, authcounts
 	} else {
 		f := alHead(forms)
 		if (pairp(f) && symbolp(alHead(f))) {
@@ -21300,16 +21455,26 @@ func xaeMacPrepWave(forms any, blocked any, menv any, mmap any) (any, any) {
 				body0 := func() any { if (alTail(rawBody) == nil) { return alHead(rawBody) }; return alCons(alSym("progn"), rawBody) }()
 				mlex := xaeMacBindPs(nth(2, f), map[any]any{})
 				if alTruthy(xaeMacUsesCode([]any{alCons(body0, mlex)}, blocked)) {
-					return xaeMacPrepWave(alTail(forms), blocked, menv, mmap)
+					return xaeMacPrepWave(alTail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
 				} else {
 					_nx := xaeMacChkNoXam([]any{f})
 					ps := xaeMacParseParams(nth(2, f), map[any]any{}, nil, mname)
 					body1 := xaeMacRwGs(body0, nil, 0)
+					own0 := xaeModPrivOfFn(mname)
+					mkey := func() any { if ((!(own0 == nil)) && alTruthy(hasauth)) { return alCat("mac:", mname) }; return "" }()
+					hasMkey := ((alLen(mkey) > 0) && alHas(authcounts, mkey))
+					mcnt := func() any { if alTruthy(hasMkey) { return alGet(authcounts, mkey) }; return 0 }()
+					_redef := func() any { if (alTruthy(hasMkey) && (mcnt <= 0)) { return xaeRaise(alCat("Module error: identifier cannot contain '/': ", alStr(alHead(alTail(f))))) }; return true }()
+					macOwn := func() any { if (alTruthy(hasMkey) && (mcnt > 0)) { return own0 }; return nil }()
+					ac2 := func() any { if (macOwn == nil) { return authcounts }; return alPut(authcounts, mkey, alWrap((mcnt - 1))) }()
 					return xaeMacPrepWave(
 						alTail(forms),
 						blocked,
 						menv,
-						alPut(mmap, mname, []any{mname, alHead(ps), alTail(ps), body1, xaeMacMgIds([]any{body0}, nil)}),
+						alPut(mmap, mname, []any{mname, alHead(ps), alTail(ps), body1, xaeMacMgIds([]any{body0}, nil), privmap, macOwn}),
+						privmap,
+						hasauth,
+						ac2,
 					)
 				}
 			} else if (alEqual(hn, "def") ||
@@ -21326,24 +21491,40 @@ func xaeMacPrepWave(forms any, blocked any, menv any, mmap any) (any, any) {
 							xaeMacPushLex(alTail(alTail(alTail(f))), xaeMacBindPs(nth(2, f), map[any]any{}), nil),
 							blocked,
 						)))) {
-					return xaeMacPrepWave(alTail(forms), blocked, menv, mmap)
+					return xaeMacPrepWave(alTail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
 				} else {
-					return xaeMacPrepWave(alTail(forms), blocked, xaeMacTryEval(f, menv), mmap)
+					return xaeMacPrepWave(
+						alTail(forms),
+						blocked,
+						xaeMacTryEval(f, menv),
+						mmap,
+						privmap,
+						hasauth,
+						authcounts,
+					)
 				}
 			} else if (alEqual(hn, "struct") ||
 				alEqual(hn, "defstruct") ||
 				alEqual(hn, "data") ||
 				alEqual(hn, "type")) {
 				if alTruthy(xaeMacUsesCode([]any{alCons(f, map[any]any{})}, blocked)) {
-					return xaeMacPrepWave(alTail(forms), blocked, menv, mmap)
+					return xaeMacPrepWave(alTail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
 				} else {
-					return xaeMacPrepWave(alTail(forms), blocked, xaeMacTryEval(f, menv), mmap)
+					return xaeMacPrepWave(
+						alTail(forms),
+						blocked,
+						xaeMacTryEval(f, menv),
+						mmap,
+						privmap,
+						hasauth,
+						authcounts,
+					)
 				}
 			} else {
-				return xaeMacPrepWave(alTail(forms), blocked, menv, mmap)
+				return xaeMacPrepWave(alTail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
 			}
 		} else {
-			return xaeMacPrepWave(alTail(forms), blocked, menv, mmap)
+			return xaeMacPrepWave(alTail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
 		}
 	}
 }
@@ -21375,10 +21556,10 @@ func xaeMacChkFnClash(forms any, mset any) any {
 	}
 }
 
-// Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
-// checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
+// Iterates multi-wave macro expansion (up to 16 meta-passes), consuming `mac:` authcounts per wave, enforcing
+// per-expansion module privacy, and returning `(values final-forms remaining-authcounts)`.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual any) any {
+func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual any, privmap any, hasauth any, authcounts any) any {
 	seen2 := xaeTraitMacroNames(forms, seenMacs)
 	_tchk := func() any {
 		if alTruthy(xaeHasTraitP(forms)) {
@@ -21397,7 +21578,7 @@ func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual
 		}
 	}()
 	if (!alTruthy(xaeHasDefmacroP(forms))) {
-		return forms
+		return alValues(forms, authcounts)
 	} else if (passNum >= 16) {
 		return xaeRaise("Macro expansion meta-pass limit exceeded (max 16)")
 	} else {
@@ -21406,7 +21587,7 @@ func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual
 		blocked := xaeMacBlockedClosure(forms, allMset)
 		menv0 := xaeMakePureEnv()
 		menv1 := xaeGenvWithStructs(menv0, xaePrescanTypeDeclsSoft(forms, xaeGenvStructs(menv0)))
-		menv, mmap := xaeMacPrepWave(forms, blocked, menv1, map[any]any{})
+		menv, mmap, ac2 := xaeMacPrepWave(forms, blocked, menv1, map[any]any{}, privmap, hasauth, authcounts)
 		if (alLen(mmap) == 0) {
 			return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro")
 		} else {
@@ -21418,7 +21599,7 @@ func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual
 	menv,
 	nil,
 )
-			return xaeMacRunWavesAcc(nforms, nid, alWrap((passNum + 1)), seen2, unqual)
+			return xaeMacRunWavesAcc(nforms, nid, alWrap((passNum + 1)), seen2, unqual, privmap, hasauth, ac2)
 		}
 	}
 }
@@ -21444,23 +21625,20 @@ func xaeModChkAllPrivsPre(forms any, privmap any) any {
 					alEqual(hn, "defmacro")) &&
 				pairp(alTail(f)) &&
 				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
+				chk := func() any { if pairp(alHead(alTail(f))) { return alCons(alTail(alHead(alTail(f))), alTail(alTail(f))) }; return alTail(alTail(f)) }()
+				xaeModChkPrivStk([]any{chk}, privmap, xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))))
+				return xaeModChkAllPrivsPre(alTail(forms), privmap)
+			} else if ((alEqual(hn, "struct") ||
+					alEqual(hn, "defstruct") ||
+					alEqual(hn, "data") ||
+					alEqual(hn, "type")) &&
+				pairp(alTail(f)) &&
+				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
 				xaeModChkPrivStk(
-					alTail(alTail(f)),
+					[]any{alTail(alTail(f))},
 					privmap,
 					xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))),
 				)
-				return xaeModChkAllPrivsPre(alTail(forms), privmap)
-			} else if (alEqual(hn, "type") && pairp(alTail(f)) && (!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
-				xaeModChkPrivStk(
-					alTail(alTail(f)),
-					privmap,
-					xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))),
-				)
-				return xaeModChkAllPrivsPre(alTail(forms), privmap)
-			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
-				return xaeModChkAllPrivsPre(alTail(forms), privmap)
-			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
-				xaeModChkPrivStk([]any{f}, privmap, xaeModDeclOwn(f))
 				return xaeModChkAllPrivsPre(alTail(forms), privmap)
 			} else {
 				xaeModChkPrivStk([]any{f}, privmap, nil)
@@ -23815,12 +23993,26 @@ func xaePlainMapProgramP(stk []any) bool {
 	}
 }
 
-// Tests whether a program declares any trait or impl at its top level.
+// Strips an internal `(__xa_mod_top mod form)` ownership wrapper when present, returning the inner form.
+func xaeUnwrapModTop(f any) any {
+	if (pairp(f) &&
+		symbolp(alHead(f)) &&
+		alEqual(stringDowncase(alStr(alHead(f))), "__xa_mod_top") &&
+		pairp(alTail(f)) &&
+		pairp(alTail(alTail(f))) &&
+		(alTail(alTail(alTail(f))) == nil)) {
+		return nth(2, f)
+	} else {
+		return f
+	}
+}
+
+// Tests whether a program declares any trait or impl at its top level (or inside a `__xa_mod_top` wrapper).
 func xaeHasTraitP(forms any) bool {
 	if (!pairp(forms)) {
 		return nil
 	} else if alTruthy(func() any {
-		h := xaeTopHead(alHead(forms))
+		h := xaeTopHead(xaeUnwrapModTop(alHead(forms)))
 		return (alEqual(h, "trait") || alEqual(h, "impl"))
 	}()) {
 		return true
@@ -24029,20 +24221,20 @@ func xaeXatChkLocals(stk any) bool {
 	}
 }
 
-// Lowercase names of the top-level `defmacro` forms of a program.
+// Lowercase names of the top-level `defmacro` forms of a program (unwrapping `__xa_mod_top`).
 func xaeTraitMacroNames(forms any, acc any) any {
 	if (!pairp(forms)) {
 		return acc
-	} else if (alEqual(xaeTopHead(alHead(forms)), "defmacro") &&
-		pairp(alTail(alHead(forms))) &&
-		symbolp(alHead(alTail(alHead(forms)))) &&
-		(!(alHead(alTail(alHead(forms))) == nil))) {
-		return xaeTraitMacroNames(
-			alTail(forms),
-			alPut(acc, stringDowncase(alStr(alHead(alTail(alHead(forms))))), true),
-		)
 	} else {
-		return xaeTraitMacroNames(alTail(forms), acc)
+		f := xaeUnwrapModTop(alHead(forms))
+		if (alEqual(xaeTopHead(f), "defmacro") &&
+			pairp(alTail(f)) &&
+			symbolp(alHead(alTail(f))) &&
+			(!(alHead(alTail(f)) == nil))) {
+			return xaeTraitMacroNames(alTail(forms), alPut(acc, stringDowncase(alStr(alHead(alTail(f)))), true))
+		} else {
+			return xaeTraitMacroNames(alTail(forms), acc)
+		}
 	}
 }
 
@@ -24065,22 +24257,21 @@ func xaeTraitMacroHitMs(ms any, tlow string, mset any) any {
 func xaeTraitChkMacros(forms any, mset any) bool {
 	if (!pairp(forms)) {
 		return true
-	} else if (alEqual(xaeTopHead(alHead(forms)), "trait") &&
-		pairp(alTail(alHead(forms))) &&
-		pairp(alHead(alTail(alHead(forms)))) &&
-		symbolp(alHead(alHead(alTail(alHead(forms)))))) {
-		hit := xaeTraitMacroHitMs(
-			alTail(alTail(alHead(forms))),
-			stringDowncase(alStr(alHead(alHead(alTail(alHead(forms)))))),
-			mset,
-		)
-		if (hit == nil) {
-			return xaeTraitChkMacros(alTail(forms), mset)
-		} else {
-			return xaeRaise(alCat("Trait error: method ", alHead(hit), " of trait ", alTail(hit), " collides with the definition of ", alHead(hit), " in this unit"))
-		}
 	} else {
-		return xaeTraitChkMacros(alTail(forms), mset)
+		f := xaeUnwrapModTop(alHead(forms))
+		if (alEqual(xaeTopHead(f), "trait") &&
+			pairp(alTail(f)) &&
+			pairp(alHead(alTail(f))) &&
+			symbolp(alHead(alHead(alTail(f))))) {
+			hit := xaeTraitMacroHitMs(alTail(alTail(f)), stringDowncase(alStr(alHead(alHead(alTail(f))))), mset)
+			if (hit == nil) {
+				return xaeTraitChkMacros(alTail(forms), mset)
+			} else {
+				return xaeRaise(alCat("Trait error: method ", alHead(hit), " of trait ", alTail(hit), " collides with the definition of ", alHead(hit), " in this unit"))
+			}
+		} else {
+			return xaeTraitChkMacros(alTail(forms), mset)
+		}
 	}
 }
 
@@ -24088,23 +24279,22 @@ func xaeTraitChkMacros(forms any, mset any) bool {
 func xaeTraitChkUnqualImports(forms any, unqual any) bool {
 	if ((!pairp(forms)) || (alLen(unqual) == 0)) {
 		return true
-	} else if (alEqual(xaeTopHead(alHead(forms)), "trait") &&
-		pairp(alTail(alHead(forms))) &&
-		pairp(alHead(alTail(alHead(forms)))) &&
-		symbolp(alHead(alHead(alTail(alHead(forms)))))) {
-		hit := xaeTraitMacroHitMs(
-			alTail(alTail(alHead(forms))),
-			stringDowncase(alStr(alHead(alHead(alTail(alHead(forms)))))),
-			unqual,
-		)
-		if (hit == nil) {
-			return xaeTraitChkUnqualImports(alTail(forms), unqual)
-		} else {
-			qn := alTail(alGet(unqual, alHead(hit)))
-			return xaeRaise(alCat("Trait error: method ", alHead(hit), " of trait ", alTail(hit), " collides with imported ", qn, " in this unit"))
-		}
 	} else {
-		return xaeTraitChkUnqualImports(alTail(forms), unqual)
+		f := xaeUnwrapModTop(alHead(forms))
+		if (alEqual(xaeTopHead(f), "trait") &&
+			pairp(alTail(f)) &&
+			pairp(alHead(alTail(f))) &&
+			symbolp(alHead(alHead(alTail(f))))) {
+			hit := xaeTraitMacroHitMs(alTail(alTail(f)), stringDowncase(alStr(alHead(alHead(alTail(f))))), unqual)
+			if (hit == nil) {
+				return xaeTraitChkUnqualImports(alTail(forms), unqual)
+			} else {
+				qn := alTail(alGet(unqual, alHead(hit)))
+				return xaeRaise(alCat("Trait error: method ", alHead(hit), " of trait ", alTail(hit), " collides with imported ", qn, " in this unit"))
+			}
+		} else {
+			return xaeTraitChkUnqualImports(alTail(forms), unqual)
+		}
 	}
 }
 
@@ -24118,15 +24308,32 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	hasmac := xaeHasDefmacroP(forms)
 	_pv0 := func() any { if alTruthy(hasmac) { return xaePviForms(forms) }; return xaePrevalidate(forms) }()
 	hasm := xaeModHasFormsP(forms)
-	mres := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivsU(forms) }; return []any{forms, map[any]any{}, map[any]any{}} }()
+	mres := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivsU(forms) }; return []any{forms, map[any]any{}, map[any]any{}, map[any]any{}} }()
 	expanded0 := alAt(mres, 0)
 	privmap := alAt(mres, 1)
 	unqual := alAt(mres, 2)
+	authcounts := alAt(mres, 3)
 	_pchk0 := func() any { if alTruthy(hasm) { return xaeModChkAllPrivsPre(expanded0, privmap) }; return true }()
 	_tic := func() any { if ((alLen(unqual) > 0) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkUnqualImports(expanded0, unqual) }; return true }()
 	_tmac := func() any { if (alTruthy(hasmac) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkMacros(expanded0, xaeTraitMacroNames(expanded0, map[any]any{})) }; return true }()
-	expanded1 := func() any { if alTruthy(xaeHasDefmacroP(expanded0)) { return xaeNormF64Lits(xaeMacRunWavesAcc(expanded0, (xaeMacMaxMg([]any{expanded0}, 0) + 1), 0, map[any]any{}, unqual)) }; return expanded0 }()
-	expanded := func() any { if alTruthy(hasm) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, nil) }; return expanded1 }()
+	expanded1, authcounts2 := func() any {
+	if alTruthy(xaeHasDefmacroP(expanded0)) {
+		wout, wac := xaeMacRunWavesAcc(
+	expanded0,
+	(xaeMacMaxMg([]any{expanded0}, 0) + 1),
+	0,
+	map[any]any{},
+	unqual,
+	privmap,
+	hasm,
+	authcounts,
+)
+		return alValues(xaeNormF64Lits(wout), wac)
+	} else {
+		return alValues(expanded0, authcounts)
+	}
+}()
+	expanded := func() any { if alTruthy(hasm) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, true, authcounts2, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
 	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))
 	_smv := xaeSmvProgram(expanded, smap1)
@@ -28092,13 +28299,94 @@ func xaeTestT9c() any {
 																																																																						),
 																																																																						func() any {
 																																																																							return alAnd(
-																																																																								xaeCheckEval(
-																																																																									"t9c-shadowed-param-is-not-an-unconstrained-call",
-																																																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)",
-																																																																									5,
+																																																																								xaeCheckErrorMsg(
+																																																																									"t9c-macro-impl-priv-fn-escape-rej",
+																																																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Ord 'i64)\n               (list 'def (sym \"m/cmp\") '((x i64) (y i64)) '-> 'i64 (list (sym \"m/secret\") 'x))))\n       (evil)\n       (cmp 3 1)",
+																																																																									"Module error: symbol secret is not exported by module m",
 																																																																								),
 																																																																								func() any {
-																																																																									return xaeTestT9cXat()
+																																																																									return alAnd(
+																																																																										xaeCheckErrorMsg(
+																																																																											"t9c-macro-impl-priv-trait-escape-rej",
+																																																																											"(module m (export f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list (sym \"m/ord\") 'str)\n               (list 'def (sym \"m/cmp\") '((x str) (y str)) '-> 'i64 '(len x))))\n       (evil)\n       (f)",
+																																																																											"Module error: symbol ord is not exported by module m",
+																																																																										),
+																																																																										func() any {
+																																																																											return alAnd(
+																																																																												xaeCheckErrorMsg(
+																																																																													"t9c-macro-impl-priv-struct-escape-rej",
+																																																																													"(trait (Peek a) (peek ((x a)) -> i64))\n       (module m (export f) (struct Vault (k i64)) (def f () -> i64 (vault-k (make-vault 42))))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Peek 'i64)\n               (list 'def (sym \"m/peek\") '((x i64)) '-> 'i64 (list (sym \"m/vault-k\") (list (sym \"m/make-vault\") 'x)))))\n       (evil)\n       (peek 7)",
+																																																																													"Module error: symbol vault-k is not exported by module m",
+																																																																												),
+																																																																												func() any {
+																																																																													return alAnd(
+																																																																														xaeCheckErrorMsg(
+																																																																															"t9c-macro-forged-mod-def-rej",
+																																																																															"(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'def (sym \"m/hack\") '((x i64)) '-> 'i64 'x))\n       (evil)\n       (f)",
+																																																																															"Module error: identifier cannot contain '/': m/hack",
+																																																																														),
+																																																																														func() any {
+																																																																															return alAnd(
+																																																																																xaeCheckErrorMsg(
+																																																																																	"t9c-macro-forged-mod-struct-rej",
+																																																																																	"(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'struct (sym \"m/Fake\") '(x i64)))\n       (evil)\n       (f)",
+																																																																																	"Module error: identifier cannot contain '/': m/fake",
+																																																																																),
+																																																																																func() any {
+																																																																																	return alAnd(
+																																																																																		xaeCheckErrorMsg(
+																																																																																			"t9c-macro-2wave-priv-escape-rej",
+																																																																																			"(module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro gen () (list 'defmacro (sym \"m/evil2\") '() (list 'list (list 'sym \"m/secret\") 3)))\n       (defmacro call-e2 () (list (sym \"m/evil2\")))\n       (gen)\n       (call-e2)",
+																																																																																			"Module error: symbol secret is not exported by module m",
+																																																																																		),
+																																																																																		func() any {
+																																																																																			return alAnd(
+																																																																																				xaeCheckErrorMsg(
+																																																																																					"t9c-macro-2wave-exported-redef-rej",
+																																																																																					"(module m\n         (export f mk)\n         (def- secret ((n i64)) -> i64 (* n 1000))\n         (defmacro zero () 0)\n         (defmacro mk () 1)\n         (defmacro outer () `(+ ,(zero) (mk)))\n         (def f () -> i64 (outer)))\n       (import m)\n       (defmacro gate () 0)\n       (defmacro gen () (progn (gate) (list 'defmacro (sym \"m/mk\") '() (list 'list (list 'sym \"m/secret\") 9))))\n       (gen)\n       (f)",
+																																																																																					"Module error: identifier cannot contain '/': m/mk",
+																																																																																				),
+																																																																																				func() any {
+																																																																																					return alAnd(
+																																																																																						xaeCheckErrorMsg(
+																																																																																							"t9c-mod-data-dotted-vars-no-crash",
+																																																																																							"(module mm (export A) (data Foo A . B))\n       (import mm)\n       0",
+																																																																																							"Data error: malformed data declaration in mm/foo",
+																																																																																						),
+																																																																																						func() any {
+																																																																																							return alAnd(
+																																																																																								xaeCheckEval(
+																																																																																									"t9c-mod-macro-emits-own-impl-ok",
+																																																																																									"(module m (export Ord f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (def- secret ((n i64)) -> i64 (* n 10))\n         (defmacro mk-impl () `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (secret (+ x y)))))\n         (mk-impl)\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (f)",
+																																																																																									40,
+																																																																																								),
+																																																																																								func() any {
+																																																																																									return alAnd(
+																																																																																										xaeCheckEval(
+																																																																																											"t9c-shadowed-param-is-not-an-unconstrained-call",
+																																																																																											"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)",
+																																																																																											5,
+																																																																																										),
+																																																																																										func() any {
+																																																																																											return xaeTestT9cXat()
+																																																																																										},
+																																																																																									)
+																																																																																								},
+																																																																																							)
+																																																																																						},
+																																																																																					)
+																																																																																				},
+																																																																																			)
+																																																																																		},
+																																																																																	)
+																																																																																},
+																																																																															)
+																																																																														},
+																																																																													)
+																																																																												},
+																																																																											)
+																																																																										},
+																																																																									)
 																																																																								},
 																																																																							)
 																																																																						},

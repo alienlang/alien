@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 269 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1179,10 +1179,25 @@ function xarCppTupleAlvalLoop(n, acc) {
   }
 }
 
-/** C++ name of a trait concept, honoring the declaration's own casing. */
+/** C++ name of a trait concept resolved in `env`, qualifying cross-namespace traits as `m::Ord`. */
+/** @param {string} traw @returns {string} */
+function xarCppTraitNameIn(traw, env, stbl, kw) {
+  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+  const tmod = xarKeyMod(tkey);
+  const tbase = xarKeyBase(tkey);
+  const pbase = xarPascalIdent(al_map_get_or(stbl, ("__trait_pascal_" + tkey), tbase), kw);
+  const cm = ((env === null) ? null : xarEnvCurmod(env));
+  if (((!(tmod === null)) && (!(al_equal(cm, tmod))))) {
+    return (xarCppFmtModPath(tmod, kw) + "::" + pbase);
+  } else {
+    return pbase;
+  }
+}
+
+/** C++ name of a trait concept without module scope. */
 /** @param {string} traw @returns {string} */
 function xarCppTraitName(traw, stbl, kw) {
-  return xarPascalIdent(al_map_get_or(stbl, ("__trait_pascal_" + stringDowncase(traw)), traw), kw);
+  return xarCppTraitNameIn(traw, null, stbl, kw);
 }
 
 /**
@@ -1220,15 +1235,15 @@ function xarCppConceptParams(ms, env, stbl, kw, tpset, seen, acc) {
 
 /**
  * Alien name a C++ impl method is rendered under: its own name, which the overload set keys on, or
- * a trait-qualified name when an ordinary top-level function already owns that name.
+ * a trait-qualified name when an ordinary function in that module already owns that name.
  */
-/** @param {string} tlow @param {string} mraw @returns {string} */
-function xarCppMethodRaw(tlow, mraw, stbl) {
+/** @param {string} tkey @param {string} mraw @returns {string} */
+function xarCppMethodRaw(tkey, mraw, stbl) {
   const mlow = stringDowncase(mraw);
-  if (al_truthy(xarTraitOwnsMethodP(tlow, mlow, stbl))) {
+  if (al_truthy(xarTraitOwnsMethodP(tkey, mlow, stbl))) {
     return mraw;
   } else {
-    return (tlow + "-" + mlow);
+    return (xarSlashToDash(tkey) + "-" + mlow);
   }
 }
 
@@ -1248,40 +1263,61 @@ function xarCppMemberPtysLoop(params, kw, env, stbl, acc) {
 }
 
 /** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N * /` stripped). */
-/** @param {string} tlow @returns {string} */
-function xarCppMemberSigKey(d, tlow, env, stbl) {
-  const base = xarCppMethodRaw(tlow, xarImplMemberName(d), stbl);
+/** @param {string} tkey @returns {string} */
+function xarCppMemberSigKey(d, tkey, env, stbl) {
+  const base = xarCppMethodRaw(tkey, xarImplMemberName(d), stbl);
   const kw = xarEnvKw(env);
   const [params, _hr, _rt] = xarDefSigParts(d);
   return (stringDowncase(base) + "(" + xarCppMemberPtysLoop(params, kw, env, stbl, null) + ")");
 }
 
 /** Check whether any member of one impl shares the given C++ overload signature key. */
-/** @param {string} sig @param {string} tlow @returns {boolean} */
-function xarCppImplHasSigP(ds, sig, tlow, env, stbl) {
+/** @param {string} sig @param {string} tkey @returns {boolean} */
+function xarCppImplHasSigP(ds, sig, tkey, env, stbl) {
   if ((ds === null)) {
     return null;
-  } else if (al_equal(xarCppMemberSigKey(head(ds), tlow, env, stbl), sig)) {
+  } else if (al_equal(xarCppMemberSigKey(head(ds), tkey, env, stbl), sig)) {
     return true;
   } else {
-    return xarCppImplHasSigP(tail(ds), sig, tlow, env, stbl);
+    return xarCppImplHasSigP(tail(ds), sig, tkey, env, stbl);
   }
 }
 
 /**
- * True when an earlier impl of trait `tlow` (before `target`) already defines an overload with the
- * same C++ parameter signature `sig`.
+ * Effective C++ namespace module for an impl written in `imod` for trait `tkey`: top-level caller
+ * impls reopen the trait's module namespace so they share overload resolution with its own impls.
  */
-/** @param {string} sig @param {string} tlow @returns {boolean} */
-function xarCppEarlierHasSigP(impls, target, sig, tlow, env, stbl) {
-  if ((impls === null)) {
-    return null;
-  } else if (al_equal(head(impls), target)) {
-    return null;
-  } else if (al_truthy(xarCppImplHasSigP(xarImplMembers(head(impls)), sig, tlow, env, stbl))) {
-    return true;
+/** @param {string} tkey */
+function xarCppEffImplMod(imod, tkey) {
+  const tmod = xarKeyMod(tkey);
+  if (((imod === null) && (!(tmod === null)))) {
+    return tmod;
   } else {
-    return xarCppEarlierHasSigP(tail(impls), target, sig, tlow, env, stbl);
+    return imod;
+  }
+}
+
+/**
+ * True when an earlier impl record of trait `tkey` in the same effective C++ namespace (before
+ * `(target, target-mod)`) already defines an overload with the same C++ parameter signature `sig`.
+ */
+/** @param {string} sig @param {string} tkey @returns {boolean} */
+function xarCppEarlierHasSigP(recs, target, targetMod, sig, tkey, env, stbl) {
+  if ((recs === null)) {
+    return null;
+  } else {
+    const rec = head(recs);
+    const rf = xarImplRecForm(rec);
+    const rm = xarImplRecMod(rec);
+    const renv = xarImplRecEnv(rec, env);
+    const sameNs = al_equal(xarCppEffImplMod(rm, tkey), xarCppEffImplMod(targetMod, tkey));
+    if ((al_equal(rf, target) && al_equal(rm, targetMod))) {
+      return null;
+    } else if ((al_truthy(sameNs) && al_truthy(xarCppImplHasSigP(xarImplMembers(rf), sig, tkey, renv, stbl)))) {
+      return true;
+    } else {
+      return xarCppEarlierHasSigP(tail(recs), target, targetMod, sig, tkey, env, stbl);
+    }
   }
 }
 
@@ -1303,14 +1339,15 @@ function xarCppHasBoolPtyP(ptypes) {
  * method name, so string literals (`const char*`) bind to `std::string` instead of `bool` and
  * `nullptr` (`nil`) binds to `bool` instead of `std::string(nullptr)`.
  */
-/** @param {string} tlow @returns {boolean} */
-function xarCppBoolWrapP(f, d, tlow, env, stbl) {
+/** @param {string} tkey @returns {boolean} */
+function xarCppBoolWrapP(f, d, tkey, env, stbl) {
   const [_traw, ty] = xarImplHdr(f);
   if ((!(al_equal(xarTyHeadLabel(ty), "bool")))) {
     return null;
   } else {
-    const sig = xarCppMemberSigKey(d, tlow, env, stbl);
-    const collides = xarCppEarlierHasSigP(xarTraitImpls(tlow, stbl), f, sig, tlow, env, stbl);
+    const cm = xarEnvCurmod(env);
+    const sig = xarCppMemberSigKey(d, tkey, env, stbl);
+    const collides = xarCppEarlierHasSigP(xarTraitImplRecs(tkey, stbl), f, cm, sig, tkey, env, stbl);
     if (al_truthy(collides)) {
       return null;
     } else {
@@ -1353,14 +1390,14 @@ function xarCppBoolWrapParts(pnames, ptypes, idx, accTp, accReq, accP, accArg) {
  * Emit the constrained inline forwarding template overload of one `bool` impl member so `const char*`
  * never beats `std::string` via pointer-to-bool conversion and `nullptr` dispatches to `bool`.
  */
-/** @param {string} tlow @returns {string} */
-function xarCppBoolWrapDecl(f, d, tlow, env, stbl) {
-  const [traw, ty] = xarImplHdr(f);
+/** @param {string} tkey @returns {string} */
+function xarCppBoolWrapDecl(f, d, tkey, env, stbl) {
+  const [_traw, ty] = xarImplHdr(f);
   const kw = xarEnvKw(env);
   const cm = xarEnvCurmod(env);
   const mraw = xarImplMemberName(d);
-  const ovName = xarCppFnNameFor(xarCppMethodRaw(tlow, mraw, stbl), cm, kw);
-  const helperName = xarCppFnNameFor((xarImplBaseRaw(traw, ty) + "-" + stringDowncase(mraw)), cm, kw);
+  const ovName = xarCppFnNameFor(xarCppMethodRaw(tkey, mraw, stbl), cm, kw);
+  const helperName = xarCppFnNameFor((xarImplBaseRawIn(tkey, cm, ty) + "-" + stringDowncase(mraw)), cm, kw);
   const params = head(tail(tail(d)));
   const rest = tail(tail(tail(d)));
   const modCtx = xarEnvToModCtx(env);
@@ -1375,44 +1412,47 @@ function xarCppBoolWrapDecl(f, d, tlow, env, stbl) {
 
 /**
  * Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
- * impl already claims the exact same C++ overload signature, or when a `bool` impl member is
- * fronted by a constrained forwarding template.
+ * impl in the same namespace claims the same overload signature, when a cross-namespace impl lives
+ * in another module's namespace, or when a `bool` impl member is fronted by a forwarding template.
  */
-/** @param {string} tlow */
-function xarCppImplMemberFor(f, d, tlow, env, stbl) {
+/** @param {string} tkey */
+function xarCppImplMemberFor(f, d, tkey, env, stbl) {
+  const cm = xarEnvCurmod(env);
+  const tmod = xarKeyMod(tkey);
+  const crossNs = (al_bool((!(cm === null))) && (al_bool((!(tmod === null))) && al_bool((!(al_equal(cm, tmod))))));
   const mraw = xarImplMemberName(d);
-  const sig = xarCppMemberSigKey(d, tlow, env, stbl);
-  const collides = xarCppEarlierHasSigP(xarTraitImpls(tlow, stbl), f, sig, tlow, env, stbl);
-  if ((al_truthy(collides) || al_truthy(xarCppBoolWrapP(f, d, tlow, env, stbl)))) {
-    const [traw, ty] = xarImplHdr(f);
-    return xarImplMemberRename(xarImplBaseRaw(traw, ty), d);
-  } else if (al_truthy(xarTraitOwnsMethodP(tlow, stringDowncase(mraw), stbl))) {
+  const sig = xarCppMemberSigKey(d, tkey, env, stbl);
+  const collides = xarCppEarlierHasSigP(xarTraitImplRecs(tkey, stbl), f, cm, sig, tkey, env, stbl);
+  if ((al_truthy(crossNs) || al_truthy(collides) || al_truthy(xarCppBoolWrapP(f, d, tkey, env, stbl)))) {
+    const [_traw, ty] = xarImplHdr(f);
+    return xarImplMemberRename(xarImplBaseRawIn(tkey, cm, ty), d);
+  } else if (al_truthy(xarTraitOwnsMethodP(tkey, stringDowncase(mraw), stbl))) {
     return d;
   } else {
-    return cons(head(d), cons(stringToSymbol(xarCppMethodRaw(tlow, mraw, stbl)), tail(tail(d))));
+    return cons(head(d), cons(stringToSymbol(xarCppMethodRaw(tkey, mraw, stbl)), tail(tail(d))));
   }
 }
 
 /** Rename every member of an impl that needs a trait-qualified or collision-disambiguated C++ name. */
-/** @param {string} tlow */
-function xarCppImplMembersNamed(f, tlow, env, stbl) {
+/** @param {string} tkey */
+function xarCppImplMembersNamed(f, tkey, env, stbl) {
   return xarMapList(
     xarImplMembers(f),
     ((d) => {
-      return xarCppImplMemberFor(f, d, tlow, env, stbl);
+      return xarCppImplMemberFor(f, d, tkey, env, stbl);
     })
   );
 }
 
 /** Emit one `{ m(x, y) } -> std::convertible_to<R>;` requirement per trait method. */
-/** @param {string} tlow @param {XarStrlist} acc @returns {string} */
-function xarCppConceptReqs(ms, tlow, env, stbl, kw, tpset, acc) {
+/** @param {string} tkey @param {XarStrlist} acc @returns {string} */
+function xarCppConceptReqs(ms, tkey, env, stbl, kw, tpset, acc) {
   if ((ms === null)) {
     return bytesConcat(reverse(acc));
   } else {
     const [mraw, params, hasRet, ret] = xarTraitMethodParts(head(ms));
-    const call = (xarCppFnNameFor(xarCppMethodRaw(tlow, mraw, stbl), xarEnvCurmod(env), kw) + "(" + xarCppConceptArgs(params, mraw, kw, null) + ")");
-    return xarCppConceptReqs(tail(ms), tlow, env, stbl, kw, tpset, cons(
+    const call = (xarCppFnNameFor(xarCppMethodRaw(tkey, mraw, stbl), xarEnvCurmod(env), kw) + "(" + xarCppConceptArgs(params, mraw, kw, null) + ")");
+    return xarCppConceptReqs(tail(ms), tkey, env, stbl, kw, tpset, cons(
       (
         al_truthy(hasRet)
           ? ("  { " + call + " } -> std::convertible_to<" + xarCppRenderRetTypeTp(ret, kw, env, stbl, tpset) + ">;\n")
@@ -1435,49 +1475,58 @@ function xarCppConceptArgs(params, mraw, kw, acc) {
 }
 
 /** Emit prototypes (and constrained `bool` forwarding templates) for every member of one impl. */
-/** @param {string} tlow @param {XarStrlist} acc @returns {string} */
-function xarCppImplProtosFor(f, ds, tlow, env, stbl, acc) {
+/** @param {string} tkey @param {XarStrlist} acc @returns {string} */
+function xarCppImplProtosFor(f, ds, tkey, env, stbl, acc) {
   if ((ds === null)) {
     return bytesConcat(reverse(acc));
   } else {
     const d = head(ds);
-    const named = xarCppImplMemberFor(f, d, tlow, env, stbl);
+    const named = xarCppImplMemberFor(f, d, tkey, env, stbl);
     const proto = xarCppRenderDefunProto(named, "pub", env, stbl);
     const wrap = (
-      al_truthy(xarCppBoolWrapP(f, d, tlow, env, stbl))
-        ? xarCppBoolWrapDecl(f, d, tlow, env, stbl)
+      al_truthy(xarCppBoolWrapP(f, d, tkey, env, stbl))
+        ? xarCppBoolWrapDecl(f, d, tkey, env, stbl)
         : ""
     );
-    return xarCppImplProtosFor(f, tail(ds), tlow, env, stbl, cons((proto + wrap), acc));
+    return xarCppImplProtosFor(f, tail(ds), tkey, env, stbl, cons((proto + wrap), acc));
   }
 }
 
 /** Emit constrained `bool` forwarding templates for an orphan impl whose trait was not declared here. */
-/** @param {string} tlow @param {XarStrlist} acc @returns {string} */
-function xarCppImplBoolWraps(f, ds, tlow, env, stbl, acc) {
+/** @param {string} tkey @param {XarStrlist} acc @returns {string} */
+function xarCppImplBoolWraps(f, ds, tkey, env, stbl, acc) {
   if ((ds === null)) {
     return bytesConcat(reverse(acc));
   } else {
     const d = head(ds);
     const wrap = (
-      al_truthy(xarCppBoolWrapP(f, d, tlow, env, stbl))
-        ? (xarCppBoolWrapDecl(f, d, tlow, env, stbl) + "\n")
+      al_truthy(xarCppBoolWrapP(f, d, tkey, env, stbl))
+        ? (xarCppBoolWrapDecl(f, d, tkey, env, stbl) + "\n")
         : ""
     );
-    return xarCppImplBoolWraps(f, tail(ds), tlow, env, stbl, ((al_len(wrap) === 0n) ? acc : cons(wrap, acc)));
+    return xarCppImplBoolWraps(f, tail(ds), tkey, env, stbl, ((al_len(wrap) === 0n) ? acc : cons(wrap, acc)));
   }
 }
 
 /**
- * Hoist the prototypes of every impl method of a trait above its concept, so unqualified lookup in
- * the concept and in later constrained templates finds the whole overload set.
+ * Hoist prototypes of every impl record of a trait that lives in `want-mod` (including top-level
+ * caller-side impls that reopen `namespace want-mod`) above its concept so constrained generics
+ * inside the module see caller-side overloads during phase-1 lookup.
  */
-/** @param {string} tlow @param {XarStrlist} acc @returns {string} */
-function xarCppTraitImplProtos(impls, tlow, env, stbl, acc) {
-  if ((impls === null)) {
+/** @param {string} tkey @param {XarStrlist} acc @returns {string} */
+function xarCppTraitImplProtos(recs, tkey, wantMod, env, stbl, acc) {
+  if ((recs === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    return xarCppTraitImplProtos(tail(impls), tlow, env, stbl, cons(xarCppImplProtosFor(head(impls), xarImplMembers(head(impls)), tlow, env, stbl, null), acc));
+    const rec = head(recs);
+    const rf = xarImplRecForm(rec);
+    const rm = xarImplRecMod(rec);
+    const renv = xarImplRecEnv(rec, env);
+    return xarCppTraitImplProtos(tail(recs), tkey, wantMod, env, stbl, (
+      (al_equal(rm, wantMod) || ((rm === null) && (!(wantMod === null))))
+        ? cons(xarCppImplProtosFor(rf, xarImplMembers(rf), tkey, renv, stbl, null), acc)
+        : acc
+    ));
   }
 }
 
@@ -1498,16 +1547,17 @@ function xarCppImplProtos(ds, env, stbl, acc) {
 function xarCppRenderTraitEnv(f, env, stbl) {
   const [traw, tyvar] = xarTraitHdr(f);
   const kw = xarEnvKw(env);
-  const tlow = stringDowncase(traw);
-  const cname = xarCppTraitName(traw, stbl, kw);
+  const cm = xarEnvCurmod(env);
+  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+  const cname = xarCppTraitNameIn(traw, env, stbl, kw);
   const tvlow = (al_equal(tyvar, "") ? "a" : tyvar);
   const tv = xarPascalIdent(tvlow, kw);
   const tpset = mapPut(new Map(), tvlow, tv);
   const stblTp = xarStblWithTpset(stbl, tpset);
   const ms = xarTraitMethods(f);
-  const protos = xarCppTraitImplProtos(xarTraitImpls(tlow, stbl), tlow, env, stbl, null);
+  const protos = xarCppTraitImplProtos(xarTraitImplRecs(tkey, stbl), tkey, cm, env, stbl, null);
   const ps = xarCppConceptParams(ms, env, stblTp, kw, tpset, new Map(), null);
-  const reqs = xarCppConceptReqs(ms, tlow, env, stblTp, kw, tpset, null);
+  const reqs = xarCppConceptReqs(ms, tkey, env, stblTp, kw, tpset, null);
   return (((al_len(protos) === 0n) ? "" : (protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), null) + "\n" + "template <typename " + tv + ">\n" + (
     (al_len(reqs) === 0n)
       ? ("concept " + cname + " = true;\n\n")
@@ -1516,20 +1566,29 @@ function xarCppRenderTraitEnv(f, env, stbl) {
 }
 
 /**
- * Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method, which
- * is exactly the zero-overhead static dispatch the concept checks for.
+ * Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
+ * top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
  */
 function xarCppRenderImplEnv(f, env, stbl) {
   const [traw, ty] = xarImplHdr(f);
   const kw = xarEnvKw(env);
-  const tlow = stringDowncase(traw);
-  const cname = xarCppTraitName(traw, stbl, kw);
+  const cm = xarEnvCurmod(env);
+  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+  const tmod = xarKeyMod(tkey);
+  const cname = xarCppTraitNameIn(traw, env, stbl, kw);
   const wraps = (
-    (xarTraitFormOf(tlow, stbl) === null)
-      ? xarCppImplBoolWraps(f, xarImplMembers(f), tlow, env, stbl, null)
+    (xarTraitFormOf(tkey, stbl) === null)
+      ? xarCppImplBoolWraps(f, xarImplMembers(f), tkey, env, stbl, null)
       : ""
   );
-  return ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarCppRenderImplDefs(xarCppImplMembersNamed(f, tlow, env, stbl), env, stbl, null) + wraps);
+  const defs = xarCppRenderImplDefs(xarCppImplMembersNamed(f, tkey, env, stbl), env, stbl, null);
+  const body = ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + defs + wraps);
+  if (((cm === null) && (!(tmod === null)))) {
+    const ns = xarCppFmtModPath(tmod, kw);
+    return ("namespace " + ns + " {\n\n" + body + "}  // namespace " + ns + "\n\n");
+  } else {
+    return body;
+  }
 }
 
 /** Render the member definitions of a C++20 impl as overloads of the trait method name. */
@@ -1570,11 +1629,11 @@ function xarCppFmtTparamsDecl(tvars, acc) {
  * plain `typename A` when several constraints move to the trailing `requires` clause.
  */
 /** @returns {string} */
-function xarCppTparamEntry(tv, cs, stbl, kw, withDefaults, multi) {
+function xarCppTparamEntry(tv, cs, env, stbl, kw, withDefaults, multi) {
   const head_2 = (
     (al_truthy(multi) || (cs === null))
       ? ("typename " + tv)
-      : (xarCppTraitName(head(cs), stbl, kw) + " " + tv)
+      : (xarCppTraitNameIn(head(cs), env, stbl, kw) + " " + tv)
   );
   if (al_truthy(withDefaults)) {
     return (head_2 + " = AlVal");
@@ -1585,16 +1644,16 @@ function xarCppTparamEntry(tv, cs, stbl, kw, withDefaults, multi) {
 
 /** Build the trailing `requires (Ord<A> && Eq<A>)` clause for parameters carrying several constraints. */
 /** @param {XarStrlist} acc @returns {XarStrlist} */
-function xarCppRequiresTerms(tvars, bounds, stbl, kw, acc) {
+function xarCppRequiresTerms(tvars, bounds, env, stbl, kw, acc) {
   if ((tvars === null)) {
     return reverse(acc);
   } else {
     const cs = ((bounds === null) ? null : head(bounds));
-    return xarCppRequiresTerms(tail(tvars), ((bounds === null) ? null : tail(bounds)), stbl, kw, xarRevAppend(
+    return xarCppRequiresTerms(tail(tvars), ((bounds === null) ? null : tail(bounds)), env, stbl, kw, xarRevAppend(
       xarMapList(
         cs,
         ((c) => {
-          return (xarCppTraitName(c, stbl, kw) + "<" + head(tvars) + ">");
+          return (xarCppTraitNameIn(c, env, stbl, kw) + "<" + head(tvars) + ">");
         })
       ),
       acc
@@ -1607,14 +1666,14 @@ function xarCppRequiresTerms(tvars, bounds, stbl, kw, acc) {
  * definition textually identical so the two agree on their constraints.
  */
 /** @param {XarStrlist} acc @returns {string} */
-function xarCppTparamsDeclB(tvars, bounds, stbl, kw, withDefaults, acc) {
+function xarCppTparamsDeclB(tvars, bounds, env, stbl, kw, withDefaults, acc) {
   const multi = xarMultiBoundP(bounds);
   if ((tvars === null)) {
     return "";
   } else {
-    return ("template <" + stringJoin(xarCppTparamEntries(tvars, bounds, stbl, kw, withDefaults, multi, null), ", ") + ">\n" + (
+    return ("template <" + stringJoin(xarCppTparamEntries(tvars, bounds, env, stbl, kw, withDefaults, multi, null), ", ") + ">\n" + (
       al_truthy(multi)
-        ? ("requires (" + stringJoin(xarCppRequiresTerms(tvars, bounds, stbl, kw, null), " && ") + ")\n")
+        ? ("requires (" + stringJoin(xarCppRequiresTerms(tvars, bounds, env, stbl, kw, null), " && ") + ")\n")
         : ""
     ));
   }
@@ -1622,12 +1681,12 @@ function xarCppTparamsDeclB(tvars, bounds, stbl, kw, withDefaults, acc) {
 
 /** Format every constrained template parameter of a declaration in order. */
 /** @param {XarStrlist} acc @returns {XarStrlist} */
-function xarCppTparamEntries(tvars, bounds, stbl, kw, withDefaults, multi, acc) {
+function xarCppTparamEntries(tvars, bounds, env, stbl, kw, withDefaults, multi, acc) {
   if ((tvars === null)) {
     return reverse(acc);
   } else {
-    return xarCppTparamEntries(tail(tvars), ((bounds === null) ? null : tail(bounds)), stbl, kw, withDefaults, multi, cons(
-      xarCppTparamEntry(head(tvars), ((bounds === null) ? null : head(bounds)), stbl, kw, withDefaults, multi),
+    return xarCppTparamEntries(tail(tvars), ((bounds === null) ? null : tail(bounds)), env, stbl, kw, withDefaults, multi, cons(
+      xarCppTparamEntry(head(tvars), ((bounds === null) ? null : head(bounds)), env, stbl, kw, withDefaults, multi),
       acc
     ));
   }
@@ -5181,7 +5240,7 @@ function xarCppRenderDefunProto(form, kindTag, env0, stbl) {
     const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
     const tdecl = (
       al_truthy(xarAnyBoundsP(bounds))
-        ? xarCppTparamsDeclB(tvars, bounds, stbl, kw, null, null)
+        ? xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, null, null)
         : xarCppFmtTparamsDeclOpts(tvars, true, null)
     );
     const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
@@ -5433,7 +5492,7 @@ function xarCppRenderDefunEnv(form, kindTag, env0, stbl) {
   const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
   const tdecl = (
     al_truthy(xarAnyBoundsP(bounds))
-      ? xarCppTparamsDeclB(tvars, bounds, stbl, kw, null, null)
+      ? xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, null, null)
       : xarCppFmtTparamsDeclOpts(tvars, al_bool((!al_truthy(wasFwd))), null)
   );
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
@@ -5932,7 +5991,22 @@ function xarCppTypeDeclFormP(f) {
   );
 }
 
-/** Identify sibling `struct`/`data` types referenced before their definition so they get forward declarations and `AlBox<T>` boxing. */
+/** Collect type references from an impl's member parameter and return annotations for C++20 forward decls. */
+function xarCppImplTyRefsLoop(ds, allTys, acc) {
+  if ((ds === null)) {
+    return acc;
+  } else {
+    const [params, hasRet, ret] = xarDefSigParts(head(ds));
+    const a1 = xarCppCollectFieldsTyRefs(params, allTys, acc);
+    const a2 = (al_truthy(hasRet) ? xarCppCollectTyRefs(ret, allTys, a1) : a1);
+    return xarCppImplTyRefsLoop(tail(ds), allTys, a2);
+  }
+}
+
+/**
+ * Identify sibling `struct`/`data` types referenced before their definition (including top-level types
+ * used in caller-side impl prototypes hoisted into an earlier module namespace) so they get forward decls.
+ */
 function xarCppFindFwdTypes(forms, idx, lastTy, allTys, defined, env, stbl, needFwd) {
   if ((forms === null)) {
     return needFwd;
@@ -5941,7 +6015,21 @@ function xarCppFindFwdTypes(forms, idx, lastTy, allTys, defined, env, stbl, need
     const rem = tail(forms);
     const kw = xarEnvKw(env);
     const cm = xarEnvCurmod(env);
-    if ((!al_truthy(xarCppTypeDeclFormP(f)))) {
+    if ((pairp(f) && symbolp(head(f)) && al_equal(al_str(head(f)), "import"))) {
+      return xarCppFindFwdTypes(rem, al_wrap((idx + 1n)), lastTy, allTys, defined, xarCppEnvApplyImport(env, f, stbl), stbl, needFwd);
+    } else if (((cm === null) && al_truthy(xarImplFormP(f)))) {
+      const [traw, ty] = xarImplHdr(f);
+      const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+      const nf2 = (
+        (!(xarKeyMod(tkey) === null))
+          ? (() => {
+            const refs = xarCppImplTyRefsLoop(xarImplMembers(f), allTys, xarCppCollectTyRefs(ty, allTys, new Map()));
+            return xarCppMarkUndefRefs(mapKeys(refs), new Map(), "", needFwd);
+          })()
+          : needFwd
+      );
+      return xarCppFindFwdTypes(rem, al_wrap((idx + 1n)), lastTy, allTys, defined, env, stbl, nf2);
+    } else if ((!al_truthy(xarCppTypeDeclFormP(f)))) {
       return xarCppFindFwdTypes(rem, al_wrap((idx + 1n)), lastTy, allTys, defined, env, stbl, needFwd);
     } else {
       const hn = al_str(head(f));

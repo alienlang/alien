@@ -2529,7 +2529,7 @@ xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap) ->
                             Stbl,
                             Lang,
                             Annotate,
-                            xar_env_seed_top_defs(Forms, xar_env_empty_s(Lang, Stbl), Lang),
+                            xar_env_seed_top_defs_in(Forms, xar_env_empty_s(Lang, Stbl), Stbl, Lang),
                             Docmap,
                             "t:",
                             0,
