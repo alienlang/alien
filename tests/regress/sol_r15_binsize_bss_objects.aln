@@ -1,7 +1,8 @@
 ;; regress: modes=o1,noa64
 ;; Verify that each CLI object format reserves the runtime buffers without file payload.
 
-;; Check the third section in Alien's ELF64 object layout: writable NOBITS aligned for the runtime buffers.
+;; Check the third section in Alien's ELF64 object layout: writable NOBITS aligned for the Linux runtime buffers
+;; (9 common tables totaling 51,840 B plus Linux PAL buffers, without Darwin's 8 KiB futex table).
 (def- elf-bss? ((obj str) (machine i64)) -> bool
   (let* ((shoff (bytes-u64-at obj 40))
          (entsize (byte obj 58))
@@ -10,7 +11,7 @@
          (align (bytes-u64-at obj (+ bss 48))))
     (and (string-eq-at obj 1 "ELF") (fx= (byte obj 18) machine) (fx= entsize 64)
          (= (bytes-u32-at obj (+ bss 4)) 8) (= (bytes-u64-at obj (+ bss 8)) 3)
-         (>= size 60000) (= align 16) (= (mod (bytes-u64-at obj (+ bss 24)) align) 0))))
+         (>= size 51000) (= align 16) (= (mod (bytes-u64-at obj (+ bss 24)) align) 0))))
 
 ;; Check __DATA,__bss's zero file offset and S_ZEROFILL type in the first LC_SEGMENT_64 command.
 (def- macho-bss? ((obj str)) -> bool
