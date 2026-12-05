@@ -25,7 +25,7 @@ pub mod result_io {
         vec![sym("let"), vec![vec![vec![sym("rio-path#"), sym("str")], path]], vec![sym("let"), vec![vec![vec![sym("rio-res#"), vec![sym("result"), sym("str"), sym("str")]], vec![sym("from-try"), vec![sym("xa-try"), vec![sym("lambda"), None, sym("->"), sym("str"), vec![sym("read-file"), sym("rio-path#")]]]]]], sym("rio-res#")]]
     }
 
-    /// Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try).
+    /// Reads a GC-managed mmap-file snapshot into Ok string content or Err message on failure (caller needs !fs-ro !try).
     // macro
     pub fn try_mmap_file(path: Val) -> Val {
         vec![sym("let"), vec![vec![vec![sym("rio-path#"), sym("str")], path]], vec![sym("let"), vec![vec![vec![sym("rio-res#"), vec![sym("result"), sym("str"), sym("str")]], vec![sym("from-try"), vec![sym("xa-try"), vec![sym("lambda"), None, sym("->"), sym("str"), vec![sym("mmap-file"), sym("rio-path#")]]]]]], sym("rio-res#")]]

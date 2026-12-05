@@ -2920,12 +2920,15 @@ function xacDaemonClientEndpoint(opts, compiler) {
       const nl1 = bytesFindByte(out, 0n, 10n);
       const nl2 = ((nl1 < 0n) ? -1n : bytesFindByte(out, al_wrap((nl1 + 1n)), 10n));
       if (((nl1 < 0n) || (!(al_truthy(stringEqAt(out, 0n, (uid + ":41c0:"))))))) {
-        if (((nl1 < 0n) && (xacTryLstat(dir) === null))) {
-          return cons(null, "daemon not running");
-        } else {
-          return cons(null, "untrusted or inaccessible daemon directory");
-        }
-      } else if ((nl2 < 0n)) {
+        return cons(
+          null,
+          (
+            (xacTryLstat(dir) === null)
+              ? "daemon not running"
+              : "untrusted or inaccessible daemon directory"
+          )
+        );
+      } else if (((nl2 < 0n) || (!(al_truthy(stringEqAt(out, al_wrap((nl1 + 1n)), (uid + ":c180:"))))))) {
         return cons(
           null,
           (
@@ -2934,8 +2937,6 @@ function xacDaemonClientEndpoint(opts, compiler) {
               : "untrusted daemon socket ownership or symlink"
           )
         );
-      } else if ((!(al_truthy(stringEqAt(out, al_wrap((nl1 + 1n)), (uid + ":c180:")))))) {
-        return cons(null, "untrusted daemon socket ownership or symlink");
       } else if ((!(head(res) === 0n))) {
         return cons(null, "could not fingerprint compiler");
       } else if ((comp === null)) {
@@ -5908,16 +5909,36 @@ function xacEvalLimitOkP(s) {
   return (al_truthy(xacPosUintStr(s)) ? al_bool((al_len(s) <= 18n)) : null);
 }
 
-/** Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker. */
+/**
+ * Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
+ * sending the eval request: a daemon left over from a replaced compiler would otherwise evaluate with the stale build
+ * (`--fast` builds cold in that case).
+ */
 // local
-/** @param {XacOpts} opts @param {string} req @caps (!fs-ro !exec !try) @returns {XacResult<string>} */
-function xacEvalRpc(opts, req) {
-  return xacLetOk((endpoint(xacDaemonClientEndpoint(opts, null)))(), xacUxRpc(head(endpoint), req, "7s", "7000"));
+/** @param {XacOpts} opts @param {string} compiler @param {string} req @caps (!fs-ro !exec !try) @returns {XacResult<string>} */
+function xacEvalRpc(opts, compiler, req) {
+  return xacLetOk((endpoint(xacDaemonClientEndpoint(opts, compiler)))(), (() => {
+    const sock = head(endpoint);
+    const idr = xacUxRpc(sock, "(identity)", "7s", "7000");
+    if ((head(idr) === null)) {
+      return idr;
+    } else if (al_truthy(xacDaemonIdentityMatchesP(idr, tail(endpoint)))) {
+      return xacUxRpc(sock, req, "7s", "7000");
+    } else {
+      return cons(
+        null,
+        "the daemon runs a different compiler build (restart it: --daemon-stop, then --daemon-start)"
+      );
+    }
+  })());
 }
 
-/** Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX. */
-/** @param {XacOpts} opts @param {bigint} t0 @caps (!io !fs !net !exec !try) @returns {bigint} */
-function xacDoEvalFast(opts, t0) {
+/**
+ * Handle --eval-fast: validate limits/syntax, check daemon socket trust and compiler identity, and run a sandboxed
+ * eval RPC over AF_UNIX.
+ */
+/** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @caps (!io !fs !net !exec !try) @returns {bigint} */
+function xacDoEvalFast(opts, selfDir, t0) {
   const fnName = opts.get("run");
   if ((fnName === null)) {
     return xacErrOpts(opts, "eval-fast", "--eval-fast requires --run <fn>", 1n, t0);
@@ -5965,7 +5986,7 @@ function xacDoEvalFast(opts, t0) {
               ? "eval-fast requires a running daemon (run --daemon-start first)"
               : e
           ), 1n, t0)
-        ), (rep(xacEvalRpc(opts, req)))(), (al_truthy(xacStartsWithP(rep, "OK ")) ? (() => {
+        ), (compiler(xacResolveCompiler(opts, selfDir)))(rep(xacEvalRpc(opts, compiler, req))), (al_truthy(xacStartsWithP(rep, "OK ")) ? (() => {
           const valS = al_sub(rep, 3n, al_len(rep));
           const ms = xacFormatMs((sysTimeNs() - t0));
           if (al_truthy(opts.get("json"))) {
@@ -10804,7 +10825,7 @@ function xacDispatchBuildSt(opts, selfDir, t0, fileSt) {
   } else if (al_truthy(opts.get("daemon-status"))) {
     return xacDoDaemonStatus(opts, t0);
   } else if ((!(opts.get("eval-fast") === null))) {
-    return xacDoEvalFast(opts, t0);
+    return xacDoEvalFast(opts, selfDir, t0);
   } else if ((!(opts.get("setup-git-diff") === null))) {
     return xacDoSetupGitDiff(opts, selfDir, t0);
   } else if ((!(opts.get("jit-aln") === null))) {

@@ -2766,12 +2766,15 @@ fn xac_daemon_client_endpoint(opts: XacOpts, compiler: Val) -> XacResult<Val> {
             let nl1 = bytes_find_byte(out, 0, 10);
             let nl2 = (if (nl1 < 0) { -1 } else { bytes_find_byte(out, al_wrap((nl1 + 1)), 10) });
             if ((nl1 < 0) || (!(al_truthy(string_eq_at(out, 0, concat(uid, ":41c0:")))))) {
-                if ((nl1 < 0) && xac_try_lstat(dir).is_none()) {
-                    cons(None, "daemon not running")
-                } else {
-                    cons(None, "untrusted or inaccessible daemon directory")
-                }
-            } else if (nl2 < 0) {
+                cons(
+                    None,
+                    if xac_try_lstat(dir).is_none() {
+                        "daemon not running"
+                    } else {
+                        "untrusted or inaccessible daemon directory"
+                    }
+                )
+            } else if ((nl2 < 0) || (!(al_truthy(string_eq_at(out, al_wrap((nl1 + 1)), concat(uid, ":c180:")))))) {
                 cons(
                     None,
                     if xac_try_lstat(sock).is_none() {
@@ -2780,8 +2783,6 @@ fn xac_daemon_client_endpoint(opts: XacOpts, compiler: Val) -> XacResult<Val> {
                         "untrusted daemon socket ownership or symlink"
                     }
                 )
-            } else if (!(al_truthy(string_eq_at(out, al_wrap((nl1 + 1)), concat(uid, ":c180:"))))) {
-                cons(None, "untrusted daemon socket ownership or symlink")
             } else if (!(head(res) == 0)) {
                 cons(None, "could not fingerprint compiler")
             } else if comp.is_none() {
@@ -5805,16 +5806,32 @@ pub fn xac_eval_limit_ok_p(s: Val) -> bool {
     (if al_truthy(xac_pos_uint_str(s)) { (s.len() <= 18) } else { None })
 }
 
-/// Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+/// Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
+/// sending the eval request: a daemon left over from a replaced compiler would otherwise evaluate with the stale build
+/// (`--fast` builds cold in that case).
 // local
 // !caps: (!fs-ro !exec !try)
-fn xac_eval_rpc(opts: XacOpts, req: String) -> XacResult<String> {
-    xac_let_ok((endpoint(xac_daemon_client_endpoint(opts, None)))(), xac_ux_rpc(head(endpoint), req, "7s", "7000"))
+fn xac_eval_rpc(opts: XacOpts, compiler: String, req: String) -> XacResult<String> {
+    xac_let_ok((endpoint(xac_daemon_client_endpoint(opts, compiler)))(), {
+        let sock = head(endpoint);
+        let idr = xac_ux_rpc(sock, "(identity)", "7s", "7000");
+        if head(idr).is_none() {
+            idr
+        } else if al_truthy(xac_daemon_identity_matches_p(idr, tail(endpoint))) {
+            xac_ux_rpc(sock, req, "7s", "7000")
+        } else {
+            cons(
+                None,
+                "the daemon runs a different compiler build (restart it: --daemon-stop, then --daemon-start)"
+            )
+        }
+    })
 }
 
-/// Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
+/// Handle --eval-fast: validate limits/syntax, check daemon socket trust and compiler identity, and run a sandboxed
+/// eval RPC over AF_UNIX.
 // !caps: (!io !fs !net !exec !try)
-pub fn xac_do_eval_fast(opts: XacOpts, t0: i64) -> i64 {
+pub fn xac_do_eval_fast(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let fn_name = opts.get("run");
     if fn_name.is_none() {
         xac_err_opts(opts, "eval-fast", "--eval-fast requires --run <fn>", 1, t0)
@@ -5862,7 +5879,7 @@ pub fn xac_do_eval_fast(opts: XacOpts, t0: i64) -> i64 {
                     } else {
                         e
                     }, 1, t0)
-                ), (rep(xac_eval_rpc(opts, req)))(), (if al_truthy(xac_starts_with_p(rep, "OK ")) { {
+                ), (compiler(xac_resolve_compiler(opts, self_dir)))(rep(xac_eval_rpc(opts, compiler, req))), (if al_truthy(xac_starts_with_p(rep, "OK ")) { {
                     let val_s = (&rep[3..rep.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                     let ms = xac_format_ms((sys_time_ns() - t0));
                     if al_truthy(opts.get("json")) {
@@ -10542,7 +10559,7 @@ fn xac_dispatch_build_st(opts: XacOpts, self_dir: String, t0: i64, file_st: Val)
     } else if al_truthy(opts.get("daemon-status")) {
         xac_do_daemon_status(opts, t0)
     } else if (!opts.get("eval-fast").is_none()) {
-        xac_do_eval_fast(opts, t0)
+        xac_do_eval_fast(opts, self_dir, t0)
     } else if (!opts.get("setup-git-diff").is_none()) {
         xac_do_setup_git_diff(opts, self_dir, t0)
     } else if (!opts.get("jit-aln").is_none()) {

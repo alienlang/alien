@@ -505,6 +505,83 @@
       (check "width-clamp-diff" (and (not (null fp)) (not (contains-p (prof/render-diff-svg fp fp "t" 0 nil nil nil) "width=\"-"))))
       (check "cli-out-dash-json" (cli-bad (list "--in" "x" "--out" "-" "--json"))))))
 
+;; n distinct KEY=1 tokens for a crafted --gc-stats line.
+(def- gc-key-tokens ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ") (gc-key-tokens (fx+ i 1) n (cons (cat "K" (str i) "=1") acc))))
+
+;; n distinct attributes of one start tag.
+(def- attr-tokens ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ") (attr-tokens (fx+ i 1) n (cons (cat "a" (str i) "=\"1\"") acc))))
+
+;; fake-elf with the beta BTBL record's name pointer moved to k appended 'A' bytes ending in a NUL (the PT_LOAD segment
+;; grown to cover them), probing the 4096-byte name limit and the bounded name scan.
+(def- long-name-elf ((k i64)) -> str
+  (let* ((base 4194304)
+         (sz (+ 385 k))
+         (img (patch-u64 (patch-u64 (patch-u64 (fake-elf) 96 sz) 104 sz) 336 (+ base 384))))
+    (cat img (string-join (rep "A" k nil) "") (bytes-byte 0))))
+
+;; Name of the symbol table entry starting at addr in img ("<none>" when absent or on error).
+(def- sym-name-at ((img str) (addr i64)) -> str
+  (match (prof/elf-symtab img)
+    ((r/Ok v) (sym-find v addr 0))
+    ((r/Err _e) "<none>")))
+
+;; Name stored for addr in a symbol vector from index i ("<none>" when absent).
+(def- sym-find ((v (vec (pair i64 str))) (addr i64) (i i64)) -> str
+  (cond
+    ((fx>= i (vec-len v)) "<none>")
+    ((fx= (car (at v i)) addr) (cdr (at v i)))
+    (t (sym-find v addr (fx+ i 1)))))
+
+;; Opus-3 round 24: C1 controls never reach any output, a GC line with 40,000 names neither overflows the stack nor
+;; keeps more than 64 counters, a byte order mark is ignored, frame rectangles nest exactly (so click-to-zoom keeps
+;; every child), diffs refuse mixed weight units, xml-check indexes attribute names, and ELF names keep their limit.
+(def- test-r24 ((fails (list str))) -> (list str)
+  (let* ((csi (cat (bytes-byte 194) (bytes-byte 155)))
+         (osc (cat (bytes-byte 194) (bytes-byte 157)))
+         (nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+         (cp (okp (parse (cat "main;a" csi "31mb;x" osc "52 5\nmain;n" nbsp "b 3\n"))))
+         (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (bj (okp (parse (cat bom "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":5}]}\n"))))
+         (bf (okp (parse (cat bom "main;a 5\n"))))
+         (gc (prof/parse-gc-stats (cat "GC_COLLECTIONS=1 " (gc-key-tokens 0 40000 nil) " PEAK_LIVE=7\nGC_COLLECTIONS=2\n")))
+         (geo (okp (parse "a 2\nb 3\nb;c 1\nd 1\n")))
+         (gsvg (if (null geo) "" (prof/render-svg geo "t" 1201 nil nil)))
+         (fa (okp (parse "{\"profile\":[{\"fn\":\"x\",\"calls\":1,\"cycles\":100}]}")))
+         (tr (okp (parse "TRACE {\"fn\":\"x\",\"ns\":7}\n")))
+         (fo (okp (parse "main;x 3\n"))))
+    (->> fails
+      (check "r24-c1-rows" (and (not (null cp)) (equal (prof/row-name (row-of cp "a?31mb")) "a?31mb")
+                                (equal (prof/row-name (row-of cp "x?52")) "x?52")
+                                (equal (prof/row-name (row-of cp (cat "n" nbsp "b"))) (cat "n" nbsp "b"))))
+      (check "r24-c1-outputs" (and (not (null cp))
+                                   (let ((all (cat (prof/top-table cp 10) (prof/summary-json cp 10 nil) (prof/render-svg cp "t" 900 t nil)
+                                                   (prof/folded-text cp))))
+                                     (and (not (contains-p all csi)) (not (contains-p all osc)) (contains-p all nbsp)))))
+      (check "r24-gc-cap" (and (fx= (length gc) 64) (equal (car gc) (cons "GC_COLLECTIONS" 3))
+                               (equal (car (car (cdr gc))) "K0") (not (contains-p (prof/gc-summary gc) "peak_live"))))
+      (check "r24-bom-json" (and (not (null bj)) (fx= (prof/frame-count bj) 1) (fx= (prof/row-total (row-of bj "a")) 5)))
+      (check "r24-bom-folded" (and (not (null bf)) (fx= (prof/row-total (row-of bf "main")) 5) (equal (prof/detect-format (cat bom "{\"profile\":[]}")) "profile-json")))
+      (check "r24-bom-xml" (equal (xml-counts (cat bom "<a/>")) (cons 1 0)))
+      (check "r24-zoom-nesting" (and (contains-p gsvg "<rect x=\"347.42\" y=\"80\" width=\"674.86\"")
+                                     (contains-p gsvg "<rect x=\"853.57\" y=\"64\" width=\"168.71\"")))
+      (check "r24-diff-units" (and (not (null fa)) (not (null tr)) (not (null fo)) (equal (prof/diff-mismatch fa fa) "")
+                                   (equal (prof/diff-mismatch fo fo) "") (contains-p (prof/diff-mismatch fa fo) "different weight units")
+                                   (contains-p (prof/diff-mismatch fa tr) "alien-trace in ns")))
+      (check "r24-xml-many-attrs" (and (equal (xml-counts (cat "<a " (attr-tokens 0 3000 nil) "/>")) (cons 1 0))
+                                       (xml-bad (cat "<a " (attr-tokens 0 3000 nil) " a1500=\"2\"/>"))))
+      (check "r24-xml-script-attrs"
+        (and (equal (xml-counts (cat "<svg xmlns:xlink=\"x\" onload=\"f()\"><a xlink:href=\" jav&#x09;ascript:alert(1)\"/>"
+                                     "<set attributeName=\"href\" to=\"&#106;avascript:1\"/><g ONCLICK='y'/>"
+                                     "<a href=\"VBScript:x\"/><script>1</script></svg>"))
+                    (cons 6 6))
+             (equal (xml-counts "<svg><a href=\"#frame\"/><a href=\"https://x/javascript-guide\"/><g class=\"fr\" one-of=\"2\"/></svg>")
+                    (cons 4 0))))
+      (check "r24-elf-name-limit" (and (fx= (len (sym-name-at (long-name-elf 4096) 4194464)) 4096)
+                                       (equal (sym-name-at (long-name-elf 4097) 4194464) "")
+                                       (equal (sym-name-at (long-name-elf 9000) 4194432) "alpha"))))))
+
 ;; Integer formatting and overflow-free scaling.
 (def- test-numbers ((fails (list str))) -> (list str)
   (->> fails
@@ -559,5 +636,6 @@
                  test-numbers
                  test-overflow
                  test-elf-crafted
-                 test-review)))
+                 test-review
+                 test-r24)))
     (if (null fails) (cat "PROF_TESTS_PASSED " (render-digest)) (cat "FAIL: " (string-join (reverse fails) ", ")))))

@@ -2874,15 +2874,9 @@ func xacDaemonClientEndpoint(opts XacOpts, compiler any) XacResult[any] {
 				nl1 := bytesFindByte(out, 0, 10)
 				nl2 := func() any { if (nl1 < 0) { return -1 }; return bytesFindByte(out, alWrap((nl1 + 1)), 10) }()
 				if ((nl1 < 0) || (!(alTruthy(stringEqAt(out, 0, alCat(uid, ":41c0:")))))) {
-					if ((nl1 < 0) && (xacTryLstat(dir) == nil)) {
-						return alCons(nil, "daemon not running")
-					} else {
-						return alCons(nil, "untrusted or inaccessible daemon directory")
-					}
-				} else if (nl2 < 0) {
+					return alCons(nil, func() any { if (xacTryLstat(dir) == nil) { return "daemon not running" }; return "untrusted or inaccessible daemon directory" }())
+				} else if ((nl2 < 0) || (!(alTruthy(stringEqAt(out, alWrap((nl1 + 1)), alCat(uid, ":c180:")))))) {
 					return alCons(nil, func() any { if (xacTryLstat(sock) == nil) { return "daemon not running" }; return "untrusted daemon socket ownership or symlink" }())
-				} else if (!(alTruthy(stringEqAt(out, alWrap((nl1 + 1)), alCat(uid, ":c180:"))))) {
-					return alCons(nil, "untrusted daemon socket ownership or symlink")
 				} else if (!(alHead(res) == 0)) {
 					return alCons(nil, "could not fingerprint compiler")
 				} else if (comp == nil) {
@@ -6212,19 +6206,32 @@ func xacEvalLimitOkP(s any) bool {
 	return alAnd(xacPosUintStr(s), func() any { return (alLen(s) <= 18) })
 }
 
-// Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+// Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
+// sending the eval request: a daemon left over from a replaced compiler would otherwise evaluate with the stale build
+// (`--fast` builds cold in that case).
 // local
 // !caps: (!fs-ro !exec !try)
-func xacEvalRpc(opts XacOpts, req string) XacResult[string] {
+func xacEvalRpc(opts XacOpts, compiler string, req string) XacResult[string] {
 	return xacLetOk(
-		(endpoint(xacDaemonClientEndpoint(opts, nil)))(),
-		xacUxRpc(alHead(endpoint), req, "7s", "7000"),
+		(endpoint(xacDaemonClientEndpoint(opts, compiler)))(),
+		func() any {
+			sock := alHead(endpoint)
+			idr := xacUxRpc(sock, "(identity)", "7s", "7000")
+			if (alHead(idr) == nil) {
+				return idr
+			} else if alTruthy(xacDaemonIdentityMatchesP(idr, alTail(endpoint))) {
+				return xacUxRpc(sock, req, "7s", "7000")
+			} else {
+				return alCons(nil, "the daemon runs a different compiler build (restart it: --daemon-stop, then --daemon-start)")
+			}
+		}(),
 	)
 }
 
-// Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
+// Handle --eval-fast: validate limits/syntax, check daemon socket trust and compiler identity, and run a sandboxed
+// eval RPC over AF_UNIX.
 // !caps: (!io !fs !net !exec !try)
-func xacDoEvalFast(opts XacOpts, t0 int64) int64 {
+func xacDoEvalFast(opts XacOpts, selfDir string, t0 int64) int64 {
 	fnName := alGet(opts, "run")
 	if (fnName == nil) {
 		return xacErrOpts(opts, "eval-fast", "--eval-fast requires --run <fn>", 1, t0)
@@ -6293,7 +6300,7 @@ func xacDoEvalFast(opts XacOpts, t0 int64) int64 {
 								t0,
 							),
 						),
-						(rep(xacEvalRpc(opts, req)))(),
+						(compiler(xacResolveCompiler(opts, selfDir)))(rep(xacEvalRpc(opts, compiler, req))),
 						func() any {
 							if alTruthy(xacStartsWithP(rep, "OK ")) {
 								valS := alSub(rep, 3, alLen(rep))
@@ -11378,7 +11385,7 @@ func xacDispatchBuildSt(opts XacOpts, selfDir string, t0 int64, fileSt any) int6
 	} else if alTruthy(alGet(opts, "daemon-status")) {
 		return xacDoDaemonStatus(opts, t0)
 	} else if (!(alGet(opts, "eval-fast") == nil)) {
-		return xacDoEvalFast(opts, t0)
+		return xacDoEvalFast(opts, selfDir, t0)
 	} else if (!(alGet(opts, "setup-git-diff") == nil)) {
 		return xacDoSetupGitDiff(opts, selfDir, t0)
 	} else if (!(alGet(opts, "jit-aln") == nil)) {
