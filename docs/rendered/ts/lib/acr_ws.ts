@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -484,7 +485,7 @@ export namespace acr_ws {
     } else {
       const u0 = kernelRandomUuid();
       const u1 = ((rem > 16n) ? kernelRandomUuid() : "");
-      const blk = sha256((u0 + ":" + u1 + ":" + String(ctr)));
+      const blk = sha256((u0 + ":" + u1 + ":" + al_str(ctr)));
       if ((rem <= 32n)) {
         return bytesConcat(reverse(cons(al_sub(blk, 0n, rem), acc)));
       } else {
@@ -1673,7 +1674,7 @@ export namespace acr_ws {
   // local
   /** @caps !io */
   function sendUpgradeReject(fd: bigint, statusLine: string, body: string, tmo: bigint): boolean {
-    const wire = (statusLine + "Content-Type: text/plain\r\n" + "Content-Length: " + String(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body);
+    const wire = (statusLine + "Content-Type: text/plain\r\n" + "Content-Length: " + al_str(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body);
     return tcpWriteAll(fd, wire, tmo);
   }
 
@@ -1797,7 +1798,7 @@ export namespace acr_ws {
         const nonce16 = acrWsRandBytes(16n);
         const wsKey = acrWsBase64Encode(nonce16);
         const expectedAccept = acrWsAcceptKey(wsKey);
-        const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + String(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
+        const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + al_str(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
         if ((!(al_truthy(tcpWriteAll(fd, req, wrTmo))))) {
           net.acrTcpClose(fd);
           return null;
@@ -3446,7 +3447,7 @@ export namespace acr_ws {
     const nonce16 = acrWsRandBytes(16n);
     const wsKey = acrWsBase64Encode(nonce16);
     const expectedAccept = acrWsAcceptKey(wsKey);
-    const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + String(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
+    const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + al_str(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
     const c1 = wssTlsWriteAll(tlsConn, req);
     if ((c1 === null)) {
       return null;

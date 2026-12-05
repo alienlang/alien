@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
@@ -1320,7 +1321,7 @@ export namespace acr_pg {
       }
       if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "PgAuthUnsupported")) {
         const code = __xar_m_2.code;
-        return err(("auth: unsupported Postgres auth method " + String(code)));
+        return err(("auth: unsupported Postgres auth method " + al_str(code)));
       }
       if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "PgParamStatus")) {
         const k = __xar_m_2.name;

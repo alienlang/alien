@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -519,7 +520,7 @@ function xaAcrA64ResolveJtblLbls(lbls: unknown, lblMap: unknown, fnName: unknown
     const l = head(lbls);
     const bid = xaSbGetVal(l, lblMap);
     if ((bid === null)) {
-      throw new Error(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", String(l)));
+      throw new Error(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", al_str(l)));
     } else if (al_truthy(xaSbHasP(bid, seen))) {
       return xaAcrA64ResolveJtblLbls(tail(lbls), lblMap, fnName, seen, acc);
     } else {
@@ -548,7 +549,7 @@ function xaAcrA64CfgResolve(rawVec: unknown, i: unknown, nb: unknown, lblMap: un
       } else if (al_truthy(xaAcrA64KnownTrapP(targ))) {
         return cons(succs0, null);
       } else {
-        throw new Error(xaCat4("acr-cfg-a64: unresolved cond branch in ", fnName, " -> ", String(targ)));
+        throw new Error(xaCat4("acr-cfg-a64: unresolved cond branch in ", fnName, " -> ", al_str(targ)));
       }
     })() : (al_eq(tkind, sym("jmp")) ? (() => {
       const hit = xaSbGet(targ, lblMap);
@@ -655,7 +656,7 @@ function xaAcrA64CheckEntryTail(stk: unknown, seen: unknown, succsV: unknown, ex
     } else {
       const ext = al_at(extV, u);
       if ((!(ext === null))) {
-        throw new Error(xaCat4("acr-cfg-a64: unpolled external tail-jump in ", fnName, " -> ", String(ext)));
+        throw new Error(xaCat4("acr-cfg-a64: unpolled external tail-jump in ", fnName, " -> ", al_str(ext)));
       } else {
         return xaAcrA64CheckEntryTail(xaAppendFast(al_at(succsV, u), rest), xaSbPut(u, true, seen), succsV, extV, fnName);
       }
@@ -697,7 +698,7 @@ export function xaAcrVerifyPostRaCfgA64Opts(fnName: unknown, irList: unknown, jt
         "acr-cfg-a64: poll-free cycle detected in "
       );
       if ((mx > 100000n)) {
-        throw new Error(xaCat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fnName, " max=", String(mx)));
+        throw new Error(xaCat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fnName, " max=", al_str(mx)));
       } else {
         return cons(true, mx);
       }
@@ -762,7 +763,7 @@ function xaAcrA64UserFrameBytes(irList: unknown, acc: unknown): unknown {
         al_eq(op, sym("sub-r")) ||
         al_eq(op, sym("subs-i")) ||
         al_eq(op, sym("subs-i12"))) &&
-      al_equal(nth(1n, ins), 31n)) ? (() => { throw new Error(("acr-compile-a64: unresolvable dynamic sp update: " + String(op))); })() : 0n))));
+      al_equal(nth(1n, ins), 31n)) ? (() => { throw new Error(("acr-compile-a64: unresolvable dynamic sp update: " + al_str(op))); })() : 0n))));
     const next = (acc + add);
     if ((next > 1073741824n)) {
       throw new Error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
@@ -1175,13 +1176,13 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
   const td1 = (stringp(td) ? xaTgtLookup(td) : td);
   const _tchk = (
     (td1 === null)
-      ? (() => { throw new Error(("acr-compile-a64-obj: unknown target: " + String(td))); })()
+      ? (() => { throw new Error(("acr-compile-a64-obj: unknown target: " + al_str(td))); })()
       : true
   );
   const _achk = (
     al_equal(xaTgtIsa(td1), "aarch64")
       ? true
-      : (() => { throw new Error(("acr-compile-a64-obj: not an AArch64 target: " + String(td))); })()
+      : (() => { throw new Error(("acr-compile-a64-obj: not an AArch64 target: " + al_str(td))); })()
   );
   const appleP = xaTgtAppleP(td1);
   const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
@@ -1564,9 +1565,9 @@ export function xaAcrSelftestA64(): unknown {
           })
         );
         if ((!(al_equal(fb, expectedFb)))) {
-          throw new Error(("acr-a64-selftest: frame bytes " + (String(fb) + (" != " + String(expectedFb)))));
+          throw new Error(("acr-a64-selftest: frame bytes " + (al_str(fb) + (" != " + al_str(expectedFb)))));
         } else if ((!(al_equal(mf, expectedFb)))) {
-          throw new Error(("acr-a64-selftest: max frame " + (String(mf) + (" != " + String(expectedFb)))));
+          throw new Error(("acr-a64-selftest: max frame " + (al_str(mf) + (" != " + al_str(expectedFb)))));
         } else if ((!(al_truthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321n))))) {
           throw new Error("acr-a64-selftest: acr_max_frame was not patched");
         } else if ((vecp(miss) && al_eq(al_at(miss, 0n), sym("ok")))) {
@@ -1592,7 +1593,7 @@ export function xaAcrSelftestA64(): unknown {
         } else if ((vecp(badOvf) && al_eq(al_at(badOvf, 0n), sym("ok")))) {
           throw new Error("acr-a64-selftest: >1GiB frame overflow accepted");
         } else {
-          return ("acr-a64-selftest ok (" + String(xaListLen(optFns)) + " aarch64 routines, " + String(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
+          return ("acr-a64-selftest ok (" + al_str(xaListLen(optFns)) + " aarch64 routines, " + al_str(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
         }
       }
     }

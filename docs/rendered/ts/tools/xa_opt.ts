@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -367,7 +368,7 @@ export function xaoEparamSymP(x: unknown): boolean {
   return (
     al_truthy(xaoNonNilSymP(x))
       ? (() => {
-        const raw = String(x);
+        const raw = al_str(x);
         return (
           (al_len(raw) > 1n)
             ? (
@@ -400,7 +401,7 @@ export function xaoTraitNameP(x: unknown): boolean {
   return (
     al_truthy(xaoNonNilSymP(x))
       ? (() => {
-        const low = stringDowncase(String(x));
+        const low = stringDowncase(al_str(x));
         return (
           al_bool((al_len(low) > 0n)) &&
           (
@@ -429,7 +430,7 @@ function xaoTraitNamesValidLoop(xs: unknown, seen: unknown): boolean {
   } else if ((!al_truthy(xaoTraitNameP(head(xs))))) {
     return null;
   } else {
-    const low = stringDowncase(String(head(xs)));
+    const low = stringDowncase(al_str(head(xs)));
     if (seen.has(low)) {
       return null;
     } else {
@@ -483,7 +484,7 @@ export function xaoFnHdrParamsValidLoop(xs: unknown, seen: unknown): boolean {
     if (((al_truthy(cstr) && (!al_truthy(xaoFnHdrConstraintP(p0)))) || (!al_truthy(xaoNonNilSymP(p))))) {
       return null;
     } else {
-      const low = stringDowncase(String(p));
+      const low = stringDowncase(al_str(p));
       if ((al_len(low) === 0n)) {
         return null;
       } else if (al_truthy(xaoStrHasSlash(low))) {
@@ -524,12 +525,12 @@ export function xaoFnHdrFilterParamsLoop(xs: unknown, wantEff: boolean, acc: unk
  * `(tyvar TraitName)`, and effect params.
  */
 export function xaoFnHdrValidP(hdr: unknown): unknown {
-  if ((al_truthy(xaoNonNilSymP(hdr)) && (al_len(String(hdr)) > 0n))) {
+  if ((al_truthy(xaoNonNilSymP(hdr)) && (al_len(al_str(hdr)) > 0n))) {
     return true;
   } else if ((pairp(hdr) &&
     al_truthy(xaoProperListP(hdr)) &&
     al_truthy(xaoNonNilSymP(head(hdr))) &&
-    (al_len(String(head(hdr))) > 0n) &&
+    (al_len(al_str(head(hdr))) > 0n) &&
     pairp(tail(hdr)) &&
     al_truthy(xaoFnHdrParamsValidLoop(tail(hdr), new Map())))) {
     return true;
@@ -608,7 +609,7 @@ export function xaoFormatMs(dtNs: unknown): unknown {
   const tenths = al_div((safeDt + 50000n), 100000n);
   const whole = al_div(tenths, 10n);
   const frac = al_mod(tenths, 10n);
-  return (String(whole) + "." + String(frac));
+  return (al_str(whole) + "." + al_str(frac));
 }
 
 /** Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes. */
@@ -892,7 +893,7 @@ export function xaoStrHasF64PfxP(s: unknown): unknown {
 
 /** Escape user symbols starting with "%f64" by inserting '~' so the internal float wrapper is unforgeable. */
 export function xaoEscSym(x: unknown): unknown {
-  const n = String(x);
+  const n = al_str(x);
   if (al_truthy(xaoF64PfxP(n, 4n))) {
     return stringToSymbol(("%f64~" + al_sub(n, 4n, al_len(n))));
   } else {
@@ -902,7 +903,7 @@ export function xaoEscSym(x: unknown): unknown {
 
 /** Undo the "%f64~" escape on user symbols when decoding ASTs back to external form. */
 export function xaoUnescSym(x: unknown): unknown {
-  const n = String(x);
+  const n = al_str(x);
   if (al_truthy(xaoF64PfxP(n, 5n))) {
     return stringToSymbol(("%f64" + al_sub(n, 5n, al_len(n))));
   } else {
@@ -953,7 +954,7 @@ export function xaoNeedsDecLoop(stk: unknown, mode: unknown): unknown {
       } else {
         return xaoNeedsDecLoop(rem, mode);
       }
-    } else if (((mode === 1n) && symbolp(x) && al_truthy(xaoF64PfxP(String(x), 5n)))) {
+    } else if (((mode === 1n) && symbolp(x) && al_truthy(xaoF64PfxP(al_str(x), 5n)))) {
       return true;
     } else {
       return xaoNeedsDecLoop(rem, mode);
@@ -1190,7 +1191,7 @@ export function xaoNeedsEncLoop(stk: unknown, checkSym: unknown): unknown {
     } else if (f64p(x)) {
       return true;
     } else if ((al_truthy(checkSym) && symbolp(x))) {
-      if (al_truthy(xaoF64PfxP(String(x), 4n))) {
+      if (al_truthy(xaoF64PfxP(al_str(x), 4n))) {
         return true;
       } else {
         return xaoNeedsEncLoop(rem, checkSym);
@@ -1327,7 +1328,7 @@ export function xaoImproperPushClauses(cls: unknown, kind: string, stk: unknown)
       al_eq(kind, sym("recv-match")) &&
       (
         pairp(head(cl)) &&
-        (symbolp(head(head(cl))) && al_equal(stringDowncase(String(head(head(cl)))), ":after"))
+        (symbolp(head(head(cl))) && al_equal(stringDowncase(al_str(head(head(cl)))), ":after"))
       )
     );
     if ((!al_truthy(xaoCodeSpineOkP(cl)))) {
@@ -1673,7 +1674,7 @@ export function xaoCheckThreadSteps(steps: unknown, macros: unknown): unknown {
   } else {
     const st = head(steps);
     if (symbolp(st)) {
-      if (((st === null) || al_truthy(xaoThreadBadHeadP(stringDowncase(String(st)))))) {
+      if (((st === null) || al_truthy(xaoThreadBadHeadP(stringDowncase(al_str(st)))))) {
         return ("Invalid ->> step: " + formatSexp(xaoFlDec(st)));
       } else {
         return xaoCheckThreadSteps(tail(steps), macros);
@@ -1683,7 +1684,7 @@ export function xaoCheckThreadSteps(steps: unknown, macros: unknown): unknown {
       if (((pairp(shd) && (!al_truthy(xaoFlFormP(shd)))) ||
         (symbolp(shd) &&
           (!(shd === null)) &&
-          (!al_truthy(xaoThreadBadHeadP(stringDowncase(String(shd)))))))) {
+          (!al_truthy(xaoThreadBadHeadP(stringDowncase(al_str(shd)))))))) {
         const err = xaoCheckThreadList(st, macros);
         if ((err === null)) {
           return xaoCheckThreadSteps(tail(steps), macros);
@@ -1765,7 +1766,7 @@ export function xaoCheckThreadMatch(cls: unknown, macros: unknown): unknown {
     if ((pairp(cl) && al_truthy(xaoProperListP(cl)) && pairp(tail(cl)))) {
       const rest = tail(cl);
       if ((symbolp(head(rest)) &&
-        al_equal(stringDowncase(String(head(rest))), ":when") &&
+        al_equal(stringDowncase(al_str(head(rest))), ":when") &&
         pairp(tail(rest)) &&
         pairp(tail(tail(rest))))) {
         const err = xaoCheckThreadExpr(head(tail(rest)), macros);
@@ -1804,7 +1805,7 @@ export function xaoCheckThreadRecv(cls: unknown, macros: unknown): unknown {
     } else if ((pairp(head(cl)) &&
       symbolp(head(head(cl))) &&
       al_truthy((() => {
-        const kw = stringDowncase(String(head(head(cl))));
+        const kw = stringDowncase(al_str(head(head(cl))));
         return (al_equal(kw, ":after") || al_equal(kw, ":timeout"));
       })()))) {
       const err = (pairp(tail(head(cl))) ? xaoCheckThreadExpr(head(tail(head(cl))), macros) : null);
@@ -1848,7 +1849,7 @@ export function xaoCheckThreadExpr(expr: unknown, macros: unknown): unknown {
     } else if (al_truthy(xaoReaderMacroP(hd, macros))) {
       return null;
     } else {
-      const hn = stringDowncase(String(hd));
+      const hn = stringDowncase(al_str(hd));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return null;
       } else if (al_equal(hn, "quasiquote")) {
@@ -1888,7 +1889,7 @@ export function xaoCheckThreadExpr(expr: unknown, macros: unknown): unknown {
         const rest = tail(args);
         if ((pairp(rest) &&
           symbolp(head(rest)) &&
-          al_equal(stringDowncase(String(head(rest))), "->") &&
+          al_equal(stringDowncase(al_str(head(rest))), "->") &&
           pairp(tail(rest)) &&
           pairp(tail(tail(rest))))) {
           return xaoCheckThreadList(tail(tail(rest)), macros);
@@ -1949,7 +1950,7 @@ export function xaoCheckThreadDefRestWithEff(rest: unknown, tpset: unknown, epse
     (
       symbolp(head(rest)) &&
       (
-        al_equal(stringDowncase(String(head(rest))), "->") &&
+        al_equal(stringDowncase(al_str(head(rest))), "->") &&
         (pairp(tail(rest)) && pairp(tail(tail(rest))))
       )
     )
@@ -1980,7 +1981,7 @@ export function xaoCheckThreadTop(forms: unknown, macros: unknown): unknown {
   } else {
     const f = head(forms);
     const err = (((!pairp(f)) || (!al_truthy(xaoProperListP(f))) || (!symbolp(head(f)))) ? xaoCheckThreadExpr(f, macros) : (() => {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "struct") ||
         al_equal(hn, "defstruct") ||
         al_equal(hn, "data") ||
@@ -2065,7 +2066,7 @@ export function xaoParseProgramRaw(src: string): [boolean, unknown] {
 
 /** Names the compiler refuses as defmacro names (xa-umac-reserved-p), so a call headed by one is never a macro call. */
 export function xaoMacroReservedP(s: unknown): boolean {
-  const hn = stringDowncase(String(s));
+  const hn = stringDowncase(al_str(s));
   const n = al_len(hn);
   return (
     al_equal(hn, "nil") ||
@@ -2618,7 +2619,7 @@ export function xaoSymBangP(x: unknown): unknown {
   return (
     symbolp(x)
       ? (() => {
-        const s = String(x);
+        const s = al_str(x);
         return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
       })()
       : null
@@ -2630,7 +2631,7 @@ export function xaoIntTypeP(ty: unknown): unknown {
   return (
     symbolp(ty)
       ? (() => {
-        const s = stringDowncase(String(ty));
+        const s = stringDowncase(al_str(ty));
         return (al_equal(s, "i64") || (al_equal(s, "int") || al_equal(s, "fixnum")));
       })()
       : null
@@ -2640,8 +2641,8 @@ export function xaoIntTypeP(ty: unknown): unknown {
 /** Check whether a type annotation names a list type (bare list or parameterized (list T)). */
 export function xaoListTypeP(ty: unknown): unknown {
   return (
-    (symbolp(ty) && al_equal(stringDowncase(String(ty)), "list")) ||
-    (pairp(ty) && (symbolp(head(ty)) && al_equal(stringDowncase(String(head(ty))), "list")))
+    (symbolp(ty) && al_equal(stringDowncase(al_str(ty)), "list")) ||
+    (pairp(ty) && (symbolp(head(ty)) && al_equal(stringDowncase(al_str(head(ty))), "list")))
   );
 }
 
@@ -2676,7 +2677,7 @@ export function xaoBindVarType(b: unknown): unknown {
 
 /** Return true if a form is the `&rest` variadic parameter keyword symbol. */
 export function xaoRestKwP(x: unknown): boolean {
-  return (al_truthy(xaoNonNilSymP(x)) ? al_equal(stringDowncase(String(x)), "&rest") : null);
+  return (al_truthy(xaoNonNilSymP(x)) ? al_equal(stringDowncase(al_str(x)), "&rest") : null);
 }
 
 /** Return true if a declared type annotation is non-empty and not a plain integer type (i64, int, fixnum). */
@@ -3198,7 +3199,7 @@ export function xaoOrHasNonNilLoop(stk: unknown): boolean {
       al_truthy(xaoProperListP(e)) &&
       symbolp(head(e)) &&
       (!(head(e) === null)) &&
-      al_equal(stringDowncase(String(head(e))), "or"))) {
+      al_equal(stringDowncase(al_str(head(e))), "or"))) {
       return xaoOrHasNonNilLoop(xaoAppendFast(tail(e), rem));
     } else {
       return true;
@@ -3216,7 +3217,7 @@ export function xaoLowerSymsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else {
-    return xaoLowerSymsLoop(tail(xs), cons(stringDowncase(String(head(xs))), acc));
+    return xaoLowerSymsLoop(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
   }
 }
 
@@ -3266,7 +3267,7 @@ function xaoValidEffSymCtxP(sym_2: unknown, epset: unknown, subst: unknown, dept
   } else if ((!al_truthy(xaoEparamSymP(sym_2)))) {
     return null;
   } else {
-    const low = stringDowncase(String(sym_2));
+    const low = stringDowncase(al_str(sym_2));
     if (((!(subst === null)) && subst.has(low))) {
       if ((depth >= 32n)) {
         return null;
@@ -3303,7 +3304,7 @@ function xaoValidEffListCtxP(xs: unknown, epset: unknown, subst: unknown, depth:
 function xaoValidFnEffSpecCtxP(eff: unknown, epset: unknown, subst: unknown, depth: bigint): boolean {
   if ((eff === null)) {
     return true;
-  } else if ((symbolp(eff) && al_equal(stringDowncase(String(eff)), "!pure"))) {
+  } else if ((symbolp(eff) && al_equal(stringDowncase(al_str(eff)), "!pure"))) {
     return true;
   } else if (al_truthy(xaoValidEffSymCtxP(eff, epset, subst, depth))) {
     return true;
@@ -3352,7 +3353,7 @@ function xaoOrHasNonNilCtxLoop(stk: unknown): boolean {
     if ((e === null)) {
       return xaoOrHasNonNilCtxLoop(rem);
     } else if ((symbolp(e) && (!(e === null)))) {
-      const s = stringDowncase(String(e));
+      const s = stringDowncase(al_str(e));
       if (((!(subst === null)) && subst.has(s))) {
         if ((depth >= 32n)) {
           return null;
@@ -3376,7 +3377,7 @@ function xaoOrHasNonNilCtxLoop(stk: unknown): boolean {
         return true;
       }
     } else if ((pairp(e) && al_truthy(xaoProperListP(e)) && symbolp(head(e)) && (!(head(e) === null)))) {
-      const s = stringDowncase(String(head(e)));
+      const s = stringDowncase(al_str(head(e)));
       const args = tail(e);
       if (al_equal(s, "or")) {
         return xaoOrHasNonNilCtxLoop(xaoPushOrCtxArgs(reverse(args), subst, visiting, depth, aliases, rem));
@@ -3467,7 +3468,7 @@ export function xaoExpandAliasForListLoop(ty: unknown, aliases: unknown, visitin
   } else if (((aliases === null) || (depth >= 32n))) {
     return null;
   } else if ((symbolp(ty) && (!(ty === null)))) {
-    const s = stringDowncase(String(ty));
+    const s = stringDowncase(al_str(ty));
     if ((visiting.has(s) || (!aliases.has(s)))) {
       return null;
     } else {
@@ -3480,7 +3481,7 @@ export function xaoExpandAliasForListLoop(ty: unknown, aliases: unknown, visitin
       }
     }
   } else if ((pairp(ty) && al_truthy(xaoProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)))) {
-    const s = stringDowncase(String(head(ty)));
+    const s = stringDowncase(al_str(head(ty)));
     const argc = xaoProperListLen(tail(ty));
     if ((visiting.has(s) || (!aliases.has(s)))) {
       return null;
@@ -3542,7 +3543,7 @@ export function xaoTypeExprLoopEffCtx(stk: unknown, tpset: unknown, epset: unkno
         return null;
       }
     } else if ((symbolp(expr) && (!(expr === null)))) {
-      const s = stringDowncase(String(expr));
+      const s = stringDowncase(al_str(expr));
       if (((!(subst === null)) && subst.has(s))) {
         if ((depth >= 32n)) {
           return null;
@@ -3612,7 +3613,7 @@ export function xaoTypeExprLoopEffCtx(stk: unknown, tpset: unknown, epset: unkno
       symbolp(head(expr)) &&
       (!(head(expr) === null)))) {
       const hd = head(expr);
-      const s = stringDowncase(String(hd));
+      const s = stringDowncase(al_str(hd));
       const args = tail(expr);
       const argc = xaoProperListLen(args);
       if ((al_eq(intarg, sym("uarg")) &&
@@ -3697,7 +3698,7 @@ export function xaoTypeExprLoopEffCtx(stk: unknown, tpset: unknown, epset: unkno
         if (((argc === 1n) &&
           symbolp(head(args)) &&
           (!(head(args) === null)) &&
-          (al_len(String(head(args))) > 0n) &&
+          (al_len(al_str(head(args))) > 0n) &&
           (!al_truthy(xaoSymBangP(head(args)))))) {
           return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
         } else {
@@ -3818,7 +3819,7 @@ function xaoExtractStructFieldsWithAliases(r2: unknown, tpset: XaoStrSet, aliase
       (al_truthy(xaoKnownFieldTypeP(head(tail(f0)))) ||
         (symbolp(head(tail(f0))) &&
           al_truthy((() => {
-            const low = stringDowncase(String(head(tail(f0))));
+            const low = stringDowncase(al_str(head(tail(f0))));
             return (al_bool(tpset.has(low)) || (al_bool((!(aliases === null))) && al_bool(aliases.has(low))));
           })()))))) {
       return r2;
@@ -3840,14 +3841,14 @@ function xaoValidateFieldSpecsLoop(fields: unknown, tpset: unknown, epset: unkno
   } else {
     const sp = head(fields);
     if (al_truthy(xaoNonNilSymP(sp))) {
-      const fnm = stringDowncase(String(sp));
+      const fnm = stringDowncase(al_str(sp));
       if (((al_len(fnm) === 0n) || seen.has(fnm))) {
         return null;
       } else {
         return xaoValidateFieldSpecsLoop(tail(fields), tpset, epset, aliases, mapPut(seen, fnm, true));
       }
     } else if ((pairp(sp) && al_truthy(xaoListLenEq(sp, 2n)) && al_truthy(xaoNonNilSymP(head(sp))))) {
-      const fnm = stringDowncase(String(head(sp)));
+      const fnm = stringDowncase(al_str(head(sp)));
       if (((al_len(fnm) === 0n) || seen.has(fnm))) {
         return null;
       } else if (al_truthy(xaoTypeExprLoopEffCtx([[head(tail(sp)), sym("field"), null, new Map(), 0n, null]], tpset, epset, true, aliases))) {
@@ -3871,7 +3872,7 @@ function xaoValidateDataVariantsLoop(vs: unknown, tpset: unknown, epset: unknown
   } else {
     const v = head(vs);
     if (al_truthy(xaoNonNilSymP(v))) {
-      const vname = stringDowncase(String(v));
+      const vname = stringDowncase(al_str(v));
       if (((al_len(vname) === 0n) ||
         al_equal(vname, "nil") ||
         al_equal(vname, "t") ||
@@ -3882,7 +3883,7 @@ function xaoValidateDataVariantsLoop(vs: unknown, tpset: unknown, epset: unknown
         return xaoValidateDataVariantsLoop(tail(vs), tpset, epset, aliases, mapPut(seenVars, vname, true), al_wrap((idx + 1n)));
       }
     } else if ((pairp(v) && al_truthy(xaoProperListP(v)) && al_truthy(xaoNonNilSymP(head(v))))) {
-      const vname = stringDowncase(String(head(v)));
+      const vname = stringDowncase(al_str(head(v)));
       if (((al_len(vname) === 0n) ||
         al_equal(vname, "nil") ||
         al_equal(vname, "t") ||
@@ -3916,7 +3917,7 @@ function xaoCollectTypeDeclsLoop(forms: unknown, aliases: unknown, decls: unknow
           return [null, aliases, null, seen];
         } else {
           const hdr = head(tail(f));
-          const name = stringDowncase(String(xaoTypeHdrName(hdr)));
+          const name = stringDowncase(al_str(xaoTypeHdrName(hdr)));
           const aps = xaoLowerSymsLoop(xaoTypeHdrParams(hdr), null);
           const ent = [sym("alias"), aps, nth(2n, f)];
           if ((al_truthy(xaoReservedTypeAliasNameP(name)) ||
@@ -3934,7 +3935,7 @@ function xaoCollectTypeDeclsLoop(forms: unknown, aliases: unknown, decls: unknow
           return [null, aliases, null, seen];
         } else {
           const hdr = head(tail(f));
-          const name = stringDowncase(String(xaoTypeHdrName(hdr)));
+          const name = stringDowncase(al_str(xaoTypeHdrName(hdr)));
           const aps = xaoLowerSymsLoop(xaoTypeHdrParams(hdr), null);
           const ent = [sym("nominal"), aps, tail(tail(f)), sym("struct")];
           if ((al_truthy(xaoReservedTypeAliasNameP(name)) ||
@@ -3952,7 +3953,7 @@ function xaoCollectTypeDeclsLoop(forms: unknown, aliases: unknown, decls: unknow
           return [null, aliases, null, seen];
         } else {
           const hdr = head(tail(f));
-          const name = stringDowncase(String(xaoTypeHdrName(hdr)));
+          const name = stringDowncase(al_str(xaoTypeHdrName(hdr)));
           const aps = xaoLowerSymsLoop(xaoTypeHdrParams(hdr), null);
           const ent = [sym("nominal"), aps, tail(tail(f)), sym("data")];
           if ((al_truthy(xaoReservedTypeAliasNameP(name)) ||
@@ -4084,7 +4085,7 @@ function xaoPutOnlyTdeclsLoop(xs: unknown, tmap: unknown, aliases: unknown): unk
   if ((xs === null)) {
     return aliases;
   } else if (symbolp(head(xs))) {
-    const k = stringDowncase(String(head(xs)));
+    const k = stringDowncase(al_str(head(xs)));
     if (tmap.has(k)) {
       return xaoPutOnlyTdeclsLoop(tail(xs), tmap, mapPut(aliases, k, tmap.get(k)));
     } else {
@@ -4115,7 +4116,7 @@ function xaoApplyImportsTdeclsLoop(forms: unknown, modTdecls: unknown, aliases: 
   } else {
     const f = head(forms);
     if ((pairp(f) && al_eq(head(f), sym("import")) && pairp(tail(f)) && symbolp(head(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
+      const mname = stringDowncase(al_str(head(tail(f))));
       const opts = (
         al_truthy(xaoProperListP(tail(tail(f))))
           ? xaoParseImportOptsStrict(tail(tail(f)), null, null, null)
@@ -4150,7 +4151,7 @@ function xaoCollectInFileModTdeclsLoop(forms: unknown, baseAliases: unknown, mod
       al_eq(head(f), sym("module")) &&
       (xaoProperListLen(f) >= 2n) &&
       symbolp(head(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
+      const mname = stringDowncase(al_str(head(tail(f))));
       const mbody = tail(tail(f));
       const mr = xaoCollectAndValidateAliasesWith(mbody, baseAliases, modTdecls);
       if ((al_at(mr, 0n) === null)) {
@@ -4211,7 +4212,7 @@ function xaoRetMentionsResultLoopWith(stk: unknown, tpset: unknown, epset: unkno
     const expr = head(stk);
     const rem = tail(stk);
     if ((symbolp(expr) && (!(expr === null)))) {
-      if (al_equal(stringDowncase(String(expr)), "result")) {
+      if (al_equal(stringDowncase(al_str(expr)), "result")) {
         return true;
       } else {
         return xaoRetMentionsResultLoopWith(rem, tpset, epset);
@@ -4221,13 +4222,13 @@ function xaoRetMentionsResultLoopWith(stk: unknown, tpset: unknown, epset: unkno
       if ((symbolp(hd) &&
         (!(hd === null)) &&
         al_truthy((() => {
-          const hs = stringDowncase(String(hd));
+          const hs = stringDowncase(al_str(hd));
           return (al_equal(hs, "quote") || (al_equal(hs, "__xa_vec_lit") || al_equal(hs, "%f64")));
         })()))) {
         return xaoRetMentionsResultLoopWith(rem, tpset, epset);
       } else if ((symbolp(hd) &&
         (!(hd === null)) &&
-        al_equal(stringDowncase(String(hd)), "result") &&
+        al_equal(stringDowncase(al_str(hd)), "result") &&
         pairp(tail(expr)) &&
         al_truthy(xaoProperListP(tail(expr))) &&
         al_truthy(xaoTypeExprLoopEff(xaoPushTargsTag(reverse(tail(expr)), true, null), tpset, epset, true)))) {
@@ -4266,7 +4267,7 @@ export function xaoRetPredHeadP(p0: unknown): unknown {
           ? (
             (!(head(p0) === null))
               ? (() => {
-                const s = stringDowncase(String(head(p0)));
+                const s = stringDowncase(al_str(head(p0)));
                 return (
                   al_equal(s, "=") ||
                   (
@@ -4367,14 +4368,14 @@ export function xaoOrLooksLikePredLoop(stk: unknown, valEnv: unknown): boolean {
     } else if ((e === null)) {
       return xaoOrLooksLikePredLoop(rem, valEnv);
     } else if (symbolp(e)) {
-      if (al_equal(stringDowncase(String(e)), "result")) {
+      if (al_equal(stringDowncase(al_str(e)), "result")) {
         return true;
       } else {
         return xaoOrLooksLikePredLoop(rem, valEnv);
       }
     } else if ((pairp(e) && al_truthy(xaoProperListP(e)) && symbolp(head(e)) && (!(head(e) === null)))) {
       const hd = head(e);
-      const hs = stringDowncase(String(hd));
+      const hs = stringDowncase(al_str(hd));
       if (al_equal(hs, "or")) {
         return xaoOrLooksLikePredLoop(xaoAppendFast(tail(e), rem), valEnv);
       } else if (((al_truthy(xaoTypedVecCtorP(hs)) || al_truthy(xaoUniqTypedVecCtorP(hs))) &&
@@ -4423,7 +4424,7 @@ export function xaoRetIsPredWithP(p0: unknown, tpset: unknown, epset: unknown, v
     al_truthy(xaoProperListP(p0)) &&
     symbolp(head(p0)) &&
     (!(head(p0) === null)) &&
-    al_equal(stringDowncase(String(head(p0))), "or"))) {
+    al_equal(stringDowncase(al_str(head(p0))), "or"))) {
     return xaoOrLooksLikePredWithP(p0, valEnv);
   } else {
     return xaoRetPredHeadP(p0);
@@ -4446,7 +4447,7 @@ export function xaoTypeHdrParamsValidLoop(xs: unknown, seen: unknown): boolean {
     if ((!al_truthy(xaoNonNilSymP(p)))) {
       return null;
     } else {
-      const low = stringDowncase(String(p));
+      const low = stringDowncase(al_str(p));
       if ((al_len(low) === 0n)) {
         return null;
       } else if (al_truthy(xaoStrHasSlash(low))) {
@@ -4470,12 +4471,12 @@ export function xaoTypeHdrParamsValidLoop(xs: unknown, seen: unknown): boolean {
 
 /** Validate a struct, data, or type declaration header (accepting type vars and valid `!e` effect binders, rejecting invalid binders and duplicates). */
 export function xaoTypeHdrValidP(hdr: unknown): boolean {
-  if ((al_truthy(xaoNonNilSymP(hdr)) && (al_len(String(hdr)) > 0n) && (!al_truthy(xaoSymBangP(hdr))))) {
+  if ((al_truthy(xaoNonNilSymP(hdr)) && (al_len(al_str(hdr)) > 0n) && (!al_truthy(xaoSymBangP(hdr))))) {
     return true;
   } else if ((pairp(hdr) &&
     al_truthy(xaoProperListP(hdr)) &&
     al_truthy(xaoNonNilSymP(head(hdr))) &&
-    (al_len(String(head(hdr))) > 0n) &&
+    (al_len(al_str(head(hdr))) > 0n) &&
     (!al_truthy(xaoSymBangP(head(hdr)))) &&
     pairp(tail(hdr)) &&
     al_truthy(xaoTypeHdrParamsValidLoop(tail(hdr), new Map())))) {
@@ -4534,7 +4535,7 @@ export function xaoSplitRetRefinementWithCtx(rawret: unknown, tpset: unknown, ep
     const t0 = head(rawret);
     const p0 = head(tail(rawret));
     if ((symbolp(t0) && (!(t0 === null)))) {
-      const ts = stringDowncase(String(t0));
+      const ts = stringDowncase(al_str(t0));
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "struct") ||
@@ -4562,7 +4563,7 @@ export function xaoSplitRetRefinementWithCtx(rawret: unknown, tpset: unknown, ep
       } else if ((pairp(p0) &&
         symbolp(head(p0)) &&
         (!(head(p0) === null)) &&
-        (al_equal(stringDowncase(String(head(p0))), "or") ||
+        (al_equal(stringDowncase(al_str(head(p0))), "or") ||
           al_truthy(xaoValidCapSymP(head(p0))) ||
           al_truthy(xaoEparamSymP(head(p0)))))) {
         return cons(rawret, null);
@@ -4612,9 +4613,9 @@ export function xaoUserStructRetPWithEff(retTy: unknown, tpset: unknown, epset: 
   } else if (al_truthy(xaoSymBangP(base))) {
     return null;
   } else if (symbolp(base)) {
-    return al_bool((!al_truthy(xaoBuiltinTypeNameP(stringDowncase(String(base))))));
+    return al_bool((!al_truthy(xaoBuiltinTypeNameP(stringDowncase(al_str(base))))));
   } else if ((pairp(base) && symbolp(head(base)))) {
-    const hs = stringDowncase(String(head(base)));
+    const hs = stringDowncase(al_str(head(base)));
     return (al_equal(hs, "struct") || al_bool((!al_truthy(xaoBuiltinTypeCtorP(hs)))));
   } else {
     return null;
@@ -4637,7 +4638,7 @@ export function xaoPrefixHasEnsuresP(prefix: unknown): boolean {
     return null;
   } else if ((pairp(head(prefix)) &&
     symbolp(head(head(prefix))) &&
-    al_equal(stringDowncase(String(head(head(prefix)))), "ensures"))) {
+    al_equal(stringDowncase(al_str(head(head(prefix)))), "ensures"))) {
     return true;
   } else {
     return xaoPrefixHasEnsuresP(tail(prefix));
@@ -4657,7 +4658,7 @@ export function xaoDefRootClass(fhdr: unknown, prefix: unknown, body: unknown): 
     al_truthy(xaoPrefixHasEnsuresP(prefix)))) {
     return null;
   } else {
-    const s = stringDowncase(String(rt));
+    const s = stringDowncase(al_str(rt));
     if ((al_equal(s, "i64") || al_equal(s, "int") || al_equal(s, "fixnum"))) {
       return sym("i64");
     } else if ((al_equal(s, "str") || al_equal(s, "string"))) {
@@ -4685,7 +4686,7 @@ export function xaoOptRootBody(e: unknown, laws: unknown, maxIters: unknown, nod
 export function xaoPrefixRetType(prefix: unknown): unknown {
   if ((pairp(prefix) &&
     symbolp(head(prefix)) &&
-    al_equal(stringDowncase(String(head(prefix))), "->") &&
+    al_equal(stringDowncase(al_str(head(prefix))), "->") &&
     pairp(tail(prefix)))) {
     return head(tail(prefix));
   } else {
@@ -4731,7 +4732,7 @@ export function xaoDefunHeadP(sym_2: unknown): unknown {
 /** Separate leading (requires ...), (ensures ...), and (decreases ...) clauses from a function body. */
 export function xaoSplitContractsLoop(rem: unknown, prefix: unknown): unknown {
   if ((pairp(rem) && pairp(tail(rem)) && pairp(head(rem)) && symbolp(head(head(rem))))) {
-    const hn = stringDowncase(String(head(head(rem))));
+    const hn = stringDowncase(al_str(head(head(rem))));
     if ((al_equal(hn, "requires") || al_equal(hn, "ensures") || al_equal(hn, "decreases"))) {
       return xaoSplitContractsLoop(tail(rem), cons(head(rem), prefix));
     } else {
@@ -4773,7 +4774,7 @@ export function xaoValidCapSymP(sym_2: unknown): boolean {
   return (
     al_truthy(xaoSymBangP(sym_2))
       ? (() => {
-        const raw = String(sym_2);
+        const raw = al_str(sym_2);
         const low = stringDowncase(al_sub(raw, 1n, al_len(raw)));
         return xaoCapNameValidP(low);
       })()
@@ -4787,7 +4788,7 @@ export function xaoValidCapSymWithP(sym_2: unknown, epset: unknown): boolean {
     xaoValidCapSymP(sym_2),
     () => (
       al_truthy(xaoEparamSymP(sym_2))
-        ? (al_bool((!(epset === null))) && al_bool(epset.has(stringDowncase(String(sym_2)))))
+        ? (al_bool((!(epset === null))) && al_bool(epset.has(stringDowncase(al_str(sym_2)))))
         : null
     )
   );
@@ -4826,7 +4827,7 @@ export function xaoValidCapSpecP(c0: unknown): unknown {
 export function xaoValidFnEffSpecP(eff: unknown, epset: unknown): boolean {
   if ((eff === null)) {
     return true;
-  } else if ((symbolp(eff) && al_equal(stringDowncase(String(eff)), "!pure"))) {
+  } else if ((symbolp(eff) && al_equal(stringDowncase(al_str(eff)), "!pure"))) {
     return true;
   } else if (al_truthy(xaoValidCapSymWithP(eff, epset))) {
     return true;
@@ -4850,7 +4851,7 @@ export function xaoPrefixHasCapP(prefix: unknown, epset: unknown): boolean {
   const rem = (
     (pairp(prefix) &&
       symbolp(head(prefix)) &&
-      al_equal(stringDowncase(String(head(prefix))), "->") &&
+      al_equal(stringDowncase(al_str(head(prefix))), "->") &&
       pairp(tail(prefix)))
       ? tail(tail(prefix))
       : prefix
@@ -4872,7 +4873,7 @@ export function xaoSplitDefParts(rest: unknown): unknown {
     (
       symbolp(head(rest)) &&
       (
-        al_equal(stringDowncase(String(head(rest))), "->") &&
+        al_equal(stringDowncase(al_str(head(rest))), "->") &&
         (pairp(tail(rest)) && pairp(tail(tail(rest))))
       )
     )
@@ -4896,7 +4897,7 @@ export function xaoSplitDefPartsWith(rest: unknown, _epset: unknown): unknown {
  */
 export function xaoHdrLikeP(x: unknown): boolean {
   return (
-    (symbolp(x) && al_equal(String(x), "->"))
+    (symbolp(x) && al_equal(al_str(x), "->"))
       ? true
       : al_or(
         xaoCapSlotP(x),
@@ -4905,7 +4906,7 @@ export function xaoHdrLikeP(x: unknown): boolean {
             ? (
               symbolp(head(x))
                 ? (() => {
-                  const hn = stringDowncase(String(head(x)));
+                  const hn = stringDowncase(al_str(head(x)));
                   return (al_equal(hn, "requires") || (al_equal(hn, "ensures") || al_equal(hn, "decreases")));
                 })()
                 : null
@@ -5029,7 +5030,7 @@ export function xaoParamSeenAdd(p: unknown, seen: XaoStrSet): [boolean, XaoStrSe
   if ((ps === null)) {
     return cons(null, seen);
   } else {
-    const low = stringDowncase(String(ps));
+    const low = stringDowncase(al_str(ps));
     if (al_equal(low, "_")) {
       return cons(true, seen);
     } else if (seen.has(low)) {
@@ -5108,7 +5109,7 @@ export function xaoSplitLambdaPartsWith(expr: unknown, epset: unknown): unknown 
   } else {
     const params = head(tail(expr));
     const rest = tail(tail(expr));
-    if ((pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(String(head(rest))), "->"))) {
+    if ((pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(al_str(head(rest))), "->"))) {
       if ((pairp(tail(rest)) &&
         pairp(tail(tail(rest))) &&
         al_truthy(xaoBinderTypeOkWithP(head(tail(rest)), epset)))) {
@@ -5295,7 +5296,7 @@ export function xaoSplitMatchClause(cl: unknown): unknown {
   const crest = tail(cl);
   if ((pairp(crest) &&
     symbolp(head(crest)) &&
-    al_equal(stringDowncase(String(head(crest))), ":when") &&
+    al_equal(stringDowncase(al_str(head(crest))), ":when") &&
     pairp(tail(crest)) &&
     pairp(tail(tail(crest))))) {
     return [pat, true, head(tail(crest)), tail(tail(crest)), head(crest)];
@@ -5314,7 +5315,7 @@ export function xaoValidMatchClausesP(clauses: unknown): unknown {
     const cl = head(clauses);
     if ((pairp(cl) && al_truthy(xaoProperListP(cl)) && pairp(tail(cl)))) {
       const crest = tail(cl);
-      if ((pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(String(head(crest))), ":when"))) {
+      if ((pairp(crest) && symbolp(head(crest)) && al_equal(stringDowncase(al_str(head(crest))), ":when"))) {
         if ((pairp(tail(crest)) && pairp(tail(tail(crest))))) {
           return xaoValidMatchClausesP(tail(clauses));
         } else {
@@ -5526,7 +5527,7 @@ export function xaoScanDefunsImpurePassModA(forms: readonly unknown[], modPfx: u
       al_eq(head(f), sym("module")) &&
       (xaoProperListLen(f) >= 2n) &&
       symbolp(head(tail(f))))) {
-      const mpfx = stringDowncase(String(head(tail(f))));
+      const mpfx = stringDowncase(al_str(head(tail(f))));
       const mar = xaoCollectAndValidateAliasesWith(tail(tail(f)), xaoEnvAl(aliases), xaoEnvMt(aliases));
       const mal = (al_truthy(al_at(mar, 0n)) ? xaoPackTdecls(al_at(mar, 1n), al_at(mar, 2n)) : aliases);
       const sub = xaoScanDefunsImpurePassModA(tail(tail(f)), mpfx, imp, chg, mal);
@@ -5541,7 +5542,7 @@ export function xaoScanDefunsImpurePassModA(forms: readonly unknown[], modPfx: u
       const epset = xaoEparamsSet(eparams, new Map());
       const tpset = xaoTparamsSet(xaoFnHdrTparams(fhdr), new Map());
       const tctx = xaoMakeTctxFull(epset, xaoEnvAl(aliases), tpset);
-      const qsym = ((modPfx === null) ? fname : stringToSymbol((modPfx + "/" + stringDowncase(String(fname)))));
+      const qsym = ((modPfx === null) ? fname : stringToSymbol((modPfx + "/" + stringDowncase(al_str(fname)))));
       const params = nth(2n, f);
       if ((imp.has(fname) && imp.has(qsym))) {
         return xaoScanDefunsImpurePassModA(tail(forms), modPfx, imp, chg, aliases);
@@ -5840,9 +5841,9 @@ export function xaoParseLawForm(form: unknown): unknown {
       const isBidi = al_eq(hd, sym("bidi-law"));
       const law = xaoMakeLaw(name, isBidi, vars, lhs, rhs);
       if ((!(al_truthy(xaoDirSafeP(xaoLawLhs(law), xaoLawRhs(law)))))) {
-        return cons(null, ("unsafe law LHS->RHS (bare var or unbound RHS var): " + String(name)));
+        return cons(null, ("unsafe law LHS->RHS (bare var or unbound RHS var): " + al_str(name)));
       } else if ((al_truthy(isBidi) && (!(al_truthy(xaoDirSafeP(xaoLawRhs(law), xaoLawLhs(law))))))) {
-        return cons(null, ("unsafe bidi-law RHS->LHS: " + String(name)));
+        return cons(null, ("unsafe bidi-law RHS->LHS: " + al_str(name)));
       } else {
         return cons(true, law);
       }
@@ -6013,7 +6014,7 @@ export function xaoLsUnsupported(pat: unknown): unknown {
       al_truthy(xaoLsFixOpP(op)))) {
       return xaoLsUnsupportedArgs(nth(2n, pat));
     } else {
-      return String(op);
+      return al_str(op);
     }
   } else {
     return "?";
@@ -6107,7 +6108,7 @@ export function xaoLawSanityLoop(law: unknown, i: unknown, n: unknown): unknown 
   } else {
     const r = xaoLsTrial(law, i);
     if ((r === -1n)) {
-      return ("custom law " + String(xaoLawName(law)) + " rejected: its two sides differ on an integer assignment (randomised differential check)");
+      return ("custom law " + al_str(xaoLawName(law)) + " rejected: its two sides differ on an integer assignment (randomised differential check)");
     } else if ((r === 0n)) {
       return null;
     } else {
@@ -6135,7 +6136,7 @@ export function xaoLawUncheckedNote(law: unknown): unknown {
   if ((u === null)) {
     return null;
   } else {
-    return xaoWriteStderr(("custom law " + String(xaoLawName(law)) + ": not checked (uses unsupported operator " + u + "); trusted\n"));
+    return xaoWriteStderr(("custom law " + al_str(xaoLawName(law)) + ": not checked (uses unsupported operator " + u + "); trusted\n"));
   }
 }
 
@@ -6147,7 +6148,7 @@ export function xaoParseLawFormsLoop(forms: readonly unknown[], bmap: XaoSymSet,
     return xaoLetOk(law(xaoParseLawForm(head(forms)))(), (() => {
       const lname = xaoLawName(law);
       if ((al_eq(lname, sym("const-fold")) || bmap.has(lname))) {
-        return cons(null, ("custom law name collides with built-in law: " + String(lname)));
+        return cons(null, ("custom law name collides with built-in law: " + al_str(lname)));
       } else {
         const bad = xaoLawSanity(law);
         if ((bad === null)) {
@@ -8147,7 +8148,7 @@ export function xaoVerifyOneStepCtxEff(from: unknown, to_2: unknown, ruleName: u
             pairp(head(c1)) &&
             pairp(head(c2)) &&
             symbolp(head(head(c1))) &&
-            al_equal(stringDowncase(String(head(head(c1)))), ":after") &&
+            al_equal(stringDowncase(al_str(head(head(c1)))), ":after") &&
             al_equal(head(head(c1)), head(head(c2))))) {
             const a1 = head(c1);
             const a2 = head(c2);
@@ -8183,7 +8184,7 @@ export function xaoVerifyOneStepCtxEff(from: unknown, to_2: unknown, ruleName: u
               (!(db === null))
                 ? (
                   (!(symbolp(head(al_at(tail(db), 0n))) &&
-                    al_equal(stringDowncase(String(head(al_at(tail(db), 0n)))), ":when")))
+                    al_equal(stringDowncase(al_str(head(al_at(tail(db), 0n)))), ":when")))
                     ? (() => {
                       const rec = tail(db);
                       return xaoVerifyOneStepCtxEff(al_at(rec, 0n), al_at(rec, 1n), ruleName, dir, lawMap, impureFns, csh, al_at(rec, 2n), tctx);
@@ -10674,7 +10675,7 @@ export function xaoCondMarkerP(x: unknown): boolean {
   return (
     symbolp(x)
       ? (() => {
-        const s = stringDowncase(String(x));
+        const s = stringDowncase(al_str(x));
         return (al_equal(s, "t") || (al_equal(s, "else") || al_equal(s, "otherwise")));
       })()
       : null
@@ -10683,7 +10684,7 @@ export function xaoCondMarkerP(x: unknown): boolean {
 
 /** The match/recv-match guard marker (`:when`, compared case-insensitively like the compiler). */
 export function xaoWhenKwP(x: unknown): boolean {
-  return (symbolp(x) && al_equal(stringDowncase(String(x)), ":when"));
+  return (symbolp(x) && al_equal(stringDowncase(al_str(x)), ":when"));
 }
 
 /**
@@ -10783,7 +10784,7 @@ export function xaoOptRecvClauses(clauses: unknown, laws: unknown, maxIters: unk
     if ((pairp(cl) && al_truthy(xaoProperListP(cl)))) {
       if ((pairp(head(cl)) &&
         symbolp(head(head(cl))) &&
-        al_equal(stringDowncase(String(head(head(cl)))), ":after"))) {
+        al_equal(stringDowncase(al_str(head(head(cl)))), ":after"))) {
         const a0 = head(cl);
         const hasTo = pairp(tail(a0));
         if (al_truthy(hasTo)) {
@@ -10949,8 +10950,8 @@ export function xaoOptimizeExprRecK(expr: unknown, laws: unknown, maxIters: unkn
                 (
                   symbolp(head(obody0)) &&
                   (
-                    al_equal(stringDowncase(String(head(obody0))), "->") &&
-                    al_bool((!(symbolp(head(body)) && al_equal(stringDowncase(String(head(body))), "->"))))
+                    al_equal(stringDowncase(al_str(head(obody0))), "->") &&
+                    al_bool((!(symbolp(head(body)) && al_equal(stringDowncase(al_str(head(body))), "->"))))
                   )
                 )
               )
@@ -11060,7 +11061,7 @@ export function xaoPutSymBoth(acc: XaoUniqShadowSet, s: unknown): XaoUniqShadowS
   if ((!symbolp(s))) {
     return acc;
   } else {
-    const st = String(s);
+    const st = al_str(s);
     const low = stringDowncase(st);
     return mapPut(mapPut(acc, s, true), stringToSymbol(low), true);
   }
@@ -11074,7 +11075,7 @@ export function xaoPutSymType(acc: XaoUniqShadowSet, s: unknown): XaoUniqShadowS
   if ((!symbolp(s))) {
     return acc;
   } else {
-    const low = stringToSymbol(stringDowncase(String(s)));
+    const low = stringToSymbol(stringDowncase(al_str(s)));
     const sv = al_map_get_or(acc, s, null);
     const m1: XaoUniqShadowSet = (al_eq(sv, true) ? acc : mapPut(acc, s, sym("type")));
     const lv = al_map_get_or(m1, low, null);
@@ -11096,7 +11097,7 @@ export function xaoShadowStructFields(sn: string, fields: readonly unknown[], ac
     if ((!symbolp(fsym))) {
       return xaoShadowStructFields(sn, tail(fields), acc);
     } else {
-      const fstr = String(fsym);
+      const fstr = al_str(fsym);
       const m1: XaoUniqShadowSet = xaoPutSymBoth(acc, stringToSymbol((sn + "-" + fstr)));
       const m2: XaoUniqShadowSet = xaoPutSymBoth(m1, stringToSymbol((sn + "-with-" + fstr)));
       return xaoShadowStructFields(sn, tail(fields), m2);
@@ -11114,7 +11115,7 @@ export function xaoShadowDataVarFields(vn: string, fields: readonly unknown[], a
     if ((!symbolp(fsym))) {
       return xaoShadowDataVarFields(vn, tail(fields), acc);
     } else {
-      return xaoShadowDataVarFields(vn, tail(fields), xaoPutSymBoth(acc, stringToSymbol((vn + "-" + String(fsym)))));
+      return xaoShadowDataVarFields(vn, tail(fields), xaoPutSymBoth(acc, stringToSymbol((vn + "-" + al_str(fsym)))));
     }
   }
 }
@@ -11126,12 +11127,12 @@ export function xaoShadowDataVariants(vs: readonly unknown[], acc: XaoUniqShadow
   } else {
     const v = head(vs);
     if (symbolp(v)) {
-      const vstr = String(v);
+      const vstr = al_str(v);
       const m1: XaoUniqShadowSet = xaoPutSymBoth(acc, v);
       const m2: XaoUniqShadowSet = xaoPutSymBoth(m1, stringToSymbol((vstr + "-p")));
       return xaoShadowDataVariants(tail(vs), m2);
     } else if ((pairp(v) && symbolp(head(v)))) {
-      const vstr = String(head(v));
+      const vstr = al_str(head(v));
       const m1: XaoUniqShadowSet = xaoPutSymBoth(acc, head(v));
       const m2: XaoUniqShadowSet = xaoPutSymBoth(m1, stringToSymbol((vstr + "-p")));
       const m3: XaoUniqShadowSet = (al_truthy(xaoProperListP(tail(v))) ? xaoShadowDataVarFields(vstr, tail(v), m2) : m2);
@@ -11154,7 +11155,7 @@ export function xaoKnownFieldTypeP(x: unknown): boolean {
           (
             symbolp(x)
               ? (() => {
-                const s = stringDowncase(String(x));
+                const s = stringDowncase(al_str(x));
                 return (
                   al_equal(s, "f64") ||
                   (
@@ -11248,9 +11249,9 @@ export function xaoTparamsSet(tps: readonly unknown[], acc: XaoUniqStrSet): XaoU
   if ((tps === null)) {
     return acc;
   } else if (symbolp(head(tps))) {
-    return xaoTparamsSet(tail(tps), mapPut(acc, stringDowncase(String(head(tps))), true));
+    return xaoTparamsSet(tail(tps), mapPut(acc, stringDowncase(al_str(head(tps))), true));
   } else if ((pairp(head(tps)) && al_truthy(xaoNonNilSymP(head(head(tps)))))) {
-    return xaoTparamsSet(tail(tps), mapPut(acc, stringDowncase(String(head(head(tps)))), true));
+    return xaoTparamsSet(tail(tps), mapPut(acc, stringDowncase(al_str(head(head(tps)))), true));
   } else {
     return xaoTparamsSet(tail(tps), acc);
   }
@@ -11271,7 +11272,7 @@ export function xaoExtractStructFieldsWith(r2: unknown, tpset: XaoStrSet): unkno
       return f0;
     } else if ((al_truthy(xaoListLenEq(f0, 2n)) &&
       (al_truthy(xaoKnownFieldTypeP(head(tail(f0)))) ||
-        (symbolp(head(tail(f0))) && tpset.has(stringDowncase(String(head(tail(f0))))))))) {
+        (symbolp(head(tail(f0))) && tpset.has(stringDowncase(al_str(head(tail(f0))))))))) {
       return r2;
     } else {
       return f0;
@@ -11318,7 +11319,7 @@ export function xaoCollectTopShadow(forms: readonly unknown[], acc: XaoUniqShado
         if ((snSym === null)) {
           return xaoCollectTopShadow(tail(forms), acc);
         } else {
-          const sn = String(snSym);
+          const sn = al_str(snSym);
           const tpset = xaoTparamsSet(xaoTypeHdrTparams(head(tail(f))), new Map());
           const fields = xaoExtractStructFieldsWith(tail(tail(f)), tpset);
           const m1: XaoUniqShadowSet = xaoPutSymType(acc, snSym);
@@ -11332,14 +11333,14 @@ export function xaoCollectTopShadow(forms: readonly unknown[], acc: XaoUniqShado
         if ((tnSym === null)) {
           return xaoCollectTopShadow(tail(forms), acc);
         } else {
-          const tn = String(tnSym);
+          const tn = al_str(tnSym);
           const m1: XaoUniqShadowSet = xaoPutSymType(acc, tnSym);
           const m2: XaoUniqShadowSet = xaoPutSymBoth(m1, stringToSymbol((tn + "-p")));
           const m3: XaoUniqShadowSet = (al_truthy(xaoProperListP(tail(tail(f)))) ? xaoShadowDataVariants(tail(tail(f)), m2) : m2);
           return xaoCollectTopShadow(tail(forms), m3);
         }
       } else if ((al_eq(hd, sym("module")) && symbolp(head(tail(f))))) {
-        const mpfx = stringDowncase(String(head(tail(f))));
+        const mpfx = stringDowncase(al_str(head(tail(f))));
         const sub = xaoCollectTopShadow(tail(tail(f)), new Map());
         const acc1: XaoUniqShadowSet = xaoShadowPrefixAll(mapKeys(sub), sub, mpfx, acc);
         return xaoCollectTopShadow(tail(forms), acc1);
@@ -11363,7 +11364,7 @@ export function xaoShadowPrefixAll(ks: readonly unknown[], sub: unknown, mpfx: s
     return acc;
   } else {
     const s = head(ks);
-    const q = stringToSymbol((mpfx + "/" + stringDowncase(String(s))));
+    const q = stringToSymbol((mpfx + "/" + stringDowncase(al_str(s))));
     return xaoShadowPrefixAll(tail(ks), sub, mpfx, mapPut(acc, q, sym("type")));
   }
 }
@@ -11464,7 +11465,7 @@ export function xaoPutSymBothShared(acc: XaoShadowSet, s: unknown): XaoShadowSet
   if ((!symbolp(s))) {
     return acc;
   } else {
-    const st = String(s);
+    const st = al_str(s);
     const low = stringDowncase(st);
     return mapPut(mapPut(acc, s, true), stringToSymbol(low), true);
   }
@@ -11487,7 +11488,7 @@ export function xaoAppendSymsToMap(xs: readonly unknown[], acc: XaoShadowSet): X
  */
 export function xaoExportKind(s: unknown, own: unknown): unknown {
   if ((al_eq(al_map_get_or(own, s, null), true) ||
-    al_eq(al_map_get_or(own, stringToSymbol(stringDowncase(String(s))), null), true))) {
+    al_eq(al_map_get_or(own, stringToSymbol(stringDowncase(al_str(s))), null), true))) {
     return true;
   } else {
     return sym("type");
@@ -11521,7 +11522,7 @@ export function xaoAppendOnlySyms(xs: readonly unknown[], emap: unknown, acc: Xa
     return acc;
   } else if (symbolp(head(xs))) {
     const s = head(xs);
-    const low = stringToSymbol(stringDowncase(String(s)));
+    const low = stringToSymbol(stringDowncase(al_str(s)));
     const isVal = (al_bool((!(emap === null))) && al_eq(xaoExportKind(s, emap), true));
     const a1 = (al_truthy(isVal) ? mapPut(acc, s, true) : (al_eq(al_map_get_or(acc, s, null), true) ? acc : mapPut(acc, s, sym("type"))));
     const a2 = (al_truthy(isVal) ? mapPut(a1, low, true) : (al_eq(al_map_get_or(a1, low, null), true) ? a1 : mapPut(a1, low, sym("type"))));
@@ -11541,7 +11542,7 @@ export function xaoCollectModExportsWithImps(forms: readonly unknown[], acc: Xao
       al_eq(head(f), sym("module")) &&
       (xaoProperListLen(f) >= 2n) &&
       symbolp(head(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
+      const mname = stringDowncase(al_str(head(tail(f))));
       const er = xaoCollectModBodyExps(tail(tail(f)), new Map(), null);
       const emap = (
         al_truthy(head(er))
@@ -11563,7 +11564,7 @@ export function xaoHasTopModuleP(forms: readonly unknown[], mname: string): bool
     al_eq(head(head(forms)), sym("module")) &&
     (xaoProperListLen(head(forms)) >= 2n) &&
     symbolp(head(tail(head(forms)))) &&
-    al_equal(stringDowncase(String(head(tail(head(forms))))), mname))) {
+    al_equal(stringDowncase(al_str(head(tail(head(forms))))), mname))) {
     return true;
   } else {
     return xaoHasTopModuleP(tail(forms), mname);
@@ -11597,7 +11598,7 @@ export function xaoCollectModExports(forms: readonly unknown[], acc: XaoModExpor
       al_eq(head(f), sym("module")) &&
       (xaoProperListLen(f) >= 2n) &&
       symbolp(head(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
+      const mname = stringDowncase(al_str(head(tail(f))));
       const er = xaoCollectModBodyExps(tail(tail(f)), new Map(), null);
       const own = xaoCollectTopShadow(tail(tail(f)), new Map());
       const emap = (al_truthy(head(er)) ? xaoRekindExports(tail(er), own) : xaoShadowMergeOpOnly(new Map(), own));
@@ -11701,7 +11702,7 @@ export function xaoModNameToRelpath(name: string): string {
 export function xaoAllSymsNoSlashP(xs: readonly unknown[]): boolean {
   if ((xs === null)) {
     return true;
-  } else if ((symbolp(head(xs)) && (!al_truthy(xaoStrHasSlash(String(head(xs))))))) {
+  } else if ((symbolp(head(xs)) && (!al_truthy(xaoStrHasSlash(al_str(head(xs))))))) {
     return xaoAllSymsNoSlashP(tail(xs));
   } else {
     return null;
@@ -11717,12 +11718,12 @@ export function xaoParseImportOptsStrict(opts: readonly unknown[], alias: unknow
     if ((!symbolp(k))) {
       return [null, null, null, null];
     } else {
-      const ks = stringDowncase(String(k));
+      const ks = stringDowncase(al_str(k));
       if (al_equal(ks, ":as")) {
         if (((!(alias === null)) || (!pairp(tail(opts))) || (!symbolp(head(tail(opts)))))) {
           return [null, null, null, null];
         } else {
-          const al = stringDowncase(String(head(tail(opts))));
+          const al = stringDowncase(al_str(head(tail(opts))));
           if (al_truthy(xaoValidModSegP(al))) {
             return xaoParseImportOptsStrict(tail(tail(opts)), al, hasOnly, onlyList);
           } else {
@@ -11753,7 +11754,7 @@ export function xaoApplyImportShadow(impForm: unknown, modExps: XaoModExports, s
     symbolp(head(tail(impForm)))))) {
     return shadow;
   } else {
-    const mname = stringDowncase(String(head(tail(impForm))));
+    const mname = stringDowncase(al_str(head(tail(impForm))));
     const opts = (
       al_truthy(xaoProperListP(tail(tail(impForm))))
         ? xaoParseImportOptsStrict(tail(tail(impForm)), null, null, null)
@@ -11920,9 +11921,9 @@ function xaoUserStructBaseWithP(base: unknown, _tpset: unknown): boolean {
   } else if (al_truthy(xaoSymBangP(base))) {
     return null;
   } else if (symbolp(base)) {
-    return al_bool((!al_truthy(xaoBuiltinTypeNameP(stringDowncase(String(base))))));
+    return al_bool((!al_truthy(xaoBuiltinTypeNameP(stringDowncase(al_str(base))))));
   } else if ((pairp(base) && symbolp(head(base)))) {
-    const hs = stringDowncase(String(head(base)));
+    const hs = stringDowncase(al_str(head(base)));
     return (al_equal(hs, "struct") || al_bool((!al_truthy(xaoBuiltinTypeCtorP(hs)))));
   } else {
     return null;
@@ -12566,7 +12567,7 @@ export function xaoLeanSanChar(c: unknown): unknown {
   } else if ((c === 62n)) {
     return "_gt";
   } else {
-    return ("_c" + String(c) + "_");
+    return ("_c" + al_str(c) + "_");
   }
 }
 
@@ -12592,7 +12593,7 @@ export function xaoLeanSanLoop(s: unknown, i: unknown, n: unknown, start: unknow
 
 /** Convert an Alien symbol into a hygienic Lean 4 identifier avoiding keywords and internal _lv_/_xa_ prefixes. */
 export function xaoLeanIdent(sym_2: unknown): unknown {
-  const raw = (symbolp(sym_2) ? String(sym_2) : sym_2);
+  const raw = (symbolp(sym_2) ? al_str(sym_2) : sym_2);
   const san = xaoLeanSanLoop(raw, 0n, al_len(raw), 0n, null);
   const san1 = ((al_len(san) === 0n) ? "v_empty" : san);
   const c0 = al_at(san1, 0n);
@@ -12613,16 +12614,16 @@ export function xaoLeanIdent(sym_2: unknown): unknown {
 
 /** Sanitize a built-in law name to match its theorem name (law_<name>_sound) in alien_opt_rules.lean. */
 export function xaoLeanLawIdent(sym_2: unknown): unknown {
-  const s = String(sym_2);
+  const s = al_str(sym_2);
   return xaoLeanSanLoop(s, 0n, al_len(s), 0n, null);
 }
 
 /** Format an integer literal for Lean 4, parenthesizing negative values. */
 export function xaoLeanInt(n: unknown): unknown {
   if ((n < 0n)) {
-    return ("(" + String(n) + ")");
+    return ("(" + al_str(n) + ")");
   } else {
-    return String(n);
+    return al_str(n);
   }
 }
 
@@ -12691,7 +12692,7 @@ export function xaoCollectStepsRules(steps: unknown, lawsAcc: unknown, stepsAcc:
   } else {
     const st = head(steps);
     const rname = nth(2n, st);
-    const rs = String(rname);
+    const rs = al_str(rname);
     const sacc1 = xaoAddUniqStr(rs, stepsAcc);
     const lacc1 = (al_eq(rname, sym("const-fold")) ? lawsAcc : xaoAddUniqStr(rs, lawsAcc));
     return xaoCollectStepsRules(tail(steps), lacc1, sacc1);
@@ -13437,7 +13438,7 @@ export function xaoEmitCertLetstar(binds: readonly unknown[], body: unknown, vma
   } else {
     const b = head(binds);
     const vs = xaoBindVarSym(b);
-    const lid = ("_lv_" + String(ctr));
+    const lid = ("_lv_" + al_str(ctr));
     const [rs, c1] = xaoEmitCertExpr(head(tail(b)), vmap, al_wrap((ctr + 1n)));
     const [bs, c2] = xaoEmitCertLetstar(tail(binds), body, mapPut(vmap, vs, ("(.ok " + lid + ")")), c1);
     return [("(evalLet " + rs + " (fun " + lid + " => " + bs + "))"), c2];
@@ -13451,7 +13452,7 @@ export function xaoEmitCertLet(binds: readonly unknown[], body: unknown, evalVma
   } else {
     const b = head(binds);
     const vs = xaoBindVarSym(b);
-    const lid = ("_lv_" + String(ctr));
+    const lid = ("_lv_" + al_str(ctr));
     const [rs, c1] = xaoEmitCertExpr(head(tail(b)), evalVmap, al_wrap((ctr + 1n)));
     const [bs, c2] = xaoEmitCertLet(tail(binds), body, evalVmap, mapPut(bodyVmap, vs, ("(.ok " + lid + ")")), c1);
     return [("(evalLet " + rs + " (fun " + lid + " => " + bs + "))"), c2];
@@ -13791,8 +13792,8 @@ function xaoEmitCertLetstarProofCtx(bcerts: unknown, origBody: unknown, optBody:
     const ro = al_at(bc, 1n);
     const rn = al_at(bc, 2n);
     const rp = al_at(bc, 3n);
-    const lid = ("_lv_" + String(ctr));
-    const hid = ("_hlv_" + String(ctr));
+    const lid = ("_lv_" + al_str(ctr));
+    const hid = ("_hlv_" + al_str(ctr));
     const [rhsT, c1] = xaoEmitCertProofCtx(ro, rn, rp, vmap, pmap, shadow, intVars, lawMap, tctx, al_wrap((ctr + 1n)));
     const pk = xaoCertInferPred(rn, pmap, shadow);
     const pname = xaoCertPredLeanName(pk);
@@ -13826,8 +13827,8 @@ function xaoEmitCertLetProofCtx(bcerts: unknown, origBody: unknown, optBody: unk
     const ro = al_at(bc, 1n);
     const rn = al_at(bc, 2n);
     const rp = al_at(bc, 3n);
-    const lid = ("_lv_" + String(ctr));
-    const hid = ("_hlv_" + String(ctr));
+    const lid = ("_lv_" + al_str(ctr));
+    const hid = ("_hlv_" + al_str(ctr));
     const [rhsT, c1] = xaoEmitCertProofCtx(ro, rn, rp, evalVm, evalPm, evalSh, evalIv, lawMap, tctx, al_wrap((ctr + 1n)));
     const pk = xaoCertInferPred(rn, evalPm, evalSh);
     const pname = xaoCertPredLeanName(pk);
@@ -13913,7 +13914,7 @@ export function xaoBuildParamCertEnvs(params: readonly unknown[], allowBig: bool
 
 /** Disambiguate colliding Lean 4 theorem names by appending a numeric suffix. */
 export function xaoPickUniqueThmNameLoop(base: string, idx: bigint, seen: XaoStrSet): string {
-  const cand = ((idx === 0n) ? base : (base + "_" + String(idx)));
+  const cand = ((idx === 0n) ? base : (base + "_" + al_str(idx)));
   if (seen.has(cand)) {
     return xaoPickUniqueThmNameLoop(base, al_wrap((idx + 1n)), seen);
   } else {
@@ -14049,7 +14050,7 @@ export function xaoStReport(name: unknown, ok: unknown, detail: unknown): unknow
 export function xaoStCheckOpt(name: unknown, expr: unknown, expected: unknown, laws: unknown): unknown {
   const [opt, steps, ok] = xaoOptimizeExpr(expr, laws, 4n, 250n);
   const pass = (al_truthy(ok) ? al_equal(opt, expected) : null);
-  return xaoStReport(name, pass, (formatSexp(expr) + " => " + formatSexp(opt) + " (expected " + formatSexp(expected) + ", steps=" + String(xaoProperListLen(steps)) + ", verified=" + (al_truthy(ok) ? "t" : "nil") + ")"));
+  return xaoStReport(name, pass, (formatSexp(expr) + " => " + formatSexp(opt) + " (expected " + formatSexp(expected) + ", steps=" + al_str(xaoProperListLen(steps)) + ", verified=" + (al_truthy(ok) ? "t" : "nil") + ")"));
 }
 
 /** Self-test custom --laws file loading, directional/bidi rewrites, and built-in name collision rejection. */
@@ -14140,7 +14141,7 @@ export function xaoStE2eParity(laws: unknown, tmpDir: unknown): unknown {
       const rc1 = nth(0n, c1);
       const rc2 = nth(0n, c2);
       if (((!(rc1 === 0n)) || (!(rc2 === 0n)))) {
-        return xaoStReport("e2e-compile-parity", null, ("compile failed rc1=" + String(rc1) + " rc2=" + String(rc2)));
+        return xaoStReport("e2e-compile-parity", null, ("compile failed rc1=" + al_str(rc1) + " rc2=" + al_str(rc2)));
       } else {
         const r1 = sysExec([origBinP, "--call", "main"], "");
         const r2 = sysExec([optBinP, "--call", "main"], "");
@@ -14172,7 +14173,7 @@ export function xaoStE2eParity(laws: unknown, tmpDir: unknown): unknown {
             )
           )
         );
-        return xaoStReport("e2e-compile-parity", pass, ("defuns=" + String(dcnt) + " rewritten=" + String(rcnt) + " verified=" + String(vcnt) + " nodes=" + String(onodes) + "->" + String(nnodes) + " parity=" + (al_equal(out1, out2) ? "EXACT" : "MISMATCH")));
+        return xaoStReport("e2e-compile-parity", pass, ("defuns=" + al_str(dcnt) + " rewritten=" + al_str(rcnt) + " verified=" + al_str(vcnt) + " nodes=" + al_str(onodes) + "->" + al_str(nnodes) + " parity=" + (al_equal(out1, out2) ? "EXACT" : "MISMATCH")));
       }
     }
   }
@@ -14763,7 +14764,7 @@ export function xaoStTestEmitLeanProof(laws: unknown): unknown {
     );
     return xaoStReport("emit-lean-proof-cert", pass, (
       al_truthy(pass)
-        ? ("emitted AlienOptCert (5/5 defuns + strict evalLet + param hygiene + cond revert + manifest, 0 sorry, " + String(al_len(leanTxt)) + " B)")
+        ? ("emitted AlienOptCert (5/5 defuns + strict evalLet + param hygiene + cond revert + manifest, 0 sorry, " + al_str(al_len(leanTxt)) + " B)")
         : "FAILED Lean 4 certificate generation checks"
     ));
   }
@@ -15321,7 +15322,7 @@ export function xaoRcCheckAll(items: unknown, i: unknown): unknown {
     if ((e === null)) {
       return xaoRcCheckAll(tail(items), al_wrap((i + 1n)));
     } else {
-      return ("snippet " + String(i) + ": " + e);
+      return ("snippet " + al_str(i) + ": " + e);
     }
   }
 }
@@ -16758,7 +16759,7 @@ export function xaoStTestT7(laws: unknown, tmpDir: unknown): unknown {
   const r1 = xaoStReport("t7-values-and-typed-bind", (al_truthy(valTypesOk) ? (al_truthy(bindProgOk) ? bindVerOk : null) : null), (
     (al_truthy(valTypesOk) && al_truthy(bindProgOk) && al_truthy(bindVerOk))
       ? "(values T1 ...) and typed bind/mv-let validated, optimized, shadowed, and ! binders rejected"
-      : ("val=" + String(valTypesOk) + " prog=" + String(bindProgOk) + " ver=" + String(bindVerOk))
+      : ("val=" + al_str(valTypesOk) + " prog=" + al_str(bindProgOk) + " ver=" + al_str(bindVerOk))
   ));
   const optTypesOk = (
     al_truthy(xaoBuiltinTypeCtorP("?"))
@@ -17661,7 +17662,7 @@ export function xaoStTestT7(laws: unknown, tmpDir: unknown): unknown {
   const r6 = xaoStReport("t7-audit-regressions-h1-m1-l1", (al_truthy(h1Ok) ? (al_truthy(m1Ok) ? l1Ok : null) : null), (
     (al_truthy(h1Ok) && al_truthy(m1Ok) && al_truthy(l1Ok))
       ? "H-1 empty-sym headers, M-1 undeclared !e fail-closed + in-scope !e opt, and L-1 (struct !vec/!e/||) verified"
-      : ("h1=" + String(h1Ok) + " m1=" + String(m1Ok) + " l1=" + String(l1Ok))
+      : ("h1=" + al_str(h1Ok) + " m1=" + al_str(m1Ok) + " l1=" + al_str(l1Ok))
   ));
   return (
     al_truthy(r1)
@@ -17688,7 +17689,7 @@ export function xaoStCheckGuarded(name: unknown, src: unknown, expectedForms: un
     return xaoStReport(name, (
       al_equal(oforms, expectedForms) &&
       (al_bool((al_at(sv, 1n) === rcnt)) && al_bool((al_at(sv, 2n) === rcnt)))
-    ), (formatProgram(xaoFlDec(oforms)) + " rewritten=" + String(al_at(sv, 1n)) + " verified=" + String(al_at(sv, 2n))));
+    ), (formatProgram(xaoFlDec(oforms)) + " rewritten=" + al_str(al_at(sv, 1n)) + " verified=" + al_str(al_at(sv, 2n))));
   }
 }
 
@@ -17716,7 +17717,7 @@ export function xaoStKeptGuarded(name: unknown, src: unknown, dir: unknown, laws
           )
         )
       )
-    ), (formatProgram(xaoFlDec(of1)) + " rewritten=" + String(al_at(sv1, 1n))));
+    ), (formatProgram(xaoFlDec(of1)) + " rewritten=" + al_str(al_at(sv1, 1n))));
   }
 }
 
@@ -18428,7 +18429,7 @@ function xaoStPrepareLean(tmpDir: string): readonly unknown[] {
     if (((head(r) === 0n) && (!(al_truthy(xaoStrContainsP(diag, "sorry")))))) {
       return [sym("ok"), lean];
     } else {
-      return [sym("fail"), ("Lean rule module: " + String(head(r)) + " " + diag)];
+      return [sym("fail"), ("Lean rule module: " + al_str(head(r)) + " " + diag)];
     }
   }
 }
@@ -18453,7 +18454,7 @@ function xaoStLeanKernelCheckNamed(name: string, leanTxt: string, tmpDir: string
     return xaoStReport(name, ok, (
       al_truthy(ok)
         ? "Lean-mode certificate kernel-checked (exit 0, no sorry)"
-        : ("lean exit " + String(head(r)) + " " + ((al_len(diag) < 300n) ? diag : al_sub(diag, 0n, 300n)))
+        : ("lean exit " + al_str(head(r)) + " " + ((al_len(diag) < 300n) ? diag : al_sub(diag, 0n, 300n)))
     ));
   }
 }
@@ -18530,7 +18531,7 @@ export function xaoStTestOptE2eLean(laws: unknown, tmpDir: unknown, rulesResult:
           : null
       );
       return (
-        al_truthy(xaoStReport("opt-e2e-lean-parity", ok, ("cert-mode rewritten=" + String(al_at(sv, 1n)) + " verified=" + String(al_at(sv, 2n)) + (al_truthy(par) ? " parity=EXACT" : " parity=MISMATCH") + (al_truthy(thm) ? "" : " theorems=WRONG"))))
+        al_truthy(xaoStReport("opt-e2e-lean-parity", ok, ("cert-mode rewritten=" + al_str(al_at(sv, 1n)) + " verified=" + al_str(al_at(sv, 2n)) + (al_truthy(par) ? " parity=EXACT" : " parity=MISMATCH") + (al_truthy(thm) ? "" : " theorems=WRONG"))))
           ? xaoStLeanKernelCheckNamed("opt-e2e-lean-kernel", leanTxt, tmpDir, rulesResult)
           : null
       );
@@ -18576,16 +18577,16 @@ export function xaoStE2ePair(comp: unknown, tmpDir: unknown, tag: unknown, src: 
     if ((rc === 101n)) {
       return cons(null, (tag + ": original failed to compile"));
     } else if ((!(rc === 0n))) {
-      return cons(null, (tag + ": optimized output or compile driver failed (exit " + String(rc) + ")"));
+      return cons(null, (tag + ": optimized output or compile driver failed (exit " + al_str(rc) + ")"));
     } else {
       const r1 = sysExec([sb, "--call", "main"], "");
       const r2 = sysExec([ob, "--call", "main"], "");
       if (((head(r1) === head(r2)) && al_equal(nth(1n, r1), nth(1n, r2)))) {
-        return cons(true, (tag + " rewritten=" + String(al_at(sv, 1n))));
+        return cons(true, (tag + " rewritten=" + al_str(al_at(sv, 1n))));
       } else {
         return cons(
           null,
-          (tag + ": run mismatch " + String(head(r1)) + "/" + String(head(r2)) + " " + formatSexp(nth(1n, r1)) + " vs " + formatSexp(nth(1n, r2)))
+          (tag + ": run mismatch " + al_str(head(r1)) + "/" + al_str(head(r2)) + " " + formatSexp(nth(1n, r1)) + " vs " + formatSexp(nth(1n, r2)))
         );
       }
     }
@@ -19238,7 +19239,7 @@ export function xaoStTestT9a(laws: unknown, tmpDir: unknown): unknown {
   const r3 = xaoStReport("t9a-params-lambda-purity", (al_truthy(paramsOk) ? pureOk : null), (
     (al_truthy(paramsOk) && al_truthy(pureOk))
       ? "&rest params, lambda forms, pure (pid M)/union/rest values, and impure actor ops classified"
-      : ("params=" + String(paramsOk) + " pure=" + String(pureOk))
+      : ("params=" + al_str(paramsOk) + " pure=" + al_str(pureOk))
   ));
   const lawSrc = ("(def u-union ((x (or i64 str))) (list (fx+ x 0) (fx* x 1) (fx* x 0) (fx* x 8) (fx- x x) (+ x 0)))\n" + "(def u-opt ((x (or i64 nil))) (list (fx+ x 0) (fx* x 8)))\n" + "(def u-pid ((p (pid i64))) (list (fx+ p 0) (fx* p 8) (fx* p 0)))\n" + "(def u-pid-bare ((p pid)) (list (fx+ p 0) (fx* p 8)))\n" + "(def u-let () (let (((x (or i64 str)) 5)) (list (fx+ x 0) (fx* x 8))))\n" + "(def u-lam () (lambda ((x (or i64 str)) (p (pid i64))) -> (or i64 str) (list (fx+ x 0) (fx* x 8) (fx* p 8))))\n" + "(def u-bind ((q (pid i64))) (bind ((x (or i64 str)) (p (pid i64))) (values 5 q) (list (fx+ x 0) (fx* x 8) (fx* p 8))))\n" + "(def u-setq ((x (or i64 str))) (progn (setq x 5) (fx* x 8)))\n" + "(def ok-i64 ((x i64) (u (or i64 str)) (p (pid i64))) -> (or i64 str) (if (null u) (fx+ x 0) (fx* x 8)))\n" + "(def ok-rest ((n i64) &rest (xs (list i64))) -> i64 (if (null xs) (fx+ n 0) (fx* n 8)))\n" + "(def keep-rest-var ((n i64) &rest (xs (list i64))) (fx* xs 8))\n" + "(def bad-def-union ((x (or !vec i64)) (n i64)) -> i64 (fx+ n 0))\n" + "(def bad-def-pid ((p (pid !vec)) (n i64)) -> i64 (fx+ n 0))\n" + "(def bad-def-rest ((n i64) &rest (xs i64)) -> i64 (fx+ n 0))\n");
   const lawExp = [
@@ -19682,7 +19683,7 @@ export function xaoStTestT9a(laws: unknown, tmpDir: unknown): unknown {
   const r6 = xaoStReport("t9a-adversarial-regressions", (al_truthy(advUnitOk) ? (al_truthy(advProgOk) ? advImpOk : null) : null), (
     (al_truthy(advUnitOk) && al_truthy(advProgOk) && al_truthy(advImpOk))
       ? "CRITICAL-1/2, HIGH-1/2/3, MEDIUM-1/2 regressions all verified"
-      : ("unit=" + String(advUnitOk) + " prog=" + String(advProgOk) + " imp=" + String(advImpOk))
+      : ("unit=" + al_str(advUnitOk) + " prog=" + al_str(advProgOk) + " imp=" + al_str(advImpOk))
   ));
   const h2Src = ("(def (f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 (let (((h (fn (i64) i64 !e)) g)) (fx+ n 0)))\n" + "(def (f2 !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 (fx* (let (((h (fn (i64) i64 !e)) g)) n) 8))\n" + "(def (f3 !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 (let* (((h (fn (i64) i64 !e)) g)) (fx+ n 0)))\n");
   const h2Exp = [
@@ -19943,7 +19944,7 @@ export function xaoStTestT9a(laws: unknown, tmpDir: unknown): unknown {
   ), (
     (al_truthy(h2Ok) && al_truthy(h1Ok) && al_truthy(m1Ok) && al_truthy(m3Ok) && al_truthy(m4L1Ok))
       ? "HIGH-2, HIGH-1, MEDIUM-1, MEDIUM-3, MEDIUM-4, LOW-1 all verified"
-      : ("h2=" + String(h2Ok) + " h1=" + String(h1Ok) + " m1=" + String(m1Ok) + " m3=" + String(m3Ok) + " m4l1=" + String(m4L1Ok))
+      : ("h2=" + al_str(h2Ok) + " h1=" + al_str(h1Ok) + " m1=" + al_str(m1Ok) + " m3=" + al_str(m3Ok) + " m4l1=" + al_str(m4L1Ok))
   ));
   return (
     al_truthy(r1)
@@ -20818,7 +20819,7 @@ export function xaoStTestT9b(laws: unknown, tmpDir: unknown, rulesResult: unknow
   const r5 = xaoStReport("t9b-e2e-roundtrip-and-negatives", (al_truthy(rtE2eOk) ? negOk : null), (
     (al_truthy(rtE2eOk) && al_truthy(negOk))
       ? "end-to-end xao-parse-program round-trip preserved all T9B types and fail-closed negatives held"
-      : ("e2e=" + String(rtE2eOk) + " neg=" + String(negOk))
+      : ("e2e=" + al_str(rtE2eOk) + " neg=" + al_str(negOk))
   ));
   const f1Ok = (
     al_truthy(xaoStCheckProg("t9b-f1-reserved-def-t", "(def (f T) ((x T) (n i64)) -> i64 (fx+ n 0))\n", [
@@ -21207,7 +21208,7 @@ export function xaoStTestT9b(laws: unknown, tmpDir: unknown, rulesResult: unknow
       al_truthy(f7Ok) &&
       al_truthy(f8Ok))
       ? "all 8 adversarial review findings (F1..F8) verified including live Lean 4 kernel check"
-      : ("f1=" + String(f1Ok) + " f2=" + String(f2Ok) + " f3=" + String(f3Ok) + " f4=" + String(f4Ok) + " f5=" + String(f5Ok) + " f6=" + String(f6Ok) + " f7=" + String(f7Ok) + " f8=" + String(f8Ok))
+      : ("f1=" + al_str(f1Ok) + " f2=" + al_str(f2Ok) + " f3=" + al_str(f3Ok) + " f4=" + al_str(f4Ok) + " f5=" + al_str(f5Ok) + " f6=" + al_str(f6Ok) + " f7=" + al_str(f7Ok) + " f8=" + al_str(f8Ok))
   ));
   return (
     al_truthy(r1)
@@ -21922,7 +21923,7 @@ export function xaoRunSelfTest(): bigint {
     } else if ((head(child) === 0n)) {
       return 0n;
     } else {
-      return xaoErr(("optimizer self-test failed (child exit " + String(head(child)) + ")"));
+      return xaoErr(("optimizer self-test failed (child exit " + al_str(head(child)) + ")"));
     }
   }
 }
@@ -21970,7 +21971,7 @@ export function xaoPrintBuiltinLawsLoop(laws: unknown, definitions: unknown): un
     return 0n;
   } else {
     const law = head(laws);
-    print((al_truthy(definitions) ? formatSexp(xaoLawDefinition(law)) : String(xaoLawName(law))));
+    print((al_truthy(definitions) ? formatSexp(xaoLawDefinition(law)) : al_str(xaoLawName(law))));
     return xaoPrintBuiltinLawsLoop(tail(laws), definitions);
   }
 }
@@ -22063,11 +22064,11 @@ export function xaoParseArgsLoop(args: XaoStrList, opts: XaoOptsMap): [boolean, 
 /** Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard. */
 export function xaoMgAddMacro(name: string, mname: unknown, alias: unknown, m: XaoSymSet): XaoSymSet {
   const m1 = mapPut(m, name, true);
-  const m2 = ((mname === null) ? m1 : mapPut(m1, stringToSymbol((mname + "/" + String(name))), true));
+  const m2 = ((mname === null) ? m1 : mapPut(m1, stringToSymbol((mname + "/" + al_str(name))), true));
   if ((alias === null)) {
     return m2;
   } else {
-    return mapPut(m2, stringToSymbol((alias + "/" + String(name))), true);
+    return mapPut(m2, stringToSymbol((alias + "/" + al_str(name))), true);
   }
 }
 
@@ -22080,7 +22081,7 @@ export function xaoMgCollect(forms: readonly unknown[], mname: unknown, alias: u
     if ((pairp(f) && al_eq(head(f), sym("defmacro")) && pairp(tail(f)) && symbolp(head(tail(f))))) {
       return xaoMgCollect(tail(forms), mname, alias, xaoMgAddMacro(head(tail(f)), mname, alias, m));
     } else if ((pairp(f) && al_eq(head(f), sym("module")) && al_truthy(xaoProperListP(f)))) {
-      const subm = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? stringDowncase(String(head(tail(f)))) : mname);
+      const subm = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? stringDowncase(al_str(head(tail(f)))) : mname);
       const subAl = (((!(mname === null)) && al_equal(subm, mname)) ? alias : null);
       return xaoMgCollect(tail(forms), mname, alias, xaoMgCollect(tail(tail(f)), subm, subAl, m));
     } else {
@@ -22100,7 +22101,7 @@ export function xaoMgCollectInFileMod(forms: readonly unknown[], targetMname: st
       al_truthy(xaoProperListP(f)) &&
       pairp(tail(f)) &&
       symbolp(head(tail(f))))) {
-      const subm = stringDowncase(String(head(tail(f))));
+      const subm = stringDowncase(al_str(head(tail(f))));
       const m1 = (
         al_equal(subm, targetMname)
           ? xaoMgCollect(tail(tail(f)), targetMname, alias, m)
@@ -22140,7 +22141,7 @@ export function xaoMgInFileModuleP(forms: readonly unknown[], mname: string): bo
       al_truthy(xaoProperListP(f)) &&
       symbolp(head(tail(f))))) {
       return (
-        al_equal(stringDowncase(String(head(tail(f)))), mname)
+        al_equal(stringDowncase(al_str(head(tail(f)))), mname)
           ? true
           : al_or(xaoMgInFileModuleP(tail(tail(f)), mname), () => xaoMgInFileModuleP(tail(forms), mname))
       );
@@ -22231,7 +22232,7 @@ function xaoMgImportLoopT(imps: readonly unknown[], forms: readonly unknown[], s
     return [m, unres, modExps, extTop, extStrict, visited, modTdecls];
   } else {
     const imp = head(imps);
-    const rawName = ((pairp(tail(imp)) && symbolp(head(tail(imp)))) ? String(head(tail(imp))) : null);
+    const rawName = ((pairp(tail(imp)) && symbolp(head(tail(imp)))) ? al_str(head(tail(imp))) : null);
     const mname = ((rawName === null) ? null : stringDowncase(rawName));
     const opts = (
       ((!(rawName === null)) && al_truthy(xaoProperListP(imp)))
@@ -22718,7 +22719,7 @@ export function xaoLawNotesLoop(laws: readonly (readonly unknown[])[], bmap: Xao
 
 /** Format the single-line OPT summary showing defun, rewrite, verified, custom, AST-node, and timing stats. */
 export function xaoFormatStats(dcnt: bigint, rcnt: bigint, vcnt: bigint, ucnt: bigint, custom: boolean, onodes: bigint, nnodes: bigint, ms: bigint): string {
-  return ("OPT defuns=" + String(dcnt) + " rewritten=" + String(rcnt) + " verified=" + String(vcnt) + (al_truthy(custom) ? (" unverified_custom=" + String(ucnt)) : "") + " orig_nodes=" + String(onodes) + " opt_nodes=" + String(nnodes) + " ms=" + String(ms));
+  return ("OPT defuns=" + al_str(dcnt) + " rewritten=" + al_str(rcnt) + " verified=" + al_str(vcnt) + (al_truthy(custom) ? (" unverified_custom=" + al_str(ucnt)) : "") + " orig_nodes=" + al_str(onodes) + " opt_nodes=" + al_str(nnodes) + " ms=" + al_str(ms));
 }
 
 /**
@@ -22795,7 +22796,7 @@ export function xaoRunOptimizeFile(opts: XaoOptsMap): bigint {
         xaoLawNotesLoop(laws, xaoBuiltinLawNamesMap());
       }
       if ((!(lawsPath === null))) {
-        xaoWriteStderr(("alien-opt: warning: custom laws from " + lawsPath + " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=" + String(al_at(sv, 5n)) + ", not verified\n"));
+        xaoWriteStderr(("alien-opt: warning: custom laws from " + lawsPath + " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=" + al_str(al_at(sv, 5n)) + ", not verified\n"));
       }
       if ((!(leanProofPath === null))) {
         writeFile(leanProofPath, xaoEmitLeanProofText(crecs, laws));
