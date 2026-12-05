@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/audit_verif.aln -- Automated Static Verification-Surface Auditor for Workload 5
-;;; Pure Alien port of audit_verif.py covering all 6 Mini-Alien languages (Alien, Python, C, Rust, Go, Erlang)
+;;; Pure Alien port of audit_verif.py covering all 7 Mini-Alien languages (Alien, Python, Node.js, C, Rust, Go, Erlang)
 ;;; plus Lean 4 theorem hypothesis & LOC analysis, summary tables, and verif_results.json generation.
 
 (module audit_verif
@@ -9,7 +9,7 @@
   (import exp.sjson :as j)
   (import exp.cli :as cli)
   (import exp.sh :as sh)
-  (export audit-alien-lisp audit-python audit-c audit-rust audit-go audit-erlang
+  (export audit-alien-lisp audit-python audit-node audit-c audit-rust audit-go audit-erlang
           count-lean-theorem-hypotheses-text count-nonblank-lean-loc-text
           audit-main)
 
@@ -1973,6 +1973,404 @@
         (put "direct_lean4_extraction" (j/json-bool nil)))))
 
   ;; ===========================================================================
+  ;; 6b. Node.js / JavaScript Auditor (audit-node)
+  ;; ===========================================================================
+
+  ;; Return t iff byte c can begin a JavaScript identifier ([A-Za-z_$]).
+  (def- js-ident-start-p (c)
+    (or (ident-start-p c) (fx= c 36)))
+
+  ;; Return t iff byte c can continue a JavaScript identifier ([A-Za-z0-9_$]).
+  (def- js-ident-body-p (c)
+    (or (word-char-p c) (fx= c 36)))
+
+  ;; Advance i past zero or more JavaScript identifier characters [A-Za-z0-9_$] in s[i..n).
+  (def- scan-js-ident-end (s i n)
+    (if (and (fx< i n) (js-ident-body-p (byte s i)))
+      (scan-js-ident-end s (fx+ i 1) n)
+      i))
+
+  ;; Advance i past a JavaScript numeric literal tail [A-Za-z0-9_.] in s[i..n).
+  (def- scan-js-num-end (s i n)
+    (if (and (fx< i n) (let ((c (byte s i))) (or (word-char-p c) (fx= c 46))))
+      (scan-js-num-end s (fx+ i 1) n)
+      i))
+
+  ;; Return t iff keyword w cannot end a JS expression, allowing a following '/' to begin a regex literal.
+  (def- js-regex-prefix-kw-p (w)
+    (or (equal w "return") (equal w "case") (equal w "throw") (equal w "in")
+        (equal w "of") (equal w "instanceof") (equal w "typeof") (equal w "void")
+        (equal w "delete") (equal w "new") (equal w "yield") (equal w "await")
+        (equal w "do") (equal w "else")))
+
+  ;; Advance i past trailing JavaScript regex flag letters [A-Za-z]* in s[i..n).
+  (def- scan-js-regex-flags (s i n)
+    (if (and (fx< i n) (alpha-p (byte s i)))
+      (scan-js-regex-flags s (fx+ i 1) n)
+      i))
+
+  ;; Scan a JS regex literal starting after its opening '/', honoring escapes and [...] classes; return end index or -1.
+  (def- scan-js-regex (s i n in-cls)
+    (if (fx>= i n)
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 10) (fx= c 13)) -1)
+          ((fx= c 92)
+           (if (and (fx< (fx+ i 1) n)
+                    (let ((nc (byte s (fx+ i 1))))
+                      (and (not (fx= nc 10)) (not (fx= nc 13)))))
+             (scan-js-regex s (fx+ i 2) n in-cls)
+             -1))
+          (in-cls
+           (scan-js-regex s (fx+ i 1) n (not (fx= c 93))))
+          ((fx= c 91)
+           (scan-js-regex s (fx+ i 1) n t))
+          ((fx= c 47)
+           (scan-js-regex-flags s (fx+ i 1) n))
+          (t (scan-js-regex s (fx+ i 1) n nil))))))
+
+  ;; Strip JS #! shebang, // and /* */ comments, string/template literals, and regex literals while preserving newlines.
+  (def- strip-js-loop (s i n seg prev-can-end acc)
+    (if (fx>= i n)
+      (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx= i 0) (fx= c 35) (fx< 1 n) (fx= (byte s 1) 33))
+           (let* ((nl (bytes-find-byte s 2 10))
+                  (nxt (if (fx< nl 0) n nl)))
+             (strip-js-loop s nxt n nxt nil acc)))
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+           (let* ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                  (nl (bytes-find-byte s (fx+ i 2) 10))
+                  (nxt (if (fx< nl 0) n nl)))
+             (strip-js-loop s nxt n nxt prev-can-end acc1)))
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (let* ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                  (end-hit (string-find s "*/" (fx+ i 2)))
+                  (nxt (if (fx< end-hit 0) n (fx+ end-hit 2)))
+                  (nl-cnt (count-lf-range s (fx+ i 2) nxt 0))
+                  (acc2 (push-newlines nl-cnt acc1)))
+             (strip-js-loop s nxt n nxt prev-can-end acc2)))
+          ((or (fx= c 34) (fx= c 39) (fx= c 96))
+           (let* ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                  (r (scan-quoted-all-nl s (fx+ i 1) n c 0))
+                  (nxt (car r))
+                  (nl-cnt (cdr r))
+                  (acc2 (push-newlines nl-cnt (cons " " acc1))))
+             (strip-js-loop s nxt n nxt t acc2)))
+          ((and (fx= c 47) (not prev-can-end))
+           (let ((re-end (scan-js-regex s (fx+ i 1) n nil)))
+             (if (fx> re-end 0)
+               (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+                 (strip-js-loop s re-end n re-end t (cons " " acc1)))
+               (strip-js-loop s (fx+ i 1) n seg nil acc))))
+          ((ws-p c)
+           (strip-js-loop s (fx+ i 1) n seg prev-can-end acc))
+          ((js-ident-start-p c)
+           (let* ((ed (scan-js-ident-end s (fx+ i 1) n))
+                  (w (sub s i ed)))
+             (strip-js-loop s ed n seg (not (js-regex-prefix-kw-p w)) acc)))
+          ((digit-p c)
+           (strip-js-loop s (scan-js-num-end s (fx+ i 1) n) n seg t acc))
+          ((and (fx<= (fx+ i 2) n)
+                (or (string-eq-at s i "++") (string-eq-at s i "--")))
+           (strip-js-loop s (fx+ i 2) n seg t acc))
+          (t
+           (strip-js-loop s (fx+ i 1) n seg (or (fx= c 41) (fx= c 93)) acc))))))
+
+  ;; Replace JS comments, string/template literals, and regex literals while preserving line structure.
+  (def- strip-js-comments-and-strings (src)
+    (strip-js-loop src 0 (len src) 0 nil nil))
+
+  ;; Check whether a trimmed JS line declares a top-level function or class method.
+  (def- js-fn-decl-p (tr in-class)
+    (let ((nt (len tr)))
+      (cond
+        ((and (fx>= nt 9) (match-word-at-p tr 0 nt "function")) t)
+        ((and (fx>= nt 15) (match-word-at-p tr 0 nt "async")
+              (let ((p (skip-ws tr 5 nt)))
+                (match-word-at-p tr p nt "function")))
+         t)
+        ((and in-class (fx> nt 2))
+         (let* ((p0 (if (match-word-at-p tr 0 nt "async") (skip-ws tr 5 nt) 0))
+                (p1 (if (match-word-at-p tr p0 nt "static") (skip-ws tr (fx+ p0 6) nt) p0)))
+           (if (and (fx< p1 nt) (ident-start-p (byte tr p1)))
+             (let* ((ed (scan-word-end tr (fx+ p1 1) nt))
+                    (nm (sub tr p1 ed))
+                    (p2 (skip-ws tr ed nt)))
+               (and (fx< p2 nt)
+                    (fx= (byte tr p2) 40)
+                    (not (or (equal nm "if") (equal nm "for") (equal nm "while")
+                             (equal nm "switch") (equal nm "catch") (equal nm "return")
+                             (equal nm "new") (equal nm "typeof") (equal nm "delete")))))
+             nil)))
+        (t nil))))
+
+  ;; Return t iff keyword w is a JS control-flow head whose '(...)' is not a parameter list.
+  (def- js-ctrl-kw-p (w)
+    (or (equal w "if") (equal w "while") (equal w "for")
+        (equal w "switch") (equal w "with") (equal w "catch")))
+
+  ;; Return t iff keyword w introduces a JS variable declaration (const, let, var).
+  (def- js-decl-kw-p (w)
+    (or (equal w "const") (equal w "let") (equal w "var")))
+
+  ;; Return t iff method name w is a mutating JS collection method (.push, .pop, .splice, .set, .fill, .delete).
+  (def- js-mut-method-p (w)
+    (or (equal w "push") (equal w "pop") (equal w "splice")
+        (equal w "set") (equal w "fill") (equal w "delete")))
+
+  ;; Scan from immediately after '(' with depth=1 to find the index after its matching ')', or -1 if unmatched.
+  (def- js-find-matching-rparen (s i n depth)
+    (cond
+      ((fx<= depth 0) i)
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 40) (js-find-matching-rparen s (fx+ i 1) n (fx+ depth 1)))
+      ((fx= (byte s i) 41) (js-find-matching-rparen s (fx+ i 1) n (fx- depth 1)))
+      (t (js-find-matching-rparen s (fx+ i 1) n depth))))
+
+  ;; Return t iff '(' at open-pos opens a JS function, method, constructor, or arrow-function parameter list.
+  (def- js-param-list-p (s open-pos n prev-word prev-sig)
+    (let ((after-rp (js-find-matching-rparen s (fx+ open-pos 1) n 1)))
+      (if (fx<= after-rp 0)
+        nil
+        (let ((k (skip-ws s after-rp n)))
+          (cond
+            ((and (fx<= (fx+ k 2) n) (string-eq-at s k "=>")) t)
+            ((and (fx< k n)
+                  (fx= (byte s k) 123)
+                  (or (and (fx> (len prev-word) 0) (not (js-ctrl-kw-p prev-word)))
+                      (equal prev-sig "]")))
+             t)
+            (t nil))))))
+
+  ;; Return t iff previous significant JS token sig prevents ASI from ending a declaration at a newline.
+  (def- js-asi-prev-cont-p (sig)
+    (or (equal sig ",") (equal sig "=") (equal sig "+") (equal sig "-")
+        (equal sig "*") (equal sig "/") (equal sig "%") (equal sig "&")
+        (equal sig "|") (equal sig "^") (equal sig "?") (equal sig ":")
+        (equal sig "<") (equal sig ">") (equal sig "(") (equal sig "[")
+        (equal sig "{") (equal sig ".") (equal sig "=>") (equal sig "&&")
+        (equal sig "||") (equal sig "??")))
+
+  ;; Return t iff byte c at the start of the next line continues an expression across a newline.
+  (def- js-asi-next-cont-p (c)
+    (or (fx= c 44) (fx= c 46) (fx= c 63) (fx= c 43) (fx= c 45)
+        (fx= c 42) (fx= c 47) (fx= c 124) (fx= c 38) (fx= c 58)))
+
+  ;; Return t iff s[i..i+3) is a 3-character JS compound assignment operator (including ??=).
+  (def- js-3char-compound-p (s i n)
+    (and (fx<= (fx+ i 3) n)
+         (or (string-eq-at s i "<<=") (string-eq-at s i ">>=") (string-eq-at s i "**=")
+             (string-eq-at s i "&&=") (string-eq-at s i "||=") (string-eq-at s i "??="))))
+
+  ;; Return t iff s[i..i+2) is a 2-character JS compound assignment operator ([+-*/%&|^]=).
+  (def- js-2char-compound-p (s i n)
+    (and (fx<= (fx+ i 2) n)
+         (fx= (byte s (fx+ i 1)) 61)
+         (let ((c (byte s i)))
+           (or (fx= c 43) (fx= c 45) (fx= c 42) (fx= c 47)
+               (fx= c 37) (fx= c 38) (fx= c 124) (fx= c 94)))))
+
+  ;; Return t iff s[i..i+2) is a 2-character non-assign JS operator that must not match plain '='.
+  (def- js-2char-nonassign-p (s i n)
+    (and (fx<= (fx+ i 2) n)
+         (or (string-eq-at s i "==") (string-eq-at s i "!=")
+             (string-eq-at s i "<=") (string-eq-at s i ">=")
+             (string-eq-at s i "=>") (string-eq-at s i "&&")
+             (string-eq-at s i "||") (string-eq-at s i "??"))))
+
+  ;; Count JS reassignments, compound assigns (incl. ??=), ++/--, and mutating collection methods,
+  ;; excluding const/let/var declaration initializers (including for-loop inits) and default parameters.
+  (def- js-scan-mutations (s i n stk prev-word prev-sig acc)
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i))
+            (top (car stk)))
+        (cond
+          ((fx= c 10)
+           (let ((stk2
+                   (cond
+                     ((and (eq top 'decl-rhs) (not (js-asi-prev-cont-p prev-sig)))
+                      (let ((nxt (skip-ws s (fx+ i 1) n)))
+                        (if (or (fx>= nxt n) (not (js-asi-next-cont-p (byte s nxt))))
+                          (cons 'normal (cdr stk))
+                          stk)))
+                     ((and (eq top 'decl-lhs) (fx> (len prev-word) 0) (not (js-decl-kw-p prev-word)))
+                      (let ((nxt (skip-ws s (fx+ i 1) n)))
+                        (if (or (fx>= nxt n)
+                                (let ((nc (byte s nxt)))
+                                  (and (not (fx= nc 61)) (not (fx= nc 44)))))
+                          (cons 'normal (cdr stk))
+                          stk)))
+                     (t stk))))
+             (js-scan-mutations s (fx+ i 1) n stk2 prev-word prev-sig acc)))
+          ((ws-p c)
+           (js-scan-mutations s (fx+ i 1) n stk prev-word prev-sig acc))
+          ((js-ident-start-p c)
+           (let* ((ed (scan-js-ident-end s (fx+ i 1) n))
+                  (w (sub s i ed)))
+             (if (equal prev-sig ".")
+               (let* ((k (skip-ws s ed n))
+                      (m-add (if (and (js-mut-method-p w) (fx< k n) (fx= (byte s k) 40)) 1 0)))
+                 (js-scan-mutations s ed n stk w w (fx+ acc m-add)))
+               (let ((stk2 (if (js-decl-kw-p w) (cons 'decl-lhs (cdr stk)) stk)))
+                 (js-scan-mutations s ed n stk2 w w acc)))))
+          ((and (fx<= (fx+ i 4) n) (string-eq-at s i ">>>="))
+           (js-scan-mutations s (fx+ i 4) n stk "" ">>>=" (fx+ acc 1)))
+          ((js-3char-compound-p s i n)
+           (js-scan-mutations s (fx+ i 3) n stk "" (sub s i (fx+ i 3)) (fx+ acc 1)))
+          ((and (fx<= (fx+ i 3) n)
+                (or (string-eq-at s i "===") (string-eq-at s i "!==")))
+           (js-scan-mutations s (fx+ i 3) n stk "" (sub s i (fx+ i 3)) acc))
+          ((and (fx<= (fx+ i 2) n)
+                (or (string-eq-at s i "++") (string-eq-at s i "--")))
+           (js-scan-mutations s (fx+ i 2) n stk "" (sub s i (fx+ i 2)) (fx+ acc 1)))
+          ((js-2char-compound-p s i n)
+           (js-scan-mutations s (fx+ i 2) n stk "" (sub s i (fx+ i 2)) (fx+ acc 1)))
+          ((js-2char-nonassign-p s i n)
+           (js-scan-mutations s (fx+ i 2) n stk "" (sub s i (fx+ i 2)) acc))
+          ((fx= c 61)
+           (cond
+             ((eq top 'decl-lhs)
+              (js-scan-mutations s (fx+ i 1) n (cons 'decl-rhs (cdr stk)) "" "=" acc))
+             ((eq top 'param-lhs)
+              (js-scan-mutations s (fx+ i 1) n (cons 'param-rhs (cdr stk)) "" "=" acc))
+             (t
+              (js-scan-mutations s (fx+ i 1) n stk "" "=" (fx+ acc 1)))))
+          ((fx= c 40)
+           (let ((mode (if (js-param-list-p s i n prev-word prev-sig) 'param-lhs 'normal)))
+             (js-scan-mutations s (fx+ i 1) n (cons mode stk) "" "(" acc)))
+          ((or (fx= c 123) (fx= c 91))
+           (let ((mode (cond ((eq top 'decl-lhs) 'decl-lhs)
+                             ((eq top 'param-lhs) 'param-lhs)
+                             (t 'normal))))
+             (js-scan-mutations s (fx+ i 1) n (cons mode stk) "" (sub s i (fx+ i 1)) acc)))
+          ((or (fx= c 41) (fx= c 125) (fx= c 93))
+           (let ((stk2 (if (pairp (cdr stk)) (cdr stk) stk)))
+             (js-scan-mutations s (fx+ i 1) n stk2 "" (sub s i (fx+ i 1)) acc)))
+          ((fx= c 59)
+           (let ((stk2 (if (or (eq top 'decl-lhs) (eq top 'decl-rhs)) (cons 'normal (cdr stk)) stk)))
+             (js-scan-mutations s (fx+ i 1) n stk2 "" ";" acc)))
+          ((fx= c 44)
+           (let ((stk2 (cond ((eq top 'decl-rhs) (cons 'decl-lhs (cdr stk)))
+                             ((eq top 'param-rhs) (cons 'param-lhs (cdr stk)))
+                             (t stk))))
+             (js-scan-mutations s (fx+ i 1) n stk2 "" "," acc)))
+          (t
+           (js-scan-mutations s (fx+ i 1) n stk "" (sub s i (fx+ i 1)) acc))))))
+
+  ;; Update JS '{}' brace depth across line ln, returning the new brace depth.
+  (def- js-update-depth (ln i n db)
+    (if (fx>= i n)
+      db
+      (let ((c (byte ln i)))
+        (cond
+          ((fx= c 123) (js-update-depth ln (fx+ i 1) n (fx+ db 1)))
+          ((fx= c 125) (js-update-depth ln (fx+ i 1) n (if (fx> db 0) (fx- db 1) 0)))
+          (t (js-update-depth ln (fx+ i 1) n db))))))
+
+  ;; Walk stripped JS lines tracking functions, top-level forms, and mutable globals.
+  (def- js-walk-lines (lines db in-cls fns tf mg)
+    (if (null lines)
+      (vec fns tf mg)
+      (let* ((ln (car lines))
+             (tr (s/trim ln))
+             (nt (len tr))
+             (starts-cls (and (fx= db 0) (match-word-at-p tr 0 nt "class")))
+             (in-cls1
+               (cond
+                 (starts-cls t)
+                 ((fx= db 0) nil)
+                 (t in-cls)))
+             (fn-add (if (js-fn-decl-p tr (and in-cls1 (fx= db 1))) 1 0))
+             (tf-add (if (and (fx= db 0) (fx> nt 0)
+                              (fx> (match-any-word-at tr 0 nt
+                                     (list "const" "let" "var" "function" "async" "class" "if" "for" "while")) 0))
+                       1 0))
+             (mg-add (if (and (fx= db 0) (fx> nt 0)
+                              (or (match-word-at-p tr 0 nt "let") (match-word-at-p tr 0 nt "var")))
+                       1 0))
+             (db2 (js-update-depth ln 0 (len ln) db))
+             (in-cls2 (if (fx= db2 0) nil in-cls1)))
+        (js-walk-lines (cdr lines) db2 in-cls2 (fx+ fns fn-add) (fx+ tf tf-add) (fx+ mg mg-add)))))
+
+  ;; Count dynamic JS code evaluation sites (`new Function(`, `eval(`, `vm.Script`, `vm.runIn*`).
+  (def- js-count-dyn-eval (s i n acc)
+    (cond
+      ((fx>= i n) acc)
+      ((match-word-at-p s i n "new")
+       (let ((p1 (skip-ws s (fx+ i 3) n)))
+         (if (match-word-at-p s p1 n "Function")
+           (let ((p2 (skip-ws s (fx+ p1 8) n)))
+             (if (and (fx< p2 n) (fx= (byte s p2) 40))
+               (js-count-dyn-eval s (fx+ p2 1) n (fx+ acc 1))
+               (js-count-dyn-eval s (fx+ i 3) n acc)))
+           (js-count-dyn-eval s (fx+ i 3) n acc))))
+      ((match-word-at-p s i n "eval")
+       (let ((p1 (skip-ws s (fx+ i 4) n)))
+         (if (and (fx< p1 n) (fx= (byte s p1) 40)
+                  (or (fx= i 0) (not (fx= (byte s (fx- i 1)) 46))))
+           (js-count-dyn-eval s (fx+ p1 1) n (fx+ acc 1))
+           (js-count-dyn-eval s (fx+ i 4) n acc))))
+      ((match-word-at-p s i n "vm")
+       (if (and (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 2)) 46) (ident-start-p (byte s (fx+ i 3))))
+         (js-count-dyn-eval s (scan-word-end s (fx+ i 3) n) n (fx+ acc 1))
+         (js-count-dyn-eval s (fx+ i 2) n acc)))
+      (t (js-count-dyn-eval s (fx+ i 1) n acc))))
+
+  ;; Count Node.js worker_threads Worker spawn sites (`new Worker(`).
+  (def- js-count-workers (s i n acc)
+    (cond
+      ((fx>= i n) acc)
+      ((match-word-at-p s i n "new")
+       (let ((p1 (skip-ws s (fx+ i 3) n)))
+         (if (match-word-at-p s p1 n "Worker")
+           (let ((p2 (skip-ws s (fx+ p1 6) n)))
+             (if (and (fx< p2 n) (fx= (byte s p2) 40))
+               (js-count-workers s (fx+ p2 1) n (fx+ acc 1))
+               (js-count-workers s (fx+ i 3) n acc)))
+           (js-count-workers s (fx+ i 3) n acc))))
+      (t (js-count-workers s (fx+ i 1) n acc))))
+
+  ;; Audit bench/mini_alien.js and return its verification-surface HAMT map.
+  (def audit-node (path) !fs-ro
+    (let* ((raw (read-file path))
+           (lines (s/split-lines raw))
+           (code (strip-js-comments-and-strings raw))
+           (nc (len code))
+           (code-lines (s/split-lines code))
+           (nonblank (count-nonblank-lines code-lines 0))
+           (wk (js-walk-lines code-lines 0 nil 0 0 0))
+           (mut-assigns (js-scan-mutations code 0 nc (list 'normal) "" "" 0))
+           (loops (count-any-word-loop code 0 nc (list "for" "while") 0))
+           (dyn-eval (js-count-dyn-eval code 0 nc 0))
+           (workers (js-count-workers code 0 nc 0)))
+      (-> (map)
+        (put "file" (sh/basename path))
+        (put "language" "Node.js (V8)")
+        (put "loc" (length lines))
+        (put "nonblank_code_loc" nonblank)
+        (put "bytes" (len raw))
+        (put "functions" (at wk 0))
+        (put "top_level_forms" (at wk 1))
+        (put "mutable_globals" (at wk 2))
+        (put "mutating_assign_sites" mut-assigns)
+        (put "imperative_loops" loops)
+        (put "raw_ptr_derefs" 0)
+        (put "manual_alloc_free" 0)
+        (put "unsafe_blocks" 0)
+        (put "refcell_interior_mut" 0)
+        (put "ffi_sites" 0)
+        (put "int64_overflow_ub_sites" 0)
+        (put "dynamic_exec_eval_sites" dyn-eval)
+        (put "worker_thread_sites" workers)
+        (put "gc_managed" (j/json-bool t))
+        (put "compiler_enforced_pure" (j/json-bool nil))
+        (put "direct_lean4_extraction" (j/json-bool nil)))))
+
+  ;; ===========================================================================
   ;; 7. Lean 4 Theorem Hypothesis & LOC Analysis
   ;; ===========================================================================
 
@@ -2210,15 +2608,18 @@
                 (out-path (if (null out-arg) (sh/path-join verify-dir "verif_results.json") out-arg))
                 (go-path (sh/path-join bench-dir "mini_alien.go"))
                 (erl-path (sh/path-join bench-dir "mini_alien.erl"))
+                (node-path (sh/path-join bench-dir "mini_alien.js"))
                 (have-go (sh/exists-p go-path))
                 (have-erl (sh/exists-p erl-path))
+                (have-node (sh/exists-p node-path))
                 (surf0 (-> (map)
                          (put "alien" (audit-alien-lisp (sh/path-join bench-dir "mini_alien.aln")))
                          (put "python" (audit-python (sh/path-join bench-dir "mini_alien.py")))
                          (put "c" (audit-c (sh/path-join bench-dir "mini_alien.c")))
                          (put "rust" (audit-rust (sh/path-join bench-dir "mini_alien.rs")))))
                 (surf1 (if have-go (put surf0 "go" (audit-go go-path)) surf0))
-                (surface (if have-erl (put surf1 "erlang" (audit-erlang erl-path)) surf1))
+                (surf2 (if have-erl (put surf1 "erlang" (audit-erlang erl-path)) surf1))
+                (surface (if have-node (put surf2 "node" (audit-node node-path)) surf2))
                 (ext-arg (get opts "extracted-lean"))
                 (extracted-p (if (null ext-arg) (sh/path-join verify-dir "alien_extracted.lean") ext-arg))
                 (ap-src (read-file (sh/path-join verify-dir "alien_proofs.lean")))
@@ -2309,6 +2710,7 @@
                 (bench-langs (cat "Alien --pure vs Rust vs C"
                                   (if have-go " vs Go" "")
                                   (if have-erl " vs Erlang" "")
+                                  (if have-node " vs Node.js" "")
                                   " vs Python"))
                 (fss (j/jget-map timings "formal_security_suites" (map)))
                 (st-map (j/jget-map timings "self_test" (map)))
@@ -2322,7 +2724,8 @@
                 (arms0 (list (cons "alien" "Alien") (cons "rust" "Rust") (cons "c" "C11")))
                 (arms1 (if have-go (append arms0 (list (cons "go" "Go"))) arms0))
                 (arms2 (if have-erl (append arms1 (list (cons "erlang" "Erlang"))) arms1))
-                (arms (append arms2 (list (cons "python" "Python"))))
+                (arms3 (if have-node (append arms2 (list (cons "node" "Node.js"))) arms2))
+                (arms (append arms3 (list (cons "python" "Python"))))
                 (hdr (cat (s/pad-right "Metric" 26 " ") (fmt-arms-hdr arms nil)))
                 (rows (list
                         (cons "Total LOC" "loc")
