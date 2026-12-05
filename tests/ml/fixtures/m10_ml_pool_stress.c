@@ -160,6 +160,25 @@ static void test_edge_cases_and_lifecycle(void) {
     }
 }
 
+/* Exercise the 56-bit packed generation boundary without 2^56 dispatches. */
+static void test_generation_wrap(void) {
+    RtPool p = {0};
+    rt_pool_init(&p);
+    if (p.nworkers > 0) {
+        const int nt = p.nthreads;
+        const uint64_t last_gen = UINT64_MAX >> 8;
+        check_dispatch(&p, nt, nt, 70u, -1, 0, "generation 1 before rollover");
+        p.core->cur_gen = last_gen - 1;
+        check_dispatch(&p, 2, 2, 71u, -1, 0, "last packed generation");
+        /* Fail promptly if workers report a truncated generation and the owner waits forever. */
+        alarm(10);
+        check_dispatch(&p, nt, nt, 72u, 1, 600, "first job after generation rollover");
+        check_dispatch(&p, nt, nt, 73u, -1, 0, "second job after generation rollover");
+        alarm(0);
+    }
+    rt_pool_destroy(&p);
+}
+
 static void test_spin_env_parsing(void) {
     char saved[64] = {0};
     bool had = false;
@@ -316,12 +335,19 @@ static void test_gemm_bit_identical_and_idle_cpu(bool check_idle_cpu) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--generation-wrap") == 0) {
+        test_generation_wrap();
+        if (g_failures != 0) return 1;
+        printf("[pool-stress] PASS generation wrap\n");
+        return 0;
+    }
     int burst_iters = argc > 1 ? atoi(argv[1]) : 1500;
     if (burst_iters < 50) burst_iters = 50;
     bool check_idle = !(argc > 2 && strcmp(argv[2], "--no-idle") == 0);
 
     test_spin_env_parsing();
     test_edge_cases_and_lifecycle();
+    test_generation_wrap();
     test_burst_mixed_and_wakeup_torture(burst_iters);
     test_gemm_bit_identical_and_idle_cpu(check_idle);
 
