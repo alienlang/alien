@@ -185,10 +185,12 @@
               asm-roots
               (xa-append-fast (xa-acr-rt-data-ir)
                 (xa-append-fast (xa-acr-dio-data-ir)
-                  (xa-append-fast (xa-acr-reactor-data-ir) (xa-acr-par-data-ir))))
+                  (xa-append-fast (xa-acr-reactor-data-ir)
+                    (xa-append-fast (xa-acr-par-data-ir) (xa-acr-uring-data-ir)))))
               (xa-append-fast (xa-acr-rt-data-labels)
                 (xa-append-fast (xa-acr-dio-data-labels)
-                  (xa-append-fast (xa-acr-reactor-data-labels) (xa-acr-par-data-labels))))
+                  (xa-append-fast (xa-acr-reactor-data-labels)
+                    (xa-append-fast (xa-acr-par-data-labels) (xa-acr-uring-data-labels)))))
               (xa-append-fast (xa-acr-rt-reloc-targets)
                 (xa-append-fast (xa-acr-dio-reloc-targets)
                   (xa-append-fast (xa-acr-reactor-reloc-targets) (xa-acr-par-reloc-targets)))))))))))
@@ -767,10 +769,12 @@
                   ;; Convert ACR static .data and user .data to AArch64 data forms and link ELF64.
                   ;; Patch acr_max_frame unconditionally (fails closed if runtime .data is missing or malformed).
                   (rt-data (xa-be-a64-rt-data-for-opts bclo-refs-f nil))
+                  (data-split (xa-acr-uring-split-data data-norm))
                   (acr-data (cons (list 'align8)
                               (xa-be-a64-x86data-to-a64-loop
-                                (xa-acr-a64-patch-max-frame data-norm mf nil) nil)))
-                  (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil)))
+                                (xa-acr-a64-patch-max-frame (car data-split) mf nil) nil)))
+                  (udata (xa-be-a64-x86data-to-a64-loop
+                           (xa-append-fast (xa-build-user-data modf) (cdr data-split)) nil)))
              (xa-be-a64-link-acr-packed code-chunks rt-data (xa-append-fast acr-data udata)))))))))
 
 ;;; ============================================================================
@@ -1002,11 +1006,13 @@
                   (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs-f nil)
                                                (xa-be-a64-rt-data-pal apple-p))
                               'lbl 'zeros))
+                  (data-split (xa-acr-uring-split-data data-norm))
                   (acr-data (cons (list 'align8)
                               (xa-be-a64-x86data-to-a64-loop
-                                (xa-acr-a64-patch-max-frame data-norm (if (> mf 4096) mf 4096) nil) nil)))
+                                (xa-acr-a64-patch-max-frame (car data-split) (if (> mf 4096) mf 4096) nil) nil)))
                   (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
-                  (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
+                  (udata (xa-append-fast (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0)
+                           (xa-be-a64-x86data-to-a64-loop (cdr data-split) nil)))
                   (data-all (xa-append-fast (car rt-split) (xa-append-fast acr-data udata)))
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p1
