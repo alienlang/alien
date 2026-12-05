@@ -2,10 +2,8 @@
   (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))
   (max-waivers 0)
   (files
-    ("lib/acr_h2.aln" 3226)
     ("lib/acr_http.aln" 2944)
     ("lib/acr_quic.aln" 2830)
-    ("lib/acr_tls.aln" 4403)
     ("lib/exp/graphql.aln" 2174)
     ("lib/exp/ml/dist.aln" 2604)
     ("lib/exp/ml/exec_rt.aln" 3221)
