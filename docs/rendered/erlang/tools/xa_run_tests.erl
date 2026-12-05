@@ -2703,7 +2703,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_dns_test.aln",
         "tests/exp_dns_scale_test.aln",
         "tests/exp_graphql_test.aln",
-        "tests/exp_graphql_dos_time.aln"
+        "tests/exp_graphql_dos_time.aln",
+        "tests/exp_asn1_test.aln",
+        "tests/exp_asn1_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3166,6 +3168,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-graphql-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["graphql"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-asn1-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["asn1"]),
             EnvS,
             Wd,
             nil

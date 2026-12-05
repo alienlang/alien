@@ -47,12 +47,15 @@
             ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
   (extern-c c-rt-ffi-upload-f32-from-f64 "alien_ml_ffi_upload_f32_from_f64"
             ((st c-ptr) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+  ;; Tensor handles cross as i64 bit patterns although C takes uint64_t (one 64-bit integer register either
+  ;; way): a negative Alien value then reaches the library's handle check and fails as a stale handle, where a
+  ;; u64 parameter would make the FFI raise "integer out of range" instead of returning (err . msg).
   (extern-c c-rt-ffi-download "alien_ml_ffi_download"
-            ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+            ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
   (extern-c c-rt-ffi-download-f32-as-f64 "alien_ml_ffi_download_f32_as_f64"
-            ((st c-ptr) (h u64) (dst c-ptr) (n i64) (out-n c-ptr)) -> i32)
-  (extern-c c-rt-ffi-tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h u64) (out c-ptr)) -> i32)
-  (extern-c c-rt-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+            ((st c-ptr) (h i64) (dst c-ptr) (n i64) (out-n c-ptr)) -> i32)
+  (extern-c c-rt-ffi-tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h i64) (out c-ptr)) -> i32)
+  (extern-c c-rt-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
   (extern-c c-rt-ffi-stats "alien_ml_ffi_stats"
             ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
   (extern-c c-rt-ffi-plan-run "alien_ml_ffi_plan_run"
@@ -62,7 +65,7 @@
             ((st c-ptr) (hs c-ptr) (n-new i64) (batch i64) (n-heads i64) (n-kv i64)
              (max-blocks i64) (causal i32) (scale f64) (out-h c-ptr)) -> i32)
   (extern-c c-rt-ffi-qgemm-step "alien_ml_ffi_qgemm_step"
-            ((st c-ptr) (mode c-str) (a u64) (qw u64) (sc u64) (m i64) (n i64) (k i64) (out-h c-ptr)) -> i32)
+            ((st c-ptr) (mode c-str) (a i64) (qw i64) (sc i64) (m i64) (n i64) (k i64) (out-h c-ptr)) -> i32)
 
   ;; ---------------------------------------------------------------------------
   ;; Session struct and constants
@@ -271,12 +274,29 @@
   (def- dead-err ((ctx str)) -> (pair sym any)
     (cons 'err (cat ctx ": ERR_CLOSED session was stopped")))
 
+  ;; Maps a requested worker cap onto the C int32_t parameter: negative means the daemon default (0) and
+  ;; anything above INT32_MAX means no cap (the library bounds it by the CPU budget), so the FFI never raises.
+  (def- clamp-threads ((threads i64)) -> i64
+    (cond
+      ((fx< threads 0) 0)
+      ((fx> threads 2147483647) 2147483647)
+      (t threads)))
+
+  ;; Creates the C runtime, or returns 0 without calling it for a backend holding NUL, LF or CR (a C string
+  ;; cannot carry NUL, and the FFI would raise instead of letting rtf-start return an error).
+  (def- create-runtime ((backend str) (threads i64)) -> int !ffi
+    (if (has-ctl-char-p backend) 0 (c-rt-ffi-create backend (clamp-threads threads))))
+
+  ;; The rtf-start failure text: the control-byte refusal of create-runtime, else the library's last error.
+  (def- start-error ((backend str)) -> str !ffi
+    (if (has-ctl-char-p backend) "ERR_INVALID_ARG invalid backend: control byte" (last-error)))
+
   ;; Creates the in-process runtime for backend ("cpu", "cuda" or "auto"; threads <= 0 keeps the daemon
   ;; default) and allocates the session scratch, returning (ok . RtFfiSession) or (err . msg).
   (def rtf-start ((backend str) (threads i64)) -> (pair sym any) !ffi
-    (let ((st (c-rt-ffi-create backend threads)))
+    (let ((st (create-runtime backend threads)))
       (if (fx= st 0)
-        (cons 'err (cat "rtf-start: " (last-error)))
+        (cons 'err (cat "rtf-start: " (start-error backend)))
         (let* ((cmd (c-malloc (cmd-cap-bytes)))
                (resp (c-malloc (resp-cap-bytes)))
                (cell (c-malloc 64))
@@ -821,13 +841,16 @@
                       (str m) " " (str n) " " (str k))
                  "rtf-qgemm!"))
 
-  ;; Computes the same QGEMM through the typed C helper alien_ml_ffi_qgemm_step.
+  ;; Computes the same QGEMM through the typed C helper alien_ml_ffi_qgemm_step (a mode holding NUL, LF or CR
+  ;; is refused here, since a C string cannot carry it and the FFI would raise).
   (def rtf-qgemm-step ((sess RtFfiSession) (mode sym) (a-h i64) (qw-h i64) (s-h i64) (m i64) (n i64) (k i64)) -> (pair sym any) !ffi
-    (if (dead-p sess)
-      (dead-err "rtf-qgemm-step")
-      (let* ((cell (rtffisession-cell sess))
-             (rc (c-rt-ffi-qgemm-step (rtffisession-st sess) (symbol-to-string mode) a-h qw-h s-h m n k cell)))
-        (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-qgemm-step" rc)))))
+    (cond
+      ((dead-p sess) (dead-err "rtf-qgemm-step"))
+      ((has-ctl-char-p (symbol-to-string mode)) (cons 'err "rtf-qgemm-step: ERR_INVALID_ARG QGEMM mode has a control byte"))
+      (t
+       (let* ((cell (rtffisession-cell sess))
+              (rc (c-rt-ffi-qgemm-step (rtffisession-st sess) (symbol-to-string mode) a-h qw-h s-h m n k cell)))
+         (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-qgemm-step" rc))))))
 
   ;; Allocates a zeroed KV pool [num-blocks, n-kv-heads, block-size, head-dim].
   (def rtf-kv-pool-alloc! ((sess RtFfiSession) (dtype sym) (num-blocks i64) (n-kv-heads i64) (block-size i64) (head-dim i64)) -> (pair sym any) !ffi

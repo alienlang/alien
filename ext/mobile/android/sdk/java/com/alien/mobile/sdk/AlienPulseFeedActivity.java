@@ -189,7 +189,7 @@ public final class AlienPulseFeedActivity extends Activity {
 
         AlienJniBridge.loadLibrary();
         backend = new AndroidViewBackend(this, rootContainer);
-        host = new AlienMobileHost(0, backend);
+        host = new AlienMobileHost(0, backend, AlienJniBridge.SLAB_TIER_FEED);
 
         Intent intent = getIntent();
         boolean hasEmbeddedAot = AlienJniBridge.nativeHasEmbeddedAot();
