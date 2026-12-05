@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 300 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 303 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4087,10 +4087,12 @@ export function xaAirRtMergeRoutines(baseRoutines: unknown, overrideRoutines: un
   }
 }
 
-/** Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list. */
+/** Merges raw routine layers, keeping the pairwise semantics for an explicitly supplied base list. */
 export function xaAirRtMergeRoutineGroups(routineLists: unknown, acc: unknown): unknown {
   if ((routineLists === null)) {
     return acc;
+  } else if ((acc === null)) {
+    return xaAirRtMergeRoutineGroupsIndexed(routineLists);
   } else {
     return xaAirRtMergeRoutineGroups(tail(routineLists), xaAirRtMergeRoutines(acc, head(routineLists)));
   }
@@ -15796,10 +15798,67 @@ export function xaAirRtSelftest(): unknown {
       ? e10
       : cons("non-b1 (select x 1 0) unexpectedly passed verification", e10)
   );
-  if ((e11 === null)) {
+  const merged = xaAirRtMergeRoutineGroups([
+    null,
+    [[sym("routine"), "b", 1n], [sym("routine"), sym("a"), 2n], "b", null, [sym("routine"), "b", 3n]],
+    [
+      [sym("routine"), "c", 4n],
+      [sym("routine"), sym("b"), 5n],
+      [sym("extra"), sym("form")],
+      [sym("routine"), "c", 6n]
+    ]
+  ], null);
+  const e12 = (
+    al_equal(merged, [
+      [sym("routine"), sym("b"), 5n],
+      [sym("routine"), sym("a"), 2n],
+      "b",
+      null,
+      [sym("routine"), "c", 6n],
+      [sym("extra"), sym("form")]
+    ])
+      ? e11
+      : cons("indexed runtime merge changed declaration order or override semantics", e11)
+  );
+  if ((e12 === null)) {
     return [true, "xa-air-rt-selftest", xaListLen(xaAirModFuncs(mX64))];
   } else {
-    return [null, "xa-air-rt-selftest", reverse(e11)];
+    return [null, "xa-air-rt-selftest", reverse(e12)];
   }
+}
+
+/** Index each named routine once: keep its first position and last definition, and retain unnamed forms in place. */
+export function xaAirRtIndexRoutineGroups(groups: unknown, forms: unknown, byName: unknown, order: unknown): unknown {
+  if ((!(forms === null))) {
+    const f = head(forms);
+    const nm = xaAirRtRoutineName(f);
+    if (stringp(nm)) {
+      const order1 = (byName.has(nm) ? order : cons(nm, order));
+      return xaAirRtIndexRoutineGroups(groups, tail(forms), mapPut(byName, nm, f), order1);
+    } else {
+      return xaAirRtIndexRoutineGroups(groups, tail(forms), byName, cons(cons(null, f), order));
+    }
+  } else if ((groups === null)) {
+    return cons(byName, order);
+  } else {
+    return xaAirRtIndexRoutineGroups(tail(groups), head(groups), byName, order);
+  }
+}
+
+/** Resolve names in declaration order without rescanning earlier waves; boxed unnamed forms bypass lookup. */
+export function xaAirRtEmitRoutineGroups(order: unknown, byName: unknown, acc: unknown): unknown {
+  if ((order === null)) {
+    return acc;
+  } else {
+    const item = head(order);
+    const form = (stringp(item) ? byName.get(item) : tail(item));
+    return xaAirRtEmitRoutineGroups(tail(order), byName, cons(form, acc));
+  }
+}
+
+/** Merge raw runtime waves from an empty base in one index pass and one emission pass. */
+export function xaAirRtMergeRoutineGroupsIndexed(groups: unknown): unknown {
+  const indexed = xaAirRtIndexRoutineGroups(groups, null, new Map(), null);
+  return xaAirRtEmitRoutineGroups(tail(indexed), head(indexed), null);
 }
 

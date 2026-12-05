@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 300 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 303 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4041,10 +4041,12 @@ pub fn xa_air_rt_merge_routines(base_routines: Val, override_routines: Val) -> V
     }
 }
 
-/// Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list.
+/// Merges raw routine layers, keeping the pairwise semantics for an explicitly supplied base list.
 pub fn xa_air_rt_merge_routine_groups(routine_lists: Val, acc: Val) -> Val {
     if routine_lists.is_none() {
         acc
+    } else if acc.is_none() {
+        xa_air_rt_merge_routine_groups_indexed(routine_lists)
     } else {
         xa_air_rt_merge_routine_groups(tail(routine_lists), xa_air_rt_merge_routines(acc, head(routine_lists)))
     }
@@ -16965,10 +16967,73 @@ pub fn xa_air_rt_selftest() -> Val {
     } else {
         cons("non-b1 (select x 1 0) unexpectedly passed verification", e10)
     };
-    if e11.is_none() {
+    let merged = xa_air_rt_merge_routine_groups(vec![
+        None,
+        vec![
+            vec![sym("routine"), "b", 1],
+            vec![sym("routine"), sym("a"), 2],
+            "b",
+            None,
+            vec![sym("routine"), "b", 3]
+        ],
+        vec![
+            vec![sym("routine"), "c", 4],
+            vec![sym("routine"), sym("b"), 5],
+            vec![sym("extra"), sym("form")],
+            vec![sym("routine"), "c", 6]
+        ]
+    ], None);
+    let e12 = if (merged == vec![
+            vec![sym("routine"), sym("b"), 5],
+            vec![sym("routine"), sym("a"), 2],
+            "b",
+            None,
+            vec![sym("routine"), "c", 6],
+            vec![sym("extra"), sym("form")]
+        ]) {
+        e11
+    } else {
+        cons("indexed runtime merge changed declaration order or override semantics", e11)
+    };
+    if e12.is_none() {
         vec![true, "xa-air-rt-selftest", xa_list_len(xa_air_mod_funcs(m_x64))]
     } else {
-        vec![None, "xa-air-rt-selftest", reverse(e11)]
+        vec![None, "xa-air-rt-selftest", reverse(e12)]
     }
+}
+
+/// Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
+pub fn xa_air_rt_index_routine_groups(groups: Val, forms: Val, by_name: Val, order: Val) -> Val {
+    if (!forms.is_none()) {
+        let f = head(forms);
+        let nm = xa_air_rt_routine_name(f);
+        if stringp(nm) {
+            let order1 = (if by_name.contains_key(nm) { order } else { cons(nm, order) });
+            xa_air_rt_index_routine_groups(groups, tail(forms), map_put(by_name, nm, f), order1)
+        } else {
+            xa_air_rt_index_routine_groups(groups, tail(forms), by_name, cons(cons(None, f), order))
+        }
+    } else if groups.is_none() {
+        cons(by_name, order)
+    } else {
+        xa_air_rt_index_routine_groups(tail(groups), head(groups), by_name, order)
+    }
+}
+
+/// Resolve names in declaration order without rescanning earlier waves; boxed unnamed forms bypass lookup.
+pub fn xa_air_rt_emit_routine_groups(order: Val, by_name: Val, acc: Val) -> Val {
+    if order.is_none() {
+        acc
+    } else {
+        let item = head(order);
+        let form = (if stringp(item) { by_name.get(item) } else { tail(item) });
+        xa_air_rt_emit_routine_groups(tail(order), by_name, cons(form, acc))
+    }
+}
+
+/// Merge raw runtime waves from an empty base in one index pass and one emission pass.
+pub fn xa_air_rt_merge_routine_groups_indexed(groups: Val) -> Val {
+    let indexed = xa_air_rt_index_routine_groups(groups, None, HashMap::new(), None);
+    xa_air_rt_emit_routine_groups(tail(indexed), head(indexed), None)
 }
 

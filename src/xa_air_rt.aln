@@ -3108,12 +3108,12 @@
            (r0 (xa-air-rt-merge-base-loop base-routines ov-map (map) nil)))
       (xa-air-rt-merge-ov-loop override-routines ov-map (car r0) (cdr r0)))))
 
-;; Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list.
+;; Merges raw routine layers, keeping the pairwise semantics for an explicitly supplied base list.
 (def xa-air-rt-merge-routine-groups (routine-lists acc)
-  (if (null routine-lists)
-    acc
-    (xa-air-rt-merge-routine-groups (cdr routine-lists)
-      (xa-air-rt-merge-routines acc (car routine-lists)))))
+  (cond
+    ((null routine-lists) acc)
+    ((null acc) (xa-air-rt-merge-routine-groups-indexed routine-lists))
+    (t (xa-air-rt-merge-routine-groups (cdr routine-lists) (xa-air-rt-merge-routines acc (car routine-lists))))))
 
 ;; Flattens nested lists of static (data ...) forms from all runtime waves into a single list.
 (def xa-air-rt-flatten-data (xs acc)
@@ -7655,7 +7655,39 @@
          (vbad-sel (xa-air-verify-mod-opts bad-sel-mod t))
          (e11 (if (null (car vbad-sel))
                 e10
-                (cons "non-b1 (select x 1 0) unexpectedly passed verification" e10))))
-    (if (null e11)
+                (cons "non-b1 (select x 1 0) unexpectedly passed verification" e10)))
+         (merged (xa-air-rt-merge-routine-groups
+                   '(nil ((routine "b" 1) (routine a 2) "b" nil (routine "b" 3))
+                     ((routine "c" 4) (routine b 5) (extra form) (routine "c" 6))) nil))
+         (e12 (if (equal merged '((routine b 5) (routine a 2) "b" nil (routine "c" 6) (extra form)))
+                e11
+                (cons "indexed runtime merge changed declaration order or override semantics" e11))))
+    (if (null e12)
       (list t "xa-air-rt-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
-      (list nil "xa-air-rt-selftest" (reverse e11)))))
+      (list nil "xa-air-rt-selftest" (reverse e12)))))
+
+;; Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
+(def xa-air-rt-index-routine-groups (groups forms by-name order)
+  (cond
+    ((not (null forms))
+     (let* ((f (car forms))
+            (nm (xa-air-rt-routine-name f)))
+       (if (stringp nm)
+         (let ((order1 (if (has by-name nm) order (cons nm order))))
+           (xa-air-rt-index-routine-groups groups (cdr forms) (put by-name nm f) order1))
+         (xa-air-rt-index-routine-groups groups (cdr forms) by-name (cons (cons nil f) order)))))
+    ((null groups) (cons by-name order))
+    (t (xa-air-rt-index-routine-groups (cdr groups) (car groups) by-name order))))
+
+;; Resolve names in declaration order without rescanning earlier waves; boxed unnamed forms bypass lookup.
+(def xa-air-rt-emit-routine-groups (order by-name acc)
+  (if (null order)
+    acc
+    (let* ((item (car order))
+           (form (if (stringp item) (get by-name item) (cdr item))))
+      (xa-air-rt-emit-routine-groups (cdr order) by-name (cons form acc)))))
+
+;; Merge raw runtime waves from an empty base in one index pass and one emission pass.
+(def xa-air-rt-merge-routine-groups-indexed (groups)
+  (let ((indexed (xa-air-rt-index-routine-groups groups nil (map) nil)))
+    (xa-air-rt-emit-routine-groups (cdr indexed) (car indexed) nil)))
