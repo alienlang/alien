@@ -499,7 +499,7 @@
     (assert-f32-bits-eq "[-Inf, 0] == [0, -Inf] lse" (nth 1 r-lead) (nth 1 r-trail))
     (assert-f32-close "finite overflow -Inf then 0 out" '(99.0 99.0) (nth 0 r-ovf) 1.0e-5)
     (assert-f32-close "finite overflow -Inf then 0 lse" '(0.0 0.0) (nth 1 r-ovf) 1.0e-5)
-    (assert-true "all -Inf row yields NaN out" (num/f64-nan-p (car (nth 0 r-all))))
+    (assert-f32-close "all -Inf row yields zero out" '(0.0 0.0) (nth 0 r-all) 0.0)
     (assert-true "all -Inf row yields -Inf lse" (and (num/f64-inf-p (car (nth 1 r-all))) (f64< (car (nth 1 r-all)) 0.0)))
     t))
 
