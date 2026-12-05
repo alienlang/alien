@@ -133,7 +133,7 @@
     "#include <stdint.h>\n"
     "#if defined(__APPLE__) && __has_include(<sys/event.h>) && !defined(P2B_MIRROR)\n"
     "#include <sys/stat.h>\n#include <dirent.h>\n#include <sys/event.h>\n#include <signal.h>\n"
-    "#include <sys/resource.h>\n"
+    "#include <sys/resource.h>\n#include <pthread.h>\n"
     "typedef struct stat d_stat; typedef struct dirent d_dirent; typedef struct kevent d_kevent;\n"
     "typedef struct sigaction d_sigaction;\n"
     "#define SA_HANDLER_FIELD __sigaction_u\n"
@@ -141,6 +141,7 @@
     "_Static_assert(EV_ADD == 0x1 && EV_DELETE == 0x2 && EV_ONESHOT == 0x10 && EV_CLEAR == 0x20, \"ev flags\");\n"
     "_Static_assert(EV_RECEIPT == 0x40 && EV_ERROR == 0x4000 && EV_EOF == 0x8000, \"ev flags 2\");\n"
     "_Static_assert(NOTE_TRIGGER == 0x01000000, \"note trigger\");\n"
+    "_Static_assert(PTHREAD_CREATE_DETACHED == 2, \"detached\");\n"
     "_Static_assert(AT_FDCWD == -2 && AT_SYMLINK_NOFOLLOW == 0x20, \"at\");\n"
     "_Static_assert(SA_NOCLDSTOP == 8 && SA_NOCLDWAIT == 0x20 && SA_SIGINFO == 0x40, \"sa 1\");\n"
     "_Static_assert(SA_ONSTACK == 1 && SA_RESTART == 2 && SA_RESETHAND == 4, \"sa 2\");\n"
@@ -247,12 +248,13 @@
                                          "_NSGetExecutablePath" "epoll" "_syscall"))
                        (a (p2b-check st6 "darwin PAL imports one-stream opendir/readdir/closedir and stat/lstat"
                             (p2b-all-p n-dar (list "_opendir" "_readdir" "_closedir" "_stat" "_lstat"))))
-                       (b (p2b-check a "darwin PAL imports posix_spawn with SETSIGDEF attrs, adddup2 and addinherit_np"
+                       (b (p2b-check a "darwin PAL imports posix_spawn with SETSIGDEF attrs, adddup2, addinherit_np and _NSGetEnviron"
                             (p2b-all-p n-dar (list "_posix_spawn\n" "_posix_spawnattr_setflags" "_posix_spawnattr_setsigdefault"
                                                    "_posix_spawn_file_actions_adddup2"
-                                                   "_posix_spawn_file_actions_addinherit_np"))))
-                       (c (p2b-check b "darwin PAL imports pthread_create + attr_setstacksize and getrlimit/setrlimit"
-                            (p2b-all-p n-dar (list "_pthread_create" "_pthread_attr_setstacksize" "_getrlimit" "_setrlimit"))))
+                                                   "_posix_spawn_file_actions_addinherit_np" "__NSGetEnviron"))))
+                       (c (p2b-check b "darwin PAL imports detached pthread_create (8 MiB attr) and getrlimit/setrlimit"
+                            (p2b-all-p n-dar (list "_pthread_create" "_pthread_attr_setstacksize" "_pthread_attr_setdetachstate"
+                                                   "_getrlimit" "_setrlimit"))))
                        (c2 (if (p2b-has-p n-dar "_abort")
                              (p2b-info c (cat "darwin non-ACR .o uses the fail-closed AIR thread-start placeholder until "
                                               "xa-obj-finish-a64 appends xa-air-rt-pal-a64-pthread-tramp-ir (interface request)"))
