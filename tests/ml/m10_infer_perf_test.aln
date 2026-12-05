@@ -20,6 +20,9 @@
 ;;;      a zero-layer model forwards, and q4 K=128 cancellation agrees across M=1, M=2, and scalar.
 ;;;   9. Parallel QGEMM / KV_POOL_APPLY / PAGED_ATTN above the 1M cutoff: 8 threads == 1 thread
 ;;;      bitwise, and a clang TSan build reports no race.
+;;;  10. Round 2: warmed 4x2 speculation (eviction under pressure) emits the standalone tokens with
+;;;      consistent, reusable engines; a failed publish drain leaks nothing; greedy argmax id range.
+;;; ALIEN_ML_SKIP_PERF=1 skips the wall-clock Gate 6 (sanitizer or debug daemons).
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_infer_perf_test.aln --run main
@@ -32,6 +35,7 @@
 (import exp.ml.hf_llama :as llama)
 (import exp.ml.infer_model :as mdl)
 (import exp.ml.infer_engine :as eng)
+(import exp.ml.kv_pager :as kp)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and small helpers
@@ -329,7 +333,13 @@
 
 ;; Checks FP32 decode TPOT stays well under the 0.64 ms pre-M10 baseline (about 490 round trips of a
 ;; quiet host): under 0.45 ms, or under 200 measured PING round trips when host load inflates both.
-(def- test-throughput! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+(def- test-throughput! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !exec !try)
+  (if (equal (sh/getenv "ALIEN_ML_SKIP_PERF") "1")
+    (let ((_p (print "  [SKIP] Gate 6 decode TPOT: ALIEN_ML_SKIP_PERF=1 (sanitizer or debug daemon)"))) t)
+    (test-throughput-run! sess params)))
+
+;; Measures every mode's TPOT and applies the Gate 6 bound.
+(def- test-throughput-run! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
   (let* ((fp32 (tpot-mode! sess params 'none))
          (_q8 (tpot-mode! sess params 'q8_0))
          (_vn (tpot-mode! sess params 'q8_vnni))
@@ -512,6 +522,91 @@
     (if (fx= (at ch 0) 0) path (error (cat "chmod failed for " path)))))
 
 ;; ---------------------------------------------------------------------------
+;; Gate 10: review round 2 (warm-cache speculation, publish rollback, greedy id range)
+;; ---------------------------------------------------------------------------
+
+;; Toy chain weights (Rev-W6-r2): one-hot embed / lm_head mapping token c to c + 1 (the draft maps
+;; 4 to 12, so it mispredicts there) and zeroed o_proj / down_proj, so outputs are deterministic.
+(def- markov-vals ((i i64) (lm bool) (draft bool) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (let* ((row (fx/ i 128)) (col (fxmod i 128))
+           (dest (if (and draft (fx= col 4)) 12 (fx+ col 1)))
+           (val (if (if lm (fx= row dest) (fx= row col)) 1.0 0.0)))
+      (markov-vals (fx- i 1) lm draft (cons val acc)))))
+
+;; Bench weights rewired into the toy chain model.
+(def- markov-params ((params (map str ten/Tensor)) (draft bool)) -> (map str ten/Tensor)
+  (let* ((p1 (put params "model.embed_tokens.weight" (ten/tensor-from-f32-list (list 256 128) (markov-vals 32767 nil draft nil))))
+         (p2 (put p1 "lm_head.weight" (ten/tensor-from-f32-list (list 256 128) (markov-vals 32767 t draft nil))))
+         (attn (ten/tensor-zeros (list 128 128) 'f32))
+         (mlp (ten/tensor-zeros (list 128 256) 'f32)))
+    (put (put (put (put p2 "model.layers.0.self_attn.o_proj.weight" attn) "model.layers.1.self_attn.o_proj.weight" attn)
+              "model.layers.0.mlp.down_proj.weight" mlp)
+         "model.layers.1.mlp.down_proj.weight" mlp)))
+
+;; A 4 x 2-token toy engine, warmed (when warm) so all four blocks hold cached (20 .. 27) prefixes.
+(def- toy-engine! ((sess rt/RtSession) (mp (map str ten/Tensor)) (warm bool)) -> eng/InferEngine (!io !fs !net !try)
+  (let ((e (assert-ok "toy init" (eng/infer-engine-init-live! sess (bench-cfg) mp 'none 4 2 t))))
+    (if (not warm) e
+      (let* ((r (assert-ok "toy warm" (eng/infer-generate-batch! e (list (list 20 21 22 23 24 25 26 27)) "" (greedy-cfg) nil 1)))
+             (pg (eng/inferengine-pager (car r))))
+        (assert-eq "warm leaves no free block" nil (kp/kvpagerstate-free-list pg))
+        (assert-ok "warm pager invariants" (kp/pager-check-invariants pg))
+        (car r)))))
+
+;; Rev-W6-r2 #1: on a warmed 4 x 2 pool (every block Radix-cached, none free), speculation that must
+;; evict never writes tentatively into a cached block: prompt (0 1), k=2, max-new 7 emits exactly
+;; the warm standalone tokens (no OOM), both returned pagers keep their invariants, and the returned
+;; target engine still serves the warm prompt exactly like a fresh warm engine.
+(def- test-spec-warm-eviction! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((mt (markov-params params nil))
+         (md (markov-params params t))
+         (sa (assert-ok "warm standalone" (eng/infer-generate-batch! (toy-engine! sess mt t) (list (list 0 1)) "" (greedy-cfg) nil 7)))
+         (want (eng/rolloutresult-gen-ids (car (cdr sa))))
+         (sr (assert-ok "warm spec (no OOM)"
+               (eng/infer-spec-generate! (toy-engine! sess md nil) (toy-engine! sess mt t) (list 0 1) (greedy-cfg) 2 7)))
+         (t2 (nth 6 sr))
+         (warm-p (list 20 21 22 23 24 25 26))
+         (fresh (assert-ok "fresh warm reuse" (eng/infer-generate-batch! (toy-engine! sess mt t) (list warm-p) "" (greedy-cfg) nil 1)))
+         (reuse (assert-ok "returned target reuse" (eng/infer-generate-batch! t2 (list warm-p) "" (greedy-cfg) nil 1))))
+    (assert-eq "warm standalone emits (2 3 4 5 6 7 8)" (list 2 3 4 5 6 7 8) want)
+    (assert-eq "warm spec == warm standalone" want (nth 0 sr))
+    (assert-ok "returned draft pager invariants" (kp/pager-check-invariants (eng/inferengine-pager (nth 5 sr))))
+    (assert-ok "returned target pager invariants" (kp/pager-check-invariants (eng/inferengine-pager t2)))
+    (assert-eq "returned target engine serves the warm prompt exactly"
+               (eng/rolloutresult-gen-ids (car (cdr fresh))) (eng/rolloutresult-gen-ids (car (cdr reuse))))
+    (assert-ok "warm standalone teardown" (eng/infer-engine-teardown! (car sa)))
+    (assert-ok "warm draft teardown" (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok "warm target teardown" (eng/infer-engine-teardown! (car reuse)))
+    (assert-ok "fresh warm teardown" (eng/infer-engine-teardown! (car fresh)))
+    (print (cat "  [OK] Gate 10a: warmed 4x2 speculation emits " (format-sexp (nth 0 sr)) " == warm standalone, reusable engines"))
+    t))
+
+;; Rev-W6-r2 #2: a publish whose drain of the old snapshot fails (its plan's RoPE table was freed
+;; behind the engine's back) returns the error and releases the replacement snapshot: only the KV
+;; pools stay live, and the engine teardown then frees them.
+(def- test-publish-rollback! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((e (assert-ok "publish init" (eng/infer-engine-init-live! sess (bench-cfg) params 'none 16 4 t)))
+         (plan (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e))))
+         (_k (assert-ok "free plan table behind the engine" (rt/rt-free sess (mdl/fwdplan-cos-h plan))))
+         (rp (eng/infer-publish-weights! e params t)))
+    (assert-true "publish reports the drain failure" (not (eq (car rp) 'ok)))
+    (assert-eq "failed publish leaves only the 4 KV pools live" "4"
+               (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1"))
+    (let ((_td (eng/infer-engine-teardown! e))) t)
+    (assert-zero-handles! "after failed publish teardown" sess)
+    (print "  [OK] Gate 10b: failed publish drain releases the replacement snapshot (no leaked handles)")
+    t))
+
+;; Rev-W6-r2 #3: the f32 greedy argmax only serves vocabularies whose ids f32 represents exactly.
+(def- test-greedy-vocab-range! () -> bool !io
+  (assert-true "greedy argmax ok at vocab 2^24" (mdl/infer-greedy-argmax-ok-p 16777216))
+  (assert-true "greedy argmax off above 2^24" (not (mdl/infer-greedy-argmax-ok-p 16777217)))
+  (assert-true "greedy argmax off at vocab 2^24 + 2" (not (mdl/infer-greedy-argmax-ok-p 16777218)))
+  (print "  [OK] Gate 10c: daemon greedy argmax disabled for vocab > 2^24 (f32 id range)")
+  t)
+
+;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -547,6 +642,9 @@
                                     (spec-case! sess params 'q4_g32 3 (penalty-cfg) (list 10 1 2 3 4 5 6 7) 20)
                                     (test-spec-one-block! sess params)
                                     (test-zero-layers! sess params)
+                                    (test-spec-warm-eviction! sess params)
+                                    (test-publish-rollback! sess params)
+                                    (test-greedy-vocab-range!)
                                     (test-throughput! sess params)
                                     (assert-zero-handles! "main session" sess)
                                     (print "  [OK] Gate 7: active_handles == 0 after every teardown")
