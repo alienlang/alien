@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 184 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 187 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_erl_kw/0, xar_erl_bifs/0, xar_erl_helper_names/0, xar_erl_is_lower/1, xar_erl_is_upper/1, xar_erl_is_digit/1, xar_erl_low_cc/1, xar_erl_hex_esc/1, xar_erl_escape_quoted_loop/6, xar_erl_escape_str/1, xar_erl_escape_atom_q/1, xar_erl_bare_atom_chars_p/3, xar_erl_bare_atom_p/2, xar_fnv1a_loop/4, xar_hash_hex8/1, xar_utf8_safe_cut/2, xar_erl_atom_utf8_len/4, xar_erl_atom_utf8_cut/5, xar_erl_cap_atom/2, xar_erl_atom_lit/2, xar_erl_san_atom_loop/4, xar_erl_fix_atom_head/2, xar_erl_san_atom_base/2, xar_erl_mod_segs_loop/3, xar_erl_mod_atom/2, xar_erl_mangle_bases_and_map/4, xar_erl_mangle_assign2/8, xar_erl_mark_bifs/2, xar_erl_collect_all_udefs/2, xar_erl_build_mangle/2, xar_erl_atom_ident/2, xar_erl_var_loop/5, xar_erl_var_base/1, xar_erl_env_make/8, xar_erl_env_rmap/1, xar_erl_env_used/1, xar_erl_env_kw/1, xar_erl_env_curmod/1, xar_erl_env_aliases/1, xar_erl_env_unqual/1, xar_erl_env_funs/1, xar_erl_env_vars/1, xar_erl_env_with_used/2, xar_erl_env_with_mod/4, xar_erl_fresh_var_loop/3, xar_erl_alloc_var/2, xar_erl_fresh_tmp/2, xar_erl_find_char_loop/4, xar_erl_fix_float_str/1, xar_erl_f64_lit/1, xar_erl_num_lit/1, xar_erl_annotate_line/1, xar_erl_detect_single_mod_loop/2, xar_erl_single_mod/1, xar_erl_is_single_mod_p/2, xar_erl_flat_fn_name/4, xar_erl_count_params_loop/3, xar_fn_fixed_arity/3, xar_erl_bind_params_ex/8, xar_erl_render_type_list/5, xar_erl_resolve_type_atom/3, xar_erl_tvar_name/1, xar_erl_render_type/4, xar_erl_collect_funs_loop/9, xar_erl_add_seen_list/2, xar_erl_resolve_call_target/3, xar_erl_lookup_fun_entry/3, xar_erl_lookup_var_macro/3, xar_erl_pack_var_args/3, xar_erl_pack_rest_args/2, xar_erl_lookup_var_def/2, xar_erl_adt_tag/2, xar_erl_struct_rec_name/3, xar_erl_quote_list/3, xar_erl_render_quote/2, xar_erl_qq_list_has_splice_p/1, xar_erl_qq_plain_list/5, xar_erl_qq_splice_parts/5, xar_erl_render_qq_depth/4, xar_erl_render_qq/3, xar_erl_static_bool_p/2, xar_erl_all_static_bool_p/2, xar_erl_guard_args_safe_in_p/3, xar_erl_guard_safe_in_p/3, xar_erl_guard_safe_p/2, xar_erl_cond_list/4, xar_erl_cond/3, xar_erl_guard_expr_list/4, xar_erl_guard_expr/3, xar_erl_pat_expand_list/2, xar_erl_pat_expand_list_alts/4, xar_erl_expand_or_list/2, xar_erl_expand_or_pat/1, xar_erl_prepend_head/3, xar_erl_pat_list/6, xar_erl_pat_struct_fields/8, xar_erl_render_pat/5, xar_erl_expr_list/4, xar_erl_fold_bin/3, xar_erl_fold_cmp/3, xar_erl_infix_op/1, xar_erl_cmp_op/1, xar_erl_render_seq_items/5, xar_erl_render_body/5, xar_erl_let_prep/6, xar_erl_render_let/7, xar_erl_letstar_loop/5, xar_erl_render_letstar/6, xar_erl_bind_vars_loop/3, xar_erl_render_mvlet/7, xar_erl_fmt_branch/4, xar_erl_render_if/6, xar_erl_render_cond_loop/4, xar_erl_fmt_delim/5, xar_erl_render_andor/5, xar_erl_case_guard_list/4, xar_erl_render_case_clauses/6, xar_erl_render_case/5, xar_erl_pat_is_wild_p/4, xar_erl_render_match_alts/10, xar_erl_render_match_clauses/7, xar_erl_render_match_on_var/6, xar_erl_render_match/5, xar_erl_find_wild_clause/4, xar_erl_render_recv_alts/10, xar_erl_render_recv_clauses/7, xar_erl_render_recv_match/4, xar_erl_map_pairs/2, xar_erl_render_spawn/3, xar_erl_expr/5, xar_erl_call_expr/5, xar_erl_render_asserts/5, xar_erl_render_decreases/4, xar_erl_fmt_spec_params/2, xar_erl_has_any_type_p/1, xar_erl_render_defun/7, xar_erl_struct_field_pairs/3, xar_erl_pair_cdrs/2, xar_erl_struct_ctor_args/4, xar_erl_struct_field_helpers/8, xar_erl_render_struct/5, xar_erl_data_var_type/4, xar_erl_data_field_types/5, xar_erl_data_variants_types/5, xar_erl_tparams_vars/2, xar_erl_render_data/5, xar_erl_prim_type_p/1, xar_erl_builtin_type_set/0, xar_erl_tparams_dup_p/2, xar_erl_tvar_used_list_p/2, xar_erl_tvar_used_p/2, xar_erl_alias_tparams_vars/3, xar_erl_type_safe_list_p/5, xar_erl_type_safe_p/5, xar_erl_collect_type_aliases_loop/8, xar_erl_filter_safe_once/5, xar_erl_compute_safe_types/3, xar_erl_finalize_safe_types/4, xar_erl_render_type_alias/6, xar_erl_env_apply_import/3, xar_erl_render_forms_loop/12, xar_erl_helpers_used/1, xar_erl_render_helpers/1, xar_erl_trait_ptys/5, xar_erl_trait_callbacks/6, xar_erl_render_trait/5, xar_erl_vec_elem_guard/3, xar_erl_impl_resolve_tkey/3, xar_erl_adt_tag_checks/4, xar_erl_struct_key_atom/3, xar_erl_type_guard/4, xar_erl_split_guarded/6, xar_erl_order_impls/4, xar_erl_param_vars/2, xar_erl_dispatch_clauses/10, xar_erl_trait_dispatchers/6, xar_erl_render_impl_defs/5, xar_erl_render_impl/5, xar_render_erl_program_docs/4, xar_render_erl_program/3]).
+-export([xar_erl_kw/0, xar_erl_bifs/0, xar_erl_helper_names/0, xar_erl_is_lower/1, xar_erl_is_upper/1, xar_erl_is_digit/1, xar_erl_low_cc/1, xar_erl_hex_esc/1, xar_erl_escape_quoted_loop/6, xar_erl_escape_str/1, xar_erl_escape_atom_q/1, xar_erl_bare_atom_chars_p/3, xar_erl_bare_atom_p/2, xar_fnv1a_loop/4, xar_hash_hex8/1, xar_utf8_safe_cut/2, xar_erl_atom_utf8_len/4, xar_erl_atom_utf8_cut/5, xar_erl_cap_atom/2, xar_erl_atom_lit/2, xar_erl_san_atom_loop/4, xar_erl_fix_atom_head/2, xar_erl_san_atom_base/2, xar_erl_mod_segs_loop/3, xar_erl_mod_atom/2, xar_erl_mangle_bases_and_map/4, xar_erl_mangle_assign2/8, xar_erl_mark_bifs/2, xar_erl_collect_all_udefs/2, xar_erl_build_mangle/2, xar_erl_atom_ident/2, xar_erl_var_loop/5, xar_erl_var_base/1, xar_erl_env_make/8, xar_erl_env_rmap/1, xar_erl_env_used/1, xar_erl_env_kw/1, xar_erl_env_curmod/1, xar_erl_env_aliases/1, xar_erl_env_unqual/1, xar_erl_env_funs/1, xar_erl_env_vars/1, xar_erl_env_with_used/2, xar_erl_env_with_mod/4, xar_erl_fresh_var_loop/3, xar_erl_alloc_var/2, xar_erl_fresh_tmp/2, xar_erl_find_char_loop/4, xar_erl_fix_float_str/1, xar_erl_f64_lit/1, xar_erl_num_lit/1, xar_erl_annotate_line/1, xar_erl_detect_single_mod_loop/2, xar_erl_single_mod/1, xar_erl_is_single_mod_p/2, xar_erl_flat_fn_name/4, xar_erl_count_params_loop/3, xar_fn_fixed_arity/3, xar_erl_bind_params_ex/8, xar_erl_render_type_list/5, xar_erl_resolve_type_atom/3, xar_erl_tvar_name/1, xar_erl_render_type/4, xar_erl_collect_funs_loop/9, xar_erl_add_seen_list/2, xar_erl_resolve_call_target/3, xar_erl_lookup_fun_entry/3, xar_erl_lookup_var_macro/3, xar_erl_pack_var_args/3, xar_erl_pack_rest_args/2, xar_erl_lookup_var_def/2, xar_erl_adt_tag/2, xar_erl_struct_rec_name/3, xar_erl_quote_list/3, xar_erl_render_quote/2, xar_erl_qq_list_has_splice_p/1, xar_erl_qq_plain_list/5, xar_erl_qq_splice_parts/5, xar_erl_render_qq_depth/4, xar_erl_render_qq/3, xar_erl_static_bool_p/2, xar_erl_all_static_bool_p/2, xar_erl_guard_args_safe_in_p/3, xar_erl_guard_safe_in_p/3, xar_erl_guard_safe_p/2, xar_erl_cond_list/4, xar_erl_cond/3, xar_erl_guard_expr_list/4, xar_erl_guard_expr/3, xar_erl_pat_expand_list/2, xar_erl_pat_expand_list_alts/4, xar_erl_expand_or_list/2, xar_erl_expand_or_pat/1, xar_erl_prepend_head/3, xar_erl_pat_list/6, xar_erl_pat_struct_fields/8, xar_erl_render_pat/5, xar_erl_expr_list/4, xar_erl_fold_bin/3, xar_erl_fold_cmp/3, xar_erl_infix_op/1, xar_erl_cmp_op/1, xar_erl_render_seq_items/5, xar_erl_render_body/5, xar_erl_let_prep/6, xar_erl_render_let/7, xar_erl_letstar_loop/5, xar_erl_render_letstar/6, xar_erl_bind_vars_loop/3, xar_erl_render_mvlet/7, xar_erl_fmt_branch/4, xar_erl_render_if/6, xar_erl_render_cond_loop/4, xar_erl_fmt_delim/5, xar_erl_render_andor/5, xar_erl_case_guard_list/4, xar_erl_render_case_clauses/6, xar_erl_render_case/5, xar_erl_pat_is_wild_p/4, xar_erl_render_match_alts/10, xar_erl_render_match_clauses/7, xar_erl_render_match_on_var/6, xar_erl_render_match/5, xar_erl_find_wild_clause/4, xar_erl_render_recv_alts/10, xar_erl_render_recv_clauses/7, xar_erl_render_recv_match/4, xar_erl_map_pairs/2, xar_erl_render_spawn/3, xar_erl_expr/5, xar_erl_call_expr/5, xar_erl_render_asserts/5, xar_erl_render_decreases/4, xar_erl_fmt_spec_params/2, xar_erl_has_any_type_p/1, xar_erl_render_defun/7, xar_erl_struct_field_pairs/3, xar_erl_pair_cdrs/2, xar_erl_struct_ctor_args/4, xar_erl_struct_field_helpers/8, xar_erl_render_struct/5, xar_erl_data_var_type/4, xar_erl_data_field_types/5, xar_erl_data_variants_types/5, xar_erl_tparams_vars/2, xar_erl_render_data/5, xar_erl_prim_type_p/1, xar_erl_builtin_type_set/0, xar_erl_tparams_dup_p/2, xar_erl_tvar_used_list_p/2, xar_erl_tvar_used_p/2, xar_erl_alias_tparams_vars/3, xar_erl_type_safe_list_p/5, xar_erl_type_safe_p/5, xar_erl_collect_type_aliases_loop/8, xar_erl_filter_safe_once/5, xar_erl_compute_safe_types/3, xar_erl_finalize_safe_types/4, xar_erl_render_type_alias/6, xar_erl_env_apply_import/3, xar_erl_render_forms_loop/12, xar_erl_helpers_used/1, xar_erl_render_helpers/1, xar_erl_trait_ptys/5, xar_erl_trait_callbacks/6, xar_erl_render_trait/5, xar_erl_trait_supers_note/3, xar_erl_trait_defaults_note/3, xar_erl_vec_elem_guard/3, xar_erl_impl_resolve_tkey/3, xar_erl_adt_tag_checks/4, xar_erl_struct_key_atom/3, xar_erl_type_guard/4, xar_erl_split_guarded/6, xar_erl_order_impls/4, xar_erl_param_vars/2, xar_erl_dispatch_clauses/10, xar_erl_trait_dispatchers/6, xar_erl_render_impl_defs/5, xar_erl_stub_def_p/2, xar_erl_render_impl/5, xar_render_erl_program_docs/4, xar_render_erl_program/3]).
 
 %% Erlang reserved keywords (OTP 27+, including maybe/else)
 % -spec xar_erl_kw() -> map().
@@ -796,9 +796,13 @@ xar_erl_num_lit(X) ->
 
 %% Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode.
 xar_erl_annotate_line(Form) ->
-    Raw = format_sexp(Form),
-    Cmp = xar_compact_str_loop(Raw, 0, al_len(Raw), 0, nil, nil),
-    ("% Alien: " ++ Cmp ++ "\n").
+    case al_truthy(xar_t11_synth_def_p(Form)) of
+        true -> "";
+        false ->
+            Raw = format_sexp(xar_t11_src_view(Form)),
+            Cmp = xar_compact_str_loop(Raw, 0, al_len(Raw), 0, nil, nil),
+            ("% Alien: " ++ Cmp ++ "\n")
+    end.
 
 %% Verify whether a file contains exactly one top-level `(module ...)` form and no sibling top-level forms.
 xar_erl_detect_single_mod_loop(Forms, Found) ->
@@ -1006,34 +1010,37 @@ xar_erl_render_type(Ty0, Env, Stbl, Tpset) ->
             true -> xar_erl_tvar_name(Nm);
             false -> case ((Nm =:= "i64") orelse (Nm =:= "int") orelse (Nm =:= "fixnum")) of
                 true -> "integer()";
-                false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
-                    true -> "float()";
-                    false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
-                        true -> "boolean()";
-                        false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
-                            true -> "string()";
-                            false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
-                                true -> "atom()";
-                                false -> case (Nm =:= "pid") of
-                                    true -> "pid()";
-                                    false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
-                                        true -> "any()";
-                                        false -> case ((Nm =:= "f64-vec") orelse (Nm =:= "f32-vec")) of
-                                            true -> "list(float())";
-                                            false -> case ((Nm =:= "i64-vec") orelse (Nm =:= "i32-vec") orelse (Nm =:= "u8-vec")) of
-                                                true -> "list(integer())";
-                                                false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
-                                                    true -> "list()";
-                                                    false -> case (Nm =:= "map") of
-                                                        true -> "map()";
-                                                        false -> case (Nm =:= "pair") of
-                                                            true -> "{any(), any()}";
-                                                            false -> case (Nm =:= "tuple") of
-                                                                true -> "tuple()";
-                                                                false -> case (Nm =:= "future") of
-                                                                    true -> "any()";
-                                                                    false -> {values, Tatom, _Rem} = xar_erl_resolve_type_atom(RawSym, Env, Stbl),
-                                                                    (Tatom ++ "()")
+                false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
+                    true -> "number()";
+                    false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
+                        true -> "float()";
+                        false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
+                            true -> "boolean()";
+                            false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
+                                true -> "string()";
+                                false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
+                                    true -> "atom()";
+                                    false -> case (Nm =:= "pid") of
+                                        true -> "pid()";
+                                        false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
+                                            true -> "any()";
+                                            false -> case ((Nm =:= "f64-vec") orelse (Nm =:= "f32-vec")) of
+                                                true -> "list(float())";
+                                                false -> case ((Nm =:= "i64-vec") orelse (Nm =:= "i32-vec") orelse (Nm =:= "u8-vec")) of
+                                                    true -> "list(integer())";
+                                                    false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
+                                                        true -> "list()";
+                                                        false -> case (Nm =:= "map") of
+                                                            true -> "map()";
+                                                            false -> case (Nm =:= "pair") of
+                                                                true -> "{any(), any()}";
+                                                                false -> case (Nm =:= "tuple") of
+                                                                    true -> "tuple()";
+                                                                    false -> case (Nm =:= "future") of
+                                                                        true -> "any()";
+                                                                        false -> {values, Tatom, _Rem} = xar_erl_resolve_type_atom(RawSym, Env, Stbl),
+                                                                        (Tatom ++ "()")
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -3816,6 +3823,7 @@ xar_erl_prim_type_p(Nm) ->
     ((Nm =:= "i64") orelse
         (Nm =:= "int") orelse
         (Nm =:= "fixnum") orelse
+        (Nm =:= "num") orelse
         (Nm =:= "f64") orelse
         (Nm =:= "float") orelse
         (Nm =:= "bool") orelse
@@ -4752,8 +4760,8 @@ xar_erl_trait_callbacks(Ms, Env, Stbl, Kw, Tpset, Acc) ->
             )
     end.
 
-%% Render a Wave-T9C trait in Erlang: a commented callback block, since the dispatch itself is
-%% resolved before any Erlang code exists.
+%% Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
+%% since the dispatch itself is resolved before any Erlang code exists.
 xar_erl_render_trait(F, Env, Stbl, Doc, Annotate) ->
     {values, Traw, Tyvar} = xar_trait_hdr(F),
     Kw = xar_erl_env_kw(Env),
@@ -4773,7 +4781,46 @@ xar_erl_render_trait(F, Env, Stbl, Doc, Annotate) ->
         true -> xar_erl_annotate_line(F);
         false -> ""
     end,
-    (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ xar_erl_trait_callbacks(xar_trait_methods(F), Env, StblTp, Kw, Tpset, nil) ++ "\n").
+    (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ xar_erl_trait_supers_note(F, Tname, Stbl) ++ xar_erl_trait_callbacks(xar_trait_methods(F), Env, StblTp, Kw, Tpset, nil) ++ xar_erl_trait_defaults_note(F, Kw, Stbl) ++ "\n").
+
+%% Comment recording a trait's supertraits: every impl of the trait also implements each of them.
+% -spec xar_erl_trait_supers_note(any(), string(), any()) -> string().
+xar_erl_trait_supers_note(F, Tname, Stbl) ->
+    Sups = xar_map_list(
+        xar_trait_super_raws(F),
+        fun(R) -> al_map_get_or(Stbl, ("__trait_pascal_" ++ string:lowercase(R)), R) end
+    ),
+    case (Sups =:= nil orelse Sups =:= []) of
+        true -> "";
+        false -> ("% Supertraits: " ++ string_join(Sups, ", ") ++ " (every " ++ Tname ++ " impl also implements each).\n")
+    end.
+
+%% Comment marking a trait's default methods as optional callbacks and naming the shared default
+%% function an impl that omits one falls back to.
+% -spec xar_erl_trait_defaults_note(any(), any(), any()) -> string().
+xar_erl_trait_defaults_note(F, Kw, Stbl) ->
+    Ds = xar_trait_defaults(F),
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> "";
+        false ->
+            {values, Traw, _Tv} = xar_trait_hdr(F),
+            Tlow = string:lowercase(Traw),
+            Arity = fun(D) -> al_str(xar_proper_list_len(xar_strip_rest_marker(al_car(al_cdr(al_cdr(D))), nil))) end,
+            Opts = xar_map_list(
+                Ds,
+                fun(D_1) -> (xar_erl_flat_fn_name(al_str(al_car(al_cdr(D_1))), nil, Kw, Stbl) ++ "/" ++ Arity(D_1)) end
+            ),
+            Dfl = xar_map_list(
+                Ds,
+                fun(D_2) -> (xar_erl_flat_fn_name(
+                    al_str(xar_trait_default_ref(F, string:lowercase(al_str(al_car(al_cdr(D_2)))))),
+                    nil,
+                    Kw,
+                    Stbl
+                ) ++ "/" ++ Arity(D_2)) end
+            ),
+            ("% -optional_callbacks([" ++ string_join(Opts, ", ") ++ "]).\n" ++ "% Defaults: an impl omitting a method falls back to " ++ string_join(Dfl, ", ") ++ ".\n")
+    end.
 
 %% Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
 %% `(f64-vec 4)` stay disjoint regardless of impl declaration order.
@@ -4899,52 +4946,55 @@ xar_erl_type_guard(Ty, Vn, Env, Stbl) ->
         false -> maps:get(("__adt_vraws_" ++ Tkey), Stbl, nil)
     end,
     IsStruct = ((not (Tkey =:= nil orelse Tkey =:= [])) andalso maps:is_key(("__is_struct_" ++ Tkey), Stbl)),
-    case (Tlab =:= "i64") of
+    case al_truthy(xar_str_eq2(Tlab, "i64", "int")) of
         true -> ("is_integer(" ++ Vn ++ ")");
-        false -> case (Tlab =:= "f64") of
-            true -> ("is_float(" ++ Vn ++ ")");
-            false -> case (Tlab =:= "bool") of
-                true -> ("(is_boolean(" ++ Vn ++ ") orelse " ++ Vn ++ " =:= nil)");
-                false -> case ((Tlab =:= "f64-vec") orelse (Tlab =:= "f32-vec")) of
-                    true -> Base = ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") =:= 2, element(1, " ++ Vn ++ ") =:= al_vec, is_list(element(2, " ++ Vn ++ "))"),
-                    Lchk = case (Vlen >= 0) of
-                        true -> (", length(element(2, " ++ Vn ++ ")) =:= " ++ al_str(Vlen));
-                        false -> ""
-                    end,
-                    xar_erl_vec_elem_guard((Base ++ Lchk), Vn, "f64");
-                    false -> case ((Tlab =:= "i64-vec") orelse (Tlab =:= "i32-vec") orelse (Tlab =:= "u8-vec")) of
-                        true -> Base_1 = ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") =:= 2, element(1, " ++ Vn ++ ") =:= al_vec, is_list(element(2, " ++ Vn ++ "))"),
-                        Lchk_1 = case (Vlen >= 0) of
+        false -> case al_truthy(xar_str_eq2(Tlab, "num", "number")) of
+            true -> ("is_number(" ++ Vn ++ ")");
+            false -> case (Tlab =:= "f64") of
+                true -> ("is_float(" ++ Vn ++ ")");
+                false -> case (Tlab =:= "bool") of
+                    true -> ("(is_boolean(" ++ Vn ++ ") orelse " ++ Vn ++ " =:= nil)");
+                    false -> case ((Tlab =:= "f64-vec") orelse (Tlab =:= "f32-vec")) of
+                        true -> Base = ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") =:= 2, element(1, " ++ Vn ++ ") =:= al_vec, is_list(element(2, " ++ Vn ++ "))"),
+                        Lchk = case (Vlen >= 0) of
                             true -> (", length(element(2, " ++ Vn ++ ")) =:= " ++ al_str(Vlen));
                             false -> ""
                         end,
-                        xar_erl_vec_elem_guard((Base_1 ++ Lchk_1), Vn, "i64");
-                        false -> case ((Tlab =:= "vec") orelse (Tlab =:= "pvec")) of
-                            true -> Base_2 = ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") =:= 2, element(1, " ++ Vn ++ ") =:= al_vec, is_list(element(2, " ++ Vn ++ "))"),
-                            Lchk_2 = case (Vlen >= 0) of
+                        xar_erl_vec_elem_guard((Base ++ Lchk), Vn, "f64");
+                        false -> case ((Tlab =:= "i64-vec") orelse (Tlab =:= "i32-vec") orelse (Tlab =:= "u8-vec")) of
+                            true -> Base_1 = ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") =:= 2, element(1, " ++ Vn ++ ") =:= al_vec, is_list(element(2, " ++ Vn ++ "))"),
+                            Lchk_1 = case (Vlen >= 0) of
                                 true -> (", length(element(2, " ++ Vn ++ ")) =:= " ++ al_str(Vlen));
                                 false -> ""
                             end,
-                            xar_erl_vec_elem_guard((Base_2 ++ Lchk_2), Vn, Elem);
-                            false -> case ((Tlab =:= "str") orelse (Tlab =:= "list")) of
-                                true -> ("is_list(" ++ Vn ++ ")");
-                                false -> case (Tlab =:= "sym") of
-                                    true -> ("is_atom(" ++ Vn ++ ") andalso not is_boolean(" ++ Vn ++ ") andalso " ++ Vn ++ " =/= nil");
-                                    false -> case (Tlab =:= "map") of
-                                        true -> ("is_map(" ++ Vn ++ ")");
-                                        false -> case al_truthy(IsStruct) of
-                                            true -> Rname = xar_erl_struct_key_atom(Tkey, Kw, Stbl),
-                                            ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") >= 1, element(1, " ++ Vn ++ ") =:= " ++ Rname);
-                                            false -> case (not (Vraws =:= nil orelse Vraws =:= [])) of
-                                                true -> Chks = xar_erl_adt_tag_checks(Vraws, Vn, Kw, nil),
-                                                case (Chks =:= nil orelse Chks =:= []) of
-                                                    true -> "";
-                                                    false -> case al_null(al_cdr(Chks)) of
-                                                        true -> ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") >= 1, " ++ al_car(Chks));
-                                                        false -> ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") >= 1, (" ++ string_join(Chks, " orelse ") ++ ")")
-                                                    end
-                                                end;
-                                                false -> ""
+                            xar_erl_vec_elem_guard((Base_1 ++ Lchk_1), Vn, "i64");
+                            false -> case ((Tlab =:= "vec") orelse (Tlab =:= "pvec")) of
+                                true -> Base_2 = ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") =:= 2, element(1, " ++ Vn ++ ") =:= al_vec, is_list(element(2, " ++ Vn ++ "))"),
+                                Lchk_2 = case (Vlen >= 0) of
+                                    true -> (", length(element(2, " ++ Vn ++ ")) =:= " ++ al_str(Vlen));
+                                    false -> ""
+                                end,
+                                xar_erl_vec_elem_guard((Base_2 ++ Lchk_2), Vn, Elem);
+                                false -> case ((Tlab =:= "str") orelse (Tlab =:= "list")) of
+                                    true -> ("is_list(" ++ Vn ++ ")");
+                                    false -> case (Tlab =:= "sym") of
+                                        true -> ("is_atom(" ++ Vn ++ ") andalso not is_boolean(" ++ Vn ++ ") andalso " ++ Vn ++ " =/= nil");
+                                        false -> case (Tlab =:= "map") of
+                                            true -> ("is_map(" ++ Vn ++ ")");
+                                            false -> case al_truthy(IsStruct) of
+                                                true -> Rname = xar_erl_struct_key_atom(Tkey, Kw, Stbl),
+                                                ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") >= 1, element(1, " ++ Vn ++ ") =:= " ++ Rname);
+                                                false -> case (not (Vraws =:= nil orelse Vraws =:= [])) of
+                                                    true -> Chks = xar_erl_adt_tag_checks(Vraws, Vn, Kw, nil),
+                                                    case (Chks =:= nil orelse Chks =:= []) of
+                                                        true -> "";
+                                                        false -> case al_null(al_cdr(Chks)) of
+                                                            true -> ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") >= 1, " ++ al_car(Chks));
+                                                            false -> ("is_tuple(" ++ Vn ++ "), tuple_size(" ++ Vn ++ ") >= 1, (" ++ string_join(Chks, " orelse ") ++ ")")
+                                                        end
+                                                    end;
+                                                    false -> ""
+                                                end
                                             end
                                         end
                                     end
@@ -4973,13 +5023,19 @@ xar_erl_split_guarded(Recs, Vn, Env, Stbl, AccG, AccU) ->
             end
     end.
 
-%% Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+%% Order Erlang dispatch impl records: every guarded clause first (a `num` impl after the `int`/`i64`/`f64`
+%% impls it subsumes), then the single catch-all clause.
 % -spec xar_erl_order_impls(any(), string(), any(), any()) -> any().
 xar_erl_order_impls(Recs, Vn, Env, Stbl) ->
     {values, G, U} = xar_erl_split_guarded(Recs, Vn, Env, Stbl, nil, nil),
+    G2 = xar_num_impls_last(
+        G,
+        fun(R) -> {values, _Tr, Ty} = xar_impl_hdr(xar_impl_rec_form(R)),
+            xar_ty_head_label(Ty) end
+    ),
     case (U =:= nil orelse U =:= []) of
-        true -> G;
-        false -> xar_append_fast(G, [al_car(U)])
+        true -> G2;
+        false -> xar_append_fast(G2, [al_car(U)])
     end.
 
 %% Erlang variable names of a parameter list, the arguments a dispatch clause threads through.
@@ -5093,9 +5149,31 @@ xar_erl_render_impl_defs(Ds, Env, Stbl, Annotate, Acc) ->
                 Env,
                 Stbl,
                 Annotate,
-                al_cons(xar_erl_render_defun(al_car(Ds), nil, nil, Env, Stbl, "", Annotate), Acc)
+                al_cons(xar_erl_render_defun(
+                    al_car(Ds),
+                    nil,
+                    nil,
+                    Env,
+                    Stbl,
+                    "",
+                    case al_truthy(Annotate) of
+                        true ->
+                            (not al_truthy(xar_erl_stub_def_p(al_car(Ds), Stbl)));
+                        false -> nil
+                    end
+                ), Acc)
             )
     end.
+
+%% True when an expanded impl member is a synthesized default stub (named after one of its impl's
+%% inherited defaults), which `--annotate` must not present as user source.
+% -spec xar_erl_stub_def_p(any(), any()) -> boolean().
+xar_erl_stub_def_p(D, Stbl) ->
+    Nm = string:lowercase(xar_impl_member_name(D)),
+    al_map_get_or(case (Stbl =:= nil orelse Stbl =:= []) of
+    true -> #{};
+    false -> Stbl
+end, ("__stub_def_" ++ Nm), nil).
 
 %% Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 %% last impl, the monomorphic forwarders under the trait's declaring module.
@@ -5138,11 +5216,12 @@ xar_erl_render_impl(F, Env, Stbl, Doc, Annotate) ->
     end,
     (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ xar_erl_render_impl_defs(Mems, Env, Stbl, Annotate, nil) ++ xar_erl_render_impl_defs(Fwds, FwdEnv, Stbl, Annotate, nil) ++ Disp).
 
-%% Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
-%% records, functions, `al_toplevel/0`, and selective helpers.
-xar_render_erl_program_docs(Forms, Annotate, Cases, Docs) ->
+%% Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
+%% single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.
+xar_render_erl_program_docs(Forms0, Annotate, Cases, Docs) ->
     R = begin
         % with-arena
+        {values, Forms, Info} = xar_t11_prepare(Forms0, "erl"),
         Stats = xar_prescan_with_cases(Forms, Cases),
         Df = al_at(Stats, 0),
         St = al_at(Stats, 1),
@@ -5192,7 +5271,7 @@ end ++ ExpTypeLine ++ "\n"),
         RecStr = bytes_concat(lists:reverse(RecAcc)),
         TypeStr = bytes_concat(lists:reverse(TypeAcc)),
         FnStr = (bytes_concat(lists:reverse(FnAcc)) ++ TopFn),
-        HelperStr = xar_erl_render_helpers(FnStr),
+        HelperStr = (xar_erl_render_helpers(FnStr) ++ xar_t11_erl_num_helpers(Info)),
         Out = xar_go_fix_utf8((Banner ++ ModHdr ++ RecStr ++ TypeStr ++ FnStr ++ HelperStr)),
         al_vec([Out, Df, St, Ef, xar_count_lines(Out)])
     end,

@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Print CLI usage and flag documentation for `alien-render --help` and return exit code 0.
@@ -26,21 +34,21 @@ pub fn xar_print_help() -> Val {
 /// `rs`->`rust`, `c++`/`cxx`->`cpp`, `alien`->`compact`).
 pub fn xar_norm_lang(raw: Val) -> Val {
     let low = string_downcase(raw);
-    if al_truthy(xar_str_eq2(low, "py", "python")) {
+    if al_truthy(&(xar_str_eq2(low, "py", "python"))) {
         "py"
-    } else if al_truthy(xar_str_eq2(low, "js", "javascript")) {
+    } else if al_truthy(&(xar_str_eq2(low, "js", "javascript"))) {
         "js"
-    } else if al_truthy(xar_str_eq2(low, "ts", "typescript")) {
+    } else if al_truthy(&(xar_str_eq2(low, "ts", "typescript"))) {
         "ts"
-    } else if al_truthy(xar_str_eq2(low, "rust", "rs")) {
+    } else if al_truthy(&(xar_str_eq2(low, "rust", "rs"))) {
         "rust"
-    } else if al_truthy(xar_str_eq2(low, "go", "golang")) {
+    } else if al_truthy(&(xar_str_eq2(low, "go", "golang"))) {
         "go"
-    } else if al_truthy(xar_str_eq2(low, "erl", "erlang")) {
+    } else if al_truthy(&(xar_str_eq2(low, "erl", "erlang"))) {
         "erl"
     } else if ((low == "cpp") || (low == "c++") || (low == "cxx")) {
         "cpp"
-    } else if al_truthy(xar_str_eq2(low, "compact", "alien")) {
+    } else if al_truthy(&(xar_str_eq2(low, "compact", "alien"))) {
         "compact"
     } else {
         None
@@ -69,7 +77,7 @@ pub fn xar_parse_args_loop(args: XarStrlist, opts: HashMap<Val, Val>) -> XarPars
     } else {
         let a = head(args);
         let rest = tail(args);
-        if al_truthy(xar_str_eq2(a, "--help", "-h")) {
+        if al_truthy(&(xar_str_eq2(a, "--help", "-h"))) {
             xar_parse_args_loop(rest, map_put(opts, "help", true))
         } else if (a == "--file") {
             xar_take_str(a, rest, opts, "file")
@@ -125,7 +133,7 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
     let in_path = opts.get("file");
     if in_path.is_none() {
         xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)")
-    } else if (!al_truthy(xar_regular_file_p(in_path))) {
+    } else if (!al_truthy(&(xar_regular_file_p(in_path)))) {
         xar_err(concat("input file not found: ", in_path))
     } else {
         let t0 = sys_time_ns();
@@ -161,12 +169,12 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
                 let st_line = xar_format_stats(lang, df, st, ef, lines, ms);
                 if (!out_path.is_none()) {
                     write_file(out_path, out);
-                    if al_truthy(want_stats) {
+                    if al_truthy(&(want_stats)) {
                         print(st_line);
                     }
                 } else {
                     xar_write_stdout(out);
-                    if al_truthy(want_stats) {
+                    if al_truthy(&(want_stats)) {
                         xar_write_stderr(concat(st_line, "\n"));
                     }
                 }
@@ -199,13 +207,13 @@ pub fn xa_cli_main() -> Val {
         xar_err("no arguments given (use --help for usage)")
     } else if ((head(args) == "--st-case") && pairp(tail(args)) && pairp(tail(tail(args)))) {
         let sidx = head(tail(args));
-        if (!(al_truthy(xar_digits_only_p(sidx, 0, sidx.len())))) {
+        if (!(al_truthy(&(xar_digits_only_p(sidx, 0, sidx.len()))))) {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 45)) {
-                xar_err(concat("invalid --st-case index (expected 1..45): ", sidx))
-            } else if al_truthy(xar_st_run_one(idx, nth(2, args))) {
+            if ((idx < 1) || (idx > 48)) {
+                xar_err(concat("invalid --st-case index (expected 1..48): ", sidx))
+            } else if al_truthy(&(xar_st_run_one(idx, nth(2, args)))) {
                 0
             } else {
                 1
@@ -217,9 +225,9 @@ pub fn xa_cli_main() -> Val {
             xar_err(tail(pres))
         } else {
             let opts = tail(pres);
-            if al_truthy(opts.get("help")) {
+            if al_truthy(&(opts.get("help"))) {
                 xar_print_help()
-            } else if al_truthy(opts.get("self-test")) {
+            } else if al_truthy(&(opts.get("self-test"))) {
                 xar_run_self_test()
             } else {
                 xar_run_render_file(opts)

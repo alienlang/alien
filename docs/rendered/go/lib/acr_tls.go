@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 422 fns, 12 structs | 63 effectful]
+// [Alien pure view (go) | 423 fns, 12 structs | 64 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -177,12 +177,12 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -229,33 +229,18 @@ func asciiLowerByte(c int64) int64 {
 // Compare ASCII DNS names case-insensitively without allocating normalized copies.
 // local
 func dnsEqualLoop(a string, b string, i int64) bool {
-	return alOr(
-		(i == alLen(a)),
-		func() any {
-			return alAnd(
-				(asciiLowerByte(alAt(a, i)) == asciiLowerByte(alAt(b, i))),
-				func() any {
-					return dnsEqualLoop(a, b, alWrap((i + 1)))
-				},
-			)
-		},
-	)
+	return ((i == alLen(a)) ||
+		((asciiLowerByte(alAt(a, i)) == asciiLowerByte(alAt(b, i))) &&
+			alTruthy(dnsEqualLoop(a, b, alWrap((i + 1))))))
 }
 
 // Compare complete ASCII DNS names case-insensitively and reject embedded NUL bytes.
 // local
 func dnsEqual(a string, b string) bool {
-	return alAnd(
-		(alLen(a) == alLen(b)),
-		func() any {
-			return alAnd(
-				(bytesFindByte(a, 0, 0) < 0),
-				func() any {
-					return alAnd((bytesFindByte(b, 0, 0) < 0), func() any { return dnsEqualLoop(a, b, 0) })
-				},
-			)
-		},
-	)
+	return ((alLen(a) == alLen(b)) &&
+		(bytesFindByte(a, 0, 0) < 0) &&
+		(bytesFindByte(b, 0, 0) < 0) &&
+		alTruthy(dnsEqualLoop(a, b, 0)))
 }
 
 // Parse one canonical IPv4 decimal octet (0..255, no leading zeros) at s[off..end).
@@ -535,32 +520,16 @@ func hostnameDnsPatternMatch(host0 string, pattern0 string) bool {
 		alTruthy(hostnameIpLiteral(pattern))) {
 		return nil
 	} else if (!((alLen(pattern) > 2) && (alAt(pattern, 0) == 42) && (alAt(pattern, 1) == 46))) {
-		return alAnd((bytesFindByte(pattern, 0, 42) < 0), func() any { return dnsEqual(host, pattern) })
+		return ((bytesFindByte(pattern, 0, 42) < 0) && alTruthy(dnsEqual(host, pattern)))
 	} else {
 		suffix := alSub(pattern, 1, alLen(pattern))
 		dot2 := bytesFindByte(suffix, 1, 46)
 		split := bytesFindByte(host, 0, 46)
-		return alAnd(
-			(bytesFindByte(suffix, 0, 42) < 0),
-			func() any {
-				return alAnd(
-					(dot2 >= 0),
-					func() any {
-						return alAnd(
-							(split > 0),
-							func() any {
-								return alAnd(
-									(alWrap((alLen(host) - split)) == alLen(suffix)),
-									func() any {
-										return dnsEqual(alSub(host, split, alLen(host)), suffix)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
+		return ((bytesFindByte(suffix, 0, 42) < 0) &&
+			(dot2 >= 0) &&
+			(split > 0) &&
+			(alWrap((alLen(host) - split)) == alLen(suffix)) &&
+			alTruthy(dnsEqual(alSub(host, split, alLen(host)), suffix)))
 	}
 }
 
@@ -610,7 +579,7 @@ func x509EndpointMatch(host string, sanDns []string, sanIps []string, commonName
 // Match a host against SAN identities, falling back to CN only when SAN is absent.
 func acrTlsHostnameMatch(host string, sanNames []string, commonName string, sanPresent bool) bool {
 	if alTruthy(hostnameIpLiteral(host)) {
-		return alAnd(sanPresent, func() any { return hostnameIpAnyMatch(host, sanNames) })
+		return (alTruthy(sanPresent) && alTruthy(hostnameIpAnyMatch(host, sanNames)))
 	} else if alTruthy(sanPresent) {
 		return hostnameDnsAnyMatch(host, sanNames)
 	} else {
@@ -621,33 +590,17 @@ func acrTlsHostnameMatch(host string, sanNames []string, commonName string, sanP
 // Match a DNS host against any presented dNSName SAN identity.
 // local
 func hostnameDnsAnyMatch(host string, names []string) bool {
-	return alAnd(
-		(!(names == nil)),
-		func() any {
-			return alOr(
-				hostnameDnsPatternMatch(host, alHead(names)),
-				func() any {
-					return hostnameDnsAnyMatch(host, alTail(names))
-				},
-			)
-		},
-	)
+	return ((!(names == nil)) &&
+		(alTruthy(hostnameDnsPatternMatch(host, alHead(names))) ||
+			alTruthy(hostnameDnsAnyMatch(host, alTail(names)))))
 }
 
 // Match an IP literal against any presented iPAddress SAN identity.
 // local
 func hostnameIpAnyMatch(host string, names []string) bool {
-	return alAnd(
-		(!(names == nil)),
-		func() any {
-			return alOr(
-				hostnameIpPatternMatch(host, alHead(names)),
-				func() any {
-					return hostnameIpAnyMatch(host, alTail(names))
-				},
-			)
-		},
-	)
+	return ((!(names == nil)) &&
+		(alTruthy(hostnameIpPatternMatch(host, alHead(names))) ||
+			alTruthy(hostnameIpAnyMatch(host, alTail(names)))))
 }
 
 // Decode one Base64 character, returning -1 for whitespace and -2 for invalid input.
@@ -3302,7 +3255,7 @@ func edSmallOrder(p []Field) bool {
 	q := edPointDouble(p)
 	q_2 := edPointDouble(q)
 	q_3 := edPointDouble(q_2)
-	return alAnd(fpEq(nth(0, q_3), fpSmall(0)), func() any { return fpEq(nth(1, q_3), nth(2, q_3)) })
+	return (alTruthy(fpEq(nth(0, q_3), fpSmall(0))) && alTruthy(fpEq(nth(1, q_3), nth(2, q_3))))
 }
 
 // Compare two extended points projectively without computing two field inverses.
@@ -3310,12 +3263,8 @@ func edSmallOrder(p []Field) bool {
 func edPointEq(a []Field, b []Field) bool {
 	az := nth(2, a)
 	bz := nth(2, b)
-	return alAnd(
-		fpEq(fpMul(nth(0, a), bz), fpMul(nth(0, b), az)),
-		func() any {
-			return fpEq(fpMul(nth(1, a), bz), fpMul(nth(1, b), az))
-		},
-	)
+	return (alTruthy(fpEq(fpMul(nth(0, a), bz), fpMul(nth(0, b), az))) &&
+		alTruthy(fpEq(fpMul(nth(1, a), bz), fpMul(nth(1, b), az))))
 }
 
 // Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
@@ -3670,16 +3619,12 @@ func p256EncodeAffine(p P256Point) string {
 // A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
 // local
 func p256ScalarOk(d string) bool {
-	return alAnd(
-		(alLen(d) == 32),
-		func() any {
-			return func() any {
-				v := alInt(beToDecimalLoop(d, 0, "0"))
-				return ((v > 0) &&
-					(v < alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")))
-			}()
-		},
-	)
+	return ((alLen(d) == 32) &&
+		alTruthy(func() any {
+			v := alInt(beToDecimalLoop(d, 0, "0"))
+			return ((v > 0) &&
+				(v < alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")))
+		}()))
 }
 
 // Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
@@ -3998,12 +3943,9 @@ func rsaPssSha256Verify(modulus string, exponent int64, msg string, signature st
 			one := alWrap((dbLen - 33))
 			salt := alSub(db, alWrap((dbLen - 32)), dbLen)
 			hp := sha256(alCat(zeroBytes(8), sha256(msg), salt))
-			return alAnd(
-				((alAt(masked, 0) & (topMask ^ 255)) == 0),
-				func() any {
-					return alAnd(pssDbPrefixOk(db, 0, one), func() any { return bytesCtEq(h, hp) })
-				},
-			)
+			return (((alAt(masked, 0) & (topMask ^ 255)) == 0) &&
+				alTruthy(pssDbPrefixOk(db, 0, one)) &&
+				alTruthy(bytesCtEq(h, hp)))
 		}
 	}
 }
@@ -4018,39 +3960,19 @@ func rsaPkcs1Sha256Verify(modulus string, exponent int64, msg string, signature 
 		tail := alCat(prefix, sha256(msg))
 		sep := alWrap((alLen(em) - alLen(tail)))
 		psEnd := alWrap((sep - 1))
-		return alAnd(
-			(psEnd >= 10),
-			func() any {
-				return alAnd(
-					(alAt(em, 0) == 0),
-					func() any {
-						return alAnd(
-							(alAt(em, 1) == 1),
-							func() any {
-								return alAnd(
-									rsaPkcsPaddingOk(em, 2, psEnd),
-									func() any {
-										return alAnd((alAt(em, psEnd) == 0), func() any { return bytesCtEq(alSub(em, sep, alLen(em)), tail) })
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
+		return ((psEnd >= 10) &&
+			(alAt(em, 0) == 0) &&
+			(alAt(em, 1) == 1) &&
+			alTruthy(rsaPkcsPaddingOk(em, 2, psEnd)) &&
+			(alAt(em, psEnd) == 0) &&
+			alTruthy(bytesCtEq(alSub(em, sep, alLen(em)), tail)))
 	}
 }
 
 // Check every PKCS1 v1.5 padding byte is 0xff.
 // local
 func rsaPkcsPaddingOk(em string, i int64, end int64) bool {
-	return alOr(
-		(i >= end),
-		func() any {
-			return alAnd((alAt(em, i) == 255), func() any { return rsaPkcsPaddingOk(em, alWrap((i + 1)), end) })
-		},
-	)
+	return ((i >= end) || ((alAt(em, i) == 255) && alTruthy(rsaPkcsPaddingOk(em, alWrap((i + 1)), end))))
 }
 
 // DER encode length.
@@ -4497,27 +4419,23 @@ func tlsU16List(ids []int64, acc []string) string {
 // A comma-separated ALPN option is "" (no ALPN) or names of 1..255 bytes with no empty entries.
 // local
 func tlsAlpnCsvOk(s string, off int64) bool {
-	return alOr(
-		(alLen(s) == 0),
-		func() any {
-			return func() any {
-				comma := bytesFindByte(s, off, 44)
-				stop := func() any { if (comma < 0) { return alLen(s) }; return comma }()
-				n := alWrap((stop - off))
-				return alAnd(
-					(n > 0),
-					func() any {
-						return alAnd(
-							(n <= 255),
-							func() any {
-								return alOr((comma < 0), func() any { return tlsAlpnCsvOk(s, alWrap((comma + 1))) })
-							},
-						)
-					},
-				)
-			}()
-		},
-	)
+	return ((alLen(s) == 0) ||
+		alTruthy(func() any {
+			comma := bytesFindByte(s, off, 44)
+			stop := func() any { if (comma < 0) { return alLen(s) }; return comma }()
+			n := alWrap((stop - off))
+			return alAnd(
+				(n > 0),
+				func() any {
+					return alAnd(
+						(n <= 255),
+						func() any {
+							return alOr((comma < 0), func() any { return tlsAlpnCsvOk(s, alWrap((comma + 1))) })
+						},
+					)
+				},
+			)
+		}()))
 }
 
 // Split a validated comma-separated ALPN option into protocol names in order.
@@ -4586,12 +4504,7 @@ func tlsAlpnParse(body string) *[]string {
 // Exact string membership.
 // local
 func strMember(x string, xs []string) bool {
-	return alAnd(
-		(!(xs == nil)),
-		func() any {
-			return alOr(alEqual(x, alHead(xs)), func() any { return strMember(x, alTail(xs)) })
-		},
-	)
+	return ((!(xs == nil)) && (alEqual(x, alHead(xs)) || alTruthy(strMember(x, alTail(xs)))))
 }
 
 // RFC 7301 server selection: the first server protocol the client also offered, else "".
@@ -4673,39 +4586,18 @@ func tlsExtAt(s string, off int64) *map[int64]string {
 // Scan aligned big-endian identifiers in a vector that has already been bounds checked.
 // local
 func tlsU16Member(s string, off int64, end int64, code int64) bool {
-	return alAnd(
-		(off < end),
-		func() any {
-			return alOr(
-				(u16BeAt(s, off) == code),
-				func() any {
-					return tlsU16Member(s, alWrap((off + 2)), end, code)
-				},
-			)
-		},
-	)
+	return ((off < end) &&
+		((u16BeAt(s, off) == code) || alTruthy(tlsU16Member(s, alWrap((off + 2)), end, code))))
 }
 
 // Validate a one- or two-byte length prefixed vector of identifiers and check membership.
 // local
 func tlsIdOffered(wire string, prefix int64, id int64) bool {
 	n := alLen(wire)
-	return alAnd(
-		(n >= alWrap((prefix + 2))),
-		func() any {
-			return alAnd(
-				((alWrap((n - prefix)) & 1) == 0),
-				func() any {
-					return alAnd(
-						(func() any { if (prefix == 1) { return alAt(wire, 0) }; return u16BeAt(wire, 0) }() == alWrap((n - prefix))),
-						func() any {
-							return tlsU16Member(wire, prefix, n, id)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((n >= alWrap((prefix + 2))) &&
+		((alWrap((n - prefix)) & 1) == 0) &&
+		(func() any { if (prefix == 1) { return alAt(wire, 0) }; return u16BeAt(wire, 0) }() == alWrap((n - prefix))) &&
+		alTruthy(tlsU16Member(wire, prefix, n, id)))
 }
 
 // Select a correctly sized X25519 share only after validating the entire key_share vector.
@@ -4754,12 +4646,7 @@ func tlsSupportedSuites(s string, off int64, end int64, acc []int64) []int64 {
 // Fixnum membership.
 // local
 func i64Member(x int64, xs []int64) bool {
-	return alAnd(
-		(!(xs == nil)),
-		func() any {
-			return alOr((x == alHead(xs)), func() any { return i64Member(x, alTail(xs)) })
-		},
-	)
+	return ((!(xs == nil)) && ((x == alHead(xs)) || alTruthy(i64Member(x, alTail(xs)))))
 }
 
 // Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
@@ -4935,132 +4822,33 @@ func acrTlsSelfCheck() bool {
 	inner := tlsStripInner(pad, alWrap((alLen(pad) - 1)))
 	full := tlsStripInner(alCat(zeroBytes(16384), bytesByte(23), zeroBytes(239)), 16623)
 	priv := alCat("abcd", zeroBytes(28))
-	return alAnd(
-		tlsRecordHeaderOk(tlsHeader(22, 16384)),
-		func() any {
-			return alAnd(
-				(!(alTruthy(tlsRecordHeaderOk(tlsHeader(22, 16385))))),
-				func() any {
-					return alAnd(
-						tlsRecordHeaderOk(tlsHeader(23, 16640)),
-						func() any {
-							return alAnd(
-								(!(alTruthy(tlsRecordHeaderOk(tlsHeader(23, 16641))))),
-								func() any {
-									return alAnd(
-										(!(alTruthy(tlsRecordHeaderOk(tlsHeader(23, 16))))),
-										func() any {
-											return alAnd(
-												tlsSeqOk(last),
-												func() any {
-													return alAnd(
-														(!alTruthy(tlsSeqOk(spent))),
-														func() any {
-															return alAnd(
-																alEqual(word64Be(carry), alCat(bytesU32Be(1), bytesU32Be(0))),
-																func() any {
-																	return alAnd(
-																		(!(inner == nil)),
-																		func() any {
-																			return alAnd(
-																				(alHead(inner) == 23),
-																				func() any {
-																					return alAnd(
-																						alEqual(alTail(inner), alCat(bytesByte(0), "abc")),
-																						func() any {
-																							return alAnd(
-																								(tlsStripInner(zeroBytes(16), 15) == nil),
-																								func() any {
-																									return alAnd(
-																										(tlsStripInner(bytesByte(20), 0) == nil),
-																										func() any {
-																											return alAnd(
-																												(!(full == nil)),
-																												func() any {
-																													return alAnd(
-																														(alHead(full) == 23),
-																														func() any {
-																															return alAnd(
-																																(alLen(alTail(full)) == 16384),
-																																func() any {
-																																	return alAnd(
-																																		(tlsStripInner(alCat(zeroBytes(16385), bytesByte(23)), 16385) == nil),
-																																		func() any {
-																																			return alAnd(
-																																				(tlsSharedSecret(priv, zeroKey()) == nil),
-																																				func() any {
-																																					return alAnd(
-																																						(tlsSharedSecret(priv, alCat(bytesByte(1), zeroBytes(31))) == nil),
-																																						func() any {
-																																							return alAnd(
-																																								alEqual(tlsHrrRandom(), sha256("HelloRetryRequest")),
-																																								func() any {
-																																									return alAnd(
-																																										edWindowSelfCheck(),
-																																										func() any {
-																																											return alAnd(
-																																												edDecodeSelfCheck(),
-																																												func() any {
-																																													return alAnd(
-																																														tlsPostHsSelfCheck(),
-																																														func() any {
-																																															return alAnd(
-																																																httpsSelfCheck(),
-																																																func() any {
-																																																	return alAnd(
-																																																		tlsCertMsgSelfCheck(),
-																																																		func() any {
-																																																			return alAnd(tlsAesAlpnSelfCheck(), func() any { return x509SelfCheck() })
-																																																		},
-																																																	)
-																																																},
-																																															)
-																																														},
-																																													)
-																																												},
-																																											)
-																																										},
-																																									)
-																																								},
-																																							)
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(tlsRecordHeaderOk(tlsHeader(22, 16384))) &&
+		(!(alTruthy(tlsRecordHeaderOk(tlsHeader(22, 16385))))) &&
+		alTruthy(tlsRecordHeaderOk(tlsHeader(23, 16640))) &&
+		(!(alTruthy(tlsRecordHeaderOk(tlsHeader(23, 16641))))) &&
+		(!(alTruthy(tlsRecordHeaderOk(tlsHeader(23, 16))))) &&
+		alTruthy(tlsSeqOk(last)) &&
+		(!alTruthy(tlsSeqOk(spent))) &&
+		alEqual(word64Be(carry), alCat(bytesU32Be(1), bytesU32Be(0))) &&
+		(!(inner == nil)) &&
+		(alHead(inner) == 23) &&
+		alEqual(alTail(inner), alCat(bytesByte(0), "abc")) &&
+		(tlsStripInner(zeroBytes(16), 15) == nil) &&
+		(tlsStripInner(bytesByte(20), 0) == nil) &&
+		(!(full == nil)) &&
+		(alHead(full) == 23) &&
+		(alLen(alTail(full)) == 16384) &&
+		(tlsStripInner(alCat(zeroBytes(16385), bytesByte(23)), 16385) == nil) &&
+		(tlsSharedSecret(priv, zeroKey()) == nil) &&
+		(tlsSharedSecret(priv, alCat(bytesByte(1), zeroBytes(31))) == nil) &&
+		alEqual(tlsHrrRandom(), sha256("HelloRetryRequest")) &&
+		alTruthy(edWindowSelfCheck()) &&
+		alTruthy(edDecodeSelfCheck()) &&
+		alTruthy(tlsPostHsSelfCheck()) &&
+		alTruthy(httpsSelfCheck()) &&
+		alTruthy(tlsCertMsgSelfCheck()) &&
+		alTruthy(tlsAesAlpnSelfCheck()) &&
+		alTruthy(x509SelfCheck()))
 }
 
 // Pack four big-endian 32-bit words, for fixed test vectors.
@@ -5078,92 +4866,24 @@ func tlsAesAlpnSelfCheck() bool {
 	tc2 := aes128GcmEncrypt(k, iv, "", zeroBytes(16))
 	bad := alCat(alSub(tc2, 0, 31), bytesByte((alAt(tc2, 31) ^ 1)))
 	wire := tlsAlpnWire([]any{"h2", "http/1.1"}, nil)
-	return alAnd(
-		alEqual(tc1, beWords(1491270862, 4202573921, 914300247, 2766619994)),
-		func() any {
-			return alAnd(
-				alEqual(tc2, alCat(beWords(59300558, 1622582162, 4079534777, 1907555960), beWords(2876131284, 753669053, 4114245554, 307740127))),
-				func() any {
-					return alAnd(
-						alEqual(aes128GcmDecrypt(k, iv, "", tc2), zeroBytes(16)),
-						func() any {
-							return alAnd(
-								(aes128GcmDecrypt(k, iv, "", bad) == nil),
-								func() any {
-									return alAnd(
-										(aes128GcmDecrypt(k, iv, "x", tc2) == nil),
-										func() any {
-											return alAnd(
-												tlsAlpnCsvOk("", 0),
-												func() any {
-													return alAnd(
-														tlsAlpnCsvOk("h2,http/1.1", 0),
-														func() any {
-															return alAnd(
-																(!(alTruthy(tlsAlpnCsvOk(",h2", 0)))),
-																func() any {
-																	return alAnd(
-																		(!(alTruthy(tlsAlpnCsvOk("h2,", 0)))),
-																		func() any {
-																			return alAnd(
-																				(!(alTruthy(tlsAlpnCsvOk("a,,b", 0)))),
-																				func() any {
-																					return alAnd(
-																						alEqual(tlsAlpnCsv("h2,http/1.1", 0, nil), []any{"h2", "http/1.1"}),
-																						func() any {
-																							return alAnd(
-																								alEqual(tlsAlpnParse(alCat(bytesU16Be(alLen(wire)), wire)), []any{"h2", "http/1.1"}),
-																								func() any {
-																									return alAnd(
-																										(tlsAlpnParse(alCat(bytesU16Be(3), bytesByte(0), "h2")) == nil),
-																										func() any {
-																											return alAnd(
-																												(tlsAlpnParse(alCat(bytesU16Be(3), bytesByte(3), "h2")) == nil),
-																												func() any {
-																													return alAnd(
-																														(tlsAlpnParse(bytesU16Be(0)) == nil),
-																														func() any {
-																															return alAnd(
-																																alEqual(tlsAlpnSelect([]any{"h2", "http/1.1"}, []any{"http/1.1", "h2"}), "h2"),
-																																func() any {
-																																	return alAnd(
-																																		alEqual(tlsAlpnSelect([]any{"h2"}, []any{"http/1.1"}), ""),
-																																		func() any {
-																																			return tlsNegotiationSelfCheck()
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alEqual(tc1, beWords(1491270862, 4202573921, 914300247, 2766619994)) &&
+		alEqual(tc2, alCat(beWords(59300558, 1622582162, 4079534777, 1907555960), beWords(2876131284, 753669053, 4114245554, 307740127))) &&
+		alEqual(aes128GcmDecrypt(k, iv, "", tc2), zeroBytes(16)) &&
+		(aes128GcmDecrypt(k, iv, "", bad) == nil) &&
+		(aes128GcmDecrypt(k, iv, "x", tc2) == nil) &&
+		alTruthy(tlsAlpnCsvOk("", 0)) &&
+		alTruthy(tlsAlpnCsvOk("h2,http/1.1", 0)) &&
+		(!(alTruthy(tlsAlpnCsvOk(",h2", 0)))) &&
+		(!(alTruthy(tlsAlpnCsvOk("h2,", 0)))) &&
+		(!(alTruthy(tlsAlpnCsvOk("a,,b", 0)))) &&
+		alEqual(tlsAlpnCsv("h2,http/1.1", 0, nil), []any{"h2", "http/1.1"}) &&
+		alEqual(tlsAlpnParse(alCat(bytesU16Be(alLen(wire)), wire)), []any{"h2", "http/1.1"}) &&
+		(tlsAlpnParse(alCat(bytesU16Be(3), bytesByte(0), "h2")) == nil) &&
+		(tlsAlpnParse(alCat(bytesU16Be(3), bytesByte(3), "h2")) == nil) &&
+		(tlsAlpnParse(bytesU16Be(0)) == nil) &&
+		alEqual(tlsAlpnSelect([]any{"h2", "http/1.1"}, []any{"http/1.1", "h2"}), "h2") &&
+		alEqual(tlsAlpnSelect([]any{"h2"}, []any{"http/1.1"}), "") &&
+		alTruthy(tlsNegotiationSelfCheck()))
 }
 
 // Client-side negotiation guards: EncryptedExtensions may only select one offered ALPN protocol, the
@@ -5176,72 +4896,20 @@ func tlsNegotiationSelfCheck() bool {
 	twoBody := alSub(two, 4, alLen(two))
 	sh := tlsBuildServerHello(zeroBytes(32), zeroBytes(32), "", 4865)
 	cr := tlsBuildCertRequest()
-	return alAnd(
-		alEqual(tlsEeAlpn(map[any]any{}, nil), ""),
-		func() any {
-			return alAnd(
-				alEqual(tlsEeAlpn(map[any]any{}, []any{"h2"}), ""),
-				func() any {
-					return alAnd(
-						alEqual(tlsEeAlpn(map[any]any{16: h2Body}, []any{"http/1.1", "h2"}), "h2"),
-						func() any {
-							return alAnd(
-								(tlsEeAlpn(map[any]any{16: h2Body}, []any{"http/1.1"}) == nil),
-								func() any {
-									return alAnd(
-										(tlsEeAlpn(map[any]any{16: h2Body}, nil) == nil),
-										func() any {
-											return alAnd(
-												(tlsEeAlpn(map[any]any{16: twoBody}, []any{"h2", "http/1.1"}) == nil),
-												func() any {
-													return alAnd(
-														(tlsEeAlpn(map[any]any{5: ""}, nil) == nil),
-														func() any {
-															return alAnd(
-																(!(tlsParseServerHello(sh, []any{4867, 4865}) == nil)),
-																func() any {
-																	return alAnd(
-																		(tlsParseServerHello(sh, []any{4867}) == nil),
-																		func() any {
-																			return alAnd(
-																				alEqual(tlsParseCertRequest(cr), alSub(cr, 11, alLen(cr))),
-																				func() any {
-																					return alAnd(
-																						(tlsParseCertRequest(alCat(alSub(cr, 0, 4), bytesByte(1), alSub(cr, 5, alLen(cr)))) == nil),
-																						func() any {
-																							return alAnd(
-																								(tlsParseCertRequest(alCat(bytesByte(13), bytesU24Be(3), bytesByte(0), bytesU16Be(0))) == nil),
-																								func() any {
-																									return alAnd(
-																										tlsEmptyCertMsg(tlsBuildCert(nil)),
-																										func() any {
-																											return (!alTruthy(tlsEmptyCertMsg(tlsBuildCert([]any{"x"}))))
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alEqual(tlsEeAlpn(map[any]any{}, nil), "") &&
+		alEqual(tlsEeAlpn(map[any]any{}, []any{"h2"}), "") &&
+		alEqual(tlsEeAlpn(map[any]any{16: h2Body}, []any{"http/1.1", "h2"}), "h2") &&
+		(tlsEeAlpn(map[any]any{16: h2Body}, []any{"http/1.1"}) == nil) &&
+		(tlsEeAlpn(map[any]any{16: h2Body}, nil) == nil) &&
+		(tlsEeAlpn(map[any]any{16: twoBody}, []any{"h2", "http/1.1"}) == nil) &&
+		(tlsEeAlpn(map[any]any{5: ""}, nil) == nil) &&
+		(!(tlsParseServerHello(sh, []any{4867, 4865}) == nil)) &&
+		(tlsParseServerHello(sh, []any{4867}) == nil) &&
+		alEqual(tlsParseCertRequest(cr), alSub(cr, 11, alLen(cr))) &&
+		(tlsParseCertRequest(alCat(alSub(cr, 0, 4), bytesByte(1), alSub(cr, 5, alLen(cr)))) == nil) &&
+		(tlsParseCertRequest(alCat(bytesByte(13), bytesU24Be(3), bytesByte(0), bytesU16Be(0))) == nil) &&
+		alTruthy(tlsEmptyCertMsg(tlsBuildCert(nil))) &&
+		(!alTruthy(tlsEmptyCertMsg(tlsBuildCert([]any{"x"})))))
 }
 
 // Frame one Certificate message around a fixed leaf DER and the given CertificateEntry extension vector.
@@ -5307,177 +4975,41 @@ func x509SelfCheck() bool {
 	ca := x509BcProbe([]any{48, 3, 1, 1, 255}, nil)
 	ca0 := x509BcProbe([]any{48, 6, 1, 1, 255, 2, 1, 0}, nil)
 	v6 := parseIpv6Bytes("::ffff:127.0.0.1")
-	return alAnd(
-		(!(empty == nil)),
-		func() any {
-			return alAnd(
-				(!alTruthy(x509extensionsIsCa(empty))),
-				func() any {
-					return alAnd(
-						(x509extensionsPathLen(empty) == -1),
-						func() any {
-							return alAnd(
-								(!(ca == nil)),
-								func() any {
-									return alAnd(
-										x509extensionsIsCa(ca),
-										func() any {
-											return alAnd(
-												(x509extensionsPathLen(ca) == -1),
-												func() any {
-													return alAnd(
-														(!(ca0 == nil)),
-														func() any {
-															return alAnd(
-																x509extensionsIsCa(ca0),
-																func() any {
-																	return alAnd(
-																		(x509extensionsPathLen(ca0) == 0),
-																		func() any {
-																			return alAnd(
-																				(x509BcProbe([]any{48, 2, 255, 255}, nil) == nil),
-																				func() any {
-																					return alAnd(
-																						(x509BcProbe([]any{48, 3, 1, 1, 1}, nil) == nil),
-																						func() any {
-																							return alAnd(
-																								(x509BcProbe([]any{48, 4, 1, 2, 255, 255}, nil) == nil),
-																								func() any {
-																									return alAnd(
-																										(x509BcProbe([]any{48, 5, 1, 1, 255, 255, 255}, nil) == nil),
-																										func() any {
-																											return alAnd(
-																												(x509BcProbe([]any{48, 8, 1, 1, 255, 2, 1, 0, 5, 0}, nil) == nil),
-																												func() any {
-																													return alAnd(
-																														(x509BcProbe([]any{48, 3, 4, 1, 0}, nil) == nil),
-																														func() any {
-																															return alAnd(
-																																(!(alTruthy(hostnameDnsPatternMatch("bank.com.", "*.com.")))),
-																																func() any {
-																																	return alAnd(
-																																		(!(alTruthy(hostnameDnsPatternMatch("bank.com", "*.com")))),
-																																		func() any {
-																																			return alAnd(
-																																				(!(alTruthy(hostnameDnsPatternMatch("a..com", "*..com")))),
-																																				func() any {
-																																					return alAnd(
-																																						(!(alTruthy(hostnameDnsPatternMatch("a.b.com", "*.*.com")))),
-																																						func() any {
-																																							return alAnd(
-																																								(!(alTruthy(hostnameDnsPatternMatch("127.0.0.1.", "127.0.0.1.")))),
-																																								func() any {
-																																									return alAnd(
-																																										(!(alTruthy(hostnameDnsPatternMatch("www.example.com..", "www.example.com")))),
-																																										func() any {
-																																											return alAnd(
-																																												hostnameDnsPatternMatch("www.example.com.", "www.example.com"),
-																																												func() any {
-																																													return alAnd(
-																																														hostnameDnsPatternMatch("a.example.com", "*.example.com."),
-																																														func() any {
-																																															return alAnd(
-																																																(!(v6 == nil)),
-																																																func() any {
-																																																	return alAnd(
-																																																		alEqual(v6, parseIpv6Bytes("0:0:0:0:0:ffff:7f00:1")),
-																																																		func() any {
-																																																			return alAnd(
-																																																				(!(parseIpv6Bytes("[::1.2.3.4]") == nil)),
-																																																				func() any {
-																																																					return alAnd(
-																																																						alEqual(parseIpv6Bytes("[::1.2.3.4]"), parseIpv6Bytes("::102:304")),
-																																																						func() any {
-																																																							return alAnd(
-																																																								(parseIpv6Bytes("::ffff:127.0.0.256") == nil),
-																																																								func() any {
-																																																									return alAnd(
-																																																										(parseIpv6Bytes("1:2:3:4:5:6:7:1.2.3.4") == nil),
-																																																										func() any {
-																																																											return alAnd(
-																																																												(parseIpv6Bytes("::ffff:1.2.3.4:5") == nil),
-																																																												func() any {
-																																																													return alAnd(
-																																																														(parseIpv6Bytes("1.2.3.4") == nil),
-																																																														func() any {
-																																																															return alAnd(
-																																																																x509IssuerValid(x509WindowCert(1001, 2000), 1000),
-																																																																func() any {
-																																																																	return alAnd(
-																																																																		(!(alTruthy(x509IssuerValid(x509WindowCert(1002, 2000), 1000)))),
-																																																																		func() any {
-																																																																			return alAnd(
-																																																																				x509IssuerValid(x509WindowCert(0, 1000), 1000),
-																																																																				func() any {
-																																																																					return (!(alTruthy(x509IssuerValid(x509WindowCert(0, 999), 1000))))
-																																																																				},
-																																																																			)
-																																																																		},
-																																																																	)
-																																																																},
-																																																															)
-																																																														},
-																																																													)
-																																																												},
-																																																											)
-																																																										},
-																																																									)
-																																																								},
-																																																							)
-																																																						},
-																																																					)
-																																																				},
-																																																			)
-																																																		},
-																																																	)
-																																																},
-																																															)
-																																														},
-																																													)
-																																												},
-																																											)
-																																										},
-																																									)
-																																								},
-																																							)
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((!(empty == nil)) &&
+		(!alTruthy(x509extensionsIsCa(empty))) &&
+		(x509extensionsPathLen(empty) == -1) &&
+		(!(ca == nil)) &&
+		alTruthy(x509extensionsIsCa(ca)) &&
+		(x509extensionsPathLen(ca) == -1) &&
+		(!(ca0 == nil)) &&
+		alTruthy(x509extensionsIsCa(ca0)) &&
+		(x509extensionsPathLen(ca0) == 0) &&
+		(x509BcProbe([]any{48, 2, 255, 255}, nil) == nil) &&
+		(x509BcProbe([]any{48, 3, 1, 1, 1}, nil) == nil) &&
+		(x509BcProbe([]any{48, 4, 1, 2, 255, 255}, nil) == nil) &&
+		(x509BcProbe([]any{48, 5, 1, 1, 255, 255, 255}, nil) == nil) &&
+		(x509BcProbe([]any{48, 8, 1, 1, 255, 2, 1, 0, 5, 0}, nil) == nil) &&
+		(x509BcProbe([]any{48, 3, 4, 1, 0}, nil) == nil) &&
+		(!(alTruthy(hostnameDnsPatternMatch("bank.com.", "*.com.")))) &&
+		(!(alTruthy(hostnameDnsPatternMatch("bank.com", "*.com")))) &&
+		(!(alTruthy(hostnameDnsPatternMatch("a..com", "*..com")))) &&
+		(!(alTruthy(hostnameDnsPatternMatch("a.b.com", "*.*.com")))) &&
+		(!(alTruthy(hostnameDnsPatternMatch("127.0.0.1.", "127.0.0.1.")))) &&
+		(!(alTruthy(hostnameDnsPatternMatch("www.example.com..", "www.example.com")))) &&
+		alTruthy(hostnameDnsPatternMatch("www.example.com.", "www.example.com")) &&
+		alTruthy(hostnameDnsPatternMatch("a.example.com", "*.example.com.")) &&
+		(!(v6 == nil)) &&
+		alEqual(v6, parseIpv6Bytes("0:0:0:0:0:ffff:7f00:1")) &&
+		(!(parseIpv6Bytes("[::1.2.3.4]") == nil)) &&
+		alEqual(parseIpv6Bytes("[::1.2.3.4]"), parseIpv6Bytes("::102:304")) &&
+		(parseIpv6Bytes("::ffff:127.0.0.256") == nil) &&
+		(parseIpv6Bytes("1:2:3:4:5:6:7:1.2.3.4") == nil) &&
+		(parseIpv6Bytes("::ffff:1.2.3.4:5") == nil) &&
+		(parseIpv6Bytes("1.2.3.4") == nil) &&
+		alTruthy(x509IssuerValid(x509WindowCert(1001, 2000), 1000)) &&
+		(!(alTruthy(x509IssuerValid(x509WindowCert(1002, 2000), 1000)))) &&
+		alTruthy(x509IssuerValid(x509WindowCert(0, 1000), 1000)) &&
+		(!(alTruthy(x509IssuerValid(x509WindowCert(0, 999), 1000)))))
 }
 
 // Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
@@ -6698,22 +6230,10 @@ func x509TimeValid(cert X509Certificate, now int64) bool {
 // Require current validity and CA/keyCertSign constraints for an issuing certificate.
 // local
 func x509IssuerValid(cert X509Certificate, now int64) bool {
-	return alAnd(
-		x509TimeValid(cert, now),
-		func() any {
-			return alAnd(
-				x509certificateIsCa(cert),
-				func() any {
-					return alOr(
-						(!alTruthy(x509certificateKeyUsagePresent(cert))),
-						func() any {
-							return x509certificateKeyCertSign(cert)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(x509TimeValid(cert, now)) &&
+		alTruthy(x509certificateIsCa(cert)) &&
+		((!alTruthy(x509certificateKeyUsagePresent(cert))) ||
+			alTruthy(x509certificateKeyCertSign(cert))))
 }
 
 // Outcome of one path search: ok when a trusted path was found, budget the signature-verification
@@ -6737,17 +6257,9 @@ func x509MaxSigChecks() int64 {
 // Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
 // local
 func x509IssuerEligible(cert X509Certificate, issuer X509Certificate, now int64, caBelow int64) bool {
-	return alAnd(
-		alEqual(x509certificateIssuer(cert), x509certificateSubject(issuer)),
-		func() any {
-			return alAnd(
-				x509IssuerValid(issuer, now),
-				func() any {
-					return ((x509certificatePathLen(issuer) < 0) || (caBelow <= x509certificatePathLen(issuer)))
-				},
-			)
-		},
-	)
+	return (alEqual(x509certificateIssuer(cert), x509certificateSubject(issuer)) &&
+		alTruthy(x509IssuerValid(issuer, now)) &&
+		((x509certificatePathLen(issuer) < 0) || (caBelow <= x509certificatePathLen(issuer))))
 }
 
 // EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
@@ -6888,108 +6400,68 @@ func x509ValidatePathLoop(cert X509Certificate, intermediates []X509Certificate,
 // Require leaf digitalSignature when keyUsage is present and the purpose EKU when EKU is present.
 // local
 func x509LeafUsageOk(cert X509Certificate, clientAuth bool) bool {
-	return alAnd(
-		alOr(
-			(!alTruthy(x509certificateKeyUsagePresent(cert))),
-			func() any {
-				return x509certificateDigitalSignature(cert)
-			},
-		),
-		func() any {
-			return x509EkuPermits(cert, clientAuth)
-		},
-	)
+	return (((!alTruthy(x509certificateKeyUsagePresent(cert))) ||
+			alTruthy(x509certificateDigitalSignature(cert))) &&
+		alTruthy(x509EkuPermits(cert, clientAuth)))
 }
 
 // Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
 // spending at most x509-max-sig-checks signature verifications on the whole search.
 // local
 func x509ValidateChain(chain []X509Certificate, roots []X509Certificate, hostname string, now int64) bool {
-	return alAnd(
-		(!(chain == nil)),
-		func() any {
+	return ((!(chain == nil)) &&
+		(!(roots == nil)) &&
+		(now >= 0) &&
+		(alLen(chain) <= tlsMaxPeerChain()) &&
+		alTruthy(func() any {
+			leaf := alHead(chain)
 			return alAnd(
-				(!(roots == nil)),
+				x509TimeValid(leaf, now),
 				func() any {
 					return alAnd(
-						(now >= 0),
+						x509LeafUsageOk(leaf, nil),
 						func() any {
 							return alAnd(
-								(alLen(chain) <= tlsMaxPeerChain()),
+								x509EndpointMatch(
+									hostname,
+									x509certificateSanDnsNames(leaf),
+									x509certificateSanIpNames(leaf),
+									x509certificateCommonName(leaf),
+									x509certificateSanPresent(leaf),
+								),
 								func() any {
-									return func() any {
-										leaf := alHead(chain)
-										return alAnd(
-											x509TimeValid(leaf, now),
-											func() any {
-												return alAnd(
-													x509LeafUsageOk(leaf, nil),
-													func() any {
-														return alAnd(
-															x509EndpointMatch(
-																hostname,
-																x509certificateSanDnsNames(leaf),
-																x509certificateSanIpNames(leaf),
-																x509certificateCommonName(leaf),
-																x509certificateSanPresent(leaf),
-															),
-															func() any {
-																return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, nil, x509MaxSigChecks()))
-															},
-														)
-													},
-												)
-											},
-										)
-									}()
+									return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, nil, x509MaxSigChecks()))
 								},
 							)
 						},
 					)
 				},
 			)
-		},
-	)
+		}()))
 }
 
 // Validate an mTLS client chain (no endpoint name): leaf validity, digitalSignature and clientAuth usage,
 // and a path to one client trust anchor whose intermediates also permit clientAuth.
 // local
 func x509ValidateClientChain(chain []X509Certificate, roots []X509Certificate, now int64) bool {
-	return alAnd(
-		(!(chain == nil)),
-		func() any {
+	return ((!(chain == nil)) &&
+		(!(roots == nil)) &&
+		(now >= 0) &&
+		(alLen(chain) <= tlsMaxPeerChain()) &&
+		alTruthy(func() any {
+			leaf := alHead(chain)
 			return alAnd(
-				(!(roots == nil)),
+				x509TimeValid(leaf, now),
 				func() any {
 					return alAnd(
-						(now >= 0),
+						x509LeafUsageOk(leaf, true),
 						func() any {
-							return alAnd(
-								(alLen(chain) <= tlsMaxPeerChain()),
-								func() any {
-									return func() any {
-										leaf := alHead(chain)
-										return alAnd(
-											x509TimeValid(leaf, now),
-											func() any {
-												return alAnd(
-													x509LeafUsageOk(leaf, true),
-													func() any {
-														return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, true, x509MaxSigChecks()))
-													},
-												)
-											},
-										)
-									}()
-								},
-							)
+							return x509pathresOk(x509ValidatePathLoop(leaf, alTail(chain), roots, now, 0, 0, true, x509MaxSigChecks()))
 						},
 					)
 				},
 			)
-		},
-	)
+		}()))
 }
 
 // Parse all certificates in a DER list, failing closed if any is malformed.
@@ -7046,17 +6518,10 @@ func tlsCertEntriesOk(msg string, i int64, end int64) bool {
 		n := u24BeAt(msg, i)
 		ext := alWrap((alWrap((i + 3)) + n))
 		off := alWrap((ext + 2))
-		return alAnd(
-			(n > 0),
-			func() any {
-				return alAnd(
-					(off <= end),
-					func() any {
-						return alAnd((u16BeAt(msg, ext) == 0), func() any { return tlsCertEntriesOk(msg, off, end) })
-					},
-				)
-			},
-		)
+		return ((n > 0) &&
+			(off <= end) &&
+			(u16BeAt(msg, ext) == 0) &&
+			alTruthy(tlsCertEntriesOk(msg, off, end)))
 	}
 }
 
@@ -7348,12 +6813,7 @@ func tlsParseCertRequest(msg string) *string {
 // Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
 // local
 func tlsFinishedOk(msg string, key string, th string) bool {
-	return alAnd(
-		(alLen(msg) == 36),
-		func() any {
-			return bytesCtEq(alSub(msg, 4, 36), tls13FinishedVerify(key, th))
-		},
-	)
+	return ((alLen(msg) == 36) && alTruthy(bytesCtEq(alSub(msg, 4, 36), tls13FinishedVerify(key, th))))
 }
 
 // Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
@@ -7993,23 +7453,19 @@ func acrTlsKeyUpdate(conn TLSConnection, requestPeer bool) *TLSConnection {
 // local
 func tlsTicketOk(msg string) bool {
 	n := alLen(msg)
-	return alAnd(
-		(n >= 17),
-		func() any {
-			return func() any {
-				ticket := alWrap((13 + alAt(msg, 12)))
-				return alAnd(
-					(alWrap((ticket + 2)) <= n),
-					func() any {
-						return func() any {
-							size := u16BeAt(msg, ticket)
-							return ((size > 0) && (!(tlsExtAt(msg, alWrap((alWrap((ticket + 2)) + size))) == nil)))
-						}()
-					},
-				)
-			}()
-		},
-	)
+	return ((n >= 17) &&
+		alTruthy(func() any {
+			ticket := alWrap((13 + alAt(msg, 12)))
+			return alAnd(
+				(alWrap((ticket + 2)) <= n),
+				func() any {
+					return func() any {
+						size := u16BeAt(msg, ticket)
+						return ((size > 0) && (!(tlsExtAt(msg, alWrap((alWrap((ticket + 2)) + size))) == nil)))
+					}()
+				},
+			)
+		}()))
 }
 
 // Split one post-handshake record into complete messages, holding at most one partial message as
@@ -8161,31 +7617,23 @@ func tlsPostHsSelfCheck() bool {
 	half := tlsPhSplit(alSub(ku, 0, 2), 0, nil, 0, -1, nil, true)
 	rest := func() any { if (half == nil) { return nil }; return tlsPhSplit(alSub(ku, 2, 5), 0, alAt(half, 1), alAt(half, 2), alAt(half, 3), nil, true) }()
 	late := tlsPhSplit(alCat(ku, nst), 0, nil, 0, -1, nil, true)
-	return alAnd(
-		(!(rot == nil)),
-		func() any {
-			return alAnd(
-				tlsUpdateOwed(rot),
-				func() any {
-					return (alEqual(tlsconnectionSSecret(rot), hkdfExpandLabel(sec, "traffic upd", "", 32)) &&
-						alEqual(word64Be(tlsconnectionSSeq(rot)), word64Be(tlsSeqZero())) &&
-						alEqual(tlsconnectionCSecret(rot), sec) &&
-						(!(half == nil)) &&
-						(alAt(half, 0) == nil) &&
-						(alAt(half, 2) == 2) &&
-						(!(rest == nil)) &&
-						(alLen(alAt(rest, 0)) == 1) &&
-						(alAt(rest, 2) == 0) &&
-						(!(late == nil)) &&
-						(tlsPhApply(conn, alAt(late, 0), true) == nil) &&
-						(tlsPhApply(conn, []any{alCat(bytesByte(24), bytesU24Be(1), bytesByte(2))}, true) == nil) &&
-						(tlsPhSplit(nst, 0, nil, 0, -1, nil, nil) == nil) &&
-						(tlsPhSplit(alCat(bytesByte(13), bytesU24Be(1), bytesByte(0)), 0, nil, 0, -1, nil, true) == nil) &&
-						(tlsPhSplit(alCat(bytesByte(24), bytesU24Be(2), bytesU16Be(0)), 0, nil, 0, -1, nil, true) == nil))
-				},
-			)
-		},
-	)
+	return ((!(rot == nil)) &&
+		alTruthy(tlsUpdateOwed(rot)) &&
+		alEqual(tlsconnectionSSecret(rot), hkdfExpandLabel(sec, "traffic upd", "", 32)) &&
+		alEqual(word64Be(tlsconnectionSSeq(rot)), word64Be(tlsSeqZero())) &&
+		alEqual(tlsconnectionCSecret(rot), sec) &&
+		(!(half == nil)) &&
+		(alAt(half, 0) == nil) &&
+		(alAt(half, 2) == 2) &&
+		(!(rest == nil)) &&
+		(alLen(alAt(rest, 0)) == 1) &&
+		(alAt(rest, 2) == 0) &&
+		(!(late == nil)) &&
+		(tlsPhApply(conn, alAt(late, 0), true) == nil) &&
+		(tlsPhApply(conn, []any{alCat(bytesByte(24), bytesU24Be(1), bytesByte(2))}, true) == nil) &&
+		(tlsPhSplit(nst, 0, nil, 0, -1, nil, nil) == nil) &&
+		(tlsPhSplit(alCat(bytesByte(13), bytesU24Be(1), bytesByte(0)), 0, nil, 0, -1, nil, true) == nil) &&
+		(tlsPhSplit(alCat(bytesByte(24), bytesU24Be(2), bytesU16Be(0)), 0, nil, 0, -1, nil, true) == nil))
 }
 
 // Read application data or authenticated close_notify ('eof), handling KeyUpdate and tickets.
@@ -8195,19 +7643,26 @@ func acrTlsRead[R any](conn TLSConnection, timeoutMs int64) *struct{ Head TLSCon
 	return tlsReadLoop(conn, tlsDeadline(timeoutMs), nil, 0, -1, 32)
 }
 
-// Send close_notify when the write sequence is still usable, then release the socket once.
+// Send close_notify when the write sequence is still usable but keep the socket open, so a server can drain
+// pipelined input before closing (RFC 9112 9.6). Returns whether the alert was written; conn is spent either way.
 // !caps: !io
-func acrTlsClose(conn TLSConnection) bool {
-	fd := tlsconnectionFd(conn)
+func acrTlsCloseNotify(conn TLSConnection) bool {
 	client := tlsconnectionClient(conn)
-	tlsWriteEnc(
-		fd,
+	return (!(tlsWriteEnc(
+		tlsconnectionFd(conn),
 		func() any { if alTruthy(client) { return tlsconnectionCKey(conn) }; return tlsconnectionSKey(conn) }(),
 		func() any { if alTruthy(client) { return tlsconnectionCIv(conn) }; return tlsconnectionSIv(conn) }(),
 		tlsWriteSeq(conn),
 		21,
 		bytesU16Be(256),
-	)
+	) == nil))
+}
+
+// Send close_notify when the write sequence is still usable, then release the socket once.
+// !caps: !io
+func acrTlsClose(conn TLSConnection) bool {
+	fd := tlsconnectionFd(conn)
+	acrTlsCloseNotify(conn)
 	return acrTcpClose(fd)
 }
 
@@ -8558,36 +8013,23 @@ func callHttpHandler[R any](handler func(map[AlSym]string) map[AlSym]R, data str
 // Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
 // local
 func httpValueOk(s string, i int64) bool {
-	return alOr(
-		(i >= alLen(s)),
-		func() any {
-			return func() any {
-				c := alAt(s, i)
-				return alAnd(
-					((c == 9) || ((c >= 32) && (!(c == 127)))),
-					func() any {
-						return httpValueOk(s, alWrap((i + 1)))
-					},
-				)
-			}()
-		},
-	)
+	return ((i >= alLen(s)) ||
+		alTruthy(func() any {
+			c := alAt(s, i)
+			return alAnd(
+				((c == 9) || ((c >= 32) && (!(c == 127)))),
+				func() any {
+					return httpValueOk(s, alWrap((i + 1)))
+				},
+			)
+		}()))
 }
 
 // True when s[i..) is all ASCII digits.
 // local
 func httpDigitsOk(s string, i int64) bool {
-	return alOr(
-		(i >= alLen(s)),
-		func() any {
-			return alAnd(
-				(alAt(s, i) >= 48),
-				func() any {
-					return alAnd((alAt(s, i) <= 57), func() any { return httpDigitsOk(s, alWrap((i + 1))) })
-				},
-			)
-		},
-	)
+	return ((i >= alLen(s)) ||
+		((alAt(s, i) >= 48) && (alAt(s, i) <= 57) && alTruthy(httpDigitsOk(s, alWrap((i + 1))))))
 }
 
 // Standard reason phrases for common codes; other valid codes get a neutral phrase.
@@ -8695,15 +8137,11 @@ func findHttpBodyStart(resp string, i int64) int64 {
 // Accept only trailing spaces/tabs after the decimal header value.
 // local
 func httpOwsOnly(s string, i int64, end int64) bool {
-	return alOr(
-		(i == end),
-		func() any {
-			return func() any {
-				c := alAt(s, i)
-				return alAnd(((c == 32) || (c == 9)), func() any { return httpOwsOnly(s, alWrap((i + 1)), end) })
-			}()
-		},
-	)
+	return ((i == end) ||
+		alTruthy(func() any {
+			c := alAt(s, i)
+			return alAnd(((c == 32) || (c == 9)), func() any { return httpOwsOnly(s, alWrap((i + 1)), end) })
+		}()))
 }
 
 // Parse a bounded decimal Content-Length with optional whitespace on either side.
@@ -8808,7 +8246,7 @@ func httpsWireAtomLoop(s string, i int64, n int64) bool {
 // Validate that s is non-empty and free of spaces, CR, LF, NUL, and control bytes.
 // local
 func httpsWireAtomP(s string) bool {
-	return alAnd((alLen(s) > 0), func() any { return httpsWireAtomLoop(s, 0, alLen(s)) })
+	return ((alLen(s) > 0) && alTruthy(httpsWireAtomLoop(s, 0, alLen(s))))
 }
 
 // Read the HTTPS response until its Content-Length is satisfied or close_notify arrives, with the same
@@ -8859,110 +8297,35 @@ func httpsSelfCheck() bool {
 		},
 	)
 	ok := buildHttpResp(map[any]any{alSym(":status"): "404", alSym(":body"): "none"})
-	return alAnd(
-		(!(a2 == nil)),
-		func() any {
-			return alAnd(
-				(httpaccBodyStart(a2) < 0),
-				func() any {
-					return alAnd(
-						(!(a3 == nil)),
-						func() any {
-							return alAnd(
-								(httpaccBodyStart(a3) == 37),
-								func() any {
-									return alAnd(
-										(httpaccWant(a3) == 40),
-										func() any {
-											return alAnd(
-												(httpaccTotal(a3) == 39),
-												func() any {
-													return alAnd(
-														(!(a4 == nil)),
-														func() any {
-															return alAnd(
-																alEqual(alSub(httpAccBytes(a4), 0, 40), "GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"),
-																func() any {
-																	return alAnd(
-																		(!(a5 == nil)),
-																		func() any {
-																			return alAnd(
-																				(httpaccTotal(a5) == 40),
-																				func() any {
-																					return alAnd(
-																						(alLen(httpaccChunks(a5)) == alLen(httpaccChunks(a4))),
-																						func() any {
-																							return alAnd(
-																								(httpAccPush(httpAccNew(), zeroBytes(65537), 4194304) == nil),
-																								func() any {
-																									return alAnd(
-																										(httpAccPush(
-																											httpAccNew(),
-																											"POST / HTTP/1.1\r\nContent-Length: 2305843009213693957\r\n\r\n",
-																											4194304,
-																										) == nil),
-																										func() any {
-																											return alAnd(
-																												(httpAccPush(httpAccNew(), "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 4194304) == nil),
-																												func() any {
-																													return alAnd(
-																														(stringFind(badCt, "HTTP/1.1 500 ", 0) == 0),
-																														func() any {
-																															return alAnd(
-																																(stringFind(badCt, "Set-Cookie", 0) < 0),
-																																func() any {
-																																	return alAnd(
-																																		(stringFind(ok, "HTTP/1.1 404 Not Found\r\n", 0) == 0),
-																																		func() any {
-																																			return alAnd(
-																																				(stringFind(
-																																					buildHttpResp(map[any]any{alSym(":status"): "2x0", alSym(":body"): ""}),
-																																					"HTTP/1.1 500 ",
-																																					0,
-																																				) == 0),
-																																				func() any {
-																																					return alAnd(
-																																						httpsWireAtomP("/ok?x=1"),
-																																						func() any {
-																																							return ((!(alTruthy(httpsWireAtomP("/a\r\nX: y")))) && (!(alTruthy(httpsWireAtomP("GE T")))))
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((!(a2 == nil)) &&
+		(httpaccBodyStart(a2) < 0) &&
+		(!(a3 == nil)) &&
+		(httpaccBodyStart(a3) == 37) &&
+		(httpaccWant(a3) == 40) &&
+		(httpaccTotal(a3) == 39) &&
+		(!(a4 == nil)) &&
+		alEqual(alSub(httpAccBytes(a4), 0, 40), "GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc") &&
+		(!(a5 == nil)) &&
+		(httpaccTotal(a5) == 40) &&
+		(alLen(httpaccChunks(a5)) == alLen(httpaccChunks(a4))) &&
+		(httpAccPush(httpAccNew(), zeroBytes(65537), 4194304) == nil) &&
+		(httpAccPush(
+			httpAccNew(),
+			"POST / HTTP/1.1\r\nContent-Length: 2305843009213693957\r\n\r\n",
+			4194304,
+		) == nil) &&
+		(httpAccPush(httpAccNew(), "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 4194304) == nil) &&
+		(stringFind(badCt, "HTTP/1.1 500 ", 0) == 0) &&
+		(stringFind(badCt, "Set-Cookie", 0) < 0) &&
+		(stringFind(ok, "HTTP/1.1 404 Not Found\r\n", 0) == 0) &&
+		(stringFind(
+			buildHttpResp(map[any]any{alSym(":status"): "2x0", alSym(":body"): ""}),
+			"HTTP/1.1 500 ",
+			0,
+		) == 0) &&
+		alTruthy(httpsWireAtomP("/ok?x=1")) &&
+		(!(alTruthy(httpsWireAtomP("/a\r\nX: y")))) &&
+		(!(alTruthy(httpsWireAtomP("GE T")))))
 }
 
 // Internal HTTPS request implementation with optional Ed25519 pubkey pinning. timeout-ms bounds the

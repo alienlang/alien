@@ -165,9 +165,11 @@
 
 ;; Format a C++20 `--annotate` line comment safely neutralized against Phase-2 `\` line splicing and `-Werror` warnings.
 (def xar-cpp-annotate-line (form)
-  (let* ((raw (format-sexp form))
-         (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
-    (cat "// Alien: " (xar-cpp-sanitize-comment cmp nil) "\n")))
+  (if (xar-t11-synth-def-p form)
+    ""
+    (let* ((raw (format-sexp (xar-t11-src-view form)))
+           (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
+      (cat "// Alien: " (xar-cpp-sanitize-comment cmp nil) "\n"))))
 
 ;; Replace raw NUL and invalid UTF-8 bytes outside string literals with `?` so g++ accepts all comments cleanly.
 (def xar-cpp-fix-utf8 (s)
@@ -498,7 +500,9 @@
              ((and (not (null eff-tp)) (has eff-tp nm))
               (let ((hit (get eff-tp nm)))
                 (if (stringp hit) hit (xar-cpp-pascal-ident nm kw))))
-             ((or (equal nm "i64") (equal nm "int") (equal nm "fixnum")) "int64_t")
+             ((xar-str-eq2 nm "i64" "fixnum") "int64_t")
+             ((equal nm "int") (xar-t11-int-name stbl "cpp"))
+             ((xar-str-eq2 nm "num" "number") "AlVal")
              ((equal nm "i32") "int32_t")
              ((equal nm "u32") "uint32_t")
              ((equal nm "u64") "uint64_t")
@@ -654,12 +658,14 @@
     (if (xar-trait-owns-method-p tkey mlow stbl) mraw (cat (xar-slash-to-dash tkey) "-" mlow))))
 
 ;; Render one C++20 impl member's comment-stripped parameter-type list so overloads whose C++ types
-;; collapse (zero-arg methods or different-length `std::vector<T>` impls) can be detected.
+;; collapse (zero-arg methods, different-length `std::vector<T>` impls, or `int` beside `i64`, both
+;; `int64_t`) can be detected.
 (def xar-cpp-member-ptys-loop (params kw env stbl (acc xar-StrList)) -> str
   (if (not (pairp params))
     (string-join (reverse acc) ",")
     (bind (_ps has-ty ty) (xar-split-typed-item (car params))
-      (let ((ts (if has-ty (xar-strip-blk-cmts (xar-cpp-render-type ty kw env stbl)) "auto")))
+      (let* ((ts0 (if has-ty (xar-strip-blk-cmts (xar-cpp-render-type ty kw env stbl)) "auto"))
+             (ts (if (equal ts0 (xar-t11-int-name stbl "cpp")) "int64_t" ts0)))
         (xar-cpp-member-ptys-loop (cdr params) kw env stbl (cons ts acc))))))
 
 ;; Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N */` stripped).
@@ -774,20 +780,22 @@
 
 ;; Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
 ;; impl in the same namespace claims the same overload signature, when a cross-namespace impl lives
-;; in another module's namespace, or when a `bool` impl member is fronted by a forwarding template.
+;; in another module's namespace, or when a `bool` impl member is fronted by a forwarding template;
+;; a parameterized impl's own type variables ride along on every shape.
 (def xar-cpp-impl-member-for (f d (tkey str) env stbl)
   (let* ((cm (xar-env-curmod env))
          (tmod (xar-key-mod tkey))
          (cross-ns (and (not (null cm)) (not (null tmod)) (not (equal cm tmod))))
          (mraw (xar-impl-member-name d))
+         (cs (xar-map-list (xar-impl-cons f) (lambda (c) (car c))))
          (sig (xar-cpp-member-sig-key d tkey env stbl))
          (collides (xar-cpp-earlier-has-sig-p (xar-trait-impl-recs tkey stbl) f cm sig tkey env stbl)))
     (cond
       ((or cross-ns collides (xar-cpp-bool-wrap-p f d tkey env stbl))
        (bind (_traw ty) (xar-impl-hdr f)
-         (xar-impl-member-rename (xar-impl-base-raw-in tkey cm ty) d)))
-      ((xar-trait-owns-method-p tkey (string-downcase mraw) stbl) d)
-      (t (cons (car d) (cons (sym (xar-cpp-method-raw tkey mraw stbl)) (cddr d)))))))
+         (xar-impl-member-rename (xar-impl-base-raw-in tkey cm ty) d cs)))
+      ((xar-trait-owns-method-p tkey (string-downcase mraw) stbl) (xar-impl-member-generic d cs))
+      (t (xar-impl-member-generic (cons (car d) (cons (sym (xar-cpp-method-raw tkey mraw stbl)) (cddr d))) cs)))))
 
 ;; Rename every member of an impl that needs a trait-qualified or collision-disambiguated C++ name.
 (def xar-cpp-impl-members-named (f (tkey str) env stbl)
@@ -860,8 +868,8 @@
     (xar-cpp-impl-protos (cdr ds) env stbl
       (cons (xar-cpp-render-defun-proto (car ds) "pub" env stbl) acc))))
 
-;; Render a Wave-T9C trait as a C++20 concept: the impls provide plain overloads, so the concept
-;; states exactly the call expressions a conforming type must support.
+;; Render a Wave-T9C trait as a C++20 concept conjoined with its `:super` concepts: the impls provide
+;; plain overloads, so the concept states exactly the call expressions a conforming type must support.
 (def xar-cpp-render-trait-env (f env stbl)
   (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
@@ -875,14 +883,34 @@
            (ms (xar-trait-methods f))
            (protos (xar-cpp-trait-impl-protos (xar-trait-impl-recs tkey stbl) tkey cm env stbl nil))
            (ps (xar-cpp-concept-params ms env stbl-tp kw tpset (map) nil))
-           (reqs (xar-cpp-concept-reqs ms tkey env stbl-tp kw tpset nil)))
+           (reqs (xar-cpp-concept-reqs ms tkey env stbl-tp kw tpset nil))
+           (sups (xar-map-list (xar-trait-super-raws f)
+                   (lambda (r) (cat (xar-cpp-trait-name-in r env stbl kw) "<" tv ">"))))
+           (sup-pfx (if (null sups) "" (cat (string-join sups " && ") (if (fx= (len reqs) 0) "" " && ")))))
       (cat (if (fx= (len protos) 0) "" (cat protos "\n"))
         "// " (xar-cpp-sanitize-comment (xar-trait-note cname) nil) "\n"
+        (if (null sups) "" (cat "// Supertraits: every " cname " type also satisfies " (string-join sups ", ") ".\n"))
         "template <typename " tv ">\n"
-        (if (fx= (len reqs) 0)
-          (cat "concept " cname " = true;\n\n")
-          (cat "concept " cname " = requires"
-            (if (fx= (len ps) 0) "" (cat "(" ps ")")) " {\n" reqs "};\n\n"))))))
+        (cond
+          ((and (fx= (len reqs) 0) (null sups)) (cat "concept " cname " = true;\n\n"))
+          ((fx= (len reqs) 0) (cat "concept " cname " = " sup-pfx ";\n\n"))
+          (t
+           (cat "concept " cname " = " sup-pfx "requires"
+             (if (fx= (len ps) 0) "" (cat "(" ps ")")) " {\n" reqs "};\n\n")))
+        (if (null (xar-trait-defaults f))
+          ""
+          (cat "// Default methods " (string-join (xar-trait-default-lows f) ", ")
+            ": an impl omitting one forwards to its shared constrained template.\n\n"))))))
+
+;; Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note.
+(def xar-cpp-cons-note (cs stbl kw) -> str
+  (string-join
+    (xar-filter
+      (xar-map-list cs (lambda (c)
+                         (let ((tv (xar-pascal-ident (string-downcase (str (car c))) kw)))
+                           (string-join (xar-map-list (cdr c) (lambda (b) (cat (xar-cpp-trait-name (str b) stbl kw) "<" tv ">"))) " && "))))
+      (lambda (x) (fx> (len x) 0)))
+    " && "))
 
 ;; Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 ;; top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
@@ -898,6 +926,10 @@
                     ""))
            (defs (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tkey env stbl) env stbl nil))
            (body (cat "// " (xar-cpp-sanitize-comment (cat "Alien impl (" cname " " (xar-ty-expr-label ty) ")") nil) "\n"
+                   (if (xar-impl-param-p f)
+                     (cat "// requires: " (xar-cpp-sanitize-comment (xar-cpp-cons-note (xar-impl-cons f) stbl kw) nil)
+                       " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
+                     "")
                    defs wraps)))
       (if (and (null cm) (not (null tmod)))
         (let ((ns (xar-cpp-fmt-mod-path tmod kw)))
@@ -941,18 +973,45 @@
         (xar-rev-append (xar-map-list cs (lambda (c) (cat (xar-cpp-trait-name-in c env stbl kw) "<" (car tvars) ">")))
           acc)))))
 
+;; True when some bound names a trait declared outside the namespace this declaration is emitted in.
+;; A concept is checked by unqualified lookup at its own definition context, which cannot see a
+;; namespace's impl overloads (and a fundamental type such as `int64_t` brings no ADL), so such a
+;; bound is kept as a comment instead of a constraint that can never be satisfied.
+(def xar-cpp-bound-out-of-ns-p (bounds env stbl) -> bool
+  (let ((cm (if (null env) nil (xar-env-curmod env))))
+    (and (not (null cm)) (xar-cpp-bounds-outside-p bounds cm env stbl))))
+
+;; True when any parameter's constraint list names a trait homed outside `cm`.
+(def- xar-cpp-bounds-outside-p (bounds (cm str) env stbl) -> bool
+  (cond
+    ((null bounds) nil)
+    ((xar-cpp-cs-outside-p (car bounds) cm env stbl) t)
+    (t (xar-cpp-bounds-outside-p (cdr bounds) cm env stbl))))
+
+;; True when any trait of one constraint list is homed outside `cm`.
+(def- xar-cpp-cs-outside-p (cs (cm str) env stbl) -> bool
+  (cond
+    ((null cs) nil)
+    ((not (equal (xar-key-mod (xar-resolve-trait-key-env (car cs) env stbl)) cm)) t)
+    (t (xar-cpp-cs-outside-p (cdr cs) cm env stbl))))
+
 ;; Format the C++20 template header of a Wave-T9C constrained declaration, keeping declaration and
 ;; definition textually identical so the two agree on their constraints.
 (def xar-cpp-tparams-decl-b (tvars bounds env stbl kw with-defaults (acc xar-StrList)) -> str
   (let ((multi (xar-multi-bound-p bounds)))
-    (if (null tvars)
-      ""
-      (cat "template <"
-        (string-join (xar-cpp-tparam-entries tvars bounds env stbl kw with-defaults multi nil) ", ")
-        ">\n"
-        (if multi
-          (cat "requires (" (string-join (xar-cpp-requires-terms tvars bounds env stbl kw nil) " && ") ")\n")
-          "")))))
+    (cond
+      ((null tvars) "")
+      ((xar-cpp-bound-out-of-ns-p bounds env stbl)
+       (cat "// requires: " (string-join (xar-cpp-requires-terms tvars bounds env stbl kw nil) " && ")
+         " (checked by Alien; a concept declared outside this namespace cannot see its impl overloads)\n"
+         (xar-cpp-fmt-tparams-decl-opts tvars with-defaults nil)))
+      (t
+       (cat "template <"
+         (string-join (xar-cpp-tparam-entries tvars bounds env stbl kw with-defaults multi nil) ", ")
+         ">\n"
+         (if multi
+           (cat "requires (" (string-join (xar-cpp-requires-terms tvars bounds env stbl kw nil) " && ") ")\n")
+           ""))))))
 
 ;; Format every constrained template parameter of a declaration in order.
 (def xar-cpp-tparam-entries (tvars bounds env stbl kw with-defaults multi (acc xar-StrList)) -> xar-StrList
@@ -4562,16 +4621,19 @@
              "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n"
              "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n"
              "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n"
+             "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n"
              "    return {};\n"
              "  }\n"
              "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n"
              "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n"
              "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n"
+             "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n"
              "    return {};\n"
              "  }\n"
              "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n"
              "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n"
              "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n"
+             "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n"
              "    return {};\n"
              "  }\n"
              "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n"
@@ -4636,7 +4698,13 @@
     ("AlMap" "using AlMap = std::unordered_map<AlVal, AlVal>;\n\n")
     ("al_sym" "inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n")
     ("sexp" "template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n")
-    ("al_list" "template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n")
+    ("al_list" "template <typename... Args> struct al_list_elem { using type = void; };\n"
+               "template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<std::decay_t<T>, std::decay_t<Rest>> && ...), std::decay_t<T>, void>; };\n"
+               "template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector\n"
+               "  using E = typename al_list_elem<Args...>::type;\n"
+               "  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }\n"
+               "  else return std::vector<E>{std::forward<Args>(xs)...};\n"
+               "}\n")
     ("al_is_null" "template <typename T> inline bool al_is_null(const T& x) {\n"
                   "  using D = std::decay_t<T>;\n"
                   "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n"
@@ -5116,7 +5184,7 @@
     ("al_apply" "inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n")
     ("al_assert" "inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n")
     ("al_error" "[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n")
-    ("al_big_int" "inline AlVal al_big_int(const char* s) { return std::string(s); }\n")
+    ("al_big_int" "[[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string(\"Alien integer literal \") + s + \" exceeds the C++20 view's 64-bit range\"); }\n")
     ("al_nan" "inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n")
     ("al_inf" "inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n")
     ("al_catch_return" "template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n")
@@ -5379,7 +5447,9 @@
                            (xar-cpp-has-in-either prelude body "std::nullptr_t")))
          (need-limits (xar-cpp-has-in-either prelude body "std::numeric_limits"))
          (need-stdexcept (or (xar-cpp-has-in-either prelude body "std::runtime_error")
-                             (xar-str-contains-p prelude "std::out_of_range")))
+                             (xar-str-contains-p prelude "std::out_of_range")
+                             (xar-str-contains-p prelude "std::overflow_error")
+                             (xar-str-contains-p prelude "std::domain_error")))
          (need-sv (xar-str-contains-p prelude "std::string_view"))
          (need-tuple (or (xar-cpp-has-in-either prelude body "std::tuple")
                          (xar-str-contains-p body "std::make_tuple")))
@@ -5617,25 +5687,30 @@
   (let ((stys (xar-cpp-prescan-scope-types forms (map))))
     (xar-cpp-prescan-extras-loop forms mod-pfx kw stbl cases stys (map))))
 
-;; Full C++20 rendering pipeline combining prescan, injective mangling, scope ordering, forward decls, single-pass prelude, includes, and UTF-8 hygiene.
-(def xar-render-cpp-program-full (forms annotate cases docs)
+;; Full C++20 rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling, scope ordering, forward
+;; decls, single-pass prelude, the checked exact-numeric preamble, includes, and UTF-8 hygiene.
+(def xar-render-cpp-program-full (forms0 annotate cases docs)
   (let ((r (with-arena
+             (bind (forms info) (xar-t11-prepare forms0 "cpp")
              (let* ((stats (xar-prescan-with-cases forms cases))
                     (stbl-base (at stats 7))
                     (kw (xar-cpp-build-mangle forms stbl-base))
-                    (stbl0 (xar-fix-pascal-collisions (put stbl-base "__kw_cpp" kw)))
+                    (stbl00 (xar-fix-pascal-collisions (put stbl-base "__kw_cpp" kw)))
+                    (stbl0 (xar-t11-stbl stbl00 info "cpp"))
                     (stbl (xar-cpp-prescan-extras forms nil kw stbl0 cases))
                     (banner (xar-cpp-render-banner stats))
                     (env0 (xar-cpp-env-seed-top-defs forms (xar-cpp-env-empty stbl)))
                     (body (xar-cpp-render-scope forms env0 stbl annotate docs "t:"))
-                    (prelude (xar-cpp-render-prelude body))
+                    (numpre (xar-t11-num-prelude "cpp" stbl))
+                    (prelude0 (xar-cpp-render-prelude (cat numpre body)))
+                    (prelude (cat prelude0 numpre))
                     (incs (xar-cpp-render-includes prelude body))
                     (full (cat prelude body))
                     (out (xar-cpp-fix-utf8
                            (if (fx= (len body) 0)
                              (cat banner incs)
                              (cat banner incs full)))))
-               (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
+               (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out)))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
 
 ;; Render parsed Alien forms to C++20 without raw-source docblocks.
