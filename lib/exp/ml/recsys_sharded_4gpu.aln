@@ -593,6 +593,25 @@
                            (cfg ShardedDlrmCfg)) -> ShardedDlrm (!io !fs !net !try)
     (sharded-dlrm-init-comm! sess pg-id rank world-size cfg nil))
 
+  ;; Frees any CUDA Graph IDs in gids before re-raising an initialization error.
+  (def- free-gids-best-effort! ((sess rt/RtSession) (gids (list i64))) -> any (!io !net !try)
+    (if (null gids)
+      nil
+      (let ((_f (cg/cg-free! sess (car gids))))
+        (free-gids-best-effort! sess (cdr gids)))))
+
+  ;; Captures one CUDA Graph and rolls back previously captured gids if capture fails.
+  (def- capture-graph-or-rollback! ((sess rt/RtSession) (label str) (prev-gids (list i64))
+                                    (emit (fn () any (!io !fs !net !try)))) -> i64 (!io !fs !net !try)
+    (let ((tr (xa-try (lambda ()
+                        (must (cg/cg-begin! sess) (cat "cg begin " label))
+                        (funcall emit)
+                        (must (cg/cg-end! sess) (cat "cg end " label))))))
+      (if (eq (at tr 0) 'ok)
+        (at tr 1)
+        (let ((_fg (free-gids-best-effort! sess prev-gids)))
+          (error (str (at tr 1)))))))
+
   ;; Allocates fixed graph buffers for the selected pooled-embedding collective.
   (def sharded-dlrm-init-comm! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
                                 (cfg ShardedDlrmCfg) (alltoall bool)) -> ShardedDlrm (!io !fs !net !try)
@@ -609,137 +628,158 @@
            (lr-dense (shardeddlrmcfg-lr-dense cfg))
            (wd-dense (shardeddlrmcfg-wd-dense cfg))
            (fast-fill (shardeddlrmcfg-fast-fill cfg)))
-      (if (or (not (fx= (fxmod b-global world-size) 0))
-              (not (fx= (fxmod t-global world-size) 0)))
-        (error "sharded-dlrm-init!: b-global and t-global must be divisible by world-size")
-        nil)
+      (cond
+        ((fx<= world-size 0)
+         (error "sharded-dlrm-init!: world-size must be positive"))
+        ((or (fx< rank 0) (fx>= rank world-size))
+         (error "sharded-dlrm-init!: rank must be in [0, world-size)"))
+        ((or (fx<= b-global 0) (fx<= t-global 0) (fx<= emb-dim 0) (fx<= num-dense 0) (fx<= pool 0))
+         (error "sharded-dlrm-init!: b-global, t-global, emb-dim, num-dense, and pool must be positive"))
+        ((or (null dense-dims) (null over-dims))
+         (error "sharded-dlrm-init!: dense-dims and over-dims must be non-empty"))
+        ((or (not (fx= (fxmod b-global world-size) 0))
+             (not (fx= (fxmod t-global world-size) 0)))
+         (error "sharded-dlrm-init!: b-global and t-global must be divisible by world-size"))
+        (t nil))
       (must (rt/rt-epoch-push sess) "epoch push")
-      (must (rt/rt-reset-peak sess) "reset peak")
-      (let* ((b-local (fx/ b-global world-size))
-             (t-local (fx/ t-global world-size))
-             (b-start (fx* rank b-local))
-             (t-start (fx* rank t-local))
-             (local-ts (take-i64-go (drop-i64 all-ts t-start) t-local nil))
-             (f-cnt (fx+ 1 t-global))
-             (p-cnt (fx/ (fx* f-cnt (fx- f-cnt 1)) 2))
-             (over-in (fx+ emb-dim p-cnt))
-             (ro-pr (make-row-offs-vec local-ts))
-             (total-rows-local (car ro-pr))
-             (row-offs-vec (cdr ro-pr))
-             (total-bags-local (fx* t-local b-global))
-             (nnz-local (fx* total-bags-local pool))
-             (max-active (if (fx< nnz-local total-rows-local) nnz-local total-rows-local))
-             (ht-cap (next-pow2 (fx* max-active 4)))
-             (triu (make-triu-pair-vecs f-cnt))
-             ;; Local sparse tables & RowWiseAdagrad state (1/W of global embedding VRAM!)
-             (tables-h (if fast-fill
-                         (must (rt/rt-fill sess 'f32 (fx* total-rows-local emb-dim) 0.01) "fill tables")
-                         (must (rt/rt-upload-f32 sess
-                                 (make-seeded-tables-vec t-start local-ts total-rows-local emb-dim))
-                               "up tables")))
-             (row-acc-h (must (rt/rt-fill sess 'f32 total-rows-local 0.0) "fill row_acc"))
-             (row-offs-h (upload-i64-fast! sess row-offs-vec "up row_offs"))
-             (offsets-h (upload-i32-fast! sess (make-offsets-vec total-bags-local pool) "up offsets"))
-             (indices-h (upload-i32-fast! sess (make-indices-vec t-start local-ts b-global pool) "up indices"))
-             ;; Sparse active-row dedup & grad scratch
-             (ht-keys-h (must (cg/cg-alloc! sess "i32" ht-cap) "ht_keys"))
-             (ht-slots-h (must (cg/cg-alloc! sess "i32" ht-cap) "ht_slots"))
-             (active-rows-h (must (cg/cg-alloc! sess "i32" max-active) "active_rows"))
-             (active-cnt-h (must (cg/cg-alloc! sess "i32" 1) "active_cnt"))
-             (nnz-slot-h (must (cg/cg-alloc! sess "i32" nnz-local) "nnz_slot"))
-             (active-grads-h (must (cg/cg-alloc! sess "f32" (fx* max-active emb-dim)) "active_grads"))
-             ;; Interaction & dense/over buffers (sized for B_local)
-             (pair-i-h (upload-i32-fast! sess (car triu) "up pair_i"))
-             (pair-j-h (upload-i32-fast! sess (cdr triu) "up pair_j"))
-             (dense-x-h (must (rt/rt-upload-f32 sess (make-dense-slice-vec b-start b-local num-dense)) "up dense_x"))
-             (labels-h (must (rt/rt-upload-f32 sess (make-labels-slice-vec b-start b-local)) "up labels"))
-             (all-f-h (must (cg/cg-alloc! sess "f32" (fx* b-local (fx* f-cnt emb-dim))) "all_f"))
-             (d-all-f-h (must (cg/cg-alloc! sess "f32" (fx* b-local (fx* f-cnt emb-dim))) "d_all_f"))
-             (d-dense-h (must (cg/cg-alloc! sess "f32" (fx* b-local emb-dim)) "d_dense"))
-             (inter-h (must (cg/cg-alloc! sess "f32" (fx* b-local over-in)) "inter"))
-             (dlogits-h (must (cg/cg-alloc! sess "f32" b-local) "dlogits"))
-             (loss-h (must (cg/cg-alloc! sess "f32" 1) "loss"))
-             (step-buf-h
-               (let* (((sb !f32-vec) (f32-vec-make 4 1.0))
-                      ((sb1 !f32-vec) (put sb 0 0.1))
-                      ((sb2 !f32-vec) (put sb1 1 0.001)))
-                 (must (rt/rt-upload-f32 sess sb2) "up step_buf")))
-             (dense-ls (alloc-mlp! sess b-local dense-dims num-dense t 200003 nil))
-             (over-ls (alloc-mlp! sess b-local over-dims over-in nil 900001 nil))
-             (all-dense-over (append dense-ls over-ls))
-             (total-dense-params (mlp-param-count all-dense-over 0))
-             ;; Multi-GPU communication fixed buffers (0 when world-size == 1)
-             (tbe-local-numel (fx* b-global (fx* t-local emb-dim)))
-             ;; Peer blocks span B_local in AllToAll and B_global in AG/RS.
-             (peer-batch-stride (if alltoall b-local b-global))
-             (batch-off (if alltoall 0 b-start))
-             (exchange-numel (fx* world-size (fx* peer-batch-stride (fx* t-local emb-dim))))
-             (emb-grad-scale (if alltoall (f64/ 1.0 (f64 world-size)) 1.0))
-             (tbe-local-out-h (if (fx> world-size 1)
-                                (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_local_out")
-                                0))
-             (emb-fwd-recv-h (if (fx> world-size 1)
-                               (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_fwd_recv")
-                               0))
-             ;; For ReduceScatter, each peer block has zero-filled slices for other sample ranks.
-             (emb-grad-send-h (cond
-                               ((fx= world-size 1) 0)
-                               (alltoall (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_grad_send"))
-                               (t (must (rt/rt-fill sess 'f32 exchange-numel 0.0) "emb_grad_send"))))
-             (tbe-dout-in-h (if (fx> world-size 1)
-                              (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_dout_in")
-                              0))
-             (grad-bucket-h (if (fx> world-size 1)
-                              (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket")
-                              0))
-             (grad-bucket-synced-h (if (fx> world-size 1)
-                                     (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket_synced")
-                                     0)))
-        ;; Warm up PTX module + cuBLAS GEMMs WITHOUT mutating any weights or optimizer state!
-        (emit-sharded-tbe-fwd! sess world-size tables-h row-offs-h indices-h offsets-h all-f-h
-                               tbe-local-out-h b-global t-local emb-dim f-cnt)
-        (emit-sharded-dense-fwd-bwd! sess world-size dense-ls over-ls all-dense-over dense-x-h labels-h
-                                     all-f-h d-all-f-h d-dense-h emb-fwd-recv-h emb-grad-send-h grad-bucket-h
-                                     pair-i-h pair-j-h inter-h dlogits-h loss-h peer-batch-stride batch-off
-                                     emb-grad-scale b-local t-local f-cnt emb-dim p-cnt total-dense-params)
-        (must (rt/rt-sync sess) "sync warmup before capture")
-        ;; Capture all 5 CUDA Graphs
-        (must (cg/cg-begin! sess) "cg begin tbe_fwd")
-        (emit-sharded-tbe-fwd! sess world-size tables-h row-offs-h indices-h offsets-h all-f-h
-                               tbe-local-out-h b-global t-local emb-dim f-cnt)
-        (let ((gid-tbe-fwd (must (cg/cg-end! sess) "cg end tbe_fwd")))
-          (must (cg/cg-begin! sess) "cg begin dense_infer")
-          (emit-sharded-dense-infer! sess world-size dense-ls over-ls dense-x-h all-f-h
-                                     emb-fwd-recv-h pair-i-h pair-j-h inter-h
-                                     peer-batch-stride batch-off b-local t-local f-cnt emb-dim p-cnt)
-          (let ((gid-dense-infer (must (cg/cg-end! sess) "cg end dense_infer")))
-            (must (cg/cg-begin! sess) "cg begin dense_fwd_bwd")
-            (emit-sharded-dense-fwd-bwd! sess world-size dense-ls over-ls all-dense-over dense-x-h labels-h
-                                         all-f-h d-all-f-h d-dense-h emb-fwd-recv-h emb-grad-send-h grad-bucket-h
-                                         pair-i-h pair-j-h inter-h dlogits-h loss-h peer-batch-stride batch-off
-                                         emb-grad-scale b-local t-local f-cnt emb-dim p-cnt total-dense-params)
-            (let ((gid-dense-fwd-bwd (must (cg/cg-end! sess) "cg end dense_fwd_bwd")))
-              (must (cg/cg-begin! sess) "cg begin dense_adam")
-              (emit-sharded-dense-adam! sess world-size all-dense-over grad-bucket-synced-h step-buf-h
-                                        total-dense-params lr-dense wd-dense)
-              (let ((gid-dense-adam (must (cg/cg-end! sess) "cg end dense_adam")))
-                (must (cg/cg-begin! sess) "cg begin tbe_bwd")
-                (emit-sharded-tbe-bwd! sess world-size tables-h row-acc-h row-offs-h indices-h offsets-h
-                                       d-all-f-h tbe-dout-in-h ht-keys-h ht-slots-h active-rows-h active-cnt-h
-                                       nnz-slot-h active-grads-h b-global t-local emb-dim f-cnt
-                                       ht-cap max-active lr-sparse eps-sparse)
-                (let ((gid-tbe-bwd (must (cg/cg-end! sess) "cg end tbe_bwd")))
-                  (make-shardeddlrm
-                    sess pg-id rank world-size alltoall
-                    b-global b-local t-global t-local emb-dim num-dense
-                    f-cnt p-cnt over-in total-rows-local nnz-local total-dense-params
-                    tables-h row-acc-h
-                    tbe-local-out-h emb-fwd-recv-h emb-grad-send-h tbe-dout-in-h
-                    grad-bucket-h grad-bucket-synced-h
-                    all-f-h d-all-f-h d-dense-h inter-h dlogits-h loss-h step-buf-h
-                    dense-ls over-ls
-                    gid-tbe-fwd gid-dense-infer gid-dense-fwd-bwd
-                    gid-dense-adam gid-tbe-bwd)))))))))
+      (let ((tr (xa-try
+                  (lambda ()
+                    (must (rt/rt-reset-peak sess) "reset peak")
+                    (let* ((b-local (fx/ b-global world-size))
+                           (t-local (fx/ t-global world-size))
+                           (b-start (fx* rank b-local))
+                           (t-start (fx* rank t-local))
+                           (local-ts (take-i64-go (drop-i64 all-ts t-start) t-local nil))
+                           (f-cnt (fx+ 1 t-global))
+                           (p-cnt (fx/ (fx* f-cnt (fx- f-cnt 1)) 2))
+                           (over-in (fx+ emb-dim p-cnt))
+                           (ro-pr (make-row-offs-vec local-ts))
+                           (total-rows-local (car ro-pr))
+                           (row-offs-vec (cdr ro-pr))
+                           (total-bags-local (fx* t-local b-global))
+                           (nnz-local (fx* total-bags-local pool))
+                           (max-active (if (fx< nnz-local total-rows-local) nnz-local total-rows-local))
+                           (ht-cap (next-pow2 (fx* max-active 4)))
+                           (triu (make-triu-pair-vecs f-cnt))
+                           ;; Local sparse tables & RowWiseAdagrad state (1/W of global embedding VRAM!)
+                           (tables-h (if fast-fill
+                                       (must (rt/rt-fill sess 'f32 (fx* total-rows-local emb-dim) 0.01) "fill tables")
+                                       (must (rt/rt-upload-f32 sess
+                                               (make-seeded-tables-vec t-start local-ts total-rows-local emb-dim))
+                                             "up tables")))
+                           (row-acc-h (must (rt/rt-fill sess 'f32 total-rows-local 0.0) "fill row_acc"))
+                           (row-offs-h (upload-i64-fast! sess row-offs-vec "up row_offs"))
+                           (offsets-h (upload-i32-fast! sess (make-offsets-vec total-bags-local pool) "up offsets"))
+                           (indices-h (upload-i32-fast! sess (make-indices-vec t-start local-ts b-global pool) "up indices"))
+                           ;; Sparse active-row dedup & grad scratch
+                           (ht-keys-h (must (cg/cg-alloc! sess "i32" ht-cap) "ht_keys"))
+                           (ht-slots-h (must (cg/cg-alloc! sess "i32" ht-cap) "ht_slots"))
+                           (active-rows-h (must (cg/cg-alloc! sess "i32" max-active) "active_rows"))
+                           (active-cnt-h (must (cg/cg-alloc! sess "i32" 1) "active_cnt"))
+                           (nnz-slot-h (must (cg/cg-alloc! sess "i32" nnz-local) "nnz_slot"))
+                           (active-grads-h (must (cg/cg-alloc! sess "f32" (fx* max-active emb-dim)) "active_grads"))
+                           ;; Interaction & dense/over buffers (sized for B_local)
+                           (pair-i-h (upload-i32-fast! sess (car triu) "up pair_i"))
+                           (pair-j-h (upload-i32-fast! sess (cdr triu) "up pair_j"))
+                           (dense-x-h (must (rt/rt-upload-f32 sess (make-dense-slice-vec b-start b-local num-dense)) "up dense_x"))
+                           (labels-h (must (rt/rt-upload-f32 sess (make-labels-slice-vec b-start b-local)) "up labels"))
+                           (all-f-h (must (cg/cg-alloc! sess "f32" (fx* b-local (fx* f-cnt emb-dim))) "all_f"))
+                           (d-all-f-h (must (cg/cg-alloc! sess "f32" (fx* b-local (fx* f-cnt emb-dim))) "d_all_f"))
+                           (d-dense-h (must (cg/cg-alloc! sess "f32" (fx* b-local emb-dim)) "d_dense"))
+                           (inter-h (must (cg/cg-alloc! sess "f32" (fx* b-local over-in)) "inter"))
+                           (dlogits-h (must (cg/cg-alloc! sess "f32" b-local) "dlogits"))
+                           (loss-h (must (cg/cg-alloc! sess "f32" 1) "loss"))
+                           (step-buf-h
+                             (let* (((sb !f32-vec) (f32-vec-make 4 1.0))
+                                    ((sb1 !f32-vec) (put sb 0 0.1))
+                                    ((sb2 !f32-vec) (put sb1 1 0.001)))
+                               (must (rt/rt-upload-f32 sess sb2) "up step_buf")))
+                           (dense-ls (alloc-mlp! sess b-local dense-dims num-dense t 200003 nil))
+                           (over-ls (alloc-mlp! sess b-local over-dims over-in nil 900001 nil))
+                           (all-dense-over (append dense-ls over-ls))
+                           (total-dense-params (mlp-param-count all-dense-over 0))
+                           ;; Multi-GPU communication fixed buffers (0 when world-size == 1)
+                           (tbe-local-numel (fx* b-global (fx* t-local emb-dim)))
+                           ;; Peer blocks span B_local in AllToAll and B_global in AG/RS.
+                           (peer-batch-stride (if alltoall b-local b-global))
+                           (batch-off (if alltoall 0 b-start))
+                           (exchange-numel (fx* world-size (fx* peer-batch-stride (fx* t-local emb-dim))))
+                           (emb-grad-scale (if alltoall (f64/ 1.0 (f64 world-size)) 1.0))
+                           (tbe-local-out-h (if (fx> world-size 1)
+                                              (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_local_out")
+                                              0))
+                           (emb-fwd-recv-h (if (fx> world-size 1)
+                                             (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_fwd_recv")
+                                             0))
+                           ;; For ReduceScatter, each peer block has zero-filled slices for other sample ranks.
+                           (emb-grad-send-h (cond
+                                             ((fx= world-size 1) 0)
+                                             (alltoall (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_grad_send"))
+                                             (t (must (rt/rt-fill sess 'f32 exchange-numel 0.0) "emb_grad_send"))))
+                           (tbe-dout-in-h (if (fx> world-size 1)
+                                            (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_dout_in")
+                                            0))
+                           (grad-bucket-h (if (fx> world-size 1)
+                                            (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket")
+                                            0))
+                           (grad-bucket-synced-h (if (fx> world-size 1)
+                                                   (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket_synced")
+                                                   0)))
+                      ;; Warm up PTX module + cuBLAS GEMMs WITHOUT mutating any weights or optimizer state!
+                      (emit-sharded-tbe-fwd! sess world-size tables-h row-offs-h indices-h offsets-h all-f-h
+                                             tbe-local-out-h b-global t-local emb-dim f-cnt)
+                      (emit-sharded-dense-fwd-bwd! sess world-size dense-ls over-ls all-dense-over dense-x-h labels-h
+                                                   all-f-h d-all-f-h d-dense-h emb-fwd-recv-h emb-grad-send-h grad-bucket-h
+                                                   pair-i-h pair-j-h inter-h dlogits-h loss-h peer-batch-stride batch-off
+                                                   emb-grad-scale b-local t-local f-cnt emb-dim p-cnt total-dense-params)
+                      (must (rt/rt-sync sess) "sync warmup before capture")
+                      ;; Capture all 5 CUDA Graphs, rolling back earlier graphs on any failure.
+                      (let* ((gid-tbe-fwd
+                               (capture-graph-or-rollback! sess "tbe_fwd" nil
+                                 (lambda ()
+                                   (emit-sharded-tbe-fwd! sess world-size tables-h row-offs-h indices-h offsets-h all-f-h
+                                                          tbe-local-out-h b-global t-local emb-dim f-cnt))))
+                             (gid-dense-infer
+                               (capture-graph-or-rollback! sess "dense_infer" (list gid-tbe-fwd)
+                                 (lambda ()
+                                   (emit-sharded-dense-infer! sess world-size dense-ls over-ls dense-x-h all-f-h
+                                                              emb-fwd-recv-h pair-i-h pair-j-h inter-h
+                                                              peer-batch-stride batch-off b-local t-local f-cnt emb-dim p-cnt))))
+                             (gid-dense-fwd-bwd
+                               (capture-graph-or-rollback! sess "dense_fwd_bwd" (list gid-dense-infer gid-tbe-fwd)
+                                 (lambda ()
+                                   (emit-sharded-dense-fwd-bwd! sess world-size dense-ls over-ls all-dense-over dense-x-h labels-h
+                                                                all-f-h d-all-f-h d-dense-h emb-fwd-recv-h emb-grad-send-h grad-bucket-h
+                                                                pair-i-h pair-j-h inter-h dlogits-h loss-h peer-batch-stride batch-off
+                                                                emb-grad-scale b-local t-local f-cnt emb-dim p-cnt total-dense-params))))
+                             (gid-dense-adam
+                               (capture-graph-or-rollback! sess "dense_adam" (list gid-dense-fwd-bwd gid-dense-infer gid-tbe-fwd)
+                                 (lambda ()
+                                   (emit-sharded-dense-adam! sess world-size all-dense-over grad-bucket-synced-h step-buf-h
+                                                             total-dense-params lr-dense wd-dense))))
+                             (gid-tbe-bwd
+                               (capture-graph-or-rollback! sess "tbe_bwd"
+                                 (list gid-dense-adam gid-dense-fwd-bwd gid-dense-infer gid-tbe-fwd)
+                                 (lambda ()
+                                   (emit-sharded-tbe-bwd! sess world-size tables-h row-acc-h row-offs-h indices-h offsets-h
+                                                          d-all-f-h tbe-dout-in-h ht-keys-h ht-slots-h active-rows-h active-cnt-h
+                                                          nnz-slot-h active-grads-h b-global t-local emb-dim f-cnt
+                                                          ht-cap max-active lr-sparse eps-sparse)))))
+                        (make-shardeddlrm
+                          sess pg-id rank world-size alltoall
+                          b-global b-local t-global t-local emb-dim num-dense
+                          f-cnt p-cnt over-in total-rows-local nnz-local total-dense-params
+                          tables-h row-acc-h
+                          tbe-local-out-h emb-fwd-recv-h emb-grad-send-h tbe-dout-in-h
+                          grad-bucket-h grad-bucket-synced-h
+                          all-f-h d-all-f-h d-dense-h inter-h dlogits-h loss-h step-buf-h
+                          dense-ls over-ls
+                          gid-tbe-fwd gid-dense-infer gid-dense-fwd-bwd
+                          gid-dense-adam gid-tbe-bwd)))))))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (let ((_pop (rt/rt-epoch-pop sess nil)))
+            (error (str (at tr 1))))))))
 
   (def sharded-dlrm-free! ((m ShardedDlrm)) -> any (!io !fs !net !try)
     (let ((sess (shardeddlrm-sess m)))
@@ -756,9 +796,11 @@
           (send (shardeddlrm-tbe-local-out-h m)) (recv (shardeddlrm-emb-fwd-recv-h m)))
       (if (shardeddlrm-alltoall m)
         (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl pooled AllToAll")
-        (let ((h (must (rt/rt-dist-allgather sess pg seq send) "nccl pooled AllGather")))
-          (must (cg/cg-copy-into! sess h recv) "copy pooled embeddings")
-          (must (rt/rt-free sess h) "free gathered embeddings")))))
+        (let* ((h (must (rt/rt-dist-allgather sess pg seq send) "nccl pooled AllGather"))
+               (rc (cg/cg-copy-into! sess h recv))
+               (rf (rt/rt-free sess h)))
+          (must rc "copy pooled embeddings")
+          (must rf "free gathered embeddings")))))
 
   ;; Exchange packed gradients into the fixed TBE input in global sample order.
   (def- exchange-emb-grads! ((m ShardedDlrm) (seq i64)) -> any (!io !fs !net !try)
@@ -766,9 +808,11 @@
           (send (shardeddlrm-emb-grad-send-h m)) (recv (shardeddlrm-tbe-dout-in-h m)))
       (if (shardeddlrm-alltoall m)
         (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl gradient AllToAll")
-        (let ((h (must (rt/rt-dist-reducescatter sess pg seq "mean" send) "nccl gradient ReduceScatter")))
-          (must (cg/cg-copy-into! sess h recv) "copy pooled embedding gradients")
-          (must (rt/rt-free sess h) "free scattered gradients")))))
+        (let* ((h (must (rt/rt-dist-reducescatter sess pg seq "mean" send) "nccl gradient ReduceScatter"))
+               (rc (cg/cg-copy-into! sess h recv))
+               (rf (rt/rt-free sess h)))
+          (must rc "copy pooled embedding gradients")
+          (must rf "free scattered gradients")))))
 
   ;; ---------------------------------------------------------------------------
   ;; Steady-State Execution (Uninstrumented Fast Path)
@@ -809,10 +853,12 @@
           (must (cg/cg-run! sess (shardeddlrm-gid-dense-fwd-bwd m) nil 1) "4gpu tr dense_fb")
           (exchange-emb-grads! m (fx+ seq 1))
           ;; 5. NCCL AllReduce(mean) bucketed dense + over gradients
-          (let ((h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
-                                                  (shardeddlrm-grad-bucket-h m)) "nccl dense allreduce")))
-            (must (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)) "copy ar")
-            (must (rt/rt-free sess h-ar) "free ar"))
+          (let* ((h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
+                                                   (shardeddlrm-grad-bucket-h m)) "nccl dense allreduce"))
+                 (rc (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)))
+                 (rf (rt/rt-free sess h-ar)))
+            (must rc "copy ar")
+            (must rf "free ar"))
           ;; 6. Fused Dense Adam + Sparse TBE Backward & RowWiseAdagrad (CUDA Graphs)
           (must (cg/cg-run! sess (shardeddlrm-gid-dense-adam m) nil 1) "4gpu tr adam")
           (must (cg/cg-run! sess (shardeddlrm-gid-tbe-bwd m) t 1) "4gpu tr tbe_bwd")
@@ -868,9 +914,12 @@
                  (t4 (now-ms))
                  (h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
                                                    (shardeddlrm-grad-bucket-h m)) "prof ar"))
-                 (_ (must (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)) "prof copy ar"))
-                 (_ (must (rt/rt-sync sess) "prof sync ar"))
-                 (_ (must (rt/rt-free sess h-ar) "prof free ar"))
+                 (rc-ar (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)))
+                 (rs-ar (if (eq (car rc-ar) 'ok) (rt/rt-sync sess) rc-ar))
+                 (rf-ar (rt/rt-free sess h-ar))
+                 (_ (must rc-ar "prof copy ar"))
+                 (_ (must rs-ar "prof sync ar"))
+                 (_ (must rf-ar "prof free ar"))
                  (t5 (now-ms))
                  (_ (must (cg/cg-run! sess (shardeddlrm-gid-dense-adam m) t 1) "prof adam"))
                  (t6 (now-ms))
@@ -893,8 +942,10 @@
           (cons seq (f32-vec-ref v 0)))
         (let* ((h-l (must (rt/rt-dist-allreduce sess (shardeddlrm-pg-id m) seq "mean"
                                                 (shardeddlrm-loss-h m)) "allreduce loss"))
-               (v (must (rt/rt-download-f32 sess h-l) "dl loss mgpu")))
-          (must (rt/rt-free sess h-l) "free loss")
+               (rv (rt/rt-download-f32 sess h-l))
+               (rf (rt/rt-free sess h-l))
+               (v (must rv "dl loss mgpu")))
+          (must rf "free loss")
           (cons (fx+ seq 1) (f32-vec-ref v 0))))))
 
   ;; Copies src f32-vec into dst !f32-vec starting at dst-off.
@@ -942,9 +993,14 @@
         (error (cat "f32-vec-max-abs-diff: length mismatch " (str na) " vs " (str nb)))
         (max-diff-loop a b 0 0 0 na 0.0))))
 
+  ;; Computes max absolute error between shard and full[full-off..full-off+len(shard)).
   (def f32-vec-slice-max-abs-diff ((full f32-vec) (full-off i64) (shard f32-vec)) -> f64
-    (let ((ns (f32-vec-len shard)))
-      (max-diff-loop full shard full-off 0 0 ns 0.0)))
+    (let ((nf (f32-vec-len full))
+          (ns (f32-vec-len shard)))
+      (if (or (fx< full-off 0) (fx> (fx+ full-off ns) nf))
+        (error (cat "f32-vec-slice-max-abs-diff: slice [" (str full-off) ", " (str (fx+ full-off ns))
+                    ") out of bounds for length " (str nf)))
+        (max-diff-loop full shard full-off 0 0 ns 0.0))))
 
   (def write-f32-vec-file! ((path str) (fv f32-vec)) -> any (!io !fs)
     (let ((raw (u8-vec->bytes (bc/pack-f32-vec-le fv))))
