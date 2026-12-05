@@ -4550,8 +4550,9 @@ pub fn xa_air_opt_h_inline_multi_blks_ok_p(blocks: Val, b: Val, nb: Val, nrets: 
 }
 
 /// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
-/// `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
-/// callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
+/// `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
+/// with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
+/// per-callee cap and the `<= 6`-block window.
 pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
     if al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_)) {
         None
@@ -4561,7 +4562,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         let valtbl = xa_air_fn_valtbl(fn_);
         let nrets = xa_list_len(xa_air_fn_rets(fn_));
         let pure_p = (xa_air_fn_caps(fn_) == 0);
-        let max_insts = (if al_truthy(pure_p) { 190 } else { 35 });
+        let max_insts = (if al_truthy(pure_p) { 320 } else { 35 });
         if (nb == 1) {
             let blk0 = blocks[0];
             let insts = xa_air_blk_insts(blk0);
@@ -4587,7 +4588,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             } else {
                 None
             }
-        } else if ((nb >= 2) && (nrets <= 1) && ((al_truthy(pure_p) && (nb <= 32)) || (nb <= 6))) {
+        } else if ((nb >= 2) && (nrets <= 1) && ((al_truthy(pure_p) && (nb <= 48)) || (nb <= 6))) {
             let blk0 = blocks[0];
             let blkidx = xa_air_fn_blkidx(fn_);
             if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
@@ -5045,8 +5046,9 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
             } else {
                 ((xa_list_len(dsts) <= 1) && (xa_list_len(dsts) == xa_list_len(xa_air_fn_rets(callee))))
             };
+            let caller_budget = (if (callee_caps == 0) { 360 } else { 200 });
             let can_inline = if al_truthy(xa_air_cap_allowed_p(callee_caps, caller_caps)) {
-                if (al_wrap((added + est_max)) <= 200) {
+                if (al_wrap((added + est_max)) <= caller_budget) {
                     if al_truthy(xa_air_opt_h_inline_args_match_p(cargs, cparams, cur_vt)) {
                         if al_truthy(rets_ok) {
                             xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(callee))
@@ -5243,26 +5245,31 @@ pub fn xa_air_opt_h_inline_fn(fn_: Val, cand_map: Val) -> Val {
     }
 }
 
-/// Applies AIR-H inlining to every function in a module's function list.
-pub fn xa_air_opt_h_inline_fns_loop(fns: Val, cand_map: Val, acc: Val) -> Val {
+/// Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
+pub fn xa_air_opt_h_inline_fns_loop(fns: Val, orig: Val, cand_map: Val, acc: Val, chg: Val) -> Val {
     if fns.is_none() {
-        reverse(acc)
+        if al_truthy(chg) {
+            reverse(acc)
+        } else {
+            orig
+        }
     } else {
-        xa_air_opt_h_inline_fns_loop(tail(fns), cand_map, cons(xa_air_opt_h_inline_fn(head(fns), cand_map), acc))
+        let fn_ = head(fns);
+        let nfn = xa_air_opt_h_inline_fn(fn_, cand_map);
+        xa_air_opt_h_inline_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (if al_truthy(chg) { chg } else { (!(al_eq(nfn, fn_))) }))
     }
 }
 
-/// True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
-/// into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+/// True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
+/// a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
+/// DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
+/// (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
 pub fn xa_air_opt_h_tc_devirt_ok_p(callee: Val) -> Val {
     (
         (!callee.is_none()) &&
         (
             (!al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(callee))) &&
-            (
-                (xa_air_fn_caps(callee) == 0) &&
-                ((xa_air_fn_blocks(callee).len() == 1) && (xa_list_len(xa_air_fn_rets(callee)) == 1))
-            )
+            ((xa_air_fn_caps(callee) == 0) && (xa_list_len(xa_air_fn_rets(callee)) == 1))
         )
     )
 }
@@ -5360,31 +5367,57 @@ pub fn xa_air_opt_h_tc_devirt_fn(fn_: Val, cand_map: Val) -> Val {
     }
 }
 
-/// Devirt every function in the module list before the main inliner runs.
-pub fn xa_air_opt_h_tc_devirt_fns_loop(fns: Val, cand_map: Val, acc: Val) -> Val {
+/// Devirt every function in the module list before the main inliner runs, preserving list identity when unchanged.
+pub fn xa_air_opt_h_tc_devirt_fns_loop(fns: Val, orig: Val, cand_map: Val, acc: Val, chg: Val) -> Val {
     if fns.is_none() {
-        reverse(acc)
+        if al_truthy(chg) {
+            reverse(acc)
+        } else {
+            orig
+        }
     } else {
-        xa_air_opt_h_tc_devirt_fns_loop(tail(fns), cand_map, cons(xa_air_opt_h_tc_devirt_fn(head(fns), cand_map), acc))
+        let fn_ = head(fns);
+        let nfn = xa_air_opt_h_tc_devirt_fn(fn_, cand_map);
+        xa_air_opt_h_tc_devirt_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (if al_truthy(chg) { chg } else { (!(al_eq(nfn, fn_))) }))
     }
 }
 
 /// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-/// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
-/// nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
-/// devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
+/// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
+/// become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
+/// actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
     let cand_map = xa_air_opt_h_inline_build_cands(funcs, data_kinds, HashMap::new());
     if (cand_map.len() == 0) {
         funcs
     } else {
-        let devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, cand_map, None);
+        let devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, funcs, cand_map, None, None);
         let cand_map2 = if al_eq(devirt_fns, funcs) {
             cand_map
         } else {
             xa_air_opt_h_inline_build_cands(devirt_fns, data_kinds, HashMap::new())
         };
-        xa_air_opt_h_inline_fns_loop(devirt_fns, cand_map2, None)
+        let pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, None, None);
+        if al_eq(pass1, devirt_fns) {
+            pass1
+        } else {
+            let cand_p1 = xa_air_opt_h_inline_build_cands(pass1, data_kinds, HashMap::new());
+            let devirt2 = if (cand_p1.len() == 0) {
+                pass1
+            } else {
+                xa_air_opt_h_tc_devirt_fns_loop(pass1, pass1, cand_p1, None, None)
+            };
+            let cand_map3 = if al_eq(devirt2, pass1) {
+                cand_p1
+            } else {
+                xa_air_opt_h_inline_build_cands(devirt2, data_kinds, HashMap::new())
+            };
+            if (cand_map3.len() == 0) {
+                devirt2
+            } else {
+                xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, None, None)
+            }
+        }
     }
 }
 
