@@ -1,16 +1,16 @@
 # ACR Protocol Proofs
 
-[`AcrProtocols.lean`](AcrProtocols.lean) is a dependency-free Lean 4 formalization of five concurrency protocols in the Alien Concurrent Runtime (ACR). It imports only `Std.Tactic` and needs neither Lake nor Mathlib.
+[`AcrProtocols.lean`](AcrProtocols.lean) is a dependency-free Lean 4 formalization of six concurrency protocols in the Alien Concurrent Runtime (ACR). It imports only `Std.Tactic` and needs neither Lake nor Mathlib.
 
 Each protocol is an abstract transition system (`Step`) with an inductive invariant (`Inv`) that is proven to hold for every reachable state (`reachable_inv`). The models are hand-written abstractions of the runtime source listed below, not mechanically extracted from it. The section [Model assumptions](#model-assumptions) lists every simplification.
 
-## Results (28 public theorems)
+## Results (33 public theorems)
 
-The 28 public theorems fall into three groups:
+The 33 public theorems fall into three groups:
 
-- 5 inductive invariants, one `reachable_inv` per protocol. Each is a real induction over every transition.
-- 4 non-vacuity witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model.
-- 19 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
+- 6 inductive invariants, one `reachable_inv` per protocol. Each is a real induction over every transition.
+- 7 non-vacuity witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model (`IOPin.unpinned_wake_can_target_recycled` is the negative control for the unpinned wake).
+- 20 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
 
 None of them is a tautology that holds by `rfl` or by definition alone.
 
@@ -58,6 +58,15 @@ Models one actor across any number of re-armed I/O operations, for both reactor 
 - `IO.io_no_premature_stack_reuse`: while a completer owns the frame, the frame is live and the completion is unpublished.
 - `IO.published_can_still_be_parked` (witness): the gap between publication and wake is reachable. A stronger claim such as "`waitingIO` implies not published" is therefore false of the real protocol, and is replaced by the owed-wake theorems above.
 
+### 2a. Descriptor pin across a reactor wake (`IOPin`)
+
+Refines `IO` with the lifetime of the `AcrActor` descriptor. A completer publishes waiter `+56 = 1` and only then takes `act+64` and sets the `act+216` token (`deliverWake`). An actor that already holds a stale token (left by an earlier completion that it observed before its wake landed) can consume it in its mandatory first park, see `+56`, return, run to its end and be reaped (`exit`) before that wake runs. The reap drops the owner reference, so the descriptor is recycled unless the completer pinned `act+208` before publishing. `pinned` selects the completer: `rt_acr_reactor_wake_list` and, since Wave 4H (`695db7c0`), `rt_acr_wake_batch_on_worker` pin; the #236 `rt_acr_wake_batch_on_worker` (worker-integrated epoll shards, `52bd9407`) did not. Its local fast path `rt_acr_wake_local_io` publishes `+56` only for an actor parked in `ST_WAITING_IO` on the polling worker and under that worker's lock, so the actor cannot run (or exit) before the wake completes; that path needs no pin and is not modeled.
+
+- `IOPin.reachable_inv`: with pinning, completer pins equal the wakes still in flight, a descriptor is live until its owner exits, and an exited owner's descriptor is live exactly while a pin remains.
+- `IOPin.pinned_wake_targets_live_descriptor`: with pinning, every wake still in flight targets a live descriptor.
+- `IOPin.pinned_exit_before_wake_reachable` (witness): with pinning, the owner can exit while a wake is still owed, and the pin keeps the descriptor alive.
+- `IOPin.unpinned_wake_can_target_recycled` (negative control): without the pin, the stale-token trace (`begin`, `completed`, `consume`, `exit`) reaches a state where a wake is owed to a recycled descriptor.
+
 ### 3. Direct recv handoff and `finish_task_switch` locking (`Handoff`)
 
 Models two workers and unboundedly many actors. Roles rotate along any handoff chain (for example A to B to C to A). The modeled steps are:
@@ -86,7 +95,7 @@ Models two workers and unboundedly many actors. Roles rotate along any handoff c
 
 Models two workers, each with its own state:
 
-- `w+176` (sleeping flag);
+- `w+176` (sleep mode: `none`, `futex` for `futex_wait` on `w+32`, or `epoll` for an integrated `epoll_pwait` that a claim interrupts with a level-triggered eventfd write);
 - `w+32` (wake sequence) and the saved `wseq_s`;
 - run-queue length;
 - an owed `rt_acr_wake_sleeping_peer` call.
@@ -106,6 +115,9 @@ The workers move through repeated epochs: publish idle intent, recheck, then `fu
 - `Dekker.remote_work_can_wake`: with stealing enabled, a sleeping peer and two or more queued entries imply an enabled `wakeSleepingPeer` step that makes the peer active.
 - `Dekker.single_claim_per_sleep_epoch`: projection; at most one claim wins per epoch.
 - `Dekker.sleep_wake_sleep_reachable` (witness): a worker sleeps, is woken by an enqueue, drains its queue, and sleeps again.
+- `Dekker.epoll_sleep_wake_reachable` (witness): the same cycle in epoll mode, woken through the eventfd.
+
+The model does not cover the futex-to-epoll mode switch when a reactor waiter lands on a futex-sleeping worker's shard (the registrant claims that worker), nor the deadline publication (`sh+40` against `sh+72`) that decides whether a registrant writes the eventfd.
 
 ### 5. Dirty subprocess reaping and forced-exit kill (`DirtyIO`)
 

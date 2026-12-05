@@ -114,9 +114,11 @@
       (assert-ok "fair-after-ok" (eq (nth 0 td) 'timer-ok))
       (assert-ok "fair-rt-nil" (null (nth 1 td)))
       (assert-ok "fair-elapsed" (and (>= (nth 2 td) 25) (< (nth 2 td) 2000))))
+    ;; Under qemu-aarch64 the 300M-iteration spin takes 6-15 s depending only on where the loop lands relative to a
+    ;; guest page boundary (padding user code alone moves it), so wait well past that before calling it lost.
     (let ((sd (recv-match
                 ((list 'sat-done _) 'ok)
-                ((:after 15000) 'timeout-sat))))
+                ((:after 45000) 'timeout-sat))))
       (assert-ok "sat-finished" (eq sd 'ok)))
     (print "PASS t04_recv_match_timers: selective=ok stash_order=ok nil_match=ok recv_timeout=ok after_timers=ok fairness=ok")
     0))
