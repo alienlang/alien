@@ -2694,9 +2694,9 @@ def xa_air_l_rt_builtin_hi(hn):
     elif al_equal(hn, "sys-fd-write-ptr"):
         return [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"]
     elif al_equal(hn, "sys-fd-read-bytes"):
-        return [2, 2, "rt_b_sys_fd_read_bytes", "io"]
+        return [2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"]
     elif al_equal(hn, "sys-fd-write-bytes"):
-        return [4, 4, "rt_b_sys_fd_write_bytes", "io"]
+        return [4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"]
     elif al_equal(hn, "write-file"):
         return [2, 2, "rt_b_write_file", "fs-rw"]
     elif al_equal(hn, "write-stdout"):
@@ -4406,7 +4406,7 @@ def xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_
         mn = nth(0, bi)
         mx = nth(1, bi)
         rtn = nth(2, bi)
-        cap0 = nth(3, bi)
+        cap0 = ("io" if al_truthy(xa_op_stdio_fd_call_p(fn_name, args)) else nth(3, bi))
         cap = (
             None
             if (al_equal(cap0, "dyn") and
@@ -6650,7 +6650,12 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
                 (al_num_eq(argc, 3) or al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
-                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [
+                    xa_air_l_fbip_upd_lbl(hn, args, env, st),
+                    (nth(1, data) if al_eq(tag, sym("prim-call-rt")) else None),
+                    in_tail,
+                    want_mv
+                ], kstk, st)
             elif (al_eq(tag, sym("prim-call-rt")) and
                 al_equal(nth(0, data), "rt_b_send") and
                 al_num_eq(argc, 2) and
@@ -6792,7 +6797,8 @@ def xa_air_l_uniq_upd_idx(bn, argc):
             al_equal(bn, "i32-vec-set") or
             al_equal(bn, "u8-vec-set") or
             al_equal(bn, "u8-vec-copy-str") or
-            al_equal(bn, "map-put"))):
+            al_equal(bn, "map-put") or
+            al_equal(bn, "ffi-read-f64-vec-into!"))):
         return 0
     else:
         return -1
@@ -6863,6 +6869,11 @@ def xa_air_l_fbip_upd_lbl(hn, args, env, st):
     elif al_equal(bn, "u8-vec-copy-str"):
         if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "u8-vec"):
             return "rt_fbip_u8_vec_copy_str"
+        else:
+            return None
+    elif al_equal(bn, "ffi-read-f64-vec-into!"):
+        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "f64-vec"):
+            return "rt_fbip_ffi_read_f64_vec_into"
         else:
             return None
     elif (not (al_equal(bn, "vec-set") or

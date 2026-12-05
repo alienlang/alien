@@ -16731,8 +16731,11 @@
            (t nil)))
         (115
          (cond
-           ((or (equal nm "sys-argv") (equal nm "sys-time-ns")
-                (equal nm "sys-fd-read-bytes") (equal nm "sys-fd-write-bytes")) "io")
+           ((or (equal nm "sys-argv") (equal nm "sys-time-ns")) "io")
+           ;; Any fd: an inherited host fd (3+) is file access on top of `io`; a call on a literal stdio fd needs only
+           ;; `io` (`xa-op-call-required-cap`).
+           ((equal nm "sys-fd-read-bytes") "io+fs-ro")
+           ((equal nm "sys-fd-write-bytes") "io+fs-rw")
            ((or (equal nm "sys-fd-read-ptr") (equal nm "sys-fd-read-exact-ptr") (equal nm "sys-fd-write-ptr")) "io+ffi")
            ((or (equal nm "sys-stat") (equal nm "sys-readdir") (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd")) "fs-ro")
            ((or (equal nm "sys-mkdir") (equal nm "sys-rename") (equal nm "sys-unlink")) "fs-rw")
@@ -16761,23 +16764,48 @@
            (t nil)))
         (else nil)))))
 
-;; A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
+;; Literal stdio fd test for a raw-fd byte builtin call: the first argument is the fixnum 0, 1 or 2.
+(def xa-op-stdio-fd-lit-p (args)
+  (and (pairp args)
+    (let ((a (car args)))
+      (and (numberp a) (not (f64p a)) (or (equal a 0) (equal a 1) (equal a 2))))))
+
+;; Whether `(nm . args)` is a `sys-fd-read-bytes` / `sys-fd-write-bytes` call on a literal stdin, stdout or stderr fd.
+(def xa-op-stdio-fd-call-p (nm args)
+  (and (or (equal nm "sys-fd-read-bytes") (equal nm "sys-fd-write-bytes")) (xa-op-stdio-fd-lit-p args)))
+
+;; Call-site capability of builtin `hname0` on `args`: a raw-fd byte call on a literal stdio fd needs only `io`; any other
+;; call or first-class reference keeps `xa-op-required-cap` (`io+fs-ro` / `io+fs-rw` contain `io`, so -O2 only weakens it).
+(def xa-op-call-required-cap (hname0 args)
+  (if (xa-op-stdio-fd-call-p (xa-bi-name hname0) args) "io" (xa-op-required-cap hname0)))
+
+;; A sandbox can never be granted "jit" or "ffi" (both escape sandbox containment), nor an unknown or internal composite
+;; token (`io+ffi`): only the single capability names the Tier-1 runtime parser (rt_sb_parse_cap_tok) grants survive.
 (def xa-caps-drop-jit ((xs xa-comp-ana-str-list) (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
   (cond
     ((null xs) (reverse acc))
-    ((or (equal (car xs) "jit") (equal (car xs) "ffi")) (xa-caps-drop-jit (cdr xs) acc))
+    ((or (equal (car xs) "jit") (equal (car xs) "ffi") (not (xa-cap-name-valid-p (car xs))))
+     (xa-caps-drop-jit (cdr xs) acc))
     (t (xa-caps-drop-jit (cdr xs) (cons (car xs) acc)))))
 
 ;; Checks whether a required capability is granted by an allowlist, including hierarchy rules (`fs` implies
-;; `fs-ro`/`fs-rw`).
+;; `fs-ro`/`fs-rw`). A composite requirement (`io+ffi`, `io+fs-ro`, `io+fs-rw`) is always split into its parts first, so a
+;; literal composite token in a caller-supplied allowlist (an `xa-jit-sandbox` caps string) never grants it.
 (def xa-cap-allowed-p ((reqcap str) (allowed-list xa-comp-ana-str-list)) -> bool
   (cond
+    ((equal reqcap "io+ffi")
+     (and (xa-str-in-list-p "io" allowed-list) (xa-str-in-list-p "ffi" allowed-list)))
+    ((equal reqcap "io+fs-ro")
+     (and (xa-str-in-list-p "io" allowed-list)
+       (or (xa-str-in-list-p "fs-ro" allowed-list) (xa-str-in-list-p "fs" allowed-list)
+           (xa-str-in-list-p "fs-rw" allowed-list))))
+    ((equal reqcap "io+fs-rw")
+     (and (xa-str-in-list-p "io" allowed-list)
+       (or (xa-str-in-list-p "fs-rw" allowed-list) (xa-str-in-list-p "fs" allowed-list))))
     ((xa-str-in-list-p reqcap allowed-list) t)
     ((equal reqcap "fs-ro")
      (or (xa-str-in-list-p "fs" allowed-list) (xa-str-in-list-p "fs-rw" allowed-list)))
     ((equal reqcap "fs-rw") (xa-str-in-list-p "fs" allowed-list))
-    ((equal reqcap "io+ffi")
-     (and (xa-str-in-list-p "io" allowed-list) (xa-str-in-list-p "ffi" allowed-list)))
     (t
      (and (equal reqcap "fs")
        (xa-str-in-list-p "fs-ro" allowed-list)
@@ -16946,6 +16974,12 @@
        (equal hname "values")
        (equal hname "with-arena"))
      (xa-cap-check-loop (xa-push-exprs-with bnd rem args) allowed exts fnname))
+    ;; A raw-fd byte builtin on a literal stdio fd needs only `io`; any other fd falls through to `io+fs-ro` / `io+fs-rw`.
+    ((and (xa-op-stdio-fd-call-p (xa-bi-name hname) args)
+          (or (xa-bi-alias-p hname) (and (null (xa-sb-has-p hname bnd)) (null (xa-extern-c-p hname exts)))))
+     (if (xa-cap-allowed-p "io" allowed)
+       (xa-cap-check-loop (xa-push-exprs-with bnd rem args) allowed exts fnname)
+       (error (cat "Capability error in " (cat fnname (cat ": " (cat hname " requires capability io")))))))
     (t
      (let ((s1 (xa-push-exprs-with bnd rem args)))
        (xa-cap-check-loop (cons (cons hd bnd) s1) allowed exts fnname)))))
@@ -25105,7 +25139,7 @@
                    (fxor mask (xa-cap-one-mask "ffi")) evs))
                 (t
                  (let* ((bn (xa-bi-name hn))
-                        (rc (xa-op-required-cap bn))
+                        (rc (xa-op-call-required-cap bn args))
                         (hk (xa-fncap-ho-kind bn)))
                    (cond
                      ((equal hk 3)
@@ -35895,6 +35929,15 @@
         (error (cat "Capability error in codegen: " (cat hname (cat " requires capability " rc))))
         t))))
 
+;; `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
+(def xa-o2-pre-call-cap-guard (hname args cspec)
+  (if (null cspec)
+    t
+    (let ((rc (xa-op-call-required-cap hname args)))
+      (if (and (not (null rc)) (null (xa-cap-allowed-p rc (cdr cspec))))
+        (error (cat "Capability error in codegen: " (cat hname (cat " requires capability " rc))))
+        t))))
+
 ;; Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
 (def xa-o2-pre-let-bnds-ok-p (bnds)
   (cond
@@ -35990,7 +36033,7 @@
                 (binfo (xa-builtin-info bn)))
            (cond
              ((null (null binfo))
-              (let* ((_cg (xa-o2-pre-cap-guard bn cspec))
+              (let* ((_cg (xa-o2-pre-call-cap-guard bn args cspec))
                      (_ac (xa-arity-check bn (xa-builtin-arity-range bn (car binfo)) argc)))
                 (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop)))
              ((or (equal hn "t") (equal hn "nil"))
@@ -36984,7 +37027,7 @@
 ;;; ============================================================================
 
 ;; Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-;; `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
+;; `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
 (def xa-cap-one-mask (c)
   (xa-str-case c
     ("io" 1)
@@ -36999,6 +37042,8 @@
     ("dyn" 256)
     ("ffi" 512)
     ("io+ffi" 513)
+    ("io+fs-ro" 3)
+    ("io+fs-rw" 5)
     (t 0)))
 
 ;; Folds a list of capability names into a combined capability bitmask.
@@ -38002,7 +38047,7 @@
                                     (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
                              rem
                              s1)))
-                  (xa-fncap-scan-loop s2 funs (xa-fncap-st-cap st (xa-op-required-cap hn)) effctx)))))))))))
+                  (xa-fncap-scan-loop s2 funs (xa-fncap-st-cap st (xa-op-call-required-cap hn args)) effctx)))))))))))
 
 ;; Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 (def xa-fncap-sym-in-list-p (nm syms)

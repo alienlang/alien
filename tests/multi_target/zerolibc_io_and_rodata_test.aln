@@ -278,7 +278,9 @@
                    "(def- call-free ((f (fn (i64 i64) any)) (p i64) (n i64)) -> i64 (!ffi !dyn) (funcall f p n) 0)\n"
                    "(def- call-write ((f (fn (i64 str i64 i64) i64)) (fd i64) (s str)) -> i64 (!io !dyn)\n"
                    "  (funcall f fd s 0 4))\n"
-                   "(def xa-cli-main () -> i64 (!io !ffi !dyn)\n"
+                   ;; A first-class sys-fd-write-bytes can reach any fd, so its holder needs `fs-rw` on top of `io`
+                   ;; (only a direct call on a literal stdio fd needs just `io`).
+                   "(def xa-cli-main () -> i64 (!io !fs-rw !ffi !dyn)\n"
                    "  (let* ((af ffi-alloc-buf)\n"
                    "         (ff ffi-free-buf)\n"
                    "         (wf sys-fd-write-bytes)\n"

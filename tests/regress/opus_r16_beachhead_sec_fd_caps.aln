@@ -1,0 +1,180 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus audit 60a8bb1c HIGH-1 (Meta beachhead W4): sys-fd-read-bytes and sys-fd-write-bytes needed only `io`, so code
+;; run in xa-jit-sandbox with caps "io", or any --caps io binary, could read and write every inherited host fd (the
+;; audit ran it as `3<secret.txt 4>>host_log.txt`). A literal stdio fd (0, 1, 2) still needs only `io`; any other fd
+;; needs `io+fs-ro` (read) or `io+fs-rw` (write), statically and in the Tier-1 runtime. Part 1 calls the runtime
+;; entries straight through a JIT trampoline, bypassing every static check; part 2 runs the audit's exploit end to end.
+
+;; Build an x86-64 JIT trampoline package invoking a runtime helper by address inside the sandbox.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking a runtime helper by address inside the sandbox.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Sandbox JIT compiler hook resolving a named runtime entry point into an arch-appropriate trampoline.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Classify a trampoline sandbox result: `(ok value)` (a read reports its byte count), or `cap` / `io` for the
+;; runtime's capability-violation and file-I/O errors.
+(def- fdc-class (r)
+  (cond
+    ((eq (at r 0) 'ok)
+     (let ((v (at r 1)))
+       (list 'ok (if (u8-vecp v) (u8-vec-len v) v))))
+    ((equal (at r 1) "Capability violation") 'cap)
+    ((fx>= (string-find (at r 1) "I/O error" 0) 0) 'io)
+    (t (at r 1))))
+
+;; Run one raw-fd runtime entry inside Tier-1 with `caps`, bypassing the static checks, and classify the outcome.
+(def- fdc-rt (rt arity args caps) !jit
+  (fdc-class (xa-jit-sandbox (list rt arity) "run" args caps 1048576 100000)))
+
+;; Runtime matrix: stdio under `io` passes; fd 3/4, fd -1 and caps `none` / `fs` (no `io`) are denied; `fs-ro` grants
+;; reads but not writes; the granted calls reach the kernel and fail with EBADF on the unopened fd 99.
+(def- fdc-runtime () !jit
+  (list (fdc-rt "rt_b_sys_fd_read_bytes" 2 (list 0 16) "io")
+        (fdc-rt "rt_b_sys_fd_write_bytes" 4 (list 2 "e" 0 0) "io")
+        (fdc-rt "rt_b_sys_fd_read_bytes" 2 (list 3 16) "io")
+        (fdc-rt "rt_b_sys_fd_write_bytes" 4 (list 4 "x" 0 1) "io")
+        (fdc-rt "rt_b_sys_fd_read_bytes" 2 (list -1 16) "io")
+        (fdc-rt "rt_b_sys_fd_read_bytes" 2 (list 3 16) "none")
+        (fdc-rt "rt_b_sys_fd_read_bytes" 2 (list 0 16) "fs")
+        (fdc-rt "rt_b_sys_fd_write_bytes" 4 (list 99 "x" 0 1) "io,fs-ro")
+        (fdc-rt "rt_b_sys_fd_read_bytes" 2 (list 99 16) "io,fs-ro")
+        (fdc-rt "rt_b_sys_fd_write_bytes" 4 (list 99 "x" 0 1) "io,fs")))
+
+;; The audit's exploit as a function declaring `decl`: slurp host fd 3 and append it to host fd 4.
+(def- fdc-exploit-src (decl)
+  (cat "(def main () -> i64 " decl "\n"
+       "  (let* ((s (sys-fd-read-bytes 3 4096))\n"
+       "         (n (u8-vec-len s))\n"
+       "         (w (sys-fd-write-bytes 4 s 0 n)))\n"
+       "    (print (cat \"LEAKED \" (str n)))\n"
+       "    0))\n"))
+
+;; The same exploit as unannotated top-level forms, checked only by the --caps allowlist.
+(def- fdc-toplevel-src ()
+  "(print (u8-vec-len (sys-fd-read-bytes 3 4096)))\n(sys-fd-write-bytes 4 \"PWN\" 0 3)\n")
+
+;; A legitimate stdio program (literal fds 0 and 1) that must keep compiling and running under --caps io.
+(def- fdc-stdio-src ()
+  (cat "(def main () -> i64 !io\n"
+       "  (let* ((s (sys-fd-read-bytes 0 64))\n"
+       "         (w (sys-fd-write-bytes 1 \"STDIO-OK:\" 0 9))\n"
+       "         (w2 (sys-fd-write-bytes 1 s 0 (u8-vec-len s))))\n"
+       "    0))\n"))
+
+;; xa-jit-sandbox driver for the real JIT compiler, caps "io": fd 3/4 reads and writes (declared `!fs`, plain `!io`,
+;; and through a first-class reference) must all be refused, while a stderr write still runs.
+(def- fdc-driver-src ()
+  (cat "(def sbr (forms) !jit (at (xa-jit-sandbox forms \"probe\" nil \"io\" 1048576 1000000) 0))\n"
+       "(def main () (!io !jit)\n"
+       "  (print (list\n"
+       "    (sbr '((def probe () (!io !fs) (let ((s (sys-fd-read-bytes 3 4096))) (sys-fd-write-bytes 4 s 0 (u8-vec-len s))))))\n"
+       "    (sbr '((def probe () !io (sys-fd-read-bytes 3 4096))))\n"
+       "    (sbr '((def probe () !io (sys-fd-write-bytes 4 \"PWN\" 0 3))))\n"
+       "    (sbr '((def probe () (!io !dyn) (let ((f sys-fd-write-bytes)) (funcall f 4 \"PWN\" 0 3)))))\n"
+       "    (sbr '((def probe () !io (sys-fd-write-bytes 2 \"\" 0 0))))))\n"
+       "  0)\n"))
+
+;; Compile `src` with build/alien under `caps`; returns (rc . stdout+stderr) and leaves the binary at `bin`.
+(def- fdc-compile (src bin caps) !exec
+  (let ((r (sys-exec (list "./build/alien" "--file" src "--out-elf" bin "--caps" caps) "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; Whether compiling `src` under `caps` fails with `needle` in the diagnostics.
+(def- fdc-rejects (src bin caps needle) !exec
+  (let ((r (fdc-compile src bin caps)))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) needle 0) 0))))
+
+;; Part 2: static rejection under --caps io, the legitimate stdio and fs paths, and the sandbox exploit run with a
+;; secret on fd 3 and a host log on fd 4 (which must stay empty).
+(def- fdc-e2e (dir) (!io !fs !exec)
+  (let* ((_mk (sys-mkdir dir))
+         (secret (cat dir "/secret.txt"))
+         (hlog (cat dir "/host_log.txt"))
+         (ex1 (cat dir "/ex_io.aln"))
+         (ex2 (cat dir "/ex_fs.aln"))
+         (ex3 (cat dir "/ex_top.aln"))
+         (okp (cat dir "/stdio.aln"))
+         (drv (cat dir "/drv.aln"))
+         (bin (cat dir "/bin"))
+         (_w1 (write-file secret "TOP-SECRET-API-KEY=hunter2\n"))
+         (_w2 (write-file hlog ""))
+         (_w3 (write-file ex1 (fdc-exploit-src "!io")))
+         (_w4 (write-file ex2 (fdc-exploit-src "(!io !fs)")))
+         (_w5 (write-file ex3 (fdc-toplevel-src)))
+         (_w6 (write-file okp (fdc-stdio-src)))
+         (_w7 (write-file drv (fdc-driver-src)))
+         (s1 (fdc-rejects ex1 bin "io" "requires !fs-ro"))
+         (s2 (fdc-rejects ex2 bin "io" "declared !fs not allowed"))
+         (s3 (fdc-rejects ex3 bin "io" "requires capability io+fs-r"))
+         (s4 (and (fx= (car (fdc-compile okp bin "io")) 0)
+                  (fx= (string-find (cadr (sys-exec (list bin "--call" "main") "hello")) "STDIO-OK:hello" 0) 0)))
+         (s5 (and (fx= (car (fdc-compile ex2 bin "io,fs")) 0)
+                  (fx= (string-find (cadr (sys-exec (list "/bin/sh" "-c" "exec \"$0\" --call main 3<\"$1\" 4>>/dev/null"
+                                                          bin secret)
+                                                    ""))
+                                    "LEAKED 27" 0)
+                       0)))
+         (sb (sys-exec (list "/bin/sh" "-c" "exec ./build/alien-compiler --jit-aln \"$0\" --call main 3<\"$1\" 4>>\"$2\""
+                             drv secret hlog)
+                       ""))
+         (out (cadr sb))
+         (nl (string-find out "\n" 0))
+         (line (if (fx< nl 0) out (sub out 0 nl)))
+         (leaked (read-file hlog))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (list (list s1 s2 s3 s4 s5) line (equal leaked ""))))
+
+;; Entry point: the runtime matrix, then the end-to-end exploit checks in a private temporary directory.
+(def main () (!io !fs !exec !jit)
+  (list (fdc-runtime) (fdc-e2e (cat "/tmp/opus_r16_fdcaps_" (str (sys-time-ns))))))

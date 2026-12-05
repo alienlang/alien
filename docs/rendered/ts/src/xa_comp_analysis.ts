@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2586 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2590 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -24816,11 +24816,12 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
       }
       case 115n:
       {
-        if ((al_equal(nm, "sys-argv") ||
-          al_equal(nm, "sys-time-ns") ||
-          al_equal(nm, "sys-fd-read-bytes") ||
-          al_equal(nm, "sys-fd-write-bytes"))) {
+        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns"))) {
           return "io";
+        } else if (al_equal(nm, "sys-fd-read-bytes")) {
+          return "io+fs-ro";
+        } else if (al_equal(nm, "sys-fd-write-bytes")) {
+          return "io+fs-rw";
         } else if ((al_equal(nm, "sys-fd-read-ptr") ||
           al_equal(nm, "sys-fd-read-exact-ptr") ||
           al_equal(nm, "sys-fd-write-ptr"))) {
@@ -24893,11 +24894,52 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
   }
 }
 
-/** A sandbox can never be granted "jit" or "ffi": both escape sandbox containment. */
+/** Literal stdio fd test for a raw-fd byte builtin call: the first argument is the fixnum 0, 1 or 2. */
+export function xaOpStdioFdLitP(args: unknown): unknown {
+  return (
+    pairp(args)
+      ? (() => {
+        const a = head(args);
+        return (
+          numberp(a) &&
+          (al_bool((!f64p(a))) && (al_equal(a, 0n) || (al_equal(a, 1n) || al_equal(a, 2n))))
+        );
+      })()
+      : null
+  );
+}
+
+/** Whether `(nm . args)` is a `sys-fd-read-bytes` / `sys-fd-write-bytes` call on a literal stdin, stdout or stderr fd. */
+export function xaOpStdioFdCallP(nm: unknown, args: unknown): unknown {
+  return (
+    (al_equal(nm, "sys-fd-read-bytes") || al_equal(nm, "sys-fd-write-bytes"))
+      ? xaOpStdioFdLitP(args)
+      : null
+  );
+}
+
+/**
+ * Call-site capability of builtin `hname0` on `args`: a raw-fd byte call on a literal stdio fd needs only `io`; any other
+ * call or first-class reference keeps `xa-op-required-cap` (`io+fs-ro` / `io+fs-rw` contain `io`, so -O2 only weakens it).
+ */
+export function xaOpCallRequiredCap(hname0: unknown, args: unknown): unknown {
+  if (al_truthy(xaOpStdioFdCallP(xaBiName(hname0), args))) {
+    return "io";
+  } else {
+    return xaOpRequiredCap(hname0);
+  }
+}
+
+/**
+ * A sandbox can never be granted "jit" or "ffi" (both escape sandbox containment), nor an unknown or internal composite
+ * token (`io+ffi`): only the single capability names the Tier-1 runtime parser (rt_sb_parse_cap_tok) grants survive.
+ */
 export function xaCapsDropJit(xs: XaCompAnaStrList, acc: XaCompAnaStrList): XaCompAnaStrList {
   if ((xs === null)) {
     return reverse(acc);
-  } else if ((al_equal(head(xs), "jit") || al_equal(head(xs), "ffi"))) {
+  } else if ((al_equal(head(xs), "jit") ||
+    al_equal(head(xs), "ffi") ||
+    (!al_truthy(xaCapNameValidP(head(xs)))))) {
     return xaCapsDropJit(tail(xs), acc);
   } else {
     return xaCapsDropJit(tail(xs), cons(head(xs), acc));
@@ -24906,17 +24948,33 @@ export function xaCapsDropJit(xs: XaCompAnaStrList, acc: XaCompAnaStrList): XaCo
 
 /**
  * Checks whether a required capability is granted by an allowlist, including hierarchy rules (`fs` implies
- * `fs-ro`/`fs-rw`).
+ * `fs-ro`/`fs-rw`). A composite requirement (`io+ffi`, `io+fs-ro`, `io+fs-rw`) is always split into its parts first, so a
+ * literal composite token in a caller-supplied allowlist (an `xa-jit-sandbox` caps string) never grants it.
  */
 export function xaCapAllowedP(reqcap: string, allowedList: XaCompAnaStrList): boolean {
-  if (al_truthy(xaStrInListP(reqcap, allowedList))) {
+  if (al_equal(reqcap, "io+ffi")) {
+    return (al_truthy(xaStrInListP("io", allowedList)) ? xaStrInListP("ffi", allowedList) : null);
+  } else if (al_equal(reqcap, "io+fs-ro")) {
+    return (
+      al_truthy(xaStrInListP("io", allowedList))
+        ? al_or(
+          xaStrInListP("fs-ro", allowedList),
+          () => al_or(xaStrInListP("fs", allowedList), () => xaStrInListP("fs-rw", allowedList))
+        )
+        : null
+    );
+  } else if (al_equal(reqcap, "io+fs-rw")) {
+    return (
+      al_truthy(xaStrInListP("io", allowedList))
+        ? al_or(xaStrInListP("fs-rw", allowedList), () => xaStrInListP("fs", allowedList))
+        : null
+    );
+  } else if (al_truthy(xaStrInListP(reqcap, allowedList))) {
     return true;
   } else if (al_equal(reqcap, "fs-ro")) {
     return al_or(xaStrInListP("fs", allowedList), () => xaStrInListP("fs-rw", allowedList));
   } else if (al_equal(reqcap, "fs-rw")) {
     return xaStrInListP("fs", allowedList);
-  } else if (al_equal(reqcap, "io+ffi")) {
-    return (al_truthy(xaStrInListP("io", allowedList)) ? xaStrInListP("ffi", allowedList) : null);
   } else {
     return (
       al_equal(reqcap, "fs")
@@ -25148,6 +25206,14 @@ export function xaCapCheckForm(hd: unknown, hname: unknown, args: unknown, bnd: 
     al_equal(hname, "values") ||
     al_equal(hname, "with-arena"))) {
     return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname);
+  } else if ((al_truthy(xaOpStdioFdCallP(xaBiName(hname), args)) &&
+    (al_truthy(xaBiAliasP(hname)) ||
+      ((xaSbHasP(hname, bnd) === null) && (xaExternCP(hname, exts) === null))))) {
+    if (al_truthy(xaCapAllowedP("io", allowed))) {
+      return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname);
+    } else {
+      throw new Error(("Capability error in " + (fnname + (": " + (hname + " requires capability io")))));
+    }
   } else {
     const s1 = xaPushExprsWith(bnd, rem, args);
     return xaCapCheckLoop(cons(cons(hd, bnd), s1), allowed, exts, fnname);
@@ -37044,7 +37110,7 @@ export function xaGtypLamEffLoop(stk: unknown, env: unknown, state: unknown, sub
           return xaGtypLamEffLoop(xaPushExprsWith(shad, rem, args), env, state, subst, (mask | xaCapOneMask("ffi")), evs);
         } else {
           const bn = xaBiName(hn);
-          const rc = xaOpRequiredCap(bn);
+          const rc = xaOpCallRequiredCap(bn, args);
           const hk = xaFncapHoKind(bn);
           if (al_equal(hk, 3n)) {
             if ((pairp(args) === null)) {
@@ -52306,6 +52372,20 @@ export function xaO2PreCapGuard(hname: unknown, cspec: unknown): unknown {
   }
 }
 
+/** `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`). */
+export function xaO2PreCallCapGuard(hname: unknown, args: unknown, cspec: unknown): unknown {
+  if ((cspec === null)) {
+    return true;
+  } else {
+    const rc = xaOpCallRequiredCap(hname, args);
+    if (((!(rc === null)) && (xaCapAllowedP(rc, tail(cspec)) === null))) {
+      throw new Error(("Capability error in codegen: " + (hname + (" requires capability " + rc))));
+    } else {
+      return true;
+    }
+  }
+}
+
 /** Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck. */
 export function xaO2PreLetBndsOkP(bnds: unknown): unknown {
   if ((bnds === null)) {
@@ -52447,7 +52527,7 @@ export function xaO2PreCheckCall(hn: unknown, args: unknown, argc: unknown, lex:
       const bn = xaBiName(hn);
       const binfo = xaBuiltinInfo(bn);
       if ((al_bool((binfo === null)) === null)) {
-        const _cg = xaO2PreCapGuard(bn, cspec);
+        const _cg = xaO2PreCallCapGuard(bn, args, cspec);
         const _ac = xaArityCheck(bn, xaBuiltinArityRange(bn, head(binfo)), argc);
         return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop);
       } else if ((al_equal(hn, "t") || al_equal(hn, "nil"))) {
@@ -53832,10 +53912,10 @@ export function xaO2FunctionSingleRetP(callee: unknown, funs: unknown, globs: un
 
 /**
  * Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
- * `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
+ * `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
  */
 export function xaCapOneMask(c: unknown): unknown {
-  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), "io+ffi"(513n), t(0n));
+  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), "io+ffi"(513n), "io+fs-ro"(3n), "io+fs-rw"(5n), t(0n));
 }
 
 /** Folds a list of capability names into a combined capability bitmask. */
@@ -55463,7 +55543,7 @@ export function xaFncapScanCall(hn: unknown, args: unknown, bnd: unknown, rem: u
             ? rem
             : s1
         );
-        return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpRequiredCap(hn)), effctx);
+        return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpCallRequiredCap(hn, args)), effctx);
       }
     }
   }
