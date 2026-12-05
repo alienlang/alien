@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1029 fns, 0 structs | 115 effectful]
+// [Alien pure view (js) | 1030 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20139,13 +20139,26 @@ function xaObjA64HasFnP(fns, nm) {
 }
 
 /**
- * Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
- * (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
- * never start a thread keep their runtime list and get no extra IR.
+ * Apple and Android objects (pthread-p): replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+ * machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
+ * Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
  */
-function xaObjA64ApplePthreadSwap(appleP, fns) {
-  if ((al_truthy(appleP) && al_truthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")))) {
+function xaObjA64ApplePthreadSwap(pthreadP, fns) {
+  if ((al_truthy(pthreadP) && al_truthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")))) {
     return cons(xaAirRtPalDropFallbackTramp(fns, null), xaAirRtPalA64PthreadTrampIr());
+  } else {
+    return cons(fns, null);
+  }
+}
+
+/**
+ * x86-64 Android (tc-r15) objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+ * machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
+ * Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
+ */
+function xaObjX64AndroidPthreadSwap(androidP, fns) {
+  if ((al_truthy(androidP) && al_truthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")))) {
+    return cons(xaAirRtPalDropFallbackTramp(fns, null), xaAirRtPalX64PthreadTrampIr());
   } else {
     return cons(fns, null);
   }
@@ -20307,7 +20320,8 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const ur = xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
-  const rr = xaObjX64CompileFnsTd(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, null);
+  const pswap = xaObjX64AndroidPthreadSwap(((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null), xaAirModFuncs(rtMod));
+  const rr = xaObjX64CompileFnsTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, null);
   const cmod3 = head(rr);
   const rtIrs = tail(rr);
   const ipr = xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P);
@@ -20317,7 +20331,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
   const t2 = xaAirM4bTrampParSbIrOpts(t1, tcR15P);
-  const trampIr = reverse(xaAirM4bTrampShaniIr(t2));
+  const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
   const expIr = xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, null);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
   const saP = xaObjSaAnchorP(libP, exps, cbs);
@@ -20399,7 +20413,7 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const ur = xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
-  const pswap = xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod));
+  const pswap = xaObjA64ApplePthreadSwap((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), xaAirModFuncs(rtMod));
   const rr = xaObjA64CompileFns(head(pswap), rtLblMap, rtDm, cmod2, raTgt, null);
   const cmod3 = head(rr);
   const rtIrs = tail(rr);
