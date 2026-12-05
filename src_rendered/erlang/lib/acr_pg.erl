@@ -1,0 +1,1561 @@
+% [Alien pure view (erlang) | 87 fns, 7 structs | 14 effectful]
+% effects: spawn=1
+-module(acr_pg).
+-export([pg_protocol_v3/0, pg_max_msg_len/0, pg_max_cols/0, pg_max_rows/0, pg_max_result_bytes/0, pg_max_startup_msgs/0, pg_max_query_msgs/0, pg_max_startup_len/0, pg_max_timeout_ms/0, pg_md5_hex/1, pg_md5_password/3, pg_encode_startup/3, pg_encode_password/1, pg_encode_query/1, pg_encode_terminate/0, pg_encode_copy_fail/1, pg_encode_auth_ok/0, pg_encode_auth_cleartext/0, pg_encode_auth_md5/1, pg_encode_param_status/2, pg_encode_backend_key/2, pg_encode_ready/1, pg_encode_row_desc/1, pg_encode_data_row/1, pg_encode_cmd_complete/1, pg_encode_error/1, pg_decode_msg_at/2, pg_decode_msg/1, pg_error_message/1, pg_connect/6, pg_query/2, pg_close/1]).
+
+%% Metadata describing one column from a PostgreSQL RowDescription message.
+-record(pgcoldesc, {name, table_oid, attr_num, type_oid, type_size, type_mod, fmt_code}).
+
+%% Result of a PostgreSQL simple query containing columns, rows (nil = SQL NULL), and command tag.
+-record(pgqueryresult, {cols, rows, command_tag}).
+
+%% Live PostgreSQL connection handle wrapping its typed actor, startup session metadata, and the
+%% per-request timeout bounding each query end to end.
+-record(pgconn, {actor, backend_pid, backend_secret, params, timeout_ms}).
+
+%% Internal startup state accumulated between authentication and ReadyForQuery.
+-record(pgstartupstate, {pid, secret, params, buf}).
+
+%% Decoded PostgreSQL v3.0 backend wire message.
+%% -type pgmsg() :: {pgauthok} | {pgauthcleartext} | {pgauthmd5, string()} | {pgauthunsupported, integer()} | {pgparamstatus, string(), string()} | {pgbackendkey, integer(), integer()} | {pgreadyforquery, integer()} | {pgrowdesc, list(pgcoldesc())} | {pgdatarow, list(string() | nil)} | {pgcmdcomplete, string()} | {pgemptyquery} | {pgerrorresp, list({integer(), string()})} | {pgnoticeresp, list({integer(), string()})} | {pgunknown, integer(), string()}.
+
+%% Typed request protocol sent to a PostgreSQL connection actor.
+%% -type pgconnmsg() :: {pgreqquery, pid(), integer(), string()} | {pgreqclose, pid(), integer()}.
+
+%% Typed response protocol returned by a PostgreSQL connection actor.
+%% -type pgconnreply() :: {pgqueryreply, integer(), result(pgqueryresult(), string())} | {pgclosereply, integer(), boolean()}.
+
+% module acr_pg
+
+%% PostgreSQL v3.0 protocol version number (3 << 16 = 196608).
+% -spec pg_protocol_v3() -> integer().
+pg_protocol_v3() ->
+    196608.
+
+%% Maximum wire message length accepted (16 MiB, including the 4-byte length field).
+% -spec pg_max_msg_len() -> integer().
+pg_max_msg_len() ->
+    16777216.
+
+%% Maximum number of columns accepted in RowDescription or DataRow.
+% -spec pg_max_cols() -> integer().
+pg_max_cols() ->
+    4096.
+
+%% Maximum number of rows buffered in a single simple-query result.
+% -spec pg_max_rows() -> integer().
+pg_max_rows() ->
+    100000.
+
+%% Maximum DataRow payload bytes buffered in a single simple-query result (64 MiB).
+% -spec pg_max_result_bytes() -> integer().
+pg_max_result_bytes() ->
+    67108864.
+
+%% Maximum backend messages accepted during startup before ReadyForQuery.
+% -spec pg_max_startup_msgs() -> integer().
+pg_max_startup_msgs() ->
+    4096.
+
+%% Maximum non-DataRow backend messages accepted while one simple query awaits ReadyForQuery.
+% -spec pg_max_query_msgs() -> integer().
+pg_max_query_msgs() ->
+    65536.
+
+%% Maximum StartupMessage length (the PostgreSQL server's own MAX_STARTUP_PACKET_LENGTH).
+% -spec pg_max_startup_len() -> integer().
+pg_max_startup_len() ->
+    10000.
+
+%% Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1.
+% -spec pg_max_timeout_ms() -> integer().
+pg_max_timeout_ms() ->
+    3600000.
+
+make_pgcoldesc(Name, TableOid, AttrNum, TypeOid, TypeSize, TypeMod, FmtCode) -> #pgcoldesc{name = Name, table_oid = TableOid, attr_num = AttrNum, type_oid = TypeOid, type_size = TypeSize, type_mod = TypeMod, fmt_code = FmtCode}.
+pgcoldesc_p(X) -> is_record(X, pgcoldesc).
+pgcoldesc_name(#pgcoldesc{name = Val}) -> Val.
+pgcoldesc_with_name(Rec, Val) -> Rec#pgcoldesc{name = Val}.
+pgcoldesc_table_oid(#pgcoldesc{table_oid = Val}) -> Val.
+pgcoldesc_with_table_oid(Rec, Val) -> Rec#pgcoldesc{table_oid = Val}.
+pgcoldesc_attr_num(#pgcoldesc{attr_num = Val}) -> Val.
+pgcoldesc_with_attr_num(Rec, Val) -> Rec#pgcoldesc{attr_num = Val}.
+pgcoldesc_type_oid(#pgcoldesc{type_oid = Val}) -> Val.
+pgcoldesc_with_type_oid(Rec, Val) -> Rec#pgcoldesc{type_oid = Val}.
+pgcoldesc_type_size(#pgcoldesc{type_size = Val}) -> Val.
+pgcoldesc_with_type_size(Rec, Val) -> Rec#pgcoldesc{type_size = Val}.
+pgcoldesc_type_mod(#pgcoldesc{type_mod = Val}) -> Val.
+pgcoldesc_with_type_mod(Rec, Val) -> Rec#pgcoldesc{type_mod = Val}.
+pgcoldesc_fmt_code(#pgcoldesc{fmt_code = Val}) -> Val.
+pgcoldesc_with_fmt_code(Rec, Val) -> Rec#pgcoldesc{fmt_code = Val}.
+
+make_pgqueryresult(Cols, Rows, CommandTag) -> #pgqueryresult{cols = Cols, rows = Rows, command_tag = CommandTag}.
+pgqueryresult_p(X) -> is_record(X, pgqueryresult).
+pgqueryresult_cols(#pgqueryresult{cols = Val}) -> Val.
+pgqueryresult_with_cols(Rec, Val) -> Rec#pgqueryresult{cols = Val}.
+pgqueryresult_rows(#pgqueryresult{rows = Val}) -> Val.
+pgqueryresult_with_rows(Rec, Val) -> Rec#pgqueryresult{rows = Val}.
+pgqueryresult_command_tag(#pgqueryresult{command_tag = Val}) -> Val.
+pgqueryresult_with_command_tag(Rec, Val) -> Rec#pgqueryresult{command_tag = Val}.
+
+make_pgconn(Actor, BackendPid, BackendSecret, Params, TimeoutMs) -> #pgconn{actor = Actor, backend_pid = BackendPid, backend_secret = BackendSecret, params = Params, timeout_ms = TimeoutMs}.
+pgconn_p(X) -> is_record(X, pgconn).
+pgconn_actor(#pgconn{actor = Val}) -> Val.
+pgconn_with_actor(Rec, Val) -> Rec#pgconn{actor = Val}.
+pgconn_backend_pid(#pgconn{backend_pid = Val}) -> Val.
+pgconn_with_backend_pid(Rec, Val) -> Rec#pgconn{backend_pid = Val}.
+pgconn_backend_secret(#pgconn{backend_secret = Val}) -> Val.
+pgconn_with_backend_secret(Rec, Val) -> Rec#pgconn{backend_secret = Val}.
+pgconn_params(#pgconn{params = Val}) -> Val.
+pgconn_with_params(Rec, Val) -> Rec#pgconn{params = Val}.
+pgconn_timeout_ms(#pgconn{timeout_ms = Val}) -> Val.
+pgconn_with_timeout_ms(Rec, Val) -> Rec#pgconn{timeout_ms = Val}.
+
+make_pgstartupstate(Pid, Secret, Params, Buf) -> #pgstartupstate{pid = Pid, secret = Secret, params = Params, buf = Buf}.
+pgstartupstate_p(X) -> is_record(X, pgstartupstate).
+pgstartupstate_pid(#pgstartupstate{pid = Val}) -> Val.
+pgstartupstate_with_pid(Rec, Val) -> Rec#pgstartupstate{pid = Val}.
+pgstartupstate_secret(#pgstartupstate{secret = Val}) -> Val.
+pgstartupstate_with_secret(Rec, Val) -> Rec#pgstartupstate{secret = Val}.
+pgstartupstate_params(#pgstartupstate{params = Val}) -> Val.
+pgstartupstate_with_params(Rec, Val) -> Rec#pgstartupstate{params = Val}.
+pgstartupstate_buf(#pgstartupstate{buf = Val}) -> Val.
+pgstartupstate_with_buf(Rec, Val) -> Rec#pgstartupstate{buf = Val}.
+
+%% Mask an integer to unsigned 32-bit range (0 .. 4294967295).
+% local
+% -spec u32(integer()) -> integer().
+u32(X) ->
+    (X band 4294967295).
+
+%% Wrapping unsigned 32-bit addition.
+% local
+% -spec u32_plus_(integer(), integer()) -> integer().
+u32_plus_(A, B) ->
+    u32(al_wrap((A + B))).
+
+%% Unsigned 32-bit left rotation by n bits (1 <= n <= 31).
+% local
+% -spec u32_rotl(integer(), integer()) -> integer().
+u32_rotl(V, N) ->
+    u32((al_wrap((V bsl (N band 63))) bor (u32(V) bsr (al_wrap((32 - N)) band 63)))).
+
+%% Encode an integer as 2 big-endian bytes.
+% local
+% -spec encode_i16_be(integer()) -> string().
+encode_i16_be(V) ->
+    (bytes_byte(((V bsr 8) band 255)) ++ bytes_byte((V band 255))).
+
+%% Encode an integer as 4 big-endian bytes.
+% local
+% -spec encode_i32_be(integer()) -> string().
+encode_i32_be(V) ->
+    bytes_concat(
+        [
+            bytes_byte(((V bsr 24) band 255)),
+            bytes_byte(((V bsr 16) band 255)),
+            bytes_byte(((V bsr 8) band 255)),
+            bytes_byte((V band 255))
+        ]
+    ).
+
+%% Decode an unsigned 16-bit big-endian integer at pos.
+% local
+% -spec decode_u16_be(string(), integer()) -> integer().
+decode_u16_be(S, Pos) ->
+    (al_wrap((al_at(S, Pos) bsl 8)) bor al_at(S, al_wrap((Pos + 1)))).
+
+%% Decode a signed 16-bit big-endian integer at pos.
+% local
+% -spec decode_i16_be(string(), integer()) -> integer().
+decode_i16_be(S, Pos) ->
+    U = decode_u16_be(S, Pos),
+    case (U >= 32768) of
+        true -> al_wrap((U - 65536));
+        false -> U
+    end.
+
+%% Decode an unsigned 32-bit big-endian integer at pos.
+% local
+% -spec decode_u32_be(string(), integer()) -> integer().
+decode_u32_be(S, Pos) ->
+    (al_wrap((al_at(S, Pos) bsl 24)) bor (al_wrap((al_at(S, al_wrap((Pos + 1))) bsl 16)) bor (al_wrap((al_at(S, al_wrap((Pos + 2))) bsl 8)) bor al_at(S, al_wrap((Pos + 3)))))).
+
+%% Decode a signed 32-bit big-endian integer at pos.
+% local
+% -spec decode_i32_be(string(), integer()) -> integer().
+decode_i32_be(S, Pos) ->
+    U = decode_u32_be(S, Pos),
+    case (U >= 2147483648) of
+        true -> al_wrap((U - 4294967296));
+        false -> U
+    end.
+
+%% Decode an unsigned 32-bit little-endian integer at pos.
+% local
+% -spec decode_u32_le(string(), integer()) -> integer().
+decode_u32_le(S, Pos) ->
+    (al_at(S, Pos) bor (al_wrap((al_at(S, al_wrap((Pos + 1))) bsl 8)) bor (al_wrap((al_at(S, al_wrap((Pos + 2))) bsl 16)) bor al_wrap((al_at(S, al_wrap((Pos + 3))) bsl 24))))).
+
+%% Return the 64-entry RFC 1321 MD5 sine constant table.
+% local
+% -spec md5_k_table() -> list(integer()).
+md5_k_table() ->
+    al_vec([
+        3614090360,
+        3905402710,
+        606105819,
+        3250441966,
+        4118548399,
+        1200080426,
+        2821735955,
+        4249261313,
+        1770035416,
+        2336552879,
+        4294925233,
+        2304563134,
+        1804603682,
+        4254626195,
+        2792965006,
+        1236535329,
+        4129170786,
+        3225465664,
+        643717713,
+        3921069994,
+        3593408605,
+        38016083,
+        3634488961,
+        3889429448,
+        568446438,
+        3275163606,
+        4107603335,
+        1163531501,
+        2850285829,
+        4243563512,
+        1735328473,
+        2368359562,
+        4294588738,
+        2272392833,
+        1839030562,
+        4259657740,
+        2763975236,
+        1272893353,
+        4139469664,
+        3200236656,
+        681279174,
+        3936430074,
+        3572445317,
+        76029189,
+        3654602809,
+        3873151461,
+        530742520,
+        3299628645,
+        4096336452,
+        1126891415,
+        2878612391,
+        4237533241,
+        1700485571,
+        2399980690,
+        4293915773,
+        2240044497,
+        1873313359,
+        4264355552,
+        2734768916,
+        1309151649,
+        4149444226,
+        3174756917,
+        718787259,
+        3951481745
+    ]).
+
+%% Return the 64-entry RFC 1321 MD5 per-round rotation shift counts.
+% local
+% -spec md5_s_table() -> list(integer()).
+md5_s_table() ->
+    al_vec([
+        7,
+        12,
+        17,
+        22,
+        7,
+        12,
+        17,
+        22,
+        7,
+        12,
+        17,
+        22,
+        7,
+        12,
+        17,
+        22,
+        5,
+        9,
+        14,
+        20,
+        5,
+        9,
+        14,
+        20,
+        5,
+        9,
+        14,
+        20,
+        5,
+        9,
+        14,
+        20,
+        4,
+        11,
+        16,
+        23,
+        4,
+        11,
+        16,
+        23,
+        4,
+        11,
+        16,
+        23,
+        4,
+        11,
+        16,
+        23,
+        6,
+        10,
+        15,
+        21,
+        6,
+        10,
+        15,
+        21,
+        6,
+        10,
+        15,
+        21,
+        6,
+        10,
+        15,
+        21
+    ]).
+
+%% Produce a string of count zero bytes.
+% local
+% -spec zero_bytes(integer(), list(string())) -> string().
+zero_bytes(Count, Acc) ->
+    case (Count =< 0) of
+        true -> bytes_concat(Acc);
+        false -> zero_bytes(al_wrap((Count - 1)), al_cons(bytes_byte(0), Acc))
+    end.
+
+%% Pad input bytes per RFC 1321 (0x80 + zeros to 56 mod 64 + 64-bit LE bit length).
+% local
+% -spec md5_pad(string()) -> string().
+md5_pad(Msg) ->
+    N = al_len(Msg),
+    Rem = al_mod(al_wrap((N + 1)), 64),
+    PadZeros = case (Rem =< 56) of
+        true -> al_wrap((56 - Rem));
+        false -> al_wrap((120 - Rem))
+    end,
+    BitLo = u32(al_wrap((N bsl 3))),
+    BitHi = u32((N bsr 29)),
+    bytes_concat([Msg, bytes_byte(128), zero_bytes(PadZeros, nil), bytes_u32(BitLo), bytes_u32(BitHi)]).
+
+%% Execute the 64 MD5 compression rounds on one 64-byte block at block-off.
+% local
+% -spec md5_rounds(string(), integer(), list(integer()), list(integer()), integer(), integer(), integer(), integer(), integer()) -> {integer(), integer(), integer(), integer()}.
+md5_rounds(Blk, Off, Ktab, Stab, I, A, B, C, D) ->
+    case (I =:= 64) of
+        true -> al_vec([A, B, C, D]);
+        false ->
+            F = case (I < 16) of
+                true -> u32(((B band C) bor ((B bxor 4294967295) band D)));
+                false -> case (I < 32) of
+                    true -> u32(((D band B) bor ((D bxor 4294967295) band C)));
+                    false -> case (I < 48) of
+                        true -> u32((B bxor (C bxor D)));
+                        false -> u32((C bxor (B bor (D bxor 4294967295))))
+                    end
+                end
+            end,
+            G = case (I < 16) of
+                true -> I;
+                false -> case (I < 32) of
+                    true -> al_mod(al_wrap((al_wrap((5 * I)) + 1)), 16);
+                    false -> case (I < 48) of
+                        true -> al_mod(al_wrap((al_wrap((3 * I)) + 5)), 16);
+                        false -> al_mod(al_wrap((7 * I)), 16)
+                    end
+                end
+            end,
+            Mg = decode_u32_le(Blk, al_wrap((Off + al_wrap((G * 4))))),
+            Ki = al_at(Ktab, I),
+            Si = al_at(Stab, I),
+            Tmp = u32_plus_(A, u32_plus_(F, u32_plus_(Ki, Mg))),
+            Nb = u32_plus_(B, u32_rotl(Tmp, Si)),
+            md5_rounds(Blk, Off, Ktab, Stab, al_wrap((I + 1)), D, Nb, B, C)
+    end.
+
+%% Process all 64-byte blocks of the padded message sequentially.
+% local
+% -spec md5_blocks(string(), integer(), integer(), list(integer()), list(integer()), integer(), integer(), integer(), integer()) -> {integer(), integer(), integer(), integer()}.
+md5_blocks(Padded, N, Off, Ktab, Stab, A, B, C, D) ->
+    case (Off >= N) of
+        true -> al_vec([A, B, C, D]);
+        false ->
+            R = md5_rounds(Padded, Off, Ktab, Stab, 0, A, B, C, D),
+            Na = u32_plus_(A, al_at(R, 0)),
+            Nb = u32_plus_(B, al_at(R, 1)),
+            Nc = u32_plus_(C, al_at(R, 2)),
+            Nd = u32_plus_(D, al_at(R, 3)),
+            md5_blocks(Padded, N, al_wrap((Off + 64)), Ktab, Stab, Na, Nb, Nc, Nd)
+    end.
+
+%% Convert a 4-bit nibble (0..15) to its lowercase ASCII hex character.
+% local
+% -spec hex_nibble(integer()) -> string().
+hex_nibble(V) ->
+    bytes_byte(
+        case (V < 10) of
+            true -> al_wrap((48 + V));
+            false -> al_wrap((87 + V))
+        end
+    ).
+
+%% Convert a byte string to lowercase hexadecimal.
+% local
+% -spec bytes_to_hex_loop(string(), integer(), integer(), list(string())) -> string().
+bytes_to_hex_loop(S, N, I, Acc) ->
+    case (I =:= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            B = al_at(S, I),
+            bytes_to_hex_loop(
+                S,
+                N,
+                al_wrap((I + 1)),
+                [hex_nibble((B band 15)) | al_cons(hex_nibble((B bsr 4)), Acc)]
+            )
+    end.
+
+%% Compute the lowercase 32-character RFC 1321 MD5 hex digest of msg.
+% -spec pg_md5_hex(string()) -> string().
+pg_md5_hex(Msg) ->
+    Padded = md5_pad(Msg),
+    St = md5_blocks(
+        Padded,
+        al_len(Padded),
+        0,
+        md5_k_table(),
+        md5_s_table(),
+        1732584193,
+        4023233417,
+        2562383102,
+        271733878
+    ),
+    Raw = bytes_concat([bytes_u32(al_at(St, 0)), bytes_u32(al_at(St, 1)), bytes_u32(al_at(St, 2)), bytes_u32(al_at(St, 3))]),
+    bytes_to_hex_loop(Raw, 16, 0, nil).
+
+%% Compute the PostgreSQL MD5 authentication password string: "md5" + md5(md5(pw + user) + salt).
+% -spec pg_md5_password(string(), string(), string()) -> string().
+pg_md5_password(User, Password, Salt) ->
+    Inner = pg_md5_hex((Password ++ User)),
+    ("md5" ++ pg_md5_hex((Inner ++ Salt))).
+
+%% Return t iff s contains a NUL byte (which would truncate or inject C-string wire fields).
+% local
+% -spec has_nul(string()) -> boolean().
+has_nul(S) ->
+    (bytes_find_byte(S, 0, 0) >= 0).
+
+%% Return t iff v fits a signed 16-bit wire field.
+% local
+% -spec i16_p(integer()) -> boolean().
+i16_p(V) ->
+    ((V >= -32768) andalso (V =< 32767)).
+
+%% Return t iff v fits a signed 32-bit wire field.
+% local
+% -spec i32_p(integer()) -> boolean().
+i32_p(V) ->
+    ((V >= -2147483648) andalso (V =< 2147483647)).
+
+%% Return t iff v fits an unsigned 32-bit wire field (PostgreSQL OIDs).
+% local
+% -spec u32_p(integer()) -> boolean().
+u32_p(V) ->
+    ((V >= 0) andalso (V =< 4294967295)).
+
+%% Validate (key . val) startup parameters: non-empty NUL-free keys (an empty key would end the
+%% parameter list early) and NUL-free values.
+% local
+% -spec startup_params_ok_p(list({string(), string()})) -> boolean().
+startup_params_ok_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case ((al_len(al_car(al_car(Ps))) =:= 0) orelse
+            al_truthy(has_nul(al_car(al_car(Ps)))) orelse
+            al_truthy(has_nul(al_cdr(al_car(Ps))))) of
+            true -> nil;
+            false -> startup_params_ok_p(al_cdr(Ps))
+        end
+    end.
+
+%% Encode a list of (key . val) startup parameter pairs as NUL-terminated C-strings.
+% local
+% -spec encode_startup_params(list({string(), string()}), list(string())) -> string().
+encode_startup_params(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Kv = al_car(Ps),
+            encode_startup_params(
+                al_cdr(Ps),
+                [bytes_byte(0) | [al_cdr(Kv) | [bytes_byte(0) | al_cons(al_car(Kv), Acc)]]]
+            )
+    end.
+
+%% Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
+%% closed on an empty user, any NUL byte, an empty parameter key, or a frame above PG-MAX-STARTUP-LEN.
+% -spec pg_encode_startup(string(), string(), list({string(), string()})) -> result(string(), string()).
+pg_encode_startup(User, Database, Params) ->
+    Base = al_cons(al_cons("user", User), case (al_len(Database) > 0) of
+    true -> al_cons(al_cons("database", Database), Params);
+    false -> Params
+end),
+    case (al_len(User) =:= 0) of
+        true -> err("protocol: empty Postgres user");
+        false -> case (not al_truthy(startup_params_ok_p(Base))) of
+            true -> err("protocol: NUL byte or empty key in Postgres startup parameters");
+            false -> Pbytes = (encode_startup_params(Base, nil) ++ bytes_byte(0)),
+            Total = al_wrap((8 + al_len(Pbytes))),
+            case (Total > 10000) of
+                true -> err("limit: Postgres StartupMessage exceeds 10000 bytes");
+                false -> ok(bytes_concat([encode_i32_be(Total), encode_i32_be(196608), Pbytes]))
+            end
+        end
+    end.
+
+%% Encode a typed PostgreSQL message: tag(1) + int32(4 + len(body)) + body, failing closed when the
+%% frame would exceed PG-MAX-MSG-LEN (so the 32-bit length can never wrap).
+% local
+% -spec encode_tagged_msg(integer(), string()) -> result(string(), string()).
+encode_tagged_msg(Tag, Body) ->
+    case (al_len(Body) > 16777212) of
+        true -> err("limit: Postgres message body exceeds 16 MiB");
+        false -> ok(bytes_concat([bytes_byte(Tag), encode_i32_be(al_wrap((4 + al_len(Body)))), Body]))
+    end.
+
+%% Encode a tagged message whose body is one NUL-terminated C-string, rejecting embedded NULs.
+% local
+% -spec encode_cstr_msg(integer(), string(), string()) -> result(string(), string()).
+encode_cstr_msg(Tag, S, What) ->
+    case al_truthy(has_nul(S)) of
+        true -> err(("protocol: NUL byte in Postgres " ++ What));
+        false -> encode_tagged_msg(Tag, (S ++ bytes_byte(0)))
+    end.
+
+%% Encode a PostgreSQL PasswordMessage ('p') with NUL-terminated secret.
+% -spec pg_encode_password(string()) -> result(string(), string()).
+pg_encode_password(Secret) ->
+    encode_cstr_msg(112, Secret, "password").
+
+%% Encode a PostgreSQL simple Query ('Q') message with NUL-terminated SQL string.
+% -spec pg_encode_query(string()) -> result(string(), string()).
+pg_encode_query(Sql) ->
+    encode_cstr_msg(81, Sql, "simple-query SQL").
+
+%% Encode a PostgreSQL Terminate ('X') message.
+% -spec pg_encode_terminate() -> string().
+pg_encode_terminate() ->
+    (bytes_byte(88) ++ encode_i32_be(4)).
+
+%% Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
+% -spec pg_encode_copy_fail(string()) -> result(string(), string()).
+pg_encode_copy_fail(Reason) ->
+    encode_cstr_msg(102, Reason, "CopyFail reason").
+
+%% Encode a backend AuthenticationOk ('R', code=0) message.
+% -spec pg_encode_auth_ok() -> string().
+pg_encode_auth_ok() ->
+    (bytes_byte(82) ++ encode_i32_be(8) ++ encode_i32_be(0)).
+
+%% Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
+% -spec pg_encode_auth_cleartext() -> string().
+pg_encode_auth_cleartext() ->
+    (bytes_byte(82) ++ encode_i32_be(8) ++ encode_i32_be(3)).
+
+%% Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
+% -spec pg_encode_auth_md5(string()) -> result(string(), string()).
+pg_encode_auth_md5(Salt) ->
+    case (not (al_len(Salt) =:= 4)) of
+        true -> err("protocol: AuthenticationMD5Password salt must be 4 bytes");
+        false -> encode_tagged_msg(82, (encode_i32_be(5) ++ Salt))
+    end.
+
+%% Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
+% -spec pg_encode_param_status(string(), string()) -> result(string(), string()).
+pg_encode_param_status(Name, Val) ->
+    case (al_truthy(has_nul(Name)) orelse al_truthy(has_nul(Val))) of
+        true -> err("protocol: NUL byte in Postgres ParameterStatus");
+        false -> encode_tagged_msg(83, bytes_concat([Name, bytes_byte(0), Val, bytes_byte(0)]))
+    end.
+
+%% Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
+% -spec pg_encode_backend_key(integer(), integer()) -> result(string(), string()).
+pg_encode_backend_key(Pid, Secret) ->
+    case (al_truthy(i32_p(Pid)) andalso al_truthy(i32_p(Secret))) of
+        true -> encode_tagged_msg(75, (encode_i32_be(Pid) ++ encode_i32_be(Secret)));
+        false -> err("protocol: BackendKeyData pid/secret outside signed 32-bit range")
+    end.
+
+%% Encode a backend ReadyForQuery ('Z') message; status must be 73 ('I'), 84 ('T'), or 69 ('E').
+% -spec pg_encode_ready(integer()) -> result(string(), string()).
+pg_encode_ready(Status) ->
+    case ((Status =:= 73) orelse (Status =:= 84) orelse (Status =:= 69)) of
+        true -> encode_tagged_msg(90, bytes_byte(Status));
+        false -> err("protocol: ReadyForQuery status must be I, T, or E")
+    end.
+
+%% Return t iff every column descriptor has a NUL-free name and in-range wire fields.
+% local
+% -spec col_descs_ok_p(list(pgcoldesc())) -> boolean().
+col_descs_ok_p(Cols) ->
+    case (Cols =:= nil orelse Cols =:= []) of
+        true -> true;
+        false ->
+            C = al_car(Cols),
+            case ((not al_truthy(has_nul(pgcoldesc_name(C)))) andalso
+                al_truthy(u32_p(pgcoldesc_table_oid(C))) andalso
+                al_truthy(i16_p(pgcoldesc_attr_num(C))) andalso
+                al_truthy(u32_p(pgcoldesc_type_oid(C))) andalso
+                al_truthy(i16_p(pgcoldesc_type_size(C))) andalso
+                al_truthy(i32_p(pgcoldesc_type_mod(C))) andalso
+                al_truthy(i16_p(pgcoldesc_fmt_code(C)))) of
+                true -> col_descs_ok_p(al_cdr(Cols));
+                false -> nil
+            end
+    end.
+
+%% Encode all PgColDesc entries for a RowDescription body.
+% local
+% -spec encode_col_descs(list(pgcoldesc()), list(string())) -> string().
+encode_col_descs(Cols, Acc) ->
+    case (Cols =:= nil orelse Cols =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            C = al_car(Cols),
+            Entry = bytes_concat(
+                [
+                    pgcoldesc_name(C),
+                    bytes_byte(0),
+                    encode_i32_be(pgcoldesc_table_oid(C)),
+                    encode_i16_be(pgcoldesc_attr_num(C)),
+                    encode_i32_be(pgcoldesc_type_oid(C)),
+                    encode_i16_be(pgcoldesc_type_size(C)),
+                    encode_i32_be(pgcoldesc_type_mod(C)),
+                    encode_i16_be(pgcoldesc_fmt_code(C))
+                ]
+            ),
+            encode_col_descs(al_cdr(Cols), al_cons(Entry, Acc))
+    end.
+
+%% Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns.
+% -spec pg_encode_row_desc(list(pgcoldesc())) -> result(string(), string()).
+pg_encode_row_desc(Cols) ->
+    case (al_len(Cols) > 4096) of
+        true -> err("limit: RowDescription exceeds 4096 columns");
+        false -> case (not al_truthy(col_descs_ok_p(Cols))) of
+            true -> err("protocol: invalid RowDescription column descriptor");
+            false -> encode_tagged_msg(84, (encode_i16_be(al_len(Cols)) ++ encode_col_descs(Cols, nil)))
+        end
+    end.
+
+%% Encode all field values for a DataRow body (nil encodes as int32 -1 SQL NULL).
+% local
+% -spec encode_row_fields(list(string() | nil), list(string())) -> string().
+encode_row_fields(Fields, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            F = al_car(Fields),
+            Chunk = case (F =:= nil orelse F =:= []) of
+                true -> encode_i32_be(-1);
+                false -> (encode_i32_be(al_len(F)) ++ F)
+            end,
+            encode_row_fields(al_cdr(Fields), al_cons(Chunk, Acc))
+    end.
+
+%% Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields.
+% -spec pg_encode_data_row(list(string() | nil)) -> result(string(), string()).
+pg_encode_data_row(Fields) ->
+    case (al_len(Fields) > 4096) of
+        true -> err("limit: DataRow exceeds 4096 fields");
+        false -> encode_tagged_msg(68, (encode_i16_be(al_len(Fields)) ++ encode_row_fields(Fields, nil)))
+    end.
+
+%% Encode a backend CommandComplete ('C') message.
+% -spec pg_encode_cmd_complete(string()) -> result(string(), string()).
+pg_encode_cmd_complete(Tag) ->
+    encode_cstr_msg(67, Tag, "CommandComplete tag").
+
+%% Return t iff every error field has a non-zero code byte and a NUL-free value.
+% local
+% -spec err_fields_ok_p(list({integer(), string()})) -> boolean().
+err_fields_ok_p(Fields) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> true;
+        false -> case ((al_car(al_car(Fields)) < 1) orelse
+            (al_car(al_car(Fields)) > 255) orelse
+            al_truthy(has_nul(al_cdr(al_car(Fields))))) of
+            true -> nil;
+            false -> err_fields_ok_p(al_cdr(Fields))
+        end
+    end.
+
+%% Encode error/notice field pairs followed by a terminating NUL byte.
+% local
+% -spec encode_err_fields(list({integer(), string()}), list(string())) -> string().
+encode_err_fields(Fields, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> bytes_concat(lists:reverse(al_cons(bytes_byte(0), Acc)));
+        false ->
+            Kv = al_car(Fields),
+            encode_err_fields(
+                al_cdr(Fields),
+                [bytes_byte(0) | [al_cdr(Kv) | al_cons(bytes_byte(al_car(Kv)), Acc)]]
+            )
+    end.
+
+%% Encode a backend ErrorResponse ('E') message from (field-code . text) pairs.
+% -spec pg_encode_error(list({integer(), string()})) -> result(string(), string()).
+pg_encode_error(Fields) ->
+    case al_truthy(err_fields_ok_p(Fields)) of
+        true -> encode_tagged_msg(69, encode_err_fields(Fields, nil));
+        false -> err("protocol: invalid ErrorResponse field code or NUL in text")
+    end.
+
+%% Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
+% local
+% -spec read_cstr(string(), integer(), integer()) -> result({string(), integer()}, string()).
+read_cstr(Buf, Pos, End) ->
+    case (Pos >= End) of
+        true -> err("protocol: missing NUL terminator in Postgres string");
+        false ->
+            Nul = bytes_find_byte(Buf, Pos, 0),
+            case ((Nul < 0) orelse (Nul >= End)) of
+                true -> err("protocol: unterminated C-string in Postgres message");
+                false -> ok(al_cons(al_sub(Buf, Pos, Nul), al_wrap((Nul + 1))))
+            end
+    end.
+
+%% Decode rem column descriptors from a RowDescription body that must end exactly at end.
+% local
+% -spec decode_row_desc_cols(string(), integer(), integer(), integer(), list(pgcoldesc())) -> result(list(pgcoldesc()), string()).
+decode_row_desc_cols(Buf, Pos, End, Rem, Acc) ->
+    case (Rem =:= 0) of
+        true ->
+            case (Pos =:= End) of
+                true -> ok(lists:reverse(Acc));
+                false -> err("protocol: trailing bytes in RowDescription")
+            end;
+        false ->
+            case read_cstr(Buf, Pos, End) of
+                _ -> err(e);
+                _ -> Name = al_car(np),
+                P = al_cdr(np),
+                case (al_wrap((P + 18)) > End) of
+                    true -> err("protocol: truncated RowDescription column metadata");
+                    false ->
+                        Col = make_pgcoldesc(
+                            Name,
+                            decode_u32_be(Buf, P),
+                            decode_i16_be(Buf, al_wrap((P + 4))),
+                            decode_u32_be(Buf, al_wrap((P + 6))),
+                            decode_i16_be(Buf, al_wrap((P + 10))),
+                            decode_i32_be(Buf, al_wrap((P + 12))),
+                            decode_i16_be(Buf, al_wrap((P + 16)))
+                        ),
+                        decode_row_desc_cols(Buf, al_wrap((P + 18)), End, al_wrap((Rem - 1)), al_cons(Col, Acc))
+                end;
+                _ -> nil
+            end
+    end.
+
+%% Decode rem column values from a DataRow body that must end exactly at end.
+% local
+% -spec decode_data_row_fields(string(), integer(), integer(), integer(), list(string() | nil)) -> result(list(string() | nil), string()).
+decode_data_row_fields(Buf, Pos, End, Rem, Acc) ->
+    case (Rem =:= 0) of
+        true -> case (Pos =:= End) of
+            true -> ok(lists:reverse(Acc));
+            false -> err("protocol: trailing bytes in DataRow")
+        end;
+        false -> case (al_wrap((Pos + 4)) > End) of
+            true -> err("protocol: truncated DataRow column length");
+            false -> Flen = decode_i32_be(Buf, Pos),
+            Vstart = al_wrap((Pos + 4)),
+            case (Flen =:= -1) of
+                true -> decode_data_row_fields(Buf, Vstart, End, al_wrap((Rem - 1)), al_cons(nil, Acc));
+                false -> case (Flen < -1) of
+                    true -> err("protocol: invalid negative DataRow field length");
+                    false -> case (Flen > al_wrap((End - Vstart))) of
+                        true -> err("protocol: DataRow field length exceeds message body");
+                        false -> decode_data_row_fields(
+                            Buf,
+                            al_wrap((Vstart + Flen)),
+                            End,
+                            al_wrap((Rem - 1)),
+                            al_cons(al_sub(Buf, Vstart, al_wrap((Vstart + Flen))), Acc)
+                        )
+                    end
+                end
+            end
+        end
+    end.
+
+%% Decode (code . text) pairs from an ErrorResponse or NoticeResponse body whose terminating NUL
+%% must be its last byte.
+% local
+% -spec decode_err_fields(string(), integer(), integer(), list({integer(), string()})) -> result(list({integer(), string()}), string()).
+decode_err_fields(Buf, Pos, End, Acc) ->
+    case (Pos >= End) of
+        true -> err("protocol: ErrorResponse missing terminating NUL byte");
+        false ->
+            Code = al_at(Buf, Pos),
+            case (Code =:= 0) of
+                true ->
+                    case (al_wrap((Pos + 1)) =:= End) of
+                        true -> ok(lists:reverse(Acc));
+                        false -> err("protocol: trailing bytes in ErrorResponse")
+                    end;
+                false ->
+                    case read_cstr(Buf, al_wrap((Pos + 1)), End) of
+                        _ -> err(e);
+                        _ -> decode_err_fields(Buf, al_cdr(sp), End, al_cons(al_cons(Code, al_car(sp)), Acc));
+                        _ -> nil
+                    end
+            end
+    end.
+
+%% Decode a framed backend message body given its tag byte and body bounds [bstart, bend), requiring
+%% every known message to consume its body exactly.
+% local
+% -spec decode_pg_body(integer(), string(), integer(), integer()) -> result(pgmsg(), string()).
+decode_pg_body(Tag, Buf, Bstart, Bend) ->
+    Blen = al_wrap((Bend - Bstart)),
+    case (Tag =:= 82) of
+        true -> case (Blen < 4) of
+            true -> err("protocol: truncated Authentication message");
+            false ->
+                Code = decode_i32_be(Buf, Bstart),
+                case (Code =:= 0) of
+                    true -> case (Blen =:= 4) of
+                        true -> ok({pgauthok});
+                        false -> err("protocol: AuthenticationOk must be 4 bytes")
+                    end;
+                    false -> case (Code =:= 3) of
+                        true -> case (Blen =:= 4) of
+                            true -> ok({pgauthcleartext});
+                            false -> err("protocol: AuthenticationCleartextPassword must be 4 bytes")
+                        end;
+                        false -> case (Code =:= 5) of
+                            true -> case (not (Blen =:= 8)) of
+                                true -> err("protocol: AuthenticationMD5Password requires 4-byte salt");
+                                false -> ok({pgauthmd5, al_sub(Buf, al_wrap((Bstart + 4)), Bend)})
+                            end;
+                            false -> ok({pgauthunsupported, Code})
+                        end
+                    end
+                end
+        end;
+        false -> case (Tag =:= 83) of
+            true -> case read_cstr(Buf, Bstart, Bend) of
+                _ -> err(e);
+                _ -> case read_cstr(Buf, al_cdr(np), Bend) of
+                    _ -> err(e);
+                    _ -> case (al_cdr(vp) =:= Bend) of
+                        true -> ok({pgparamstatus, al_car(np), al_car(vp)});
+                        false -> err("protocol: trailing bytes in ParameterStatus")
+                    end;
+                    _ -> nil
+                end;
+                _ -> nil
+            end;
+            false -> case (Tag =:= 75) of
+                true -> case (not (Blen =:= 8)) of
+                    true -> err("protocol: BackendKeyData must be 8 bytes");
+                    false -> ok({pgbackendkey, decode_i32_be(Buf, Bstart), decode_i32_be(Buf, al_wrap((Bstart + 4)))})
+                end;
+                false -> case (Tag =:= 90) of
+                    true -> case (not (Blen =:= 1)) of
+                        true -> err("protocol: ReadyForQuery must be 1 byte");
+                        false ->
+                            St = al_at(Buf, Bstart),
+                            case ((St =:= 73) orelse (St =:= 84) orelse (St =:= 69)) of
+                                true -> ok({pgreadyforquery, St});
+                                false -> err("protocol: invalid ReadyForQuery transaction status")
+                            end
+                    end;
+                    false -> case (Tag =:= 84) of
+                        true -> case (Blen < 2) of
+                            true -> err("protocol: truncated RowDescription header");
+                            false ->
+                                Ncols = decode_i16_be(Buf, Bstart),
+                                case ((Ncols < 0) orelse (Ncols > 4096)) of
+                                    true -> err("limit: RowDescription column count out of bounds");
+                                    false ->
+                                        case decode_row_desc_cols(Buf, al_wrap((Bstart + 2)), Bend, Ncols, nil) of
+                                            _ -> err(e);
+                                            _ -> ok({pgrowdesc, cols});
+                                            _ -> nil
+                                        end
+                                end
+                        end;
+                        false -> case (Tag =:= 68) of
+                            true -> case (Blen < 2) of
+                                true -> err("protocol: truncated DataRow header");
+                                false ->
+                                    Ncols_1 = decode_i16_be(Buf, Bstart),
+                                    case ((Ncols_1 < 0) orelse (Ncols_1 > 4096)) of
+                                        true -> err("limit: DataRow column count out of bounds");
+                                        false ->
+                                            case decode_data_row_fields(Buf, al_wrap((Bstart + 2)), Bend, Ncols_1, nil) of
+                                                _ -> err(e);
+                                                _ -> ok({pgdatarow, fs});
+                                                _ -> nil
+                                            end
+                                    end
+                            end;
+                            false -> case (Tag =:= 67) of
+                                true -> case read_cstr(Buf, Bstart, Bend) of
+                                    _ -> err(e);
+                                    _ -> case (al_cdr(tp) =:= Bend) of
+                                        true -> ok({pgcmdcomplete, al_car(tp)});
+                                        false -> err("protocol: trailing bytes in CommandComplete")
+                                    end;
+                                    _ -> nil
+                                end;
+                                false -> case (Tag =:= 73) of
+                                    true -> case (Blen =:= 0) of
+                                        true -> ok({pgemptyquery});
+                                        false -> err("protocol: EmptyQueryResponse must be empty")
+                                    end;
+                                    false -> case (Tag =:= 69) of
+                                        true -> case decode_err_fields(Buf, Bstart, Bend, nil) of
+                                            _ -> err(e);
+                                            _ -> ok({pgerrorresp, fs});
+                                            _ -> nil
+                                        end;
+                                        false -> case (Tag =:= 78) of
+                                            true -> case decode_err_fields(Buf, Bstart, Bend, nil) of
+                                                _ -> err(e);
+                                                _ -> ok({pgnoticeresp, fs});
+                                                _ -> nil
+                                            end;
+                                            false -> ok({pgunknown, Tag, al_sub(Buf, Bstart, Bend)})
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Decode one PostgreSQL backend wire frame starting at pos, enforcing the 16 MiB message bound.
+%% Bounds are written as `pos > n - k` so an extreme pos can never wrap the 61-bit fixnum sum.
+% -spec pg_decode_msg_at(string(), integer()) -> result({pgmsg(), integer()}, string()).
+pg_decode_msg_at(Buf, Pos) ->
+    N = al_len(Buf),
+    case (Pos < 0) of
+        true -> err("protocol: negative decode offset");
+        false -> case (Pos > al_wrap((N - 5))) of
+            true -> err("incomplete: awaiting 5-byte Postgres header");
+            false -> Tag = al_at(Buf, Pos),
+            Mlen = decode_i32_be(Buf, al_wrap((Pos + 1))),
+            case (Mlen < 4) of
+                true -> err("limit: Postgres message length < 4");
+                false -> case (Mlen > 16777216) of
+                    true -> err("limit: Postgres message length exceeds 16 MiB");
+                    false -> case (Mlen > al_wrap((N - al_wrap((Pos + 1))))) of
+                        true -> err("incomplete: awaiting Postgres message payload");
+                        false -> Bstart = al_wrap((Pos + 5)),
+                        Bend = al_wrap((al_wrap((Pos + 1)) + Mlen)),
+                        case decode_pg_body(Tag, Buf, Bstart, Bend) of
+                            _ -> err(e);
+                            _ -> ok(al_cons(msg, Bend));
+                            _ -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Decode a single PostgreSQL backend wire message starting at offset 0.
+% -spec pg_decode_msg(string()) -> result(pgmsg(), string()).
+pg_decode_msg(Buf) ->
+    case pg_decode_msg_at(Buf, 0) of
+        _ -> err(e);
+        _ -> ok(al_car(p));
+        _ -> nil
+    end.
+
+%% Find the first field value matching byte code in an ErrorResponse field list.
+% local
+% -spec find_err_field(list({integer(), string()}), integer()) -> string() | nil.
+find_err_field(Fields, Code) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> nil;
+        false ->
+            Kv = al_car(Fields),
+            case (al_car(Kv) =:= Code) of
+                true -> al_cdr(Kv);
+                false -> find_err_field(al_cdr(Fields), Code)
+            end
+    end.
+
+%% Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string.
+% -spec pg_error_message(list({integer(), string()})) -> string().
+pg_error_message(Fields) ->
+    Sev = find_err_field(Fields, 83),
+    Sqlstate = find_err_field(Fields, 67),
+    Msg = find_err_field(Fields, 77),
+    (case (Sev =:= nil orelse Sev =:= []) of
+    true -> "ERROR";
+    false -> Sev
+end ++ case (Sqlstate =:= nil orelse Sqlstate =:= []) of
+    true -> "";
+    false -> (" [" ++ Sqlstate ++ "]")
+end ++ ": " ++ case (Msg =:= nil orelse Msg =:= []) of
+    true -> "unknown Postgres error";
+    false -> Msg
+end).
+
+%% Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+%% before each request, so a late reply to a timed-out request can never match a later one.
+% local
+% !caps: !io
+% -spec fresh_ref() -> integer().
+fresh_ref() ->
+    sys_time_ns().
+
+%% Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
+% local
+% -spec err_incomplete_p(string()) -> boolean().
+err_incomplete_p(Err) ->
+    string_eq_at(Err, 0, "incomplete:").
+
+%% Monotonic deadline in nanoseconds timeout-ms from now.
+% local
+% !caps: !io
+% -spec deadline_after(integer()) -> integer().
+deadline_after(TimeoutMs) ->
+    al_wrap((sys_time_ns() + al_wrap((TimeoutMs * 1000000)))).
+
+%% Milliseconds left before deadline (rounded up), or 0 once it has passed.
+% local
+% !caps: !io
+% -spec remaining_ms(integer()) -> integer().
+remaining_ms(Deadline) ->
+    Left = al_wrap((Deadline - sys_time_ns())),
+    case (Left =< 0) of
+        true -> 0;
+        false -> al_wrap((al_wrap(al_div(Left, 1000000)) + 1))
+    end.
+
+%% Write all bytes of data to fd before deadline.
+% local
+% !caps: !io
+% -spec tcp_write_all(integer(), string(), integer()) -> boolean().
+tcp_write_all(Fd, Data, Deadline) ->
+    Tmo = remaining_ms(Deadline),
+    case (Tmo =< 0) of
+        true -> nil;
+        false ->
+            W = acr_net:acr_tcp_write_opt(Fd, Data, Tmo),
+            ((not (W =:= nil orelse W =:= [])) andalso (W =:= al_len(Data)))
+    end.
+
+%% Encode a fallible frontend message and write it before deadline, returning nil on any failure.
+% local
+% !caps: !io
+% -spec write_msg(integer(), result(string(), string()), integer()) -> boolean().
+write_msg(Fd, Msg, Deadline) ->
+    case Msg of
+        _ -> nil;
+        _ -> tcp_write_all(Fd, wire, Deadline);
+        _ -> nil
+    end.
+
+%% Join a newest-first chunk list into one buffer with a single copy.
+% local
+% -spec join_chunks(list(string())) -> string().
+join_chunks(Chunks) ->
+    case al_null(al_cdr(Chunks)) of
+        true -> al_car(Chunks);
+        false -> bytes_concat(lists:reverse(Chunks))
+    end.
+
+%% Total bytes buf must reach before its leading frame can decode: the 5-byte header, then the exact
+%% frame size the header declares.
+% local
+% -spec pg_need(string()) -> integer().
+pg_need(Buf) ->
+    N = al_len(Buf),
+    case (N < 5) of
+        true -> 5;
+        false ->
+            Mlen = decode_i32_be(Buf, 1),
+            case ((Mlen < 4) orelse (Mlen > 16777216)) of
+                true -> al_wrap((N + 1));
+                false -> al_wrap((1 + Mlen))
+            end
+    end.
+
+%% Accumulate socket chunks without re-copying until total reaches need, then join once and decode.
+% local
+% !caps: !io
+% -spec pg_fill(integer(), list(string()), integer(), integer(), integer()) -> result({pgmsg(), {string(), integer()}}, string()).
+pg_fill(Fd, Chunks, Total, Need, Deadline) ->
+    case (Total >= Need) of
+        true -> read_one_pg_msg(Fd, al_cons(join_chunks(Chunks), 0), Deadline);
+        false ->
+            Tmo = remaining_ms(Deadline),
+            case (Tmo =< 0) of
+                true -> err("io: Postgres request deadline exceeded");
+                false ->
+                    Chunk = acr_net:acr_tcp_read_opt(Fd, 65536, Tmo),
+                    case (Chunk =:= nil orelse Chunk =:= []) of
+                        true -> err("io: TCP read timeout or error");
+                        false -> case (al_len(Chunk) =:= 0) of
+                            true -> err("io: unexpected EOF from Postgres server");
+                            false -> pg_fill(Fd, al_cons(Chunk, Chunks), al_wrap((Total + al_len(Chunk))), Need, Deadline)
+                        end
+                    end
+            end
+    end.
+
+%% Read one complete PostgreSQL backend message at cursor cur (buffer . offset). Buffered messages
+%% decode in place without copying; otherwise the unread tail is compacted once and more is read.
+% local
+% !caps: !io
+% -spec read_one_pg_msg(integer(), {string(), integer()}, integer()) -> result({pgmsg(), {string(), integer()}}, string()).
+read_one_pg_msg(Fd, Cur, Deadline) ->
+    Buf = al_car(Cur),
+    Pos = al_cdr(Cur),
+    case pg_decode_msg_at(Buf, Pos) of
+        _ -> ok([al_car(p) | al_cons(Buf, al_cdr(p))]);
+        _ -> case al_truthy(err_incomplete_p(e)) of
+            true ->
+                Rest = case (Pos =:= 0) of
+                    true -> Buf;
+                    false -> al_sub(Buf, Pos, al_len(Buf))
+                end,
+                pg_fill(Fd, [Rest], al_len(Rest), pg_need(Rest), Deadline);
+            false -> err(e)
+        end;
+        _ -> nil
+    end.
+
+%% Compact a cursor to its unread tail, copying at most once per request.
+% local
+% -spec cur_rest({string(), integer()}) -> string().
+cur_rest(Cur) ->
+    Buf = al_car(Cur),
+    Pos = al_cdr(Cur),
+    case (Pos =:= 0) of
+        true -> Buf;
+        false -> case (Pos >= al_len(Buf)) of
+            true -> "";
+            false -> al_sub(Buf, Pos, al_len(Buf))
+        end
+    end.
+
+%% Drive the PostgreSQL v3.0 startup and authentication loop until ReadyForQuery. auth-st is 0 before
+%% any challenge, 1 after answering the single permitted challenge, and 2 after AuthenticationOk;
+%% ReadyForQuery, ParameterStatus, and BackendKeyData are accepted only once authenticated, and the
+%% loop fails closed after PG-MAX-STARTUP-MSGS messages.
+% local
+% !caps: !io
+% -spec pg_startup_loop(integer(), {string(), integer()}, string(), string(), integer(), integer(), integer(), list({string(), string()}), integer(), integer()) -> result(pgstartupstate(), string()).
+pg_startup_loop(Fd, Cur, User, Password, Deadline, Bpid, Bsec, Params, Steps, AuthSt) ->
+    case case (Steps >= 4096) of
+    true -> err("limit: Postgres startup exceeded 4096 messages");
+    false -> read_one_pg_msg(Fd, Cur, Deadline)
+end of
+        _ -> err(e);
+        _ -> Msg = al_car(p),
+        Nbuf = al_cdr(p),
+        Next = al_wrap((Steps + 1)),
+        case Msg of
+            {pgauthok} -> case (AuthSt =:= 2) of
+                true -> err("protocol: duplicate AuthenticationOk");
+                false -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Bpid, Bsec, Params, Next, 2)
+            end;
+            {pgauthcleartext} -> case (not (AuthSt =:= 0)) of
+                true -> err("auth: repeated or post-authentication challenge rejected");
+                false -> case (not al_truthy(write_msg(Fd, pg_encode_password(Password), Deadline))) of
+                    true -> err("io: failed sending cleartext PasswordMessage");
+                    false -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Bpid, Bsec, Params, Next, 1)
+                end
+            end;
+            {pgauthmd5, Salt} -> case (not (AuthSt =:= 0)) of
+                true -> err("auth: repeated or post-authentication challenge rejected");
+                false -> case (not al_truthy(write_msg(Fd, pg_encode_password(pg_md5_password(User, Password, Salt)), Deadline))) of
+                    true -> err("io: failed sending MD5 PasswordMessage");
+                    false -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Bpid, Bsec, Params, Next, 1)
+                end
+            end;
+            {pgauthunsupported, Code} -> err(("auth: unsupported Postgres auth method " ++ al_str(Code)));
+            {pgparamstatus, K, V} -> case (AuthSt =:= 2) of
+                true ->
+                    pg_startup_loop(
+                        Fd,
+                        Nbuf,
+                        User,
+                        Password,
+                        Deadline,
+                        Bpid,
+                        Bsec,
+                        al_cons(al_cons(K, V), Params),
+                        Next,
+                        AuthSt
+                    );
+                false -> err("protocol: ParameterStatus before AuthenticationOk")
+            end;
+            {pgbackendkey, Pid, Sec} -> case (AuthSt =:= 2) of
+                true -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Pid, Sec, Params, Next, AuthSt);
+                false -> err("protocol: BackendKeyData before AuthenticationOk")
+            end;
+            {pgerrorresp, Fs} -> err(pg_error_message(Fs));
+            {pgreadyforquery, _} -> case (AuthSt =:= 2) of
+                true -> ok(make_pgstartupstate(Bpid, Bsec, lists:reverse(Params), cur_rest(Nbuf)));
+                false -> err("auth: ReadyForQuery before AuthenticationOk")
+            end;
+            _ -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Bpid, Bsec, Params, Next, AuthSt)
+        end;
+        _ -> nil
+    end.
+
+%% Sum the payload bytes of one DataRow (SQL NULL counts as 0) plus 16 bytes per-field overhead.
+% local
+% -spec row_bytes(list(string() | nil), integer()) -> integer().
+row_bytes(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Fs),
+            row_bytes(
+                al_cdr(Fs),
+                al_wrap((Acc + al_wrap((16 + case (F =:= nil orelse F =:= []) of
+                    true -> 0;
+                    false -> al_len(F)
+                end))))
+            )
+    end.
+
+%% Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
+%% Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
+%% Results are bounded by PG-MAX-ROWS rows, PG-MAX-RESULT-BYTES payload bytes, and PG-MAX-QUERY-MSGS
+%% other messages. One CopyIn/CopyBoth request is refused with CopyFail; CopyOut (COPY TO STDOUT),
+%% stray CopyData/CopyDone, or a repeated CopyIn fail closed. If the server closes the socket after an
+%% ErrorResponse (e.g. FATAL), that diagnostic is kept in the returned error.
+% local
+% !caps: !io
+% -spec pg_query_loop(integer(), {string(), integer()}, integer(), list(pgcoldesc()), list(list(string() | nil)), integer(), integer(), string(), string() | nil, integer(), boolean()) -> result({result(pgqueryresult(), string()), {string(), integer()}}, string()).
+pg_query_loop(Fd, Cur, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Steps, CopyFailed) ->
+    case case (Steps >= 65536) of
+    true -> err("limit: Postgres query exceeded 65536 non-DataRow messages");
+    false -> read_one_pg_msg(Fd, Cur, Deadline)
+end of
+        _ -> case (ErrMsg =:= nil orelse ErrMsg =:= []) of
+            true -> err(e);
+            false -> err((ErrMsg ++ " (connection lost: " ++ e ++ ")"))
+        end;
+        _ -> Msg = al_car(p),
+        Nbuf = al_cdr(p),
+        Next = al_wrap((Steps + 1)),
+        case Msg of
+            {pgrowdesc, Cs} -> pg_query_loop(Fd, Nbuf, Deadline, Cs, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, CopyFailed);
+            {pgdatarow, Fs} -> Nb = row_bytes(Fs, Nbytes),
+            case (Nrows >= 100000) of
+                true -> err("limit: Postgres query result exceeded 100000 rows");
+                false -> case (Nb > 67108864) of
+                    true -> err("limit: Postgres query result exceeded 64 MiB");
+                    false -> pg_query_loop(
+                        Fd,
+                        Nbuf,
+                        Deadline,
+                        Cols,
+                        al_cons(Fs, Rows),
+                        al_wrap((Nrows + 1)),
+                        Nb,
+                        Tag,
+                        ErrMsg,
+                        Steps,
+                        CopyFailed
+                    )
+                end
+            end;
+            {pgcmdcomplete, Ctag} -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Ctag, ErrMsg, Next, CopyFailed);
+            {pgemptyquery} -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, "", ErrMsg, Next, CopyFailed);
+            {pgerrorresp, Fs_1} -> pg_query_loop(
+                Fd,
+                Nbuf,
+                Deadline,
+                Cols,
+                Rows,
+                Nrows,
+                Nbytes,
+                Tag,
+                pg_error_message(Fs_1),
+                Next,
+                CopyFailed
+            );
+            {pgreadyforquery, _} -> case (not (ErrMsg =:= nil orelse ErrMsg =:= [])) of
+                true -> ok(al_cons(err(ErrMsg), Nbuf));
+                false -> ok(al_cons(ok(make_pgqueryresult(Cols, lists:reverse(Rows), Tag)), Nbuf))
+            end;
+            {pgunknown, Utag, _} -> case ((Utag =:= 71) orelse (Utag =:= 87)) of
+                true -> case al_truthy(CopyFailed) of
+                    true -> err("protocol: repeated CopyInResponse after CopyFail");
+                    false -> case al_truthy(write_msg(Fd, pg_encode_copy_fail("COPY is not supported by acr_pg"), Deadline)) of
+                        true -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, true);
+                        false -> err("io: failed sending CopyFail")
+                    end
+                end;
+                false -> case (Utag =:= 72) of
+                    true -> err("protocol: COPY TO STDOUT (CopyOutResponse) is not supported by acr_pg");
+                    false -> case ((Utag =:= 100) orelse (Utag =:= 99)) of
+                        true -> err("protocol: unexpected CopyData/CopyDone outside COPY");
+                        false -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, CopyFailed)
+                    end
+                end
+            end;
+            _ -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, CopyFailed)
+        end;
+        _ -> nil
+    end.
+
+%% Tail-recursive Wave-T9A connection actor serializing PostgreSQL queries and socket lifetime.
+%% Each query runs against one monotonic deadline of timeout-ms covering its write and all reads.
+% local
+% !caps: (!io !actors)
+% -spec pg_conn_loop(integer(), string(), integer(), boolean()) -> atom().
+pg_conn_loop(Fd, Buf, TimeoutMs, Closed) ->
+    receive
+        {pgreqquery, Reply, Ref, Sql} -> Deadline = deadline_after(TimeoutMs),
+        Wire = pg_encode_query(Sql),
+        case al_truthy(Closed) of
+            true -> (Reply ! {pgqueryreply, Ref, err("io: Postgres connection closed")}),
+            pg_conn_loop(Fd, Buf, TimeoutMs, true);
+            false -> case al_truthy(is_err_p(Wire)) of
+                true -> (Reply ! {pgqueryreply, Ref, err("protocol: NUL byte in Postgres simple-query SQL")}),
+                pg_conn_loop(Fd, Buf, TimeoutMs, nil);
+                false -> case (not al_truthy(write_msg(Fd, Wire, Deadline))) of
+                    true -> acr_net:acr_tcp_close(Fd),
+                    (Reply ! {pgqueryreply, Ref, err("io: failed writing Query message")}),
+                    pg_conn_loop(Fd, "", TimeoutMs, true);
+                    false -> case pg_query_loop(Fd, al_cons(Buf, 0), Deadline, nil, nil, 0, 0, "", nil, 0, nil) of
+                        _ -> (Reply ! {pgqueryreply, Ref, al_car(p)}),
+                        pg_conn_loop(Fd, cur_rest(al_cdr(p)), TimeoutMs, nil);
+                        _ -> acr_net:acr_tcp_close(Fd),
+                        (Reply ! {pgqueryreply, Ref, err(e)}),
+                        pg_conn_loop(Fd, "", TimeoutMs, true);
+                        _ -> nil
+                    end
+                end
+            end
+        end;
+        {pgreqclose, Reply_1, Ref_1} -> case (not al_truthy(Closed)) of
+            true ->
+                tcp_write_all(Fd, pg_encode_terminate(), deadline_after(TimeoutMs)),
+                acr_net:acr_tcp_close(Fd);
+            false -> nil
+        end,
+        (Reply_1 ! {pgclosereply, Ref_1, true}),
+        closed
+    end.
+
+%% Return t iff res is an Err.
+% local
+% -spec is_err_p(result(string(), string())) -> boolean().
+is_err_p(Res) ->
+    case Res of
+        _ -> true;
+        _ -> nil;
+        _ -> nil
+    end.
+
+%% Connect to a PostgreSQL v3.0 server, complete authentication, and spawn a connection actor.
+%% timeout-ms (1..PG-MAX-TIMEOUT-MS) bounds the whole handshake and later each query end to end.
+% !caps: (!io !actors)
+% -spec pg_connect(string(), integer(), string(), string(), string(), integer()) -> result(pgconn(), string()).
+pg_connect(Host, Port, User, Password, Database, TimeoutMs) ->
+    Startup = pg_encode_startup(User, Database, nil),
+    case ((TimeoutMs < 1) orelse (TimeoutMs > 3600000)) of
+        true -> err("io: Postgres timeout-ms must be in 1..3600000");
+        false -> case al_truthy(has_nul(Password)) of
+            true -> err("protocol: NUL byte in Postgres password");
+            false -> case al_truthy(is_err_p(Startup)) of
+                true -> case Startup of
+                    _ -> err(e);
+                    _ -> err("protocol: invalid StartupMessage");
+                    _ -> nil
+                end;
+                false -> Deadline = deadline_after(TimeoutMs),
+                Fd = acr_net:acr_tcp_connect_opt(Host, Port, TimeoutMs),
+                case (Fd =:= nil orelse Fd =:= []) of
+                    true -> err("io: failed to connect to Postgres server");
+                    false -> case (not al_truthy(write_msg(Fd, Startup, Deadline))) of
+                        true -> acr_net:acr_tcp_close(Fd),
+                        err("io: failed sending Postgres StartupMessage");
+                        false -> case pg_startup_loop(Fd, al_cons("", 0), User, Password, Deadline, 0, 0, nil, 0, 0) of
+                            _ -> acr_net:acr_tcp_close(Fd),
+                            err(e);
+                            _ -> Actor = spawn(fun() -> al_apply(fun() -> pg_conn_loop(Fd, pgstartupstate_buf(st), TimeoutMs, nil) end, nil) end),
+                            ok(
+                                make_pgconn(
+                                    Actor,
+                                    pgstartupstate_pid(st),
+                                    pgstartupstate_secret(st),
+                                    pgstartupstate_params(st),
+                                    TimeoutMs
+                                )
+                            );
+                            _ -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Caller-side reply wait: the actor's own request deadline plus queueing and scheduling slack.
+% local
+% -spec reply_wait_ms(pgconn()) -> integer().
+reply_wait_ms(Conn) ->
+    al_wrap((al_wrap((2 * pgconn_timeout_ms(Conn))) + 1000)).
+
+%% Discard stale connection replies left by earlier timed-out requests of this (synchronous) caller.
+% local
+% !caps: !actors
+% -spec drain_pg_replies() -> boolean().
+drain_pg_replies() ->
+    Got = receive
+        {pgqueryreply, _, _} -> true;
+        {pgclosereply, _, _} -> true
+    after 0 ->
+        nil
+    end,
+    case al_truthy(Got) of
+        true -> drain_pg_replies();
+        false -> true
+    end.
+
+%% Execute a simple SQL query on conn and return (Ok PgQueryResult) or (Err message).
+% !caps: (!io !actors)
+% -spec pg_query(pgconn(), string()) -> result(pgqueryresult(), string()).
+pg_query(Conn, Sql) ->
+    case al_truthy(has_nul(Sql)) of
+        true -> err("protocol: NUL byte in Postgres simple-query SQL");
+        false ->
+            drain_pg_replies(),
+            Actor = pgconn_actor(Conn),
+            Ref = fresh_ref(),
+            Wait = reply_wait_ms(Conn),
+            (Actor ! {pgreqquery, self(), Ref, Sql}),
+            receive
+                {pgqueryreply, R, Res} when (R =:= Ref) -> Res
+            after Wait ->
+                err("io: pg-query actor reply timeout")
+            end
+    end.
+
+%% Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
+% !caps: (!io !actors)
+% -spec pg_close(pgconn()) -> boolean().
+pg_close(Conn) ->
+    drain_pg_replies(),
+    Actor = pgconn_actor(Conn),
+    Ref = fresh_ref(),
+    Wait = reply_wait_ms(Conn),
+    (Actor ! {pgreqclose, self(), Ref}),
+    receive
+        {pgclosereply, R, Ok} when (R =:= Ref) -> Ok
+    after Wait ->
+        nil
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+
