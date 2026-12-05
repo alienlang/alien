@@ -2601,8 +2601,9 @@ func acrH2TcpTransport(fd int64) H2Transport {
 
 // Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
 // so the underlying descriptor is closed exactly once.
+// The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func h2ClosureTrLoop(rfn func(int64, int64) *string, wfn func(string, int64) *int64, cfn func() bool, ownsClose bool) AlSym {
 	tself := self()
 	__xar_msg := alRecv() // recv-match
@@ -2639,7 +2640,7 @@ func h2ClosureTrLoop(rfn func(int64, int64) *string, wfn func(string, int64) *in
 }
 
 // Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2).
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func acrH2MakeTransport(rfn func(int64, int64) *string, wfn func(string, int64) *int64, cfn func() bool) H2Transport {
 	rActor := spawn(
 		func() any {
