@@ -1686,12 +1686,14 @@ func xrtStage0VmSelftest(repoRoot string, ccCmd any, augPath string) XrtCmdRes {
 	}
 }
 
-// Canonical ordered list of the 40 compiler modules matching Makefile COMPILER_MODULES.
+// Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES.
 func xrtCompilerModules() any {
 	return []any{
 		"src/xa_ir_asm.aln",
 		"src/xa_obj_elf.aln",
 		"src/xa_obj_macho.aln",
+		"src/xa_obj_coff.aln",
+		"src/xa_obj_wasm.aln",
 		"src/xa_stdlib.aln",
 		"src/xa_stdlib_embed.aln",
 		"src/xa_air.aln",
@@ -1699,6 +1701,7 @@ func xrtCompilerModules() any {
 		"src/xa_ffi_abi.aln",
 		"src/xa_air_rt.aln",
 		"src/xa_air_rt_pal.aln",
+		"src/xa_air_rt_pal_win.aln",
 		"src/xa_air_rt_w1_num.aln",
 		"src/xa_air_rt_w1_data.aln",
 		"src/xa_air_rt_w1_sys.aln",
@@ -1716,6 +1719,7 @@ func xrtCompilerModules() any {
 		"src/xa_air_ra.aln",
 		"src/xa_be_x64.aln",
 		"src/xa_be_a64.aln",
+		"src/xa_be_wasm.aln",
 		"src/xa_comp_analysis.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_acr_driver.aln",
@@ -2591,6 +2595,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"lib/exp/prop.aln",
 		"lib/exp/prop_json.aln",
 		"lib/exp/prop_try.aln",
+		"lib/exp/regex.aln",
 	}
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
@@ -2647,6 +2652,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_lsp_e2e_test.aln",
 		"tests/exp_prop_test.aln",
 		"tests/exp_prop_cli_test.aln",
+		"tests/exp_regex_test.aln",
+		"tests/exp_regex_redos_test.aln",
 	}
 	return append(
 		srcFs,
@@ -2889,6 +2896,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-prop-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prop"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-regex-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"regex"}),
 			envS,
 			wd,
 			nil,

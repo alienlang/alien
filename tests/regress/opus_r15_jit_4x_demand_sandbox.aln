@@ -1,0 +1,46 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Tier-1 (`alien --jit-aln --sandbox`) and Tier-2 (`--safe-jit`) still run through a demand-compiled `--jit-aln --call`
+;; driver, and the hardened sandbox compile of the user program (30 functions: sequential sandbox codegen, closures,
+;; recursion, apply, unreachable helpers) matches alien-eval and the non-sandboxed demand `--jit-aln --call` run.
+
+;; Helper definitions `r15s-h<i>` for i in [i, n), newest first.
+(def r15s-helpers (i n acc)
+  (if (fx>= i n)
+    acc
+    (r15s-helpers (fx+ i 1) n
+      (cons (cat "(def- r15s-h" (str i) " (x) (+ (* x " (str (+ i 2)) ") " (str i) "))") acc))))
+
+;; Space-separated references `r15s-h<i>` for i in [i, n).
+(def r15s-refs (i n acc)
+  (if (fx>= i n) (string-join (reverse acc) " ") (r15s-refs (fx+ i 1) n (cons (cat "r15s-h" (str i)) acc))))
+
+;; Source of the pure program under test (entry `s-main`).
+(def r15s-src ()
+  (string-join
+    (append
+      (reverse (r15s-helpers 0 26 nil))
+      (list
+        "(def- r15s-fib (n) (if (< n 2) n (+ (r15s-fib (- n 1)) (r15s-fib (- n 2)))))"
+        "(def- r15s-sum-fs (fs x acc) (if (null fs) acc (r15s-sum-fs (cdr fs) x (+ acc (funcall (car fs) x)))))"
+        "(def- r15s-dead (x) (* x 1000))"
+        "(def r15s-dead-pub (s) (cat s \"?\"))"
+        (cat "(def s-main () (let ((k (lambda (a b) (+ (* a 10) b)))) (list (r15s-fib 15) (funcall k 3 4)"
+             " (apply k (list 5 6)) (r15s-sum-fs (list " (r15s-refs 0 26 nil) ") 3 0))))")
+        ""))
+    "\n"))
+
+;; Runs argv and returns `(rc stdout)`.
+(def r15s-exec (argv) !exec
+  (let ((r (sys-exec argv "")))
+    (list (car r) (cadr r))))
+
+;; Runs Tier-1, Tier-2, the non-sandboxed demand JIT and alien-eval, comparing each JIT run with alien-eval.
+(def main () (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_r15s_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p (r15s-src)))
+         (r1 (r15s-exec (list "./build/alien" "--jit-aln" p "--sandbox" "--run" "s-main")))
+         (r2 (r15s-exec (list "./build/alien" "--jit-aln" p "--safe-jit" "--run" "s-main")))
+         (rd (r15s-exec (list "./build/alien-compiler" "--jit-aln" p "--call" "s-main")))
+         (re (r15s-exec (list "./build/alien-eval" "--eval-file" p "--call" "s-main")))
+         (_u (sys-unlink p)))
+    (list (equal r1 re) (equal r2 re) (equal rd re) (car re) (cadr re))))

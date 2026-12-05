@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 125 fns, 22 structs | 76 effectful]
+% [Alien pure view (erlang) | 125 fns, 22 structs | 77 effectful]
 % effects: spawn=5
 -module(acr_reload).
 -export([reload_sha256_hex/1, reload_validate_xao_bytes/3, reload_validate_xao_file/3, reload_build_xao7_bytes/5, make_version_spec/7, reload_registry_start/0, reload_register_version/2, reload_load_xao_version/5, reload_get_version/2, reload_current_version/1, reload_history/1, reload_registry_stop/1, reload_server_start/3, reload_call_result/3, reload_call/3, reload_cast/2, reload_upgrade/5, reload_downgrade/4, reload_suspend_lease/3, reload_suspend/2, reload_resume/2, reload_status/2, reload_server_stop/2, reload_fleet_start/4, reload_fleet_stop/2, reload_fleet_upgrade/8]).
@@ -1283,8 +1283,10 @@ a___acr_rt_monotonic_ns(Unused) ->
 acr_monotonic_ns() ->
     a___acr_rt_monotonic_ns(0).
 
-%% Interpret an invocation inside the worker's exception boundary.
+%% Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
+%% carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
 % local
+% !caps: !dyn
 % -spec run_work(versionspec(S, Q, R, K, X), workop(S, Q, K, X)) -> result:result(workvalue(S, R), string()).
 run_work(Spec, Op) ->
     case Op of
@@ -1319,7 +1321,7 @@ run_work(Spec, Op) ->
 
 %% Run the operation once the server sent 'run, unless its exit was already queued, and report back.
 % local
-% !caps: (!io !actors !try)
+% !caps: (!io !actors !try !dyn)
 % -spec work_run(versionspec(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> atom().
 work_run(Spec, Op, To, Ref, Deadline) ->
     receive
@@ -1342,7 +1344,7 @@ end});
 %% (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
 %% once running, the untrapped link kills it with its server.
 % local
-% !caps: (!io !actors !try)
+% !caps: (!io !actors !try !dyn)
 % -spec work_loop(versionspec(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> atom().
 work_loop(Spec, Op, To, Ref, Deadline) ->
     acr_supervisor:trap_exit(true),
@@ -1359,7 +1361,7 @@ work_loop(Spec, Op, To, Ref, Deadline) ->
 %% caught by the worker's own link); a failed spawn or send never escapes, since every server of this
 %% version shares the dispatcher.
 % local
-% !caps: (!io !actors !try)
+% !caps: (!io !actors !try !dyn)
 % -spec mod_dispatch(versionspec(S, Q, R, K, X), workop(S, Q, K, X), reloadsrvpid(S, Q, R, K, X), integer(), integer()) -> boolean().
 mod_dispatch(Spec, Op, To, Ref, Deadline) ->
     R = al_try(fun() -> Worker = spawn(fun() -> al_apply(fun() -> work_loop(Spec, Op, To, Ref, Deadline) end, nil) end),
@@ -1371,7 +1373,7 @@ mod_dispatch(Spec, Op, To, Ref, Deadline) ->
 
 %% Dispatch without invoking user code or waiting for another server's worker.
 % local
-% !caps: (!io !actors !try)
+% !caps: (!io !actors !try !dyn)
 % -spec mod_actor_loop(versionspec(S, Q, R, K, X)) -> atom().
 mod_actor_loop(Spec) ->
     receive
@@ -1388,7 +1390,7 @@ mod_actor_loop(Spec) ->
 %% servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 %% dispatcher (and with it every other server on the version) down; the exit notices are discarded.
 % local
-% !caps: (!io !actors !try)
+% !caps: (!io !actors !try !dyn)
 % -spec spawn_mod_actor(versionspec(S, Q, R, K, X)) -> modactorpid(S, Q, R, K, X).
 spawn_mod_actor(Spec) ->
     spawn(fun() -> al_apply(fun() -> acr_supervisor:trap_exit(true),
@@ -1537,7 +1539,8 @@ reg_record_audit(Reg, Action, FromVsn, ToVsn, Outcome, Detail) ->
     (not (Resp =:= nil orelse Resp =:= [])).
 
 %% Register an immutable version identity. Reusing a version name would invalidate saved entries.
-% !caps: (!io !actors !try)
+%% Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
+% !caps: (!io !actors !try !dyn)
 % -spec reload_register_version(reloadregpid(S, Q, R, K, X), versionspec(S, Q, R, K, X)) -> result:result(atom(), string()).
 reload_register_version(Reg, Spec) ->
     Vsn = versionspec_version(Spec),
@@ -1560,7 +1563,7 @@ reload_register_version(Reg, Spec) ->
 
 %% Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 %% This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-% !caps: (!io !fs-ro !actors !try)
+% !caps: (!io !fs-ro !actors !try !dyn)
 % -spec reload_load_xao_version(reloadregpid(S, Q, R, K, X), versionspec(S, Q, R, K, X), string(), string() | nil, atom() | nil) -> result:result(xaoinfo(), string()).
 reload_load_xao_version(Reg, Spec, XaoPath, ExpectedSha256, ExpectedArch) ->
     Vsn = versionspec_version(Spec),

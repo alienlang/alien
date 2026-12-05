@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 379 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 396 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6190,7 +6190,8 @@ def xa_obj_unpack_chunks_loop(xs, acc):
 def xa_obj_dot_lbl_p(s):
     return (stringp(s) and (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 46))))
 
-# Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+# Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
+# a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).
 def xa_obj_x64_pass1(insts, pos, lmap, rev_ord):
     if (insts is None):
         return [pos, lmap, reverse(rev_ord)]
@@ -6199,7 +6200,10 @@ def xa_obj_x64_pass1(insts, pos, lmap, rev_ord):
         op = head(ins)
         if al_num_eq(op, 0):
             lbl = nth(1, ins)
-            return xa_obj_x64_pass1(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord))
+            if (lbl in lmap):
+                raise RuntimeError(("xa-emit-x64-obj-bundle: duplicate label definition: " + str(lbl)))
+            else:
+                return xa_obj_x64_pass1(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord))
         else:
             return xa_obj_x64_pass1(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), lmap, rev_ord)
 
@@ -6239,7 +6243,8 @@ def xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m):
     else:
         raise RuntimeError(("xa-emit-x64-obj-bundle: undefined symbol reference: " + lbl))
 
-# Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+# Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
+# RIP and external PLT32 relocs.
 def xa_obj_x64_pass2_code(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc):
     if (insts is None):
         return cons(reverse(bytes_acc), reverse(rels_acc))
@@ -6271,8 +6276,14 @@ def xa_obj_x64_pass2_code(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, r
             r = (nth(2, ins) if al_num_eq(op, 17) else nth(1, ins))
             opc = (lambda __xar_k: (141 if al_equal(__xar_k, 15) else (139 if al_equal(__xar_k, 16) else 137)))(op)
             skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m)
-            nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), 0), bytes_acc)
-            nr = cons([al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
+            local_p = (al_eq(skind, sym("text")) and al_bool((not stringp(lbl))))
+            disp = (al_wrap((text_m.get(lbl) - al_wrap((pos + 7)))) if al_truthy(local_p) else 0)
+            nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), disp), bytes_acc)
+            nr = (
+                rels_acc
+                if al_truthy(local_p)
+                else cons([al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
+            )
             return xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr)
         elif al_equal(__xar_case_k, 47):
             raise RuntimeError(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " + str(nth(1, ins))))
@@ -6415,4 +6426,377 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
         gdefs_resolved,
         ext_syms
     ]
+
+# Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
+def xa_enc_r15op_raw(opc, r, off, acc):
+    rex = xa_rex(1, xa_reg_hi(r), 0, 1)
+    mrm = xa_modrm(2, xa_reg_lo(r), 7)
+    d32 = xa_chk_i32(off, "tc-r15-offset")
+    return cons(xa_pk3_u32(rex, opc, mrm, d32), acc)
+
+# Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
+def xa_enc_mov_r15i64_raw(off, imm, acc):
+    o32 = xa_chk_i32(off, "tc-r15-imm-off")
+    i32 = xa_chk_i32(imm, "tc-r15-imm-val")
+    __th_1 = acc
+    __th_2 = cons(xa_pk3_u32(73, 199, 135, o32), __th_1)
+    return cons(xa_pk_u32(i32), __th_2)
+
+# Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+def xa_inst_size_opts(ins, pos, tc_r15_p):
+    if al_truthy(tc_r15_p):
+        op = head(ins)
+        if (al_num_eq(op, 70) or al_num_eq(op, 71)):
+            return 7
+        elif al_num_eq(op, 150):
+            return 11
+        elif al_num_eq(op, 179):
+            return 8
+        else:
+            return xa_inst_size(ins, pos)
+    else:
+        return xa_inst_size(ins, pos)
+
+# Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
+def xa_enc_inst_raw_opts(ins, vaddr, lbls, acc, tc_r15_p, win64_p):
+    op = head(ins)
+    if (al_truthy(win64_p) and al_num_eq(op, 53)):
+        raise RuntimeError("xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64")
+    elif (al_truthy(tc_r15_p) and (al_num_eq(op, 177) or al_num_eq(op, 178))):
+        raise RuntimeError("xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode")
+    elif (al_truthy(tc_r15_p) and al_num_eq(op, 70)):
+        return xa_enc_r15op_raw(139, nth(1, ins), nth(2, ins), acc)
+    elif (al_truthy(tc_r15_p) and al_num_eq(op, 71)):
+        return xa_enc_r15op_raw(137, nth(2, ins), nth(1, ins), acc)
+    elif (al_truthy(tc_r15_p) and al_num_eq(op, 150)):
+        return xa_enc_mov_r15i64_raw(nth(1, ins), nth(2, ins), acc)
+    elif (al_truthy(win64_p) and al_num_eq(op, 179)):
+        return cons(xa_pk_u32(xa_chk_i32(nth(1, ins), "win64-probe")), cons(xa_pk4(72, 133, 164, 36), acc))
+    else:
+        return xa_enc_inst_raw(ins, vaddr, lbls, acc)
+
+# Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing (duplicate labels are a hard error).
+def xa_obj_x64_pass1_opts(insts, pos, lmap, rev_ord, tc_r15_p):
+    if (insts is None):
+        return [pos, lmap, reverse(rev_ord)]
+    else:
+        ins = head(insts)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            lbl = nth(1, ins)
+            if (lbl in lmap):
+                raise RuntimeError(("xa-emit-x64-obj-bundle-opts: duplicate label definition: " + str(lbl)))
+            else:
+                return xa_obj_x64_pass1_opts(tail(insts), pos, map_put(lmap, lbl, pos), cons(cons(lbl, pos), rev_ord), tc_r15_p)
+        else:
+            return xa_obj_x64_pass1_opts(tail(insts), al_wrap((pos + xa_inst_size_opts(ins, pos, tc_r15_p))), lmap, rev_ord, tc_r15_p)
+
+# Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
+# are resolved in place).
+def xa_obj_x64_pass2_code_opts(insts, pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc, tc_r15_p, win64_p):
+    if (insts is None):
+        return cons(reverse(bytes_acc), reverse(rels_acc))
+    else:
+        ins = head(insts)
+        op = head(ins)
+        sz = xa_inst_size_opts(ins, pos, tc_r15_p)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            return xa_obj_x64_pass2_code_opts(tail(insts), pos, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc, tc_r15_p, win64_p)
+        elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 9):
+            lbl = nth(1, ins)
+            if (lbl in text_m):
+                return xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, xa_enc_rel5_dst((232 if al_num_eq(op, 9) else 233), lbl, text_m.get(lbl), pos, bytes_acc), rels_acc, tc_r15_p, win64_p)
+            elif (lbl in ext_m):
+                return xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, cons(xa_pk1_u32((232 if al_num_eq(op, 9) else 233), 0), bytes_acc), cons([al_wrap((pos + 1)), sym("x64-plt32"), sym("ext"), lbl, 0, al_wrap((pos + 5))], rels_acc), tc_r15_p, win64_p)
+            else:
+                raise RuntimeError(("xa-emit-x64-obj-bundle-opts: undefined call/jmp target: " + lbl))
+        elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8):
+            lbl = (nth(1, ins) if al_num_eq(op, 8) else nth(2, ins))
+            dst = text_m.get(lbl)
+            if (dst is None):
+                raise RuntimeError(("xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: " + lbl))
+            else:
+                nb = (lambda __xar_k: (xa_enc_jcc_dst(nth(1, ins), lbl, dst, pos, bytes_acc) if al_equal(__xar_k, 5) else (xa_enc_jccs_raw(nth(1, ins), lbl, pos, text_m, bytes_acc) if al_equal(__xar_k, 6) else xa_enc_jmps_raw_to(lbl, pos, text_m, bytes_acc))))(op)
+                return xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, rels_acc, tc_r15_p, win64_p)
+        elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17):
+            lbl = (nth(1, ins) if al_num_eq(op, 17) else nth(2, ins))
+            r = (nth(2, ins) if al_num_eq(op, 17) else nth(1, ins))
+            opc = (lambda __xar_k: (141 if al_equal(__xar_k, 15) else (139 if al_equal(__xar_k, 16) else 137)))(op)
+            skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m)
+            local_p = (al_eq(skind, sym("text")) and al_bool((not stringp(lbl))))
+            disp = (al_wrap((text_m.get(lbl) - al_wrap((pos + 7)))) if al_truthy(local_p) else 0)
+            nb = cons(xa_pk3_u32(xa_rex_w1(xa_reg_hi(r), 0), opc, xa_modrm(0, xa_reg_lo(r), 5), disp), bytes_acc)
+            nr = (
+                rels_acc
+                if al_truthy(local_p)
+                else cons([al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
+            )
+            return xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr, tc_r15_p, win64_p)
+        elif al_equal(__xar_case_k, 47):
+            raise RuntimeError(("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " + str(nth(1, ins))))
+        else:
+            return xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, xa_enc_inst_raw_opts(ins, pos, text_m, bytes_acc, tc_r15_p, win64_p), rels_acc, tc_r15_p, win64_p)
+
+# Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
+def xa_obj_x64_win64_nonvol_p(r):
+    return (
+        al_bool(al_num_eq(r, 3)) or
+        (
+            al_bool(al_num_eq(r, 5)) or
+            (
+                al_bool(al_num_eq(r, 6)) or
+                (
+                    al_bool(al_num_eq(r, 7)) or
+                    (
+                        al_bool(al_num_eq(r, 12)) or
+                        (al_bool(al_num_eq(r, 13)) or (al_bool(al_num_eq(r, 14)) or al_bool(al_num_eq(r, 15))))
+                    )
+                )
+            )
+        )
+    )
+
+# Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
+# ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
+def xa_obj_x64_unw_pre_ok_p(ins):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 19):
+        return None
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163):
+        d = nth(1, ins)
+        return al_bool((not (al_equal(d, 4) or al_equal(d, 5))))
+    elif al_equal(__xar_case_k, 76):
+        d = nth(2, ins)
+        return al_bool((not (al_equal(d, 4) or al_equal(d, 5))))
+    else:
+        return True
+
+# Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
+# rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
+# Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
+def xa_obj_x64_unw_fp_close(ops, pro, nk):
+    pad = (8 if al_num_eq((nk & 1), 1) else 0)
+    f = (al_wrap((al_wrap((nk * 8)) + pad)) >> 4)
+    ops1 = (cons([sym("alloc"), pro, 8], ops) if al_num_eq(pad, 8) else ops)
+    if (f > 15):
+        return None
+    else:
+        return cons([sym("set-fpreg"), pro, 5, f], ops1)
+
+# Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+def xa_obj_x64_unw_final(mode, ops, pro, nk):
+    if al_eq(mode, sym("fppush")):
+        return xa_obj_x64_unw_fp_close(ops, pro, nk)
+    else:
+        return ops
+
+# Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+def xa_obj_x64_unw_emit(fn, start, pos, pro, ops, acc):
+    if ((not (fn is None)) and pairp(ops)):
+        return cons([fn, start, pos, pro, reverse(ops)], acc)
+    else:
+        return acc
+
+# Rewrite a reversed op list so every op applies from offset 0 (a continuation label entered with the frame of the
+# preceding function already established, e.g. rt_try_catch inside rt_b_xa_try's frame after rt_sb_longjmp).
+def xa_obj_x64_unw_zero_offs(ops, acc):
+    if (ops is None):
+        return reverse(acc)
+    else:
+        o = head(ops)
+        return xa_obj_x64_unw_zero_offs(tail(ops), cons(cons(head(o), cons(0, tail(tail(o)))), acc))
+
+# Return the unwind op for a push of GPR r (PUSH_NONVOL for Win64 nonvolatile registers, else an 8-byte alloc).
+def xa_obj_x64_unw_push_op(r, rel):
+    if al_truthy(xa_obj_x64_win64_nonvol_p(r)):
+        return [sym("push-nonvol"), rel, r]
+    else:
+        return [sym("alloc"), rel, 8]
+
+# Collect per-function Win64 SEH unwind records from normalized .text IR (design 5.3).
+# Modes: pre (stack check / tests before the frame), fpwait (after push rbp), fppush (rbp frame established; pushes
+# follow), nofp (rsp-only prologue: pushes, sub rsp, xmm saves, optional SET_FPREG last), done.
+# rbp frames are described with SET_FPREG so body pushes and call.ext areas stay unwindable; the continuation labels
+# rt_tail_guard_ret and rt_try_catch run inside an already established rbp frame and get offset-0 records.
+# Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
+def xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, mode, pro, ops, nk, acc):
+    if (insts is None):
+        return reverse(xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+    else:
+        ins = head(insts)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            lbl = nth(1, ins)
+            if al_equal(lbl, "rt_tail_guard_ret"):
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, [[sym("set-fpreg"), 0, 5, 1], [sym("alloc"), 0, 16], [sym("push-nonvol"), 0, 5]], 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+            elif al_equal(lbl, "rt_try_catch"):
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, xa_obj_x64_unw_zero_offs(xa_obj_x64_unw_final(mode, ops, pro, nk), None), 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+            elif (stringp(lbl) and (not al_truthy(xa_obj_dot_lbl_p(lbl)))):
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("pre"), 0, None, 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+            elif al_eq(mode, sym("pre")):
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, fn, start, mode, pro, ops, nk, acc)
+            else:
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_final(mode, ops, pro, nk), 0, acc)
+        else:
+            npos = al_wrap((pos + xa_inst_size_opts(ins, pos, tc_r15_p)))
+            rel = al_wrap((npos - start))
+            if (al_eq(mode, sym("done")) or ((not al_eq(mode, sym("pre"))) and (rel > 255))):
+                return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_final(mode, ops, pro, nk), 0, acc)
+            elif al_eq(mode, sym("pre")):
+                if (al_num_eq(op, 18) and al_num_eq(nth(1, ins), 5)):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, pos, sym("fpwait"), al_wrap((npos - pos)), [[sym("push-nonvol"), al_wrap((npos - pos)), 5]], 0, acc)
+                elif (al_num_eq(op, 18) or al_num_eq(op, 20) or (al_num_eq(op, 12) and al_num_eq(nth(1, ins), 4))):
+                    return xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, pos, sym("nofp"), 0, ops, nk, acc)
+                elif al_truthy(xa_obj_x64_unw_pre_ok_p(ins)):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("pre"), pro, ops, nk, acc)
+                else:
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, ops, 0, acc)
+            elif al_eq(mode, sym("fpwait")):
+                if (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, ins), 4)):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("fppush"), rel, ops, 0, acc)
+                else:
+                    return xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, sym("nofp"), pro, ops, nk, acc)
+            elif al_eq(mode, sym("fppush")):
+                if al_num_eq(op, 18):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("fppush"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), al_wrap((nk + 1)), acc)
+                elif al_num_eq(op, 20):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("fppush"), rel, cons([sym("alloc"), rel, 8], ops), al_wrap((nk + 1)), acc)
+                else:
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_fp_close(ops, pro, nk), 0, acc)
+            else:
+                if al_num_eq(op, 18):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
+                elif al_num_eq(op, 20):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, 8], ops), nk, acc)
+                elif al_num_eq(op, 179):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), pro, ops, nk, acc)
+                elif (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, ins), 4)):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5, 0], ops), 0, acc)
+                elif (al_num_eq(op, 12) and
+                    al_num_eq(nth(1, ins), 4) and
+                    (nth(2, ins) > 0) and
+                    al_num_eq((nth(2, ins) & 7), 0)):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, nth(2, ins)], ops), nk, acc)
+                elif (al_num_eq(op, 14) and
+                    al_num_eq(nth(1, ins), 5) and
+                    al_num_eq(nth(2, ins), 4) and
+                    (nth(3, ins) >= 0) and
+                    (nth(3, ins) <= 240) and
+                    al_num_eq((nth(3, ins) & 15), 0)):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5, (nth(3, ins) >> 4)], ops), 0, acc)
+                elif ((al_num_eq(op, 151) or al_num_eq(op, 98)) and
+                    al_num_eq(nth(1, ins), 4) and
+                    (nth(3, ins) >= 6) and
+                    (nth(2, ins) >= 0) and
+                    al_num_eq((nth(2, ins) & 15), 0)):
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons([sym("save-xmm128"), rel, nth(3, ins), nth(2, ins)], ops), nk, acc)
+                else:
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, ops, 0, acc)
+
+# Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+def xa_obj_x64_win64_probes(k, n, acc):
+    if (k > n):
+        if al_num_eq((n & 4095), 0):
+            return acc
+        else:
+            return cons([179, al_wrap((0 - n))], acc)
+    else:
+        return xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons([179, al_wrap((0 - k))], acc))
+
+# Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
+# skip the thread's guard page on a partially committed stack.
+def xa_obj_x64_win64_probe_expand(insts, acc):
+    if (insts is None):
+        return reverse(acc)
+    else:
+        ins = head(insts)
+        if (al_num_eq(head(ins), 12) and al_num_eq(nth(1, ins), 4) and (nth(2, ins) >= 4096)):
+            return xa_obj_x64_win64_probe_expand(tail(insts), cons(ins, xa_obj_x64_win64_probes(4096, nth(2, ins), acc)))
+        else:
+            return xa_obj_x64_win64_probe_expand(tail(insts), cons(ins, acc))
+
+# Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+def xa_emit_x64_obj_bundle_opts(code_insts, data_insts, bss_size, global_defs, ext_syms, opts):
+    tc_r15_p = al_bool((not (xa_obj_x64_opt_get(opts, sym("tc-r15"), None) is None)))
+    win64_p = al_bool((not (xa_obj_x64_opt_get(opts, sym("win64"), None) is None)))
+    if ((not al_truthy(tc_r15_p)) and (not al_truthy(win64_p))):
+        return xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts)
+    else:
+        ncode0 = xa_norm_insts(code_insts)
+        ncode = (xa_obj_x64_win64_probe_expand(ncode0, None) if al_truthy(win64_p) else ncode0)
+        ndata = xa_norm_insts(data_insts)
+        cp1 = xa_obj_x64_pass1_opts(ncode, 0, {}, None, tc_r15_p)
+        text_sz = nth(0, cp1)
+        text_m = nth(1, cp1)
+        text_ord = nth(2, cp1)
+        dp1 = xa_obj_x64_pass1_opts(ndata, 0, {}, None, None)
+        data_sz = nth(0, dp1)
+        data_m = nth(1, dp1)
+        data_ord = nth(2, dp1)
+        bss_pairs0 = xa_obj_x64_opt_get(opts, sym("bss-labels"), None)
+        bss_pairs = (
+            cons(cons("xa_bss_base", 0), bss_pairs0)
+            if (assoc("xa_bss_base", bss_pairs0) is None)
+            else bss_pairs0
+        )
+        bss_r = xa_obj_x64_index_bss(bss_pairs, {}, None)
+        rt_bss_labels = xa_obj_x64_opt_get(opts, sym("rt-bss-labels"), None)
+        bss_m = xa_rt_bss_bind_labels(rt_bss_labels, 0, head(bss_r))
+        bss_syms = xa_append_fast(tail(bss_r), xa_obj_x64_mk_sec_syms(rt_bss_labels, sym("bss"), bss_size, sym("obj"), None))
+        ext_m = xa_obj_x64_str_set(ext_syms, {})
+        text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None)
+        data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None)
+        local_defs = append(text_syms, append(data_syms, bss_syms))
+        sym_m = xa_obj_x64_sym_map(local_defs, {})
+        gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
+        cp2 = xa_obj_x64_pass2_code_opts(ncode, 0, text_m, data_m, bss_m, ext_m, None, None, tc_r15_p, win64_p)
+        text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None)
+        trelocs = tail(cp2)
+        dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
+        data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None)
+        drelocs = tail(dp2)
+        lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None)
+        lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "")
+        os_name = ("windows" if al_truthy(win64_p) else "android")
+        obj_fmt = ("coff64" if al_truthy(win64_p) else "elf64")
+        if al_truthy(win64_p):
+            unw = xa_obj_x64_collect_unwind(ncode, 0, tc_r15_p, None, 0, sym("pre"), 0, None, 0, None)
+            return [
+                "x86-64",
+                os_name,
+                obj_fmt,
+                lib_p,
+                lib_pfx,
+                0,
+                0,
+                text_bytes,
+                data_bytes,
+                bss_size,
+                trelocs,
+                drelocs,
+                local_defs,
+                gdefs_resolved,
+                ext_syms,
+                unw
+            ]
+        else:
+            return [
+                "x86-64",
+                os_name,
+                obj_fmt,
+                lib_p,
+                lib_pfx,
+                0,
+                0,
+                text_bytes,
+                data_bytes,
+                bss_size,
+                trelocs,
+                drelocs,
+                local_defs,
+                gdefs_resolved,
+                ext_syms
+            ]
 

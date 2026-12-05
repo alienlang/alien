@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 309 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 313 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2069,9 +2069,9 @@ function xaAirRtTargetChain(target) {
   if ((pairp(target) && (xaListLen(target) >= 8n))) {
     return xaTgtImplChain(target);
   } else if (al_equal(target, "x86-64")) {
-    return ["static", "x86-64-linux", "linux", "x86-64", "portable"];
+    return ["static", "x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"];
   } else if (al_equal(target, "aarch64")) {
-    return ["static", "aarch64-linux", "linux", "aarch64", "portable"];
+    return ["static", "aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"];
   } else if (stringp(target)) {
     const td = xaTgtLookup(target);
     if ((!(td === null))) {
@@ -2089,8 +2089,18 @@ function xaAirRtTargetAppleP(target) {
   return al_bool((!(xaAirRtInListP("apple", xaAirRtTargetChain(target)) === null)));
 }
 
-/** Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS. */
-function xaAirRtAppleSysPalName(sname) {
+/** Reports whether a target string or descriptor belongs to the Windows target family. */
+function xaAirRtTargetWindowsP(target) {
+  return al_bool((!(xaAirRtInListP("windows", xaAirRtTargetChain(target)) === null)));
+}
+
+/** Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple or Windows). */
+function xaAirRtTargetPalSysP(target) {
+  return al_or(xaAirRtTargetAppleP(target), () => xaAirRtTargetWindowsP(target));
+}
+
+/** Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows. */
+function xaAirRtSysPalName(sname) {
   if (al_equal(sname, "mmap")) {
     return "rt_pal_sys_mmap";
   } else if (al_equal(sname, "munmap")) {
@@ -2168,11 +2178,11 @@ function xaAirRtAppleSysPalName(sname) {
   } else if (al_equal(sname, "ioctl")) {
     return "rt_pal_sys_ioctl";
   } else if (al_equal(sname, "rt_sigaction")) {
-    return "rt_pal_sys_enosys4";
+    return "rt_pal_sys_sigaction";
   } else if (al_equal(sname, "prlimit64")) {
-    return "rt_pal_sys_enosys4";
+    return "rt_pal_sys_prlimit64";
   } else if (al_equal(sname, "getrlimit")) {
-    return "rt_pal_sys_enosys2";
+    return "rt_pal_sys_getrlimit";
   } else if (al_equal(sname, "prctl")) {
     return "rt_pal_sys_enosys5";
   } else if (al_equal(sname, "seccomp")) {
@@ -2184,14 +2194,19 @@ function xaAirRtAppleSysPalName(sname) {
   } else if (al_equal(sname, "execve")) {
     return "rt_pal_sys_enosys3";
   } else if (al_equal(sname, "statx")) {
-    return "rt_pal_sys_enosys5";
+    return "rt_pal_sys_statx";
   } else if (al_equal(sname, "newfstatat")) {
-    return "rt_pal_sys_enosys4";
+    return "rt_pal_sys_fstatat";
   } else if (al_equal(sname, "getdents64")) {
     return "rt_pal_sys_enosys3";
   } else {
     return "rt_pal_sys_enosys0";
   }
+}
+
+/** Compatibility alias mapping a Linux syscall name to its PAL bridge routine on Apple or Windows targets. */
+function xaAirRtAppleSysPalName(sname) {
+  return xaAirRtSysPalName(sname);
 }
 
 /** Searches (impl ...) arms for the exact key string and returns its body list or nil. */
@@ -2879,8 +2894,8 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
     return xaAirRtEmit1("cr_", rty, "call.ext.raw", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st);
   } else if (al_equal(kind, sym("sys-expr"))) {
     const ops = xaAirRtCollectOps(vals, null);
-    if (al_truthy(xaAirRtTargetAppleP(xaAirRtStTarget(st)))) {
-      return xaAirRtEmit1("sy_", "i64", "call", cons([sym("imm-sym"), xaAirRtAppleSysPalName(extra)], ops), st);
+    if (al_truthy(xaAirRtTargetPalSysP(xaAirRtStTarget(st)))) {
+      return xaAirRtEmit1("sy_", "i64", "call", cons([sym("imm-sym"), xaAirRtSysPalName(extra)], ops), st);
     } else {
       return xaAirRtEmit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st);
     }
@@ -2992,8 +3007,8 @@ function xaAirRtFinishStmtCall(kind, extra, vals, st) {
     return xaAirRtBindListSlots(vars, st1);
   } else if (al_equal(kind, sym("sys-void"))) {
     const ops = xaAirRtCollectOps(vals, null);
-    if (al_truthy(xaAirRtTargetAppleP(xaAirRtStTarget(st)))) {
-      const pnm = xaAirRtAppleSysPalName(extra);
+    if (al_truthy(xaAirRtTargetPalSysP(xaAirRtStTarget(st)))) {
+      const pnm = xaAirRtSysPalName(extra);
       const h = xaSbGet(pnm, xaAirRtStSigs(st));
       const rets = ((h === null) ? null : tail(h));
       if (pairp(rets)) {
@@ -13716,14 +13731,45 @@ function xaAirRtAddTrampLbls(m) {
   return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
 }
 
+/** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets. */
+function xaAirRtFullMergedFormsFor(target) {
+  if (al_truthy(xaAirRtTargetWindowsP(target))) {
+    const dataList = [
+      xaAirRtCoreData(),
+      xaAirRtW1nData(),
+      xaAirRtW1dData(),
+      xaAirRtW1sData(),
+      xaAirRtW2sData(),
+      xaAirRtW2pData(),
+      xaAirRtPalData(),
+      xaAirRtPalWinData()
+    ];
+    const routineLists = [
+      xaAirRtCoreRoutines(),
+      xaAirRtW1nRoutines(),
+      xaAirRtW1dRoutines(),
+      xaAirRtW1sRoutines(),
+      xaAirRtW2sRoutines(),
+      xaAirRtW2pRoutines(),
+      xaAirRtPalRoutines(),
+      xaAirRtPalWinRoutines()
+    ];
+    const dlist = xaAirRtFlattenData(dataList, null);
+    const routines = xaAirRtMergeRoutineGroups(routineLists, null);
+    return xaAppendFast(dlist, routines);
+  } else {
+    return xaAirRtFullMergedForms();
+  }
+}
+
 /** Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target. */
 function xaAirRtFullMod(target) {
-  return xaAirRtLowerMod("xa_rt_full", xaAirRtFullMergedForms(), target);
+  return xaAirRtLowerMod("xa_rt_full", xaAirRtFullMergedFormsFor(target), target);
 }
 
 /** Lowers the full runtime without effect fixup and pairs it with its complete function-label map. */
 function xaAirRtFullModAndLblMap(target) {
-  const rtMod = xaAirRtLowerModOpts("xa_rt_full", xaAirRtFullMergedForms(), target, null);
+  const rtMod = xaAirRtLowerModOpts("xa_rt_full", xaAirRtFullMergedFormsFor(target), target, null);
   const lblMap = xaAirRtAddTrampLbls(xaAirRtBuildFnLblLoop(xaAirModFuncs(rtMod), new Map()));
   return cons(rtMod, lblMap);
 }
@@ -14464,8 +14510,8 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(tail(tail(form)))), rem), target, bcloTbl, acc);
       } else if ((al_equal(hd, "sys") || al_equal(hd, "sys-void"))) {
         const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
-        if (al_truthy(xaAirRtTargetAppleP(target))) {
-          return xaAirRtRawScanBody(stk1, target, bcloTbl, cons(xaAirRtAppleSysPalName(xaAirRtLblStr(nth(1n, form))), acc));
+        if (al_truthy(xaAirRtTargetPalSysP(target))) {
+          return xaAirRtRawScanBody(stk1, target, bcloTbl, cons(xaAirRtSysPalName(xaAirRtLblStr(nth(1n, form))), acc));
         } else {
           return xaAirRtRawScanBody(stk1, target, bcloTbl, acc);
         }
@@ -14600,7 +14646,7 @@ function xaAirRtDropPalData(forms, palM, acc) {
  * data on static targets), keeping complete signatures and function label map for lowering and lookup.
  */
 function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, trimData, index) {
-  const forms = xaAirRtFullMergedForms();
+  const forms = xaAirRtFullMergedFormsFor(target);
   const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
   const bodyM = nth(0n, maps);
   const aliasM = nth(1n, maps);

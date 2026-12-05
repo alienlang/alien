@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 530 fns, 0 structs | 204 effectful]
+// [Alien pure view (ts) | 553 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1747,19 +1747,29 @@ export function xacPrintHelp(): bigint {
   print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
   print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
   print("  --target <triple>         Target OS/arch (default: x86-64-linux)");
-  print("                            Supported: x86-64-linux (x86_64-linux), aarch64-linux (arm64-linux),");
+  print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),");
   print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),");
-  print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim)");
-  print("  --bin, --out-elf <path>   Output ELF64 path (Linux targets; default: temp file cleaned up after run)");
-  print("  --out-obj <path>          Emit standard relocatable .o file (ELF64 or Mach-O; zero external tools)");
-  print("  --lib                     Library mode (valid with --out-obj; implied on iOS targets)");
+  print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),");
+  print("                            aarch64-linux-android (arm64-android, android-arm64),");
+  print("                            x86-64-linux-android (x86_64-linux-android, android-x64),");
+  print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),");
+  print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)");
+  print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)");
+  print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),");
+  print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools");
+  print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)");
   print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports");
   print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols");
+  print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header");
+  print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)");
   print("  --minos <ver>             Apple LC_BUILD_VERSION minos (major.minor[.patch], Apple targets only)");
   print("  --sdk-version <ver>       Apple LC_BUILD_VERSION sdk (major.minor[.patch], Apple targets only)");
   print("  --link-exe <path>         Emit temp .o and link native executable via host cc");
   print("  --link-shared <path>      Emit temp .o (--lib) and link shared library (.so/.dylib) via host cc");
-  print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a) via host ar");
+  print("                            Android: <arch>-linux-android<N>-clang (NDK); Windows: lld-link or link.exe");
+  print("                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)");
+  print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar");
+  print("                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)");
   print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared");
   print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared");
   print("  --check-contracts         Enable runtime requires/ensures contract checks");
@@ -1972,43 +1982,117 @@ export function xacEffectiveLibP(opts: XacOpts): boolean {
   );
 }
 
+/** Canonical --target triples paired with their accepted aliases (mirrors the compiler's xa-tgt-lookup table). */
+export function xacTargetTable(): unknown {
+  return [
+    ["x86-64-linux", "x86_64-linux", "x86-64"],
+    ["aarch64-linux", "arm64-linux", "aarch64"],
+    ["aarch64-apple-darwin", "arm64-apple-darwin", "arm64-macos"],
+    ["aarch64-apple-ios", "arm64-ios"],
+    ["aarch64-apple-ios-sim", "arm64-ios-sim"],
+    ["aarch64-linux-android", "arm64-android", "android-arm64"],
+    ["x86-64-linux-android", "x86_64-linux-android", "android-x64"],
+    ["x86-64-pc-windows-msvc", "x86_64-pc-windows-msvc", "x86-64-windows", "win64"],
+    ["wasm32-unknown-unknown", "wasm32", "wasm32-web"],
+    ["wasm32-wasi", "wasm32-wasip1"]
+  ];
+}
+
+/** Scan the target table for a row whose canonical name or alias equals tgt, returning the canonical triple or nil. */
+export function xacNormalizeTargetLoop(rows: unknown, tgt: string): unknown {
+  if ((rows === null)) {
+    return null;
+  } else if (al_truthy(xacListContainsP(head(rows), tgt))) {
+    return head(head(rows));
+  } else {
+    return xacNormalizeTargetLoop(tail(rows), tgt);
+  }
+}
+
 /** Normalize a --target triple or accepted alias to its canonical triple, or nil if unsupported. */
 export function xacNormalizeTarget(tgt: string): unknown {
-  if ((al_equal(tgt, "x86-64-linux") || al_equal(tgt, "x86_64-linux"))) {
-    return "x86-64-linux";
-  } else if ((al_equal(tgt, "aarch64-linux") || al_equal(tgt, "arm64-linux"))) {
-    return "aarch64-linux";
-  } else if ((al_equal(tgt, "aarch64-apple-darwin") ||
-    al_equal(tgt, "arm64-apple-darwin") ||
-    al_equal(tgt, "arm64-macos"))) {
-    return "aarch64-apple-darwin";
-  } else if ((al_equal(tgt, "aarch64-apple-ios") || al_equal(tgt, "arm64-ios"))) {
-    return "aarch64-apple-ios";
-  } else if ((al_equal(tgt, "aarch64-apple-ios-sim") || al_equal(tgt, "arm64-ios-sim"))) {
-    return "aarch64-apple-ios-sim";
-  } else {
-    return null;
-  }
+  return xacNormalizeTargetLoop(xacTargetTable(), tgt);
+}
+
+/** Human-readable list of the 10 canonical --target triples for diagnostics. */
+export function xacTargetExpectedMsg(): string {
+  return "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, or wasm32-wasi";
 }
 
 /** Consume and normalize the --target flag against all supported canonical triples and aliases. */
 export function xacTakeTarget(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if ((rest === null)) {
-    return cons(
-      null,
-      "missing value for --target (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)"
-    );
+    return cons(null, ("missing value for --target (" + xacTargetExpectedMsg() + ")"));
   } else {
     const tgt = head(rest);
     const canon = xacNormalizeTarget(tgt);
     if ((canon === null)) {
-      return cons(
-        null,
-        ("invalid --target value: " + tgt + " (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)")
-      );
+      return cons(null, ("invalid --target value: " + tgt + " (" + xacTargetExpectedMsg() + ")"));
     } else {
       return xacParseArgsLoop(tail(rest), mapPut(mapPut(opts, "target", canon), "target-set", true));
     }
+  }
+}
+
+/** Consume and validate --android-api <N> (Android API level 21..99; 64-bit NDK targets start at API 21). */
+export function xacTakeAndroidApi(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
+  if ((rest === null)) {
+    return cons(null, "missing value for --android-api (expected an integer API level 21..99)");
+  } else {
+    const n = xacParseUint(head(rest));
+    if (((!(n === null)) && (n >= 21n) && (n <= 99n) && (al_len(head(rest)) <= 2n))) {
+      return xacParseArgsLoop(tail(rest), mapPut(opts, "android-api", head(rest)));
+    } else {
+      return cons(
+        null,
+        ("invalid --android-api value: " + head(rest) + " (expected an integer API level 21..99)")
+      );
+    }
+  }
+}
+
+/** Return the selected Android API level string (default 26, Android 8.0). */
+export function xacAndroidApi(opts: XacOpts): string {
+  return al_map_get_or(opts, "android-api", "26");
+}
+
+/** Check whether the parsed CLI options target Android (aarch64-linux-android or x86-64-linux-android). */
+export function xacAndroidTargetP(opts: XacOpts): boolean {
+  return (
+    al_equal(opts.get("target"), "aarch64-linux-android") ||
+    al_equal(opts.get("target"), "x86-64-linux-android")
+  );
+}
+
+/** Check whether the parsed CLI options target Windows x64 (x86-64-pc-windows-msvc). */
+export function xacWindowsTargetP(opts: XacOpts): boolean {
+  return al_equal(opts.get("target"), "x86-64-pc-windows-msvc");
+}
+
+/** Check whether the parsed CLI options target WebAssembly (wasm32-unknown-unknown or wasm32-wasi). */
+export function xacWasmTargetP(opts: XacOpts): boolean {
+  return (
+    al_equal(opts.get("target"), "wasm32-unknown-unknown") ||
+    al_equal(opts.get("target"), "wasm32-wasi")
+  );
+}
+
+/** Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only). */
+export function xacElfExeTargetP(opts: XacOpts): boolean {
+  const tgt = xacTargetName(opts);
+  return (al_equal(tgt, "x86-64-linux") || al_equal(tgt, "aarch64-linux"));
+}
+
+/** Return the object-only artifact hint used when a target cannot emit --out-elf executables. */
+export function xacObjOnlyHint(opts: XacOpts): string {
+  if (al_truthy(xacWasmTargetP(opts))) {
+    return "use --out-obj <path.wasm>";
+  } else if (al_truthy(xacWindowsTargetP(opts))) {
+    return "use --out-obj <path.obj>, --link-exe, --link-shared, or --link-staticlib";
+  } else if (al_truthy(xacAndroidTargetP(opts))) {
+    return "use --out-obj <path.o>, --link-shared, --link-exe, or --link-staticlib";
+  } else {
+    return "use --out-obj <path.o>";
   }
 }
 
@@ -2417,6 +2501,10 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacTakeLibPrefix(rest, opts);
     } else if (al_equal(a, "--emit-header")) {
       return xacTakeStr(a, rest, opts, "emit-header");
+    } else if (al_equal(a, "--emit-modulemap")) {
+      return xacTakeStr(a, rest, opts, "emit-modulemap");
+    } else if (al_equal(a, "--android-api")) {
+      return xacTakeAndroidApi(rest, opts);
     } else if (al_equal(a, "--minos")) {
       return xacTakeAppleVer(a, rest, opts, "minos");
     } else if (al_equal(a, "--sdk-version")) {
@@ -2581,6 +2669,8 @@ export function xacCompilerModules(): XacStrList {
     "xa_ir_asm.aln",
     "xa_obj_elf.aln",
     "xa_obj_macho.aln",
+    "xa_obj_coff.aln",
+    "xa_obj_wasm.aln",
     "xa_stdlib.aln",
     "xa_stdlib_embed.aln",
     "xa_air.aln",
@@ -2588,6 +2678,7 @@ export function xacCompilerModules(): XacStrList {
     "xa_ffi_abi.aln",
     "xa_air_rt.aln",
     "xa_air_rt_pal.aln",
+    "xa_air_rt_pal_win.aln",
     "xa_air_rt_w1_num.aln",
     "xa_air_rt_w1_data.aln",
     "xa_air_rt_w1_sys.aln",
@@ -2605,6 +2696,7 @@ export function xacCompilerModules(): XacStrList {
     "xa_air_ra.aln",
     "xa_be_x64.aln",
     "xa_be_a64.aln",
+    "xa_be_wasm.aln",
     "xa_comp_analysis.aln",
     "xa_comp_mod.aln",
     "xa_acr_driver.aln",
@@ -4639,7 +4731,8 @@ export function xacObjCompileArgv(opts: XacOpts, compiler: string, objPath: stri
   );
   const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
   const r2 = xacPushOptKv(r1, "--lib-prefix", opts.get("lib-prefix"));
-  const r3 = xacPushOptKv(r2, "--emit-header", opts.get("emit-header"));
+  const r3a = xacPushOptKv(r2, "--emit-header", opts.get("emit-header"));
+  const r3 = xacPushOptKv(r3a, "--emit-modulemap", opts.get("emit-modulemap"));
   const r4 = xacPushOptKv(r3, "--minos", opts.get("minos"));
   const r5 = xacPushOptKv(r4, "--sdk-version", opts.get("sdk-version"));
   const r6 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r5);
@@ -4671,48 +4764,245 @@ export function xacFindHostBin(name: string): unknown {
   return xacJitFindQemuOne(name);
 }
 
-/** Check that the host linker/archiver required by --link-exe/--link-shared/--link-staticlib exists. */
+/** Return the Android NDK clang driver name for the selected target and --android-api (e.g. aarch64-linux-android26-clang). */
+export function xacAndroidClangName(opts: XacOpts): string {
+  const arch = (al_equal(opts.get("target"), "x86-64-linux-android") ? "x86_64" : "aarch64");
+  return (arch + "-linux-android" + xacAndroidApi(opts) + "-clang");
+}
+
+/** Probe one NDK root env var for toolchains/llvm/prebuilt/linux-x86_64/bin/<name>, returning a vetted path or nil. */
+/** @caps (!fs-ro !exec !try) */
+export function xacNdkEnvProbe(var_: string, name: string): unknown {
+  const root = xacGetenv(var_);
+  if (((root === null) || (al_len(root) === 0n) || (!al_truthy(xacAbsPathP(root))))) {
+    return null;
+  } else {
+    const p = xacPathJoin(root, ("toolchains/llvm/prebuilt/linux-x86_64/bin/" + name));
+    if ((al_truthy(xacRegularFileP(p)) && al_truthy(xacExecutableP(p)))) {
+      return p;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Locate the Android NDK clang driver via ANDROID_NDK_HOME/ANDROID_NDK_ROOT/ANDROID_NDK or vetted PATH dirs. */
+/** @caps (!fs-ro !exec !try) */
+export function xacFindAndroidClang(opts: XacOpts): unknown {
+  const name = xacAndroidClangName(opts);
+  const p1 = xacNdkEnvProbe("ANDROID_NDK_HOME", name);
+  const p2 = ((p1 === null) ? xacNdkEnvProbe("ANDROID_NDK_ROOT", name) : p1);
+  const p3 = ((p2 === null) ? xacNdkEnvProbe("ANDROID_NDK", name) : p2);
+  if ((p3 === null)) {
+    return xacFindHostBin(name);
+  } else {
+    return p3;
+  }
+}
+
+/** Locate a Windows COFF linker (lld-link preferred, then link.exe), returning its path or nil. */
+/** @caps (!fs-ro !exec !try) */
+export function xacFindWinLinker(): unknown {
+  const l1 = xacFindHostBin("lld-link");
+  if ((l1 === null)) {
+    return xacFindHostBin("link.exe");
+  } else {
+    return l1;
+  }
+}
+
+/** Return t when an archiver path names llvm-ar (so Apple archives get `--format=darwin` and a symbol table). */
+export function xacLlvmArPathP(p: string): boolean {
+  return al_bool((stringFind(p, "llvm-ar", 0n) >= 0n));
+}
+
+/**
+ * Locate an archiver that writes a Darwin-format symbol table for Apple --link-staticlib: $LLVM_AR (absolute llvm-ar),
+ * llvm-ar in vetted dirs, else the host BSD ar only on a macOS host; nil when none qualifies (GNU ar cannot index Mach-O).
+ */
+/** @caps (!fs-ro !exec !try) */
+export function xacFindAppleAr(): unknown {
+  const ev = xacGetenv("LLVM_AR");
+  const p1 = (
+    (stringp(ev) &&
+      al_truthy(xacAbsPathP(ev)) &&
+      al_truthy(xacLlvmArPathP(ev)) &&
+      al_truthy(xacRegularFileP(ev)) &&
+      al_truthy(xacExecutableP(ev)))
+      ? ev
+      : null
+  );
+  const p2 = ((p1 === null) ? xacFindHostBin("llvm-ar") : p1);
+  if (((p2 === null) && al_truthy(xacHostDarwinP()))) {
+    return xacFindHostBin("ar");
+  } else {
+    return p2;
+  }
+}
+
+/** Return the active link mode label (link-staticlib, link-shared, link-exe) or nil. */
+export function xacLinkMode(opts: XacOpts): unknown {
+  if ((!(opts.get("link-staticlib") === null))) {
+    return "link-staticlib";
+  } else if ((!(opts.get("link-shared") === null))) {
+    return "link-shared";
+  } else if ((!(opts.get("link-exe") === null))) {
+    return "link-exe";
+  } else {
+    return null;
+  }
+}
+
+/** Shell-quote each argv entry in order for a copy-pasteable diagnostic command line. */
+export function xacArgvQuoteLoop(argv: XacStrList, acc: XacStrList): XacStrList {
+  if ((argv === null)) {
+    return reverse(acc);
+  } else {
+    return xacArgvQuoteLoop(tail(argv), cons(xacShQuote(head(argv)), acc));
+  }
+}
+
+/** Render an argv list as a single shell-quoted command line for diagnostics. */
+export function xacArgvToCmdline(argv: XacStrList): string {
+  return stringJoin(xacArgvQuoteLoop(argv, null), " ");
+}
+
+/**
+ * Check that the host or cross linker/archiver required by --link-exe/--link-shared/--link-staticlib exists.
+ * Android needs the NDK clang driver and Windows needs lld-link/link.exe; missing tools fail with the exact command.
+ */
 /** @caps (!fs-ro !exec !try) */
 export function xacPreflightLinkTool(opts: XacOpts): XacResult<unknown> {
-  if ((!(opts.get("link-staticlib") === null))) {
+  const mode = xacLinkMode(opts);
+  const tgt = xacTargetName(opts);
+  const dest = al_or(
+    opts.get("link-exe"),
+    () => al_or(opts.get("link-shared"), () => opts.get("link-staticlib"))
+  );
+  if ((mode === null)) {
+    return cons(true, null);
+  } else if ((al_equal(mode, "link-staticlib") && al_truthy(xacAppleTargetP(opts)))) {
+    const ar = xacFindAppleAr();
+    if ((ar === null)) {
+      return cons(
+        null,
+        ("--link-staticlib for " + tgt + " requires llvm-ar (Darwin-format archive symbol table; GNU ar cannot index Mach-O):" + " set LLVM_AR=/abs/path/llvm-ar or install llvm-ar on PATH; exact command: " + xacArgvToCmdline(xacBuildHostLinkArgv(opts, "llvm-ar", "<staged>/out.o", dest)))
+      );
+    } else {
+      return cons(true, ar);
+    }
+  } else if (al_equal(mode, "link-staticlib")) {
     const ar = xacFindHostBin("ar");
     if ((ar === null)) {
       return cons(null, "--link-staticlib requires host archiver 'ar' (not found on PATH)");
     } else {
       return cons(true, ar);
     }
-  } else if ((!(opts.get("link-shared") === null))) {
-    const cc = xacFindHostBin("cc");
-    if ((cc === null)) {
-      return cons(null, "--link-shared requires host C compiler 'cc' (not found on PATH)");
+  } else if (al_truthy(xacAndroidTargetP(opts))) {
+    const name = xacAndroidClangName(opts);
+    const cl = xacFindAndroidClang(opts);
+    if ((cl === null)) {
+      return cons(
+        null,
+        ("--" + mode + " for " + tgt + " requires Android NDK clang '" + name + "' (not found on PATH or under $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin);" + " exact command: " + xacArgvToCmdline(xacBuildHostLinkArgv(opts, name, "<staged>/out.o", dest)))
+      );
     } else {
-      return cons(true, cc);
+      return cons(true, cl);
     }
-  } else if ((!(opts.get("link-exe") === null))) {
-    const cc = xacFindHostBin("cc");
-    if ((cc === null)) {
-      return cons(null, "--link-exe requires host C compiler 'cc' (not found on PATH)");
+  } else if (al_truthy(xacWindowsTargetP(opts))) {
+    const ln = xacFindWinLinker();
+    if ((ln === null)) {
+      return cons(
+        null,
+        ("--" + mode + " for " + tgt + " requires lld-link or link.exe (not found on PATH);" + " exact command: " + xacArgvToCmdline(xacBuildHostLinkArgv(opts, "lld-link", "<staged>/out.obj", dest)))
+      );
     } else {
-      return cons(true, cc);
+      return cons(true, ln);
     }
   } else {
-    return cons(true, null);
+    const cc = xacFindHostBin("cc");
+    if ((cc === null)) {
+      return cons(null, ("--" + mode + " requires host C compiler 'cc' (not found on PATH)"));
+    } else {
+      return cons(true, cc);
+    }
   }
 }
 
-/** Build host linker argv for --link-exe, --link-shared, or --link-staticlib against a staged .o file. */
+/** Prefix each item in a reversed list with pfx and append sfx in original CLI order (Windows /libpath: and .lib). */
+export function xacWrapLinkArgsLoop(items: XacStrList, pfx: string, sfx: string, acc: XacStrList): XacStrList {
+  if ((items === null)) {
+    return acc;
+  } else {
+    return xacWrapLinkArgsLoop(tail(items), pfx, sfx, cons((pfx + head(items) + sfx), acc));
+  }
+}
+
+/** Build Windows lld-link/link.exe argv for a DLL (/dll /noentry) or console EXE against the staged COFF object. */
+export function xacBuildWinLinkArgv(opts: XacOpts, tool: string, objPath: string, outPath: string): XacStrList {
+  const dirArgs = xacWrapLinkArgsLoop(al_map_get_or(opts, "link-dirs-rev", null), "/libpath:", "", null);
+  const libArgs = xacWrapLinkArgsLoop(al_map_get_or(opts, "link-libs-rev", null), "", ".lib", null);
+  const sysLibs = ["kernel32.lib", "ws2_32.lib", "bcrypt.lib"];
+  const head_2 = (
+    (!(opts.get("link-shared") === null))
+      ? [tool, "/nologo", "/dll", "/noentry", ("/out:" + outPath), objPath]
+      : [tool, "/nologo", "/subsystem:console", ("/out:" + outPath), objPath]
+  );
+  return append(
+    head_2,
+    dirArgs,
+    libArgs,
+    sysLibs,
+    ((!(opts.get("link-shared") === null)) ? null : ["libcmt.lib"])
+  );
+}
+
+/**
+ * Build linker argv for --link-exe, --link-shared, or --link-staticlib against a staged object file
+ * (host cc on Linux/Apple, NDK clang on Android, lld-link/link.exe on Windows, ar for static archives).
+ */
 export function xacBuildHostLinkArgv(opts: XacOpts, tool: string, objPath: string, outPath: string): XacStrList {
   const dirArgs = xacPrefixLinkArgsLoop(al_map_get_or(opts, "link-dirs-rev", null), "-L", null);
   const libArgs = xacPrefixLinkArgsLoop(al_map_get_or(opts, "link-libs-rev", null), "-l", null);
   const apple = xacAppleTargetP(opts);
-  if ((!(opts.get("link-staticlib") === null))) {
+  const android = xacAndroidTargetP(opts);
+  if (((!(opts.get("link-staticlib") === null)) &&
+    al_truthy(apple) &&
+    al_truthy(xacLlvmArPathP(tool)))) {
+    return [tool, "rcsD", "--format=darwin", outPath, objPath];
+  } else if ((!(opts.get("link-staticlib") === null))) {
     return [tool, "rcs", outPath, objPath];
+  } else if (al_truthy(xacWindowsTargetP(opts))) {
+    return xacBuildWinLinkArgv(opts, tool, objPath, outPath);
   } else if ((!(opts.get("link-shared") === null))) {
-    const head_2 = (al_truthy(apple) ? [tool, "-dynamiclib", objPath] : [tool, "-shared", objPath, "-pthread"]);
-    return append(head_2, dirArgs, libArgs, ["-o", outPath]);
+    const head_2 = (al_truthy(apple) ? [tool, "-dynamiclib", objPath] : (al_truthy(android) ? [tool, "-shared", objPath] : [tool, "-shared", objPath, "-pthread"]));
+    return append(head_2, dirArgs, libArgs, (al_truthy(android) ? ["-llog", "-o", outPath] : ["-o", outPath]));
   } else {
-    const head_2 = (al_truthy(apple) ? [tool, objPath] : [tool, objPath, "-pthread"]);
+    const head_2 = ((al_truthy(apple) || al_truthy(android)) ? [tool, objPath] : [tool, objPath, "-pthread"]);
     return append(head_2, dirArgs, libArgs, ["-o", outPath]);
+  }
+}
+
+/** Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm). */
+export function xacStagedObjName(opts: XacOpts): string {
+  if (al_truthy(xacWindowsTargetP(opts))) {
+    return "out.obj";
+  } else if (al_truthy(xacWasmTargetP(opts))) {
+    return "out.wasm";
+  } else {
+    return "out.o";
+  }
+}
+
+/** Print the exact Android NDK / Windows cross-link command line to stderr before running it (skipped under --json). */
+/** @caps (!io !fs) */
+export function xacEchoCrossLinkCmd(opts: XacOpts, argv: XacStrList): unknown {
+  if (((opts.get("json") === null) &&
+    (opts.get("link-staticlib") === null) &&
+    (al_truthy(xacAndroidTargetP(opts)) || al_truthy(xacWindowsTargetP(opts))))) {
+    return xacWriteStderr(("xa_cli: link: " + xacArgvToCmdline(argv) + "\n"));
+  } else {
+    return null;
   }
 }
 
@@ -4732,7 +5022,7 @@ export function xacDoCompileObj(opts: XacOpts, compiler: string, t0: bigint): bi
     const willRun = (al_bool((!(linkExe === null))) && al_bool((!(opts.get("run") === null))));
     const emitOk = (al_truthy(opts.get("json")) ? al_bool((!al_truthy(willRun))) : true);
     return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), tmpDir(xacBuildStagingDir(dest))(), (() => {
-      const stagedObj = xacPathJoin(tmpDir, "out.o");
+      const stagedObj = xacPathJoin(tmpDir, xacStagedObjName(opts));
       const cmd = xacObjCompileArgv(opts, compiler, stagedObj);
       const ex = sysExec(cmd, "");
       const rc = nth(0n, ex);
@@ -4763,6 +5053,7 @@ export function xacDoCompileObj(opts: XacOpts, compiler: string, t0: bigint): bi
       } else {
         const stagedLink = xacPathJoin(tmpDir, "out_linked");
         const lcmd = xacBuildHostLinkArgv(opts, linkTool, stagedObj, stagedLink);
+        const _echo = xacEchoCrossLinkCmd(opts, lcmd);
         const lex = sysExec(lcmd, "");
         const lrc = nth(0n, lex);
         const lout = nth(1n, lex);
@@ -5707,13 +5998,23 @@ export function xacValidateObjOutputs(opts: XacOpts, compiler: string): unknown 
   const e2 = (al_truthy(e1) ? e1 : xacValidateOutPath(opts, "--link-exe", linkExe, compiler));
   const e3 = (al_truthy(e2) ? e2 : xacValidateOutPath(opts, "--link-shared", linkShared, compiler));
   const e4 = (al_truthy(e3) ? e3 : xacValidateOutPath(opts, "--link-staticlib", linkStatic, compiler));
+  const mm = opts.get("emit-modulemap");
   const e5 = (al_truthy(e4) ? e4 : xacValidateOutPath(opts, "--emit-header", hdr, compiler));
-  if ((!(e5 === null))) {
-    return e5;
+  const e6 = (al_truthy(e5) ? e5 : xacValidateOutPath(opts, "--emit-modulemap", mm, compiler));
+  if ((!(e6 === null))) {
+    return e6;
   } else if (((!(hdr === null)) &&
     (!(primary === null)) &&
     (al_equal(hdr, primary) || al_truthy(xacOutputAliasP(hdr, primary))))) {
     return "--emit-header path aliases the primary build output";
+  } else if (((!(mm === null)) &&
+    (!(primary === null)) &&
+    (al_equal(mm, primary) || al_truthy(xacOutputAliasP(mm, primary))))) {
+    return "--emit-modulemap path aliases the primary build output";
+  } else if (((!(mm === null)) &&
+    (!(hdr === null)) &&
+    (al_equal(mm, hdr) || al_truthy(xacOutputAliasP(mm, hdr))))) {
+    return "--emit-modulemap path aliases the --emit-header path";
   } else {
     return null;
   }
@@ -11006,6 +11307,11 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
     }
   } else if (al_truthy(xacAppleTargetP(opts))) {
     return cons("compile", ("--acr is not supported on " + opts.get("target") + " (deferred to Phase 2B)"));
+  } else if ((!al_truthy(xacElfExeTargetP(opts)))) {
+    return cons(
+      "compile",
+      ("--acr is not supported on " + opts.get("target") + " (ACR targets: x86-64-linux, aarch64-linux)")
+    );
   } else if ((al_truthy(xacObjModeP(opts)) || al_truthy(opts.get("lib")))) {
     return cons("compile", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
   } else if ((al_truthy(opts.get("acr-coop")) && al_truthy(opts.get("o2")))) {
@@ -11187,6 +11493,10 @@ export function xacFirstMtFlag(opts: XacOpts): unknown {
     return "--lib-prefix";
   } else if ((!(opts.get("emit-header") === null))) {
     return "--emit-header";
+  } else if ((!(opts.get("emit-modulemap") === null))) {
+    return "--emit-modulemap";
+  } else if ((!(opts.get("android-api") === null))) {
+    return "--android-api";
   } else if ((!(opts.get("minos") === null))) {
     return "--minos";
   } else if ((!(opts.get("sdk-version") === null))) {
@@ -11247,16 +11557,41 @@ export function xacMtConflictErr(opts: XacOpts): unknown {
   const tgt = xacTargetName(opts);
   const ncFlag = xacActiveNonCompileFlag(opts);
   const mtFlag = xacFirstMtFlag(opts);
+  const wasm = xacWasmTargetP(opts);
+  const xtgt = al_or(xacAndroidTargetP(opts), () => al_or(xacWindowsTargetP(opts), () => wasm));
   if ((al_truthy(apple) && al_truthy(opts.get("safe-jit")))) {
     return cons("jit", ("--safe-jit is not supported on " + tgt));
   } else if ((al_truthy(apple) && al_truthy(opts.get("sandbox")))) {
     return cons("jit", ("--sandbox is not supported on " + tgt));
   } else if ((al_truthy(apple) && (!(opts.get("jit-aln") === null)))) {
     return cons("jit", ("--jit-aln is not supported on " + tgt));
+  } else if ((al_truthy(xtgt) && al_truthy(opts.get("safe-jit")))) {
+    return cons("jit", ("--safe-jit is not supported on " + tgt));
+  } else if ((al_truthy(xtgt) && al_truthy(opts.get("sandbox")))) {
+    return cons("jit", ("--sandbox is not supported on " + tgt));
+  } else if ((al_truthy(xtgt) && (!(opts.get("jit-aln") === null)))) {
+    return cons("jit", ("--jit-aln is not supported on " + tgt));
   } else if (((!(ncFlag === null)) && (!(mtFlag === null)))) {
     return cons("cli", (mtFlag + " cannot be combined with " + ncFlag));
-  } else if ((al_truthy(apple) && (!(opts.get("bin") === null)))) {
-    return cons("compile", ("--out-elf is not supported on " + tgt + " (use --out-obj <path.o>)"));
+  } else if (((!al_truthy(xacElfExeTargetP(opts))) && (!(opts.get("bin") === null)))) {
+    return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")"));
+  } else if ((al_truthy(wasm) && (!(xacLinkMode(opts) === null)))) {
+    return cons(
+      "compile",
+      ("--" + xacLinkMode(opts) + " is not supported on " + tgt + " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)")
+    );
+  } else if ((al_truthy(xtgt) && (!al_truthy(ios)) && (!(opts.get("run") === null)))) {
+    return cons(
+      "run",
+      ("--run is not supported on " + tgt + " (cross-compiled artifact; run it on the target host)")
+    );
+  } else if (((!(opts.get("android-api") === null)) && (!al_truthy(xacAndroidTargetP(opts))))) {
+    return cons(
+      "cli",
+      ("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " + tgt)
+    );
+  } else if (((!(opts.get("emit-modulemap") === null)) && (opts.get("emit-header") === null))) {
+    return cons("cli", "--emit-modulemap requires --emit-header <path>");
   } else if ((al_truthy(ios) && (!(opts.get("link-exe") === null)))) {
     return cons(
       "compile",
@@ -11312,16 +11647,16 @@ export function xacMtConflictErr(opts: XacOpts): unknown {
       al_truthy(opts.get("lib"))))) {
     return cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib");
   } else if ((((!(opts.get("xao-cache") === null)) || al_truthy(opts.get("auto-xao"))) &&
-    (al_truthy(xacObjModeP(opts)) || al_truthy(apple)))) {
+    (al_truthy(xacObjModeP(opts)) || (!al_truthy(xacElfExeTargetP(opts)))))) {
     return cons(
       "compile",
-      "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple targets)"
+      "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)"
     );
-  } else if ((al_truthy(apple) &&
+  } else if (((!al_truthy(xacElfExeTargetP(opts))) &&
     (ncFlag === null) &&
     (!al_truthy(xacObjModeP(opts))) &&
     ((!(opts.get("file") === null)) || (!(opts.get("manifest") === null))))) {
-    return cons("compile", ("--out-elf is not supported on " + tgt + " (use --out-obj <path.o>)"));
+    return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")"));
   } else {
     return null;
   }

@@ -4679,20 +4679,267 @@
         (xa-be-x64-store-xmm xloc 0 fr st)
         (xa-be-x64-store-gpr xloc 0 st)))))
 
-;; Lower call.ext.raw: pure SysV C-ABI call with zero gs:, hp/hl, or TC[70056] access.
-(def xa-be-x64-emit-call-ext-raw (dsts args loc-map vmap fr valtbl data-map st)
+;; Classify outbound C-ABI arguments for x86-64 (SysV or Win64) into (idx class slot size) records.
+(def xa-be-x64-classify-c-args-loop (cargs valtbl win64-p idx gi fi so acc)
+  (if (null cargs)
+    (cons (reverse acc) (list gi fi so))
+    (let* ((op (car cargs))
+           (oty (xa-air-v-op-type op valtbl))
+           (rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (if (null oty) "i64" oty))))
+           (is-fp (eq rk 'fp)))
+      (cond
+        (win64-p
+         (if (fx< idx 4)
+           (xa-be-x64-classify-c-args-loop (cdr cargs) valtbl t (fx+ idx 1)
+             (if is-fp gi (fx+ gi 1)) (if is-fp (fx+ fi 1) fi) so
+             (cons (list idx (if is-fp "fpr" "gpr") idx 8 op is-fp) acc))
+           (xa-be-x64-classify-c-args-loop (cdr cargs) valtbl t (fx+ idx 1) gi fi (fx+ so 8)
+             (cons (list idx "stack" so 8 op is-fp) acc))))
+        (is-fp
+         (if (fx< fi 8)
+           (xa-be-x64-classify-c-args-loop (cdr cargs) valtbl nil (fx+ idx 1) gi (fx+ fi 1) so
+             (cons (list idx "fpr" fi 8 op t) acc))
+           (xa-be-x64-classify-c-args-loop (cdr cargs) valtbl nil (fx+ idx 1) gi fi (fx+ so 8)
+             (cons (list idx "stack" so 8 op t) acc))))
+        ((fx< gi 6)
+         (xa-be-x64-classify-c-args-loop (cdr cargs) valtbl nil (fx+ idx 1) (fx+ gi 1) fi so
+           (cons (list idx "gpr" gi 8 op nil) acc)))
+        (t
+         (xa-be-x64-classify-c-args-loop (cdr cargs) valtbl nil (fx+ idx 1) gi fi (fx+ so 8)
+           (cons (list idx "stack" so 8 op nil) acc)))))))
+
+;; Map x86-64 C-ABI GPR slot index to register name for SysV (rdi..r9) or Win64 (rcx,rdx,r8,r9).
+(def xa-be-x64-c-gpr-name (slot win64-p)
+  (if win64-p
+    (case slot (0 "rcx") (1 "rdx") (2 "r8") (else "r9"))
+    (case slot (0 "rdi") (1 "rsi") (2 "rdx") (3 "rcx") (4 "r8") (else "r9"))))
+
+;; Map Win64 GPR slot index 0..3 to hardware register number (rcx=1, rdx=2, r8=8, r9=9).
+(def xa-be-x64-win64-gpr-id (slot)
+  (case slot (0 1) (1 2) (2 8) (else 9)))
+
+;; Map FPR slot index 0..7 to XMM register name ("xmm0".."xmm7").
+(def xa-be-x64-c-fpr-name (slot)
+  (case slot (0 "xmm0") (1 "xmm1") (2 "xmm2") (3 "xmm3")
+             (4 "xmm4") (5 "xmm5") (6 "xmm6") (else "xmm7")))
+
+;; Store all stack-classified C-ABI arguments into [rsp + shadow-bytes + stack-off] before reg parcopy.
+(def xa-be-x64-store-c-stack-args (items shadow-bytes loc-map vmap fr data-map st)
+  (if (null items)
+    st
+    (let* ((it (car items))
+           (cls (nth 1 it))
+           (slot (nth 2 it))
+           (op (nth 4 it))
+           (is-fp (nth 5 it)))
+      (if (not (equal cls "stack"))
+        (xa-be-x64-store-c-stack-args (cdr items) shadow-bytes loc-map vmap fr data-map st)
+        (let* ((dst-off (fx+ shadow-bytes slot))
+               (st2 (if is-fp
+                      (if (eq (xa-air-v-op-tag op) 'var)
+                        (let ((xloc (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr)))
+                          (if (and (pairp xloc) (eq (car xloc) 'xmm))
+                            (xa-be-x64-emit (list 96 4 dst-off (cdr xloc)) st)
+                            (let ((s1 (xa-be-x64-emit (list 2 11 5 (cdr xloc)) st)))
+                              (xa-be-x64-emit (list 3 4 dst-off 11) s1))))
+                        (let ((s1 (xa-be-x64-load-op-gpr op 11 loc-map vmap fr nil data-map st)))
+                          (xa-be-x64-emit (list 3 4 dst-off 11) s1)))
+                      (let ((s1 (xa-be-x64-load-op-gpr op 11 loc-map vmap fr nil data-map st)))
+                        (xa-be-x64-emit (list 3 4 dst-off 11) s1)))))
+          (xa-be-x64-store-c-stack-args (cdr items) shadow-bytes loc-map vmap fr data-map st2))))))
+
+;; Split register-classified C-ABI args into parallel-copy pairs and immediate loads.
+(def xa-be-x64-split-c-reg-args (items win64-p vmap loc-map reg-pairs imm-regs)
+  (if (null items)
+    (cons (reverse reg-pairs) (reverse imm-regs))
+    (let* ((it (car items))
+           (cls (nth 1 it))
+           (slot (nth 2 it))
+           (op (nth 4 it)))
+      (if (equal cls "stack")
+        (xa-be-x64-split-c-reg-args (cdr items) win64-p vmap loc-map reg-pairs imm-regs)
+        (let ((dname (if (equal cls "fpr")
+                       (xa-be-x64-c-fpr-name slot)
+                       (xa-be-x64-c-gpr-name slot win64-p))))
+          (if (eq (xa-air-v-op-tag op) 'var)
+            (let ((src-loc (get loc-map (get vmap (xa-air-v-op-arg1 op)))))
+              (xa-be-x64-split-c-reg-args (cdr items) win64-p vmap loc-map
+                (cons (cons dname src-loc) reg-pairs) imm-regs))
+            (xa-be-x64-split-c-reg-args (cdr items) win64-p vmap loc-map
+              reg-pairs (cons (cons dname op) imm-regs))))))))
+
+;; Duplicate Win64 variadic float arguments in slots 0..3 into their matching GPR (rcx/rdx/r8/r9).
+(def xa-be-x64-win64-dup-var-floats (items nfixed st)
+  (if (null items)
+    st
+    (let* ((it (car items))
+           (idx (nth 0 it))
+           (cls (nth 1 it))
+           (slot (nth 2 it)))
+      (if (and (fx> nfixed 0) (fx>= idx nfixed) (equal cls "fpr") (fx< slot 4))
+        (xa-be-x64-win64-dup-var-floats (cdr items) nfixed
+          (xa-be-x64-emit (list 80 (xa-be-x64-win64-gpr-id slot) slot) st))
+        (xa-be-x64-win64-dup-var-floats (cdr items) nfixed st)))))
+
+;; Emit register C-ABI argument setup (parcopy + immediates + Win64 variadic float duplication).
+(def xa-be-x64-emit-c-reg-args (items win64-p nfixed loc-map vmap fr data-map st)
+  (let* ((sp (xa-be-x64-split-c-reg-args items win64-p vmap loc-map nil nil))
+         (reg-pairs (car sp))
+         (imm-regs (cdr sp))
+         (movs (if (null reg-pairs) nil (xa-air-ra-resolve-parcopy reg-pairs "r11"))))
+    (if (and (pairp movs) (eq (car movs) 'err))
+      (error (cat "C-ABI call parcopy error: " (nth 1 movs)))
+      (->> st
+        (xa-be-x64-emit-parcopy-movs movs fr)
+        (xa-be-x64-load-imm-call-args imm-regs loc-map vmap fr data-map)
+        (xa-be-x64-win64-dup-var-floats items nfixed)))))
+
+;; Lower call.ext.raw for target descriptor td (SysV 0..16 args or Win64 0..16 args with 32B shadow space).
+(def xa-be-x64-emit-call-ext-raw-td (dsts args loc-map vmap fr valtbl data-map td st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
          (cargs (cdr (cdr args)))
-         (cnts (xa-be-x64-count-c-args cargs valtbl 0 0))
-         (ng (car cnts))
-         (nf (cdr cnts)))
-    (if (or (fx> ng 6) (fx> nf 8))
-      (error (cat "x64 call.ext.raw exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " c-name))
-      (let ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
-        (->> (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st1) st1)
-          (xa-be-x64-emit (list 9 c-name))
-          (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr))))))
+         (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
+         (cls-r (xa-be-x64-classify-c-args-loop cargs valtbl win64-p 0 0 0 0 nil))
+         (items (car cls-r))
+         (meta (cdr cls-r))
+         (ng (nth 0 meta))
+         (nf (nth 1 meta))
+         (spill-bytes (nth 2 meta)))
+    (cond
+      ((fx> (xa-list-len cargs) 16)
+       (error (cat "x64 call.ext.raw exceeds 16-parameter FFI v2 limit: " c-name)))
+      ((and (not win64-p) (fx= spill-bytes 0))
+       (let ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
+         (->> (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st1) st1)
+           (xa-be-x64-emit (list 9 c-name))
+           (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr))))
+      (t
+       (let* ((shadow-bytes (if win64-p 32 0))
+              (raw-tot (fx+ shadow-bytes spill-bytes))
+              (tot (if (fx= (fxand raw-tot 15) 0) raw-tot (fx+ raw-tot 8)))
+              (st1 (if (fx> tot 0) (xa-be-x64-emit (list 12 4 tot) st) st))
+              (st2 (xa-be-x64-store-c-stack-args items shadow-bytes loc-map vmap fr data-map st1))
+              (st3 (xa-be-x64-emit-c-reg-args items win64-p nfixed loc-map vmap fr data-map st2))
+              (st4 (if (and (not win64-p) (fx> nfixed 0)) (xa-be-x64-emit (list 4 0 nf) st3) st3))
+              (st5 (xa-be-x64-emit (list 9 c-name) st4))
+              (st6 (if (fx> tot 0) (xa-be-x64-emit (list 11 4 tot) st5) st5)))
+         (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st6))))))
+
+;; Lower call.ext.raw: pure SysV C-ABI call with zero gs:, hp/hl, or TC[70056] access.
+(def xa-be-x64-emit-call-ext-raw (dsts args loc-map vmap fr valtbl data-map st)
+  (xa-be-x64-emit-call-ext-raw-td dsts args loc-map vmap fr valtbl data-map nil st))
+
+;; Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
+;; bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64).
+(def xa-be-x64-emit-call-ext-td (dsts args loc-map vmap fr valtbl data-map td st)
+  (let* ((c-name (xa-air-v-callee-name args))
+         (nfixed (xa-air-v-op-arg1 (nth 1 args)))
+         (cargs (cdr (cdr args)))
+         (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
+         (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td)))
+         (cls-r (xa-be-x64-classify-c-args-loop cargs valtbl win64-p 0 0 0 0 nil))
+         (items (car cls-r))
+         (meta (cdr cls-r))
+         (nf (nth 1 meta))
+         (spill-bytes (nth 2 meta))
+         (cmod (nth 2 st))
+         (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod)))
+         (swap-gs-p (and lib-p (not tc-r15-p))))
+    (cond
+      ((fx> (xa-list-len cargs) 16)
+       (error (cat "x64 call.ext exceeds 16-parameter FFI v2 limit: " c-name)))
+      ((and (not win64-p) (not tc-r15-p) (fx= spill-bytes 0))
+       (xa-be-x64-emit-call-ext dsts args loc-map vmap fr valtbl data-map st))
+      (t
+       (let* ((shadow-bytes (if win64-p 32 0))
+              (fp-off (fx+ shadow-bytes spill-bytes))
+              (fp-seg-bytes (if swap-gs-p 32 16))
+              (raw-tot (fx+ fp-off fp-seg-bytes))
+              (tot (if (fx= (fxand raw-tot 15) 0) raw-tot (fx+ raw-tot 8)))
+              (st1 (xa-be-x64-emit (list 12 4 tot) st))
+              (st2 (xa-be-x64-store-c-stack-args items shadow-bytes loc-map vmap fr data-map st1))
+              (st3 (xa-be-x64-emit-c-reg-args items win64-p nfixed loc-map vmap fr data-map st2)))
+         (if swap-gs-p
+           (let* ((lpre-r (xa-be-x64-new-lbl ".Lext_prctl_pre_" st3))
+                  (lpre (car lpre-r))
+                  (lcall-r (xa-be-x64-new-lbl ".Lext_call_" (cdr lpre-r)))
+                  (lcall (car lcall-r))
+                  (lpost-r (xa-be-x64-new-lbl ".Lext_prctl_post_" (cdr lcall-r)))
+                  (lpost (car lpost-r))
+                  (ldone-r (xa-be-x64-new-lbl ".Lext_done_" (cdr lpost-r)))
+                  (ldone (car ldone-r))
+                  (st4 (->> (cdr ldone-r)
+                         (xa-be-x64-emit (list 70 11 70056))
+                         (xa-be-x64-emit (list 3 4 fp-off 11))
+                         (xa-be-x64-emit (list 3 4 (fx+ fp-off 8) 5))
+                         (xa-be-x64-emit (list 14 11 4 fp-off))
+                         (xa-be-x64-emit (list 71 70056 11))
+                         (xa-be-x64-emit (list 71 70016 12))
+                         (xa-be-x64-emit (list 71 70024 13))
+                         (xa-be-x64-emit (list 70 11 0))
+                         (xa-be-x64-emit (list 3 4 (fx+ fp-off 16) 11))
+                         (xa-be-x64-emit (list 70 10 70032))
+                         (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
+                         (xa-be-x64-emit (list 10 11 0))
+                         (xa-be-x64-emit (list 5 "e" lpre))
+                         (xa-be-x64-emit (list 178 10))
+                         (xa-be-x64-emit (list 7 lcall))
+                         (xa-be-x64-emit (list 0 lpre))
+                         (xa-be-x64-emit (list 18 7))
+                         (xa-be-x64-emit (list 18 6))
+                         (xa-be-x64-emit (list 18 1))
+                         (xa-be-x64-emit (list 18 2))
+                         (xa-be-x64-emit (list 4 0 158))
+                         (xa-be-x64-emit (list 4 7 4097))
+                         (xa-be-x64-emit (list 1 6 10))
+                         (xa-be-x64-emit (list 53))
+                         (xa-be-x64-emit (list 19 2))
+                         (xa-be-x64-emit (list 19 1))
+                         (xa-be-x64-emit (list 19 6))
+                         (xa-be-x64-emit (list 19 7))
+                         (xa-be-x64-emit (list 0 lcall))))
+                  (st5 (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st4) st4))
+                  (st6 (->> st5
+                         (xa-be-x64-emit (list 9 c-name))
+                         (xa-be-x64-emit (list 2 10 4 (fx+ fp-off 16)))
+                         (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
+                         (xa-be-x64-emit (list 10 11 0))
+                         (xa-be-x64-emit (list 5 "e" lpost))
+                         (xa-be-x64-emit (list 178 10))
+                         (xa-be-x64-emit (list 7 ldone))
+                         (xa-be-x64-emit (list 0 lpost))
+                         (xa-be-x64-emit (list 3 4 (fx+ fp-off 24) 0))
+                         (xa-be-x64-emit (list 4 0 158))
+                         (xa-be-x64-emit (list 4 7 4097))
+                         (xa-be-x64-emit (list 1 6 10))
+                         (xa-be-x64-emit (list 53))
+                         (xa-be-x64-emit (list 2 0 4 (fx+ fp-off 24)))
+                         (xa-be-x64-emit (list 0 ldone))
+                         (xa-be-x64-emit (list 70 12 70016))
+                         (xa-be-x64-emit (list 70 13 70024))
+                         (xa-be-x64-emit (list 2 11 4 fp-off))
+                         (xa-be-x64-emit (list 71 70056 11))
+                         (xa-be-x64-emit (list 11 4 tot)))))
+             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st6))
+           ;; tc-r15 (Win64 / Android x86-64) or non-lib SysV: chain FP-segment node, flush/reload hp/hl, zero gs: swap
+           (let* ((st4 (->> st3
+                         (xa-be-x64-emit (list 70 11 70056))
+                         (xa-be-x64-emit (list 3 4 fp-off 11))
+                         (xa-be-x64-emit (list 3 4 (fx+ fp-off 8) 5))
+                         (xa-be-x64-emit (list 14 11 4 fp-off))
+                         (xa-be-x64-emit (list 71 70056 11))
+                         (xa-be-x64-emit (list 71 70016 12))
+                         (xa-be-x64-emit (list 71 70024 13))))
+                  (st5 (if (and (not win64-p) (fx> nfixed 0)) (xa-be-x64-emit (list 4 0 nf) st4) st4))
+                  (st6 (->> st5
+                         (xa-be-x64-emit (list 9 c-name))
+                         (xa-be-x64-emit (list 70 12 70016))
+                         (xa-be-x64-emit (list 70 13 70024))
+                         (xa-be-x64-emit (list 2 11 4 fp-off))
+                         (xa-be-x64-emit (list 71 70056 11))
+                         (xa-be-x64-emit (list 11 4 tot)))))
+             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st6))))))))
 
 ;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
 ;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
@@ -6641,9 +6888,11 @@
             (xa-be-x64-mv-post-clear dsts rdsts
               (xa-be-x64-emit-call-rt rdsts args loc-map vmap fr valtbl data-map st)))
            ((equal opstr "call.ext")
-            (xa-be-x64-emit-call-ext dsts args loc-map vmap fr valtbl data-map st))
+            (let ((td (if (fx> (vec-len ctx) 13) (at ctx 13) nil)))
+              (xa-be-x64-emit-call-ext-td dsts args loc-map vmap fr valtbl data-map td st)))
            ((equal opstr "call.ext.raw")
-            (xa-be-x64-emit-call-ext-raw dsts args loc-map vmap fr valtbl data-map st))
+            (let ((td (if (fx> (vec-len ctx) 13) (at ctx 13) nil)))
+              (xa-be-x64-emit-call-ext-raw-td dsts args loc-map vmap fr valtbl data-map td st)))
            ((equal opstr "call.clo")
             (xa-be-x64-mv-post-clear dsts rdsts
               (xa-be-x64-emit-call-clo rdsts args loc-map vmap fr valtbl data-map st)))
@@ -15879,8 +16128,9 @@
                 ir))))))))
 
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
-;; `sv-m`, finishing with stack-guard sinking onto the function's frame pushes.
-(def xa-be-x64-emit-fn-body-sv (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m)
+;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
+;; `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
+(def xa-be-x64-emit-fn-body-sv-td (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
   (let* ((blks (xa-air-fn-blocks air-l-fn))
          (fscan-fl (if (fx> (vec-len fr) 26) (at fr 26) nil))
          (has-sw (if (null fscan-fl)
@@ -15891,7 +16141,7 @@
                        (not (fx= (fxand fscan-fl 4) 0))))
          (jbl-res (if has-sw
                     (xa-be-x64-alloc-jtbl-blk-lbls air-l-fn emit-ord bmap bjoin-m
-                      (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m nil nil nil)
+                      (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m nil nil nil td)
                       cmod1)
                     (cons nil cmod1)))
          (jtbl-blk-m (car jbl-res))
@@ -15899,7 +16149,7 @@
          (layout (xa-air-opt-loop-layout emit-ord blks bmap nil nil))
          (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m (cdr layout)
                 (xa-be-x64-save-plan-map (xa-air-ra-res-save-plan ra-res) (map))
-                jtbl-blk-m))
+                jtbl-blk-m td))
          (st0 (list nil nil cmod2))
          (st1 (xa-be-x64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-x64-emit-entry-params air-l-fn ra-res loc-map vmap fr target clo-self-vids st1))
@@ -15921,6 +16171,10 @@
          (sw-res (xa-be-x64-shrink-wrap-ex (car ccw-res) air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res)))
          (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep)))))
     (cons (xa-be-x64-guard-sink (xa-be-x64-drop-dead-blks (car fx-res) nil) (cdr fx-res)) (cdr fx-res))))
+
+;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
+(def xa-be-x64-emit-fn-body-sv (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m)
+  (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m nil))
 
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
 (def xa-be-x64-emit-fn-body-ex (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1)
@@ -16264,8 +16518,8 @@
 (def xa-be-x64-compile-fn-with-tgt (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target)
   (xa-be-x64-compile-fn-with-tgt-sv air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target nil))
 
-;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
-(def xa-be-x64-compile-fn-ra-sv (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
+;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
+(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td)
   (let* ((mir-res (xa-be-x64-build-mir air-l-fn target))
          (mfn (nth 0 mir-res))
          (vmap (nth 1 mir-res))
@@ -16297,14 +16551,14 @@
              (bjoin-m (xa-be-x64-build-bool-joins blks 0 nblks use-cnt-m (map)))
              (emit-ord (xa-be-x64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil))
              (fr0 (xa-be-x64-build-frame-opts air-l-fn mfn ra-res vrep-m 'try-frameless))
-             (res0 (xa-be-x64-emit-fn-body-sv air-l-fn ra-res loc-map vmap fr0 fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m))
+             (res0 (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr0 fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td))
              (need-retry (and (xa-be-x64-fr-frameless-p fr0)
                               (xa-be-x64-ir-uses-neg-rbp-p (car res0))))
              (fr (if need-retry
                    (xa-be-x64-build-frame-opts air-l-fn mfn ra-res vrep-m 'force-frame)
                    fr0))
              (res1 (if need-retry
-                     (xa-be-x64-emit-fn-body-sv air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m)
+                     (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
                      res0))
              (ir-list (car res1))
              (new-cmod (cdr res1))
@@ -16326,6 +16580,10 @@
             (list ir-list
                   new-cmod
                   (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
+
+;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
+(def xa-be-x64-compile-fn-ra-sv (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
+  (xa-be-x64-compile-fn-ra-sv-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil))
 
 ;; Lower one ABI-checked AIR-L function: MIR build, full or fast RA, optional post-RA check, optimistic frameless
 ;; emission with automatic framed retry on negative-rbp access, and IR check.
@@ -16439,6 +16697,38 @@
   (if (null irs)
     tbl
     (xa-be-x64-jit-collect-irs-lbls (cdr irs) (xa-be-x64-jit-collect-lbls (car irs) tbl))))
+
+;; Add to `need` every string label that a label-referencing opcode in the normalized list `insts` names and the unit
+;; does not define: `jmp`/`jmps`/`call`/`mov-ripr`/`quad-label` keep it in slot 1, `jcc`/`jccs`/`lea-rip`/`mov-rrip`
+;; in slot 2 (exactly the forms `xa-be-x64-jit-rw-ins` and `xa-be-x64-jit-rewrite-data` resolve against the host).
+(def xa-be-x64-jit-need-lbls (insts local-lbls need)
+  (if (null insts)
+    need
+    (let* ((ins (car insts))
+           (lbl (case (car ins)
+                  ((7 8 9 17 47) (nth 1 ins))
+                  ((5 6 15 16) (nth 2 ins))
+                  (else nil))))
+      (xa-be-x64-jit-need-lbls (cdr insts) local-lbls
+        (if (and (stringp lbl) (not (has local-lbls lbl)) (not (has need lbl)))
+          (put need lbl t)
+          need)))))
+
+;; Collect the external labels referenced by every normalized function IR in `irs`.
+(def xa-be-x64-jit-need-irs (irs local-lbls need)
+  (if (null irs)
+    need
+    (xa-be-x64-jit-need-irs (cdr irs) local-lbls (xa-be-x64-jit-need-lbls (car irs) local-lbls need))))
+
+;; Bind the host symbols a unit references to their `rt_jit_symtab` addresses in one pass over the alist. Only names in
+;; `need` are inserted (a later duplicate wins, as in a full-table build), so a unit pays one hash probe per host
+;; symbol instead of two full 1,100+ entry map builds; the result is both the external table and the assembler seed.
+(def xa-be-x64-jit-ext-need (symalist need tbl)
+  (if (null symalist)
+    tbl
+    (let ((ent (car symalist)))
+      (xa-be-x64-jit-ext-need (cdr symalist) need
+        (if (has need (car ent)) (put tbl (car ent) (cdr ent)) tbl)))))
 
 ;; Normalize every function IR in `irs` to numeric opcodes, preserving order.
 (def xa-be-x64-jit-norm-irs (irs acc)
@@ -16569,7 +16859,9 @@
         (xa-stream-add-fn-ir (nth 0 rw) (nth 2 jc) sst)))))
 
 ;; Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
-;; `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it.
+;; `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it. The host-symbol
+;; table holds only the externals the unit references (per call, so nothing is shared or stale across threads or
+;; units); it doubles as the assembler seed since no referenced external is a unit-local label.
 (def xa-be-x64-emit-jit (u-irs init-ir top-irs udata symalist jitvbase)
   (let* ((u-n (xa-be-x64-jit-norm-irs u-irs nil))
          (init-n (xa-norm-insts init-ir))
@@ -16580,9 +16872,14 @@
                        (xa-be-x64-jit-collect-lbls init-n)
                        (xa-be-x64-jit-collect-irs-lbls top-n)
                        (xa-be-x64-jit-collect-lbls udata-n)))
-         (ext-tbl (xa-be-x64-jit-ext-tbl symalist (map)))
+         (need (->> (map)
+                 (xa-be-x64-jit-need-irs u-n local-lbls)
+                 (xa-be-x64-jit-need-lbls init-n local-lbls)
+                 (xa-be-x64-jit-need-irs top-n local-lbls)
+                 (xa-be-x64-jit-need-lbls udata-n local-lbls)))
+         (ext-tbl (if (fx= (map-len need) 0) (map) (xa-be-x64-jit-ext-need symalist need (map))))
          (jc (list local-lbls ext-tbl jitvbase))
-         (sst0 (xa-stream-new 0 (xa-be-x64-jit-seed-tbl symalist local-lbls nil)))
+         (sst0 (xa-stream-new 0 ext-tbl))
          (r1 (xa-be-x64-jit-stream-irs u-n jc 0 (map) nil sst0))
          (r2 (xa-be-x64-jit-stream-irs (list init-n) jc (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 0 r1)))
          (r3 (xa-be-x64-jit-stream-irs top-n jc (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 0 r2)))
@@ -16629,9 +16926,9 @@
          (b7 (xa-rt-epi-onto b6)))
     (cons smod3 (xa-peephole-for-mod (reverse b7) smod3))))
 
-;; Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
-;; user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-(def xa-be-x64-jit-compile-irs (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
+;; Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
+;; non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
+(def xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
   (if (null funcs)
     (cons (reverse acc) cmod)
     (let ((res (xa-be-x64-compile-fn-with-tgt (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target)))
@@ -16641,8 +16938,179 @@
                (cmod1 (xa-be-x64-cmod-reset-hot (nth 1 payload)))
                (ir (nth 0 payload))
                (opt (if o2-peep-p (xa-peephole-o2 ir) (xa-peephole-for-mod ir cmod1))))
-          (xa-be-x64-jit-compile-irs (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p o2-peep-p target
+          (xa-be-x64-jit-compile-irs-seq (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p o2-peep-p target
             (cons opt acc)))))))
+
+;; Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
+;; labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
+(def xa-be-x64-jit-par-span () 10000000)
+
+;; Worker cmod for one chunk: the fork-time module (its intern maps resolve what earlier code interned) with empty code,
+;; cold code, intern order lists, quotes and data, and the chunk's private label-id base.
+(def xa-be-x64-jit-par-cmod (mod base-id)
+  (let ((v (cdr (cdr (cdr mod)))))
+    (cons nil (cons nil (cons base-id (put (put (put (put (put v 7 nil) 9 nil) 11 nil) 12 nil) 13 nil))))))
+
+;; `pmap-vec` worker: compile one contiguous chunk of functions in order, exactly as the sequential loop would from the
+;; fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
+;; what the chunk added (newest first).
+(def xa-be-x64-jit-par-chunk (task)
+  (let* ((r (xa-be-x64-jit-compile-irs-seq (at task 1) (at task 3) (at task 4) (at task 2) (at task 5) (at task 6)
+              (at task 7) (xa-air-ra-target-x64) nil))
+         (cm (cdr r)))
+    (vec (car r) (xa-cmod-xcmsymord cm) (xa-cmod-xcmstrord cm) (xa-cmod-xcmbigord cm) (xa-cmod-xcmquos cm)
+         (xa-cmod-xcmdata cm) (xa-cmod-xcmcold cm) (at task 0) (xa-cmod-xcmid cm))))
+
+;; Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
+(def xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p acc)
+  (if (null chunks)
+    (xa-air-list-to-vec (reverse acc))
+    (let ((base (fx+ id0 (fx* (fx+ k 1) (xa-be-x64-jit-par-span)))))
+      (xa-be-x64-jit-par-tasks (cdr chunks) (fx+ k 1) id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p
+        (cons (vec base (car chunks) (xa-be-x64-jit-par-cmod cmod base) fn-lbl-map data-map fast-ra-p check-p o2-peep-p)
+              acc)))))
+
+;; Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
+(def xa-be-x64-jit-fn-weight-loop (blks i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-be-x64-jit-fn-weight-loop blks (fx+ i 1) n
+      (fx+ acc (fx+ 1 (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at blks i))))))))
+
+;; Weights of `funcs` in order.
+(def xa-be-x64-jit-fn-weights (funcs acc)
+  (if (null funcs)
+    (reverse acc)
+    (let ((blks (xa-air-fn-blocks (car funcs))))
+      (xa-be-x64-jit-fn-weights (cdr funcs) (cons (xa-be-x64-jit-fn-weight-loop blks 0 (xa-air-v-nblks blks) 0) acc)))))
+
+;; Index of the first chunk boundary `j*wt/k` (j <= k) that cumulative weight `c` has not reached.
+(def xa-be-x64-jit-par-next-j (c k wt j)
+  (if (and (fx< j k) (fx>= (fx* c k) (fx* j wt))) (xa-be-x64-jit-par-next-j c k wt (fx+ j 1)) j))
+
+;; Cut `funcs` (weights `ws`, total `wt`) into at most `k` contiguous non-empty chunks of about `wt/k` weight each,
+;; closing a chunk once the running weight `c` passes the next boundary; deterministic in the input alone.
+(def xa-be-x64-jit-par-split (funcs ws k wt c j cur acc)
+  (if (null funcs)
+    (reverse (if (null cur) acc (cons (reverse cur) acc)))
+    (let ((c1 (fx+ c (car ws)))
+          (cur1 (cons (car funcs) cur)))
+      (if (and (fx< j k) (fx>= (fx* c1 k) (fx* j wt)))
+        (xa-be-x64-jit-par-split (cdr funcs) (cdr ws) k wt c1 (xa-be-x64-jit-par-next-j c1 k wt j) nil
+          (cons (reverse cur1) acc))
+        (xa-be-x64-jit-par-split (cdr funcs) (cdr ws) k wt c1 j cur1 acc)))))
+
+;; Sum of a weight list.
+(def xa-be-x64-jit-sum (ws acc)
+  (if (null ws) acc (xa-be-x64-jit-sum (cdr ws) (fx+ acc (car ws)))))
+
+;; Fold one chunk's new intern entries (`fwd`, oldest first) into the module table `tbl` and order list `mord`: a key
+;; that an earlier chunk already interned keeps the module's id, and the chunk's label (`pfx` + id) for it is mapped to
+;; the module label in `ren`, exactly the dedup a sequential compile performs; returns (tbl mord ren).
+(def xa-be-x64-jit-par-merge-ord (fwd pfx mod tbl mord ren)
+  (if (null fwd)
+    (list tbl mord ren)
+    (let* ((it (car fwd))
+           (hit (xa-sb-get-val (cdr it) tbl)))
+      (if (null hit)
+        (xa-be-x64-jit-par-merge-ord (cdr fwd) pfx mod (xa-sb-put (cdr it) (car it) tbl) (cons it mord) ren)
+        (xa-be-x64-jit-par-merge-ord (cdr fwd) pfx mod tbl mord
+          (put ren (xa-obj-sym pfx (car it) mod) (xa-obj-sym pfx hit mod)))))))
+
+;; The renamed label operand of one IR instruction (label-bearing opcodes as in `xa-be-x64-jit-need-lbls`, symbolic or
+;; numeric), or nil when it carries no label from `ren`.
+(def xa-be-x64-jit-par-ren-lbl (ins ren)
+  (let ((op (if (numberp (car ins)) (car ins) (xa-op-id (car ins)))))
+    (case op
+      ((7 8 9 17 47) (get ren (nth 1 ins)))
+      ((5 6 15 16) (get ren (nth 2 ins)))
+      (else nil))))
+
+;; True when some instruction of `insts` references a label renamed in `ren`.
+(def xa-be-x64-jit-par-ren-hit-p (insts ren)
+  (cond
+    ((null insts) nil)
+    ((null (xa-be-x64-jit-par-ren-lbl (car insts) ren)) (xa-be-x64-jit-par-ren-hit-p (cdr insts) ren))
+    (t t)))
+
+;; Rewrite the label operands of `insts` through `ren` (renamed instructions come out in numeric-opcode form).
+(def xa-be-x64-jit-par-ren-insts (insts ren acc)
+  (if (null insts)
+    (reverse acc)
+    (let* ((ins (car insts))
+           (nl (xa-be-x64-jit-par-ren-lbl ins ren))
+           (op (if (numberp (car ins)) (car ins) (xa-op-id (car ins)))))
+      (xa-be-x64-jit-par-ren-insts (cdr insts) ren
+        (cons (cond
+                ((null nl) ins)
+                ((case op ((7 8 9 17 47) t) (else nil)) (cons op (cons nl (cdr (cdr ins)))))
+                (t (cons op (cons (nth 1 ins) (cons nl (cdr (cdr (cdr ins))))))))
+              acc)))))
+
+;; Apply `ren` to each function IR of a chunk, copying only the IRs that reference a renamed label.
+(def xa-be-x64-jit-par-ren-irs (irs ren acc)
+  (if (null irs)
+    (reverse acc)
+    (xa-be-x64-jit-par-ren-irs (cdr irs) ren
+      (cons (if (xa-be-x64-jit-par-ren-hit-p (car irs) ren) (xa-be-x64-jit-par-ren-insts (car irs) ren nil) (car irs))
+            acc))))
+
+;; Merge chunk results in chunk order into the fork-time module `mod`: intern entries are deduplicated and renamed as
+;; above, quotes, data and cold code are prepended chunk by chunk, so the module and every IR match what the
+;; sequential loop produces up to label names; returns (irs . cmod) with the id counter past every chunk's span.
+(def xa-be-x64-jit-par-merge (res-vec idx mod syms symord strs strord bigs bigord quos data cold irs-rev)
+  (if (fx>= idx (vec-len res-vec))
+    (let ((v (cdr (cdr (cdr mod)))))
+      (cons (reverse irs-rev)
+        (cons nil
+          (cons cold
+            (cons (fx+ (xa-cmod-xcmid mod) (fx* (fx+ idx 1) (xa-be-x64-jit-par-span)))
+              (put (put (put (put (put (put (put (put v 6 syms) 7 symord) 8 strs) 9 strord) 10 bigs) 11 bigord) 12 quos)
+                13 data))))))
+    (let ((res (at res-vec idx)))
+      (if (fx>= (at res 8) (fx+ (at res 7) (xa-be-x64-jit-par-span)))
+        (error "x86-64 JIT parallel codegen: chunk label-id span exhausted")
+        (let* ((ms (xa-be-x64-jit-par-merge-ord (reverse (at res 1)) "xsym_" mod syms symord (map)))
+               (mt (xa-be-x64-jit-par-merge-ord (reverse (at res 2)) "xstr_" mod strs strord (nth 2 ms)))
+               (mb (xa-be-x64-jit-par-merge-ord (reverse (at res 3)) "xbig_" mod bigs bigord (nth 2 mt)))
+               (ren (nth 2 mb))
+               (dup-p (fx> (map-len ren) 0))
+               (cirs (if dup-p (xa-be-x64-jit-par-ren-irs (at res 0) ren nil) (at res 0)))
+               (cdata (if dup-p (xa-be-x64-jit-par-ren-insts (at res 5) ren nil) (at res 5))))
+          (xa-be-x64-jit-par-merge res-vec (fx+ idx 1) mod (nth 0 ms) (nth 1 ms) (nth 0 mt) (nth 1 mt) (nth 0 mb)
+            (nth 1 mb) (xa-append-fast (at res 4) quos) (xa-append-fast cdata data) (xa-append-fast (at res 6) cold)
+            (xa-rev-prepend cirs irs-rev)))))))
+
+;; Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
+;; `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
+;; non-main thread), then merge them deterministically.
+(def xa-be-x64-jit-par-compile-irs (funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
+  (let* ((ws (xa-be-x64-jit-fn-weights funcs nil))
+         (k (xa-be-x64-jit-par-nchunks n))
+         (chunks (xa-be-x64-jit-par-split funcs ws k (xa-be-x64-jit-sum ws 0) 0 1 nil nil))
+         (tasks (xa-be-x64-jit-par-tasks chunks 0 (xa-cmod-xcmid cmod) cmod fn-lbl-map data-map fast-ra-p check-p
+                  o2-peep-p nil))
+         (res-vec (pmap-vec xa-be-x64-jit-par-chunk tasks)))
+    (xa-be-x64-jit-par-merge res-vec 0 cmod (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod) (xa-cmod-xcmstrs cmod)
+      (xa-cmod-xcmstrord cmod) (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod) (xa-cmod-xcmquos cmod)
+      (xa-cmod-xcmdata cmod) (xa-cmod-xcmcold cmod) nil)))
+
+;; Chunk count for `n` functions: about three functions per chunk, between 8 and 24, so the 8-thread pool can balance.
+(def xa-be-x64-jit-par-nchunks (n)
+  (let ((k (fx/ n 3)))
+    (cond
+      ((fx< k 8) 8)
+      ((fx> k 24) 24)
+      (t k))))
+
+;; Compile AIR-L functions to peepholed x86-64 IR lists, returning (irs . cmod). From 24 functions, non-sandbox units
+;; fan out over parallel chunk workers whose deterministic merge yields the sequential loop's IRs and module tables up
+;; to label names (so the linked package bytes are identical); sandbox units and smaller lists stay sequential.
+(def xa-be-x64-jit-compile-irs (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
+  (let ((n (if (and (null acc) (null (xa-cmod-sandbox-p cmod))) (xa-list-len funcs) 0)))
+    (if (fx>= n 24)
+      (xa-be-x64-jit-par-compile-irs funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
+      (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc))))
 
 ;; Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
 ;; sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
@@ -16665,9 +17133,10 @@
          (ipr (xa-be-x64-jit-init-program-ir (cdr tpr) top-fn fn-lbl-map)))
     (xa-be-x64-emit-jit (car upr) (cdr ipr) (car tpr) (xa-build-user-data (car ipr)) symalist jitvbase)))
 
-;; Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
-;; AIR W^X JIT package linked against the host runtime symbols in `symalist`.
-(def xa-be-x64-compile-jit (forms symalist jitvbase) (!jit !io !try)
+;; Run the x86-64 JIT front end over raw Alien forms on the whole program (user macros, std prelude, scan, &rest
+;; lowering, export uniqueness, function caps, uniqueness, shake, fixparams and type inference), so every checked
+;; error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
+(def xa-be-x64-jit-frontend (forms) (!jit !io !try)
   (let* ((uforms (xa-expand-user-macros forms))
          (mforms (xa-prep-forms-with uforms (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms))))
          (no-tc (xa-cli-no-typecheck-p))
@@ -16679,7 +17148,12 @@
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-infer-types-mod mod1f)))
-    (xa-be-x64-compile-jit-from-cmod mod1ty symalist jitvbase)))
+    (cons mod1ty uforms)))
+
+;; Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
+;; AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+(def xa-be-x64-compile-jit (forms symalist jitvbase) (!jit !io !try)
+  (xa-be-x64-compile-jit-from-cmod (car (xa-be-x64-jit-frontend forms)) symalist jitvbase))
 
 ;; Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 ;; compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package.
@@ -19549,3 +20023,882 @@
                (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
                (list 21))))
     (xa-append-fast a1 a2)))
+
+;; Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+(def xa-be-x64-compile-fn-td (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td)
+  (let ((wide-site (xa-be-x64-wide-abi-site fn)))
+    (if (null wide-site)
+      (xa-be-x64-compile-fn-ra-sv-td fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt nil td)
+      (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
+                    (cat wide-site (cat " in " (str (xa-air-fn-name fn)))))))))
+
+;; Extract FFI type string from a parameter entry (supporting (name . ty), (name ty), or bare ty).
+(def xa-be-x64-param-fty (p)
+  (cond
+    ((not (pairp p)) (str p))
+    ((pairp (cdr p)) (str (car (cdr p))))
+    (t (str (cdr p)))))
+
+;; Emit SysV FFI v2 argument marshaling (0..16 params: GPR 0..5 at [r10+gi*8], FPR 0..7 at [r10+48+fi*8], stack at [r10+208+so]).
+(def xa-be-x64-tramp-marshal-args-sysv (params idx gi fi so outer-off acc)
+  (if (null params)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car params)))
+           (gc-off (fx- -16 (fx* idx 8)))
+           (is-fp (or (equal fty "f64") (equal fty "f32")))
+           (in-stack (if is-fp (fx>= fi 8) (fx>= gi 6)))
+           (src-off
+             (cond
+               (in-stack (fx+ 208 so))
+               (is-fp (fx+ 48 (fx* fi 8)))
+               (t (fx* gi 8))))
+           (ngi (if (or is-fp in-stack) gi (fx+ gi 1)))
+           (nfi (if (or (not is-fp) in-stack) fi (fx+ fi 1)))
+           (nso (if in-stack (fx+ so 8) so))
+           (a0 (cons (list 2 10 5 outer-off) acc)))
+      (cond
+        ((or (equal fty "i64") (equal fty "int"))
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_i64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        ((or (equal fty "u64") (equal fty "c-ptr"))
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_u64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        ((equal fty "i32")
+         (->> a0
+           (cons (list 2 0 10 src-off))
+           (cons (list 145 32 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        ((equal fty "u32")
+         (->> a0
+           (cons (list 2 0 10 src-off))
+           (cons (list 56 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        ((equal fty "bool")
+         (->> a0
+           (cons (list 38 0 10 src-off))
+           (cons (list 10 0 0))
+           (cons (list 4 11 7))
+           (cons (list 16 10 "rt_val_t"))
+           (cons (list 76 "ne" 11 10))
+           (cons (list 3 5 gc-off 11))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        ((equal fty "f64")
+         (->> a0
+           (cons (list 95 0 10 src-off))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        ((equal fty "f32")
+         (->> a0
+           (cons (list 114 0 10 src-off))
+           (cons (list 116 0 0))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        ((equal fty "c-str")
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_cstr_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
+        (t (error (cat "xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " fty)))))))
+
+;; Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
+(def xa-be-x64-tramp-marshal-args-win64 (params idx outer-off acc)
+  (if (null params)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car params)))
+           (gc-off (fx- -16 (fx* idx 8)))
+           (is-fp (or (equal fty "f64") (equal fty "f32")))
+           (src-off (if (fx< idx 4)
+                      (fx+ (if is-fp 224 192) (fx* idx 8))
+                      (fx+ 368 (fx* (fx- idx 4) 8))))
+           (a0 (cons (list 2 10 5 outer-off) acc)))
+      (cond
+        ((or (equal fty "i64") (equal fty "int"))
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_i64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        ((or (equal fty "u64") (equal fty "c-ptr"))
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_u64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        ((equal fty "i32")
+         (->> a0
+           (cons (list 2 0 10 src-off))
+           (cons (list 145 32 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        ((equal fty "u32")
+         (->> a0
+           (cons (list 2 0 10 src-off))
+           (cons (list 56 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        ((equal fty "bool")
+         (->> a0
+           (cons (list 38 0 10 src-off))
+           (cons (list 10 0 0))
+           (cons (list 4 11 7))
+           (cons (list 16 10 "rt_val_t"))
+           (cons (list 76 "ne" 11 10))
+           (cons (list 3 5 gc-off 11))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        ((equal fty "f64")
+         (->> a0
+           (cons (list 95 0 10 src-off))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        ((equal fty "f32")
+         (->> a0
+           (cons (list 114 0 10 src-off))
+           (cons (list 116 0 0))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        ((equal fty "c-str")
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_cstr_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-win64 (cdr params)
+             (fx+ idx 1)
+             outer-off)))
+        (t (error (cat "xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: " fty)))))))
+
+;; Emit Win64 return-value unmarshaling from GC slot [rbp - 16] into [outer_c_rsp + 192].
+(def xa-be-x64-tramp-unmarshal-ret-off (ret-ty outer-off dst-off acc)
+  (cond
+    ((equal ret-ty "void") acc)
+    ((or (equal ret-ty "i64") (equal ret-ty "int"))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_i64"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 dst-off 0))))
+    ((or (equal ret-ty "u64") (equal ret-ty "c-ptr"))
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_u64"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 dst-off 0))))
+    ((equal ret-ty "i32")
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_i32"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 dst-off 0))))
+    ((equal ret-ty "u32")
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_u32"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 dst-off 0))))
+    ((equal ret-ty "bool")
+     (->> acc
+       (cons (list 2 11 5 -16))
+       (cons (list 10 11 7))
+       (cons (list 140 "ne" 0))
+       (cons (list 141 0))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 3 10 dst-off 0))))
+    ((equal ret-ty "f64")
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_f64"))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 96 10 dst-off 0))))
+    ((equal ret-ty "f32")
+     (->> acc
+       (cons (list 2 7 5 -16))
+       (cons (list 9 "rt_ffi_val_to_f64"))
+       (cons (list 117 0 0))
+       (cons (list 2 10 5 outer-off))
+       (cons (list 115 10 dst-off 0))))
+    (t (error (cat "xa-be-x64-emit-export-c-tramp: unsupported FFI return type: " ret-ty)))))
+
+;; Emit Win64 movdqu saves for xmm6..xmm15 into [rsp + 32..176] onto reversed accumulator.
+(def xa-be-x64-win64-save-xmms (k acc)
+  (if (fx> k 15)
+    acc
+    (xa-be-x64-win64-save-xmms (fx+ k 1)
+      (cons (list 151 4 (fx+ 32 (fx* (fx- k 6) 16)) k) acc))))
+
+;; Emit Win64 movdqu restores for xmm6..xmm15 from [rsp + 32..176] onto reversed accumulator.
+(def xa-be-x64-win64-restore-xmms (k acc)
+  (if (fx> k 15)
+    acc
+    (xa-be-x64-win64-restore-xmms (fx+ k 1)
+      (cons (list 81 k 4 (fx+ 32 (fx* (fx- k 6) 16))) acc))))
+
+;; Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
+(def xa-be-x64-emit-export-c-tramp-win64 (c-sym alien-fn params ret-ty)
+  (let* ((nparams (xa-list-len params))
+         (m-slots (if (fx> nparams 0) nparams 1))
+         (base-off (fx- -16 (fx* m-slots 8)))
+         (outer-off (fx- base-off 120))
+         (raw-frame (fx+ (fx* m-slots 8) 128))
+         (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
+         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
+         (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
+         (l-fail (cat ".Ltramp_fail_" c-sym))
+         (l-catch (cat ".Ltramp_catch_" c-sym))
+         ;; Win64 prologue: push 8 nonvol GPRs, sub rsp 264, save xmm6..15 at [rsp+32..176]
+         (a0 (xa-be-x64-win64-save-xmms 6
+               (list (list 12 4 264)
+                     (list 18 15) (list 18 14) (list 18 13) (list 18 12)
+                     (list 18 6) (list 18 7) (list 18 5) (list 18 3)
+                     (list 0 c-sym))))
+         ;; rbp = post-prologue rsp (SEH SET_FPREG, constant until the epilogue so body rsp moves stay unwindable).
+         ;; Spill volatile Win64 args (rcx,rdx,r8,r9 -> 192..216; xmm0..3 -> 224..248), preserve LastError around rt_lib_enter
+         (a1 (->> a0
+               (cons (list 1 5 4))
+               (cons (list 3 4 192 1))
+               (cons (list 3 4 200 2))
+               (cons (list 3 4 208 8))
+               (cons (list 3 4 216 9))
+               (cons (list 96 4 224 0))
+               (cons (list 96 4 232 1))
+               (cons (list 96 4 240 2))
+               (cons (list 96 4 248 3))
+               (cons (list 9 "GetLastError"))
+               (cons (list 3 4 256 0))
+               (cons (list 9 "rt_lib_enter"))
+               (cons (list 1 15 0))
+               (cons (list 2 1 4 256))
+               (cons (list 9 "SetLastError"))
+               (cons (list 10 15 0))
+               (cons (list 5 "e" l-fail))
+               ;; Load hp/hl, inc ffi-depth, scrub 2 GC root regs (rbx, r14; never touch r15!)
+               (cons (list 70 12 70016))
+               (cons (list 70 13 70024))
+               (cons (list 70 11 70040))
+               (cons (list 11 11 1))
+               (cons (list 71 70040 11))
+               (cons (list 4 3 7))
+               (cons (list 4 14 7))
+               ;; Build counted inner Alien frame at tramp_fp = rbp = outer_c_rsp: [rbp]=0, [rbp-8]=M
+               (cons (list 1 10 4))
+               (cons (list 4 11 0))
+               (cons (list 3 4 0 11))
+               (cons (list 20 m-slots))
+               (cons (list 12 4 (fx+ frame-sz 8)))
+               (cons (list 3 5 outer-off 10))))
+         (a2 (xa-be-x64-tramp-nil-slots 0 m-slots a1))
+         (a3 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a2))
+         ;; Initialize active trampoline TC state, install the catch target and push a catch-return barrier record.
+         (a4 (->> a3
+               (cons (list 150 63392 0))
+               (cons (list 150 320 3))
+               (cons (list 150 200 0))
+               (cons (list 150 224 0))
+               (cons (list 150 70048 0))
+               (cons (list 71 344 5))
+               (cons (list 71 352 4))
+               (cons (list 15 11 l-catch))
+               (cons (list 71 360 11))
+               (xa-be-x64-tramp-catch-barrier-onto c-sym)))
+         (a5 (xa-be-x64-tramp-marshal-args-win64 params 0 outer-off a4))
+         (a6 (xa-be-x64-tramp-load-alien-args 0 nparams a5))
+         (a7 (->> a6
+               (cons (list 9 alien-fn))
+               (cons (list 3 5 -16 0))))
+         (a8 (xa-be-x64-tramp-unmarshal-ret-off ret-ty outer-off 192 a7))
+         (a9 (->> a8
+               (cons (list 2 7 5 (fx- base-off 112)))
+               (cons (list 9 "rt_ffi_cleanup_unwind"))))
+         (a10 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a9))
+         (a11 (->> a10
+                (cons (list 150 70048 0))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))))
+         (a12 (cond
+                ((equal ret-ty "void") a11)
+                ((equal ret-ty "f64") (cons (list 95 0 10 192) a11))
+                ((equal ret-ty "f32") (cons (list 114 0 10 192) a11))
+                (t (cons (list 2 0 10 192) a11))))
+         (a13 (xa-be-x64-win64-restore-xmms 6 (cons (list 1 4 10) a12)))
+         (a14 (->> a13
+                (cons (list 11 4 264))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13)) (cons (list 19 12))
+                (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21))))
+         ;; Catch label (2-root: scrub rbx, r14; never touch r15)
+         (a15 (->> a14
+                (cons (list 0 l-catch))
+                (cons (list 4 3 7))
+                (cons (list 4 14 7))
+                (cons (list 1 7 0))
+                (cons (list 9 "rt_ffi_set_last_err_val"))
+                (cons (list 2 7 5 (fx- base-off 80)))
+                (cons (list 4 6 1))
+                (cons (list 9 "rt_arena_unwind_to_depth"))
+                (cons (list 2 7 5 (fx- base-off 112)))
+                (cons (list 9 "rt_ffi_cleanup_unwind"))))
+         (a16 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a15))
+         (a17 (->> a16
+                (cons (list 150 70048 1))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))))
+         (a18 (let ((z1 (cons (list 163 0 0) a17)))
+                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a19 (xa-be-x64-win64-restore-xmms 6 (cons (list 1 4 10) a18)))
+         (a20 (->> a19
+                (cons (list 11 4 264))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13)) (cons (list 19 12))
+                (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21))))
+         ;; Init/attach failure path
+         (a21 (->> a20
+                (cons (list 0 l-fail))
+                (cons (list 163 0 0))))
+         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a23 (xa-be-x64-win64-restore-xmms 6 a22))
+         (a24 (->> a23
+                (cons (list 11 4 264))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13)) (cons (list 19 12))
+                (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21)))))
+    (reverse a24)))
+
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64).
+(def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
+  (let* ((nparams (xa-list-len params))
+         (m-slots (if (fx> nparams 0) nparams 1))
+         (base-off (fx- -16 (fx* m-slots 8)))
+         (outer-off (fx- base-off 120))
+         (raw-frame (fx+ (fx* m-slots 8) 128))
+         (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
+         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
+         (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
+         (l-fail (cat ".Ltramp_fail_" c-sym))
+         (l-catch (cat ".Ltramp_catch_" c-sym))
+         (l-pr-ok (cat ".Ltramp_prok_" c-sym))
+         (l-dn-ok (cat ".Ltramp_dnok_" c-sym))
+         (l-pr-er (cat ".Ltramp_prer_" c-sym))
+         (l-dn-er (cat ".Ltramp_dner_" c-sym))
+         (a0 (list
+               (list 9 "rt_lib_enter")
+               (list 96 4 104 7) (list 96 4 96 6) (list 96 4 88 5) (list 96 4 80 4)
+               (list 96 4 72 3) (list 96 4 64 2) (list 96 4 56 1) (list 96 4 48 0)
+               (list 3 4 40 9) (list 3 4 32 8) (list 3 4 24 1) (list 3 4 16 2) (list 3 4 8 6) (list 3 4 0 7)
+               (list 12 4 152)
+               (list 18 15) (list 18 14) (list 18 13) (list 18 12) (list 18 5) (list 18 3)
+               (list 0 c-sym)))
+         (a1a (->> a0
+                (cons (list 10 0 0))
+                (cons (list 5 "e" l-fail))))
+         (a1b (if tc-r15-p
+                (->> a1a
+                  (cons (list 1 15 0))
+                  (cons (list 70 12 70016))
+                  (cons (list 70 13 70024))
+                  (cons (list 70 11 70040))
+                  (cons (list 11 11 1))
+                  (cons (list 71 70040 11))
+                  (cons (list 4 3 7))
+                  (cons (list 4 14 7)))
+                (->> a1a
+                  (cons (list 3 4 112 2))
+                  (cons (list 3 4 120 0))
+                  (cons (list 70 11 70032))
+                  (cons (list 3 4 128 11))
+                  (cons (list 71 70032 2))
+                  (cons (list 70 12 70016))
+                  (cons (list 70 13 70024))
+                  (cons (list 70 11 70040))
+                  (cons (list 11 11 1))
+                  (cons (list 71 70040 11))
+                  (cons (list 4 3 7))
+                  (cons (list 4 14 7))
+                  (cons (list 4 15 7)))))
+         (a1 (->> a1b
+               (cons (list 1 10 4))
+               (cons (list 20 0))
+               (cons (list 1 5 4))
+               (cons (list 20 m-slots))
+               (cons (list 12 4 frame-sz))
+               (cons (list 3 5 outer-off 10))))
+         (a2 (xa-be-x64-tramp-nil-slots 0 m-slots a1))
+         (a3 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a2))
+         ;; Initialize active trampoline TC state, install the catch target and push a catch-return barrier record.
+         (a4 (->> a3
+               (cons (list 150 63392 0))
+               (cons (list 150 320 3))
+               (cons (list 150 200 0))
+               (cons (list 150 224 0))
+               (cons (list 150 70048 0))
+               (cons (list 71 344 5))
+               (cons (list 71 352 4))
+               (cons (list 15 11 l-catch))
+               (cons (list 71 360 11))
+               (xa-be-x64-tramp-catch-barrier-onto c-sym)))
+         (a5 (xa-be-x64-tramp-marshal-args-sysv params 0 0 0 0 outer-off a4))
+         (a6 (xa-be-x64-tramp-load-alien-args 0 nparams a5))
+         (a7 (->> a6
+               (cons (list 9 alien-fn))
+               (cons (list 3 5 -16 0))))
+         (a8 (xa-be-x64-tramp-unmarshal-ret ret-ty outer-off a7))
+         (a9 (->> a8
+               (cons (list 2 7 5 (fx- base-off 112)))
+               (cons (list 9 "rt_ffi_cleanup_unwind"))))
+         (a10 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a9))
+         (a11 (->> a10
+                (cons (list 150 70048 0))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))))
+         (a12 (if tc-r15-p a11 (xa-be-x64-tramp-emit-gs-restore l-pr-ok l-dn-ok a11)))
+         (a13 (cond
+                ((equal ret-ty "void") a12)
+                ((equal ret-ty "f64") (cons (list 95 0 10 0) a12))
+                ((equal ret-ty "f32") (cons (list 114 0 10 0) a12))
+                (t (cons (list 2 0 10 0) a12))))
+         (a14 (->> a13
+                (cons (list 1 4 10))
+                (cons (list 11 4 152))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
+                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21))))
+         (a15a (->> a14
+                 (cons (list 0 l-catch))
+                 (cons (list 4 3 7))
+                 (cons (list 4 14 7))))
+         (a15b (if tc-r15-p a15a (cons (list 4 15 7) a15a)))
+         (a15 (->> a15b
+                (cons (list 1 7 0))
+                (cons (list 9 "rt_ffi_set_last_err_val"))
+                (cons (list 2 7 5 (fx- base-off 80)))
+                (cons (list 4 6 1))
+                (cons (list 9 "rt_arena_unwind_to_depth"))
+                (cons (list 2 7 5 (fx- base-off 112)))
+                (cons (list 9 "rt_ffi_cleanup_unwind"))))
+         (a16 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a15))
+         (a17 (->> a16
+                (cons (list 150 70048 1))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))))
+         (a18 (if tc-r15-p a17 (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17)))
+         (a19 (let ((z1 (cons (list 163 0 0) a18)))
+                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a20 (->> a19
+                (cons (list 1 4 10))
+                (cons (list 11 4 152))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
+                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21))))
+         (a21 (->> a20
+                (cons (list 0 l-fail))
+                (cons (list 163 0 0))))
+         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a23 (->> a22
+                (cons (list 11 4 152))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
+                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21)))))
+    (reverse a23)))
+
+;; Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
+(def xa-be-x64-count-param-tys (params ng nf)
+  (if (null params)
+    (cons ng nf)
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (if (or (equal fty "f64") (equal fty "f32"))
+        (xa-be-x64-count-param-tys (cdr params) ng (fx+ nf 1))
+        (xa-be-x64-count-param-tys (cdr params) (fx+ ng 1) nf)))))
+
+;; Emit x86-64 export-c trampoline IR for target descriptor td (SysV 0..16, Android-x64 tc-r15, Win64).
+(def xa-be-x64-emit-export-c-tramp-lbl-td (export-decl lib-pfx flbl td)
+  (let* ((c-sym (xa-ffi-exp-c-sym export-decl))
+         (alien-fn (if (stringp flbl) flbl (str (xa-ffi-exp-alien-fn export-decl))))
+         (params (xa-ffi-exp-params export-decl))
+         (ret-ty (str (xa-ffi-exp-ret export-decl)))
+         (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
+         (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
+    (cond
+      (win64-p
+       (xa-be-x64-emit-export-c-tramp-win64 c-sym alien-fn params ret-ty))
+      (tc-r15-p
+       (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty t))
+      (t
+       (let ((cnts (xa-be-x64-count-param-tys params 0 0)))
+         (if (and (fx<= (car cnts) 6) (fx<= (cdr cnts) 8))
+           (xa-be-x64-emit-export-c-tramp-lbl export-decl lib-pfx flbl)
+           (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil)))))))
+
+;; Push a catch-return barrier record {prev, rbp, rsp, rt_bad_ret} above the outer frames' records onto the reversed
+;; trampoline IR (gs:[208] is saved and restored by the caller on both exits), matching the SysV v1 export-c trampoline:
+;; nested catch-return frames never overwrite outer records and an escaping return-val traps into the catch path.
+(def xa-be-x64-tramp-catch-barrier-onto (c-sym acc)
+  (let ((l-cb-zero (cat ".Ltramp_cbz_" c-sym))
+        (l-cb-chk (cat ".Ltramp_cbc_" c-sym))
+        (l-cb-push (cat ".Ltramp_cbp_" c-sym)))
+    (->> acc
+      (cons (list 70 1 208))
+      (cons (list 10 1 0))
+      (cons (list 5 "e" l-cb-zero))
+      (cons (list 14 2 1 32))
+      (cons (list 70 0 0))
+      (cons (list 11 0 63392))
+      (cons (list 22 2 0))
+      (cons (list 5 "ne" l-cb-chk))
+      (cons (list 70 2 0))
+      (cons (list 11 2 66624))
+      (cons (list 7 l-cb-push))
+      (cons (list 0 l-cb-chk))
+      (cons (list 70 0 0))
+      (cons (list 11 0 69632))
+      (cons (list 22 2 0))
+      (cons (list 5 "ae" "rt_err_catch_depth"))
+      (cons (list 7 l-cb-push))
+      (cons (list 0 l-cb-zero))
+      (cons (list 70 2 0))
+      (cons (list 11 2 8704))
+      (cons (list 0 l-cb-push))
+      (cons (list 3 2 0 1))
+      (cons (list 3 2 8 5))
+      (cons (list 3 2 16 4))
+      (cons (list 15 0 "rt_bad_ret"))
+      (cons (list 3 2 24 0))
+      (cons (list 71 208 2)))))
+
+;; Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
+;; preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
+(def xa-be-x64-win64-life-wrap0 (c-sym rt-sym)
+  (let* ((a0 (xa-be-x64-win64-save-xmms 6
+               (list (list 12 4 216)
+                     (list 18 15) (list 18 14) (list 18 13) (list 18 12)
+                     (list 18 6) (list 18 7) (list 18 5) (list 18 3)
+                     (list 0 c-sym))))
+         (a1 (->> a0
+               (cons (list 9 "GetLastError"))
+               (cons (list 3 4 192 0))
+               (cons (list 9 rt-sym))
+               (cons (list 3 4 200 0))
+               (cons (list 2 1 4 192))
+               (cons (list 9 "SetLastError"))
+               (cons (list 2 0 4 200))))
+         (a2 (xa-be-x64-win64-restore-xmms 6 a1))
+         (a3 (->> a2
+               (cons (list 11 4 216))
+               (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13)) (cons (list 19 12))
+               (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
+               (cons (list 21)))))
+    (reverse a3)))
+
+;; Emit tc-r15 internal rt_lib_enter and rt_lib_run_init_on_tc (zero gs:/rdgsbase/wrgsbase/arch_prctl).
+(def xa-be-x64-emit-tc-r15-lib-helpers ()
+  (list
+    ;; rt_lib_enter() -> rax=tc (0 on failure)
+    (list 0 "rt_lib_enter")
+    (list 7 "rt_lib_attach_tc")
+    ;; rt_lib_run_init_on_tc(rdi=tc) -> 0 on success, -1 on caught trap
+    (list 0 "rt_lib_run_init_on_tc")
+    (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
+    (list 12 4 8)
+    (list 1 5 4)
+    (list 1 15 7)
+    (list 70 12 70016)
+    (list 70 13 70024)
+    (list 4 3 7) (list 4 14 7)
+    (list 1 10 4)
+    (list 4 11 0)
+    (list 3 4 0 11)
+    (list 20 0)
+    (list 12 4 24)
+    (list 3 5 -16 10)
+    (list 71 344 5)
+    (list 71 352 4)
+    (list 15 11 ".Lrt_init_catch")
+    (list 71 360 11)
+    (list 150 320 3)
+    (list 9 "rt_lib_init_globals_on_tc")
+    (list 71 70016 12)
+    (list 71 70024 13)
+    (list 2 10 5 -16)
+    (list 1 4 10)
+    (list 4 0 0)
+    (list 7 ".Lrt_init_done")
+    (list 0 ".Lrt_init_catch")
+    (list 4 3 7) (list 4 14 7)
+    (list 1 7 0)
+    (list 9 "rt_ffi_set_last_err_val")
+    (list 4 7 0)
+    (list 9 "rt_ffi_cleanup_unwind")
+    (list 71 70016 12)
+    (list 71 70024 13)
+    (list 2 10 5 -16)
+    (list 1 4 10)
+    (list 4 0 -1)
+    (list 0 ".Lrt_init_done")
+    (list 11 4 8)
+    (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
+    (list 21)))
+
+;; Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+(def xa-be-x64-emit-lib-lifecycle-wrappers-td (lib-pfx td)
+  (let* ((pfx (if (stringp lib-pfx) lib-pfx ""))
+         (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
+         (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
+    (cond
+      (win64-p
+       (xa-append-fast
+         (list (list 0 (cat pfx "alien_abi_version")) (list 4 0 1) (list 21))
+         (xa-append-fast (xa-be-x64-win64-life-wrap0 (cat pfx "alien_lib_init") "rt_lib_init")
+           (xa-append-fast (xa-be-x64-win64-life-wrap0 (cat pfx "alien_lib_thread_detach") "rt_lib_thread_detach")
+             (xa-append-fast (xa-be-x64-win64-life-wrap0 (cat pfx "alien_lib_shutdown") "rt_lib_shutdown")
+               (xa-append-fast (xa-be-x64-win64-life-wrap0 (cat pfx "alien_last_error") "rt_lib_last_error")
+                 (xa-be-x64-emit-tc-r15-lib-helpers)))))))
+      (tc-r15-p
+       (xa-append-fast
+         (list
+           (list 0 (cat pfx "alien_abi_version")) (list 4 0 1) (list 21)
+           (list 0 (cat pfx "alien_lib_init")) (list 7 "rt_lib_init")
+           (list 0 (cat pfx "alien_lib_thread_detach")) (list 7 "rt_lib_thread_detach")
+           (list 0 (cat pfx "alien_lib_shutdown")) (list 7 "rt_lib_shutdown")
+           (list 0 (cat pfx "alien_last_error")) (list 7 "rt_lib_last_error"))
+         (xa-be-x64-emit-tc-r15-lib-helpers)))
+      (t (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)))))
+
+;; Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+(def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td)
+  (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
+         (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
+    (cond
+      (win64-p
+       (let* ((pro (xa-be-x64-win64-save-xmms 6
+                     (list (list 12 4 216)
+                           (list 18 15) (list 18 14) (list 18 13) (list 18 12)
+                           (list 18 6) (list 18 7) (list 18 5) (list 18 3)
+                           (list 0 "main"))))
+              ;; rbp = post-prologue rsp (SEH SET_FPREG); TC[504] = real thread stack limit (1 MiB default reserve).
+              (a0 (xa-append-fast (reverse pro)
+                    (list
+                      (list 1 5 4)
+                      (list 3 4 192 1)
+                      (list 3 4 200 2)
+                      (list 4 7 131072)
+                      (list 9 "rt_pal_mmap_anon_raw")
+                      (list 10 0 0)
+                      (list 5 "le" ".Lx64_cmain_fail")
+                      (list 1 15 0)
+                      (list 3 15 0 15)
+                      (list 9 "rt_pal_stack_limit_raw")
+                      (list 71 504 0)
+                      (list 2 7 4 192)
+                      (list 2 6 4 200)
+                      (list 9 "rt_init_main_tc")
+                      (list 70 12 70016)
+                      (list 70 13 70024)
+                      (list 4 3 7) (list 4 14 7)
+                      (list 4 11 0)
+                      (list 3 4 0 11)
+                      (list 20 0)
+                      (list 20 0)
+                      (list 9 "xa_init_program"))))
+              (a1 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
+                    (xa-append-fast a0 (list (list 9 "rt_freeze_const_globals") (list 9 entry-fn-lbl)))
+                    (xa-append-fast a0 (list (list 163 0 0)))))
+              (epi-ok (reverse (xa-be-x64-win64-restore-xmms 6 nil)))
+              (epi-fl (reverse (xa-be-x64-win64-restore-xmms 6 nil)))
+              (a2 (xa-append-fast
+                    (list
+                      (list 1 11 0)
+                      (list 31 11 7)
+                      (list 10 11 0)
+                      (list 5 "ne" ".Lx64_cmain_zret")
+                      (list 36 0 3)
+                      (list 7 ".Lx64_cmain_ret")
+                      (list 0 ".Lx64_cmain_zret")
+                      (list 163 0 0)
+                      (list 0 ".Lx64_cmain_ret")
+                      (list 11 4 16))
+                    (xa-append-fast epi-ok
+                      (xa-append-fast
+                        (list
+                          (list 11 4 216)
+                          (list 19 15) (list 19 14) (list 19 13) (list 19 12)
+                          (list 19 6) (list 19 7) (list 19 5) (list 19 3)
+                          (list 21)
+                          (list 0 ".Lx64_cmain_fail")
+                          (list 4 0 1))
+                        (xa-append-fast epi-fl
+                          (list
+                            (list 11 4 216)
+                            (list 19 15) (list 19 14) (list 19 13) (list 19 12)
+                            (list 19 6) (list 19 7) (list 19 5) (list 19 3)
+                            (list 21))))))))
+         (xa-append-fast a1 a2)))
+      (tc-r15-p
+       (let* ((a0 (list
+                    (list 0 "main")
+                    (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
+                    (list 12 4 24)
+                    (list 3 4 0 7)
+                    (list 3 4 8 6)
+                    (list 4 7 131072)
+                    (list 9 "rt_pal_mmap_anon_raw")
+                    (list 10 0 0)
+                    (list 5 "le" ".Lx64_cmain_fail")
+                    (list 1 15 0)
+                    (list 3 15 0 15)
+                    (list 1 0 4)
+                    (list 12 0 6291456)
+                    (list 71 504 0)
+                    (list 2 7 4 0)
+                    (list 2 6 4 8)
+                    (list 9 "rt_init_main_tc")
+                    (list 70 12 70016)
+                    (list 70 13 70024)
+                    (list 4 3 7) (list 4 14 7)
+                    (list 20 0)
+                    (list 1 5 4)
+                    (list 20 0)
+                    (list 9 "xa_init_program")))
+              (a1 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
+                    (xa-append-fast a0 (list (list 9 "rt_freeze_const_globals") (list 9 entry-fn-lbl)))
+                    (xa-append-fast a0 (list (list 163 0 0)))))
+              (a2 (list
+                    (list 1 11 0)
+                    (list 31 11 7)
+                    (list 10 11 0)
+                    (list 5 "ne" ".Lx64_cmain_zret")
+                    (list 36 0 3)
+                    (list 7 ".Lx64_cmain_ret")
+                    (list 0 ".Lx64_cmain_zret")
+                    (list 163 0 0)
+                    (list 0 ".Lx64_cmain_ret")
+                    (list 11 4 40)
+                    (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
+                    (list 21)
+                    (list 0 ".Lx64_cmain_fail")
+                    (list 4 0 1)
+                    (list 11 4 24)
+                    (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
+                    (list 21))))
+         (xa-append-fast a1 a2)))
+      (t (xa-be-x64-emit-x64-c-main entry-fn-lbl)))))
+
+;; Resolve an Alien function name to its AIR label string using fn-lbl-map (with xfn_ fallback).
+(def xa-be-x64-resolve-cb-lbl (fn-name fn-lbl-map)
+  (let* ((s (str fn-name))
+         (h1 (if (null fn-lbl-map) nil (xa-sb-get s fn-lbl-map))))
+    (if (not (null h1))
+      (car (cdr h1))
+      (let* ((s2 (cat "xfn_" s))
+             (h2 (if (null fn-lbl-map) nil (xa-sb-get s2 fn-lbl-map))))
+        (if (not (null h2)) (car (cdr h2)) s2)))))
+
+;; Normalize frozen ffi-callback params shaped (name ty) or (name . ty) into (name . ty) pairs for every marshaller.
+(def xa-be-x64-cb-norm-params (params acc)
+  (if (null params)
+    (reverse acc)
+    (let ((p (car params)))
+      (xa-be-x64-cb-norm-params (cdr params)
+        (cons (if (pairp p) (cons (car p) (sym (xa-be-x64-param-fty p))) p) acc)))))
+
+;; Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...).
+(def xa-be-x64-emit-callback-tramps-loop (cbs tgt-desc fn-lbl-map acc)
+  (if (null cbs)
+    (reverse acc)
+    (let* ((cb (car cbs))
+           (cb-lbl (str (nth 0 cb)))
+           (afn (nth 1 cb))
+           (params (xa-be-x64-cb-norm-params (nth 2 cb) nil))
+           (ret-ty (str (nth 3 cb)))
+           (flbl (xa-be-x64-resolve-cb-lbl afn fn-lbl-map))
+           (decl (list 'export-c cb-lbl afn params ret-ty))
+           (tir (xa-be-x64-emit-export-c-tramp-lbl-td decl "" flbl tgt-desc)))
+      (xa-be-x64-emit-callback-tramps-loop (cdr cbs) tgt-desc fn-lbl-map (xa-rev-prepend tir acc)))))
+
+;; Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors.
+(def xa-be-x64-emit-callback-tramps (cbs tgt-desc fn-lbl-map)
+  (if (null cbs)
+    nil
+    (xa-be-x64-emit-callback-tramps-loop cbs tgt-desc fn-lbl-map nil)))

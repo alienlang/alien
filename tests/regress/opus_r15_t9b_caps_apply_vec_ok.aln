@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Review a99d404c follow-up control: `(apply vec lst)` over a `(list T)` is typed `(vec T)`, so a binding that claims
+;; the definite effect of its elements (the `(vec (Route v w !e))` table `acr-http-router-typed` builds) still
+;; accepts it, while an `any` value would be refused for that claim.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+;; A pure callback.
+(def inc ((x i64)) -> i64 (+ x 1))
+
+;; Calls the handler of the first router of `rs` through a vector built by `apply`.
+(def (first-h !e) ((rs (list (Router !e))) (x i64)) -> i64 !e
+  (let (((v (vec (Router !e))) (apply vec rs))) (funcall (Router-h (vec-ref v 0)) x)))
+
+(def main () -> i64 (first-h (list (make-Router inc) (make-Router inc)) 41))

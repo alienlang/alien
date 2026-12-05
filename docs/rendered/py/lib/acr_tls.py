@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 428 fns, 12 structs | 61 effectful]
+# [Alien pure view (python) | 421 fns, 12 structs | 63 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -69,7 +69,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls
 
-# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 import acr_net
 
@@ -656,16 +656,6 @@ def acr_tls__le32_decimal(input: str) -> str:
 def acr_tls__u32(x: int) -> int:
     return (x & 4294967295)
 
-# Add words modulo 2^32 while staying in the fixnum range.
-# local
-def acr_tls__u32_plus_(a: int, b: int) -> int:
-    return acr_tls__u32(al_wrap((a + b)))
-
-# Rotate the 32-bit ChaCha word within the fixnum range.
-# local
-def acr_tls__u32_rotl(v: int, n: int) -> int:
-    return acr_tls__u32((al_wrap((v << (n & 63))) | (v >> (al_wrap((32 - n)) & 63))))
-
 # Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
 # local
 def acr_tls__zero_bytes(n: int) -> str:
@@ -677,42 +667,156 @@ def acr_tls__zero_bytes(n: int) -> str:
 # Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
 type AcrTls__Field = Annotated[list[int], 15]
 
-# Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
+# Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector.
 # local
-def acr_tls__fp_carry(v: Annotated[list[int], 15], i: int, c: int) -> Annotated[list[int], 15]:
-    if al_num_eq(i, 15):
-        return map_put(v, 0, al_wrap((v[0] + al_wrap((c * 19)))))
-    else:
-        x = al_wrap((al_vec_ref(v, i) + c))
-        v_2: Annotated[list[int], 15] = map_put(v, i, (x & 131071))
-        return acr_tls__fp_carry(v_2, al_wrap((i + 1)), (x >> 17))
-
-# Normalize a convolution without any secret-dependent carry termination.
-# local
-def acr_tls__fp_normalize(v: Annotated[list[int], 15]) -> AcrTls__Field:
-    v_2: Annotated[list[int], 15] = acr_tls__fp_carry(v, 0, 0)
-    v_3: Annotated[list[int], 15] = acr_tls__fp_carry(v_2, 0, 0)
-    return acr_tls__fp_carry(v_3, 0, 0)
-
-# Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
-# local
-def acr_tls__fp_addsub(a: AcrTls__Field, b: AcrTls__Field, sign: int, v: Annotated[list[int], 15], i: int) -> AcrTls__Field:
-    if al_num_eq(i, 15):
-        return acr_tls__fp_normalize(v)
-    else:
-        x = al_wrap((al_vec_ref(a, i) + al_wrap((sign * al_vec_ref(b, i)))))
-        v_2: Annotated[list[int], 15] = map_put(v, i, x)
-        return acr_tls__fp_addsub(a, b, sign, v_2, al_wrap((i + 1)))
+def acr_tls__fp_reduce(v0: int, v1: int, v2: int, v3: int, v4: int, v5: int, v6: int, v7: int, v8: int, v9: int, v10: int, v11: int, v12: int, v13: int, v14: int) -> AcrTls__Field:
+    c = (v0 >> 17)
+    v0_2 = (v0 & 131071)
+    v1_2 = al_wrap((v1 + c))
+    c_2 = (v1_2 >> 17)
+    v1_3 = (v1_2 & 131071)
+    v2_2 = al_wrap((v2 + c_2))
+    c_3 = (v2_2 >> 17)
+    v2_3 = (v2_2 & 131071)
+    v3_2 = al_wrap((v3 + c_3))
+    c_4 = (v3_2 >> 17)
+    v3_3 = (v3_2 & 131071)
+    v4_2 = al_wrap((v4 + c_4))
+    c_5 = (v4_2 >> 17)
+    v4_3 = (v4_2 & 131071)
+    v5_2 = al_wrap((v5 + c_5))
+    c_6 = (v5_2 >> 17)
+    v5_3 = (v5_2 & 131071)
+    v6_2 = al_wrap((v6 + c_6))
+    c_7 = (v6_2 >> 17)
+    v6_3 = (v6_2 & 131071)
+    v7_2 = al_wrap((v7 + c_7))
+    c_8 = (v7_2 >> 17)
+    v7_3 = (v7_2 & 131071)
+    v8_2 = al_wrap((v8 + c_8))
+    c_9 = (v8_2 >> 17)
+    v8_3 = (v8_2 & 131071)
+    v9_2 = al_wrap((v9 + c_9))
+    c_10 = (v9_2 >> 17)
+    v9_3 = (v9_2 & 131071)
+    v10_2 = al_wrap((v10 + c_10))
+    c_11 = (v10_2 >> 17)
+    v10_3 = (v10_2 & 131071)
+    v11_2 = al_wrap((v11 + c_11))
+    c_12 = (v11_2 >> 17)
+    v11_3 = (v11_2 & 131071)
+    v12_2 = al_wrap((v12 + c_12))
+    c_13 = (v12_2 >> 17)
+    v12_3 = (v12_2 & 131071)
+    v13_2 = al_wrap((v13 + c_13))
+    c_14 = (v13_2 >> 17)
+    v13_3 = (v13_2 & 131071)
+    v14_2 = al_wrap((v14 + c_14))
+    c_15 = (v14_2 >> 17)
+    v14_3 = (v14_2 & 131071)
+    v0_3 = al_wrap((v0_2 + al_wrap((c_15 * 19))))
+    c_16 = (v0_3 >> 17)
+    v0_4 = (v0_3 & 131071)
+    v1_4 = al_wrap((v1_3 + c_16))
+    c_17 = (v1_4 >> 17)
+    v1_5 = (v1_4 & 131071)
+    v2_4 = al_wrap((v2_3 + c_17))
+    c_18 = (v2_4 >> 17)
+    v2_5 = (v2_4 & 131071)
+    v3_4 = al_wrap((v3_3 + c_18))
+    c_19 = (v3_4 >> 17)
+    v3_5 = (v3_4 & 131071)
+    v4_4 = al_wrap((v4_3 + c_19))
+    c_20 = (v4_4 >> 17)
+    v4_5 = (v4_4 & 131071)
+    v5_4 = al_wrap((v5_3 + c_20))
+    c_21 = (v5_4 >> 17)
+    v5_5 = (v5_4 & 131071)
+    v6_4 = al_wrap((v6_3 + c_21))
+    c_22 = (v6_4 >> 17)
+    v6_5 = (v6_4 & 131071)
+    v7_4 = al_wrap((v7_3 + c_22))
+    c_23 = (v7_4 >> 17)
+    v7_5 = (v7_4 & 131071)
+    v8_4 = al_wrap((v8_3 + c_23))
+    c_24 = (v8_4 >> 17)
+    v8_5 = (v8_4 & 131071)
+    v9_4 = al_wrap((v9_3 + c_24))
+    c_25 = (v9_4 >> 17)
+    v9_5 = (v9_4 & 131071)
+    v10_4 = al_wrap((v10_3 + c_25))
+    c_26 = (v10_4 >> 17)
+    v10_5 = (v10_4 & 131071)
+    v11_4 = al_wrap((v11_3 + c_26))
+    c_27 = (v11_4 >> 17)
+    v11_5 = (v11_4 & 131071)
+    v12_4 = al_wrap((v12_3 + c_27))
+    c_28 = (v12_4 >> 17)
+    v12_5 = (v12_4 & 131071)
+    v13_4 = al_wrap((v13_3 + c_28))
+    c_29 = (v13_4 >> 17)
+    v13_5 = (v13_4 & 131071)
+    v14_4 = al_wrap((v14_3 + c_29))
+    c_30 = (v14_4 >> 17)
+    v14_5 = (v14_4 & 131071)
+    v0_5 = al_wrap((v0_4 + al_wrap((c_30 * 19))))
+    c_31 = (v0_5 >> 17)
+    v0_6 = (v0_5 & 131071)
+    v1_6 = al_wrap((v1_5 + c_31))
+    c_32 = (v1_6 >> 17)
+    v1_7 = (v1_6 & 131071)
+    v2_6 = al_wrap((v2_5 + c_32))
+    c_33 = (v2_6 >> 17)
+    v2_7 = (v2_6 & 131071)
+    v3_6 = al_wrap((v3_5 + c_33))
+    c_34 = (v3_6 >> 17)
+    v3_7 = (v3_6 & 131071)
+    v4_6 = al_wrap((v4_5 + c_34))
+    c_35 = (v4_6 >> 17)
+    v4_7 = (v4_6 & 131071)
+    v5_6 = al_wrap((v5_5 + c_35))
+    c_36 = (v5_6 >> 17)
+    v5_7 = (v5_6 & 131071)
+    v6_6 = al_wrap((v6_5 + c_36))
+    c_37 = (v6_6 >> 17)
+    v6_7 = (v6_6 & 131071)
+    v7_6 = al_wrap((v7_5 + c_37))
+    c_38 = (v7_6 >> 17)
+    v7_7 = (v7_6 & 131071)
+    v8_6 = al_wrap((v8_5 + c_38))
+    c_39 = (v8_6 >> 17)
+    v8_7 = (v8_6 & 131071)
+    v9_6 = al_wrap((v9_5 + c_39))
+    c_40 = (v9_6 >> 17)
+    v9_7 = (v9_6 & 131071)
+    v10_6 = al_wrap((v10_5 + c_40))
+    c_41 = (v10_6 >> 17)
+    v10_7 = (v10_6 & 131071)
+    v11_6 = al_wrap((v11_5 + c_41))
+    c_42 = (v11_6 >> 17)
+    v11_7 = (v11_6 & 131071)
+    v12_6 = al_wrap((v12_5 + c_42))
+    c_43 = (v12_6 >> 17)
+    v12_7 = (v12_6 & 131071)
+    v13_6 = al_wrap((v13_5 + c_43))
+    c_44 = (v13_6 >> 17)
+    v13_7 = (v13_6 & 131071)
+    v14_6 = al_wrap((v14_5 + c_44))
+    c_45 = (v14_6 >> 17)
+    v14_7 = (v14_6 & 131071)
+    v0_7 = al_wrap((v0_6 + al_wrap((c_45 * 19))))
+    r: Annotated[list[int], 15] = list([v0_7, v1_7, v2_7, v3_7, v4_7, v5_7, v6_7, v7_7, v8_7, v9_7, v10_7, v11_7, v12_7, v13_7, v14_7])
+    return r
 
 # Add two field elements modulo p.
 # local
 def acr_tls__fp_add(a: AcrTls__Field, b: AcrTls__Field) -> AcrTls__Field:
-    return acr_tls__fp_addsub(a, b, 1, ([0] * 15), 0)
+    return acr_tls__fp_reduce(al_wrap((a[0] + b[0])), al_wrap((a[1] + b[1])), al_wrap((a[2] + b[2])), al_wrap((a[3] + b[3])), al_wrap((a[4] + b[4])), al_wrap((a[5] + b[5])), al_wrap((a[6] + b[6])), al_wrap((a[7] + b[7])), al_wrap((a[8] + b[8])), al_wrap((a[9] + b[9])), al_wrap((a[10] + b[10])), al_wrap((a[11] + b[11])), al_wrap((a[12] + b[12])), al_wrap((a[13] + b[13])), al_wrap((a[14] + b[14])))
 
-# Subtract two field elements modulo p.
+# Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts.
 # local
 def acr_tls__fp_sub(a: AcrTls__Field, b: AcrTls__Field) -> AcrTls__Field:
-    return acr_tls__fp_addsub(a, b, -1, ([0] * 15), 0)
+    return acr_tls__fp_reduce(al_wrap((a[0] - b[0])), al_wrap((a[1] - b[1])), al_wrap((a[2] - b[2])), al_wrap((a[3] - b[3])), al_wrap((a[4] - b[4])), al_wrap((a[5] - b[5])), al_wrap((a[6] - b[6])), al_wrap((a[7] - b[7])), al_wrap((a[8] - b[8])), al_wrap((a[9] - b[9])), al_wrap((a[10] - b[10])), al_wrap((a[11] - b[11])), al_wrap((a[12] - b[12])), al_wrap((a[13] - b[13])), al_wrap((a[14] - b[14])))
 
 # Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
 # Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
@@ -748,33 +852,12 @@ def acr_tls__fp_mul(a: AcrTls__Field, b: AcrTls__Field) -> AcrTls__Field:
     b12 = b[12]
     b13 = b[13]
     b14 = b[14]
-    v: Annotated[list[int], 15] = list([
-        al_wrap((al_wrap((a0 * b0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))),
-        al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))),
-        al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((a0 * b3)) + al_wrap((a1 * b2)))) + al_wrap((al_wrap((a2 * b1)) + al_wrap((a3 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a4 * b14)) + al_wrap((a5 * b13)))) + al_wrap((al_wrap((a6 * b12)) + al_wrap((al_wrap((a7 * b11)) + al_wrap((a8 * b10)))))))) + al_wrap((al_wrap((al_wrap((a9 * b9)) + al_wrap((al_wrap((a10 * b8)) + al_wrap((a11 * b7)))))) + al_wrap((al_wrap((a12 * b6)) + al_wrap((al_wrap((a13 * b5)) + al_wrap((a14 * b4)))))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((a0 * b4)) + al_wrap((a1 * b3)))) + al_wrap((al_wrap((a2 * b2)) + al_wrap((al_wrap((a3 * b1)) + al_wrap((a4 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a5 * b14)) + al_wrap((a6 * b13)))) + al_wrap((al_wrap((a7 * b12)) + al_wrap((al_wrap((a8 * b11)) + al_wrap((a9 * b10)))))))) + al_wrap((al_wrap((al_wrap((a10 * b9)) + al_wrap((a11 * b8)))) + al_wrap((al_wrap((a12 * b7)) + al_wrap((al_wrap((a13 * b6)) + al_wrap((a14 * b5)))))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((a0 * b5)) + al_wrap((al_wrap((a1 * b4)) + al_wrap((a2 * b3)))))) + al_wrap((al_wrap((a3 * b2)) + al_wrap((al_wrap((a4 * b1)) + al_wrap((a5 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a6 * b14)) + al_wrap((a7 * b13)))) + al_wrap((al_wrap((a8 * b12)) + al_wrap((a9 * b11)))))) + al_wrap((al_wrap((al_wrap((a10 * b10)) + al_wrap((a11 * b9)))) + al_wrap((al_wrap((a12 * b8)) + al_wrap((al_wrap((a13 * b7)) + al_wrap((a14 * b6)))))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((a0 * b6)) + al_wrap((al_wrap((a1 * b5)) + al_wrap((a2 * b4)))))) + al_wrap((al_wrap((al_wrap((a3 * b3)) + al_wrap((a4 * b2)))) + al_wrap((al_wrap((a5 * b1)) + al_wrap((a6 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a7 * b14)) + al_wrap((a8 * b13)))) + al_wrap((al_wrap((a9 * b12)) + al_wrap((a10 * b11)))))) + al_wrap((al_wrap((al_wrap((a11 * b10)) + al_wrap((a12 * b9)))) + al_wrap((al_wrap((a13 * b8)) + al_wrap((a14 * b7)))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b7)) + al_wrap((a1 * b6)))) + al_wrap((al_wrap((a2 * b5)) + al_wrap((a3 * b4)))))) + al_wrap((al_wrap((al_wrap((a4 * b3)) + al_wrap((a5 * b2)))) + al_wrap((al_wrap((a6 * b1)) + al_wrap((a7 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a8 * b14)) + al_wrap((al_wrap((a9 * b13)) + al_wrap((a10 * b12)))))) + al_wrap((al_wrap((al_wrap((a11 * b11)) + al_wrap((a12 * b10)))) + al_wrap((al_wrap((a13 * b9)) + al_wrap((a14 * b8)))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b8)) + al_wrap((a1 * b7)))) + al_wrap((al_wrap((a2 * b6)) + al_wrap((a3 * b5)))))) + al_wrap((al_wrap((al_wrap((a4 * b4)) + al_wrap((a5 * b3)))) + al_wrap((al_wrap((a6 * b2)) + al_wrap((al_wrap((a7 * b1)) + al_wrap((a8 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a9 * b14)) + al_wrap((al_wrap((a10 * b13)) + al_wrap((a11 * b12)))))) + al_wrap((al_wrap((a12 * b11)) + al_wrap((al_wrap((a13 * b10)) + al_wrap((a14 * b9)))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b9)) + al_wrap((a1 * b8)))) + al_wrap((al_wrap((a2 * b7)) + al_wrap((al_wrap((a3 * b6)) + al_wrap((a4 * b5)))))))) + al_wrap((al_wrap((al_wrap((a5 * b4)) + al_wrap((a6 * b3)))) + al_wrap((al_wrap((a7 * b2)) + al_wrap((al_wrap((a8 * b1)) + al_wrap((a9 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a10 * b14)) + al_wrap((a11 * b13)))) + al_wrap((al_wrap((a12 * b12)) + al_wrap((al_wrap((a13 * b11)) + al_wrap((a14 * b10)))))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b10)) + al_wrap((a1 * b9)))) + al_wrap((al_wrap((a2 * b8)) + al_wrap((al_wrap((a3 * b7)) + al_wrap((a4 * b6)))))))) + al_wrap((al_wrap((al_wrap((a5 * b5)) + al_wrap((al_wrap((a6 * b4)) + al_wrap((a7 * b3)))))) + al_wrap((al_wrap((a8 * b2)) + al_wrap((al_wrap((a9 * b1)) + al_wrap((a10 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a11 * b14)) + al_wrap((a12 * b13)))) + al_wrap((al_wrap((a13 * b12)) + al_wrap((a14 * b11)))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b11)) + al_wrap((al_wrap((a1 * b10)) + al_wrap((a2 * b9)))))) + al_wrap((al_wrap((a3 * b8)) + al_wrap((al_wrap((a4 * b7)) + al_wrap((a5 * b6)))))))) + al_wrap((al_wrap((al_wrap((a6 * b5)) + al_wrap((al_wrap((a7 * b4)) + al_wrap((a8 * b3)))))) + al_wrap((al_wrap((a9 * b2)) + al_wrap((al_wrap((a10 * b1)) + al_wrap((a11 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a12 * b14)) + al_wrap((al_wrap((a13 * b13)) + al_wrap((a14 * b12)))))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19 * al_wrap((a14 * b14)))))),
-        al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0))))))))))
-    ])
-    return acr_tls__fp_normalize(v)
+    return acr_tls__fp_reduce(al_wrap((al_wrap((a0 * b0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))), al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))), al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b3)) + al_wrap((a1 * b2)))) + al_wrap((al_wrap((a2 * b1)) + al_wrap((a3 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a4 * b14)) + al_wrap((a5 * b13)))) + al_wrap((al_wrap((a6 * b12)) + al_wrap((al_wrap((a7 * b11)) + al_wrap((a8 * b10)))))))) + al_wrap((al_wrap((al_wrap((a9 * b9)) + al_wrap((al_wrap((a10 * b8)) + al_wrap((a11 * b7)))))) + al_wrap((al_wrap((a12 * b6)) + al_wrap((al_wrap((a13 * b5)) + al_wrap((a14 * b4)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b4)) + al_wrap((a1 * b3)))) + al_wrap((al_wrap((a2 * b2)) + al_wrap((al_wrap((a3 * b1)) + al_wrap((a4 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a5 * b14)) + al_wrap((a6 * b13)))) + al_wrap((al_wrap((a7 * b12)) + al_wrap((al_wrap((a8 * b11)) + al_wrap((a9 * b10)))))))) + al_wrap((al_wrap((al_wrap((a10 * b9)) + al_wrap((a11 * b8)))) + al_wrap((al_wrap((a12 * b7)) + al_wrap((al_wrap((a13 * b6)) + al_wrap((a14 * b5)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b5)) + al_wrap((al_wrap((a1 * b4)) + al_wrap((a2 * b3)))))) + al_wrap((al_wrap((a3 * b2)) + al_wrap((al_wrap((a4 * b1)) + al_wrap((a5 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a6 * b14)) + al_wrap((a7 * b13)))) + al_wrap((al_wrap((a8 * b12)) + al_wrap((a9 * b11)))))) + al_wrap((al_wrap((al_wrap((a10 * b10)) + al_wrap((a11 * b9)))) + al_wrap((al_wrap((a12 * b8)) + al_wrap((al_wrap((a13 * b7)) + al_wrap((a14 * b6)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b6)) + al_wrap((al_wrap((a1 * b5)) + al_wrap((a2 * b4)))))) + al_wrap((al_wrap((al_wrap((a3 * b3)) + al_wrap((a4 * b2)))) + al_wrap((al_wrap((a5 * b1)) + al_wrap((a6 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a7 * b14)) + al_wrap((a8 * b13)))) + al_wrap((al_wrap((a9 * b12)) + al_wrap((a10 * b11)))))) + al_wrap((al_wrap((al_wrap((a11 * b10)) + al_wrap((a12 * b9)))) + al_wrap((al_wrap((a13 * b8)) + al_wrap((a14 * b7)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b7)) + al_wrap((a1 * b6)))) + al_wrap((al_wrap((a2 * b5)) + al_wrap((a3 * b4)))))) + al_wrap((al_wrap((al_wrap((a4 * b3)) + al_wrap((a5 * b2)))) + al_wrap((al_wrap((a6 * b1)) + al_wrap((a7 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a8 * b14)) + al_wrap((al_wrap((a9 * b13)) + al_wrap((a10 * b12)))))) + al_wrap((al_wrap((al_wrap((a11 * b11)) + al_wrap((a12 * b10)))) + al_wrap((al_wrap((a13 * b9)) + al_wrap((a14 * b8)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b8)) + al_wrap((a1 * b7)))) + al_wrap((al_wrap((a2 * b6)) + al_wrap((a3 * b5)))))) + al_wrap((al_wrap((al_wrap((a4 * b4)) + al_wrap((a5 * b3)))) + al_wrap((al_wrap((a6 * b2)) + al_wrap((al_wrap((a7 * b1)) + al_wrap((a8 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a9 * b14)) + al_wrap((al_wrap((a10 * b13)) + al_wrap((a11 * b12)))))) + al_wrap((al_wrap((a12 * b11)) + al_wrap((al_wrap((a13 * b10)) + al_wrap((a14 * b9)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b9)) + al_wrap((a1 * b8)))) + al_wrap((al_wrap((a2 * b7)) + al_wrap((al_wrap((a3 * b6)) + al_wrap((a4 * b5)))))))) + al_wrap((al_wrap((al_wrap((a5 * b4)) + al_wrap((a6 * b3)))) + al_wrap((al_wrap((a7 * b2)) + al_wrap((al_wrap((a8 * b1)) + al_wrap((a9 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a10 * b14)) + al_wrap((a11 * b13)))) + al_wrap((al_wrap((a12 * b12)) + al_wrap((al_wrap((a13 * b11)) + al_wrap((a14 * b10)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b10)) + al_wrap((a1 * b9)))) + al_wrap((al_wrap((a2 * b8)) + al_wrap((al_wrap((a3 * b7)) + al_wrap((a4 * b6)))))))) + al_wrap((al_wrap((al_wrap((a5 * b5)) + al_wrap((al_wrap((a6 * b4)) + al_wrap((a7 * b3)))))) + al_wrap((al_wrap((a8 * b2)) + al_wrap((al_wrap((a9 * b1)) + al_wrap((a10 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a11 * b14)) + al_wrap((a12 * b13)))) + al_wrap((al_wrap((a13 * b12)) + al_wrap((a14 * b11)))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b11)) + al_wrap((al_wrap((a1 * b10)) + al_wrap((a2 * b9)))))) + al_wrap((al_wrap((a3 * b8)) + al_wrap((al_wrap((a4 * b7)) + al_wrap((a5 * b6)))))))) + al_wrap((al_wrap((al_wrap((a6 * b5)) + al_wrap((al_wrap((a7 * b4)) + al_wrap((a8 * b3)))))) + al_wrap((al_wrap((a9 * b2)) + al_wrap((al_wrap((a10 * b1)) + al_wrap((a11 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a12 * b14)) + al_wrap((al_wrap((a13 * b13)) + al_wrap((a14 * b12)))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19 * al_wrap((a14 * b14)))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0)))))))))))
 
 # Multiply by the public Montgomery coefficient without a full convolution.
 # local
-def acr_tls__fp_scale_loop(a: AcrTls__Field, k: int, v: Annotated[list[int], 15], i: int) -> AcrTls__Field:
-    if al_num_eq(i, 15):
-        return acr_tls__fp_normalize(v)
-    else:
-        v_2: Annotated[list[int], 15] = map_put(v, i, al_wrap((k * al_vec_ref(a, i))))
-        return acr_tls__fp_scale_loop(a, k, v_2, al_wrap((i + 1)))
+def acr_tls__fp_scale(a: AcrTls__Field, k: int) -> AcrTls__Field:
+    return acr_tls__fp_reduce(al_wrap((k * a[0])), al_wrap((k * a[1])), al_wrap((k * a[2])), al_wrap((k * a[3])), al_wrap((k * a[4])), al_wrap((k * a[5])), al_wrap((k * a[6])), al_wrap((k * a[7])), al_wrap((k * a[8])), al_wrap((k * a[9])), al_wrap((k * a[10])), al_wrap((k * a[11])), al_wrap((k * a[12])), al_wrap((k * a[13])), al_wrap((k * a[14])))
 
 # Build the public field constants smaller than one limb.
 # local
@@ -828,21 +911,35 @@ def acr_tls__fp_to_bytes(v: AcrTls__Field) -> str:
 def acr_tls__fp_eq(a: AcrTls__Field, b: AcrTls__Field) -> bool:
     return al_equal(acr_tls__fp_to_bytes(a), acr_tls__fp_to_bytes(b))
 
-# Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
+# One limb of a masked coordinate selection.
 # local
-def acr_tls__fp_select_loop(a: AcrTls__Field, b: AcrTls__Field, mask: int, v: Annotated[list[int], 15], i: int) -> AcrTls__Field:
-    if al_num_eq(i, 15):
-        return v
-    else:
-        x = al_vec_ref(a, i)
-        y = al_vec_ref(b, i)
-        v_2: Annotated[list[int], 15] = map_put(v, i, (x ^ (mask & (x ^ y))))
-        return acr_tls__fp_select_loop(a, b, mask, v_2, al_wrap((i + 1)))
+def acr_tls__fp_select_limb(a: AcrTls__Field, b: AcrTls__Field, mask: int, i: int) -> int:
+    x = al_vec_ref(a, i)
+    return (x ^ (mask & (x ^ al_vec_ref(b, i))))
 
-# Keep the first coordinate for bit zero or the second for bit one.
+# Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
+# an X25519 scalar bit.
 # local
 def acr_tls__fp_select(a: AcrTls__Field, b: AcrTls__Field, bit: int) -> AcrTls__Field:
-    return acr_tls__fp_select_loop(a, b, al_wrap((-bit)), ([0] * 15), 0)
+    mask = al_wrap((-bit))
+    r: Annotated[list[int], 15] = list([
+        acr_tls__fp_select_limb(a, b, mask, 0),
+        acr_tls__fp_select_limb(a, b, mask, 1),
+        acr_tls__fp_select_limb(a, b, mask, 2),
+        acr_tls__fp_select_limb(a, b, mask, 3),
+        acr_tls__fp_select_limb(a, b, mask, 4),
+        acr_tls__fp_select_limb(a, b, mask, 5),
+        acr_tls__fp_select_limb(a, b, mask, 6),
+        acr_tls__fp_select_limb(a, b, mask, 7),
+        acr_tls__fp_select_limb(a, b, mask, 8),
+        acr_tls__fp_select_limb(a, b, mask, 9),
+        acr_tls__fp_select_limb(a, b, mask, 10),
+        acr_tls__fp_select_limb(a, b, mask, 11),
+        acr_tls__fp_select_limb(a, b, mask, 12),
+        acr_tls__fp_select_limb(a, b, mask, 13),
+        acr_tls__fp_select_limb(a, b, mask, 14)
+    ])
+    return r
 
 # Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
 # The access pattern is fixed and the coefficient bound matches fp-mul.
@@ -863,24 +960,7 @@ def acr_tls__fp_square(a: AcrTls__Field) -> AcrTls__Field:
     a12 = a[12]
     a13 = a[13]
     a14 = a[14]
-    v: Annotated[list[int], 15] = list([
-        al_wrap((al_wrap((a0 * a0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))),
-        al_wrap((al_wrap((2 * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19 * al_wrap((a8 * a8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))),
-        al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2 * al_wrap((a0 * a2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))),
-        al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19 * al_wrap((a9 * a9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))),
-        al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))),
-        al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19 * al_wrap((a10 * a10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))),
-        al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))),
-        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19 * al_wrap((a11 * a11)))) + al_wrap((38 * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))),
-        al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38 * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))),
-        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19 * al_wrap((a12 * a12)))) + al_wrap((38 * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))),
-        al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38 * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))),
-        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19 * al_wrap((a13 * a13)))) + al_wrap((38 * al_wrap((a12 * a14)))))))),
-        al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38 * al_wrap((a13 * a14)))))))),
-        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19 * al_wrap((a14 * a14)))))),
-        al_wrap((al_wrap((a7 * a7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
-    ])
-    return acr_tls__fp_normalize(v)
+    return acr_tls__fp_reduce(al_wrap((al_wrap((a0 * a0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))), al_wrap((al_wrap((2 * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19 * al_wrap((a8 * a8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))), al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2 * al_wrap((a0 * a2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19 * al_wrap((a9 * a9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))), al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19 * al_wrap((a10 * a10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))), al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19 * al_wrap((a11 * a11)))) + al_wrap((38 * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))), al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38 * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19 * al_wrap((a12 * a12)))) + al_wrap((38 * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))), al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38 * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19 * al_wrap((a13 * a13)))) + al_wrap((38 * al_wrap((a12 * a14)))))))), al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38 * al_wrap((a13 * a14)))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19 * al_wrap((a14 * a14)))))), al_wrap((al_wrap((a7 * a7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8)))))))))))))
 
 # Repeated squares over a fixed field exponent or addition-chain segment.
 # local
@@ -949,7 +1029,7 @@ def acr_tls__x25519_ladder(scalar: str, u: AcrTls__Field, i: int, x2: AcrTls__Fi
         cb = acr_tls__fp_mul(c, b)
         sum_2 = acr_tls__fp_add(da, cb)
         diff = acr_tls__fp_sub(da, cb)
-        return acr_tls__x25519_ladder(scalar, u, al_wrap((i - 1)), acr_tls__fp_mul(aa, bb), acr_tls__fp_mul(e, acr_tls__fp_add(aa, acr_tls__fp_scale_loop(e, 121665, ([0] * 15), 0))), acr_tls__fp_square(sum_2), acr_tls__fp_mul(u, acr_tls__fp_square(diff)), bit)
+        return acr_tls__x25519_ladder(scalar, u, al_wrap((i - 1)), acr_tls__fp_mul(aa, bb), acr_tls__fp_mul(e, acr_tls__fp_add(aa, acr_tls__fp_scale(e, 121665))), acr_tls__fp_square(sum_2), acr_tls__fp_mul(u, acr_tls__fp_square(diff)), bit)
 
 # Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
 def acr_tls__x25519_scalarmult(k: str, u: str) -> str:
@@ -964,233 +1044,1003 @@ def acr_tls__x25519_base(k: str) -> str:
     base9 = (bytes_byte(9) + acr_tls__zero_bytes(31))
     return acr_tls__x25519_scalarmult(k, base9)
 
-# Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
-# the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
-# xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
+# XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
+# are unrolled directly in locals (zero defmacro overhead) so the state stays in registers/frame.
 # local
-def acr_tls__cc20_rounds(r: int, x0: int, x1: int, x2: int, x3: int, x4: int, x5: int, x6: int, x7: int, x8: int, x9: int, x10: int, x11: int, x12: int, x13: int, x14: int, x15: int) -> Annotated[list[int], 16]:
-    if al_num_eq(r, 10):
-        return [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15]
-    else:
-        x0_2 = (al_wrap((x0 + x4)) & 4294967295)
-        x12_2 = (x12 ^ x0_2)
-        x12_3 = ((al_wrap((x12_2 << 16)) | (x12_2 >> 16)) & 4294967295)
-        x8_2 = (al_wrap((x8 + x12_3)) & 4294967295)
-        x4_2 = (x4 ^ x8_2)
-        x4_3 = ((al_wrap((x4_2 << 12)) | (x4_2 >> 20)) & 4294967295)
-        x0_3 = (al_wrap((x0_2 + x4_3)) & 4294967295)
-        x12_4 = (x12_3 ^ x0_3)
-        x12_5 = ((al_wrap((x12_4 << 8)) | (x12_4 >> 24)) & 4294967295)
-        x8_3 = (al_wrap((x8_2 + x12_5)) & 4294967295)
-        x4_4 = (x4_3 ^ x8_3)
-        x4_5 = ((al_wrap((x4_4 << 7)) | (x4_4 >> 25)) & 4294967295)
-        x1_2 = (al_wrap((x1 + x5)) & 4294967295)
-        x13_2 = (x13 ^ x1_2)
-        x13_3 = ((al_wrap((x13_2 << 16)) | (x13_2 >> 16)) & 4294967295)
-        x9_2 = (al_wrap((x9 + x13_3)) & 4294967295)
-        x5_2 = (x5 ^ x9_2)
-        x5_3 = ((al_wrap((x5_2 << 12)) | (x5_2 >> 20)) & 4294967295)
-        x1_3 = (al_wrap((x1_2 + x5_3)) & 4294967295)
-        x13_4 = (x13_3 ^ x1_3)
-        x13_5 = ((al_wrap((x13_4 << 8)) | (x13_4 >> 24)) & 4294967295)
-        x9_3 = (al_wrap((x9_2 + x13_5)) & 4294967295)
-        x5_4 = (x5_3 ^ x9_3)
-        x5_5 = ((al_wrap((x5_4 << 7)) | (x5_4 >> 25)) & 4294967295)
-        x2_2 = (al_wrap((x2 + x6)) & 4294967295)
-        x14_2 = (x14 ^ x2_2)
-        x14_3 = ((al_wrap((x14_2 << 16)) | (x14_2 >> 16)) & 4294967295)
-        x10_2 = (al_wrap((x10 + x14_3)) & 4294967295)
-        x6_2 = (x6 ^ x10_2)
-        x6_3 = ((al_wrap((x6_2 << 12)) | (x6_2 >> 20)) & 4294967295)
-        x2_3 = (al_wrap((x2_2 + x6_3)) & 4294967295)
-        x14_4 = (x14_3 ^ x2_3)
-        x14_5 = ((al_wrap((x14_4 << 8)) | (x14_4 >> 24)) & 4294967295)
-        x10_3 = (al_wrap((x10_2 + x14_5)) & 4294967295)
-        x6_4 = (x6_3 ^ x10_3)
-        x6_5 = ((al_wrap((x6_4 << 7)) | (x6_4 >> 25)) & 4294967295)
-        x3_2 = (al_wrap((x3 + x7)) & 4294967295)
-        x15_2 = (x15 ^ x3_2)
-        x15_3 = ((al_wrap((x15_2 << 16)) | (x15_2 >> 16)) & 4294967295)
-        x11_2 = (al_wrap((x11 + x15_3)) & 4294967295)
-        x7_2 = (x7 ^ x11_2)
-        x7_3 = ((al_wrap((x7_2 << 12)) | (x7_2 >> 20)) & 4294967295)
-        x3_3 = (al_wrap((x3_2 + x7_3)) & 4294967295)
-        x15_4 = (x15_3 ^ x3_3)
-        x15_5 = ((al_wrap((x15_4 << 8)) | (x15_4 >> 24)) & 4294967295)
-        x11_3 = (al_wrap((x11_2 + x15_5)) & 4294967295)
-        x7_4 = (x7_3 ^ x11_3)
-        x7_5 = ((al_wrap((x7_4 << 7)) | (x7_4 >> 25)) & 4294967295)
-        x0_4 = (al_wrap((x0_3 + x5_5)) & 4294967295)
-        x15_6 = (x15_5 ^ x0_4)
-        x15_7 = ((al_wrap((x15_6 << 16)) | (x15_6 >> 16)) & 4294967295)
-        x10_4 = (al_wrap((x10_3 + x15_7)) & 4294967295)
-        x5_6 = (x5_5 ^ x10_4)
-        x5_7 = ((al_wrap((x5_6 << 12)) | (x5_6 >> 20)) & 4294967295)
-        x0_5 = (al_wrap((x0_4 + x5_7)) & 4294967295)
-        x15_8 = (x15_7 ^ x0_5)
-        x15_9 = ((al_wrap((x15_8 << 8)) | (x15_8 >> 24)) & 4294967295)
-        x10_5 = (al_wrap((x10_4 + x15_9)) & 4294967295)
-        x5_8 = (x5_7 ^ x10_5)
-        x5_9 = ((al_wrap((x5_8 << 7)) | (x5_8 >> 25)) & 4294967295)
-        x1_4 = (al_wrap((x1_3 + x6_5)) & 4294967295)
-        x12_6 = (x12_5 ^ x1_4)
-        x12_7 = ((al_wrap((x12_6 << 16)) | (x12_6 >> 16)) & 4294967295)
-        x11_4 = (al_wrap((x11_3 + x12_7)) & 4294967295)
-        x6_6 = (x6_5 ^ x11_4)
-        x6_7 = ((al_wrap((x6_6 << 12)) | (x6_6 >> 20)) & 4294967295)
-        x1_5 = (al_wrap((x1_4 + x6_7)) & 4294967295)
-        x12_8 = (x12_7 ^ x1_5)
-        x12_9 = ((al_wrap((x12_8 << 8)) | (x12_8 >> 24)) & 4294967295)
-        x11_5 = (al_wrap((x11_4 + x12_9)) & 4294967295)
-        x6_8 = (x6_7 ^ x11_5)
-        x6_9 = ((al_wrap((x6_8 << 7)) | (x6_8 >> 25)) & 4294967295)
-        x2_4 = (al_wrap((x2_3 + x7_5)) & 4294967295)
-        x13_6 = (x13_5 ^ x2_4)
-        x13_7 = ((al_wrap((x13_6 << 16)) | (x13_6 >> 16)) & 4294967295)
-        x8_4 = (al_wrap((x8_3 + x13_7)) & 4294967295)
-        x7_6 = (x7_5 ^ x8_4)
-        x7_7 = ((al_wrap((x7_6 << 12)) | (x7_6 >> 20)) & 4294967295)
-        x2_5 = (al_wrap((x2_4 + x7_7)) & 4294967295)
-        x13_8 = (x13_7 ^ x2_5)
-        x13_9 = ((al_wrap((x13_8 << 8)) | (x13_8 >> 24)) & 4294967295)
-        x8_5 = (al_wrap((x8_4 + x13_9)) & 4294967295)
-        x7_8 = (x7_7 ^ x8_5)
-        x7_9 = ((al_wrap((x7_8 << 7)) | (x7_8 >> 25)) & 4294967295)
-        x3_4 = (al_wrap((x3_3 + x4_5)) & 4294967295)
-        x14_6 = (x14_5 ^ x3_4)
-        x14_7 = ((al_wrap((x14_6 << 16)) | (x14_6 >> 16)) & 4294967295)
-        x9_4 = (al_wrap((x9_3 + x14_7)) & 4294967295)
-        x4_6 = (x4_5 ^ x9_4)
-        x4_7 = ((al_wrap((x4_6 << 12)) | (x4_6 >> 20)) & 4294967295)
-        x3_5 = (al_wrap((x3_4 + x4_7)) & 4294967295)
-        x14_8 = (x14_7 ^ x3_5)
-        x14_9 = ((al_wrap((x14_8 << 8)) | (x14_8 >> 24)) & 4294967295)
-        x9_5 = (al_wrap((x9_4 + x14_9)) & 4294967295)
-        x4_8 = (x4_7 ^ x9_5)
-        x4_9 = ((al_wrap((x4_8 << 7)) | (x4_8 >> 25)) & 4294967295)
-        return acr_tls__cc20_rounds(al_wrap((r + 1)), x0_5, x1_5, x2_5, x3_5, x4_9, x5_9, x6_9, x7_9, x8_5, x9_5, x10_5, x11_5, x12_9, x13_9, x14_9, x15_9)
-
-# Pack the eight key words and three nonce words of an RFC 8439 block input once per message.
-# local
-def acr_tls__cc20_key_words(key: str, nonce: str) -> Annotated[list[int], 11]:
-    return [
-        bytes_u32_at(key, 0),
-        bytes_u32_at(key, 4),
-        bytes_u32_at(key, 8),
-        bytes_u32_at(key, 12),
-        bytes_u32_at(key, 16),
-        bytes_u32_at(key, 20),
-        bytes_u32_at(key, 24),
-        bytes_u32_at(key, 28),
-        bytes_u32_at(nonce, 0),
-        bytes_u32_at(nonce, 4),
-        bytes_u32_at(nonce, 8)
-    ]
-
-# Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout).
-# local
-def acr_tls__cc20_mix(kn: Annotated[list[int], 11], ctr: int) -> Annotated[list[int], 16]:
-    return acr_tls__cc20_rounds(0, 1634760805, 857760878, 2036477234, 1797285236, al_at(kn, 0), al_at(kn, 1), al_at(kn, 2), al_at(kn, 3), al_at(kn, 4), al_at(kn, 5), al_at(kn, 6), al_at(kn, 7), ctr, al_at(kn, 8), al_at(kn, 9), al_at(kn, 10))
-
-# Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward).
-# local
-def acr_tls__cc20_block_bytes(m: Annotated[list[int], 16], kn: Annotated[list[int], 11], ctr: int) -> str:
-    return bytes_concat(
-        [
-            bytes_u32((al_wrap((al_at(m, 0) + 1634760805)) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 1) + 857760878)) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 2) + 2036477234)) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 3) + 1797285236)) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 4) + al_at(kn, 0))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 5) + al_at(kn, 1))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 6) + al_at(kn, 2))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 7) + al_at(kn, 3))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 8) + al_at(kn, 4))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 9) + al_at(kn, 5))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 10) + al_at(kn, 6))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 11) + al_at(kn, 7))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 12) + ctr)) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 13) + al_at(kn, 8))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 14) + al_at(kn, 9))) & 4294967295)),
-            bytes_u32((al_wrap((al_at(m, 15) + al_at(kn, 10))) & 4294967295))
-        ]
-    )
-
-# XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
-# the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
-# local
-def acr_tls__cc20_xor_full(data: str, off: int, m: Annotated[list[int], 16], kn: Annotated[list[int], 11], ctr: int, acc: list[str]) -> list[str]:
-    __th_1 = acc
-    __th_2 = cons(
-        bytes_u32((bytes_u32_at(data, off) ^ (al_wrap((al_at(m, 0) + 1634760805)) & 4294967295))),
-        __th_1
-    )
-    __th_3 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 4))) ^ (al_wrap((al_at(m, 1) + 857760878)) & 4294967295))),
-        __th_2
-    )
-    __th_4 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 8))) ^ (al_wrap((al_at(m, 2) + 2036477234)) & 4294967295))),
-        __th_3
-    )
-    __th_5 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 12))) ^ (al_wrap((al_at(m, 3) + 1797285236)) & 4294967295))),
-        __th_4
-    )
-    __th_6 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 16))) ^ (al_wrap((al_at(m, 4) + al_at(kn, 0))) & 4294967295))),
-        __th_5
-    )
-    __th_7 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 20))) ^ (al_wrap((al_at(m, 5) + al_at(kn, 1))) & 4294967295))),
-        __th_6
-    )
-    __th_8 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 24))) ^ (al_wrap((al_at(m, 6) + al_at(kn, 2))) & 4294967295))),
-        __th_7
-    )
-    __th_9 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 28))) ^ (al_wrap((al_at(m, 7) + al_at(kn, 3))) & 4294967295))),
-        __th_8
-    )
-    __th_10 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 32))) ^ (al_wrap((al_at(m, 8) + al_at(kn, 4))) & 4294967295))),
-        __th_9
-    )
-    __th_11 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 36))) ^ (al_wrap((al_at(m, 9) + al_at(kn, 5))) & 4294967295))),
-        __th_10
-    )
-    __th_12 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 40))) ^ (al_wrap((al_at(m, 10) + al_at(kn, 6))) & 4294967295))),
-        __th_11
-    )
-    __th_13 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 44))) ^ (al_wrap((al_at(m, 11) + al_at(kn, 7))) & 4294967295))),
-        __th_12
-    )
-    __th_14 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 48))) ^ (al_wrap((al_at(m, 12) + ctr)) & 4294967295))),
-        __th_13
-    )
-    __th_15 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 52))) ^ (al_wrap((al_at(m, 13) + al_at(kn, 8))) & 4294967295))),
-        __th_14
-    )
-    __th_16 = cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 56))) ^ (al_wrap((al_at(m, 14) + al_at(kn, 9))) & 4294967295))),
-        __th_15
-    )
-    return cons(
-        bytes_u32((bytes_u32_at(data, al_wrap((off + 60))) ^ (al_wrap((al_at(m, 15) + al_at(kn, 10))) & 4294967295))),
-        __th_16
-    )
+def acr_tls__chacha20_xor64(key: str, ctr: int, nonce: str, data: str, off: int) -> str:
+    k0 = bytes_u32_at(key, 0)
+    k1 = bytes_u32_at(key, 4)
+    k2 = bytes_u32_at(key, 8)
+    k3 = bytes_u32_at(key, 12)
+    k4 = bytes_u32_at(key, 16)
+    k5 = bytes_u32_at(key, 20)
+    k6 = bytes_u32_at(key, 24)
+    k7 = bytes_u32_at(key, 28)
+    n0 = bytes_u32_at(nonce, 0)
+    n1 = bytes_u32_at(nonce, 4)
+    n2 = bytes_u32_at(nonce, 8)
+    x0 = 1634760805
+    x1 = 857760878
+    x2 = 2036477234
+    x3 = 1797285236
+    x4 = k0
+    x5 = k1
+    x6 = k2
+    x7 = k3
+    x8 = k4
+    x9 = k5
+    x10 = k6
+    x11 = k7
+    x12 = ctr
+    x13 = n0
+    x14 = n1
+    x15 = n2
+    x0_2 = (al_wrap((x0 + x4)) & 4294967295)
+    x12_2 = (x12 ^ x0_2)
+    x12_3 = ((al_wrap((x12_2 << 16)) | (x12_2 >> 16)) & 4294967295)
+    x8_2 = (al_wrap((x8 + x12_3)) & 4294967295)
+    x4_2 = (x4 ^ x8_2)
+    x4_3 = ((al_wrap((x4_2 << 12)) | (x4_2 >> 20)) & 4294967295)
+    x0_3 = (al_wrap((x0_2 + x4_3)) & 4294967295)
+    x12_4 = (x12_3 ^ x0_3)
+    x12_5 = ((al_wrap((x12_4 << 8)) | (x12_4 >> 24)) & 4294967295)
+    x8_3 = (al_wrap((x8_2 + x12_5)) & 4294967295)
+    x4_4 = (x4_3 ^ x8_3)
+    x4_5 = ((al_wrap((x4_4 << 7)) | (x4_4 >> 25)) & 4294967295)
+    x1_2 = (al_wrap((x1 + x5)) & 4294967295)
+    x13_2 = (x13 ^ x1_2)
+    x13_3 = ((al_wrap((x13_2 << 16)) | (x13_2 >> 16)) & 4294967295)
+    x9_2 = (al_wrap((x9 + x13_3)) & 4294967295)
+    x5_2 = (x5 ^ x9_2)
+    x5_3 = ((al_wrap((x5_2 << 12)) | (x5_2 >> 20)) & 4294967295)
+    x1_3 = (al_wrap((x1_2 + x5_3)) & 4294967295)
+    x13_4 = (x13_3 ^ x1_3)
+    x13_5 = ((al_wrap((x13_4 << 8)) | (x13_4 >> 24)) & 4294967295)
+    x9_3 = (al_wrap((x9_2 + x13_5)) & 4294967295)
+    x5_4 = (x5_3 ^ x9_3)
+    x5_5 = ((al_wrap((x5_4 << 7)) | (x5_4 >> 25)) & 4294967295)
+    x2_2 = (al_wrap((x2 + x6)) & 4294967295)
+    x14_2 = (x14 ^ x2_2)
+    x14_3 = ((al_wrap((x14_2 << 16)) | (x14_2 >> 16)) & 4294967295)
+    x10_2 = (al_wrap((x10 + x14_3)) & 4294967295)
+    x6_2 = (x6 ^ x10_2)
+    x6_3 = ((al_wrap((x6_2 << 12)) | (x6_2 >> 20)) & 4294967295)
+    x2_3 = (al_wrap((x2_2 + x6_3)) & 4294967295)
+    x14_4 = (x14_3 ^ x2_3)
+    x14_5 = ((al_wrap((x14_4 << 8)) | (x14_4 >> 24)) & 4294967295)
+    x10_3 = (al_wrap((x10_2 + x14_5)) & 4294967295)
+    x6_4 = (x6_3 ^ x10_3)
+    x6_5 = ((al_wrap((x6_4 << 7)) | (x6_4 >> 25)) & 4294967295)
+    x3_2 = (al_wrap((x3 + x7)) & 4294967295)
+    x15_2 = (x15 ^ x3_2)
+    x15_3 = ((al_wrap((x15_2 << 16)) | (x15_2 >> 16)) & 4294967295)
+    x11_2 = (al_wrap((x11 + x15_3)) & 4294967295)
+    x7_2 = (x7 ^ x11_2)
+    x7_3 = ((al_wrap((x7_2 << 12)) | (x7_2 >> 20)) & 4294967295)
+    x3_3 = (al_wrap((x3_2 + x7_3)) & 4294967295)
+    x15_4 = (x15_3 ^ x3_3)
+    x15_5 = ((al_wrap((x15_4 << 8)) | (x15_4 >> 24)) & 4294967295)
+    x11_3 = (al_wrap((x11_2 + x15_5)) & 4294967295)
+    x7_4 = (x7_3 ^ x11_3)
+    x7_5 = ((al_wrap((x7_4 << 7)) | (x7_4 >> 25)) & 4294967295)
+    x0_4 = (al_wrap((x0_3 + x5_5)) & 4294967295)
+    x15_6 = (x15_5 ^ x0_4)
+    x15_7 = ((al_wrap((x15_6 << 16)) | (x15_6 >> 16)) & 4294967295)
+    x10_4 = (al_wrap((x10_3 + x15_7)) & 4294967295)
+    x5_6 = (x5_5 ^ x10_4)
+    x5_7 = ((al_wrap((x5_6 << 12)) | (x5_6 >> 20)) & 4294967295)
+    x0_5 = (al_wrap((x0_4 + x5_7)) & 4294967295)
+    x15_8 = (x15_7 ^ x0_5)
+    x15_9 = ((al_wrap((x15_8 << 8)) | (x15_8 >> 24)) & 4294967295)
+    x10_5 = (al_wrap((x10_4 + x15_9)) & 4294967295)
+    x5_8 = (x5_7 ^ x10_5)
+    x5_9 = ((al_wrap((x5_8 << 7)) | (x5_8 >> 25)) & 4294967295)
+    x1_4 = (al_wrap((x1_3 + x6_5)) & 4294967295)
+    x12_6 = (x12_5 ^ x1_4)
+    x12_7 = ((al_wrap((x12_6 << 16)) | (x12_6 >> 16)) & 4294967295)
+    x11_4 = (al_wrap((x11_3 + x12_7)) & 4294967295)
+    x6_6 = (x6_5 ^ x11_4)
+    x6_7 = ((al_wrap((x6_6 << 12)) | (x6_6 >> 20)) & 4294967295)
+    x1_5 = (al_wrap((x1_4 + x6_7)) & 4294967295)
+    x12_8 = (x12_7 ^ x1_5)
+    x12_9 = ((al_wrap((x12_8 << 8)) | (x12_8 >> 24)) & 4294967295)
+    x11_5 = (al_wrap((x11_4 + x12_9)) & 4294967295)
+    x6_8 = (x6_7 ^ x11_5)
+    x6_9 = ((al_wrap((x6_8 << 7)) | (x6_8 >> 25)) & 4294967295)
+    x2_4 = (al_wrap((x2_3 + x7_5)) & 4294967295)
+    x13_6 = (x13_5 ^ x2_4)
+    x13_7 = ((al_wrap((x13_6 << 16)) | (x13_6 >> 16)) & 4294967295)
+    x8_4 = (al_wrap((x8_3 + x13_7)) & 4294967295)
+    x7_6 = (x7_5 ^ x8_4)
+    x7_7 = ((al_wrap((x7_6 << 12)) | (x7_6 >> 20)) & 4294967295)
+    x2_5 = (al_wrap((x2_4 + x7_7)) & 4294967295)
+    x13_8 = (x13_7 ^ x2_5)
+    x13_9 = ((al_wrap((x13_8 << 8)) | (x13_8 >> 24)) & 4294967295)
+    x8_5 = (al_wrap((x8_4 + x13_9)) & 4294967295)
+    x7_8 = (x7_7 ^ x8_5)
+    x7_9 = ((al_wrap((x7_8 << 7)) | (x7_8 >> 25)) & 4294967295)
+    x3_4 = (al_wrap((x3_3 + x4_5)) & 4294967295)
+    x14_6 = (x14_5 ^ x3_4)
+    x14_7 = ((al_wrap((x14_6 << 16)) | (x14_6 >> 16)) & 4294967295)
+    x9_4 = (al_wrap((x9_3 + x14_7)) & 4294967295)
+    x4_6 = (x4_5 ^ x9_4)
+    x4_7 = ((al_wrap((x4_6 << 12)) | (x4_6 >> 20)) & 4294967295)
+    x3_5 = (al_wrap((x3_4 + x4_7)) & 4294967295)
+    x14_8 = (x14_7 ^ x3_5)
+    x14_9 = ((al_wrap((x14_8 << 8)) | (x14_8 >> 24)) & 4294967295)
+    x9_5 = (al_wrap((x9_4 + x14_9)) & 4294967295)
+    x4_8 = (x4_7 ^ x9_5)
+    x4_9 = ((al_wrap((x4_8 << 7)) | (x4_8 >> 25)) & 4294967295)
+    x0_6 = (al_wrap((x0_5 + x4_9)) & 4294967295)
+    x12_10 = (x12_9 ^ x0_6)
+    x12_11 = ((al_wrap((x12_10 << 16)) | (x12_10 >> 16)) & 4294967295)
+    x8_6 = (al_wrap((x8_5 + x12_11)) & 4294967295)
+    x4_10 = (x4_9 ^ x8_6)
+    x4_11 = ((al_wrap((x4_10 << 12)) | (x4_10 >> 20)) & 4294967295)
+    x0_7 = (al_wrap((x0_6 + x4_11)) & 4294967295)
+    x12_12 = (x12_11 ^ x0_7)
+    x12_13 = ((al_wrap((x12_12 << 8)) | (x12_12 >> 24)) & 4294967295)
+    x8_7 = (al_wrap((x8_6 + x12_13)) & 4294967295)
+    x4_12 = (x4_11 ^ x8_7)
+    x4_13 = ((al_wrap((x4_12 << 7)) | (x4_12 >> 25)) & 4294967295)
+    x1_6 = (al_wrap((x1_5 + x5_9)) & 4294967295)
+    x13_10 = (x13_9 ^ x1_6)
+    x13_11 = ((al_wrap((x13_10 << 16)) | (x13_10 >> 16)) & 4294967295)
+    x9_6 = (al_wrap((x9_5 + x13_11)) & 4294967295)
+    x5_10 = (x5_9 ^ x9_6)
+    x5_11 = ((al_wrap((x5_10 << 12)) | (x5_10 >> 20)) & 4294967295)
+    x1_7 = (al_wrap((x1_6 + x5_11)) & 4294967295)
+    x13_12 = (x13_11 ^ x1_7)
+    x13_13 = ((al_wrap((x13_12 << 8)) | (x13_12 >> 24)) & 4294967295)
+    x9_7 = (al_wrap((x9_6 + x13_13)) & 4294967295)
+    x5_12 = (x5_11 ^ x9_7)
+    x5_13 = ((al_wrap((x5_12 << 7)) | (x5_12 >> 25)) & 4294967295)
+    x2_6 = (al_wrap((x2_5 + x6_9)) & 4294967295)
+    x14_10 = (x14_9 ^ x2_6)
+    x14_11 = ((al_wrap((x14_10 << 16)) | (x14_10 >> 16)) & 4294967295)
+    x10_6 = (al_wrap((x10_5 + x14_11)) & 4294967295)
+    x6_10 = (x6_9 ^ x10_6)
+    x6_11 = ((al_wrap((x6_10 << 12)) | (x6_10 >> 20)) & 4294967295)
+    x2_7 = (al_wrap((x2_6 + x6_11)) & 4294967295)
+    x14_12 = (x14_11 ^ x2_7)
+    x14_13 = ((al_wrap((x14_12 << 8)) | (x14_12 >> 24)) & 4294967295)
+    x10_7 = (al_wrap((x10_6 + x14_13)) & 4294967295)
+    x6_12 = (x6_11 ^ x10_7)
+    x6_13 = ((al_wrap((x6_12 << 7)) | (x6_12 >> 25)) & 4294967295)
+    x3_6 = (al_wrap((x3_5 + x7_9)) & 4294967295)
+    x15_10 = (x15_9 ^ x3_6)
+    x15_11 = ((al_wrap((x15_10 << 16)) | (x15_10 >> 16)) & 4294967295)
+    x11_6 = (al_wrap((x11_5 + x15_11)) & 4294967295)
+    x7_10 = (x7_9 ^ x11_6)
+    x7_11 = ((al_wrap((x7_10 << 12)) | (x7_10 >> 20)) & 4294967295)
+    x3_7 = (al_wrap((x3_6 + x7_11)) & 4294967295)
+    x15_12 = (x15_11 ^ x3_7)
+    x15_13 = ((al_wrap((x15_12 << 8)) | (x15_12 >> 24)) & 4294967295)
+    x11_7 = (al_wrap((x11_6 + x15_13)) & 4294967295)
+    x7_12 = (x7_11 ^ x11_7)
+    x7_13 = ((al_wrap((x7_12 << 7)) | (x7_12 >> 25)) & 4294967295)
+    x0_8 = (al_wrap((x0_7 + x5_13)) & 4294967295)
+    x15_14 = (x15_13 ^ x0_8)
+    x15_15 = ((al_wrap((x15_14 << 16)) | (x15_14 >> 16)) & 4294967295)
+    x10_8 = (al_wrap((x10_7 + x15_15)) & 4294967295)
+    x5_14 = (x5_13 ^ x10_8)
+    x5_15 = ((al_wrap((x5_14 << 12)) | (x5_14 >> 20)) & 4294967295)
+    x0_9 = (al_wrap((x0_8 + x5_15)) & 4294967295)
+    x15_16 = (x15_15 ^ x0_9)
+    x15_17 = ((al_wrap((x15_16 << 8)) | (x15_16 >> 24)) & 4294967295)
+    x10_9 = (al_wrap((x10_8 + x15_17)) & 4294967295)
+    x5_16 = (x5_15 ^ x10_9)
+    x5_17 = ((al_wrap((x5_16 << 7)) | (x5_16 >> 25)) & 4294967295)
+    x1_8 = (al_wrap((x1_7 + x6_13)) & 4294967295)
+    x12_14 = (x12_13 ^ x1_8)
+    x12_15 = ((al_wrap((x12_14 << 16)) | (x12_14 >> 16)) & 4294967295)
+    x11_8 = (al_wrap((x11_7 + x12_15)) & 4294967295)
+    x6_14 = (x6_13 ^ x11_8)
+    x6_15 = ((al_wrap((x6_14 << 12)) | (x6_14 >> 20)) & 4294967295)
+    x1_9 = (al_wrap((x1_8 + x6_15)) & 4294967295)
+    x12_16 = (x12_15 ^ x1_9)
+    x12_17 = ((al_wrap((x12_16 << 8)) | (x12_16 >> 24)) & 4294967295)
+    x11_9 = (al_wrap((x11_8 + x12_17)) & 4294967295)
+    x6_16 = (x6_15 ^ x11_9)
+    x6_17 = ((al_wrap((x6_16 << 7)) | (x6_16 >> 25)) & 4294967295)
+    x2_8 = (al_wrap((x2_7 + x7_13)) & 4294967295)
+    x13_14 = (x13_13 ^ x2_8)
+    x13_15 = ((al_wrap((x13_14 << 16)) | (x13_14 >> 16)) & 4294967295)
+    x8_8 = (al_wrap((x8_7 + x13_15)) & 4294967295)
+    x7_14 = (x7_13 ^ x8_8)
+    x7_15 = ((al_wrap((x7_14 << 12)) | (x7_14 >> 20)) & 4294967295)
+    x2_9 = (al_wrap((x2_8 + x7_15)) & 4294967295)
+    x13_16 = (x13_15 ^ x2_9)
+    x13_17 = ((al_wrap((x13_16 << 8)) | (x13_16 >> 24)) & 4294967295)
+    x8_9 = (al_wrap((x8_8 + x13_17)) & 4294967295)
+    x7_16 = (x7_15 ^ x8_9)
+    x7_17 = ((al_wrap((x7_16 << 7)) | (x7_16 >> 25)) & 4294967295)
+    x3_8 = (al_wrap((x3_7 + x4_13)) & 4294967295)
+    x14_14 = (x14_13 ^ x3_8)
+    x14_15 = ((al_wrap((x14_14 << 16)) | (x14_14 >> 16)) & 4294967295)
+    x9_8 = (al_wrap((x9_7 + x14_15)) & 4294967295)
+    x4_14 = (x4_13 ^ x9_8)
+    x4_15 = ((al_wrap((x4_14 << 12)) | (x4_14 >> 20)) & 4294967295)
+    x3_9 = (al_wrap((x3_8 + x4_15)) & 4294967295)
+    x14_16 = (x14_15 ^ x3_9)
+    x14_17 = ((al_wrap((x14_16 << 8)) | (x14_16 >> 24)) & 4294967295)
+    x9_9 = (al_wrap((x9_8 + x14_17)) & 4294967295)
+    x4_16 = (x4_15 ^ x9_9)
+    x4_17 = ((al_wrap((x4_16 << 7)) | (x4_16 >> 25)) & 4294967295)
+    x0_10 = (al_wrap((x0_9 + x4_17)) & 4294967295)
+    x12_18 = (x12_17 ^ x0_10)
+    x12_19 = ((al_wrap((x12_18 << 16)) | (x12_18 >> 16)) & 4294967295)
+    x8_10 = (al_wrap((x8_9 + x12_19)) & 4294967295)
+    x4_18 = (x4_17 ^ x8_10)
+    x4_19 = ((al_wrap((x4_18 << 12)) | (x4_18 >> 20)) & 4294967295)
+    x0_11 = (al_wrap((x0_10 + x4_19)) & 4294967295)
+    x12_20 = (x12_19 ^ x0_11)
+    x12_21 = ((al_wrap((x12_20 << 8)) | (x12_20 >> 24)) & 4294967295)
+    x8_11 = (al_wrap((x8_10 + x12_21)) & 4294967295)
+    x4_20 = (x4_19 ^ x8_11)
+    x4_21 = ((al_wrap((x4_20 << 7)) | (x4_20 >> 25)) & 4294967295)
+    x1_10 = (al_wrap((x1_9 + x5_17)) & 4294967295)
+    x13_18 = (x13_17 ^ x1_10)
+    x13_19 = ((al_wrap((x13_18 << 16)) | (x13_18 >> 16)) & 4294967295)
+    x9_10 = (al_wrap((x9_9 + x13_19)) & 4294967295)
+    x5_18 = (x5_17 ^ x9_10)
+    x5_19 = ((al_wrap((x5_18 << 12)) | (x5_18 >> 20)) & 4294967295)
+    x1_11 = (al_wrap((x1_10 + x5_19)) & 4294967295)
+    x13_20 = (x13_19 ^ x1_11)
+    x13_21 = ((al_wrap((x13_20 << 8)) | (x13_20 >> 24)) & 4294967295)
+    x9_11 = (al_wrap((x9_10 + x13_21)) & 4294967295)
+    x5_20 = (x5_19 ^ x9_11)
+    x5_21 = ((al_wrap((x5_20 << 7)) | (x5_20 >> 25)) & 4294967295)
+    x2_10 = (al_wrap((x2_9 + x6_17)) & 4294967295)
+    x14_18 = (x14_17 ^ x2_10)
+    x14_19 = ((al_wrap((x14_18 << 16)) | (x14_18 >> 16)) & 4294967295)
+    x10_10 = (al_wrap((x10_9 + x14_19)) & 4294967295)
+    x6_18 = (x6_17 ^ x10_10)
+    x6_19 = ((al_wrap((x6_18 << 12)) | (x6_18 >> 20)) & 4294967295)
+    x2_11 = (al_wrap((x2_10 + x6_19)) & 4294967295)
+    x14_20 = (x14_19 ^ x2_11)
+    x14_21 = ((al_wrap((x14_20 << 8)) | (x14_20 >> 24)) & 4294967295)
+    x10_11 = (al_wrap((x10_10 + x14_21)) & 4294967295)
+    x6_20 = (x6_19 ^ x10_11)
+    x6_21 = ((al_wrap((x6_20 << 7)) | (x6_20 >> 25)) & 4294967295)
+    x3_10 = (al_wrap((x3_9 + x7_17)) & 4294967295)
+    x15_18 = (x15_17 ^ x3_10)
+    x15_19 = ((al_wrap((x15_18 << 16)) | (x15_18 >> 16)) & 4294967295)
+    x11_10 = (al_wrap((x11_9 + x15_19)) & 4294967295)
+    x7_18 = (x7_17 ^ x11_10)
+    x7_19 = ((al_wrap((x7_18 << 12)) | (x7_18 >> 20)) & 4294967295)
+    x3_11 = (al_wrap((x3_10 + x7_19)) & 4294967295)
+    x15_20 = (x15_19 ^ x3_11)
+    x15_21 = ((al_wrap((x15_20 << 8)) | (x15_20 >> 24)) & 4294967295)
+    x11_11 = (al_wrap((x11_10 + x15_21)) & 4294967295)
+    x7_20 = (x7_19 ^ x11_11)
+    x7_21 = ((al_wrap((x7_20 << 7)) | (x7_20 >> 25)) & 4294967295)
+    x0_12 = (al_wrap((x0_11 + x5_21)) & 4294967295)
+    x15_22 = (x15_21 ^ x0_12)
+    x15_23 = ((al_wrap((x15_22 << 16)) | (x15_22 >> 16)) & 4294967295)
+    x10_12 = (al_wrap((x10_11 + x15_23)) & 4294967295)
+    x5_22 = (x5_21 ^ x10_12)
+    x5_23 = ((al_wrap((x5_22 << 12)) | (x5_22 >> 20)) & 4294967295)
+    x0_13 = (al_wrap((x0_12 + x5_23)) & 4294967295)
+    x15_24 = (x15_23 ^ x0_13)
+    x15_25 = ((al_wrap((x15_24 << 8)) | (x15_24 >> 24)) & 4294967295)
+    x10_13 = (al_wrap((x10_12 + x15_25)) & 4294967295)
+    x5_24 = (x5_23 ^ x10_13)
+    x5_25 = ((al_wrap((x5_24 << 7)) | (x5_24 >> 25)) & 4294967295)
+    x1_12 = (al_wrap((x1_11 + x6_21)) & 4294967295)
+    x12_22 = (x12_21 ^ x1_12)
+    x12_23 = ((al_wrap((x12_22 << 16)) | (x12_22 >> 16)) & 4294967295)
+    x11_12 = (al_wrap((x11_11 + x12_23)) & 4294967295)
+    x6_22 = (x6_21 ^ x11_12)
+    x6_23 = ((al_wrap((x6_22 << 12)) | (x6_22 >> 20)) & 4294967295)
+    x1_13 = (al_wrap((x1_12 + x6_23)) & 4294967295)
+    x12_24 = (x12_23 ^ x1_13)
+    x12_25 = ((al_wrap((x12_24 << 8)) | (x12_24 >> 24)) & 4294967295)
+    x11_13 = (al_wrap((x11_12 + x12_25)) & 4294967295)
+    x6_24 = (x6_23 ^ x11_13)
+    x6_25 = ((al_wrap((x6_24 << 7)) | (x6_24 >> 25)) & 4294967295)
+    x2_12 = (al_wrap((x2_11 + x7_21)) & 4294967295)
+    x13_22 = (x13_21 ^ x2_12)
+    x13_23 = ((al_wrap((x13_22 << 16)) | (x13_22 >> 16)) & 4294967295)
+    x8_12 = (al_wrap((x8_11 + x13_23)) & 4294967295)
+    x7_22 = (x7_21 ^ x8_12)
+    x7_23 = ((al_wrap((x7_22 << 12)) | (x7_22 >> 20)) & 4294967295)
+    x2_13 = (al_wrap((x2_12 + x7_23)) & 4294967295)
+    x13_24 = (x13_23 ^ x2_13)
+    x13_25 = ((al_wrap((x13_24 << 8)) | (x13_24 >> 24)) & 4294967295)
+    x8_13 = (al_wrap((x8_12 + x13_25)) & 4294967295)
+    x7_24 = (x7_23 ^ x8_13)
+    x7_25 = ((al_wrap((x7_24 << 7)) | (x7_24 >> 25)) & 4294967295)
+    x3_12 = (al_wrap((x3_11 + x4_21)) & 4294967295)
+    x14_22 = (x14_21 ^ x3_12)
+    x14_23 = ((al_wrap((x14_22 << 16)) | (x14_22 >> 16)) & 4294967295)
+    x9_12 = (al_wrap((x9_11 + x14_23)) & 4294967295)
+    x4_22 = (x4_21 ^ x9_12)
+    x4_23 = ((al_wrap((x4_22 << 12)) | (x4_22 >> 20)) & 4294967295)
+    x3_13 = (al_wrap((x3_12 + x4_23)) & 4294967295)
+    x14_24 = (x14_23 ^ x3_13)
+    x14_25 = ((al_wrap((x14_24 << 8)) | (x14_24 >> 24)) & 4294967295)
+    x9_13 = (al_wrap((x9_12 + x14_25)) & 4294967295)
+    x4_24 = (x4_23 ^ x9_13)
+    x4_25 = ((al_wrap((x4_24 << 7)) | (x4_24 >> 25)) & 4294967295)
+    x0_14 = (al_wrap((x0_13 + x4_25)) & 4294967295)
+    x12_26 = (x12_25 ^ x0_14)
+    x12_27 = ((al_wrap((x12_26 << 16)) | (x12_26 >> 16)) & 4294967295)
+    x8_14 = (al_wrap((x8_13 + x12_27)) & 4294967295)
+    x4_26 = (x4_25 ^ x8_14)
+    x4_27 = ((al_wrap((x4_26 << 12)) | (x4_26 >> 20)) & 4294967295)
+    x0_15 = (al_wrap((x0_14 + x4_27)) & 4294967295)
+    x12_28 = (x12_27 ^ x0_15)
+    x12_29 = ((al_wrap((x12_28 << 8)) | (x12_28 >> 24)) & 4294967295)
+    x8_15 = (al_wrap((x8_14 + x12_29)) & 4294967295)
+    x4_28 = (x4_27 ^ x8_15)
+    x4_29 = ((al_wrap((x4_28 << 7)) | (x4_28 >> 25)) & 4294967295)
+    x1_14 = (al_wrap((x1_13 + x5_25)) & 4294967295)
+    x13_26 = (x13_25 ^ x1_14)
+    x13_27 = ((al_wrap((x13_26 << 16)) | (x13_26 >> 16)) & 4294967295)
+    x9_14 = (al_wrap((x9_13 + x13_27)) & 4294967295)
+    x5_26 = (x5_25 ^ x9_14)
+    x5_27 = ((al_wrap((x5_26 << 12)) | (x5_26 >> 20)) & 4294967295)
+    x1_15 = (al_wrap((x1_14 + x5_27)) & 4294967295)
+    x13_28 = (x13_27 ^ x1_15)
+    x13_29 = ((al_wrap((x13_28 << 8)) | (x13_28 >> 24)) & 4294967295)
+    x9_15 = (al_wrap((x9_14 + x13_29)) & 4294967295)
+    x5_28 = (x5_27 ^ x9_15)
+    x5_29 = ((al_wrap((x5_28 << 7)) | (x5_28 >> 25)) & 4294967295)
+    x2_14 = (al_wrap((x2_13 + x6_25)) & 4294967295)
+    x14_26 = (x14_25 ^ x2_14)
+    x14_27 = ((al_wrap((x14_26 << 16)) | (x14_26 >> 16)) & 4294967295)
+    x10_14 = (al_wrap((x10_13 + x14_27)) & 4294967295)
+    x6_26 = (x6_25 ^ x10_14)
+    x6_27 = ((al_wrap((x6_26 << 12)) | (x6_26 >> 20)) & 4294967295)
+    x2_15 = (al_wrap((x2_14 + x6_27)) & 4294967295)
+    x14_28 = (x14_27 ^ x2_15)
+    x14_29 = ((al_wrap((x14_28 << 8)) | (x14_28 >> 24)) & 4294967295)
+    x10_15 = (al_wrap((x10_14 + x14_29)) & 4294967295)
+    x6_28 = (x6_27 ^ x10_15)
+    x6_29 = ((al_wrap((x6_28 << 7)) | (x6_28 >> 25)) & 4294967295)
+    x3_14 = (al_wrap((x3_13 + x7_25)) & 4294967295)
+    x15_26 = (x15_25 ^ x3_14)
+    x15_27 = ((al_wrap((x15_26 << 16)) | (x15_26 >> 16)) & 4294967295)
+    x11_14 = (al_wrap((x11_13 + x15_27)) & 4294967295)
+    x7_26 = (x7_25 ^ x11_14)
+    x7_27 = ((al_wrap((x7_26 << 12)) | (x7_26 >> 20)) & 4294967295)
+    x3_15 = (al_wrap((x3_14 + x7_27)) & 4294967295)
+    x15_28 = (x15_27 ^ x3_15)
+    x15_29 = ((al_wrap((x15_28 << 8)) | (x15_28 >> 24)) & 4294967295)
+    x11_15 = (al_wrap((x11_14 + x15_29)) & 4294967295)
+    x7_28 = (x7_27 ^ x11_15)
+    x7_29 = ((al_wrap((x7_28 << 7)) | (x7_28 >> 25)) & 4294967295)
+    x0_16 = (al_wrap((x0_15 + x5_29)) & 4294967295)
+    x15_30 = (x15_29 ^ x0_16)
+    x15_31 = ((al_wrap((x15_30 << 16)) | (x15_30 >> 16)) & 4294967295)
+    x10_16 = (al_wrap((x10_15 + x15_31)) & 4294967295)
+    x5_30 = (x5_29 ^ x10_16)
+    x5_31 = ((al_wrap((x5_30 << 12)) | (x5_30 >> 20)) & 4294967295)
+    x0_17 = (al_wrap((x0_16 + x5_31)) & 4294967295)
+    x15_32 = (x15_31 ^ x0_17)
+    x15_33 = ((al_wrap((x15_32 << 8)) | (x15_32 >> 24)) & 4294967295)
+    x10_17 = (al_wrap((x10_16 + x15_33)) & 4294967295)
+    x5_32 = (x5_31 ^ x10_17)
+    x5_33 = ((al_wrap((x5_32 << 7)) | (x5_32 >> 25)) & 4294967295)
+    x1_16 = (al_wrap((x1_15 + x6_29)) & 4294967295)
+    x12_30 = (x12_29 ^ x1_16)
+    x12_31 = ((al_wrap((x12_30 << 16)) | (x12_30 >> 16)) & 4294967295)
+    x11_16 = (al_wrap((x11_15 + x12_31)) & 4294967295)
+    x6_30 = (x6_29 ^ x11_16)
+    x6_31 = ((al_wrap((x6_30 << 12)) | (x6_30 >> 20)) & 4294967295)
+    x1_17 = (al_wrap((x1_16 + x6_31)) & 4294967295)
+    x12_32 = (x12_31 ^ x1_17)
+    x12_33 = ((al_wrap((x12_32 << 8)) | (x12_32 >> 24)) & 4294967295)
+    x11_17 = (al_wrap((x11_16 + x12_33)) & 4294967295)
+    x6_32 = (x6_31 ^ x11_17)
+    x6_33 = ((al_wrap((x6_32 << 7)) | (x6_32 >> 25)) & 4294967295)
+    x2_16 = (al_wrap((x2_15 + x7_29)) & 4294967295)
+    x13_30 = (x13_29 ^ x2_16)
+    x13_31 = ((al_wrap((x13_30 << 16)) | (x13_30 >> 16)) & 4294967295)
+    x8_16 = (al_wrap((x8_15 + x13_31)) & 4294967295)
+    x7_30 = (x7_29 ^ x8_16)
+    x7_31 = ((al_wrap((x7_30 << 12)) | (x7_30 >> 20)) & 4294967295)
+    x2_17 = (al_wrap((x2_16 + x7_31)) & 4294967295)
+    x13_32 = (x13_31 ^ x2_17)
+    x13_33 = ((al_wrap((x13_32 << 8)) | (x13_32 >> 24)) & 4294967295)
+    x8_17 = (al_wrap((x8_16 + x13_33)) & 4294967295)
+    x7_32 = (x7_31 ^ x8_17)
+    x7_33 = ((al_wrap((x7_32 << 7)) | (x7_32 >> 25)) & 4294967295)
+    x3_16 = (al_wrap((x3_15 + x4_29)) & 4294967295)
+    x14_30 = (x14_29 ^ x3_16)
+    x14_31 = ((al_wrap((x14_30 << 16)) | (x14_30 >> 16)) & 4294967295)
+    x9_16 = (al_wrap((x9_15 + x14_31)) & 4294967295)
+    x4_30 = (x4_29 ^ x9_16)
+    x4_31 = ((al_wrap((x4_30 << 12)) | (x4_30 >> 20)) & 4294967295)
+    x3_17 = (al_wrap((x3_16 + x4_31)) & 4294967295)
+    x14_32 = (x14_31 ^ x3_17)
+    x14_33 = ((al_wrap((x14_32 << 8)) | (x14_32 >> 24)) & 4294967295)
+    x9_17 = (al_wrap((x9_16 + x14_33)) & 4294967295)
+    x4_32 = (x4_31 ^ x9_17)
+    x4_33 = ((al_wrap((x4_32 << 7)) | (x4_32 >> 25)) & 4294967295)
+    x0_18 = (al_wrap((x0_17 + x4_33)) & 4294967295)
+    x12_34 = (x12_33 ^ x0_18)
+    x12_35 = ((al_wrap((x12_34 << 16)) | (x12_34 >> 16)) & 4294967295)
+    x8_18 = (al_wrap((x8_17 + x12_35)) & 4294967295)
+    x4_34 = (x4_33 ^ x8_18)
+    x4_35 = ((al_wrap((x4_34 << 12)) | (x4_34 >> 20)) & 4294967295)
+    x0_19 = (al_wrap((x0_18 + x4_35)) & 4294967295)
+    x12_36 = (x12_35 ^ x0_19)
+    x12_37 = ((al_wrap((x12_36 << 8)) | (x12_36 >> 24)) & 4294967295)
+    x8_19 = (al_wrap((x8_18 + x12_37)) & 4294967295)
+    x4_36 = (x4_35 ^ x8_19)
+    x4_37 = ((al_wrap((x4_36 << 7)) | (x4_36 >> 25)) & 4294967295)
+    x1_18 = (al_wrap((x1_17 + x5_33)) & 4294967295)
+    x13_34 = (x13_33 ^ x1_18)
+    x13_35 = ((al_wrap((x13_34 << 16)) | (x13_34 >> 16)) & 4294967295)
+    x9_18 = (al_wrap((x9_17 + x13_35)) & 4294967295)
+    x5_34 = (x5_33 ^ x9_18)
+    x5_35 = ((al_wrap((x5_34 << 12)) | (x5_34 >> 20)) & 4294967295)
+    x1_19 = (al_wrap((x1_18 + x5_35)) & 4294967295)
+    x13_36 = (x13_35 ^ x1_19)
+    x13_37 = ((al_wrap((x13_36 << 8)) | (x13_36 >> 24)) & 4294967295)
+    x9_19 = (al_wrap((x9_18 + x13_37)) & 4294967295)
+    x5_36 = (x5_35 ^ x9_19)
+    x5_37 = ((al_wrap((x5_36 << 7)) | (x5_36 >> 25)) & 4294967295)
+    x2_18 = (al_wrap((x2_17 + x6_33)) & 4294967295)
+    x14_34 = (x14_33 ^ x2_18)
+    x14_35 = ((al_wrap((x14_34 << 16)) | (x14_34 >> 16)) & 4294967295)
+    x10_18 = (al_wrap((x10_17 + x14_35)) & 4294967295)
+    x6_34 = (x6_33 ^ x10_18)
+    x6_35 = ((al_wrap((x6_34 << 12)) | (x6_34 >> 20)) & 4294967295)
+    x2_19 = (al_wrap((x2_18 + x6_35)) & 4294967295)
+    x14_36 = (x14_35 ^ x2_19)
+    x14_37 = ((al_wrap((x14_36 << 8)) | (x14_36 >> 24)) & 4294967295)
+    x10_19 = (al_wrap((x10_18 + x14_37)) & 4294967295)
+    x6_36 = (x6_35 ^ x10_19)
+    x6_37 = ((al_wrap((x6_36 << 7)) | (x6_36 >> 25)) & 4294967295)
+    x3_18 = (al_wrap((x3_17 + x7_33)) & 4294967295)
+    x15_34 = (x15_33 ^ x3_18)
+    x15_35 = ((al_wrap((x15_34 << 16)) | (x15_34 >> 16)) & 4294967295)
+    x11_18 = (al_wrap((x11_17 + x15_35)) & 4294967295)
+    x7_34 = (x7_33 ^ x11_18)
+    x7_35 = ((al_wrap((x7_34 << 12)) | (x7_34 >> 20)) & 4294967295)
+    x3_19 = (al_wrap((x3_18 + x7_35)) & 4294967295)
+    x15_36 = (x15_35 ^ x3_19)
+    x15_37 = ((al_wrap((x15_36 << 8)) | (x15_36 >> 24)) & 4294967295)
+    x11_19 = (al_wrap((x11_18 + x15_37)) & 4294967295)
+    x7_36 = (x7_35 ^ x11_19)
+    x7_37 = ((al_wrap((x7_36 << 7)) | (x7_36 >> 25)) & 4294967295)
+    x0_20 = (al_wrap((x0_19 + x5_37)) & 4294967295)
+    x15_38 = (x15_37 ^ x0_20)
+    x15_39 = ((al_wrap((x15_38 << 16)) | (x15_38 >> 16)) & 4294967295)
+    x10_20 = (al_wrap((x10_19 + x15_39)) & 4294967295)
+    x5_38 = (x5_37 ^ x10_20)
+    x5_39 = ((al_wrap((x5_38 << 12)) | (x5_38 >> 20)) & 4294967295)
+    x0_21 = (al_wrap((x0_20 + x5_39)) & 4294967295)
+    x15_40 = (x15_39 ^ x0_21)
+    x15_41 = ((al_wrap((x15_40 << 8)) | (x15_40 >> 24)) & 4294967295)
+    x10_21 = (al_wrap((x10_20 + x15_41)) & 4294967295)
+    x5_40 = (x5_39 ^ x10_21)
+    x5_41 = ((al_wrap((x5_40 << 7)) | (x5_40 >> 25)) & 4294967295)
+    x1_20 = (al_wrap((x1_19 + x6_37)) & 4294967295)
+    x12_38 = (x12_37 ^ x1_20)
+    x12_39 = ((al_wrap((x12_38 << 16)) | (x12_38 >> 16)) & 4294967295)
+    x11_20 = (al_wrap((x11_19 + x12_39)) & 4294967295)
+    x6_38 = (x6_37 ^ x11_20)
+    x6_39 = ((al_wrap((x6_38 << 12)) | (x6_38 >> 20)) & 4294967295)
+    x1_21 = (al_wrap((x1_20 + x6_39)) & 4294967295)
+    x12_40 = (x12_39 ^ x1_21)
+    x12_41 = ((al_wrap((x12_40 << 8)) | (x12_40 >> 24)) & 4294967295)
+    x11_21 = (al_wrap((x11_20 + x12_41)) & 4294967295)
+    x6_40 = (x6_39 ^ x11_21)
+    x6_41 = ((al_wrap((x6_40 << 7)) | (x6_40 >> 25)) & 4294967295)
+    x2_20 = (al_wrap((x2_19 + x7_37)) & 4294967295)
+    x13_38 = (x13_37 ^ x2_20)
+    x13_39 = ((al_wrap((x13_38 << 16)) | (x13_38 >> 16)) & 4294967295)
+    x8_20 = (al_wrap((x8_19 + x13_39)) & 4294967295)
+    x7_38 = (x7_37 ^ x8_20)
+    x7_39 = ((al_wrap((x7_38 << 12)) | (x7_38 >> 20)) & 4294967295)
+    x2_21 = (al_wrap((x2_20 + x7_39)) & 4294967295)
+    x13_40 = (x13_39 ^ x2_21)
+    x13_41 = ((al_wrap((x13_40 << 8)) | (x13_40 >> 24)) & 4294967295)
+    x8_21 = (al_wrap((x8_20 + x13_41)) & 4294967295)
+    x7_40 = (x7_39 ^ x8_21)
+    x7_41 = ((al_wrap((x7_40 << 7)) | (x7_40 >> 25)) & 4294967295)
+    x3_20 = (al_wrap((x3_19 + x4_37)) & 4294967295)
+    x14_38 = (x14_37 ^ x3_20)
+    x14_39 = ((al_wrap((x14_38 << 16)) | (x14_38 >> 16)) & 4294967295)
+    x9_20 = (al_wrap((x9_19 + x14_39)) & 4294967295)
+    x4_38 = (x4_37 ^ x9_20)
+    x4_39 = ((al_wrap((x4_38 << 12)) | (x4_38 >> 20)) & 4294967295)
+    x3_21 = (al_wrap((x3_20 + x4_39)) & 4294967295)
+    x14_40 = (x14_39 ^ x3_21)
+    x14_41 = ((al_wrap((x14_40 << 8)) | (x14_40 >> 24)) & 4294967295)
+    x9_21 = (al_wrap((x9_20 + x14_41)) & 4294967295)
+    x4_40 = (x4_39 ^ x9_21)
+    x4_41 = ((al_wrap((x4_40 << 7)) | (x4_40 >> 25)) & 4294967295)
+    x0_22 = (al_wrap((x0_21 + x4_41)) & 4294967295)
+    x12_42 = (x12_41 ^ x0_22)
+    x12_43 = ((al_wrap((x12_42 << 16)) | (x12_42 >> 16)) & 4294967295)
+    x8_22 = (al_wrap((x8_21 + x12_43)) & 4294967295)
+    x4_42 = (x4_41 ^ x8_22)
+    x4_43 = ((al_wrap((x4_42 << 12)) | (x4_42 >> 20)) & 4294967295)
+    x0_23 = (al_wrap((x0_22 + x4_43)) & 4294967295)
+    x12_44 = (x12_43 ^ x0_23)
+    x12_45 = ((al_wrap((x12_44 << 8)) | (x12_44 >> 24)) & 4294967295)
+    x8_23 = (al_wrap((x8_22 + x12_45)) & 4294967295)
+    x4_44 = (x4_43 ^ x8_23)
+    x4_45 = ((al_wrap((x4_44 << 7)) | (x4_44 >> 25)) & 4294967295)
+    x1_22 = (al_wrap((x1_21 + x5_41)) & 4294967295)
+    x13_42 = (x13_41 ^ x1_22)
+    x13_43 = ((al_wrap((x13_42 << 16)) | (x13_42 >> 16)) & 4294967295)
+    x9_22 = (al_wrap((x9_21 + x13_43)) & 4294967295)
+    x5_42 = (x5_41 ^ x9_22)
+    x5_43 = ((al_wrap((x5_42 << 12)) | (x5_42 >> 20)) & 4294967295)
+    x1_23 = (al_wrap((x1_22 + x5_43)) & 4294967295)
+    x13_44 = (x13_43 ^ x1_23)
+    x13_45 = ((al_wrap((x13_44 << 8)) | (x13_44 >> 24)) & 4294967295)
+    x9_23 = (al_wrap((x9_22 + x13_45)) & 4294967295)
+    x5_44 = (x5_43 ^ x9_23)
+    x5_45 = ((al_wrap((x5_44 << 7)) | (x5_44 >> 25)) & 4294967295)
+    x2_22 = (al_wrap((x2_21 + x6_41)) & 4294967295)
+    x14_42 = (x14_41 ^ x2_22)
+    x14_43 = ((al_wrap((x14_42 << 16)) | (x14_42 >> 16)) & 4294967295)
+    x10_22 = (al_wrap((x10_21 + x14_43)) & 4294967295)
+    x6_42 = (x6_41 ^ x10_22)
+    x6_43 = ((al_wrap((x6_42 << 12)) | (x6_42 >> 20)) & 4294967295)
+    x2_23 = (al_wrap((x2_22 + x6_43)) & 4294967295)
+    x14_44 = (x14_43 ^ x2_23)
+    x14_45 = ((al_wrap((x14_44 << 8)) | (x14_44 >> 24)) & 4294967295)
+    x10_23 = (al_wrap((x10_22 + x14_45)) & 4294967295)
+    x6_44 = (x6_43 ^ x10_23)
+    x6_45 = ((al_wrap((x6_44 << 7)) | (x6_44 >> 25)) & 4294967295)
+    x3_22 = (al_wrap((x3_21 + x7_41)) & 4294967295)
+    x15_42 = (x15_41 ^ x3_22)
+    x15_43 = ((al_wrap((x15_42 << 16)) | (x15_42 >> 16)) & 4294967295)
+    x11_22 = (al_wrap((x11_21 + x15_43)) & 4294967295)
+    x7_42 = (x7_41 ^ x11_22)
+    x7_43 = ((al_wrap((x7_42 << 12)) | (x7_42 >> 20)) & 4294967295)
+    x3_23 = (al_wrap((x3_22 + x7_43)) & 4294967295)
+    x15_44 = (x15_43 ^ x3_23)
+    x15_45 = ((al_wrap((x15_44 << 8)) | (x15_44 >> 24)) & 4294967295)
+    x11_23 = (al_wrap((x11_22 + x15_45)) & 4294967295)
+    x7_44 = (x7_43 ^ x11_23)
+    x7_45 = ((al_wrap((x7_44 << 7)) | (x7_44 >> 25)) & 4294967295)
+    x0_24 = (al_wrap((x0_23 + x5_45)) & 4294967295)
+    x15_46 = (x15_45 ^ x0_24)
+    x15_47 = ((al_wrap((x15_46 << 16)) | (x15_46 >> 16)) & 4294967295)
+    x10_24 = (al_wrap((x10_23 + x15_47)) & 4294967295)
+    x5_46 = (x5_45 ^ x10_24)
+    x5_47 = ((al_wrap((x5_46 << 12)) | (x5_46 >> 20)) & 4294967295)
+    x0_25 = (al_wrap((x0_24 + x5_47)) & 4294967295)
+    x15_48 = (x15_47 ^ x0_25)
+    x15_49 = ((al_wrap((x15_48 << 8)) | (x15_48 >> 24)) & 4294967295)
+    x10_25 = (al_wrap((x10_24 + x15_49)) & 4294967295)
+    x5_48 = (x5_47 ^ x10_25)
+    x5_49 = ((al_wrap((x5_48 << 7)) | (x5_48 >> 25)) & 4294967295)
+    x1_24 = (al_wrap((x1_23 + x6_45)) & 4294967295)
+    x12_46 = (x12_45 ^ x1_24)
+    x12_47 = ((al_wrap((x12_46 << 16)) | (x12_46 >> 16)) & 4294967295)
+    x11_24 = (al_wrap((x11_23 + x12_47)) & 4294967295)
+    x6_46 = (x6_45 ^ x11_24)
+    x6_47 = ((al_wrap((x6_46 << 12)) | (x6_46 >> 20)) & 4294967295)
+    x1_25 = (al_wrap((x1_24 + x6_47)) & 4294967295)
+    x12_48 = (x12_47 ^ x1_25)
+    x12_49 = ((al_wrap((x12_48 << 8)) | (x12_48 >> 24)) & 4294967295)
+    x11_25 = (al_wrap((x11_24 + x12_49)) & 4294967295)
+    x6_48 = (x6_47 ^ x11_25)
+    x6_49 = ((al_wrap((x6_48 << 7)) | (x6_48 >> 25)) & 4294967295)
+    x2_24 = (al_wrap((x2_23 + x7_45)) & 4294967295)
+    x13_46 = (x13_45 ^ x2_24)
+    x13_47 = ((al_wrap((x13_46 << 16)) | (x13_46 >> 16)) & 4294967295)
+    x8_24 = (al_wrap((x8_23 + x13_47)) & 4294967295)
+    x7_46 = (x7_45 ^ x8_24)
+    x7_47 = ((al_wrap((x7_46 << 12)) | (x7_46 >> 20)) & 4294967295)
+    x2_25 = (al_wrap((x2_24 + x7_47)) & 4294967295)
+    x13_48 = (x13_47 ^ x2_25)
+    x13_49 = ((al_wrap((x13_48 << 8)) | (x13_48 >> 24)) & 4294967295)
+    x8_25 = (al_wrap((x8_24 + x13_49)) & 4294967295)
+    x7_48 = (x7_47 ^ x8_25)
+    x7_49 = ((al_wrap((x7_48 << 7)) | (x7_48 >> 25)) & 4294967295)
+    x3_24 = (al_wrap((x3_23 + x4_45)) & 4294967295)
+    x14_46 = (x14_45 ^ x3_24)
+    x14_47 = ((al_wrap((x14_46 << 16)) | (x14_46 >> 16)) & 4294967295)
+    x9_24 = (al_wrap((x9_23 + x14_47)) & 4294967295)
+    x4_46 = (x4_45 ^ x9_24)
+    x4_47 = ((al_wrap((x4_46 << 12)) | (x4_46 >> 20)) & 4294967295)
+    x3_25 = (al_wrap((x3_24 + x4_47)) & 4294967295)
+    x14_48 = (x14_47 ^ x3_25)
+    x14_49 = ((al_wrap((x14_48 << 8)) | (x14_48 >> 24)) & 4294967295)
+    x9_25 = (al_wrap((x9_24 + x14_49)) & 4294967295)
+    x4_48 = (x4_47 ^ x9_25)
+    x4_49 = ((al_wrap((x4_48 << 7)) | (x4_48 >> 25)) & 4294967295)
+    x0_26 = (al_wrap((x0_25 + x4_49)) & 4294967295)
+    x12_50 = (x12_49 ^ x0_26)
+    x12_51 = ((al_wrap((x12_50 << 16)) | (x12_50 >> 16)) & 4294967295)
+    x8_26 = (al_wrap((x8_25 + x12_51)) & 4294967295)
+    x4_50 = (x4_49 ^ x8_26)
+    x4_51 = ((al_wrap((x4_50 << 12)) | (x4_50 >> 20)) & 4294967295)
+    x0_27 = (al_wrap((x0_26 + x4_51)) & 4294967295)
+    x12_52 = (x12_51 ^ x0_27)
+    x12_53 = ((al_wrap((x12_52 << 8)) | (x12_52 >> 24)) & 4294967295)
+    x8_27 = (al_wrap((x8_26 + x12_53)) & 4294967295)
+    x4_52 = (x4_51 ^ x8_27)
+    x4_53 = ((al_wrap((x4_52 << 7)) | (x4_52 >> 25)) & 4294967295)
+    x1_26 = (al_wrap((x1_25 + x5_49)) & 4294967295)
+    x13_50 = (x13_49 ^ x1_26)
+    x13_51 = ((al_wrap((x13_50 << 16)) | (x13_50 >> 16)) & 4294967295)
+    x9_26 = (al_wrap((x9_25 + x13_51)) & 4294967295)
+    x5_50 = (x5_49 ^ x9_26)
+    x5_51 = ((al_wrap((x5_50 << 12)) | (x5_50 >> 20)) & 4294967295)
+    x1_27 = (al_wrap((x1_26 + x5_51)) & 4294967295)
+    x13_52 = (x13_51 ^ x1_27)
+    x13_53 = ((al_wrap((x13_52 << 8)) | (x13_52 >> 24)) & 4294967295)
+    x9_27 = (al_wrap((x9_26 + x13_53)) & 4294967295)
+    x5_52 = (x5_51 ^ x9_27)
+    x5_53 = ((al_wrap((x5_52 << 7)) | (x5_52 >> 25)) & 4294967295)
+    x2_26 = (al_wrap((x2_25 + x6_49)) & 4294967295)
+    x14_50 = (x14_49 ^ x2_26)
+    x14_51 = ((al_wrap((x14_50 << 16)) | (x14_50 >> 16)) & 4294967295)
+    x10_26 = (al_wrap((x10_25 + x14_51)) & 4294967295)
+    x6_50 = (x6_49 ^ x10_26)
+    x6_51 = ((al_wrap((x6_50 << 12)) | (x6_50 >> 20)) & 4294967295)
+    x2_27 = (al_wrap((x2_26 + x6_51)) & 4294967295)
+    x14_52 = (x14_51 ^ x2_27)
+    x14_53 = ((al_wrap((x14_52 << 8)) | (x14_52 >> 24)) & 4294967295)
+    x10_27 = (al_wrap((x10_26 + x14_53)) & 4294967295)
+    x6_52 = (x6_51 ^ x10_27)
+    x6_53 = ((al_wrap((x6_52 << 7)) | (x6_52 >> 25)) & 4294967295)
+    x3_26 = (al_wrap((x3_25 + x7_49)) & 4294967295)
+    x15_50 = (x15_49 ^ x3_26)
+    x15_51 = ((al_wrap((x15_50 << 16)) | (x15_50 >> 16)) & 4294967295)
+    x11_26 = (al_wrap((x11_25 + x15_51)) & 4294967295)
+    x7_50 = (x7_49 ^ x11_26)
+    x7_51 = ((al_wrap((x7_50 << 12)) | (x7_50 >> 20)) & 4294967295)
+    x3_27 = (al_wrap((x3_26 + x7_51)) & 4294967295)
+    x15_52 = (x15_51 ^ x3_27)
+    x15_53 = ((al_wrap((x15_52 << 8)) | (x15_52 >> 24)) & 4294967295)
+    x11_27 = (al_wrap((x11_26 + x15_53)) & 4294967295)
+    x7_52 = (x7_51 ^ x11_27)
+    x7_53 = ((al_wrap((x7_52 << 7)) | (x7_52 >> 25)) & 4294967295)
+    x0_28 = (al_wrap((x0_27 + x5_53)) & 4294967295)
+    x15_54 = (x15_53 ^ x0_28)
+    x15_55 = ((al_wrap((x15_54 << 16)) | (x15_54 >> 16)) & 4294967295)
+    x10_28 = (al_wrap((x10_27 + x15_55)) & 4294967295)
+    x5_54 = (x5_53 ^ x10_28)
+    x5_55 = ((al_wrap((x5_54 << 12)) | (x5_54 >> 20)) & 4294967295)
+    x0_29 = (al_wrap((x0_28 + x5_55)) & 4294967295)
+    x15_56 = (x15_55 ^ x0_29)
+    x15_57 = ((al_wrap((x15_56 << 8)) | (x15_56 >> 24)) & 4294967295)
+    x10_29 = (al_wrap((x10_28 + x15_57)) & 4294967295)
+    x5_56 = (x5_55 ^ x10_29)
+    x5_57 = ((al_wrap((x5_56 << 7)) | (x5_56 >> 25)) & 4294967295)
+    x1_28 = (al_wrap((x1_27 + x6_53)) & 4294967295)
+    x12_54 = (x12_53 ^ x1_28)
+    x12_55 = ((al_wrap((x12_54 << 16)) | (x12_54 >> 16)) & 4294967295)
+    x11_28 = (al_wrap((x11_27 + x12_55)) & 4294967295)
+    x6_54 = (x6_53 ^ x11_28)
+    x6_55 = ((al_wrap((x6_54 << 12)) | (x6_54 >> 20)) & 4294967295)
+    x1_29 = (al_wrap((x1_28 + x6_55)) & 4294967295)
+    x12_56 = (x12_55 ^ x1_29)
+    x12_57 = ((al_wrap((x12_56 << 8)) | (x12_56 >> 24)) & 4294967295)
+    x11_29 = (al_wrap((x11_28 + x12_57)) & 4294967295)
+    x6_56 = (x6_55 ^ x11_29)
+    x6_57 = ((al_wrap((x6_56 << 7)) | (x6_56 >> 25)) & 4294967295)
+    x2_28 = (al_wrap((x2_27 + x7_53)) & 4294967295)
+    x13_54 = (x13_53 ^ x2_28)
+    x13_55 = ((al_wrap((x13_54 << 16)) | (x13_54 >> 16)) & 4294967295)
+    x8_28 = (al_wrap((x8_27 + x13_55)) & 4294967295)
+    x7_54 = (x7_53 ^ x8_28)
+    x7_55 = ((al_wrap((x7_54 << 12)) | (x7_54 >> 20)) & 4294967295)
+    x2_29 = (al_wrap((x2_28 + x7_55)) & 4294967295)
+    x13_56 = (x13_55 ^ x2_29)
+    x13_57 = ((al_wrap((x13_56 << 8)) | (x13_56 >> 24)) & 4294967295)
+    x8_29 = (al_wrap((x8_28 + x13_57)) & 4294967295)
+    x7_56 = (x7_55 ^ x8_29)
+    x7_57 = ((al_wrap((x7_56 << 7)) | (x7_56 >> 25)) & 4294967295)
+    x3_28 = (al_wrap((x3_27 + x4_53)) & 4294967295)
+    x14_54 = (x14_53 ^ x3_28)
+    x14_55 = ((al_wrap((x14_54 << 16)) | (x14_54 >> 16)) & 4294967295)
+    x9_28 = (al_wrap((x9_27 + x14_55)) & 4294967295)
+    x4_54 = (x4_53 ^ x9_28)
+    x4_55 = ((al_wrap((x4_54 << 12)) | (x4_54 >> 20)) & 4294967295)
+    x3_29 = (al_wrap((x3_28 + x4_55)) & 4294967295)
+    x14_56 = (x14_55 ^ x3_29)
+    x14_57 = ((al_wrap((x14_56 << 8)) | (x14_56 >> 24)) & 4294967295)
+    x9_29 = (al_wrap((x9_28 + x14_57)) & 4294967295)
+    x4_56 = (x4_55 ^ x9_29)
+    x4_57 = ((al_wrap((x4_56 << 7)) | (x4_56 >> 25)) & 4294967295)
+    x0_30 = (al_wrap((x0_29 + x4_57)) & 4294967295)
+    x12_58 = (x12_57 ^ x0_30)
+    x12_59 = ((al_wrap((x12_58 << 16)) | (x12_58 >> 16)) & 4294967295)
+    x8_30 = (al_wrap((x8_29 + x12_59)) & 4294967295)
+    x4_58 = (x4_57 ^ x8_30)
+    x4_59 = ((al_wrap((x4_58 << 12)) | (x4_58 >> 20)) & 4294967295)
+    x0_31 = (al_wrap((x0_30 + x4_59)) & 4294967295)
+    x12_60 = (x12_59 ^ x0_31)
+    x12_61 = ((al_wrap((x12_60 << 8)) | (x12_60 >> 24)) & 4294967295)
+    x8_31 = (al_wrap((x8_30 + x12_61)) & 4294967295)
+    x4_60 = (x4_59 ^ x8_31)
+    x4_61 = ((al_wrap((x4_60 << 7)) | (x4_60 >> 25)) & 4294967295)
+    x1_30 = (al_wrap((x1_29 + x5_57)) & 4294967295)
+    x13_58 = (x13_57 ^ x1_30)
+    x13_59 = ((al_wrap((x13_58 << 16)) | (x13_58 >> 16)) & 4294967295)
+    x9_30 = (al_wrap((x9_29 + x13_59)) & 4294967295)
+    x5_58 = (x5_57 ^ x9_30)
+    x5_59 = ((al_wrap((x5_58 << 12)) | (x5_58 >> 20)) & 4294967295)
+    x1_31 = (al_wrap((x1_30 + x5_59)) & 4294967295)
+    x13_60 = (x13_59 ^ x1_31)
+    x13_61 = ((al_wrap((x13_60 << 8)) | (x13_60 >> 24)) & 4294967295)
+    x9_31 = (al_wrap((x9_30 + x13_61)) & 4294967295)
+    x5_60 = (x5_59 ^ x9_31)
+    x5_61 = ((al_wrap((x5_60 << 7)) | (x5_60 >> 25)) & 4294967295)
+    x2_30 = (al_wrap((x2_29 + x6_57)) & 4294967295)
+    x14_58 = (x14_57 ^ x2_30)
+    x14_59 = ((al_wrap((x14_58 << 16)) | (x14_58 >> 16)) & 4294967295)
+    x10_30 = (al_wrap((x10_29 + x14_59)) & 4294967295)
+    x6_58 = (x6_57 ^ x10_30)
+    x6_59 = ((al_wrap((x6_58 << 12)) | (x6_58 >> 20)) & 4294967295)
+    x2_31 = (al_wrap((x2_30 + x6_59)) & 4294967295)
+    x14_60 = (x14_59 ^ x2_31)
+    x14_61 = ((al_wrap((x14_60 << 8)) | (x14_60 >> 24)) & 4294967295)
+    x10_31 = (al_wrap((x10_30 + x14_61)) & 4294967295)
+    x6_60 = (x6_59 ^ x10_31)
+    x6_61 = ((al_wrap((x6_60 << 7)) | (x6_60 >> 25)) & 4294967295)
+    x3_30 = (al_wrap((x3_29 + x7_57)) & 4294967295)
+    x15_58 = (x15_57 ^ x3_30)
+    x15_59 = ((al_wrap((x15_58 << 16)) | (x15_58 >> 16)) & 4294967295)
+    x11_30 = (al_wrap((x11_29 + x15_59)) & 4294967295)
+    x7_58 = (x7_57 ^ x11_30)
+    x7_59 = ((al_wrap((x7_58 << 12)) | (x7_58 >> 20)) & 4294967295)
+    x3_31 = (al_wrap((x3_30 + x7_59)) & 4294967295)
+    x15_60 = (x15_59 ^ x3_31)
+    x15_61 = ((al_wrap((x15_60 << 8)) | (x15_60 >> 24)) & 4294967295)
+    x11_31 = (al_wrap((x11_30 + x15_61)) & 4294967295)
+    x7_60 = (x7_59 ^ x11_31)
+    x7_61 = ((al_wrap((x7_60 << 7)) | (x7_60 >> 25)) & 4294967295)
+    x0_32 = (al_wrap((x0_31 + x5_61)) & 4294967295)
+    x15_62 = (x15_61 ^ x0_32)
+    x15_63 = ((al_wrap((x15_62 << 16)) | (x15_62 >> 16)) & 4294967295)
+    x10_32 = (al_wrap((x10_31 + x15_63)) & 4294967295)
+    x5_62 = (x5_61 ^ x10_32)
+    x5_63 = ((al_wrap((x5_62 << 12)) | (x5_62 >> 20)) & 4294967295)
+    x0_33 = (al_wrap((x0_32 + x5_63)) & 4294967295)
+    x15_64 = (x15_63 ^ x0_33)
+    x15_65 = ((al_wrap((x15_64 << 8)) | (x15_64 >> 24)) & 4294967295)
+    x10_33 = (al_wrap((x10_32 + x15_65)) & 4294967295)
+    x5_64 = (x5_63 ^ x10_33)
+    x5_65 = ((al_wrap((x5_64 << 7)) | (x5_64 >> 25)) & 4294967295)
+    x1_32 = (al_wrap((x1_31 + x6_61)) & 4294967295)
+    x12_62 = (x12_61 ^ x1_32)
+    x12_63 = ((al_wrap((x12_62 << 16)) | (x12_62 >> 16)) & 4294967295)
+    x11_32 = (al_wrap((x11_31 + x12_63)) & 4294967295)
+    x6_62 = (x6_61 ^ x11_32)
+    x6_63 = ((al_wrap((x6_62 << 12)) | (x6_62 >> 20)) & 4294967295)
+    x1_33 = (al_wrap((x1_32 + x6_63)) & 4294967295)
+    x12_64 = (x12_63 ^ x1_33)
+    x12_65 = ((al_wrap((x12_64 << 8)) | (x12_64 >> 24)) & 4294967295)
+    x11_33 = (al_wrap((x11_32 + x12_65)) & 4294967295)
+    x6_64 = (x6_63 ^ x11_33)
+    x6_65 = ((al_wrap((x6_64 << 7)) | (x6_64 >> 25)) & 4294967295)
+    x2_32 = (al_wrap((x2_31 + x7_61)) & 4294967295)
+    x13_62 = (x13_61 ^ x2_32)
+    x13_63 = ((al_wrap((x13_62 << 16)) | (x13_62 >> 16)) & 4294967295)
+    x8_32 = (al_wrap((x8_31 + x13_63)) & 4294967295)
+    x7_62 = (x7_61 ^ x8_32)
+    x7_63 = ((al_wrap((x7_62 << 12)) | (x7_62 >> 20)) & 4294967295)
+    x2_33 = (al_wrap((x2_32 + x7_63)) & 4294967295)
+    x13_64 = (x13_63 ^ x2_33)
+    x13_65 = ((al_wrap((x13_64 << 8)) | (x13_64 >> 24)) & 4294967295)
+    x8_33 = (al_wrap((x8_32 + x13_65)) & 4294967295)
+    x7_64 = (x7_63 ^ x8_33)
+    x7_65 = ((al_wrap((x7_64 << 7)) | (x7_64 >> 25)) & 4294967295)
+    x3_32 = (al_wrap((x3_31 + x4_61)) & 4294967295)
+    x14_62 = (x14_61 ^ x3_32)
+    x14_63 = ((al_wrap((x14_62 << 16)) | (x14_62 >> 16)) & 4294967295)
+    x9_32 = (al_wrap((x9_31 + x14_63)) & 4294967295)
+    x4_62 = (x4_61 ^ x9_32)
+    x4_63 = ((al_wrap((x4_62 << 12)) | (x4_62 >> 20)) & 4294967295)
+    x3_33 = (al_wrap((x3_32 + x4_63)) & 4294967295)
+    x14_64 = (x14_63 ^ x3_33)
+    x14_65 = ((al_wrap((x14_64 << 8)) | (x14_64 >> 24)) & 4294967295)
+    x9_33 = (al_wrap((x9_32 + x14_65)) & 4294967295)
+    x4_64 = (x4_63 ^ x9_33)
+    x4_65 = ((al_wrap((x4_64 << 7)) | (x4_64 >> 25)) & 4294967295)
+    x0_34 = (al_wrap((x0_33 + x4_65)) & 4294967295)
+    x12_66 = (x12_65 ^ x0_34)
+    x12_67 = ((al_wrap((x12_66 << 16)) | (x12_66 >> 16)) & 4294967295)
+    x8_34 = (al_wrap((x8_33 + x12_67)) & 4294967295)
+    x4_66 = (x4_65 ^ x8_34)
+    x4_67 = ((al_wrap((x4_66 << 12)) | (x4_66 >> 20)) & 4294967295)
+    x0_35 = (al_wrap((x0_34 + x4_67)) & 4294967295)
+    x12_68 = (x12_67 ^ x0_35)
+    x12_69 = ((al_wrap((x12_68 << 8)) | (x12_68 >> 24)) & 4294967295)
+    x8_35 = (al_wrap((x8_34 + x12_69)) & 4294967295)
+    x4_68 = (x4_67 ^ x8_35)
+    x4_69 = ((al_wrap((x4_68 << 7)) | (x4_68 >> 25)) & 4294967295)
+    x1_34 = (al_wrap((x1_33 + x5_65)) & 4294967295)
+    x13_66 = (x13_65 ^ x1_34)
+    x13_67 = ((al_wrap((x13_66 << 16)) | (x13_66 >> 16)) & 4294967295)
+    x9_34 = (al_wrap((x9_33 + x13_67)) & 4294967295)
+    x5_66 = (x5_65 ^ x9_34)
+    x5_67 = ((al_wrap((x5_66 << 12)) | (x5_66 >> 20)) & 4294967295)
+    x1_35 = (al_wrap((x1_34 + x5_67)) & 4294967295)
+    x13_68 = (x13_67 ^ x1_35)
+    x13_69 = ((al_wrap((x13_68 << 8)) | (x13_68 >> 24)) & 4294967295)
+    x9_35 = (al_wrap((x9_34 + x13_69)) & 4294967295)
+    x5_68 = (x5_67 ^ x9_35)
+    x5_69 = ((al_wrap((x5_68 << 7)) | (x5_68 >> 25)) & 4294967295)
+    x2_34 = (al_wrap((x2_33 + x6_65)) & 4294967295)
+    x14_66 = (x14_65 ^ x2_34)
+    x14_67 = ((al_wrap((x14_66 << 16)) | (x14_66 >> 16)) & 4294967295)
+    x10_34 = (al_wrap((x10_33 + x14_67)) & 4294967295)
+    x6_66 = (x6_65 ^ x10_34)
+    x6_67 = ((al_wrap((x6_66 << 12)) | (x6_66 >> 20)) & 4294967295)
+    x2_35 = (al_wrap((x2_34 + x6_67)) & 4294967295)
+    x14_68 = (x14_67 ^ x2_35)
+    x14_69 = ((al_wrap((x14_68 << 8)) | (x14_68 >> 24)) & 4294967295)
+    x10_35 = (al_wrap((x10_34 + x14_69)) & 4294967295)
+    x6_68 = (x6_67 ^ x10_35)
+    x6_69 = ((al_wrap((x6_68 << 7)) | (x6_68 >> 25)) & 4294967295)
+    x3_34 = (al_wrap((x3_33 + x7_65)) & 4294967295)
+    x15_66 = (x15_65 ^ x3_34)
+    x15_67 = ((al_wrap((x15_66 << 16)) | (x15_66 >> 16)) & 4294967295)
+    x11_34 = (al_wrap((x11_33 + x15_67)) & 4294967295)
+    x7_66 = (x7_65 ^ x11_34)
+    x7_67 = ((al_wrap((x7_66 << 12)) | (x7_66 >> 20)) & 4294967295)
+    x3_35 = (al_wrap((x3_34 + x7_67)) & 4294967295)
+    x15_68 = (x15_67 ^ x3_35)
+    x15_69 = ((al_wrap((x15_68 << 8)) | (x15_68 >> 24)) & 4294967295)
+    x11_35 = (al_wrap((x11_34 + x15_69)) & 4294967295)
+    x7_68 = (x7_67 ^ x11_35)
+    x7_69 = ((al_wrap((x7_68 << 7)) | (x7_68 >> 25)) & 4294967295)
+    x0_36 = (al_wrap((x0_35 + x5_69)) & 4294967295)
+    x15_70 = (x15_69 ^ x0_36)
+    x15_71 = ((al_wrap((x15_70 << 16)) | (x15_70 >> 16)) & 4294967295)
+    x10_36 = (al_wrap((x10_35 + x15_71)) & 4294967295)
+    x5_70 = (x5_69 ^ x10_36)
+    x5_71 = ((al_wrap((x5_70 << 12)) | (x5_70 >> 20)) & 4294967295)
+    x0_37 = (al_wrap((x0_36 + x5_71)) & 4294967295)
+    x15_72 = (x15_71 ^ x0_37)
+    x15_73 = ((al_wrap((x15_72 << 8)) | (x15_72 >> 24)) & 4294967295)
+    x10_37 = (al_wrap((x10_36 + x15_73)) & 4294967295)
+    x5_72 = (x5_71 ^ x10_37)
+    x5_73 = ((al_wrap((x5_72 << 7)) | (x5_72 >> 25)) & 4294967295)
+    x1_36 = (al_wrap((x1_35 + x6_69)) & 4294967295)
+    x12_70 = (x12_69 ^ x1_36)
+    x12_71 = ((al_wrap((x12_70 << 16)) | (x12_70 >> 16)) & 4294967295)
+    x11_36 = (al_wrap((x11_35 + x12_71)) & 4294967295)
+    x6_70 = (x6_69 ^ x11_36)
+    x6_71 = ((al_wrap((x6_70 << 12)) | (x6_70 >> 20)) & 4294967295)
+    x1_37 = (al_wrap((x1_36 + x6_71)) & 4294967295)
+    x12_72 = (x12_71 ^ x1_37)
+    x12_73 = ((al_wrap((x12_72 << 8)) | (x12_72 >> 24)) & 4294967295)
+    x11_37 = (al_wrap((x11_36 + x12_73)) & 4294967295)
+    x6_72 = (x6_71 ^ x11_37)
+    x6_73 = ((al_wrap((x6_72 << 7)) | (x6_72 >> 25)) & 4294967295)
+    x2_36 = (al_wrap((x2_35 + x7_69)) & 4294967295)
+    x13_70 = (x13_69 ^ x2_36)
+    x13_71 = ((al_wrap((x13_70 << 16)) | (x13_70 >> 16)) & 4294967295)
+    x8_36 = (al_wrap((x8_35 + x13_71)) & 4294967295)
+    x7_70 = (x7_69 ^ x8_36)
+    x7_71 = ((al_wrap((x7_70 << 12)) | (x7_70 >> 20)) & 4294967295)
+    x2_37 = (al_wrap((x2_36 + x7_71)) & 4294967295)
+    x13_72 = (x13_71 ^ x2_37)
+    x13_73 = ((al_wrap((x13_72 << 8)) | (x13_72 >> 24)) & 4294967295)
+    x8_37 = (al_wrap((x8_36 + x13_73)) & 4294967295)
+    x7_72 = (x7_71 ^ x8_37)
+    x7_73 = ((al_wrap((x7_72 << 7)) | (x7_72 >> 25)) & 4294967295)
+    x3_36 = (al_wrap((x3_35 + x4_69)) & 4294967295)
+    x14_70 = (x14_69 ^ x3_36)
+    x14_71 = ((al_wrap((x14_70 << 16)) | (x14_70 >> 16)) & 4294967295)
+    x9_36 = (al_wrap((x9_35 + x14_71)) & 4294967295)
+    x4_70 = (x4_69 ^ x9_36)
+    x4_71 = ((al_wrap((x4_70 << 12)) | (x4_70 >> 20)) & 4294967295)
+    x3_37 = (al_wrap((x3_36 + x4_71)) & 4294967295)
+    x14_72 = (x14_71 ^ x3_37)
+    x14_73 = ((al_wrap((x14_72 << 8)) | (x14_72 >> 24)) & 4294967295)
+    x9_37 = (al_wrap((x9_36 + x14_73)) & 4294967295)
+    x4_72 = (x4_71 ^ x9_37)
+    x4_73 = ((al_wrap((x4_72 << 7)) | (x4_72 >> 25)) & 4294967295)
+    x0_38 = (al_wrap((x0_37 + x4_73)) & 4294967295)
+    x12_74 = (x12_73 ^ x0_38)
+    x12_75 = ((al_wrap((x12_74 << 16)) | (x12_74 >> 16)) & 4294967295)
+    x8_38 = (al_wrap((x8_37 + x12_75)) & 4294967295)
+    x4_74 = (x4_73 ^ x8_38)
+    x4_75 = ((al_wrap((x4_74 << 12)) | (x4_74 >> 20)) & 4294967295)
+    x0_39 = (al_wrap((x0_38 + x4_75)) & 4294967295)
+    x12_76 = (x12_75 ^ x0_39)
+    x12_77 = ((al_wrap((x12_76 << 8)) | (x12_76 >> 24)) & 4294967295)
+    x8_39 = (al_wrap((x8_38 + x12_77)) & 4294967295)
+    x4_76 = (x4_75 ^ x8_39)
+    x4_77 = ((al_wrap((x4_76 << 7)) | (x4_76 >> 25)) & 4294967295)
+    x1_38 = (al_wrap((x1_37 + x5_73)) & 4294967295)
+    x13_74 = (x13_73 ^ x1_38)
+    x13_75 = ((al_wrap((x13_74 << 16)) | (x13_74 >> 16)) & 4294967295)
+    x9_38 = (al_wrap((x9_37 + x13_75)) & 4294967295)
+    x5_74 = (x5_73 ^ x9_38)
+    x5_75 = ((al_wrap((x5_74 << 12)) | (x5_74 >> 20)) & 4294967295)
+    x1_39 = (al_wrap((x1_38 + x5_75)) & 4294967295)
+    x13_76 = (x13_75 ^ x1_39)
+    x13_77 = ((al_wrap((x13_76 << 8)) | (x13_76 >> 24)) & 4294967295)
+    x9_39 = (al_wrap((x9_38 + x13_77)) & 4294967295)
+    x5_76 = (x5_75 ^ x9_39)
+    x5_77 = ((al_wrap((x5_76 << 7)) | (x5_76 >> 25)) & 4294967295)
+    x2_38 = (al_wrap((x2_37 + x6_73)) & 4294967295)
+    x14_74 = (x14_73 ^ x2_38)
+    x14_75 = ((al_wrap((x14_74 << 16)) | (x14_74 >> 16)) & 4294967295)
+    x10_38 = (al_wrap((x10_37 + x14_75)) & 4294967295)
+    x6_74 = (x6_73 ^ x10_38)
+    x6_75 = ((al_wrap((x6_74 << 12)) | (x6_74 >> 20)) & 4294967295)
+    x2_39 = (al_wrap((x2_38 + x6_75)) & 4294967295)
+    x14_76 = (x14_75 ^ x2_39)
+    x14_77 = ((al_wrap((x14_76 << 8)) | (x14_76 >> 24)) & 4294967295)
+    x10_39 = (al_wrap((x10_38 + x14_77)) & 4294967295)
+    x6_76 = (x6_75 ^ x10_39)
+    x6_77 = ((al_wrap((x6_76 << 7)) | (x6_76 >> 25)) & 4294967295)
+    x3_38 = (al_wrap((x3_37 + x7_73)) & 4294967295)
+    x15_74 = (x15_73 ^ x3_38)
+    x15_75 = ((al_wrap((x15_74 << 16)) | (x15_74 >> 16)) & 4294967295)
+    x11_38 = (al_wrap((x11_37 + x15_75)) & 4294967295)
+    x7_74 = (x7_73 ^ x11_38)
+    x7_75 = ((al_wrap((x7_74 << 12)) | (x7_74 >> 20)) & 4294967295)
+    x3_39 = (al_wrap((x3_38 + x7_75)) & 4294967295)
+    x15_76 = (x15_75 ^ x3_39)
+    x15_77 = ((al_wrap((x15_76 << 8)) | (x15_76 >> 24)) & 4294967295)
+    x11_39 = (al_wrap((x11_38 + x15_77)) & 4294967295)
+    x7_76 = (x7_75 ^ x11_39)
+    x7_77 = ((al_wrap((x7_76 << 7)) | (x7_76 >> 25)) & 4294967295)
+    x0_40 = (al_wrap((x0_39 + x5_77)) & 4294967295)
+    x15_78 = (x15_77 ^ x0_40)
+    x15_79 = ((al_wrap((x15_78 << 16)) | (x15_78 >> 16)) & 4294967295)
+    x10_40 = (al_wrap((x10_39 + x15_79)) & 4294967295)
+    x5_78 = (x5_77 ^ x10_40)
+    x5_79 = ((al_wrap((x5_78 << 12)) | (x5_78 >> 20)) & 4294967295)
+    x0_41 = (al_wrap((x0_40 + x5_79)) & 4294967295)
+    x15_80 = (x15_79 ^ x0_41)
+    x15_81 = ((al_wrap((x15_80 << 8)) | (x15_80 >> 24)) & 4294967295)
+    x10_41 = (al_wrap((x10_40 + x15_81)) & 4294967295)
+    x5_80 = (x5_79 ^ x10_41)
+    x5_81 = ((al_wrap((x5_80 << 7)) | (x5_80 >> 25)) & 4294967295)
+    x1_40 = (al_wrap((x1_39 + x6_77)) & 4294967295)
+    x12_78 = (x12_77 ^ x1_40)
+    x12_79 = ((al_wrap((x12_78 << 16)) | (x12_78 >> 16)) & 4294967295)
+    x11_40 = (al_wrap((x11_39 + x12_79)) & 4294967295)
+    x6_78 = (x6_77 ^ x11_40)
+    x6_79 = ((al_wrap((x6_78 << 12)) | (x6_78 >> 20)) & 4294967295)
+    x1_41 = (al_wrap((x1_40 + x6_79)) & 4294967295)
+    x12_80 = (x12_79 ^ x1_41)
+    x12_81 = ((al_wrap((x12_80 << 8)) | (x12_80 >> 24)) & 4294967295)
+    x11_41 = (al_wrap((x11_40 + x12_81)) & 4294967295)
+    x6_80 = (x6_79 ^ x11_41)
+    x6_81 = ((al_wrap((x6_80 << 7)) | (x6_80 >> 25)) & 4294967295)
+    x2_40 = (al_wrap((x2_39 + x7_77)) & 4294967295)
+    x13_78 = (x13_77 ^ x2_40)
+    x13_79 = ((al_wrap((x13_78 << 16)) | (x13_78 >> 16)) & 4294967295)
+    x8_40 = (al_wrap((x8_39 + x13_79)) & 4294967295)
+    x7_78 = (x7_77 ^ x8_40)
+    x7_79 = ((al_wrap((x7_78 << 12)) | (x7_78 >> 20)) & 4294967295)
+    x2_41 = (al_wrap((x2_40 + x7_79)) & 4294967295)
+    x13_80 = (x13_79 ^ x2_41)
+    x13_81 = ((al_wrap((x13_80 << 8)) | (x13_80 >> 24)) & 4294967295)
+    x8_41 = (al_wrap((x8_40 + x13_81)) & 4294967295)
+    x7_80 = (x7_79 ^ x8_41)
+    x7_81 = ((al_wrap((x7_80 << 7)) | (x7_80 >> 25)) & 4294967295)
+    x3_40 = (al_wrap((x3_39 + x4_77)) & 4294967295)
+    x14_78 = (x14_77 ^ x3_40)
+    x14_79 = ((al_wrap((x14_78 << 16)) | (x14_78 >> 16)) & 4294967295)
+    x9_40 = (al_wrap((x9_39 + x14_79)) & 4294967295)
+    x4_78 = (x4_77 ^ x9_40)
+    x4_79 = ((al_wrap((x4_78 << 12)) | (x4_78 >> 20)) & 4294967295)
+    x3_41 = (al_wrap((x3_40 + x4_79)) & 4294967295)
+    x14_80 = (x14_79 ^ x3_41)
+    x14_81 = ((al_wrap((x14_80 << 8)) | (x14_80 >> 24)) & 4294967295)
+    x9_41 = (al_wrap((x9_40 + x14_81)) & 4294967295)
+    x4_80 = (x4_79 ^ x9_41)
+    x4_81 = ((al_wrap((x4_80 << 7)) | (x4_80 >> 25)) & 4294967295)
+    return (bytes_u32((al_wrap((x0_41 + 1634760805)) ^ bytes_u32_at(data, off))) + bytes_u32((al_wrap((x1_41 + 857760878)) ^ bytes_u32_at(data, al_wrap((off + 4))))) + bytes_u32((al_wrap((x2_41 + 2036477234)) ^ bytes_u32_at(data, al_wrap((off + 8))))) + bytes_u32((al_wrap((x3_41 + 1797285236)) ^ bytes_u32_at(data, al_wrap((off + 12))))) + bytes_u32((al_wrap((x4_81 + k0)) ^ bytes_u32_at(data, al_wrap((off + 16))))) + bytes_u32((al_wrap((x5_81 + k1)) ^ bytes_u32_at(data, al_wrap((off + 20))))) + bytes_u32((al_wrap((x6_81 + k2)) ^ bytes_u32_at(data, al_wrap((off + 24))))) + bytes_u32((al_wrap((x7_81 + k3)) ^ bytes_u32_at(data, al_wrap((off + 28))))) + bytes_u32((al_wrap((x8_41 + k4)) ^ bytes_u32_at(data, al_wrap((off + 32))))) + bytes_u32((al_wrap((x9_41 + k5)) ^ bytes_u32_at(data, al_wrap((off + 36))))) + bytes_u32((al_wrap((x10_41 + k6)) ^ bytes_u32_at(data, al_wrap((off + 40))))) + bytes_u32((al_wrap((x11_41 + k7)) ^ bytes_u32_at(data, al_wrap((off + 44))))) + bytes_u32((al_wrap((x12_81 + ctr)) ^ bytes_u32_at(data, al_wrap((off + 48))))) + bytes_u32((al_wrap((x13_81 + n0)) ^ bytes_u32_at(data, al_wrap((off + 52))))) + bytes_u32((al_wrap((x14_81 + n1)) ^ bytes_u32_at(data, al_wrap((off + 56))))) + bytes_u32((al_wrap((x15_81 + n2)) ^ bytes_u32_at(data, al_wrap((off + 60))))))
 
 # Produce a block after the caller has checked key, nonce and counter bounds.
 # local
 def acr_tls__chacha20_block_core(key: str, counter: int, nonce: str) -> str:
-    kn = acr_tls__cc20_key_words(key, nonce)
-    return acr_tls__cc20_block_bytes(acr_tls__cc20_mix(kn, counter), kn, counter)
+    return acr_tls__chacha20_xor64(key, counter, nonce, acr_tls__zero_bytes(64), 0)
 
 # Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 # local
@@ -1213,32 +2063,29 @@ def acr_tls__chacha20_block(key: str, counter: int, nonce: str) -> str:
     else:
         raise RuntimeError("Invalid ChaCha20 key, nonce or counter")
 
-# XOR four stream bytes at a time, using byte-sized work only for the final short word.
+# Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
+# Only a final partial block slices its input and keystream.
 # local
-def acr_tls__chacha20_xor_block(data: str, block: str, off: int, i: int, n: int, acc: list[str]) -> list[str]:
-    if (i >= n):
-        return acc
-    elif (al_wrap((i + 4)) <= n):
-        return acr_tls__chacha20_xor_block(data, block, al_wrap((off + 4)), al_wrap((i + 4)), n, cons(bytes_u32((bytes_u32_at(data, off) ^ bytes_u32_at(block, i))), acc))
-    else:
-        return acr_tls__chacha20_xor_block(data, block, al_wrap((off + 1)), al_wrap((i + 1)), n, cons(bytes_byte((al_at(data, off) ^ al_at(block, i))), acc))
-
-# Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
-# and only a short final block is serialized first.
-# local
-def acr_tls__chacha20_stream(kn: Annotated[list[int], 11], ctr: int, data: str, off: int, acc: list[str]) -> str:
-    rem = al_wrap((al_len(data) - off))
+def acr_tls__chacha20_stream(key: str, ctr: int, nonce: str, data: str, off: int, end: int, acc: list[str]) -> str:
+    rem = al_wrap((end - off))
     if (rem <= 0):
         return bytes_concat(reverse(acc))
     elif (rem >= 64):
-        return acr_tls__chacha20_stream(kn, al_wrap((ctr + 1)), data, al_wrap((off + 64)), acr_tls__cc20_xor_full(data, off, acr_tls__cc20_mix(kn, ctr), kn, ctr, acc))
+        return acr_tls__chacha20_stream(key, al_wrap((ctr + 1)), nonce, data, al_wrap((off + 64)), end, cons(acr_tls__chacha20_xor64(key, ctr, nonce, data, off), acc))
     else:
-        return bytes_concat(reverse(acr_tls__chacha20_xor_block(data, acr_tls__cc20_block_bytes(acr_tls__cc20_mix(kn, ctr), kn, ctr), off, 0, rem, acc)))
+        return bytes_concat(
+            reverse(
+                cons(
+                    acr_tls__bytes_xor(al_sub(data, off, end), al_sub((acr_tls__chacha20_block_core(key, ctr, nonce)), 0, rem)),
+                    acc
+                )
+            )
+        )
 
 # Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
 def acr_tls__chacha20_encrypt(key: str, counter: int, nonce: str, plaintext: str) -> str:
     if al_truthy(acr_tls__chacha20_inputs_ok(key, counter, nonce, al_len(plaintext))):
-        return acr_tls__chacha20_stream(acr_tls__cc20_key_words(key, nonce), counter, plaintext, 0, None)
+        return acr_tls__chacha20_stream(key, counter, nonce, plaintext, 0, al_len(plaintext), None)
     else:
         raise RuntimeError("Invalid ChaCha20 key, nonce or counter range")
 
@@ -1274,17 +2121,17 @@ def acr_tls__poly1305_finish(key: str, h0: int, h1: int, h2: int, h3: int, h4: i
     f3 = al_wrap((al_wrap((acr_tls__u32(((h3_4 >> 18) | al_wrap((h4_4 << 8)))) + bytes_u32_at(key, 28))) + (f2 >> 32)))
     return (bytes_u32(f0) + bytes_u32(f1) + bytes_u32(f2) + bytes_u32(f3))
 
-# Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58.
+# Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58. Absorbs msg[i..n),
+# then each (bytes . end) segment, reading full blocks in place. A short final block gets the 0x01
+# terminator, or in padded mode (the RFC 8439 AEAD layout) zero fill as a full 16-byte block.
 # local
-def acr_tls__poly1305_loop(key: str, msg: str, i: int, r0: int, r1: int, r2: int, r3: int, r4: int, h0: int, h1: int, h2: int, h3: int, h4: int) -> str:
-    remaining = al_wrap((al_len(msg) - i))
-    if (remaining <= 0):
-        return acr_tls__poly1305_finish(key, h0, h1, h2, h3, h4)
-    else:
+def acr_tls__poly1305_loop(key: str, msg: str, i: int, n: int, segs: list[tuple[str, int]], padded: bool, r0: int, r1: int, r2: int, r3: int, r4: int, h0: int, h1: int, h2: int, h3: int, h4: int) -> str:
+    remaining = al_wrap((n - i))
+    if (remaining > 0):
         mask = 67108863
-        full = al_bool((remaining >= 16))
-        block = (msg if al_truthy(full) else (al_sub(msg, i, al_len(msg)) + bytes_u64(1) + bytes_u64(0)))
-        off = (i if al_truthy(full) else 0)
+        full = (padded if al_truthy(padded) else al_bool((remaining >= 16)))
+        block = (msg if (remaining >= 16) else ((al_sub(msg, i, n) + acr_tls__zero_bytes(16)) if al_truthy(padded) else (al_sub(msg, i, n) + bytes_u64(1) + bytes_u64(0))))
+        off = (i if (remaining >= 16) else 0)
         hibit = (16777216 if al_truthy(full) else 0)
         h0_2 = al_wrap((h0 + (bytes_u32_at(block, off) & mask)))
         h1_2 = al_wrap((h1 + ((bytes_u32_at(block, al_wrap((off + 3))) >> 2) & mask)))
@@ -1305,39 +2152,39 @@ def acr_tls__poly1305_loop(key: str, msg: str, i: int, r0: int, r1: int, r2: int
         d3_2 = al_wrap((d3 + (d2_2 >> 26)))
         d4_2 = al_wrap((d4 + (d3_2 >> 26)))
         a0 = al_wrap(((d0 & mask) + al_wrap(((d4_2 >> 26) * 5))))
-        return acr_tls__poly1305_loop(key, msg, al_wrap((i + 16)), r0, r1, r2, r3, r4, (a0 & mask), al_wrap(((d1_2 & mask) + (a0 >> 26))), (d2_2 & mask), (d3_2 & mask), (d4_2 & mask))
+        return acr_tls__poly1305_loop(key, msg, al_wrap((i + 16)), n, segs, padded, r0, r1, r2, r3, r4, (a0 & mask), al_wrap(((d1_2 & mask) + (a0 >> 26))), (d2_2 & mask), (d3_2 & mask), (d4_2 & mask))
+    elif (segs is None):
+        return acr_tls__poly1305_finish(key, h0, h1, h2, h3, h4)
+    else:
+        seg = head(segs)
+        return acr_tls__poly1305_loop(key, head(seg), 0, tail(seg), tail(segs), padded, r0, r1, r2, r3, r4, h0, h1, h2, h3, h4)
+
+# Clamp r from a 32-byte one-time key and authenticate msg[0..n) followed by segs.
+# local
+def acr_tls__poly1305_run(key: str, msg: str, n: int, segs: list[tuple[str, int]], padded: bool) -> str:
+    return acr_tls__poly1305_loop(key, msg, 0, n, segs, padded, (bytes_u32_at(key, 0) & 67108863), ((bytes_u32_at(key, 3) >> 2) & 67108611), ((bytes_u32_at(key, 6) >> 4) & 67092735), ((bytes_u32_at(key, 9) >> 6) & 66076671), ((bytes_u32_at(key, 12) >> 8) & 1048575), 0, 0, 0, 0, 0)
 
 # Clamp r as five limbs and authenticate msg with a 32-byte one-time key.
 def acr_tls__poly1305_mac(key: str, msg: str) -> str:
     if (not al_num_eq(al_len(key), 32)):
         raise RuntimeError("Poly1305 requires a 32-byte key")
     else:
-        return acr_tls__poly1305_loop(key, msg, 0, (bytes_u32_at(key, 0) & 67108863), ((bytes_u32_at(key, 3) >> 2) & 67108611), ((bytes_u32_at(key, 6) >> 4) & 67092735), ((bytes_u32_at(key, 9) >> 6) & 66076671), ((bytes_u32_at(key, 12) >> 8) & 1048575), 0, 0, 0, 0, 0)
+        return acr_tls__poly1305_run(key, msg, al_len(msg), None, None)
 
-# Pad to 16-byte boundary.
+# RFC 8439 2.8 tag over pad16(aad) || pad16(ct[0..ct-len)) || len(aad) || len(ct), absorbing every part
+# in place instead of first concatenating the whole construction.
 # local
-def acr_tls__aead_pad16(data: str) -> str:
-    rem = (al_len(data) % 16)
-    if al_num_eq(rem, 0):
-        return ""
-    else:
-        return acr_tls__zero_bytes(al_wrap((16 - al_int(rem))))
-
-# Build AEAD construction: pad(aad) || pad(ct) || len(aad) || len(ct).
-# local
-def acr_tls__aead_construct(aad: str, ct: str) -> str:
-    return (aad + acr_tls__aead_pad16(aad) + ct + acr_tls__aead_pad16(ct) + bytes_u64(al_len(aad)) + bytes_u64(al_len(ct)))
+def acr_tls__aead_tag(poly_key: str, aad: str, ct: str, ct_len: int) -> str:
+    return acr_tls__poly1305_run(poly_key, aad, al_len(aad), [cons(ct, ct_len), cons((bytes_u64(al_len(aad)) + bytes_u64(ct_len)), 16)], True)
 
 # AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag.
 def acr_tls__aead_encrypt(key: str, nonce: str, aad: str, plaintext: str) -> str:
     poly_key = al_sub((acr_tls__chacha20_block(key, 0, nonce)), 0, 32)
     ct = acr_tls__chacha20_encrypt(key, 1, nonce, plaintext)
-    __th_1 = ct
-    __th_2 = acr_tls__aead_construct(aad, __th_1)
-    __th_3 = acr_tls__poly1305_mac(poly_key, __th_2)
-    return (ct + __th_3)
+    return (ct + acr_tls__aead_tag(poly_key, aad, ct, al_len(ct)))
 
-# AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch.
+# AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch. The tag is checked in constant
+# time over the ciphertext prefix in place, before any plaintext is produced.
 def acr_tls__aead_decrypt(key: str, nonce: str, aad: str, ciphertext_tag: str) -> str | None:
     total = al_len(ciphertext_tag)
     if ((total < 16) or
@@ -1345,17 +2192,14 @@ def acr_tls__aead_decrypt(key: str, nonce: str, aad: str, ciphertext_tag: str) -
         return None
     else:
         ct_len = al_wrap((total - 16))
-        ct = al_sub(ciphertext_tag, 0, ct_len)
-        tag = al_sub(ciphertext_tag, ct_len, total)
         poly_key = al_sub((acr_tls__chacha20_block(key, 0, nonce)), 0, 32)
-        mac_data = acr_tls__aead_construct(aad, ct)
-        expected = acr_tls__poly1305_mac(poly_key, mac_data)
-        if al_truthy(acr_tls__bytes_ct_eq(tag, expected)):
-            return acr_tls__chacha20_encrypt(key, 1, nonce, ct)
+        expected = acr_tls__aead_tag(poly_key, aad, ciphertext_tag, ct_len)
+        if al_truthy(acr_tls__bytes_ct_eq(al_sub(ciphertext_tag, ct_len, total), expected)):
+            return acr_tls__chacha20_stream(key, 1, nonce, ciphertext_tag, 0, ct_len, None)
         else:
             return None
 
-# Concatenate 16 byte values into one AES state, round key or S-box row.
+# Concatenate 16 byte values into one S-box row.
 # local
 def acr_tls__bytes16(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int, k: int, l: int, m: int, n: int, o: int, p: int) -> str:
     return (bytes_byte(a) + bytes_byte(b) + bytes_byte(c) + bytes_byte(d) + bytes_byte(e) + bytes_byte(f) + bytes_byte(g) + bytes_byte(h) + bytes_byte(i) + bytes_byte(j) + bytes_byte(k) + bytes_byte(l) + bytes_byte(m) + bytes_byte(n) + bytes_byte(o) + bytes_byte(p))
@@ -1389,139 +2233,333 @@ def acr_tls__aes_sbox() -> str:
 def acr_tls__aes_xtime(a: int) -> int:
     return ((al_wrap((a << 1)) & 255) ^ (27 & al_wrap((0 - (a >> 7)))))
 
-# Expand a 16-byte AES-128 key into the 176-byte schedule of 11 round keys.
-# local
-def acr_tls__aes128_key_schedule(key: str, sbox: str) -> str:
-    return acr_tls__aes128_ks_round(key, sbox, 1, 1)
+# Eleven AES-128 round keys as 44 little-endian 32-bit words.
+type AcrTls__AesKeys = list[int]
 
-# Append one round key derived from the previous one with RotWord, SubWord and Rcon.
+# S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
 # local
-def acr_tls__aes128_ks_round(ks: str, sbox: str, round: int, rcon: int) -> str:
-    if (round > 10):
-        return ks
+def acr_tls__aes_sub_shift(sbox: str, a: int, b: int, c: int, d: int) -> int:
+    return ((al_at(sbox, (a & 255)) | al_wrap((al_at(sbox, ((b >> 8) & 255)) << 8))) | (al_wrap((al_at(sbox, ((c >> 16) & 255)) << 16)) | al_wrap((al_at(sbox, (d >> 24)) << 24))))
+
+# MixColumns of one little-endian packed column u, then AddRoundKey rk.
+# local
+def acr_tls__aes_mix_column(u: int, rk: int) -> int:
+    r1 = (((u >> 8) | al_wrap((u << 24))) & 4294967295)
+    t0 = (u ^ r1)
+    xt = (al_wrap(((t0 & 2139062143) << 1)) ^ al_wrap((((t0 >> 7) & 16843009) * 27)))
+    r2 = (((t0 >> 16) | al_wrap((t0 << 16))) & 4294967295)
+    return ((xt ^ r1) ^ (r2 ^ rk))
+
+# FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
+# one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
+# local
+def acr_tls__aes128_expand(sbox: str, i: int, rcon: int, w0: int, w1: int, w2: int, w3: int, acc: list[int]) -> list[int]:
+    if al_num_eq(i, 44):
+        return reverse(acc)
     else:
-        p = al_wrap((al_wrap((round - 1)) * 16))
-        a = al_at(ks, al_wrap((p + 12)))
-        b = al_at(ks, al_wrap((p + 13)))
-        c = al_at(ks, al_wrap((p + 14)))
-        d = al_at(ks, al_wrap((p + 15)))
-        w00 = ((al_at(sbox, b) ^ rcon) ^ al_at(ks, p))
-        w01 = (al_at(sbox, c) ^ al_at(ks, al_wrap((p + 1))))
-        w02 = (al_at(sbox, d) ^ al_at(ks, al_wrap((p + 2))))
-        w03 = (al_at(sbox, a) ^ al_at(ks, al_wrap((p + 3))))
-        w10 = (w00 ^ al_at(ks, al_wrap((p + 4))))
-        w11 = (w01 ^ al_at(ks, al_wrap((p + 5))))
-        w12 = (w02 ^ al_at(ks, al_wrap((p + 6))))
-        w13 = (w03 ^ al_at(ks, al_wrap((p + 7))))
-        w20 = (w10 ^ al_at(ks, al_wrap((p + 8))))
-        w21 = (w11 ^ al_at(ks, al_wrap((p + 9))))
-        w22 = (w12 ^ al_at(ks, al_wrap((p + 10))))
-        w23 = (w13 ^ al_at(ks, al_wrap((p + 11))))
-        w30 = (w20 ^ al_at(ks, al_wrap((p + 12))))
-        w31 = (w21 ^ al_at(ks, al_wrap((p + 13))))
-        w32 = (w22 ^ al_at(ks, al_wrap((p + 14))))
-        w33 = (w23 ^ al_at(ks, al_wrap((p + 15))))
-        return acr_tls__aes128_ks_round((ks + acr_tls__bytes16(w00, w01, w02, w03, w10, w11, w12, w13, w20, w21, w22, w23, w30, w31, w32, w33)), sbox, al_wrap((round + 1)), acr_tls__aes_xtime(rcon))
+        word0 = al_bool(al_num_eq((i & 3), 0))
+        rot = ((w3 >> 8) | al_wrap(((w3 & 255) << 24)))
+        w = (
+            ((w0 ^ rcon) ^ acr_tls__aes_sub_shift(sbox, rot, rot, rot, rot))
+            if al_truthy(word0)
+            else (w0 ^ w3)
+        )
+        return acr_tls__aes128_expand(sbox, al_wrap((i + 1)), (acr_tls__aes_xtime(rcon) if al_truthy(word0) else rcon), w1, w2, w3, w, cons(w, acc))
 
-# MixColumns one column whose four bytes already went through SubBytes and ShiftRows.
+# Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
 # local
-def acr_tls__aes_mix_column(s0: int, s1: int, s2: int, s3: int, ks: str, rk: int) -> str:
-    x0 = acr_tls__aes_xtime(s0)
-    x1 = acr_tls__aes_xtime(s1)
-    x2 = acr_tls__aes_xtime(s2)
-    x3 = acr_tls__aes_xtime(s3)
-    return (bytes_byte((((x0 ^ (x1 ^ s1)) ^ (s2 ^ s3)) ^ al_at(ks, rk))) + bytes_byte((((s0 ^ (x1 ^ (x2 ^ s2))) ^ s3) ^ al_at(ks, al_wrap((rk + 1))))) + bytes_byte((((s0 ^ s1) ^ (x2 ^ (x3 ^ s3))) ^ al_at(ks, al_wrap((rk + 2))))) + bytes_byte(((((x0 ^ s0) ^ s1) ^ (s2 ^ x3)) ^ al_at(ks, al_wrap((rk + 3))))))
+def acr_tls__aes128_key_schedule(sbox: str, key: str) -> AcrTls__AesKeys:
+    k0 = bytes_u32_at(key, 0)
+    k1 = bytes_u32_at(key, 4)
+    k2 = bytes_u32_at(key, 8)
+    k3 = bytes_u32_at(key, 12)
+    ks = list(acr_tls__aes128_expand(sbox, 4, 1, k0, k1, k2, k3, [k3, k2, k1, k0]))
+    return ks
 
-# One middle AES round: SubBytes, ShiftRows, MixColumns and AddRoundKey.
+# Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
+# All ten rounds are unrolled directly in locals (zero defmacro overhead).
 # local
-def acr_tls__aes_round(st: str, ks: str, sbox: str, round: int) -> str:
-    rk = al_wrap((round * 16))
-    return (acr_tls__aes_mix_column(al_at(sbox, al_at(st, 0)), al_at(sbox, al_at(st, 5)), al_at(sbox, al_at(st, 10)), al_at(sbox, al_at(st, 15)), ks, rk) + acr_tls__aes_mix_column(al_at(sbox, al_at(st, 4)), al_at(sbox, al_at(st, 9)), al_at(sbox, al_at(st, 14)), al_at(sbox, al_at(st, 3)), ks, al_wrap((rk + 4))) + acr_tls__aes_mix_column(al_at(sbox, al_at(st, 8)), al_at(sbox, al_at(st, 13)), al_at(sbox, al_at(st, 2)), al_at(sbox, al_at(st, 7)), ks, al_wrap((rk + 8))) + acr_tls__aes_mix_column(al_at(sbox, al_at(st, 12)), al_at(sbox, al_at(st, 1)), al_at(sbox, al_at(st, 6)), al_at(sbox, al_at(st, 11)), ks, al_wrap((rk + 12))))
+def acr_tls__aes_xor_block(sbox: str, ks: AcrTls__AesKeys, w0: int, w1: int, w2: int, w3: int, data: str, off: int) -> str:
+    s0 = (w0 ^ ks[0])
+    s1 = (w1 ^ ks[1])
+    s2 = (w2 ^ ks[2])
+    s3 = (w3 ^ ks[3])
+    t0 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0, s1, s2, s3), ks[4])
+    t1 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1, s2, s3, s0), ks[5])
+    t2 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2, s3, s0, s1), ks[6])
+    t3 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3, s0, s1, s2), ks[7])
+    s0_2 = t0
+    s1_2 = t1
+    s2_2 = t2
+    s3_2 = t3
+    t0_2 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_2, s1_2, s2_2, s3_2), ks[8])
+    t1_2 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_2, s2_2, s3_2, s0_2), ks[9])
+    t2_2 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_2, s3_2, s0_2, s1_2), ks[10])
+    t3_2 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_2, s0_2, s1_2, s2_2), ks[11])
+    s0_3 = t0_2
+    s1_3 = t1_2
+    s2_3 = t2_2
+    s3_3 = t3_2
+    t0_3 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_3, s1_3, s2_3, s3_3), ks[12])
+    t1_3 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_3, s2_3, s3_3, s0_3), ks[13])
+    t2_3 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_3, s3_3, s0_3, s1_3), ks[14])
+    t3_3 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_3, s0_3, s1_3, s2_3), ks[15])
+    s0_4 = t0_3
+    s1_4 = t1_3
+    s2_4 = t2_3
+    s3_4 = t3_3
+    t0_4 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_4, s1_4, s2_4, s3_4), ks[16])
+    t1_4 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_4, s2_4, s3_4, s0_4), ks[17])
+    t2_4 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_4, s3_4, s0_4, s1_4), ks[18])
+    t3_4 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_4, s0_4, s1_4, s2_4), ks[19])
+    s0_5 = t0_4
+    s1_5 = t1_4
+    s2_5 = t2_4
+    s3_5 = t3_4
+    t0_5 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_5, s1_5, s2_5, s3_5), ks[20])
+    t1_5 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_5, s2_5, s3_5, s0_5), ks[21])
+    t2_5 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_5, s3_5, s0_5, s1_5), ks[22])
+    t3_5 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_5, s0_5, s1_5, s2_5), ks[23])
+    s0_6 = t0_5
+    s1_6 = t1_5
+    s2_6 = t2_5
+    s3_6 = t3_5
+    t0_6 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_6, s1_6, s2_6, s3_6), ks[24])
+    t1_6 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_6, s2_6, s3_6, s0_6), ks[25])
+    t2_6 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_6, s3_6, s0_6, s1_6), ks[26])
+    t3_6 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_6, s0_6, s1_6, s2_6), ks[27])
+    s0_7 = t0_6
+    s1_7 = t1_6
+    s2_7 = t2_6
+    s3_7 = t3_6
+    t0_7 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_7, s1_7, s2_7, s3_7), ks[28])
+    t1_7 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_7, s2_7, s3_7, s0_7), ks[29])
+    t2_7 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_7, s3_7, s0_7, s1_7), ks[30])
+    t3_7 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_7, s0_7, s1_7, s2_7), ks[31])
+    s0_8 = t0_7
+    s1_8 = t1_7
+    s2_8 = t2_7
+    s3_8 = t3_7
+    t0_8 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_8, s1_8, s2_8, s3_8), ks[32])
+    t1_8 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_8, s2_8, s3_8, s0_8), ks[33])
+    t2_8 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_8, s3_8, s0_8, s1_8), ks[34])
+    t3_8 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_8, s0_8, s1_8, s2_8), ks[35])
+    s0_9 = t0_8
+    s1_9 = t1_8
+    s2_9 = t2_8
+    s3_9 = t3_8
+    t0_9 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s0_9, s1_9, s2_9, s3_9), ks[36])
+    t1_9 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s1_9, s2_9, s3_9, s0_9), ks[37])
+    t2_9 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s2_9, s3_9, s0_9, s1_9), ks[38])
+    t3_9 = acr_tls__aes_mix_column(acr_tls__aes_sub_shift(sbox, s3_9, s0_9, s1_9, s2_9), ks[39])
+    s0_10 = t0_9
+    s1_10 = t1_9
+    s2_10 = t2_9
+    s3_10 = t3_9
+    return (bytes_u32(((acr_tls__aes_sub_shift(sbox, s0_10, s1_10, s2_10, s3_10) ^ ks[40]) ^ bytes_u32_at(data, off))) + bytes_u32(((acr_tls__aes_sub_shift(sbox, s1_10, s2_10, s3_10, s0_10) ^ ks[41]) ^ bytes_u32_at(data, al_wrap((off + 4))))) + bytes_u32(((acr_tls__aes_sub_shift(sbox, s2_10, s3_10, s0_10, s1_10) ^ ks[42]) ^ bytes_u32_at(data, al_wrap((off + 8))))) + bytes_u32(((acr_tls__aes_sub_shift(sbox, s3_10, s0_10, s1_10, s2_10) ^ ks[43]) ^ bytes_u32_at(data, al_wrap((off + 12))))))
 
-# Final AES-128 round (no MixColumns) keyed by round key 10 at offset 160.
+# Encrypt one 16-byte block.
 # local
-def acr_tls__aes_last_round(st: str, ks: str, sbox: str) -> str:
-    return acr_tls__bytes16((al_at(sbox, al_at(st, 0)) ^ al_at(ks, 160)), (al_at(sbox, al_at(st, 5)) ^ al_at(ks, 161)), (al_at(sbox, al_at(st, 10)) ^ al_at(ks, 162)), (al_at(sbox, al_at(st, 15)) ^ al_at(ks, 163)), (al_at(sbox, al_at(st, 4)) ^ al_at(ks, 164)), (al_at(sbox, al_at(st, 9)) ^ al_at(ks, 165)), (al_at(sbox, al_at(st, 14)) ^ al_at(ks, 166)), (al_at(sbox, al_at(st, 3)) ^ al_at(ks, 167)), (al_at(sbox, al_at(st, 8)) ^ al_at(ks, 168)), (al_at(sbox, al_at(st, 13)) ^ al_at(ks, 169)), (al_at(sbox, al_at(st, 2)) ^ al_at(ks, 170)), (al_at(sbox, al_at(st, 7)) ^ al_at(ks, 171)), (al_at(sbox, al_at(st, 12)) ^ al_at(ks, 172)), (al_at(sbox, al_at(st, 1)) ^ al_at(ks, 173)), (al_at(sbox, al_at(st, 6)) ^ al_at(ks, 174)), (al_at(sbox, al_at(st, 11)) ^ al_at(ks, 175)))
+def acr_tls__aes128_block(sbox: str, ks: AcrTls__AesKeys, input: str) -> str:
+    return acr_tls__aes_xor_block(sbox, ks, bytes_u32_at(input, 0), bytes_u32_at(input, 4), bytes_u32_at(input, 8), bytes_u32_at(input, 12), acr_tls__zero_bytes(16), 0)
+
+# Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
+# local
+def acr_tls__bswap32(v: int) -> int:
+    return ((al_wrap(((v & 255) << 24)) | al_wrap(((v & 65280) << 8))) | (((v >> 8) & 65280) | (v >> 24)))
 
 # XOR two 16-byte blocks in four 32-bit lanes.
 # local
 def acr_tls__block16_xor(a: str, b: str) -> str:
     return (bytes_u32((bytes_u32_at(a, 0) ^ bytes_u32_at(b, 0))) + bytes_u32((bytes_u32_at(a, 4) ^ bytes_u32_at(b, 4))) + bytes_u32((bytes_u32_at(a, 8) ^ bytes_u32_at(b, 8))) + bytes_u32((bytes_u32_at(a, 12) ^ bytes_u32_at(b, 12))))
 
-# Run AES-128 rounds 1..9, then the final round.
+# Carry-less 32x16-bit product (48 bits) of x (split into 3 bit classes mod 3) and y. Branch-free.
 # local
-def acr_tls__aes128_rounds(st: str, ks: str, sbox: str, round: int) -> str:
-    if al_num_eq(round, 10):
-        return acr_tls__aes_last_round(st, ks, sbox)
+def acr_tls__clmul_32x16(xa: int, xb: int, xc: int, y: int) -> int:
+    ya = (y & 37449)
+    yb = (y & 9362)
+    yc = (y & 18724)
+    return (((((al_wrap((xa * ya)) ^ al_wrap((xb * yc))) ^ al_wrap((xc * yb))) & 40210710958665) | (((al_wrap((xa * yb)) ^ al_wrap((xb * ya))) ^ al_wrap((xc * yc))) & 80421421917330)) | (((al_wrap((xa * yc)) ^ al_wrap((xb * yb))) ^ al_wrap((xc * ya))) & 160842843834660))
+
+# Right shift of a 128-bit value by s, for the word whose next higher word is hi.
+# local
+def acr_tls__shr128_word(hi: int, lo: int, s: int) -> int:
+    return (((lo >> (s & 63)) | al_wrap((hi << (al_wrap((32 - s)) & 63)))) & 4294967295)
+
+# Absorb data[off..end), then each (bytes . end) segment, into the GHASH state y0..y3 with hash subkey
+# h0..h3, using branch-free table-free Karatsuba carry-less multiplication (zero defmacro overhead).
+# local
+def acr_tls__ghash_loop(data: str, off: int, end: int, segs: list[tuple[str, int]], h0: int, h1: int, h2: int, h3: int, y0: int, y1: int, y2: int, y3: int) -> str:
+    rem = al_wrap((end - off))
+    if (rem >= 16):
+        a0 = (y0 ^ acr_tls__bswap32(bytes_u32_at(data, off)))
+        a1 = (y1 ^ acr_tls__bswap32(bytes_u32_at(data, al_wrap((off + 4)))))
+        a2 = (y2 ^ acr_tls__bswap32(bytes_u32_at(data, al_wrap((off + 8)))))
+        a3 = (y3 ^ acr_tls__bswap32(bytes_u32_at(data, al_wrap((off + 12)))))
+        pl_u1 = a2
+        pl_u0 = a3
+        pl_v1 = h2
+        pl_v0 = h3
+        pl_l_x = pl_u0
+        pl_l_y = pl_v0
+        pl_l_xa = (pl_l_x & 1227133513)
+        pl_l_xb = (pl_l_x & 2454267026)
+        pl_l_xc = (pl_l_x & 613566756)
+        pl_l_rl = acr_tls__clmul_32x16(pl_l_xa, pl_l_xb, pl_l_xc, (pl_l_y & 65535))
+        pl_l_rh = acr_tls__clmul_32x16(pl_l_xa, pl_l_xb, pl_l_xc, (pl_l_y >> 16))
+        pl_l0 = ((pl_l_rl ^ al_wrap((pl_l_rh << 16))) & 4294967295)
+        pl_l1 = ((pl_l_rh >> 16) ^ (pl_l_rl >> 32))
+        pl_h_x = pl_u1
+        pl_h_y = pl_v1
+        pl_h_xa = (pl_h_x & 1227133513)
+        pl_h_xb = (pl_h_x & 2454267026)
+        pl_h_xc = (pl_h_x & 613566756)
+        pl_h_rl = acr_tls__clmul_32x16(pl_h_xa, pl_h_xb, pl_h_xc, (pl_h_y & 65535))
+        pl_h_rh = acr_tls__clmul_32x16(pl_h_xa, pl_h_xb, pl_h_xc, (pl_h_y >> 16))
+        pl_h0 = ((pl_h_rl ^ al_wrap((pl_h_rh << 16))) & 4294967295)
+        pl_h1 = ((pl_h_rh >> 16) ^ (pl_h_rl >> 32))
+        pl_m_x = (pl_u0 ^ pl_u1)
+        pl_m_y = (pl_v0 ^ pl_v1)
+        pl_m_xa = (pl_m_x & 1227133513)
+        pl_m_xb = (pl_m_x & 2454267026)
+        pl_m_xc = (pl_m_x & 613566756)
+        pl_m_rl = acr_tls__clmul_32x16(pl_m_xa, pl_m_xb, pl_m_xc, (pl_m_y & 65535))
+        pl_m_rh = acr_tls__clmul_32x16(pl_m_xa, pl_m_xb, pl_m_xc, (pl_m_y >> 16))
+        pl_m0 = ((pl_m_rl ^ al_wrap((pl_m_rh << 16))) & 4294967295)
+        pl_m1 = ((pl_m_rh >> 16) ^ (pl_m_rl >> 32))
+        pl3 = pl_h1
+        pl2 = (pl_h0 ^ (pl_m1 ^ (pl_l1 ^ pl_h1)))
+        pl1 = (pl_l1 ^ (pl_m0 ^ (pl_l0 ^ pl_h0)))
+        pl0 = pl_l0
+        ph_u1 = a0
+        ph_u0 = a1
+        ph_v1 = h0
+        ph_v0 = h1
+        ph_l_x = ph_u0
+        ph_l_y = ph_v0
+        ph_l_xa = (ph_l_x & 1227133513)
+        ph_l_xb = (ph_l_x & 2454267026)
+        ph_l_xc = (ph_l_x & 613566756)
+        ph_l_rl = acr_tls__clmul_32x16(ph_l_xa, ph_l_xb, ph_l_xc, (ph_l_y & 65535))
+        ph_l_rh = acr_tls__clmul_32x16(ph_l_xa, ph_l_xb, ph_l_xc, (ph_l_y >> 16))
+        ph_l0 = ((ph_l_rl ^ al_wrap((ph_l_rh << 16))) & 4294967295)
+        ph_l1 = ((ph_l_rh >> 16) ^ (ph_l_rl >> 32))
+        ph_h_x = ph_u1
+        ph_h_y = ph_v1
+        ph_h_xa = (ph_h_x & 1227133513)
+        ph_h_xb = (ph_h_x & 2454267026)
+        ph_h_xc = (ph_h_x & 613566756)
+        ph_h_rl = acr_tls__clmul_32x16(ph_h_xa, ph_h_xb, ph_h_xc, (ph_h_y & 65535))
+        ph_h_rh = acr_tls__clmul_32x16(ph_h_xa, ph_h_xb, ph_h_xc, (ph_h_y >> 16))
+        ph_h0 = ((ph_h_rl ^ al_wrap((ph_h_rh << 16))) & 4294967295)
+        ph_h1 = ((ph_h_rh >> 16) ^ (ph_h_rl >> 32))
+        ph_m_x = (ph_u0 ^ ph_u1)
+        ph_m_y = (ph_v0 ^ ph_v1)
+        ph_m_xa = (ph_m_x & 1227133513)
+        ph_m_xb = (ph_m_x & 2454267026)
+        ph_m_xc = (ph_m_x & 613566756)
+        ph_m_rl = acr_tls__clmul_32x16(ph_m_xa, ph_m_xb, ph_m_xc, (ph_m_y & 65535))
+        ph_m_rh = acr_tls__clmul_32x16(ph_m_xa, ph_m_xb, ph_m_xc, (ph_m_y >> 16))
+        ph_m0 = ((ph_m_rl ^ al_wrap((ph_m_rh << 16))) & 4294967295)
+        ph_m1 = ((ph_m_rh >> 16) ^ (ph_m_rl >> 32))
+        ph3 = ph_h1
+        ph2 = (ph_h0 ^ (ph_m1 ^ (ph_l1 ^ ph_h1)))
+        ph1 = (ph_l1 ^ (ph_m0 ^ (ph_l0 ^ ph_h0)))
+        ph0 = ph_l0
+        pm_u1 = (a0 ^ a2)
+        pm_u0 = (a1 ^ a3)
+        pm_v1 = (h0 ^ h2)
+        pm_v0 = (h1 ^ h3)
+        pm_l_x = pm_u0
+        pm_l_y = pm_v0
+        pm_l_xa = (pm_l_x & 1227133513)
+        pm_l_xb = (pm_l_x & 2454267026)
+        pm_l_xc = (pm_l_x & 613566756)
+        pm_l_rl = acr_tls__clmul_32x16(pm_l_xa, pm_l_xb, pm_l_xc, (pm_l_y & 65535))
+        pm_l_rh = acr_tls__clmul_32x16(pm_l_xa, pm_l_xb, pm_l_xc, (pm_l_y >> 16))
+        pm_l0 = ((pm_l_rl ^ al_wrap((pm_l_rh << 16))) & 4294967295)
+        pm_l1 = ((pm_l_rh >> 16) ^ (pm_l_rl >> 32))
+        pm_h_x = pm_u1
+        pm_h_y = pm_v1
+        pm_h_xa = (pm_h_x & 1227133513)
+        pm_h_xb = (pm_h_x & 2454267026)
+        pm_h_xc = (pm_h_x & 613566756)
+        pm_h_rl = acr_tls__clmul_32x16(pm_h_xa, pm_h_xb, pm_h_xc, (pm_h_y & 65535))
+        pm_h_rh = acr_tls__clmul_32x16(pm_h_xa, pm_h_xb, pm_h_xc, (pm_h_y >> 16))
+        pm_h0 = ((pm_h_rl ^ al_wrap((pm_h_rh << 16))) & 4294967295)
+        pm_h1 = ((pm_h_rh >> 16) ^ (pm_h_rl >> 32))
+        pm_m_x = (pm_u0 ^ pm_u1)
+        pm_m_y = (pm_v0 ^ pm_v1)
+        pm_m_xa = (pm_m_x & 1227133513)
+        pm_m_xb = (pm_m_x & 2454267026)
+        pm_m_xc = (pm_m_x & 613566756)
+        pm_m_rl = acr_tls__clmul_32x16(pm_m_xa, pm_m_xb, pm_m_xc, (pm_m_y & 65535))
+        pm_m_rh = acr_tls__clmul_32x16(pm_m_xa, pm_m_xb, pm_m_xc, (pm_m_y >> 16))
+        pm_m0 = ((pm_m_rl ^ al_wrap((pm_m_rh << 16))) & 4294967295)
+        pm_m1 = ((pm_m_rh >> 16) ^ (pm_m_rl >> 32))
+        pm3 = pm_h1
+        pm2 = (pm_h0 ^ (pm_m1 ^ (pm_l1 ^ pm_h1)))
+        pm1 = (pm_l1 ^ (pm_m0 ^ (pm_l0 ^ pm_h0)))
+        pm0 = pm_l0
+        p2 = (pl2 ^ (pm0 ^ (pl0 ^ ph0)))
+        p3 = (pl3 ^ (pm1 ^ (pl1 ^ ph1)))
+        p4 = (ph0 ^ (pm2 ^ (pl2 ^ ph2)))
+        p5 = (ph1 ^ (pm3 ^ (pl3 ^ ph3)))
+        d0 = (al_wrap((pl0 << 1)) & 4294967295)
+        d1 = ((al_wrap((pl1 << 1)) | (pl0 >> 31)) & 4294967295)
+        d2 = ((al_wrap((p2 << 1)) | (pl1 >> 31)) & 4294967295)
+        d3 = ((al_wrap((p3 << 1)) | (p2 >> 31)) & 4294967295)
+        e3 = (((al_wrap((d0 << 31)) ^ al_wrap((d0 << 30))) ^ al_wrap((d0 << 25))) & 4294967295)
+        f0 = ((e3 ^ (e3 >> 1)) ^ ((e3 >> 2) ^ (e3 >> 7)))
+        z0 = ((((al_wrap((ph3 << 1)) | (ph2 >> 31)) & 4294967295) ^ f0) ^ ((d3 ^ (d3 >> 1)) ^ ((d3 >> 2) ^ (d3 >> 7))))
+        z1 = (((al_wrap((ph2 << 1)) | (p5 >> 31)) & 4294967295) ^ ((d2 ^ acr_tls__shr128_word(d3, d2, 1)) ^ (acr_tls__shr128_word(d3, d2, 2) ^ acr_tls__shr128_word(d3, d2, 7))))
+        z2 = (((al_wrap((p5 << 1)) | (p4 >> 31)) & 4294967295) ^ ((d1 ^ acr_tls__shr128_word(d2, d1, 1)) ^ (acr_tls__shr128_word(d2, d1, 2) ^ acr_tls__shr128_word(d2, d1, 7))))
+        z3 = (((al_wrap((p4 << 1)) | (p3 >> 31)) & 4294967295) ^ ((d0 ^ acr_tls__shr128_word(d1, d0, 1)) ^ (acr_tls__shr128_word(d1, d0, 2) ^ acr_tls__shr128_word(d1, d0, 7))))
+        return acr_tls__ghash_loop(data, al_wrap((off + 16)), end, segs, h0, h1, h2, h3, z0, z1, z2, z3)
+    elif (rem > 0):
+        return acr_tls__ghash_loop((al_sub(data, off, end) + acr_tls__zero_bytes(al_wrap((16 - rem)))), 0, 16, segs, h0, h1, h2, h3, y0, y1, y2, y3)
+    elif (segs is None):
+        return (bytes_u32(acr_tls__bswap32(y0)) + bytes_u32(acr_tls__bswap32(y1)) + bytes_u32(acr_tls__bswap32(y2)) + bytes_u32(acr_tls__bswap32(y3)))
     else:
-        return acr_tls__aes128_rounds(acr_tls__aes_round(st, ks, sbox, round), ks, sbox, al_wrap((round + 1)))
-
-# Encrypt one 16-byte block with an expanded AES-128 key schedule.
-# local
-def acr_tls__aes128_block(input: str, ks: str, sbox: str) -> str:
-    return acr_tls__aes128_rounds(acr_tls__block16_xor(input, al_sub(ks, 0, 16)), ks, sbox, 1)
-
-# Multiply the 16-byte block x by H=(h0,h1,h2,h3) in GF(2^128) (SP 800-38D Algorithm 1). Big-endian
-# 32-bit lanes and all-ones masks keep every step branch-free in the secret bits of x and H.
-# local
-def acr_tls__gf128_mul_loop(x: str, i: int, v0: int, v1: int, v2: int, v3: int, z0: int, z1: int, z2: int, z3: int) -> str:
-    if al_num_eq(i, 128):
-        return (acr_tls__bytes_u32_be(z0) + acr_tls__bytes_u32_be(z1) + acr_tls__bytes_u32_be(z2) + acr_tls__bytes_u32_be(z3))
-    else:
-        m = al_wrap((0 - ((al_at(x, (i >> 3)) >> (al_wrap((7 - (i & 7))) & 63)) & 1)))
-        r = (al_wrap((0 - (v3 & 1))) & 3774873600)
-        return acr_tls__gf128_mul_loop(x, al_wrap((i + 1)), ((v0 >> 1) ^ r), ((v1 >> 1) | al_wrap(((v0 & 1) << 31))), ((v2 >> 1) | al_wrap(((v1 & 1) << 31))), ((v3 >> 1) | al_wrap(((v2 & 1) << 31))), (z0 ^ (v0 & m)), (z1 ^ (v1 & m)), (z2 ^ (v2 & m)), (z3 ^ (v3 & m)))
-
-# Multiply a 16-byte block by the 16-byte hash subkey h.
-# local
-def acr_tls__gf128_mul(x: str, h: str) -> str:
-    return acr_tls__gf128_mul_loop(x, 0, acr_tls__u32_be_at(h, 0), acr_tls__u32_be_at(h, 4), acr_tls__u32_be_at(h, 8), acr_tls__u32_be_at(h, 12), 0, 0, 0, 0)
-
-# Absorb data into the GHASH state y, zero-padding the final partial block.
-# local
-def acr_tls__ghash_blocks(h: str, data: str, y: str, off: int) -> str:
-    n = al_len(data)
-    if (off >= n):
-        return y
-    else:
-        block = (
-            al_sub(data, off, al_wrap((off + 16)))
-            if (al_wrap((off + 16)) <= n)
-            else (al_sub(data, off, n) + acr_tls__zero_bytes(al_wrap((al_wrap((off + 16)) - n))))
-        )
-        return acr_tls__ghash_blocks(h, data, acr_tls__gf128_mul(acr_tls__block16_xor(y, block), h), al_wrap((off + 16)))
+        seg = head(segs)
+        return acr_tls__ghash_loop(head(seg), 0, tail(seg), tail(segs), h0, h1, h2, h3, y0, y1, y2, y3)
 
 # Encode a byte length as the 64-bit big-endian bit count used by the GHASH length block.
 # local
 def acr_tls__ghash_bit_length(n: int) -> str:
     return (acr_tls__bytes_u32_be((n >> 29)) + acr_tls__bytes_u32_be((al_wrap((n << 3)) & 4294967295)))
 
-# GHASH_H(A, C) over the AAD, the ciphertext and their bit lengths.
+# GHASH_H(A, C) over the AAD, the ciphertext prefix ct[0..ct-len) and their bit lengths.
 # local
-def acr_tls__ghash(h: str, aad: str, ct: str) -> str:
-    y = acr_tls__ghash_blocks(h, aad, acr_tls__zero_bytes(16), 0)
-    y_2 = acr_tls__ghash_blocks(h, ct, y, 0)
-    return acr_tls__gf128_mul(acr_tls__block16_xor(y_2, (acr_tls__ghash_bit_length(al_len(aad)) + acr_tls__ghash_bit_length(al_len(ct)))), h)
+def acr_tls__ghash(h: str, aad: str, ct: str, ct_len: int) -> str:
+    return acr_tls__ghash_loop(aad, 0, al_len(aad), [
+        cons(ct, ct_len),
+        cons((acr_tls__ghash_bit_length(al_len(aad)) + acr_tls__ghash_bit_length(ct_len)), 16)
+    ], acr_tls__bswap32(bytes_u32_at(h, 0)), acr_tls__bswap32(bytes_u32_at(h, 4)), acr_tls__bswap32(bytes_u32_at(h, 8)), acr_tls__bswap32(bytes_u32_at(h, 12)), 0, 0, 0, 0)
 
-# CTR keystream XOR from counter block nonce||ctr, incrementing only the low 32 bits (inc32).
+# CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
+# incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
 # local
-def acr_tls__aes_gcm_ctr(data: str, ks: str, sbox: str, nonce: str, ctr: int, off: int, acc: list[str]) -> str:
-    n = al_len(data)
-    if (off >= n):
+def acr_tls__aes_gcm_ctr(sbox: str, ks: AcrTls__AesKeys, n0: int, n1: int, n2: int, data: str, off: int, end: int, ctr: int, acc: list[str]) -> str:
+    rem = al_wrap((end - off))
+    if (rem <= 0):
         return bytes_concat(reverse(acc))
+    elif (rem >= 16):
+        return acr_tls__aes_gcm_ctr(sbox, ks, n0, n1, n2, data, al_wrap((off + 16)), end, (al_wrap((ctr + 1)) & 4294967295), cons(acr_tls__aes_xor_block(sbox, ks, n0, n1, n2, acr_tls__bswap32(ctr), data, off), acc))
     else:
-        pad = acr_tls__aes128_block((nonce + acr_tls__bytes_u32_be(ctr)), ks, sbox)
-        out = (
-            acr_tls__block16_xor(al_sub(data, off, al_wrap((off + 16))), pad)
-            if (al_wrap((off + 16)) <= n)
-            else acr_tls__bytes_xor(al_sub(data, off, n), al_sub(pad, 0, al_wrap((n - off))))
+        return bytes_concat(
+            reverse(
+                cons(
+                    acr_tls__bytes_xor(al_sub(data, off, end), al_sub((acr_tls__aes_xor_block(sbox, ks, n0, n1, n2, acr_tls__bswap32(ctr), acr_tls__zero_bytes(16), 0)), 0, rem)),
+                    acc
+                )
+            )
         )
-        return acr_tls__aes_gcm_ctr(data, ks, sbox, nonce, (al_wrap((ctr + 1)) & 4294967295), al_wrap((off + 16)), cons(out, acc))
 
-# Tag for ciphertext ct: GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
+# Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
 # local
-def acr_tls__aes_gcm_tag(ks: str, sbox: str, nonce: str, aad: str, ct: str) -> str:
-    return acr_tls__block16_xor(acr_tls__ghash(acr_tls__aes128_block(acr_tls__zero_bytes(16), ks, sbox), aad, ct), acr_tls__aes128_block((nonce + acr_tls__bytes_u32_be(1)), ks, sbox))
+def acr_tls__aes_gcm_tag(sbox: str, ks: AcrTls__AesKeys, nonce: str, aad: str, ct: str, ct_len: int) -> str:
+    return acr_tls__block16_xor(acr_tls__ghash(acr_tls__aes128_block(sbox, ks, acr_tls__zero_bytes(16)), aad, ct, ct_len), acr_tls__aes128_block(sbox, ks, (al_sub(nonce, 0, 12) + acr_tls__bytes_u32_be(1))))
 
 # Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
 # local
@@ -1537,23 +2575,22 @@ def acr_tls__aes128_gcm_encrypt(key: str, nonce: str, aad: str, plaintext: str) 
         raise RuntimeError("AES-128-GCM requires a 16-byte key and a 12-byte nonce")
     else:
         sbox = acr_tls__aes_sbox()
-        ks = acr_tls__aes128_key_schedule(key, sbox)
-        ct = acr_tls__aes_gcm_ctr(plaintext, ks, sbox, nonce, 2, 0, None)
-        return (ct + acr_tls__aes_gcm_tag(ks, sbox, nonce, aad, ct))
+        ks = acr_tls__aes128_key_schedule(sbox, key)
+        ct = acr_tls__aes_gcm_ctr(sbox, ks, bytes_u32_at(nonce, 0), bytes_u32_at(nonce, 4), bytes_u32_at(nonce, 8), plaintext, 0, al_len(plaintext), 2, None)
+        return (ct + acr_tls__aes_gcm_tag(sbox, ks, nonce, aad, ct, al_len(ct)))
 
 # AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
-# constant time before any plaintext is produced).
+# constant time over the ciphertext prefix in place, before any plaintext is produced).
 def acr_tls__aes128_gcm_decrypt(key: str, nonce: str, aad: str, ciphertext_tag: str) -> str | None:
     total = al_len(ciphertext_tag)
     if ((total < 16) or (not al_truthy(acr_tls__aes_gcm_inputs_ok(key, nonce, al_wrap((total - 16)))))):
         return None
     else:
-        ct = al_sub(ciphertext_tag, 0, al_wrap((total - 16)))
-        tag = al_sub(ciphertext_tag, al_wrap((total - 16)), total)
+        ct_len = al_wrap((total - 16))
         sbox = acr_tls__aes_sbox()
-        ks = acr_tls__aes128_key_schedule(key, sbox)
-        if al_truthy(acr_tls__bytes_ct_eq(tag, acr_tls__aes_gcm_tag(ks, sbox, nonce, aad, ct))):
-            return acr_tls__aes_gcm_ctr(ct, ks, sbox, nonce, 2, 0, None)
+        ks = acr_tls__aes128_key_schedule(sbox, key)
+        if al_truthy(acr_tls__bytes_ct_eq(al_sub(ciphertext_tag, ct_len, total), acr_tls__aes_gcm_tag(sbox, ks, nonce, aad, ciphertext_tag, ct_len))):
+            return acr_tls__aes_gcm_ctr(sbox, ks, bytes_u32_at(nonce, 0), bytes_u32_at(nonce, 4), bytes_u32_at(nonce, 8), ciphertext_tag, 0, ct_len, 2, None)
         else:
             return None
 
@@ -5870,6 +6907,22 @@ def acr_tls__tls_opt_flag(opts: dict[str, str], key: str) -> bool:
 # clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
 # !caps: (!io !fs-ro)
 def acr_tls__acr_tls_accept_opts(lfd: int, cert_der: str, key: str, opts: dict[str, str]) -> AcrTls__TLSConnection | None:
+    cfg = acr_tls__acr_tls_server_cfg_opts(cert_der, key, opts)
+    timeout = acr_tls__tls_opt_ms(opts, sym("timeout-ms"), 10000)
+    if ((cfg is None) or (timeout < 0)):
+        return None
+    else:
+        fd = acr_tcp_accept(lfd, timeout)
+        if (fd is None):
+            return None
+        else:
+            return acr_tls__tls_server_hs(fd, cfg, acr_tls__tls_deadline(timeout))
+
+# Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+# client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+# acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+# !caps: (!io !fs-ro)
+def acr_tls__acr_tls_server_cfg_opts(cert_der: str, key: str, opts: dict[str, str]) -> AcrTls__TLSServerCfg | None:
     kind_s = al_map_get_or(opts, sym("key-kind"), "ed25519")
     kind = (sym("p256") if al_equal(kind_s, "p256") else (sym("ed25519") if al_equal(kind_s, "ed25519") else sym("none")))
     alpn_s = al_map_get_or(opts, sym("alpn"), "")
@@ -5893,19 +6946,22 @@ def acr_tls__acr_tls_accept_opts(lfd: int, cert_der: str, key: str, opts: dict[s
         (al_truthy(required) and (roots is None))):
         return None
     else:
-        fd = acr_tcp_accept(lfd, timeout)
-        if (fd is None):
-            return None
-        else:
-            return acr_tls__tls_server_hs(fd, acr_tls__make_tlsservercfg(
-                [cert_der],
-                key,
-                kind,
-                acr_tls__tls_alpn_csv(alpn_s, 0, None),
-                roots,
-                required,
-                pref
-            ), acr_tls__tls_deadline(timeout))
+        return acr_tls__make_tlsservercfg(
+            [cert_der],
+            key,
+            kind,
+            acr_tls__tls_alpn_csv(alpn_s, 0, None),
+            roots,
+            required,
+            pref
+        )
+
+# Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+# accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+# timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+# !caps: (!io !fs-ro)
+def acr_tls__acr_tls_accept_fd_opts(fd: int, cfg: AcrTls__TLSServerCfg, timeout_ms: int) -> AcrTls__TLSConnection | None:
+    return acr_tls__tls_server_hs(fd, cfg, acr_tls__tls_deadline(timeout_ms))
 
 # Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
 # configured one if offered), provided it offers this key's signature scheme and, when both sides list

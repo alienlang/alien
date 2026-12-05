@@ -1,7 +1,8 @@
-% [Alien pure view (erlang) | 209 fns, 26 structs | 87 effectful]
-% effects: spawn=11
+% [Alien pure view (erlang) | 240 fns, 28 structs | 96 effectful]
+% effects: spawn=12
 -module(acr_grpc).
--export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_binary_metadata_values/2, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_emit/2, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
+-export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_binary_metadata_values/2, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_emit/2, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
+-export_type([gshs/0]).
 
 %% An established TLS 1.3 ALPN h2 link: the actor-backed H2 transport, the writer's control handle,
 %% and the negotiated cipher suite, ALPN protocol and peer certificate (DER, "" when none).
@@ -27,10 +28,12 @@
 %% Outcome of a server-streaming call: like GrpcResponse but with every received message in order.
 -record(grpcstreamresponse, {status, message, messages, headers, trailers}).
 
-%% Server bounds: message sizes, streams per connection, RPC lifetime (0 = only grpc-timeout),
-%% TLS acceptor count and handshake timeout. The manager allows 256 live connections per server
-%% and closes idle stream-less connections cleanly after 15 s.
--record(grpcserveropts, {max_recv, max_send, max_streams, max_handler_ms, acceptors, handshake_ms}).
+%% Server bounds: message sizes (clamped to the 16 MiB framing limit), streams per connection, RPC
+%% lifetime (0 = only grpc-timeout), acceptors (kept for compatibility; TLS servers now run one accept
+%% loop with a handshake actor per socket, at most 256 at once), handshake timeout, and the idle budget:
+%% a connection with no running handler that makes no request or response progress for idle-ms is
+%% closed with GOAWAY, and a stalled incomplete request is cancelled. 256 live connections per server.
+-record(grpcserveropts, {max_recv, max_send, max_streams, max_handler_ms, acceptors, handshake_ms, idle_ms}).
 
 %% A connected gRPC client: the multiplexed HTTP/2 client, its transport, the TLS control handle (nil
 %% for h2c), and the negotiated TLS metadata (cipher 0 and "" fields for h2c).
@@ -40,12 +43,16 @@
 -record(grpcserver, {lfd, port, mgr}).
 
 %% Per-stream server state: request path, headers and body chunks, receive window accounting,
-%% dispatch and watcher, send window, queued response bytes, pending trailers, and an emit waiter.
--record(gsstream, {path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline}).
+%% dispatch and watcher, send window, queued response bytes, pending trailers, an emit waiter, the
+%% RPC deadline, and when the stream last received request bytes (for stalled-request cancellation).
+-record(gsstream, {path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at}).
 
 %% Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes
-%% (newest first) written once per handled message.
--record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes, opts, peer_cert, preface_until, cont_at}).
+%% (newest first) written once per handled message. progress-at is the last progress event (first
+%% SETTINGS, handler start or finish, response DATA, or gs-rx-unit request body bytes); activity counts
+%% those events and rx-progress the body bytes since the last unit. watchers holds every live handler
+%% watcher, including cancelled ones.
+-record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers}).
 
 %% Validated request header block: err is "" when well-formed.
 -record(gsreqhdrs, {err, pseudo, headers}).
@@ -61,6 +68,10 @@
 
 %% A bounded in-progress post-handshake message, with fragments held newest first.
 -record(grpctlspost, {parts, have, need}).
+
+%% Server manager state: routes, bounds, live connections, and the count of acceptor loops (the h2c
+%% accept loop or the TLS handshake pool) that have not reported done.
+-record(gsmgr, {routes, opts, conns, loops}).
 
 %% Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol.
 %% -type grpctlsctl() :: {grpctlskeyupdate, boolean()} | {grpctlspeerupdated}.
@@ -87,6 +98,9 @@
 %% Messages handled by the server manager actor that owns every live connection.
 %% -type gsmgrmsg() :: {gsmgraccept, acr_h2:h2transport(), string(), pid(), integer()} | {gsmgracceptordone} | {gsmgrstop, pid()}.
 
+%% Report from a TLS handshake actor to its accept loop: its socket is no longer the loop's to close.
+%% -type gspoolmsg() :: {gshsdone, pid()}.
+
 %% Acknowledgement transfers transport ownership; the acceptor closes on refusal or timeout.
 %% -type gsacceptack() :: {gsacceptacked, integer(), boolean()}.
 
@@ -95,6 +109,9 @@
 
 %% Live connections: coordinator pid to its transport (closed by the manager if the coordinator crashes).
 %% -type gsconns() :: #{pid() => acr_h2:h2transport()}.
+
+%% In-flight TLS handshakes: handshake actor to the accepted socket the loop still owns.
+-type gshs() :: #{pid() => integer()}.
 
 %% One-shot replies isolate late admission, completion and reset messages from the next call.
 %% -type grpccallreply() :: {grpccalldone, pid(), acr_h2:h2result()}.
@@ -325,7 +342,7 @@ grpcstreamresponse_with_headers(Rec, Val) -> Rec#grpcstreamresponse{headers = Va
 grpcstreamresponse_trailers(#grpcstreamresponse{trailers = Val}) -> Val.
 grpcstreamresponse_with_trailers(Rec, Val) -> Rec#grpcstreamresponse{trailers = Val}.
 
-make_grpcserveropts(MaxRecv, MaxSend, MaxStreams, MaxHandlerMs, Acceptors, HandshakeMs) -> #grpcserveropts{max_recv = MaxRecv, max_send = MaxSend, max_streams = MaxStreams, max_handler_ms = MaxHandlerMs, acceptors = Acceptors, handshake_ms = HandshakeMs}.
+make_grpcserveropts(MaxRecv, MaxSend, MaxStreams, MaxHandlerMs, Acceptors, HandshakeMs, IdleMs) -> #grpcserveropts{max_recv = MaxRecv, max_send = MaxSend, max_streams = MaxStreams, max_handler_ms = MaxHandlerMs, acceptors = Acceptors, handshake_ms = HandshakeMs, idle_ms = IdleMs}.
 grpcserveropts_p(X) -> is_record(X, grpcserveropts).
 grpcserveropts_max_recv(#grpcserveropts{max_recv = Val}) -> Val.
 grpcserveropts_with_max_recv(Rec, Val) -> Rec#grpcserveropts{max_recv = Val}.
@@ -339,6 +356,8 @@ grpcserveropts_acceptors(#grpcserveropts{acceptors = Val}) -> Val.
 grpcserveropts_with_acceptors(Rec, Val) -> Rec#grpcserveropts{acceptors = Val}.
 grpcserveropts_handshake_ms(#grpcserveropts{handshake_ms = Val}) -> Val.
 grpcserveropts_with_handshake_ms(Rec, Val) -> Rec#grpcserveropts{handshake_ms = Val}.
+grpcserveropts_idle_ms(#grpcserveropts{idle_ms = Val}) -> Val.
+grpcserveropts_with_idle_ms(Rec, Val) -> Rec#grpcserveropts{idle_ms = Val}.
 
 make_grpcclient(H2, Transport, Ctl, Authority, Cipher, Alpn, PeerCert) -> #grpcclient{h2 = H2, transport = Transport, ctl = Ctl, authority = Authority, cipher = Cipher, alpn = Alpn, peer_cert = PeerCert}.
 grpcclient_p(X) -> is_record(X, grpcclient).
@@ -366,7 +385,7 @@ grpcserver_with_port(Rec, Val) -> Rec#grpcserver{port = Val}.
 grpcserver_mgr(#grpcserver{mgr = Val}) -> Val.
 grpcserver_with_mgr(Rec, Val) -> Rec#grpcserver{mgr = Val}.
 
-make_gsstream(Path, Headers, Chunks, RecvBytes, RecvWin, Unacked, RemoteClosed, Watcher, SendWin, RespStarted, Out, OutOff, OutBytes, Trailers, Finished, Waiter, Deadline) -> #gsstream{path = Path, headers = Headers, chunks = Chunks, recv_bytes = RecvBytes, recv_win = RecvWin, unacked = Unacked, remote_closed = RemoteClosed, watcher = Watcher, send_win = SendWin, resp_started = RespStarted, out = Out, out_off = OutOff, out_bytes = OutBytes, trailers = Trailers, finished = Finished, waiter = Waiter, deadline = Deadline}.
+make_gsstream(Path, Headers, Chunks, RecvBytes, RecvWin, Unacked, RemoteClosed, Watcher, SendWin, RespStarted, Out, OutOff, OutBytes, Trailers, Finished, Waiter, Deadline, RxAt) -> #gsstream{path = Path, headers = Headers, chunks = Chunks, recv_bytes = RecvBytes, recv_win = RecvWin, unacked = Unacked, remote_closed = RemoteClosed, watcher = Watcher, send_win = SendWin, resp_started = RespStarted, out = Out, out_off = OutOff, out_bytes = OutBytes, trailers = Trailers, finished = Finished, waiter = Waiter, deadline = Deadline, rx_at = RxAt}.
 gsstream_p(X) -> is_record(X, gsstream).
 gsstream_path(#gsstream{path = Val}) -> Val.
 gsstream_with_path(Rec, Val) -> Rec#gsstream{path = Val}.
@@ -402,8 +421,10 @@ gsstream_waiter(#gsstream{waiter = Val}) -> Val.
 gsstream_with_waiter(Rec, Val) -> Rec#gsstream{waiter = Val}.
 gsstream_deadline(#gsstream{deadline = Val}) -> Val.
 gsstream_with_deadline(Rec, Val) -> Rec#gsstream{deadline = Val}.
+gsstream_rx_at(#gsstream{rx_at = Val}) -> Val.
+gsstream_with_rx_at(Rec, Val) -> Rec#gsstream{rx_at = Val}.
 
-make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, Routes, Opts, PeerCert, PrefaceUntil, ContAt) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, routes = Routes, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt}.
+make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, Routes, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, Watchers) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, routes = Routes, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, watchers = Watchers}.
 gsconn_p(X) -> is_record(X, gsconn).
 gsconn_tr(#gsconn{tr = Val}) -> Val.
 gsconn_with_tr(Rec, Val) -> Rec#gsconn{tr = Val}.
@@ -447,6 +468,14 @@ gsconn_preface_until(#gsconn{preface_until = Val}) -> Val.
 gsconn_with_preface_until(Rec, Val) -> Rec#gsconn{preface_until = Val}.
 gsconn_cont_at(#gsconn{cont_at = Val}) -> Val.
 gsconn_with_cont_at(Rec, Val) -> Rec#gsconn{cont_at = Val}.
+gsconn_progress_at(#gsconn{progress_at = Val}) -> Val.
+gsconn_with_progress_at(Rec, Val) -> Rec#gsconn{progress_at = Val}.
+gsconn_activity(#gsconn{activity = Val}) -> Val.
+gsconn_with_activity(Rec, Val) -> Rec#gsconn{activity = Val}.
+gsconn_rx_progress(#gsconn{rx_progress = Val}) -> Val.
+gsconn_with_rx_progress(Rec, Val) -> Rec#gsconn{rx_progress = Val}.
+gsconn_watchers(#gsconn{watchers = Val}) -> Val.
+gsconn_with_watchers(Rec, Val) -> Rec#gsconn{watchers = Val}.
 
 make_gsreqhdrs(Err, Pseudo, Headers) -> #gsreqhdrs{err = Err, pseudo = Pseudo, headers = Headers}.
 gsreqhdrs_p(X) -> is_record(X, gsreqhdrs).
@@ -548,7 +577,8 @@ hex_val(C) ->
         end
     end.
 
-%% Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding).
+%% Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
+%% or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
 % local
 % -spec pct_enc_loop(string(), integer(), integer(), list(string())) -> string().
 pct_enc_loop(S, I, N, Acc) ->
@@ -560,7 +590,10 @@ pct_enc_loop(S, I, N, Acc) ->
                 S,
                 al_wrap((I + 1)),
                 N,
-                al_cons(case ((C < 32) orelse (C > 126) orelse (C =:= 37)) of
+                al_cons(case ((C < 32) orelse
+                    (C > 126) orelse
+                    (C =:= 37) orelse
+                    ((C =:= 32) andalso ((I =:= 0) orelse (I =:= al_wrap((N - 1)))))) of
                     true -> ("%" ++ hex_char((C bsr 4)) ++ hex_char((C band 15)));
                     false -> al_sub(S, I, al_wrap((I + 1)))
                 end, Acc)
@@ -771,12 +804,22 @@ grpc_parse_timeout(S) ->
             end
     end.
 
-%% Format a positive millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+%% Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+%% one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
 % -spec grpc_format_timeout(integer()) -> string().
 grpc_format_timeout(Ms) ->
-    case (Ms =< 99999999) of
-        true -> (al_str(Ms) ++ "m");
-        false -> (al_str(imin(ceil_div(Ms, 1000), 99999999)) ++ "S")
+    case (Ms =< 0) of
+        true -> "0m";
+        false -> case (Ms =< 99999999) of
+            true -> (al_str(Ms) ++ "m");
+            false -> (al_str(imin(
+    al_wrap((al_wrap(al_div(Ms, 1000)) + case (al_mod(Ms, 1000) =:= 0) of
+        true -> 0;
+        false -> 1
+    end)),
+    99999999
+)) ++ "S")
+        end
     end.
 
 %% Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
@@ -865,7 +908,8 @@ md_reserved(K) ->
     end.
 
 %% Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
-%% are dropped, "-bin" values are Base64-encoded, and other values must be printable ASCII.
+%% are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
+%% (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
 % local
 % -spec md_to_wire(#{string() => string()}, list(string()), list({string(), string()})) -> list({string(), string()}).
 md_to_wire(Md, Keys, Acc) ->
@@ -874,7 +918,12 @@ md_to_wire(Md, Keys, Acc) ->
         false ->
             K0 = al_car(Keys),
             K = string:lowercase(K0),
-            V = maps:get(K0, Md, nil),
+            V0 = maps:get(K0, Md, nil),
+            Start = md_left(V0, 0, al_len(V0)),
+            V = case al_truthy(ends_with(K, "-bin")) of
+                true -> V0;
+                false -> al_sub(V0, Start, md_right(V0, Start, al_len(V0)))
+            end,
             case ((not al_truthy(md_name_ok(K))) orelse al_truthy(md_reserved(K))) of
                 true -> md_to_wire(Md, al_cdr(Keys), Acc);
                 false -> case al_truthy(ends_with(K, "-bin")) of
@@ -1058,11 +1107,50 @@ route_p(Routes, Path) ->
     (maps:is_key(Path, grpcroutes_unary(Routes)) orelse
         maps:is_key(Path, grpcroutes_stream(Routes))).
 
-%% Default server bounds: 4 MiB messages, 100 streams, no extra handler limit, 4 TLS acceptors, 10 s
-%% TLS handshakes.
+%% Default server bounds: 4 MiB messages, 100 streams, no extra handler limit, acceptors 4 (unused),
+%% 10 s TLS handshakes, 15 s idle budget.
 % -spec grpc_default_server_opts() -> grpcserveropts().
 grpc_default_server_opts() ->
-    make_grpcserveropts(4194304, 4194304, 100, 0, 4, 10000).
+    make_grpcserveropts(4194304, 4194304, 100, 0, 4, 10000, 15000).
+
+%% Largest gRPC message the 5-byte framing carries (16 MiB); max-recv and max-send are clamped to it.
+% -spec grpc_max_message() -> integer().
+grpc_max_message() ->
+    16777216.
+
+%% Clamp v into [lo, hi], replacing a non-positive value with dflt first.
+% local
+% -spec clamp_opt(integer(), integer(), integer(), integer()) -> integer().
+clamp_opt(V, Dflt, Lo, Hi) ->
+    X = case (V > 0) of
+        true -> V;
+        false -> Dflt
+    end,
+    case (X < Lo) of
+        true -> Lo;
+        false -> case (X > Hi) of
+            true -> Hi;
+            false -> X
+        end
+    end.
+
+%% Normalize server bounds once at start: message limits within the framing limit, at least one
+%% stream, acceptors within 1..256, and positive handshake and idle budgets.
+% local
+% -spec gs_norm_opts(grpcserveropts()) -> grpcserveropts().
+gs_norm_opts(O) ->
+    make_grpcserveropts(
+        clamp_opt(grpcserveropts_max_recv(O), 4194304, 1, grpc_max_message()),
+        clamp_opt(grpcserveropts_max_send(O), 4194304, 1, grpc_max_message()),
+        clamp_opt(grpcserveropts_max_streams(O), 100, 1, 2147483647),
+        case (grpcserveropts_max_handler_ms(O) > 0) of
+            true -> imin(grpcserveropts_max_handler_ms(O), 1000000000);
+            false -> 0
+        end,
+        clamp_opt(grpcserveropts_acceptors(O), 4, 1, 256),
+        clamp_opt(grpcserveropts_handshake_ms(O), 10000, 1, 86400000),
+        clamp_opt(grpcserveropts_idle_ms(O), 15000, 1, 86400000)
+    ).
 
 make_grpctlsdir(Secret, Key, Iv, SeqHi, SeqLo) -> #grpctlsdir{secret = Secret, key = Key, iv = Iv, seq_hi = SeqHi, seq_lo = SeqLo}.
 grpctlsdir_p(X) -> is_record(X, grpctlsdir).
@@ -1992,6 +2080,13 @@ gs_reject_http(St, Sid, Es, Status) ->
 gs_put(St, Sid, S) ->
     gsconn_with_streams(St, al_put(gsconn_streams(St), Sid, S)).
 
+%% Largest DATA payload sent per frame, whatever SETTINGS_MAX_FRAME_SIZE the peer allows, so one frame
+%% can never overshoot the per-iteration drain cap.
+% local
+% -spec gs_data_frame_max() -> integer().
+gs_data_frame_max() ->
+    16384.
+
 %% Send one DATA frame for stream s when windows allow, returning the updated connection and stream.
 % local
 % -spec gs_send_one(gsconn(), integer(), gsstream()) -> gspass().
@@ -2003,7 +2098,10 @@ gs_send_one(St, Sid, S) ->
             Head = al_car(Out),
             Off = gsstream_out_off(S),
             Rem = al_wrap((al_len(Head) - Off)),
-            Avail = imin(imin(gsconn_conn_send_win(St), gsstream_send_win(S)), imin(gsconn_peer_max_frame(St), Rem)),
+            Avail = imin(
+                imin(gsconn_conn_send_win(St), gsstream_send_win(S)),
+                imin(imin(gsconn_peer_max_frame(St), gs_data_frame_max()), Rem)
+            ),
             case (Avail =< 0) of
                 true -> make_gspass(St, nil);
                 false ->
@@ -2032,10 +2130,11 @@ gs_send_one(St, Sid, S) ->
                         gsstream_trailers(S),
                         gsstream_finished(S),
                         gsstream_waiter(S),
-                        gsstream_deadline(S)
+                        gsstream_deadline(S),
+                        gsstream_rx_at(S)
                     ),
                     St1 = gs_push(
-                        gsconn_with_conn_send_win(St, al_wrap((gsconn_conn_send_win(St) - Avail))),
+                        gs_bump(gsconn_with_conn_send_win(St, al_wrap((gsconn_conn_send_win(St) - Avail)))),
                         acr_h2:acr_h2_encode_frame(0, 0, Sid, al_sub(Head, Off, Noff))
                     ),
                     make_gspass(gs_put(St1, Sid, S1), true)
@@ -2095,15 +2194,45 @@ gs_drain_pass(St, Sids, Progressed) ->
             end
     end.
 
-%% Send queued DATA across all streams until everything is out or the windows block.
+%% Most response DATA bytes queued by one drain, so the coordinator returns to its loop (deadlines,
+%% resets, window updates) between socket writes to a slow reader.
+% local
+% -spec gs_drain_cap() -> integer().
+gs_drain_cap() ->
+    1048576.
+
+%% Drain passes until nothing progresses or gs-drain-cap bytes left the connection window since win0.
+% local
+% !caps: !actors
+% -spec gs_drain_from(gsconn(), integer()) -> gsconn().
+gs_drain_from(St, Win0) ->
+    R = gs_drain_pass(St, maps:keys(gsconn_streams(St)), nil),
+    case (al_truthy(gspass_progressed(R)) andalso
+        (al_wrap((Win0 - gsconn_conn_send_win(gspass_st(R)))) < gs_drain_cap())) of
+        true -> gs_drain_from(gspass_st(R), Win0);
+        false -> gspass_st(R)
+    end.
+
+%% Send queued DATA round-robin until everything is out, the windows block, or the drain cap is hit.
 % local
 % !caps: !actors
 % -spec gs_drain(gsconn()) -> gsconn().
 gs_drain(St) ->
-    R = gs_drain_pass(St, maps:keys(gsconn_streams(St)), nil),
-    case al_truthy(gspass_progressed(R)) of
-        true -> gs_drain(gspass_st(R));
-        false -> gspass_st(R)
+    gs_drain_from(St, gsconn_conn_send_win(St)).
+
+%% True when some stream still has queued DATA the current windows allow sending.
+% local
+% -spec gs_sendable_p(gsconn(), list(integer())) -> boolean().
+gs_sendable_p(St, Ks) ->
+    case ((Ks =:= nil orelse Ks =:= []) orelse (gsconn_conn_send_win(St) =< 0)) of
+        true -> nil;
+        false -> case al_truthy(begin
+            S = maps:get(al_car(Ks), gsconn_streams(St), nil),
+            ((not al_null(gsstream_out(S))) andalso (gsstream_send_win(S) > 0))
+        end) of
+            true -> true;
+            false -> gs_sendable_p(St, al_cdr(Ks))
+        end
     end.
 
 %% Queue one encoded gRPC message on stream sid, sending the response HEADERS first if needed.
@@ -2131,7 +2260,8 @@ gs_queue_msg(St, Sid, S, Wire) ->
         gsstream_trailers(S),
         gsstream_finished(S),
         gsstream_waiter(S),
-        gsstream_deadline(S)
+        gsstream_deadline(S),
+        gsstream_rx_at(S)
     ),
     gs_put(St1, Sid, S1).
 
@@ -2149,10 +2279,10 @@ gs_on_emit(St, Sid, Data, ReplyTo, Token) ->
         St;
         false -> case (al_len(Data) > grpcserveropts_max_send(gsconn_opts(St))) of
             true -> gs_ack(Waiter, nil),
-            St;
+            gs_on_finish(St, Sid, 8, "response message exceeds max send message size", "", nil, #{});
             false -> case acr_proto:grpc_encode_frame(nil, Data) of
                 _ -> gs_ack(Waiter, nil),
-                St;
+                gs_on_finish(St, Sid, 8, "response message exceeds gRPC framing limit", "", nil, #{});
                 _ -> St1 = gs_queue_msg(St, Sid, maps:get(Sid, Ss, nil), wire),
                 S1 = maps:get(Sid, gsconn_streams(St1), nil),
                 St2 = gs_put(St1, Sid, gsstream_with_waiter(S1, Waiter)),
@@ -2177,27 +2307,36 @@ gs_on_finish(St, Sid, Status, Message, Payload, Unary, Md) ->
                     ((Status =:= 0) andalso (al_len(Payload) > grpcserveropts_max_send(gsconn_opts(St))));
                 false -> nil
             end,
-            Status1 = case al_truthy(TooBig) of
+            Framed = case (al_truthy(Unary) andalso (Status =:= 0) andalso (not al_truthy(TooBig))) of
+                true ->
+                    case acr_proto:grpc_encode_frame(nil, Payload) of
+                        _ -> w;
+                        _ -> nil;
+                        _ -> nil
+                    end;
+                false -> ""
+            end,
+            Status1 = case (al_truthy(TooBig) orelse (Framed =:= nil orelse Framed =:= [])) of
                 true -> 8;
                 false -> Status
             end,
             Message1 = case al_truthy(TooBig) of
                 true -> "response exceeds max send message size";
-                false -> Message
+                false -> case (Framed =:= nil orelse Framed =:= []) of
+                    true -> "response exceeds gRPC framing limit";
+                    false -> Message
+                end
             end,
-            Wire = case (al_truthy(Unary) andalso (Status1 =:= 0)) of
-                true ->
-                    case acr_proto:grpc_encode_frame(nil, Payload) of
-                        _ -> w;
-                        _ -> "";
-                        _ -> nil
-                    end;
-                false -> ""
+            Wire = case (Framed =:= nil orelse Framed =:= []) of
+                true -> "";
+                false -> Framed
             end,
-            St1 = case (al_len(Wire) > 0) of
-                true -> gs_queue_msg(St, Sid, maps:get(Sid, Ss, nil), Wire);
-                false -> St
-            end,
+            St1 = gs_bump(
+                case (al_len(Wire) > 0) of
+                    true -> gs_queue_msg(St, Sid, maps:get(Sid, Ss, nil), Wire);
+                    false -> St
+                end
+            ),
             S1 = maps:get(Sid, gsconn_streams(St1), nil),
             case ((not al_truthy(gsstream_resp_started(S1))) andalso al_null(gsstream_out(S1))) of
                 true -> gs_drop(gs_trailers_only(St1, Sid, Status1, Message1, Md), Sid);
@@ -2271,6 +2410,17 @@ gs_run_handler(Coord, Sid, Routes, Path, Req, Md) ->
         false -> gs_run_stream(Coord, Sid, maps:get(Path, grpcroutes_stream(Routes), nil), Req, Md)
     end.
 
+%% Kill the handler and exit only once it is really gone (a handler in dirty I/O dies late), so the
+%% watcher's exit, which frees the coordinator's in-flight slot, never precedes the handler's.
+% local
+% !caps: (!actors !try)
+% -spec gs_kill_handler(pid()) -> atom().
+gs_kill_handler(Hp) ->
+    acr_supervisor:exit_actor(Hp, kill),
+    receive
+        [down, P, _] when (P =:= Hp) -> cancelled
+    end.
+
 %% Translate handler crashes and cancel the handler if its stream or coordinator goes away.
 % local
 % !caps: (!actors !try)
@@ -2278,10 +2428,8 @@ gs_run_handler(Coord, Sid, Routes, Path, Req, Md) ->
 gs_watch(Coord, Sid, Hp) ->
     receive
         {gshandlerfin} -> done;
-        {gswatchcancel} -> acr_supervisor:exit_actor(Hp, kill),
-        cancelled;
-        [down, P, _] when (P =:= Coord) -> acr_supervisor:exit_actor(Hp, kill),
-        cancelled;
+        {gswatchcancel} -> gs_kill_handler(Hp);
+        [down, P, _] when (P =:= Coord) -> gs_kill_handler(Hp);
         [down, P_1, _] when (P_1 =:= Hp) -> case al_truthy(grpc_send(Coord, {gsfinish, Sid, 2, "handler crashed", "", nil, #{}})) of
             true -> nil;
             false -> acr_supervisor:exit_actor(Coord, kill)
@@ -2361,8 +2509,60 @@ gs_expire(St, Sid, S) ->
         end
     end.
 
-%% Dispatch a stream whose request is complete: exactly one uncompressed message within max-recv
-%% is required (anything else is INTERNAL or RESOURCE_EXHAUSTED), then the handler actor starts.
+%% Validate a complete request body: exactly one uncompressed message within max-recv is required
+%% (anything else is INTERNAL or RESOURCE_EXHAUSTED), then the handler actor starts unless max-streams
+%% handlers (cancelled ones included) are still live, which keeps rapid resets bounded.
+% local
+% !caps: (!io !actors !dyn !try)
+% -spec gs_dispatch_body(gsconn(), integer(), gsstream(), string()) -> gsconn().
+gs_dispatch_body(St, Sid, S0, Body) ->
+    case acr_proto:grpc_decode_stream(Body) of
+        _ -> gs_drop(gs_trailers_only(St, Sid, 13, ("malformed grpc request frame: " ++ e), #{}), Sid);
+        _ -> case (not (al_len(frames) =:= 1)) of
+            true -> gs_drop(
+                gs_trailers_only(
+                    St,
+                    Sid,
+                    13,
+                    ("unary request must carry exactly one message, got " ++ al_str(al_len(frames))),
+                    #{}
+                ),
+                Sid
+            );
+            false -> case al_truthy(acr_proto:grpcframe_compressed(al_car(frames))) of
+                true -> gs_drop(gs_trailers_only(St, Sid, 13, "compressed message without grpc-encoding", #{}), Sid);
+                false -> case (al_len(acr_proto:grpcframe_payload(al_car(frames))) > grpcserveropts_max_recv(gsconn_opts(St))) of
+                    true -> gs_drop(gs_trailers_only(St, Sid, 8, "request exceeds max receive message size", #{}), Sid);
+                    false -> case (al_len(gsconn_watchers(St)) >= grpcserveropts_max_streams(gsconn_opts(St))) of
+                        true -> gs_drop(gs_trailers_only(St, Sid, 14, "too many in-flight handlers", #{}), Sid);
+                        false -> Md = gs_handler_md(St, gsstream_headers(S0)),
+                        case al_truthy(gs_expired_p(S0, acr_net:acr_monotonic_ns())) of
+                            true -> gs_expire(St, Sid, S0);
+                            false ->
+                                W = gs_spawn_handler(
+                                    self(),
+                                    Sid,
+                                    gsconn_routes(St),
+                                    gsstream_path(S0),
+                                    acr_proto:grpcframe_payload(al_car(frames)),
+                                    Md
+                                ),
+                                erlang:monitor(process, W),
+                                gs_put(
+                                    gs_bump(gsconn_with_watchers(St, al_put(gsconn_watchers(St), W, true))),
+                                    Sid,
+                                    gsstream_with_watcher(S0, W)
+                                )
+                        end
+                    end
+                end
+            end
+        end;
+        _ -> nil
+    end.
+
+%% Dispatch a stream whose request is complete; only a started handler counts as idle-budget progress,
+%% so malformed or empty requests cannot keep a connection alive.
 % local
 % !caps: (!io !actors !dyn !try)
 % -spec gs_dispatch(gsconn(), integer(), gsstream()) -> gsconn().
@@ -2370,44 +2570,12 @@ gs_dispatch(St, Sid, S) ->
     case al_truthy(gs_expired_p(S, acr_net:acr_monotonic_ns())) of
         true -> gs_expire(St, Sid, S);
         false ->
-            Body = bytes_concat(lists:reverse(gsstream_chunks(S))),
-            S0 = gsstream_with_chunks(S, nil),
-            case acr_proto:grpc_decode_stream(Body) of
-                _ -> gs_drop(gs_trailers_only(St, Sid, 13, ("malformed grpc request frame: " ++ e), #{}), Sid);
-                _ -> case (not (al_len(frames) =:= 1)) of
-                    true -> gs_drop(
-                        gs_trailers_only(
-                            St,
-                            Sid,
-                            13,
-                            ("unary request must carry exactly one message, got " ++ al_str(al_len(frames))),
-                            #{}
-                        ),
-                        Sid
-                    );
-                    false -> case al_truthy(acr_proto:grpcframe_compressed(al_car(frames))) of
-                        true -> gs_drop(gs_trailers_only(St, Sid, 13, "compressed message without grpc-encoding", #{}), Sid);
-                        false -> case (al_len(acr_proto:grpcframe_payload(al_car(frames))) > grpcserveropts_max_recv(gsconn_opts(St))) of
-                            true -> gs_drop(gs_trailers_only(St, Sid, 8, "request exceeds max receive message size", #{}), Sid);
-                            false -> Md = gs_handler_md(St, gsstream_headers(S0)),
-                            case al_truthy(gs_expired_p(S0, acr_net:acr_monotonic_ns())) of
-                                true -> gs_expire(St, Sid, S0);
-                                false ->
-                                    W = gs_spawn_handler(
-                                        self(),
-                                        Sid,
-                                        gsconn_routes(St),
-                                        gsstream_path(S0),
-                                        acr_proto:grpcframe_payload(al_car(frames)),
-                                        Md
-                                    ),
-                                    gs_put(St, Sid, gsstream_with_watcher(S0, W))
-                            end
-                        end
-                    end
-                end;
-                _ -> nil
-            end
+            gs_dispatch_body(
+                St,
+                Sid,
+                gsstream_with_chunks(S, nil),
+                bytes_concat(lists:reverse(gsstream_chunks(S)))
+            )
     end.
 
 %% Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
@@ -2433,6 +2601,25 @@ hv_ok_loop(V, I, N) ->
             true -> nil;
             false -> hv_ok_loop(V, al_wrap((I + 1)), N)
         end
+    end.
+
+%% True for ASCII SP or HTAB.
+% local
+% -spec ws_byte_p(integer()) -> boolean().
+ws_byte_p(C) ->
+    ((C =:= 32) orelse (C =:= 9)).
+
+%% RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
+%% SP or HTAB.
+% local
+% -spec hv_ok(string()) -> boolean().
+hv_ok(V) ->
+    N = al_len(V),
+    case al_truthy(hv_ok_loop(V, 0, N)) of
+        true ->
+            ((N =:= 0) orelse
+                (not (al_truthy(ws_byte_p(al_at(V, 0))) orelse al_truthy(ws_byte_p(al_at(V, al_wrap((N - 1))))))));
+        false -> nil
     end.
 
 %% True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
@@ -2488,7 +2675,7 @@ gs_parse_hdrs(Pairs, TrailersP, SeenReg, R, Frags) ->
             Hs = gsreqhdrs_headers(R),
             case (al_len(K) =:= 0) of
                 true -> make_gsreqhdrs_err(Ps, Hs, "empty header name");
-                false -> case (not al_truthy(hv_ok_loop(V, 0, al_len(V)))) of
+                false -> case (not al_truthy(hv_ok(V))) of
                     true -> make_gsreqhdrs_err(Ps, Hs, "invalid header value");
                     false -> case (al_at(K, 0) =:= 58) of
                         true -> case al_truthy(TrailersP) of
@@ -2597,7 +2784,8 @@ gs_open_stream(St, Sid, Pairs, Es, AtNs) ->
                                     nil,
                                     nil,
                                     nil,
-                                    gs_deadline(St, Hs, AtNs)
+                                    gs_deadline(St, Hs, AtNs),
+                                    AtNs
                                 ),
                                 St1 = gs_put(St, Sid, S),
                                 case al_truthy(gs_expired_p(S, acr_net:acr_monotonic_ns())) of
@@ -2723,7 +2911,8 @@ gs_finish_headers(St, Sid, Block, Es, AtNs) ->
                     false -> St2 = gsconn_with_last_sid(St1, Sid),
                     case al_truthy(gsconn_goaway_in(St2)) of
                         true -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 7));
-                        false -> case (al_len(gsconn_streams(St2)) >= grpcserveropts_max_streams(gsconn_opts(St2))) of
+                        false -> case ((al_len(gsconn_streams(St2)) >= grpcserveropts_max_streams(gsconn_opts(St2))) orelse
+                            (al_len(gsconn_watchers(St2)) >= grpcserveropts_max_streams(gsconn_opts(St2)))) of
                             true -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 7));
                             false -> gs_open_stream(St2, Sid, pairs, Es, AtNs)
                         end
@@ -2831,12 +3020,35 @@ gs_credit_conn(St, N) ->
         false -> gsconn_with_conn_unacked(St, Un)
     end.
 
+%% Request body bytes that count as one unit of idle-budget progress, so a 1-byte trickle cannot
+%% keep an otherwise idle connection alive.
+% local
+% -spec gs_rx_unit() -> integer().
+gs_rx_unit() ->
+    16384.
+
+%% Record one progress event (first SETTINGS, handler start or finish, response DATA, request body).
+% local
+% -spec gs_bump(gsconn()) -> gsconn().
+gs_bump(St) ->
+    gsconn_with_activity(St, al_wrap((gsconn_activity(St) + 1))).
+
+%% Count accepted request body bytes, recording progress once per gs-rx-unit bytes.
+% local
+% -spec gs_rx_credit(gsconn(), integer()) -> gsconn().
+gs_rx_credit(St, N) ->
+    Total = al_wrap((gsconn_rx_progress(St) + N)),
+    case (Total >= gs_rx_unit()) of
+        true -> gs_bump(gsconn_with_rx_progress(St, 0));
+        false -> gsconn_with_rx_progress(St, Total)
+    end.
+
 %% Handle DATA: enforce connection and stream receive windows, the request size bound and stream
 %% state, buffer the body, return window credit, and dispatch on END_STREAM.
 % local
 % !caps: (!io !actors !dyn !try)
-% -spec gs_on_data(gsconn(), acr_h2:h2frame()) -> gsconn() | nil.
-gs_on_data(St, Frame) ->
+% -spec gs_on_data(gsconn(), acr_h2:h2frame(), integer()) -> gsconn() | nil.
+gs_on_data(St, Frame, AtNs) ->
     Sid = acr_h2:h2frame_stream_id(Frame),
     Flags = acr_h2:h2frame_flags(Frame),
     Payload = acr_h2:h2frame_payload(Frame),
@@ -2848,7 +3060,7 @@ gs_on_data(St, Frame) ->
         false ->
             St0 = gs_credit_conn(gsconn_with_conn_recv_win(St, Cwin), N),
             Ss = gsconn_streams(St0),
-            case ((not maps:is_key(Sid, Ss)) andalso (Sid > gsconn_last_sid(St0))) of
+            case ((not maps:is_key(Sid, Ss)) andalso al_truthy(gs_idle_sid_p(St0, Sid))) of
                 true -> gs_fatal(St0, 1, "DATA on idle stream");
                 false -> case (not maps:is_key(Sid, Ss)) of
                     true -> St0;
@@ -2890,13 +3102,20 @@ gs_on_data(St, Frame) ->
                                         gsstream_trailers(S),
                                         gsstream_finished(S),
                                         gsstream_waiter(S),
-                                        gsstream_deadline(S)
+                                        gsstream_deadline(S),
+                                        case (al_len(Data) > 0) of
+                                            true -> AtNs;
+                                            false -> gsstream_rx_at(S)
+                                        end
                                     ),
                                     St1 = gs_put(
-                                        case al_truthy(Credit) of
-                                            true -> gs_push(St0, acr_h2:acr_h2_frame_window_update(Sid, Un));
-                                            false -> St0
-                                        end,
+                                        gs_rx_credit(
+                                            case al_truthy(Credit) of
+                                                true -> gs_push(St0, acr_h2:acr_h2_frame_window_update(Sid, Un));
+                                                false -> St0
+                                            end,
+                                            al_len(Data)
+                                        ),
                                         Sid,
                                         S1
                                     ),
@@ -2966,32 +3185,42 @@ gs_settings_loop(St, P, Off) ->
             end
     end.
 
+%% True for a stream ID that is still idle: every even ID (the server never pushes) and every odd ID
+%% above the highest one the client opened (RFC 9113 Sections 5.1 and 5.1.1).
+% local
+% -spec gs_idle_sid_p(gsconn(), integer()) -> boolean().
+gs_idle_sid_p(St, Sid) ->
+    (((Sid band 1) =:= 0) orelse (Sid > gsconn_last_sid(St))).
+
 %% Handle WINDOW_UPDATE for the connection or one stream, then send any DATA it unblocked.
 % local
 % !caps: (!io !actors !try)
 % -spec gs_on_window_update(gsconn(), integer(), integer()) -> gsconn() | nil.
 gs_on_window_update(St, Sid, Inc) ->
     Ss = gsconn_streams(St),
-    case (Inc =:= 0) of
-        true -> case (Sid =:= 0) of
-            true -> gs_fatal(St, 1, "zero connection WINDOW_UPDATE");
-            false -> gs_reset(St, Sid, 1)
-        end;
-        false -> case (Sid =:= 0) of
-            true -> Nw = al_wrap((gsconn_conn_send_win(St) + Inc)),
-            case (Nw > 2147483647) of
-                true -> gs_fatal(St, 3, "connection window overflow");
-                false -> gs_drain(gsconn_with_conn_send_win(St, Nw))
-            end;
-            false -> case maps:is_key(Sid, Ss) of
-                true -> Nw_1 = al_wrap((gsstream_send_win(maps:get(Sid, Ss, nil)) + Inc)),
-                case (Nw_1 > 2147483647) of
-                    true -> gs_reset(St, Sid, 3);
-                    false -> gs_drain(gs_put(St, Sid, gsstream_with_send_win(maps:get(Sid, Ss, nil), Nw_1)))
-                end;
-                false -> case (Sid > gsconn_last_sid(St)) of
-                    true -> gs_fatal(St, 1, "WINDOW_UPDATE on idle stream");
-                    false -> St
+    case ((Inc =:= 0) andalso (Sid =:= 0)) of
+        true -> gs_fatal(St, 1, "zero connection WINDOW_UPDATE");
+        false -> case ((Inc =:= 0) andalso (not maps:is_key(Sid, Ss)) andalso al_truthy(gs_idle_sid_p(St, Sid))) of
+            true -> gs_fatal(St, 1, "WINDOW_UPDATE on idle stream");
+            false -> case (Inc =:= 0) of
+                true -> gs_reset(St, Sid, 1);
+                false -> case (Sid =:= 0) of
+                    true -> Nw = al_wrap((gsconn_conn_send_win(St) + Inc)),
+                    case (Nw > 2147483647) of
+                        true -> gs_fatal(St, 3, "connection window overflow");
+                        false -> gs_drain(gsconn_with_conn_send_win(St, Nw))
+                    end;
+                    false -> case maps:is_key(Sid, Ss) of
+                        true -> Nw_1 = al_wrap((gsstream_send_win(maps:get(Sid, Ss, nil)) + Inc)),
+                        case (Nw_1 > 2147483647) of
+                            true -> gs_reset(St, Sid, 3);
+                            false -> gs_drain(gs_put(St, Sid, gsstream_with_send_win(maps:get(Sid, Ss, nil), Nw_1)))
+                        end;
+                        false -> case al_truthy(gs_idle_sid_p(St, Sid)) of
+                            true -> gs_fatal(St, 1, "WINDOW_UPDATE on idle stream");
+                            false -> St
+                        end
+                    end
                 end
             end
         end
@@ -3012,11 +3241,11 @@ gs_on_frame(St, Frame, AtNs) ->
             (not ((Ftype =:= 4) andalso ((Flags band 1) =:= 0)))) of
             true -> gs_fatal(St, 1, "first frame must be SETTINGS");
             false -> case (Ftype =:= 0) of
-                true -> gs_on_data(St, Frame);
+                true -> gs_on_data(St, Frame, AtNs);
                 false -> case (Ftype =:= 1) of
                     true -> gs_on_headers(St, Frame, AtNs);
                     false -> case (Ftype =:= 3) of
-                        true -> case (Sid > gsconn_last_sid(St)) of
+                        true -> case ((not maps:is_key(Sid, gsconn_streams(St))) andalso al_truthy(gs_idle_sid_p(St, Sid))) of
                             true -> gs_fatal(St, 1, "RST_STREAM on idle stream");
                             false -> gs_drop(St, Sid)
                         end;
@@ -3024,7 +3253,14 @@ gs_on_frame(St, Frame, AtNs) ->
                             true -> case (not ((Flags band 1) =:= 0)) of
                                 true -> St;
                                 false ->
-                                    R = gs_settings_loop(gsconn_with_got_settings(St, true), Payload, 0),
+                                    R = gs_settings_loop(
+                                        case al_truthy(gsconn_got_settings(St)) of
+                                            true -> St;
+                                            false -> gs_bump(gsconn_with_got_settings(St, true))
+                                        end,
+                                        Payload,
+                                        0
+                                    ),
                                     case (gsset_err(R) =:= 0) of
                                         true -> gs_drain(gs_push(gsset_st(R), acr_h2:acr_h2_frame_settings_ack()));
                                         false -> gs_fatal(St, gsset_err(R), "invalid SETTINGS")
@@ -3068,35 +3304,68 @@ gs_cancel_all(St, Ks) ->
             gs_cancel_all(St, al_cdr(Ks))
     end.
 
-%% Bound socket writes by the next active deadline, including the initial SETTINGS deadline.
+%% Socket writes are split into chunks of this size so the write budget bounds progress, not volume.
+% local
+% -spec gs_write_chunk() -> integer().
+gs_write_chunk() ->
+    262144.
+
+%% Connection write budget per chunk once SETTINGS arrived: a peer that accepts no bytes for 10 s is
+%% dead. It never depends on any stream's RPC deadline; expired RPCs are ended per stream instead.
+% local
+% -spec gs_write_ms() -> integer().
+gs_write_ms() ->
+    10000.
+
+%% Write data from off in gs-write-chunk pieces, each under its own ms budget.
 % local
 % !caps: (!io !actors !try)
-% -spec gs_write_out(gsconn()) -> boolean().
-gs_write_out(St) ->
+% -spec gs_write_loop(acr_h2:h2transport(), string(), integer(), integer()) -> boolean().
+gs_write_loop(Tr, Data, Off, Ms) ->
+    case (Off >= al_len(Data)) of
+        true -> true;
+        false ->
+            End = imin(al_len(Data), al_wrap((Off + gs_write_chunk()))),
+            case al_truthy(tr_write_all(Tr, al_sub(Data, Off, End), Ms)) of
+                true ->
+                    gs_write_loop(Tr, Data, End, Ms);
+                false -> nil
+            end
+    end.
+
+%% Flush the output buffer under budget ms (at least 1).
+% local
+% !caps: (!io !actors !try)
+% -spec gs_write_out_ms(gsconn(), integer()) -> boolean().
+gs_write_out_ms(St, Ms) ->
     Wb = gsconn_wbuf(St),
     case (Wb =:= nil orelse Wb =:= []) of
         true -> true;
         false ->
-            Ss = gsconn_streams(St),
-            Now = acr_net:acr_monotonic_ns(),
-            Until = gs_next_deadline(
-                Ss,
-                maps:keys(Ss),
-                case al_truthy(gsconn_got_settings(St)) of
-                    true -> al_wrap((Now + 15000000000));
-                    false -> gsconn_preface_until(St)
-                end
-            ),
-            Ms = ms_until(Until, Now),
-            tr_write_all(
+            gs_write_loop(
                 gsconn_tr(St),
                 bytes_concat(lists:reverse(Wb)),
-                case (Ms =:= 0) of
+                0,
+                case (Ms < 1) of
                     true -> 1;
                     false -> Ms
                 end
             )
     end.
+
+%% Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then by the
+%% per-chunk connection write budget.
+% local
+% !caps: (!io !actors !try)
+% -spec gs_write_out(gsconn()) -> boolean().
+gs_write_out(St) ->
+    gs_write_out_ms(
+        St,
+        case al_truthy(gsconn_got_settings(St)) of
+            true -> gs_write_ms();
+            false -> ms_until(gsconn_preface_until(St), acr_net:acr_monotonic_ns())
+        end
+    ).
 
 %% Tear the connection down: cancel handlers and close the transport exactly once.
 % local
@@ -3106,17 +3375,40 @@ gs_shutdown(St) ->
     gs_cancel_all(St, maps:keys(gsconn_streams(St))),
     tr_close(gsconn_tr(St)).
 
-%% Connection error: queue GOAWAY with code and detail, write it, and tear down (always nil).
+%% Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
+%% reason the connection is going away), and tear down (always nil).
 % local
 % !caps: (!io !actors !try)
 % -spec gs_fatal(gsconn(), integer(), string()) -> gsconn() | nil.
 gs_fatal(St, Code, Detail) ->
     St1 = gs_push(St, acr_h2:acr_h2_frame_goaway(gsconn_last_sid(St), Code, Detail)),
-    gs_write_out(St1),
+    gs_write_out_ms(St1, 1000),
     gs_shutdown(St1),
     nil.
 
-%% Expire all due RPCs before processing another frame or handler output.
+%% Idle budget of a connection in nanoseconds.
+% local
+% -spec gs_idle_ns(gsconn()) -> integer().
+gs_idle_ns(St) ->
+    al_wrap((grpcserveropts_idle_ms(gsconn_opts(St)) * 1000000)).
+
+%% True for a stream still waiting for its request (no END_STREAM yet, so no handler).
+% local
+% -spec gs_awaiting_p(gsstream()) -> boolean().
+gs_awaiting_p(S) ->
+    ((not al_truthy(gsstream_remote_closed(S))) andalso al_null(gsstream_watcher(S))).
+
+%% True for an incomplete request that received no bytes for the idle budget.
+% local
+% -spec gs_stalled_p(gsstream(), integer(), integer()) -> boolean().
+gs_stalled_p(S, Now, IdleNs) ->
+    case al_truthy(gs_awaiting_p(S)) of
+        true ->
+            (al_wrap((gsstream_rx_at(S) + IdleNs)) =< Now);
+        false -> nil
+    end.
+
+%% Expire all due RPCs and cancel stalled requests before processing another frame or handler output.
 % local
 % !caps: !actors
 % -spec gs_expire_due(gsconn(), list(integer()), integer()) -> gsconn().
@@ -3129,7 +3421,10 @@ gs_expire_due(St, Keys, Now) ->
             gs_expire_due(
                 case al_truthy(gs_expired_p(S, Now)) of
                     true -> gs_expire(St, Sid, S);
-                    false -> St
+                    false -> case al_truthy(gs_stalled_p(S, Now, gs_idle_ns(St))) of
+                        true -> gs_reject(St, Sid, nil, 1, "request idle timeout");
+                        false -> St
+                    end
                 end,
                 al_cdr(Keys),
                 Now
@@ -3143,22 +3438,39 @@ gs_expire_due(St, Keys, Now) ->
 gs_check_deadlines(St) ->
     gs_expire_due(St, maps:keys(gsconn_streams(St)), acr_net:acr_monotonic_ns()).
 
-%% Bound the next blocking operation by the earliest outstanding RPC deadline.
+%% Bound the next blocking operation by the earliest RPC deadline or stalled-request cutoff.
 % local
-% -spec gs_next_deadline(#{integer() => gsstream()}, list(integer()), integer()) -> integer().
-gs_next_deadline(Streams, Keys, Until) ->
+% -spec gs_next_deadline(#{integer() => gsstream()}, list(integer()), integer(), integer()) -> integer().
+gs_next_deadline(Streams, Keys, Until, IdleNs) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Until;
         false ->
-            D = gsstream_deadline(maps:get(al_car(Keys), Streams, nil)),
-            gs_next_deadline(
-                Streams,
-                al_cdr(Keys),
-                case (D > 0) of
-                    true -> imin(Until, D);
-                    false -> Until
-                end
-            )
+            S = maps:get(al_car(Keys), Streams, nil),
+            D = gsstream_deadline(S),
+            U1 = case (D > 0) of
+                true -> imin(Until, D);
+                false -> Until
+            end,
+            U2 = case al_truthy(gs_awaiting_p(S)) of
+                true -> imin(U1, al_wrap((gsstream_rx_at(S) + IdleNs)));
+                false -> U1
+            end,
+            gs_next_deadline(Streams, al_cdr(Keys), U2, IdleNs)
+    end.
+
+%% True when some stream's handler is still running: the connection then never counts as idle.
+% local
+% -spec gs_busy_p(#{integer() => gsstream()}, list(integer())) -> boolean().
+gs_busy_p(Streams, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            S = maps:get(al_car(Keys), Streams, nil),
+            ((not al_null(gsstream_watcher(S))) andalso (not al_truthy(gsstream_finished(S))))
+        end) of
+            true -> true;
+            false -> gs_busy_p(Streams, al_cdr(Keys))
+        end
     end.
 
 %% Retract a timed-out emit, leaving a later emit's waiter untouched.
@@ -3177,73 +3489,84 @@ gs_cancel_emit(St, Sid, Token) ->
             end
     end.
 
-%% Handle protocol input, actor exits and timers while the coordinator owns the transport.
-%% Stream-less connections that remain idle past idle-until (15 s) are closed cleanly with GOAWAY(0).
+%% Forget a handler watcher that exited, freeing its in-flight handler slot.
+% local
+% -spec gs_watcher_down(gsconn(), pid()) -> gsconn().
+gs_watcher_down(St, W) ->
+    gsconn_with_watchers(St, maps:remove(W, gsconn_watchers(St))).
+
+%% Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is
+%% the activity count at the last progress mark. A connection with no running handler whose
+%% progress-at is older than the idle budget is closed cleanly with GOAWAY(NO_ERROR), whatever
+%% half-open streams, PINGs or other control frames it carries.
 % local
 % !caps: (!io !actors !dyn !try)
 % -spec gs_loop(gsconn(), pid(), integer()) -> atom().
-gs_loop(St, Reader, IdleUntil) ->
+gs_loop(St, Reader, Seen) ->
     Now = acr_net:acr_monotonic_ns(),
     Init = (not al_truthy(gsconn_got_settings(St))),
-    S = gs_expire_due(St, maps:keys(gsconn_streams(St)), Now),
-    Ss = gsconn_streams(S),
-    IdleNow = case (al_truthy(Init) orelse (al_len(Ss) > 0)) of
-        true -> al_wrap((Now + 15000000000));
-        false -> IdleUntil
+    S0 = gs_drain(gs_expire_due(St, maps:keys(gsconn_streams(St)), Now)),
+    Busy = gs_busy_p(gsconn_streams(S0), maps:keys(gsconn_streams(S0))),
+    S = case (al_truthy(Busy) orelse (not (gsconn_activity(S0) =:= Seen))) of
+        true -> gsconn_with_progress_at(S0, Now);
+        false -> S0
     end,
-    Until = gs_next_deadline(
-        Ss,
-        maps:keys(Ss),
-        case al_truthy(Init) of
-            true -> gsconn_preface_until(S);
-            false -> IdleNow
-        end
-    ),
+    Ss = gsconn_streams(S),
+    IdleNs = gs_idle_ns(S),
+    IdleAt = al_wrap((gsconn_progress_at(S) + IdleNs)),
+    Until = case al_truthy(gs_sendable_p(S, maps:keys(Ss))) of
+        true -> Now;
+        false ->
+            gs_next_deadline(
+                Ss,
+                maps:keys(Ss),
+                case al_truthy(Init) of
+                    true -> gsconn_preface_until(S);
+                    false -> IdleAt
+                end,
+                IdleNs
+            )
+    end,
     case (al_truthy(Init) andalso (Now >= gsconn_preface_until(S))) of
         true -> gs_shutdown(S),
         'preface-timeout';
-        false -> case ((not al_truthy(Init)) andalso (al_len(Ss) =:= 0) andalso (Now >= IdleNow)) of
+        false -> case ((not al_truthy(Init)) andalso (not al_truthy(Busy)) andalso (Now >= IdleAt)) of
             true -> gs_fatal(S, 0, "idle timeout"),
             'idle-timeout';
             false -> case (not al_truthy(gs_write_out(S))) of
                 true -> gs_shutdown(S),
                 'write-failed';
                 false -> S1 = gsconn_with_wbuf(S, nil),
-                Res = receive
+                R = receive
                     {gsinframe, Frame, AtNs} -> case al_truthy(grpc_send(Reader, {gsreadnext})) of
-                        true -> al_cons(gs_on_frame(gs_check_deadlines(S1), Frame, AtNs), true);
+                        true -> gs_on_frame(gs_check_deadlines(S1), Frame, AtNs);
                         false ->
                             gs_shutdown(S1),
-                            [nil]
+                            nil
                     end;
                     {gsinend, Code, Detail} -> case (Code =:= 0) of
                         true ->
                             gs_shutdown(S1),
-                            [nil];
-                        false -> [gs_fatal(S1, Code, Detail)]
+                            nil;
+                        false -> gs_fatal(S1, Code, Detail)
                     end;
                     [down, P, _] when (P =:= Reader) -> gs_shutdown(S1),
-                    [nil];
-                    {gsemit, Sid, Data, ReplyTo, Token} -> al_cons(gs_on_emit(gs_check_deadlines(S1), Sid, Data, ReplyTo, Token), true);
-                    {gsemitcancel, Sid_1, Token_1} -> [gs_cancel_emit(S1, Sid_1, Token_1)];
-                    {gsfinish, Sid_2, Status, Message, Payload, Unary, Md} -> al_cons(gs_on_finish(gs_check_deadlines(S1), Sid_2, Status, Message, Payload, Unary, Md), true);
-                    {gsstop} -> [gs_fatal(S1, 0, "server shutdown")]
+                    nil;
+                    [down, P_1, _] -> gs_watcher_down(S1, P_1);
+                    {gsemit, Sid, Data, ReplyTo, Token} -> gs_on_emit(gs_check_deadlines(S1), Sid, Data, ReplyTo, Token);
+                    {gsemitcancel, Sid_1, Token_1} -> gs_cancel_emit(S1, Sid_1, Token_1);
+                    {gsfinish, Sid_2, Status, Message, Payload, Unary, Md} -> gs_on_finish(gs_check_deadlines(S1), Sid_2, Status, Message, Payload, Unary, Md);
+                    {gsstop} -> gs_fatal(S1, 0, "server shutdown")
                 after ms_until(Until, acr_net:acr_monotonic_ns()) ->
-                    [S1]
+                    S1
                 end,
-                R = al_car(Res),
-                Active = al_cdr(Res),
                 case (R =:= nil orelse R =:= []) of
                     true -> closed;
                     false -> case (al_truthy(gsconn_goaway_in(R)) andalso (al_len(gsconn_streams(R)) =:= 0)) of
-                        true -> gs_write_out(R),
+                        true -> gs_write_out_ms(R, 1000),
                         gs_shutdown(R),
                         goaway;
-                        false -> NextIdle = case (al_truthy(Active) orelse (al_len(gsconn_streams(R)) > 0)) of
-                            true -> al_wrap((acr_net:acr_monotonic_ns() + 15000000000));
-                            false -> IdleNow
-                        end,
-                        gs_loop(R, Reader, NextIdle)
+                        false -> gs_loop(R, Reader, gsconn_activity(S))
                     end
                 end
             end
@@ -3284,10 +3607,31 @@ gs_conn_run(Tr, Routes, Opts, PeerCert) ->
         Opts,
         PeerCert,
         Until,
-        0
+        0,
+        Now,
+        0,
+        0,
+        #{}
     ),
     erlang:monitor(process, Reader),
-    gs_loop(St, Reader, al_wrap((Now + 15000000000))).
+    gs_loop(St, Reader, 0).
+
+make_gsmgr(Routes, Opts, Conns, Loops) -> #gsmgr{routes = Routes, opts = Opts, conns = Conns, loops = Loops}.
+gsmgr_p(X) -> is_record(X, gsmgr).
+gsmgr_routes(#gsmgr{routes = Val}) -> Val.
+gsmgr_with_routes(Rec, Val) -> Rec#gsmgr{routes = Val}.
+gsmgr_opts(#gsmgr{opts = Val}) -> Val.
+gsmgr_with_opts(Rec, Val) -> Rec#gsmgr{opts = Val}.
+gsmgr_conns(#gsmgr{conns = Val}) -> Val.
+gsmgr_with_conns(Rec, Val) -> Rec#gsmgr{conns = Val}.
+gsmgr_loops(#gsmgr{loops = Val}) -> Val.
+gsmgr_with_loops(Rec, Val) -> Rec#gsmgr{loops = Val}.
+
+%% Live connections per server.
+% local
+% -spec gs_conn_cap() -> integer().
+gs_conn_cap() ->
+    256.
 
 %% Ask every connection coordinator to stop.
 % local
@@ -3321,62 +3665,173 @@ gs_conn_down(Conns, P, Reason) ->
             maps:remove(P, Conns)
     end.
 
-%% Drain after stop: close late-accepted transports and wait (bounded by deadline-ns) until every
-%% acceptor reported done and every connection is down.
+%% Drain after stop: refuse late-accepted transports and wait (bounded by deadline-ns) until every
+%% acceptor loop reported done and every connection is down.
 % local
 % !caps: (!io !actors !try)
-% -spec gs_mgr_drain(gsconns(), integer(), integer()) -> boolean().
-gs_mgr_drain(Conns, Acceptors, DeadlineNs) ->
+% -spec gs_mgr_drain(gsmgr(), integer()) -> boolean().
+gs_mgr_drain(M, DeadlineNs) ->
     Left = al_wrap(al_div(al_wrap((DeadlineNs - acr_net:acr_monotonic_ns())), 1000000)),
-    Done = ((al_len(Conns) =:= 0) andalso (Acceptors =< 0)),
+    Done = ((al_len(gsmgr_conns(M)) =:= 0) andalso (gsmgr_loops(M) =< 0)),
     case (al_truthy(Done) orelse (Left =< 0)) of
         true -> Done;
         false ->
             receive
                 {gsmgraccept, _, _, Acceptor, Deadline} -> grpc_send(Acceptor, {gsacceptacked, Deadline, nil}),
-                gs_mgr_drain(Conns, Acceptors, DeadlineNs);
-                {gsmgracceptordone} -> gs_mgr_drain(Conns, al_wrap((Acceptors - 1)), DeadlineNs);
-                [down, P, Reason] -> gs_mgr_drain(gs_conn_down(Conns, P, Reason), Acceptors, DeadlineNs)
+                gs_mgr_drain(M, DeadlineNs);
+                {gsmgracceptordone} -> gs_mgr_drain(gsmgr_with_loops(M, al_wrap((gsmgr_loops(M) - 1))), DeadlineNs);
+                [down, P, Reason] -> gs_mgr_drain(gsmgr_with_conns(M, gs_conn_down(gsmgr_conns(M), P, Reason)), DeadlineNs)
             after Left ->
-                gs_mgr_drain(Conns, Acceptors, DeadlineNs)
+                gs_mgr_drain(M, DeadlineNs)
             end
+    end.
+
+%% Admit one handed-off transport: spawn and monitor its coordinator unless the server is at its
+%% connection cap or the offer already expired; the acceptor closes the transport when not owned.
+% local
+% !caps: (!io !actors !dyn !try)
+% -spec gs_mgr_admit(gsmgr(), acr_h2:h2transport(), string(), pid(), integer()) -> gsmgr().
+gs_mgr_admit(M, Tr, Pc, Acceptor, Deadline) ->
+    case (not (acr_net:acr_monotonic_ns() < Deadline)) of
+        true -> M;
+        false -> case (al_len(gsmgr_conns(M)) >= gs_conn_cap()) of
+            true -> grpc_send(Acceptor, {gsacceptacked, Deadline, nil}),
+            M;
+            false -> Routes = gsmgr_routes(M),
+            Opts = gsmgr_opts(M),
+            C = spawn(fun() -> al_apply(fun() -> gs_conn_run(Tr, Routes, Opts, Pc) end, nil) end),
+            erlang:monitor(process, C),
+            case al_truthy(grpc_send(Acceptor, {gsacceptacked, Deadline, true})) of
+                true -> nil;
+                false -> case al_truthy(grpc_send(C, {gsstop})) of
+                    true -> nil;
+                    false -> acr_supervisor:exit_actor(C, kill)
+                end
+            end,
+            gsmgr_with_conns(M, al_put(gsmgr_conns(M), C, Tr))
+        end
     end.
 
 %% Manager loop: spawns and monitors one coordinator per accepted transport and stops them all on
 %% GsMgrStop, replying once draining completes.
 % local
 % !caps: (!io !actors !dyn !try)
-% -spec gs_mgr_loop(grpcroutes(), grpcserveropts(), gsconns(), integer()) -> atom().
-gs_mgr_loop(Routes, Opts, Conns, Acceptors) ->
+% -spec gs_mgr_loop(gsmgr()) -> atom().
+gs_mgr_loop(M) ->
     receive
-        {gsmgraccept, Tr, Pc, Acceptor, Deadline} -> Live = (acr_net:acr_monotonic_ns() < Deadline),
-        case (not al_truthy(Live)) of
-            true -> gs_mgr_loop(Routes, Opts, Conns, Acceptors);
-            false -> case (al_len(Conns) >= 256) of
-                true -> grpc_send(Acceptor, {gsacceptacked, Deadline, nil}),
-                gs_mgr_loop(Routes, Opts, Conns, Acceptors);
-                false -> C = spawn(fun() -> al_apply(fun() -> gs_conn_run(Tr, Routes, Opts, Pc) end, nil) end),
-                erlang:monitor(process, C),
-                case al_truthy(grpc_send(Acceptor, {gsacceptacked, Deadline, true})) of
-                    true -> nil;
-                    false -> case al_truthy(grpc_send(C, {gsstop})) of
-                        true -> nil;
-                        false -> acr_supervisor:exit_actor(C, kill)
-                    end
-                end,
-                gs_mgr_loop(Routes, Opts, al_put(Conns, C, Tr), Acceptors)
-            end
-        end;
-        {gsmgracceptordone} -> gs_mgr_loop(Routes, Opts, Conns, al_wrap((Acceptors - 1)));
-        [down, P, Reason] -> gs_mgr_loop(Routes, Opts, gs_conn_down(Conns, P, Reason), Acceptors);
-        {gsmgrstop, ReplyTo} -> gs_stop_conns(maps:keys(Conns)),
+        {gsmgraccept, Tr, Pc, Acceptor, Deadline} -> gs_mgr_loop(gs_mgr_admit(M, Tr, Pc, Acceptor, Deadline));
+        {gsmgracceptordone} -> gs_mgr_loop(gsmgr_with_loops(M, al_wrap((gsmgr_loops(M) - 1))));
+        [down, P, Reason] -> gs_mgr_loop(gsmgr_with_conns(M, gs_conn_down(gsmgr_conns(M), P, Reason)));
+        {gsmgrstop, ReplyTo} -> gs_stop_conns(maps:keys(gsmgr_conns(M))),
         Ok = gs_mgr_drain(
-            Conns,
-            Acceptors,
-            al_wrap((acr_net:acr_monotonic_ns() + al_wrap((al_wrap((grpcserveropts_handshake_ms(Opts) + 3000)) * 1000000))))
+            M,
+            al_wrap((acr_net:acr_monotonic_ns() + al_wrap((al_wrap((grpcserveropts_handshake_ms(gsmgr_opts(M)) + 3000)) * 1000000))))
         ),
         grpc_send(ReplyTo, {gsmgrstopped, Ok}),
         stopped
+    end.
+
+%% Most TLS handshakes in flight at once, matching the live-connection cap; sockets accepted beyond
+%% it are closed at once.
+% local
+% -spec gs_hs_cap() -> integer().
+gs_hs_cap() ->
+    256.
+
+%% One TLS handshake actor: run the parsed server profile (ALPN h2 enforced) on one accepted socket,
+%% release it from the accept loop, then hand the link to the manager.
+% local
+% !caps: (!io !fs-ro !actors !try)
+% -spec gs_tls_hs_one(integer(), acr_tls:tlsservercfg(), integer(), pid(), pid()) -> atom().
+gs_tls_hs_one(Fd, Cfg, Tmo, Mgr, Lp) ->
+    Link = tls_link(acr_tls:acr_tls_accept_fd_opts(Fd, Cfg, Tmo)),
+    Me = self(),
+    grpc_send(Lp, {gshsdone, Me}),
+    case (Link =:= nil orelse Link =:= []) of
+        true -> failed;
+        false ->
+            gs_handoff(Mgr, grpctlslink_transport(Link), grpctlslink_peer_cert(Link)),
+            accepted
+    end.
+
+%% Forget finished handshakes whose reports already arrived, without blocking. A handshake actor that
+%% died without reporting may still own its socket, which is closed here.
+% local
+% !caps: (!io !actors)
+% -spec gs_hs_reap(gshs()) -> gshs().
+gs_hs_reap(Hs) ->
+    receive
+        {gshsdone, A} -> gs_hs_reap(maps:remove(A, Hs));
+        [down, A_1, _] -> case maps:is_key(A_1, Hs) of
+            true -> acr_net:acr_tcp_close(maps:get(A_1, Hs, nil));
+            false -> nil
+        end,
+        gs_hs_reap(maps:remove(A_1, Hs))
+    after 0 ->
+        Hs
+    end.
+
+%% Close every in-flight handshake socket so a stopping server never waits for slow clients.
+% local
+% !caps: !io
+% -spec gs_hs_cancel(gshs(), list(pid())) -> boolean().
+gs_hs_cancel(Hs, Ks) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false ->
+            acr_net:acr_tcp_close(maps:get(al_car(Ks), Hs, nil)),
+            gs_hs_cancel(Hs, al_cdr(Ks))
+    end.
+
+%% Wait (bounded by until) for cancelled handshake actors to report or exit.
+% local
+% !caps: (!io !actors)
+% -spec gs_hs_drain(gshs(), integer()) -> boolean().
+gs_hs_drain(Hs, Until) ->
+    Left = ms_until(Until, acr_net:acr_monotonic_ns()),
+    case ((al_len(Hs) =:= 0) orelse (Left =:= 0)) of
+        true -> (al_len(Hs) =:= 0);
+        false ->
+            receive
+                {gshsdone, A} -> gs_hs_drain(maps:remove(A, Hs), Until);
+                [down, A_1, _] -> gs_hs_drain(maps:remove(A_1, Hs), Until)
+            after Left ->
+                gs_hs_drain(Hs, Until)
+            end
+    end.
+
+%% TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, so silent
+%% or slow clients never delay the next accept. At most gs-hs-cap handshakes run at once (excess
+%% sockets are closed); once the listener closes, in-flight handshake sockets are closed too.
+% local
+% !caps: (!io !fs-ro !actors !try)
+% -spec gs_tls_accept_loop(integer(), acr_tls:tlsservercfg(), integer(), pid(), gshs()) -> atom().
+gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, Hs) ->
+    Fd = acr_net:acr_tcp_accept_opt(Lfd, -1),
+    Hs1 = gs_hs_reap(Hs),
+    case (not (Fd =:= nil orelse Fd =:= [])) of
+        true -> case (al_len(Hs1) >= gs_hs_cap()) of
+            true ->
+                acr_net:acr_tcp_close(Fd),
+                gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, Hs1);
+            false ->
+                Lp = self(),
+                A = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Mgr),
+    gs_tls_hs_one(Fd, Cfg, Tmo, Mgr, Lp) end, nil) end),
+                erlang:monitor(process, A),
+                gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, al_put(Hs1, A, Fd))
+        end;
+        false -> case al_null(acr_net:acr_tcp_read_opt(Lfd, 0, 0)) of
+            true -> gs_hs_cancel(Hs1, maps:keys(Hs1)),
+            gs_hs_drain(Hs1, al_wrap((acr_net:acr_monotonic_ns() + 2000000000))),
+            grpc_send(Mgr, {gsmgracceptordone}),
+            stopped;
+            false -> receive
+            after 20 ->
+                nil
+            end,
+            gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, Hs1)
+        end
     end.
 
 %% Transfer a transport only after acknowledged admission; a dead or stalled manager cannot orphan it.
@@ -3418,46 +3873,12 @@ gs_tcp_accept_loop(Lfd, Mgr) ->
         end
     end.
 
-%% TLS acceptor: accept + handshake with ALPN h2 enforced; failed handshakes back off briefly and the
-%% loop ends once the listener is closed.
-% local
-% !caps: (!io !fs-ro !actors !try)
-% -spec gs_tls_accept_loop(integer(), string(), string(), #{atom() => string()}, pid()) -> atom().
-gs_tls_accept_loop(Lfd, CertDer, Key, Topts, Mgr) ->
-    Link = grpc_h2_start_tls(Lfd, CertDer, Key, Topts),
-    case (not (Link =:= nil orelse Link =:= [])) of
-        true -> gs_handoff(Mgr, grpctlslink_transport(Link), grpctlslink_peer_cert(Link)),
-        gs_tls_accept_loop(Lfd, CertDer, Key, Topts, Mgr);
-        false -> case al_null(acr_net:acr_tcp_read_opt(Lfd, 0, 0)) of
-            true -> grpc_send(Mgr, {gsmgracceptordone}),
-            stopped;
-            false -> receive
-            after 5 ->
-                nil
-            end,
-            gs_tls_accept_loop(Lfd, CertDer, Key, Topts, Mgr)
-        end
-    end.
-
-%% Spawn n TLS acceptor actors sharing one listener.
-% local
-% !caps: (!io !fs-ro !actors !try)
-% -spec gs_spawn_tls_acceptors(integer(), integer(), string(), string(), #{atom() => string()}, pid()) -> boolean().
-gs_spawn_tls_acceptors(N, Lfd, CertDer, Key, Topts, Mgr) ->
-    case (N =< 0) of
-        true -> true;
-        false ->
-            spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Mgr),
-    gs_tls_accept_loop(Lfd, CertDer, Key, Topts, Mgr) end, nil) end),
-            gs_spawn_tls_acceptors(al_wrap((N - 1)), Lfd, CertDer, Key, Topts, Mgr)
-    end.
-
-%% Spawn the server manager actor.
+%% Spawn the server manager actor expecting loops acceptor-loop done reports.
 % local
 % !caps: (!io !actors !dyn !try)
 % -spec gs_spawn_mgr(grpcroutes(), grpcserveropts(), integer()) -> pid().
-gs_spawn_mgr(Routes, Opts, Acceptors) ->
-    spawn(fun() -> al_apply(fun() -> gs_mgr_loop(Routes, Opts, #{}, Acceptors) end, nil) end).
+gs_spawn_mgr(Routes, Opts, Loops) ->
+    spawn(fun() -> al_apply(fun() -> gs_mgr_loop(make_gsmgr(Routes, Opts, #{}, Loops)) end, nil) end).
 
 %% Start a cleartext h2c gRPC server on port (0 picks an ephemeral port) with explicit bounds.
 % !caps: (!io !actors !dyn !try)
@@ -3468,7 +3889,7 @@ grpc_server_start_opts(Port, Routes, Opts) ->
         true -> nil;
         false ->
             Lfd = al_car(Lr),
-            Mgr = gs_spawn_mgr(Routes, Opts, 1),
+            Mgr = gs_spawn_mgr(Routes, gs_norm_opts(Opts), 1),
             spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Mgr),
     gs_tcp_accept_loop(Lfd, Mgr) end, nil) end),
             make_grpcserver(Lfd, al_cdr(Lr), Mgr)
@@ -3491,13 +3912,35 @@ tls_opts_ok(Key, CertDer, Topts) ->
         ((Kk =:= "ed25519") orelse (Kk =:= "p256")) andalso
         ((Cp =:= "") orelse (Cp =:= "aes128gcm") orelse (Cp =:= "chacha20"))).
 
+%% Handshake budget: a well-formed 'timeout-ms option (1..9 digits) or the server's handshake-ms;
+%% -1 when the option is malformed.
+% local
+% -spec gs_hs_ms(#{atom() => string()}, integer()) -> integer().
+gs_hs_ms(Topts, Dflt) ->
+    S = al_map_get_or(Topts, 'timeout-ms', ""),
+    case (not maps:is_key('timeout-ms', Topts)) of
+        true -> Dflt;
+        false -> case ((al_len(S) =:= 0) orelse (al_len(S) > 9)) of
+            true -> -1;
+            false -> parse_digits(S, 0, al_len(S), 0)
+        end
+    end.
+
 %% Start a TLS 1.3 ALPN h2 gRPC server: cert-der and key (32-byte Ed25519 seed or P-256 scalar per
 %% 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
-%% mTLS); ALPN is always "h2". nil when the options are invalid or the port cannot be bound.
+%% mTLS, 'timeout-ms); ALPN is always "h2". The options are parsed once; one accept loop hands every
+%% socket to its own handshake actor, so silent sockets cannot block new clients. nil when the options
+%% are invalid or the port cannot be bound.
 % !caps: (!io !fs-ro !actors !dyn !try)
 % -spec grpc_server_start_tls_opts(integer(), grpcroutes(), string(), string(), #{atom() => string()}, grpcserveropts()) -> grpcserver() | nil.
 grpc_server_start_tls_opts(Port, Routes, CertDer, Key, Topts, Opts) ->
-    case (not al_truthy(tls_opts_ok(Key, CertDer, Topts))) of
+    O = gs_norm_opts(Opts),
+    Tmo = gs_hs_ms(Topts, grpcserveropts_handshake_ms(O)),
+    Cfg = case (al_truthy(tls_opts_ok(Key, CertDer, Topts)) andalso (Tmo > 0)) of
+        true -> acr_tls:acr_tls_server_cfg_opts(CertDer, Key, al_put(Topts, alpn, "h2"));
+        false -> nil
+    end,
+    case (Cfg =:= nil orelse Cfg =:= []) of
         true -> nil;
         false ->
             Lr = acr_net:acr_tcp_listen_opt(Port),
@@ -3505,16 +3948,9 @@ grpc_server_start_tls_opts(Port, Routes, CertDer, Key, Topts, Opts) ->
                 true -> nil;
                 false ->
                     Lfd = al_car(Lr),
-                    N = case (grpcserveropts_acceptors(Opts) > 0) of
-                        true -> grpcserveropts_acceptors(Opts);
-                        false -> 1
-                    end,
-                    Topts1 = case maps:is_key('timeout-ms', Topts) of
-                        true -> Topts;
-                        false -> al_put(Topts, 'timeout-ms', al_str(grpcserveropts_handshake_ms(Opts)))
-                    end,
-                    Mgr = gs_spawn_mgr(Routes, Opts, N),
-                    gs_spawn_tls_acceptors(N, Lfd, CertDer, Key, Topts1, Mgr),
+                    Mgr = gs_spawn_mgr(Routes, O, 1),
+                    spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Mgr),
+    gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, #{}) end, nil) end),
                     make_grpcserver(Lfd, al_cdr(Lr), Mgr)
             end
     end.

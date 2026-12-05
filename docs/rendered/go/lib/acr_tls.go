@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 428 fns, 12 structs | 61 effectful]
+// [Alien pure view (go) | 421 fns, 12 structs | 63 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -182,7 +182,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -886,18 +886,6 @@ func u32(x int64) int64 {
 	return (x & 4294967295)
 }
 
-// Add words modulo 2^32 while staying in the fixnum range.
-// local
-func u32Plus(a int64, b int64) int64 {
-	return u32(alWrap((a + b)))
-}
-
-// Rotate the 32-bit ChaCha word within the fixnum range.
-// local
-func u32Rotl(v int64, n int64) int64 {
-	return u32((alWrap(alShl(v, n)) | alShr(v, alWrap((32 - n)))))
-}
-
 // Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
 // local
 func zeroBytes(n int64) string {
@@ -911,48 +899,206 @@ func zeroBytes(n int64) string {
 // Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
 type Field = []int64 /* len=15 */
 
-// Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
+// Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector.
 // local
-func fpCarry(v []int64 /* len=15 */, i int64, c int64) []int64 /* len=15 */ {
-	if (i == 15) {
-		return alPut(v, 0, alWrap((alVecRef(v, 0) + alWrap((c * 19)))))
-	} else {
-		x := alWrap((alVecRef(v, i) + c))
-		var v_2 []int64 /* len=15 */ = alPut(v, i, (x & 131071))
-		return fpCarry(v_2, alWrap((i + 1)), alShr(x, 17))
-	}
-}
-
-// Normalize a convolution without any secret-dependent carry termination.
-// local
-func fpNormalize(v []int64 /* len=15 */) Field {
-	var v_2 []int64 /* len=15 */ = fpCarry(v, 0, 0)
-	var v_3 []int64 /* len=15 */ = fpCarry(v_2, 0, 0)
-	return fpCarry(v_3, 0, 0)
-}
-
-// Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
-// local
-func fpAddsub(a Field, b Field, sign int64, v []int64 /* len=15 */, i int64) Field {
-	if (i == 15) {
-		return fpNormalize(v)
-	} else {
-		x := alWrap((alVecRef(a, i) + alWrap((sign * alVecRef(b, i)))))
-		var v_2 []int64 /* len=15 */ = alPut(v, i, x)
-		return fpAddsub(a, b, sign, v_2, alWrap((i + 1)))
-	}
+func fpReduce(v0 int64, v1 int64, v2 int64, v3 int64, v4 int64, v5 int64, v6 int64, v7 int64, v8 int64, v9 int64, v10 int64, v11 int64, v12 int64, v13 int64, v14 int64) Field {
+	c := alShr(v0, 17)
+	v0_2 := (v0 & 131071)
+	v1_2 := alWrap((v1 + c))
+	c_2 := alShr(v1_2, 17)
+	v1_3 := (v1_2 & 131071)
+	v2_2 := alWrap((v2 + c_2))
+	c_3 := alShr(v2_2, 17)
+	v2_3 := (v2_2 & 131071)
+	v3_2 := alWrap((v3 + c_3))
+	c_4 := alShr(v3_2, 17)
+	v3_3 := (v3_2 & 131071)
+	v4_2 := alWrap((v4 + c_4))
+	c_5 := alShr(v4_2, 17)
+	v4_3 := (v4_2 & 131071)
+	v5_2 := alWrap((v5 + c_5))
+	c_6 := alShr(v5_2, 17)
+	v5_3 := (v5_2 & 131071)
+	v6_2 := alWrap((v6 + c_6))
+	c_7 := alShr(v6_2, 17)
+	v6_3 := (v6_2 & 131071)
+	v7_2 := alWrap((v7 + c_7))
+	c_8 := alShr(v7_2, 17)
+	v7_3 := (v7_2 & 131071)
+	v8_2 := alWrap((v8 + c_8))
+	c_9 := alShr(v8_2, 17)
+	v8_3 := (v8_2 & 131071)
+	v9_2 := alWrap((v9 + c_9))
+	c_10 := alShr(v9_2, 17)
+	v9_3 := (v9_2 & 131071)
+	v10_2 := alWrap((v10 + c_10))
+	c_11 := alShr(v10_2, 17)
+	v10_3 := (v10_2 & 131071)
+	v11_2 := alWrap((v11 + c_11))
+	c_12 := alShr(v11_2, 17)
+	v11_3 := (v11_2 & 131071)
+	v12_2 := alWrap((v12 + c_12))
+	c_13 := alShr(v12_2, 17)
+	v12_3 := (v12_2 & 131071)
+	v13_2 := alWrap((v13 + c_13))
+	c_14 := alShr(v13_2, 17)
+	v13_3 := (v13_2 & 131071)
+	v14_2 := alWrap((v14 + c_14))
+	c_15 := alShr(v14_2, 17)
+	v14_3 := (v14_2 & 131071)
+	v0_3 := alWrap((v0_2 + alWrap((c_15 * 19))))
+	c_16 := alShr(v0_3, 17)
+	v0_4 := (v0_3 & 131071)
+	v1_4 := alWrap((v1_3 + c_16))
+	c_17 := alShr(v1_4, 17)
+	v1_5 := (v1_4 & 131071)
+	v2_4 := alWrap((v2_3 + c_17))
+	c_18 := alShr(v2_4, 17)
+	v2_5 := (v2_4 & 131071)
+	v3_4 := alWrap((v3_3 + c_18))
+	c_19 := alShr(v3_4, 17)
+	v3_5 := (v3_4 & 131071)
+	v4_4 := alWrap((v4_3 + c_19))
+	c_20 := alShr(v4_4, 17)
+	v4_5 := (v4_4 & 131071)
+	v5_4 := alWrap((v5_3 + c_20))
+	c_21 := alShr(v5_4, 17)
+	v5_5 := (v5_4 & 131071)
+	v6_4 := alWrap((v6_3 + c_21))
+	c_22 := alShr(v6_4, 17)
+	v6_5 := (v6_4 & 131071)
+	v7_4 := alWrap((v7_3 + c_22))
+	c_23 := alShr(v7_4, 17)
+	v7_5 := (v7_4 & 131071)
+	v8_4 := alWrap((v8_3 + c_23))
+	c_24 := alShr(v8_4, 17)
+	v8_5 := (v8_4 & 131071)
+	v9_4 := alWrap((v9_3 + c_24))
+	c_25 := alShr(v9_4, 17)
+	v9_5 := (v9_4 & 131071)
+	v10_4 := alWrap((v10_3 + c_25))
+	c_26 := alShr(v10_4, 17)
+	v10_5 := (v10_4 & 131071)
+	v11_4 := alWrap((v11_3 + c_26))
+	c_27 := alShr(v11_4, 17)
+	v11_5 := (v11_4 & 131071)
+	v12_4 := alWrap((v12_3 + c_27))
+	c_28 := alShr(v12_4, 17)
+	v12_5 := (v12_4 & 131071)
+	v13_4 := alWrap((v13_3 + c_28))
+	c_29 := alShr(v13_4, 17)
+	v13_5 := (v13_4 & 131071)
+	v14_4 := alWrap((v14_3 + c_29))
+	c_30 := alShr(v14_4, 17)
+	v14_5 := (v14_4 & 131071)
+	v0_5 := alWrap((v0_4 + alWrap((c_30 * 19))))
+	c_31 := alShr(v0_5, 17)
+	v0_6 := (v0_5 & 131071)
+	v1_6 := alWrap((v1_5 + c_31))
+	c_32 := alShr(v1_6, 17)
+	v1_7 := (v1_6 & 131071)
+	v2_6 := alWrap((v2_5 + c_32))
+	c_33 := alShr(v2_6, 17)
+	v2_7 := (v2_6 & 131071)
+	v3_6 := alWrap((v3_5 + c_33))
+	c_34 := alShr(v3_6, 17)
+	v3_7 := (v3_6 & 131071)
+	v4_6 := alWrap((v4_5 + c_34))
+	c_35 := alShr(v4_6, 17)
+	v4_7 := (v4_6 & 131071)
+	v5_6 := alWrap((v5_5 + c_35))
+	c_36 := alShr(v5_6, 17)
+	v5_7 := (v5_6 & 131071)
+	v6_6 := alWrap((v6_5 + c_36))
+	c_37 := alShr(v6_6, 17)
+	v6_7 := (v6_6 & 131071)
+	v7_6 := alWrap((v7_5 + c_37))
+	c_38 := alShr(v7_6, 17)
+	v7_7 := (v7_6 & 131071)
+	v8_6 := alWrap((v8_5 + c_38))
+	c_39 := alShr(v8_6, 17)
+	v8_7 := (v8_6 & 131071)
+	v9_6 := alWrap((v9_5 + c_39))
+	c_40 := alShr(v9_6, 17)
+	v9_7 := (v9_6 & 131071)
+	v10_6 := alWrap((v10_5 + c_40))
+	c_41 := alShr(v10_6, 17)
+	v10_7 := (v10_6 & 131071)
+	v11_6 := alWrap((v11_5 + c_41))
+	c_42 := alShr(v11_6, 17)
+	v11_7 := (v11_6 & 131071)
+	v12_6 := alWrap((v12_5 + c_42))
+	c_43 := alShr(v12_6, 17)
+	v12_7 := (v12_6 & 131071)
+	v13_6 := alWrap((v13_5 + c_43))
+	c_44 := alShr(v13_6, 17)
+	v13_7 := (v13_6 & 131071)
+	v14_6 := alWrap((v14_5 + c_44))
+	c_45 := alShr(v14_6, 17)
+	v14_7 := (v14_6 & 131071)
+	v0_7 := alWrap((v0_6 + alWrap((c_45 * 19))))
+	var r []int64 /* len=15 */ = alVecFromList([]any{
+		v0_7,
+		v1_7,
+		v2_7,
+		v3_7,
+		v4_7,
+		v5_7,
+		v6_7,
+		v7_7,
+		v8_7,
+		v9_7,
+		v10_7,
+		v11_7,
+		v12_7,
+		v13_7,
+		v14_7,
+	})
+	return r
 }
 
 // Add two field elements modulo p.
 // local
 func fpAdd(a Field, b Field) Field {
-	return fpAddsub(a, b, 1, i64VecMake(15, 0), 0)
+	return fpReduce(
+		alWrap((alVecRef(a, 0) + alVecRef(b, 0))),
+		alWrap((alVecRef(a, 1) + alVecRef(b, 1))),
+		alWrap((alVecRef(a, 2) + alVecRef(b, 2))),
+		alWrap((alVecRef(a, 3) + alVecRef(b, 3))),
+		alWrap((alVecRef(a, 4) + alVecRef(b, 4))),
+		alWrap((alVecRef(a, 5) + alVecRef(b, 5))),
+		alWrap((alVecRef(a, 6) + alVecRef(b, 6))),
+		alWrap((alVecRef(a, 7) + alVecRef(b, 7))),
+		alWrap((alVecRef(a, 8) + alVecRef(b, 8))),
+		alWrap((alVecRef(a, 9) + alVecRef(b, 9))),
+		alWrap((alVecRef(a, 10) + alVecRef(b, 10))),
+		alWrap((alVecRef(a, 11) + alVecRef(b, 11))),
+		alWrap((alVecRef(a, 12) + alVecRef(b, 12))),
+		alWrap((alVecRef(a, 13) + alVecRef(b, 13))),
+		alWrap((alVecRef(a, 14) + alVecRef(b, 14))),
+	)
 }
 
-// Subtract two field elements modulo p.
+// Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts.
 // local
 func fpSub(a Field, b Field) Field {
-	return fpAddsub(a, b, -1, i64VecMake(15, 0), 0)
+	return fpReduce(
+		alWrap((alVecRef(a, 0) - alVecRef(b, 0))),
+		alWrap((alVecRef(a, 1) - alVecRef(b, 1))),
+		alWrap((alVecRef(a, 2) - alVecRef(b, 2))),
+		alWrap((alVecRef(a, 3) - alVecRef(b, 3))),
+		alWrap((alVecRef(a, 4) - alVecRef(b, 4))),
+		alWrap((alVecRef(a, 5) - alVecRef(b, 5))),
+		alWrap((alVecRef(a, 6) - alVecRef(b, 6))),
+		alWrap((alVecRef(a, 7) - alVecRef(b, 7))),
+		alWrap((alVecRef(a, 8) - alVecRef(b, 8))),
+		alWrap((alVecRef(a, 9) - alVecRef(b, 9))),
+		alWrap((alVecRef(a, 10) - alVecRef(b, 10))),
+		alWrap((alVecRef(a, 11) - alVecRef(b, 11))),
+		alWrap((alVecRef(a, 12) - alVecRef(b, 12))),
+		alWrap((alVecRef(a, 13) - alVecRef(b, 13))),
+		alWrap((alVecRef(a, 14) - alVecRef(b, 14))),
+	)
 }
 
 // Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
@@ -989,7 +1135,7 @@ func fpMul(a Field, b Field) Field {
 	b12 := alVecRef(b, 12)
 	b13 := alVecRef(b, 13)
 	b14 := alVecRef(b, 14)
-	var v []int64 /* len=15 */ = alVecFromList([]any{
+	return fpReduce(
 		alWrap((alWrap((a0 * b0)) + alWrap((19 * alWrap((alWrap((alWrap((alWrap((a1 * b14)) + alWrap((alWrap((a2 * b13)) + alWrap((a3 * b12)))))) + alWrap((alWrap((alWrap((a4 * b11)) + alWrap((a5 * b10)))) + alWrap((alWrap((a6 * b9)) + alWrap((a7 * b8)))))))) + alWrap((alWrap((alWrap((a8 * b7)) + alWrap((alWrap((a9 * b6)) + alWrap((a10 * b5)))))) + alWrap((alWrap((alWrap((a11 * b4)) + alWrap((a12 * b3)))) + alWrap((alWrap((a13 * b2)) + alWrap((a14 * b1)))))))))))))),
 		alWrap((alWrap((alWrap((a0 * b1)) + alWrap((a1 * b0)))) + alWrap((19 * alWrap((alWrap((alWrap((alWrap((a2 * b14)) + alWrap((alWrap((a3 * b13)) + alWrap((a4 * b12)))))) + alWrap((alWrap((a5 * b11)) + alWrap((alWrap((a6 * b10)) + alWrap((a7 * b9)))))))) + alWrap((alWrap((alWrap((a8 * b8)) + alWrap((alWrap((a9 * b7)) + alWrap((a10 * b6)))))) + alWrap((alWrap((alWrap((a11 * b5)) + alWrap((a12 * b4)))) + alWrap((alWrap((a13 * b3)) + alWrap((a14 * b2)))))))))))))),
 		alWrap((alWrap((alWrap((a0 * b2)) + alWrap((alWrap((a1 * b1)) + alWrap((a2 * b0)))))) + alWrap((19 * alWrap((alWrap((alWrap((alWrap((a3 * b14)) + alWrap((alWrap((a4 * b13)) + alWrap((a5 * b12)))))) + alWrap((alWrap((a6 * b11)) + alWrap((alWrap((a7 * b10)) + alWrap((a8 * b9)))))))) + alWrap((alWrap((alWrap((a9 * b8)) + alWrap((alWrap((a10 * b7)) + alWrap((a11 * b6)))))) + alWrap((alWrap((a12 * b5)) + alWrap((alWrap((a13 * b4)) + alWrap((a14 * b3)))))))))))))),
@@ -1005,19 +1151,29 @@ func fpMul(a Field, b Field) Field {
 		alWrap((alWrap((alWrap((alWrap((alWrap((a0 * b12)) + alWrap((alWrap((a1 * b11)) + alWrap((a2 * b10)))))) + alWrap((alWrap((a3 * b9)) + alWrap((alWrap((a4 * b8)) + alWrap((a5 * b7)))))))) + alWrap((alWrap((alWrap((a6 * b6)) + alWrap((alWrap((a7 * b5)) + alWrap((a8 * b4)))))) + alWrap((alWrap((alWrap((a9 * b3)) + alWrap((a10 * b2)))) + alWrap((alWrap((a11 * b1)) + alWrap((a12 * b0)))))))))) + alWrap((19 * alWrap((alWrap((a13 * b14)) + alWrap((a14 * b13)))))))),
 		alWrap((alWrap((alWrap((alWrap((alWrap((a0 * b13)) + alWrap((alWrap((a1 * b12)) + alWrap((a2 * b11)))))) + alWrap((alWrap((alWrap((a3 * b10)) + alWrap((a4 * b9)))) + alWrap((alWrap((a5 * b8)) + alWrap((a6 * b7)))))))) + alWrap((alWrap((alWrap((a7 * b6)) + alWrap((alWrap((a8 * b5)) + alWrap((a9 * b4)))))) + alWrap((alWrap((alWrap((a10 * b3)) + alWrap((a11 * b2)))) + alWrap((alWrap((a12 * b1)) + alWrap((a13 * b0)))))))))) + alWrap((19 * alWrap((a14 * b14)))))),
 		alWrap((alWrap((alWrap((alWrap((a0 * b14)) + alWrap((alWrap((a1 * b13)) + alWrap((a2 * b12)))))) + alWrap((alWrap((alWrap((a3 * b11)) + alWrap((a4 * b10)))) + alWrap((alWrap((a5 * b9)) + alWrap((a6 * b8)))))))) + alWrap((alWrap((alWrap((alWrap((a7 * b7)) + alWrap((a8 * b6)))) + alWrap((alWrap((a9 * b5)) + alWrap((a10 * b4)))))) + alWrap((alWrap((alWrap((a11 * b3)) + alWrap((a12 * b2)))) + alWrap((alWrap((a13 * b1)) + alWrap((a14 * b0)))))))))),
-	})
-	return fpNormalize(v)
+	)
 }
 
 // Multiply by the public Montgomery coefficient without a full convolution.
 // local
-func fpScaleLoop(a Field, k int64, v []int64 /* len=15 */, i int64) Field {
-	if (i == 15) {
-		return fpNormalize(v)
-	} else {
-		var v_2 []int64 /* len=15 */ = alPut(v, i, alWrap((k * alVecRef(a, i))))
-		return fpScaleLoop(a, k, v_2, alWrap((i + 1)))
-	}
+func fpScale(a Field, k int64) Field {
+	return fpReduce(
+		alWrap((k * alVecRef(a, 0))),
+		alWrap((k * alVecRef(a, 1))),
+		alWrap((k * alVecRef(a, 2))),
+		alWrap((k * alVecRef(a, 3))),
+		alWrap((k * alVecRef(a, 4))),
+		alWrap((k * alVecRef(a, 5))),
+		alWrap((k * alVecRef(a, 6))),
+		alWrap((k * alVecRef(a, 7))),
+		alWrap((k * alVecRef(a, 8))),
+		alWrap((k * alVecRef(a, 9))),
+		alWrap((k * alVecRef(a, 10))),
+		alWrap((k * alVecRef(a, 11))),
+		alWrap((k * alVecRef(a, 12))),
+		alWrap((k * alVecRef(a, 13))),
+		alWrap((k * alVecRef(a, 14))),
+	)
 }
 
 // Build the public field constants smaller than one limb.
@@ -1081,23 +1237,36 @@ func fpEq(a Field, b Field) bool {
 	return alEqual(fpToBytes(a), fpToBytes(b))
 }
 
-// Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
+// One limb of a masked coordinate selection.
 // local
-func fpSelectLoop(a Field, b Field, mask int64, v []int64 /* len=15 */, i int64) Field {
-	if (i == 15) {
-		return v
-	} else {
-		x := alVecRef(a, i)
-		y := alVecRef(b, i)
-		var v_2 []int64 /* len=15 */ = alPut(v, i, (x ^ (mask & (x ^ y))))
-		return fpSelectLoop(a, b, mask, v_2, alWrap((i + 1)))
-	}
+func fpSelectLimb(a Field, b Field, mask int64, i int64) int64 {
+	x := alVecRef(a, i)
+	return (x ^ (mask & (x ^ alVecRef(b, i))))
 }
 
-// Keep the first coordinate for bit zero or the second for bit one.
+// Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
+// an X25519 scalar bit.
 // local
 func fpSelect(a Field, b Field, bit int64) Field {
-	return fpSelectLoop(a, b, alWrap((-bit)), i64VecMake(15, 0), 0)
+	mask := alWrap((-bit))
+	var r []int64 /* len=15 */ = alVecFromList([]any{
+		fpSelectLimb(a, b, mask, 0),
+		fpSelectLimb(a, b, mask, 1),
+		fpSelectLimb(a, b, mask, 2),
+		fpSelectLimb(a, b, mask, 3),
+		fpSelectLimb(a, b, mask, 4),
+		fpSelectLimb(a, b, mask, 5),
+		fpSelectLimb(a, b, mask, 6),
+		fpSelectLimb(a, b, mask, 7),
+		fpSelectLimb(a, b, mask, 8),
+		fpSelectLimb(a, b, mask, 9),
+		fpSelectLimb(a, b, mask, 10),
+		fpSelectLimb(a, b, mask, 11),
+		fpSelectLimb(a, b, mask, 12),
+		fpSelectLimb(a, b, mask, 13),
+		fpSelectLimb(a, b, mask, 14),
+	})
+	return r
 }
 
 // Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
@@ -1119,7 +1288,7 @@ func fpSquare(a Field) Field {
 	a12 := alVecRef(a, 12)
 	a13 := alVecRef(a, 13)
 	a14 := alVecRef(a, 14)
-	var v []int64 /* len=15 */ = alVecFromList([]any{
+	return fpReduce(
 		alWrap((alWrap((a0 * a0)) + alWrap((38 * alWrap((alWrap((alWrap((a1 * a14)) + alWrap((alWrap((a2 * a13)) + alWrap((a3 * a12)))))) + alWrap((alWrap((alWrap((a4 * a11)) + alWrap((a5 * a10)))) + alWrap((alWrap((a6 * a9)) + alWrap((a7 * a8)))))))))))),
 		alWrap((alWrap((2 * alWrap((a0 * a1)))) + alWrap((alWrap((19 * alWrap((a8 * a8)))) + alWrap((38 * alWrap((alWrap((alWrap((a2 * a14)) + alWrap((alWrap((a3 * a13)) + alWrap((a4 * a12)))))) + alWrap((alWrap((a5 * a11)) + alWrap((alWrap((a6 * a10)) + alWrap((a7 * a9)))))))))))))),
 		alWrap((alWrap((a1 * a1)) + alWrap((alWrap((2 * alWrap((a0 * a2)))) + alWrap((38 * alWrap((alWrap((alWrap((a3 * a14)) + alWrap((alWrap((a4 * a13)) + alWrap((a5 * a12)))))) + alWrap((alWrap((a6 * a11)) + alWrap((alWrap((a7 * a10)) + alWrap((a8 * a9)))))))))))))),
@@ -1135,8 +1304,7 @@ func fpSquare(a Field) Field {
 		alWrap((alWrap((a6 * a6)) + alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a12)) + alWrap((alWrap((a1 * a11)) + alWrap((a2 * a10)))))) + alWrap((alWrap((a3 * a9)) + alWrap((alWrap((a4 * a8)) + alWrap((a5 * a7)))))))))) + alWrap((38 * alWrap((a13 * a14)))))))),
 		alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a13)) + alWrap((alWrap((a1 * a12)) + alWrap((a2 * a11)))))) + alWrap((alWrap((alWrap((a3 * a10)) + alWrap((a4 * a9)))) + alWrap((alWrap((a5 * a8)) + alWrap((a6 * a7)))))))))) + alWrap((19 * alWrap((a14 * a14)))))),
 		alWrap((alWrap((a7 * a7)) + alWrap((2 * alWrap((alWrap((alWrap((a0 * a14)) + alWrap((alWrap((a1 * a13)) + alWrap((a2 * a12)))))) + alWrap((alWrap((alWrap((a3 * a11)) + alWrap((a4 * a10)))) + alWrap((alWrap((a5 * a9)) + alWrap((a6 * a8)))))))))))),
-	})
-	return fpNormalize(v)
+	)
 }
 
 // Repeated squares over a fixed field exponent or addition-chain segment.
@@ -1217,7 +1385,7 @@ func x25519Ladder(scalar string, u Field, i int64, x2 Field, z2 Field, x3 Field,
 			u,
 			alWrap((i - 1)),
 			fpMul(aa, bb),
-			fpMul(e, fpAdd(aa, fpScaleLoop(e, 121665, i64VecMake(15, 0), 0))),
+			fpMul(e, fpAdd(aa, fpScale(e, 121665))),
 			fpSquare(sum),
 			fpMul(u, fpSquare(diff)),
 			bit,
@@ -1241,227 +1409,1004 @@ func x25519Base(k string) string {
 	return x25519Scalarmult(k, base9)
 }
 
-// Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
-// the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
-// xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
+// XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
+// are unrolled directly in locals (zero defmacro overhead) so the state stays in registers/frame.
 // local
-func cc20Rounds(r int64, x0 int64, x1 int64, x2 int64, x3 int64, x4 int64, x5 int64, x6 int64, x7 int64, x8 int64, x9 int64, x10 int64, x11 int64, x12 int64, x13 int64, x14 int64, x15 int64) []int64 /* len=16 */ {
-	if (r == 10) {
-		return []any{x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15}
-	} else {
-		x0_2 := (alWrap((x0 + x4)) & 4294967295)
-		x12_2 := (x12 ^ x0_2)
-		x12_3 := ((alWrap(alShl(x12_2, 16)) | alShr(x12_2, 16)) & 4294967295)
-		x8_2 := (alWrap((x8 + x12_3)) & 4294967295)
-		x4_2 := (x4 ^ x8_2)
-		x4_3 := ((alWrap(alShl(x4_2, 12)) | alShr(x4_2, 20)) & 4294967295)
-		x0_3 := (alWrap((x0_2 + x4_3)) & 4294967295)
-		x12_4 := (x12_3 ^ x0_3)
-		x12_5 := ((alWrap(alShl(x12_4, 8)) | alShr(x12_4, 24)) & 4294967295)
-		x8_3 := (alWrap((x8_2 + x12_5)) & 4294967295)
-		x4_4 := (x4_3 ^ x8_3)
-		x4_5 := ((alWrap(alShl(x4_4, 7)) | alShr(x4_4, 25)) & 4294967295)
-		x1_2 := (alWrap((x1 + x5)) & 4294967295)
-		x13_2 := (x13 ^ x1_2)
-		x13_3 := ((alWrap(alShl(x13_2, 16)) | alShr(x13_2, 16)) & 4294967295)
-		x9_2 := (alWrap((x9 + x13_3)) & 4294967295)
-		x5_2 := (x5 ^ x9_2)
-		x5_3 := ((alWrap(alShl(x5_2, 12)) | alShr(x5_2, 20)) & 4294967295)
-		x1_3 := (alWrap((x1_2 + x5_3)) & 4294967295)
-		x13_4 := (x13_3 ^ x1_3)
-		x13_5 := ((alWrap(alShl(x13_4, 8)) | alShr(x13_4, 24)) & 4294967295)
-		x9_3 := (alWrap((x9_2 + x13_5)) & 4294967295)
-		x5_4 := (x5_3 ^ x9_3)
-		x5_5 := ((alWrap(alShl(x5_4, 7)) | alShr(x5_4, 25)) & 4294967295)
-		x2_2 := (alWrap((x2 + x6)) & 4294967295)
-		x14_2 := (x14 ^ x2_2)
-		x14_3 := ((alWrap(alShl(x14_2, 16)) | alShr(x14_2, 16)) & 4294967295)
-		x10_2 := (alWrap((x10 + x14_3)) & 4294967295)
-		x6_2 := (x6 ^ x10_2)
-		x6_3 := ((alWrap(alShl(x6_2, 12)) | alShr(x6_2, 20)) & 4294967295)
-		x2_3 := (alWrap((x2_2 + x6_3)) & 4294967295)
-		x14_4 := (x14_3 ^ x2_3)
-		x14_5 := ((alWrap(alShl(x14_4, 8)) | alShr(x14_4, 24)) & 4294967295)
-		x10_3 := (alWrap((x10_2 + x14_5)) & 4294967295)
-		x6_4 := (x6_3 ^ x10_3)
-		x6_5 := ((alWrap(alShl(x6_4, 7)) | alShr(x6_4, 25)) & 4294967295)
-		x3_2 := (alWrap((x3 + x7)) & 4294967295)
-		x15_2 := (x15 ^ x3_2)
-		x15_3 := ((alWrap(alShl(x15_2, 16)) | alShr(x15_2, 16)) & 4294967295)
-		x11_2 := (alWrap((x11 + x15_3)) & 4294967295)
-		x7_2 := (x7 ^ x11_2)
-		x7_3 := ((alWrap(alShl(x7_2, 12)) | alShr(x7_2, 20)) & 4294967295)
-		x3_3 := (alWrap((x3_2 + x7_3)) & 4294967295)
-		x15_4 := (x15_3 ^ x3_3)
-		x15_5 := ((alWrap(alShl(x15_4, 8)) | alShr(x15_4, 24)) & 4294967295)
-		x11_3 := (alWrap((x11_2 + x15_5)) & 4294967295)
-		x7_4 := (x7_3 ^ x11_3)
-		x7_5 := ((alWrap(alShl(x7_4, 7)) | alShr(x7_4, 25)) & 4294967295)
-		x0_4 := (alWrap((x0_3 + x5_5)) & 4294967295)
-		x15_6 := (x15_5 ^ x0_4)
-		x15_7 := ((alWrap(alShl(x15_6, 16)) | alShr(x15_6, 16)) & 4294967295)
-		x10_4 := (alWrap((x10_3 + x15_7)) & 4294967295)
-		x5_6 := (x5_5 ^ x10_4)
-		x5_7 := ((alWrap(alShl(x5_6, 12)) | alShr(x5_6, 20)) & 4294967295)
-		x0_5 := (alWrap((x0_4 + x5_7)) & 4294967295)
-		x15_8 := (x15_7 ^ x0_5)
-		x15_9 := ((alWrap(alShl(x15_8, 8)) | alShr(x15_8, 24)) & 4294967295)
-		x10_5 := (alWrap((x10_4 + x15_9)) & 4294967295)
-		x5_8 := (x5_7 ^ x10_5)
-		x5_9 := ((alWrap(alShl(x5_8, 7)) | alShr(x5_8, 25)) & 4294967295)
-		x1_4 := (alWrap((x1_3 + x6_5)) & 4294967295)
-		x12_6 := (x12_5 ^ x1_4)
-		x12_7 := ((alWrap(alShl(x12_6, 16)) | alShr(x12_6, 16)) & 4294967295)
-		x11_4 := (alWrap((x11_3 + x12_7)) & 4294967295)
-		x6_6 := (x6_5 ^ x11_4)
-		x6_7 := ((alWrap(alShl(x6_6, 12)) | alShr(x6_6, 20)) & 4294967295)
-		x1_5 := (alWrap((x1_4 + x6_7)) & 4294967295)
-		x12_8 := (x12_7 ^ x1_5)
-		x12_9 := ((alWrap(alShl(x12_8, 8)) | alShr(x12_8, 24)) & 4294967295)
-		x11_5 := (alWrap((x11_4 + x12_9)) & 4294967295)
-		x6_8 := (x6_7 ^ x11_5)
-		x6_9 := ((alWrap(alShl(x6_8, 7)) | alShr(x6_8, 25)) & 4294967295)
-		x2_4 := (alWrap((x2_3 + x7_5)) & 4294967295)
-		x13_6 := (x13_5 ^ x2_4)
-		x13_7 := ((alWrap(alShl(x13_6, 16)) | alShr(x13_6, 16)) & 4294967295)
-		x8_4 := (alWrap((x8_3 + x13_7)) & 4294967295)
-		x7_6 := (x7_5 ^ x8_4)
-		x7_7 := ((alWrap(alShl(x7_6, 12)) | alShr(x7_6, 20)) & 4294967295)
-		x2_5 := (alWrap((x2_4 + x7_7)) & 4294967295)
-		x13_8 := (x13_7 ^ x2_5)
-		x13_9 := ((alWrap(alShl(x13_8, 8)) | alShr(x13_8, 24)) & 4294967295)
-		x8_5 := (alWrap((x8_4 + x13_9)) & 4294967295)
-		x7_8 := (x7_7 ^ x8_5)
-		x7_9 := ((alWrap(alShl(x7_8, 7)) | alShr(x7_8, 25)) & 4294967295)
-		x3_4 := (alWrap((x3_3 + x4_5)) & 4294967295)
-		x14_6 := (x14_5 ^ x3_4)
-		x14_7 := ((alWrap(alShl(x14_6, 16)) | alShr(x14_6, 16)) & 4294967295)
-		x9_4 := (alWrap((x9_3 + x14_7)) & 4294967295)
-		x4_6 := (x4_5 ^ x9_4)
-		x4_7 := ((alWrap(alShl(x4_6, 12)) | alShr(x4_6, 20)) & 4294967295)
-		x3_5 := (alWrap((x3_4 + x4_7)) & 4294967295)
-		x14_8 := (x14_7 ^ x3_5)
-		x14_9 := ((alWrap(alShl(x14_8, 8)) | alShr(x14_8, 24)) & 4294967295)
-		x9_5 := (alWrap((x9_4 + x14_9)) & 4294967295)
-		x4_8 := (x4_7 ^ x9_5)
-		x4_9 := ((alWrap(alShl(x4_8, 7)) | alShr(x4_8, 25)) & 4294967295)
-		return cc20Rounds(
-			alWrap((r + 1)),
-			x0_5,
-			x1_5,
-			x2_5,
-			x3_5,
-			x4_9,
-			x5_9,
-			x6_9,
-			x7_9,
-			x8_5,
-			x9_5,
-			x10_5,
-			x11_5,
-			x12_9,
-			x13_9,
-			x14_9,
-			x15_9,
-		)
-	}
-}
-
-// Pack the eight key words and three nonce words of an RFC 8439 block input once per message.
-// local
-func cc20KeyWords(key string, nonce string) []int64 /* len=11 */ {
-	return []any{
-		bytesU32At(key, 0),
-		bytesU32At(key, 4),
-		bytesU32At(key, 8),
-		bytesU32At(key, 12),
-		bytesU32At(key, 16),
-		bytesU32At(key, 20),
-		bytesU32At(key, 24),
-		bytesU32At(key, 28),
-		bytesU32At(nonce, 0),
-		bytesU32At(nonce, 4),
-		bytesU32At(nonce, 8),
-	}
-}
-
-// Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout).
-// local
-func cc20Mix(kn []int64 /* len=11 */, ctr int64) []int64 /* len=16 */ {
-	return cc20Rounds(
-		0,
-		1634760805,
-		857760878,
-		2036477234,
-		1797285236,
-		alAt(kn, 0),
-		alAt(kn, 1),
-		alAt(kn, 2),
-		alAt(kn, 3),
-		alAt(kn, 4),
-		alAt(kn, 5),
-		alAt(kn, 6),
-		alAt(kn, 7),
-		ctr,
-		alAt(kn, 8),
-		alAt(kn, 9),
-		alAt(kn, 10),
-	)
-}
-
-// Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward).
-// local
-func cc20BlockBytes(m []int64 /* len=16 */, kn []int64 /* len=11 */, ctr int64) string {
-	return bytesConcat(
-		[]any{
-			bytesU32((alWrap((alAt(m, 0) + 1634760805)) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 1) + 857760878)) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 2) + 2036477234)) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 3) + 1797285236)) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 4) + alAt(kn, 0))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 5) + alAt(kn, 1))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 6) + alAt(kn, 2))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 7) + alAt(kn, 3))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 8) + alAt(kn, 4))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 9) + alAt(kn, 5))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 10) + alAt(kn, 6))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 11) + alAt(kn, 7))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 12) + ctr)) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 13) + alAt(kn, 8))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 14) + alAt(kn, 9))) & 4294967295)),
-			bytesU32((alWrap((alAt(m, 15) + alAt(kn, 10))) & 4294967295)),
-		},
-	)
-}
-
-// XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
-// the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
-// local
-func cc20XorFull(data string, off int64, m []int64 /* len=16 */, kn []int64 /* len=11 */, ctr int64, acc []string) []string {
-	__th_1 := acc
-	__th_2 := alCons(bytesU32((bytesU32At(data, off) ^ (alWrap((alAt(m, 0) + 1634760805)) & 4294967295))), __th_1)
-	__th_3 := alCons(bytesU32((bytesU32At(data, alWrap((off + 4))) ^ (alWrap((alAt(m, 1) + 857760878)) & 4294967295))), __th_2)
-	__th_4 := alCons(bytesU32((bytesU32At(data, alWrap((off + 8))) ^ (alWrap((alAt(m, 2) + 2036477234)) & 4294967295))), __th_3)
-	__th_5 := alCons(bytesU32((bytesU32At(data, alWrap((off + 12))) ^ (alWrap((alAt(m, 3) + 1797285236)) & 4294967295))), __th_4)
-	__th_6 := alCons(bytesU32((bytesU32At(data, alWrap((off + 16))) ^ (alWrap((alAt(m, 4) + alAt(kn, 0))) & 4294967295))), __th_5)
-	__th_7 := alCons(bytesU32((bytesU32At(data, alWrap((off + 20))) ^ (alWrap((alAt(m, 5) + alAt(kn, 1))) & 4294967295))), __th_6)
-	__th_8 := alCons(bytesU32((bytesU32At(data, alWrap((off + 24))) ^ (alWrap((alAt(m, 6) + alAt(kn, 2))) & 4294967295))), __th_7)
-	__th_9 := alCons(bytesU32((bytesU32At(data, alWrap((off + 28))) ^ (alWrap((alAt(m, 7) + alAt(kn, 3))) & 4294967295))), __th_8)
-	__th_10 := alCons(bytesU32((bytesU32At(data, alWrap((off + 32))) ^ (alWrap((alAt(m, 8) + alAt(kn, 4))) & 4294967295))), __th_9)
-	__th_11 := alCons(bytesU32((bytesU32At(data, alWrap((off + 36))) ^ (alWrap((alAt(m, 9) + alAt(kn, 5))) & 4294967295))), __th_10)
-	__th_12 := alCons(bytesU32((bytesU32At(data, alWrap((off + 40))) ^ (alWrap((alAt(m, 10) + alAt(kn, 6))) & 4294967295))), __th_11)
-	__th_13 := alCons(bytesU32((bytesU32At(data, alWrap((off + 44))) ^ (alWrap((alAt(m, 11) + alAt(kn, 7))) & 4294967295))), __th_12)
-	__th_14 := alCons(bytesU32((bytesU32At(data, alWrap((off + 48))) ^ (alWrap((alAt(m, 12) + ctr)) & 4294967295))), __th_13)
-	__th_15 := alCons(bytesU32((bytesU32At(data, alWrap((off + 52))) ^ (alWrap((alAt(m, 13) + alAt(kn, 8))) & 4294967295))), __th_14)
-	__th_16 := alCons(bytesU32((bytesU32At(data, alWrap((off + 56))) ^ (alWrap((alAt(m, 14) + alAt(kn, 9))) & 4294967295))), __th_15)
-	return alCons(bytesU32((bytesU32At(data, alWrap((off + 60))) ^ (alWrap((alAt(m, 15) + alAt(kn, 10))) & 4294967295))), __th_16)
+func chacha20Xor64(key string, ctr int64, nonce string, data string, off int64) string {
+	k0 := bytesU32At(key, 0)
+	k1 := bytesU32At(key, 4)
+	k2 := bytesU32At(key, 8)
+	k3 := bytesU32At(key, 12)
+	k4 := bytesU32At(key, 16)
+	k5 := bytesU32At(key, 20)
+	k6 := bytesU32At(key, 24)
+	k7 := bytesU32At(key, 28)
+	n0 := bytesU32At(nonce, 0)
+	n1 := bytesU32At(nonce, 4)
+	n2 := bytesU32At(nonce, 8)
+	x0 := 1634760805
+	x1 := 857760878
+	x2 := 2036477234
+	x3 := 1797285236
+	x4 := k0
+	x5 := k1
+	x6 := k2
+	x7 := k3
+	x8 := k4
+	x9 := k5
+	x10 := k6
+	x11 := k7
+	x12 := ctr
+	x13 := n0
+	x14 := n1
+	x15 := n2
+	x0_2 := (alWrap((x0 + x4)) & 4294967295)
+	x12_2 := (x12 ^ x0_2)
+	x12_3 := ((alWrap(alShl(x12_2, 16)) | alShr(x12_2, 16)) & 4294967295)
+	x8_2 := (alWrap((x8 + x12_3)) & 4294967295)
+	x4_2 := (x4 ^ x8_2)
+	x4_3 := ((alWrap(alShl(x4_2, 12)) | alShr(x4_2, 20)) & 4294967295)
+	x0_3 := (alWrap((x0_2 + x4_3)) & 4294967295)
+	x12_4 := (x12_3 ^ x0_3)
+	x12_5 := ((alWrap(alShl(x12_4, 8)) | alShr(x12_4, 24)) & 4294967295)
+	x8_3 := (alWrap((x8_2 + x12_5)) & 4294967295)
+	x4_4 := (x4_3 ^ x8_3)
+	x4_5 := ((alWrap(alShl(x4_4, 7)) | alShr(x4_4, 25)) & 4294967295)
+	x1_2 := (alWrap((x1 + x5)) & 4294967295)
+	x13_2 := (x13 ^ x1_2)
+	x13_3 := ((alWrap(alShl(x13_2, 16)) | alShr(x13_2, 16)) & 4294967295)
+	x9_2 := (alWrap((x9 + x13_3)) & 4294967295)
+	x5_2 := (x5 ^ x9_2)
+	x5_3 := ((alWrap(alShl(x5_2, 12)) | alShr(x5_2, 20)) & 4294967295)
+	x1_3 := (alWrap((x1_2 + x5_3)) & 4294967295)
+	x13_4 := (x13_3 ^ x1_3)
+	x13_5 := ((alWrap(alShl(x13_4, 8)) | alShr(x13_4, 24)) & 4294967295)
+	x9_3 := (alWrap((x9_2 + x13_5)) & 4294967295)
+	x5_4 := (x5_3 ^ x9_3)
+	x5_5 := ((alWrap(alShl(x5_4, 7)) | alShr(x5_4, 25)) & 4294967295)
+	x2_2 := (alWrap((x2 + x6)) & 4294967295)
+	x14_2 := (x14 ^ x2_2)
+	x14_3 := ((alWrap(alShl(x14_2, 16)) | alShr(x14_2, 16)) & 4294967295)
+	x10_2 := (alWrap((x10 + x14_3)) & 4294967295)
+	x6_2 := (x6 ^ x10_2)
+	x6_3 := ((alWrap(alShl(x6_2, 12)) | alShr(x6_2, 20)) & 4294967295)
+	x2_3 := (alWrap((x2_2 + x6_3)) & 4294967295)
+	x14_4 := (x14_3 ^ x2_3)
+	x14_5 := ((alWrap(alShl(x14_4, 8)) | alShr(x14_4, 24)) & 4294967295)
+	x10_3 := (alWrap((x10_2 + x14_5)) & 4294967295)
+	x6_4 := (x6_3 ^ x10_3)
+	x6_5 := ((alWrap(alShl(x6_4, 7)) | alShr(x6_4, 25)) & 4294967295)
+	x3_2 := (alWrap((x3 + x7)) & 4294967295)
+	x15_2 := (x15 ^ x3_2)
+	x15_3 := ((alWrap(alShl(x15_2, 16)) | alShr(x15_2, 16)) & 4294967295)
+	x11_2 := (alWrap((x11 + x15_3)) & 4294967295)
+	x7_2 := (x7 ^ x11_2)
+	x7_3 := ((alWrap(alShl(x7_2, 12)) | alShr(x7_2, 20)) & 4294967295)
+	x3_3 := (alWrap((x3_2 + x7_3)) & 4294967295)
+	x15_4 := (x15_3 ^ x3_3)
+	x15_5 := ((alWrap(alShl(x15_4, 8)) | alShr(x15_4, 24)) & 4294967295)
+	x11_3 := (alWrap((x11_2 + x15_5)) & 4294967295)
+	x7_4 := (x7_3 ^ x11_3)
+	x7_5 := ((alWrap(alShl(x7_4, 7)) | alShr(x7_4, 25)) & 4294967295)
+	x0_4 := (alWrap((x0_3 + x5_5)) & 4294967295)
+	x15_6 := (x15_5 ^ x0_4)
+	x15_7 := ((alWrap(alShl(x15_6, 16)) | alShr(x15_6, 16)) & 4294967295)
+	x10_4 := (alWrap((x10_3 + x15_7)) & 4294967295)
+	x5_6 := (x5_5 ^ x10_4)
+	x5_7 := ((alWrap(alShl(x5_6, 12)) | alShr(x5_6, 20)) & 4294967295)
+	x0_5 := (alWrap((x0_4 + x5_7)) & 4294967295)
+	x15_8 := (x15_7 ^ x0_5)
+	x15_9 := ((alWrap(alShl(x15_8, 8)) | alShr(x15_8, 24)) & 4294967295)
+	x10_5 := (alWrap((x10_4 + x15_9)) & 4294967295)
+	x5_8 := (x5_7 ^ x10_5)
+	x5_9 := ((alWrap(alShl(x5_8, 7)) | alShr(x5_8, 25)) & 4294967295)
+	x1_4 := (alWrap((x1_3 + x6_5)) & 4294967295)
+	x12_6 := (x12_5 ^ x1_4)
+	x12_7 := ((alWrap(alShl(x12_6, 16)) | alShr(x12_6, 16)) & 4294967295)
+	x11_4 := (alWrap((x11_3 + x12_7)) & 4294967295)
+	x6_6 := (x6_5 ^ x11_4)
+	x6_7 := ((alWrap(alShl(x6_6, 12)) | alShr(x6_6, 20)) & 4294967295)
+	x1_5 := (alWrap((x1_4 + x6_7)) & 4294967295)
+	x12_8 := (x12_7 ^ x1_5)
+	x12_9 := ((alWrap(alShl(x12_8, 8)) | alShr(x12_8, 24)) & 4294967295)
+	x11_5 := (alWrap((x11_4 + x12_9)) & 4294967295)
+	x6_8 := (x6_7 ^ x11_5)
+	x6_9 := ((alWrap(alShl(x6_8, 7)) | alShr(x6_8, 25)) & 4294967295)
+	x2_4 := (alWrap((x2_3 + x7_5)) & 4294967295)
+	x13_6 := (x13_5 ^ x2_4)
+	x13_7 := ((alWrap(alShl(x13_6, 16)) | alShr(x13_6, 16)) & 4294967295)
+	x8_4 := (alWrap((x8_3 + x13_7)) & 4294967295)
+	x7_6 := (x7_5 ^ x8_4)
+	x7_7 := ((alWrap(alShl(x7_6, 12)) | alShr(x7_6, 20)) & 4294967295)
+	x2_5 := (alWrap((x2_4 + x7_7)) & 4294967295)
+	x13_8 := (x13_7 ^ x2_5)
+	x13_9 := ((alWrap(alShl(x13_8, 8)) | alShr(x13_8, 24)) & 4294967295)
+	x8_5 := (alWrap((x8_4 + x13_9)) & 4294967295)
+	x7_8 := (x7_7 ^ x8_5)
+	x7_9 := ((alWrap(alShl(x7_8, 7)) | alShr(x7_8, 25)) & 4294967295)
+	x3_4 := (alWrap((x3_3 + x4_5)) & 4294967295)
+	x14_6 := (x14_5 ^ x3_4)
+	x14_7 := ((alWrap(alShl(x14_6, 16)) | alShr(x14_6, 16)) & 4294967295)
+	x9_4 := (alWrap((x9_3 + x14_7)) & 4294967295)
+	x4_6 := (x4_5 ^ x9_4)
+	x4_7 := ((alWrap(alShl(x4_6, 12)) | alShr(x4_6, 20)) & 4294967295)
+	x3_5 := (alWrap((x3_4 + x4_7)) & 4294967295)
+	x14_8 := (x14_7 ^ x3_5)
+	x14_9 := ((alWrap(alShl(x14_8, 8)) | alShr(x14_8, 24)) & 4294967295)
+	x9_5 := (alWrap((x9_4 + x14_9)) & 4294967295)
+	x4_8 := (x4_7 ^ x9_5)
+	x4_9 := ((alWrap(alShl(x4_8, 7)) | alShr(x4_8, 25)) & 4294967295)
+	x0_6 := (alWrap((x0_5 + x4_9)) & 4294967295)
+	x12_10 := (x12_9 ^ x0_6)
+	x12_11 := ((alWrap(alShl(x12_10, 16)) | alShr(x12_10, 16)) & 4294967295)
+	x8_6 := (alWrap((x8_5 + x12_11)) & 4294967295)
+	x4_10 := (x4_9 ^ x8_6)
+	x4_11 := ((alWrap(alShl(x4_10, 12)) | alShr(x4_10, 20)) & 4294967295)
+	x0_7 := (alWrap((x0_6 + x4_11)) & 4294967295)
+	x12_12 := (x12_11 ^ x0_7)
+	x12_13 := ((alWrap(alShl(x12_12, 8)) | alShr(x12_12, 24)) & 4294967295)
+	x8_7 := (alWrap((x8_6 + x12_13)) & 4294967295)
+	x4_12 := (x4_11 ^ x8_7)
+	x4_13 := ((alWrap(alShl(x4_12, 7)) | alShr(x4_12, 25)) & 4294967295)
+	x1_6 := (alWrap((x1_5 + x5_9)) & 4294967295)
+	x13_10 := (x13_9 ^ x1_6)
+	x13_11 := ((alWrap(alShl(x13_10, 16)) | alShr(x13_10, 16)) & 4294967295)
+	x9_6 := (alWrap((x9_5 + x13_11)) & 4294967295)
+	x5_10 := (x5_9 ^ x9_6)
+	x5_11 := ((alWrap(alShl(x5_10, 12)) | alShr(x5_10, 20)) & 4294967295)
+	x1_7 := (alWrap((x1_6 + x5_11)) & 4294967295)
+	x13_12 := (x13_11 ^ x1_7)
+	x13_13 := ((alWrap(alShl(x13_12, 8)) | alShr(x13_12, 24)) & 4294967295)
+	x9_7 := (alWrap((x9_6 + x13_13)) & 4294967295)
+	x5_12 := (x5_11 ^ x9_7)
+	x5_13 := ((alWrap(alShl(x5_12, 7)) | alShr(x5_12, 25)) & 4294967295)
+	x2_6 := (alWrap((x2_5 + x6_9)) & 4294967295)
+	x14_10 := (x14_9 ^ x2_6)
+	x14_11 := ((alWrap(alShl(x14_10, 16)) | alShr(x14_10, 16)) & 4294967295)
+	x10_6 := (alWrap((x10_5 + x14_11)) & 4294967295)
+	x6_10 := (x6_9 ^ x10_6)
+	x6_11 := ((alWrap(alShl(x6_10, 12)) | alShr(x6_10, 20)) & 4294967295)
+	x2_7 := (alWrap((x2_6 + x6_11)) & 4294967295)
+	x14_12 := (x14_11 ^ x2_7)
+	x14_13 := ((alWrap(alShl(x14_12, 8)) | alShr(x14_12, 24)) & 4294967295)
+	x10_7 := (alWrap((x10_6 + x14_13)) & 4294967295)
+	x6_12 := (x6_11 ^ x10_7)
+	x6_13 := ((alWrap(alShl(x6_12, 7)) | alShr(x6_12, 25)) & 4294967295)
+	x3_6 := (alWrap((x3_5 + x7_9)) & 4294967295)
+	x15_10 := (x15_9 ^ x3_6)
+	x15_11 := ((alWrap(alShl(x15_10, 16)) | alShr(x15_10, 16)) & 4294967295)
+	x11_6 := (alWrap((x11_5 + x15_11)) & 4294967295)
+	x7_10 := (x7_9 ^ x11_6)
+	x7_11 := ((alWrap(alShl(x7_10, 12)) | alShr(x7_10, 20)) & 4294967295)
+	x3_7 := (alWrap((x3_6 + x7_11)) & 4294967295)
+	x15_12 := (x15_11 ^ x3_7)
+	x15_13 := ((alWrap(alShl(x15_12, 8)) | alShr(x15_12, 24)) & 4294967295)
+	x11_7 := (alWrap((x11_6 + x15_13)) & 4294967295)
+	x7_12 := (x7_11 ^ x11_7)
+	x7_13 := ((alWrap(alShl(x7_12, 7)) | alShr(x7_12, 25)) & 4294967295)
+	x0_8 := (alWrap((x0_7 + x5_13)) & 4294967295)
+	x15_14 := (x15_13 ^ x0_8)
+	x15_15 := ((alWrap(alShl(x15_14, 16)) | alShr(x15_14, 16)) & 4294967295)
+	x10_8 := (alWrap((x10_7 + x15_15)) & 4294967295)
+	x5_14 := (x5_13 ^ x10_8)
+	x5_15 := ((alWrap(alShl(x5_14, 12)) | alShr(x5_14, 20)) & 4294967295)
+	x0_9 := (alWrap((x0_8 + x5_15)) & 4294967295)
+	x15_16 := (x15_15 ^ x0_9)
+	x15_17 := ((alWrap(alShl(x15_16, 8)) | alShr(x15_16, 24)) & 4294967295)
+	x10_9 := (alWrap((x10_8 + x15_17)) & 4294967295)
+	x5_16 := (x5_15 ^ x10_9)
+	x5_17 := ((alWrap(alShl(x5_16, 7)) | alShr(x5_16, 25)) & 4294967295)
+	x1_8 := (alWrap((x1_7 + x6_13)) & 4294967295)
+	x12_14 := (x12_13 ^ x1_8)
+	x12_15 := ((alWrap(alShl(x12_14, 16)) | alShr(x12_14, 16)) & 4294967295)
+	x11_8 := (alWrap((x11_7 + x12_15)) & 4294967295)
+	x6_14 := (x6_13 ^ x11_8)
+	x6_15 := ((alWrap(alShl(x6_14, 12)) | alShr(x6_14, 20)) & 4294967295)
+	x1_9 := (alWrap((x1_8 + x6_15)) & 4294967295)
+	x12_16 := (x12_15 ^ x1_9)
+	x12_17 := ((alWrap(alShl(x12_16, 8)) | alShr(x12_16, 24)) & 4294967295)
+	x11_9 := (alWrap((x11_8 + x12_17)) & 4294967295)
+	x6_16 := (x6_15 ^ x11_9)
+	x6_17 := ((alWrap(alShl(x6_16, 7)) | alShr(x6_16, 25)) & 4294967295)
+	x2_8 := (alWrap((x2_7 + x7_13)) & 4294967295)
+	x13_14 := (x13_13 ^ x2_8)
+	x13_15 := ((alWrap(alShl(x13_14, 16)) | alShr(x13_14, 16)) & 4294967295)
+	x8_8 := (alWrap((x8_7 + x13_15)) & 4294967295)
+	x7_14 := (x7_13 ^ x8_8)
+	x7_15 := ((alWrap(alShl(x7_14, 12)) | alShr(x7_14, 20)) & 4294967295)
+	x2_9 := (alWrap((x2_8 + x7_15)) & 4294967295)
+	x13_16 := (x13_15 ^ x2_9)
+	x13_17 := ((alWrap(alShl(x13_16, 8)) | alShr(x13_16, 24)) & 4294967295)
+	x8_9 := (alWrap((x8_8 + x13_17)) & 4294967295)
+	x7_16 := (x7_15 ^ x8_9)
+	x7_17 := ((alWrap(alShl(x7_16, 7)) | alShr(x7_16, 25)) & 4294967295)
+	x3_8 := (alWrap((x3_7 + x4_13)) & 4294967295)
+	x14_14 := (x14_13 ^ x3_8)
+	x14_15 := ((alWrap(alShl(x14_14, 16)) | alShr(x14_14, 16)) & 4294967295)
+	x9_8 := (alWrap((x9_7 + x14_15)) & 4294967295)
+	x4_14 := (x4_13 ^ x9_8)
+	x4_15 := ((alWrap(alShl(x4_14, 12)) | alShr(x4_14, 20)) & 4294967295)
+	x3_9 := (alWrap((x3_8 + x4_15)) & 4294967295)
+	x14_16 := (x14_15 ^ x3_9)
+	x14_17 := ((alWrap(alShl(x14_16, 8)) | alShr(x14_16, 24)) & 4294967295)
+	x9_9 := (alWrap((x9_8 + x14_17)) & 4294967295)
+	x4_16 := (x4_15 ^ x9_9)
+	x4_17 := ((alWrap(alShl(x4_16, 7)) | alShr(x4_16, 25)) & 4294967295)
+	x0_10 := (alWrap((x0_9 + x4_17)) & 4294967295)
+	x12_18 := (x12_17 ^ x0_10)
+	x12_19 := ((alWrap(alShl(x12_18, 16)) | alShr(x12_18, 16)) & 4294967295)
+	x8_10 := (alWrap((x8_9 + x12_19)) & 4294967295)
+	x4_18 := (x4_17 ^ x8_10)
+	x4_19 := ((alWrap(alShl(x4_18, 12)) | alShr(x4_18, 20)) & 4294967295)
+	x0_11 := (alWrap((x0_10 + x4_19)) & 4294967295)
+	x12_20 := (x12_19 ^ x0_11)
+	x12_21 := ((alWrap(alShl(x12_20, 8)) | alShr(x12_20, 24)) & 4294967295)
+	x8_11 := (alWrap((x8_10 + x12_21)) & 4294967295)
+	x4_20 := (x4_19 ^ x8_11)
+	x4_21 := ((alWrap(alShl(x4_20, 7)) | alShr(x4_20, 25)) & 4294967295)
+	x1_10 := (alWrap((x1_9 + x5_17)) & 4294967295)
+	x13_18 := (x13_17 ^ x1_10)
+	x13_19 := ((alWrap(alShl(x13_18, 16)) | alShr(x13_18, 16)) & 4294967295)
+	x9_10 := (alWrap((x9_9 + x13_19)) & 4294967295)
+	x5_18 := (x5_17 ^ x9_10)
+	x5_19 := ((alWrap(alShl(x5_18, 12)) | alShr(x5_18, 20)) & 4294967295)
+	x1_11 := (alWrap((x1_10 + x5_19)) & 4294967295)
+	x13_20 := (x13_19 ^ x1_11)
+	x13_21 := ((alWrap(alShl(x13_20, 8)) | alShr(x13_20, 24)) & 4294967295)
+	x9_11 := (alWrap((x9_10 + x13_21)) & 4294967295)
+	x5_20 := (x5_19 ^ x9_11)
+	x5_21 := ((alWrap(alShl(x5_20, 7)) | alShr(x5_20, 25)) & 4294967295)
+	x2_10 := (alWrap((x2_9 + x6_17)) & 4294967295)
+	x14_18 := (x14_17 ^ x2_10)
+	x14_19 := ((alWrap(alShl(x14_18, 16)) | alShr(x14_18, 16)) & 4294967295)
+	x10_10 := (alWrap((x10_9 + x14_19)) & 4294967295)
+	x6_18 := (x6_17 ^ x10_10)
+	x6_19 := ((alWrap(alShl(x6_18, 12)) | alShr(x6_18, 20)) & 4294967295)
+	x2_11 := (alWrap((x2_10 + x6_19)) & 4294967295)
+	x14_20 := (x14_19 ^ x2_11)
+	x14_21 := ((alWrap(alShl(x14_20, 8)) | alShr(x14_20, 24)) & 4294967295)
+	x10_11 := (alWrap((x10_10 + x14_21)) & 4294967295)
+	x6_20 := (x6_19 ^ x10_11)
+	x6_21 := ((alWrap(alShl(x6_20, 7)) | alShr(x6_20, 25)) & 4294967295)
+	x3_10 := (alWrap((x3_9 + x7_17)) & 4294967295)
+	x15_18 := (x15_17 ^ x3_10)
+	x15_19 := ((alWrap(alShl(x15_18, 16)) | alShr(x15_18, 16)) & 4294967295)
+	x11_10 := (alWrap((x11_9 + x15_19)) & 4294967295)
+	x7_18 := (x7_17 ^ x11_10)
+	x7_19 := ((alWrap(alShl(x7_18, 12)) | alShr(x7_18, 20)) & 4294967295)
+	x3_11 := (alWrap((x3_10 + x7_19)) & 4294967295)
+	x15_20 := (x15_19 ^ x3_11)
+	x15_21 := ((alWrap(alShl(x15_20, 8)) | alShr(x15_20, 24)) & 4294967295)
+	x11_11 := (alWrap((x11_10 + x15_21)) & 4294967295)
+	x7_20 := (x7_19 ^ x11_11)
+	x7_21 := ((alWrap(alShl(x7_20, 7)) | alShr(x7_20, 25)) & 4294967295)
+	x0_12 := (alWrap((x0_11 + x5_21)) & 4294967295)
+	x15_22 := (x15_21 ^ x0_12)
+	x15_23 := ((alWrap(alShl(x15_22, 16)) | alShr(x15_22, 16)) & 4294967295)
+	x10_12 := (alWrap((x10_11 + x15_23)) & 4294967295)
+	x5_22 := (x5_21 ^ x10_12)
+	x5_23 := ((alWrap(alShl(x5_22, 12)) | alShr(x5_22, 20)) & 4294967295)
+	x0_13 := (alWrap((x0_12 + x5_23)) & 4294967295)
+	x15_24 := (x15_23 ^ x0_13)
+	x15_25 := ((alWrap(alShl(x15_24, 8)) | alShr(x15_24, 24)) & 4294967295)
+	x10_13 := (alWrap((x10_12 + x15_25)) & 4294967295)
+	x5_24 := (x5_23 ^ x10_13)
+	x5_25 := ((alWrap(alShl(x5_24, 7)) | alShr(x5_24, 25)) & 4294967295)
+	x1_12 := (alWrap((x1_11 + x6_21)) & 4294967295)
+	x12_22 := (x12_21 ^ x1_12)
+	x12_23 := ((alWrap(alShl(x12_22, 16)) | alShr(x12_22, 16)) & 4294967295)
+	x11_12 := (alWrap((x11_11 + x12_23)) & 4294967295)
+	x6_22 := (x6_21 ^ x11_12)
+	x6_23 := ((alWrap(alShl(x6_22, 12)) | alShr(x6_22, 20)) & 4294967295)
+	x1_13 := (alWrap((x1_12 + x6_23)) & 4294967295)
+	x12_24 := (x12_23 ^ x1_13)
+	x12_25 := ((alWrap(alShl(x12_24, 8)) | alShr(x12_24, 24)) & 4294967295)
+	x11_13 := (alWrap((x11_12 + x12_25)) & 4294967295)
+	x6_24 := (x6_23 ^ x11_13)
+	x6_25 := ((alWrap(alShl(x6_24, 7)) | alShr(x6_24, 25)) & 4294967295)
+	x2_12 := (alWrap((x2_11 + x7_21)) & 4294967295)
+	x13_22 := (x13_21 ^ x2_12)
+	x13_23 := ((alWrap(alShl(x13_22, 16)) | alShr(x13_22, 16)) & 4294967295)
+	x8_12 := (alWrap((x8_11 + x13_23)) & 4294967295)
+	x7_22 := (x7_21 ^ x8_12)
+	x7_23 := ((alWrap(alShl(x7_22, 12)) | alShr(x7_22, 20)) & 4294967295)
+	x2_13 := (alWrap((x2_12 + x7_23)) & 4294967295)
+	x13_24 := (x13_23 ^ x2_13)
+	x13_25 := ((alWrap(alShl(x13_24, 8)) | alShr(x13_24, 24)) & 4294967295)
+	x8_13 := (alWrap((x8_12 + x13_25)) & 4294967295)
+	x7_24 := (x7_23 ^ x8_13)
+	x7_25 := ((alWrap(alShl(x7_24, 7)) | alShr(x7_24, 25)) & 4294967295)
+	x3_12 := (alWrap((x3_11 + x4_21)) & 4294967295)
+	x14_22 := (x14_21 ^ x3_12)
+	x14_23 := ((alWrap(alShl(x14_22, 16)) | alShr(x14_22, 16)) & 4294967295)
+	x9_12 := (alWrap((x9_11 + x14_23)) & 4294967295)
+	x4_22 := (x4_21 ^ x9_12)
+	x4_23 := ((alWrap(alShl(x4_22, 12)) | alShr(x4_22, 20)) & 4294967295)
+	x3_13 := (alWrap((x3_12 + x4_23)) & 4294967295)
+	x14_24 := (x14_23 ^ x3_13)
+	x14_25 := ((alWrap(alShl(x14_24, 8)) | alShr(x14_24, 24)) & 4294967295)
+	x9_13 := (alWrap((x9_12 + x14_25)) & 4294967295)
+	x4_24 := (x4_23 ^ x9_13)
+	x4_25 := ((alWrap(alShl(x4_24, 7)) | alShr(x4_24, 25)) & 4294967295)
+	x0_14 := (alWrap((x0_13 + x4_25)) & 4294967295)
+	x12_26 := (x12_25 ^ x0_14)
+	x12_27 := ((alWrap(alShl(x12_26, 16)) | alShr(x12_26, 16)) & 4294967295)
+	x8_14 := (alWrap((x8_13 + x12_27)) & 4294967295)
+	x4_26 := (x4_25 ^ x8_14)
+	x4_27 := ((alWrap(alShl(x4_26, 12)) | alShr(x4_26, 20)) & 4294967295)
+	x0_15 := (alWrap((x0_14 + x4_27)) & 4294967295)
+	x12_28 := (x12_27 ^ x0_15)
+	x12_29 := ((alWrap(alShl(x12_28, 8)) | alShr(x12_28, 24)) & 4294967295)
+	x8_15 := (alWrap((x8_14 + x12_29)) & 4294967295)
+	x4_28 := (x4_27 ^ x8_15)
+	x4_29 := ((alWrap(alShl(x4_28, 7)) | alShr(x4_28, 25)) & 4294967295)
+	x1_14 := (alWrap((x1_13 + x5_25)) & 4294967295)
+	x13_26 := (x13_25 ^ x1_14)
+	x13_27 := ((alWrap(alShl(x13_26, 16)) | alShr(x13_26, 16)) & 4294967295)
+	x9_14 := (alWrap((x9_13 + x13_27)) & 4294967295)
+	x5_26 := (x5_25 ^ x9_14)
+	x5_27 := ((alWrap(alShl(x5_26, 12)) | alShr(x5_26, 20)) & 4294967295)
+	x1_15 := (alWrap((x1_14 + x5_27)) & 4294967295)
+	x13_28 := (x13_27 ^ x1_15)
+	x13_29 := ((alWrap(alShl(x13_28, 8)) | alShr(x13_28, 24)) & 4294967295)
+	x9_15 := (alWrap((x9_14 + x13_29)) & 4294967295)
+	x5_28 := (x5_27 ^ x9_15)
+	x5_29 := ((alWrap(alShl(x5_28, 7)) | alShr(x5_28, 25)) & 4294967295)
+	x2_14 := (alWrap((x2_13 + x6_25)) & 4294967295)
+	x14_26 := (x14_25 ^ x2_14)
+	x14_27 := ((alWrap(alShl(x14_26, 16)) | alShr(x14_26, 16)) & 4294967295)
+	x10_14 := (alWrap((x10_13 + x14_27)) & 4294967295)
+	x6_26 := (x6_25 ^ x10_14)
+	x6_27 := ((alWrap(alShl(x6_26, 12)) | alShr(x6_26, 20)) & 4294967295)
+	x2_15 := (alWrap((x2_14 + x6_27)) & 4294967295)
+	x14_28 := (x14_27 ^ x2_15)
+	x14_29 := ((alWrap(alShl(x14_28, 8)) | alShr(x14_28, 24)) & 4294967295)
+	x10_15 := (alWrap((x10_14 + x14_29)) & 4294967295)
+	x6_28 := (x6_27 ^ x10_15)
+	x6_29 := ((alWrap(alShl(x6_28, 7)) | alShr(x6_28, 25)) & 4294967295)
+	x3_14 := (alWrap((x3_13 + x7_25)) & 4294967295)
+	x15_26 := (x15_25 ^ x3_14)
+	x15_27 := ((alWrap(alShl(x15_26, 16)) | alShr(x15_26, 16)) & 4294967295)
+	x11_14 := (alWrap((x11_13 + x15_27)) & 4294967295)
+	x7_26 := (x7_25 ^ x11_14)
+	x7_27 := ((alWrap(alShl(x7_26, 12)) | alShr(x7_26, 20)) & 4294967295)
+	x3_15 := (alWrap((x3_14 + x7_27)) & 4294967295)
+	x15_28 := (x15_27 ^ x3_15)
+	x15_29 := ((alWrap(alShl(x15_28, 8)) | alShr(x15_28, 24)) & 4294967295)
+	x11_15 := (alWrap((x11_14 + x15_29)) & 4294967295)
+	x7_28 := (x7_27 ^ x11_15)
+	x7_29 := ((alWrap(alShl(x7_28, 7)) | alShr(x7_28, 25)) & 4294967295)
+	x0_16 := (alWrap((x0_15 + x5_29)) & 4294967295)
+	x15_30 := (x15_29 ^ x0_16)
+	x15_31 := ((alWrap(alShl(x15_30, 16)) | alShr(x15_30, 16)) & 4294967295)
+	x10_16 := (alWrap((x10_15 + x15_31)) & 4294967295)
+	x5_30 := (x5_29 ^ x10_16)
+	x5_31 := ((alWrap(alShl(x5_30, 12)) | alShr(x5_30, 20)) & 4294967295)
+	x0_17 := (alWrap((x0_16 + x5_31)) & 4294967295)
+	x15_32 := (x15_31 ^ x0_17)
+	x15_33 := ((alWrap(alShl(x15_32, 8)) | alShr(x15_32, 24)) & 4294967295)
+	x10_17 := (alWrap((x10_16 + x15_33)) & 4294967295)
+	x5_32 := (x5_31 ^ x10_17)
+	x5_33 := ((alWrap(alShl(x5_32, 7)) | alShr(x5_32, 25)) & 4294967295)
+	x1_16 := (alWrap((x1_15 + x6_29)) & 4294967295)
+	x12_30 := (x12_29 ^ x1_16)
+	x12_31 := ((alWrap(alShl(x12_30, 16)) | alShr(x12_30, 16)) & 4294967295)
+	x11_16 := (alWrap((x11_15 + x12_31)) & 4294967295)
+	x6_30 := (x6_29 ^ x11_16)
+	x6_31 := ((alWrap(alShl(x6_30, 12)) | alShr(x6_30, 20)) & 4294967295)
+	x1_17 := (alWrap((x1_16 + x6_31)) & 4294967295)
+	x12_32 := (x12_31 ^ x1_17)
+	x12_33 := ((alWrap(alShl(x12_32, 8)) | alShr(x12_32, 24)) & 4294967295)
+	x11_17 := (alWrap((x11_16 + x12_33)) & 4294967295)
+	x6_32 := (x6_31 ^ x11_17)
+	x6_33 := ((alWrap(alShl(x6_32, 7)) | alShr(x6_32, 25)) & 4294967295)
+	x2_16 := (alWrap((x2_15 + x7_29)) & 4294967295)
+	x13_30 := (x13_29 ^ x2_16)
+	x13_31 := ((alWrap(alShl(x13_30, 16)) | alShr(x13_30, 16)) & 4294967295)
+	x8_16 := (alWrap((x8_15 + x13_31)) & 4294967295)
+	x7_30 := (x7_29 ^ x8_16)
+	x7_31 := ((alWrap(alShl(x7_30, 12)) | alShr(x7_30, 20)) & 4294967295)
+	x2_17 := (alWrap((x2_16 + x7_31)) & 4294967295)
+	x13_32 := (x13_31 ^ x2_17)
+	x13_33 := ((alWrap(alShl(x13_32, 8)) | alShr(x13_32, 24)) & 4294967295)
+	x8_17 := (alWrap((x8_16 + x13_33)) & 4294967295)
+	x7_32 := (x7_31 ^ x8_17)
+	x7_33 := ((alWrap(alShl(x7_32, 7)) | alShr(x7_32, 25)) & 4294967295)
+	x3_16 := (alWrap((x3_15 + x4_29)) & 4294967295)
+	x14_30 := (x14_29 ^ x3_16)
+	x14_31 := ((alWrap(alShl(x14_30, 16)) | alShr(x14_30, 16)) & 4294967295)
+	x9_16 := (alWrap((x9_15 + x14_31)) & 4294967295)
+	x4_30 := (x4_29 ^ x9_16)
+	x4_31 := ((alWrap(alShl(x4_30, 12)) | alShr(x4_30, 20)) & 4294967295)
+	x3_17 := (alWrap((x3_16 + x4_31)) & 4294967295)
+	x14_32 := (x14_31 ^ x3_17)
+	x14_33 := ((alWrap(alShl(x14_32, 8)) | alShr(x14_32, 24)) & 4294967295)
+	x9_17 := (alWrap((x9_16 + x14_33)) & 4294967295)
+	x4_32 := (x4_31 ^ x9_17)
+	x4_33 := ((alWrap(alShl(x4_32, 7)) | alShr(x4_32, 25)) & 4294967295)
+	x0_18 := (alWrap((x0_17 + x4_33)) & 4294967295)
+	x12_34 := (x12_33 ^ x0_18)
+	x12_35 := ((alWrap(alShl(x12_34, 16)) | alShr(x12_34, 16)) & 4294967295)
+	x8_18 := (alWrap((x8_17 + x12_35)) & 4294967295)
+	x4_34 := (x4_33 ^ x8_18)
+	x4_35 := ((alWrap(alShl(x4_34, 12)) | alShr(x4_34, 20)) & 4294967295)
+	x0_19 := (alWrap((x0_18 + x4_35)) & 4294967295)
+	x12_36 := (x12_35 ^ x0_19)
+	x12_37 := ((alWrap(alShl(x12_36, 8)) | alShr(x12_36, 24)) & 4294967295)
+	x8_19 := (alWrap((x8_18 + x12_37)) & 4294967295)
+	x4_36 := (x4_35 ^ x8_19)
+	x4_37 := ((alWrap(alShl(x4_36, 7)) | alShr(x4_36, 25)) & 4294967295)
+	x1_18 := (alWrap((x1_17 + x5_33)) & 4294967295)
+	x13_34 := (x13_33 ^ x1_18)
+	x13_35 := ((alWrap(alShl(x13_34, 16)) | alShr(x13_34, 16)) & 4294967295)
+	x9_18 := (alWrap((x9_17 + x13_35)) & 4294967295)
+	x5_34 := (x5_33 ^ x9_18)
+	x5_35 := ((alWrap(alShl(x5_34, 12)) | alShr(x5_34, 20)) & 4294967295)
+	x1_19 := (alWrap((x1_18 + x5_35)) & 4294967295)
+	x13_36 := (x13_35 ^ x1_19)
+	x13_37 := ((alWrap(alShl(x13_36, 8)) | alShr(x13_36, 24)) & 4294967295)
+	x9_19 := (alWrap((x9_18 + x13_37)) & 4294967295)
+	x5_36 := (x5_35 ^ x9_19)
+	x5_37 := ((alWrap(alShl(x5_36, 7)) | alShr(x5_36, 25)) & 4294967295)
+	x2_18 := (alWrap((x2_17 + x6_33)) & 4294967295)
+	x14_34 := (x14_33 ^ x2_18)
+	x14_35 := ((alWrap(alShl(x14_34, 16)) | alShr(x14_34, 16)) & 4294967295)
+	x10_18 := (alWrap((x10_17 + x14_35)) & 4294967295)
+	x6_34 := (x6_33 ^ x10_18)
+	x6_35 := ((alWrap(alShl(x6_34, 12)) | alShr(x6_34, 20)) & 4294967295)
+	x2_19 := (alWrap((x2_18 + x6_35)) & 4294967295)
+	x14_36 := (x14_35 ^ x2_19)
+	x14_37 := ((alWrap(alShl(x14_36, 8)) | alShr(x14_36, 24)) & 4294967295)
+	x10_19 := (alWrap((x10_18 + x14_37)) & 4294967295)
+	x6_36 := (x6_35 ^ x10_19)
+	x6_37 := ((alWrap(alShl(x6_36, 7)) | alShr(x6_36, 25)) & 4294967295)
+	x3_18 := (alWrap((x3_17 + x7_33)) & 4294967295)
+	x15_34 := (x15_33 ^ x3_18)
+	x15_35 := ((alWrap(alShl(x15_34, 16)) | alShr(x15_34, 16)) & 4294967295)
+	x11_18 := (alWrap((x11_17 + x15_35)) & 4294967295)
+	x7_34 := (x7_33 ^ x11_18)
+	x7_35 := ((alWrap(alShl(x7_34, 12)) | alShr(x7_34, 20)) & 4294967295)
+	x3_19 := (alWrap((x3_18 + x7_35)) & 4294967295)
+	x15_36 := (x15_35 ^ x3_19)
+	x15_37 := ((alWrap(alShl(x15_36, 8)) | alShr(x15_36, 24)) & 4294967295)
+	x11_19 := (alWrap((x11_18 + x15_37)) & 4294967295)
+	x7_36 := (x7_35 ^ x11_19)
+	x7_37 := ((alWrap(alShl(x7_36, 7)) | alShr(x7_36, 25)) & 4294967295)
+	x0_20 := (alWrap((x0_19 + x5_37)) & 4294967295)
+	x15_38 := (x15_37 ^ x0_20)
+	x15_39 := ((alWrap(alShl(x15_38, 16)) | alShr(x15_38, 16)) & 4294967295)
+	x10_20 := (alWrap((x10_19 + x15_39)) & 4294967295)
+	x5_38 := (x5_37 ^ x10_20)
+	x5_39 := ((alWrap(alShl(x5_38, 12)) | alShr(x5_38, 20)) & 4294967295)
+	x0_21 := (alWrap((x0_20 + x5_39)) & 4294967295)
+	x15_40 := (x15_39 ^ x0_21)
+	x15_41 := ((alWrap(alShl(x15_40, 8)) | alShr(x15_40, 24)) & 4294967295)
+	x10_21 := (alWrap((x10_20 + x15_41)) & 4294967295)
+	x5_40 := (x5_39 ^ x10_21)
+	x5_41 := ((alWrap(alShl(x5_40, 7)) | alShr(x5_40, 25)) & 4294967295)
+	x1_20 := (alWrap((x1_19 + x6_37)) & 4294967295)
+	x12_38 := (x12_37 ^ x1_20)
+	x12_39 := ((alWrap(alShl(x12_38, 16)) | alShr(x12_38, 16)) & 4294967295)
+	x11_20 := (alWrap((x11_19 + x12_39)) & 4294967295)
+	x6_38 := (x6_37 ^ x11_20)
+	x6_39 := ((alWrap(alShl(x6_38, 12)) | alShr(x6_38, 20)) & 4294967295)
+	x1_21 := (alWrap((x1_20 + x6_39)) & 4294967295)
+	x12_40 := (x12_39 ^ x1_21)
+	x12_41 := ((alWrap(alShl(x12_40, 8)) | alShr(x12_40, 24)) & 4294967295)
+	x11_21 := (alWrap((x11_20 + x12_41)) & 4294967295)
+	x6_40 := (x6_39 ^ x11_21)
+	x6_41 := ((alWrap(alShl(x6_40, 7)) | alShr(x6_40, 25)) & 4294967295)
+	x2_20 := (alWrap((x2_19 + x7_37)) & 4294967295)
+	x13_38 := (x13_37 ^ x2_20)
+	x13_39 := ((alWrap(alShl(x13_38, 16)) | alShr(x13_38, 16)) & 4294967295)
+	x8_20 := (alWrap((x8_19 + x13_39)) & 4294967295)
+	x7_38 := (x7_37 ^ x8_20)
+	x7_39 := ((alWrap(alShl(x7_38, 12)) | alShr(x7_38, 20)) & 4294967295)
+	x2_21 := (alWrap((x2_20 + x7_39)) & 4294967295)
+	x13_40 := (x13_39 ^ x2_21)
+	x13_41 := ((alWrap(alShl(x13_40, 8)) | alShr(x13_40, 24)) & 4294967295)
+	x8_21 := (alWrap((x8_20 + x13_41)) & 4294967295)
+	x7_40 := (x7_39 ^ x8_21)
+	x7_41 := ((alWrap(alShl(x7_40, 7)) | alShr(x7_40, 25)) & 4294967295)
+	x3_20 := (alWrap((x3_19 + x4_37)) & 4294967295)
+	x14_38 := (x14_37 ^ x3_20)
+	x14_39 := ((alWrap(alShl(x14_38, 16)) | alShr(x14_38, 16)) & 4294967295)
+	x9_20 := (alWrap((x9_19 + x14_39)) & 4294967295)
+	x4_38 := (x4_37 ^ x9_20)
+	x4_39 := ((alWrap(alShl(x4_38, 12)) | alShr(x4_38, 20)) & 4294967295)
+	x3_21 := (alWrap((x3_20 + x4_39)) & 4294967295)
+	x14_40 := (x14_39 ^ x3_21)
+	x14_41 := ((alWrap(alShl(x14_40, 8)) | alShr(x14_40, 24)) & 4294967295)
+	x9_21 := (alWrap((x9_20 + x14_41)) & 4294967295)
+	x4_40 := (x4_39 ^ x9_21)
+	x4_41 := ((alWrap(alShl(x4_40, 7)) | alShr(x4_40, 25)) & 4294967295)
+	x0_22 := (alWrap((x0_21 + x4_41)) & 4294967295)
+	x12_42 := (x12_41 ^ x0_22)
+	x12_43 := ((alWrap(alShl(x12_42, 16)) | alShr(x12_42, 16)) & 4294967295)
+	x8_22 := (alWrap((x8_21 + x12_43)) & 4294967295)
+	x4_42 := (x4_41 ^ x8_22)
+	x4_43 := ((alWrap(alShl(x4_42, 12)) | alShr(x4_42, 20)) & 4294967295)
+	x0_23 := (alWrap((x0_22 + x4_43)) & 4294967295)
+	x12_44 := (x12_43 ^ x0_23)
+	x12_45 := ((alWrap(alShl(x12_44, 8)) | alShr(x12_44, 24)) & 4294967295)
+	x8_23 := (alWrap((x8_22 + x12_45)) & 4294967295)
+	x4_44 := (x4_43 ^ x8_23)
+	x4_45 := ((alWrap(alShl(x4_44, 7)) | alShr(x4_44, 25)) & 4294967295)
+	x1_22 := (alWrap((x1_21 + x5_41)) & 4294967295)
+	x13_42 := (x13_41 ^ x1_22)
+	x13_43 := ((alWrap(alShl(x13_42, 16)) | alShr(x13_42, 16)) & 4294967295)
+	x9_22 := (alWrap((x9_21 + x13_43)) & 4294967295)
+	x5_42 := (x5_41 ^ x9_22)
+	x5_43 := ((alWrap(alShl(x5_42, 12)) | alShr(x5_42, 20)) & 4294967295)
+	x1_23 := (alWrap((x1_22 + x5_43)) & 4294967295)
+	x13_44 := (x13_43 ^ x1_23)
+	x13_45 := ((alWrap(alShl(x13_44, 8)) | alShr(x13_44, 24)) & 4294967295)
+	x9_23 := (alWrap((x9_22 + x13_45)) & 4294967295)
+	x5_44 := (x5_43 ^ x9_23)
+	x5_45 := ((alWrap(alShl(x5_44, 7)) | alShr(x5_44, 25)) & 4294967295)
+	x2_22 := (alWrap((x2_21 + x6_41)) & 4294967295)
+	x14_42 := (x14_41 ^ x2_22)
+	x14_43 := ((alWrap(alShl(x14_42, 16)) | alShr(x14_42, 16)) & 4294967295)
+	x10_22 := (alWrap((x10_21 + x14_43)) & 4294967295)
+	x6_42 := (x6_41 ^ x10_22)
+	x6_43 := ((alWrap(alShl(x6_42, 12)) | alShr(x6_42, 20)) & 4294967295)
+	x2_23 := (alWrap((x2_22 + x6_43)) & 4294967295)
+	x14_44 := (x14_43 ^ x2_23)
+	x14_45 := ((alWrap(alShl(x14_44, 8)) | alShr(x14_44, 24)) & 4294967295)
+	x10_23 := (alWrap((x10_22 + x14_45)) & 4294967295)
+	x6_44 := (x6_43 ^ x10_23)
+	x6_45 := ((alWrap(alShl(x6_44, 7)) | alShr(x6_44, 25)) & 4294967295)
+	x3_22 := (alWrap((x3_21 + x7_41)) & 4294967295)
+	x15_42 := (x15_41 ^ x3_22)
+	x15_43 := ((alWrap(alShl(x15_42, 16)) | alShr(x15_42, 16)) & 4294967295)
+	x11_22 := (alWrap((x11_21 + x15_43)) & 4294967295)
+	x7_42 := (x7_41 ^ x11_22)
+	x7_43 := ((alWrap(alShl(x7_42, 12)) | alShr(x7_42, 20)) & 4294967295)
+	x3_23 := (alWrap((x3_22 + x7_43)) & 4294967295)
+	x15_44 := (x15_43 ^ x3_23)
+	x15_45 := ((alWrap(alShl(x15_44, 8)) | alShr(x15_44, 24)) & 4294967295)
+	x11_23 := (alWrap((x11_22 + x15_45)) & 4294967295)
+	x7_44 := (x7_43 ^ x11_23)
+	x7_45 := ((alWrap(alShl(x7_44, 7)) | alShr(x7_44, 25)) & 4294967295)
+	x0_24 := (alWrap((x0_23 + x5_45)) & 4294967295)
+	x15_46 := (x15_45 ^ x0_24)
+	x15_47 := ((alWrap(alShl(x15_46, 16)) | alShr(x15_46, 16)) & 4294967295)
+	x10_24 := (alWrap((x10_23 + x15_47)) & 4294967295)
+	x5_46 := (x5_45 ^ x10_24)
+	x5_47 := ((alWrap(alShl(x5_46, 12)) | alShr(x5_46, 20)) & 4294967295)
+	x0_25 := (alWrap((x0_24 + x5_47)) & 4294967295)
+	x15_48 := (x15_47 ^ x0_25)
+	x15_49 := ((alWrap(alShl(x15_48, 8)) | alShr(x15_48, 24)) & 4294967295)
+	x10_25 := (alWrap((x10_24 + x15_49)) & 4294967295)
+	x5_48 := (x5_47 ^ x10_25)
+	x5_49 := ((alWrap(alShl(x5_48, 7)) | alShr(x5_48, 25)) & 4294967295)
+	x1_24 := (alWrap((x1_23 + x6_45)) & 4294967295)
+	x12_46 := (x12_45 ^ x1_24)
+	x12_47 := ((alWrap(alShl(x12_46, 16)) | alShr(x12_46, 16)) & 4294967295)
+	x11_24 := (alWrap((x11_23 + x12_47)) & 4294967295)
+	x6_46 := (x6_45 ^ x11_24)
+	x6_47 := ((alWrap(alShl(x6_46, 12)) | alShr(x6_46, 20)) & 4294967295)
+	x1_25 := (alWrap((x1_24 + x6_47)) & 4294967295)
+	x12_48 := (x12_47 ^ x1_25)
+	x12_49 := ((alWrap(alShl(x12_48, 8)) | alShr(x12_48, 24)) & 4294967295)
+	x11_25 := (alWrap((x11_24 + x12_49)) & 4294967295)
+	x6_48 := (x6_47 ^ x11_25)
+	x6_49 := ((alWrap(alShl(x6_48, 7)) | alShr(x6_48, 25)) & 4294967295)
+	x2_24 := (alWrap((x2_23 + x7_45)) & 4294967295)
+	x13_46 := (x13_45 ^ x2_24)
+	x13_47 := ((alWrap(alShl(x13_46, 16)) | alShr(x13_46, 16)) & 4294967295)
+	x8_24 := (alWrap((x8_23 + x13_47)) & 4294967295)
+	x7_46 := (x7_45 ^ x8_24)
+	x7_47 := ((alWrap(alShl(x7_46, 12)) | alShr(x7_46, 20)) & 4294967295)
+	x2_25 := (alWrap((x2_24 + x7_47)) & 4294967295)
+	x13_48 := (x13_47 ^ x2_25)
+	x13_49 := ((alWrap(alShl(x13_48, 8)) | alShr(x13_48, 24)) & 4294967295)
+	x8_25 := (alWrap((x8_24 + x13_49)) & 4294967295)
+	x7_48 := (x7_47 ^ x8_25)
+	x7_49 := ((alWrap(alShl(x7_48, 7)) | alShr(x7_48, 25)) & 4294967295)
+	x3_24 := (alWrap((x3_23 + x4_45)) & 4294967295)
+	x14_46 := (x14_45 ^ x3_24)
+	x14_47 := ((alWrap(alShl(x14_46, 16)) | alShr(x14_46, 16)) & 4294967295)
+	x9_24 := (alWrap((x9_23 + x14_47)) & 4294967295)
+	x4_46 := (x4_45 ^ x9_24)
+	x4_47 := ((alWrap(alShl(x4_46, 12)) | alShr(x4_46, 20)) & 4294967295)
+	x3_25 := (alWrap((x3_24 + x4_47)) & 4294967295)
+	x14_48 := (x14_47 ^ x3_25)
+	x14_49 := ((alWrap(alShl(x14_48, 8)) | alShr(x14_48, 24)) & 4294967295)
+	x9_25 := (alWrap((x9_24 + x14_49)) & 4294967295)
+	x4_48 := (x4_47 ^ x9_25)
+	x4_49 := ((alWrap(alShl(x4_48, 7)) | alShr(x4_48, 25)) & 4294967295)
+	x0_26 := (alWrap((x0_25 + x4_49)) & 4294967295)
+	x12_50 := (x12_49 ^ x0_26)
+	x12_51 := ((alWrap(alShl(x12_50, 16)) | alShr(x12_50, 16)) & 4294967295)
+	x8_26 := (alWrap((x8_25 + x12_51)) & 4294967295)
+	x4_50 := (x4_49 ^ x8_26)
+	x4_51 := ((alWrap(alShl(x4_50, 12)) | alShr(x4_50, 20)) & 4294967295)
+	x0_27 := (alWrap((x0_26 + x4_51)) & 4294967295)
+	x12_52 := (x12_51 ^ x0_27)
+	x12_53 := ((alWrap(alShl(x12_52, 8)) | alShr(x12_52, 24)) & 4294967295)
+	x8_27 := (alWrap((x8_26 + x12_53)) & 4294967295)
+	x4_52 := (x4_51 ^ x8_27)
+	x4_53 := ((alWrap(alShl(x4_52, 7)) | alShr(x4_52, 25)) & 4294967295)
+	x1_26 := (alWrap((x1_25 + x5_49)) & 4294967295)
+	x13_50 := (x13_49 ^ x1_26)
+	x13_51 := ((alWrap(alShl(x13_50, 16)) | alShr(x13_50, 16)) & 4294967295)
+	x9_26 := (alWrap((x9_25 + x13_51)) & 4294967295)
+	x5_50 := (x5_49 ^ x9_26)
+	x5_51 := ((alWrap(alShl(x5_50, 12)) | alShr(x5_50, 20)) & 4294967295)
+	x1_27 := (alWrap((x1_26 + x5_51)) & 4294967295)
+	x13_52 := (x13_51 ^ x1_27)
+	x13_53 := ((alWrap(alShl(x13_52, 8)) | alShr(x13_52, 24)) & 4294967295)
+	x9_27 := (alWrap((x9_26 + x13_53)) & 4294967295)
+	x5_52 := (x5_51 ^ x9_27)
+	x5_53 := ((alWrap(alShl(x5_52, 7)) | alShr(x5_52, 25)) & 4294967295)
+	x2_26 := (alWrap((x2_25 + x6_49)) & 4294967295)
+	x14_50 := (x14_49 ^ x2_26)
+	x14_51 := ((alWrap(alShl(x14_50, 16)) | alShr(x14_50, 16)) & 4294967295)
+	x10_26 := (alWrap((x10_25 + x14_51)) & 4294967295)
+	x6_50 := (x6_49 ^ x10_26)
+	x6_51 := ((alWrap(alShl(x6_50, 12)) | alShr(x6_50, 20)) & 4294967295)
+	x2_27 := (alWrap((x2_26 + x6_51)) & 4294967295)
+	x14_52 := (x14_51 ^ x2_27)
+	x14_53 := ((alWrap(alShl(x14_52, 8)) | alShr(x14_52, 24)) & 4294967295)
+	x10_27 := (alWrap((x10_26 + x14_53)) & 4294967295)
+	x6_52 := (x6_51 ^ x10_27)
+	x6_53 := ((alWrap(alShl(x6_52, 7)) | alShr(x6_52, 25)) & 4294967295)
+	x3_26 := (alWrap((x3_25 + x7_49)) & 4294967295)
+	x15_50 := (x15_49 ^ x3_26)
+	x15_51 := ((alWrap(alShl(x15_50, 16)) | alShr(x15_50, 16)) & 4294967295)
+	x11_26 := (alWrap((x11_25 + x15_51)) & 4294967295)
+	x7_50 := (x7_49 ^ x11_26)
+	x7_51 := ((alWrap(alShl(x7_50, 12)) | alShr(x7_50, 20)) & 4294967295)
+	x3_27 := (alWrap((x3_26 + x7_51)) & 4294967295)
+	x15_52 := (x15_51 ^ x3_27)
+	x15_53 := ((alWrap(alShl(x15_52, 8)) | alShr(x15_52, 24)) & 4294967295)
+	x11_27 := (alWrap((x11_26 + x15_53)) & 4294967295)
+	x7_52 := (x7_51 ^ x11_27)
+	x7_53 := ((alWrap(alShl(x7_52, 7)) | alShr(x7_52, 25)) & 4294967295)
+	x0_28 := (alWrap((x0_27 + x5_53)) & 4294967295)
+	x15_54 := (x15_53 ^ x0_28)
+	x15_55 := ((alWrap(alShl(x15_54, 16)) | alShr(x15_54, 16)) & 4294967295)
+	x10_28 := (alWrap((x10_27 + x15_55)) & 4294967295)
+	x5_54 := (x5_53 ^ x10_28)
+	x5_55 := ((alWrap(alShl(x5_54, 12)) | alShr(x5_54, 20)) & 4294967295)
+	x0_29 := (alWrap((x0_28 + x5_55)) & 4294967295)
+	x15_56 := (x15_55 ^ x0_29)
+	x15_57 := ((alWrap(alShl(x15_56, 8)) | alShr(x15_56, 24)) & 4294967295)
+	x10_29 := (alWrap((x10_28 + x15_57)) & 4294967295)
+	x5_56 := (x5_55 ^ x10_29)
+	x5_57 := ((alWrap(alShl(x5_56, 7)) | alShr(x5_56, 25)) & 4294967295)
+	x1_28 := (alWrap((x1_27 + x6_53)) & 4294967295)
+	x12_54 := (x12_53 ^ x1_28)
+	x12_55 := ((alWrap(alShl(x12_54, 16)) | alShr(x12_54, 16)) & 4294967295)
+	x11_28 := (alWrap((x11_27 + x12_55)) & 4294967295)
+	x6_54 := (x6_53 ^ x11_28)
+	x6_55 := ((alWrap(alShl(x6_54, 12)) | alShr(x6_54, 20)) & 4294967295)
+	x1_29 := (alWrap((x1_28 + x6_55)) & 4294967295)
+	x12_56 := (x12_55 ^ x1_29)
+	x12_57 := ((alWrap(alShl(x12_56, 8)) | alShr(x12_56, 24)) & 4294967295)
+	x11_29 := (alWrap((x11_28 + x12_57)) & 4294967295)
+	x6_56 := (x6_55 ^ x11_29)
+	x6_57 := ((alWrap(alShl(x6_56, 7)) | alShr(x6_56, 25)) & 4294967295)
+	x2_28 := (alWrap((x2_27 + x7_53)) & 4294967295)
+	x13_54 := (x13_53 ^ x2_28)
+	x13_55 := ((alWrap(alShl(x13_54, 16)) | alShr(x13_54, 16)) & 4294967295)
+	x8_28 := (alWrap((x8_27 + x13_55)) & 4294967295)
+	x7_54 := (x7_53 ^ x8_28)
+	x7_55 := ((alWrap(alShl(x7_54, 12)) | alShr(x7_54, 20)) & 4294967295)
+	x2_29 := (alWrap((x2_28 + x7_55)) & 4294967295)
+	x13_56 := (x13_55 ^ x2_29)
+	x13_57 := ((alWrap(alShl(x13_56, 8)) | alShr(x13_56, 24)) & 4294967295)
+	x8_29 := (alWrap((x8_28 + x13_57)) & 4294967295)
+	x7_56 := (x7_55 ^ x8_29)
+	x7_57 := ((alWrap(alShl(x7_56, 7)) | alShr(x7_56, 25)) & 4294967295)
+	x3_28 := (alWrap((x3_27 + x4_53)) & 4294967295)
+	x14_54 := (x14_53 ^ x3_28)
+	x14_55 := ((alWrap(alShl(x14_54, 16)) | alShr(x14_54, 16)) & 4294967295)
+	x9_28 := (alWrap((x9_27 + x14_55)) & 4294967295)
+	x4_54 := (x4_53 ^ x9_28)
+	x4_55 := ((alWrap(alShl(x4_54, 12)) | alShr(x4_54, 20)) & 4294967295)
+	x3_29 := (alWrap((x3_28 + x4_55)) & 4294967295)
+	x14_56 := (x14_55 ^ x3_29)
+	x14_57 := ((alWrap(alShl(x14_56, 8)) | alShr(x14_56, 24)) & 4294967295)
+	x9_29 := (alWrap((x9_28 + x14_57)) & 4294967295)
+	x4_56 := (x4_55 ^ x9_29)
+	x4_57 := ((alWrap(alShl(x4_56, 7)) | alShr(x4_56, 25)) & 4294967295)
+	x0_30 := (alWrap((x0_29 + x4_57)) & 4294967295)
+	x12_58 := (x12_57 ^ x0_30)
+	x12_59 := ((alWrap(alShl(x12_58, 16)) | alShr(x12_58, 16)) & 4294967295)
+	x8_30 := (alWrap((x8_29 + x12_59)) & 4294967295)
+	x4_58 := (x4_57 ^ x8_30)
+	x4_59 := ((alWrap(alShl(x4_58, 12)) | alShr(x4_58, 20)) & 4294967295)
+	x0_31 := (alWrap((x0_30 + x4_59)) & 4294967295)
+	x12_60 := (x12_59 ^ x0_31)
+	x12_61 := ((alWrap(alShl(x12_60, 8)) | alShr(x12_60, 24)) & 4294967295)
+	x8_31 := (alWrap((x8_30 + x12_61)) & 4294967295)
+	x4_60 := (x4_59 ^ x8_31)
+	x4_61 := ((alWrap(alShl(x4_60, 7)) | alShr(x4_60, 25)) & 4294967295)
+	x1_30 := (alWrap((x1_29 + x5_57)) & 4294967295)
+	x13_58 := (x13_57 ^ x1_30)
+	x13_59 := ((alWrap(alShl(x13_58, 16)) | alShr(x13_58, 16)) & 4294967295)
+	x9_30 := (alWrap((x9_29 + x13_59)) & 4294967295)
+	x5_58 := (x5_57 ^ x9_30)
+	x5_59 := ((alWrap(alShl(x5_58, 12)) | alShr(x5_58, 20)) & 4294967295)
+	x1_31 := (alWrap((x1_30 + x5_59)) & 4294967295)
+	x13_60 := (x13_59 ^ x1_31)
+	x13_61 := ((alWrap(alShl(x13_60, 8)) | alShr(x13_60, 24)) & 4294967295)
+	x9_31 := (alWrap((x9_30 + x13_61)) & 4294967295)
+	x5_60 := (x5_59 ^ x9_31)
+	x5_61 := ((alWrap(alShl(x5_60, 7)) | alShr(x5_60, 25)) & 4294967295)
+	x2_30 := (alWrap((x2_29 + x6_57)) & 4294967295)
+	x14_58 := (x14_57 ^ x2_30)
+	x14_59 := ((alWrap(alShl(x14_58, 16)) | alShr(x14_58, 16)) & 4294967295)
+	x10_30 := (alWrap((x10_29 + x14_59)) & 4294967295)
+	x6_58 := (x6_57 ^ x10_30)
+	x6_59 := ((alWrap(alShl(x6_58, 12)) | alShr(x6_58, 20)) & 4294967295)
+	x2_31 := (alWrap((x2_30 + x6_59)) & 4294967295)
+	x14_60 := (x14_59 ^ x2_31)
+	x14_61 := ((alWrap(alShl(x14_60, 8)) | alShr(x14_60, 24)) & 4294967295)
+	x10_31 := (alWrap((x10_30 + x14_61)) & 4294967295)
+	x6_60 := (x6_59 ^ x10_31)
+	x6_61 := ((alWrap(alShl(x6_60, 7)) | alShr(x6_60, 25)) & 4294967295)
+	x3_30 := (alWrap((x3_29 + x7_57)) & 4294967295)
+	x15_58 := (x15_57 ^ x3_30)
+	x15_59 := ((alWrap(alShl(x15_58, 16)) | alShr(x15_58, 16)) & 4294967295)
+	x11_30 := (alWrap((x11_29 + x15_59)) & 4294967295)
+	x7_58 := (x7_57 ^ x11_30)
+	x7_59 := ((alWrap(alShl(x7_58, 12)) | alShr(x7_58, 20)) & 4294967295)
+	x3_31 := (alWrap((x3_30 + x7_59)) & 4294967295)
+	x15_60 := (x15_59 ^ x3_31)
+	x15_61 := ((alWrap(alShl(x15_60, 8)) | alShr(x15_60, 24)) & 4294967295)
+	x11_31 := (alWrap((x11_30 + x15_61)) & 4294967295)
+	x7_60 := (x7_59 ^ x11_31)
+	x7_61 := ((alWrap(alShl(x7_60, 7)) | alShr(x7_60, 25)) & 4294967295)
+	x0_32 := (alWrap((x0_31 + x5_61)) & 4294967295)
+	x15_62 := (x15_61 ^ x0_32)
+	x15_63 := ((alWrap(alShl(x15_62, 16)) | alShr(x15_62, 16)) & 4294967295)
+	x10_32 := (alWrap((x10_31 + x15_63)) & 4294967295)
+	x5_62 := (x5_61 ^ x10_32)
+	x5_63 := ((alWrap(alShl(x5_62, 12)) | alShr(x5_62, 20)) & 4294967295)
+	x0_33 := (alWrap((x0_32 + x5_63)) & 4294967295)
+	x15_64 := (x15_63 ^ x0_33)
+	x15_65 := ((alWrap(alShl(x15_64, 8)) | alShr(x15_64, 24)) & 4294967295)
+	x10_33 := (alWrap((x10_32 + x15_65)) & 4294967295)
+	x5_64 := (x5_63 ^ x10_33)
+	x5_65 := ((alWrap(alShl(x5_64, 7)) | alShr(x5_64, 25)) & 4294967295)
+	x1_32 := (alWrap((x1_31 + x6_61)) & 4294967295)
+	x12_62 := (x12_61 ^ x1_32)
+	x12_63 := ((alWrap(alShl(x12_62, 16)) | alShr(x12_62, 16)) & 4294967295)
+	x11_32 := (alWrap((x11_31 + x12_63)) & 4294967295)
+	x6_62 := (x6_61 ^ x11_32)
+	x6_63 := ((alWrap(alShl(x6_62, 12)) | alShr(x6_62, 20)) & 4294967295)
+	x1_33 := (alWrap((x1_32 + x6_63)) & 4294967295)
+	x12_64 := (x12_63 ^ x1_33)
+	x12_65 := ((alWrap(alShl(x12_64, 8)) | alShr(x12_64, 24)) & 4294967295)
+	x11_33 := (alWrap((x11_32 + x12_65)) & 4294967295)
+	x6_64 := (x6_63 ^ x11_33)
+	x6_65 := ((alWrap(alShl(x6_64, 7)) | alShr(x6_64, 25)) & 4294967295)
+	x2_32 := (alWrap((x2_31 + x7_61)) & 4294967295)
+	x13_62 := (x13_61 ^ x2_32)
+	x13_63 := ((alWrap(alShl(x13_62, 16)) | alShr(x13_62, 16)) & 4294967295)
+	x8_32 := (alWrap((x8_31 + x13_63)) & 4294967295)
+	x7_62 := (x7_61 ^ x8_32)
+	x7_63 := ((alWrap(alShl(x7_62, 12)) | alShr(x7_62, 20)) & 4294967295)
+	x2_33 := (alWrap((x2_32 + x7_63)) & 4294967295)
+	x13_64 := (x13_63 ^ x2_33)
+	x13_65 := ((alWrap(alShl(x13_64, 8)) | alShr(x13_64, 24)) & 4294967295)
+	x8_33 := (alWrap((x8_32 + x13_65)) & 4294967295)
+	x7_64 := (x7_63 ^ x8_33)
+	x7_65 := ((alWrap(alShl(x7_64, 7)) | alShr(x7_64, 25)) & 4294967295)
+	x3_32 := (alWrap((x3_31 + x4_61)) & 4294967295)
+	x14_62 := (x14_61 ^ x3_32)
+	x14_63 := ((alWrap(alShl(x14_62, 16)) | alShr(x14_62, 16)) & 4294967295)
+	x9_32 := (alWrap((x9_31 + x14_63)) & 4294967295)
+	x4_62 := (x4_61 ^ x9_32)
+	x4_63 := ((alWrap(alShl(x4_62, 12)) | alShr(x4_62, 20)) & 4294967295)
+	x3_33 := (alWrap((x3_32 + x4_63)) & 4294967295)
+	x14_64 := (x14_63 ^ x3_33)
+	x14_65 := ((alWrap(alShl(x14_64, 8)) | alShr(x14_64, 24)) & 4294967295)
+	x9_33 := (alWrap((x9_32 + x14_65)) & 4294967295)
+	x4_64 := (x4_63 ^ x9_33)
+	x4_65 := ((alWrap(alShl(x4_64, 7)) | alShr(x4_64, 25)) & 4294967295)
+	x0_34 := (alWrap((x0_33 + x4_65)) & 4294967295)
+	x12_66 := (x12_65 ^ x0_34)
+	x12_67 := ((alWrap(alShl(x12_66, 16)) | alShr(x12_66, 16)) & 4294967295)
+	x8_34 := (alWrap((x8_33 + x12_67)) & 4294967295)
+	x4_66 := (x4_65 ^ x8_34)
+	x4_67 := ((alWrap(alShl(x4_66, 12)) | alShr(x4_66, 20)) & 4294967295)
+	x0_35 := (alWrap((x0_34 + x4_67)) & 4294967295)
+	x12_68 := (x12_67 ^ x0_35)
+	x12_69 := ((alWrap(alShl(x12_68, 8)) | alShr(x12_68, 24)) & 4294967295)
+	x8_35 := (alWrap((x8_34 + x12_69)) & 4294967295)
+	x4_68 := (x4_67 ^ x8_35)
+	x4_69 := ((alWrap(alShl(x4_68, 7)) | alShr(x4_68, 25)) & 4294967295)
+	x1_34 := (alWrap((x1_33 + x5_65)) & 4294967295)
+	x13_66 := (x13_65 ^ x1_34)
+	x13_67 := ((alWrap(alShl(x13_66, 16)) | alShr(x13_66, 16)) & 4294967295)
+	x9_34 := (alWrap((x9_33 + x13_67)) & 4294967295)
+	x5_66 := (x5_65 ^ x9_34)
+	x5_67 := ((alWrap(alShl(x5_66, 12)) | alShr(x5_66, 20)) & 4294967295)
+	x1_35 := (alWrap((x1_34 + x5_67)) & 4294967295)
+	x13_68 := (x13_67 ^ x1_35)
+	x13_69 := ((alWrap(alShl(x13_68, 8)) | alShr(x13_68, 24)) & 4294967295)
+	x9_35 := (alWrap((x9_34 + x13_69)) & 4294967295)
+	x5_68 := (x5_67 ^ x9_35)
+	x5_69 := ((alWrap(alShl(x5_68, 7)) | alShr(x5_68, 25)) & 4294967295)
+	x2_34 := (alWrap((x2_33 + x6_65)) & 4294967295)
+	x14_66 := (x14_65 ^ x2_34)
+	x14_67 := ((alWrap(alShl(x14_66, 16)) | alShr(x14_66, 16)) & 4294967295)
+	x10_34 := (alWrap((x10_33 + x14_67)) & 4294967295)
+	x6_66 := (x6_65 ^ x10_34)
+	x6_67 := ((alWrap(alShl(x6_66, 12)) | alShr(x6_66, 20)) & 4294967295)
+	x2_35 := (alWrap((x2_34 + x6_67)) & 4294967295)
+	x14_68 := (x14_67 ^ x2_35)
+	x14_69 := ((alWrap(alShl(x14_68, 8)) | alShr(x14_68, 24)) & 4294967295)
+	x10_35 := (alWrap((x10_34 + x14_69)) & 4294967295)
+	x6_68 := (x6_67 ^ x10_35)
+	x6_69 := ((alWrap(alShl(x6_68, 7)) | alShr(x6_68, 25)) & 4294967295)
+	x3_34 := (alWrap((x3_33 + x7_65)) & 4294967295)
+	x15_66 := (x15_65 ^ x3_34)
+	x15_67 := ((alWrap(alShl(x15_66, 16)) | alShr(x15_66, 16)) & 4294967295)
+	x11_34 := (alWrap((x11_33 + x15_67)) & 4294967295)
+	x7_66 := (x7_65 ^ x11_34)
+	x7_67 := ((alWrap(alShl(x7_66, 12)) | alShr(x7_66, 20)) & 4294967295)
+	x3_35 := (alWrap((x3_34 + x7_67)) & 4294967295)
+	x15_68 := (x15_67 ^ x3_35)
+	x15_69 := ((alWrap(alShl(x15_68, 8)) | alShr(x15_68, 24)) & 4294967295)
+	x11_35 := (alWrap((x11_34 + x15_69)) & 4294967295)
+	x7_68 := (x7_67 ^ x11_35)
+	x7_69 := ((alWrap(alShl(x7_68, 7)) | alShr(x7_68, 25)) & 4294967295)
+	x0_36 := (alWrap((x0_35 + x5_69)) & 4294967295)
+	x15_70 := (x15_69 ^ x0_36)
+	x15_71 := ((alWrap(alShl(x15_70, 16)) | alShr(x15_70, 16)) & 4294967295)
+	x10_36 := (alWrap((x10_35 + x15_71)) & 4294967295)
+	x5_70 := (x5_69 ^ x10_36)
+	x5_71 := ((alWrap(alShl(x5_70, 12)) | alShr(x5_70, 20)) & 4294967295)
+	x0_37 := (alWrap((x0_36 + x5_71)) & 4294967295)
+	x15_72 := (x15_71 ^ x0_37)
+	x15_73 := ((alWrap(alShl(x15_72, 8)) | alShr(x15_72, 24)) & 4294967295)
+	x10_37 := (alWrap((x10_36 + x15_73)) & 4294967295)
+	x5_72 := (x5_71 ^ x10_37)
+	x5_73 := ((alWrap(alShl(x5_72, 7)) | alShr(x5_72, 25)) & 4294967295)
+	x1_36 := (alWrap((x1_35 + x6_69)) & 4294967295)
+	x12_70 := (x12_69 ^ x1_36)
+	x12_71 := ((alWrap(alShl(x12_70, 16)) | alShr(x12_70, 16)) & 4294967295)
+	x11_36 := (alWrap((x11_35 + x12_71)) & 4294967295)
+	x6_70 := (x6_69 ^ x11_36)
+	x6_71 := ((alWrap(alShl(x6_70, 12)) | alShr(x6_70, 20)) & 4294967295)
+	x1_37 := (alWrap((x1_36 + x6_71)) & 4294967295)
+	x12_72 := (x12_71 ^ x1_37)
+	x12_73 := ((alWrap(alShl(x12_72, 8)) | alShr(x12_72, 24)) & 4294967295)
+	x11_37 := (alWrap((x11_36 + x12_73)) & 4294967295)
+	x6_72 := (x6_71 ^ x11_37)
+	x6_73 := ((alWrap(alShl(x6_72, 7)) | alShr(x6_72, 25)) & 4294967295)
+	x2_36 := (alWrap((x2_35 + x7_69)) & 4294967295)
+	x13_70 := (x13_69 ^ x2_36)
+	x13_71 := ((alWrap(alShl(x13_70, 16)) | alShr(x13_70, 16)) & 4294967295)
+	x8_36 := (alWrap((x8_35 + x13_71)) & 4294967295)
+	x7_70 := (x7_69 ^ x8_36)
+	x7_71 := ((alWrap(alShl(x7_70, 12)) | alShr(x7_70, 20)) & 4294967295)
+	x2_37 := (alWrap((x2_36 + x7_71)) & 4294967295)
+	x13_72 := (x13_71 ^ x2_37)
+	x13_73 := ((alWrap(alShl(x13_72, 8)) | alShr(x13_72, 24)) & 4294967295)
+	x8_37 := (alWrap((x8_36 + x13_73)) & 4294967295)
+	x7_72 := (x7_71 ^ x8_37)
+	x7_73 := ((alWrap(alShl(x7_72, 7)) | alShr(x7_72, 25)) & 4294967295)
+	x3_36 := (alWrap((x3_35 + x4_69)) & 4294967295)
+	x14_70 := (x14_69 ^ x3_36)
+	x14_71 := ((alWrap(alShl(x14_70, 16)) | alShr(x14_70, 16)) & 4294967295)
+	x9_36 := (alWrap((x9_35 + x14_71)) & 4294967295)
+	x4_70 := (x4_69 ^ x9_36)
+	x4_71 := ((alWrap(alShl(x4_70, 12)) | alShr(x4_70, 20)) & 4294967295)
+	x3_37 := (alWrap((x3_36 + x4_71)) & 4294967295)
+	x14_72 := (x14_71 ^ x3_37)
+	x14_73 := ((alWrap(alShl(x14_72, 8)) | alShr(x14_72, 24)) & 4294967295)
+	x9_37 := (alWrap((x9_36 + x14_73)) & 4294967295)
+	x4_72 := (x4_71 ^ x9_37)
+	x4_73 := ((alWrap(alShl(x4_72, 7)) | alShr(x4_72, 25)) & 4294967295)
+	x0_38 := (alWrap((x0_37 + x4_73)) & 4294967295)
+	x12_74 := (x12_73 ^ x0_38)
+	x12_75 := ((alWrap(alShl(x12_74, 16)) | alShr(x12_74, 16)) & 4294967295)
+	x8_38 := (alWrap((x8_37 + x12_75)) & 4294967295)
+	x4_74 := (x4_73 ^ x8_38)
+	x4_75 := ((alWrap(alShl(x4_74, 12)) | alShr(x4_74, 20)) & 4294967295)
+	x0_39 := (alWrap((x0_38 + x4_75)) & 4294967295)
+	x12_76 := (x12_75 ^ x0_39)
+	x12_77 := ((alWrap(alShl(x12_76, 8)) | alShr(x12_76, 24)) & 4294967295)
+	x8_39 := (alWrap((x8_38 + x12_77)) & 4294967295)
+	x4_76 := (x4_75 ^ x8_39)
+	x4_77 := ((alWrap(alShl(x4_76, 7)) | alShr(x4_76, 25)) & 4294967295)
+	x1_38 := (alWrap((x1_37 + x5_73)) & 4294967295)
+	x13_74 := (x13_73 ^ x1_38)
+	x13_75 := ((alWrap(alShl(x13_74, 16)) | alShr(x13_74, 16)) & 4294967295)
+	x9_38 := (alWrap((x9_37 + x13_75)) & 4294967295)
+	x5_74 := (x5_73 ^ x9_38)
+	x5_75 := ((alWrap(alShl(x5_74, 12)) | alShr(x5_74, 20)) & 4294967295)
+	x1_39 := (alWrap((x1_38 + x5_75)) & 4294967295)
+	x13_76 := (x13_75 ^ x1_39)
+	x13_77 := ((alWrap(alShl(x13_76, 8)) | alShr(x13_76, 24)) & 4294967295)
+	x9_39 := (alWrap((x9_38 + x13_77)) & 4294967295)
+	x5_76 := (x5_75 ^ x9_39)
+	x5_77 := ((alWrap(alShl(x5_76, 7)) | alShr(x5_76, 25)) & 4294967295)
+	x2_38 := (alWrap((x2_37 + x6_73)) & 4294967295)
+	x14_74 := (x14_73 ^ x2_38)
+	x14_75 := ((alWrap(alShl(x14_74, 16)) | alShr(x14_74, 16)) & 4294967295)
+	x10_38 := (alWrap((x10_37 + x14_75)) & 4294967295)
+	x6_74 := (x6_73 ^ x10_38)
+	x6_75 := ((alWrap(alShl(x6_74, 12)) | alShr(x6_74, 20)) & 4294967295)
+	x2_39 := (alWrap((x2_38 + x6_75)) & 4294967295)
+	x14_76 := (x14_75 ^ x2_39)
+	x14_77 := ((alWrap(alShl(x14_76, 8)) | alShr(x14_76, 24)) & 4294967295)
+	x10_39 := (alWrap((x10_38 + x14_77)) & 4294967295)
+	x6_76 := (x6_75 ^ x10_39)
+	x6_77 := ((alWrap(alShl(x6_76, 7)) | alShr(x6_76, 25)) & 4294967295)
+	x3_38 := (alWrap((x3_37 + x7_73)) & 4294967295)
+	x15_74 := (x15_73 ^ x3_38)
+	x15_75 := ((alWrap(alShl(x15_74, 16)) | alShr(x15_74, 16)) & 4294967295)
+	x11_38 := (alWrap((x11_37 + x15_75)) & 4294967295)
+	x7_74 := (x7_73 ^ x11_38)
+	x7_75 := ((alWrap(alShl(x7_74, 12)) | alShr(x7_74, 20)) & 4294967295)
+	x3_39 := (alWrap((x3_38 + x7_75)) & 4294967295)
+	x15_76 := (x15_75 ^ x3_39)
+	x15_77 := ((alWrap(alShl(x15_76, 8)) | alShr(x15_76, 24)) & 4294967295)
+	x11_39 := (alWrap((x11_38 + x15_77)) & 4294967295)
+	x7_76 := (x7_75 ^ x11_39)
+	x7_77 := ((alWrap(alShl(x7_76, 7)) | alShr(x7_76, 25)) & 4294967295)
+	x0_40 := (alWrap((x0_39 + x5_77)) & 4294967295)
+	x15_78 := (x15_77 ^ x0_40)
+	x15_79 := ((alWrap(alShl(x15_78, 16)) | alShr(x15_78, 16)) & 4294967295)
+	x10_40 := (alWrap((x10_39 + x15_79)) & 4294967295)
+	x5_78 := (x5_77 ^ x10_40)
+	x5_79 := ((alWrap(alShl(x5_78, 12)) | alShr(x5_78, 20)) & 4294967295)
+	x0_41 := (alWrap((x0_40 + x5_79)) & 4294967295)
+	x15_80 := (x15_79 ^ x0_41)
+	x15_81 := ((alWrap(alShl(x15_80, 8)) | alShr(x15_80, 24)) & 4294967295)
+	x10_41 := (alWrap((x10_40 + x15_81)) & 4294967295)
+	x5_80 := (x5_79 ^ x10_41)
+	x5_81 := ((alWrap(alShl(x5_80, 7)) | alShr(x5_80, 25)) & 4294967295)
+	x1_40 := (alWrap((x1_39 + x6_77)) & 4294967295)
+	x12_78 := (x12_77 ^ x1_40)
+	x12_79 := ((alWrap(alShl(x12_78, 16)) | alShr(x12_78, 16)) & 4294967295)
+	x11_40 := (alWrap((x11_39 + x12_79)) & 4294967295)
+	x6_78 := (x6_77 ^ x11_40)
+	x6_79 := ((alWrap(alShl(x6_78, 12)) | alShr(x6_78, 20)) & 4294967295)
+	x1_41 := (alWrap((x1_40 + x6_79)) & 4294967295)
+	x12_80 := (x12_79 ^ x1_41)
+	x12_81 := ((alWrap(alShl(x12_80, 8)) | alShr(x12_80, 24)) & 4294967295)
+	x11_41 := (alWrap((x11_40 + x12_81)) & 4294967295)
+	x6_80 := (x6_79 ^ x11_41)
+	x6_81 := ((alWrap(alShl(x6_80, 7)) | alShr(x6_80, 25)) & 4294967295)
+	x2_40 := (alWrap((x2_39 + x7_77)) & 4294967295)
+	x13_78 := (x13_77 ^ x2_40)
+	x13_79 := ((alWrap(alShl(x13_78, 16)) | alShr(x13_78, 16)) & 4294967295)
+	x8_40 := (alWrap((x8_39 + x13_79)) & 4294967295)
+	x7_78 := (x7_77 ^ x8_40)
+	x7_79 := ((alWrap(alShl(x7_78, 12)) | alShr(x7_78, 20)) & 4294967295)
+	x2_41 := (alWrap((x2_40 + x7_79)) & 4294967295)
+	x13_80 := (x13_79 ^ x2_41)
+	x13_81 := ((alWrap(alShl(x13_80, 8)) | alShr(x13_80, 24)) & 4294967295)
+	x8_41 := (alWrap((x8_40 + x13_81)) & 4294967295)
+	x7_80 := (x7_79 ^ x8_41)
+	x7_81 := ((alWrap(alShl(x7_80, 7)) | alShr(x7_80, 25)) & 4294967295)
+	x3_40 := (alWrap((x3_39 + x4_77)) & 4294967295)
+	x14_78 := (x14_77 ^ x3_40)
+	x14_79 := ((alWrap(alShl(x14_78, 16)) | alShr(x14_78, 16)) & 4294967295)
+	x9_40 := (alWrap((x9_39 + x14_79)) & 4294967295)
+	x4_78 := (x4_77 ^ x9_40)
+	x4_79 := ((alWrap(alShl(x4_78, 12)) | alShr(x4_78, 20)) & 4294967295)
+	x3_41 := (alWrap((x3_40 + x4_79)) & 4294967295)
+	x14_80 := (x14_79 ^ x3_41)
+	x14_81 := ((alWrap(alShl(x14_80, 8)) | alShr(x14_80, 24)) & 4294967295)
+	x9_41 := (alWrap((x9_40 + x14_81)) & 4294967295)
+	x4_80 := (x4_79 ^ x9_41)
+	x4_81 := ((alWrap(alShl(x4_80, 7)) | alShr(x4_80, 25)) & 4294967295)
+	return alCat(bytesU32((alWrap((x0_41 + 1634760805)) ^ bytesU32At(data, off))), bytesU32((alWrap((x1_41 + 857760878)) ^ bytesU32At(data, alWrap((off + 4))))), bytesU32((alWrap((x2_41 + 2036477234)) ^ bytesU32At(data, alWrap((off + 8))))), bytesU32((alWrap((x3_41 + 1797285236)) ^ bytesU32At(data, alWrap((off + 12))))), bytesU32((alWrap((x4_81 + k0)) ^ bytesU32At(data, alWrap((off + 16))))), bytesU32((alWrap((x5_81 + k1)) ^ bytesU32At(data, alWrap((off + 20))))), bytesU32((alWrap((x6_81 + k2)) ^ bytesU32At(data, alWrap((off + 24))))), bytesU32((alWrap((x7_81 + k3)) ^ bytesU32At(data, alWrap((off + 28))))), bytesU32((alWrap((x8_41 + k4)) ^ bytesU32At(data, alWrap((off + 32))))), bytesU32((alWrap((x9_41 + k5)) ^ bytesU32At(data, alWrap((off + 36))))), bytesU32((alWrap((x10_41 + k6)) ^ bytesU32At(data, alWrap((off + 40))))), bytesU32((alWrap((x11_41 + k7)) ^ bytesU32At(data, alWrap((off + 44))))), bytesU32((alWrap((x12_81 + ctr)) ^ bytesU32At(data, alWrap((off + 48))))), bytesU32((alWrap((x13_81 + n0)) ^ bytesU32At(data, alWrap((off + 52))))), bytesU32((alWrap((x14_81 + n1)) ^ bytesU32At(data, alWrap((off + 56))))), bytesU32((alWrap((x15_81 + n2)) ^ bytesU32At(data, alWrap((off + 60))))))
 }
 
 // Produce a block after the caller has checked key, nonce and counter bounds.
 // local
 func chacha20BlockCore(key string, counter int64, nonce string) string {
-	kn := cc20KeyWords(key, nonce)
-	return cc20BlockBytes(cc20Mix(kn, counter), kn, counter)
+	return chacha20Xor64(key, counter, nonce, zeroBytes(64), 0)
 }
 
 // Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
@@ -1483,56 +2428,32 @@ func chacha20Block(key string, counter int64, nonce string) string {
 	}
 }
 
-// XOR four stream bytes at a time, using byte-sized work only for the final short word.
+// Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
+// Only a final partial block slices its input and keystream.
 // local
-func chacha20XorBlock(data string, block string, off int64, i int64, n int64, acc []string) []string {
-	if (i >= n) {
-		return acc
-	} else if (alWrap((i + 4)) <= n) {
-		return chacha20XorBlock(
-			data,
-			block,
-			alWrap((off + 4)),
-			alWrap((i + 4)),
-			n,
-			alCons(bytesU32((bytesU32At(data, off) ^ bytesU32At(block, i))), acc),
-		)
-	} else {
-		return chacha20XorBlock(
-			data,
-			block,
-			alWrap((off + 1)),
-			alWrap((i + 1)),
-			n,
-			alCons(bytesByte((alAt(data, off) ^ alAt(block, i))), acc),
-		)
-	}
-}
-
-// Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
-// and only a short final block is serialized first.
-// local
-func chacha20Stream(kn []int64 /* len=11 */, ctr int64, data string, off int64, acc []string) string {
-	rem := alWrap((alLen(data) - off))
+func chacha20Stream(key string, ctr int64, nonce string, data string, off int64, end int64, acc []string) string {
+	rem := alWrap((end - off))
 	if (rem <= 0) {
 		return bytesConcat(reverse(acc))
 	} else if (rem >= 64) {
 		return chacha20Stream(
-			kn,
+			key,
 			alWrap((ctr + 1)),
+			nonce,
 			data,
 			alWrap((off + 64)),
-			cc20XorFull(data, off, cc20Mix(kn, ctr), kn, ctr, acc),
+			end,
+			alCons(chacha20Xor64(key, ctr, nonce, data, off), acc),
 		)
 	} else {
-		return bytesConcat(reverse(chacha20XorBlock(data, cc20BlockBytes(cc20Mix(kn, ctr), kn, ctr), off, 0, rem, acc)))
+		return bytesConcat(reverse(alCons(bytesXor(alSub(data, off, end), alSub(chacha20BlockCore(key, ctr, nonce), 0, rem)), acc)))
 	}
 }
 
 // Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
 func chacha20Encrypt(key string, counter int64, nonce string, plaintext string) string {
 	if alTruthy(chacha20InputsOk(key, counter, nonce, alLen(plaintext))) {
-		return chacha20Stream(cc20KeyWords(key, nonce), counter, plaintext, 0, nil)
+		return chacha20Stream(key, counter, nonce, plaintext, 0, alLen(plaintext), nil)
 	} else {
 		panic("Invalid ChaCha20 key, nonce or counter range")
 	}
@@ -1571,17 +2492,25 @@ func poly1305Finish(key string, h0 int64, h1 int64, h2 int64, h3 int64, h4 int64
 	return alCat(bytesU32(f0), bytesU32(f1), bytesU32(f2), bytesU32(f3))
 }
 
-// Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58.
+// Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58. Absorbs msg[i..n),
+// then each (bytes . end) segment, reading full blocks in place. A short final block gets the 0x01
+// terminator, or in padded mode (the RFC 8439 AEAD layout) zero fill as a full 16-byte block.
 // local
-func poly1305Loop(key string, msg string, i int64, r0 int64, r1 int64, r2 int64, r3 int64, r4 int64, h0 int64, h1 int64, h2 int64, h3 int64, h4 int64) string {
-	remaining := alWrap((alLen(msg) - i))
-	if (remaining <= 0) {
-		return poly1305Finish(key, h0, h1, h2, h3, h4)
-	} else {
+func poly1305Loop(key string, msg string, i int64, n int64, segs []struct{ Head string; Tail int64 }, padded bool, r0 int64, r1 int64, r2 int64, r3 int64, r4 int64, h0 int64, h1 int64, h2 int64, h3 int64, h4 int64) string {
+	remaining := alWrap((n - i))
+	if (remaining > 0) {
 		mask := 67108863
-		full := (remaining >= 16)
-		block := func() any { if alTruthy(full) { return msg }; return alCat(alSub(msg, i, alLen(msg)), bytesU64(1), bytesU64(0)) }()
-		off := func() any { if alTruthy(full) { return i }; return 0 }()
+		full := alOr(padded, func() any { return (remaining >= 16) })
+		block := func() any {
+			if (remaining >= 16) {
+				return msg
+			} else if alTruthy(padded) {
+				return alCat(alSub(msg, i, n), zeroBytes(16))
+			} else {
+				return alCat(alSub(msg, i, n), bytesU64(1), bytesU64(0))
+			}
+		}()
+		off := func() any { if (remaining >= 16) { return i }; return 0 }()
 		hibit := func() any { if alTruthy(full) { return 16777216 }; return 0 }()
 		h0_2 := alWrap((h0 + (bytesU32At(block, off) & mask)))
 		h1_2 := alWrap((h1 + (alShr(bytesU32At(block, alWrap((off + 3))), 2) & mask)))
@@ -1606,6 +2535,9 @@ func poly1305Loop(key string, msg string, i int64, r0 int64, r1 int64, r2 int64,
 			key,
 			msg,
 			alWrap((i + 16)),
+			n,
+			segs,
+			padded,
 			r0,
 			r1,
 			r2,
@@ -1617,7 +2549,52 @@ func poly1305Loop(key string, msg string, i int64, r0 int64, r1 int64, r2 int64,
 			(d3_2 & mask),
 			(d4_2 & mask),
 		)
+	} else if (segs == nil) {
+		return poly1305Finish(key, h0, h1, h2, h3, h4)
+	} else {
+		seg := alHead(segs)
+		return poly1305Loop(
+			key,
+			alHead(seg),
+			0,
+			alTail(seg),
+			alTail(segs),
+			padded,
+			r0,
+			r1,
+			r2,
+			r3,
+			r4,
+			h0,
+			h1,
+			h2,
+			h3,
+			h4,
+		)
 	}
+}
+
+// Clamp r from a 32-byte one-time key and authenticate msg[0..n) followed by segs.
+// local
+func poly1305Run(key string, msg string, n int64, segs []struct{ Head string; Tail int64 }, padded bool) string {
+	return poly1305Loop(
+		key,
+		msg,
+		0,
+		n,
+		segs,
+		padded,
+		(bytesU32At(key, 0) & 67108863),
+		(alShr(bytesU32At(key, 3), 2) & 67108611),
+		(alShr(bytesU32At(key, 6), 4) & 67092735),
+		(alShr(bytesU32At(key, 9), 6) & 66076671),
+		(alShr(bytesU32At(key, 12), 8) & 1048575),
+		0,
+		0,
+		0,
+		0,
+		0,
+	)
 }
 
 // Clamp r as five limbs and authenticate msg with a 32-byte one-time key.
@@ -1625,72 +2602,49 @@ func poly1305Mac(key string, msg string) string {
 	if (!(alLen(key) == 32)) {
 		panic("Poly1305 requires a 32-byte key")
 	} else {
-		return poly1305Loop(
-			key,
-			msg,
-			0,
-			(bytesU32At(key, 0) & 67108863),
-			(alShr(bytesU32At(key, 3), 2) & 67108611),
-			(alShr(bytesU32At(key, 6), 4) & 67092735),
-			(alShr(bytesU32At(key, 9), 6) & 66076671),
-			(alShr(bytesU32At(key, 12), 8) & 1048575),
-			0,
-			0,
-			0,
-			0,
-			0,
-		)
+		return poly1305Run(key, msg, alLen(msg), nil, nil)
 	}
 }
 
-// Pad to 16-byte boundary.
+// RFC 8439 2.8 tag over pad16(aad) || pad16(ct[0..ct-len)) || len(aad) || len(ct), absorbing every part
+// in place instead of first concatenating the whole construction.
 // local
-func aeadPad16(data string) string {
-	rem := alMod(alLen(data), 16)
-	if (rem == 0) {
-		return ""
-	} else {
-		return zeroBytes(alWrap((16 - alInt(rem))))
-	}
-}
-
-// Build AEAD construction: pad(aad) || pad(ct) || len(aad) || len(ct).
-// local
-func aeadConstruct(aad string, ct string) string {
-	return alCat(aad, aeadPad16(aad), ct, aeadPad16(ct), bytesU64(alLen(aad)), bytesU64(alLen(ct)))
+func aeadTag(polyKey string, aad string, ct string, ctLen int64) string {
+	return poly1305Run(
+		polyKey,
+		aad,
+		alLen(aad),
+		[]any{alCons(ct, ctLen), alCons(alCat(bytesU64(alLen(aad)), bytesU64(ctLen)), 16)},
+		true,
+	)
 }
 
 // AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag.
 func aeadEncrypt(key string, nonce string, aad string, plaintext string) string {
 	polyKey := alSub(chacha20Block(key, 0, nonce), 0, 32)
 	ct := chacha20Encrypt(key, 1, nonce, plaintext)
-	__th_1 := ct
-	__th_2 := aeadConstruct(aad, __th_1)
-	__th_3 := poly1305Mac(polyKey, __th_2)
-	return alCat(ct, __th_3)
+	return alCat(ct, aeadTag(polyKey, aad, ct, alLen(ct)))
 }
 
-// AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch.
+// AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch. The tag is checked in constant
+// time over the ciphertext prefix in place, before any plaintext is produced.
 func aeadDecrypt(key string, nonce string, aad string, ciphertextTag string) *string {
 	total := alLen(ciphertextTag)
 	if ((total < 16) || (!(alTruthy(chacha20InputsOk(key, 1, nonce, alWrap((total - 16))))))) {
 		return nil
 	} else {
 		ctLen := alWrap((total - 16))
-		ct := alSub(ciphertextTag, 0, ctLen)
-		tag := alSub(ciphertextTag, ctLen, total)
 		polyKey := alSub(chacha20Block(key, 0, nonce), 0, 32)
-		macData := aeadConstruct(aad, ct)
-		expected := poly1305Mac(polyKey, macData)
-		if alTruthy(bytesCtEq(tag, expected)) {
-			return chacha20Encrypt(key, 1, nonce, ct)
+		expected := aeadTag(polyKey, aad, ciphertextTag, ctLen)
+		if alTruthy(bytesCtEq(alSub(ciphertextTag, ctLen, total), expected)) {
+			return chacha20Stream(key, 1, nonce, ciphertextTag, 0, ctLen, nil)
 		} else {
 			panic("non-exhaustive")
 		}
 	}
 }
 
-// Concatenate 16 byte values into one AES state, round key or S-box row.
+// Concatenate 16 byte values into one S-box row.
 // local
 func bytes16(a int64, b int64, c int64, d int64, e int64, f int64, g int64, h int64, i int64, j int64, k int64, l int64, m int64, n int64, o int64, p int64) string {
 	return alCat(bytesByte(a), bytesByte(b), bytesByte(c), bytesByte(d), bytesByte(e), bytesByte(f), bytesByte(g), bytesByte(h), bytesByte(i), bytesByte(j), bytesByte(k), bytesByte(l), bytesByte(m), bytesByte(n), bytesByte(o), bytesByte(p))
@@ -1727,114 +2681,161 @@ func aesXtime(a int64) int64 {
 	return ((alWrap(alShl(a, 1)) & 255) ^ (27 & alWrap((0 - alShr(a, 7)))))
 }
 
-// Expand a 16-byte AES-128 key into the 176-byte schedule of 11 round keys.
+// Eleven AES-128 round keys as 44 little-endian 32-bit words.
+type AesKeys = []int64
+
+// S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
 // local
-func aes128KeySchedule(key string, sbox string) string {
-	return aes128KsRound(key, sbox, 1, 1)
+func aesSubShift(sbox string, a int64, b int64, c int64, d int64) int64 {
+	return ((alAt(sbox, (a & 255)) | alWrap(alShl(alAt(sbox, (alShr(b, 8) & 255)), 8))) | (alWrap(alShl(alAt(sbox, (alShr(c, 16) & 255)), 16)) | alWrap(alShl(alAt(sbox, alShr(d, 24)), 24))))
 }
 
-// Append one round key derived from the previous one with RotWord, SubWord and Rcon.
+// MixColumns of one little-endian packed column u, then AddRoundKey rk.
 // local
-func aes128KsRound(ks string, sbox string, round int64, rcon int64) string {
-	if (round > 10) {
-		return ks
+func aesMixColumn(u int64, rk int64) int64 {
+	r1 := ((alShr(u, 8) | alWrap(alShl(u, 24))) & 4294967295)
+	t0 := (u ^ r1)
+	xt := (alWrap(alShl((t0 & 2139062143), 1)) ^ alWrap(((alShr(t0, 7) & 16843009) * 27)))
+	r2 := ((alShr(t0, 16) | alWrap(alShl(t0, 16))) & 4294967295)
+	return ((xt ^ r1) ^ (r2 ^ rk))
+}
+
+// FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
+// one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
+// local
+func aes128Expand(sbox string, i int64, rcon int64, w0 int64, w1 int64, w2 int64, w3 int64, acc []int64) []int64 {
+	if (i == 44) {
+		return reverse(acc)
 	} else {
-		p := alWrap((alWrap((round - 1)) * 16))
-		a := alAt(ks, alWrap((p + 12)))
-		b := alAt(ks, alWrap((p + 13)))
-		c := alAt(ks, alWrap((p + 14)))
-		d := alAt(ks, alWrap((p + 15)))
-		w00 := ((alAt(sbox, b) ^ rcon) ^ alAt(ks, p))
-		w01 := (alAt(sbox, c) ^ alAt(ks, alWrap((p + 1))))
-		w02 := (alAt(sbox, d) ^ alAt(ks, alWrap((p + 2))))
-		w03 := (alAt(sbox, a) ^ alAt(ks, alWrap((p + 3))))
-		w10 := (w00 ^ alAt(ks, alWrap((p + 4))))
-		w11 := (w01 ^ alAt(ks, alWrap((p + 5))))
-		w12 := (w02 ^ alAt(ks, alWrap((p + 6))))
-		w13 := (w03 ^ alAt(ks, alWrap((p + 7))))
-		w20 := (w10 ^ alAt(ks, alWrap((p + 8))))
-		w21 := (w11 ^ alAt(ks, alWrap((p + 9))))
-		w22 := (w12 ^ alAt(ks, alWrap((p + 10))))
-		w23 := (w13 ^ alAt(ks, alWrap((p + 11))))
-		w30 := (w20 ^ alAt(ks, alWrap((p + 12))))
-		w31 := (w21 ^ alAt(ks, alWrap((p + 13))))
-		w32 := (w22 ^ alAt(ks, alWrap((p + 14))))
-		w33 := (w23 ^ alAt(ks, alWrap((p + 15))))
-		return aes128KsRound(
-			alCat(ks, bytes16(w00, w01, w02, w03, w10, w11, w12, w13, w20, w21, w22, w23, w30, w31, w32, w33)),
+		word0 := ((i & 3) == 0)
+		rot := (alShr(w3, 8) | alWrap(alShl((w3 & 255), 24)))
+		w := func() any { if alTruthy(word0) { return ((w0 ^ rcon) ^ aesSubShift(sbox, rot, rot, rot, rot)) }; return (w0 ^ w3) }()
+		return aes128Expand(
 			sbox,
-			alWrap((round + 1)),
-			aesXtime(rcon),
+			alWrap((i + 1)),
+			func() any { if alTruthy(word0) { return aesXtime(rcon) }; return rcon }(),
+			w1,
+			w2,
+			w3,
+			w,
+			alCons(w, acc),
 		)
 	}
 }
 
-// MixColumns one column whose four bytes already went through SubBytes and ShiftRows.
+// Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
 // local
-func aesMixColumn(s0 int64, s1 int64, s2 int64, s3 int64, ks string, rk int64) string {
-	x0 := aesXtime(s0)
-	x1 := aesXtime(s1)
-	x2 := aesXtime(s2)
-	x3 := aesXtime(s3)
-	return alCat(bytesByte((((x0 ^ (x1 ^ s1)) ^ (s2 ^ s3)) ^ alAt(ks, rk))), bytesByte((((s0 ^ (x1 ^ (x2 ^ s2))) ^ s3) ^ alAt(ks, alWrap((rk + 1))))), bytesByte((((s0 ^ s1) ^ (x2 ^ (x3 ^ s3))) ^ alAt(ks, alWrap((rk + 2))))), bytesByte(((((x0 ^ s0) ^ s1) ^ (s2 ^ x3)) ^ alAt(ks, alWrap((rk + 3))))))
+func aes128KeySchedule(sbox string, key string) AesKeys {
+	k0 := bytesU32At(key, 0)
+	k1 := bytesU32At(key, 4)
+	k2 := bytesU32At(key, 8)
+	k3 := bytesU32At(key, 12)
+	ks := alVecFromList(aes128Expand(sbox, 4, 1, k0, k1, k2, k3, []any{k3, k2, k1, k0}))
+	return ks
 }
 
-// One middle AES round: SubBytes, ShiftRows, MixColumns and AddRoundKey.
+// Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
+// All ten rounds are unrolled directly in locals (zero defmacro overhead).
 // local
-func aesRound(st string, ks string, sbox string, round int64) string {
-	rk := alWrap((round * 16))
-	return alCat(aesMixColumn(
-		alAt(sbox, alAt(st, 0)),
-		alAt(sbox, alAt(st, 5)),
-		alAt(sbox, alAt(st, 10)),
-		alAt(sbox, alAt(st, 15)),
-		ks,
-		rk,
-	), aesMixColumn(
-		alAt(sbox, alAt(st, 4)),
-		alAt(sbox, alAt(st, 9)),
-		alAt(sbox, alAt(st, 14)),
-		alAt(sbox, alAt(st, 3)),
-		ks,
-		alWrap((rk + 4)),
-	), aesMixColumn(
-		alAt(sbox, alAt(st, 8)),
-		alAt(sbox, alAt(st, 13)),
-		alAt(sbox, alAt(st, 2)),
-		alAt(sbox, alAt(st, 7)),
-		ks,
-		alWrap((rk + 8)),
-	), aesMixColumn(
-		alAt(sbox, alAt(st, 12)),
-		alAt(sbox, alAt(st, 1)),
-		alAt(sbox, alAt(st, 6)),
-		alAt(sbox, alAt(st, 11)),
-		ks,
-		alWrap((rk + 12)),
-	))
+func aesXorBlock(sbox string, ks AesKeys, w0 int64, w1 int64, w2 int64, w3 int64, data string, off int64) string {
+	s0 := (w0 ^ alVecRef(ks, 0))
+	s1 := (w1 ^ alVecRef(ks, 1))
+	s2 := (w2 ^ alVecRef(ks, 2))
+	s3 := (w3 ^ alVecRef(ks, 3))
+	t0 := aesMixColumn(aesSubShift(sbox, s0, s1, s2, s3), alVecRef(ks, 4))
+	t1 := aesMixColumn(aesSubShift(sbox, s1, s2, s3, s0), alVecRef(ks, 5))
+	t2 := aesMixColumn(aesSubShift(sbox, s2, s3, s0, s1), alVecRef(ks, 6))
+	t3 := aesMixColumn(aesSubShift(sbox, s3, s0, s1, s2), alVecRef(ks, 7))
+	s0_2 := t0
+	s1_2 := t1
+	s2_2 := t2
+	s3_2 := t3
+	t0_2 := aesMixColumn(aesSubShift(sbox, s0_2, s1_2, s2_2, s3_2), alVecRef(ks, 8))
+	t1_2 := aesMixColumn(aesSubShift(sbox, s1_2, s2_2, s3_2, s0_2), alVecRef(ks, 9))
+	t2_2 := aesMixColumn(aesSubShift(sbox, s2_2, s3_2, s0_2, s1_2), alVecRef(ks, 10))
+	t3_2 := aesMixColumn(aesSubShift(sbox, s3_2, s0_2, s1_2, s2_2), alVecRef(ks, 11))
+	s0_3 := t0_2
+	s1_3 := t1_2
+	s2_3 := t2_2
+	s3_3 := t3_2
+	t0_3 := aesMixColumn(aesSubShift(sbox, s0_3, s1_3, s2_3, s3_3), alVecRef(ks, 12))
+	t1_3 := aesMixColumn(aesSubShift(sbox, s1_3, s2_3, s3_3, s0_3), alVecRef(ks, 13))
+	t2_3 := aesMixColumn(aesSubShift(sbox, s2_3, s3_3, s0_3, s1_3), alVecRef(ks, 14))
+	t3_3 := aesMixColumn(aesSubShift(sbox, s3_3, s0_3, s1_3, s2_3), alVecRef(ks, 15))
+	s0_4 := t0_3
+	s1_4 := t1_3
+	s2_4 := t2_3
+	s3_4 := t3_3
+	t0_4 := aesMixColumn(aesSubShift(sbox, s0_4, s1_4, s2_4, s3_4), alVecRef(ks, 16))
+	t1_4 := aesMixColumn(aesSubShift(sbox, s1_4, s2_4, s3_4, s0_4), alVecRef(ks, 17))
+	t2_4 := aesMixColumn(aesSubShift(sbox, s2_4, s3_4, s0_4, s1_4), alVecRef(ks, 18))
+	t3_4 := aesMixColumn(aesSubShift(sbox, s3_4, s0_4, s1_4, s2_4), alVecRef(ks, 19))
+	s0_5 := t0_4
+	s1_5 := t1_4
+	s2_5 := t2_4
+	s3_5 := t3_4
+	t0_5 := aesMixColumn(aesSubShift(sbox, s0_5, s1_5, s2_5, s3_5), alVecRef(ks, 20))
+	t1_5 := aesMixColumn(aesSubShift(sbox, s1_5, s2_5, s3_5, s0_5), alVecRef(ks, 21))
+	t2_5 := aesMixColumn(aesSubShift(sbox, s2_5, s3_5, s0_5, s1_5), alVecRef(ks, 22))
+	t3_5 := aesMixColumn(aesSubShift(sbox, s3_5, s0_5, s1_5, s2_5), alVecRef(ks, 23))
+	s0_6 := t0_5
+	s1_6 := t1_5
+	s2_6 := t2_5
+	s3_6 := t3_5
+	t0_6 := aesMixColumn(aesSubShift(sbox, s0_6, s1_6, s2_6, s3_6), alVecRef(ks, 24))
+	t1_6 := aesMixColumn(aesSubShift(sbox, s1_6, s2_6, s3_6, s0_6), alVecRef(ks, 25))
+	t2_6 := aesMixColumn(aesSubShift(sbox, s2_6, s3_6, s0_6, s1_6), alVecRef(ks, 26))
+	t3_6 := aesMixColumn(aesSubShift(sbox, s3_6, s0_6, s1_6, s2_6), alVecRef(ks, 27))
+	s0_7 := t0_6
+	s1_7 := t1_6
+	s2_7 := t2_6
+	s3_7 := t3_6
+	t0_7 := aesMixColumn(aesSubShift(sbox, s0_7, s1_7, s2_7, s3_7), alVecRef(ks, 28))
+	t1_7 := aesMixColumn(aesSubShift(sbox, s1_7, s2_7, s3_7, s0_7), alVecRef(ks, 29))
+	t2_7 := aesMixColumn(aesSubShift(sbox, s2_7, s3_7, s0_7, s1_7), alVecRef(ks, 30))
+	t3_7 := aesMixColumn(aesSubShift(sbox, s3_7, s0_7, s1_7, s2_7), alVecRef(ks, 31))
+	s0_8 := t0_7
+	s1_8 := t1_7
+	s2_8 := t2_7
+	s3_8 := t3_7
+	t0_8 := aesMixColumn(aesSubShift(sbox, s0_8, s1_8, s2_8, s3_8), alVecRef(ks, 32))
+	t1_8 := aesMixColumn(aesSubShift(sbox, s1_8, s2_8, s3_8, s0_8), alVecRef(ks, 33))
+	t2_8 := aesMixColumn(aesSubShift(sbox, s2_8, s3_8, s0_8, s1_8), alVecRef(ks, 34))
+	t3_8 := aesMixColumn(aesSubShift(sbox, s3_8, s0_8, s1_8, s2_8), alVecRef(ks, 35))
+	s0_9 := t0_8
+	s1_9 := t1_8
+	s2_9 := t2_8
+	s3_9 := t3_8
+	t0_9 := aesMixColumn(aesSubShift(sbox, s0_9, s1_9, s2_9, s3_9), alVecRef(ks, 36))
+	t1_9 := aesMixColumn(aesSubShift(sbox, s1_9, s2_9, s3_9, s0_9), alVecRef(ks, 37))
+	t2_9 := aesMixColumn(aesSubShift(sbox, s2_9, s3_9, s0_9, s1_9), alVecRef(ks, 38))
+	t3_9 := aesMixColumn(aesSubShift(sbox, s3_9, s0_9, s1_9, s2_9), alVecRef(ks, 39))
+	s0_10 := t0_9
+	s1_10 := t1_9
+	s2_10 := t2_9
+	s3_10 := t3_9
+	return alCat(bytesU32(((aesSubShift(sbox, s0_10, s1_10, s2_10, s3_10) ^ alVecRef(ks, 40)) ^ bytesU32At(data, off))), bytesU32(((aesSubShift(sbox, s1_10, s2_10, s3_10, s0_10) ^ alVecRef(ks, 41)) ^ bytesU32At(data, alWrap((off + 4))))), bytesU32(((aesSubShift(sbox, s2_10, s3_10, s0_10, s1_10) ^ alVecRef(ks, 42)) ^ bytesU32At(data, alWrap((off + 8))))), bytesU32(((aesSubShift(sbox, s3_10, s0_10, s1_10, s2_10) ^ alVecRef(ks, 43)) ^ bytesU32At(data, alWrap((off + 12))))))
 }
 
-// Final AES-128 round (no MixColumns) keyed by round key 10 at offset 160.
+// Encrypt one 16-byte block.
 // local
-func aesLastRound(st string, ks string, sbox string) string {
-	return bytes16(
-		(alAt(sbox, alAt(st, 0)) ^ alAt(ks, 160)),
-		(alAt(sbox, alAt(st, 5)) ^ alAt(ks, 161)),
-		(alAt(sbox, alAt(st, 10)) ^ alAt(ks, 162)),
-		(alAt(sbox, alAt(st, 15)) ^ alAt(ks, 163)),
-		(alAt(sbox, alAt(st, 4)) ^ alAt(ks, 164)),
-		(alAt(sbox, alAt(st, 9)) ^ alAt(ks, 165)),
-		(alAt(sbox, alAt(st, 14)) ^ alAt(ks, 166)),
-		(alAt(sbox, alAt(st, 3)) ^ alAt(ks, 167)),
-		(alAt(sbox, alAt(st, 8)) ^ alAt(ks, 168)),
-		(alAt(sbox, alAt(st, 13)) ^ alAt(ks, 169)),
-		(alAt(sbox, alAt(st, 2)) ^ alAt(ks, 170)),
-		(alAt(sbox, alAt(st, 7)) ^ alAt(ks, 171)),
-		(alAt(sbox, alAt(st, 12)) ^ alAt(ks, 172)),
-		(alAt(sbox, alAt(st, 1)) ^ alAt(ks, 173)),
-		(alAt(sbox, alAt(st, 6)) ^ alAt(ks, 174)),
-		(alAt(sbox, alAt(st, 11)) ^ alAt(ks, 175)),
+func aes128Block(sbox string, ks AesKeys, input string) string {
+	return aesXorBlock(
+		sbox,
+		ks,
+		bytesU32At(input, 0),
+		bytesU32At(input, 4),
+		bytesU32At(input, 8),
+		bytesU32At(input, 12),
+		zeroBytes(16),
+		0,
 	)
+}
+
+// Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
+// local
+func bswap32(v int64) int64 {
+	return ((alWrap(alShl((v & 255), 24)) | alWrap(alShl((v & 65280), 8))) | ((alShr(v, 8) & 65280) | alShr(v, 24)))
 }
 
 // XOR two 16-byte blocks in four 32-bit lanes.
@@ -1843,61 +2844,171 @@ func block16Xor(a string, b string) string {
 	return alCat(bytesU32((bytesU32At(a, 0) ^ bytesU32At(b, 0))), bytesU32((bytesU32At(a, 4) ^ bytesU32At(b, 4))), bytesU32((bytesU32At(a, 8) ^ bytesU32At(b, 8))), bytesU32((bytesU32At(a, 12) ^ bytesU32At(b, 12))))
 }
 
-// Run AES-128 rounds 1..9, then the final round.
+// Carry-less 32x16-bit product (48 bits) of x (split into 3 bit classes mod 3) and y. Branch-free.
 // local
-func aes128Rounds(st string, ks string, sbox string, round int64) string {
-	if (round == 10) {
-		return aesLastRound(st, ks, sbox)
-	} else {
-		return aes128Rounds(aesRound(st, ks, sbox, round), ks, sbox, alWrap((round + 1)))
-	}
+func clmul32x16(xa int64, xb int64, xc int64, y int64) int64 {
+	ya := (y & 37449)
+	yb := (y & 9362)
+	yc := (y & 18724)
+	return (((((alWrap((xa * ya)) ^ alWrap((xb * yc))) ^ alWrap((xc * yb))) & 40210710958665) | (((alWrap((xa * yb)) ^ alWrap((xb * ya))) ^ alWrap((xc * yc))) & 80421421917330)) | (((alWrap((xa * yc)) ^ alWrap((xb * yb))) ^ alWrap((xc * ya))) & 160842843834660))
 }
 
-// Encrypt one 16-byte block with an expanded AES-128 key schedule.
+// Right shift of a 128-bit value by s, for the word whose next higher word is hi.
 // local
-func aes128Block(input string, ks string, sbox string) string {
-	return aes128Rounds(block16Xor(input, alSub(ks, 0, 16)), ks, sbox, 1)
+func shr128Word(hi int64, lo int64, s int64) int64 {
+	return ((alShr(lo, s) | alWrap(alShl(hi, alWrap((32 - s))))) & 4294967295)
 }
 
-// Multiply the 16-byte block x by H=(h0,h1,h2,h3) in GF(2^128) (SP 800-38D Algorithm 1). Big-endian
-// 32-bit lanes and all-ones masks keep every step branch-free in the secret bits of x and H.
+// Absorb data[off..end), then each (bytes . end) segment, into the GHASH state y0..y3 with hash subkey
+// h0..h3, using branch-free table-free Karatsuba carry-less multiplication (zero defmacro overhead).
 // local
-func gf128MulLoop(x string, i int64, v0 int64, v1 int64, v2 int64, v3 int64, z0 int64, z1 int64, z2 int64, z3 int64) string {
-	if (i == 128) {
-		return alCat(bytesU32Be(z0), bytesU32Be(z1), bytesU32Be(z2), bytesU32Be(z3))
-	} else {
-		m := alWrap((0 - (alShr(alAt(x, alShr(i, 3)), alWrap((7 - (i & 7)))) & 1)))
-		r := (alWrap((0 - (v3 & 1))) & 3774873600)
-		return gf128MulLoop(
-			x,
-			alWrap((i + 1)),
-			(alShr(v0, 1) ^ r),
-			(alShr(v1, 1) | alWrap(alShl((v0 & 1), 31))),
-			(alShr(v2, 1) | alWrap(alShl((v1 & 1), 31))),
-			(alShr(v3, 1) | alWrap(alShl((v2 & 1), 31))),
-			(z0 ^ (v0 & m)),
-			(z1 ^ (v1 & m)),
-			(z2 ^ (v2 & m)),
-			(z3 ^ (v3 & m)),
+func ghashLoop(data string, off int64, end int64, segs []struct{ Head string; Tail int64 }, h0 int64, h1 int64, h2 int64, h3 int64, y0 int64, y1 int64, y2 int64, y3 int64) string {
+	rem := alWrap((end - off))
+	if (rem >= 16) {
+		a0 := (y0 ^ bswap32(bytesU32At(data, off)))
+		a1 := (y1 ^ bswap32(bytesU32At(data, alWrap((off + 4)))))
+		a2 := (y2 ^ bswap32(bytesU32At(data, alWrap((off + 8)))))
+		a3 := (y3 ^ bswap32(bytesU32At(data, alWrap((off + 12)))))
+		pl_u1 := a2
+		pl_u0 := a3
+		pl_v1 := h2
+		pl_v0 := h3
+		pl_l_x := pl_u0
+		pl_l_y := pl_v0
+		pl_l_xa := (pl_l_x & 1227133513)
+		pl_l_xb := (pl_l_x & 2454267026)
+		pl_l_xc := (pl_l_x & 613566756)
+		pl_l_rl := clmul32x16(pl_l_xa, pl_l_xb, pl_l_xc, (pl_l_y & 65535))
+		pl_l_rh := clmul32x16(pl_l_xa, pl_l_xb, pl_l_xc, alShr(pl_l_y, 16))
+		pl_l0 := ((pl_l_rl ^ alWrap(alShl(pl_l_rh, 16))) & 4294967295)
+		pl_l1 := (alShr(pl_l_rh, 16) ^ alShr(pl_l_rl, 32))
+		pl_h_x := pl_u1
+		pl_h_y := pl_v1
+		pl_h_xa := (pl_h_x & 1227133513)
+		pl_h_xb := (pl_h_x & 2454267026)
+		pl_h_xc := (pl_h_x & 613566756)
+		pl_h_rl := clmul32x16(pl_h_xa, pl_h_xb, pl_h_xc, (pl_h_y & 65535))
+		pl_h_rh := clmul32x16(pl_h_xa, pl_h_xb, pl_h_xc, alShr(pl_h_y, 16))
+		pl_h0 := ((pl_h_rl ^ alWrap(alShl(pl_h_rh, 16))) & 4294967295)
+		pl_h1 := (alShr(pl_h_rh, 16) ^ alShr(pl_h_rl, 32))
+		pl_m_x := (pl_u0 ^ pl_u1)
+		pl_m_y := (pl_v0 ^ pl_v1)
+		pl_m_xa := (pl_m_x & 1227133513)
+		pl_m_xb := (pl_m_x & 2454267026)
+		pl_m_xc := (pl_m_x & 613566756)
+		pl_m_rl := clmul32x16(pl_m_xa, pl_m_xb, pl_m_xc, (pl_m_y & 65535))
+		pl_m_rh := clmul32x16(pl_m_xa, pl_m_xb, pl_m_xc, alShr(pl_m_y, 16))
+		pl_m0 := ((pl_m_rl ^ alWrap(alShl(pl_m_rh, 16))) & 4294967295)
+		pl_m1 := (alShr(pl_m_rh, 16) ^ alShr(pl_m_rl, 32))
+		pl3 := pl_h1
+		pl2 := (pl_h0 ^ (pl_m1 ^ (pl_l1 ^ pl_h1)))
+		pl1 := (pl_l1 ^ (pl_m0 ^ (pl_l0 ^ pl_h0)))
+		pl0 := pl_l0
+		ph_u1 := a0
+		ph_u0 := a1
+		ph_v1 := h0
+		ph_v0 := h1
+		ph_l_x := ph_u0
+		ph_l_y := ph_v0
+		ph_l_xa := (ph_l_x & 1227133513)
+		ph_l_xb := (ph_l_x & 2454267026)
+		ph_l_xc := (ph_l_x & 613566756)
+		ph_l_rl := clmul32x16(ph_l_xa, ph_l_xb, ph_l_xc, (ph_l_y & 65535))
+		ph_l_rh := clmul32x16(ph_l_xa, ph_l_xb, ph_l_xc, alShr(ph_l_y, 16))
+		ph_l0 := ((ph_l_rl ^ alWrap(alShl(ph_l_rh, 16))) & 4294967295)
+		ph_l1 := (alShr(ph_l_rh, 16) ^ alShr(ph_l_rl, 32))
+		ph_h_x := ph_u1
+		ph_h_y := ph_v1
+		ph_h_xa := (ph_h_x & 1227133513)
+		ph_h_xb := (ph_h_x & 2454267026)
+		ph_h_xc := (ph_h_x & 613566756)
+		ph_h_rl := clmul32x16(ph_h_xa, ph_h_xb, ph_h_xc, (ph_h_y & 65535))
+		ph_h_rh := clmul32x16(ph_h_xa, ph_h_xb, ph_h_xc, alShr(ph_h_y, 16))
+		ph_h0 := ((ph_h_rl ^ alWrap(alShl(ph_h_rh, 16))) & 4294967295)
+		ph_h1 := (alShr(ph_h_rh, 16) ^ alShr(ph_h_rl, 32))
+		ph_m_x := (ph_u0 ^ ph_u1)
+		ph_m_y := (ph_v0 ^ ph_v1)
+		ph_m_xa := (ph_m_x & 1227133513)
+		ph_m_xb := (ph_m_x & 2454267026)
+		ph_m_xc := (ph_m_x & 613566756)
+		ph_m_rl := clmul32x16(ph_m_xa, ph_m_xb, ph_m_xc, (ph_m_y & 65535))
+		ph_m_rh := clmul32x16(ph_m_xa, ph_m_xb, ph_m_xc, alShr(ph_m_y, 16))
+		ph_m0 := ((ph_m_rl ^ alWrap(alShl(ph_m_rh, 16))) & 4294967295)
+		ph_m1 := (alShr(ph_m_rh, 16) ^ alShr(ph_m_rl, 32))
+		ph3 := ph_h1
+		ph2 := (ph_h0 ^ (ph_m1 ^ (ph_l1 ^ ph_h1)))
+		ph1 := (ph_l1 ^ (ph_m0 ^ (ph_l0 ^ ph_h0)))
+		ph0 := ph_l0
+		pm_u1 := (a0 ^ a2)
+		pm_u0 := (a1 ^ a3)
+		pm_v1 := (h0 ^ h2)
+		pm_v0 := (h1 ^ h3)
+		pm_l_x := pm_u0
+		pm_l_y := pm_v0
+		pm_l_xa := (pm_l_x & 1227133513)
+		pm_l_xb := (pm_l_x & 2454267026)
+		pm_l_xc := (pm_l_x & 613566756)
+		pm_l_rl := clmul32x16(pm_l_xa, pm_l_xb, pm_l_xc, (pm_l_y & 65535))
+		pm_l_rh := clmul32x16(pm_l_xa, pm_l_xb, pm_l_xc, alShr(pm_l_y, 16))
+		pm_l0 := ((pm_l_rl ^ alWrap(alShl(pm_l_rh, 16))) & 4294967295)
+		pm_l1 := (alShr(pm_l_rh, 16) ^ alShr(pm_l_rl, 32))
+		pm_h_x := pm_u1
+		pm_h_y := pm_v1
+		pm_h_xa := (pm_h_x & 1227133513)
+		pm_h_xb := (pm_h_x & 2454267026)
+		pm_h_xc := (pm_h_x & 613566756)
+		pm_h_rl := clmul32x16(pm_h_xa, pm_h_xb, pm_h_xc, (pm_h_y & 65535))
+		pm_h_rh := clmul32x16(pm_h_xa, pm_h_xb, pm_h_xc, alShr(pm_h_y, 16))
+		pm_h0 := ((pm_h_rl ^ alWrap(alShl(pm_h_rh, 16))) & 4294967295)
+		pm_h1 := (alShr(pm_h_rh, 16) ^ alShr(pm_h_rl, 32))
+		pm_m_x := (pm_u0 ^ pm_u1)
+		pm_m_y := (pm_v0 ^ pm_v1)
+		pm_m_xa := (pm_m_x & 1227133513)
+		pm_m_xb := (pm_m_x & 2454267026)
+		pm_m_xc := (pm_m_x & 613566756)
+		pm_m_rl := clmul32x16(pm_m_xa, pm_m_xb, pm_m_xc, (pm_m_y & 65535))
+		pm_m_rh := clmul32x16(pm_m_xa, pm_m_xb, pm_m_xc, alShr(pm_m_y, 16))
+		pm_m0 := ((pm_m_rl ^ alWrap(alShl(pm_m_rh, 16))) & 4294967295)
+		pm_m1 := (alShr(pm_m_rh, 16) ^ alShr(pm_m_rl, 32))
+		pm3 := pm_h1
+		pm2 := (pm_h0 ^ (pm_m1 ^ (pm_l1 ^ pm_h1)))
+		pm1 := (pm_l1 ^ (pm_m0 ^ (pm_l0 ^ pm_h0)))
+		pm0 := pm_l0
+		p2 := (pl2 ^ (pm0 ^ (pl0 ^ ph0)))
+		p3 := (pl3 ^ (pm1 ^ (pl1 ^ ph1)))
+		p4 := (ph0 ^ (pm2 ^ (pl2 ^ ph2)))
+		p5 := (ph1 ^ (pm3 ^ (pl3 ^ ph3)))
+		d0 := (alWrap(alShl(pl0, 1)) & 4294967295)
+		d1 := ((alWrap(alShl(pl1, 1)) | alShr(pl0, 31)) & 4294967295)
+		d2 := ((alWrap(alShl(p2, 1)) | alShr(pl1, 31)) & 4294967295)
+		d3 := ((alWrap(alShl(p3, 1)) | alShr(p2, 31)) & 4294967295)
+		e3 := (((alWrap(alShl(d0, 31)) ^ alWrap(alShl(d0, 30))) ^ alWrap(alShl(d0, 25))) & 4294967295)
+		f0 := ((e3 ^ alShr(e3, 1)) ^ (alShr(e3, 2) ^ alShr(e3, 7)))
+		z0 := ((((alWrap(alShl(ph3, 1)) | alShr(ph2, 31)) & 4294967295) ^ f0) ^ ((d3 ^ alShr(d3, 1)) ^ (alShr(d3, 2) ^ alShr(d3, 7))))
+		z1 := (((alWrap(alShl(ph2, 1)) | alShr(p5, 31)) & 4294967295) ^ ((d2 ^ shr128Word(d3, d2, 1)) ^ (shr128Word(d3, d2, 2) ^ shr128Word(d3, d2, 7))))
+		z2 := (((alWrap(alShl(p5, 1)) | alShr(p4, 31)) & 4294967295) ^ ((d1 ^ shr128Word(d2, d1, 1)) ^ (shr128Word(d2, d1, 2) ^ shr128Word(d2, d1, 7))))
+		z3 := (((alWrap(alShl(p4, 1)) | alShr(p3, 31)) & 4294967295) ^ ((d0 ^ shr128Word(d1, d0, 1)) ^ (shr128Word(d1, d0, 2) ^ shr128Word(d1, d0, 7))))
+		return ghashLoop(data, alWrap((off + 16)), end, segs, h0, h1, h2, h3, z0, z1, z2, z3)
+	} else if (rem > 0) {
+		return ghashLoop(
+			alCat(alSub(data, off, end), zeroBytes(alWrap((16 - rem)))),
+			0,
+			16,
+			segs,
+			h0,
+			h1,
+			h2,
+			h3,
+			y0,
+			y1,
+			y2,
+			y3,
 		)
-	}
-}
-
-// Multiply a 16-byte block by the 16-byte hash subkey h.
-// local
-func gf128Mul(x string, h string) string {
-	return gf128MulLoop(x, 0, u32BeAt(h, 0), u32BeAt(h, 4), u32BeAt(h, 8), u32BeAt(h, 12), 0, 0, 0, 0)
-}
-
-// Absorb data into the GHASH state y, zero-padding the final partial block.
-// local
-func ghashBlocks(h string, data string, y string, off int64) string {
-	n := alLen(data)
-	if (off >= n) {
-		return y
+	} else if (segs == nil) {
+		return alCat(bytesU32(bswap32(y0)), bytesU32(bswap32(y1)), bytesU32(bswap32(y2)), bytesU32(bswap32(y3)))
 	} else {
-		block := func() any { if (alWrap((off + 16)) <= n) { return alSub(data, off, alWrap((off + 16))) }; return alCat(alSub(data, off, n), zeroBytes(alWrap((alWrap((off + 16)) - n)))) }()
-		return ghashBlocks(h, data, gf128Mul(block16Xor(y, block), h), alWrap((off + 16)))
+		seg := alHead(segs)
+		return ghashLoop(alHead(seg), 0, alTail(seg), alTail(segs), h0, h1, h2, h3, y0, y1, y2, y3)
 	}
 }
 
@@ -1907,41 +3018,63 @@ func ghashBitLength(n int64) string {
 	return alCat(bytesU32Be(alShr(n, 29)), bytesU32Be((alWrap(alShl(n, 3)) & 4294967295)))
 }
 
-// GHASH_H(A, C) over the AAD, the ciphertext and their bit lengths.
+// GHASH_H(A, C) over the AAD, the ciphertext prefix ct[0..ct-len) and their bit lengths.
 // local
-func ghash(h string, aad string, ct string) string {
-	y := ghashBlocks(h, aad, zeroBytes(16), 0)
-	y_2 := ghashBlocks(h, ct, y, 0)
-	return gf128Mul(block16Xor(y_2, alCat(ghashBitLength(alLen(aad)), ghashBitLength(alLen(ct)))), h)
+func ghash(h string, aad string, ct string, ctLen int64) string {
+	return ghashLoop(
+		aad,
+		0,
+		alLen(aad),
+		[]any{alCons(ct, ctLen), alCons(alCat(ghashBitLength(alLen(aad)), ghashBitLength(ctLen)), 16)},
+		bswap32(bytesU32At(h, 0)),
+		bswap32(bytesU32At(h, 4)),
+		bswap32(bytesU32At(h, 8)),
+		bswap32(bytesU32At(h, 12)),
+		0,
+		0,
+		0,
+		0,
+	)
 }
 
-// CTR keystream XOR from counter block nonce||ctr, incrementing only the low 32 bits (inc32).
+// CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
+// incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
 // local
-func aesGcmCtr(data string, ks string, sbox string, nonce string, ctr int64, off int64, acc []string) string {
-	n := alLen(data)
-	if (off >= n) {
+func aesGcmCtr(sbox string, ks AesKeys, n0 int64, n1 int64, n2 int64, data string, off int64, end int64, ctr int64, acc []string) string {
+	rem := alWrap((end - off))
+	if (rem <= 0) {
 		return bytesConcat(reverse(acc))
-	} else {
-		pad := aes128Block(alCat(nonce, bytesU32Be(ctr)), ks, sbox)
-		out := func() any { if (alWrap((off + 16)) <= n) { return block16Xor(alSub(data, off, alWrap((off + 16))), pad) }; return bytesXor(alSub(data, off, n), alSub(pad, 0, alWrap((n - off)))) }()
+	} else if (rem >= 16) {
 		return aesGcmCtr(
-			data,
-			ks,
 			sbox,
-			nonce,
-			(alWrap((ctr + 1)) & 4294967295),
+			ks,
+			n0,
+			n1,
+			n2,
+			data,
 			alWrap((off + 16)),
-			alCons(out, acc),
+			end,
+			(alWrap((ctr + 1)) & 4294967295),
+			alCons(aesXorBlock(sbox, ks, n0, n1, n2, bswap32(ctr), data, off), acc),
+		)
+	} else {
+		return bytesConcat(
+			reverse(
+				alCons(bytesXor(
+					alSub(data, off, end),
+					alSub(aesXorBlock(sbox, ks, n0, n1, n2, bswap32(ctr), zeroBytes(16), 0), 0, rem),
+				), acc),
+			),
 		)
 	}
 }
 
-// Tag for ciphertext ct: GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
+// Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
 // local
-func aesGcmTag(ks string, sbox string, nonce string, aad string, ct string) string {
+func aesGcmTag(sbox string, ks AesKeys, nonce string, aad string, ct string, ctLen int64) string {
 	return block16Xor(
-		ghash(aes128Block(zeroBytes(16), ks, sbox), aad, ct),
-		aes128Block(alCat(nonce, bytesU32Be(1)), ks, sbox),
+		ghash(aes128Block(sbox, ks, zeroBytes(16)), aad, ct, ctLen),
+		aes128Block(sbox, ks, alCat(alSub(nonce, 0, 12), bytesU32Be(1))),
 	)
 }
 
@@ -1957,25 +3090,49 @@ func aes128GcmEncrypt(key string, nonce string, aad string, plaintext string) st
 		panic("AES-128-GCM requires a 16-byte key and a 12-byte nonce")
 	} else {
 		sbox := aesSbox()
-		ks := aes128KeySchedule(key, sbox)
-		ct := aesGcmCtr(plaintext, ks, sbox, nonce, 2, 0, nil)
-		return alCat(ct, aesGcmTag(ks, sbox, nonce, aad, ct))
+		ks := aes128KeySchedule(sbox, key)
+		ct := aesGcmCtr(
+			sbox,
+			ks,
+			bytesU32At(nonce, 0),
+			bytesU32At(nonce, 4),
+			bytesU32At(nonce, 8),
+			plaintext,
+			0,
+			alLen(plaintext),
+			2,
+			nil,
+		)
+		return alCat(ct, aesGcmTag(sbox, ks, nonce, aad, ct, alLen(ct)))
 	}
 }
 
 // AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
-// constant time before any plaintext is produced).
+// constant time over the ciphertext prefix in place, before any plaintext is produced).
 func aes128GcmDecrypt(key string, nonce string, aad string, ciphertextTag string) *string {
 	total := alLen(ciphertextTag)
 	if ((total < 16) || (!(alTruthy(aesGcmInputsOk(key, nonce, alWrap((total - 16))))))) {
 		return nil
 	} else {
-		ct := alSub(ciphertextTag, 0, alWrap((total - 16)))
-		tag := alSub(ciphertextTag, alWrap((total - 16)), total)
+		ctLen := alWrap((total - 16))
 		sbox := aesSbox()
-		ks := aes128KeySchedule(key, sbox)
-		if alTruthy(bytesCtEq(tag, aesGcmTag(ks, sbox, nonce, aad, ct))) {
-			return aesGcmCtr(ct, ks, sbox, nonce, 2, 0, nil)
+		ks := aes128KeySchedule(sbox, key)
+		if alTruthy(bytesCtEq(
+			alSub(ciphertextTag, ctLen, total),
+			aesGcmTag(sbox, ks, nonce, aad, ciphertextTag, ctLen),
+		)) {
+			return aesGcmCtr(
+				sbox,
+				ks,
+				bytesU32At(nonce, 0),
+				bytesU32At(nonce, 4),
+				bytesU32At(nonce, 8),
+				ciphertextTag,
+				0,
+				ctLen,
+				2,
+				nil,
+			)
 		} else {
 			panic("non-exhaustive")
 		}
@@ -7081,6 +8238,25 @@ func tlsOptFlag(opts map[AlSym]string, key AlSym) bool {
 // clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
 // !caps: (!io !fs-ro)
 func acrTlsAcceptOpts(lfd int64, certDer string, key string, opts map[AlSym]string) *TLSConnection {
+	cfg := acrTlsServerCfgOpts(certDer, key, opts)
+	timeout := tlsOptMs(opts, alSym("timeout-ms"), 10000)
+	if ((cfg == nil) || (timeout < 0)) {
+		return nil
+	} else {
+		fd := acrTcpAccept(lfd, timeout)
+		if (fd == nil) {
+			return nil
+		} else {
+			return tlsServerHs(fd, cfg, tlsDeadline(timeout))
+		}
+	}
+}
+
+// Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+// client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+// acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+// !caps: (!io !fs-ro)
+func acrTlsServerCfgOpts(certDer string, key string, opts map[AlSym]string) *TLSServerCfg {
 	kindS := alMapGetOr(opts, alSym("key-kind"), "ed25519")
 	kind := func() any {
 		if alEqual(kindS, "p256") {
@@ -7108,17 +8284,16 @@ func acrTlsAcceptOpts(lfd int64, certDer string, key string, opts map[AlSym]stri
 		(alTruthy(required) && (roots == nil))) {
 		return nil
 	} else {
-		fd := acrTcpAccept(lfd, timeout)
-		if (fd == nil) {
-			return nil
-		} else {
-			return tlsServerHs(
-				fd,
-				makeTlsservercfg([]any{certDer}, key, kind, tlsAlpnCsv(alpnS, 0, nil), roots, required, pref),
-				tlsDeadline(timeout),
-			)
-		}
+		return makeTlsservercfg([]any{certDer}, key, kind, tlsAlpnCsv(alpnS, 0, nil), roots, required, pref)
 	}
+}
+
+// Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+// accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+// timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+// !caps: (!io !fs-ro)
+func acrTlsAcceptFdOpts(fd int64, cfg TLSServerCfg, timeoutMs int64) *TLSConnection {
+	return tlsServerHs(fd, cfg, tlsDeadline(timeoutMs))
 }
 
 // Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the

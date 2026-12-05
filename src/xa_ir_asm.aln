@@ -4503,7 +4503,8 @@
 (def xa-obj-dot-lbl-p (s)
   (and (stringp s) (fx> (len s) 0) (fx= (char-code-at s 0) 46)))
 
-;; Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+;; Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
+;; a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).
 (def xa-obj-x64-pass1 (insts pos lmap rev-ord)
   (if (null insts)
     (list pos lmap (reverse rev-ord))
@@ -4511,7 +4512,9 @@
            (op (car ins)))
       (if (fx= op 0)
         (let ((lbl (nth 1 ins)))
-          (xa-obj-x64-pass1 (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord)))
+          (if (has lmap lbl)
+            (error (cat "xa-emit-x64-obj-bundle: duplicate label definition: " (str lbl)))
+            (xa-obj-x64-pass1 (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord))))
         (xa-obj-x64-pass1 (cdr insts) (fx+ pos (xa-inst-size ins pos)) lmap rev-ord)))))
 
 ;; Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
@@ -4548,7 +4551,8 @@
     ((has ext-m lbl) 'ext)
     (t (error (cat "xa-emit-x64-obj-bundle: undefined symbol reference: " lbl)))))
 
-;; Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+;; Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
+;; RIP and external PLT32 relocs.
 (def xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)
     (cons (reverse bytes-acc) (reverse rels-acc))
@@ -4584,8 +4588,11 @@
                 (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
                 (opc (case op (15 141) (16 139) (else 137)))
                 (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
-                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
-                (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
+                ;; Non-string (gensym) labels have no symbol: resolve them in place (intra-.text rel32).
+                (local-p (and (eq skind 'text) (not (stringp lbl))))
+                (disp (if local-p (fx- (get text-m lbl) (fx+ pos 7)) 0))
+                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) disp) bytes-acc))
+                (nr (if local-p rels-acc (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc))))
            (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))
         (47 (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else
@@ -4705,4 +4712,315 @@
     (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0
           text-bytes data-bytes bss-size
           trelocs drelocs local-defs-all gdefs-resolved ext-syms)))
+
+;; Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
+(def xa-enc-r15op-raw (opc r off acc)
+  (let* ((rex (xa-rex 1 (xa-reg-hi r) 0 1))
+         (mrm (xa-modrm 2 (xa-reg-lo r) 7))
+         (d32 (xa-chk-i32 off "tc-r15-offset")))
+    (cons (xa-pk3-u32 rex opc mrm d32) acc)))
+
+;; Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
+(def xa-enc-mov-r15i64-raw (off imm acc)
+  (let* ((o32 (xa-chk-i32 off "tc-r15-imm-off"))
+         (i32 (xa-chk-i32 imm "tc-r15-imm-val")))
+    (->> acc
+      (cons (xa-pk3-u32 73 199 135 o32))
+      (cons (xa-pk-u32 i32)))))
+
+;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+(def xa-inst-size-opts (ins pos tc-r15-p)
+  (if tc-r15-p
+    (let ((op (car ins)))
+      (cond
+        ((or (fx= op 70) (fx= op 71)) 7)
+        ((fx= op 150) 11)
+        ((fx= op 179) 8)
+        (t (xa-inst-size ins pos))))
+    (xa-inst-size ins pos)))
+
+;; Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
+(def xa-enc-inst-raw-opts (ins vaddr lbls acc tc-r15-p win64-p)
+  (let ((op (car ins)))
+    (cond
+      ((and win64-p (fx= op 53))
+       (error "xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64"))
+      ((and tc-r15-p (or (fx= op 177) (fx= op 178)))
+       (error "xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode"))
+      ((and tc-r15-p (fx= op 70))
+       (xa-enc-r15op-raw 139 (nth 1 ins) (nth 2 ins) acc))
+      ((and tc-r15-p (fx= op 71))
+       (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
+      ((and tc-r15-p (fx= op 150))
+       (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
+      ((and win64-p (fx= op 179))
+       (cons (xa-pk-u32 (xa-chk-i32 (nth 1 ins) "win64-probe")) (cons (xa-pk4 72 133 164 36) acc)))
+      (t (xa-enc-inst-raw ins vaddr lbls acc)))))
+
+;; Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing (duplicate labels are a hard error).
+(def xa-obj-x64-pass1-opts (insts pos lmap rev-ord tc-r15-p)
+  (if (null insts)
+    (list pos lmap (reverse rev-ord))
+    (let* ((ins (car insts))
+           (op (car ins)))
+      (if (fx= op 0)
+        (let ((lbl (nth 1 ins)))
+          (if (has lmap lbl)
+            (error (cat "xa-emit-x64-obj-bundle-opts: duplicate label definition: " (str lbl)))
+            (xa-obj-x64-pass1-opts (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord) tc-r15-p)))
+        (xa-obj-x64-pass1-opts (cdr insts) (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)) lmap rev-ord tc-r15-p)))))
+
+;; Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
+;; are resolved in place).
+(def xa-obj-x64-pass2-code-opts (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p)
+  (if (null insts)
+    (cons (reverse bytes-acc) (reverse rels-acc))
+    (let* ((ins (car insts))
+           (op (car ins))
+           (sz (xa-inst-size-opts ins pos tc-r15-p)))
+      (case op
+        (0 (xa-obj-x64-pass2-code-opts (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p))
+        ((7 9) ;; jmp / call
+          (let ((lbl (nth 1 ins)))
+            (cond
+              ((has text-m lbl)
+               (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+                 (xa-enc-rel5-dst (if (fx= op 9) 232 233) lbl (get text-m lbl) pos bytes-acc) rels-acc tc-r15-p win64-p))
+              ((has ext-m lbl)
+               (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+                 (cons (xa-pk1-u32 (if (fx= op 9) 232 233) 0) bytes-acc)
+                 (cons (list (fx+ pos 1) 'x64-plt32 'ext lbl 0 (fx+ pos 5)) rels-acc) tc-r15-p win64-p))
+              (t
+               (error (cat "xa-emit-x64-obj-bundle-opts: undefined call/jmp target: " lbl))))))
+        ((5 6 8) ;; jcc / jcc-s / jmp-s (intra-.text)
+         (let* ((lbl (if (fx= op 8) (nth 1 ins) (nth 2 ins)))
+                (dst (get text-m lbl)))
+           (if (null dst)
+             (error (cat "xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: " lbl))
+             (let ((nb (case op
+                         (5 (xa-enc-jcc-dst (nth 1 ins) lbl dst pos bytes-acc))
+                         (6 (xa-enc-jccs-raw (nth 1 ins) lbl pos text-m bytes-acc))
+                         (else (xa-enc-jmps-raw-to lbl pos text-m bytes-acc)))))
+               (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb rels-acc tc-r15-p win64-p)))))
+        ((15 16 17) ;; lea-rip, mov-rrip, mov-ripr -> x64-pc32
+         (let* ((lbl (if (fx= op 17) (nth 1 ins) (nth 2 ins)))
+                (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
+                (opc (case op (15 141) (16 139) (else 137)))
+                (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+                ;; Non-string (gensym) labels have no symbol: resolve them in place (intra-.text rel32).
+                (local-p (and (eq skind 'text) (not (stringp lbl))))
+                (disp (if local-p (fx- (get text-m lbl) (fx+ pos 7)) 0))
+                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) disp) bytes-acc))
+                (nr (if local-p rels-acc (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc))))
+           (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr tc-r15-p win64-p)))
+        (47 (error (cat "xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
+        (else
+         (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+           (xa-enc-inst-raw-opts ins pos text-m bytes-acc tc-r15-p win64-p) rels-acc tc-r15-p win64-p))))))
+
+;; Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
+(def xa-obj-x64-win64-nonvol-p (r)
+  (or (fx= r 3) (fx= r 5) (fx= r 6) (fx= r 7)
+      (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))
+
+;; Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
+;; ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
+(def xa-obj-x64-unw-pre-ok-p (ins)
+  (let ((op (car ins)))
+    (case op
+      ((19) nil)
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 52 56 57 58 61 62 63 64 65 66 67 69
+        70 77 78 80 84 93 120 132 135 138 139 141 143 145 148 163)
+       (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
+      ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))
+      (else t))))
+
+;; Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
+;; rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
+;; Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
+(def xa-obj-x64-unw-fp-close (ops pro nk)
+  (let* ((pad (if (fx= (fxand nk 1) 1) 8 0))
+         (f (fxshr (fx+ (fx* nk 8) pad) 4))
+         (ops1 (if (fx= pad 8) (cons (list 'alloc pro 8) ops) ops)))
+    (if (fx> f 15) nil (cons (list 'set-fpreg pro 5 f) ops1))))
+
+;; Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+(def xa-obj-x64-unw-final (mode ops pro nk)
+  (if (eq mode 'fppush) (xa-obj-x64-unw-fp-close ops pro nk) ops))
+
+;; Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+(def xa-obj-x64-unw-emit (fn start pos pro ops acc)
+  (if (and (not (null fn)) (pairp ops)) (cons (list fn start pos pro (reverse ops)) acc) acc))
+
+;; Rewrite a reversed op list so every op applies from offset 0 (a continuation label entered with the frame of the
+;; preceding function already established, e.g. rt_try_catch inside rt_b_xa_try's frame after rt_sb_longjmp).
+(def xa-obj-x64-unw-zero-offs (ops acc)
+  (if (null ops)
+    (reverse acc)
+    (let ((o (car ops)))
+      (xa-obj-x64-unw-zero-offs (cdr ops) (cons (cons (car o) (cons 0 (cdr (cdr o)))) acc)))))
+
+;; Return the unwind op for a push of GPR r (PUSH_NONVOL for Win64 nonvolatile registers, else an 8-byte alloc).
+(def xa-obj-x64-unw-push-op (r rel)
+  (if (xa-obj-x64-win64-nonvol-p r) (list 'push-nonvol rel r) (list 'alloc rel 8)))
+
+;; Collect per-function Win64 SEH unwind records from normalized .text IR (design 5.3).
+;; Modes: pre (stack check / tests before the frame), fpwait (after push rbp), fppush (rbp frame established; pushes
+;; follow), nofp (rsp-only prologue: pushes, sub rsp, xmm saves, optional SET_FPREG last), done.
+;; rbp frames are described with SET_FPREG so body pushes and call.ext areas stay unwindable; the continuation labels
+;; rt_tail_guard_ret and rt_try_catch run inside an already established rbp frame and get offset-0 records.
+;; Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
+(def xa-obj-x64-collect-unwind (insts pos tc-r15-p fn start mode pro ops nk acc)
+  (if (null insts)
+    (reverse (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc))
+    (let* ((ins (car insts))
+           (op (car ins)))
+      (if (fx= op 0)
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((equal lbl "rt_tail_guard_ret")
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'done 0
+               (list (list 'set-fpreg 0 5 1) (list 'alloc 0 16) (list 'push-nonvol 0 5)) 0
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+            ((equal lbl "rt_try_catch")
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'done 0
+               (xa-obj-x64-unw-zero-offs (xa-obj-x64-unw-final mode ops pro nk) nil) 0
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+            ((and (stringp lbl) (not (xa-obj-dot-lbl-p lbl)))
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'pre 0 nil 0
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+            ((eq mode 'pre)
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p fn start mode pro ops nk acc))
+            (t
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p fn start 'done pro
+               (xa-obj-x64-unw-final mode ops pro nk) 0 acc))))
+        (let* ((npos (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)))
+               (rel (fx- npos start)))
+          (cond
+            ((or (eq mode 'done) (and (not (eq mode 'pre)) (fx> rel 255)))
+             (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro
+               (xa-obj-x64-unw-final mode ops pro nk) 0 acc))
+            ;; Frameless code before the prologue needs no record (Win64 treats it as leaf code), so the record
+            ;; (RUNTIME_FUNCTION BeginAddress) starts at the first prologue instruction (shrink-wrapped frames).
+            ((eq mode 'pre)
+             (cond
+               ((and (fx= op 18) (fx= (nth 1 ins) 5))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn pos 'fpwait (fx- npos pos)
+                  (list (list 'push-nonvol (fx- npos pos) 5)) 0 acc))
+               ((or (fx= op 18) (fx= op 20) (and (fx= op 12) (fx= (nth 1 ins) 4)))
+                (xa-obj-x64-collect-unwind insts pos tc-r15-p fn pos 'nofp 0 ops nk acc))
+               ((xa-obj-x64-unw-pre-ok-p ins)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'pre pro ops nk acc))
+               (t (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro ops 0 acc))))
+            ((eq mode 'fpwait)
+             (if (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+               (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel ops 0 acc)
+               (xa-obj-x64-collect-unwind insts pos tc-r15-p fn start 'nofp pro ops nk acc)))
+            ((eq mode 'fppush)
+             (cond
+               ((fx= op 18)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel
+                  (cons (xa-obj-x64-unw-push-op (nth 1 ins) rel) ops) (fx+ nk 1) acc))
+               ((fx= op 20)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel
+                  (cons (list 'alloc rel 8) ops) (fx+ nk 1) acc))
+               (t
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro
+                  (xa-obj-x64-unw-fp-close ops pro nk) 0 acc))))
+            (t
+             (cond
+               ((fx= op 18)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (xa-obj-x64-unw-push-op (nth 1 ins) rel) ops) nk acc))
+               ((fx= op 20)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (list 'alloc rel 8) ops) nk acc))
+               ((fx= op 179)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp pro ops nk acc))
+               ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done rel
+                  (cons (list 'set-fpreg rel 5 0) ops) 0 acc))
+               ((and (fx= op 12) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (list 'alloc rel (nth 2 ins)) ops) nk acc))
+               ((and (fx= op 14) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 240)
+                     (fx= (fxand (nth 3 ins) 15) 0))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done rel
+                  (cons (list 'set-fpreg rel 5 (fxshr (nth 3 ins) 4)) ops) 0 acc))
+               ((and (or (fx= op 151) (fx= op 98))
+                     (fx= (nth 1 ins) 4)
+                     (fx>= (nth 3 ins) 6)
+                     (fx>= (nth 2 ins) 0)
+                     (fx= (fxand (nth 2 ins) 15) 0))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (list 'save-xmm128 rel (nth 3 ins) (nth 2 ins)) ops) nk acc))
+               (t
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro ops 0 acc))))))))))
+
+;; Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+(def xa-obj-x64-win64-probes (k n acc)
+  (if (fx> k n)
+    (if (fx= (fxand n 4095) 0) acc (cons (list 179 (fx- 0 n)) acc))
+    (xa-obj-x64-win64-probes (fx+ k 4096) n (cons (list 179 (fx- 0 k)) acc))))
+
+;; Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
+;; skip the thread's guard page on a partially committed stack.
+(def xa-obj-x64-win64-probe-expand (insts acc)
+  (if (null insts)
+    (reverse acc)
+    (let ((ins (car insts)))
+      (if (and (fx= (car ins) 12) (fx= (nth 1 ins) 4) (fx>= (nth 2 ins) 4096))
+        (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins (xa-obj-x64-win64-probes 4096 (nth 2 ins) acc)))
+        (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins acc))))))
+
+;; Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+(def xa-emit-x64-obj-bundle-opts (code-insts data-insts bss-size global-defs ext-syms opts)
+  (let* ((tc-r15-p (not (null (xa-obj-x64-opt-get opts 'tc-r15 nil))))
+         (win64-p (not (null (xa-obj-x64-opt-get opts 'win64 nil)))))
+    (if (and (not tc-r15-p) (not win64-p))
+      (xa-emit-x64-obj-bundle code-insts data-insts bss-size global-defs ext-syms opts)
+      (let* ((ncode0 (xa-norm-insts code-insts))
+             (ncode (if win64-p (xa-obj-x64-win64-probe-expand ncode0 nil) ncode0))
+             (ndata (xa-norm-insts data-insts))
+             (cp1 (xa-obj-x64-pass1-opts ncode 0 (map) nil tc-r15-p))
+             (text-sz (nth 0 cp1))
+             (text-m (nth 1 cp1))
+             (text-ord (nth 2 cp1))
+             (dp1 (xa-obj-x64-pass1-opts ndata 0 (map) nil nil))
+             (data-sz (nth 0 dp1))
+             (data-m (nth 1 dp1))
+             (data-ord (nth 2 dp1))
+             (bss-pairs0 (xa-obj-x64-opt-get opts 'bss-labels nil))
+             (bss-pairs (if (null (assoc "xa_bss_base" bss-pairs0))
+                          (cons (cons "xa_bss_base" 0) bss-pairs0)
+                          bss-pairs0))
+             (bss-r (xa-obj-x64-index-bss bss-pairs (map) nil))
+             (rt-bss-labels (xa-obj-x64-opt-get opts 'rt-bss-labels nil))
+             (bss-m (xa-rt-bss-bind-labels rt-bss-labels 0 (car bss-r)))
+             (bss-syms (xa-append-fast (cdr bss-r)
+                         (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
+             (ext-m (xa-obj-x64-str-set ext-syms (map)))
+             (text-syms (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
+             (data-syms (xa-obj-x64-mk-sec-syms data-ord 'data data-sz 'obj nil))
+             (local-defs (append text-syms (append data-syms bss-syms)))
+             (sym-m (xa-obj-x64-sym-map local-defs (map)))
+             (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
+             (cp2 (xa-obj-x64-pass2-code-opts ncode 0 text-m data-m bss-m ext-m nil nil tc-r15-p win64-p))
+             (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
+             (trelocs (cdr cp2))
+             (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
+             (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
+             (drelocs (cdr dp2))
+             (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
+             (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx ""))
+             (os-name (if win64-p "windows" "android"))
+             (obj-fmt (if win64-p "coff64" "elf64")))
+        (if win64-p
+          (let ((unw (xa-obj-x64-collect-unwind ncode 0 tc-r15-p nil 0 'pre 0 nil 0 nil)))
+            (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0
+                  text-bytes data-bytes bss-size
+                  trelocs drelocs local-defs gdefs-resolved ext-syms unw))
+          (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0
+                text-bytes data-bytes bss-size
+                trelocs drelocs local-defs gdefs-resolved ext-syms))))))
 

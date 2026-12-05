@@ -1641,12 +1641,14 @@ function xrtStage0VmSelftest(repoRoot, ccCmd, augPath) {
   }
 }
 
-/** Canonical ordered list of the 40 compiler modules matching Makefile COMPILER_MODULES. */
+/** Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES. */
 function xrtCompilerModules() {
   return [
     "src/xa_ir_asm.aln",
     "src/xa_obj_elf.aln",
     "src/xa_obj_macho.aln",
+    "src/xa_obj_coff.aln",
+    "src/xa_obj_wasm.aln",
     "src/xa_stdlib.aln",
     "src/xa_stdlib_embed.aln",
     "src/xa_air.aln",
@@ -1654,6 +1656,7 @@ function xrtCompilerModules() {
     "src/xa_ffi_abi.aln",
     "src/xa_air_rt.aln",
     "src/xa_air_rt_pal.aln",
+    "src/xa_air_rt_pal_win.aln",
     "src/xa_air_rt_w1_num.aln",
     "src/xa_air_rt_w1_data.aln",
     "src/xa_air_rt_w1_sys.aln",
@@ -1671,6 +1674,7 @@ function xrtCompilerModules() {
     "src/xa_air_ra.aln",
     "src/xa_be_x64.aln",
     "src/xa_be_a64.aln",
+    "src/xa_be_wasm.aln",
     "src/xa_comp_analysis.aln",
     "src/xa_comp_mod.aln",
     "src/xa_acr_driver.aln",
@@ -2489,7 +2493,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "lib/exp/lsp.aln",
     "lib/exp/prop.aln",
     "lib/exp/prop_json.aln",
-    "lib/exp/prop_try.aln"
+    "lib/exp/prop_try.aln",
+    "lib/exp/regex.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2545,7 +2550,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_lsp_test.aln",
     "tests/exp_lsp_e2e_test.aln",
     "tests/exp_prop_test.aln",
-    "tests/exp_prop_cli_test.aln"
+    "tests/exp_prop_cli_test.aln",
+    "tests/exp_regex_test.aln",
+    "tests/exp_regex_redos_test.aln"
   ];
   return append(
     srcFs,
@@ -2611,6 +2618,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("exp-lib-fastpaths-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]), envS, wd, null),
     xrtCmdJob("exp-lsp-e2e-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lsp"]), envS, wd, null),
     xrtCmdJob("exp-prop-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prop"]), envS, wd, null),
+    xrtCmdJob("exp-regex-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["regex"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),

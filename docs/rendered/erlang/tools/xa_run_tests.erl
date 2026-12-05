@@ -1579,12 +1579,14 @@ xrt_stage0_vm_selftest(RepoRoot, CcCmd, AugPath) ->
             end
     end.
 
-%% Canonical ordered list of the 40 compiler modules matching Makefile COMPILER_MODULES.
+%% Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES.
 xrt_compiler_modules() ->
     [
         "src/xa_ir_asm.aln",
         "src/xa_obj_elf.aln",
         "src/xa_obj_macho.aln",
+        "src/xa_obj_coff.aln",
+        "src/xa_obj_wasm.aln",
         "src/xa_stdlib.aln",
         "src/xa_stdlib_embed.aln",
         "src/xa_air.aln",
@@ -1592,6 +1594,7 @@ xrt_compiler_modules() ->
         "src/xa_ffi_abi.aln",
         "src/xa_air_rt.aln",
         "src/xa_air_rt_pal.aln",
+        "src/xa_air_rt_pal_win.aln",
         "src/xa_air_rt_w1_num.aln",
         "src/xa_air_rt_w1_data.aln",
         "src/xa_air_rt_w1_sys.aln",
@@ -1609,6 +1612,7 @@ xrt_compiler_modules() ->
         "src/xa_air_ra.aln",
         "src/xa_be_x64.aln",
         "src/xa_be_a64.aln",
+        "src/xa_be_wasm.aln",
         "src/xa_comp_analysis.aln",
         "src/xa_comp_mod.aln",
         "src/xa_acr_driver.aln",
@@ -2503,7 +2507,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/lsp.aln",
         "lib/exp/prop.aln",
         "lib/exp/prop_json.aln",
-        "lib/exp/prop_try.aln"
+        "lib/exp/prop_try.aln",
+        "lib/exp/regex.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2559,7 +2564,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_lsp_test.aln",
         "tests/exp_lsp_e2e_test.aln",
         "tests/exp_prop_test.aln",
-        "tests/exp_prop_cli_test.aln"
+        "tests/exp_prop_cli_test.aln",
+        "tests/exp_regex_test.aln",
+        "tests/exp_regex_redos_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -2798,6 +2805,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-prop-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prop"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-regex-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["regex"]),
             EnvS,
             Wd,
             nil

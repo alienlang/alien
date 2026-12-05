@@ -2274,6 +2274,51 @@ xa_air_rt_pal_compat_routines() ->
             [i64],
             [attrs, noguard],
             [ret, -38]
+        ],
+        [
+            routine,
+            "rt_pal_sys_sigaction",
+            [[sig, i64], [act, i64], [oldact, i64], [sigsetsize, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, -38]
+        ],
+        [
+            routine,
+            "rt_pal_sys_prlimit64",
+            [[pid, i64], [res, i64], [newlim, i64], [oldlim, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, -38]
+        ],
+        [
+            routine,
+            "rt_pal_sys_getrlimit",
+            [[res, i64], [rlim, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, -38]
+        ],
+        [
+            routine,
+            "rt_pal_sys_statx",
+            [[dirfd, i64], [path, i64], [flags, i64], [mask, i64], [out_buf, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, -38]
+        ],
+        [
+            routine,
+            "rt_pal_sys_fstatat",
+            [[dirfd, i64], [path, i64], [out_buf, i64], [flags, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, -38]
         ]
     ].
 

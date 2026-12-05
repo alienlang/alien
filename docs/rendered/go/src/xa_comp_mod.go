@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 941 fns, 0 structs | 107 effectful]
+// [Alien pure view (go) | 996 fns, 0 structs | 111 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -2198,6 +2198,249 @@ func xaJitHostKind(symalist any, airX64P any) any {
 	}
 }
 
+// Embedded-stdlib functions a demand-compiled `--jit-aln` unit keeps as roots: every hook the whole-program JIT
+// shake keeps (`xa-shake-mod`), the variadic `apply` proper-list guard, and the AIR builds' hook-mask roots
+// (`xa-air-std-roots`), since lowering may call them by label; a root the program does not define is ignored.
+func xaJitAlnStdRoots(mod any, uforms any) any {
+	aot := xaAirStdRoots(nil, xaAirNeededHookMask(uforms, nil, nil), xaCmodTraceFn(mod))
+	return alCons("xa-std-proper-list-p", alCons("xa-std-parse-lisp", alCons("xa-std-format-sexp", alCons("xa-std-format-program", alCons("xa-std-sort-keys", alCons("xa-std-f64-parse", aot))))))
+}
+
+// Restrict a fully checked JIT module to the functions reachable from `entry`, the top-level forms and the stdlib
+// roots (BFS over the call graph, as AIR builds shake); lowering and codegen then see only the kept functions.
+func xaJitAlnDemandShake(mod any, uforms any, entry any) any {
+	r0 := xaShakeSeedNames(xaJitAlnStdRoots(mod, uforms), xaCmodXcmfuns(mod), nil, nil)
+	return xaShakeModFinish(mod, []any{entry}, r0)
+}
+
+// True when the module declares an `extern-c` or `export-c` binding. The x86-64 JIT host links no FFI runtime, so such
+// a unit keeps the whole-program compile and fails exactly as it does, unreachable FFI calls included.
+func xaJitAlnFfiP(mod any) any {
+	ffi := xaCmodFfi(mod)
+	return (pairp(ffi) && ((!(alHead(ffi) == nil)) || (!(alTail(ffi) == nil))))
+}
+
+// Scan instructions `i..n-1` of one AIR block: nil on a `call.ext`/`call.ext.raw` (an FFI call the JIT cannot link),
+// else `need` extended with the name of every `call.rt` runtime target.
+func xaJitAlnScanInsts(insts any, i any, n any, need any) any {
+	if (i >= n) {
+		return need
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirInstOp(ins)
+		if (alEqual(op, "call.ext") || alEqual(op, "call.ext.raw")) {
+			return nil
+		} else if alEqual(op, "call.rt") {
+			a0 := alHead(xaAirInstArgs(ins))
+			nm := func() any { if (pairp(a0) && alEq(alHead(a0), alSym("imm-sym"))) { return nth(1, a0) }; return nil }()
+			return xaJitAlnScanInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				func() any { if (stringp(nm) && (!(alHas(need, nm)))) { return alPut(need, nm, true) }; return need }(),
+			)
+		} else {
+			return xaJitAlnScanInsts(insts, alWrap((i + 1)), n, need)
+		}
+	}
+}
+
+// Scan blocks `i..n-1` of one AIR function with `xa-jit-aln-scan-insts` (nil stays nil).
+func xaJitAlnScanBlks(blks any, i any, n any, need any) any {
+	if (need == nil) {
+		return nil
+	} else if (i >= n) {
+		return need
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+		return xaJitAlnScanBlks(
+			blks,
+			alWrap((i + 1)),
+			n,
+			xaJitAlnScanInsts(insts, 0, xaAirVNinsts(insts), need),
+		)
+	}
+}
+
+// Scan every function of a lowered AIR module: the set of `call.rt` target names, or nil on an FFI call.
+func xaJitAlnScanFns(fns any, need any) any {
+	if (need == nil) {
+		return nil
+	} else if (fns == nil) {
+		return need
+	} else {
+		blks := xaAirFnBlocks(alHead(fns))
+		return xaJitAlnScanFns(alTail(fns), xaJitAlnScanBlks(blks, 0, xaAirVNblks(blks), need))
+	}
+}
+
+// `vec` or `map` when quoted datum `qv` is a cons headed by the `__xa_vec_lit` / `__xa_map_lit` literal tag that
+// `xa-init-build-qval` decodes, else nil.
+func xaJitAlnQtag(qv any) any {
+	if (pairp(qv) && symbolp(alHead(qv))) {
+		s := alStr(alHead(qv))
+		if alEqual(s, "__xa_vec_lit") {
+			return alSym("vec")
+		} else if alEqual(s, "__xa_map_lit") {
+			return alSym("map")
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Push the elements of a quoted list spine and its tail onto `stk`, stopping like `xa-qpair-split` at a cell headed
+// by a literal tag (the init builder decodes that tail as a vector or map literal).
+func xaJitAlnQspine(xs any, stk any) any {
+	if (!pairp(xs)) {
+		return alCons(xs, stk)
+	} else if (!(xaJitAlnQtag(xs) == nil)) {
+		return alCons(xs, stk)
+	} else {
+		return xaJitAlnQspine(alTail(xs), alCons(alHead(xs), stk))
+	}
+}
+
+// Push the entries of a quoted map literal's pair list onto `stk`, or `bad` unless it is a proper list whose every
+// entry builds a cons (`rt_b_map_from_pairs` raises "Expected pair" at JIT init on anything else; conservative).
+func xaJitAlnQmapEntries(pairs any, stk any) any {
+	if (pairs == nil) {
+		return stk
+	} else if (!pairp(pairs)) {
+		return alSym("bad")
+	} else if ((!pairp(alHead(pairs))) || (!(xaJitAlnQtag(alHead(pairs)) == nil))) {
+		return alSym("bad")
+	} else {
+		return xaJitAlnQmapEntries(alTail(pairs), alCons(alHead(pairs), stk))
+	}
+}
+
+// True when every quoted datum on `stk` (normalized as `xa-cmod-add-quote` receives it) builds at JIT init without
+// error: the atoms `xa-init-build-qval` accepts, proper `__xa_vec_lit` element lists, list spines and map literals
+// whose entries are conses. Anything else is reported unsafe.
+func xaJitAlnQvOkP(stk any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		qv := alHead(stk)
+		rest := alTail(stk)
+		if ((qv == nil) || numberp(qv) || stringp(qv) || symbolp(qv) || f64p(qv)) {
+			return xaJitAlnQvOkP(rest)
+		} else if (!pairp(qv)) {
+			return nil
+		} else {
+			__xar_case_k := xaJitAlnQtag(qv)
+			switch __xar_case_k {
+			case alSym("vec"):
+				if (xaChkPlen(alTail(qv), 0) < 0) {
+					return nil
+				} else {
+					return xaJitAlnQvOkP(xaAppendFast(alTail(qv), rest))
+				}
+			case alSym("map"):
+				s2 := xaJitAlnQmapEntries(alTail(qv), rest)
+				if alEq(s2, alSym("bad")) {
+					return nil
+				} else {
+					return xaJitAlnQvOkP(s2)
+				}
+			default:
+				return xaJitAlnQvOkP(xaJitAlnQspine(qv, rest))
+			}
+		}
+	}
+}
+
+// True when elements `i..n-1` of a typed-vector data payload are all fixnums.
+func xaJitAlnTvecLoop(v any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		x := alVecRef(v, i)
+		return alAnd(numberp(x), func() any { return xaFixnumFits(x) })
+	}()) {
+		return xaJitAlnTvecLoop(v, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// True when every data item of a lowered module (`(label kind payload)`) is one the x86-64 backend emits and the JIT
+// init builds without error: quoted pair/vector/map literals pass `xa-jit-aln-qv-ok-p`, typed-vector payloads are nil
+// or vectors of fixnums, and other kinds never fail.
+func xaJitAlnDataOkP(items any) any {
+	if (items == nil) {
+		return true
+	} else {
+		it := alHead(items)
+		kind := nth(1, it)
+		payload := nth(2, it)
+		ok := func() any {
+			if (alEqual(kind, "pair") || alEqual(kind, "vec") || alEqual(kind, "map")) {
+				return xaJitAlnQvOkP([]any{xaBeX64NormQval(payload)})
+			} else if (alEqual(kind, "u8-vec") || alEqual(kind, "i32-vec") || alEqual(kind, "i64-vec")) {
+				return alOr(
+					(payload == nil),
+					func() any {
+						return alAnd(vecp(payload), func() any { return xaJitAlnTvecLoop(payload, 0, alLen(payload)) })
+					},
+				)
+			} else {
+				return true
+			}
+		}()
+		if alTruthy(ok) {
+			return xaJitAlnDataOkP(alTail(items))
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when the whole module, lowered for diagnostics, holds something whose codegen, linking or init could fail:
+// an FFI call, a `call.rt` target missing from the host JIT symbol table, or quoted/typed-vector data the init could
+// reject. Such a unit keeps the whole-program compile, so unreachable code fails exactly as it does there.
+func xaJitAlnWholeP(hmod any, symalist any) any {
+	need := xaJitAlnScanFns(xaAirModFuncs(hmod), map[any]any{})
+	if (need == nil) {
+		return true
+	} else if (!alTruthy(xaJitAlnDataOkP(xaAirModData(hmod)))) {
+		return true
+	} else if (alLen(need) == 0) {
+		return nil
+	} else {
+		return (!(alLen(xaBeX64JitExtNeed(symalist, need, map[any]any{})) == alLen(need)))
+	}
+}
+
+// Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
+// the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
+// every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
+// lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
+// the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
+// codegen, optimized, register-allocated and JIT-compiled.
+// !caps: (!jit !io !try)
+func xaJitAlnCompileX64(forms any, symalist any, jitvbase any, entry any) any {
+	fr := xaBeX64JitFrontend(forms)
+	full := alHead(fr)
+	kept := xaJitAlnDemandShake(full, alTail(fr), entry)
+	if (xaListLen(xaCmodXcmfunord(kept)) == xaListLen(xaCmodXcmfunord(full))) {
+		return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase)
+	} else if alTruthy(xaJitAlnFfiP(full)) {
+		return xaBeX64CompileJitFromCmod(full, symalist, jitvbase)
+	} else {
+		lr := xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0), []any{"jit", true, nil})
+		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+		if alTruthy(xaJitAlnWholeP(hmod, symalist)) {
+			return xaBeX64CompileJitFromCmod(full, symalist, jitvbase)
+		} else {
+			return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase)
+		}
+	}
+}
+
 // W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
 // with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
 // !caps: (!jit !io !try)
@@ -2208,6 +2451,27 @@ func xaJitCompile(forms any, symalist any, jitvbase any) any {
 		return xaBeA64CompileJit(forms, symalist, jitvbase)
 	case alSym("air-x64"):
 		return xaBeX64CompileJit(forms, symalist, jitvbase)
+	default:
+		panic("xa-jit-compile: the JIT host runtime carries no architecture marker")
+	}
+}
+
+// W^X JIT entry `rt_w2s_jit_cli_exec` alone calls (out of band, by export name) for the top-level
+// `--jit-aln <file> --call <entry>` unit; nested `xa-jit-call` compiles and source forms cannot reach it. The x86-64
+// backend compiles only what `entry` and the top-level forms reach (`xa-jit-aln-compile-x64`); AArch64 compiles the
+// whole program.
+// !caps: (!jit !io !try)
+func xaJitCompileDemand(forms any, symalist any, jitvbase any, entry any) any {
+	__xar_case_k := xaJitHostKind(symalist, nil)
+	switch __xar_case_k {
+	case alSym("air-a64"):
+		return xaBeA64CompileJit(forms, symalist, jitvbase)
+	case alSym("air-x64"):
+		if (stringp(entry) && (alLen(entry) > 0)) {
+			return xaJitAlnCompileX64(forms, symalist, jitvbase, entry)
+		} else {
+			return xaBeX64CompileJit(forms, symalist, jitvbase)
+		}
 	default:
 		panic("xa-jit-compile: the JIT host runtime carries no architecture marker")
 	}
@@ -14712,6 +14976,19 @@ func xaAirM4bRtDataPal() any {
 	)
 }
 
+// PAL-only `.data` globals of a relocatable x86-64 object for target descriptor td: xa-air-m4b-rt-data-pal plus, on
+// Windows, the 8 KiB rt_pal_futex_table that holds all Win32 PAL state (SRW locks, condition variables, fd table).
+func xaAirM4bRtDataPalFor(td any) any {
+	if ((!(td == nil)) && alTruthy(xaAirRtTargetWindowsP(td))) {
+		return xaAppendFast(
+			xaAirM4bRtDataPal(),
+			reverse(xaAirM4bDataZ("rt_pal_futex_table", 8192, xaAsm(nil, align8()))),
+		)
+	} else {
+		return xaAirM4bRtDataPal()
+	}
+}
+
 // Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 func xaAirM4bTrampStartIr(acc any) any {
 	return xaAsm(
@@ -15835,24 +16112,47 @@ func xaAirM4bTrampCliCallIr(acc any) any {
 	)
 }
 
-// Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`.
-func xaAirM4bTrampCloIr(acc any) any {
+// Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
+func xaAirM4bTrampCloIrOpts(acc any, tcR15P any) any {
+	acc1 := func() any {
+		if alTruthy(tcR15P) {
+			return xaAsm(
+				acc,
+				label("rt_gc_entry"),
+				push(5),
+				movRr(5, 4),
+				pushI(2),
+				push(3),
+				push(14),
+				call("rt_gc_run"),
+				pop(14),
+				pop(3),
+				movRr(4, 5),
+				pop(5),
+				ret(),
+			)
+		} else {
+			return xaAsm(
+				acc,
+				label("rt_gc_entry"),
+				push(5),
+				movRr(5, 4),
+				pushI(3),
+				push(3),
+				push(14),
+				push(15),
+				call("rt_gc_run"),
+				pop(15),
+				pop(14),
+				pop(3),
+				movRr(4, 5),
+				pop(5),
+				ret(),
+			)
+		}
+	}()
 	return xaAsm(
-		acc,
-		label("rt_gc_entry"),
-		push(5),
-		movRr(5, 4),
-		pushI(3),
-		push(3),
-		push(14),
-		push(15),
-		call("rt_gc_run"),
-		pop(15),
-		pop(14),
-		pop(3),
-		movRr(4, 5),
-		pop(5),
-		ret(),
+		acc1,
 		label("rt_call_clo"),
 		movRr(0, 7),
 		andRi(0, 7),
@@ -15988,6 +16288,11 @@ func xaAirM4bTrampCloIr(acc any) any {
 		pop(5),
 		ret(),
 	)
+}
+
+// Emit default SysV M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` trampolines.
+func xaAirM4bTrampCloIr(acc any) any {
+	return xaAirM4bTrampCloIrOpts(acc, nil)
 }
 
 // Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
@@ -16359,6 +16664,93 @@ func xaAirM4bTrampTryIrC(acc any) any {
 		addRi(7, 2),
 		jmp("rt_fatal_str"),
 	)
+}
+
+// Drop the first n elements of list xs (tail-recursive).
+func xaAirM4bDropN(n any, xs any) any {
+	if ((n <= 0) || (xs == nil)) {
+		return xs
+	} else {
+		return xaAirM4bDropN((n - 1), alTail(xs))
+	}
+}
+
+// Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+// The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+// to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
+func xaAirM4bPatchR15TryLoop(ir any, acc any) any {
+	if (ir == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(ir)
+		if alEqual(ins, []any{18, 15}) {
+			return xaAirM4bPatchR15TryLoop(alTail(ir), alCons([]any{20, 7}, acc))
+		} else if (alEqual(ins, []any{18, 7}) &&
+			pairp(alTail(ir)) &&
+			alEqual(alHead(alTail(ir)), []any{18, 9}) &&
+			alEqual(nth(8, ir), []any{9, "rt_arena_unwind_to"}) &&
+			alEqual(nth(13, ir), []any{19, 7})) {
+			return xaAirM4bPatchR15TryLoop(xaAirM4bDropN(14, ir), alCons([]any{9, "rt_m4b_ur_arena_r15"}, acc))
+		} else if (alEqual(ins, []any{71, 392, 15}) || alEqual(ins, []any{2, 15, 5, -32})) {
+			return xaAirM4bPatchR15TryLoop(alTail(ir), acc)
+		} else {
+			return xaAirM4bPatchR15TryLoop(alTail(ir), alCons(ins, acc))
+		}
+	}
+}
+
+// Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
+// selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
+func xaAirM4bTrampTryUnwindIrTd(acc any, tcR15P any, ffiP any) any {
+	if alTruthy(tcR15P) {
+		return xaAsm(
+			xaRevPrepend(
+				xaAirM4bPatchR15TryLoop(reverse(xaAirM4bTrampTryUnwindIrOpts(nil, ffiP)), nil),
+				acc,
+			),
+			label("rt_m4b_ur_arena_r15"),
+			push(5),
+			movRr(5, 4),
+			push(7),
+			push(9),
+			andRi(4, -16),
+			movRm(7, 9, 8),
+			movRr(6, 9),
+			call("rt_arena_unwind_to"),
+			leaRm(4, 5, -16),
+			pop(9),
+			pop(7),
+			pop(5),
+			ret(),
+		)
+	} else {
+		return xaAirM4bTrampTryUnwindIrOpts(acc, ffiP)
+	}
+}
+
+// Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
+func xaAirM4bTrampParSbIrOpts(acc any, tcR15P any) any {
+	if alTruthy(tcR15P) {
+		return xaAsm(
+			acc,
+			label("rt_clone_thread"),
+			movRi(0, -38),
+			ret(),
+			label("rt_sb_longjmp"),
+			movRr(0, 7),
+			movRgs(5, 344),
+			movRgs(4, 352),
+			movRgs(3, 376),
+			movRgs(14, 384),
+			movRgs(11, 360),
+			jmpR(11),
+			label("rt_jit_invoke_tramp"),
+			movRi(0, 7),
+			ret(),
+		)
+	} else {
+		return xaAirM4bTrampParSbIr(acc)
+	}
 }
 
 // Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
@@ -19997,7 +20389,19 @@ func xaObjExportCSyms(exps any, acc any) any {
 	}
 }
 
-// Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c roots preserved.
+// Extract lowercased Alien function names from static ffi-callback descriptors for tree-shaker rooting.
+func xaObjCbFnNames(cbs any, acc any) any {
+	if (cbs == nil) {
+		return reverse(acc)
+	} else {
+		afn := stringDowncase(alStr(nth(1, alHead(cbs))))
+		return xaObjCbFnNames(alTail(cbs), alCons(afn, acc))
+	}
+}
+
+// Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
+// standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
+// `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 // !caps: (!jit !try)
 func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any) any {
 	cspec := xaParseCapsSpec(capsStr)
@@ -20009,17 +20413,27 @@ func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcM
 	uforms := xaExpandUserMacrosOpts(forms, nil)
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, true, hasUserStd)
-	needEmbed := alOr(hasUserStd, func() any { return (!((hmask & 96) == 0)) })
+	needsPlp := xaAirRestApplyPlpP(uforms)
+	needEmbed := alOr(
+		hasUserStd,
+		func() any {
+			return alOr(needsPlp, func() any { return (!((hmask & 96) == 0)) })
+		},
+	)
 	pforms := xaPrepFormsOpts(uforms, needEmbed, nil)
-	stdRoots0 := xaAirStdRoots(true, hmask, nil)
+	stdRoots0a := xaAirStdRoots(true, hmask, nil)
+	stdRoots0 := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0a) }; return stdRoots0a }()
 	mod0a := xaCmodNew()
 	xcmo2 := []any{o2, nil, nil, cflags}
 	mod0 := xaCmodUpd(mod0a, _prof, nil, _pure, true, _o2, xcmo2)
-	mod1 := xaScanTopLoopPre(pforms, mod0)
+	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
 	ffi := xaCmodFfi(mod1)
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
+	cbs := xaFfiCollectCallbacks(mod1)
 	expRoots := xaObjExportFnNames(exps, nil)
-	stdRoots := xaAppendFast(expRoots, stdRoots0)
+	cbRoots := xaObjCbFnNames(cbs, nil)
+	entRoots := func() any { if (pairp(mtOpts) && (nth(2, mtOpts) == nil)) { return []any{"xa-cli-main", "main"} }; return nil }()
+	stdRoots := xaAppendFast(entRoots, xaAppendFast(cbRoots, xaAppendFast(expRoots, stdRoots0)))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
 	mod1s := xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd)
 	_dead := xaAirCheckDroppedUserFns(mod1u, mod1s)
@@ -20032,7 +20446,8 @@ func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcM
 }
 
 // Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
-// BigInt literals (xa_init_program decodes them with rt_cstr_to_num) add that root in xa-obj-rt-roots-for.
+// BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
+// xa-obj-rt-roots-for.
 func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 	base := []any{
 		"rt_gc_run",
@@ -20099,14 +20514,10 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 	return xaAppendFast(bcloFlbls, xaAppendFast(modeRoots, xaAppendFast(ffiRoots, base)))
 }
 
-// Extend the --out-obj runtime roots with rt_cstr_to_num whenever cmod interned BigInt literals.
+// Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots (rt_cstr_to_num whenever
+// cmod interned BigInt literals or quoted constants).
 func xaObjRtRootsFor(cmod any, libP any, hasFfiP any, bcloFlbls any) any {
-	roots := xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls)
-	if (xaCmodXcmbigord(cmod) == nil) {
-		return roots
-	} else {
-		return alCons("rt_cstr_to_num", roots)
-	}
+	return xaAppendFast(xaObjInitRtRoots(cmod), xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls))
 }
 
 // Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
@@ -20114,6 +20525,17 @@ func xaObjRtRootsFor(cmod any, libP any, hasFfiP any, bcloFlbls any) any {
 func xaObjAllowedExts(exts any) any {
 	m0 := xaObjStrSetLoop(xaAirRtPalImportNames(), map[any]any{})
 	return xaObjStrSetLoop(xaObjExternCSyms(exts, nil), m0)
+}
+
+// Target-aware xa-obj-allowed-exts: Windows objects also import the Win32 PAL symbols (kernel32 and friends) and the
+// GetLastError/SetLastError pair the Win64 entry wrappers call to preserve the caller's last-error value.
+func xaObjAllowedExtsTd(exts any, td any) any {
+	m := xaObjAllowedExts(exts)
+	if ((!(td == nil)) && alTruthy(xaAirRtTargetWindowsP(td))) {
+		return xaObjStrSetLoop(alCons("GetLastError", alCons("SetLastError", xaAirRtPalWinImportNames())), m)
+	} else {
+		return m
+	}
 }
 
 // Insert every string of xs into map m as a key mapped to t.
@@ -20220,6 +20642,16 @@ func xaObjA64LabelSet(forms any, m any) any {
 	}
 }
 
+// Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
+// (standalone or inside quoted constants), matching the `--out-elf` root rule.
+func xaObjInitRtRoots(cmod any) any {
+	if ((xaCmodXcmbigord(cmod) == nil) && (xaCmodXcmquos(cmod) == nil)) {
+		return nil
+	} else {
+		return []any{"rt_cstr_to_num"}
+	}
+}
+
 // Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 func xaObjResolveFnLbl(fname any, fnLblMap any) any {
 	k := stringDowncase(alStr(fname))
@@ -20246,21 +20678,26 @@ func xaObjPickEntryLbl(fnLblMap any) any {
 	}
 }
 
-// Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
-func xaObjX64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, acc any) any {
+// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
-		res := xaBeX64CompileFnOpts(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil)
+		res := xaBeX64CompileFnTd(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil, raTgt, td)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
 			pl := alTail(res)
 			ir := xaPeepholeForMod(nth(0, pl), nth(1, pl))
 			ncmod := xaCmodUpd(nth(1, pl), _code, nil)
-			return xaObjX64CompileFns(alTail(funcs), fnLblMap, dataMap, ncmod, alCons(ir, acc))
+			return xaObjX64CompileFnsTd(alTail(funcs), fnLblMap, dataMap, ncmod, raTgt, td, alCons(ir, acc))
 		}
 	}
+}
+
+// Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
+func xaObjX64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, acc any) any {
+	return xaObjX64CompileFnsTd(funcs, fnLblMap, dataMap, cmod, xaAirRaTargetX64(), nil, acc)
 }
 
 // Flatten a list of IR instruction lists into one forward IR list tail-recursively.
@@ -20272,21 +20709,42 @@ func xaObjFlattenIrsRev(irs any, acc any) any {
 	}
 }
 
-// Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
-func xaObjX64EmitTramps(exps any, libPfx any, fnLblMap any, acc any) any {
+// Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map and target td.
+func xaObjX64EmitTrampsTd(exps any, libPfx any, td any, fnLblMap any, acc any) any {
 	if (exps == nil) {
 		return xaObjFlattenIrsRev(reverse(acc), nil)
 	} else {
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
-		tir := xaBeX64EmitExportCTrampLbl(d, libPfx, flbl)
-		return xaObjX64EmitTramps(alTail(exps), libPfx, fnLblMap, alCons(tir, acc))
+		tir := xaBeX64EmitExportCTrampLblTd(d, libPfx, flbl, td)
+		return xaObjX64EmitTrampsTd(alTail(exps), libPfx, td, fnLblMap, alCons(tir, acc))
 	}
 }
 
-// Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
-func xaObjX64InitProgramIr(cmod any, topFn any) any {
-	initregs := []any{3, 14, 15}
+// Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+func xaObjX64EmitTramps(exps any, libPfx any, fnLblMap any, acc any) any {
+	return xaObjX64EmitTrampsTd(exps, libPfx, nil, fnLblMap, acc)
+}
+
+// Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+func xaObjX64ProR15(nslots any, acc any) any {
+	buf := xaAsm(acc, push(5))
+	buf_2 := xaAsm(buf, movRr(5, 4))
+	buf_3 := xaAsm(buf_2, pushI(nslots))
+	buf_4 := xaAsm(buf_3, push(3))
+	buf_5 := xaAsm(buf_4, push(14))
+	buf_6 := xaAsm(buf_5, pushI(7))
+	return xaRtProSlots((nslots - 3), buf_6)
+}
+
+// Emit a 2-root epilogue for tc-r15 mode restoring r14/rbx/rsp/rbp without touching r15.
+func xaObjX64EpiR15(acc any) any {
+	return xaAsm(acc, movRm(14, 5, -24), movRm(3, 5, -16), movRr(4, 5), pop(5), ret())
+}
+
+// Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+func xaObjX64InitProgramIrOpts(cmod any, topFn any, tcR15P any) any {
+	initregs := func() any { if alTruthy(tcR15P) { return []any{3, 14} }; return []any{3, 14, 15} }()
 	ctx0 := makeXaFnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, initregs, 0, nil)
 	qmod0 := xaCmodUpd(cmod, _code, nil, _cold, nil)
 	rquos := reverse(xaCmodXcmquos(qmod0))
@@ -20299,7 +20757,7 @@ func xaObjX64InitProgramIr(cmod any, topFn any) any {
 	nslots0 := (3 + xaFnctxXfcmaxslot(ctx2))
 	nslots := func() any { if ((nslots0 & 1) == 0) { return alWrap((nslots0 + 1)) }; return nslots0 }()
 	buf := xaAsm(nil, label("xa_init_program"))
-	buf_2 := xaRtProWith(nslots, 0, buf)
+	buf_2 := func() any { if alTruthy(tcR15P) { return xaObjX64ProR15(nslots, buf) }; return xaRtProWith(nslots, 0, buf) }()
 	buf_3 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2)
 	buf_4 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3)
 	buf_5 := xaRevPrepend(quocode, buf_4)
@@ -20307,9 +20765,14 @@ func xaObjX64InitProgramIr(cmod any, topFn any) any {
 	topcode := func() any { if (xaCmodXcmtops(smod2) == nil) { return nil }; return xaAsm(nil, call(alCat("xfn_", topFn))) }()
 	tpr := xaEmitInitTopcode(topcode, true, smod2, buf_6)
 	smod2b := alTail(tpr)
-	buf_7 := xaRtEpiOnto(alHead(tpr))
+	buf_7 := func() any { if alTruthy(tcR15P) { return xaObjX64EpiR15(alHead(tpr)) }; return xaRtEpiOnto(alHead(tpr)) }()
 	opt := xaPeepholeForMod(reverse(buf_7), smod2b)
 	return alCons(xaCmodUpd(smod2b, _code, nil), opt)
+}
+
+// Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
+func xaObjX64InitProgramIr(cmod any, topFn any) any {
+	return xaObjX64InitProgramIrOpts(cmod, topFn, nil)
 }
 
 // Index all defined labels in normalized x86-64 IR into a map.
@@ -20369,16 +20832,21 @@ func xaObjA64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, raTgt an
 	}
 }
 
-// Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
-func xaObjA64EmitTramps(exps any, libPfx any, tgtDesc any, fnLblMap any, acc any) any {
+// Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels.
+func xaObjA64EmitTrampsOpts(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, acc any) any {
 	if (exps == nil) {
 		return xaObjFlattenIrsRev(reverse(acc), nil)
 	} else {
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
-		tir := xaBeA64EmitExportCTrampLbl(d, libPfx, tgtDesc, flbl)
-		return xaObjA64EmitTramps(alTail(exps), libPfx, tgtDesc, fnLblMap, alCons(tir, acc))
+		tir := xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, libP)
+		return xaObjA64EmitTrampsOpts(alTail(exps), libPfx, tgtDesc, fnLblMap, libP, alCons(tir, acc))
 	}
+}
+
+// Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
+func xaObjA64EmitTramps(exps any, libPfx any, tgtDesc any, fnLblMap any, acc any) any {
+	return xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, true, acc)
 }
 
 // Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
@@ -20399,12 +20867,139 @@ func xaObjA64RtTramps(appleP any, ffiP any) any {
 	return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIrOpts(ffiP), xaBeA64TrampSbIr()))
 }
 
-// Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
+// Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
+func xaObjNormCbParamsLoop(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		pair := func() any {
+			if (!pairp(p)) {
+				return alCons("a", p)
+			} else if (pairp(alTail(p)) && (alTail(alTail(p)) == nil)) {
+				return alCons(alHead(p), alHead(alTail(p)))
+			} else {
+				return p
+			}
+		}()
+		return xaObjNormCbParamsLoop(alTail(ps), alCons(pair, acc))
+	}
+}
+
+// Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params.
+func xaObjNormCbsForX64Loop(cbs any, acc any) any {
+	if (cbs == nil) {
+		return reverse(acc)
+	} else {
+		cb := alHead(cbs)
+		return xaObjNormCbsForX64Loop(
+			alTail(cbs),
+			alCons([]any{nth(0, cb), nth(1, cb), xaObjNormCbParamsLoop(nth(2, cb), nil), nth(3, cb)}, acc),
+		)
+	}
+}
+
+// Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor.
+func xaObjSaAnchorP(libP any, exps any, cbs any) any {
+	return ((!alTruthy(libP)) && (pairp(exps) || pairp(cbs)))
+}
+
+// Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent).
+func xaObjIrInsertAfter(ir any, pat any, ins any, acc any) any {
+	if (ir == nil) {
+		panic("xa-obj-ir-insert-after: anchor instruction not found")
+	} else if alEqual(alHead(ir), pat) {
+		return xaRevPrepend(alCons(alHead(ir), acc), xaAppendFast(ins, alTail(ir)))
+	} else {
+		return xaObjIrInsertAfter(alTail(ir), pat, ins, alCons(alHead(ir), acc))
+	}
+}
+
+// Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
+// SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
+// main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+func xaObjX64StandaloneCbEnterIr(tcR15P any) any {
+	if alTruthy(tcR15P) {
+		return []any{
+			[]any{0, "rt_lib_enter"},
+			[]any{16, 0, "rt_sa_main_tc"},
+			[]any{10, 0, 0},
+			[]any{5, "e", ".Lrt_sa_enter_fail"},
+			[]any{16, 1, "rt_sa_main_sp_hi"},
+			[]any{22, 4, 1},
+			[]any{5, "ae", ".Lrt_sa_enter_fail"},
+			[]any{2, 1, 0, 504},
+			[]any{12, 1, 65536},
+			[]any{5, "b", ".Lrt_sa_enter_ok"},
+			[]any{22, 4, 1},
+			[]any{5, "b", ".Lrt_sa_enter_fail"},
+			[]any{0, ".Lrt_sa_enter_ok"},
+			[]any{21},
+			[]any{0, ".Lrt_sa_enter_fail"},
+			[]any{4, 0, 0},
+			[]any{21},
+		}
+	} else {
+		return []any{[]any{0, "rt_lib_enter"}, []any{70, 0, 0}, []any{1, 2, 0}, []any{21}}
+	}
+}
+
+// Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+func xaObjX64SaAnchorData() any {
+	return []any{
+		[]any{50},
+		[]any{0, "rt_sa_main_tc"},
+		[]any{46, 0},
+		[]any{0, "rt_sa_main_sp_hi"},
+		[]any{46, 0},
+	}
+}
+
+// Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
+func xaObjA64SaAnchorData() any {
+	return []any{
+		[]any{alSym("align8")},
+		[]any{alSym("lbl"), "rt_sa_main_tc"},
+		[]any{alSym("u64"), 0},
+		[]any{alSym("lbl"), "rt_sa_main_sp_hi"},
+		[]any{alSym("u64"), 0},
+	}
+}
+
+// Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
+func xaObjX64SaAnchorMain(mainIr any) any {
+	return xaObjIrInsertAfter(
+		mainIr,
+		[]any{9, "rt_init_main_tc"},
+		[]any{[]any{17, "rt_sa_main_tc", 15}, []any{17, "rt_sa_main_sp_hi", 4}},
+		nil,
+	)
+}
+
+// Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
+func xaObjA64SaAnchorMain(mainIr any) any {
+	return xaObjIrInsertAfter(
+		mainIr,
+		[]any{alSym("bl"), "rt_init_main_tc"},
+		[]any{
+			[]any{alSym("adr-str-x"), 28, 16, "rt_sa_main_tc"},
+			[]any{alSym("add-i"), 17, 31, 0},
+			[]any{alSym("adr-str-x"), 17, 16, "rt_sa_main_sp_hi"},
+		},
+		nil,
+	)
+}
+
+// Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any) any {
+	tcR15P := alAnd((!(tgtDesc == nil)), func() any { return xaTgtTcR15P(tgtDesc) })
+	win64P := alAnd((!(tgtDesc == nil)), func() any { return xaTgtWin64AbiP(tgtDesc) })
+	raTgt := xaAirRaTargetForX64Td(tgtDesc)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
-	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
+	cbs := xaFfiCollectCallbacks(cmod0)
+	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	extraRoots := xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
@@ -20413,42 +21008,57 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	rtModData := xaAirModData(rtMod)
 	rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
 	cmod1 := xaAirPreinternDataLoop(rtModData, cmod0)
-	ur := xaObjX64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, nil)
+	ur := xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, nil)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
-	rr := xaObjX64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, nil)
+	rr := xaObjX64CompileFnsTd(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, nil)
 	cmod3 := alHead(rr)
 	rtIrs := alTail(rr)
-	ipr := xaObjX64InitProgramIr(cmod3, topFn)
+	ipr := xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P)
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
 	bcloRefs := xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
-	trampIr := reverse(
-		func() any {
-			__th_1 := nil
-			__th_2 := xaAirM4bTrampCloIr(__th_1)
-			__th_3 := xaAirM4bTrampTryUnwindIrOptsAcc(alOr(libP, func() any { return hasFfi }), __th_2)
-			__th_4 := xaAirM4bTrampParSbIr(__th_3)
-			return xaAirM4bTrampShaniIr(__th_4)
-		}(),
-	)
-	expIr := xaObjX64EmitTramps(exps, libPfx, fnLblMap, nil)
-	entryIr := func() any { if alTruthy(libP) { return xaBeX64EmitLibLifecycleWrappers(libPfx) }; return xaBeX64EmitX64CMain(xaObjPickEntryLbl(fnLblMap)) }()
+	t0 := xaAirM4bTrampCloIrOpts(nil, tcR15P)
+	t1 := xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, alOr(libP, func() any { return hasFfi }))
+	t2 := xaAirM4bTrampParSbIrOpts(t1, tcR15P)
+	trampIr := reverse(xaAirM4bTrampShaniIr(t2))
+	expIr := xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, nil)
+	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
+	saP := xaObjSaAnchorP(libP, exps, cbs)
+	saSlotsP := alAnd(saP, func() any { return alOr(tcR15P, func() any { return win64P }) })
+	cbEnterIr := func() any { if alTruthy(saP) { return xaObjX64StandaloneCbEnterIr(alOr(tcR15P, func() any { return win64P })) }; return nil }()
+	mainIr0 := func() any { if alTruthy(libP) { return nil }; return xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc) }()
+	entryIr := func() any {
+		if alTruthy(libP) {
+			return xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc)
+		} else if alTruthy(saSlotsP) {
+			return xaObjX64SaAnchorMain(mainIr0)
+		} else {
+			return mainIr0
+		}
+	}()
 	codeAll := xaObjFlattenIrsRev(
 		[]any{
 			entryIr,
+			cbEnterIr,
 			expIr,
+			cbIr,
 			trampIr,
-			xaBeX64EmitPthreadStartTramp(),
+			func() any { if (alTruthy(tcR15P) || alTruthy(win64P)) { return nil }; return xaBeX64EmitPthreadStartTramp() }(),
 			xaObjFlattenIrsRev(rtIrs, nil),
 			xaObjFlattenIrsRev(uIrs, nil),
 			initIr,
 		},
 		nil,
 	)
-	rtSplit := xaRtBssSplit(xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, nil), xaAirM4bRtDataPal()), 0, 49)
+	rtSplit := xaRtBssSplit(
+		xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, nil), xaAirM4bRtDataPalFor(tgtDesc)),
+		0,
+		49,
+	)
 	rtBssLabels := alTail(alTail(rtSplit))
-	udata := xaBuildUserData(modf)
+	udata0 := xaBuildUserData(modf)
+	udata := func() any { if alTruthy(saSlotsP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 	ncode := xaNormInsts(codeAll)
 	ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
 	watch := xaObjStrSetLoop(
@@ -20464,16 +21074,23 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	}()
 	_xcol := xaObjCheckExternCollisions(exts, defM)
 	extSyms := xaObjX64CollectExts(ncode, defM, map[any]any{}, nil)
-	_xchk := xaObjCheckExts(extSyms, xaObjAllowedExts(exts))
+	_xchk := xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc))
 	expCsyms := xaObjExportCSyms(exps, nil)
 	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
-	__th_1 := []any{
+	bopts := []any{
 		alCons(alSym("lib-p"), libP),
 		alCons(alSym("lib-pfx"), func() any { if stringp(libPfx) { return libPfx }; return "" }()),
 		alCons(alSym("rt-bss-labels"), rtBssLabels),
+		alCons(alSym("tc-r15"), tcR15P),
+		alCons(alSym("win64"), win64P),
+		alCons(alSym("target"), tgtDesc),
 	}
-	__th_2 := xaEmitX64ObjBundle(ncode, ndata, alHead(alTail(rtSplit)), gdefs, extSyms, __th_1)
-	return xaObjElfEmit(__th_2)
+	bundle := xaEmitX64ObjBundleOpts(ncode, ndata, alHead(alTail(rtSplit)), gdefs, extSyms, bopts)
+	if ((!(tgtDesc == nil)) && alTruthy(xaTgtCoffP(tgtDesc))) {
+		return xaObjCoffEmit(bundle)
+	} else {
+		return xaObjElfEmit(bundle)
+	}
 }
 
 // Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
@@ -20482,7 +21099,8 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
-	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
+	cbs := xaFfiCollectCallbacks(cmod0)
+	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	extraRoots := xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
@@ -20503,20 +21121,32 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	initIr := alTail(ipr)
 	bcloRefs := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
 	trampIr := xaObjA64RtTramps(appleP, alOr(libP, func() any { return hasFfi }))
-	expIr := xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, nil)
-	entryIr := func() any {
+	expIr := xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, nil)
+	cbIr := xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap)
+	saP := xaObjSaAnchorP(libP, exps, cbs)
+	mainIr0 := func() any {
 		if alTruthy(libP) {
-			return xaBeA64EmitLibLifecycleWrappers(libPfx)
+			return nil
 		} else if alTruthy(appleP) {
 			return xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc)
 		} else {
 			return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))
 		}
 	}()
+	entryIr := func() any {
+		if alTruthy(libP) {
+			return xaBeA64EmitLibLifecycleWrappers(libPfx)
+		} else if alTruthy(saP) {
+			return xaObjA64SaAnchorMain(mainIr0)
+		} else {
+			return mainIr0
+		}
+	}()
 	codeAll := xaObjFlattenIrsRev(
 		[]any{
 			entryIr,
 			expIr,
+			cbIr,
 			trampIr,
 			func() any { if alTruthy(appleP) { return nil }; return xaBeA64EmitPthreadStartTramp() }(),
 			xaObjFlattenIrsRev(rtIrs, nil),
@@ -20525,7 +21155,8 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		},
 		nil,
 	)
-	udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
+	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
+	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
 	rtSplit := xaRtBssSplit(
 		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), xaBeA64RtDataPal(appleP)),
 		alSym("lbl"),
@@ -20551,7 +21182,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		alCons(alSym("bss-lbls"), alTail(alTail(rtSplit))),
 	}
 	bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, tgtDesc, opts)
-	_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExts(exts))
+	_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc))
 	if alTruthy(appleP) {
 		return xaObjMachoEmit(bundle)
 	} else {
@@ -20559,18 +21190,210 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	}
 }
 
-// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o file.
+// Find the last '/' index in path string s, or -1 if none.
+func xaObjLastSlashLoop(s any, i any, last any) any {
+	if (i >= alLen(s)) {
+		return last
+	} else {
+		return xaObjLastSlashLoop(
+			s,
+			alWrap((i + 1)),
+			func() any { if (alAt(s, i) == 47) { return i }; return last }(),
+		)
+	}
+}
+
+// Return the filename basename component of a POSIX path.
+func xaObjPathBasename(p any) any {
+	idx := xaObjLastSlashLoop(p, 0, -1)
+	if (idx < 0) {
+		return p
+	} else {
+		return alSub(p, alWrap((idx + 1)), alLen(p))
+	}
+}
+
+// Strip trailing underscores from an identifier string for Clang module naming.
+func xaObjStripTrailUs(s any) any {
+	n := alLen(s)
+	if ((n > 0) && (alAt(s, alWrap((n - 1))) == 95)) {
+		return xaObjStripTrailUs(alSub(s, 0, alWrap((n - 1))))
+	} else {
+		return s
+	}
+}
+
+// Sanitize a filename stem into a valid Clang/Swift module identifier.
+func xaObjSanitizeModnameLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		if (c == 46) {
+			return acc
+		} else if (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)) || (c == 95)) {
+			return xaObjSanitizeModnameLoop(s, alWrap((i + 1)), n, alCat(acc, alSub(s, i, alWrap((i + 1)))))
+		} else {
+			return xaObjSanitizeModnameLoop(s, alWrap((i + 1)), n, alCat(acc, "_"))
+		}
+	}
+}
+
+// Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
+func xaObjPathCompsLoop(p any, i any, seg any, acc any) any {
+	if (i >= alLen(p)) {
+		c := alSub(p, seg, i)
+		return reverse(func() any { if ((alLen(c) == 0) || alEqual(c, ".")) { return acc }; return alCons(c, acc) }())
+	} else if (alAt(p, i) == 47) {
+		c := alSub(p, seg, i)
+		return xaObjPathCompsLoop(
+			p,
+			alWrap((i + 1)),
+			alWrap((i + 1)),
+			func() any { if ((alLen(c) == 0) || alEqual(c, ".")) { return acc }; return alCons(c, acc) }(),
+		)
+	} else {
+		return xaObjPathCompsLoop(p, alWrap((i + 1)), seg, acc)
+	}
+}
+
+// Drop the common leading components of two component lists, returning (rest-a . rest-b).
+func xaObjDropCommon(a any, b any) any {
+	if (pairp(a) && pairp(b) && alEqual(alHead(a), alHead(b))) {
+		return xaObjDropCommon(alTail(a), alTail(b))
+	} else {
+		return alCons(a, b)
+	}
+}
+
+// Prepend one "../" per remaining modulemap-directory component onto the header suffix.
+func xaObjDotdotLoop(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaObjDotdotLoop(alWrap((n - 1)), alCat("../", acc))
+	}
+}
+
+// Join path components with "/".
+func xaObjJoinComps(cs any, acc any) any {
+	if (cs == nil) {
+		return acc
+	} else if (alLen(acc) == 0) {
+		return xaObjJoinComps(alTail(cs), alHead(cs))
+	} else {
+		return xaObjJoinComps(alTail(cs), alCat(acc, alCat("/", alHead(cs))))
+	}
+}
+
+// Return t when string s starts with "/".
+func xaObjAbsPathP(s any) any {
+	return ((alLen(s) > 0) && (alAt(s, 0) == 47))
+}
+
+// Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list.
+func xaObjNormDotsLoop(cs any, acc any) any {
+	if (cs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(cs), "..") {
+		return xaObjNormDotsLoop(alTail(cs), func() any { if pairp(acc) { return alTail(acc) }; return acc }())
+	} else {
+		return xaObjNormDotsLoop(alTail(cs), alCons(alHead(cs), acc))
+	}
+}
+
+// Absolute normalized component list of path p, joining a relative p onto the absolute cwd first.
+func xaObjAbsComps(p any, cwd any) any {
+	return xaObjNormDotsLoop(
+		func() any { if alTruthy(xaObjAbsPathP(p)) { return xaObjPathCompsLoop(p, 0, 0, nil) }; return xaAppendFast(xaObjPathCompsLoop(cwd, 0, 0, nil), xaObjPathCompsLoop(p, 0, 0, nil)) }(),
+		nil,
+	)
+}
+
+// Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
+// both paths are made absolute against cwd and normalized, then the header is referenced relative to the
+// modulemap directory, or by its absolute path when cwd is unknown for a relative input.
+func xaObjModmapHdrRef(modmapPath any, hdrPath any, cwd any) any {
+	cwdOk := alAnd(stringp(cwd), func() any { return xaObjAbsPathP(cwd) })
+	if ((!alTruthy(cwdOk)) &&
+		(!(alTruthy(xaObjAbsPathP(modmapPath)) && alTruthy(xaObjAbsPathP(hdrPath))))) {
+		return hdrPath
+	} else {
+		mm := xaObjAbsComps(modmapPath, cwd)
+		mmDir := func() any { if pairp(mm) { return reverse(alTail(reverse(mm))) }; return nil }()
+		hc := xaObjAbsComps(hdrPath, cwd)
+		pr := xaObjDropCommon(mmDir, hc)
+		if pairp(alTail(pr)) {
+			return xaObjDotdotLoop(xaListLen(alHead(pr)), xaObjJoinComps(alTail(pr), ""))
+		} else {
+			return alCat("/", xaObjJoinComps(hc, ""))
+		}
+	}
+}
+
+// Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM).
+// !caps: (!fs-ro !try)
+func xaObjSafeCwd() any {
+	r := xaTry(
+		func() any {
+			return sysGetcwd()
+		},
+	)
+	if (alEq(alVecRef(r, 0), alSym("ok")) && stringp(alVecRef(r, 1))) {
+		return alVecRef(r, 1)
+	} else {
+		return nil
+	}
+}
+
+// Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
+func xaObjModnameOkP(s any) any {
+	return ((alLen(s) > 0) && (!((alAt(s, 0) >= 48) && (alAt(s, 0) <= 57))))
+}
+
+// Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
+func xaObjModmapName(libPfx any, hdrPath any) any {
+	b := xaObjPathBasename(hdrPath)
+	s0 := xaObjSanitizeModnameLoop(b, 0, alLen(b), "")
+	p0 := func() any { if stringp(libPfx) { return xaObjStripTrailUs(libPfx) }; return "" }()
+	if alTruthy(xaObjModnameOkP(s0)) {
+		return s0
+	} else if alTruthy(xaObjModnameOkP(p0)) {
+		return p0
+	} else {
+		return "AlienModule"
+	}
+}
+
+// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
-func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
+func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
+	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
+	hasHdr := (stringp(hdrPath) && (alLen(hdrPath) > 0))
+	hasMm := (stringp(modmapPath) && (alLen(modmapPath) > 0))
+	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
 	cmod0 := xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
-	_hdr := func() any { if (stringp(hdrPath) && (alLen(hdrPath) > 0)) { return writeFile(hdrPath, xaFfiEmitHeader(exps, pfx)) }; return nil }()
+	_hdr := func() any { if alTruthy(hasHdr) { return writeFile(hdrPath, xaFfiEmitHeaderExt(exps, exts, pfx)) }; return nil }()
+	_mm := func() any {
+		if alTruthy(hasMm) {
+			return writeFile(
+				modmapPath,
+				xaFfiEmitModulemap(
+					xaObjModmapName(pfx, hdrPath),
+					xaObjModmapHdrRef(modmapPath, hdrPath, xaObjSafeCwd()),
+				),
+			)
+		} else {
+			return nil
+		}
+	}()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
@@ -20589,12 +21412,35 @@ func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx an
 			return xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td)
 		} else if alEqual(isa, "aarch64") {
 			return xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td)
+		} else if alEqual(isa, "wasm32") {
+			return xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td)
 		} else {
 			panic(alCat("xa-compile-air-obj: unsupported target ISA: ", alStr(isa)))
 		}
 	}()
 	xaObjWriteFile(outObjPath, objBytes)
 	return outObjPath
+}
+
+// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
+// !caps: (!io !fs !try !jit)
+func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
+	return xaCompileAirObjOpts(
+		forms,
+		tgtDesc,
+		outObjPath,
+		libP,
+		libPfx,
+		hdrPath,
+		nil,
+		minos,
+		sdk,
+		capsStr,
+		shk,
+		o2,
+		contracts,
+		tcMode,
+	)
 }
 
 // Skip argv tokens up to and including the first "--" delimiter.
@@ -20657,6 +21503,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(alTail(rest), alPut(opts, "lib-prefix", alHead(rest)))
 		} else if alEqual(a, "--emit-header") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "emit-header", alHead(rest)))
+		} else if alEqual(a, "--emit-modulemap") {
+			return xaObjCliParse(alTail(rest), alPut(opts, "emit-modulemap", alHead(rest)))
 		} else if alEqual(a, "--minos") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "minos", alHead(rest)))
 		} else if alEqual(a, "--sdk-version") {
@@ -20711,6 +21559,7 @@ func xaCompileAirObjCli() any {
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")
 	hdr := alGet(opts, "emit-header")
+	modmap := alGet(opts, "emit-modulemap")
 	minos := alGet(opts, "minos")
 	sdk := alGet(opts, "sdk-version")
 	caps := alGet(opts, "caps")
@@ -20718,13 +21567,14 @@ func xaCompileAirObjCli() any {
 	o2 := (!(alGet(opts, "o2") == nil))
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
-	xaCompileAirObj(
+	xaCompileAirObjOpts(
 		forms,
 		td,
 		outObj,
 		libP,
 		libPfx,
 		hdr,
+		modmap,
 		minos,
 		sdk,
 		caps,

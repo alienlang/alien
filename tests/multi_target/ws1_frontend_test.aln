@@ -156,20 +156,18 @@
          (_15 (ws1-assert-err
                 (lambda () (ws1-analyze "(def f () -> i64 1)" nil "x86-64-linux" t t "1bad"))
                 "invalid --lib-prefix" "invalid lib-prefix"))
-         ;; Negative: 7 GPR params on x86-64 rejected, accepted on aarch64; 9 GPR params rejected on aarch64
+         ;; FFI v2 (Phase 3 Track E): up to 16 params on every ABI (stack args past the registers); 17 are rejected
          (gpr7 "(def f (a b c d e g h) 1) (export-c \"f7\" f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64)) -> i64)")
-         (_16 (ws1-assert-err
-                (lambda () (ws1-analyze gpr7 nil "x86-64-linux" t t ""))
-                "too many integer/pointer params" "7 GPR on x86-64 rejected"))
+         (_16 (ws1-assert (not (null (ws1-analyze gpr7 nil "x86-64-linux" t t ""))) "7 GPR on x86-64 accepted (FFI v2 stack args)"))
          (_17 (ws1-assert (not (null (ws1-analyze gpr7 nil "aarch64-linux" t t ""))) "7 GPR on aarch64 accepted"))
-         (gpr9 "(def f (a b c d e g h i j) 1) (export-c \"f9\" f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i i64) (j i64)) -> i64)")
+         (gpr17 "(def f (a b c d e g h i j k l m n o p q r) 1) (export-c \"f17\" f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64) (r i64)) -> i64)")
          (_18 (ws1-assert-err
-                (lambda () (ws1-analyze gpr9 nil "aarch64-linux" t t ""))
-                "too many integer/pointer params" "9 GPR on aarch64 rejected"))
-         (fpr9 "(def f (a b c d e g h i j) 1.0) (export-c \"fp9\" f ((a f64) (b f64) (c f64) (d f64) (e f64) (g f64) (h f64) (i f64) (j f64)) -> f64)")
+                (lambda () (ws1-analyze gpr17 nil "aarch64-linux" t t ""))
+                "too many parameters (17, max 16)" "17 GPR on aarch64 rejected"))
+         (fpr17 "(def f (a b c d e g h i j k l m n o p q r) 1.0) (export-c \"fp17\" f ((a f64) (b f64) (c f64) (d f64) (e f64) (g f64) (h f64) (i f64) (j f64) (k f64) (l f64) (m f64) (n f64) (o f64) (p f64) (q f64) (r f64)) -> f64)")
          (_19 (ws1-assert-err
-                (lambda () (ws1-analyze fpr9 nil "aarch64-linux" t t ""))
-                "too many floating-point params" "9 FPR rejected"))
+                (lambda () (ws1-analyze fpr17 nil "x86-64-linux" t t ""))
+                "too many parameters (17, max 16)" "17 FPR rejected"))
          ;; Negative: static --out-elf rejects extern-c and !ffi builtins
          (_20 (ws1-assert-err
                 (lambda () (ws1-analyze "(extern-c c-abs \"labs\" ((x i64)) -> i64)" nil "x86-64-linux" nil nil ""))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 1114 fns, 0 structs | 77 effectful]
+% [Alien pure view (erlang) | 1141 fns, 0 structs | 77 effectful]
 % effects: sys-exec=5, spawn=1
 -module(alien_mod).
 -export([xal_fail_cons/1, xal_fail_vec3/1, xal_write_stdout/1, xal_write_stderr/1, xal_err_code/2, xal_err/1, xal_min2/2, xal_rev_append/2, xal_append_fast/2, xal_list_all_p/2, xal_list_map_rev/3, xal_list_map/2, xal_proper_list_len_loop/2, xal_proper_list_len/1, xal_proper_list_p/1, xal_all_symbols_p/1, xal_law_form_valid_p/1, xal_malformed_law/1, xal_ms_since/1, xal_format_ms/1, xal_regular_file_p/1, xal_executable_p/1, xal_trim_ws_right/2, xal_trim_right/1, xal_count_lines_loop/4, xal_count_lines/1, xal_str_contains_p/2, xal_str_starts_with_p/2, xal_join/2, xal_vec_to_list_loop/3, xal_vec_to_list/1, xal_all_digits/3, xal_is_int_str/1, xal_has_f64_p/1, xal_parse_lisp/1, xal_parse_lisp_guarded/1, xal_push_bind_vals/2, xal_push_cond_clauses/2, xal_when_kw_p/1, xal_split_match_clause/1, xal_push_case_clauses/2, xal_push_match_clauses/2, xal_impure_op_p/1, xal_pure_special_p/1, xal_builtin_arity_range/1, xal_arity_error_text/3, xal_builtin_arity_problem/2, xal_pure_builtin_p/1, xal_rest_sym_p/1, xal_let_lhs_parts/1, xal_let_lhs_sym/1, xal_let_binds_no_dup_p/2, xal_aval_guard_supported_p/1, xal_opt_types_aval_guard_supported_p/1, xal_valid_let_binds_eff_p/3, xal_valid_let_binds_p/2, xal_mv_binder_syms/2, xal_valid_mv_binders_p/4, xal_parse_lambda_params_loop/4, xal_parse_lambda_form/1, xal_valid_clauses_p/1, xal_pure_add_sym/2, xal_pure_add_syms/2, xal_pure_add_pat_vars_list/3, xal_pure_add_pat_vars/3, xal_pure_push/3, xal_key_parts_size/3, xal_key_size/3, xal_map_literal_keys_ok/2, xal_verified_keys_p/2, xal_key_refine_then/2, xal_pure_push_let_loop/5, xal_pure_push_let/5, xal_pure_push_cond_clauses_rev/3, xal_pure_push_case_clauses_rev/3, xal_pure_push_match_clauses_rev/4, xal_check_expr_pure_loop/7, xal_bang_base_p/1, xal_unbang_type_str/1, xal_known_type_sym_p/1, xal_i64_type_p/1, xal_f64_type_p/1, xal_all_i64_types_p/1, xal_struct_raw_i64_p/1, xal_struct_raw_f64_p/1, xal_struct_guard_pred/2, xal_unwrap_opt_type/2, xal_unwrap_struct_type/2, xal_fn_i64_guard/3, xal_field_conds/5, xal_data_ctor_wrap/4, xal_data_ctor_names/3, xal_data_ctor_lets/2, xal_parse_param_list_loop/6, xal_parse_param_list_with/2, xal_parse_param_list/1, xal_arrow_sym_p/1, xal_sym_bang_p/1, xal_cap_name_valid_p/1, xal_eff_var_sym_p/1, xal_eff_has_concrete_cap_p/1, xal_type_has_future_p/1, xal_type_has_impure_fn_p/1, xal_type_pure_ok_p/1, xal_opt_types_pure_ok_p/1, xal_variants_types_pure_ok_p/1, xal_fn_eff_list_valid_p/3, xal_fn_eff_spec_valid_with_p/3, xal_fn_eff_spec_valid_p/2, xal_fn_eff_spec_shape_p/1, xal_cap_form_p/1, xal_parse_one_cap_with/2, xal_parse_one_cap/1, xal_parse_cap_list_loop_with/5, xal_parse_fn_cap_spec_with/2, xal_parse_fn_cap_spec/1, xal_type_expr_list_eff_p/4, xal_type_expr_list_p/3, xal_or_member_list_eff_p/4, xal_type_expr_p_with_eff/5, xal_rest_list_type_p/3, xal_type_expr_p_with/4, xal_type_expr_p/2, xal_type_expr_head_p/2, xal_ret_mentions_result_loop/1, xal_ret_mentions_result_p/1, xal_ret_pred_head_p/1, xal_tparams_has_name_p/2, xal_split_ret_refinement_in/4, xal_split_ret_refinement_with/2, xal_split_contracts_loop/4, xal_reserved_type_name_p/1, xal_tparam_sym_valid_p/1, xal_parse_tparams_checked/4, xal_parse_defun_tparams_checked/6, xal_parse_defun_header_checked/1, xal_parse_type_alias_header_checked/1, xal_parse_defun_form_with/2, xal_parse_defun_form/1, xal_check_tparams_loop/2, xal_type_decl_name_valid_p/1, xal_parse_type_header/1, xal_collect_type_names_loop/2, xal_defstruct_raw_fields_with/3, xal_parse_defstruct_form_with/2, xal_parse_defstruct_form/1, xal_parse_data_variant/1, xal_parse_data_variants_loop/2, xal_parse_data_form/1, xal_last_slash_loop/3, xal_mod_split_prefix/1, xal_sym_perm/1, xal_struct_op_sym_make/1, xal_struct_op_sym_pred/1, xal_struct_op_sym_get/2, xal_struct_op_sym_set/2, xal_allow_struct_fields/3, xal_allow_data_variants/2, xal_collect_allowed_ops_loop/5, xal_collect_vmap_from_parsed/2, xal_tmap_with_tparams/2, xal_check_opt_types_valid_eff_p/5, xal_check_opt_types_valid_with_p/3, xal_check_opt_types_valid_p/2, xal_check_variants_types_valid_eff_p/3, xal_check_variants_types_valid_p/2, xal_collect_all_tparams_tmap/2, xal_ta_id_subst/2, xal_ta_bind_subst/3, xal_ta_charge_size/2, xal_ta_expand_type_list_budget/7, xal_ta_make_opt/1, xal_canon_prim_sym/1, xal_canon_prim_type_list/2, xal_canon_prim_type_expr/1, xal_type_member_p/2, xal_type_is_unique_p/1, xal_ta_flatten_or/3, xal_ta_expand_type_budget/6, xal_ta_expand_type/5, xal_ta_expand_params/5, xal_ta_expand_let_binds/5, xal_ta_expand_mv_binders/5, xal_ta_expand_cond_cls/5, xal_ta_expand_case_cls/5, xal_ta_expand_match_cls/5, xal_ta_expand_expr_list/5, xal_ta_expand_expr/4, xal_ta_expand_struct_fields/5, xal_ta_expand_data_vars/5, xal_ta_collect_loop/6, xal_ta_validate_all/4, xal_ta_rw_forms_loop/5, xal_has_sym_loop/2, xal_has_norm_type_sym_loop/1, xal_expand_type_aliases/1, xal_param_dup_ci_p/2, xal_verify_purity_with_parsed/6, xal_modeled_name_conflict/1, xal_verify_purity_and_parse/1, xal_verify_purity_loop/1, xal_reg_variants_loop/4, xal_reg_struct_ops_fields/5, xal_reg_struct_ops/2, xal_collect_parsed_loop/10, xal_add_uniq/2, xal_collect_calls_loop/3, xal_build_callgraph_loop/3, xal_build_noself_cg_loop/3, xal_scc_trim/2, xal_scc_close/4, xal_scc_scan/7, xal_scc_nonterminal_edge_p/2, xal_find_cycles_loop/4, xal_find_cycles/2, xal_deps_ready_p/3, xal_topo_pick/5, xal_topo_sort_loop/5, xal_build_allowed_map/2, xal_topo_sort/2, xal_check_dup_variants_in_vs/3, xal_check_dup_tdecls_loop/3, xal_tdecl_name/1, xal_build_tdecl_name_map/2, xal_collect_ty_deps/4, xal_collect_tylist_deps/4, xal_collect_variants_deps/4, xal_build_tdecl_deps/3, xal_tdecl_topo_pick/5, xal_tdecl_topo_sort_loop/5, xal_topo_sort_tdecls/1, xal_fx_mod_const/0, xal_fx_half_const/0, xal_div_op_p/1, xal_fx_div_op_p/1, xal_zero_lit_p/2, xal_nonzero_lit_p/2, xal_int_bin_only_op_p/1, xal_int_arith_op_p/1, xal_int_cmp_op_p/1, xal_pure_int_cond_p/2, xal_pure_int_args_p/2, xal_pure_int_binds_p/3, xal_bind_names/2, xal_pure_int_expr_p/2, xal_defun_pure_int_p/1, xal_lean_keyword_p/1, xal_is_ident_char/1, xal_san_char/1, xal_san_loop/5, xal_lean_ident/1, xal_var_encode_loop/5, xal_lean_var/1, xal_esc_loop/5, xal_lean_str/1, xal_data_tag/2, xal_lean_int/1, xal_aval_ctor_pats/0, xal_decaval_fragments/2, xal_decaval_offdiag_inner/3, xal_decaval_offdiag_loop/3, xal_emit_decaval_offdiag/0, xal_emit_prelude_body/0, xal_emit_prelude/1, xal_emit_prelude_exports/0, xal_emit_prelude_import/1, xal_tenv_smap/1, xal_tenv_dmap/1, xal_tenv_vmap/1, xal_tenv_sop/1, xal_emit_datum_list/2, xal_emit_datum/1, xal_emit_expr_list/6, xal_fold_left/3, xal_fold_right_rev/3, xal_emit_progn/5, xal_emit_and/5, xal_emit_or/5, xal_emit_cond_default_p/4, xal_emit_cond/5, xal_valid_case_clauses_p/2, xal_case_key_list/2, xal_case_key_alts/2, xal_emit_case_clauses/5, xal_desugar_list_pat_rev/2, xal_desugar_list_pat/1, xal_aval_pat_vec_conds/6, xal_aval_join_pat_conds/1, xal_aval_or_conds/5, xal_aval_pat_conds/5, xal_aval_pat_vec_binds/7, xal_aval_pat_binds/6, xal_aval_wrap_binds_rev/2, xal_pat_list_has_adt_p/2, xal_pat_has_adt_p/2, xal_match_has_adt_p/2, xal_pat_or_lit_t_p/1, xal_tag_match_clauses/3, xal_match_expand_or_tagged_rev/3, xal_match_expand_or_clauses_rev/3, xal_or_pat_flat_alts/2, xal_digest_step/3, xal_digest_bytes/7, xal_arm_digest/3, xal_match_pat_test_as/4, xal_match_pat_test/3, xal_emit_or_guard_alts/7, xal_dist_pat_or/2, xal_dist_pat_or_alts/3, xal_dist_pat_args/2, xal_cart_cons_pats/4, xal_cons_each_tail/4, xal_wrap_ctor_arg_lists/3, xal_emit_match_clauses/6, xal_emit_match/6, xal_remove_sym/3, xal_remove_syms/2, xal_emit_let_star/6, xal_let_param_names/2, xal_let_val_exprs/6, xal_emit_let/6, xal_emit_mv_tmp_binds/3, xal_emit_mv_vars/4, xal_aval_data_tag_preds/3, xal_aval_union_member_pred/2, xal_aval_union_preds/3, xal_aval_type_pred_fn/2, xal_aval_wrap_val_guard/5, xal_aval_wrap_params_guards/5, xal_aval_wrap_ret_guard_def/3, xal_emit_mv_let/7, xal_emit_map_lit/2, xal_builtin_unary/1, xal_builtin_binary/1, xal_builtin_ternary/1, xal_emit_lambda_capture_vals/4, xal_emit_lambda_guarded/5, xal_emit_expr/5, xal_fx_bin_int_fn/1, xal_fx_cmp_op_p/1, xal_int_op_str/1, xal_emit_int_args/2, xal_fold_infix/3, xal_emit_int_let_star/2, xal_int_let_val_exprs/2, xal_emit_int_let/2, xal_emit_int_expr/1, xal_fmt_params_loop/3, xal_lean_pascal_loop/5, xal_lean_pascal_ident/1, xal_lean_type_ident/1, xal_lean_variant_ident/1, xal_scalar_kind/1, xal_list_kind_p/1, xal_kind_targs/1, xal_type_kind_list/6, xal_type_kind_in/5, xal_type_kind/3, xal_field_type_kind_in/4, xal_aval_field_guarded_p/5, xal_any_aval_field_guarded_p/5, xal_field_type_kind/3, xal_kind_lean_args/2, xal_kind_lean_type_inner/2, xal_kind_lean_type/1, xal_type_to_lean_args/5, xal_type_to_lean_inner/5, xal_type_to_lean/3, xal_type_to_lean_top/3, xal_type_decidable_eq_memo/6, xal_decl_decidable_eq_memo/6, xal_all_decidable_eq_memo/6, xal_all_decidable_eq_p_with/5, xal_kind_list_decidable_eq_p/3, xal_tyexpr_has_bool_p/4, xal_tyexpr_list_has_bool_p/4, xal_variants_have_bool_p/4, xal_kind_decidable_eq_p/3, xal_fmt_doc_params_loop/6, xal_emit_defun_doc/3, xal_fmt_tparam_binders_loop/2, xal_fmt_tparam_app_loop/2, xal_struct_field_lines/6, xal_struct_mk_elems/2, xal_struct_acc_fns/8, xal_struct_wilds/2, xal_emit_struct/3, xal_data_ctor_params/6, xal_tparam_ident_clash_p/2, xal_data_variant_lines/6, xal_data_decidable_eq_memo/6, xal_data_decidable_eq_p_with/5, xal_emit_data/3, xal_emit_type_decls_loop/4, xal_vt_get_nz_map/2, xal_vt_is_nz_p/3, xal_vt_mark_nz/3, xal_vt_get_fix_map/1, xal_vt_is_fix_p/2, xal_vt_mark_fix/2, xal_i64vec_max_len/0, xal_i32vec_max_len/0, xal_f32vec_max_len/0, xal_u8vec_max_len/0, xal_i64_min_val/0, xal_i64_max_val/0, xal_i32_min_val/0, xal_i32_max_val/0, xal_vt_get_map_k/2, xal_vt_get_list_k/2, xal_vt_is_nonneg_p/2, xal_vt_mark_nonneg/2, xal_vt_is_cap_ok_p/2, xal_vt_mark_cap_ok/2, xal_alist_has_pair_p/3, xal_alist_drop_sym/3, xal_alist_get_sym/2, xal_vt_mark_lt_vlen/3, xal_vt_is_lt_vlen_p/3, xal_vt_mark_le_vlen/3, xal_vt_is_le_vlen_p/3, xal_vt_get_vlen_min/2, xal_vt_mark_vlen_min/3, xal_vt_get_vlen_exact/2, xal_vt_mark_vlen_exact/3, xal_vt_mark_vlen_alias/3, xal_vt_mark_eq_vlen/3, xal_vt_get_vlen_sym/2, xal_vt_link_vlen_sym_loop/5, xal_vt_mark_vlen_sym/3, xal_vt_get_ibound/2, xal_vt_refine_ibound/4, xal_map_drop_vlen_sym_val/4, xal_vt_clear_nz/2, xal_vt_clear_syms/2, xal_vt_put_var/3, xal_vec_len_op_max/1, xal_vec_base_sym/2, xal_i64vec_base_sym/2, xal_vec_len_expr_sym/2, xal_i64vec_len_expr_sym/2, xal_const_int_val/1, xal_safe_const_for_cmp/2, xal_safe_bound_for_cmp/2, xal_expr_ibound/2, xal_vec_make_max/1, xal_literal_list_elems/1, xal_vec_from_list_max/1, xal_vec_known_len_range/2, xal_i64vec_known_min_len/2, xal_vec_expr_len_sym/2, xal_eq_vlen_reach_loop/4, xal_eq_vlen_neighbors/3, xal_vec_same_len_p/3, xal_vt_bind_i64vec_info_in/5, xal_vt_bind_i64vec_info/4, xal_vt_add_cmp_bounds/5, xal_vt_get_fix61_fns/1, xal_vt_is_fix61_call_p/2, xal_fix61_expr_list_p/2, xal_fix61_expr_p/2, xal_vt_add_nz_from_not_or/2, xal_vt_add_nz_from_preds/2, xal_vt_add_nz_from_pred/2, xal_div_divisor_safe_p/3, xal_vec_len_arg_safe_p/3, xal_i64_val_safe_p/2, xal_i32_val_safe_p/2, xal_u8_val_safe_p/2, xal_f32_args_safe_p/2, xal_f32_val_safe_p/2, xal_vec_elems_safe_p/4, xal_vec_from_list_safe_p/4, xal_vec_idx_safe_p/3, xal_i64vec_idx_safe_p/3, xal_vec_start_safe_p/3, xal_vec_safe_op_p/1, xal_vec_safe_p/3, xal_i64vec_safe_p/3, xal_typed_param_kinds/4, xal_make_tp_env/3, xal_field_kinds_list_in/5, xal_field_kinds_list/4, xal_unify_typelist/6, xal_unify_type_term/6, xal_resolve_targs_from_map/3, xal_typed_infer_ctor_args/8, xal_contract_infer_ctor_args/8, xal_taint_kind/1, xal_utd_p/1, xal_strip_utd/1, xal_utd_kind/1, xal_utd_int_p/1, xal_kind_boundary_ok_p/3, xal_kind_join/2, xal_int_operand_pair_ok_p/3, xal_int_arith_kind/1, xal_utd_arith_fold/3, xal_int_arith_term/3, xal_int_kinds_loop/1, xal_boolish_p/1, xal_real_bool_head_p/2, xal_taint_result/3, xal_kinds_all_real_p/1, xal_last_kind/1, xal_andor_kind/2, xal_typed_bool_operands/6, xal_contract_bool_operands/5, xal_typed_bind_vars/4, xal_fmt_typed_params_loop/3, xal_typed_arith_op/1, xal_typed_cmp_op/1, xal_typed_expr_list/6, xal_int_args_typed/6, xal_typed_call_args/6, xal_collect_let_bound_set/2, xal_typed_let_binds_in/9, xal_typed_let_binds/8, xal_typed_let_star_emit/3, xal_typed_progn/5, xal_typed_cond_default_p/3, xal_typed_cond/5, xal_typed_case_one_key/3, xal_typed_case_keys_cond/4, xal_typed_case_clauses/8, xal_typed_case/6, xal_pat_list_irrefutable_p/2, xal_pat_catch_all_like_p/2, xal_pat_irrefutable_p/2, xal_pat_top_ctor_covered/2, xal_all_variants_covered_p/2, xal_clauses_have_fallback_p/2, xal_clauses_collect_top_ctors/3, xal_filter_missing_unguarded/3, xal_typed_match_subpats/6, xal_typed_match_pat/6, xal_literal_pat_p/1, xal_typed_match_pat_core/7, xal_pat_bool_lit/1, xal_match_cov_complete_p/4, xal_pat_wild_or_p/2, xal_pats_any_wild_or_p/2, xal_pat_ctor_refut_p/2, xal_pats_any_ctor_refut_p/2, xal_prescan_nested_pat/3, xal_prescan_ctor_arg/4, xal_prescan_arg_or/4, xal_prescan_ctor_args/5, xal_prescan_top_pat/3, xal_prescan_top_or/3, xal_match_has_unsafe_nested_catchall_p/3, xal_eta_field_kinds/4, xal_eta_flat_binders/4, xal_typed_match_ctor_eta/6, xal_syms_to_map/2, xal_expr_mentions_any_sym_work/2, xal_match_clauses_have_guard_p/1, xal_match_clauses_bind_sym_p/3, xal_repeat_pat/3, xal_map_car_pats/2, xal_first_adt_in_pats/2, xal_any_all_irref_row_p/2, xal_spec_rows_ctor/5, xal_filter_irref_col0/3, xal_all_variants_rows_cov_p/4, xal_subpat_rows_exhaustive_p/3, xal_pats_to_rows/2, xal_adt_pats_exhaustive_p/3, xal_typed_match_wrap_acc/7, xal_typed_match_guard_alts/11, xal_typed_match_rem_expr/10, xal_typed_match_clauses_with/15, xal_typed_match/6, xal_typed_vec_len_kind_p/1, xal_typed_as_float/4, xal_typed_float_list/5, xal_typed_int_list/6, xal_expr_has_tsigs_call_p/2, xal_typed_and_dep/4, xal_typed_or_dep/4, xal_emit_par_let_rebinds/3, xal_emit_par_let_temps/5, xal_typed_expr/6, xal_typed_expr_core/6, xal_contract_arith_op/1, xal_type_avalfree_p_with/5, xal_all_avalfree_p_with/5, xal_data_avalfree_p_with/5, xal_kind_list_avalfree_p/3, xal_kind_avalfree_p/3, xal_comparison_kind_p/3, xal_contract_cmp_prop_op/1, xal_contract_term_list/6, xal_int_args_contract/6, xal_contract_call_args/6, xal_contract_let_binds_in/9, xal_contract_progn_term/5, xal_contract_progn_prop/4, xal_contract_let_binds/8, xal_contract_var/2, xal_contract_as_float/4, xal_contract_float_list/5, xal_contract_int_list/6, xal_contract_term/5, xal_contract_term_core/5, xal_contract_prop_list/5, xal_contract_prop_and_list/5, xal_contract_prop_and_dep/4, xal_contract_prop_or_dep/4, xal_contract_prop/4, xal_contract_req_params/6, xal_rec_req_binders/6, xal_rec_req_names/3, xal_fmt_param_names/2, xal_expr_mentions_sym_work/2, xal_collect_typed_callees_loop/6, xal_try_emit_spec_theorem/15, xal_dec_atom/4, xal_dec_nonneg_obligations/5, xal_dec_list/5, xal_emit_termination_by/4, xal_has_data_param_p/1, xal_map_del_syms/2, xal_try_emit_typed_defun/7, xal_tenv_with_tparams/2, xal_emit_nonfuel_defun/5, xal_emit_mutual_defun/3, xal_emit_wrapper_defun/3, xal_emit_nonfuel_defun_arena/5, xal_emit_nonfuel_defuns_loop/6, xal_emit_defuns_loop/5, xal_emit_rec_typed_arena/6, xal_emit_rec_typed_loop/7, xal_law_is_int_p/3, xal_law_callees_bfs/5, xal_emit_law/5, xal_emit_laws_loop/6, xal_split_defuns_loop/6, xal_check_dup_pvars_or/4, xal_or_alt_vars/3, xal_or_alt_vars_list/3, xal_keys_in_p/2, xal_check_or_alts_sym/2, xal_check_or_alts_sym_loop/3, xal_check_dup_pvars_list/4, xal_check_dup_pvars_pat/4, xal_expand_match_clauses_chk_work/2, xal_expand_match_clauses_chk/2, xal_pat_bool_lit_p/1, xal_pat_builtin_head_p/1, xal_check_one_adt_pat/4, xal_check_adt_pat_wf/4, xal_pat_adt_type/2, xal_match_exhaust_step/13, xal_pats_disjoint_p/3, xal_pat_seq_kind_p/2, xal_pats_disjoint_list_p/3, xal_pat_ctor_name/2, xal_pat_disjoint_all_p/3, xal_or_alts_disjoint_p/2, xal_check_guarded_or/3, xal_check_match_dups_clauses/5, xal_check_match_dups_loop/2, xal_collect_match_stk_loop/3, xal_check_match_dups_forms/3, xal_check_unique_sanitized_syms/3, xal_reg_top_name/4, xal_check_struct_op_names/3, xal_check_variants_sanitized/4, xal_check_tdecls_collisions/4, xal_reg_sibling_name/4, xal_check_defuns_collisions/3, xal_check_laws_collisions/3, xal_scope_push/3, xal_scope_let/4, xal_scope_pattern_vars/3, xal_scope_pattern_list/3, xal_scope_clauses/5, xal_scope_cond_clauses/3, xal_check_call_scope_loop/2, xal_check_defun_scopes/2, xal_check_law_scopes/2, xal_check_lean_collisions/4, xal_safe_eq_imm_p/1, xal_check_div0_loop/1, xal_check_div0_forms/2, xal_bind_i64_params_only/6, xal_collect_pat_vars_list/3, xal_collect_pat_vars/3, xal_extract_bind_syms/2, xal_check_i64vec_list/4, xal_audit_infer_val_kind/2, xal_check_i64vec_let_binds_in/7, xal_check_i64vec_let_binds/6, xal_check_i64vec_cond/4, xal_check_i64vec_match_clauses/5, xal_check_i64vec_expr/4, xal_check_i64vec_reqs/4, xal_has_vec_safe_op_loop/1, xal_check_i64vec_defuns/4, xal_check_i64vec_laws/2, xal_check_i64vec_top_other/2, xal_check_i64vec_parsed/4, xal_check_i64vec_top_nondefuns/3, xal_check_i64vec_forms/4, xal_mod_seg_start_p/1, xal_mod_seg_char_p/1, xal_mod_valid_seg_loop/3, xal_mod_valid_seg_p/1, xal_mod_valid_name_loop/5, xal_mod_valid_name_p/1, xal_mod_has_forms_p/1, xal_mod_check_no_slash_sym/2, xal_mod_str_list_to_map/2, xal_mod_sym_list_to_str_map/2, xal_mod_merge_maps/3, xal_mod_collect_body_tnames/2, xal_mod_field_name_sym/1, xal_mod_add_struct_defs/3, xal_mod_add_data_var_defs/3, xal_mod_add_data_vars/5, xal_mod_add_exports_loop/3, xal_mod_scan_body/8, xal_mod_verify_exports/4, xal_mod_collect_loop/7, xal_mod_fmt_cycle_loop/3, xal_mod_push_cycle_deps/3, xal_mod_cycle_dfs_loop/5, xal_mod_init_cycle_stk/2, xal_mod_check_cycles/2, xal_mod_parse_only_list/4, xal_mod_parse_imp_opts/6, xal_mod_bind_unqual_keys/5, xal_mod_process_import/6, xal_mod_type_arity_in_mod/3, xal_mod_is_exported_type_p/3, xal_mod_is_nullary_adt_p/2, xal_mod_is_adt_ctor_p/3, xal_mod_rw_sym/4, xal_mod_collect_typs_unqual/4, xal_mod_all_types_env/1, xal_mod_to_sym_tmap/3, xal_mod_type_arity_sym/2, xal_mod_type_expr_list_p/3, xal_mod_or_member_list_p/3, xal_mod_type_expr_p_with/4, xal_mod_type_expr_p/2, xal_mod_looks_like_type_p/2, xal_mod_rw_type_list/4, xal_mod_rw_type_eval/4, xal_mod_rw_type_cont/4, xal_mod_rw_type/3, xal_mod_pat_eval/5, xal_mod_pat_list/4, xal_mod_pat_cont/4, xal_mod_rw_mv_binders/4, xal_mod_rw_bnd_pair/3, xal_mod_bnd_var_name/1, xal_mod_add_bnds_lex/2, xal_mod_rw_params_loop/4, xal_mod_rw_params/3, xal_mod_rw_expr_list/4, xal_mod_rw_cond_step/5, xal_mod_rw_case_step/5, xal_mod_rw_match_step/5, xal_mod_rw_expr_eval/4, xal_mod_rw_expr_cont/4, xal_mod_rw_expr/3, xal_mod_rw_exprs_loop/4, xal_mod_ret_is_refinement_p/2, xal_mod_rw_ret_sig/3, xal_mod_split_defun_sig/1, xal_mod_rw_contracts_body/4, xal_mod_rw_struct_fields/4, xal_mod_rw_data_vars/5, xal_mod_rw_top_hdr/2, xal_mod_rw_def_form/2, xal_mod_rw_law_form/2, xal_mod_rw_top_list/4, xal_expand_modules/1, xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_translate_program_opts/3, xal_translate_program/2, xal_t9c_desugar/1, xal_resolve_lean/1, xal_st_run_lean_opts/6, xal_st_build_prelude/4, xal_st_report/3, xal_st_skip/1, xal_st_all_rejected_p/1, xal_st_all_parse_fail_p/1, xal_st_purity_reject/0, xal_st_allowed_axiom_p/1, xal_st_ax_items_ok_p/3, xal_trim_left_ws/3, xal_st_axioms_allowed_loop/2, xal_st_no_sorry_ax_p/2, xal_st_no_warn_p/2, xal_st_get_lean_res/6, xal_st_lean_worker/5, xal_st_spawn_lean_workers/7, xal_st_dispatch_init/4, xal_st_fail_queued/3, xal_st_init_live/2, xal_st_pool_loop/6, xal_st_run_lean_pool/6, xal_st_collect_jobs/2, xal_st_prep_live/3, xal_st_finish_live/5, xal_st_prep_typed/3, xal_st_finish_typed/5, xal_st_prep_contracts/3, xal_st_finish_contracts/5, xal_st_prep_adt/3, xal_st_finish_adt/5, xal_st_prep_decreases/3, xal_st_finish_decreases/5, xal_st_prep_hardening/3, xal_st_finish_hardening/5, xal_st_prep_sprint234/3, xal_st_finish_sprint234/5, xal_st_fid_pos_checks/0, xal_st_fid_tac_decide/0, xal_st_fid_entry/5, xal_st_fid_entry_shape/5, xal_st_fid_table/0, xal_st_fid_pos_lines/1, xal_st_fid_neg_lines/1, xal_st_count_nl/4, xal_st_digit_p/1, xal_st_digits_back/2, xal_st_err_lines_loop/4, xal_st_err_lines/1, xal_st_sublist_p/2, xal_st_seq_lines/3, xal_st_next_err/3, xal_st_any_contains_p/2, xal_st_refutation_kind_p/1, xal_st_kinds_loop/3, xal_st_err_kinds_ok/1, xal_st_fid_prep_neg/4, xal_st_fid_eval_neg/2, xal_st_prep_model_fidelity/3, xal_st_finish_model_fidelity/5, xal_st_translates_with_p/3, xal_st_reader_corpus/0, xal_st_reader_float_bad/0, xal_st_reader_all_agree_p/1, xal_st_reader_parity/0, xal_st_kernel_trust_reject/0, xal_st_bare_ctor_reject/0, xal_st_sound2_entries/0, xal_st_sound2_plain/0, xal_st_sound2_plain_lines/1, xal_st_prep_soundness2/3, xal_st_finish_soundness2/5, xal_st_prep_thread/3, xal_st_finish_thread/5, xal_st_callgraph_cycles/0, xal_st_r5_soundness/0, xal_st_all_rejected_with_p/2, xal_st_prep_wave2/3, xal_st_finish_wave2/5, xal_st_ta_pos_src/0, xal_st_ta_extract_negs/0, xal_st_ta_kernel_negs/0, xal_st_ta_negs_refuted_p/5, xal_st_prep_types_audit/3, xal_st_finish_types_audit/5, xal_st_t7_pos_src/0, xal_st_t7_neg_srcs/0, xal_st_t7_kernel_negs/0, xal_st_prep_t7_types/3, xal_st_finish_t7_types/5, xal_st_r6_pos_src/0, xal_st_r6_extract_negs/0, xal_st_prep_r6/3, xal_st_finish_r6/5, xal_st_w8_pos_src/0, xal_st_w8_extract_negs/0, xal_st_w8_kernel_negs/0, xal_st_prep_w8/3, xal_st_finish_w8/5, xal_st_t9a_pos_src/0, xal_st_t9a_extract_negs/0, xal_st_t9a_kernel_negs/0, xal_st_prep_t9a_types/3, xal_st_finish_t9a_types/5, xal_run_self_test_serial/2, xal_run_self_test_parallel/4, xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_run_extract_file/1, xa_cli_main/0]).
@@ -1536,29 +1536,32 @@ xal_check_expr_pure_loop(Stk, Ctx, Allowed, Effects, Vmap, Tmap, Epset) ->
                                                                             end;
                                                                             false -> case ((not (Effects =:= nil orelse Effects =:= [])) andalso maps:is_key(Hd, Effects)) of
                                                                                 true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": pure code cannot call effectful function " ++ al_str(Hd) ++ " (" ++ maps:get(Hd, Effects, nil) ++ ")"));
-                                                                                false -> case (al_truthy(xal_proper_list_p(al_cdr(Expr))) andalso
-                                                                                    al_truthy(xal_pure_builtin_p(Hd)) andalso
-                                                                                    (not maps:is_key(Hd, Bnd)) andalso
-                                                                                    (not ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) andalso
-                                                                                    al_truthy(xal_builtin_arity_problem(Hd, al_cdr(Expr)))) of
-                                                                                    true -> al_cons(nil, xal_builtin_arity_problem(Hd, al_cdr(Expr)));
-                                                                                    false -> case (al_truthy(xal_pure_special_p(Hd)) orelse
-                                                                                        al_truthy(xal_pure_builtin_p(Hd)) orelse
-                                                                                        ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) of
-                                                                                        true -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
-                                                                                            true ->
-                                                                                                xal_check_expr_pure_loop(
-                                                                                                    xal_pure_push(lists:reverse(al_cdr(Expr)), Bnd, Rem),
-                                                                                                    Ctx,
-                                                                                                    Allowed,
-                                                                                                    Effects,
-                                                                                                    Vmap,
-                                                                                                    Tmap,
-                                                                                                    Epset
-                                                                                                );
-                                                                                            false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": improper call form (" ++ al_str(Hd) ++ " ...)"))
-                                                                                        end;
-                                                                                        false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": disallowed or unmodeled op (" ++ al_str(Hd) ++ " ...)"))
+                                                                                false -> case ((Hd =:= 'ffi-callback') andalso (not maps:is_key(Hd, Bnd))) of
+                                                                                    true -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi"));
+                                                                                    false -> case (al_truthy(xal_proper_list_p(al_cdr(Expr))) andalso
+                                                                                        al_truthy(xal_pure_builtin_p(Hd)) andalso
+                                                                                        (not maps:is_key(Hd, Bnd)) andalso
+                                                                                        (not ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) andalso
+                                                                                        al_truthy(xal_builtin_arity_problem(Hd, al_cdr(Expr)))) of
+                                                                                        true -> al_cons(nil, xal_builtin_arity_problem(Hd, al_cdr(Expr)));
+                                                                                        false -> case (al_truthy(xal_pure_special_p(Hd)) orelse
+                                                                                            al_truthy(xal_pure_builtin_p(Hd)) orelse
+                                                                                            ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) of
+                                                                                            true -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
+                                                                                                true ->
+                                                                                                    xal_check_expr_pure_loop(
+                                                                                                        xal_pure_push(lists:reverse(al_cdr(Expr)), Bnd, Rem),
+                                                                                                        Ctx,
+                                                                                                        Allowed,
+                                                                                                        Effects,
+                                                                                                        Vmap,
+                                                                                                        Tmap,
+                                                                                                        Epset
+                                                                                                    );
+                                                                                                false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": improper call form (" ++ al_str(Hd) ++ " ...)"))
+                                                                                            end;
+                                                                                            false -> al_cons(nil, ("purity violation in " ++ Ctx ++ ": disallowed or unmodeled op (" ++ al_str(Hd) ++ " ...)"))
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -22882,6 +22885,15 @@ xal_t9c_head(F) ->
         false -> ""
     end.
 
+%% Push vector elements onto a worklist so the reserved-namespace scan inspects vector literals too.
+% local
+% -spec xal_t9c_push_vec(any(), integer(), list(any())) -> list(any()).
+xal_t9c_push_vec(V, I, Stk) ->
+    case (I < 0) of
+        true -> Stk;
+        false -> xal_t9c_push_vec(V, al_wrap((I - 1)), al_cons(al_at(V, I), Stk))
+    end.
+
 %% First symbol anywhere in the worklist that invades the generated `__xat_` namespace, or nil when user code
 %% leaves the reserved namespace alone.
 % local
@@ -22891,11 +22903,14 @@ xal_t9c_reserved_hit(Stk) ->
         true -> nil;
         false -> case (is_atom(al_car(Stk)) andalso
             (not al_null(al_car(Stk))) andalso
-            al_truthy(xal_str_contains_p(al_str(al_car(Stk)), "__xat_"))) of
+            al_truthy(xal_str_contains_p(string:lowercase(al_str(al_car(Stk))), "__xat_"))) of
             true -> al_str(al_car(Stk));
             false -> case al_pairp(al_car(Stk)) of
                 true -> xal_t9c_reserved_hit([caar(Stk) | al_cons(cdar(Stk), al_cdr(Stk))]);
-                false -> xal_t9c_reserved_hit(al_cdr(Stk))
+                false -> case al_vecp(al_car(Stk)) of
+                    true -> xal_t9c_reserved_hit(xal_t9c_push_vec(al_car(Stk), al_wrap((al_len(al_car(Stk)) - 1)), al_cdr(Stk)));
+                    false -> xal_t9c_reserved_hit(al_cdr(Stk))
+                end
             end
         end
     end.
@@ -22915,7 +22930,7 @@ xal_t9c_has_bang(Stk) ->
         end
     end.
 
-%% A 2-element list anywhere in a def header tail is the `(tyvar Trait)` marker of a constrained generic.
+%% A 2+-element list anywhere in a def header tail is the `(tyvar Trait ...)` marker of a constrained generic.
 % local
 % -spec xal_t9c_has_constraint_p(any()) -> boolean().
 xal_t9c_has_constraint_p(Xs) ->
@@ -22923,7 +22938,7 @@ xal_t9c_has_constraint_p(Xs) ->
         true -> nil;
         false -> case (al_pairp(al_car(Xs)) andalso
             al_truthy(xal_proper_list_p(al_car(Xs))) andalso
-            (xal_proper_list_len(al_car(Xs)) =:= 2)) of
+            (xal_proper_list_len(al_car(Xs)) >= 2)) of
             true -> true;
             false -> xal_t9c_has_constraint_p(al_cdr(Xs))
         end
@@ -23415,10 +23430,27 @@ xal_t9c_decl_names(Forms, Acc) ->
             end
     end.
 
+%% True when at least one typed parameter of a trait method carries the trait's type variable.
+% local
+% -spec xal_t9c_params_have_tv_p(any(), string()) -> boolean().
+xal_t9c_params_have_tv_p(Ps, Tvlow) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ty = al_nth(1, al_car(Ps)),
+            (is_atom(Ty) andalso
+                (not (Ty =:= nil orelse Ty =:= [])) andalso
+                (string:lowercase(al_str(Ty)) =:= Tvlow))
+        end) of
+            true -> true;
+            false -> xal_t9c_params_have_tv_p(al_cdr(Ps), Tvlow)
+        end
+    end.
+
 %% Validates one bodyless trait method spec and records its name, parameters, return type and contracts.
 % local
-% -spec xal_t9c_parse_method(any(), atom(), #{string() => boolean()}) -> xal_respair().
-xal_t9c_parse_method(M, Tname, Decls) ->
+% -spec xal_t9c_parse_method(any(), atom(), string(), #{string() => boolean()}) -> xal_respair().
+xal_t9c_parse_method(M, Tname, Tvlow, Decls) ->
     case (not ((is_list(M) andalso M =/= []) andalso
         al_truthy(xal_proper_list_p(M)) andalso
         (xal_proper_list_len(M) >= 4))) of
@@ -23437,7 +23469,10 @@ xal_t9c_parse_method(M, Tname, Decls) ->
                             Cs = al_cdr(al_cdr(al_cdr(al_cdr(M)))),
                             xal_let_ok(
                                 (ps(xal_t9c_parse_params(al_car(al_cdr(M)), What, #{}, nil)))(a__c(xal_t9c_only_contracts(Cs, What))),
-                                [al_cons(true, al_vec([al_car(M), ps, al_nth(3, M), Cs]))]
+                                [case (not al_truthy(xal_t9c_params_have_tv_p(ps, Tvlow))) of
+                                    true -> al_cons(nil, ("Trait error: " ++ What ++ " has no receiver parameter of type " ++ Tvlow));
+                                    false -> al_cons(true, al_vec([al_car(M), ps, al_nth(3, M), Cs]))
+                                end]
                             )
                         end
                     end
@@ -23448,14 +23483,14 @@ xal_t9c_parse_method(M, Tname, Decls) ->
 
 %% Collects a trait's method specs, enforcing name uniqueness inside the trait and across every declared trait.
 % local
-% -spec xal_t9c_parse_methods(any(), atom(), #{string() => string()}, #{string() => boolean()}, list(any())) -> xal_respair().
-xal_t9c_parse_methods(Ms, Tname, Owners, Decls, Acc) ->
+% -spec xal_t9c_parse_methods(any(), atom(), string(), #{string() => string()}, #{string() => boolean()}, list(any())) -> xal_respair().
+xal_t9c_parse_methods(Ms, Tname, Tvlow, Owners, Decls, Acc) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> [true | al_cons(lists:reverse(Acc), Owners)];
         false -> case (not (is_list(Ms) andalso Ms =/= [])) of
             true -> al_cons(nil, ("Trait error: malformed method list in trait " ++ al_str(Tname)));
             false -> xal_let_ok(
-                (mr(xal_t9c_parse_method(al_car(Ms), Tname, Decls)))(),
+                (mr(xal_t9c_parse_method(al_car(Ms), Tname, Tvlow, Decls)))(),
                 [begin
                     Low = string:lowercase(al_str(al_at(mr, 0))),
                     case maps:is_key(Low, Owners) of
@@ -23464,6 +23499,7 @@ xal_t9c_parse_methods(Ms, Tname, Owners, Decls, Acc) ->
                             xal_t9c_parse_methods(
                                 al_cdr(Ms),
                                 Tname,
+                                Tvlow,
                                 al_put(Owners, Low, string:lowercase(al_str(Tname))),
                                 Decls,
                                 al_cons(mr, Acc)
@@ -23498,7 +23534,16 @@ xal_t9c_parse_trait(F, Owners, Decls) ->
                 false -> case (not al_truthy(xal_tparam_sym_valid_p(al_car(al_cdr(Hdr))))) of
                     true -> al_cons(nil, ("Trait error: invalid trait type parameter " ++ al_str(al_car(al_cdr(Hdr)))));
                     false -> xal_let_ok(
-                        (mr(xal_t9c_parse_methods(al_cdr(al_cdr(F)), al_car(Hdr), Owners, Decls, nil)))(),
+                        (mr(
+                            xal_t9c_parse_methods(
+                                al_cdr(al_cdr(F)),
+                                al_car(Hdr),
+                                string:lowercase(al_str(al_car(al_cdr(Hdr)))),
+                                Owners,
+                                Decls,
+                                nil
+                            )
+                        ))(),
                         [[true | al_cons(al_vec([al_car(Hdr), al_car(al_cdr(Hdr)), al_car(mr)]), al_cdr(mr))]]
                     )
                 end
@@ -23590,7 +23635,8 @@ xal_t9c_parse_member(D, What) ->
         end
     end.
 
-%% Builds the positional rename carrying a trait method's contracts onto one impl's parameter names.
+%% Builds the positional rename carrying a trait method's parameter names onto one impl's parameter names,
+%% keeping parameter renaming separate from type-variable substitution so value binders never become type names.
 % local
 % -spec xal_t9c_contract_sub(any(), any(), #{string() => any()}) -> #{string() => any()}.
 xal_t9c_contract_sub(Tps, Ips, Sub) ->
@@ -23604,8 +23650,345 @@ xal_t9c_contract_sub(Tps, Ips, Sub) ->
             )
     end.
 
+%% Collects the lowercase target names of a parameter rename map so inner binders colliding with them can be
+%% alpha-renamed away instead of capturing free occurrences of the renamed trait parameters.
+% local
+% -spec xal_t9c_contract_targets(any(), #{string() => boolean()}) -> #{string() => boolean()}.
+xal_t9c_contract_targets(Ips, Acc) ->
+    case (not (is_list(Ips) andalso Ips =/= [])) of
+        true -> Acc;
+        false ->
+            xal_t9c_contract_targets(
+                al_cdr(Ips),
+                al_put(Acc, string:lowercase(al_str(al_car(al_car(Ips)))), true)
+            )
+    end.
+
+%% Alpha-renames one local binder `(name [ty])` or `name` if it collides with `targets`, otherwise drops it from
+%% `psub` when it shadows a renamed trait parameter, and substitutes any type annotation with `tsub` only.
+% local
+% -spec xal_t9c_sc_binder(any(), #{string() => any()}, #{string() => any()}, #{string() => boolean()}, integer()) -> list(any()).
+xal_t9c_sc_binder(Bv, Psub, Tsub, Targets, Seq) ->
+    Typed = case (is_list(Bv) andalso Bv =/= []) of
+        true ->
+            case al_truthy(xal_proper_list_p(Bv)) of
+                true ->
+                    ((xal_proper_list_len(Bv) =:= 2) andalso is_atom(al_car(Bv)) andalso (not al_null(al_car(Bv))));
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Nm = case al_truthy(Typed) of
+        true -> al_car(Bv);
+        false -> case (is_atom(Bv) andalso (not (Bv =:= nil orelse Bv =:= []))) of
+            true -> Bv;
+            false -> nil
+        end
+    end,
+    case (Nm =:= nil orelse Nm =:= []) of
+        true -> al_vec([Bv, Psub, Targets, Seq]);
+        false ->
+            Low = string:lowercase(al_str(Nm)),
+            Nt = case al_truthy(Typed) of
+                true -> xal_t9c_subst(al_nth(1, Bv), Tsub);
+                false -> nil
+            end,
+            case maps:is_key(Low, Targets) of
+                true ->
+                    Fresh = al_sym(("__xat_cv_" ++ al_str(Seq))),
+                    Nbv = case al_truthy(Typed) of
+                        true -> [Fresh, Nt];
+                        false -> Fresh
+                    end,
+                    al_vec([
+                        Nbv,
+                        al_put(Psub, Low, Fresh),
+                        al_put(Targets, string:lowercase(al_str(Fresh)), true),
+                        al_wrap((Seq + 1))
+                    ]);
+                false ->
+                    Nbv_1 = case al_truthy(Typed) of
+                        true -> [Nm, Nt];
+                        false -> Nm
+                    end,
+                    al_vec([
+                        Nbv_1,
+                        case maps:is_key(Low, Psub) of
+                            true -> maps:remove(Low, Psub);
+                            false -> Psub
+                        end,
+                        Targets,
+                        Seq
+                    ])
+            end
+    end.
+
+%% Alpha-renames a list of parameter/bind binders for capture-avoiding contract substitution.
+% local
+% -spec xal_t9c_sc_binders(any(), #{string() => any()}, #{string() => any()}, #{string() => boolean()}, integer(), list(any())) -> list(any()).
+xal_t9c_sc_binders(Ps, Psub, Tsub, Targets, Seq, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> al_vec([xal_rev_append(Acc, Ps), Psub, Targets, Seq]);
+        false ->
+            R = xal_t9c_sc_binder(al_car(Ps), Psub, Tsub, Targets, Seq),
+            xal_t9c_sc_binders(
+                al_cdr(Ps),
+                al_at(R, 1),
+                Tsub,
+                al_at(R, 2),
+                al_at(R, 3),
+                al_cons(al_at(R, 0), Acc)
+            )
+    end.
+
+%% Alpha-renames variables bound inside a `match` pattern while leaving constructor heads and literals untouched.
+% local
+% -spec xal_t9c_sc_pat(any(), #{string() => any()}, #{string() => boolean()}, integer()) -> list(any()).
+xal_t9c_sc_pat(Pat, Psub, Targets, Seq) ->
+    case (is_atom(Pat) andalso
+        (not (Pat =:= nil orelse Pat =:= [])) andalso
+        (not (Pat =:= true)) andalso
+        (not (al_str(Pat) =:= "_"))) of
+        true -> Low = string:lowercase(al_str(Pat)),
+        case maps:is_key(Low, Targets) of
+            true ->
+                Fresh = al_sym(("__xat_cv_" ++ al_str(Seq))),
+                al_vec([
+                    Fresh,
+                    al_put(Psub, Low, Fresh),
+                    al_put(Targets, string:lowercase(al_str(Fresh)), true),
+                    al_wrap((Seq + 1))
+                ]);
+            false ->
+                al_vec([
+                    Pat,
+                    case maps:is_key(Low, Psub) of
+                        true -> maps:remove(Low, Psub);
+                        false -> Psub
+                    end,
+                    Targets,
+                    Seq
+                ])
+        end;
+        false -> case ((is_list(Pat) andalso Pat =/= []) andalso al_truthy(xal_proper_list_p(Pat))) of
+            true -> case (is_atom(al_car(Pat)) andalso
+                (not al_null(al_car(Pat))) andalso
+                ((al_car(Pat) =:= quote) orelse (al_car(Pat) =:= quasiquote))) of
+                true -> al_vec([Pat, Psub, Targets, Seq]);
+                false ->
+                    R = xal_t9c_sc_pat_list(al_cdr(Pat), Psub, Targets, Seq, nil),
+                    al_vec([al_cons(al_car(Pat), al_at(R, 0)), al_at(R, 1), al_at(R, 2), al_at(R, 3)])
+            end;
+            false -> al_vec([Pat, Psub, Targets, Seq])
+        end
+    end.
+
+%% Alpha-renames each subpattern of a constructor pattern in order.
+% local
+% -spec xal_t9c_sc_pat_list(any(), #{string() => any()}, #{string() => boolean()}, integer(), list(any())) -> list(any()).
+xal_t9c_sc_pat_list(Ps, Psub, Targets, Seq, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> al_vec([xal_rev_append(Acc, Ps), Psub, Targets, Seq]);
+        false ->
+            R = xal_t9c_sc_pat(al_car(Ps), Psub, Targets, Seq),
+            xal_t9c_sc_pat_list(al_cdr(Ps), al_at(R, 1), al_at(R, 2), al_at(R, 3), al_cons(al_at(R, 0), Acc))
+    end.
+
+%% Capture-avoidingly substitutes a list of contract expressions, threading the fresh-binder counter.
+% local
+% -spec xal_t9c_sc_list(any(), #{string() => any()}, #{string() => any()}, #{string() => boolean()}, integer(), list(any())) -> {any(), integer()}.
+xal_t9c_sc_list(Xs, Psub, Tsub, Targets, Seq, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Acc), Seq);
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> al_cons(xal_rev_append(Acc, Xs), Seq);
+            false -> R = xal_t9c_subst_contract(al_car(Xs), Psub, Tsub, Targets, Seq),
+            xal_t9c_sc_list(al_cdr(Xs), Psub, Tsub, Targets, al_cdr(R), al_cons(al_car(R), Acc))
+        end
+    end.
+
+%% Capture-avoidingly substitutes `let`/`let*`/`par-let` bindings in a trait contract.
+% local
+% -spec xal_t9c_sc_binds(any(), #{string() => any()}, #{string() => any()}, #{string() => any()}, #{string() => boolean()}, boolean(), integer(), list(any())) -> list(any()).
+xal_t9c_sc_binds(Bs, Ipsub, Cpsub, Tsub, Targets, Seq, Cnt, Acc) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> al_vec([xal_rev_append(Acc, Bs), Cpsub, Targets, Cnt]);
+        false -> case (not (al_pairp(al_car(Bs)) andalso
+            al_truthy(xal_proper_list_p(al_car(Bs))) andalso
+            (xal_proper_list_len(al_car(Bs)) =:= 2))) of
+            true -> xal_t9c_sc_binds(al_cdr(Bs), Ipsub, Cpsub, Tsub, Targets, Seq, Cnt, al_cons(al_car(Bs), Acc));
+            false -> B = al_car(Bs),
+            Ir = xal_t9c_subst_contract(al_nth(1, B), Ipsub, Tsub, Targets, Cnt),
+            Br = xal_t9c_sc_binder(al_car(B), Cpsub, Tsub, Targets, al_cdr(Ir)),
+            xal_t9c_sc_binds(
+                al_cdr(Bs),
+                case al_truthy(Seq) of
+                    true -> al_at(Br, 1);
+                    false -> Ipsub
+                end,
+                al_at(Br, 1),
+                Tsub,
+                al_at(Br, 2),
+                Seq,
+                al_at(Br, 3),
+                al_cons([al_at(Br, 0), al_car(Ir)], Acc)
+            )
+        end
+    end.
+
+%% Capture-avoidingly substitutes `match` clauses in a trait contract.
+% local
+% -spec xal_t9c_sc_match_cls(any(), #{string() => any()}, #{string() => any()}, #{string() => boolean()}, integer(), list(any())) -> {any(), integer()}.
+xal_t9c_sc_match_cls(Cls, Psub, Tsub, Targets, Seq, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> al_cons(lists:reverse(Acc), Seq);
+        false -> case (not (is_list(Cls) andalso Cls =/= [])) of
+            true -> al_cons(xal_rev_append(Acc, Cls), Seq);
+            false -> Sp = xal_split_match_clause(al_car(Cls)),
+            case al_null(al_at(Sp, 0)) of
+                true -> xal_t9c_sc_match_cls(al_cdr(Cls), Psub, Tsub, Targets, Seq, al_cons(al_car(Cls), Acc));
+                false ->
+                    Pr = xal_t9c_sc_pat(al_at(Sp, 1), Psub, Targets, Seq),
+                    Gr = case al_truthy(al_at(Sp, 2)) of
+                        true -> xal_t9c_subst_contract(al_at(Sp, 3), al_at(Pr, 1), Tsub, al_at(Pr, 2), al_at(Pr, 3));
+                        false -> al_cons(nil, al_at(Pr, 3))
+                    end,
+                    Br = xal_t9c_sc_list(al_at(Sp, 4), al_at(Pr, 1), Tsub, al_at(Pr, 2), al_cdr(Gr), nil),
+                    Cl2 = case al_truthy(al_at(Sp, 2)) of
+                        true -> [al_at(Pr, 0) | [al_car(al_cdr(al_car(Cls))) | al_cons(al_car(Gr), al_car(Br))]];
+                        false -> al_cons(al_at(Pr, 0), al_car(Br))
+                    end,
+                    xal_t9c_sc_match_cls(al_cdr(Cls), Psub, Tsub, Targets, al_cdr(Br), al_cons(Cl2, Acc))
+            end
+        end
+    end.
+
+%% Capture-avoidingly substitutes `case` clause bodies in a trait contract without touching literal datum keys.
+% local
+% -spec xal_t9c_sc_case_cls(any(), #{string() => any()}, #{string() => any()}, #{string() => boolean()}, integer(), list(any())) -> {any(), integer()}.
+xal_t9c_sc_case_cls(Cls, Psub, Tsub, Targets, Seq, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> al_cons(lists:reverse(Acc), Seq);
+        false -> case (not (is_list(Cls) andalso Cls =/= [])) of
+            true -> al_cons(xal_rev_append(Acc, Cls), Seq);
+            false -> case (not (al_pairp(al_car(Cls)) andalso al_truthy(xal_proper_list_p(al_car(Cls))))) of
+                true -> xal_t9c_sc_case_cls(al_cdr(Cls), Psub, Tsub, Targets, Seq, al_cons(al_car(Cls), Acc));
+                false -> Br = xal_t9c_sc_list(al_cdr(al_car(Cls)), Psub, Tsub, Targets, Seq, nil),
+                xal_t9c_sc_case_cls(
+                    al_cdr(Cls),
+                    Psub,
+                    Tsub,
+                    Targets,
+                    al_cdr(Br),
+                    al_cons(al_cons(al_car(al_car(Cls)), al_car(Br)), Acc)
+                )
+            end
+        end
+    end.
+
+%% Capture-avoidingly substitutes `cond` clauses in a trait contract.
+% local
+% -spec xal_t9c_sc_cond_cls(any(), #{string() => any()}, #{string() => any()}, #{string() => boolean()}, integer(), list(any())) -> {any(), integer()}.
+xal_t9c_sc_cond_cls(Cls, Psub, Tsub, Targets, Seq, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> al_cons(lists:reverse(Acc), Seq);
+        false -> case (not (is_list(Cls) andalso Cls =/= [])) of
+            true -> al_cons(xal_rev_append(Acc, Cls), Seq);
+            false -> case (not (al_pairp(al_car(Cls)) andalso al_truthy(xal_proper_list_p(al_car(Cls))))) of
+                true -> xal_t9c_sc_cond_cls(al_cdr(Cls), Psub, Tsub, Targets, Seq, al_cons(al_car(Cls), Acc));
+                false -> Br = xal_t9c_sc_list(al_car(Cls), Psub, Tsub, Targets, Seq, nil),
+                xal_t9c_sc_cond_cls(al_cdr(Cls), Psub, Tsub, Targets, al_cdr(Br), al_cons(al_car(Br), Acc))
+            end
+        end
+    end.
+
+%% Capture-avoiding, scope-aware substitution for trait contracts: renames free trait parameters via `psub`
+%% (alpha-renaming any colliding local binder), substitutes type annotations via `tsub` only, and preserves quotes.
+% local
+% -spec xal_t9c_subst_contract(any(), #{string() => any()}, #{string() => any()}, #{string() => boolean()}, integer()) -> {any(), integer()}.
+xal_t9c_subst_contract(E, Psub, Tsub, Targets, Seq) ->
+    case (is_atom(E) andalso (not (E =:= nil orelse E =:= []))) of
+        true -> Low = string:lowercase(al_str(E)),
+        al_cons(case maps:is_key(Low, Psub) of
+    true -> maps:get(Low, Psub, nil);
+    false -> E
+end, Seq);
+        false -> case (not (is_list(E) andalso E =/= [])) of
+            true -> al_cons(E, Seq);
+            false -> case (not al_truthy(xal_proper_list_p(E))) of
+                true -> al_cons(E, Seq);
+                false -> case ((al_car(E) =:= quote) orelse (al_car(E) =:= quasiquote) orelse (al_car(E) =:= '__xa_vec_lit')) of
+                    true -> al_cons(E, Seq);
+                    false -> Hn = xal_t9c_head(E),
+                    case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso al_pairp(al_cdr(E))) of
+                        true -> Br = xal_t9c_sc_binds(al_car(al_cdr(E)), Psub, Psub, Tsub, Targets, (Hn =:= "let*"), Seq, nil),
+                        Bod = xal_t9c_sc_list(al_cdr(al_cdr(E)), al_at(Br, 1), Tsub, al_at(Br, 2), al_at(Br, 3), nil),
+                        al_cons([al_car(E) | al_cons(al_at(Br, 0), al_car(Bod))], al_cdr(Bod));
+                        false -> case ((Hn =:= "lambda") andalso al_pairp(al_cdr(E))) of
+                            true -> Pr = xal_t9c_sc_binders(al_car(al_cdr(E)), Psub, Tsub, Targets, Seq, nil),
+                            Rest = al_cdr(al_cdr(E)),
+                            Hasr = ((is_list(Rest) andalso Rest =/= []) andalso
+                                (al_car(Rest) =:= '->') andalso
+                                al_pairp(al_cdr(Rest))),
+                            Pre = case al_truthy(Hasr) of
+                                true -> ['->', xal_t9c_subst(al_nth(1, Rest), Tsub)];
+                                false -> nil
+                            end,
+                            Bod_1 = xal_t9c_sc_list(
+                                case al_truthy(Hasr) of
+                                    true -> al_cdr(al_cdr(Rest));
+                                    false -> Rest
+                                end,
+                                al_at(Pr, 1),
+                                Tsub,
+                                al_at(Pr, 2),
+                                al_at(Pr, 3),
+                                nil
+                            ),
+                            al_cons([al_car(E) | al_cons(al_at(Pr, 0), xal_append_fast(Pre, al_car(Bod_1)))], al_cdr(Bod_1));
+                            false -> case (((Hn =:= "bind") orelse (Hn =:= "mv-let")) andalso
+                                al_pairp(al_cdr(E)) andalso
+                                al_pairp(al_cdr(al_cdr(E)))) of
+                                true -> Prod = xal_t9c_subst_contract(al_nth(2, E), Psub, Tsub, Targets, Seq),
+                                Pr_1 = xal_t9c_sc_binders(al_car(al_cdr(E)), Psub, Tsub, Targets, al_cdr(Prod), nil),
+                                Bod_2 = xal_t9c_sc_list(
+                                    al_cdr(al_cdr(al_cdr(E))),
+                                    al_at(Pr_1, 1),
+                                    Tsub,
+                                    al_at(Pr_1, 2),
+                                    al_at(Pr_1, 3),
+                                    nil
+                                ),
+                                al_cons([al_car(E) | [al_at(Pr_1, 0) | al_cons(al_car(Prod), al_car(Bod_2))]], al_cdr(Bod_2));
+                                false -> case ((Hn =:= "match") andalso al_pairp(al_cdr(E))) of
+                                    true -> Sr = xal_t9c_subst_contract(al_car(al_cdr(E)), Psub, Tsub, Targets, Seq),
+                                    Cr = xal_t9c_sc_match_cls(al_cdr(al_cdr(E)), Psub, Tsub, Targets, al_cdr(Sr), nil),
+                                    al_cons([al_car(E) | al_cons(al_car(Sr), al_car(Cr))], al_cdr(Cr));
+                                    false -> case ((Hn =:= "case") andalso al_pairp(al_cdr(E))) of
+                                        true -> Sr_1 = xal_t9c_subst_contract(al_car(al_cdr(E)), Psub, Tsub, Targets, Seq),
+                                        Cr_1 = xal_t9c_sc_case_cls(al_cdr(al_cdr(E)), Psub, Tsub, Targets, al_cdr(Sr_1), nil),
+                                        al_cons([al_car(E) | al_cons(al_car(Sr_1), al_car(Cr_1))], al_cdr(Cr_1));
+                                        false -> case (Hn =:= "cond") of
+                                            true -> Cr_2 = xal_t9c_sc_cond_cls(al_cdr(E), Psub, Tsub, Targets, Seq, nil),
+                                            al_cons(al_cons(al_car(E), al_car(Cr_2)), al_cdr(Cr_2));
+                                            false -> case is_atom(al_car(E)) of
+                                                true -> Ar = xal_t9c_sc_list(al_cdr(E), Psub, Tsub, Targets, Seq, nil),
+                                                al_cons(al_cons(al_car(E), al_car(Ar)), al_cdr(Ar));
+                                                false -> xal_t9c_sc_list(E, Psub, Tsub, Targets, Seq, nil)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
-%% trait contracts, renamed positionally, precede the impl's own contracts and body.
+%% trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
 % local
 % -spec xal_t9c_lower_member(any(), list(any()), string(), string(), string()) -> xal_respair().
 xal_t9c_lower_member(Mem, Trec, Tlow, Ctys, What) ->
@@ -23625,8 +24008,9 @@ xal_t9c_lower_member(Mem, Trec, Tlow, Ctys, What) ->
                         true -> al_cons(nil, ("Trait error: " ++ What ++ " method " ++ Mlow ++ " has a parameter type that differs from the trait signature"));
                         false -> case (not al_truthy(xal_t9c_type_eq_p(Wantr, al_at(mr, 2)))) of
                             true -> al_cons(nil, ("Trait error: " ++ What ++ " method " ++ Mlow ++ " has a return type that differs from the trait signature"));
-                            false -> Csub = xal_t9c_contract_sub(al_at(Tm, 1), al_at(mr, 1), Tsub),
-                            Tcs = xal_t9c_subst(al_at(Tm, 3), Csub),
+                            false -> Psub = xal_t9c_contract_sub(al_at(Tm, 1), al_at(mr, 1), #{}),
+                            Targets = xal_t9c_contract_targets(al_at(mr, 1), #{}),
+                            Tcs = al_car(xal_t9c_sc_list(al_at(Tm, 3), Psub, Tsub, Targets, 0, nil)),
                             Nm = al_sym(("__xat_impl_" ++ Tlow ++ "_" ++ Ctys ++ "_" ++ Mlow)),
                             [true | [Mlow | [def | [Nm | [al_at(mr, 1) | ['->' | al_cons(al_at(mr, 2), xal_append_fast(Tcs, xal_append_fast(al_at(mr, 3), al_at(mr, 4))))]]]]]]
                         end
@@ -23708,8 +24092,29 @@ xal_t9c_lower_impl(F, Traits, Impls) ->
         end
     end.
 
-%% Parses a constrained generic header, partitioning `(tyvar Trait)` constraints from preserved `!e` binders
-%% and rejecting a bare value type parameter or a constraint naming an undeclared trait.
+%% Validates one type variable's list of trait bounds `(Trait1 Trait2 ...)`, rejecting undeclared or duplicate bounds.
+% local
+% -spec xal_t9c_parse_bounds(any(), atom(), any(), #{string() => any()}, #{string() => boolean()}, list(string())) -> xal_respair().
+xal_t9c_parse_bounds(Ts, Fname, Tv, Traits, Seen, Acc) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            Tn = al_car(Ts),
+            Tlow = case (is_atom(Tn) andalso (not (Tn =:= nil orelse Tn =:= []))) of
+                true -> string:lowercase(al_str(Tn));
+                false -> ""
+            end,
+            case (not maps:is_key(Tlow, Traits)) of
+                true -> al_cons(nil, ("Trait error: generic " ++ al_str(Fname) ++ " constrains " ++ al_str(Tv) ++ " by undeclared trait " ++ al_str(Tn)));
+                false -> case maps:is_key(Tlow, Seen) of
+                    true -> al_cons(nil, ("Trait error: duplicate trait constraint " ++ Tlow ++ " on " ++ al_str(Tv) ++ " in generic " ++ al_str(Fname)));
+                    false -> xal_t9c_parse_bounds(al_cdr(Ts), Fname, Tv, Traits, al_put(Seen, Tlow, true), al_cons(Tlow, Acc))
+                end
+            end
+    end.
+
+%% Parses a constrained generic header, partitioning `(tyvar Trait ...)` constraints from preserved `!e` binders
+%% and rejecting a bare value type parameter or a constraint naming an undeclared or duplicate trait.
 % local
 % -spec xal_t9c_parse_hdr(any(), atom(), #{string() => any()}, #{string() => boolean()}, list(any()), list(any())) -> xal_respair().
 xal_t9c_parse_hdr(Xs, Fname, Traits, Seen, Cacc, Eacc) ->
@@ -23724,29 +24129,24 @@ xal_t9c_parse_hdr(Xs, Fname, Traits, Seen, Cacc, Eacc) ->
                 end;
                 false -> case (not (al_pairp(al_car(Xs)) andalso
                     al_truthy(xal_proper_list_p(al_car(Xs))) andalso
-                    (xal_proper_list_len(al_car(Xs)) =:= 2))) of
-                    true -> al_cons(nil, ("Trait error: every type parameter of constrained generic " ++ al_str(Fname) ++ " must be a (tyvar Trait) pair"));
+                    (xal_proper_list_len(al_car(Xs)) >= 2))) of
+                    true -> al_cons(nil, ("Trait error: every type parameter of constrained generic " ++ al_str(Fname) ++ " must be a (tyvar Trait ...) constraint"));
                     false -> Tv = al_car(al_car(Xs)),
-                    Tn = al_nth(1, al_car(Xs)),
-                    Tlow = case (is_atom(Tn) andalso (not (Tn =:= nil orelse Tn =:= []))) of
-                        true -> string:lowercase(al_str(Tn));
-                        false -> ""
-                    end,
                     case (not al_truthy(xal_tparam_sym_valid_p(Tv))) of
                         true -> al_cons(nil, ("Trait error: invalid constrained type parameter " ++ al_str(Tv) ++ " in generic " ++ al_str(Fname)));
-                        false -> case (not maps:is_key(Tlow, Traits)) of
-                            true -> al_cons(nil, ("Trait error: generic " ++ al_str(Fname) ++ " constrains " ++ al_str(Tv) ++ " by undeclared trait " ++ al_str(Tn)));
-                            false -> case maps:is_key(string:lowercase(al_str(Tv)), Seen) of
-                                true -> al_cons(nil, ("Trait error: duplicate type parameter " ++ al_str(Tv) ++ " in generic " ++ al_str(Fname)));
-                                false -> xal_t9c_parse_hdr(
+                        false -> case maps:is_key(string:lowercase(al_str(Tv)), Seen) of
+                            true -> al_cons(nil, ("Trait error: duplicate type parameter " ++ al_str(Tv) ++ " in generic " ++ al_str(Fname)));
+                            false -> xal_let_ok(
+                                (bnds(xal_t9c_parse_bounds(al_cdr(al_car(Xs)), Fname, Tv, Traits, #{}, nil)))(),
+                                [xal_t9c_parse_hdr(
                                     al_cdr(Xs),
                                     Fname,
                                     Traits,
                                     al_put(Seen, string:lowercase(al_str(Tv)), true),
-                                    al_cons(al_cons(Tv, Tlow), Cacc),
+                                    al_cons(al_cons(Tv, bnds), Cacc),
                                     Eacc
-                                )
-                            end
+                                )]
+                            )
                         end
                     end
                 end
@@ -23819,9 +24219,9 @@ xal_t9c_build_sub(Cs, Tys, Sub) ->
             )
     end.
 
-%% Set of a generic's constrained type variables, used to catch a type variable escaping into a value position.
+%% Set of a generic's constrained type variables mapped to their lists of required trait names.
 % local
-% -spec xal_t9c_tvset(list(any()), #{string() => string()}) -> #{string() => string()}.
+% -spec xal_t9c_tvset(list(any()), #{string() => any()}) -> #{string() => any()}.
 xal_t9c_tvset(Cs, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Acc;
@@ -23841,7 +24241,7 @@ xal_t9c_inst_name(Fname, Tys, Acc) ->
         false -> xal_t9c_inst_name(Fname, al_cdr(Tys), (Acc ++ "_" ++ al_car(Tys)))
     end.
 
-%% Rewrites a binder's declared type while leaving the bound name alone.
+%% Rewrites a binder's declared type while leaving the bound name alone (supporting inline-refined params too).
 % local
 % -spec xal_t9c_subst_binder(any(), #{string() => any()}) -> any().
 xal_t9c_subst_binder(Bv, Sub) ->
@@ -23849,7 +24249,12 @@ xal_t9c_subst_binder(Bv, Sub) ->
         al_truthy(xal_proper_list_p(Bv)) andalso
         (xal_proper_list_len(Bv) =:= 2)) of
         true -> [al_car(Bv), xal_t9c_subst(al_nth(1, Bv), Sub)];
-        false -> Bv
+        false -> case ((is_list(Bv) andalso Bv =/= []) andalso
+            al_truthy(xal_proper_list_p(Bv)) andalso
+            (xal_proper_list_len(Bv) =:= 3)) of
+            true -> [al_car(Bv), xal_t9c_subst(al_nth(1, Bv), Sub), al_nth(2, Bv)];
+            false -> Bv
+        end
     end.
 
 %% Substitutes the declared type of every typed entry in a parameter or binder list.
@@ -23864,7 +24269,7 @@ xal_t9c_subst_binders(Ps, Sub, Acc) ->
 %% Instantiates a generic body: type variables are replaced inside type annotations only, and one found in a
 %% value position fails closed instead of silently becoming a concrete type name.
 % local
-% -spec xal_t9c_inst_expr(any(), #{string() => any()}, #{string() => string()}) -> xal_respair().
+% -spec xal_t9c_inst_expr(any(), #{string() => any()}, #{string() => any()}) -> xal_respair().
 xal_t9c_inst_expr(E, Sub, Tvset) ->
     case (is_atom(E) andalso
         (not (E =:= nil orelse E =:= [])) andalso
@@ -23891,7 +24296,7 @@ xal_t9c_inst_expr(E, Sub, Tvset) ->
 
 %% Instantiates each element of a form list, preserving any dotted tail.
 % local
-% -spec xal_t9c_inst_list(any(), #{string() => any()}, #{string() => string()}, list(any())) -> xal_respair().
+% -spec xal_t9c_inst_list(any(), #{string() => any()}, #{string() => any()}, list(any())) -> xal_respair().
 xal_t9c_inst_list(Xs, Sub, Tvset, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
@@ -23906,7 +24311,7 @@ xal_t9c_inst_list(Xs, Sub, Tvset, Acc) ->
 
 %% Instantiates a `let`-family form: binder annotations are substituted, initializers and body are walked.
 % local
-% -spec xal_t9c_inst_let(any(), #{string() => any()}, #{string() => string()}) -> xal_respair().
+% -spec xal_t9c_inst_let(any(), #{string() => any()}, #{string() => any()}) -> xal_respair().
 xal_t9c_inst_let(E, Sub, Tvset) ->
     case (not al_pairp(al_cdr(E))) of
         true -> xal_t9c_inst_list(E, Sub, Tvset, nil);
@@ -23919,7 +24324,7 @@ xal_t9c_inst_let(E, Sub, Tvset) ->
 
 %% Substitutes each typed binder's annotation and instantiates its initializer.
 % local
-% -spec xal_t9c_inst_binds(any(), #{string() => any()}, #{string() => string()}, list(any())) -> xal_respair().
+% -spec xal_t9c_inst_binds(any(), #{string() => any()}, #{string() => any()}, list(any())) -> xal_respair().
 xal_t9c_inst_binds(Bs, Sub, Tvset, Acc) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> al_cons(true, xal_rev_append(Acc, Bs));
@@ -23944,7 +24349,7 @@ xal_t9c_inst_binds(Bs, Sub, Tvset, Acc) ->
 
 %% Instantiates a lambda: parameter and return annotations are substituted, the body is walked.
 % local
-% -spec xal_t9c_inst_lambda(any(), #{string() => any()}, #{string() => string()}) -> xal_respair().
+% -spec xal_t9c_inst_lambda(any(), #{string() => any()}, #{string() => any()}) -> xal_respair().
 xal_t9c_inst_lambda(E, Sub, Tvset) ->
     case (not al_pairp(al_cdr(E))) of
         true -> al_cons(true, E);
@@ -23970,7 +24375,7 @@ xal_t9c_inst_lambda(E, Sub, Tvset) ->
 
 %% Instantiates `bind` / `mv-let`: binder annotations are substituted, producer and body are walked.
 % local
-% -spec xal_t9c_inst_bind(any(), #{string() => any()}, #{string() => string()}) -> xal_respair().
+% -spec xal_t9c_inst_bind(any(), #{string() => any()}, #{string() => any()}) -> xal_respair().
 xal_t9c_inst_bind(E, Sub, Tvset) ->
     case (not (al_pairp(al_cdr(E)) andalso al_pairp(al_cdr(al_cdr(E))))) of
         true -> xal_t9c_inst_list(E, Sub, Tvset, nil);
@@ -23999,28 +24404,41 @@ xal_t9c_make_instance(G, Tys) ->
         [[true | [al_at(G, 0) | [Hdr | al_cons(Ps, xal_append_fast(Pre, tail))]]]]
     ).
 
-%% Concrete types implementing a trait, in the locked i64, bool, str order.
+%% True when `ty` implements every trait in `tr-list`.
 % local
-% -spec xal_t9c_impl_types(string(), #{string() => boolean()}, list(string()), list(string())) -> list(string()).
-xal_t9c_impl_types(Tlow, Impls, Cands, Acc) ->
-    case (Cands =:= nil orelse Cands =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case maps:is_key((Tlow ++ "/" ++ al_car(Cands)), Impls) of
-            true -> xal_t9c_impl_types(Tlow, Impls, al_cdr(Cands), al_cons(al_car(Cands), Acc));
-            false -> xal_t9c_impl_types(Tlow, Impls, al_cdr(Cands), Acc)
+% -spec xal_t9c_has_all_impls_p(list(string()), string(), #{string() => boolean()}) -> boolean().
+xal_t9c_has_all_impls_p(TrList, Ty, Impls) ->
+    case (TrList =:= nil orelse TrList =:= []) of
+        true -> true;
+        false -> case (not maps:is_key((al_car(TrList) ++ "/" ++ Ty), Impls)) of
+            true -> nil;
+            false -> xal_t9c_has_all_impls_p(al_cdr(TrList), Ty, Impls)
         end
     end.
 
-%% Per-constraint candidate type lists in header order; a trait with no impl at all is a missing impl.
+%% Concrete types implementing every trait in `tr-list`, in the locked i64, bool, str order.
+% local
+% -spec xal_t9c_impl_types(list(string()), #{string() => boolean()}, list(string()), list(string())) -> list(string()).
+xal_t9c_impl_types(TrList, Impls, Cands, Acc) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xal_t9c_has_all_impls_p(TrList, al_car(Cands), Impls)) of
+            true -> xal_t9c_impl_types(TrList, Impls, al_cdr(Cands), al_cons(al_car(Cands), Acc));
+            false -> xal_t9c_impl_types(TrList, Impls, al_cdr(Cands), Acc)
+        end
+    end.
+
+%% Per-constraint candidate type lists in header order; a constraint set with no common impl fails closed.
 % local
 % -spec xal_t9c_cand_lists(list(any()), #{string() => boolean()}, list(any())) -> xal_respair().
 xal_t9c_cand_lists(Cs, Impls, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
         false ->
-            Tys = xal_t9c_impl_types(al_cdr(al_car(Cs)), Impls, ["i64", "bool", "str"], nil),
+            TrList = al_cdr(al_car(Cs)),
+            Tys = xal_t9c_impl_types(TrList, Impls, ["i64", "bool", "str"], nil),
             case (Tys =:= nil orelse Tys =:= []) of
-                true -> al_cons(nil, ("Trait error: missing impl: trait " ++ al_cdr(al_car(Cs)) ++ " has no impl"));
+                true -> al_cons(nil, ("Trait error: missing impl: trait " ++ al_car(TrList) ++ " has no matching impl"));
                 false -> xal_t9c_cand_lists(al_cdr(Cs), Impls, al_cons(Tys, Acc))
             end
     end.
@@ -24090,15 +24508,47 @@ xal_t9c_expand_generic(G, Impls, Budget) ->
         end]
     ).
 
+%% Membership check for a trait name inside one type variable's list of required trait bounds.
+% local
+% -spec xal_t9c_str_mem_p(string(), any()) -> boolean().
+xal_t9c_str_mem_p(S, Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case (S =:= al_car(Xs)) of
+            true -> true;
+            false -> xal_t9c_str_mem_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% True when every trait in `req` appears in `have`.
+% local
+% -spec xal_t9c_bounds_subset_p(list(string()), any()) -> boolean().
+xal_t9c_bounds_subset_p(Req, Have) ->
+    case (Req =:= nil orelse Req =:= []) of
+        true -> true;
+        false -> case (not al_truthy(xal_t9c_str_mem_p(al_car(Req), Have))) of
+            true -> nil;
+            false -> xal_t9c_bounds_subset_p(al_cdr(Req), Have)
+        end
+    end.
+
 %% Static type of a declared annotation for T9C dispatch: `i64`, `bool`, `str`, a header type variable while
 %% checking a generic pre-substitution, or nil (unknown), which fails closed at a trait call.
 % local
-% -spec xal_t9c_ty_of(any(), #{string() => string()}) -> string() | nil.
+% -spec xal_t9c_ty_of(any(), #{string() => any()}) -> string() | nil.
 xal_t9c_ty_of(Ty, Tvmap) ->
-    case ((Ty =:= nil orelse Ty =:= []) orelse (not is_atom(Ty))) of
+    Base = case ((is_list(Ty) andalso Ty =/= []) andalso
+        al_truthy(xal_proper_list_p(Ty)) andalso
+        (xal_proper_list_len(Ty) =:= 2) andalso
+        is_atom(al_car(Ty)) andalso
+        al_pairp(al_car(al_cdr(Ty)))) of
+        true -> al_car(Ty);
+        false -> Ty
+    end,
+    case ((Base =:= nil orelse Base =:= []) orelse (not is_atom(Base))) of
         true -> nil;
         false ->
-            S = string:lowercase(al_str(Ty)),
+            S = string:lowercase(al_str(Base)),
             case (S =:= "i64") of
                 true -> S;
                 false -> case (S =:= "bool") of
@@ -24120,6 +24570,64 @@ xal_t9c_ty_of(Ty, Tvmap) ->
 xal_t9c_concrete_ty_p(S) ->
     (is_list(S) andalso ((S =:= "i64") orelse (S =:= "bool") orelse (S =:= "str"))).
 
+%% Collects all binder names from a parameter or `bind` list so shadowing checks can reject colliding locals.
+% local
+% -spec xal_t9c_binder_names(any(), list(any())) -> list(any()).
+xal_t9c_binder_names(Ps, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            xal_t9c_binder_names(
+                al_cdr(Ps),
+                case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P)) andalso (not al_null(al_car(P)))) of
+                    true -> al_cons(al_car(P), Acc);
+                    false -> case (is_atom(P) andalso (not (P =:= nil orelse P =:= []))) of
+                        true -> al_cons(P, Acc);
+                        false -> Acc
+                    end
+                end
+            )
+    end.
+
+%% Collects every symbol in a pattern tree so `match` arms cannot shadow trait methods or constrained generics.
+% local
+% -spec xal_t9c_pat_names(list(any()), list(any())) -> list(any()).
+xal_t9c_pat_names(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk)))) of
+            true -> xal_t9c_pat_names(al_cdr(Stk), al_cons(al_car(Stk), Acc));
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xal_t9c_pat_names([caar(Stk) | al_cons(cdar(Stk), al_cdr(Stk))], Acc);
+                false -> xal_t9c_pat_names(al_cdr(Stk), Acc)
+            end
+        end
+    end.
+
+%% Refuses any local binder that shadows a trait method or constrained generic name, preventing silent mis-dispatch
+%% into an impl when runtime calls would resolve to the local binding instead.
+% local
+% -spec xal_t9c_check_shadow(list(any()), list(any())) -> xal_respair().
+xal_t9c_check_shadow(Names, Ctx) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(true, true);
+        false ->
+            Nm = al_car(Names),
+            case (not (is_atom(Nm) andalso (not (Nm =:= nil orelse Nm =:= [])))) of
+                true -> xal_t9c_check_shadow(al_cdr(Names), Ctx);
+                false ->
+                    Low = string:lowercase(al_str(Nm)),
+                    case maps:is_key(Low, al_at(Ctx, 0)) of
+                        true -> al_cons(nil, ("Trait error: binder " ++ Low ++ " may not shadow trait method " ++ Low));
+                        false -> case maps:is_key(Low, al_at(Ctx, 3)) of
+                            true -> al_cons(nil, ("Trait error: binder " ++ Low ++ " may not shadow constrained generic " ++ Low));
+                            false -> xal_t9c_check_shadow(al_cdr(Names), Ctx)
+                        end
+                    end
+            end
+    end.
+
 %% Clears every symbol a pattern or binder list can bind: this pass types only a def's own parameters and
 %% `let` binders, so a shadowed name must lose its declared type rather than keep a stale one.
 % local
@@ -24136,9 +24644,9 @@ xal_t9c_clear_pat(Stk, Env) ->
         end
     end.
 
-%% Seeds a def body's static type environment from its typed parameters; untyped ones stay unknown.
+%% Seeds a def body's static type environment from its typed or refined parameters; untyped ones stay unknown.
 % local
-% -spec xal_t9c_param_env(any(), #{string() => string()}, #{string() => any()}) -> #{string() => any()}.
+% -spec xal_t9c_param_env(any(), #{string() => any()}, #{string() => any()}) -> #{string() => any()}.
 xal_t9c_param_env(Ps, Tvmap, Env) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> Env;
@@ -24146,7 +24654,10 @@ xal_t9c_param_env(Ps, Tvmap, Env) ->
             P = al_car(Ps),
             case ((is_list(P) andalso P =/= []) andalso
                 al_truthy(xal_proper_list_p(P)) andalso
-                (xal_proper_list_len(P) =:= 2) andalso
+                al_truthy(begin
+                    N = xal_proper_list_len(P),
+                    ((N =:= 2) orelse (N =:= 3))
+                end) andalso
                 is_atom(al_car(P)) andalso
                 (not al_null(al_car(P)))) of
                 true -> xal_t9c_param_env(
@@ -24189,7 +24700,74 @@ xal_t9c_rw_list(Xs, Env, Ctx, Acc) ->
         end
     end.
 
-%% Rewrites an ordinary call or special form: only a top-level def with a concrete return type yields a type.
+%% True when every inferred argument type in `tys` is `"i64"`.
+% local
+% -spec xal_t9c_all_i64_tys_p(list(any())) -> boolean().
+xal_t9c_all_i64_tys_p(Tys) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> true;
+        false -> case (not (al_car(Tys) =:= "i64")) of
+            true -> nil;
+            false -> xal_t9c_all_i64_tys_p(al_cdr(Tys))
+        end
+    end.
+
+%% Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
+% local
+% -spec xal_t9c_plain_ret_ty(string(), list(any()), list(any())) -> string() | nil.
+xal_t9c_plain_ret_ty(Hn, Atys, Ctx) ->
+    Dr = al_map_get_or(al_at(Ctx, 4), Hn, nil),
+    case (not (Dr =:= nil orelse Dr =:= [])) of
+        true -> Dr;
+        false -> case ((Hn =:= "fx+") orelse
+            (Hn =:= "fx-") orelse
+            (Hn =:= "fx*") orelse
+            (Hn =:= "fxand") orelse
+            (Hn =:= "fxor") orelse
+            (Hn =:= "fxxor") orelse
+            (Hn =:= "fxshl") orelse
+            (Hn =:= "fxshr") orelse
+            (Hn =:= "len") orelse
+            (Hn =:= "string-length") orelse
+            (Hn =:= "char-code")) of
+            true -> "i64";
+            false -> case (((Hn =:= "+") orelse (Hn =:= "-") orelse (Hn =:= "*")) andalso
+                (is_list(Atys) andalso Atys =/= []) andalso
+                al_truthy(xal_t9c_all_i64_tys_p(Atys))) of
+                true -> "i64";
+                false -> case ((Hn =:= "not") orelse
+                    (Hn =:= "null") orelse
+                    (Hn =:= "=") orelse
+                    (Hn =:= "<") orelse
+                    (Hn =:= ">") orelse
+                    (Hn =:= "<=") orelse
+                    (Hn =:= ">=") orelse
+                    (Hn =:= "fx=") orelse
+                    (Hn =:= "fx<") orelse
+                    (Hn =:= "fx>") orelse
+                    (Hn =:= "fx<=") orelse
+                    (Hn =:= "fx>=") orelse
+                    (Hn =:= "equal") orelse
+                    (Hn =:= "eq")) of
+                    true -> "bool";
+                    false -> case ((Hn =:= "cat") orelse (Hn =:= "str") orelse (Hn =:= "string-append")) of
+                        true -> "str";
+                        false -> case ((Hn =:= "if") andalso (xal_proper_list_len(Atys) =:= 3)) of
+                            true -> T1 = al_nth(1, Atys),
+                            T2 = al_nth(2, Atys),
+                            case ((not (T1 =:= nil orelse T1 =:= [])) andalso (T1 =:= T2)) of
+                                true -> T1;
+                                false -> nil
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
 % local
 % -spec xal_t9c_rw_plain(any(), string(), #{string() => any()}, list(any())) -> xal_respair().
 xal_t9c_rw_plain(E, Hn, Env, Ctx) ->
@@ -24199,11 +24777,11 @@ xal_t9c_rw_plain(E, Hn, Env, Ctx) ->
                 true -> al_cons(true, al_vec([al_car(E), nil]));
                 false -> xal_t9c_rw(al_car(E), Env, Ctx)
             end
-        ))(rr(xal_t9c_rw_list(al_cdr(E), Env, Ctx, nil))),
-        [al_cons(true, al_vec([al_cons(al_at(hr, 0), rr), al_map_get_or(al_at(Ctx, 4), Hn, nil)]))]
+        ))(ar(xal_t9c_rw_args(al_cdr(E), Env, Ctx, nil, nil))),
+        [al_cons(true, al_vec([al_cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(Hn, al_at(ar, 1), Ctx)]))]
     ).
 
-%% Rewrites one binding list, extending the environment with each binder's declared or inferred type;
+%% Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
 %% `let*` sees earlier binders while `let` and `par-let` evaluate initializers in the outer scope.
 % local
 % -spec xal_t9c_rw_binds(any(), #{string() => any()}, #{string() => any()}, boolean(), list(any()), list(any())) -> xal_respair().
@@ -24235,24 +24813,34 @@ xal_t9c_rw_binds(Bs, Ienv, Cur, Seq, Ctx, Acc) ->
                             false -> nil
                         end
                     end,
-                    Ty = case al_truthy(Typed) of
-                        true -> xal_t9c_ty_of(al_nth(1, Bv), al_at(Ctx, 5));
-                        false -> al_at(ir, 1)
-                    end,
-                    Ncur = case (Nm =:= nil orelse Nm =:= []) of
-                        true -> Cur;
-                        false -> al_put(Cur, string:lowercase(al_str(Nm)), Ty)
-                    end,
-                    xal_t9c_rw_binds(
-                        al_cdr(Bs),
-                        case al_truthy(Seq) of
-                            true -> Ncur;
-                            false -> Ienv
-                        end,
-                        Ncur,
-                        Seq,
-                        Ctx,
-                        al_cons([Bv, al_at(ir, 0)], Acc)
+                    xal_let_ok(
+                        (a__sh(
+                            case (Nm =:= nil orelse Nm =:= []) of
+                                true -> al_cons(true, true);
+                                false -> xal_t9c_check_shadow([Nm], Ctx)
+                            end
+                        ))(),
+                        [begin
+                            Ty = case al_truthy(Typed) of
+                                true -> xal_t9c_ty_of(al_nth(1, Bv), al_at(Ctx, 5));
+                                false -> al_at(ir, 1)
+                            end,
+                            Ncur = case (Nm =:= nil orelse Nm =:= []) of
+                                true -> Cur;
+                                false -> al_put(Cur, string:lowercase(al_str(Nm)), Ty)
+                            end,
+                            xal_t9c_rw_binds(
+                                al_cdr(Bs),
+                                case al_truthy(Seq) of
+                                    true -> Ncur;
+                                    false -> Ienv
+                                end,
+                                Ncur,
+                                Seq,
+                                Ctx,
+                                al_cons([Bv, al_at(ir, 0)], Acc)
+                            )
+                        end]
                     )
                 end]
             )
@@ -24275,7 +24863,7 @@ xal_t9c_rw_let(E, Env, Ctx, Seq) ->
             )
     end.
 
-%% Rewrites a lambda body with every lambda parameter unknown, since this pass types only def parameters.
+%% Rewrites a lambda body after checking parameter shadowing, clearing lambda params as unknown.
 % local
 % -spec xal_t9c_rw_lambda(any(), #{string() => any()}, list(any())) -> xal_respair().
 xal_t9c_rw_lambda(E, Env, Ctx) ->
@@ -24294,12 +24882,12 @@ xal_t9c_rw_lambda(E, Env, Ctx) ->
                 nil
             ),
             xal_let_ok(
-                (body(xal_t9c_rw_list(al_cdr(Sp), Nenv, Ctx, nil)))(),
+                (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(Ps, nil), Ctx)))(body(xal_t9c_rw_list(al_cdr(Sp), Nenv, Ctx, nil))),
                 [al_cons(true, al_vec([[al_car(E) | al_cons(Ps, xal_append_fast(al_car(Sp), body))], nil]))]
             )
     end.
 
-%% Rewrites `bind` / `mv-let`; its multiple-value binders shadow as unknown.
+%% Rewrites `bind` / `mv-let` after checking binder shadowing; its multiple-value binders shadow as unknown.
 % local
 % -spec xal_t9c_rw_bind(any(), #{string() => any()}, list(any())) -> xal_respair().
 xal_t9c_rw_bind(E, Env, Ctx) ->
@@ -24308,12 +24896,12 @@ xal_t9c_rw_bind(E, Env, Ctx) ->
         false ->
             Nenv = xal_t9c_clear_pat([al_car(al_cdr(E))], Env),
             xal_let_ok(
-                (pr(xal_t9c_rw(al_nth(2, E), Env, Ctx)))(body(xal_t9c_rw_list(al_cdr(al_cdr(al_cdr(E))), Nenv, Ctx, nil))),
+                (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_car(al_cdr(E)), nil), Ctx)))(pr(xal_t9c_rw(al_nth(2, E), Env, Ctx)), body(xal_t9c_rw_list(al_cdr(al_cdr(al_cdr(E))), Nenv, Ctx, nil))),
                 [al_cons(true, al_vec([[al_car(E) | [al_car(al_cdr(E)) | al_cons(al_at(pr, 0), body)]], nil]))]
             )
     end.
 
-%% Rewrites each match arm under a pattern-shadowed environment, keeping the optional `:when` guard keyword.
+%% Rewrites each match arm under a pattern-shadowed environment, refusing patterns that shadow trait/generic names.
 % local
 % -spec xal_t9c_rw_clauses(any(), #{string() => any()}, list(any()), list(any())) -> xal_respair().
 xal_t9c_rw_clauses(Cls, Env, Ctx, Acc) ->
@@ -24327,12 +24915,12 @@ xal_t9c_rw_clauses(Cls, Env, Ctx, Acc) ->
                 false ->
                     Nenv = xal_t9c_clear_pat([al_at(Sp, 1)], Env),
                     xal_let_ok(
-                        (gr(
+                        (a__sh(xal_t9c_check_shadow(xal_t9c_pat_names([al_at(Sp, 1)], nil), Ctx)))(gr(
                             case al_truthy(al_at(Sp, 2)) of
                                 true -> xal_t9c_rw(al_at(Sp, 3), Nenv, Ctx);
                                 false -> al_cons(true, al_vec([nil, nil]))
                             end
-                        ))(br(xal_t9c_rw_list(al_at(Sp, 4), Nenv, Ctx, nil))),
+                        ), br(xal_t9c_rw_list(al_at(Sp, 4), Nenv, Ctx, nil))),
                         [xal_t9c_rw_clauses(
                             al_cdr(Cls),
                             Env,
@@ -24418,9 +25006,35 @@ xal_t9c_rw_cond(E, Env, Ctx) ->
         [al_cons(true, al_vec([al_cons(al_car(E), cls), nil]))]
     ).
 
-%% Resolves a trait method call against the static receiver type: inside a generic the receiver's type
-%% variable must carry exactly this trait, at a concrete type the impl must exist, and an unknown receiver
-%% type is rejected as an unconstrained trait method call.
+%% Infers a trait call's receiver type across every parameter whose trait type is `tvlow`, failing closed if
+%% any such argument has an unknown type or disagrees with another receiver position.
+% local
+% -spec xal_t9c_find_receiver_ty(any(), list(any()), string(), any(), string()) -> xal_respair().
+xal_t9c_find_receiver_ty(Tps, Atys, Tvlow, Cur, Hn) ->
+    case ((not (is_list(Tps) andalso Tps =/= [])) orelse (Atys =:= nil orelse Atys =:= [])) of
+        true -> case (Cur =:= nil orelse Cur =:= []) of
+            true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": the receiver type cannot be inferred"));
+            false -> al_cons(true, Cur)
+        end;
+        false -> Pty = al_nth(1, al_car(Tps)),
+        case (not (is_atom(Pty) andalso
+            (not (Pty =:= nil orelse Pty =:= [])) andalso
+            (string:lowercase(al_str(Pty)) =:= Tvlow))) of
+            true -> xal_t9c_find_receiver_ty(al_cdr(Tps), al_cdr(Atys), Tvlow, Cur, Hn);
+            false ->
+                Aty = al_car(Atys),
+                case (Aty =:= nil orelse Aty =:= []) of
+                    true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": the receiver type cannot be inferred"));
+                    false -> case ((not (Cur =:= nil orelse Cur =:= [])) andalso (not (Cur =:= Aty))) of
+                        true -> al_cons(nil, ("Trait error: inconsistent receiver types in trait method call " ++ Hn));
+                        false -> xal_t9c_find_receiver_ty(al_cdr(Tps), al_cdr(Atys), Tvlow, Aty, Hn)
+                    end
+                end
+        end
+    end.
+
+%% Resolves a trait method call against the static receiver type across all `tv`-typed parameters: inside a
+%% generic the receiver's type variable must carry this trait, at a concrete type the impl must exist.
 % local
 % -spec xal_t9c_rw_trait_call(any(), string(), #{string() => any()}, list(any())) -> xal_respair().
 xal_t9c_rw_trait_call(E, Hn, Env, Ctx) ->
@@ -24434,27 +25048,28 @@ xal_t9c_rw_trait_call(E, Hn, Env, Ctx) ->
         false -> case (Nargs =:= 0) of
             true -> al_cons(nil, ("Trait error: trait method " ++ Hn ++ " has no receiver argument"));
             false -> xal_let_ok(
-                (ar(xal_t9c_rw_args(al_cdr(E), Env, Ctx, nil, nil)))(),
+                (ar(xal_t9c_rw_args(al_cdr(E), Env, Ctx, nil, nil)))(rty(
+                    xal_t9c_find_receiver_ty(
+                        al_at(Tm, 1),
+                        al_at(ar, 1),
+                        string:lowercase(al_str(al_at(Trec, 1))),
+                        nil,
+                        Hn
+                    )
+                )),
                 [begin
-                    Rty = al_car(al_at(ar, 1)),
-                    Rsub = case (Rty =:= nil orelse Rty =:= []) of
-                        true -> #{};
-                        false -> al_put(#{}, string:lowercase(al_str(al_at(Trec, 1))), al_sym(Rty))
-                    end,
+                    Rsub = al_put(#{}, string:lowercase(al_str(al_at(Trec, 1))), al_sym(rty)),
                     Rt = xal_t9c_ty_of(xal_t9c_subst(al_at(Tm, 2), Rsub), al_at(Ctx, 5)),
-                    case (Rty =:= nil orelse Rty =:= []) of
-                        true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": the receiver type cannot be inferred"));
-                        false -> case maps:is_key(Rty, al_at(Ctx, 5)) of
-                            true -> case (not (maps:get(Rty, al_at(Ctx, 5), nil) =:= Tlow)) of
-                                true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": type variable " ++ Rty ++ " is not constrained by trait " ++ Tlow));
-                                false -> al_cons(true, al_vec([al_cons(al_car(E), al_at(ar, 0)), Rt]))
-                            end;
-                            false -> case (not al_truthy(xal_t9c_concrete_ty_p(Rty))) of
-                                true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn));
-                                false -> case (not maps:is_key((Tlow ++ "/" ++ Rty), al_at(Ctx, 2))) of
-                                    true -> al_cons(nil, ("Trait error: missing impl of trait " ++ Tlow ++ " for " ++ Rty));
-                                    false -> al_cons(true, al_vec([al_cons(al_sym(("__xat_impl_" ++ Tlow ++ "_" ++ Rty ++ "_" ++ Hn)), al_at(ar, 0)), Rt]))
-                                end
+                    case maps:is_key(rty, al_at(Ctx, 5)) of
+                        true -> case (not al_truthy(xal_t9c_str_mem_p(Tlow, maps:get(rty, al_at(Ctx, 5), nil)))) of
+                            true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": type variable " ++ rty ++ " is not constrained by trait " ++ Tlow));
+                            false -> al_cons(true, al_vec([al_cons(al_car(E), al_at(ar, 0)), Rt]))
+                        end;
+                        false -> case (not al_truthy(xal_t9c_concrete_ty_p(rty))) of
+                            true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn));
+                            false -> case (not maps:is_key((Tlow ++ "/" ++ rty), al_at(Ctx, 2))) of
+                                true -> al_cons(nil, ("Trait error: missing impl of trait " ++ Tlow ++ " for " ++ rty));
+                                false -> al_cons(true, al_vec([al_cons(al_sym(("__xat_impl_" ++ Tlow ++ "_" ++ rty ++ "_" ++ Hn)), al_at(ar, 0)), Rt]))
                             end
                         end
                     end
@@ -24463,17 +25078,21 @@ xal_t9c_rw_trait_call(E, Hn, Env, Ctx) ->
         end
     end.
 
-%% Solves a constrained generic's type variables by matching declared parameter types against argument types.
+%% Solves a constrained generic's type variables by matching declared parameter types against argument types,
+%% accepting caller type variables in `caller-tvs` when pre-checking a generic body.
 % local
-% -spec xal_t9c_solve(any(), list(any()), #{string() => string()}, #{string() => string()}) -> xal_respair().
-xal_t9c_solve(Ps, Tys, Tvset, Sol) ->
+% -spec xal_t9c_solve(any(), list(any()), #{string() => any()}, #{string() => any()}, #{string() => string()}) -> xal_respair().
+xal_t9c_solve(Ps, Tys, Tvset, CallerTvs, Sol) ->
     case ((not (is_list(Ps) andalso Ps =/= [])) orelse (Tys =:= nil orelse Tys =:= [])) of
         true -> al_cons(true, Sol);
         false ->
             P = al_car(Ps),
             Pty = case ((is_list(P) andalso P =/= []) andalso
                 al_truthy(xal_proper_list_p(P)) andalso
-                (xal_proper_list_len(P) =:= 2)) of
+                al_truthy(begin
+                    N = xal_proper_list_len(P),
+                    ((N =:= 2) orelse (N =:= 3))
+                end)) of
                 true -> al_nth(1, P);
                 false -> nil
             end,
@@ -24482,20 +25101,21 @@ xal_t9c_solve(Ps, Tys, Tvset, Sol) ->
                 false -> ""
             end,
             case (not maps:is_key(Low, Tvset)) of
-                true -> xal_t9c_solve(al_cdr(Ps), al_cdr(Tys), Tvset, Sol);
+                true -> xal_t9c_solve(al_cdr(Ps), al_cdr(Tys), Tvset, CallerTvs, Sol);
                 false ->
                     Aty = al_car(Tys),
-                    case (not al_truthy(xal_t9c_concrete_ty_p(Aty))) of
+                    case (not (is_list(Aty) andalso
+                        (al_truthy(xal_t9c_concrete_ty_p(Aty)) orelse maps:is_key(Aty, CallerTvs)))) of
                         true -> al_cons(nil, ("Trait error: cannot infer a concrete type for type variable " ++ Low ++ " at a constrained generic call"));
                         false -> case (maps:is_key(Low, Sol) andalso (not (maps:get(Low, Sol, nil) =:= Aty))) of
                             true -> al_cons(nil, ("Trait error: inconsistent bindings for type variable " ++ Low ++ " at a constrained generic call"));
-                            false -> xal_t9c_solve(al_cdr(Ps), al_cdr(Tys), Tvset, al_put(Sol, Low, Aty))
+                            false -> xal_t9c_solve(al_cdr(Ps), al_cdr(Tys), Tvset, CallerTvs, al_put(Sol, Low, Aty))
                         end
                     end
             end
     end.
 
-%% Checks every constrained type variable was solved to a type implementing its trait, building the name suffix.
+%% Checks every constrained type variable was solved to a type implementing all its traits, building the name suffix.
 % local
 % -spec xal_t9c_inst_suffix(list(any()), #{string() => string()}, #{string() => boolean()}, string()) -> xal_respair().
 xal_t9c_inst_suffix(Cs, Sol, Impls, Acc) ->
@@ -24503,15 +25123,84 @@ xal_t9c_inst_suffix(Cs, Sol, Impls, Acc) ->
         true -> al_cons(true, Acc);
         false ->
             Tv = string:lowercase(al_str(al_car(al_car(Cs)))),
-            Tn = al_cdr(al_car(Cs)),
+            TrList = al_cdr(al_car(Cs)),
             Ty = al_map_get_or(Sol, Tv, nil),
             case (Ty =:= nil orelse Ty =:= []) of
                 true -> al_cons(nil, ("Trait error: unsolved type variable " ++ Tv ++ " at a constrained generic call"));
-                false -> case (not maps:is_key((Tn ++ "/" ++ Ty), Impls)) of
-                    true -> al_cons(nil, ("Trait error: missing impl: " ++ Ty ++ " does not implement trait " ++ Tn));
+                false -> case (not al_truthy(xal_t9c_has_all_impls_p(TrList, Ty, Impls))) of
+                    true -> al_cons(nil, ("Trait error: missing impl: " ++ Ty ++ " does not implement trait " ++ al_car(TrList)));
                     false -> xal_t9c_inst_suffix(al_cdr(Cs), Sol, Impls, (Acc ++ "_" ++ Ty))
                 end
             end
+    end.
+
+%% Verifies that each callee constraint solved in `'check` mode is satisfied by either the caller's trait bounds
+%% (for a caller type variable) or declared impls (for a concrete type).
+% local
+% -spec xal_t9c_check_sol(list(any()), #{string() => string()}, #{string() => any()}, #{string() => boolean()}, string()) -> xal_respair().
+xal_t9c_check_sol(Cs, Sol, CallerTvs, Impls, Hn) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> al_cons(true, true);
+        false ->
+            Tv = string:lowercase(al_str(al_car(al_car(Cs)))),
+            TrList = al_cdr(al_car(Cs)),
+            Ty = al_map_get_or(Sol, Tv, nil),
+            case (Ty =:= nil orelse Ty =:= []) of
+                true -> al_cons(nil, ("Trait error: unsolved type variable " ++ Tv ++ " calling " ++ Hn));
+                false -> case maps:is_key(Ty, CallerTvs) of
+                    true -> case (not al_truthy(xal_t9c_bounds_subset_p(TrList, maps:get(Ty, CallerTvs, nil)))) of
+                        true -> al_cons(nil, ("Trait error: unconstrained call to generic " ++ Hn ++ ": type variable " ++ Ty ++ " does not satisfy all required trait bounds"));
+                        false -> xal_t9c_check_sol(al_cdr(Cs), Sol, CallerTvs, Impls, Hn)
+                    end;
+                    false -> case (not al_truthy(xal_t9c_has_all_impls_p(TrList, Ty, Impls))) of
+                        true -> al_cons(nil, ("Trait error: missing impl: " ++ Ty ++ " does not satisfy bounds of " ++ Hn));
+                        false -> xal_t9c_check_sol(al_cdr(Cs), Sol, CallerTvs, Impls, Hn)
+                    end
+                end
+            end
+    end.
+
+%% Validates a call to a constrained generic during pre-substitution checking of another constrained generic body.
+% local
+% -spec xal_t9c_check_gen_call(any(), string(), #{string() => any()}, list(any())) -> xal_respair().
+xal_t9c_check_gen_call(E, Hn, Env, Ctx) ->
+    G = maps:get(Hn, al_at(Ctx, 3), nil),
+    Nargs = xal_proper_list_len(al_cdr(E)),
+    Want = xal_proper_list_len(al_at(G, 4)),
+    case (not (Nargs =:= Want)) of
+        true -> al_cons(nil, ("Trait error: arity mismatch: constrained generic " ++ Hn ++ " expects " ++ al_str(Want) ++ " arguments but got " ++ al_str(Nargs)));
+        false ->
+            xal_let_ok(
+                (ar(xal_t9c_rw_args(al_cdr(E), Env, Ctx, nil, nil)))(),
+                [begin
+                    Tvset = xal_t9c_tvset(al_at(G, 2), #{}),
+                    xal_let_ok(
+                        (sol(xal_t9c_solve(al_at(G, 4), al_at(ar, 1), Tvset, al_at(Ctx, 5), #{})))(a__ck(xal_t9c_check_sol(al_at(G, 2), sol, al_at(Ctx, 5), al_at(Ctx, 2), Hn))),
+                        [begin
+                            Sig = al_at(G, 5),
+                            RawRt = case ((is_list(Sig) andalso Sig =/= []) andalso (al_car(Sig) =:= '->') andalso al_pairp(al_cdr(Sig))) of
+                                true -> al_car(al_cdr(Sig));
+                                false -> nil
+                            end,
+                            RtBase = case ((is_list(RawRt) andalso RawRt =/= []) andalso
+                                al_truthy(xal_proper_list_p(RawRt)) andalso
+                                (xal_proper_list_len(RawRt) =:= 2) andalso
+                                is_atom(al_car(RawRt)) andalso
+                                al_pairp(al_car(al_cdr(RawRt)))) of
+                                true -> al_car(RawRt);
+                                false -> RawRt
+                            end,
+                            Rt = case (is_atom(RtBase) andalso
+                                (not (RtBase =:= nil orelse RtBase =:= [])) andalso
+                                maps:is_key(string:lowercase(al_str(RtBase)), sol)) of
+                                true -> maps:get(string:lowercase(al_str(RtBase)), sol, nil);
+                                false -> xal_t9c_ty_of(RtBase, al_at(Ctx, 5))
+                            end,
+                            al_cons(true, al_vec([al_cons(al_car(E), al_at(ar, 0)), Rt]))
+                        end]
+                    )
+                end]
+            )
     end.
 
 %% Resolves a constrained generic call to its monomorphic instance after solving every type variable.
@@ -24529,7 +25218,7 @@ xal_t9c_rw_gen_call(E, Hn, Env, Ctx) ->
                 [begin
                     Tvset = xal_t9c_tvset(al_at(G, 2), #{}),
                     xal_let_ok(
-                        (sol(xal_t9c_solve(al_at(G, 4), al_at(ar, 1), Tvset, #{})))(),
+                        (sol(xal_t9c_solve(al_at(G, 4), al_at(ar, 1), Tvset, #{}, #{})))(),
                         [xal_let_ok(
                             (sfx(xal_t9c_inst_suffix(al_at(G, 2), sol, al_at(Ctx, 2), "")))(),
                             [begin
@@ -24569,7 +25258,10 @@ xal_t9c_rw_form(E, Env, Ctx) ->
                                         true -> xal_t9c_rw_trait_call(E, Hn, Env, Ctx);
                                         false -> case (maps:is_key(Hn, al_at(Ctx, 3)) andalso (al_at(Ctx, 6) =:= rw)) of
                                             true -> xal_t9c_rw_gen_call(E, Hn, Env, Ctx);
-                                            false -> xal_t9c_rw_plain(E, Hn, Env, Ctx)
+                                            false -> case (maps:is_key(Hn, al_at(Ctx, 3)) andalso (al_at(Ctx, 6) =:= check)) of
+                                                true -> xal_t9c_check_gen_call(E, Hn, Env, Ctx);
+                                                false -> xal_t9c_rw_plain(E, Hn, Env, Ctx)
+                                            end
                                         end
                                     end
                                 end
@@ -24649,7 +25341,48 @@ xal_t9c_defret(Forms, Acc) ->
             end
     end.
 
-%% Resolves every trait and constrained generic call in one def's contracts and body.
+%% Rewrites contract and body forms of one def, binding `result` to `ret-ty` inside `ensures` clauses only.
+% local
+% -spec xal_t9c_rw_def_body(any(), #{string() => any()}, list(any()), any(), list(any())) -> xal_respair().
+xal_t9c_rw_def_body(Xs, Env, Ctx, RetTy, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> al_cons(true, xal_rev_append(Acc, Xs));
+            false -> E = al_car(Xs),
+            Eenv = case ((not (RetTy =:= nil orelse RetTy =:= [])) andalso (xal_t9c_head(E) =:= "ensures")) of
+                true -> al_put(Env, "result", RetTy);
+                false -> Env
+            end,
+            xal_let_ok(
+                (r(xal_t9c_rw(E, Eenv, Ctx)))(),
+                [xal_t9c_rw_def_body(al_cdr(Xs), Env, Ctx, RetTy, al_cons(al_at(r, 0), Acc))]
+            )
+        end
+    end.
+
+%% Resolves trait/generic calls inside inline-refined `(name ty pred)` parameter predicates.
+% local
+% -spec xal_t9c_rw_params(any(), #{string() => any()}, list(any()), list(any())) -> xal_respair().
+xal_t9c_rw_params(Ps, Env, Ctx, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> al_cons(true, xal_rev_append(Acc, Ps));
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                al_truthy(xal_proper_list_p(P)) andalso
+                (xal_proper_list_len(P) =:= 3) andalso
+                is_atom(al_car(P))) of
+                true ->
+                    xal_let_ok(
+                        (r(xal_t9c_rw(al_nth(2, P), Env, Ctx)))(),
+                        [xal_t9c_rw_params(al_cdr(Ps), Env, Ctx, al_cons([al_car(P), al_nth(1, P), al_at(r, 0)], Acc))]
+                    );
+                false -> xal_t9c_rw_params(al_cdr(Ps), Env, Ctx, al_cons(P, Acc))
+            end
+    end.
+
+%% Resolves every trait and constrained generic call in one def's parameters, return refinement, contracts and body.
 % local
 % -spec xal_t9c_resolve_def(any(), list(any())) -> xal_respair().
 xal_t9c_resolve_def(F, Ctx) ->
@@ -24657,11 +25390,12 @@ xal_t9c_resolve_def(F, Ctx) ->
         true -> al_cons(true, F);
         false ->
             Rest = al_cdr(al_cdr(al_cdr(F))),
+            Hasr = ((is_list(Rest) andalso Rest =/= []) andalso
+                (al_car(Rest) =:= '->') andalso
+                al_pairp(al_cdr(Rest))),
             Sp1 = xal_t9c_split_at(
                 Rest,
-                case ((is_list(Rest) andalso Rest =/= []) andalso
-                    (al_car(Rest) =:= '->') andalso
-                    al_pairp(al_cdr(Rest))) of
+                case al_truthy(Hasr) of
                     true -> 2;
                     false -> 0
                 end,
@@ -24675,13 +25409,43 @@ xal_t9c_resolve_def(F, Ctx) ->
                 end,
                 nil
             ),
+            RawRt = case al_truthy(Hasr) of
+                true -> al_car(al_cdr(Rest));
+                false -> nil
+            end,
+            RetTy = case al_truthy(Hasr) of
+                true -> xal_t9c_ty_of(RawRt, al_at(Ctx, 5));
+                false -> nil
+            end,
+            IsRef = case al_truthy(Hasr) of
+                true ->
+                    case (is_list(RawRt) andalso RawRt =/= []) of
+                        true ->
+                            case al_truthy(xal_proper_list_p(RawRt)) of
+                                true ->
+                                    ((xal_proper_list_len(RawRt) =:= 2) andalso
+                                        is_atom(al_car(RawRt)) andalso
+                                        al_pairp(al_car(al_cdr(RawRt))) andalso
+                                        (not (RetTy =:= nil orelse RetTy =:= [])));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
             Env = xal_t9c_param_env(al_nth(2, F), al_at(Ctx, 5), #{}),
             xal_let_ok(
-                (body(xal_t9c_rw_list(al_cdr(Sp2), Env, Ctx, nil)))(),
-                [al_cons(true, xal_append_fast(
-                    al_car(xal_t9c_split_at(F, 3, nil)),
-                    xal_append_fast(al_car(Sp1), xal_append_fast(al_car(Sp2), body))
-                ))]
+                (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_nth(2, F), nil), Ctx)))(ps2(xal_t9c_rw_params(al_nth(2, F), Env, Ctx, nil)), sp1b(
+                    case al_truthy(IsRef) of
+                        true ->
+                            xal_let_ok(
+                                (pr(xal_t9c_rw(al_car(al_cdr(RawRt)), al_put(Env, "result", RetTy), Ctx)))(),
+                                [[true | ['->', [al_car(RawRt), al_at(pr, 0)]]]]
+                            );
+                        false -> al_cons(true, al_car(Sp1))
+                    end
+                ), body(xal_t9c_rw_def_body(al_cdr(Sp2), Env, Ctx, RetTy, nil))),
+                [[true | [al_car(F) | [al_car(al_cdr(F)) | al_cons(ps2, xal_append_fast(sp1b, xal_append_fast(al_car(Sp2), body)))]]]]
             )
     end.
 
@@ -24694,7 +25458,7 @@ xal_t9c_resolve_law(F, Ctx) ->
         false ->
             Env = xal_t9c_clear_pat([al_nth(2, F)], #{}),
             xal_let_ok(
-                (l(xal_t9c_rw(al_nth(3, F), Env, Ctx)))(r(xal_t9c_rw(al_nth(4, F), Env, Ctx))),
+                (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_nth(2, F), nil), Ctx)))(l(xal_t9c_rw(al_nth(3, F), Env, Ctx)), r(xal_t9c_rw(al_nth(4, F), Env, Ctx))),
                 [[true | [al_car(F), al_nth(1, F), al_nth(2, F), al_at(l, 0), al_at(r, 0)]]]
             )
     end.
@@ -24724,15 +25488,23 @@ xal_t9c_resolve_forms(Forms, Ctx, Acc) ->
         end
     end.
 
-%% Pre-substitution check of one generic body: a trait method call on a type variable is legal only when that
-%% variable's constraint is exactly the trait owning the method.
+%% Pre-substitution check of one generic body: every trait method call and nested constrained-generic call on a
+%% type variable is checked against that variable's declared trait bounds, and parameter shadowing is refused.
 % local
 % -spec xal_t9c_check_generic(list(any()), list(any())) -> xal_respair().
 xal_t9c_check_generic(G, Ctx) ->
     Tvmap = xal_t9c_tvset(al_at(G, 2), #{}),
     Cctx = al_vec([al_at(Ctx, 0), al_at(Ctx, 1), al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4), Tvmap, check]),
     Env = xal_t9c_param_env(al_at(G, 4), Tvmap, #{}),
-    xal_let_ok((a__r(xal_t9c_rw_list(al_at(G, 6), Env, Cctx, nil)))(), [al_cons(true, true)]).
+    Sig = al_at(G, 5),
+    RetTy = case ((is_list(Sig) andalso Sig =/= []) andalso (al_car(Sig) =:= '->') andalso al_pairp(al_cdr(Sig))) of
+        true -> xal_t9c_ty_of(al_car(al_cdr(Sig)), Tvmap);
+        false -> nil
+    end,
+    xal_let_ok(
+        (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_at(G, 4), nil), Cctx)))(a__rp(xal_t9c_rw_params(al_at(G, 4), Env, Cctx, nil)), a__r(xal_t9c_rw_def_body(al_at(G, 6), Env, Cctx, RetTy, nil))),
+        [al_cons(true, true)]
+    ).
 
 %% Runs the pre-substitution constraint check over every constrained generic in the program.
 % local
@@ -29937,7 +30709,7 @@ xal_st_count_occ(Hay, Needle, I, Acc) ->
 %% contract becomes a theorem over a concrete monomorphized impl.
 % local
 xal_st_t9c_pos_src() ->
-    ("(trait (Ord9 a)\n" ++ "  (cmp9 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n" ++ "(trait (Width9 b)\n" ++ "  (width9 ((v b)) -> i64 (ensures (>= result 0))))\n" ++ "(impl (Ord9 i64) (def cmp9 ((p i64) (q i64)) -> i64 (cond ((< p q) -1) ((> p q) 1) (t 0))))\n" ++ "(impl (Ord9 bool) (def cmp9 ((p bool) (q bool)) -> i64 (if p (if q 0 1) (if q -1 0))))\n" ++ "(impl (Ord9 str) (def cmp9 ((p str) (q str)) -> i64 (if (equal p q) 0 1)))\n" ++ "(impl (Width9 i64) (def width9 ((v i64)) -> i64 (ensures (<= result 1)) 1))\n" ++ "(impl (Width9 bool) (def width9 ((v bool)) -> i64 (if v 1 0)))\n" ++ "(impl (Width9 str) (def width9 ((s str)) -> i64 (if (equal s \"\") 0 2)))\n" ++ "(def (pick9 (a Ord9) (b Width9)) ((x a) (y a) (tg b)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (+ (cmp9 x y) (* 0 (width9 tg))))\n" ++ "(def (width-of9 (b Width9)) ((tg b)) -> i64 (ensures (>= result 0)) (width9 tg))\n" ++ "(def (eff-pick9 (a Ord9) !e) ((x a) (y a)) -> i64 (ensures (<= result 1)) (cmp9 x y))\n" ++ "(def use-cmp9-i64 ((x i64) (y i64)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (cmp9 x y))\n" ++ "(def use-cmp9-bool ((p bool) (q bool)) -> i64 (ensures (<= result 1)) (cmp9 p q))\n" ++ "(def use-width9-str ((s str)) -> i64 (ensures (>= result 0)) (width9 s))\n" ++ "(def use-pick9 ((x i64) (y i64) (tg str)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (pick9 x y tg))\n" ++ "(def use-width-of9 ((b bool)) -> i64 (ensures (>= result 0)) (width-of9 b))\n" ++ "(def use-let9 ((x i64)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (let (((y i64) x)) (cmp9 y 7)))\n" ++ "(def use-thread9 ((x i64)) -> i64 (ensures (>= result 0)) (->> x (cmp9 7) (width-of9)))\n" ++ "(def case-key9 () -> i64 (case 'cmp9 (cmp9 1) (else 2)))\n" ++ "(def use-cond9 ((x i64) (s str)) -> i64\n" ++ "  (ensures (>= result -1))\n" ++ "  (cond ((> (width9 s) 1) (cmp9 x 1)) (t 0)))\n" ++ "(trait (Eqv9 a)\n" ++ "  (same9 ((x a) (y a)) -> i64))\n" ++ "(impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 0)) 0))\n" ++ "(def (mx9 (a Eqv9)) ((x a) (y a)) -> a (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" ++ "(def plain-mx9 ((x i64) (y i64)) -> i64 (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" ++ "(law law-t9c-cmp-lt () (use-cmp9-i64 1 2) -1)\n" ++ "(law law-t9c-cmp-eq () (use-cmp9-i64 2 2) 0)\n" ++ "(law law-t9c-cmp-gt () (use-cmp9-i64 3 2) 1)\n" ++ "(law law-t9c-width-str () (use-width9-str \"ab\") 2)\n" ++ "(law law-t9c-width-empty () (use-width9-str \"\") 0)\n" ++ "(law law-t9c-pick () (use-pick9 3 2 \"z\") 1)\n" ++ "(law law-t9c-width-of () (use-width-of9 t) 1)\n" ++ "(law law-t9c-let () (use-let9 9) 1)\n" ++ "(law law-t9c-cond () (use-cond9 5 \"ab\") 1)\n" ++ "(law law-t9c-thread () (use-thread9 9) 1)\n" ++ "(law law-t9c-case-key () (case-key9) 1)\n").
+    ("(trait (Ord9 a)\n" ++ "  (cmp9 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n" ++ "(trait (Width9 b)\n" ++ "  (width9 ((v b)) -> i64 (ensures (>= result 0))))\n" ++ "(impl (Ord9 i64) (def cmp9 ((p i64) (q i64)) -> i64 (cond ((< p q) -1) ((> p q) 1) (t 0))))\n" ++ "(impl (Ord9 bool) (def cmp9 ((p bool) (q bool)) -> i64 (if p (if q 0 1) (if q -1 0))))\n" ++ "(impl (Ord9 str) (def cmp9 ((p str) (q str)) -> i64 (if (equal p q) 0 1)))\n" ++ "(impl (Width9 i64) (def width9 ((v i64)) -> i64 (ensures (<= result 1)) 1))\n" ++ "(impl (Width9 bool) (def width9 ((v bool)) -> i64 (if v 1 0)))\n" ++ "(impl (Width9 str) (def width9 ((s str)) -> i64 (if (equal s \"\") 0 2)))\n" ++ "(def (pick9 (a Ord9) (b Width9)) ((x a) (y a) (tg b)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (+ (cmp9 x y) (* 0 (width9 tg))))\n" ++ "(def (width-of9 (b Width9)) ((tg b)) -> i64 (ensures (>= result 0)) (width9 tg))\n" ++ "(def (eff-pick9 (a Ord9) !e) ((x a) (y a)) -> i64 (ensures (<= result 1)) (cmp9 x y))\n" ++ "(def use-cmp9-i64 ((x i64) (y i64)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (cmp9 x y))\n" ++ "(def use-cmp9-bool ((p bool) (q bool)) -> i64 (ensures (<= result 1)) (cmp9 p q))\n" ++ "(def use-width9-str ((s str)) -> i64 (ensures (>= result 0)) (width9 s))\n" ++ "(def use-pick9 ((x i64) (y i64) (tg str)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (pick9 x y tg))\n" ++ "(def use-width-of9 ((b bool)) -> i64 (ensures (>= result 0)) (width-of9 b))\n" ++ "(def use-let9 ((x i64)) -> i64\n" ++ "  (ensures (and (>= result -1) (<= result 1)))\n" ++ "  (let (((y i64) x)) (cmp9 y 7)))\n" ++ "(def use-thread9 ((x i64)) -> i64 (ensures (>= result 0)) (->> x (cmp9 7) (width-of9)))\n" ++ "(def case-key9 () -> i64 (case 'cmp9 (cmp9 1) (else 2)))\n" ++ "(def use-cond9 ((x i64) (s str)) -> i64\n" ++ "  (ensures (>= result -1))\n" ++ "  (cond ((> (width9 s) 1) (cmp9 x 1)) (t 0)))\n" ++ "(trait (Eqv9 a)\n" ++ "  (same9 ((x a) (y a)) -> i64))\n" ++ "(impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 0)) 0))\n" ++ "(def (mx9 (a Eqv9)) ((x a) (y a)) -> a (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" ++ "(def plain-mx9 ((x i64) (y i64)) -> i64 (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" ++ "(def (ord-width9 (a Ord9 Width9)) ((x a) (y a)) -> i64 (ensures (>= result -1)) (+ (cmp9 x y) (* 0 (width9 x))))\n" ++ "(def use-ord-width9 ((x i64) (y i64)) -> i64 (ensures (>= result -1)) (ord-width9 x y))\n" ++ "(trait (Mix9 a) (mix9 ((n i64) (x a)) -> i64 (ensures (>= result 0))))\n" ++ "(impl (Mix9 str) (def mix9 ((n i64) (x str)) -> i64 2))\n" ++ "(def use-mix9 ((s str)) -> i64 (ensures (= result 2)) (mix9 1 s))\n" ++ "(def use-res-cmp9 ((x i64)) -> i64 (ensures (<= (cmp9 result x) 1)) x)\n" ++ "(def use-arith-recv9 ((x i64)) -> i64 (ensures (>= result -1)) (cmp9 (if t (+ x 1) x) x))\n" ++ "(law law-t9c-cmp-lt () (use-cmp9-i64 1 2) -1)\n" ++ "(law law-t9c-cmp-eq () (use-cmp9-i64 2 2) 0)\n" ++ "(law law-t9c-cmp-gt () (use-cmp9-i64 3 2) 1)\n" ++ "(law law-t9c-width-str () (use-width9-str \"ab\") 2)\n" ++ "(law law-t9c-width-empty () (use-width9-str \"\") 0)\n" ++ "(law law-t9c-pick () (use-pick9 3 2 \"z\") 1)\n" ++ "(law law-t9c-width-of () (use-width-of9 t) 1)\n" ++ "(law law-t9c-let () (use-let9 9) 1)\n" ++ "(law law-t9c-cond () (use-cond9 5 \"ab\") 1)\n" ++ "(law law-t9c-thread () (use-thread9 9) 1)\n" ++ "(law law-t9c-case-key () (case-key9) 1)\n").
 
 %% Extraction-time rejections for Wave-T9C: missing and duplicate impls, impure trait methods, unconstrained
 %% trait calls, invalid trait headers, signature mismatches, unmodeled trait types, reserved names, arity
@@ -30036,6 +30808,12 @@ xal_st_t9c_extract_negs() ->
         "(module M (trait (Ord a) (cmp ((x a)) -> i64)))",
         "(trait (Ord a) (cmp ((x a)) -> i64)) (module M (impl (Ord i64) (def cmp ((x i64)) -> i64 0)))",
         "(trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0)) (module M (def (g (a Ord)) ((x a)) -> i64 (cmp x)))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def bad ((cmp i64) (x i64)) -> i64 (ensures (= result 0)) (cmp x x))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def bad ((x i64)) -> i64 (ensures (= result 0)) (let ((cmp 42)) (cmp x x)))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh i64) (def shw ((x i64)) -> i64 1)) (def (f (a Ord)) ((x a)) -> i64 (cmp x x)) (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (f v))",
+        "(trait (NoRecv a) (nr ((n i64)) -> i64))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def (g (a Ord Ord)) ((x a)) -> i64 (cmp x x))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh str) (def shw ((x str)) -> i64 1)) (def (g (a Ord Sh)) ((x a)) -> i64 (cmp x x))",
         "(trait (T1 a) (m1 ((x a)) -> i64)) (trait (T2 a) (m2 ((x a)) -> i64)) (trait (T3 a) (m3 ((x a)) -> i64)) (trait (T4 a) (m4 ((x a)) -> i64)) (impl (T1 i64) (def m1 ((x i64)) -> i64 0)) (impl (T1 bool) (def m1 ((x bool)) -> i64 0)) (impl (T1 str) (def m1 ((x str)) -> i64 0)) (impl (T2 i64) (def m2 ((x i64)) -> i64 0)) (impl (T2 bool) (def m2 ((x bool)) -> i64 0)) (impl (T2 str) (def m2 ((x str)) -> i64 0)) (impl (T3 i64) (def m3 ((x i64)) -> i64 0)) (impl (T3 bool) (def m3 ((x bool)) -> i64 0)) (impl (T3 str) (def m3 ((x str)) -> i64 0)) (impl (T4 i64) (def m4 ((x i64)) -> i64 0)) (impl (T4 bool) (def m4 ((x bool)) -> i64 0)) (impl (T4 str) (def m4 ((x str)) -> i64 0)) (def (big (p T1) (q T2) (r T3) (s T4)) ((a p) (b q) (c r) (d s)) -> i64 (m1 a))"
     ].
 
@@ -30057,7 +30835,9 @@ xal_st_t9c_kernel_negs() ->
         "(trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 i64) (def c9 ((x i64)) -> i64 1)) (def f9 () -> i64 (case 'c9 (c9 1) (else 2))) (law bogus-t9c-case () (f9) 2)",
         "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 1)) 0)) (def (mx9 (a Eqv9)) ((x a) (y a)) -> a (if (fx> (same9 x y) 0) x y))",
         "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 0)) 0)) (def (mx9 (a Eqv9)) ((x a) (y a)) -> a (ensures (equal result x)) (if (fx> (same9 x y) 0) x y))",
-        "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 0)) (def plain-mx9 ((x i64) (y i64)) -> i64 (ensures (equal result x)) (if (fx> (same9 x y) 0) x y))"
+        "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 0)) (def plain-mx9 ((x i64) (y i64)) -> i64 (ensures (equal result x)) (if (fx> (same9 x y) 0) x y))",
+        "(trait (Foo9 a) (bar9 ((x a) (y a)) -> i64 (ensures (let ((z 0)) (= result (+ x z)))))) (impl (Foo9 i64) (def bar9 ((z i64) (y i64)) -> i64 0))",
+        "(trait (Foo9 a) (bar9 ((x a) (y a)) -> i64 (ensures (let ((x 0)) (= result (+ x y)))))) (impl (Foo9 i64) (def bar9 ((y i64) (x i64)) -> i64 0))"
     ].
 
 %% Prepares the Wave-T9C trait parity self-test: the monomorphized positive file, the fail-closed rejections,
@@ -30986,4 +31766,7 @@ al_pairp(_) -> false.
 al_null(nil) -> true;
 al_null([]) -> true;
 al_null(_) -> false.
+
+al_vecp({al_vec, _}) -> true;
+al_vecp(_) -> false.
 

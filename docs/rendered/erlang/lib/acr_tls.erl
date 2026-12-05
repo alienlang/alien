@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 428 fns, 12 structs | 61 effectful]
+% [Alien pure view (erlang) | 421 fns, 12 structs | 63 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
--export_type([field/0, tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export_type([field/0, aeskeys/0, tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
 -record(word64, {hi, lo}).
@@ -48,6 +48,9 @@
 
 %% Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
 -type field() :: list(integer()).
+
+%% Eleven AES-128 round keys as 44 little-endian 32-bit words.
+-type aeskeys() :: list(integer()).
 
 %% Record tuple preserves the exact transmitted header for AEAD additional data.
 -type tlsrecord() :: {integer(), string(), string()}.
@@ -778,18 +781,6 @@ le32_decimal(Input) ->
 u32(X) ->
     (X band 4294967295).
 
-%% Add words modulo 2^32 while staying in the fixnum range.
-% local
-% -spec u32_plus_(integer(), integer()) -> integer().
-u32_plus_(A, B) ->
-    u32(al_wrap((A + B))).
-
-%% Rotate the 32-bit ChaCha word within the fixnum range.
-% local
-% -spec u32_rotl(integer(), integer()) -> integer().
-u32_rotl(V, N) ->
-    u32((al_wrap((V bsl (N band 63))) bor (V bsr (al_wrap((32 - N)) band 63)))).
-
 %% Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
 % local
 % -spec zero_bytes(integer()) -> string().
@@ -799,49 +790,191 @@ zero_bytes(N) ->
         false -> (bytes_u64(0) ++ zero_bytes(al_wrap((N - 8))))
     end.
 
-%% Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
+%% Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector.
 % local
-% -spec fp_carry(list(integer()), integer(), integer()) -> list(integer()).
-fp_carry(V, I, C) ->
-    case (I =:= 15) of
-        true -> al_put(V, 0, al_wrap((al_at(V, 0) + al_wrap((C * 19)))));
-        false ->
-            X = al_wrap((al_at(V, I) + C)),
-            V_1 = al_put(V, I, (X band 131071)),
-            fp_carry(V_1, al_wrap((I + 1)), (X bsr 17))
-    end.
-
-%% Normalize a convolution without any secret-dependent carry termination.
-% local
-% -spec fp_normalize(list(integer())) -> field().
-fp_normalize(V) ->
-    V_1 = fp_carry(V, 0, 0),
-    V_2 = fp_carry(V_1, 0, 0),
-    fp_carry(V_2, 0, 0).
-
-%% Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
-% local
-% -spec fp_addsub(field(), field(), integer(), list(integer()), integer()) -> field().
-fp_addsub(A, B, Sign, V, I) ->
-    case (I =:= 15) of
-        true -> fp_normalize(V);
-        false ->
-            X = al_wrap((al_at(A, I) + al_wrap((Sign * al_at(B, I))))),
-            V_1 = al_put(V, I, X),
-            fp_addsub(A, B, Sign, V_1, al_wrap((I + 1)))
-    end.
+% -spec fp_reduce(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> field().
+fp_reduce(V0, V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14) ->
+    C = (V0 bsr 17),
+    V0_1 = (V0 band 131071),
+    V1_1 = al_wrap((V1 + C)),
+    C_1 = (V1_1 bsr 17),
+    V1_2 = (V1_1 band 131071),
+    V2_1 = al_wrap((V2 + C_1)),
+    C_2 = (V2_1 bsr 17),
+    V2_2 = (V2_1 band 131071),
+    V3_1 = al_wrap((V3 + C_2)),
+    C_3 = (V3_1 bsr 17),
+    V3_2 = (V3_1 band 131071),
+    V4_1 = al_wrap((V4 + C_3)),
+    C_4 = (V4_1 bsr 17),
+    V4_2 = (V4_1 band 131071),
+    V5_1 = al_wrap((V5 + C_4)),
+    C_5 = (V5_1 bsr 17),
+    V5_2 = (V5_1 band 131071),
+    V6_1 = al_wrap((V6 + C_5)),
+    C_6 = (V6_1 bsr 17),
+    V6_2 = (V6_1 band 131071),
+    V7_1 = al_wrap((V7 + C_6)),
+    C_7 = (V7_1 bsr 17),
+    V7_2 = (V7_1 band 131071),
+    V8_1 = al_wrap((V8 + C_7)),
+    C_8 = (V8_1 bsr 17),
+    V8_2 = (V8_1 band 131071),
+    V9_1 = al_wrap((V9 + C_8)),
+    C_9 = (V9_1 bsr 17),
+    V9_2 = (V9_1 band 131071),
+    V10_1 = al_wrap((V10 + C_9)),
+    C_10 = (V10_1 bsr 17),
+    V10_2 = (V10_1 band 131071),
+    V11_1 = al_wrap((V11 + C_10)),
+    C_11 = (V11_1 bsr 17),
+    V11_2 = (V11_1 band 131071),
+    V12_1 = al_wrap((V12 + C_11)),
+    C_12 = (V12_1 bsr 17),
+    V12_2 = (V12_1 band 131071),
+    V13_1 = al_wrap((V13 + C_12)),
+    C_13 = (V13_1 bsr 17),
+    V13_2 = (V13_1 band 131071),
+    V14_1 = al_wrap((V14 + C_13)),
+    C_14 = (V14_1 bsr 17),
+    V14_2 = (V14_1 band 131071),
+    V0_2 = al_wrap((V0_1 + al_wrap((C_14 * 19)))),
+    C_15 = (V0_2 bsr 17),
+    V0_3 = (V0_2 band 131071),
+    V1_3 = al_wrap((V1_2 + C_15)),
+    C_16 = (V1_3 bsr 17),
+    V1_4 = (V1_3 band 131071),
+    V2_3 = al_wrap((V2_2 + C_16)),
+    C_17 = (V2_3 bsr 17),
+    V2_4 = (V2_3 band 131071),
+    V3_3 = al_wrap((V3_2 + C_17)),
+    C_18 = (V3_3 bsr 17),
+    V3_4 = (V3_3 band 131071),
+    V4_3 = al_wrap((V4_2 + C_18)),
+    C_19 = (V4_3 bsr 17),
+    V4_4 = (V4_3 band 131071),
+    V5_3 = al_wrap((V5_2 + C_19)),
+    C_20 = (V5_3 bsr 17),
+    V5_4 = (V5_3 band 131071),
+    V6_3 = al_wrap((V6_2 + C_20)),
+    C_21 = (V6_3 bsr 17),
+    V6_4 = (V6_3 band 131071),
+    V7_3 = al_wrap((V7_2 + C_21)),
+    C_22 = (V7_3 bsr 17),
+    V7_4 = (V7_3 band 131071),
+    V8_3 = al_wrap((V8_2 + C_22)),
+    C_23 = (V8_3 bsr 17),
+    V8_4 = (V8_3 band 131071),
+    V9_3 = al_wrap((V9_2 + C_23)),
+    C_24 = (V9_3 bsr 17),
+    V9_4 = (V9_3 band 131071),
+    V10_3 = al_wrap((V10_2 + C_24)),
+    C_25 = (V10_3 bsr 17),
+    V10_4 = (V10_3 band 131071),
+    V11_3 = al_wrap((V11_2 + C_25)),
+    C_26 = (V11_3 bsr 17),
+    V11_4 = (V11_3 band 131071),
+    V12_3 = al_wrap((V12_2 + C_26)),
+    C_27 = (V12_3 bsr 17),
+    V12_4 = (V12_3 band 131071),
+    V13_3 = al_wrap((V13_2 + C_27)),
+    C_28 = (V13_3 bsr 17),
+    V13_4 = (V13_3 band 131071),
+    V14_3 = al_wrap((V14_2 + C_28)),
+    C_29 = (V14_3 bsr 17),
+    V14_4 = (V14_3 band 131071),
+    V0_4 = al_wrap((V0_3 + al_wrap((C_29 * 19)))),
+    C_30 = (V0_4 bsr 17),
+    V0_5 = (V0_4 band 131071),
+    V1_5 = al_wrap((V1_4 + C_30)),
+    C_31 = (V1_5 bsr 17),
+    V1_6 = (V1_5 band 131071),
+    V2_5 = al_wrap((V2_4 + C_31)),
+    C_32 = (V2_5 bsr 17),
+    V2_6 = (V2_5 band 131071),
+    V3_5 = al_wrap((V3_4 + C_32)),
+    C_33 = (V3_5 bsr 17),
+    V3_6 = (V3_5 band 131071),
+    V4_5 = al_wrap((V4_4 + C_33)),
+    C_34 = (V4_5 bsr 17),
+    V4_6 = (V4_5 band 131071),
+    V5_5 = al_wrap((V5_4 + C_34)),
+    C_35 = (V5_5 bsr 17),
+    V5_6 = (V5_5 band 131071),
+    V6_5 = al_wrap((V6_4 + C_35)),
+    C_36 = (V6_5 bsr 17),
+    V6_6 = (V6_5 band 131071),
+    V7_5 = al_wrap((V7_4 + C_36)),
+    C_37 = (V7_5 bsr 17),
+    V7_6 = (V7_5 band 131071),
+    V8_5 = al_wrap((V8_4 + C_37)),
+    C_38 = (V8_5 bsr 17),
+    V8_6 = (V8_5 band 131071),
+    V9_5 = al_wrap((V9_4 + C_38)),
+    C_39 = (V9_5 bsr 17),
+    V9_6 = (V9_5 band 131071),
+    V10_5 = al_wrap((V10_4 + C_39)),
+    C_40 = (V10_5 bsr 17),
+    V10_6 = (V10_5 band 131071),
+    V11_5 = al_wrap((V11_4 + C_40)),
+    C_41 = (V11_5 bsr 17),
+    V11_6 = (V11_5 band 131071),
+    V12_5 = al_wrap((V12_4 + C_41)),
+    C_42 = (V12_5 bsr 17),
+    V12_6 = (V12_5 band 131071),
+    V13_5 = al_wrap((V13_4 + C_42)),
+    C_43 = (V13_5 bsr 17),
+    V13_6 = (V13_5 band 131071),
+    V14_5 = al_wrap((V14_4 + C_43)),
+    C_44 = (V14_5 bsr 17),
+    V14_6 = (V14_5 band 131071),
+    V0_6 = al_wrap((V0_5 + al_wrap((C_44 * 19)))),
+    R = al_vec([V0_6, V1_6, V2_6, V3_6, V4_6, V5_6, V6_6, V7_6, V8_6, V9_6, V10_6, V11_6, V12_6, V13_6, V14_6]),
+    R.
 
 %% Add two field elements modulo p.
 % local
 % -spec fp_add(field(), field()) -> field().
 fp_add(A, B) ->
-    fp_addsub(A, B, 1, al_vec(lists:duplicate(15, 0)), 0).
+    fp_reduce(
+        al_wrap((al_at(A, 0) + al_at(B, 0))),
+        al_wrap((al_at(A, 1) + al_at(B, 1))),
+        al_wrap((al_at(A, 2) + al_at(B, 2))),
+        al_wrap((al_at(A, 3) + al_at(B, 3))),
+        al_wrap((al_at(A, 4) + al_at(B, 4))),
+        al_wrap((al_at(A, 5) + al_at(B, 5))),
+        al_wrap((al_at(A, 6) + al_at(B, 6))),
+        al_wrap((al_at(A, 7) + al_at(B, 7))),
+        al_wrap((al_at(A, 8) + al_at(B, 8))),
+        al_wrap((al_at(A, 9) + al_at(B, 9))),
+        al_wrap((al_at(A, 10) + al_at(B, 10))),
+        al_wrap((al_at(A, 11) + al_at(B, 11))),
+        al_wrap((al_at(A, 12) + al_at(B, 12))),
+        al_wrap((al_at(A, 13) + al_at(B, 13))),
+        al_wrap((al_at(A, 14) + al_at(B, 14)))
+    ).
 
-%% Subtract two field elements modulo p.
+%% Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts.
 % local
 % -spec fp_sub(field(), field()) -> field().
 fp_sub(A, B) ->
-    fp_addsub(A, B, -1, al_vec(lists:duplicate(15, 0)), 0).
+    fp_reduce(
+        al_wrap((al_at(A, 0) - al_at(B, 0))),
+        al_wrap((al_at(A, 1) - al_at(B, 1))),
+        al_wrap((al_at(A, 2) - al_at(B, 2))),
+        al_wrap((al_at(A, 3) - al_at(B, 3))),
+        al_wrap((al_at(A, 4) - al_at(B, 4))),
+        al_wrap((al_at(A, 5) - al_at(B, 5))),
+        al_wrap((al_at(A, 6) - al_at(B, 6))),
+        al_wrap((al_at(A, 7) - al_at(B, 7))),
+        al_wrap((al_at(A, 8) - al_at(B, 8))),
+        al_wrap((al_at(A, 9) - al_at(B, 9))),
+        al_wrap((al_at(A, 10) - al_at(B, 10))),
+        al_wrap((al_at(A, 11) - al_at(B, 11))),
+        al_wrap((al_at(A, 12) - al_at(B, 12))),
+        al_wrap((al_at(A, 13) - al_at(B, 13))),
+        al_wrap((al_at(A, 14) - al_at(B, 14)))
+    ).
 
 %% Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
 %% Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
@@ -878,35 +1011,45 @@ fp_mul(A, B) ->
     B12 = al_at(B, 12),
     B13 = al_at(B, 13),
     B14 = al_at(B, 14),
-    V = al_vec([
-    al_wrap((al_wrap((A0 * B0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A1 * B14)) + al_wrap((al_wrap((A2 * B13)) + al_wrap((A3 * B12)))))) + al_wrap((al_wrap((al_wrap((A4 * B11)) + al_wrap((A5 * B10)))) + al_wrap((al_wrap((A6 * B9)) + al_wrap((A7 * B8)))))))) + al_wrap((al_wrap((al_wrap((A8 * B7)) + al_wrap((al_wrap((A9 * B6)) + al_wrap((A10 * B5)))))) + al_wrap((al_wrap((al_wrap((A11 * B4)) + al_wrap((A12 * B3)))) + al_wrap((al_wrap((A13 * B2)) + al_wrap((A14 * B1)))))))))))))),
-    al_wrap((al_wrap((al_wrap((A0 * B1)) + al_wrap((A1 * B0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A2 * B14)) + al_wrap((al_wrap((A3 * B13)) + al_wrap((A4 * B12)))))) + al_wrap((al_wrap((A5 * B11)) + al_wrap((al_wrap((A6 * B10)) + al_wrap((A7 * B9)))))))) + al_wrap((al_wrap((al_wrap((A8 * B8)) + al_wrap((al_wrap((A9 * B7)) + al_wrap((A10 * B6)))))) + al_wrap((al_wrap((al_wrap((A11 * B5)) + al_wrap((A12 * B4)))) + al_wrap((al_wrap((A13 * B3)) + al_wrap((A14 * B2)))))))))))))),
-    al_wrap((al_wrap((al_wrap((A0 * B2)) + al_wrap((al_wrap((A1 * B1)) + al_wrap((A2 * B0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A3 * B14)) + al_wrap((al_wrap((A4 * B13)) + al_wrap((A5 * B12)))))) + al_wrap((al_wrap((A6 * B11)) + al_wrap((al_wrap((A7 * B10)) + al_wrap((A8 * B9)))))))) + al_wrap((al_wrap((al_wrap((A9 * B8)) + al_wrap((al_wrap((A10 * B7)) + al_wrap((A11 * B6)))))) + al_wrap((al_wrap((A12 * B5)) + al_wrap((al_wrap((A13 * B4)) + al_wrap((A14 * B3)))))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((A0 * B3)) + al_wrap((A1 * B2)))) + al_wrap((al_wrap((A2 * B1)) + al_wrap((A3 * B0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A4 * B14)) + al_wrap((A5 * B13)))) + al_wrap((al_wrap((A6 * B12)) + al_wrap((al_wrap((A7 * B11)) + al_wrap((A8 * B10)))))))) + al_wrap((al_wrap((al_wrap((A9 * B9)) + al_wrap((al_wrap((A10 * B8)) + al_wrap((A11 * B7)))))) + al_wrap((al_wrap((A12 * B6)) + al_wrap((al_wrap((A13 * B5)) + al_wrap((A14 * B4)))))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((A0 * B4)) + al_wrap((A1 * B3)))) + al_wrap((al_wrap((A2 * B2)) + al_wrap((al_wrap((A3 * B1)) + al_wrap((A4 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A5 * B14)) + al_wrap((A6 * B13)))) + al_wrap((al_wrap((A7 * B12)) + al_wrap((al_wrap((A8 * B11)) + al_wrap((A9 * B10)))))))) + al_wrap((al_wrap((al_wrap((A10 * B9)) + al_wrap((A11 * B8)))) + al_wrap((al_wrap((A12 * B7)) + al_wrap((al_wrap((A13 * B6)) + al_wrap((A14 * B5)))))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((A0 * B5)) + al_wrap((al_wrap((A1 * B4)) + al_wrap((A2 * B3)))))) + al_wrap((al_wrap((A3 * B2)) + al_wrap((al_wrap((A4 * B1)) + al_wrap((A5 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A6 * B14)) + al_wrap((A7 * B13)))) + al_wrap((al_wrap((A8 * B12)) + al_wrap((A9 * B11)))))) + al_wrap((al_wrap((al_wrap((A10 * B10)) + al_wrap((A11 * B9)))) + al_wrap((al_wrap((A12 * B8)) + al_wrap((al_wrap((A13 * B7)) + al_wrap((A14 * B6)))))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((A0 * B6)) + al_wrap((al_wrap((A1 * B5)) + al_wrap((A2 * B4)))))) + al_wrap((al_wrap((al_wrap((A3 * B3)) + al_wrap((A4 * B2)))) + al_wrap((al_wrap((A5 * B1)) + al_wrap((A6 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A7 * B14)) + al_wrap((A8 * B13)))) + al_wrap((al_wrap((A9 * B12)) + al_wrap((A10 * B11)))))) + al_wrap((al_wrap((al_wrap((A11 * B10)) + al_wrap((A12 * B9)))) + al_wrap((al_wrap((A13 * B8)) + al_wrap((A14 * B7)))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B7)) + al_wrap((A1 * B6)))) + al_wrap((al_wrap((A2 * B5)) + al_wrap((A3 * B4)))))) + al_wrap((al_wrap((al_wrap((A4 * B3)) + al_wrap((A5 * B2)))) + al_wrap((al_wrap((A6 * B1)) + al_wrap((A7 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A8 * B14)) + al_wrap((al_wrap((A9 * B13)) + al_wrap((A10 * B12)))))) + al_wrap((al_wrap((al_wrap((A11 * B11)) + al_wrap((A12 * B10)))) + al_wrap((al_wrap((A13 * B9)) + al_wrap((A14 * B8)))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B8)) + al_wrap((A1 * B7)))) + al_wrap((al_wrap((A2 * B6)) + al_wrap((A3 * B5)))))) + al_wrap((al_wrap((al_wrap((A4 * B4)) + al_wrap((A5 * B3)))) + al_wrap((al_wrap((A6 * B2)) + al_wrap((al_wrap((A7 * B1)) + al_wrap((A8 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A9 * B14)) + al_wrap((al_wrap((A10 * B13)) + al_wrap((A11 * B12)))))) + al_wrap((al_wrap((A12 * B11)) + al_wrap((al_wrap((A13 * B10)) + al_wrap((A14 * B9)))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B9)) + al_wrap((A1 * B8)))) + al_wrap((al_wrap((A2 * B7)) + al_wrap((al_wrap((A3 * B6)) + al_wrap((A4 * B5)))))))) + al_wrap((al_wrap((al_wrap((A5 * B4)) + al_wrap((A6 * B3)))) + al_wrap((al_wrap((A7 * B2)) + al_wrap((al_wrap((A8 * B1)) + al_wrap((A9 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A10 * B14)) + al_wrap((A11 * B13)))) + al_wrap((al_wrap((A12 * B12)) + al_wrap((al_wrap((A13 * B11)) + al_wrap((A14 * B10)))))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B10)) + al_wrap((A1 * B9)))) + al_wrap((al_wrap((A2 * B8)) + al_wrap((al_wrap((A3 * B7)) + al_wrap((A4 * B6)))))))) + al_wrap((al_wrap((al_wrap((A5 * B5)) + al_wrap((al_wrap((A6 * B4)) + al_wrap((A7 * B3)))))) + al_wrap((al_wrap((A8 * B2)) + al_wrap((al_wrap((A9 * B1)) + al_wrap((A10 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A11 * B14)) + al_wrap((A12 * B13)))) + al_wrap((al_wrap((A13 * B12)) + al_wrap((A14 * B11)))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B11)) + al_wrap((al_wrap((A1 * B10)) + al_wrap((A2 * B9)))))) + al_wrap((al_wrap((A3 * B8)) + al_wrap((al_wrap((A4 * B7)) + al_wrap((A5 * B6)))))))) + al_wrap((al_wrap((al_wrap((A6 * B5)) + al_wrap((al_wrap((A7 * B4)) + al_wrap((A8 * B3)))))) + al_wrap((al_wrap((A9 * B2)) + al_wrap((al_wrap((A10 * B1)) + al_wrap((A11 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((A12 * B14)) + al_wrap((al_wrap((A13 * B13)) + al_wrap((A14 * B12)))))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B12)) + al_wrap((al_wrap((A1 * B11)) + al_wrap((A2 * B10)))))) + al_wrap((al_wrap((A3 * B9)) + al_wrap((al_wrap((A4 * B8)) + al_wrap((A5 * B7)))))))) + al_wrap((al_wrap((al_wrap((A6 * B6)) + al_wrap((al_wrap((A7 * B5)) + al_wrap((A8 * B4)))))) + al_wrap((al_wrap((al_wrap((A9 * B3)) + al_wrap((A10 * B2)))) + al_wrap((al_wrap((A11 * B1)) + al_wrap((A12 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((A13 * B14)) + al_wrap((A14 * B13)))))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B13)) + al_wrap((al_wrap((A1 * B12)) + al_wrap((A2 * B11)))))) + al_wrap((al_wrap((al_wrap((A3 * B10)) + al_wrap((A4 * B9)))) + al_wrap((al_wrap((A5 * B8)) + al_wrap((A6 * B7)))))))) + al_wrap((al_wrap((al_wrap((A7 * B6)) + al_wrap((al_wrap((A8 * B5)) + al_wrap((A9 * B4)))))) + al_wrap((al_wrap((al_wrap((A10 * B3)) + al_wrap((A11 * B2)))) + al_wrap((al_wrap((A12 * B1)) + al_wrap((A13 * B0)))))))))) + al_wrap((19 * al_wrap((A14 * B14)))))),
-    al_wrap((al_wrap((al_wrap((al_wrap((A0 * B14)) + al_wrap((al_wrap((A1 * B13)) + al_wrap((A2 * B12)))))) + al_wrap((al_wrap((al_wrap((A3 * B11)) + al_wrap((A4 * B10)))) + al_wrap((al_wrap((A5 * B9)) + al_wrap((A6 * B8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((A7 * B7)) + al_wrap((A8 * B6)))) + al_wrap((al_wrap((A9 * B5)) + al_wrap((A10 * B4)))))) + al_wrap((al_wrap((al_wrap((A11 * B3)) + al_wrap((A12 * B2)))) + al_wrap((al_wrap((A13 * B1)) + al_wrap((A14 * B0))))))))))
-]),
-    fp_normalize(V).
+    fp_reduce(
+        al_wrap((al_wrap((A0 * B0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A1 * B14)) + al_wrap((al_wrap((A2 * B13)) + al_wrap((A3 * B12)))))) + al_wrap((al_wrap((al_wrap((A4 * B11)) + al_wrap((A5 * B10)))) + al_wrap((al_wrap((A6 * B9)) + al_wrap((A7 * B8)))))))) + al_wrap((al_wrap((al_wrap((A8 * B7)) + al_wrap((al_wrap((A9 * B6)) + al_wrap((A10 * B5)))))) + al_wrap((al_wrap((al_wrap((A11 * B4)) + al_wrap((A12 * B3)))) + al_wrap((al_wrap((A13 * B2)) + al_wrap((A14 * B1)))))))))))))),
+        al_wrap((al_wrap((al_wrap((A0 * B1)) + al_wrap((A1 * B0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A2 * B14)) + al_wrap((al_wrap((A3 * B13)) + al_wrap((A4 * B12)))))) + al_wrap((al_wrap((A5 * B11)) + al_wrap((al_wrap((A6 * B10)) + al_wrap((A7 * B9)))))))) + al_wrap((al_wrap((al_wrap((A8 * B8)) + al_wrap((al_wrap((A9 * B7)) + al_wrap((A10 * B6)))))) + al_wrap((al_wrap((al_wrap((A11 * B5)) + al_wrap((A12 * B4)))) + al_wrap((al_wrap((A13 * B3)) + al_wrap((A14 * B2)))))))))))))),
+        al_wrap((al_wrap((al_wrap((A0 * B2)) + al_wrap((al_wrap((A1 * B1)) + al_wrap((A2 * B0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A3 * B14)) + al_wrap((al_wrap((A4 * B13)) + al_wrap((A5 * B12)))))) + al_wrap((al_wrap((A6 * B11)) + al_wrap((al_wrap((A7 * B10)) + al_wrap((A8 * B9)))))))) + al_wrap((al_wrap((al_wrap((A9 * B8)) + al_wrap((al_wrap((A10 * B7)) + al_wrap((A11 * B6)))))) + al_wrap((al_wrap((A12 * B5)) + al_wrap((al_wrap((A13 * B4)) + al_wrap((A14 * B3)))))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((A0 * B3)) + al_wrap((A1 * B2)))) + al_wrap((al_wrap((A2 * B1)) + al_wrap((A3 * B0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A4 * B14)) + al_wrap((A5 * B13)))) + al_wrap((al_wrap((A6 * B12)) + al_wrap((al_wrap((A7 * B11)) + al_wrap((A8 * B10)))))))) + al_wrap((al_wrap((al_wrap((A9 * B9)) + al_wrap((al_wrap((A10 * B8)) + al_wrap((A11 * B7)))))) + al_wrap((al_wrap((A12 * B6)) + al_wrap((al_wrap((A13 * B5)) + al_wrap((A14 * B4)))))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((A0 * B4)) + al_wrap((A1 * B3)))) + al_wrap((al_wrap((A2 * B2)) + al_wrap((al_wrap((A3 * B1)) + al_wrap((A4 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A5 * B14)) + al_wrap((A6 * B13)))) + al_wrap((al_wrap((A7 * B12)) + al_wrap((al_wrap((A8 * B11)) + al_wrap((A9 * B10)))))))) + al_wrap((al_wrap((al_wrap((A10 * B9)) + al_wrap((A11 * B8)))) + al_wrap((al_wrap((A12 * B7)) + al_wrap((al_wrap((A13 * B6)) + al_wrap((A14 * B5)))))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((A0 * B5)) + al_wrap((al_wrap((A1 * B4)) + al_wrap((A2 * B3)))))) + al_wrap((al_wrap((A3 * B2)) + al_wrap((al_wrap((A4 * B1)) + al_wrap((A5 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A6 * B14)) + al_wrap((A7 * B13)))) + al_wrap((al_wrap((A8 * B12)) + al_wrap((A9 * B11)))))) + al_wrap((al_wrap((al_wrap((A10 * B10)) + al_wrap((A11 * B9)))) + al_wrap((al_wrap((A12 * B8)) + al_wrap((al_wrap((A13 * B7)) + al_wrap((A14 * B6)))))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((A0 * B6)) + al_wrap((al_wrap((A1 * B5)) + al_wrap((A2 * B4)))))) + al_wrap((al_wrap((al_wrap((A3 * B3)) + al_wrap((A4 * B2)))) + al_wrap((al_wrap((A5 * B1)) + al_wrap((A6 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((A7 * B14)) + al_wrap((A8 * B13)))) + al_wrap((al_wrap((A9 * B12)) + al_wrap((A10 * B11)))))) + al_wrap((al_wrap((al_wrap((A11 * B10)) + al_wrap((A12 * B9)))) + al_wrap((al_wrap((A13 * B8)) + al_wrap((A14 * B7)))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B7)) + al_wrap((A1 * B6)))) + al_wrap((al_wrap((A2 * B5)) + al_wrap((A3 * B4)))))) + al_wrap((al_wrap((al_wrap((A4 * B3)) + al_wrap((A5 * B2)))) + al_wrap((al_wrap((A6 * B1)) + al_wrap((A7 * B0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A8 * B14)) + al_wrap((al_wrap((A9 * B13)) + al_wrap((A10 * B12)))))) + al_wrap((al_wrap((al_wrap((A11 * B11)) + al_wrap((A12 * B10)))) + al_wrap((al_wrap((A13 * B9)) + al_wrap((A14 * B8)))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B8)) + al_wrap((A1 * B7)))) + al_wrap((al_wrap((A2 * B6)) + al_wrap((A3 * B5)))))) + al_wrap((al_wrap((al_wrap((A4 * B4)) + al_wrap((A5 * B3)))) + al_wrap((al_wrap((A6 * B2)) + al_wrap((al_wrap((A7 * B1)) + al_wrap((A8 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A9 * B14)) + al_wrap((al_wrap((A10 * B13)) + al_wrap((A11 * B12)))))) + al_wrap((al_wrap((A12 * B11)) + al_wrap((al_wrap((A13 * B10)) + al_wrap((A14 * B9)))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B9)) + al_wrap((A1 * B8)))) + al_wrap((al_wrap((A2 * B7)) + al_wrap((al_wrap((A3 * B6)) + al_wrap((A4 * B5)))))))) + al_wrap((al_wrap((al_wrap((A5 * B4)) + al_wrap((A6 * B3)))) + al_wrap((al_wrap((A7 * B2)) + al_wrap((al_wrap((A8 * B1)) + al_wrap((A9 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A10 * B14)) + al_wrap((A11 * B13)))) + al_wrap((al_wrap((A12 * B12)) + al_wrap((al_wrap((A13 * B11)) + al_wrap((A14 * B10)))))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B10)) + al_wrap((A1 * B9)))) + al_wrap((al_wrap((A2 * B8)) + al_wrap((al_wrap((A3 * B7)) + al_wrap((A4 * B6)))))))) + al_wrap((al_wrap((al_wrap((A5 * B5)) + al_wrap((al_wrap((A6 * B4)) + al_wrap((A7 * B3)))))) + al_wrap((al_wrap((A8 * B2)) + al_wrap((al_wrap((A9 * B1)) + al_wrap((A10 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((A11 * B14)) + al_wrap((A12 * B13)))) + al_wrap((al_wrap((A13 * B12)) + al_wrap((A14 * B11)))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B11)) + al_wrap((al_wrap((A1 * B10)) + al_wrap((A2 * B9)))))) + al_wrap((al_wrap((A3 * B8)) + al_wrap((al_wrap((A4 * B7)) + al_wrap((A5 * B6)))))))) + al_wrap((al_wrap((al_wrap((A6 * B5)) + al_wrap((al_wrap((A7 * B4)) + al_wrap((A8 * B3)))))) + al_wrap((al_wrap((A9 * B2)) + al_wrap((al_wrap((A10 * B1)) + al_wrap((A11 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((A12 * B14)) + al_wrap((al_wrap((A13 * B13)) + al_wrap((A14 * B12)))))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B12)) + al_wrap((al_wrap((A1 * B11)) + al_wrap((A2 * B10)))))) + al_wrap((al_wrap((A3 * B9)) + al_wrap((al_wrap((A4 * B8)) + al_wrap((A5 * B7)))))))) + al_wrap((al_wrap((al_wrap((A6 * B6)) + al_wrap((al_wrap((A7 * B5)) + al_wrap((A8 * B4)))))) + al_wrap((al_wrap((al_wrap((A9 * B3)) + al_wrap((A10 * B2)))) + al_wrap((al_wrap((A11 * B1)) + al_wrap((A12 * B0)))))))))) + al_wrap((19 * al_wrap((al_wrap((A13 * B14)) + al_wrap((A14 * B13)))))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((A0 * B13)) + al_wrap((al_wrap((A1 * B12)) + al_wrap((A2 * B11)))))) + al_wrap((al_wrap((al_wrap((A3 * B10)) + al_wrap((A4 * B9)))) + al_wrap((al_wrap((A5 * B8)) + al_wrap((A6 * B7)))))))) + al_wrap((al_wrap((al_wrap((A7 * B6)) + al_wrap((al_wrap((A8 * B5)) + al_wrap((A9 * B4)))))) + al_wrap((al_wrap((al_wrap((A10 * B3)) + al_wrap((A11 * B2)))) + al_wrap((al_wrap((A12 * B1)) + al_wrap((A13 * B0)))))))))) + al_wrap((19 * al_wrap((A14 * B14)))))),
+        al_wrap((al_wrap((al_wrap((al_wrap((A0 * B14)) + al_wrap((al_wrap((A1 * B13)) + al_wrap((A2 * B12)))))) + al_wrap((al_wrap((al_wrap((A3 * B11)) + al_wrap((A4 * B10)))) + al_wrap((al_wrap((A5 * B9)) + al_wrap((A6 * B8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((A7 * B7)) + al_wrap((A8 * B6)))) + al_wrap((al_wrap((A9 * B5)) + al_wrap((A10 * B4)))))) + al_wrap((al_wrap((al_wrap((A11 * B3)) + al_wrap((A12 * B2)))) + al_wrap((al_wrap((A13 * B1)) + al_wrap((A14 * B0))))))))))
+    ).
 
 %% Multiply by the public Montgomery coefficient without a full convolution.
 % local
-% -spec fp_scale_loop(field(), integer(), list(integer()), integer()) -> field().
-fp_scale_loop(A, K, V, I) ->
-    case (I =:= 15) of
-        true -> fp_normalize(V);
-        false ->
-            V_1 = al_put(V, I, al_wrap((K * al_at(A, I)))),
-            fp_scale_loop(A, K, V_1, al_wrap((I + 1)))
-    end.
+% -spec fp_scale(field(), integer()) -> field().
+fp_scale(A, K) ->
+    fp_reduce(
+        al_wrap((K * al_at(A, 0))),
+        al_wrap((K * al_at(A, 1))),
+        al_wrap((K * al_at(A, 2))),
+        al_wrap((K * al_at(A, 3))),
+        al_wrap((K * al_at(A, 4))),
+        al_wrap((K * al_at(A, 5))),
+        al_wrap((K * al_at(A, 6))),
+        al_wrap((K * al_at(A, 7))),
+        al_wrap((K * al_at(A, 8))),
+        al_wrap((K * al_at(A, 9))),
+        al_wrap((K * al_at(A, 10))),
+        al_wrap((K * al_at(A, 11))),
+        al_wrap((K * al_at(A, 12))),
+        al_wrap((K * al_at(A, 13))),
+        al_wrap((K * al_at(A, 14)))
+    ).
 
 %% Build the public field constants smaller than one limb.
 % local
@@ -974,24 +1117,37 @@ fp_to_bytes(V) ->
 fp_eq(A, B) ->
     (fp_to_bytes(A) =:= fp_to_bytes(B)).
 
-%% Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
+%% One limb of a masked coordinate selection.
 % local
-% -spec fp_select_loop(field(), field(), integer(), list(integer()), integer()) -> field().
-fp_select_loop(A, B, Mask, V, I) ->
-    case (I =:= 15) of
-        true -> V;
-        false ->
-            X = al_at(A, I),
-            Y = al_at(B, I),
-            V_1 = al_put(V, I, (X bxor (Mask band (X bxor Y)))),
-            fp_select_loop(A, B, Mask, V_1, al_wrap((I + 1)))
-    end.
+% -spec fp_select_limb(field(), field(), integer(), integer()) -> integer().
+fp_select_limb(A, B, Mask, I) ->
+    X = al_at(A, I),
+    (X bxor (Mask band (X bxor al_at(B, I)))).
 
-%% Keep the first coordinate for bit zero or the second for bit one.
+%% Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
+%% an X25519 scalar bit.
 % local
 % -spec fp_select(field(), field(), integer()) -> field().
 fp_select(A, B, Bit) ->
-    fp_select_loop(A, B, al_wrap((-Bit)), al_vec(lists:duplicate(15, 0)), 0).
+    Mask = al_wrap((-Bit)),
+    R = al_vec([
+    fp_select_limb(A, B, Mask, 0),
+    fp_select_limb(A, B, Mask, 1),
+    fp_select_limb(A, B, Mask, 2),
+    fp_select_limb(A, B, Mask, 3),
+    fp_select_limb(A, B, Mask, 4),
+    fp_select_limb(A, B, Mask, 5),
+    fp_select_limb(A, B, Mask, 6),
+    fp_select_limb(A, B, Mask, 7),
+    fp_select_limb(A, B, Mask, 8),
+    fp_select_limb(A, B, Mask, 9),
+    fp_select_limb(A, B, Mask, 10),
+    fp_select_limb(A, B, Mask, 11),
+    fp_select_limb(A, B, Mask, 12),
+    fp_select_limb(A, B, Mask, 13),
+    fp_select_limb(A, B, Mask, 14)
+]),
+    R.
 
 %% Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
 %% The access pattern is fixed and the coefficient bound matches fp-mul.
@@ -1013,24 +1169,23 @@ fp_square(A) ->
     A12 = al_at(A, 12),
     A13 = al_at(A, 13),
     A14 = al_at(A, 14),
-    V = al_vec([
-    al_wrap((al_wrap((A0 * A0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A1 * A14)) + al_wrap((al_wrap((A2 * A13)) + al_wrap((A3 * A12)))))) + al_wrap((al_wrap((al_wrap((A4 * A11)) + al_wrap((A5 * A10)))) + al_wrap((al_wrap((A6 * A9)) + al_wrap((A7 * A8)))))))))))),
-    al_wrap((al_wrap((2 * al_wrap((A0 * A1)))) + al_wrap((al_wrap((19 * al_wrap((A8 * A8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A2 * A14)) + al_wrap((al_wrap((A3 * A13)) + al_wrap((A4 * A12)))))) + al_wrap((al_wrap((A5 * A11)) + al_wrap((al_wrap((A6 * A10)) + al_wrap((A7 * A9)))))))))))))),
-    al_wrap((al_wrap((A1 * A1)) + al_wrap((al_wrap((2 * al_wrap((A0 * A2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A3 * A14)) + al_wrap((al_wrap((A4 * A13)) + al_wrap((A5 * A12)))))) + al_wrap((al_wrap((A6 * A11)) + al_wrap((al_wrap((A7 * A10)) + al_wrap((A8 * A9)))))))))))))),
-    al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A3)) + al_wrap((A1 * A2)))))) + al_wrap((al_wrap((19 * al_wrap((A9 * A9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A4 * A14)) + al_wrap((A5 * A13)))) + al_wrap((al_wrap((A6 * A12)) + al_wrap((al_wrap((A7 * A11)) + al_wrap((A8 * A10)))))))))))))),
-    al_wrap((al_wrap((A2 * A2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A4)) + al_wrap((A1 * A3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A5 * A14)) + al_wrap((A6 * A13)))) + al_wrap((al_wrap((A7 * A12)) + al_wrap((al_wrap((A8 * A11)) + al_wrap((A9 * A10)))))))))))))),
-    al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A5)) + al_wrap((al_wrap((A1 * A4)) + al_wrap((A2 * A3)))))))) + al_wrap((al_wrap((19 * al_wrap((A10 * A10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A6 * A14)) + al_wrap((A7 * A13)))) + al_wrap((al_wrap((A8 * A12)) + al_wrap((A9 * A11)))))))))))),
-    al_wrap((al_wrap((A3 * A3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A6)) + al_wrap((al_wrap((A1 * A5)) + al_wrap((A2 * A4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A7 * A14)) + al_wrap((A8 * A13)))) + al_wrap((al_wrap((A9 * A12)) + al_wrap((A10 * A11)))))))))))),
-    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A7)) + al_wrap((A1 * A6)))) + al_wrap((al_wrap((A2 * A5)) + al_wrap((A3 * A4)))))))) + al_wrap((al_wrap((19 * al_wrap((A11 * A11)))) + al_wrap((38 * al_wrap((al_wrap((A8 * A14)) + al_wrap((al_wrap((A9 * A13)) + al_wrap((A10 * A12)))))))))))),
-    al_wrap((al_wrap((A4 * A4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A8)) + al_wrap((A1 * A7)))) + al_wrap((al_wrap((A2 * A6)) + al_wrap((A3 * A5)))))))) + al_wrap((38 * al_wrap((al_wrap((A9 * A14)) + al_wrap((al_wrap((A10 * A13)) + al_wrap((A11 * A12)))))))))))),
-    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A9)) + al_wrap((A1 * A8)))) + al_wrap((al_wrap((A2 * A7)) + al_wrap((al_wrap((A3 * A6)) + al_wrap((A4 * A5)))))))))) + al_wrap((al_wrap((19 * al_wrap((A12 * A12)))) + al_wrap((38 * al_wrap((al_wrap((A10 * A14)) + al_wrap((A11 * A13)))))))))),
-    al_wrap((al_wrap((A5 * A5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A10)) + al_wrap((A1 * A9)))) + al_wrap((al_wrap((A2 * A8)) + al_wrap((al_wrap((A3 * A7)) + al_wrap((A4 * A6)))))))))) + al_wrap((38 * al_wrap((al_wrap((A11 * A14)) + al_wrap((A12 * A13)))))))))),
-    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A11)) + al_wrap((al_wrap((A1 * A10)) + al_wrap((A2 * A9)))))) + al_wrap((al_wrap((A3 * A8)) + al_wrap((al_wrap((A4 * A7)) + al_wrap((A5 * A6)))))))))) + al_wrap((al_wrap((19 * al_wrap((A13 * A13)))) + al_wrap((38 * al_wrap((A12 * A14)))))))),
-    al_wrap((al_wrap((A6 * A6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A12)) + al_wrap((al_wrap((A1 * A11)) + al_wrap((A2 * A10)))))) + al_wrap((al_wrap((A3 * A9)) + al_wrap((al_wrap((A4 * A8)) + al_wrap((A5 * A7)))))))))) + al_wrap((38 * al_wrap((A13 * A14)))))))),
-    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A13)) + al_wrap((al_wrap((A1 * A12)) + al_wrap((A2 * A11)))))) + al_wrap((al_wrap((al_wrap((A3 * A10)) + al_wrap((A4 * A9)))) + al_wrap((al_wrap((A5 * A8)) + al_wrap((A6 * A7)))))))))) + al_wrap((19 * al_wrap((A14 * A14)))))),
-    al_wrap((al_wrap((A7 * A7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A14)) + al_wrap((al_wrap((A1 * A13)) + al_wrap((A2 * A12)))))) + al_wrap((al_wrap((al_wrap((A3 * A11)) + al_wrap((A4 * A10)))) + al_wrap((al_wrap((A5 * A9)) + al_wrap((A6 * A8))))))))))))
-]),
-    fp_normalize(V).
+    fp_reduce(
+        al_wrap((al_wrap((A0 * A0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A1 * A14)) + al_wrap((al_wrap((A2 * A13)) + al_wrap((A3 * A12)))))) + al_wrap((al_wrap((al_wrap((A4 * A11)) + al_wrap((A5 * A10)))) + al_wrap((al_wrap((A6 * A9)) + al_wrap((A7 * A8)))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((A0 * A1)))) + al_wrap((al_wrap((19 * al_wrap((A8 * A8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A2 * A14)) + al_wrap((al_wrap((A3 * A13)) + al_wrap((A4 * A12)))))) + al_wrap((al_wrap((A5 * A11)) + al_wrap((al_wrap((A6 * A10)) + al_wrap((A7 * A9)))))))))))))),
+        al_wrap((al_wrap((A1 * A1)) + al_wrap((al_wrap((2 * al_wrap((A0 * A2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A3 * A14)) + al_wrap((al_wrap((A4 * A13)) + al_wrap((A5 * A12)))))) + al_wrap((al_wrap((A6 * A11)) + al_wrap((al_wrap((A7 * A10)) + al_wrap((A8 * A9)))))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A3)) + al_wrap((A1 * A2)))))) + al_wrap((al_wrap((19 * al_wrap((A9 * A9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A4 * A14)) + al_wrap((A5 * A13)))) + al_wrap((al_wrap((A6 * A12)) + al_wrap((al_wrap((A7 * A11)) + al_wrap((A8 * A10)))))))))))))),
+        al_wrap((al_wrap((A2 * A2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A4)) + al_wrap((A1 * A3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A5 * A14)) + al_wrap((A6 * A13)))) + al_wrap((al_wrap((A7 * A12)) + al_wrap((al_wrap((A8 * A11)) + al_wrap((A9 * A10)))))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A5)) + al_wrap((al_wrap((A1 * A4)) + al_wrap((A2 * A3)))))))) + al_wrap((al_wrap((19 * al_wrap((A10 * A10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A6 * A14)) + al_wrap((A7 * A13)))) + al_wrap((al_wrap((A8 * A12)) + al_wrap((A9 * A11)))))))))))),
+        al_wrap((al_wrap((A3 * A3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A6)) + al_wrap((al_wrap((A1 * A5)) + al_wrap((A2 * A4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A7 * A14)) + al_wrap((A8 * A13)))) + al_wrap((al_wrap((A9 * A12)) + al_wrap((A10 * A11)))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A7)) + al_wrap((A1 * A6)))) + al_wrap((al_wrap((A2 * A5)) + al_wrap((A3 * A4)))))))) + al_wrap((al_wrap((19 * al_wrap((A11 * A11)))) + al_wrap((38 * al_wrap((al_wrap((A8 * A14)) + al_wrap((al_wrap((A9 * A13)) + al_wrap((A10 * A12)))))))))))),
+        al_wrap((al_wrap((A4 * A4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A8)) + al_wrap((A1 * A7)))) + al_wrap((al_wrap((A2 * A6)) + al_wrap((A3 * A5)))))))) + al_wrap((38 * al_wrap((al_wrap((A9 * A14)) + al_wrap((al_wrap((A10 * A13)) + al_wrap((A11 * A12)))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A9)) + al_wrap((A1 * A8)))) + al_wrap((al_wrap((A2 * A7)) + al_wrap((al_wrap((A3 * A6)) + al_wrap((A4 * A5)))))))))) + al_wrap((al_wrap((19 * al_wrap((A12 * A12)))) + al_wrap((38 * al_wrap((al_wrap((A10 * A14)) + al_wrap((A11 * A13)))))))))),
+        al_wrap((al_wrap((A5 * A5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A10)) + al_wrap((A1 * A9)))) + al_wrap((al_wrap((A2 * A8)) + al_wrap((al_wrap((A3 * A7)) + al_wrap((A4 * A6)))))))))) + al_wrap((38 * al_wrap((al_wrap((A11 * A14)) + al_wrap((A12 * A13)))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A11)) + al_wrap((al_wrap((A1 * A10)) + al_wrap((A2 * A9)))))) + al_wrap((al_wrap((A3 * A8)) + al_wrap((al_wrap((A4 * A7)) + al_wrap((A5 * A6)))))))))) + al_wrap((al_wrap((19 * al_wrap((A13 * A13)))) + al_wrap((38 * al_wrap((A12 * A14)))))))),
+        al_wrap((al_wrap((A6 * A6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A12)) + al_wrap((al_wrap((A1 * A11)) + al_wrap((A2 * A10)))))) + al_wrap((al_wrap((A3 * A9)) + al_wrap((al_wrap((A4 * A8)) + al_wrap((A5 * A7)))))))))) + al_wrap((38 * al_wrap((A13 * A14)))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A13)) + al_wrap((al_wrap((A1 * A12)) + al_wrap((A2 * A11)))))) + al_wrap((al_wrap((al_wrap((A3 * A10)) + al_wrap((A4 * A9)))) + al_wrap((al_wrap((A5 * A8)) + al_wrap((A6 * A7)))))))))) + al_wrap((19 * al_wrap((A14 * A14)))))),
+        al_wrap((al_wrap((A7 * A7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A14)) + al_wrap((al_wrap((A1 * A13)) + al_wrap((A2 * A12)))))) + al_wrap((al_wrap((al_wrap((A3 * A11)) + al_wrap((A4 * A10)))) + al_wrap((al_wrap((A5 * A9)) + al_wrap((A6 * A8))))))))))))
+    ).
 
 %% Repeated squares over a fixed field exponent or addition-chain segment.
 % local
@@ -1111,7 +1266,7 @@ x25519_ladder(Scalar, U, I, X2, Z2, X3, Z3, Swap) ->
                 U,
                 al_wrap((I - 1)),
                 fp_mul(Aa, Bb),
-                fp_mul(E, fp_add(Aa, fp_scale_loop(E, 121665, al_vec(lists:duplicate(15, 0)), 0))),
+                fp_mul(E, fp_add(Aa, fp_scale(E, 121665))),
                 fp_square(Sum),
                 fp_mul(U, fp_square(Diff)),
                 Bit
@@ -1134,228 +1289,1005 @@ x25519_base(K) ->
     Base9 = (bytes_byte(9) ++ zero_bytes(31)),
     x25519_scalarmult(K, Base9).
 
-%% Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
-%% the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
-%% xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
+%% XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
+%% are unrolled directly in locals (zero defmacro overhead) so the state stays in registers/frame.
 % local
-% -spec cc20_rounds(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> list(integer()).
-cc20_rounds(R, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15) ->
-    case (R =:= 10) of
-        true -> al_vec([X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15]);
-        false ->
-            X0_1 = (al_wrap((X0 + X4)) band 4294967295),
-            X12_1 = (X12 bxor X0_1),
-            X12_2 = ((al_wrap((X12_1 bsl 16)) bor (X12_1 bsr 16)) band 4294967295),
-            X8_1 = (al_wrap((X8 + X12_2)) band 4294967295),
-            X4_1 = (X4 bxor X8_1),
-            X4_2 = ((al_wrap((X4_1 bsl 12)) bor (X4_1 bsr 20)) band 4294967295),
-            X0_2 = (al_wrap((X0_1 + X4_2)) band 4294967295),
-            X12_3 = (X12_2 bxor X0_2),
-            X12_4 = ((al_wrap((X12_3 bsl 8)) bor (X12_3 bsr 24)) band 4294967295),
-            X8_2 = (al_wrap((X8_1 + X12_4)) band 4294967295),
-            X4_3 = (X4_2 bxor X8_2),
-            X4_4 = ((al_wrap((X4_3 bsl 7)) bor (X4_3 bsr 25)) band 4294967295),
-            X1_1 = (al_wrap((X1 + X5)) band 4294967295),
-            X13_1 = (X13 bxor X1_1),
-            X13_2 = ((al_wrap((X13_1 bsl 16)) bor (X13_1 bsr 16)) band 4294967295),
-            X9_1 = (al_wrap((X9 + X13_2)) band 4294967295),
-            X5_1 = (X5 bxor X9_1),
-            X5_2 = ((al_wrap((X5_1 bsl 12)) bor (X5_1 bsr 20)) band 4294967295),
-            X1_2 = (al_wrap((X1_1 + X5_2)) band 4294967295),
-            X13_3 = (X13_2 bxor X1_2),
-            X13_4 = ((al_wrap((X13_3 bsl 8)) bor (X13_3 bsr 24)) band 4294967295),
-            X9_2 = (al_wrap((X9_1 + X13_4)) band 4294967295),
-            X5_3 = (X5_2 bxor X9_2),
-            X5_4 = ((al_wrap((X5_3 bsl 7)) bor (X5_3 bsr 25)) band 4294967295),
-            X2_1 = (al_wrap((X2 + X6)) band 4294967295),
-            X14_1 = (X14 bxor X2_1),
-            X14_2 = ((al_wrap((X14_1 bsl 16)) bor (X14_1 bsr 16)) band 4294967295),
-            X10_1 = (al_wrap((X10 + X14_2)) band 4294967295),
-            X6_1 = (X6 bxor X10_1),
-            X6_2 = ((al_wrap((X6_1 bsl 12)) bor (X6_1 bsr 20)) band 4294967295),
-            X2_2 = (al_wrap((X2_1 + X6_2)) band 4294967295),
-            X14_3 = (X14_2 bxor X2_2),
-            X14_4 = ((al_wrap((X14_3 bsl 8)) bor (X14_3 bsr 24)) band 4294967295),
-            X10_2 = (al_wrap((X10_1 + X14_4)) band 4294967295),
-            X6_3 = (X6_2 bxor X10_2),
-            X6_4 = ((al_wrap((X6_3 bsl 7)) bor (X6_3 bsr 25)) band 4294967295),
-            X3_1 = (al_wrap((X3 + X7)) band 4294967295),
-            X15_1 = (X15 bxor X3_1),
-            X15_2 = ((al_wrap((X15_1 bsl 16)) bor (X15_1 bsr 16)) band 4294967295),
-            X11_1 = (al_wrap((X11 + X15_2)) band 4294967295),
-            X7_1 = (X7 bxor X11_1),
-            X7_2 = ((al_wrap((X7_1 bsl 12)) bor (X7_1 bsr 20)) band 4294967295),
-            X3_2 = (al_wrap((X3_1 + X7_2)) band 4294967295),
-            X15_3 = (X15_2 bxor X3_2),
-            X15_4 = ((al_wrap((X15_3 bsl 8)) bor (X15_3 bsr 24)) band 4294967295),
-            X11_2 = (al_wrap((X11_1 + X15_4)) band 4294967295),
-            X7_3 = (X7_2 bxor X11_2),
-            X7_4 = ((al_wrap((X7_3 bsl 7)) bor (X7_3 bsr 25)) band 4294967295),
-            X0_3 = (al_wrap((X0_2 + X5_4)) band 4294967295),
-            X15_5 = (X15_4 bxor X0_3),
-            X15_6 = ((al_wrap((X15_5 bsl 16)) bor (X15_5 bsr 16)) band 4294967295),
-            X10_3 = (al_wrap((X10_2 + X15_6)) band 4294967295),
-            X5_5 = (X5_4 bxor X10_3),
-            X5_6 = ((al_wrap((X5_5 bsl 12)) bor (X5_5 bsr 20)) band 4294967295),
-            X0_4 = (al_wrap((X0_3 + X5_6)) band 4294967295),
-            X15_7 = (X15_6 bxor X0_4),
-            X15_8 = ((al_wrap((X15_7 bsl 8)) bor (X15_7 bsr 24)) band 4294967295),
-            X10_4 = (al_wrap((X10_3 + X15_8)) band 4294967295),
-            X5_7 = (X5_6 bxor X10_4),
-            X5_8 = ((al_wrap((X5_7 bsl 7)) bor (X5_7 bsr 25)) band 4294967295),
-            X1_3 = (al_wrap((X1_2 + X6_4)) band 4294967295),
-            X12_5 = (X12_4 bxor X1_3),
-            X12_6 = ((al_wrap((X12_5 bsl 16)) bor (X12_5 bsr 16)) band 4294967295),
-            X11_3 = (al_wrap((X11_2 + X12_6)) band 4294967295),
-            X6_5 = (X6_4 bxor X11_3),
-            X6_6 = ((al_wrap((X6_5 bsl 12)) bor (X6_5 bsr 20)) band 4294967295),
-            X1_4 = (al_wrap((X1_3 + X6_6)) band 4294967295),
-            X12_7 = (X12_6 bxor X1_4),
-            X12_8 = ((al_wrap((X12_7 bsl 8)) bor (X12_7 bsr 24)) band 4294967295),
-            X11_4 = (al_wrap((X11_3 + X12_8)) band 4294967295),
-            X6_7 = (X6_6 bxor X11_4),
-            X6_8 = ((al_wrap((X6_7 bsl 7)) bor (X6_7 bsr 25)) band 4294967295),
-            X2_3 = (al_wrap((X2_2 + X7_4)) band 4294967295),
-            X13_5 = (X13_4 bxor X2_3),
-            X13_6 = ((al_wrap((X13_5 bsl 16)) bor (X13_5 bsr 16)) band 4294967295),
-            X8_3 = (al_wrap((X8_2 + X13_6)) band 4294967295),
-            X7_5 = (X7_4 bxor X8_3),
-            X7_6 = ((al_wrap((X7_5 bsl 12)) bor (X7_5 bsr 20)) band 4294967295),
-            X2_4 = (al_wrap((X2_3 + X7_6)) band 4294967295),
-            X13_7 = (X13_6 bxor X2_4),
-            X13_8 = ((al_wrap((X13_7 bsl 8)) bor (X13_7 bsr 24)) band 4294967295),
-            X8_4 = (al_wrap((X8_3 + X13_8)) band 4294967295),
-            X7_7 = (X7_6 bxor X8_4),
-            X7_8 = ((al_wrap((X7_7 bsl 7)) bor (X7_7 bsr 25)) band 4294967295),
-            X3_3 = (al_wrap((X3_2 + X4_4)) band 4294967295),
-            X14_5 = (X14_4 bxor X3_3),
-            X14_6 = ((al_wrap((X14_5 bsl 16)) bor (X14_5 bsr 16)) band 4294967295),
-            X9_3 = (al_wrap((X9_2 + X14_6)) band 4294967295),
-            X4_5 = (X4_4 bxor X9_3),
-            X4_6 = ((al_wrap((X4_5 bsl 12)) bor (X4_5 bsr 20)) band 4294967295),
-            X3_4 = (al_wrap((X3_3 + X4_6)) band 4294967295),
-            X14_7 = (X14_6 bxor X3_4),
-            X14_8 = ((al_wrap((X14_7 bsl 8)) bor (X14_7 bsr 24)) band 4294967295),
-            X9_4 = (al_wrap((X9_3 + X14_8)) band 4294967295),
-            X4_7 = (X4_6 bxor X9_4),
-            X4_8 = ((al_wrap((X4_7 bsl 7)) bor (X4_7 bsr 25)) band 4294967295),
-            cc20_rounds(
-                al_wrap((R + 1)),
-                X0_4,
-                X1_4,
-                X2_4,
-                X3_4,
-                X4_8,
-                X5_8,
-                X6_8,
-                X7_8,
-                X8_4,
-                X9_4,
-                X10_4,
-                X11_4,
-                X12_8,
-                X13_8,
-                X14_8,
-                X15_8
-            )
-    end.
-
-%% Pack the eight key words and three nonce words of an RFC 8439 block input once per message.
-% local
-% -spec cc20_key_words(string(), string()) -> list(integer()).
-cc20_key_words(Key, Nonce) ->
-    al_vec([
-        bytes_u32_at(Key, 0),
-        bytes_u32_at(Key, 4),
-        bytes_u32_at(Key, 8),
-        bytes_u32_at(Key, 12),
-        bytes_u32_at(Key, 16),
-        bytes_u32_at(Key, 20),
-        bytes_u32_at(Key, 24),
-        bytes_u32_at(Key, 28),
-        bytes_u32_at(Nonce, 0),
-        bytes_u32_at(Nonce, 4),
-        bytes_u32_at(Nonce, 8)
-    ]).
-
-%% Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout).
-% local
-% -spec cc20_mix(list(integer()), integer()) -> list(integer()).
-cc20_mix(Kn, Ctr) ->
-    cc20_rounds(
-        0,
-        1634760805,
-        857760878,
-        2036477234,
-        1797285236,
-        al_at(Kn, 0),
-        al_at(Kn, 1),
-        al_at(Kn, 2),
-        al_at(Kn, 3),
-        al_at(Kn, 4),
-        al_at(Kn, 5),
-        al_at(Kn, 6),
-        al_at(Kn, 7),
-        Ctr,
-        al_at(Kn, 8),
-        al_at(Kn, 9),
-        al_at(Kn, 10)
-    ).
-
-%% Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward).
-% local
-% -spec cc20_block_bytes(list(integer()), list(integer()), integer()) -> string().
-cc20_block_bytes(M, Kn, Ctr) ->
-    bytes_concat(
-        [
-            bytes_u32((al_wrap((al_at(M, 0) + 1634760805)) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 1) + 857760878)) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 2) + 2036477234)) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 3) + 1797285236)) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 4) + al_at(Kn, 0))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 5) + al_at(Kn, 1))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 6) + al_at(Kn, 2))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 7) + al_at(Kn, 3))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 8) + al_at(Kn, 4))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 9) + al_at(Kn, 5))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 10) + al_at(Kn, 6))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 11) + al_at(Kn, 7))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 12) + Ctr)) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 13) + al_at(Kn, 8))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 14) + al_at(Kn, 9))) band 4294967295)),
-            bytes_u32((al_wrap((al_at(M, 15) + al_at(Kn, 10))) band 4294967295))
-        ]
-    ).
-
-%% XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
-%% the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
-% local
-% -spec cc20_xor_full(string(), integer(), list(integer()), list(integer()), integer(), list(string())) -> list(string()).
-cc20_xor_full(Data, Off, M, Kn, Ctr, Acc) ->
-    _Th1 = Acc,
-    _Th2 = al_cons(bytes_u32((bytes_u32_at(Data, Off) bxor (al_wrap((al_at(M, 0) + 1634760805)) band 4294967295))), _Th1),
-    _Th3 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 4))) bxor (al_wrap((al_at(M, 1) + 857760878)) band 4294967295))), _Th2),
-    _Th4 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 8))) bxor (al_wrap((al_at(M, 2) + 2036477234)) band 4294967295))), _Th3),
-    _Th5 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 12))) bxor (al_wrap((al_at(M, 3) + 1797285236)) band 4294967295))), _Th4),
-    _Th6 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 16))) bxor (al_wrap((al_at(M, 4) + al_at(Kn, 0))) band 4294967295))), _Th5),
-    _Th7 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 20))) bxor (al_wrap((al_at(M, 5) + al_at(Kn, 1))) band 4294967295))), _Th6),
-    _Th8 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 24))) bxor (al_wrap((al_at(M, 6) + al_at(Kn, 2))) band 4294967295))), _Th7),
-    _Th9 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 28))) bxor (al_wrap((al_at(M, 7) + al_at(Kn, 3))) band 4294967295))), _Th8),
-    _Th10 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 32))) bxor (al_wrap((al_at(M, 8) + al_at(Kn, 4))) band 4294967295))), _Th9),
-    _Th11 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 36))) bxor (al_wrap((al_at(M, 9) + al_at(Kn, 5))) band 4294967295))), _Th10),
-    _Th12 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 40))) bxor (al_wrap((al_at(M, 10) + al_at(Kn, 6))) band 4294967295))), _Th11),
-    _Th13 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 44))) bxor (al_wrap((al_at(M, 11) + al_at(Kn, 7))) band 4294967295))), _Th12),
-    _Th14 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 48))) bxor (al_wrap((al_at(M, 12) + Ctr)) band 4294967295))), _Th13),
-    _Th15 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 52))) bxor (al_wrap((al_at(M, 13) + al_at(Kn, 8))) band 4294967295))), _Th14),
-    _Th16 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 56))) bxor (al_wrap((al_at(M, 14) + al_at(Kn, 9))) band 4294967295))), _Th15),
-    al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 60))) bxor (al_wrap((al_at(M, 15) + al_at(Kn, 10))) band 4294967295))), _Th16).
+% -spec chacha20_xor64(string(), integer(), string(), string(), integer()) -> string().
+chacha20_xor64(Key, Ctr, Nonce, Data, Off) ->
+    K0 = bytes_u32_at(Key, 0),
+    K1 = bytes_u32_at(Key, 4),
+    K2 = bytes_u32_at(Key, 8),
+    K3 = bytes_u32_at(Key, 12),
+    K4 = bytes_u32_at(Key, 16),
+    K5 = bytes_u32_at(Key, 20),
+    K6 = bytes_u32_at(Key, 24),
+    K7 = bytes_u32_at(Key, 28),
+    N0 = bytes_u32_at(Nonce, 0),
+    N1 = bytes_u32_at(Nonce, 4),
+    N2 = bytes_u32_at(Nonce, 8),
+    X0 = 1634760805,
+    X1 = 857760878,
+    X2 = 2036477234,
+    X3 = 1797285236,
+    X4 = K0,
+    X5 = K1,
+    X6 = K2,
+    X7 = K3,
+    X8 = K4,
+    X9 = K5,
+    X10 = K6,
+    X11 = K7,
+    X12 = Ctr,
+    X13 = N0,
+    X14 = N1,
+    X15 = N2,
+    X0_1 = (al_wrap((X0 + X4)) band 4294967295),
+    X12_1 = (X12 bxor X0_1),
+    X12_2 = ((al_wrap((X12_1 bsl 16)) bor (X12_1 bsr 16)) band 4294967295),
+    X8_1 = (al_wrap((X8 + X12_2)) band 4294967295),
+    X4_1 = (X4 bxor X8_1),
+    X4_2 = ((al_wrap((X4_1 bsl 12)) bor (X4_1 bsr 20)) band 4294967295),
+    X0_2 = (al_wrap((X0_1 + X4_2)) band 4294967295),
+    X12_3 = (X12_2 bxor X0_2),
+    X12_4 = ((al_wrap((X12_3 bsl 8)) bor (X12_3 bsr 24)) band 4294967295),
+    X8_2 = (al_wrap((X8_1 + X12_4)) band 4294967295),
+    X4_3 = (X4_2 bxor X8_2),
+    X4_4 = ((al_wrap((X4_3 bsl 7)) bor (X4_3 bsr 25)) band 4294967295),
+    X1_1 = (al_wrap((X1 + X5)) band 4294967295),
+    X13_1 = (X13 bxor X1_1),
+    X13_2 = ((al_wrap((X13_1 bsl 16)) bor (X13_1 bsr 16)) band 4294967295),
+    X9_1 = (al_wrap((X9 + X13_2)) band 4294967295),
+    X5_1 = (X5 bxor X9_1),
+    X5_2 = ((al_wrap((X5_1 bsl 12)) bor (X5_1 bsr 20)) band 4294967295),
+    X1_2 = (al_wrap((X1_1 + X5_2)) band 4294967295),
+    X13_3 = (X13_2 bxor X1_2),
+    X13_4 = ((al_wrap((X13_3 bsl 8)) bor (X13_3 bsr 24)) band 4294967295),
+    X9_2 = (al_wrap((X9_1 + X13_4)) band 4294967295),
+    X5_3 = (X5_2 bxor X9_2),
+    X5_4 = ((al_wrap((X5_3 bsl 7)) bor (X5_3 bsr 25)) band 4294967295),
+    X2_1 = (al_wrap((X2 + X6)) band 4294967295),
+    X14_1 = (X14 bxor X2_1),
+    X14_2 = ((al_wrap((X14_1 bsl 16)) bor (X14_1 bsr 16)) band 4294967295),
+    X10_1 = (al_wrap((X10 + X14_2)) band 4294967295),
+    X6_1 = (X6 bxor X10_1),
+    X6_2 = ((al_wrap((X6_1 bsl 12)) bor (X6_1 bsr 20)) band 4294967295),
+    X2_2 = (al_wrap((X2_1 + X6_2)) band 4294967295),
+    X14_3 = (X14_2 bxor X2_2),
+    X14_4 = ((al_wrap((X14_3 bsl 8)) bor (X14_3 bsr 24)) band 4294967295),
+    X10_2 = (al_wrap((X10_1 + X14_4)) band 4294967295),
+    X6_3 = (X6_2 bxor X10_2),
+    X6_4 = ((al_wrap((X6_3 bsl 7)) bor (X6_3 bsr 25)) band 4294967295),
+    X3_1 = (al_wrap((X3 + X7)) band 4294967295),
+    X15_1 = (X15 bxor X3_1),
+    X15_2 = ((al_wrap((X15_1 bsl 16)) bor (X15_1 bsr 16)) band 4294967295),
+    X11_1 = (al_wrap((X11 + X15_2)) band 4294967295),
+    X7_1 = (X7 bxor X11_1),
+    X7_2 = ((al_wrap((X7_1 bsl 12)) bor (X7_1 bsr 20)) band 4294967295),
+    X3_2 = (al_wrap((X3_1 + X7_2)) band 4294967295),
+    X15_3 = (X15_2 bxor X3_2),
+    X15_4 = ((al_wrap((X15_3 bsl 8)) bor (X15_3 bsr 24)) band 4294967295),
+    X11_2 = (al_wrap((X11_1 + X15_4)) band 4294967295),
+    X7_3 = (X7_2 bxor X11_2),
+    X7_4 = ((al_wrap((X7_3 bsl 7)) bor (X7_3 bsr 25)) band 4294967295),
+    X0_3 = (al_wrap((X0_2 + X5_4)) band 4294967295),
+    X15_5 = (X15_4 bxor X0_3),
+    X15_6 = ((al_wrap((X15_5 bsl 16)) bor (X15_5 bsr 16)) band 4294967295),
+    X10_3 = (al_wrap((X10_2 + X15_6)) band 4294967295),
+    X5_5 = (X5_4 bxor X10_3),
+    X5_6 = ((al_wrap((X5_5 bsl 12)) bor (X5_5 bsr 20)) band 4294967295),
+    X0_4 = (al_wrap((X0_3 + X5_6)) band 4294967295),
+    X15_7 = (X15_6 bxor X0_4),
+    X15_8 = ((al_wrap((X15_7 bsl 8)) bor (X15_7 bsr 24)) band 4294967295),
+    X10_4 = (al_wrap((X10_3 + X15_8)) band 4294967295),
+    X5_7 = (X5_6 bxor X10_4),
+    X5_8 = ((al_wrap((X5_7 bsl 7)) bor (X5_7 bsr 25)) band 4294967295),
+    X1_3 = (al_wrap((X1_2 + X6_4)) band 4294967295),
+    X12_5 = (X12_4 bxor X1_3),
+    X12_6 = ((al_wrap((X12_5 bsl 16)) bor (X12_5 bsr 16)) band 4294967295),
+    X11_3 = (al_wrap((X11_2 + X12_6)) band 4294967295),
+    X6_5 = (X6_4 bxor X11_3),
+    X6_6 = ((al_wrap((X6_5 bsl 12)) bor (X6_5 bsr 20)) band 4294967295),
+    X1_4 = (al_wrap((X1_3 + X6_6)) band 4294967295),
+    X12_7 = (X12_6 bxor X1_4),
+    X12_8 = ((al_wrap((X12_7 bsl 8)) bor (X12_7 bsr 24)) band 4294967295),
+    X11_4 = (al_wrap((X11_3 + X12_8)) band 4294967295),
+    X6_7 = (X6_6 bxor X11_4),
+    X6_8 = ((al_wrap((X6_7 bsl 7)) bor (X6_7 bsr 25)) band 4294967295),
+    X2_3 = (al_wrap((X2_2 + X7_4)) band 4294967295),
+    X13_5 = (X13_4 bxor X2_3),
+    X13_6 = ((al_wrap((X13_5 bsl 16)) bor (X13_5 bsr 16)) band 4294967295),
+    X8_3 = (al_wrap((X8_2 + X13_6)) band 4294967295),
+    X7_5 = (X7_4 bxor X8_3),
+    X7_6 = ((al_wrap((X7_5 bsl 12)) bor (X7_5 bsr 20)) band 4294967295),
+    X2_4 = (al_wrap((X2_3 + X7_6)) band 4294967295),
+    X13_7 = (X13_6 bxor X2_4),
+    X13_8 = ((al_wrap((X13_7 bsl 8)) bor (X13_7 bsr 24)) band 4294967295),
+    X8_4 = (al_wrap((X8_3 + X13_8)) band 4294967295),
+    X7_7 = (X7_6 bxor X8_4),
+    X7_8 = ((al_wrap((X7_7 bsl 7)) bor (X7_7 bsr 25)) band 4294967295),
+    X3_3 = (al_wrap((X3_2 + X4_4)) band 4294967295),
+    X14_5 = (X14_4 bxor X3_3),
+    X14_6 = ((al_wrap((X14_5 bsl 16)) bor (X14_5 bsr 16)) band 4294967295),
+    X9_3 = (al_wrap((X9_2 + X14_6)) band 4294967295),
+    X4_5 = (X4_4 bxor X9_3),
+    X4_6 = ((al_wrap((X4_5 bsl 12)) bor (X4_5 bsr 20)) band 4294967295),
+    X3_4 = (al_wrap((X3_3 + X4_6)) band 4294967295),
+    X14_7 = (X14_6 bxor X3_4),
+    X14_8 = ((al_wrap((X14_7 bsl 8)) bor (X14_7 bsr 24)) band 4294967295),
+    X9_4 = (al_wrap((X9_3 + X14_8)) band 4294967295),
+    X4_7 = (X4_6 bxor X9_4),
+    X4_8 = ((al_wrap((X4_7 bsl 7)) bor (X4_7 bsr 25)) band 4294967295),
+    X0_5 = (al_wrap((X0_4 + X4_8)) band 4294967295),
+    X12_9 = (X12_8 bxor X0_5),
+    X12_10 = ((al_wrap((X12_9 bsl 16)) bor (X12_9 bsr 16)) band 4294967295),
+    X8_5 = (al_wrap((X8_4 + X12_10)) band 4294967295),
+    X4_9 = (X4_8 bxor X8_5),
+    X4_10 = ((al_wrap((X4_9 bsl 12)) bor (X4_9 bsr 20)) band 4294967295),
+    X0_6 = (al_wrap((X0_5 + X4_10)) band 4294967295),
+    X12_11 = (X12_10 bxor X0_6),
+    X12_12 = ((al_wrap((X12_11 bsl 8)) bor (X12_11 bsr 24)) band 4294967295),
+    X8_6 = (al_wrap((X8_5 + X12_12)) band 4294967295),
+    X4_11 = (X4_10 bxor X8_6),
+    X4_12 = ((al_wrap((X4_11 bsl 7)) bor (X4_11 bsr 25)) band 4294967295),
+    X1_5 = (al_wrap((X1_4 + X5_8)) band 4294967295),
+    X13_9 = (X13_8 bxor X1_5),
+    X13_10 = ((al_wrap((X13_9 bsl 16)) bor (X13_9 bsr 16)) band 4294967295),
+    X9_5 = (al_wrap((X9_4 + X13_10)) band 4294967295),
+    X5_9 = (X5_8 bxor X9_5),
+    X5_10 = ((al_wrap((X5_9 bsl 12)) bor (X5_9 bsr 20)) band 4294967295),
+    X1_6 = (al_wrap((X1_5 + X5_10)) band 4294967295),
+    X13_11 = (X13_10 bxor X1_6),
+    X13_12 = ((al_wrap((X13_11 bsl 8)) bor (X13_11 bsr 24)) band 4294967295),
+    X9_6 = (al_wrap((X9_5 + X13_12)) band 4294967295),
+    X5_11 = (X5_10 bxor X9_6),
+    X5_12 = ((al_wrap((X5_11 bsl 7)) bor (X5_11 bsr 25)) band 4294967295),
+    X2_5 = (al_wrap((X2_4 + X6_8)) band 4294967295),
+    X14_9 = (X14_8 bxor X2_5),
+    X14_10 = ((al_wrap((X14_9 bsl 16)) bor (X14_9 bsr 16)) band 4294967295),
+    X10_5 = (al_wrap((X10_4 + X14_10)) band 4294967295),
+    X6_9 = (X6_8 bxor X10_5),
+    X6_10 = ((al_wrap((X6_9 bsl 12)) bor (X6_9 bsr 20)) band 4294967295),
+    X2_6 = (al_wrap((X2_5 + X6_10)) band 4294967295),
+    X14_11 = (X14_10 bxor X2_6),
+    X14_12 = ((al_wrap((X14_11 bsl 8)) bor (X14_11 bsr 24)) band 4294967295),
+    X10_6 = (al_wrap((X10_5 + X14_12)) band 4294967295),
+    X6_11 = (X6_10 bxor X10_6),
+    X6_12 = ((al_wrap((X6_11 bsl 7)) bor (X6_11 bsr 25)) band 4294967295),
+    X3_5 = (al_wrap((X3_4 + X7_8)) band 4294967295),
+    X15_9 = (X15_8 bxor X3_5),
+    X15_10 = ((al_wrap((X15_9 bsl 16)) bor (X15_9 bsr 16)) band 4294967295),
+    X11_5 = (al_wrap((X11_4 + X15_10)) band 4294967295),
+    X7_9 = (X7_8 bxor X11_5),
+    X7_10 = ((al_wrap((X7_9 bsl 12)) bor (X7_9 bsr 20)) band 4294967295),
+    X3_6 = (al_wrap((X3_5 + X7_10)) band 4294967295),
+    X15_11 = (X15_10 bxor X3_6),
+    X15_12 = ((al_wrap((X15_11 bsl 8)) bor (X15_11 bsr 24)) band 4294967295),
+    X11_6 = (al_wrap((X11_5 + X15_12)) band 4294967295),
+    X7_11 = (X7_10 bxor X11_6),
+    X7_12 = ((al_wrap((X7_11 bsl 7)) bor (X7_11 bsr 25)) band 4294967295),
+    X0_7 = (al_wrap((X0_6 + X5_12)) band 4294967295),
+    X15_13 = (X15_12 bxor X0_7),
+    X15_14 = ((al_wrap((X15_13 bsl 16)) bor (X15_13 bsr 16)) band 4294967295),
+    X10_7 = (al_wrap((X10_6 + X15_14)) band 4294967295),
+    X5_13 = (X5_12 bxor X10_7),
+    X5_14 = ((al_wrap((X5_13 bsl 12)) bor (X5_13 bsr 20)) band 4294967295),
+    X0_8 = (al_wrap((X0_7 + X5_14)) band 4294967295),
+    X15_15 = (X15_14 bxor X0_8),
+    X15_16 = ((al_wrap((X15_15 bsl 8)) bor (X15_15 bsr 24)) band 4294967295),
+    X10_8 = (al_wrap((X10_7 + X15_16)) band 4294967295),
+    X5_15 = (X5_14 bxor X10_8),
+    X5_16 = ((al_wrap((X5_15 bsl 7)) bor (X5_15 bsr 25)) band 4294967295),
+    X1_7 = (al_wrap((X1_6 + X6_12)) band 4294967295),
+    X12_13 = (X12_12 bxor X1_7),
+    X12_14 = ((al_wrap((X12_13 bsl 16)) bor (X12_13 bsr 16)) band 4294967295),
+    X11_7 = (al_wrap((X11_6 + X12_14)) band 4294967295),
+    X6_13 = (X6_12 bxor X11_7),
+    X6_14 = ((al_wrap((X6_13 bsl 12)) bor (X6_13 bsr 20)) band 4294967295),
+    X1_8 = (al_wrap((X1_7 + X6_14)) band 4294967295),
+    X12_15 = (X12_14 bxor X1_8),
+    X12_16 = ((al_wrap((X12_15 bsl 8)) bor (X12_15 bsr 24)) band 4294967295),
+    X11_8 = (al_wrap((X11_7 + X12_16)) band 4294967295),
+    X6_15 = (X6_14 bxor X11_8),
+    X6_16 = ((al_wrap((X6_15 bsl 7)) bor (X6_15 bsr 25)) band 4294967295),
+    X2_7 = (al_wrap((X2_6 + X7_12)) band 4294967295),
+    X13_13 = (X13_12 bxor X2_7),
+    X13_14 = ((al_wrap((X13_13 bsl 16)) bor (X13_13 bsr 16)) band 4294967295),
+    X8_7 = (al_wrap((X8_6 + X13_14)) band 4294967295),
+    X7_13 = (X7_12 bxor X8_7),
+    X7_14 = ((al_wrap((X7_13 bsl 12)) bor (X7_13 bsr 20)) band 4294967295),
+    X2_8 = (al_wrap((X2_7 + X7_14)) band 4294967295),
+    X13_15 = (X13_14 bxor X2_8),
+    X13_16 = ((al_wrap((X13_15 bsl 8)) bor (X13_15 bsr 24)) band 4294967295),
+    X8_8 = (al_wrap((X8_7 + X13_16)) band 4294967295),
+    X7_15 = (X7_14 bxor X8_8),
+    X7_16 = ((al_wrap((X7_15 bsl 7)) bor (X7_15 bsr 25)) band 4294967295),
+    X3_7 = (al_wrap((X3_6 + X4_12)) band 4294967295),
+    X14_13 = (X14_12 bxor X3_7),
+    X14_14 = ((al_wrap((X14_13 bsl 16)) bor (X14_13 bsr 16)) band 4294967295),
+    X9_7 = (al_wrap((X9_6 + X14_14)) band 4294967295),
+    X4_13 = (X4_12 bxor X9_7),
+    X4_14 = ((al_wrap((X4_13 bsl 12)) bor (X4_13 bsr 20)) band 4294967295),
+    X3_8 = (al_wrap((X3_7 + X4_14)) band 4294967295),
+    X14_15 = (X14_14 bxor X3_8),
+    X14_16 = ((al_wrap((X14_15 bsl 8)) bor (X14_15 bsr 24)) band 4294967295),
+    X9_8 = (al_wrap((X9_7 + X14_16)) band 4294967295),
+    X4_15 = (X4_14 bxor X9_8),
+    X4_16 = ((al_wrap((X4_15 bsl 7)) bor (X4_15 bsr 25)) band 4294967295),
+    X0_9 = (al_wrap((X0_8 + X4_16)) band 4294967295),
+    X12_17 = (X12_16 bxor X0_9),
+    X12_18 = ((al_wrap((X12_17 bsl 16)) bor (X12_17 bsr 16)) band 4294967295),
+    X8_9 = (al_wrap((X8_8 + X12_18)) band 4294967295),
+    X4_17 = (X4_16 bxor X8_9),
+    X4_18 = ((al_wrap((X4_17 bsl 12)) bor (X4_17 bsr 20)) band 4294967295),
+    X0_10 = (al_wrap((X0_9 + X4_18)) band 4294967295),
+    X12_19 = (X12_18 bxor X0_10),
+    X12_20 = ((al_wrap((X12_19 bsl 8)) bor (X12_19 bsr 24)) band 4294967295),
+    X8_10 = (al_wrap((X8_9 + X12_20)) band 4294967295),
+    X4_19 = (X4_18 bxor X8_10),
+    X4_20 = ((al_wrap((X4_19 bsl 7)) bor (X4_19 bsr 25)) band 4294967295),
+    X1_9 = (al_wrap((X1_8 + X5_16)) band 4294967295),
+    X13_17 = (X13_16 bxor X1_9),
+    X13_18 = ((al_wrap((X13_17 bsl 16)) bor (X13_17 bsr 16)) band 4294967295),
+    X9_9 = (al_wrap((X9_8 + X13_18)) band 4294967295),
+    X5_17 = (X5_16 bxor X9_9),
+    X5_18 = ((al_wrap((X5_17 bsl 12)) bor (X5_17 bsr 20)) band 4294967295),
+    X1_10 = (al_wrap((X1_9 + X5_18)) band 4294967295),
+    X13_19 = (X13_18 bxor X1_10),
+    X13_20 = ((al_wrap((X13_19 bsl 8)) bor (X13_19 bsr 24)) band 4294967295),
+    X9_10 = (al_wrap((X9_9 + X13_20)) band 4294967295),
+    X5_19 = (X5_18 bxor X9_10),
+    X5_20 = ((al_wrap((X5_19 bsl 7)) bor (X5_19 bsr 25)) band 4294967295),
+    X2_9 = (al_wrap((X2_8 + X6_16)) band 4294967295),
+    X14_17 = (X14_16 bxor X2_9),
+    X14_18 = ((al_wrap((X14_17 bsl 16)) bor (X14_17 bsr 16)) band 4294967295),
+    X10_9 = (al_wrap((X10_8 + X14_18)) band 4294967295),
+    X6_17 = (X6_16 bxor X10_9),
+    X6_18 = ((al_wrap((X6_17 bsl 12)) bor (X6_17 bsr 20)) band 4294967295),
+    X2_10 = (al_wrap((X2_9 + X6_18)) band 4294967295),
+    X14_19 = (X14_18 bxor X2_10),
+    X14_20 = ((al_wrap((X14_19 bsl 8)) bor (X14_19 bsr 24)) band 4294967295),
+    X10_10 = (al_wrap((X10_9 + X14_20)) band 4294967295),
+    X6_19 = (X6_18 bxor X10_10),
+    X6_20 = ((al_wrap((X6_19 bsl 7)) bor (X6_19 bsr 25)) band 4294967295),
+    X3_9 = (al_wrap((X3_8 + X7_16)) band 4294967295),
+    X15_17 = (X15_16 bxor X3_9),
+    X15_18 = ((al_wrap((X15_17 bsl 16)) bor (X15_17 bsr 16)) band 4294967295),
+    X11_9 = (al_wrap((X11_8 + X15_18)) band 4294967295),
+    X7_17 = (X7_16 bxor X11_9),
+    X7_18 = ((al_wrap((X7_17 bsl 12)) bor (X7_17 bsr 20)) band 4294967295),
+    X3_10 = (al_wrap((X3_9 + X7_18)) band 4294967295),
+    X15_19 = (X15_18 bxor X3_10),
+    X15_20 = ((al_wrap((X15_19 bsl 8)) bor (X15_19 bsr 24)) band 4294967295),
+    X11_10 = (al_wrap((X11_9 + X15_20)) band 4294967295),
+    X7_19 = (X7_18 bxor X11_10),
+    X7_20 = ((al_wrap((X7_19 bsl 7)) bor (X7_19 bsr 25)) band 4294967295),
+    X0_11 = (al_wrap((X0_10 + X5_20)) band 4294967295),
+    X15_21 = (X15_20 bxor X0_11),
+    X15_22 = ((al_wrap((X15_21 bsl 16)) bor (X15_21 bsr 16)) band 4294967295),
+    X10_11 = (al_wrap((X10_10 + X15_22)) band 4294967295),
+    X5_21 = (X5_20 bxor X10_11),
+    X5_22 = ((al_wrap((X5_21 bsl 12)) bor (X5_21 bsr 20)) band 4294967295),
+    X0_12 = (al_wrap((X0_11 + X5_22)) band 4294967295),
+    X15_23 = (X15_22 bxor X0_12),
+    X15_24 = ((al_wrap((X15_23 bsl 8)) bor (X15_23 bsr 24)) band 4294967295),
+    X10_12 = (al_wrap((X10_11 + X15_24)) band 4294967295),
+    X5_23 = (X5_22 bxor X10_12),
+    X5_24 = ((al_wrap((X5_23 bsl 7)) bor (X5_23 bsr 25)) band 4294967295),
+    X1_11 = (al_wrap((X1_10 + X6_20)) band 4294967295),
+    X12_21 = (X12_20 bxor X1_11),
+    X12_22 = ((al_wrap((X12_21 bsl 16)) bor (X12_21 bsr 16)) band 4294967295),
+    X11_11 = (al_wrap((X11_10 + X12_22)) band 4294967295),
+    X6_21 = (X6_20 bxor X11_11),
+    X6_22 = ((al_wrap((X6_21 bsl 12)) bor (X6_21 bsr 20)) band 4294967295),
+    X1_12 = (al_wrap((X1_11 + X6_22)) band 4294967295),
+    X12_23 = (X12_22 bxor X1_12),
+    X12_24 = ((al_wrap((X12_23 bsl 8)) bor (X12_23 bsr 24)) band 4294967295),
+    X11_12 = (al_wrap((X11_11 + X12_24)) band 4294967295),
+    X6_23 = (X6_22 bxor X11_12),
+    X6_24 = ((al_wrap((X6_23 bsl 7)) bor (X6_23 bsr 25)) band 4294967295),
+    X2_11 = (al_wrap((X2_10 + X7_20)) band 4294967295),
+    X13_21 = (X13_20 bxor X2_11),
+    X13_22 = ((al_wrap((X13_21 bsl 16)) bor (X13_21 bsr 16)) band 4294967295),
+    X8_11 = (al_wrap((X8_10 + X13_22)) band 4294967295),
+    X7_21 = (X7_20 bxor X8_11),
+    X7_22 = ((al_wrap((X7_21 bsl 12)) bor (X7_21 bsr 20)) band 4294967295),
+    X2_12 = (al_wrap((X2_11 + X7_22)) band 4294967295),
+    X13_23 = (X13_22 bxor X2_12),
+    X13_24 = ((al_wrap((X13_23 bsl 8)) bor (X13_23 bsr 24)) band 4294967295),
+    X8_12 = (al_wrap((X8_11 + X13_24)) band 4294967295),
+    X7_23 = (X7_22 bxor X8_12),
+    X7_24 = ((al_wrap((X7_23 bsl 7)) bor (X7_23 bsr 25)) band 4294967295),
+    X3_11 = (al_wrap((X3_10 + X4_20)) band 4294967295),
+    X14_21 = (X14_20 bxor X3_11),
+    X14_22 = ((al_wrap((X14_21 bsl 16)) bor (X14_21 bsr 16)) band 4294967295),
+    X9_11 = (al_wrap((X9_10 + X14_22)) band 4294967295),
+    X4_21 = (X4_20 bxor X9_11),
+    X4_22 = ((al_wrap((X4_21 bsl 12)) bor (X4_21 bsr 20)) band 4294967295),
+    X3_12 = (al_wrap((X3_11 + X4_22)) band 4294967295),
+    X14_23 = (X14_22 bxor X3_12),
+    X14_24 = ((al_wrap((X14_23 bsl 8)) bor (X14_23 bsr 24)) band 4294967295),
+    X9_12 = (al_wrap((X9_11 + X14_24)) band 4294967295),
+    X4_23 = (X4_22 bxor X9_12),
+    X4_24 = ((al_wrap((X4_23 bsl 7)) bor (X4_23 bsr 25)) band 4294967295),
+    X0_13 = (al_wrap((X0_12 + X4_24)) band 4294967295),
+    X12_25 = (X12_24 bxor X0_13),
+    X12_26 = ((al_wrap((X12_25 bsl 16)) bor (X12_25 bsr 16)) band 4294967295),
+    X8_13 = (al_wrap((X8_12 + X12_26)) band 4294967295),
+    X4_25 = (X4_24 bxor X8_13),
+    X4_26 = ((al_wrap((X4_25 bsl 12)) bor (X4_25 bsr 20)) band 4294967295),
+    X0_14 = (al_wrap((X0_13 + X4_26)) band 4294967295),
+    X12_27 = (X12_26 bxor X0_14),
+    X12_28 = ((al_wrap((X12_27 bsl 8)) bor (X12_27 bsr 24)) band 4294967295),
+    X8_14 = (al_wrap((X8_13 + X12_28)) band 4294967295),
+    X4_27 = (X4_26 bxor X8_14),
+    X4_28 = ((al_wrap((X4_27 bsl 7)) bor (X4_27 bsr 25)) band 4294967295),
+    X1_13 = (al_wrap((X1_12 + X5_24)) band 4294967295),
+    X13_25 = (X13_24 bxor X1_13),
+    X13_26 = ((al_wrap((X13_25 bsl 16)) bor (X13_25 bsr 16)) band 4294967295),
+    X9_13 = (al_wrap((X9_12 + X13_26)) band 4294967295),
+    X5_25 = (X5_24 bxor X9_13),
+    X5_26 = ((al_wrap((X5_25 bsl 12)) bor (X5_25 bsr 20)) band 4294967295),
+    X1_14 = (al_wrap((X1_13 + X5_26)) band 4294967295),
+    X13_27 = (X13_26 bxor X1_14),
+    X13_28 = ((al_wrap((X13_27 bsl 8)) bor (X13_27 bsr 24)) band 4294967295),
+    X9_14 = (al_wrap((X9_13 + X13_28)) band 4294967295),
+    X5_27 = (X5_26 bxor X9_14),
+    X5_28 = ((al_wrap((X5_27 bsl 7)) bor (X5_27 bsr 25)) band 4294967295),
+    X2_13 = (al_wrap((X2_12 + X6_24)) band 4294967295),
+    X14_25 = (X14_24 bxor X2_13),
+    X14_26 = ((al_wrap((X14_25 bsl 16)) bor (X14_25 bsr 16)) band 4294967295),
+    X10_13 = (al_wrap((X10_12 + X14_26)) band 4294967295),
+    X6_25 = (X6_24 bxor X10_13),
+    X6_26 = ((al_wrap((X6_25 bsl 12)) bor (X6_25 bsr 20)) band 4294967295),
+    X2_14 = (al_wrap((X2_13 + X6_26)) band 4294967295),
+    X14_27 = (X14_26 bxor X2_14),
+    X14_28 = ((al_wrap((X14_27 bsl 8)) bor (X14_27 bsr 24)) band 4294967295),
+    X10_14 = (al_wrap((X10_13 + X14_28)) band 4294967295),
+    X6_27 = (X6_26 bxor X10_14),
+    X6_28 = ((al_wrap((X6_27 bsl 7)) bor (X6_27 bsr 25)) band 4294967295),
+    X3_13 = (al_wrap((X3_12 + X7_24)) band 4294967295),
+    X15_25 = (X15_24 bxor X3_13),
+    X15_26 = ((al_wrap((X15_25 bsl 16)) bor (X15_25 bsr 16)) band 4294967295),
+    X11_13 = (al_wrap((X11_12 + X15_26)) band 4294967295),
+    X7_25 = (X7_24 bxor X11_13),
+    X7_26 = ((al_wrap((X7_25 bsl 12)) bor (X7_25 bsr 20)) band 4294967295),
+    X3_14 = (al_wrap((X3_13 + X7_26)) band 4294967295),
+    X15_27 = (X15_26 bxor X3_14),
+    X15_28 = ((al_wrap((X15_27 bsl 8)) bor (X15_27 bsr 24)) band 4294967295),
+    X11_14 = (al_wrap((X11_13 + X15_28)) band 4294967295),
+    X7_27 = (X7_26 bxor X11_14),
+    X7_28 = ((al_wrap((X7_27 bsl 7)) bor (X7_27 bsr 25)) band 4294967295),
+    X0_15 = (al_wrap((X0_14 + X5_28)) band 4294967295),
+    X15_29 = (X15_28 bxor X0_15),
+    X15_30 = ((al_wrap((X15_29 bsl 16)) bor (X15_29 bsr 16)) band 4294967295),
+    X10_15 = (al_wrap((X10_14 + X15_30)) band 4294967295),
+    X5_29 = (X5_28 bxor X10_15),
+    X5_30 = ((al_wrap((X5_29 bsl 12)) bor (X5_29 bsr 20)) band 4294967295),
+    X0_16 = (al_wrap((X0_15 + X5_30)) band 4294967295),
+    X15_31 = (X15_30 bxor X0_16),
+    X15_32 = ((al_wrap((X15_31 bsl 8)) bor (X15_31 bsr 24)) band 4294967295),
+    X10_16 = (al_wrap((X10_15 + X15_32)) band 4294967295),
+    X5_31 = (X5_30 bxor X10_16),
+    X5_32 = ((al_wrap((X5_31 bsl 7)) bor (X5_31 bsr 25)) band 4294967295),
+    X1_15 = (al_wrap((X1_14 + X6_28)) band 4294967295),
+    X12_29 = (X12_28 bxor X1_15),
+    X12_30 = ((al_wrap((X12_29 bsl 16)) bor (X12_29 bsr 16)) band 4294967295),
+    X11_15 = (al_wrap((X11_14 + X12_30)) band 4294967295),
+    X6_29 = (X6_28 bxor X11_15),
+    X6_30 = ((al_wrap((X6_29 bsl 12)) bor (X6_29 bsr 20)) band 4294967295),
+    X1_16 = (al_wrap((X1_15 + X6_30)) band 4294967295),
+    X12_31 = (X12_30 bxor X1_16),
+    X12_32 = ((al_wrap((X12_31 bsl 8)) bor (X12_31 bsr 24)) band 4294967295),
+    X11_16 = (al_wrap((X11_15 + X12_32)) band 4294967295),
+    X6_31 = (X6_30 bxor X11_16),
+    X6_32 = ((al_wrap((X6_31 bsl 7)) bor (X6_31 bsr 25)) band 4294967295),
+    X2_15 = (al_wrap((X2_14 + X7_28)) band 4294967295),
+    X13_29 = (X13_28 bxor X2_15),
+    X13_30 = ((al_wrap((X13_29 bsl 16)) bor (X13_29 bsr 16)) band 4294967295),
+    X8_15 = (al_wrap((X8_14 + X13_30)) band 4294967295),
+    X7_29 = (X7_28 bxor X8_15),
+    X7_30 = ((al_wrap((X7_29 bsl 12)) bor (X7_29 bsr 20)) band 4294967295),
+    X2_16 = (al_wrap((X2_15 + X7_30)) band 4294967295),
+    X13_31 = (X13_30 bxor X2_16),
+    X13_32 = ((al_wrap((X13_31 bsl 8)) bor (X13_31 bsr 24)) band 4294967295),
+    X8_16 = (al_wrap((X8_15 + X13_32)) band 4294967295),
+    X7_31 = (X7_30 bxor X8_16),
+    X7_32 = ((al_wrap((X7_31 bsl 7)) bor (X7_31 bsr 25)) band 4294967295),
+    X3_15 = (al_wrap((X3_14 + X4_28)) band 4294967295),
+    X14_29 = (X14_28 bxor X3_15),
+    X14_30 = ((al_wrap((X14_29 bsl 16)) bor (X14_29 bsr 16)) band 4294967295),
+    X9_15 = (al_wrap((X9_14 + X14_30)) band 4294967295),
+    X4_29 = (X4_28 bxor X9_15),
+    X4_30 = ((al_wrap((X4_29 bsl 12)) bor (X4_29 bsr 20)) band 4294967295),
+    X3_16 = (al_wrap((X3_15 + X4_30)) band 4294967295),
+    X14_31 = (X14_30 bxor X3_16),
+    X14_32 = ((al_wrap((X14_31 bsl 8)) bor (X14_31 bsr 24)) band 4294967295),
+    X9_16 = (al_wrap((X9_15 + X14_32)) band 4294967295),
+    X4_31 = (X4_30 bxor X9_16),
+    X4_32 = ((al_wrap((X4_31 bsl 7)) bor (X4_31 bsr 25)) band 4294967295),
+    X0_17 = (al_wrap((X0_16 + X4_32)) band 4294967295),
+    X12_33 = (X12_32 bxor X0_17),
+    X12_34 = ((al_wrap((X12_33 bsl 16)) bor (X12_33 bsr 16)) band 4294967295),
+    X8_17 = (al_wrap((X8_16 + X12_34)) band 4294967295),
+    X4_33 = (X4_32 bxor X8_17),
+    X4_34 = ((al_wrap((X4_33 bsl 12)) bor (X4_33 bsr 20)) band 4294967295),
+    X0_18 = (al_wrap((X0_17 + X4_34)) band 4294967295),
+    X12_35 = (X12_34 bxor X0_18),
+    X12_36 = ((al_wrap((X12_35 bsl 8)) bor (X12_35 bsr 24)) band 4294967295),
+    X8_18 = (al_wrap((X8_17 + X12_36)) band 4294967295),
+    X4_35 = (X4_34 bxor X8_18),
+    X4_36 = ((al_wrap((X4_35 bsl 7)) bor (X4_35 bsr 25)) band 4294967295),
+    X1_17 = (al_wrap((X1_16 + X5_32)) band 4294967295),
+    X13_33 = (X13_32 bxor X1_17),
+    X13_34 = ((al_wrap((X13_33 bsl 16)) bor (X13_33 bsr 16)) band 4294967295),
+    X9_17 = (al_wrap((X9_16 + X13_34)) band 4294967295),
+    X5_33 = (X5_32 bxor X9_17),
+    X5_34 = ((al_wrap((X5_33 bsl 12)) bor (X5_33 bsr 20)) band 4294967295),
+    X1_18 = (al_wrap((X1_17 + X5_34)) band 4294967295),
+    X13_35 = (X13_34 bxor X1_18),
+    X13_36 = ((al_wrap((X13_35 bsl 8)) bor (X13_35 bsr 24)) band 4294967295),
+    X9_18 = (al_wrap((X9_17 + X13_36)) band 4294967295),
+    X5_35 = (X5_34 bxor X9_18),
+    X5_36 = ((al_wrap((X5_35 bsl 7)) bor (X5_35 bsr 25)) band 4294967295),
+    X2_17 = (al_wrap((X2_16 + X6_32)) band 4294967295),
+    X14_33 = (X14_32 bxor X2_17),
+    X14_34 = ((al_wrap((X14_33 bsl 16)) bor (X14_33 bsr 16)) band 4294967295),
+    X10_17 = (al_wrap((X10_16 + X14_34)) band 4294967295),
+    X6_33 = (X6_32 bxor X10_17),
+    X6_34 = ((al_wrap((X6_33 bsl 12)) bor (X6_33 bsr 20)) band 4294967295),
+    X2_18 = (al_wrap((X2_17 + X6_34)) band 4294967295),
+    X14_35 = (X14_34 bxor X2_18),
+    X14_36 = ((al_wrap((X14_35 bsl 8)) bor (X14_35 bsr 24)) band 4294967295),
+    X10_18 = (al_wrap((X10_17 + X14_36)) band 4294967295),
+    X6_35 = (X6_34 bxor X10_18),
+    X6_36 = ((al_wrap((X6_35 bsl 7)) bor (X6_35 bsr 25)) band 4294967295),
+    X3_17 = (al_wrap((X3_16 + X7_32)) band 4294967295),
+    X15_33 = (X15_32 bxor X3_17),
+    X15_34 = ((al_wrap((X15_33 bsl 16)) bor (X15_33 bsr 16)) band 4294967295),
+    X11_17 = (al_wrap((X11_16 + X15_34)) band 4294967295),
+    X7_33 = (X7_32 bxor X11_17),
+    X7_34 = ((al_wrap((X7_33 bsl 12)) bor (X7_33 bsr 20)) band 4294967295),
+    X3_18 = (al_wrap((X3_17 + X7_34)) band 4294967295),
+    X15_35 = (X15_34 bxor X3_18),
+    X15_36 = ((al_wrap((X15_35 bsl 8)) bor (X15_35 bsr 24)) band 4294967295),
+    X11_18 = (al_wrap((X11_17 + X15_36)) band 4294967295),
+    X7_35 = (X7_34 bxor X11_18),
+    X7_36 = ((al_wrap((X7_35 bsl 7)) bor (X7_35 bsr 25)) band 4294967295),
+    X0_19 = (al_wrap((X0_18 + X5_36)) band 4294967295),
+    X15_37 = (X15_36 bxor X0_19),
+    X15_38 = ((al_wrap((X15_37 bsl 16)) bor (X15_37 bsr 16)) band 4294967295),
+    X10_19 = (al_wrap((X10_18 + X15_38)) band 4294967295),
+    X5_37 = (X5_36 bxor X10_19),
+    X5_38 = ((al_wrap((X5_37 bsl 12)) bor (X5_37 bsr 20)) band 4294967295),
+    X0_20 = (al_wrap((X0_19 + X5_38)) band 4294967295),
+    X15_39 = (X15_38 bxor X0_20),
+    X15_40 = ((al_wrap((X15_39 bsl 8)) bor (X15_39 bsr 24)) band 4294967295),
+    X10_20 = (al_wrap((X10_19 + X15_40)) band 4294967295),
+    X5_39 = (X5_38 bxor X10_20),
+    X5_40 = ((al_wrap((X5_39 bsl 7)) bor (X5_39 bsr 25)) band 4294967295),
+    X1_19 = (al_wrap((X1_18 + X6_36)) band 4294967295),
+    X12_37 = (X12_36 bxor X1_19),
+    X12_38 = ((al_wrap((X12_37 bsl 16)) bor (X12_37 bsr 16)) band 4294967295),
+    X11_19 = (al_wrap((X11_18 + X12_38)) band 4294967295),
+    X6_37 = (X6_36 bxor X11_19),
+    X6_38 = ((al_wrap((X6_37 bsl 12)) bor (X6_37 bsr 20)) band 4294967295),
+    X1_20 = (al_wrap((X1_19 + X6_38)) band 4294967295),
+    X12_39 = (X12_38 bxor X1_20),
+    X12_40 = ((al_wrap((X12_39 bsl 8)) bor (X12_39 bsr 24)) band 4294967295),
+    X11_20 = (al_wrap((X11_19 + X12_40)) band 4294967295),
+    X6_39 = (X6_38 bxor X11_20),
+    X6_40 = ((al_wrap((X6_39 bsl 7)) bor (X6_39 bsr 25)) band 4294967295),
+    X2_19 = (al_wrap((X2_18 + X7_36)) band 4294967295),
+    X13_37 = (X13_36 bxor X2_19),
+    X13_38 = ((al_wrap((X13_37 bsl 16)) bor (X13_37 bsr 16)) band 4294967295),
+    X8_19 = (al_wrap((X8_18 + X13_38)) band 4294967295),
+    X7_37 = (X7_36 bxor X8_19),
+    X7_38 = ((al_wrap((X7_37 bsl 12)) bor (X7_37 bsr 20)) band 4294967295),
+    X2_20 = (al_wrap((X2_19 + X7_38)) band 4294967295),
+    X13_39 = (X13_38 bxor X2_20),
+    X13_40 = ((al_wrap((X13_39 bsl 8)) bor (X13_39 bsr 24)) band 4294967295),
+    X8_20 = (al_wrap((X8_19 + X13_40)) band 4294967295),
+    X7_39 = (X7_38 bxor X8_20),
+    X7_40 = ((al_wrap((X7_39 bsl 7)) bor (X7_39 bsr 25)) band 4294967295),
+    X3_19 = (al_wrap((X3_18 + X4_36)) band 4294967295),
+    X14_37 = (X14_36 bxor X3_19),
+    X14_38 = ((al_wrap((X14_37 bsl 16)) bor (X14_37 bsr 16)) band 4294967295),
+    X9_19 = (al_wrap((X9_18 + X14_38)) band 4294967295),
+    X4_37 = (X4_36 bxor X9_19),
+    X4_38 = ((al_wrap((X4_37 bsl 12)) bor (X4_37 bsr 20)) band 4294967295),
+    X3_20 = (al_wrap((X3_19 + X4_38)) band 4294967295),
+    X14_39 = (X14_38 bxor X3_20),
+    X14_40 = ((al_wrap((X14_39 bsl 8)) bor (X14_39 bsr 24)) band 4294967295),
+    X9_20 = (al_wrap((X9_19 + X14_40)) band 4294967295),
+    X4_39 = (X4_38 bxor X9_20),
+    X4_40 = ((al_wrap((X4_39 bsl 7)) bor (X4_39 bsr 25)) band 4294967295),
+    X0_21 = (al_wrap((X0_20 + X4_40)) band 4294967295),
+    X12_41 = (X12_40 bxor X0_21),
+    X12_42 = ((al_wrap((X12_41 bsl 16)) bor (X12_41 bsr 16)) band 4294967295),
+    X8_21 = (al_wrap((X8_20 + X12_42)) band 4294967295),
+    X4_41 = (X4_40 bxor X8_21),
+    X4_42 = ((al_wrap((X4_41 bsl 12)) bor (X4_41 bsr 20)) band 4294967295),
+    X0_22 = (al_wrap((X0_21 + X4_42)) band 4294967295),
+    X12_43 = (X12_42 bxor X0_22),
+    X12_44 = ((al_wrap((X12_43 bsl 8)) bor (X12_43 bsr 24)) band 4294967295),
+    X8_22 = (al_wrap((X8_21 + X12_44)) band 4294967295),
+    X4_43 = (X4_42 bxor X8_22),
+    X4_44 = ((al_wrap((X4_43 bsl 7)) bor (X4_43 bsr 25)) band 4294967295),
+    X1_21 = (al_wrap((X1_20 + X5_40)) band 4294967295),
+    X13_41 = (X13_40 bxor X1_21),
+    X13_42 = ((al_wrap((X13_41 bsl 16)) bor (X13_41 bsr 16)) band 4294967295),
+    X9_21 = (al_wrap((X9_20 + X13_42)) band 4294967295),
+    X5_41 = (X5_40 bxor X9_21),
+    X5_42 = ((al_wrap((X5_41 bsl 12)) bor (X5_41 bsr 20)) band 4294967295),
+    X1_22 = (al_wrap((X1_21 + X5_42)) band 4294967295),
+    X13_43 = (X13_42 bxor X1_22),
+    X13_44 = ((al_wrap((X13_43 bsl 8)) bor (X13_43 bsr 24)) band 4294967295),
+    X9_22 = (al_wrap((X9_21 + X13_44)) band 4294967295),
+    X5_43 = (X5_42 bxor X9_22),
+    X5_44 = ((al_wrap((X5_43 bsl 7)) bor (X5_43 bsr 25)) band 4294967295),
+    X2_21 = (al_wrap((X2_20 + X6_40)) band 4294967295),
+    X14_41 = (X14_40 bxor X2_21),
+    X14_42 = ((al_wrap((X14_41 bsl 16)) bor (X14_41 bsr 16)) band 4294967295),
+    X10_21 = (al_wrap((X10_20 + X14_42)) band 4294967295),
+    X6_41 = (X6_40 bxor X10_21),
+    X6_42 = ((al_wrap((X6_41 bsl 12)) bor (X6_41 bsr 20)) band 4294967295),
+    X2_22 = (al_wrap((X2_21 + X6_42)) band 4294967295),
+    X14_43 = (X14_42 bxor X2_22),
+    X14_44 = ((al_wrap((X14_43 bsl 8)) bor (X14_43 bsr 24)) band 4294967295),
+    X10_22 = (al_wrap((X10_21 + X14_44)) band 4294967295),
+    X6_43 = (X6_42 bxor X10_22),
+    X6_44 = ((al_wrap((X6_43 bsl 7)) bor (X6_43 bsr 25)) band 4294967295),
+    X3_21 = (al_wrap((X3_20 + X7_40)) band 4294967295),
+    X15_41 = (X15_40 bxor X3_21),
+    X15_42 = ((al_wrap((X15_41 bsl 16)) bor (X15_41 bsr 16)) band 4294967295),
+    X11_21 = (al_wrap((X11_20 + X15_42)) band 4294967295),
+    X7_41 = (X7_40 bxor X11_21),
+    X7_42 = ((al_wrap((X7_41 bsl 12)) bor (X7_41 bsr 20)) band 4294967295),
+    X3_22 = (al_wrap((X3_21 + X7_42)) band 4294967295),
+    X15_43 = (X15_42 bxor X3_22),
+    X15_44 = ((al_wrap((X15_43 bsl 8)) bor (X15_43 bsr 24)) band 4294967295),
+    X11_22 = (al_wrap((X11_21 + X15_44)) band 4294967295),
+    X7_43 = (X7_42 bxor X11_22),
+    X7_44 = ((al_wrap((X7_43 bsl 7)) bor (X7_43 bsr 25)) band 4294967295),
+    X0_23 = (al_wrap((X0_22 + X5_44)) band 4294967295),
+    X15_45 = (X15_44 bxor X0_23),
+    X15_46 = ((al_wrap((X15_45 bsl 16)) bor (X15_45 bsr 16)) band 4294967295),
+    X10_23 = (al_wrap((X10_22 + X15_46)) band 4294967295),
+    X5_45 = (X5_44 bxor X10_23),
+    X5_46 = ((al_wrap((X5_45 bsl 12)) bor (X5_45 bsr 20)) band 4294967295),
+    X0_24 = (al_wrap((X0_23 + X5_46)) band 4294967295),
+    X15_47 = (X15_46 bxor X0_24),
+    X15_48 = ((al_wrap((X15_47 bsl 8)) bor (X15_47 bsr 24)) band 4294967295),
+    X10_24 = (al_wrap((X10_23 + X15_48)) band 4294967295),
+    X5_47 = (X5_46 bxor X10_24),
+    X5_48 = ((al_wrap((X5_47 bsl 7)) bor (X5_47 bsr 25)) band 4294967295),
+    X1_23 = (al_wrap((X1_22 + X6_44)) band 4294967295),
+    X12_45 = (X12_44 bxor X1_23),
+    X12_46 = ((al_wrap((X12_45 bsl 16)) bor (X12_45 bsr 16)) band 4294967295),
+    X11_23 = (al_wrap((X11_22 + X12_46)) band 4294967295),
+    X6_45 = (X6_44 bxor X11_23),
+    X6_46 = ((al_wrap((X6_45 bsl 12)) bor (X6_45 bsr 20)) band 4294967295),
+    X1_24 = (al_wrap((X1_23 + X6_46)) band 4294967295),
+    X12_47 = (X12_46 bxor X1_24),
+    X12_48 = ((al_wrap((X12_47 bsl 8)) bor (X12_47 bsr 24)) band 4294967295),
+    X11_24 = (al_wrap((X11_23 + X12_48)) band 4294967295),
+    X6_47 = (X6_46 bxor X11_24),
+    X6_48 = ((al_wrap((X6_47 bsl 7)) bor (X6_47 bsr 25)) band 4294967295),
+    X2_23 = (al_wrap((X2_22 + X7_44)) band 4294967295),
+    X13_45 = (X13_44 bxor X2_23),
+    X13_46 = ((al_wrap((X13_45 bsl 16)) bor (X13_45 bsr 16)) band 4294967295),
+    X8_23 = (al_wrap((X8_22 + X13_46)) band 4294967295),
+    X7_45 = (X7_44 bxor X8_23),
+    X7_46 = ((al_wrap((X7_45 bsl 12)) bor (X7_45 bsr 20)) band 4294967295),
+    X2_24 = (al_wrap((X2_23 + X7_46)) band 4294967295),
+    X13_47 = (X13_46 bxor X2_24),
+    X13_48 = ((al_wrap((X13_47 bsl 8)) bor (X13_47 bsr 24)) band 4294967295),
+    X8_24 = (al_wrap((X8_23 + X13_48)) band 4294967295),
+    X7_47 = (X7_46 bxor X8_24),
+    X7_48 = ((al_wrap((X7_47 bsl 7)) bor (X7_47 bsr 25)) band 4294967295),
+    X3_23 = (al_wrap((X3_22 + X4_44)) band 4294967295),
+    X14_45 = (X14_44 bxor X3_23),
+    X14_46 = ((al_wrap((X14_45 bsl 16)) bor (X14_45 bsr 16)) band 4294967295),
+    X9_23 = (al_wrap((X9_22 + X14_46)) band 4294967295),
+    X4_45 = (X4_44 bxor X9_23),
+    X4_46 = ((al_wrap((X4_45 bsl 12)) bor (X4_45 bsr 20)) band 4294967295),
+    X3_24 = (al_wrap((X3_23 + X4_46)) band 4294967295),
+    X14_47 = (X14_46 bxor X3_24),
+    X14_48 = ((al_wrap((X14_47 bsl 8)) bor (X14_47 bsr 24)) band 4294967295),
+    X9_24 = (al_wrap((X9_23 + X14_48)) band 4294967295),
+    X4_47 = (X4_46 bxor X9_24),
+    X4_48 = ((al_wrap((X4_47 bsl 7)) bor (X4_47 bsr 25)) band 4294967295),
+    X0_25 = (al_wrap((X0_24 + X4_48)) band 4294967295),
+    X12_49 = (X12_48 bxor X0_25),
+    X12_50 = ((al_wrap((X12_49 bsl 16)) bor (X12_49 bsr 16)) band 4294967295),
+    X8_25 = (al_wrap((X8_24 + X12_50)) band 4294967295),
+    X4_49 = (X4_48 bxor X8_25),
+    X4_50 = ((al_wrap((X4_49 bsl 12)) bor (X4_49 bsr 20)) band 4294967295),
+    X0_26 = (al_wrap((X0_25 + X4_50)) band 4294967295),
+    X12_51 = (X12_50 bxor X0_26),
+    X12_52 = ((al_wrap((X12_51 bsl 8)) bor (X12_51 bsr 24)) band 4294967295),
+    X8_26 = (al_wrap((X8_25 + X12_52)) band 4294967295),
+    X4_51 = (X4_50 bxor X8_26),
+    X4_52 = ((al_wrap((X4_51 bsl 7)) bor (X4_51 bsr 25)) band 4294967295),
+    X1_25 = (al_wrap((X1_24 + X5_48)) band 4294967295),
+    X13_49 = (X13_48 bxor X1_25),
+    X13_50 = ((al_wrap((X13_49 bsl 16)) bor (X13_49 bsr 16)) band 4294967295),
+    X9_25 = (al_wrap((X9_24 + X13_50)) band 4294967295),
+    X5_49 = (X5_48 bxor X9_25),
+    X5_50 = ((al_wrap((X5_49 bsl 12)) bor (X5_49 bsr 20)) band 4294967295),
+    X1_26 = (al_wrap((X1_25 + X5_50)) band 4294967295),
+    X13_51 = (X13_50 bxor X1_26),
+    X13_52 = ((al_wrap((X13_51 bsl 8)) bor (X13_51 bsr 24)) band 4294967295),
+    X9_26 = (al_wrap((X9_25 + X13_52)) band 4294967295),
+    X5_51 = (X5_50 bxor X9_26),
+    X5_52 = ((al_wrap((X5_51 bsl 7)) bor (X5_51 bsr 25)) band 4294967295),
+    X2_25 = (al_wrap((X2_24 + X6_48)) band 4294967295),
+    X14_49 = (X14_48 bxor X2_25),
+    X14_50 = ((al_wrap((X14_49 bsl 16)) bor (X14_49 bsr 16)) band 4294967295),
+    X10_25 = (al_wrap((X10_24 + X14_50)) band 4294967295),
+    X6_49 = (X6_48 bxor X10_25),
+    X6_50 = ((al_wrap((X6_49 bsl 12)) bor (X6_49 bsr 20)) band 4294967295),
+    X2_26 = (al_wrap((X2_25 + X6_50)) band 4294967295),
+    X14_51 = (X14_50 bxor X2_26),
+    X14_52 = ((al_wrap((X14_51 bsl 8)) bor (X14_51 bsr 24)) band 4294967295),
+    X10_26 = (al_wrap((X10_25 + X14_52)) band 4294967295),
+    X6_51 = (X6_50 bxor X10_26),
+    X6_52 = ((al_wrap((X6_51 bsl 7)) bor (X6_51 bsr 25)) band 4294967295),
+    X3_25 = (al_wrap((X3_24 + X7_48)) band 4294967295),
+    X15_49 = (X15_48 bxor X3_25),
+    X15_50 = ((al_wrap((X15_49 bsl 16)) bor (X15_49 bsr 16)) band 4294967295),
+    X11_25 = (al_wrap((X11_24 + X15_50)) band 4294967295),
+    X7_49 = (X7_48 bxor X11_25),
+    X7_50 = ((al_wrap((X7_49 bsl 12)) bor (X7_49 bsr 20)) band 4294967295),
+    X3_26 = (al_wrap((X3_25 + X7_50)) band 4294967295),
+    X15_51 = (X15_50 bxor X3_26),
+    X15_52 = ((al_wrap((X15_51 bsl 8)) bor (X15_51 bsr 24)) band 4294967295),
+    X11_26 = (al_wrap((X11_25 + X15_52)) band 4294967295),
+    X7_51 = (X7_50 bxor X11_26),
+    X7_52 = ((al_wrap((X7_51 bsl 7)) bor (X7_51 bsr 25)) band 4294967295),
+    X0_27 = (al_wrap((X0_26 + X5_52)) band 4294967295),
+    X15_53 = (X15_52 bxor X0_27),
+    X15_54 = ((al_wrap((X15_53 bsl 16)) bor (X15_53 bsr 16)) band 4294967295),
+    X10_27 = (al_wrap((X10_26 + X15_54)) band 4294967295),
+    X5_53 = (X5_52 bxor X10_27),
+    X5_54 = ((al_wrap((X5_53 bsl 12)) bor (X5_53 bsr 20)) band 4294967295),
+    X0_28 = (al_wrap((X0_27 + X5_54)) band 4294967295),
+    X15_55 = (X15_54 bxor X0_28),
+    X15_56 = ((al_wrap((X15_55 bsl 8)) bor (X15_55 bsr 24)) band 4294967295),
+    X10_28 = (al_wrap((X10_27 + X15_56)) band 4294967295),
+    X5_55 = (X5_54 bxor X10_28),
+    X5_56 = ((al_wrap((X5_55 bsl 7)) bor (X5_55 bsr 25)) band 4294967295),
+    X1_27 = (al_wrap((X1_26 + X6_52)) band 4294967295),
+    X12_53 = (X12_52 bxor X1_27),
+    X12_54 = ((al_wrap((X12_53 bsl 16)) bor (X12_53 bsr 16)) band 4294967295),
+    X11_27 = (al_wrap((X11_26 + X12_54)) band 4294967295),
+    X6_53 = (X6_52 bxor X11_27),
+    X6_54 = ((al_wrap((X6_53 bsl 12)) bor (X6_53 bsr 20)) band 4294967295),
+    X1_28 = (al_wrap((X1_27 + X6_54)) band 4294967295),
+    X12_55 = (X12_54 bxor X1_28),
+    X12_56 = ((al_wrap((X12_55 bsl 8)) bor (X12_55 bsr 24)) band 4294967295),
+    X11_28 = (al_wrap((X11_27 + X12_56)) band 4294967295),
+    X6_55 = (X6_54 bxor X11_28),
+    X6_56 = ((al_wrap((X6_55 bsl 7)) bor (X6_55 bsr 25)) band 4294967295),
+    X2_27 = (al_wrap((X2_26 + X7_52)) band 4294967295),
+    X13_53 = (X13_52 bxor X2_27),
+    X13_54 = ((al_wrap((X13_53 bsl 16)) bor (X13_53 bsr 16)) band 4294967295),
+    X8_27 = (al_wrap((X8_26 + X13_54)) band 4294967295),
+    X7_53 = (X7_52 bxor X8_27),
+    X7_54 = ((al_wrap((X7_53 bsl 12)) bor (X7_53 bsr 20)) band 4294967295),
+    X2_28 = (al_wrap((X2_27 + X7_54)) band 4294967295),
+    X13_55 = (X13_54 bxor X2_28),
+    X13_56 = ((al_wrap((X13_55 bsl 8)) bor (X13_55 bsr 24)) band 4294967295),
+    X8_28 = (al_wrap((X8_27 + X13_56)) band 4294967295),
+    X7_55 = (X7_54 bxor X8_28),
+    X7_56 = ((al_wrap((X7_55 bsl 7)) bor (X7_55 bsr 25)) band 4294967295),
+    X3_27 = (al_wrap((X3_26 + X4_52)) band 4294967295),
+    X14_53 = (X14_52 bxor X3_27),
+    X14_54 = ((al_wrap((X14_53 bsl 16)) bor (X14_53 bsr 16)) band 4294967295),
+    X9_27 = (al_wrap((X9_26 + X14_54)) band 4294967295),
+    X4_53 = (X4_52 bxor X9_27),
+    X4_54 = ((al_wrap((X4_53 bsl 12)) bor (X4_53 bsr 20)) band 4294967295),
+    X3_28 = (al_wrap((X3_27 + X4_54)) band 4294967295),
+    X14_55 = (X14_54 bxor X3_28),
+    X14_56 = ((al_wrap((X14_55 bsl 8)) bor (X14_55 bsr 24)) band 4294967295),
+    X9_28 = (al_wrap((X9_27 + X14_56)) band 4294967295),
+    X4_55 = (X4_54 bxor X9_28),
+    X4_56 = ((al_wrap((X4_55 bsl 7)) bor (X4_55 bsr 25)) band 4294967295),
+    X0_29 = (al_wrap((X0_28 + X4_56)) band 4294967295),
+    X12_57 = (X12_56 bxor X0_29),
+    X12_58 = ((al_wrap((X12_57 bsl 16)) bor (X12_57 bsr 16)) band 4294967295),
+    X8_29 = (al_wrap((X8_28 + X12_58)) band 4294967295),
+    X4_57 = (X4_56 bxor X8_29),
+    X4_58 = ((al_wrap((X4_57 bsl 12)) bor (X4_57 bsr 20)) band 4294967295),
+    X0_30 = (al_wrap((X0_29 + X4_58)) band 4294967295),
+    X12_59 = (X12_58 bxor X0_30),
+    X12_60 = ((al_wrap((X12_59 bsl 8)) bor (X12_59 bsr 24)) band 4294967295),
+    X8_30 = (al_wrap((X8_29 + X12_60)) band 4294967295),
+    X4_59 = (X4_58 bxor X8_30),
+    X4_60 = ((al_wrap((X4_59 bsl 7)) bor (X4_59 bsr 25)) band 4294967295),
+    X1_29 = (al_wrap((X1_28 + X5_56)) band 4294967295),
+    X13_57 = (X13_56 bxor X1_29),
+    X13_58 = ((al_wrap((X13_57 bsl 16)) bor (X13_57 bsr 16)) band 4294967295),
+    X9_29 = (al_wrap((X9_28 + X13_58)) band 4294967295),
+    X5_57 = (X5_56 bxor X9_29),
+    X5_58 = ((al_wrap((X5_57 bsl 12)) bor (X5_57 bsr 20)) band 4294967295),
+    X1_30 = (al_wrap((X1_29 + X5_58)) band 4294967295),
+    X13_59 = (X13_58 bxor X1_30),
+    X13_60 = ((al_wrap((X13_59 bsl 8)) bor (X13_59 bsr 24)) band 4294967295),
+    X9_30 = (al_wrap((X9_29 + X13_60)) band 4294967295),
+    X5_59 = (X5_58 bxor X9_30),
+    X5_60 = ((al_wrap((X5_59 bsl 7)) bor (X5_59 bsr 25)) band 4294967295),
+    X2_29 = (al_wrap((X2_28 + X6_56)) band 4294967295),
+    X14_57 = (X14_56 bxor X2_29),
+    X14_58 = ((al_wrap((X14_57 bsl 16)) bor (X14_57 bsr 16)) band 4294967295),
+    X10_29 = (al_wrap((X10_28 + X14_58)) band 4294967295),
+    X6_57 = (X6_56 bxor X10_29),
+    X6_58 = ((al_wrap((X6_57 bsl 12)) bor (X6_57 bsr 20)) band 4294967295),
+    X2_30 = (al_wrap((X2_29 + X6_58)) band 4294967295),
+    X14_59 = (X14_58 bxor X2_30),
+    X14_60 = ((al_wrap((X14_59 bsl 8)) bor (X14_59 bsr 24)) band 4294967295),
+    X10_30 = (al_wrap((X10_29 + X14_60)) band 4294967295),
+    X6_59 = (X6_58 bxor X10_30),
+    X6_60 = ((al_wrap((X6_59 bsl 7)) bor (X6_59 bsr 25)) band 4294967295),
+    X3_29 = (al_wrap((X3_28 + X7_56)) band 4294967295),
+    X15_57 = (X15_56 bxor X3_29),
+    X15_58 = ((al_wrap((X15_57 bsl 16)) bor (X15_57 bsr 16)) band 4294967295),
+    X11_29 = (al_wrap((X11_28 + X15_58)) band 4294967295),
+    X7_57 = (X7_56 bxor X11_29),
+    X7_58 = ((al_wrap((X7_57 bsl 12)) bor (X7_57 bsr 20)) band 4294967295),
+    X3_30 = (al_wrap((X3_29 + X7_58)) band 4294967295),
+    X15_59 = (X15_58 bxor X3_30),
+    X15_60 = ((al_wrap((X15_59 bsl 8)) bor (X15_59 bsr 24)) band 4294967295),
+    X11_30 = (al_wrap((X11_29 + X15_60)) band 4294967295),
+    X7_59 = (X7_58 bxor X11_30),
+    X7_60 = ((al_wrap((X7_59 bsl 7)) bor (X7_59 bsr 25)) band 4294967295),
+    X0_31 = (al_wrap((X0_30 + X5_60)) band 4294967295),
+    X15_61 = (X15_60 bxor X0_31),
+    X15_62 = ((al_wrap((X15_61 bsl 16)) bor (X15_61 bsr 16)) band 4294967295),
+    X10_31 = (al_wrap((X10_30 + X15_62)) band 4294967295),
+    X5_61 = (X5_60 bxor X10_31),
+    X5_62 = ((al_wrap((X5_61 bsl 12)) bor (X5_61 bsr 20)) band 4294967295),
+    X0_32 = (al_wrap((X0_31 + X5_62)) band 4294967295),
+    X15_63 = (X15_62 bxor X0_32),
+    X15_64 = ((al_wrap((X15_63 bsl 8)) bor (X15_63 bsr 24)) band 4294967295),
+    X10_32 = (al_wrap((X10_31 + X15_64)) band 4294967295),
+    X5_63 = (X5_62 bxor X10_32),
+    X5_64 = ((al_wrap((X5_63 bsl 7)) bor (X5_63 bsr 25)) band 4294967295),
+    X1_31 = (al_wrap((X1_30 + X6_60)) band 4294967295),
+    X12_61 = (X12_60 bxor X1_31),
+    X12_62 = ((al_wrap((X12_61 bsl 16)) bor (X12_61 bsr 16)) band 4294967295),
+    X11_31 = (al_wrap((X11_30 + X12_62)) band 4294967295),
+    X6_61 = (X6_60 bxor X11_31),
+    X6_62 = ((al_wrap((X6_61 bsl 12)) bor (X6_61 bsr 20)) band 4294967295),
+    X1_32 = (al_wrap((X1_31 + X6_62)) band 4294967295),
+    X12_63 = (X12_62 bxor X1_32),
+    X12_64 = ((al_wrap((X12_63 bsl 8)) bor (X12_63 bsr 24)) band 4294967295),
+    X11_32 = (al_wrap((X11_31 + X12_64)) band 4294967295),
+    X6_63 = (X6_62 bxor X11_32),
+    X6_64 = ((al_wrap((X6_63 bsl 7)) bor (X6_63 bsr 25)) band 4294967295),
+    X2_31 = (al_wrap((X2_30 + X7_60)) band 4294967295),
+    X13_61 = (X13_60 bxor X2_31),
+    X13_62 = ((al_wrap((X13_61 bsl 16)) bor (X13_61 bsr 16)) band 4294967295),
+    X8_31 = (al_wrap((X8_30 + X13_62)) band 4294967295),
+    X7_61 = (X7_60 bxor X8_31),
+    X7_62 = ((al_wrap((X7_61 bsl 12)) bor (X7_61 bsr 20)) band 4294967295),
+    X2_32 = (al_wrap((X2_31 + X7_62)) band 4294967295),
+    X13_63 = (X13_62 bxor X2_32),
+    X13_64 = ((al_wrap((X13_63 bsl 8)) bor (X13_63 bsr 24)) band 4294967295),
+    X8_32 = (al_wrap((X8_31 + X13_64)) band 4294967295),
+    X7_63 = (X7_62 bxor X8_32),
+    X7_64 = ((al_wrap((X7_63 bsl 7)) bor (X7_63 bsr 25)) band 4294967295),
+    X3_31 = (al_wrap((X3_30 + X4_60)) band 4294967295),
+    X14_61 = (X14_60 bxor X3_31),
+    X14_62 = ((al_wrap((X14_61 bsl 16)) bor (X14_61 bsr 16)) band 4294967295),
+    X9_31 = (al_wrap((X9_30 + X14_62)) band 4294967295),
+    X4_61 = (X4_60 bxor X9_31),
+    X4_62 = ((al_wrap((X4_61 bsl 12)) bor (X4_61 bsr 20)) band 4294967295),
+    X3_32 = (al_wrap((X3_31 + X4_62)) band 4294967295),
+    X14_63 = (X14_62 bxor X3_32),
+    X14_64 = ((al_wrap((X14_63 bsl 8)) bor (X14_63 bsr 24)) band 4294967295),
+    X9_32 = (al_wrap((X9_31 + X14_64)) band 4294967295),
+    X4_63 = (X4_62 bxor X9_32),
+    X4_64 = ((al_wrap((X4_63 bsl 7)) bor (X4_63 bsr 25)) band 4294967295),
+    X0_33 = (al_wrap((X0_32 + X4_64)) band 4294967295),
+    X12_65 = (X12_64 bxor X0_33),
+    X12_66 = ((al_wrap((X12_65 bsl 16)) bor (X12_65 bsr 16)) band 4294967295),
+    X8_33 = (al_wrap((X8_32 + X12_66)) band 4294967295),
+    X4_65 = (X4_64 bxor X8_33),
+    X4_66 = ((al_wrap((X4_65 bsl 12)) bor (X4_65 bsr 20)) band 4294967295),
+    X0_34 = (al_wrap((X0_33 + X4_66)) band 4294967295),
+    X12_67 = (X12_66 bxor X0_34),
+    X12_68 = ((al_wrap((X12_67 bsl 8)) bor (X12_67 bsr 24)) band 4294967295),
+    X8_34 = (al_wrap((X8_33 + X12_68)) band 4294967295),
+    X4_67 = (X4_66 bxor X8_34),
+    X4_68 = ((al_wrap((X4_67 bsl 7)) bor (X4_67 bsr 25)) band 4294967295),
+    X1_33 = (al_wrap((X1_32 + X5_64)) band 4294967295),
+    X13_65 = (X13_64 bxor X1_33),
+    X13_66 = ((al_wrap((X13_65 bsl 16)) bor (X13_65 bsr 16)) band 4294967295),
+    X9_33 = (al_wrap((X9_32 + X13_66)) band 4294967295),
+    X5_65 = (X5_64 bxor X9_33),
+    X5_66 = ((al_wrap((X5_65 bsl 12)) bor (X5_65 bsr 20)) band 4294967295),
+    X1_34 = (al_wrap((X1_33 + X5_66)) band 4294967295),
+    X13_67 = (X13_66 bxor X1_34),
+    X13_68 = ((al_wrap((X13_67 bsl 8)) bor (X13_67 bsr 24)) band 4294967295),
+    X9_34 = (al_wrap((X9_33 + X13_68)) band 4294967295),
+    X5_67 = (X5_66 bxor X9_34),
+    X5_68 = ((al_wrap((X5_67 bsl 7)) bor (X5_67 bsr 25)) band 4294967295),
+    X2_33 = (al_wrap((X2_32 + X6_64)) band 4294967295),
+    X14_65 = (X14_64 bxor X2_33),
+    X14_66 = ((al_wrap((X14_65 bsl 16)) bor (X14_65 bsr 16)) band 4294967295),
+    X10_33 = (al_wrap((X10_32 + X14_66)) band 4294967295),
+    X6_65 = (X6_64 bxor X10_33),
+    X6_66 = ((al_wrap((X6_65 bsl 12)) bor (X6_65 bsr 20)) band 4294967295),
+    X2_34 = (al_wrap((X2_33 + X6_66)) band 4294967295),
+    X14_67 = (X14_66 bxor X2_34),
+    X14_68 = ((al_wrap((X14_67 bsl 8)) bor (X14_67 bsr 24)) band 4294967295),
+    X10_34 = (al_wrap((X10_33 + X14_68)) band 4294967295),
+    X6_67 = (X6_66 bxor X10_34),
+    X6_68 = ((al_wrap((X6_67 bsl 7)) bor (X6_67 bsr 25)) band 4294967295),
+    X3_33 = (al_wrap((X3_32 + X7_64)) band 4294967295),
+    X15_65 = (X15_64 bxor X3_33),
+    X15_66 = ((al_wrap((X15_65 bsl 16)) bor (X15_65 bsr 16)) band 4294967295),
+    X11_33 = (al_wrap((X11_32 + X15_66)) band 4294967295),
+    X7_65 = (X7_64 bxor X11_33),
+    X7_66 = ((al_wrap((X7_65 bsl 12)) bor (X7_65 bsr 20)) band 4294967295),
+    X3_34 = (al_wrap((X3_33 + X7_66)) band 4294967295),
+    X15_67 = (X15_66 bxor X3_34),
+    X15_68 = ((al_wrap((X15_67 bsl 8)) bor (X15_67 bsr 24)) band 4294967295),
+    X11_34 = (al_wrap((X11_33 + X15_68)) band 4294967295),
+    X7_67 = (X7_66 bxor X11_34),
+    X7_68 = ((al_wrap((X7_67 bsl 7)) bor (X7_67 bsr 25)) band 4294967295),
+    X0_35 = (al_wrap((X0_34 + X5_68)) band 4294967295),
+    X15_69 = (X15_68 bxor X0_35),
+    X15_70 = ((al_wrap((X15_69 bsl 16)) bor (X15_69 bsr 16)) band 4294967295),
+    X10_35 = (al_wrap((X10_34 + X15_70)) band 4294967295),
+    X5_69 = (X5_68 bxor X10_35),
+    X5_70 = ((al_wrap((X5_69 bsl 12)) bor (X5_69 bsr 20)) band 4294967295),
+    X0_36 = (al_wrap((X0_35 + X5_70)) band 4294967295),
+    X15_71 = (X15_70 bxor X0_36),
+    X15_72 = ((al_wrap((X15_71 bsl 8)) bor (X15_71 bsr 24)) band 4294967295),
+    X10_36 = (al_wrap((X10_35 + X15_72)) band 4294967295),
+    X5_71 = (X5_70 bxor X10_36),
+    X5_72 = ((al_wrap((X5_71 bsl 7)) bor (X5_71 bsr 25)) band 4294967295),
+    X1_35 = (al_wrap((X1_34 + X6_68)) band 4294967295),
+    X12_69 = (X12_68 bxor X1_35),
+    X12_70 = ((al_wrap((X12_69 bsl 16)) bor (X12_69 bsr 16)) band 4294967295),
+    X11_35 = (al_wrap((X11_34 + X12_70)) band 4294967295),
+    X6_69 = (X6_68 bxor X11_35),
+    X6_70 = ((al_wrap((X6_69 bsl 12)) bor (X6_69 bsr 20)) band 4294967295),
+    X1_36 = (al_wrap((X1_35 + X6_70)) band 4294967295),
+    X12_71 = (X12_70 bxor X1_36),
+    X12_72 = ((al_wrap((X12_71 bsl 8)) bor (X12_71 bsr 24)) band 4294967295),
+    X11_36 = (al_wrap((X11_35 + X12_72)) band 4294967295),
+    X6_71 = (X6_70 bxor X11_36),
+    X6_72 = ((al_wrap((X6_71 bsl 7)) bor (X6_71 bsr 25)) band 4294967295),
+    X2_35 = (al_wrap((X2_34 + X7_68)) band 4294967295),
+    X13_69 = (X13_68 bxor X2_35),
+    X13_70 = ((al_wrap((X13_69 bsl 16)) bor (X13_69 bsr 16)) band 4294967295),
+    X8_35 = (al_wrap((X8_34 + X13_70)) band 4294967295),
+    X7_69 = (X7_68 bxor X8_35),
+    X7_70 = ((al_wrap((X7_69 bsl 12)) bor (X7_69 bsr 20)) band 4294967295),
+    X2_36 = (al_wrap((X2_35 + X7_70)) band 4294967295),
+    X13_71 = (X13_70 bxor X2_36),
+    X13_72 = ((al_wrap((X13_71 bsl 8)) bor (X13_71 bsr 24)) band 4294967295),
+    X8_36 = (al_wrap((X8_35 + X13_72)) band 4294967295),
+    X7_71 = (X7_70 bxor X8_36),
+    X7_72 = ((al_wrap((X7_71 bsl 7)) bor (X7_71 bsr 25)) band 4294967295),
+    X3_35 = (al_wrap((X3_34 + X4_68)) band 4294967295),
+    X14_69 = (X14_68 bxor X3_35),
+    X14_70 = ((al_wrap((X14_69 bsl 16)) bor (X14_69 bsr 16)) band 4294967295),
+    X9_35 = (al_wrap((X9_34 + X14_70)) band 4294967295),
+    X4_69 = (X4_68 bxor X9_35),
+    X4_70 = ((al_wrap((X4_69 bsl 12)) bor (X4_69 bsr 20)) band 4294967295),
+    X3_36 = (al_wrap((X3_35 + X4_70)) band 4294967295),
+    X14_71 = (X14_70 bxor X3_36),
+    X14_72 = ((al_wrap((X14_71 bsl 8)) bor (X14_71 bsr 24)) band 4294967295),
+    X9_36 = (al_wrap((X9_35 + X14_72)) band 4294967295),
+    X4_71 = (X4_70 bxor X9_36),
+    X4_72 = ((al_wrap((X4_71 bsl 7)) bor (X4_71 bsr 25)) band 4294967295),
+    X0_37 = (al_wrap((X0_36 + X4_72)) band 4294967295),
+    X12_73 = (X12_72 bxor X0_37),
+    X12_74 = ((al_wrap((X12_73 bsl 16)) bor (X12_73 bsr 16)) band 4294967295),
+    X8_37 = (al_wrap((X8_36 + X12_74)) band 4294967295),
+    X4_73 = (X4_72 bxor X8_37),
+    X4_74 = ((al_wrap((X4_73 bsl 12)) bor (X4_73 bsr 20)) band 4294967295),
+    X0_38 = (al_wrap((X0_37 + X4_74)) band 4294967295),
+    X12_75 = (X12_74 bxor X0_38),
+    X12_76 = ((al_wrap((X12_75 bsl 8)) bor (X12_75 bsr 24)) band 4294967295),
+    X8_38 = (al_wrap((X8_37 + X12_76)) band 4294967295),
+    X4_75 = (X4_74 bxor X8_38),
+    X4_76 = ((al_wrap((X4_75 bsl 7)) bor (X4_75 bsr 25)) band 4294967295),
+    X1_37 = (al_wrap((X1_36 + X5_72)) band 4294967295),
+    X13_73 = (X13_72 bxor X1_37),
+    X13_74 = ((al_wrap((X13_73 bsl 16)) bor (X13_73 bsr 16)) band 4294967295),
+    X9_37 = (al_wrap((X9_36 + X13_74)) band 4294967295),
+    X5_73 = (X5_72 bxor X9_37),
+    X5_74 = ((al_wrap((X5_73 bsl 12)) bor (X5_73 bsr 20)) band 4294967295),
+    X1_38 = (al_wrap((X1_37 + X5_74)) band 4294967295),
+    X13_75 = (X13_74 bxor X1_38),
+    X13_76 = ((al_wrap((X13_75 bsl 8)) bor (X13_75 bsr 24)) band 4294967295),
+    X9_38 = (al_wrap((X9_37 + X13_76)) band 4294967295),
+    X5_75 = (X5_74 bxor X9_38),
+    X5_76 = ((al_wrap((X5_75 bsl 7)) bor (X5_75 bsr 25)) band 4294967295),
+    X2_37 = (al_wrap((X2_36 + X6_72)) band 4294967295),
+    X14_73 = (X14_72 bxor X2_37),
+    X14_74 = ((al_wrap((X14_73 bsl 16)) bor (X14_73 bsr 16)) band 4294967295),
+    X10_37 = (al_wrap((X10_36 + X14_74)) band 4294967295),
+    X6_73 = (X6_72 bxor X10_37),
+    X6_74 = ((al_wrap((X6_73 bsl 12)) bor (X6_73 bsr 20)) band 4294967295),
+    X2_38 = (al_wrap((X2_37 + X6_74)) band 4294967295),
+    X14_75 = (X14_74 bxor X2_38),
+    X14_76 = ((al_wrap((X14_75 bsl 8)) bor (X14_75 bsr 24)) band 4294967295),
+    X10_38 = (al_wrap((X10_37 + X14_76)) band 4294967295),
+    X6_75 = (X6_74 bxor X10_38),
+    X6_76 = ((al_wrap((X6_75 bsl 7)) bor (X6_75 bsr 25)) band 4294967295),
+    X3_37 = (al_wrap((X3_36 + X7_72)) band 4294967295),
+    X15_73 = (X15_72 bxor X3_37),
+    X15_74 = ((al_wrap((X15_73 bsl 16)) bor (X15_73 bsr 16)) band 4294967295),
+    X11_37 = (al_wrap((X11_36 + X15_74)) band 4294967295),
+    X7_73 = (X7_72 bxor X11_37),
+    X7_74 = ((al_wrap((X7_73 bsl 12)) bor (X7_73 bsr 20)) band 4294967295),
+    X3_38 = (al_wrap((X3_37 + X7_74)) band 4294967295),
+    X15_75 = (X15_74 bxor X3_38),
+    X15_76 = ((al_wrap((X15_75 bsl 8)) bor (X15_75 bsr 24)) band 4294967295),
+    X11_38 = (al_wrap((X11_37 + X15_76)) band 4294967295),
+    X7_75 = (X7_74 bxor X11_38),
+    X7_76 = ((al_wrap((X7_75 bsl 7)) bor (X7_75 bsr 25)) band 4294967295),
+    X0_39 = (al_wrap((X0_38 + X5_76)) band 4294967295),
+    X15_77 = (X15_76 bxor X0_39),
+    X15_78 = ((al_wrap((X15_77 bsl 16)) bor (X15_77 bsr 16)) band 4294967295),
+    X10_39 = (al_wrap((X10_38 + X15_78)) band 4294967295),
+    X5_77 = (X5_76 bxor X10_39),
+    X5_78 = ((al_wrap((X5_77 bsl 12)) bor (X5_77 bsr 20)) band 4294967295),
+    X0_40 = (al_wrap((X0_39 + X5_78)) band 4294967295),
+    X15_79 = (X15_78 bxor X0_40),
+    X15_80 = ((al_wrap((X15_79 bsl 8)) bor (X15_79 bsr 24)) band 4294967295),
+    X10_40 = (al_wrap((X10_39 + X15_80)) band 4294967295),
+    X5_79 = (X5_78 bxor X10_40),
+    X5_80 = ((al_wrap((X5_79 bsl 7)) bor (X5_79 bsr 25)) band 4294967295),
+    X1_39 = (al_wrap((X1_38 + X6_76)) band 4294967295),
+    X12_77 = (X12_76 bxor X1_39),
+    X12_78 = ((al_wrap((X12_77 bsl 16)) bor (X12_77 bsr 16)) band 4294967295),
+    X11_39 = (al_wrap((X11_38 + X12_78)) band 4294967295),
+    X6_77 = (X6_76 bxor X11_39),
+    X6_78 = ((al_wrap((X6_77 bsl 12)) bor (X6_77 bsr 20)) band 4294967295),
+    X1_40 = (al_wrap((X1_39 + X6_78)) band 4294967295),
+    X12_79 = (X12_78 bxor X1_40),
+    X12_80 = ((al_wrap((X12_79 bsl 8)) bor (X12_79 bsr 24)) band 4294967295),
+    X11_40 = (al_wrap((X11_39 + X12_80)) band 4294967295),
+    X6_79 = (X6_78 bxor X11_40),
+    X6_80 = ((al_wrap((X6_79 bsl 7)) bor (X6_79 bsr 25)) band 4294967295),
+    X2_39 = (al_wrap((X2_38 + X7_76)) band 4294967295),
+    X13_77 = (X13_76 bxor X2_39),
+    X13_78 = ((al_wrap((X13_77 bsl 16)) bor (X13_77 bsr 16)) band 4294967295),
+    X8_39 = (al_wrap((X8_38 + X13_78)) band 4294967295),
+    X7_77 = (X7_76 bxor X8_39),
+    X7_78 = ((al_wrap((X7_77 bsl 12)) bor (X7_77 bsr 20)) band 4294967295),
+    X2_40 = (al_wrap((X2_39 + X7_78)) band 4294967295),
+    X13_79 = (X13_78 bxor X2_40),
+    X13_80 = ((al_wrap((X13_79 bsl 8)) bor (X13_79 bsr 24)) band 4294967295),
+    X8_40 = (al_wrap((X8_39 + X13_80)) band 4294967295),
+    X7_79 = (X7_78 bxor X8_40),
+    X7_80 = ((al_wrap((X7_79 bsl 7)) bor (X7_79 bsr 25)) band 4294967295),
+    X3_39 = (al_wrap((X3_38 + X4_76)) band 4294967295),
+    X14_77 = (X14_76 bxor X3_39),
+    X14_78 = ((al_wrap((X14_77 bsl 16)) bor (X14_77 bsr 16)) band 4294967295),
+    X9_39 = (al_wrap((X9_38 + X14_78)) band 4294967295),
+    X4_77 = (X4_76 bxor X9_39),
+    X4_78 = ((al_wrap((X4_77 bsl 12)) bor (X4_77 bsr 20)) band 4294967295),
+    X3_40 = (al_wrap((X3_39 + X4_78)) band 4294967295),
+    X14_79 = (X14_78 bxor X3_40),
+    X14_80 = ((al_wrap((X14_79 bsl 8)) bor (X14_79 bsr 24)) band 4294967295),
+    X9_40 = (al_wrap((X9_39 + X14_80)) band 4294967295),
+    X4_79 = (X4_78 bxor X9_40),
+    X4_80 = ((al_wrap((X4_79 bsl 7)) bor (X4_79 bsr 25)) band 4294967295),
+    (bytes_u32((al_wrap((X0_40 + 1634760805)) bxor bytes_u32_at(Data, Off))) ++ bytes_u32((al_wrap((X1_40 + 857760878)) bxor bytes_u32_at(Data, al_wrap((Off + 4))))) ++ bytes_u32((al_wrap((X2_40 + 2036477234)) bxor bytes_u32_at(Data, al_wrap((Off + 8))))) ++ bytes_u32((al_wrap((X3_40 + 1797285236)) bxor bytes_u32_at(Data, al_wrap((Off + 12))))) ++ bytes_u32((al_wrap((X4_80 + K0)) bxor bytes_u32_at(Data, al_wrap((Off + 16))))) ++ bytes_u32((al_wrap((X5_80 + K1)) bxor bytes_u32_at(Data, al_wrap((Off + 20))))) ++ bytes_u32((al_wrap((X6_80 + K2)) bxor bytes_u32_at(Data, al_wrap((Off + 24))))) ++ bytes_u32((al_wrap((X7_80 + K3)) bxor bytes_u32_at(Data, al_wrap((Off + 28))))) ++ bytes_u32((al_wrap((X8_40 + K4)) bxor bytes_u32_at(Data, al_wrap((Off + 32))))) ++ bytes_u32((al_wrap((X9_40 + K5)) bxor bytes_u32_at(Data, al_wrap((Off + 36))))) ++ bytes_u32((al_wrap((X10_40 + K6)) bxor bytes_u32_at(Data, al_wrap((Off + 40))))) ++ bytes_u32((al_wrap((X11_40 + K7)) bxor bytes_u32_at(Data, al_wrap((Off + 44))))) ++ bytes_u32((al_wrap((X12_80 + Ctr)) bxor bytes_u32_at(Data, al_wrap((Off + 48))))) ++ bytes_u32((al_wrap((X13_80 + N0)) bxor bytes_u32_at(Data, al_wrap((Off + 52))))) ++ bytes_u32((al_wrap((X14_80 + N1)) bxor bytes_u32_at(Data, al_wrap((Off + 56))))) ++ bytes_u32((al_wrap((X15_80 + N2)) bxor bytes_u32_at(Data, al_wrap((Off + 60)))))).
 
 %% Produce a block after the caller has checked key, nonce and counter bounds.
 % local
 % -spec chacha20_block_core(string(), integer(), string()) -> string().
 chacha20_block_core(Key, Counter, Nonce) ->
-    Kn = cc20_key_words(Key, Nonce),
-    cc20_block_bytes(cc20_mix(Kn, Counter), Kn, Counter).
+    chacha20_xor64(Key, Counter, Nonce, zero_bytes(64), 0).
 
 %% Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 % local
@@ -1375,49 +2307,25 @@ chacha20_block(Key, Counter, Nonce) ->
         false -> error("Invalid ChaCha20 key, nonce or counter")
     end.
 
-%% XOR four stream bytes at a time, using byte-sized work only for the final short word.
+%% Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
+%% Only a final partial block slices its input and keystream.
 % local
-% -spec chacha20_xor_block(string(), string(), integer(), integer(), integer(), list(string())) -> list(string()).
-chacha20_xor_block(Data, Block, Off, I, N, Acc) ->
-    case (I >= N) of
-        true -> Acc;
-        false -> case (al_wrap((I + 4)) =< N) of
-            true -> chacha20_xor_block(
-                Data,
-                Block,
-                al_wrap((Off + 4)),
-                al_wrap((I + 4)),
-                N,
-                al_cons(bytes_u32((bytes_u32_at(Data, Off) bxor bytes_u32_at(Block, I))), Acc)
-            );
-            false -> chacha20_xor_block(
-                Data,
-                Block,
-                al_wrap((Off + 1)),
-                al_wrap((I + 1)),
-                N,
-                al_cons(bytes_byte((al_at(Data, Off) bxor al_at(Block, I))), Acc)
-            )
-        end
-    end.
-
-%% Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
-%% and only a short final block is serialized first.
-% local
-% -spec chacha20_stream(list(integer()), integer(), string(), integer(), list(string())) -> string().
-chacha20_stream(Kn, Ctr, Data, Off, Acc) ->
-    Rem = al_wrap((al_len(Data) - Off)),
+% -spec chacha20_stream(string(), integer(), string(), string(), integer(), integer(), list(string())) -> string().
+chacha20_stream(Key, Ctr, Nonce, Data, Off, End, Acc) ->
+    Rem = al_wrap((End - Off)),
     case (Rem =< 0) of
         true -> bytes_concat(lists:reverse(Acc));
         false -> case (Rem >= 64) of
             true -> chacha20_stream(
-                Kn,
+                Key,
                 al_wrap((Ctr + 1)),
+                Nonce,
                 Data,
                 al_wrap((Off + 64)),
-                cc20_xor_full(Data, Off, cc20_mix(Kn, Ctr), Kn, Ctr, Acc)
+                End,
+                al_cons(chacha20_xor64(Key, Ctr, Nonce, Data, Off), Acc)
             );
-            false -> bytes_concat(lists:reverse(chacha20_xor_block(Data, cc20_block_bytes(cc20_mix(Kn, Ctr), Kn, Ctr), Off, 0, Rem, Acc)))
+            false -> bytes_concat(lists:reverse(al_cons(bytes_xor(al_sub(Data, Off, End), al_sub(chacha20_block_core(Key, Ctr, Nonce), 0, Rem)), Acc)))
         end
     end.
 
@@ -1425,7 +2333,7 @@ chacha20_stream(Kn, Ctr, Data, Off, Acc) ->
 % -spec chacha20_encrypt(string(), integer(), string(), string()) -> string().
 chacha20_encrypt(Key, Counter, Nonce, Plaintext) ->
     case al_truthy(chacha20_inputs_ok(Key, Counter, Nonce, al_len(Plaintext))) of
-        true -> chacha20_stream(cc20_key_words(Key, Nonce), Counter, Plaintext, 0, nil);
+        true -> chacha20_stream(Key, Counter, Nonce, Plaintext, 0, al_len(Plaintext), nil);
         false -> error("Invalid ChaCha20 key, nonce or counter range")
     end.
 
@@ -1462,114 +2370,149 @@ poly1305_finish(Key, H0, H1, H2, H3, H4) ->
     F3 = al_wrap((al_wrap((u32(((H3_3 bsr 18) bor al_wrap((H4_3 bsl 8)))) + bytes_u32_at(Key, 28))) + (F2 bsr 32))),
     (bytes_u32(F0) ++ bytes_u32(F1) ++ bytes_u32(F2) ++ bytes_u32(F3)).
 
-%% Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58.
+%% Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58. Absorbs msg[i..n),
+%% then each (bytes . end) segment, reading full blocks in place. A short final block gets the 0x01
+%% terminator, or in padded mode (the RFC 8439 AEAD layout) zero fill as a full 16-byte block.
 % local
-% -spec poly1305_loop(string(), string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
-poly1305_loop(Key, Msg, I, R0, R1, R2, R3, R4, H0, H1, H2, H3, H4) ->
-    Remaining = al_wrap((al_len(Msg) - I)),
-    case (Remaining =< 0) of
-        true -> poly1305_finish(Key, H0, H1, H2, H3, H4);
-        false ->
-            Mask = 67108863,
-            Full = (Remaining >= 16),
-            Block = case al_truthy(Full) of
-                true -> Msg;
-                false -> (al_sub(Msg, I, al_len(Msg)) ++ bytes_u64(1) ++ bytes_u64(0))
-            end,
-            Off = case al_truthy(Full) of
-                true -> I;
-                false -> 0
-            end,
-            Hibit = case al_truthy(Full) of
-                true -> 16777216;
-                false -> 0
-            end,
-            H0_1 = al_wrap((H0 + (bytes_u32_at(Block, Off) band Mask))),
-            H1_1 = al_wrap((H1 + ((bytes_u32_at(Block, al_wrap((Off + 3))) bsr 2) band Mask))),
-            H2_1 = al_wrap((H2 + ((bytes_u32_at(Block, al_wrap((Off + 6))) bsr 4) band Mask))),
-            H3_1 = al_wrap((H3 + ((bytes_u32_at(Block, al_wrap((Off + 9))) bsr 6) band Mask))),
-            H4_1 = al_wrap((H4 + al_wrap(((bytes_u32_at(Block, al_wrap((Off + 12))) bsr 8) + Hibit)))),
-            S1 = al_wrap((R1 * 5)),
-            S2 = al_wrap((R2 * 5)),
-            S3 = al_wrap((R3 * 5)),
-            S4 = al_wrap((R4 * 5)),
-            D0 = al_wrap((al_wrap((al_wrap((H0_1 * R0)) + al_wrap((H1_1 * S4)))) + al_wrap((al_wrap((H2_1 * S3)) + al_wrap((al_wrap((H3_1 * S2)) + al_wrap((H4_1 * S1)))))))),
-            D1 = al_wrap((al_wrap((al_wrap((H0_1 * R1)) + al_wrap((H1_1 * R0)))) + al_wrap((al_wrap((H2_1 * S4)) + al_wrap((al_wrap((H3_1 * S3)) + al_wrap((H4_1 * S2)))))))),
-            D2 = al_wrap((al_wrap((al_wrap((H0_1 * R2)) + al_wrap((H1_1 * R1)))) + al_wrap((al_wrap((H2_1 * R0)) + al_wrap((al_wrap((H3_1 * S4)) + al_wrap((H4_1 * S3)))))))),
-            D3 = al_wrap((al_wrap((al_wrap((H0_1 * R3)) + al_wrap((H1_1 * R2)))) + al_wrap((al_wrap((H2_1 * R1)) + al_wrap((al_wrap((H3_1 * R0)) + al_wrap((H4_1 * S4)))))))),
-            D4 = al_wrap((al_wrap((al_wrap((H0_1 * R4)) + al_wrap((H1_1 * R3)))) + al_wrap((al_wrap((H2_1 * R2)) + al_wrap((al_wrap((H3_1 * R1)) + al_wrap((H4_1 * R0)))))))),
-            D1_1 = al_wrap((D1 + (D0 bsr 26))),
-            D2_1 = al_wrap((D2 + (D1_1 bsr 26))),
-            D3_1 = al_wrap((D3 + (D2_1 bsr 26))),
-            D4_1 = al_wrap((D4 + (D3_1 bsr 26))),
-            A0 = al_wrap(((D0 band Mask) + al_wrap(((D4_1 bsr 26) * 5)))),
+% -spec poly1305_loop(string(), string(), integer(), integer(), list({string(), integer()}), boolean(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
+poly1305_loop(Key, Msg, I, N, Segs, Padded, R0, R1, R2, R3, R4, H0, H1, H2, H3, H4) ->
+    Remaining = al_wrap((N - I)),
+    case (Remaining > 0) of
+        true -> Mask = 67108863,
+        Full = case Padded of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                (Remaining >= 16)
+        end,
+        Block = case (Remaining >= 16) of
+            true -> Msg;
+            false -> case al_truthy(Padded) of
+                true -> (al_sub(Msg, I, N) ++ zero_bytes(16));
+                false -> (al_sub(Msg, I, N) ++ bytes_u64(1) ++ bytes_u64(0))
+            end
+        end,
+        Off = case (Remaining >= 16) of
+            true -> I;
+            false -> 0
+        end,
+        Hibit = case al_truthy(Full) of
+            true -> 16777216;
+            false -> 0
+        end,
+        H0_1 = al_wrap((H0 + (bytes_u32_at(Block, Off) band Mask))),
+        H1_1 = al_wrap((H1 + ((bytes_u32_at(Block, al_wrap((Off + 3))) bsr 2) band Mask))),
+        H2_1 = al_wrap((H2 + ((bytes_u32_at(Block, al_wrap((Off + 6))) bsr 4) band Mask))),
+        H3_1 = al_wrap((H3 + ((bytes_u32_at(Block, al_wrap((Off + 9))) bsr 6) band Mask))),
+        H4_1 = al_wrap((H4 + al_wrap(((bytes_u32_at(Block, al_wrap((Off + 12))) bsr 8) + Hibit)))),
+        S1 = al_wrap((R1 * 5)),
+        S2 = al_wrap((R2 * 5)),
+        S3 = al_wrap((R3 * 5)),
+        S4 = al_wrap((R4 * 5)),
+        D0 = al_wrap((al_wrap((al_wrap((H0_1 * R0)) + al_wrap((H1_1 * S4)))) + al_wrap((al_wrap((H2_1 * S3)) + al_wrap((al_wrap((H3_1 * S2)) + al_wrap((H4_1 * S1)))))))),
+        D1 = al_wrap((al_wrap((al_wrap((H0_1 * R1)) + al_wrap((H1_1 * R0)))) + al_wrap((al_wrap((H2_1 * S4)) + al_wrap((al_wrap((H3_1 * S3)) + al_wrap((H4_1 * S2)))))))),
+        D2 = al_wrap((al_wrap((al_wrap((H0_1 * R2)) + al_wrap((H1_1 * R1)))) + al_wrap((al_wrap((H2_1 * R0)) + al_wrap((al_wrap((H3_1 * S4)) + al_wrap((H4_1 * S3)))))))),
+        D3 = al_wrap((al_wrap((al_wrap((H0_1 * R3)) + al_wrap((H1_1 * R2)))) + al_wrap((al_wrap((H2_1 * R1)) + al_wrap((al_wrap((H3_1 * R0)) + al_wrap((H4_1 * S4)))))))),
+        D4 = al_wrap((al_wrap((al_wrap((H0_1 * R4)) + al_wrap((H1_1 * R3)))) + al_wrap((al_wrap((H2_1 * R2)) + al_wrap((al_wrap((H3_1 * R1)) + al_wrap((H4_1 * R0)))))))),
+        D1_1 = al_wrap((D1 + (D0 bsr 26))),
+        D2_1 = al_wrap((D2 + (D1_1 bsr 26))),
+        D3_1 = al_wrap((D3 + (D2_1 bsr 26))),
+        D4_1 = al_wrap((D4 + (D3_1 bsr 26))),
+        A0 = al_wrap(((D0 band Mask) + al_wrap(((D4_1 bsr 26) * 5)))),
+        poly1305_loop(
+            Key,
+            Msg,
+            al_wrap((I + 16)),
+            N,
+            Segs,
+            Padded,
+            R0,
+            R1,
+            R2,
+            R3,
+            R4,
+            (A0 band Mask),
+            al_wrap(((D1_1 band Mask) + (A0 bsr 26))),
+            (D2_1 band Mask),
+            (D3_1 band Mask),
+            (D4_1 band Mask)
+        );
+        false -> case (Segs =:= nil orelse Segs =:= []) of
+            true -> poly1305_finish(Key, H0, H1, H2, H3, H4);
+            false -> Seg = al_car(Segs),
             poly1305_loop(
                 Key,
-                Msg,
-                al_wrap((I + 16)),
+                al_car(Seg),
+                0,
+                al_cdr(Seg),
+                al_cdr(Segs),
+                Padded,
                 R0,
                 R1,
                 R2,
                 R3,
                 R4,
-                (A0 band Mask),
-                al_wrap(((D1_1 band Mask) + (A0 bsr 26))),
-                (D2_1 band Mask),
-                (D3_1 band Mask),
-                (D4_1 band Mask)
+                H0,
+                H1,
+                H2,
+                H3,
+                H4
             )
+        end
     end.
+
+%% Clamp r from a 32-byte one-time key and authenticate msg[0..n) followed by segs.
+% local
+% -spec poly1305_run(string(), string(), integer(), list({string(), integer()}), boolean()) -> string().
+poly1305_run(Key, Msg, N, Segs, Padded) ->
+    poly1305_loop(
+        Key,
+        Msg,
+        0,
+        N,
+        Segs,
+        Padded,
+        (bytes_u32_at(Key, 0) band 67108863),
+        ((bytes_u32_at(Key, 3) bsr 2) band 67108611),
+        ((bytes_u32_at(Key, 6) bsr 4) band 67092735),
+        ((bytes_u32_at(Key, 9) bsr 6) band 66076671),
+        ((bytes_u32_at(Key, 12) bsr 8) band 1048575),
+        0,
+        0,
+        0,
+        0,
+        0
+    ).
 
 %% Clamp r as five limbs and authenticate msg with a 32-byte one-time key.
 % -spec poly1305_mac(string(), string()) -> string().
 poly1305_mac(Key, Msg) ->
     case (not (al_len(Key) =:= 32)) of
         true -> error("Poly1305 requires a 32-byte key");
-        false ->
-            poly1305_loop(
-                Key,
-                Msg,
-                0,
-                (bytes_u32_at(Key, 0) band 67108863),
-                ((bytes_u32_at(Key, 3) bsr 2) band 67108611),
-                ((bytes_u32_at(Key, 6) bsr 4) band 67092735),
-                ((bytes_u32_at(Key, 9) bsr 6) band 66076671),
-                ((bytes_u32_at(Key, 12) bsr 8) band 1048575),
-                0,
-                0,
-                0,
-                0,
-                0
-            )
+        false -> poly1305_run(Key, Msg, al_len(Msg), nil, nil)
     end.
 
-%% Pad to 16-byte boundary.
+%% RFC 8439 2.8 tag over pad16(aad) || pad16(ct[0..ct-len)) || len(aad) || len(ct), absorbing every part
+%% in place instead of first concatenating the whole construction.
 % local
-% -spec aead_pad16(string()) -> string().
-aead_pad16(Data) ->
-    Rem = al_mod(al_len(Data), 16),
-    case (Rem == 0) of
-        true -> "";
-        false -> zero_bytes(al_wrap((16 - al_int(Rem))))
-    end.
-
-%% Build AEAD construction: pad(aad) || pad(ct) || len(aad) || len(ct).
-% local
-% -spec aead_construct(string(), string()) -> string().
-aead_construct(Aad, Ct) ->
-    (Aad ++ aead_pad16(Aad) ++ Ct ++ aead_pad16(Ct) ++ bytes_u64(al_len(Aad)) ++ bytes_u64(al_len(Ct))).
+% -spec aead_tag(string(), string(), string(), integer()) -> string().
+aead_tag(PolyKey, Aad, Ct, CtLen) ->
+    poly1305_run(
+        PolyKey,
+        Aad,
+        al_len(Aad),
+        [al_cons(Ct, CtLen), al_cons((bytes_u64(al_len(Aad)) ++ bytes_u64(CtLen)), 16)],
+        true
+    ).
 
 %% AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag.
 % -spec aead_encrypt(string(), string(), string(), string()) -> string().
 aead_encrypt(Key, Nonce, Aad, Plaintext) ->
     PolyKey = al_sub(chacha20_block(Key, 0, Nonce), 0, 32),
     Ct = chacha20_encrypt(Key, 1, Nonce, Plaintext),
-    _Th1 = Ct,
-    _Th2 = aead_construct(Aad, _Th1),
-    _Th3 = poly1305_mac(PolyKey, _Th2),
-    (Ct ++ _Th3).
+    (Ct ++ aead_tag(PolyKey, Aad, Ct, al_len(Ct))).
 
-%% AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch.
+%% AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch. The tag is checked in constant
+%% time over the ciphertext prefix in place, before any plaintext is produced.
 % -spec aead_decrypt(string(), string(), string(), string()) -> string() | nil.
 aead_decrypt(Key, Nonce, Aad, CiphertextTag) ->
     Total = al_len(CiphertextTag),
@@ -1577,18 +2520,15 @@ aead_decrypt(Key, Nonce, Aad, CiphertextTag) ->
         true -> nil;
         false ->
             CtLen = al_wrap((Total - 16)),
-            Ct = al_sub(CiphertextTag, 0, CtLen),
-            Tag = al_sub(CiphertextTag, CtLen, Total),
             PolyKey = al_sub(chacha20_block(Key, 0, Nonce), 0, 32),
-            MacData = aead_construct(Aad, Ct),
-            Expected = poly1305_mac(PolyKey, MacData),
-            case al_truthy(bytes_ct_eq(Tag, Expected)) of
-                true -> chacha20_encrypt(Key, 1, Nonce, Ct);
+            Expected = aead_tag(PolyKey, Aad, CiphertextTag, CtLen),
+            case al_truthy(bytes_ct_eq(al_sub(CiphertextTag, CtLen, Total), Expected)) of
+                true -> chacha20_stream(Key, 1, Nonce, CiphertextTag, 0, CtLen, nil);
                 false -> nil
             end
     end.
 
-%% Concatenate 16 byte values into one AES state, round key or S-box row.
+%% Concatenate 16 byte values into one S-box row.
 % local
 % -spec bytes16(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
 bytes16(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P) ->
@@ -1625,115 +2565,165 @@ aes_sbox() ->
 aes_xtime(A) ->
     ((al_wrap((A bsl 1)) band 255) bxor (27 band al_wrap((0 - (A bsr 7))))).
 
-%% Expand a 16-byte AES-128 key into the 176-byte schedule of 11 round keys.
+%% S-box lookup of byte (w >> sh), placed back at bit sh. Bounds-checked byte indexing into the table.
 % local
-% -spec aes128_key_schedule(string(), string()) -> string().
-aes128_key_schedule(Key, Sbox) ->
-    aes128_ks_round(Key, Sbox, 1, 1).
+% -spec aes_sub_shift(string(), integer(), integer(), integer(), integer()) -> integer().
+aes_sub_shift(Sbox, A, B, C, D) ->
+    ((al_at(Sbox, (A band 255)) bor al_wrap((al_at(Sbox, ((B bsr 8) band 255)) bsl 8))) bor (al_wrap((al_at(Sbox, ((C bsr 16) band 255)) bsl 16)) bor al_wrap((al_at(Sbox, (D bsr 24)) bsl 24)))).
 
-%% Append one round key derived from the previous one with RotWord, SubWord and Rcon.
+%% MixColumns of one little-endian packed column u, then AddRoundKey rk.
 % local
-% -spec aes128_ks_round(string(), string(), integer(), integer()) -> string().
-aes128_ks_round(Ks, Sbox, Round, Rcon) ->
-    case (Round > 10) of
-        true -> Ks;
+% -spec aes_mix_column(integer(), integer()) -> integer().
+aes_mix_column(U, Rk) ->
+    R1 = (((U bsr 8) bor al_wrap((U bsl 24))) band 4294967295),
+    T0 = (U bxor R1),
+    Xt = (al_wrap(((T0 band 2139062143) bsl 1)) bxor al_wrap((((T0 bsr 7) band 16843009) * 27))),
+    R2 = (((T0 bsr 16) bor al_wrap((T0 bsl 16))) band 4294967295),
+    ((Xt bxor R1) bxor (R2 bxor Rk)).
+
+%% FIPS 197 5.2 key expansion in little-endian words, carrying the previous four words: RotWord is a
+%% one-byte right rotation and Rcon lands in the low byte. Branches depend only on the public index.
+% local
+% -spec aes128_expand(string(), integer(), integer(), integer(), integer(), integer(), integer(), list(integer())) -> list(integer()).
+aes128_expand(Sbox, I, Rcon, W0, W1, W2, W3, Acc) ->
+    case (I =:= 44) of
+        true -> lists:reverse(Acc);
         false ->
-            P = al_wrap((al_wrap((Round - 1)) * 16)),
-            A = al_at(Ks, al_wrap((P + 12))),
-            B = al_at(Ks, al_wrap((P + 13))),
-            C = al_at(Ks, al_wrap((P + 14))),
-            D = al_at(Ks, al_wrap((P + 15))),
-            W00 = ((al_at(Sbox, B) bxor Rcon) bxor al_at(Ks, P)),
-            W01 = (al_at(Sbox, C) bxor al_at(Ks, al_wrap((P + 1)))),
-            W02 = (al_at(Sbox, D) bxor al_at(Ks, al_wrap((P + 2)))),
-            W03 = (al_at(Sbox, A) bxor al_at(Ks, al_wrap((P + 3)))),
-            W10 = (W00 bxor al_at(Ks, al_wrap((P + 4)))),
-            W11 = (W01 bxor al_at(Ks, al_wrap((P + 5)))),
-            W12 = (W02 bxor al_at(Ks, al_wrap((P + 6)))),
-            W13 = (W03 bxor al_at(Ks, al_wrap((P + 7)))),
-            W20 = (W10 bxor al_at(Ks, al_wrap((P + 8)))),
-            W21 = (W11 bxor al_at(Ks, al_wrap((P + 9)))),
-            W22 = (W12 bxor al_at(Ks, al_wrap((P + 10)))),
-            W23 = (W13 bxor al_at(Ks, al_wrap((P + 11)))),
-            W30 = (W20 bxor al_at(Ks, al_wrap((P + 12)))),
-            W31 = (W21 bxor al_at(Ks, al_wrap((P + 13)))),
-            W32 = (W22 bxor al_at(Ks, al_wrap((P + 14)))),
-            W33 = (W23 bxor al_at(Ks, al_wrap((P + 15)))),
-            aes128_ks_round(
-                (Ks ++ bytes16(W00, W01, W02, W03, W10, W11, W12, W13, W20, W21, W22, W23, W30, W31, W32, W33)),
+            Word0 = ((I band 3) =:= 0),
+            Rot = ((W3 bsr 8) bor al_wrap(((W3 band 255) bsl 24))),
+            W = case al_truthy(Word0) of
+                true -> ((W0 bxor Rcon) bxor aes_sub_shift(Sbox, Rot, Rot, Rot, Rot));
+                false -> (W0 bxor W3)
+            end,
+            aes128_expand(
                 Sbox,
-                al_wrap((Round + 1)),
-                aes_xtime(Rcon)
+                al_wrap((I + 1)),
+                case al_truthy(Word0) of
+                    true -> aes_xtime(Rcon);
+                    false -> Rcon
+                end,
+                W1,
+                W2,
+                W3,
+                W,
+                al_cons(W, Acc)
             )
     end.
 
-%% MixColumns one column whose four bytes already went through SubBytes and ShiftRows.
+%% Load the 16-byte key as round key 0 and expand the remaining ten round keys into one packed vector.
 % local
-% -spec aes_mix_column(integer(), integer(), integer(), integer(), string(), integer()) -> string().
-aes_mix_column(S0, S1, S2, S3, Ks, Rk) ->
-    X0 = aes_xtime(S0),
-    X1 = aes_xtime(S1),
-    X2 = aes_xtime(S2),
-    X3 = aes_xtime(S3),
-    (bytes_byte((((X0 bxor (X1 bxor S1)) bxor (S2 bxor S3)) bxor al_at(Ks, Rk))) ++ bytes_byte((((S0 bxor (X1 bxor (X2 bxor S2))) bxor S3) bxor al_at(Ks, al_wrap((Rk + 1))))) ++ bytes_byte((((S0 bxor S1) bxor (X2 bxor (X3 bxor S3))) bxor al_at(Ks, al_wrap((Rk + 2))))) ++ bytes_byte(((((X0 bxor S0) bxor S1) bxor (S2 bxor X3)) bxor al_at(Ks, al_wrap((Rk + 3)))))).
+% -spec aes128_key_schedule(string(), string()) -> aeskeys().
+aes128_key_schedule(Sbox, Key) ->
+    K0 = bytes_u32_at(Key, 0),
+    K1 = bytes_u32_at(Key, 4),
+    K2 = bytes_u32_at(Key, 8),
+    K3 = bytes_u32_at(Key, 12),
+    Ks = al_vec(aes128_expand(Sbox, 4, 1, K0, K1, K2, K3, [K3, K2, K1, K0])),
+    Ks.
 
-%% One middle AES round: SubBytes, ShiftRows, MixColumns and AddRoundKey.
+%% Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
+%% All ten rounds are unrolled directly in locals (zero defmacro overhead).
 % local
-% -spec aes_round(string(), string(), string(), integer()) -> string().
-aes_round(St, Ks, Sbox, Round) ->
-    Rk = al_wrap((Round * 16)),
-    (aes_mix_column(
-    al_at(Sbox, al_at(St, 0)),
-    al_at(Sbox, al_at(St, 5)),
-    al_at(Sbox, al_at(St, 10)),
-    al_at(Sbox, al_at(St, 15)),
-    Ks,
-    Rk
-) ++ aes_mix_column(
-    al_at(Sbox, al_at(St, 4)),
-    al_at(Sbox, al_at(St, 9)),
-    al_at(Sbox, al_at(St, 14)),
-    al_at(Sbox, al_at(St, 3)),
-    Ks,
-    al_wrap((Rk + 4))
-) ++ aes_mix_column(
-    al_at(Sbox, al_at(St, 8)),
-    al_at(Sbox, al_at(St, 13)),
-    al_at(Sbox, al_at(St, 2)),
-    al_at(Sbox, al_at(St, 7)),
-    Ks,
-    al_wrap((Rk + 8))
-) ++ aes_mix_column(
-    al_at(Sbox, al_at(St, 12)),
-    al_at(Sbox, al_at(St, 1)),
-    al_at(Sbox, al_at(St, 6)),
-    al_at(Sbox, al_at(St, 11)),
-    Ks,
-    al_wrap((Rk + 12))
-)).
+% -spec aes_xor_block(string(), aeskeys(), integer(), integer(), integer(), integer(), string(), integer()) -> string().
+aes_xor_block(Sbox, Ks, W0, W1, W2, W3, Data, Off) ->
+    S0 = (W0 bxor al_at(Ks, 0)),
+    S1 = (W1 bxor al_at(Ks, 1)),
+    S2 = (W2 bxor al_at(Ks, 2)),
+    S3 = (W3 bxor al_at(Ks, 3)),
+    T0 = aes_mix_column(aes_sub_shift(Sbox, S0, S1, S2, S3), al_at(Ks, 4)),
+    T1 = aes_mix_column(aes_sub_shift(Sbox, S1, S2, S3, S0), al_at(Ks, 5)),
+    T2 = aes_mix_column(aes_sub_shift(Sbox, S2, S3, S0, S1), al_at(Ks, 6)),
+    T3 = aes_mix_column(aes_sub_shift(Sbox, S3, S0, S1, S2), al_at(Ks, 7)),
+    S0_1 = T0,
+    S1_1 = T1,
+    S2_1 = T2,
+    S3_1 = T3,
+    T0_1 = aes_mix_column(aes_sub_shift(Sbox, S0_1, S1_1, S2_1, S3_1), al_at(Ks, 8)),
+    T1_1 = aes_mix_column(aes_sub_shift(Sbox, S1_1, S2_1, S3_1, S0_1), al_at(Ks, 9)),
+    T2_1 = aes_mix_column(aes_sub_shift(Sbox, S2_1, S3_1, S0_1, S1_1), al_at(Ks, 10)),
+    T3_1 = aes_mix_column(aes_sub_shift(Sbox, S3_1, S0_1, S1_1, S2_1), al_at(Ks, 11)),
+    S0_2 = T0_1,
+    S1_2 = T1_1,
+    S2_2 = T2_1,
+    S3_2 = T3_1,
+    T0_2 = aes_mix_column(aes_sub_shift(Sbox, S0_2, S1_2, S2_2, S3_2), al_at(Ks, 12)),
+    T1_2 = aes_mix_column(aes_sub_shift(Sbox, S1_2, S2_2, S3_2, S0_2), al_at(Ks, 13)),
+    T2_2 = aes_mix_column(aes_sub_shift(Sbox, S2_2, S3_2, S0_2, S1_2), al_at(Ks, 14)),
+    T3_2 = aes_mix_column(aes_sub_shift(Sbox, S3_2, S0_2, S1_2, S2_2), al_at(Ks, 15)),
+    S0_3 = T0_2,
+    S1_3 = T1_2,
+    S2_3 = T2_2,
+    S3_3 = T3_2,
+    T0_3 = aes_mix_column(aes_sub_shift(Sbox, S0_3, S1_3, S2_3, S3_3), al_at(Ks, 16)),
+    T1_3 = aes_mix_column(aes_sub_shift(Sbox, S1_3, S2_3, S3_3, S0_3), al_at(Ks, 17)),
+    T2_3 = aes_mix_column(aes_sub_shift(Sbox, S2_3, S3_3, S0_3, S1_3), al_at(Ks, 18)),
+    T3_3 = aes_mix_column(aes_sub_shift(Sbox, S3_3, S0_3, S1_3, S2_3), al_at(Ks, 19)),
+    S0_4 = T0_3,
+    S1_4 = T1_3,
+    S2_4 = T2_3,
+    S3_4 = T3_3,
+    T0_4 = aes_mix_column(aes_sub_shift(Sbox, S0_4, S1_4, S2_4, S3_4), al_at(Ks, 20)),
+    T1_4 = aes_mix_column(aes_sub_shift(Sbox, S1_4, S2_4, S3_4, S0_4), al_at(Ks, 21)),
+    T2_4 = aes_mix_column(aes_sub_shift(Sbox, S2_4, S3_4, S0_4, S1_4), al_at(Ks, 22)),
+    T3_4 = aes_mix_column(aes_sub_shift(Sbox, S3_4, S0_4, S1_4, S2_4), al_at(Ks, 23)),
+    S0_5 = T0_4,
+    S1_5 = T1_4,
+    S2_5 = T2_4,
+    S3_5 = T3_4,
+    T0_5 = aes_mix_column(aes_sub_shift(Sbox, S0_5, S1_5, S2_5, S3_5), al_at(Ks, 24)),
+    T1_5 = aes_mix_column(aes_sub_shift(Sbox, S1_5, S2_5, S3_5, S0_5), al_at(Ks, 25)),
+    T2_5 = aes_mix_column(aes_sub_shift(Sbox, S2_5, S3_5, S0_5, S1_5), al_at(Ks, 26)),
+    T3_5 = aes_mix_column(aes_sub_shift(Sbox, S3_5, S0_5, S1_5, S2_5), al_at(Ks, 27)),
+    S0_6 = T0_5,
+    S1_6 = T1_5,
+    S2_6 = T2_5,
+    S3_6 = T3_5,
+    T0_6 = aes_mix_column(aes_sub_shift(Sbox, S0_6, S1_6, S2_6, S3_6), al_at(Ks, 28)),
+    T1_6 = aes_mix_column(aes_sub_shift(Sbox, S1_6, S2_6, S3_6, S0_6), al_at(Ks, 29)),
+    T2_6 = aes_mix_column(aes_sub_shift(Sbox, S2_6, S3_6, S0_6, S1_6), al_at(Ks, 30)),
+    T3_6 = aes_mix_column(aes_sub_shift(Sbox, S3_6, S0_6, S1_6, S2_6), al_at(Ks, 31)),
+    S0_7 = T0_6,
+    S1_7 = T1_6,
+    S2_7 = T2_6,
+    S3_7 = T3_6,
+    T0_7 = aes_mix_column(aes_sub_shift(Sbox, S0_7, S1_7, S2_7, S3_7), al_at(Ks, 32)),
+    T1_7 = aes_mix_column(aes_sub_shift(Sbox, S1_7, S2_7, S3_7, S0_7), al_at(Ks, 33)),
+    T2_7 = aes_mix_column(aes_sub_shift(Sbox, S2_7, S3_7, S0_7, S1_7), al_at(Ks, 34)),
+    T3_7 = aes_mix_column(aes_sub_shift(Sbox, S3_7, S0_7, S1_7, S2_7), al_at(Ks, 35)),
+    S0_8 = T0_7,
+    S1_8 = T1_7,
+    S2_8 = T2_7,
+    S3_8 = T3_7,
+    T0_8 = aes_mix_column(aes_sub_shift(Sbox, S0_8, S1_8, S2_8, S3_8), al_at(Ks, 36)),
+    T1_8 = aes_mix_column(aes_sub_shift(Sbox, S1_8, S2_8, S3_8, S0_8), al_at(Ks, 37)),
+    T2_8 = aes_mix_column(aes_sub_shift(Sbox, S2_8, S3_8, S0_8, S1_8), al_at(Ks, 38)),
+    T3_8 = aes_mix_column(aes_sub_shift(Sbox, S3_8, S0_8, S1_8, S2_8), al_at(Ks, 39)),
+    S0_9 = T0_8,
+    S1_9 = T1_8,
+    S2_9 = T2_8,
+    S3_9 = T3_8,
+    (bytes_u32(((aes_sub_shift(Sbox, S0_9, S1_9, S2_9, S3_9) bxor al_at(Ks, 40)) bxor bytes_u32_at(Data, Off))) ++ bytes_u32(((aes_sub_shift(Sbox, S1_9, S2_9, S3_9, S0_9) bxor al_at(Ks, 41)) bxor bytes_u32_at(Data, al_wrap((Off + 4))))) ++ bytes_u32(((aes_sub_shift(Sbox, S2_9, S3_9, S0_9, S1_9) bxor al_at(Ks, 42)) bxor bytes_u32_at(Data, al_wrap((Off + 8))))) ++ bytes_u32(((aes_sub_shift(Sbox, S3_9, S0_9, S1_9, S2_9) bxor al_at(Ks, 43)) bxor bytes_u32_at(Data, al_wrap((Off + 12)))))).
 
-%% Final AES-128 round (no MixColumns) keyed by round key 10 at offset 160.
+%% Encrypt one 16-byte block.
 % local
-% -spec aes_last_round(string(), string(), string()) -> string().
-aes_last_round(St, Ks, Sbox) ->
-    bytes16(
-        (al_at(Sbox, al_at(St, 0)) bxor al_at(Ks, 160)),
-        (al_at(Sbox, al_at(St, 5)) bxor al_at(Ks, 161)),
-        (al_at(Sbox, al_at(St, 10)) bxor al_at(Ks, 162)),
-        (al_at(Sbox, al_at(St, 15)) bxor al_at(Ks, 163)),
-        (al_at(Sbox, al_at(St, 4)) bxor al_at(Ks, 164)),
-        (al_at(Sbox, al_at(St, 9)) bxor al_at(Ks, 165)),
-        (al_at(Sbox, al_at(St, 14)) bxor al_at(Ks, 166)),
-        (al_at(Sbox, al_at(St, 3)) bxor al_at(Ks, 167)),
-        (al_at(Sbox, al_at(St, 8)) bxor al_at(Ks, 168)),
-        (al_at(Sbox, al_at(St, 13)) bxor al_at(Ks, 169)),
-        (al_at(Sbox, al_at(St, 2)) bxor al_at(Ks, 170)),
-        (al_at(Sbox, al_at(St, 7)) bxor al_at(Ks, 171)),
-        (al_at(Sbox, al_at(St, 12)) bxor al_at(Ks, 172)),
-        (al_at(Sbox, al_at(St, 1)) bxor al_at(Ks, 173)),
-        (al_at(Sbox, al_at(St, 6)) bxor al_at(Ks, 174)),
-        (al_at(Sbox, al_at(St, 11)) bxor al_at(Ks, 175))
+% -spec aes128_block(string(), aeskeys(), string()) -> string().
+aes128_block(Sbox, Ks, Input) ->
+    aes_xor_block(
+        Sbox,
+        Ks,
+        bytes_u32_at(Input, 0),
+        bytes_u32_at(Input, 4),
+        bytes_u32_at(Input, 8),
+        bytes_u32_at(Input, 12),
+        zero_bytes(16),
+        0
     ).
+
+%% Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
+% local
+% -spec bswap32(integer()) -> integer().
+bswap32(V) ->
+    ((al_wrap(((V band 255) bsl 24)) bor al_wrap(((V band 65280) bsl 8))) bor (((V bsr 8) band 65280) bor (V bsr 24))).
 
 %% XOR two 16-byte blocks in four 32-bit lanes.
 % local
@@ -1741,75 +2731,173 @@ aes_last_round(St, Ks, Sbox) ->
 block16_xor(A, B) ->
     (bytes_u32((bytes_u32_at(A, 0) bxor bytes_u32_at(B, 0))) ++ bytes_u32((bytes_u32_at(A, 4) bxor bytes_u32_at(B, 4))) ++ bytes_u32((bytes_u32_at(A, 8) bxor bytes_u32_at(B, 8))) ++ bytes_u32((bytes_u32_at(A, 12) bxor bytes_u32_at(B, 12)))).
 
-%% Run AES-128 rounds 1..9, then the final round.
+%% Carry-less 32x16-bit product (48 bits) of x (split into 3 bit classes mod 3) and y. Branch-free.
 % local
-% -spec aes128_rounds(string(), string(), string(), integer()) -> string().
-aes128_rounds(St, Ks, Sbox, Round) ->
-    case (Round =:= 10) of
-        true -> aes_last_round(St, Ks, Sbox);
-        false -> aes128_rounds(aes_round(St, Ks, Sbox, Round), Ks, Sbox, al_wrap((Round + 1)))
-    end.
+% -spec clmul_32x16(integer(), integer(), integer(), integer()) -> integer().
+clmul_32x16(Xa, Xb, Xc, Y) ->
+    Ya = (Y band 37449),
+    Yb = (Y band 9362),
+    Yc = (Y band 18724),
+    (((((al_wrap((Xa * Ya)) bxor al_wrap((Xb * Yc))) bxor al_wrap((Xc * Yb))) band 40210710958665) bor (((al_wrap((Xa * Yb)) bxor al_wrap((Xb * Ya))) bxor al_wrap((Xc * Yc))) band 80421421917330)) bor (((al_wrap((Xa * Yc)) bxor al_wrap((Xb * Yb))) bxor al_wrap((Xc * Ya))) band 160842843834660)).
 
-%% Encrypt one 16-byte block with an expanded AES-128 key schedule.
+%% Right shift of a 128-bit value by s, for the word whose next higher word is hi.
 % local
-% -spec aes128_block(string(), string(), string()) -> string().
-aes128_block(Input, Ks, Sbox) ->
-    aes128_rounds(block16_xor(Input, al_sub(Ks, 0, 16)), Ks, Sbox, 1).
+% -spec shr128_word(integer(), integer(), integer()) -> integer().
+shr128_word(Hi, Lo, S) ->
+    (((Lo bsr (S band 63)) bor al_wrap((Hi bsl (al_wrap((32 - S)) band 63)))) band 4294967295).
 
-%% Multiply the 16-byte block x by H=(h0,h1,h2,h3) in GF(2^128) (SP 800-38D Algorithm 1). Big-endian
-%% 32-bit lanes and all-ones masks keep every step branch-free in the secret bits of x and H.
+%% Absorb data[off..end), then each (bytes . end) segment, into the GHASH state y0..y3 with hash subkey
+%% h0..h3, using branch-free table-free Karatsuba carry-less multiplication (zero defmacro overhead).
 % local
-% -spec gf128_mul_loop(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
-gf128_mul_loop(X, I, V0, V1, V2, V3, Z0, Z1, Z2, Z3) ->
-    case (I =:= 128) of
-        true -> (bytes_u32_be(Z0) ++ bytes_u32_be(Z1) ++ bytes_u32_be(Z2) ++ bytes_u32_be(Z3));
-        false ->
-            M = al_wrap((0 - ((al_at(X, (I bsr 3)) bsr (al_wrap((7 - (I band 7))) band 63)) band 1))),
-            R = (al_wrap((0 - (V3 band 1))) band 3774873600),
-            gf128_mul_loop(
-                X,
-                al_wrap((I + 1)),
-                ((V0 bsr 1) bxor R),
-                ((V1 bsr 1) bor al_wrap(((V0 band 1) bsl 31))),
-                ((V2 bsr 1) bor al_wrap(((V1 band 1) bsl 31))),
-                ((V3 bsr 1) bor al_wrap(((V2 band 1) bsl 31))),
-                (Z0 bxor (V0 band M)),
-                (Z1 bxor (V1 band M)),
-                (Z2 bxor (V2 band M)),
-                (Z3 bxor (V3 band M))
-            )
-    end.
-
-%% Multiply a 16-byte block by the 16-byte hash subkey h.
-% local
-% -spec gf128_mul(string(), string()) -> string().
-gf128_mul(X, H) ->
-    gf128_mul_loop(
-        X,
-        0,
-        u32_be_at(H, 0),
-        u32_be_at(H, 4),
-        u32_be_at(H, 8),
-        u32_be_at(H, 12),
-        0,
-        0,
-        0,
-        0
-    ).
-
-%% Absorb data into the GHASH state y, zero-padding the final partial block.
-% local
-% -spec ghash_blocks(string(), string(), string(), integer()) -> string().
-ghash_blocks(H, Data, Y, Off) ->
-    N = al_len(Data),
-    case (Off >= N) of
-        true -> Y;
-        false ->
-            Block = case (al_wrap((Off + 16)) =< N) of
-                true -> al_sub(Data, Off, al_wrap((Off + 16)));
-                false -> (al_sub(Data, Off, N) ++ zero_bytes(al_wrap((al_wrap((Off + 16)) - N))))
-            end,
-            ghash_blocks(H, Data, gf128_mul(block16_xor(Y, Block), H), al_wrap((Off + 16)))
+% -spec ghash_loop(string(), integer(), integer(), list({string(), integer()}), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
+ghash_loop(Data, Off, End, Segs, H0, H1, H2, H3, Y0, Y1, Y2, Y3) ->
+    Rem = al_wrap((End - Off)),
+    case (Rem >= 16) of
+        true -> A0 = (Y0 bxor bswap32(bytes_u32_at(Data, Off))),
+        A1 = (Y1 bxor bswap32(bytes_u32_at(Data, al_wrap((Off + 4))))),
+        A2 = (Y2 bxor bswap32(bytes_u32_at(Data, al_wrap((Off + 8))))),
+        A3 = (Y3 bxor bswap32(bytes_u32_at(Data, al_wrap((Off + 12))))),
+        PlU1 = A2,
+        PlU0 = A3,
+        PlV1 = H2,
+        PlV0 = H3,
+        PlLX = PlU0,
+        PlLY = PlV0,
+        PlLXa = (PlLX band 1227133513),
+        PlLXb = (PlLX band 2454267026),
+        PlLXc = (PlLX band 613566756),
+        PlLRl = clmul_32x16(PlLXa, PlLXb, PlLXc, (PlLY band 65535)),
+        PlLRh = clmul_32x16(PlLXa, PlLXb, PlLXc, (PlLY bsr 16)),
+        PlL0 = ((PlLRl bxor al_wrap((PlLRh bsl 16))) band 4294967295),
+        PlL1 = ((PlLRh bsr 16) bxor (PlLRl bsr 32)),
+        PlHX = PlU1,
+        PlHY = PlV1,
+        PlHXa = (PlHX band 1227133513),
+        PlHXb = (PlHX band 2454267026),
+        PlHXc = (PlHX band 613566756),
+        PlHRl = clmul_32x16(PlHXa, PlHXb, PlHXc, (PlHY band 65535)),
+        PlHRh = clmul_32x16(PlHXa, PlHXb, PlHXc, (PlHY bsr 16)),
+        PlH0 = ((PlHRl bxor al_wrap((PlHRh bsl 16))) band 4294967295),
+        PlH1 = ((PlHRh bsr 16) bxor (PlHRl bsr 32)),
+        PlMX = (PlU0 bxor PlU1),
+        PlMY = (PlV0 bxor PlV1),
+        PlMXa = (PlMX band 1227133513),
+        PlMXb = (PlMX band 2454267026),
+        PlMXc = (PlMX band 613566756),
+        PlMRl = clmul_32x16(PlMXa, PlMXb, PlMXc, (PlMY band 65535)),
+        PlMRh = clmul_32x16(PlMXa, PlMXb, PlMXc, (PlMY bsr 16)),
+        PlM0 = ((PlMRl bxor al_wrap((PlMRh bsl 16))) band 4294967295),
+        PlM1 = ((PlMRh bsr 16) bxor (PlMRl bsr 32)),
+        Pl3 = PlH1,
+        Pl2 = (PlH0 bxor (PlM1 bxor (PlL1 bxor PlH1))),
+        Pl1 = (PlL1 bxor (PlM0 bxor (PlL0 bxor PlH0))),
+        Pl0 = PlL0,
+        PhU1 = A0,
+        PhU0 = A1,
+        PhV1 = H0,
+        PhV0 = H1,
+        PhLX = PhU0,
+        PhLY = PhV0,
+        PhLXa = (PhLX band 1227133513),
+        PhLXb = (PhLX band 2454267026),
+        PhLXc = (PhLX band 613566756),
+        PhLRl = clmul_32x16(PhLXa, PhLXb, PhLXc, (PhLY band 65535)),
+        PhLRh = clmul_32x16(PhLXa, PhLXb, PhLXc, (PhLY bsr 16)),
+        PhL0 = ((PhLRl bxor al_wrap((PhLRh bsl 16))) band 4294967295),
+        PhL1 = ((PhLRh bsr 16) bxor (PhLRl bsr 32)),
+        PhHX = PhU1,
+        PhHY = PhV1,
+        PhHXa = (PhHX band 1227133513),
+        PhHXb = (PhHX band 2454267026),
+        PhHXc = (PhHX band 613566756),
+        PhHRl = clmul_32x16(PhHXa, PhHXb, PhHXc, (PhHY band 65535)),
+        PhHRh = clmul_32x16(PhHXa, PhHXb, PhHXc, (PhHY bsr 16)),
+        PhH0 = ((PhHRl bxor al_wrap((PhHRh bsl 16))) band 4294967295),
+        PhH1 = ((PhHRh bsr 16) bxor (PhHRl bsr 32)),
+        PhMX = (PhU0 bxor PhU1),
+        PhMY = (PhV0 bxor PhV1),
+        PhMXa = (PhMX band 1227133513),
+        PhMXb = (PhMX band 2454267026),
+        PhMXc = (PhMX band 613566756),
+        PhMRl = clmul_32x16(PhMXa, PhMXb, PhMXc, (PhMY band 65535)),
+        PhMRh = clmul_32x16(PhMXa, PhMXb, PhMXc, (PhMY bsr 16)),
+        PhM0 = ((PhMRl bxor al_wrap((PhMRh bsl 16))) band 4294967295),
+        PhM1 = ((PhMRh bsr 16) bxor (PhMRl bsr 32)),
+        Ph3 = PhH1,
+        Ph2 = (PhH0 bxor (PhM1 bxor (PhL1 bxor PhH1))),
+        Ph1 = (PhL1 bxor (PhM0 bxor (PhL0 bxor PhH0))),
+        Ph0 = PhL0,
+        PmU1 = (A0 bxor A2),
+        PmU0 = (A1 bxor A3),
+        PmV1 = (H0 bxor H2),
+        PmV0 = (H1 bxor H3),
+        PmLX = PmU0,
+        PmLY = PmV0,
+        PmLXa = (PmLX band 1227133513),
+        PmLXb = (PmLX band 2454267026),
+        PmLXc = (PmLX band 613566756),
+        PmLRl = clmul_32x16(PmLXa, PmLXb, PmLXc, (PmLY band 65535)),
+        PmLRh = clmul_32x16(PmLXa, PmLXb, PmLXc, (PmLY bsr 16)),
+        PmL0 = ((PmLRl bxor al_wrap((PmLRh bsl 16))) band 4294967295),
+        PmL1 = ((PmLRh bsr 16) bxor (PmLRl bsr 32)),
+        PmHX = PmU1,
+        PmHY = PmV1,
+        PmHXa = (PmHX band 1227133513),
+        PmHXb = (PmHX band 2454267026),
+        PmHXc = (PmHX band 613566756),
+        PmHRl = clmul_32x16(PmHXa, PmHXb, PmHXc, (PmHY band 65535)),
+        PmHRh = clmul_32x16(PmHXa, PmHXb, PmHXc, (PmHY bsr 16)),
+        PmH0 = ((PmHRl bxor al_wrap((PmHRh bsl 16))) band 4294967295),
+        PmH1 = ((PmHRh bsr 16) bxor (PmHRl bsr 32)),
+        PmMX = (PmU0 bxor PmU1),
+        PmMY = (PmV0 bxor PmV1),
+        PmMXa = (PmMX band 1227133513),
+        PmMXb = (PmMX band 2454267026),
+        PmMXc = (PmMX band 613566756),
+        PmMRl = clmul_32x16(PmMXa, PmMXb, PmMXc, (PmMY band 65535)),
+        PmMRh = clmul_32x16(PmMXa, PmMXb, PmMXc, (PmMY bsr 16)),
+        PmM0 = ((PmMRl bxor al_wrap((PmMRh bsl 16))) band 4294967295),
+        PmM1 = ((PmMRh bsr 16) bxor (PmMRl bsr 32)),
+        Pm3 = PmH1,
+        Pm2 = (PmH0 bxor (PmM1 bxor (PmL1 bxor PmH1))),
+        Pm1 = (PmL1 bxor (PmM0 bxor (PmL0 bxor PmH0))),
+        Pm0 = PmL0,
+        P2 = (Pl2 bxor (Pm0 bxor (Pl0 bxor Ph0))),
+        P3 = (Pl3 bxor (Pm1 bxor (Pl1 bxor Ph1))),
+        P4 = (Ph0 bxor (Pm2 bxor (Pl2 bxor Ph2))),
+        P5 = (Ph1 bxor (Pm3 bxor (Pl3 bxor Ph3))),
+        D0 = (al_wrap((Pl0 bsl 1)) band 4294967295),
+        D1 = ((al_wrap((Pl1 bsl 1)) bor (Pl0 bsr 31)) band 4294967295),
+        D2 = ((al_wrap((P2 bsl 1)) bor (Pl1 bsr 31)) band 4294967295),
+        D3 = ((al_wrap((P3 bsl 1)) bor (P2 bsr 31)) band 4294967295),
+        E3 = (((al_wrap((D0 bsl 31)) bxor al_wrap((D0 bsl 30))) bxor al_wrap((D0 bsl 25))) band 4294967295),
+        F0 = ((E3 bxor (E3 bsr 1)) bxor ((E3 bsr 2) bxor (E3 bsr 7))),
+        Z0 = ((((al_wrap((Ph3 bsl 1)) bor (Ph2 bsr 31)) band 4294967295) bxor F0) bxor ((D3 bxor (D3 bsr 1)) bxor ((D3 bsr 2) bxor (D3 bsr 7)))),
+        Z1 = (((al_wrap((Ph2 bsl 1)) bor (P5 bsr 31)) band 4294967295) bxor ((D2 bxor shr128_word(D3, D2, 1)) bxor (shr128_word(D3, D2, 2) bxor shr128_word(D3, D2, 7)))),
+        Z2 = (((al_wrap((P5 bsl 1)) bor (P4 bsr 31)) band 4294967295) bxor ((D1 bxor shr128_word(D2, D1, 1)) bxor (shr128_word(D2, D1, 2) bxor shr128_word(D2, D1, 7)))),
+        Z3 = (((al_wrap((P4 bsl 1)) bor (P3 bsr 31)) band 4294967295) bxor ((D0 bxor shr128_word(D1, D0, 1)) bxor (shr128_word(D1, D0, 2) bxor shr128_word(D1, D0, 7)))),
+        ghash_loop(Data, al_wrap((Off + 16)), End, Segs, H0, H1, H2, H3, Z0, Z1, Z2, Z3);
+        false -> case (Rem > 0) of
+            true -> ghash_loop(
+                (al_sub(Data, Off, End) ++ zero_bytes(al_wrap((16 - Rem)))),
+                0,
+                16,
+                Segs,
+                H0,
+                H1,
+                H2,
+                H3,
+                Y0,
+                Y1,
+                Y2,
+                Y3
+            );
+            false -> case (Segs =:= nil orelse Segs =:= []) of
+                true -> (bytes_u32(bswap32(Y0)) ++ bytes_u32(bswap32(Y1)) ++ bytes_u32(bswap32(Y2)) ++ bytes_u32(bswap32(Y3)));
+                false -> Seg = al_car(Segs),
+                ghash_loop(al_car(Seg), 0, al_cdr(Seg), al_cdr(Segs), H0, H1, H2, H3, Y0, Y1, Y2, Y3)
+            end
+        end
     end.
 
 %% Encode a byte length as the 64-bit big-endian bit count used by the GHASH length block.
@@ -1818,45 +2906,62 @@ ghash_blocks(H, Data, Y, Off) ->
 ghash_bit_length(N) ->
     (bytes_u32_be((N bsr 29)) ++ bytes_u32_be((al_wrap((N bsl 3)) band 4294967295))).
 
-%% GHASH_H(A, C) over the AAD, the ciphertext and their bit lengths.
+%% GHASH_H(A, C) over the AAD, the ciphertext prefix ct[0..ct-len) and their bit lengths.
 % local
-% -spec ghash(string(), string(), string()) -> string().
-ghash(H, Aad, Ct) ->
-    Y = ghash_blocks(H, Aad, zero_bytes(16), 0),
-    Y_1 = ghash_blocks(H, Ct, Y, 0),
-    gf128_mul(block16_xor(Y_1, (ghash_bit_length(al_len(Aad)) ++ ghash_bit_length(al_len(Ct)))), H).
+% -spec ghash(string(), string(), string(), integer()) -> string().
+ghash(H, Aad, Ct, CtLen) ->
+    ghash_loop(
+        Aad,
+        0,
+        al_len(Aad),
+        [al_cons(Ct, CtLen), al_cons((ghash_bit_length(al_len(Aad)) ++ ghash_bit_length(CtLen)), 16)],
+        bswap32(bytes_u32_at(H, 0)),
+        bswap32(bytes_u32_at(H, 4)),
+        bswap32(bytes_u32_at(H, 8)),
+        bswap32(bytes_u32_at(H, 12)),
+        0,
+        0,
+        0,
+        0
+    ).
 
-%% CTR keystream XOR from counter block nonce||ctr, incrementing only the low 32 bits (inc32).
+%% CTR keystream XOR over data[off..end) from counter block nonce||ctr (n0..n2 are the nonce words),
+%% incrementing only the low 32 bits (inc32). Only a final partial block slices its input.
 % local
-% -spec aes_gcm_ctr(string(), string(), string(), string(), integer(), integer(), list(string())) -> string().
-aes_gcm_ctr(Data, Ks, Sbox, Nonce, Ctr, Off, Acc) ->
-    N = al_len(Data),
-    case (Off >= N) of
+% -spec aes_gcm_ctr(string(), aeskeys(), integer(), integer(), integer(), string(), integer(), integer(), integer(), list(string())) -> string().
+aes_gcm_ctr(Sbox, Ks, N0, N1, N2, Data, Off, End, Ctr, Acc) ->
+    Rem = al_wrap((End - Off)),
+    case (Rem =< 0) of
         true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            Pad = aes128_block((Nonce ++ bytes_u32_be(Ctr)), Ks, Sbox),
-            Out = case (al_wrap((Off + 16)) =< N) of
-                true -> block16_xor(al_sub(Data, Off, al_wrap((Off + 16))), Pad);
-                false -> bytes_xor(al_sub(Data, Off, N), al_sub(Pad, 0, al_wrap((N - Off))))
-            end,
-            aes_gcm_ctr(
-                Data,
-                Ks,
+        false -> case (Rem >= 16) of
+            true -> aes_gcm_ctr(
                 Sbox,
-                Nonce,
-                (al_wrap((Ctr + 1)) band 4294967295),
+                Ks,
+                N0,
+                N1,
+                N2,
+                Data,
                 al_wrap((Off + 16)),
-                al_cons(Out, Acc)
+                End,
+                (al_wrap((Ctr + 1)) band 4294967295),
+                al_cons(aes_xor_block(Sbox, Ks, N0, N1, N2, bswap32(Ctr), Data, Off), Acc)
+            );
+            false -> bytes_concat(
+                lists:reverse(al_cons(bytes_xor(
+                    al_sub(Data, Off, End),
+                    al_sub(aes_xor_block(Sbox, Ks, N0, N1, N2, bswap32(Ctr), zero_bytes(16), 0), 0, Rem)
+                ), Acc))
             )
+        end
     end.
 
-%% Tag for ciphertext ct: GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
+%% Tag for ciphertext ct[0..ct-len): GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces.
 % local
-% -spec aes_gcm_tag(string(), string(), string(), string(), string()) -> string().
-aes_gcm_tag(Ks, Sbox, Nonce, Aad, Ct) ->
+% -spec aes_gcm_tag(string(), aeskeys(), string(), string(), string(), integer()) -> string().
+aes_gcm_tag(Sbox, Ks, Nonce, Aad, Ct, CtLen) ->
     block16_xor(
-        ghash(aes128_block(zero_bytes(16), Ks, Sbox), Aad, Ct),
-        aes128_block((Nonce ++ bytes_u32_be(1)), Ks, Sbox)
+        ghash(aes128_block(Sbox, Ks, zero_bytes(16)), Aad, Ct, CtLen),
+        aes128_block(Sbox, Ks, (al_sub(Nonce, 0, 12) ++ bytes_u32_be(1)))
     ).
 
 %% Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
@@ -1875,25 +2980,50 @@ aes128_gcm_encrypt(Key, Nonce, Aad, Plaintext) ->
         true -> error("AES-128-GCM requires a 16-byte key and a 12-byte nonce");
         false ->
             Sbox = aes_sbox(),
-            Ks = aes128_key_schedule(Key, Sbox),
-            Ct = aes_gcm_ctr(Plaintext, Ks, Sbox, Nonce, 2, 0, nil),
-            (Ct ++ aes_gcm_tag(Ks, Sbox, Nonce, Aad, Ct))
+            Ks = aes128_key_schedule(Sbox, Key),
+            Ct = aes_gcm_ctr(
+                Sbox,
+                Ks,
+                bytes_u32_at(Nonce, 0),
+                bytes_u32_at(Nonce, 4),
+                bytes_u32_at(Nonce, 8),
+                Plaintext,
+                0,
+                al_len(Plaintext),
+                2,
+                nil
+            ),
+            (Ct ++ aes_gcm_tag(Sbox, Ks, Nonce, Aad, Ct, al_len(Ct)))
     end.
 
 %% AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
-%% constant time before any plaintext is produced).
+%% constant time over the ciphertext prefix in place, before any plaintext is produced).
 % -spec aes128_gcm_decrypt(string(), string(), string(), string()) -> string() | nil.
 aes128_gcm_decrypt(Key, Nonce, Aad, CiphertextTag) ->
     Total = al_len(CiphertextTag),
     case ((Total < 16) orelse (not al_truthy(aes_gcm_inputs_ok(Key, Nonce, al_wrap((Total - 16)))))) of
         true -> nil;
         false ->
-            Ct = al_sub(CiphertextTag, 0, al_wrap((Total - 16))),
-            Tag = al_sub(CiphertextTag, al_wrap((Total - 16)), Total),
+            CtLen = al_wrap((Total - 16)),
             Sbox = aes_sbox(),
-            Ks = aes128_key_schedule(Key, Sbox),
-            case al_truthy(bytes_ct_eq(Tag, aes_gcm_tag(Ks, Sbox, Nonce, Aad, Ct))) of
-                true -> aes_gcm_ctr(Ct, Ks, Sbox, Nonce, 2, 0, nil);
+            Ks = aes128_key_schedule(Sbox, Key),
+            case al_truthy(bytes_ct_eq(
+                al_sub(CiphertextTag, CtLen, Total),
+                aes_gcm_tag(Sbox, Ks, Nonce, Aad, CiphertextTag, CtLen)
+            )) of
+                true ->
+                    aes_gcm_ctr(
+                        Sbox,
+                        Ks,
+                        bytes_u32_at(Nonce, 0),
+                        bytes_u32_at(Nonce, 4),
+                        bytes_u32_at(Nonce, 8),
+                        CiphertextTag,
+                        0,
+                        CtLen,
+                        2,
+                        nil
+                    );
                 false -> nil
             end
     end.
@@ -7131,6 +8261,24 @@ tls_opt_flag(Opts, Key) ->
 % !caps: (!io !fs-ro)
 % -spec acr_tls_accept_opts(integer(), string(), string(), #{atom() => string()}) -> tlsconnection() | nil.
 acr_tls_accept_opts(Lfd, CertDer, Key, Opts) ->
+    Cfg = acr_tls_server_cfg_opts(CertDer, Key, Opts),
+    Timeout = tls_opt_ms(Opts, 'timeout-ms', 10000),
+    case ((Cfg =:= nil orelse Cfg =:= []) orelse (Timeout < 0)) of
+        true -> nil;
+        false ->
+            Fd = acr_tcp_accept(Lfd, Timeout),
+            case (Fd =:= nil orelse Fd =:= []) of
+                true -> nil;
+                false -> tls_server_hs(Fd, Cfg, tls_deadline(Timeout))
+            end
+    end.
+
+%% Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+%% client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+%% acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+% !caps: (!io !fs-ro)
+% -spec acr_tls_server_cfg_opts(string(), string(), #{atom() => string()}) -> tlsservercfg() | nil.
+acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
     KindS = al_map_get_or(Opts, 'key-kind', "ed25519"),
     Kind = case (KindS =:= "p256") of
         true -> p256;
@@ -7158,18 +8306,16 @@ acr_tls_accept_opts(Lfd, CertDer, Key, Opts) ->
         ((not (CaArg =:= "")) andalso (Roots =:= nil orelse Roots =:= [])) orelse
         (al_truthy(Required) andalso (Roots =:= nil orelse Roots =:= []))) of
         true -> nil;
-        false ->
-            Fd = acr_tcp_accept(Lfd, Timeout),
-            case (Fd =:= nil orelse Fd =:= []) of
-                true -> nil;
-                false ->
-                    tls_server_hs(
-                        Fd,
-                        make_tlsservercfg([CertDer], Key, Kind, tls_alpn_csv(AlpnS, 0, nil), Roots, Required, Pref),
-                        tls_deadline(Timeout)
-                    )
-            end
+        false -> make_tlsservercfg([CertDer], Key, Kind, tls_alpn_csv(AlpnS, 0, nil), Roots, Required, Pref)
     end.
+
+%% Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+%% accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+%% timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+% !caps: (!io !fs-ro)
+% -spec acr_tls_accept_fd_opts(integer(), tlsservercfg(), integer()) -> tlsconnection() | nil.
+acr_tls_accept_fd_opts(Fd, Cfg, TimeoutMs) ->
+    tls_server_hs(Fd, Cfg, tls_deadline(TimeoutMs)).
 
 %% Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
 %% configured one if offered), provided it offers this key's signature scheme and, when both sides list
