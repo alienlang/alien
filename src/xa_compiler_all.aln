@@ -161212,7 +161212,7 @@ KE U2 ^ !KE0 xA8w
           (list 127 t z32) (list 126 t z64)
           (list 127 t z32) (list 126 t z64))))
 
-;;; xa_comp_analysis.aln -- Compiler module/ctx structs, 142-builtin table, defstruct/match macros, free-var/purity/leaf/inlining/shake/fixparam analyses
+;;; xa_comp_mac.aln -- Compiler module/ctx structs, 142-builtin table, gradual type representation, defstruct/match & module macro expansion
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; List of strings used in compiler-analysis symbol and binding passes.
@@ -173557,6 +173557,9 @@ KE U2 ^ !KE0 xA8w
 (def xa-expand-macros (forms)
   (xa-expand-macros-lim forms 0))
 
+;;; xa_comp_traits.aln -- Wave-T9C traits & constrained generics, .xao interface seeding, free-var/purity/shake/fixparam prepasses
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;;; ============================================================================
 ;;; Wave-T9C: lightweight traits and constrained generics (static monomorphization)
 ;;; ============================================================================
@@ -179287,6 +179290,9 @@ KE U2 ^ !KE0 xA8w
 ;; fixnum tag checks.
 (def xa-infer-fixparams (mod)
   (xa-infer-fixparams-with mod nil))
+
+;;; xa_comp_types.aln -- Bidirectional type inference, gradual/strict unifier, narrowing, closed unions & static type checks
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
 ;;; Bidirectional Type Inference & Gradual Type Checker
@@ -190970,6 +190976,9 @@ KE U2 ^ !KE0 xA8w
   (let ((h (xa-sb-get " ?extft" st)))
     (if (null h) ft (xa-xif-merge-extft-loop (cdr h) ft))))
 
+;;; xa_comp_o2.aln -- -O2 free-var/param-order/leaf-loop/inline/deforestation, FBIP linear-ownership, noalloc & f64 dual-entry analyses
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;;; ============================================================================
 ;;; -O2 Free-Variable Check, Parameter Ordering, Leaf-Loop, Inline & Transform
 ;;; ============================================================================
@@ -199622,6 +199631,9 @@ KE U2 ^ !KE0 xA8w
            (list (list (xa-o2-mv-last-expr (nth 3 frec)) callee 0 (xa-sym-set-add-list (nth 2 frec) nil)))
            (xa-avl-put callee t nil)
            (list funs globs retcnts))))))
+
+;;; xa_comp_caps.aln -- Per-function effect/capability verification, affine uniqueness & with-arena purity, &rest runtime lowering
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
 ;;; Per-Function Effect/Capability Verification (Pure-by-Default, !dyn, .xao2)
