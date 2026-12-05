@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 379 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 387 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9681,8 +9681,340 @@ function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, 
   ];
 }
 
-/** Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options. */
+/** Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32). */
+function xaEncR15opRaw(opc, r, off, acc) {
+  const rex = xaRex(1n, xaRegHi(r), 0n, 1n);
+  const mrm = xaModrm(2n, xaRegLo(r), 7n);
+  const d32 = xaChkI32(off, "tc-r15-offset");
+  return cons(xaPk3U32(rex, opc, mrm, d32), acc);
+}
+
+/** Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32). */
+function xaEncMovR15i64Raw(off, imm, acc) {
+  const o32 = xaChkI32(off, "tc-r15-imm-off");
+  const i32 = xaChkI32(imm, "tc-r15-imm-val");
+  const __th_1 = acc;
+  const __th_2 = cons(xaPk3U32(73n, 199n, 135n, o32), __th_1);
+  return cons(xaPkU32(i32), __th_2);
+}
+
+/** Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150. */
+function xaInstSizeOpts(ins, pos, tcR15P) {
+  if (al_truthy(tcR15P)) {
+    const op = head(ins);
+    if (((op === 70n) || (op === 71n))) {
+      return 7n;
+    } else if ((op === 150n)) {
+      return 11n;
+    } else {
+      return xaInstSize(ins, pos);
+    }
+  } else {
+    return xaInstSize(ins, pos);
+  }
+}
+
+/** Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks. */
+function xaEncInstRawOpts(ins, vaddr, lbls, acc, tcR15P, win64P) {
+  const op = head(ins);
+  if ((al_truthy(win64P) && (op === 53n))) {
+    throw new Error("xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64");
+  } else if ((al_truthy(tcR15P) && ((op === 177n) || (op === 178n)))) {
+    throw new Error("xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode");
+  } else if ((al_truthy(tcR15P) && (op === 70n))) {
+    return xaEncR15opRaw(139n, nth(1n, ins), nth(2n, ins), acc);
+  } else if ((al_truthy(tcR15P) && (op === 71n))) {
+    return xaEncR15opRaw(137n, nth(2n, ins), nth(1n, ins), acc);
+  } else if ((al_truthy(tcR15P) && (op === 150n))) {
+    return xaEncMovR15i64Raw(nth(1n, ins), nth(2n, ins), acc);
+  } else {
+    return xaEncInstRaw(ins, vaddr, lbls, acc);
+  }
+}
+
+/** Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing. */
+function xaObjX64Pass1Opts(insts, pos, lmap, revOrd, tcR15P) {
+  if ((insts === null)) {
+    return [pos, lmap, reverse(revOrd)];
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    if ((op === 0n)) {
+      const lbl = nth(1n, ins);
+      return xaObjX64Pass1Opts(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd), tcR15P);
+    } else {
+      return xaObjX64Pass1Opts(tail(insts), al_wrap((pos + xaInstSizeOpts(ins, pos, tcR15P))), lmap, revOrd, tcR15P);
+    }
+  }
+}
+
+/** Pass 2 for relocatable .text honoring tc-r15 encoding and Win64 fail-closed checks. */
+function xaObjX64Pass2CodeOpts(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc, tcR15P, win64P) {
+  if ((insts === null)) {
+    return cons(reverse(bytesAcc), reverse(relsAcc));
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const sz = xaInstSizeOpts(ins, pos, tcR15P);
+    switch (op) {
+      case 0n:
+      {
+        return xaObjX64Pass2CodeOpts(tail(insts), pos, textM, dataM, bssM, extM, bytesAcc, relsAcc, tcR15P, win64P);
+      }
+      case 7n:
+      case 9n:
+      {
+        const lbl = nth(1n, ins);
+        if (textM.has(lbl)) {
+          return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncRel5Dst(((op === 9n) ? 232n : 233n), lbl, textM.get(lbl), pos, bytesAcc), relsAcc, tcR15P, win64P);
+        } else if (extM.has(lbl)) {
+          return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, cons(xaPk1U32(((op === 9n) ? 232n : 233n), 0n), bytesAcc), cons([al_wrap((pos + 1n)), sym("x64-plt32"), sym("ext"), lbl, 0n, al_wrap((pos + 5n))], relsAcc), tcR15P, win64P);
+        } else {
+          throw new Error(("xa-emit-x64-obj-bundle-opts: undefined call/jmp target: " + lbl));
+        }
+      }
+      case 5n:
+      case 6n:
+      case 8n:
+      {
+        const lbl = ((op === 8n) ? nth(1n, ins) : nth(2n, ins));
+        const dst = textM.get(lbl);
+        if ((dst === null)) {
+          throw new Error(("xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: " + lbl));
+        } else {
+          const nb = (() => {
+            switch (op) {
+              case 5n:
+              {
+                return xaEncJccDst(nth(1n, ins), lbl, dst, pos, bytesAcc);
+              }
+              case 6n:
+              {
+                return xaEncJccsRaw(nth(1n, ins), lbl, pos, textM, bytesAcc);
+              }
+              default:
+              {
+                return xaEncJmpsRawTo(lbl, pos, textM, bytesAcc);
+              }
+            }
+          })();
+          return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, relsAcc, tcR15P, win64P);
+        }
+      }
+      case 15n:
+      case 16n:
+      case 17n:
+      {
+        const lbl = ((op === 17n) ? nth(1n, ins) : nth(2n, ins));
+        const r = ((op === 17n) ? nth(2n, ins) : nth(1n, ins));
+        const opc = (() => {
+          switch (op) {
+            case 15n:
+            {
+              return 141n;
+            }
+            case 16n:
+            {
+              return 139n;
+            }
+            default:
+            {
+              return 137n;
+            }
+          }
+        })();
+        const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
+        const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), 0n), bytesAcc);
+        const nr = cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc);
+        return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, nr, tcR15P, win64P);
+      }
+      case 47n:
+      {
+        throw new Error(("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " + String(nth(1n, ins))));
+      }
+      default:
+      {
+        return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncInstRawOpts(ins, pos, textM, bytesAcc, tcR15P, win64P), relsAcc, tcR15P, win64P);
+      }
+    }
+  }
+}
+
+/** Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15). */
+function xaObjX64Win64NonvolP(r) {
+  return (
+    al_bool((r === 3n)) ||
+    (
+      al_bool((r === 5n)) ||
+      (
+        al_bool((r === 6n)) ||
+        (
+          al_bool((r === 7n)) ||
+          (
+            al_bool((r === 12n)) ||
+            (al_bool((r === 13n)) || (al_bool((r === 14n)) || al_bool((r === 15n))))
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Collect per-function Win64 SEH prologue unwind records from normalized .text IR.
+ * Each record is (fn-name start-off end-off prolog-size ops-list) in ascending function order.
+ */
+function xaObjX64CollectUnwind(insts, pos, tcR15P, curFn, curStart, inPro, proSz, ops, acc) {
+  if ((insts === null)) {
+    const acc1 = (
+      ((!(curFn === null)) && pairp(ops))
+        ? cons([curFn, curStart, pos, proSz, reverse(ops)], acc)
+        : acc
+    );
+    return reverse(acc1);
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    if ((op === 0n)) {
+      const lbl = nth(1n, ins);
+      if ((stringp(lbl) && (!al_truthy(xaObjDotLblP(lbl))))) {
+        const acc1 = (
+          ((!(curFn === null)) && pairp(ops))
+            ? cons([curFn, curStart, pos, proSz, reverse(ops)], acc)
+            : acc
+        );
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, lbl, pos, true, 0n, null, acc1);
+      } else {
+        return xaObjX64CollectUnwind(tail(insts), pos, tcR15P, curFn, curStart, null, proSz, ops, acc);
+      }
+    } else {
+      const sz = xaInstSizeOpts(ins, pos, tcR15P);
+      const npos = al_wrap((pos + sz));
+      if ((!al_truthy(inPro))) {
+        return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, null, proSz, ops, acc);
+      } else {
+        const relEnd = al_wrap((npos - curStart));
+        if ((relEnd > 255n)) {
+          return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, null, proSz, ops, acc);
+        } else {
+          if ((op === 18n)) {
+            const r = nth(1n, ins);
+            const uop = (
+              al_truthy(xaObjX64Win64NonvolP(r))
+                ? [sym("push-nonvol"), relEnd, r]
+                : [sym("alloc"), relEnd, 8n]
+            );
+            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons(uop, ops), acc);
+          } else if ((op === 20n)) {
+            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("alloc"), relEnd, 8n], ops), acc);
+          } else if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
+            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("set-fpreg"), relEnd, 5n, 0n], ops), acc);
+          } else if (((op === 12n) && (nth(1n, ins) === 4n) && (nth(2n, ins) > 0n) && ((nth(2n, ins) & 7n) === 0n))) {
+            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("alloc"), relEnd, nth(2n, ins)], ops), acc);
+          } else if (((op === 14n) &&
+            (nth(1n, ins) === 5n) &&
+            (nth(2n, ins) === 4n) &&
+            (nth(3n, ins) >= 0n) &&
+            (nth(3n, ins) <= 240n) &&
+            ((nth(3n, ins) & 15n) === 0n))) {
+            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("set-fpreg"), relEnd, 5n, (nth(3n, ins) >> 4n)], ops), acc);
+          } else if ((((op === 151n) || (op === 98n)) &&
+            (nth(1n, ins) === 4n) &&
+            (nth(3n, ins) >= 6n) &&
+            (nth(2n, ins) >= 0n) &&
+            ((nth(2n, ins) & 15n) === 0n))) {
+            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, true, relEnd, cons([sym("save-xmm128"), relEnd, nth(3n, ins), nth(2n, ins)], ops), acc);
+          } else {
+            return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, curFn, curStart, null, proSz, ops, acc);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options. */
 function xaEmitX64ObjBundleOpts(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts) {
-  return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts);
+  const tcR15P = al_bool((!(xaObjX64OptGet(opts, sym("tc-r15"), null) === null)));
+  const win64P = al_bool((!(xaObjX64OptGet(opts, sym("win64"), null) === null)));
+  if (((!al_truthy(tcR15P)) && (!al_truthy(win64P)))) {
+    return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts);
+  } else {
+    const ncode = xaNormInsts(codeInsts);
+    const ndata = xaNormInsts(dataInsts);
+    const cp1 = xaObjX64Pass1Opts(ncode, 0n, new Map(), null, tcR15P);
+    const textSz = nth(0n, cp1);
+    const textM = nth(1n, cp1);
+    const textOrd = nth(2n, cp1);
+    const dp1 = xaObjX64Pass1Opts(ndata, 0n, new Map(), null, null);
+    const dataSz = nth(0n, dp1);
+    const dataM = nth(1n, dp1);
+    const dataOrd = nth(2n, dp1);
+    const bssPairs0 = xaObjX64OptGet(opts, sym("bss-labels"), null);
+    const bssPairs = (
+      (assoc("xa_bss_base", bssPairs0) === null)
+        ? cons(cons("xa_bss_base", 0n), bssPairs0)
+        : bssPairs0
+    );
+    const bssR = xaObjX64IndexBss(bssPairs, new Map(), null);
+    const rtBssLabels = xaObjX64OptGet(opts, sym("rt-bss-labels"), null);
+    const bssM = xaRtBssBindLabels(rtBssLabels, 0n, head(bssR));
+    const bssSyms = xaAppendFast(tail(bssR), xaObjX64MkSecSyms(rtBssLabels, sym("bss"), bssSize, sym("obj"), null));
+    const extM = xaObjX64StrSet(extSyms, new Map());
+    const textSyms = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
+    const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
+    const localDefs = append(textSyms, append(dataSyms, bssSyms));
+    const symM = xaObjX64SymMap(localDefs, new Map());
+    const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
+    const cp2 = xaObjX64Pass2CodeOpts(ncode, 0n, textM, dataM, bssM, extM, null, null, tcR15P, win64P);
+    const textBytes = xaObjUnpackChunksLoop(head(cp2), null);
+    const trelocs = tail(cp2);
+    const dp2 = xaObjX64Pass2Data(ndata, 0n, textM, dataM, bssM, extM, null, null);
+    const dataBytes = xaObjUnpackChunksLoop(head(dp2), null);
+    const drelocs = tail(dp2);
+    const libP = xaObjX64OptGet(opts, sym("lib-p"), null);
+    const libPfx = xaObjX64OptGet(opts, sym("lib-pfx"), "");
+    const osName = (al_truthy(win64P) ? "windows" : "android");
+    const objFmt = (al_truthy(win64P) ? "coff64" : "elf64");
+    if (al_truthy(win64P)) {
+      const unw = xaObjX64CollectUnwind(ncode, 0n, tcR15P, null, 0n, null, 0n, null, null);
+      return [
+        "x86-64",
+        osName,
+        objFmt,
+        libP,
+        libPfx,
+        0n,
+        0n,
+        textBytes,
+        dataBytes,
+        bssSize,
+        trelocs,
+        drelocs,
+        localDefs,
+        gdefsResolved,
+        extSyms,
+        unw
+      ];
+    } else {
+      return [
+        "x86-64",
+        osName,
+        objFmt,
+        libP,
+        libPfx,
+        0n,
+        0n,
+        textBytes,
+        dataBytes,
+        bssSize,
+        trelocs,
+        drelocs,
+        localDefs,
+        gdefsResolved,
+        extSyms
+      ];
+    }
+  }
 }
 

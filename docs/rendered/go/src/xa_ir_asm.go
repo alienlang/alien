@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 379 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 387 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8392,8 +8392,435 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 	}
 }
 
-// Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+// Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
+func xaEncR15opRaw(opc any, r any, off any, acc any) any {
+	rex := xaRex(1, xaRegHi(r), 0, 1)
+	mrm := xaModrm(2, xaRegLo(r), 7)
+	d32 := xaChkI32(off, "tc-r15-offset")
+	return alCons(xaPk3U32(rex, opc, mrm, d32), acc)
+}
+
+// Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
+func xaEncMovR15i64Raw(off any, imm any, acc any) any {
+	o32 := xaChkI32(off, "tc-r15-imm-off")
+	i32 := xaChkI32(imm, "tc-r15-imm-val")
+	__th_1 := acc
+	__th_2 := alCons(xaPk3U32(73, 199, 135, o32), __th_1)
+	return alCons(xaPkU32(i32), __th_2)
+}
+
+// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
+	if alTruthy(tcR15P) {
+		op := alHead(ins)
+		if ((op == 70) || (op == 71)) {
+			return 7
+		} else if (op == 150) {
+			return 11
+		} else {
+			return xaInstSize(ins, pos)
+		}
+	} else {
+		return xaInstSize(ins, pos)
+	}
+}
+
+// Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
+func xaEncInstRawOpts(ins any, vaddr any, lbls any, acc any, tcR15P any, win64P any) any {
+	op := alHead(ins)
+	if (alTruthy(win64P) && (op == 53)) {
+		panic("xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64")
+	} else if (alTruthy(tcR15P) && ((op == 177) || (op == 178))) {
+		panic("xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode")
+	} else if (alTruthy(tcR15P) && (op == 70)) {
+		return xaEncR15opRaw(139, nth(1, ins), nth(2, ins), acc)
+	} else if (alTruthy(tcR15P) && (op == 71)) {
+		return xaEncR15opRaw(137, nth(2, ins), nth(1, ins), acc)
+	} else if (alTruthy(tcR15P) && (op == 150)) {
+		return xaEncMovR15i64Raw(nth(1, ins), nth(2, ins), acc)
+	} else {
+		return xaEncInstRaw(ins, vaddr, lbls, acc)
+	}
+}
+
+// Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing.
+func xaObjX64Pass1Opts(insts any, pos any, lmap any, revOrd any, tcR15P any) any {
+	if (insts == nil) {
+		return []any{pos, lmap, reverse(revOrd)}
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		if (op == 0) {
+			lbl := nth(1, ins)
+			return xaObjX64Pass1Opts(
+				alTail(insts),
+				pos,
+				alPut(lmap, lbl, pos),
+				alCons(alCons(lbl, pos), revOrd),
+				tcR15P,
+			)
+		} else {
+			return xaObjX64Pass1Opts(
+				alTail(insts),
+				alWrap((pos + xaInstSizeOpts(ins, pos, tcR15P))),
+				lmap,
+				revOrd,
+				tcR15P,
+			)
+		}
+	}
+}
+
+// Pass 2 for relocatable .text honoring tc-r15 encoding and Win64 fail-closed checks.
+func xaObjX64Pass2CodeOpts(insts any, pos any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any, tcR15P any, win64P any) any {
+	if (insts == nil) {
+		return alCons(reverse(bytesAcc), reverse(relsAcc))
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		sz := xaInstSizeOpts(ins, pos, tcR15P)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0:
+			return xaObjX64Pass2CodeOpts(
+				alTail(insts),
+				pos,
+				textM,
+				dataM,
+				bssM,
+				extM,
+				bytesAcc,
+				relsAcc,
+				tcR15P,
+				win64P,
+			)
+		case 7, 9:
+			lbl := nth(1, ins)
+			if alHas(textM, lbl) {
+				return xaObjX64Pass2CodeOpts(
+					alTail(insts),
+					alWrap((pos + sz)),
+					textM,
+					dataM,
+					bssM,
+					extM,
+					xaEncRel5Dst(
+						func() any { if (op == 9) { return 232 }; return 233 }(),
+						lbl,
+						alGet(textM, lbl),
+						pos,
+						bytesAcc,
+					),
+					relsAcc,
+					tcR15P,
+					win64P,
+				)
+			} else if alHas(extM, lbl) {
+				return xaObjX64Pass2CodeOpts(
+					alTail(insts),
+					alWrap((pos + sz)),
+					textM,
+					dataM,
+					bssM,
+					extM,
+					alCons(xaPk1U32(func() any { if (op == 9) { return 232 }; return 233 }(), 0), bytesAcc),
+					alCons([]any{alWrap((pos + 1)), alSym("x64-plt32"), alSym("ext"), lbl, 0, alWrap((pos + 5))}, relsAcc),
+					tcR15P,
+					win64P,
+				)
+			} else {
+				panic(alCat("xa-emit-x64-obj-bundle-opts: undefined call/jmp target: ", lbl))
+			}
+		case 5, 6, 8:
+			lbl := func() any { if (op == 8) { return nth(1, ins) }; return nth(2, ins) }()
+			dst := alGet(textM, lbl)
+			if (dst == nil) {
+				panic(alCat("xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: ", lbl))
+			} else {
+				nb := func() any {
+					__xar_case_k_2 := op
+					switch __xar_case_k_2 {
+					case 5:
+						return xaEncJccDst(nth(1, ins), lbl, dst, pos, bytesAcc)
+					case 6:
+						return xaEncJccsRaw(nth(1, ins), lbl, pos, textM, bytesAcc)
+					default:
+						return xaEncJmpsRawTo(lbl, pos, textM, bytesAcc)
+					}
+				}()
+				return xaObjX64Pass2CodeOpts(
+					alTail(insts),
+					alWrap((pos + sz)),
+					textM,
+					dataM,
+					bssM,
+					extM,
+					nb,
+					relsAcc,
+					tcR15P,
+					win64P,
+				)
+			}
+		case 15, 16, 17:
+			lbl := func() any { if (op == 17) { return nth(1, ins) }; return nth(2, ins) }()
+			r := func() any { if (op == 17) { return nth(2, ins) }; return nth(1, ins) }()
+			opc := func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 15:
+					return 141
+				case 16:
+					return 139
+				default:
+					return 137
+				}
+			}()
+			skind := xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM)
+			nb := alCons(xaPk3U32(xaRexW1(xaRegHi(r), 0), opc, xaModrm(0, xaRegLo(r), 5), 0), bytesAcc)
+			nr := alCons([]any{alWrap((pos + 3)), alSym("x64-pc32"), skind, lbl, 0, alWrap((pos + 7))}, relsAcc)
+			return xaObjX64Pass2CodeOpts(
+				alTail(insts),
+				alWrap((pos + sz)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				nb,
+				nr,
+				tcR15P,
+				win64P,
+			)
+		case 47:
+			panic(alCat("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: ", alStr(nth(1, ins))))
+		default:
+			return xaObjX64Pass2CodeOpts(
+				alTail(insts),
+				alWrap((pos + sz)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaEncInstRawOpts(ins, pos, textM, bytesAcc, tcR15P, win64P),
+				relsAcc,
+				tcR15P,
+				win64P,
+			)
+		}
+	}
+}
+
+// Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
+func xaObjX64Win64NonvolP(r any) any {
+	return ((r == 3) ||
+		(r == 5) ||
+		(r == 6) ||
+		(r == 7) ||
+		(r == 12) ||
+		(r == 13) ||
+		(r == 14) ||
+		(r == 15))
+}
+
+// Collect per-function Win64 SEH prologue unwind records from normalized .text IR.
+// Each record is (fn-name start-off end-off prolog-size ops-list) in ascending function order.
+func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, curFn any, curStart any, inPro any, proSz any, ops any, acc any) any {
+	if (insts == nil) {
+		acc1 := func() any { if ((!(curFn == nil)) && pairp(ops)) { return alCons([]any{curFn, curStart, pos, proSz, reverse(ops)}, acc) }; return acc }()
+		return reverse(acc1)
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		if (op == 0) {
+			lbl := nth(1, ins)
+			if (stringp(lbl) && (!alTruthy(xaObjDotLblP(lbl)))) {
+				acc1 := func() any { if ((!(curFn == nil)) && pairp(ops)) { return alCons([]any{curFn, curStart, pos, proSz, reverse(ops)}, acc) }; return acc }()
+				return xaObjX64CollectUnwind(alTail(insts), pos, tcR15P, lbl, pos, true, 0, nil, acc1)
+			} else {
+				return xaObjX64CollectUnwind(alTail(insts), pos, tcR15P, curFn, curStart, nil, proSz, ops, acc)
+			}
+		} else {
+			sz := xaInstSizeOpts(ins, pos, tcR15P)
+			npos := alWrap((pos + sz))
+			if (!alTruthy(inPro)) {
+				return xaObjX64CollectUnwind(alTail(insts), npos, tcR15P, curFn, curStart, nil, proSz, ops, acc)
+			} else {
+				relEnd := alWrap((npos - curStart))
+				if (relEnd > 255) {
+					return xaObjX64CollectUnwind(alTail(insts), npos, tcR15P, curFn, curStart, nil, proSz, ops, acc)
+				} else {
+					if (op == 18) {
+						r := nth(1, ins)
+						uop := func() any { if alTruthy(xaObjX64Win64NonvolP(r)) { return []any{alSym("push-nonvol"), relEnd, r} }; return []any{alSym("alloc"), relEnd, 8} }()
+						return xaObjX64CollectUnwind(
+							alTail(insts),
+							npos,
+							tcR15P,
+							curFn,
+							curStart,
+							true,
+							relEnd,
+							alCons(uop, ops),
+							acc,
+						)
+					} else if (op == 20) {
+						return xaObjX64CollectUnwind(
+							alTail(insts),
+							npos,
+							tcR15P,
+							curFn,
+							curStart,
+							true,
+							relEnd,
+							alCons([]any{alSym("alloc"), relEnd, 8}, ops),
+							acc,
+						)
+					} else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
+						return xaObjX64CollectUnwind(
+							alTail(insts),
+							npos,
+							tcR15P,
+							curFn,
+							curStart,
+							true,
+							relEnd,
+							alCons([]any{alSym("set-fpreg"), relEnd, 5, 0}, ops),
+							acc,
+						)
+					} else if ((op == 12) && (nth(1, ins) == 4) && (nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)) {
+						return xaObjX64CollectUnwind(
+							alTail(insts),
+							npos,
+							tcR15P,
+							curFn,
+							curStart,
+							true,
+							relEnd,
+							alCons([]any{alSym("alloc"), relEnd, nth(2, ins)}, ops),
+							acc,
+						)
+					} else if ((op == 14) &&
+						(nth(1, ins) == 5) &&
+						(nth(2, ins) == 4) &&
+						(nth(3, ins) >= 0) &&
+						(nth(3, ins) <= 240) &&
+						((nth(3, ins) & 15) == 0)) {
+						return xaObjX64CollectUnwind(
+							alTail(insts),
+							npos,
+							tcR15P,
+							curFn,
+							curStart,
+							true,
+							relEnd,
+							alCons([]any{alSym("set-fpreg"), relEnd, 5, alShr(nth(3, ins), 4)}, ops),
+							acc,
+						)
+					} else if (((op == 151) || (op == 98)) &&
+						(nth(1, ins) == 4) &&
+						(nth(3, ins) >= 6) &&
+						(nth(2, ins) >= 0) &&
+						((nth(2, ins) & 15) == 0)) {
+						return xaObjX64CollectUnwind(
+							alTail(insts),
+							npos,
+							tcR15P,
+							curFn,
+							curStart,
+							true,
+							relEnd,
+							alCons([]any{alSym("save-xmm128"), relEnd, nth(3, ins), nth(2, ins)}, ops),
+							acc,
+						)
+					} else {
+						return xaObjX64CollectUnwind(alTail(insts), npos, tcR15P, curFn, curStart, nil, proSz, ops, acc)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
 func xaEmitX64ObjBundleOpts(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
-	return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts)
+	tcR15P := (!(xaObjX64OptGet(opts, alSym("tc-r15"), nil) == nil))
+	win64P := (!(xaObjX64OptGet(opts, alSym("win64"), nil) == nil))
+	if ((!alTruthy(tcR15P)) && (!alTruthy(win64P))) {
+		return xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts)
+	} else {
+		ncode := xaNormInsts(codeInsts)
+		ndata := xaNormInsts(dataInsts)
+		cp1 := xaObjX64Pass1Opts(ncode, 0, map[any]any{}, nil, tcR15P)
+		textSz := nth(0, cp1)
+		textM := nth(1, cp1)
+		textOrd := nth(2, cp1)
+		dp1 := xaObjX64Pass1Opts(ndata, 0, map[any]any{}, nil, nil)
+		dataSz := nth(0, dp1)
+		dataM := nth(1, dp1)
+		dataOrd := nth(2, dp1)
+		bssPairs0 := xaObjX64OptGet(opts, alSym("bss-labels"), nil)
+		bssPairs := func() any { if (assoc("xa_bss_base", bssPairs0) == nil) { return alCons(alCons("xa_bss_base", 0), bssPairs0) }; return bssPairs0 }()
+		bssR := xaObjX64IndexBss(bssPairs, map[any]any{}, nil)
+		rtBssLabels := xaObjX64OptGet(opts, alSym("rt-bss-labels"), nil)
+		bssM := xaRtBssBindLabels(rtBssLabels, 0, alHead(bssR))
+		bssSyms := xaAppendFast(
+			alTail(bssR),
+			xaObjX64MkSecSyms(rtBssLabels, alSym("bss"), bssSize, alSym("obj"), nil),
+		)
+		extM := xaObjX64StrSet(extSyms, map[any]any{})
+		textSyms := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
+		dataSyms := xaObjX64MkSecSyms(dataOrd, alSym("data"), dataSz, alSym("obj"), nil)
+		localDefs := append(textSyms, append(dataSyms, bssSyms))
+		symM := xaObjX64SymMap(localDefs, map[any]any{})
+		gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
+		cp2 := xaObjX64Pass2CodeOpts(ncode, 0, textM, dataM, bssM, extM, nil, nil, tcR15P, win64P)
+		textBytes := xaObjUnpackChunksLoop(alHead(cp2), nil)
+		trelocs := alTail(cp2)
+		dp2 := xaObjX64Pass2Data(ndata, 0, textM, dataM, bssM, extM, nil, nil)
+		dataBytes := xaObjUnpackChunksLoop(alHead(dp2), nil)
+		drelocs := alTail(dp2)
+		libP := xaObjX64OptGet(opts, alSym("lib-p"), nil)
+		libPfx := xaObjX64OptGet(opts, alSym("lib-pfx"), "")
+		osName := func() any { if alTruthy(win64P) { return "windows" }; return "android" }()
+		objFmt := func() any { if alTruthy(win64P) { return "coff64" }; return "elf64" }()
+		if alTruthy(win64P) {
+			unw := xaObjX64CollectUnwind(ncode, 0, tcR15P, nil, 0, nil, 0, nil, nil)
+			return []any{
+				"x86-64",
+				osName,
+				objFmt,
+				libP,
+				libPfx,
+				0,
+				0,
+				textBytes,
+				dataBytes,
+				bssSize,
+				trelocs,
+				drelocs,
+				localDefs,
+				gdefsResolved,
+				extSyms,
+				unw,
+			}
+		} else {
+			return []any{
+				"x86-64",
+				osName,
+				objFmt,
+				libP,
+				libPfx,
+				0,
+				0,
+				textBytes,
+				dataBytes,
+				bssSize,
+				trelocs,
+				drelocs,
+				localDefs,
+				gdefsResolved,
+				extSyms,
+			}
+		}
+	}
 }
 
