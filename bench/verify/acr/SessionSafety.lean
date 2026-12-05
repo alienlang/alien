@@ -103,12 +103,18 @@ theorem dualGraph_compatible (g : ProtoGraph n) :
     DualCompatible g (dualGraph g) (fun i j => i = j) := by
   intro i j hij
   subst hij
-  cases hg : g i with
-  | «end» => exact Or.inl ⟨rfl, by simp [dualGraph, hg, dualNode]⟩
-  | send k nxt => exact Or.inr (Or.inl ⟨k, nxt, nxt, rfl, by simp [dualGraph, hg, dualNode], rfl⟩)
-  | recv k nxt => exact Or.inr (Or.inr (Or.inl ⟨k, nxt, nxt, rfl, by simp [dualGraph, hg, dualNode], rfl⟩))
-  | offer l r => exact Or.inr (Or.inr (Or.inr (Or.inl ⟨l, r, l, r, rfl, by simp [dualGraph, hg, dualNode], rfl, rfl⟩)))
-  | select l r => exact Or.inr (Or.inr (Or.inr (Or.inr ⟨l, r, l, r, rfl, by simp [dualGraph, hg, dualNode], rfl, rfl⟩)))
+  -- `cases ... with | end` would need the guillemet-escaped `«end»` constructor alternative, which the
+  -- proof gate rejects in Lean code, so the five alternatives are taken positionally instead.
+  cases hg : g i
+  · exact Or.inl ⟨rfl, by simp [dualGraph, hg, dualNode]⟩
+  · rename_i k nxt
+    exact Or.inr (Or.inl ⟨k, nxt, nxt, rfl, by simp [dualGraph, hg, dualNode], rfl⟩)
+  · rename_i k nxt
+    exact Or.inr (Or.inr (Or.inl ⟨k, nxt, nxt, rfl, by simp [dualGraph, hg, dualNode], rfl⟩))
+  · rename_i l r
+    exact Or.inr (Or.inr (Or.inr (Or.inl ⟨l, r, l, r, rfl, by simp [dualGraph, hg, dualNode], rfl, rfl⟩)))
+  · rename_i l r
+    exact Or.inr (Or.inr (Or.inr (Or.inr ⟨l, r, l, r, rfl, by simp [dualGraph, hg, dualNode], rfl, rfl⟩)))
 
 /-- Output transition on a finite-state protocol graph. -/
 inductive GraphOutput (g : ProtoGraph n) : Fin n → Frame → Fin n → Prop where

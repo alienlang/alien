@@ -374,7 +374,7 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
 - Floats are IEEE-754, round-to-nearest. The sign of a default NaN differs by target and is observable only through `l.bitcast`. Printing canonicalises NaN, and bitcasts of computed NaNs are excluded from cross-target differential tests.
 - Atomics and shared words must be naturally aligned (AArch64 `ldar`/`cas` fault; x86-64 split locks raise `#AC`).
 - Loads and stores to `val` bases must stay within the object (the verifier checks constant offsets against known kinds).
-- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L3834) returns 0 for `b = 0`, while AIR traps. This is consistent with Lean's partial-correctness policy (a trap produces no result) and is intentional.
+- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L3835) returns 0 for `b = 0`, while AIR traps. This is consistent with Lean's partial-correctness policy (a trap produces no result) and is intentional.
 
 ### 5.4 Traps
 
