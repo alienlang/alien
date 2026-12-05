@@ -1474,6 +1474,7 @@ xa_acr_rt_core_routines() ->
                     [xadd, i64, ['i64->ptr', ['sym-addr', "acr_tc_attached"]], 0, -1]
                 ],
                 [store, i64, ['i64->ptr', ['+', tc, 122992]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0],
                 [
                     'if',
                     ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0], 16],
@@ -8312,6 +8313,31 @@ xa_acr_rt_abi_routines() ->
         ],
         [
             routine,
+            "rt_acr_mv_nohuge",
+            [[base, i64], ['end', i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'linux-kernel',
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['!=', base, 0],
+                            ['u>', 'end', base],
+                            ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
+                        ],
+                        ['sys-void', madvise, base, ['-', 'end', base], 15]
+                    ]
+                ],
+                [portable, [ret]]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_mv_old_bump",
             [[sz0, i64]],
             '->',
@@ -8353,7 +8379,8 @@ xa_acr_rt_abi_routines() ->
                                 [need_sz, i64, ['and', ['+', sz, 4095], -4096]],
                                 [isz, i64, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]
                             ],
-                            ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [ret, 0]]
+                            ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [ret, 0]],
+                            [store, i64, ['i64->ptr', ['+', ['tc-load', base], 123000]], 0, 0]
                         ]
                     ]
                 ],
@@ -8432,6 +8459,23 @@ xa_acr_rt_abi_routines() ->
                             ['set!', ob, ['tc-load', 'old-bump']],
                             ['set!', oe, ['tc-load', 'old-end']],
                             ['if', ['or', ['==', ['tc-load', 'old-start'], 0], ['u>', ['+', ob, sz], oe]], [ret, 0]]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [tc1, i64, ['tc-load', base]],
+                            [cur_os, i64, ['tc-load', 'old-start']],
+                            [nohuge_tag, i64, ['xor', cur_os, ['or', [shl, ['tc-load', 'gc-major-cnt'], 1], 1]]]
+                        ],
+                        [
+                            'if',
+                            ['!=', [load, i64, ['i64->ptr', ['+', tc1, 123000]], 0], nohuge_tag],
+                            [
+                                progn,
+                                ['call-void', "rt_acr_mv_nohuge", cur_os, ['tc-load', 'old-end']],
+                                [store, i64, ['i64->ptr', ['+', tc1, 123000]], 0, nohuge_tag]
+                            ]
                         ]
                     ],
                     ['tc-store', 'old-bump', ['+', ob, sz]],
@@ -9334,6 +9378,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_mv_detach", ["val"], ["i64"]],
             ["rt_acr_mv_drop", ["i64"], nil],
             ["rt_acr_mv_pin_ok", ["i64"], ["i64"]],
+            ["rt_acr_mv_nohuge", ["i64", "i64"], nil],
             ["rt_acr_mv_old_bump", ["i64"], ["i64"]],
             ["rt_acr_mv_adopt", ["i64"], ["val"]],
             ["rt_acr_send_move", ["val", "val"], ["val"]],

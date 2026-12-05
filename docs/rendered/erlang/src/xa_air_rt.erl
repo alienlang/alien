@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 327 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 330 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/2, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_stmt/4, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/2, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_cnt/1, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_stmt/4, xa_air_rt_s_expand/1, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -5680,6 +5680,16 @@ xa_air_rt_core_io_err_routines() ->
         ],
         [
             routine,
+            "rt_err_not_num_val",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_err_not_num"],
+            [ret, [nil]]
+        ],
+        [
+            routine,
             "rt_err_i64raw_ovf",
             nil,
             '->',
@@ -6773,11 +6783,7 @@ xa_air_rt_core_num_routines() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
+                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
                 [ret, ['i64->val', ['and', wa, wb]]]
             ]
         ],
@@ -6791,11 +6797,7 @@ xa_air_rt_core_num_routines() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
+                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
                 [ret, ['i64->val', ['or', wa, wb]]]
             ]
         ],
@@ -6809,11 +6811,7 @@ xa_air_rt_core_num_routines() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
+                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
                 [ret, ['i64->val', ['xor', wa, wb]]]
             ]
         ],
@@ -6827,11 +6825,7 @@ xa_air_rt_core_num_routines() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
+                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
                 [ret, ['i64->val', [shl, wa, [sar, wb, 3]]]]
             ]
         ],
@@ -6845,11 +6839,7 @@ xa_air_rt_core_num_routines() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
+                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
                 [ret, ['i64->val', [shl, [sar, [sar, wa, 3], [sar, wb, 3]], 3]]]
             ]
         ],
@@ -8416,51 +8406,59 @@ xa_air_rt_core_list_routines() ->
             [val],
             [attrs, noguard],
             [
-                'let*',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]], [ta, i64, ['and', wa, 7]]],
+                'let',
+                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
                 [
                     'if',
                     ['==', wa, wb],
-                    [
-                        progn,
-                        ['if', ['and', ['!=', ta, 1], ['!=', ta, 5]], [ret, [true]]],
-                        [tailcall, "rt_equal_slow", a, b]
-                    ]
+                    [progn, ['if', ['!=', ['and', wa, 3], 1], [ret, [true]]], [tailcall, "rt_equal_slow", a, b]]
                 ],
+                ['if', ['!=', ['and', ['xor', wa, wb], 7], 0], [ret, [nil]]],
                 [
-                    'if',
-                    ['or', ['!=', ta, ['and', wb, 7]], ['==', ta, 0], ['==', ta, 3], ['==', ta, 4], ['==', ta, 7]],
-                    [ret, [nil]]
-                ],
-                [
-                    'if',
-                    ['and', ['==', ta, 2], ['!=', ['tc-load', sandbox], 2]],
+                    'let',
+                    [[ta, i64, ['and', wa, 7]]],
                     [
-                        'let',
-                        [[la, i64, [load, i64, ['i64->ptr', wa], 6]]],
-                        ['if', ['!=', la, [load, i64, ['i64->ptr', wb], 6]], [ret, [nil]]],
+                        'if',
+                        ['==', ta, 2],
                         [
-                            'if',
-                            ['u<=', la, 32],
+                            progn,
+                            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_equal_slow", a, b]],
                             [
-                                'if',
-                                ['u>=', la, 8],
+                                'let',
+                                [[la, i64, [load, i64, ['i64->ptr', wa], 6]]],
+                                ['if', ['!=', la, [load, i64, ['i64->ptr', wb], 6]], [ret, [nil]]],
+                                ['if', ['==', la, 0], [ret, [true]]],
+                                [
+                                    'if',
+                                    ['u<=', la, 8],
+                                    [
+                                        'let',
+                                        [
+                                            [diff, i64, ['xor', [load, i64, ['i64->ptr', wa], 14], [load, i64, ['i64->ptr', wb], 14]]],
+                                            [mask, i64, [shr, -1, [shl, ['-', 8, la], 3]]]
+                                        ],
+                                        [ret, ['if', ['==', ['and', diff, mask], 0], [true], [nil]]]
+                                    ]
+                                ],
                                 [
                                     'if',
                                     ['u<=', la, 16],
                                     [
-                                        ret,
+                                        'let',
                                         [
-                                            'if',
+                                            [d0, i64, ['xor', [load, i64, ['i64->ptr', wa], 14], [load, i64, ['i64->ptr', wb], 14]]],
                                             [
-                                                'and',
-                                                ['==', [load, i64, ['i64->ptr', wa], 14], [load, i64, ['i64->ptr', wb], 14]],
-                                                ['==', [load, i64, ['i64->ptr', ['+', wa, la]], 6], [load, i64, ['i64->ptr', ['+', wb, la]], 6]]
-                                            ],
-                                            [true],
-                                            [nil]
-                                        ]
-                                    ],
+                                                d1,
+                                                i64,
+                                                ['xor', [load, i64, ['i64->ptr', ['+', wa, la]], 6], [load, i64, ['i64->ptr', ['+', wb, la]], 6]]
+                                            ]
+                                        ],
+                                        [ret, ['if', ['==', ['or', d0, d1], 0], [true], [nil]]]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['u<=', la, 32],
                                     [
                                         ret,
                                         [
@@ -8478,74 +8476,34 @@ xa_air_rt_core_list_routines() ->
                                     ]
                                 ],
                                 [
-                                    'if',
-                                    ['u>=', la, 4],
+                                    'let',
+                                    [[k, i64, 0], [lim, i64, ['-', la, 8]]],
+                                    [
+                                        while,
+                                        ['u<', k, lim],
+                                        [
+                                            'if',
+                                            ['!=', [load, i64, ['i64->ptr', ['+', wa, k]], 14], [load, i64, ['i64->ptr', ['+', wb, k]], 14]],
+                                            [ret, [nil]]
+                                        ],
+                                        ['set!', k, ['+', k, 8]]
+                                    ],
                                     [
                                         ret,
                                         [
                                             'if',
-                                            [
-                                                'and',
-                                                [
-                                                    '==',
-                                                    [zext, i64, [load, i32, ['i64->ptr', wa], 14]],
-                                                    [zext, i64, [load, i32, ['i64->ptr', wb], 14]]
-                                                ],
-                                                [
-                                                    '==',
-                                                    [zext, i64, [load, i32, ['i64->ptr', ['+', wa, la]], 10]],
-                                                    [zext, i64, [load, i32, ['i64->ptr', ['+', wb, la]], 10]]
-                                                ]
-                                            ],
+                                            ['==', [load, i64, ['i64->ptr', ['+', wa, lim]], 14], [load, i64, ['i64->ptr', ['+', wb, lim]], 14]],
                                             [true],
                                             [nil]
-                                        ]
-                                    ],
-                                    [
-                                        'if',
-                                        ['u>=', la, 2],
-                                        [
-                                            ret,
-                                            [
-                                                'if',
-                                                [
-                                                    'and',
-                                                    [
-                                                        '==',
-                                                        [zext, i64, [load, i16, ['i64->ptr', wa], 14]],
-                                                        [zext, i64, [load, i16, ['i64->ptr', wb], 14]]
-                                                    ],
-                                                    [
-                                                        '==',
-                                                        [zext, i64, [load, i16, ['i64->ptr', ['+', wa, la]], 12]],
-                                                        [zext, i64, [load, i16, ['i64->ptr', ['+', wb, la]], 12]]
-                                                    ]
-                                                ],
-                                                [true],
-                                                [nil]
-                                            ]
-                                        ],
-                                        [
-                                            'if',
-                                            ['==', la, 1],
-                                            [
-                                                ret,
-                                                [
-                                                    'if',
-                                                    ['==', [zext, i64, [load, i8, ['i64->ptr', wa], 14]], [zext, i64, [load, i8, ['i64->ptr', wb], 14]]],
-                                                    [true],
-                                                    [nil]
-                                                ]
-                                            ],
-                                            [ret, [true]]
                                         ]
                                     ]
                                 ]
                             ]
                         ]
-                    ]
-                ],
-                [tailcall, "rt_equal_slow", a, b]
+                    ],
+                    ['if', ['==', ['and', [shr, 98, ta], 1], 0], [ret, [nil]]],
+                    [tailcall, "rt_equal_slow", a, b]
+                ]
             ]
         ]
     ].
@@ -8622,8 +8580,8 @@ xa_air_rt_core_str_routines() ->
             [
                 'let',
                 [[w, i64, ['val->i64', s]]],
-                ['if', ['!=', ['and', w, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
-                [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', ['-', w, 2]], 8], 3]]]
+                ['if', ['!=', ['and', w, 7], 2], [tailcall, "rt_err_not_str_val"]],
+                [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', w], 6], 3]]]
             ]
         ],
         [
@@ -9911,52 +9869,55 @@ xa_air_rt_core_str_routines() ->
                     ['if', ['==', slen, 0], [ret, [data, "rt_d_empty"]]],
                     [
                         'let',
-                        [[sp, ptr, ['i64->ptr', ['+', ws, 14]]], [si, i64, 0]],
+                        [[sp, ptr, ['i64->ptr', ['+', ws, 14]]], [w, i64, 0]],
                         [
-                            while,
-                            ['<=', ['+', si, 8], slen],
+                            'if',
+                            ['u<=', slen, 8],
+                            ['set!', w, ['and', [load, i64, sp, 0], [shr, -1, [shl, ['-', 8, slen], 3]]]],
                             [
                                 'let',
-                                [[w, i64, [load, i64, sp, si]]],
+                                [[si, i64, 0], [lim, i64, ['-', slen, 8]]],
                                 [
-                                    'if',
-                                    ['==', ['and', w, -9187201950435737472], 0],
+                                    while,
+                                    ['u<', si, lim],
                                     [
-                                        'if',
+                                        'let*',
+                                        [[cw, i64, [load, i64, sp, si]], [lo, i64, ['and', cw, 9187201950435737471]]],
                                         [
-                                            '!=',
-                                            ['and', ['xor', ['+', w, 4557430888798830399], ['+', w, 2676586395008836901]], -9187201950435737472],
-                                            0
-                                        ],
-                                        [tailcall, "rt_string_downcase_slow", s]
-                                    ],
-                                    [
-                                        'let',
-                                        [[e8, i64, ['+', si, 8]], [j, i64, si]],
-                                        [
-                                            while,
-                                            ['<', j, e8],
+                                            'if',
                                             [
-                                                'if',
-                                                ['u<', ['-', [zext, i64, [load, i8, sp, j]], 65], 26],
-                                                [tailcall, "rt_string_downcase_slow", s]
+                                                '!=',
+                                                [
+                                                    'and',
+                                                    ['and', ['xor', ['+', lo, 4557430888798830399], ['+', lo, 2676586395008836901]], ['xor', cw, -1]],
+                                                    -9187201950435737472
+                                                ],
+                                                0
                                             ],
-                                            ['set!', j, ['+', j, 1]]
+                                            [tailcall, "rt_string_downcase_slow", s]
                                         ]
-                                    ]
-                                ]
-                            ],
-                            ['set!', si, ['+', si, 8]]
+                                    ],
+                                    ['set!', si, ['+', si, 8]]
+                                ],
+                                ['set!', w, [load, i64, sp, lim]]
+                            ]
                         ],
                         [
-                            while,
-                            ['<', si, slen],
+                            'let',
+                            [[lo, i64, ['and', w, 9187201950435737471]]],
                             [
                                 'if',
-                                ['u<', ['-', [zext, i64, [load, i8, sp, si]], 65], 26],
+                                [
+                                    '!=',
+                                    [
+                                        'and',
+                                        ['and', ['xor', ['+', lo, 4557430888798830399], ['+', lo, 2676586395008836901]], ['xor', w, -1]],
+                                        -9187201950435737472
+                                    ],
+                                    0
+                                ],
                                 [tailcall, "rt_string_downcase_slow", s]
-                            ],
-                            ['set!', si, ['+', si, 1]]
+                            ]
                         ],
                         [ret, s]
                     ]
@@ -10362,30 +10323,45 @@ xa_air_rt_core_vec_io_routines() ->
                     [store, i64, pp, 8, argc],
                     [
                         'if',
-                        ['>', bytes, 32],
+                        ['u>=', bytes, 32],
                         [
                             'let',
                             [[dp, ptr, ['ptr+', pp, 16]], [sp, ptr, argv], [end32, i64, ['-', nxt, 32]]],
-                            [vstore, [vec, i8, 16], ['i64->ptr', end32], 0, [vload, [vec, i8, 16], argv, ['-', bytes, 32]]],
-                            [vstore, [vec, i8, 16], ['i64->ptr', end32], 16, [vload, [vec, i8, 16], argv, ['-', bytes, 16]]],
                             [
                                 while,
                                 ['u<', ['ptr->i64', dp], end32],
-                                [vstore, [vec, i8, 16], dp, 0, [vload, [vec, i8, 16], sp, 0]],
-                                [vstore, [vec, i8, 16], dp, 16, [vload, [vec, i8, 16], sp, 16]],
+                                [store, val, dp, 0, [load, val, sp, 0]],
+                                [store, val, dp, 8, [load, val, sp, 8]],
+                                [store, val, dp, 16, [load, val, sp, 16]],
+                                [store, val, dp, 24, [load, val, sp, 24]],
                                 ['set!', dp, ['ptr+', dp, 32]],
                                 ['set!', sp, ['ptr+', sp, 32]]
+                            ],
+                            [
+                                'let',
+                                [[ts, ptr, ['ptr+', argv, ['-', bytes, 32]]], [td, ptr, ['i64->ptr', end32]]],
+                                [store, val, td, 0, [load, val, ts, 0]],
+                                [store, val, td, 8, [load, val, ts, 8]],
+                                [store, val, td, 16, [load, val, ts, 16]],
+                                [store, val, td, 24, [load, val, ts, 24]]
                             ]
                         ],
                         [
                             'if',
-                            ['>=', bytes, 16],
+                            ['>', bytes, 0],
                             [
                                 progn,
-                                [vstore, [vec, i8, 16], pp, 16, [vload, [vec, i8, 16], argv, 0]],
-                                [vstore, [vec, i8, 16], pp, bytes, [vload, [vec, i8, 16], argv, ['-', bytes, 16]]]
-                            ],
-                            ['if', ['>', bytes, 0], [store, val, pp, 16, [load, val, argv, 0]]]
+                                [store, val, pp, 16, [load, val, argv, 0]],
+                                [
+                                    'if',
+                                    ['u>=', bytes, 16],
+                                    [
+                                        progn,
+                                        [store, val, pp, 24, [load, val, argv, 8]],
+                                        ['if', ['==', bytes, 24], [store, val, pp, 32, [load, val, argv, 16]]]
+                                    ]
+                                ]
+                            ]
                         ]
                     ],
                     [ret, ['i64->val', ['or', cur, 5]]]
@@ -11915,13 +11891,30 @@ xa_air_rt_bclo_table() ->
     ),
     M2.
 
+%% Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
+xa_air_rt_new_bclo_p(Lbl, Tbl, Seen) ->
+    case (al_len(Lbl) >= 7) of
+        true ->
+            case (al_at(Lbl, 0) =:= 114) of
+                true ->
+                    case al_truthy(string_eq_at(Lbl, 0, "rt_clo_")) of
+                        true ->
+                            case al_truthy(xa_sb_has_p(Lbl, Tbl)) of
+                                true ->
+                                    (not al_truthy(xa_sb_has_p(Lbl, Seen)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 %% starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 xa_air_rt_add_bclo(Lbl, Tbl, Seen, Acc) ->
-    case (is_list(Lbl) andalso
-        al_truthy(string_eq_at(Lbl, 0, "rt_clo_")) andalso
-        al_truthy(xa_sb_has_p(Lbl, Tbl)) andalso
-        (not al_truthy(xa_sb_has_p(Lbl, Seen)))) of
+    case (is_list(Lbl) andalso al_truthy(xa_air_rt_new_bclo_p(Lbl, Tbl, Seen))) of
         true -> [xa_sb_put(Lbl, true, Seen) | al_cons(Lbl, Acc)];
         false -> al_cons(Seen, Acc)
     end.
@@ -11945,29 +11938,108 @@ xa_air_rt_push_vec_elems(V, I, N, Stk) ->
         false -> xa_air_rt_push_vec_elems(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Stk))
     end.
 
-%% Iteratively walks AIR/compiler data structures to find all referenced rt_clo_* builtin closure labels.
-xa_air_rt_scan_sexp_bclos(Stk, Tbl, Seen, Acc) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> al_cons(Seen, Acc);
-        false ->
-            X = al_car(Stk),
-            Rest = al_cdr(Stk),
-            case is_list(X) of
-                true -> Res = xa_air_rt_add_bclo(X, Tbl, Seen, Acc),
-                xa_air_rt_scan_sexp_bclos(Rest, Tbl, al_car(Res), al_cdr(Res));
-                false -> case is_atom(X) of
-                    true -> Res_1 = xa_air_rt_add_bclo(al_str(X), Tbl, Seen, Acc),
-                    xa_air_rt_scan_sexp_bclos(Rest, Tbl, al_car(Res_1), al_cdr(Res_1));
-                    false -> case (is_list(X) andalso X =/= []) of
-                        true -> xa_air_rt_scan_sexp_bclos([al_car(X) | al_cons(al_cdr(X), Rest)], Tbl, Seen, Acc);
-                        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
-                            true -> xa_air_rt_scan_sexp_bclos(xa_air_rt_push_vec_elems(X, 0, al_len(X), Rest), Tbl, Seen, Acc);
-                            false -> xa_air_rt_scan_sexp_bclos(Rest, Tbl, Seen, Acc)
+%% Fast-rejects the common AIR operand tag symbols so symbol-to-string is never called on them during scanning.
+xa_air_rt_air_tag_sym_p(X) ->
+    ((X =:= var) orelse
+        (X =:= 'imm-i') orelse
+        (X =:= 'imm-sym') orelse
+        (X =:= 'imm-f') orelse
+        (X =:= 'imm-b') orelse
+        (X =:= type) orelse
+        (X =:= blk)).
+
+%% Walks a list spine and deferred work stack without allocating cons cells for list traversal or 2-element AIR
+%% operands, preserving exact left-to-right pair order and right-to-left vector element order with compact code.
+xa_air_rt_scan_list_bclos(Xs, Stk, Tbl, Seen, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> al_cons(Seen, Acc);
+            false -> xa_air_rt_scan_list_bclos(al_car(Stk), al_cdr(Stk), Tbl, Seen, Acc)
+        end;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> Hd = al_car(Xs),
+            Tl = al_cdr(Xs),
+            case (is_list(Hd) andalso Hd =/= []) of
+                true -> H1 = al_car(Hd),
+                H2 = al_cdr(Hd),
+                case ((is_list(H2) andalso H2 =/= []) andalso
+                    al_null(al_cdr(H2)) andalso
+                    is_atom(H1) andalso
+                    al_truthy(xa_air_rt_air_tag_sym_p(H1))) of
+                    true ->
+                        V = al_car(H2),
+                        case is_list(V) of
+                            true -> case al_truthy(xa_air_rt_new_bclo_p(V, Tbl, Seen)) of
+                                true -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, xa_sb_put(V, true, Seen), al_cons(V, Acc));
+                                false -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc)
+                            end;
+                            false -> case (is_number(V) orelse (V =:= nil orelse V =:= []) orelse is_float(V)) of
+                                true -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc);
+                                false -> xa_air_rt_scan_list_bclos(
+                                    H2,
+                                    case (Tl =:= nil orelse Tl =:= []) of
+                                        true -> Stk;
+                                        false -> al_cons(Tl, Stk)
+                                    end,
+                                    Tbl,
+                                    Seen,
+                                    Acc
+                                )
+                            end
+                        end;
+                    false ->
+                        xa_air_rt_scan_list_bclos(
+                            Hd,
+                            case (Tl =:= nil orelse Tl =:= []) of
+                                true -> Stk;
+                                false -> al_cons(Tl, Stk)
+                            end,
+                            Tbl,
+                            Seen,
+                            Acc
+                        )
+                end;
+                false -> case is_list(Hd) of
+                    true -> case al_truthy(xa_air_rt_new_bclo_p(Hd, Tbl, Seen)) of
+                        true -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, xa_sb_put(Hd, true, Seen), al_cons(Hd, Acc));
+                        false -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc)
+                    end;
+                    false -> case is_atom(Hd) of
+                        true -> case al_truthy(xa_air_rt_air_tag_sym_p(Hd)) of
+                            true -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc);
+                            false ->
+                                S = symbol_to_string(Hd),
+                                case al_truthy(xa_air_rt_new_bclo_p(S, Tbl, Seen)) of
+                                    true -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, xa_sb_put(S, true, Seen), al_cons(S, Acc));
+                                    false -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc)
+                                end
+                        end;
+                        false -> case (is_tuple(Hd) andalso element(1, Hd) =:= al_vec) of
+                            true -> xa_air_rt_scan_list_bclos(
+                                xa_air_rt_push_vec_elems(Hd, 0, al_len(Hd), nil),
+                                case (Tl =:= nil orelse Tl =:= []) of
+                                    true -> Stk;
+                                    false -> al_cons(Tl, Stk)
+                                end,
+                                Tbl,
+                                Seen,
+                                Acc
+                            );
+                            false -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc)
                         end
                     end
                 end
+            end;
+            false -> case (is_list(Xs) orelse is_atom(Xs) orelse (is_tuple(Xs) andalso element(1, Xs) =:= al_vec)) of
+                true -> xa_air_rt_scan_list_bclos([Xs], Stk, Tbl, Seen, Acc);
+                false -> xa_air_rt_scan_list_bclos(nil, Stk, Tbl, Seen, Acc)
             end
+        end
     end.
+
+%% Iteratively walks AIR/compiler data structures to find all referenced rt_clo_* builtin closure labels.
+xa_air_rt_scan_sexp_bclos(Stk, Tbl, Seen, Acc) ->
+    xa_air_rt_scan_list_bclos(Stk, nil, Tbl, Seen, Acc).
 
 %% Scans one block's instructions (including h.clo.new callees) for referenced builtin closure labels.
 xa_air_rt_collect_insts_bclos(Insts, I, N, Tbl, Seen, Acc) ->
@@ -11975,14 +12047,24 @@ xa_air_rt_collect_insts_bclos(Insts, I, N, Tbl, Seen, Acc) ->
         true -> al_cons(Seen, Acc);
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
-            Op = al_str(xa_air_inst_op(Ins)),
-            Args = xa_air_inst_args(Ins),
-            Res0 = case (Op =:= "h.clo.new") of
-                true -> xa_air_rt_add_bclo(xa_air_rt_resolve_clo_lbl(xa_air_v_callee_name(Args)), Tbl, Seen, Acc);
-                false -> al_cons(Seen, Acc)
+            Op0 = xa_air_inst_op(Ins),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
             end,
-            Res1 = xa_air_rt_scan_sexp_bclos(Args, Tbl, al_car(Res0), al_cdr(Res0)),
-            xa_air_rt_collect_insts_bclos(Insts, al_wrap((I + 1)), N, Tbl, al_car(Res1), al_cdr(Res1))
+            Args = xa_air_inst_args(Ins),
+            case ((al_len(Op) =:= 9) andalso (Op =:= "h.clo.new")) of
+                true ->
+                    Lbl = xa_air_rt_resolve_clo_lbl(xa_air_v_callee_name(Args)),
+                    Res1 = case (is_list(Lbl) andalso al_truthy(xa_air_rt_new_bclo_p(Lbl, Tbl, Seen))) of
+                        true -> xa_air_rt_scan_list_bclos(Args, nil, Tbl, xa_sb_put(Lbl, true, Seen), al_cons(Lbl, Acc));
+                        false -> xa_air_rt_scan_list_bclos(Args, nil, Tbl, Seen, Acc)
+                    end,
+                    xa_air_rt_collect_insts_bclos(Insts, al_wrap((I + 1)), N, Tbl, al_car(Res1), al_cdr(Res1));
+                false ->
+                    Res1_1 = xa_air_rt_scan_list_bclos(Args, nil, Tbl, Seen, Acc),
+                    xa_air_rt_collect_insts_bclos(Insts, al_wrap((I + 1)), N, Tbl, al_car(Res1_1), al_cdr(Res1_1))
+            end
     end.
 
 %% Scans all basic blocks and terminators of a function for referenced builtin closure labels.
@@ -12086,12 +12168,22 @@ xa_air_rt_shake_add_clo_ref(Cname, Acc) ->
 
 %% Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
 xa_air_rt_shake_fn_refs_inst(Ins, Acc) ->
-    Op = al_str(xa_air_inst_op(Ins)),
+    Op0 = xa_air_inst_op(Ins),
+    Op = case is_list(Op0) of
+        true -> Op0;
+        false -> al_str(Op0)
+    end,
     Args = xa_air_inst_args(Ins),
     case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) of
         true -> al_cons(xa_air_v_callee_name(Args), Acc);
         false -> case (Op =:= "l.sym.addr") of
-            true -> al_cons(al_str(xa_air_v_op_arg1(al_nth(0, Args))), Acc);
+            true -> al_cons(begin
+    A0 = xa_air_v_op_arg1(al_nth(0, Args)),
+    case is_list(A0) of
+        true -> A0;
+        false -> al_str(A0)
+    end
+end, Acc);
             false -> case (Op =:= "h.clo.new") of
                 true -> Acc1 = case (xa_list_len(Args) > 1) of
                     true -> al_cons("rt_alloc_clo", Acc);
@@ -12100,7 +12192,14 @@ xa_air_rt_shake_fn_refs_inst(Ins, Acc) ->
                 xa_air_rt_shake_add_clo_ref(xa_air_v_callee_name(Args), Acc1);
                 false -> case (Op =:= "h.const") of
                     true -> case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
-                        true -> al_cons(al_str(xa_air_v_op_arg1(al_car(Args))), Acc);
+                        true ->
+                            al_cons(begin
+    A0_1 = xa_air_v_op_arg1(al_car(Args)),
+    case is_list(A0_1) of
+        true -> A0_1;
+        false -> al_str(A0_1)
+    end
+end, Acc);
                         false -> Acc
                     end;
                     false -> case (Op =:= "h.arena.enter") of
@@ -12135,7 +12234,11 @@ xa_air_rt_shake_fn_refs_term(Tm, Acc) ->
     case (Tm =:= nil orelse Tm =:= []) of
         true -> Acc;
         false ->
-            Op = al_str(xa_air_term_op(Tm)),
+            Op0 = xa_air_term_op(Tm),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
             Args = xa_air_term_args(Tm),
             case ((Op =:= "tailcall") orelse (Op =:= "tailcall.u") orelse (Op =:= "tailcall.rt")) of
                 true -> al_cons(xa_air_v_callee_name(Args), Acc);
@@ -12146,7 +12249,11 @@ xa_air_rt_shake_fn_refs_term(Tm, Acc) ->
                         false -> case (Op =:= "trap") of
                             true -> case (is_list(Args) andalso Args =/= []) of
                                 true ->
-                                    Kind = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                    K0 = xa_air_v_op_arg1(al_car(Args)),
+                                    Kind = case is_list(K0) of
+                                        true -> K0;
+                                        false -> al_str(K0)
+                                    end,
                                     al_cons(case (Kind =:= "user") of
     true -> "rt_b_error";
     false -> xa_air_rt_trap_label(Kind)
