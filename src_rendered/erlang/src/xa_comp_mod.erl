@@ -19797,27 +19797,33 @@ end),
         ],
         nil
     ),
-    Rtdata = xa_air_m4b_rt_data_opts(BcloRefs, nil),
+    RtSplit = xa_rt_bss_split(xa_air_m4b_rt_data_opts(BcloRefs, nil), 0, 49),
+    RtBssLabels = al_cdr(al_cdr(RtSplit)),
     Udata = xa_build_user_data(Modf),
-    DataAll = xa_append_fast(Rtdata, Udata),
     Ncode = xa_norm_insts(CodeAll),
-    Ndata = xa_norm_insts(DataAll),
-    DefM = xa_obj_x64_collect_defs(Ndata, xa_obj_x64_collect_defs(Ncode, al_put(#{}, "xa_bss_base", true))),
+    Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), Udata)),
+    DefM = begin
+        _Th1_1 = al_put(#{}, "xa_bss_base", true),
+        _Th2_1 = xa_rt_bss_bind_labels(RtBssLabels, 0, _Th1_1),
+        _Th3_1 = xa_obj_x64_collect_defs(Ncode, _Th2_1),
+        xa_obj_x64_collect_defs(Ndata, _Th3_1)
+    end,
     ExtSyms = xa_obj_x64_collect_exts(Ncode, DefM, #{}, nil),
     ExpCsyms = xa_obj_export_c_syms(Exps, nil),
     Gdefs = case al_truthy(LibP) of
         true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
         false -> al_cons("main", ExpCsyms)
     end,
-    _Th1_1 = [
+    _Th1_2 = [
         al_cons('lib-p', LibP),
         al_cons('lib-pfx', case is_list(LibPfx) of
             true -> LibPfx;
             false -> ""
-        end)
+        end),
+        al_cons('rt-bss-labels', RtBssLabels)
     ],
-    _Th2_1 = xa_emit_x64_obj_bundle(Ncode, Ndata, 0, Gdefs, ExtSyms, _Th1_1),
-    xa_obj_elf_emit(_Th2_1).
+    _Th2_2 = xa_emit_x64_obj_bundle(Ncode, Ndata, al_car(al_cdr(RtSplit)), Gdefs, ExtSyms, _Th1_2),
+    xa_obj_elf_emit(_Th2_2).
 
 %% Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sdk, Exps, Exts, TgtDesc) ->
@@ -19866,7 +19872,8 @@ xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sd
         nil
     ),
     Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
-    DataAll = xa_append_fast(xa_be_a64_rt_data_for_opts(BcloRefs, nil), Udata),
+    RtSplit = xa_rt_bss_split(xa_be_a64_rt_data_for_opts(BcloRefs, nil), lbl, zeros),
+    DataAll = xa_append_fast(al_car(RtSplit), Udata),
     ExpCsyms = xa_obj_export_c_syms(Exps, nil),
     Gdefs = case al_truthy(LibP) of
         true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
@@ -19879,9 +19886,10 @@ xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sd
             false -> ""
         end),
         al_cons(minos, xa_obj_parse_ver(Minos)),
-        al_cons(sdk, xa_obj_parse_ver(Sdk))
+        al_cons(sdk, xa_obj_parse_ver(Sdk)),
+        al_cons('bss-lbls', al_cdr(al_cdr(RtSplit)))
     ],
-    Bundle = xa_be_a64_emit_obj_bundle(CodeAll, DataAll, 0, Gdefs, nil, TgtDesc, Opts),
+    Bundle = xa_be_a64_emit_obj_bundle(CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, nil, TgtDesc, Opts),
     case al_truthy(AppleP) of
         true -> xa_obj_macho_emit(Bundle);
         false -> xa_obj_elf_emit(Bundle)

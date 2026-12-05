@@ -16200,12 +16200,18 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None)
-    rtdata = xa_air_m4b_rt_data_opts(bclo_refs, None)
+    rt_split = xa_rt_bss_split(xa_air_m4b_rt_data_opts(bclo_refs, None), 0, 49)
+    rt_bss_labels = tail(tail(rt_split))
     udata = xa_build_user_data(modf)
-    data_all = xa_append_fast(rtdata, udata)
     ncode = xa_norm_insts(code_all)
-    ndata = xa_norm_insts(data_all)
-    def_m = xa_obj_x64_collect_defs(ndata, xa_obj_x64_collect_defs(ncode, map_put({}, "xa_bss_base", True)))
+    ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
+    def_m = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (lambda __th_3: xa_obj_x64_collect_defs(ndata, __th_3))(xa_obj_x64_collect_defs(ncode, __th_2))
+            )(xa_rt_bss_bind_labels(rt_bss_labels, 0, __th_1))
+    )(map_put({}, "xa_bss_base", True))
     ext_syms = xa_obj_x64_collect_exts(ncode, def_m, {}, None)
     exp_csyms = xa_obj_export_c_syms(exps, None)
     gdefs = (
@@ -16213,8 +16219,12 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if al_truthy(lib_p)
         else cons("main", exp_csyms)
     )
-    __th_1 = [cons(sym("lib-p"), lib_p), cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else ""))]
-    __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, 0, gdefs, ext_syms, __th_1)
+    __th_1 = [
+        cons(sym("lib-p"), lib_p),
+        cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
+        cons(sym("rt-bss-labels"), rt_bss_labels)
+    ]
+    __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, __th_1)
     return xa_obj_elf_emit(__th_2)
 
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
@@ -16255,7 +16265,8 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         init_ir
     ], None)
     udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
-    data_all = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), udata)
+    rt_split = xa_rt_bss_split(xa_be_a64_rt_data_for_opts(bclo_refs, None), sym("lbl"), sym("zeros"))
+    data_all = xa_append_fast(head(rt_split), udata)
     exp_csyms = xa_obj_export_c_syms(exps, None)
     gdefs = (
         xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
@@ -16266,9 +16277,10 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         cons(sym("lib-p"), lib_p),
         cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
         cons(sym("minos"), xa_obj_parse_ver(minos)),
-        cons(sym("sdk"), xa_obj_parse_ver(sdk))
+        cons(sym("sdk"), xa_obj_parse_ver(sdk)),
+        cons(sym("bss-lbls"), tail(tail(rt_split)))
     ]
-    bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, 0, gdefs, None, tgt_desc, opts)
+    bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, tgt_desc, opts)
     if al_truthy(apple_p):
         return xa_obj_macho_emit(bundle)
     else:
