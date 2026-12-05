@@ -199,6 +199,13 @@
                    (if warm samples (push-sample samples key (car r)))
                    (if warm (put recalls key (ann/ann-recall-at-k (cdr r) 10 gt gk nq 10)) recalls)))))
 
+;; Frees every ANN index named in keys of idxs (so no index outlives the run on daemon shutdown).
+(def- free-indexes ((sess rt/RtSession) (idxs (map str i64)) (keys (list str))) -> i64 (!io !net !try)
+  (if (null keys)
+    0
+    (let ((_f (art/ann-rt-free sess (get-or idxs (car keys) 0))))
+      (free-indexes sess idxs (cdr keys)))))
+
 ;; Builds every Alien index, returning (name -> handle) and (name -> (secs . bytes)).
 (def- alien-build ((sess rt/RtSession) (cfgs (list BCfg)) (d i64) (xh i64) (n i64) (th i64) (ntrain i64)
                    (idxs (map str i64)) (info (map str (pair f64 i64))))
@@ -364,6 +371,8 @@
          (text (string-join rows "\n")))
     (write-file (sh/path-join dir "ann_base_exact.md") (cat text "\n"))
     (print text)
+    (assert-ok "free flat" (art/ann-rt-free sess flat))
+    (assert-ok "free hnsw" (art/ann-rt-free sess hn))
     (rt/rt-stop sess)
     0))
 
@@ -434,5 +443,6 @@
       (write-file out (cat text "\n"))
       (print text)
       (print "[bench_ann] wrote " out)
+      (free-indexes sess (car ab) (map-keys (car ab)))
       (rt/rt-stop sess)
       0)))
