@@ -2939,6 +2939,16 @@ static void rt_gemm_f16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
 static void rt_gemm_bf16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
                                int64_t m, int64_t n, int64_t k, bool ta, bool tb,
                                int64_t m_start, int64_t m_end) {
+/* CR1-W1 begin */
+#if RT_CPU_HAS_AVX512_BF16
+    if (m == 1 && m_start == 0 && m_end == 1) {
+        rt_cpu_bf16_gemv_nrange(a, b, c, n, k, tb, 0, n);
+        return;
+    }
+    rt_cpu_bf16_gemm_tile(a, b, c, m, n, k, ta, tb, m_start, m_end, 0, n);
+    return;
+#endif
+/* CR1-W1 end */
     rt_gemm_half_tile(a, b, c, m, n, k, ta, tb, true, m_start, m_end, 0, n);
 }
 
@@ -2952,6 +2962,13 @@ static void rt_gemm_block(RtDtype dt, const void *A, const void *B, void *C,
     else if (dt == DT_F64)
         rt_gemm_f64_tile((const double *)A, (const double *)B, (double *)C,
                          M, N, K, trans_a, trans_b, m0, m1, n0, n1);
+/* CR1-W1 begin */
+#if RT_CPU_HAS_AVX512_BF16
+    else if (dt == DT_BF16)
+        rt_cpu_bf16_gemm_tile((const uint16_t *)A, (const uint16_t *)B, (uint16_t *)C,
+                              M, N, K, trans_a, trans_b, m0, m1, n0, n1);
+#endif
+/* CR1-W1 end */
     else
         rt_gemm_half_tile((const uint16_t *)A, (const uint16_t *)B, (uint16_t *)C,
                           M, N, K, trans_a, trans_b, dt == DT_BF16, m0, m1, n0, n1);
@@ -3252,6 +3269,15 @@ static void rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void 
         }
         return;
     }
+/* CR1-W1 begin */
+#if RT_CPU_HAS_AVX512_BF16
+    if (dt == DT_BF16 && M == 1) {
+        rt_cpu_bf16_gemv_dispatch(st, (const uint16_t *)A, (const uint16_t *)B,
+                                  (uint16_t *)C, N, K, trans_b);
+        return;
+    }
+#endif
+/* CR1-W1 end */
     rt_gemm_run(st, dt, A, B, C, M, N, K, trans_a, trans_b);
 }
 
@@ -3270,7 +3296,9 @@ static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
         __builtin_mul_overflow(M, N, &mn) ||
         a->numel < mk || b->numel < kn)
         return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "gemm shape mismatch");
-    bool need_zero = (mn == 0 || K == 0) || (a->dtype != DT_F32);
+/* CR1-W1 begin */
+    bool need_zero = (mn == 0 || K == 0) || (a->dtype != DT_F32 && !(RT_CPU_HAS_AVX512_BF16 && a->dtype == DT_BF16));
+/* CR1-W1 end */
     int slot = rt_alloc_slot_ex(st, a->dtype, mn, need_zero, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
@@ -3347,7 +3375,9 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
         __builtin_mul_overflow(M, N, &mn) || __builtin_mul_overflow(B, mn, &bmn) ||
         a->numel < bmk || b->numel < bkn)
         return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "bmm shape mismatch");
-    bool need_zero = (bmn == 0 || K == 0) || (a->dtype != DT_F32);
+/* CR1-W1 begin */
+    bool need_zero = (bmn == 0 || K == 0) || (a->dtype != DT_F32 && !(RT_CPU_HAS_AVX512_BF16 && a->dtype == DT_BF16));
+/* CR1-W1 end */
     int slot = rt_alloc_slot_ex(st, a->dtype, bmn, need_zero, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
