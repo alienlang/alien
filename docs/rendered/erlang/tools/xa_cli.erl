@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 521 fns, 0 structs | 199 effectful]
-% effects: sys-exec=62, io=3
+% [Alien pure view (erlang) | 526 fns, 0 structs | 204 effectful]
+% effects: sys-exec=64, io=3
 -module(alien_mod).
--export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_normalize_target/1, xac_take_target/2, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/2, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_identity_matches_p/2, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_daemon_entry/0, xac_launch_daemon/5, xac_daemon_socket_id/1, xac_reap_stale_daemon_sock/2, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_host_darwin_p/0, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_preflight_link_tool/1, xac_build_host_link_argv/4, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/2, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/3, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/2, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_with/2, xac_prune_maybe_contract_p/1, xac_prune_candidate_with/2, xac_prune_candidate_p/1, xac_prune_mod_tmap/3, xac_prune_split_loop/5, xac_prune_split_body/6, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/7, xac_prune_forms_loop/6, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
+-export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_normalize_target/1, xac_take_target/2, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/3, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_identity_matches_p/2, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_daemon_entry/0, xac_launch_daemon/5, xac_daemon_socket_id/1, xac_reap_stale_daemon_sock/2, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_host_darwin_p/0, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_preflight_link_tool/1, xac_build_host_link_argv/4, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/2, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/3, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/2, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_with/2, xac_prune_maybe_contract_p/1, xac_prune_candidate_with/2, xac_prune_candidate_p/1, xac_prune_mod_tmap/3, xac_prune_split_loop/5, xac_prune_split_body/6, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/7, xac_prune_forms_loop/6, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
 -export_type([xac_strlist/0, xac_opts/0, xac_strset/0, xac_symset/0, xac_strintmap/0, xac_strmap/0, xac_modtypemap/0, xac_dupseenmap/0, xac_strpair/0, xac_result/1, xac_tagged/1]).
 
 %% List of string tokens, paths, or lines.
@@ -1333,11 +1333,11 @@ xac_read_proc_uuid() ->
             end
     end.
 
-%% Parse effective UID from /proc/self/status without forking, returning true only when proven non-root.
+%% Read the effective UID from procfs, or return nil if it cannot be established without a fork.
 % local
 % !caps: (!fs-ro !try)
-% -spec xac_proc_euid_nonzero_p() -> boolean().
-xac_proc_euid_nonzero_p() ->
+% -spec xac_proc_euid() -> any().
+xac_proc_euid() ->
     R = al_try(fun() -> read_file("/proc/self/status") end),
     case (not (al_at(R, 0) =:= ok)) of
         true -> nil;
@@ -1359,14 +1359,21 @@ xac_proc_euid_nonzero_p() ->
                                 true -> al_sub(Txt, P1, T2);
                                 false -> ""
                             end,
-                            case (al_len(Euid) > 0) of
-                                true ->
-                                    case al_truthy(xac_all_digits_p(Euid)) of true -> (not (Euid =:= "0")); false -> nil end;
+                            case ((al_len(Euid) > 0) andalso al_truthy(xac_all_digits_p(Euid))) of
+                                true -> Euid;
                                 false -> nil
                             end
                     end
             end
     end.
+
+%% Restrict the pre-created staging-file path to callers proven not to be root.
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_proc_euid_nonzero_p() -> boolean().
+xac_proc_euid_nonzero_p() ->
+    Euid = xac_proc_euid(),
+    case al_truthy(Euid) of true -> (not (Euid =:= "0")); false -> nil end.
 
 %% Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
 % local
@@ -2756,6 +2763,139 @@ xac_check_daemon_sock(Ddir, Sock) ->
         end
     end.
 
+%% Resolve the client endpoint without a shell, keeping the managed start/stop path separate.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_daemon_client_dir(xac_opts(), string()) -> xac_result(string()).
+xac_daemon_client_dir(Opts, Uid) ->
+    Explicit = maps:get("daemon-dir", Opts, nil),
+    Xdg = case al_truthy(Explicit) of
+        true -> nil;
+        false -> xac_getenv("XDG_RUNTIME_DIR")
+    end,
+    Runtime = case (al_truthy(Xdg) andalso (al_len(Xdg) > 0)) of
+        true -> Xdg;
+        false -> nil
+    end,
+    Raw = case Explicit of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xac_path_join(
+                case Runtime of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> "/tmp" end,
+                ("alien_daemon_" ++ Uid)
+            )
+    end,
+    case (al_truthy(Explicit) andalso
+        ((al_len(Explicit) =:= 0) orelse al_truthy(xac_has_bad_path_ctrl_p(Explicit)))) of
+        true -> al_cons(nil, "invalid --daemon-dir path");
+        false -> case (al_truthy(Runtime) andalso al_truthy(xac_has_bad_path_ctrl_p(Runtime))) of
+            true -> al_cons(nil, "invalid XDG_RUNTIME_DIR path");
+            false -> XdgLink = case al_truthy(Runtime) of
+                true -> xac_path_symlink_hit(Runtime);
+                false -> nil
+            end,
+            Link = case al_truthy(XdgLink) of
+                true -> nil;
+                false -> xac_path_symlink_hit(Raw)
+            end,
+            Cwd = case al_truthy(xac_abs_path_p(Raw)) of
+                true -> nil;
+                false -> xac_current_dir()
+            end,
+            case al_truthy(XdgLink) of
+                true -> al_cons(nil, ("Security error: refusing symlinked daemon runtime directory: " ++ XdgLink));
+                false -> case al_truthy(Link) of
+                    true -> al_cons(nil, case al_truthy(Explicit) of
+    true -> ("Security error: refusing symlinked --daemon-dir path: " ++ Link);
+    false -> "untrusted or inaccessible daemon directory"
+end);
+                    false -> case (al_truthy(Cwd) orelse al_truthy(xac_abs_path_p(Raw))) of
+                        true -> al_cons(true, xac_caller_path(Cwd, xac_strip_trailing_slashes(Raw)));
+                        false -> al_cons(nil, "could not resolve daemon directory")
+                    end
+                end
+            end
+        end
+    end.
+
+%% Fetch ownership, socket mode and the compiler identity in one no-follow stat batch.
+%% sys-lstat lacks uid/dev/ino; canonicalize only the compiler, never the endpoint entries.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_daemon_client_endpoint(xac_opts(), any()) -> xac_result(any()).
+xac_daemon_client_endpoint(Opts, Compiler) ->
+    Uid = case xac_proc_euid() of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                R = sys_exec(["/usr/bin/id", "-u"], ""),
+                case (al_car(R) =:= 0) of
+                    true -> xac_trim(al_car(al_cdr(R)));
+                    false -> nil
+                end
+            end
+    end,
+    Comp = case al_truthy(Compiler) of
+        true -> xac_realpath(Compiler);
+        false -> nil
+    end,
+    case ((Uid =:= nil orelse Uid =:= []) orelse
+        (al_truthy(Compiler) andalso (Comp =:= nil orelse Comp =:= []))) of
+        true -> al_cons(nil, "could not determine daemon client identity");
+        false ->
+            xac_let_ok(
+                (dir(xac_daemon_client_dir(Opts, Uid)))(),
+                [begin
+                    Sock = xac_path_join(dir, "alien.sock"),
+                    Paths = case al_truthy(Comp) of
+                        true -> [dir, Sock, Comp];
+                        false -> [dir, Sock]
+                    end,
+                    Res = sys_exec((["/usr/bin/stat", "-c", "%u:%f:%d:%i:%s:%Y", "--"] ++ Paths), ""),
+                    Out = al_car(al_cdr(Res)),
+                    Nl1 = bytes_find_byte(Out, 0, 10),
+                    Nl2 = case (Nl1 < 0) of
+                        true -> -1;
+                        false -> bytes_find_byte(Out, al_wrap((Nl1 + 1)), 10)
+                    end,
+                    case ((Nl1 < 0) orelse (not al_truthy(string_eq_at(Out, 0, (Uid ++ ":41c0:"))))) of
+                        true -> case ((Nl1 < 0) andalso al_null(xac_try_lstat(dir))) of
+                            true -> al_cons(nil, "daemon not running");
+                            false -> al_cons(nil, "untrusted or inaccessible daemon directory")
+                        end;
+                        false -> case (Nl2 < 0) of
+                            true -> al_cons(nil, case al_null(xac_try_lstat(Sock)) of
+                    true -> "daemon not running";
+                    false -> "untrusted daemon socket ownership or symlink"
+                end);
+                            false -> case (not al_truthy(string_eq_at(Out, al_wrap((Nl1 + 1)), (Uid ++ ":c180:")))) of
+                                true -> al_cons(nil, "untrusted daemon socket ownership or symlink");
+                                false -> case (not (al_car(Res) =:= 0)) of
+                                    true -> al_cons(nil, "could not fingerprint compiler");
+                                    false -> case (Comp =:= nil orelse Comp =:= []) of
+                                        true -> [true | [Sock]];
+                                        false -> OwnerEnd = bytes_find_byte(Out, al_wrap((Nl2 + 1)), 58),
+                                        ModeEnd = case (OwnerEnd < 0) of
+                                            true -> -1;
+                                            false -> bytes_find_byte(Out, al_wrap((OwnerEnd + 1)), 58)
+                                        end,
+                                        End = al_wrap((al_len(Out) - 1)),
+                                        case ((OwnerEnd >= 0) andalso
+                                            (ModeEnd >= 0) andalso
+                                            (al_wrap((ModeEnd + 1)) < End) andalso
+                                            (al_at(Out, End) =:= 10)) of
+                                            true -> [true | al_cons(Sock, al_sub(Out, al_wrap((ModeEnd + 1)), End))];
+                                            false -> al_cons(nil, "could not fingerprint compiler")
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end]
+            )
+    end.
+
 %% Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 % !caps: !exec
 % -spec xac_read_trusted_pid(string()) -> string().
@@ -2834,17 +2974,41 @@ xac_do_daemon(Opts, SelfDir, T0) ->
         end]
     ).
 
+%% Read the private pipe in chunks, avoiding one syscall per byte of RPC frame.
+% local
+% !caps: (!io !fs-ro !try)
+% -spec xac_ux_rpc_read_request(boolean()) -> any().
+xac_ux_rpc_read_request(PipeP) ->
+    case al_truthy(PipeP) of
+        true ->
+            R = al_try(fun() -> read_file("/proc/self/fd/0") end),
+            case (al_at(R, 0) =:= ok) of
+                true ->
+                    Frame = al_at(R, 1),
+                    N = al_len(Frame),
+                    case ((N > 0) andalso (N =< 65536) andalso (bytes_find_byte(Frame, 0, 10) =:= al_wrap((N - 1)))) of
+                        true -> Frame;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> (read_line() ++ "\n")
+    end.
+
 %% The watchdog covers connect, send and receive together. A full accept queue
 %% can block unix-connect even before the bounded read and write operations.
-% !caps: (!io !net)
-% -spec xac_ux_rpc_worker(string(), integer()) -> integer().
-xac_ux_rpc_worker(Sock, WaitMs) ->
-    Req = read_line(),
-    Fd = unix_connect(Sock),
+% !caps: (!io !fs-ro !net !try)
+% -spec xac_ux_rpc_worker(string(), integer(), boolean()) -> integer().
+xac_ux_rpc_worker(Sock, WaitMs, PipeP) ->
+    Frame = xac_ux_rpc_read_request(PipeP),
+    Fd = case al_truthy(Frame) of
+        true -> unix_connect(Sock);
+        false -> nil
+    end,
     case (Fd =:= nil orelse Fd =:= []) of
         true -> 2;
         false ->
-            Sent = unix_write_bounded(Fd, (Req ++ "\n"), WaitMs),
+            Sent = unix_write_bounded(Fd, Frame, WaitMs),
             Reply = case al_truthy(Sent) of
                 true -> unix_read_line_bounded(Fd, 262144, WaitMs);
                 false -> nil
@@ -2879,7 +3043,8 @@ xac_ux_rpc(Sock, ReqStr, Deadline, WaitMs) ->
                             ("/proc/" ++ Self ++ "/exe"),
                             "--internal-daemon-rpc",
                             Sock,
-                            WaitMs
+                            WaitMs,
+                            "pipe"
                         ];
                     false ->
                         [
@@ -4664,16 +4829,13 @@ xac_try_build_fast(Opts, Compiler, BinPath) ->
         al_truthy(xac_has_bad_ctrl_p(Trace))) of
         true -> nil;
         false ->
-            Dres = xac_resolve_daemon_dir(Opts, nil),
-            case al_null(al_car(Dres)) of
+            Endpoint = xac_daemon_client_endpoint(Opts, Compiler),
+            case al_null(al_car(Endpoint)) of
                 true -> nil;
                 false ->
-                    Ddir = al_cdr(Dres),
-                    Sock = xac_path_join(Ddir, "alien.sock"),
-                    Fingerprint = xac_compiler_fingerprint(Compiler),
-                    case ((Fingerprint =:= nil orelse Fingerprint =:= []) orelse
-                        (not (xac_check_daemon_sock(Ddir, Sock) =:= "ok")) orelse
-                        (not al_truthy(xac_daemon_matches_p(Sock, Fingerprint)))) of
+                    Sock = al_car(al_cdr(Endpoint)),
+                    Fingerprint = al_cdr(al_cdr(Endpoint)),
+                    case (not al_truthy(xac_daemon_matches_p(Sock, Fingerprint))) of
                         true -> nil;
                         false ->
                             NoTcPart = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
@@ -6413,6 +6575,16 @@ xac_do_compile(Opts, SelfDir, T0) ->
 xac_eval_limit_ok_p(S) ->
     case al_truthy(xac_pos_uint_str(S)) of true -> (al_len(S) =< 18); false -> nil end.
 
+%% Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_eval_rpc(xac_opts(), string()) -> xac_result(string()).
+xac_eval_rpc(Opts, Req) ->
+    xac_let_ok(
+        (endpoint(xac_daemon_client_endpoint(Opts, nil)))(),
+        [xac_ux_rpc(al_car(endpoint), Req, "7s", "7000")]
+    ).
+
 %% Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
 % !caps: (!io !fs !net !exec !try)
 % -spec xac_do_eval_fast(xac_opts(), integer()) -> integer().
@@ -6446,98 +6618,80 @@ xac_do_eval_fast(Opts, T0) ->
                             false -> xac_let_ok_with(
                                 e(xac_err_opts(Opts, "eval-fast", ("parse error: " ++ e), 1, T0)),
                                 (a__pchk(xac_parse_lisp(CodeStr)))(),
-                                [xac_let_ok_with(
-                                    e(xac_err_opts(Opts, "eval-fast", e, 1, T0)),
-                                    (ddir(xac_resolve_daemon_dir(Opts, nil)))(),
-                                    [begin
-                                        Sock = xac_path_join(ddir, "alien.sock"),
-                                        SockSt = xac_check_daemon_sock(ddir, Sock),
-                                        case (SockSt =:= "untrusted") of
-                                            true -> xac_err_opts(Opts, "eval-fast", "untrusted daemon socket ownership or symlink", 1, T0);
-                                            false -> case (SockSt =:= "missing") of
-                                                true -> xac_err_opts(
-                                                    Opts,
-                                                    "eval-fast",
-                                                    "eval-fast requires a running daemon (run --daemon-start first)",
-                                                    1,
-                                                    T0
-                                                );
-                                                false -> NoTcPart = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
-                                                    true -> " t";
-                                                    false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
-                                                        true -> " strict";
-                                                        false -> ""
-                                                    end
-                                                end,
-                                                Req = bytes_concat(
-                                                    [
-                                                        "(eval ",
-                                                        xac_lisp_str(CodeStr),
-                                                        " ",
-                                                        xac_lisp_str(FnName),
-                                                        " ",
-                                                        xac_lisp_str(ArgsStr),
-                                                        " ",
-                                                        xac_lisp_str(CapsStr),
-                                                        " ",
-                                                        MaxBytes,
-                                                        " ",
-                                                        MaxSteps,
-                                                        NoTcPart,
-                                                        ")"
-                                                    ]
-                                                ),
-                                                xac_let_ok_with(
-                                                    e(
-                                                        xac_err_opts(
-                                                            Opts,
-                                                            "eval-fast",
-                                                            case (e =:= "daemon not running") of
-                                                                true -> "eval-fast requires a running daemon (run --daemon-start first)";
-                                                                false -> e
-                                                            end,
-                                                            1,
-                                                            T0
-                                                        )
-                                                    ),
-                                                    (rep(xac_ux_rpc(Sock, Req, "7s", "7000")))(),
-                                                    [case al_truthy(xac_starts_with_p(rep, "OK ")) of
-                                                        true -> ValS = al_sub(rep, 3, al_len(rep)),
-                                                        Ms = xac_format_ms((sys_time_ns() - T0)),
-                                                        case al_truthy(maps:get("json", Opts, nil)) of
-                                                            true ->
-                                                                print(
-                                                                    bytes_concat(
-                                                                        [
-                                                                            "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
-                                                                            xac_json_str(FnName),
-                                                                            ",\"result\":",
-                                                                            xac_json_str(ValS),
-                                                                            ",\"ms\":",
-                                                                            Ms,
-                                                                            "}"
-                                                                        ]
-                                                                    )
-                                                                );
-                                                            false -> print(ValS)
-                                                        end,
-                                                        0;
-                                                        false -> case al_truthy(xac_starts_with_p(rep, "ERR ")) of
-                                                            true -> Emsg = al_sub(rep, 4, al_len(rep)),
-                                                            case al_truthy(maps:get("json", Opts, nil)) of
-                                                                true -> xac_emit_json_err_fn("eval-fast", Emsg, FnName, 1, T0);
-                                                                false ->
-                                                                    xac_write_stderr(("xa_cli: error: " ++ Emsg ++ "\n")),
-                                                                    1
-                                                            end;
-                                                            false -> xac_err_opts(Opts, "eval-fast", ("unexpected daemon reply: " ++ rep), 1, T0)
-                                                        end
-                                                    end]
-                                                )
-                                            end
+                                [begin
+                                    NoTcPart = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
+                                        true -> " t";
+                                        false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
+                                            true -> " strict";
+                                            false -> ""
                                         end
-                                    end]
-                                )]
+                                    end,
+                                    Req = bytes_concat(
+                                        [
+                                            "(eval ",
+                                            xac_lisp_str(CodeStr),
+                                            " ",
+                                            xac_lisp_str(FnName),
+                                            " ",
+                                            xac_lisp_str(ArgsStr),
+                                            " ",
+                                            xac_lisp_str(CapsStr),
+                                            " ",
+                                            MaxBytes,
+                                            " ",
+                                            MaxSteps,
+                                            NoTcPart,
+                                            ")"
+                                        ]
+                                    ),
+                                    xac_let_ok_with(
+                                        e(
+                                            xac_err_opts(
+                                                Opts,
+                                                "eval-fast",
+                                                case (e =:= "daemon not running") of
+                                                    true -> "eval-fast requires a running daemon (run --daemon-start first)";
+                                                    false -> e
+                                                end,
+                                                1,
+                                                T0
+                                            )
+                                        ),
+                                        (rep(xac_eval_rpc(Opts, Req)))(),
+                                        [case al_truthy(xac_starts_with_p(rep, "OK ")) of
+                                            true -> ValS = al_sub(rep, 3, al_len(rep)),
+                                            Ms = xac_format_ms((sys_time_ns() - T0)),
+                                            case al_truthy(maps:get("json", Opts, nil)) of
+                                                true ->
+                                                    print(
+                                                        bytes_concat(
+                                                            [
+                                                                "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
+                                                                xac_json_str(FnName),
+                                                                ",\"result\":",
+                                                                xac_json_str(ValS),
+                                                                ",\"ms\":",
+                                                                Ms,
+                                                                "}"
+                                                            ]
+                                                        )
+                                                    );
+                                                false -> print(ValS)
+                                            end,
+                                            0;
+                                            false -> case al_truthy(xac_starts_with_p(rep, "ERR ")) of
+                                                true -> Emsg = al_sub(rep, 4, al_len(rep)),
+                                                case al_truthy(maps:get("json", Opts, nil)) of
+                                                    true -> xac_emit_json_err_fn("eval-fast", Emsg, FnName, 1, T0);
+                                                    false ->
+                                                        xac_write_stderr(("xa_cli: error: " ++ Emsg ++ "\n")),
+                                                        1
+                                                end;
+                                                false -> xac_err_opts(Opts, "eval-fast", ("unexpected daemon reply: " ++ rep), 1, T0)
+                                            end
+                                        end]
+                                    )
+                                end]
                             )
                         end
                     end
@@ -12669,7 +12823,12 @@ xa_cli_main() ->
             al_truthy(Ms) andalso
             (Ms >= 1) andalso
             (Ms =< 60000)) of
-            true -> xac_ux_rpc_worker(al_car(al_cdr(Args)), Ms);
+            true ->
+                xac_ux_rpc_worker(
+                    al_car(al_cdr(Args)),
+                    Ms,
+                    (al_list_head_or(al_cdr(al_cdr(al_cdr(Args))), nil) =:= "pipe")
+                );
             false -> 1
         end;
         false -> case (Args =:= nil orelse Args =:= []) of

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 199 fns, 0 structs | 81 effectful]
+% [Alien pure view (erlang) | 200 fns, 0 structs | 82 effectful]
 % effects: sys-exec=34, io=6
 -module(alien_mod).
 -export([xar_shell_argv/1, xar_write_stdout/1, xar_safe_sh_argv/2, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/4, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_sh_trust_fns/0, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/8, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/12, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
@@ -3298,6 +3298,24 @@ xar_cache_compile_store(CacheDir, Key, HintKey, Cli, Compiler, LibDir, Opts, Scr
         end]
     ).
 
+%% Shield an executable path containing '=' from env's NAME=VALUE argument parser.
+% local
+% !caps: (!fs-ro !try)
+% -spec xar_equals_safe_argv(string(), xar_strlist()) -> xar_strlist().
+xar_equals_safe_argv(Exe, Args) ->
+    NiceBin = case (al_truthy(xar_regular_file_p("/usr/bin/nice")) andalso
+        al_truthy(xar_executable_p("/usr/bin/nice"))) of
+        true -> "/usr/bin/nice";
+        false -> case (al_truthy(xar_regular_file_p("/bin/nice")) andalso al_truthy(xar_executable_p("/bin/nice"))) of
+            true -> "/bin/nice";
+            false -> nil
+        end
+    end,
+    case al_truthy(NiceBin) of
+        true -> [NiceBin | ["-n" | ["0" | ["--" | al_cons(Exe, Args)]]]];
+        false -> ["/bin/sh" | ["-c" | ["exec -- \"$@\"" | ["_" | al_cons(Exe, Args)]]]]
+    end.
+
 %% Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 % !caps: (!fs-ro !try)
 % -spec xar_build_exec_argv(string(), string(), xar_strlist()) -> xar_strlist().
@@ -3316,32 +3334,16 @@ xar_build_exec_argv(BinPath, ScriptPath, ScriptArgs) ->
             false -> nil
         end
     end,
-    NiceBin = case (al_truthy(xar_regular_file_p("/usr/bin/nice")) andalso
-        al_truthy(xar_executable_p("/usr/bin/nice"))) of
-        true -> "/usr/bin/nice";
-        false -> case (al_truthy(xar_regular_file_p("/bin/nice")) andalso al_truthy(xar_executable_p("/bin/nice"))) of
-            true -> "/bin/nice";
-            false -> nil
-        end
+    EnvCmd = case (al_truthy(EnvBin) andalso (string_find(SafeBin, "=", 0) >= 0)) of
+        true -> xar_equals_safe_argv(SafeBin, ScriptArgs);
+        false -> al_cons(SafeBin, ScriptArgs)
     end,
-    HasEq = xar_str_contains_p(SafeBin, "="),
-    EqCmd = case (not (NiceBin =:= nil orelse NiceBin =:= [])) of
-        true -> [NiceBin | ["-n" | ["0" | ["--" | al_cons(SafeBin, ScriptArgs)]]]];
-        false -> ["/bin/sh" | ["-c" | ["exec -- \"$@\"" | ["_" | al_cons(SafeBin, ScriptArgs)]]]]
-    end,
-    case (al_truthy(HaveScript) andalso (not (EnvBin =:= nil orelse EnvBin =:= []))) of
-        true -> EnvAssign = ("ALIEN_SCRIPT_PATH=" ++ AbsScript),
-        case al_truthy(HasEq) of
-            true -> [EnvBin | ["--" | al_cons(EnvAssign, EqCmd)]];
-            false -> [EnvBin | ["--" | [EnvAssign | al_cons(SafeBin, ScriptArgs)]]]
-        end;
+    case (al_truthy(HaveScript) andalso al_truthy(EnvBin)) of
+        true -> [EnvBin | ["--" | al_cons(("ALIEN_SCRIPT_PATH=" ++ AbsScript), EnvCmd)]];
         false -> case al_truthy(HaveScript) of
             true -> ["/bin/sh" | ["-c" | ["ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"" | ["_" | [AbsScript | al_cons(SafeBin, ScriptArgs)]]]]];
-            false -> case (not (EnvBin =:= nil orelse EnvBin =:= [])) of
-                true -> case al_truthy(HasEq) of
-                    true -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | al_cons("--", EqCmd)]]];
-                    false -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | ["--" | al_cons(SafeBin, ScriptArgs)]]]]
-                end;
+            false -> case al_truthy(EnvBin) of
+                true -> [EnvBin | ["-u" | ["ALIEN_SCRIPT_PATH" | al_cons("--", EnvCmd)]]];
                 false -> ["/bin/sh" | ["-c" | ["unset ALIEN_SCRIPT_PATH; exec -- \"$@\"" | ["_" | al_cons(SafeBin, ScriptArgs)]]]]
             end
         end

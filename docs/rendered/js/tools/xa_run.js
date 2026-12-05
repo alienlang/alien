@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 199 fns, 0 structs | 81 effectful]
+// [Alien pure view (js) | 200 fns, 0 structs | 82 effectful]
 // effects: sys-exec=34, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3332,6 +3332,18 @@ function xarCacheCompileStore(cacheDir, key, hintKey, cli, compiler, libDir, opt
   })());
 }
 
+/** Shield an executable path containing '=' from env's NAME=VALUE argument parser. */
+// local
+/** @param {string} exe @param {XarStrList} args @caps (!fs-ro !try) @returns {XarStrList} */
+function xarEqualsSafeArgv(exe, args) {
+  const niceBin = ((al_truthy(xarRegularFileP("/usr/bin/nice")) && al_truthy(xarExecutableP("/usr/bin/nice"))) ? "/usr/bin/nice" : ((al_truthy(xarRegularFileP("/bin/nice")) && al_truthy(xarExecutableP("/bin/nice"))) ? "/bin/nice" : null));
+  if (al_truthy(niceBin)) {
+    return cons(niceBin, cons("-n", cons("0", cons("--", cons(exe, args)))));
+  } else {
+    return cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(exe, args)))));
+  }
+}
+
 /** Resolve the source label and launch the compiled script without interpreting its path or modifying its options. */
 /** @param {string} binPath @param {string} scriptPath @param {XarStrList} scriptArgs @caps (!fs-ro !try) @returns {XarStrList} */
 function xarBuildExecArgv(binPath, scriptPath, scriptArgs) {
@@ -3339,20 +3351,13 @@ function xarBuildExecArgv(binPath, scriptPath, scriptArgs) {
   const haveScript = (al_bool((!(absScript === null))) && al_bool((!al_truthy(xarHasBadCtrlP(absScript)))));
   const safeBin = (al_truthy(xarAbsPathP(binPath)) ? binPath : ("./" + binPath));
   const envBin = (al_truthy(xarRegularFileP("/usr/bin/env")) ? "/usr/bin/env" : (al_truthy(xarRegularFileP("/bin/env")) ? "/bin/env" : null));
-  const niceBin = ((al_truthy(xarRegularFileP("/usr/bin/nice")) && al_truthy(xarExecutableP("/usr/bin/nice"))) ? "/usr/bin/nice" : ((al_truthy(xarRegularFileP("/bin/nice")) && al_truthy(xarExecutableP("/bin/nice"))) ? "/bin/nice" : null));
-  const hasEq = xarStrContainsP(safeBin, "=");
-  const eqCmd = (
-    (!(niceBin === null))
-      ? cons(niceBin, cons("-n", cons("0", cons("--", cons(safeBin, scriptArgs)))))
-      : cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(safeBin, scriptArgs)))))
+  const envCmd = (
+    (al_truthy(envBin) && (stringFind(safeBin, "=", 0n) >= 0n))
+      ? xarEqualsSafeArgv(safeBin, scriptArgs)
+      : cons(safeBin, scriptArgs)
   );
-  if ((al_truthy(haveScript) && (!(envBin === null)))) {
-    const envAssign = ("ALIEN_SCRIPT_PATH=" + absScript);
-    if (al_truthy(hasEq)) {
-      return cons(envBin, cons("--", cons(envAssign, eqCmd)));
-    } else {
-      return cons(envBin, cons("--", cons(envAssign, cons(safeBin, scriptArgs))));
-    }
+  if ((al_truthy(haveScript) && al_truthy(envBin))) {
+    return cons(envBin, cons("--", cons(("ALIEN_SCRIPT_PATH=" + absScript), envCmd)));
   } else if (al_truthy(haveScript)) {
     return cons(
       "/bin/sh",
@@ -3364,12 +3369,8 @@ function xarBuildExecArgv(binPath, scriptPath, scriptArgs) {
         )
       )
     );
-  } else if ((!(envBin === null))) {
-    if (al_truthy(hasEq)) {
-      return cons(envBin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", eqCmd))));
-    } else {
-      return cons(envBin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(safeBin, scriptArgs)))));
-    }
+  } else if (al_truthy(envBin)) {
+    return cons(envBin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", envCmd))));
   } else {
     return cons(
       "/bin/sh",

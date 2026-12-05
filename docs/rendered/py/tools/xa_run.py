@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 199 fns, 0 structs | 81 effectful]
+# [Alien pure view (python) | 200 fns, 0 structs | 82 effectful]
 # effects: sys-exec=34, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2760,6 +2760,17 @@ def xar_cache_compile_store(cache_dir: str, key: str, hint_key: Any, cli: str, c
             )(xar_path_join(stage_dir, "script.sha256"))
     )(xar_path_join(stage_dir, "script")))
 
+# Shield an executable path containing '=' from env's NAME=VALUE argument parser.
+# local
+# !caps: (!fs-ro !try)
+def xar_equals_safe_argv(exe: str, args: XarStrList) -> XarStrList:
+    nice_bin = ("/usr/bin/nice" if (al_truthy(xar_regular_file_p("/usr/bin/nice")) and
+        al_truthy(xar_executable_p("/usr/bin/nice"))) else ("/bin/nice" if (al_truthy(xar_regular_file_p("/bin/nice")) and al_truthy(xar_executable_p("/bin/nice"))) else None))
+    if al_truthy(nice_bin):
+        return cons(nice_bin, cons("-n", cons("0", cons("--", cons(exe, args)))))
+    else:
+        return cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(exe, args)))))
+
 # Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 # !caps: (!fs-ro !try)
 def xar_build_exec_argv(bin_path: str, script_path: str, script_args: XarStrList) -> XarStrList:
@@ -2770,20 +2781,13 @@ def xar_build_exec_argv(bin_path: str, script_path: str, script_args: XarStrList
     )
     safe_bin = (bin_path if al_truthy(xar_abs_path_p(bin_path)) else ("./" + bin_path))
     env_bin = ("/usr/bin/env" if al_truthy(xar_regular_file_p("/usr/bin/env")) else ("/bin/env" if al_truthy(xar_regular_file_p("/bin/env")) else None))
-    nice_bin = ("/usr/bin/nice" if (al_truthy(xar_regular_file_p("/usr/bin/nice")) and
-        al_truthy(xar_executable_p("/usr/bin/nice"))) else ("/bin/nice" if (al_truthy(xar_regular_file_p("/bin/nice")) and al_truthy(xar_executable_p("/bin/nice"))) else None))
-    has_eq = xar_str_contains_p(safe_bin, "=")
-    eq_cmd = (
-        cons(nice_bin, cons("-n", cons("0", cons("--", cons(safe_bin, script_args)))))
-        if (not (nice_bin is None))
-        else cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(safe_bin, script_args)))))
+    env_cmd = (
+        xar_equals_safe_argv(safe_bin, script_args)
+        if (al_truthy(env_bin) and (string_find(safe_bin, "=", 0) >= 0))
+        else cons(safe_bin, script_args)
     )
-    if (al_truthy(have_script) and (not (env_bin is None))):
-        env_assign = ("ALIEN_SCRIPT_PATH=" + abs_script)
-        if al_truthy(has_eq):
-            return cons(env_bin, cons("--", cons(env_assign, eq_cmd)))
-        else:
-            return cons(env_bin, cons("--", cons(env_assign, cons(safe_bin, script_args))))
+    if (al_truthy(have_script) and al_truthy(env_bin)):
+        return cons(env_bin, cons("--", cons(("ALIEN_SCRIPT_PATH=" + abs_script), env_cmd)))
     elif al_truthy(have_script):
         return cons(
             "/bin/sh",
@@ -2795,11 +2799,8 @@ def xar_build_exec_argv(bin_path: str, script_path: str, script_args: XarStrList
                 )
             )
         )
-    elif (not (env_bin is None)):
-        if al_truthy(has_eq):
-            return cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", eq_cmd))))
-        else:
-            return cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(safe_bin, script_args)))))
+    elif al_truthy(env_bin):
+        return cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", env_cmd))))
     else:
         return cons(
             "/bin/sh",
