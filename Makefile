@@ -45,6 +45,9 @@ TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates
 	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln be_wasm.aln comp_analysis.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
+# alien-render source shards, in concatenation order: shared core, the four curly/indent targets, then one module per
+# standalone backend, the self-test suite and finally the tools/xa_render.aln CLI driver.
+RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln compact.aln go.aln erl.aln cpp.aln selftest.aln) tools/xa_render.aln
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -299,7 +302,19 @@ build/alien-lean: tools/xa_lean.aln $(compiler-prereq) | build
 build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-render: tools/xa_render.aln $(compiler-prereq) | build
+# alien-render is split across tools/render/*.aln shards plus the tools/xa_render.aln driver (last: every macro a
+# shard uses is already defined above it). They are concatenated, in this order, into the gitignored
+# build/xa_render_all.aln, which is the single compilation unit the renderer has always been.
+build/xa_render_all.aln: $(RENDER_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_render_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	cat -- $(RENDER_MODULES) > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-render: build/xa_render_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-fuzz: tools/xa_fuzz.aln $(compiler-prereq) | build
@@ -363,7 +378,7 @@ src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
 	done > "$$tmp"; \
 	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
-	if ! cmp -s "$$tmp" "$@"; then mv -fT -- "$$tmp" "$@"; fi
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
 assemble: src/xa_compiler_all.aln
 
@@ -409,7 +424,7 @@ templates: assemble | build/alien-run
 		if [ "$$hit" = 1 ]; then \
 			for m in $(TMPL_SHARDS); do \
 				b=$${m##*/}; \
-				if ! cmp -s "$$stage/$$b" "$$m"; then mv -fT -- "$$stage/$$b" "$$m"; fi; \
+				if ! cmp -s "$$stage/$$b" "$$m"; then mv -f -- "$$stage/$$b" "$$m"; fi; \
 			done; \
 			echo "[CACHE HIT] $(words $(TMPL_SHARDS)) x86-64 template shards from $$cdir (restored from the shared derived cache; use NO_CACHE=1 to re-run the generator)"; \
 		fi; \

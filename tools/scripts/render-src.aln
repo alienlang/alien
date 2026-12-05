@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/render-src.aln -- Incremental native source renderer for Alien
 ;;; Renders modular Alien sources (src/xa_*.aln except src/xa_compiler_all.aln,
-;;; tools/xa_*.aln, lib/*.aln, examples/*.aln) into <out-dir>/<lang>/<rel>.<ext>
-;;; using pure Alien SHA-256 and a bounded LPT worker pool. Rendered outputs are also
-;;; published to a shared content-addressed derived cache keyed by renderer fingerprint,
-;;; source content and language, so a fresh worktree, branch switch or rebase installs
-;;; them byte for byte instead of re-rendering.
+;;; tools/xa_*.aln, tools/render/xa_*.aln, lib/*.aln, examples/*.aln) into
+;;; <out-dir>/<lang>/<rel>.<ext> using pure Alien SHA-256 and a bounded LPT worker pool.
+;;; Rendered outputs are also published to a shared content-addressed derived cache keyed
+;;; by renderer fingerprint, source content and language, so a fresh worktree, branch
+;;; switch or rebase installs them byte for byte instead of re-rendering.
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -783,7 +783,7 @@
         r
         (rs-ensure-subdirs-loop ldir (cdr subs))))))
 
-;; Pre-creates and symlink-validates <out-dir>/<lang> and its {src,tools,lib,examples} tree for all langs.
+;; Pre-creates and symlink-validates <out-dir>/<lang> and its {src,tools,tools/render,lib,examples} tree for all langs.
 (def rs-ensure-lang-dirs-loop (out-dir langs) (!fs !try)
   (if (null langs)
     (cli/ok t)
@@ -791,7 +791,7 @@
            (r1 (rs-ensure-child-dir ldir "language directory")))
       (if (not (cli/ok-p r1))
         r1
-        (let ((r2 (rs-ensure-subdirs-loop ldir (list "src" "tools" "lib" "examples"))))
+        (let ((r2 (rs-ensure-subdirs-loop ldir (list "src" "tools" "tools/render" "lib" "examples"))))
           (if (not (cli/ok-p r2))
             r2
             (rs-ensure-lang-dirs-loop out-dir (cdr langs))))))))
@@ -829,6 +829,7 @@
 (def rs-discover-sources () !fs-ro
   (let* ((specs (list (vec "src" "xa_" "xa_compiler_all.aln")
                       (vec "tools" "xa_" nil)
+                      (vec "tools/render" "xa_" nil)
                       (vec "lib" "" nil)
                       (vec "examples" "" nil)))
          (raw (rs-discover-specs-loop specs nil)))
@@ -1437,7 +1438,7 @@
           (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set))
         (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))))
 
-;; Prunes stale rendered files across the four known source subdirectories of one target language.
+;; Prunes stale rendered files across the five known source subdirectories of one target language.
 (def rs-prune-lang-subdirs-loop (ldir suffix nsuf subs sources-set) !fs
   (if (null subs)
     nil
@@ -1458,7 +1459,7 @@
            (ldir (sh/path-join out-dir lang)))
       (progn
         (if (rs-lstat-dir-p ldir)
-          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (list "src" "tools" "lib" "examples") sources-set)
+          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (list "src" "tools" "tools/render" "lib" "examples") sources-set)
           nil)
         (rs-prune-langs-loop out-dir (cdr langs) sources-set)))))
 
