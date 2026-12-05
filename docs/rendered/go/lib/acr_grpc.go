@@ -996,12 +996,18 @@ func grpcParseTimeout(s string) int64 {
 	}
 }
 
-// Format a positive millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+// Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+// one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
 func grpcFormatTimeout(ms int64) string {
-	if (ms <= 99999999) {
+	if (ms <= 0) {
+		return "0m"
+	} else if (ms <= 99999999) {
 		return alCat(alStr(ms), "m")
 	} else {
-		return alCat(alStr(imin(ceilDiv(ms, 1000), 99999999)), "S")
+		return alCat(alStr(imin(
+			alWrap((alWrap(alDiv(ms, 1000)) + func() any { if (alMod(ms, 1000) == 0) { return 0 }; return 1 }())),
+			99999999,
+		)), "S")
 	}
 }
 

@@ -27,6 +27,7 @@ xa_air_rt_w2s_data() ->
         [data, "rt_d_w2s_ok", "string", "ok"],
         [data, "rt_d_w2s_err", "string", "err"],
         [data, "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
+        [data, "rt_d_w2s_jit_dem", "string", "xa-jit-compile-demand"],
         [data, "rt_d_w2s_jit_sb", "string", "xa-jit-compile-sandbox"],
         [data, "rt_d_w2s_msg_sb_fuel", "string", "Sandbox fuel limit exceeded"],
         [data, "rt_d_w2s_msg_sb_mem", "string", "Sandbox memory limit exceeded"],
@@ -2728,7 +2729,6 @@ xa_air_rt_w2s_jev_routines() ->
                                     ['==', sub, 88],
                                     ['==', sub, 136],
                                     ['==', sub, 184],
-                                    ['==', sub, 208],
                                     ['==', sub, 216],
                                     ['==', sub, 248]
                                 ],
@@ -3362,12 +3362,27 @@ xa_air_rt_w2s_sb_routines() ->
                             8,
                             ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_comp"]], 2], 16]
                         ]
-                    ]
+                    ],
+                    [dem_clo, val, ['i64->val', 0]]
                 ],
                 [
                     'if',
                     ['==', ['val->i64', comp_clo], 0],
                     [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['!=', call_name_cstr, 0],
+                    [
+                        'set!',
+                        dem_clo,
+                        [
+                            call,
+                            "rt_find_export",
+                            ['sym-addr', "xa_exports_table"],
+                            ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_dem"]], 2], 16]
+                        ]
+                    ]
                 ],
                 [
                     'let*',
@@ -3400,19 +3415,50 @@ xa_air_rt_w2s_sb_routines() ->
                     [store, i64, ['i64->ptr', ['+', tc, 400]], 0, jit_buf],
                     [
                         'let*',
+                        [[symalist, val, [call, "rt_build_jit_symalist"]], [pkg, val, [nil]]],
                         [
-                            [symalist, val, [call, "rt_build_jit_symalist"]],
+                            'if',
+                            ['!=', ['val->i64', dem_clo], 0],
                             [
-                                cargs,
-                                val,
+                                'set!',
+                                pkg,
                                 [
                                     call,
-                                    "rt_b_cons",
-                                    forms,
-                                    [call, "rt_b_cons", symalist, [call, "rt_b_cons", ['i64->val', [shl, jit_buf, 3]], [nil]]]
+                                    "rt_apply_list",
+                                    dem_clo,
+                                    [
+                                        call,
+                                        "rt_b_cons",
+                                        forms,
+                                        [
+                                            call,
+                                            "rt_b_cons",
+                                            symalist,
+                                            [
+                                                call,
+                                                "rt_b_cons",
+                                                ['i64->val', [shl, jit_buf, 3]],
+                                                [call, "rt_b_cons", [call, "rt_w1s_str_from_cstr", call_name_cstr], [nil]]
+                                            ]
+                                        ]
+                                    ]
                                 ]
                             ],
-                            [pkg, val, [call, "rt_apply_list", comp_clo, cargs]]
+                            [
+                                'set!',
+                                pkg,
+                                [
+                                    call,
+                                    "rt_apply_list",
+                                    comp_clo,
+                                    [
+                                        call,
+                                        "rt_b_cons",
+                                        forms,
+                                        [call, "rt_b_cons", symalist, [call, "rt_b_cons", ['i64->val', [shl, jit_buf, 3]], [nil]]]
+                                    ]
+                                ]
+                            ]
                         ],
                         [
                             'let-mv',
