@@ -7726,7 +7726,8 @@ pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, ariti
         let _rv = xae_chk_reserved_name(vsym);
         let _rp = xae_chk_reserved_name(vpredsym);
         let g1 = xae_genv_with_structs(genv, map_put(xae_genv_structs(genv), string_to_symbol(concat("__dvar:", vlow)), cons(vtag, nf)));
-        let g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, vec![cons(sym("__xae_b_vec"), cons(vtag, fields))], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1);
+        let ctor_body = (if (nf == 0) { vec![vtag] } else { cons(sym("__xae_b_vec"), cons(vtag, fields)) });
+        let g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, vec![ctor_body], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1);
         let g3 = xae_env_define_global(vpredsym, xae_make_clo(vec![sym("v")], vec![
             vec![
                 sym("and"),

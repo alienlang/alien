@@ -8098,20 +8098,13 @@ xae_data_commit_loop(Vspecs, BaseTag, K, Genv, AritiesRev, Tpt) ->
                 Genv,
                 al_put(xae_genv_structs(Genv), al_sym(("__dvar:" ++ Vlow)), al_cons(Vtag, Nf))
             ),
+            CtorBody = case (Nf =:= 0) of
+                true -> al_vec([Vtag]);
+                false -> ['__xae_b_vec' | al_cons(Vtag, Fields)]
+            end,
             G2 = xae_env_define_global(
                 Vsym,
-                xae_make_clo_t(
-                    Fields,
-                    [['__xae_b_vec' | al_cons(Vtag, Fields)]],
-                    nil,
-                    G1,
-                    Vlow,
-                    nil,
-                    nil,
-                    nil,
-                    xae_opt_pts(Fpts),
-                    nil
-                ),
+                xae_make_clo_t(Fields, [CtorBody], nil, G1, Vlow, nil, nil, nil, xae_opt_pts(Fpts), nil),
                 G1
             ),
             G3 = xae_env_define_global(
