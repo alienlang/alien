@@ -813,6 +813,8 @@
                  "M10_PURE_CAPS_NONE_OK"
                  tally))))
     (->> t1
+      (run-modes repo-dir alien "m12_rt_daemon_freshness_test" "tests/ml/m12_rt_daemon_freshness_test.aln"
+        nil "M12_RT_DAEMON_FRESHNESS_OK" (list 'o1))
       (run-modes repo-dir alien "m10_recsys_models_test" "tests/ml/m10_recsys_models_test.aln"
         nil "M10_RECSYS_MODELS_OK" (ml-modes))
       (run-modes repo-dir alien "m10_trainer_test" "tests/ml/m10_trainer_test.aln"

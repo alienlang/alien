@@ -463,18 +463,24 @@
     (print (if shm-p "[OK] SHM transport" "[OK] Unix socket transport"))
     t))
 
+;; Uses ALIEN_PARQUET_DAEMON when set, else the ext/ml build cache, which is rebuilt whenever any ext/ml source changes,
+;; so the suite never runs an absent or stale prebuilt build/ daemon.
+(def- daemon-bin! ((env str)) -> str (!fs !fs-ro !exec)
+  (if (fx> (len env) 0) env (ok "build daemon" (rt/rt-build-daemon "." nil))))
+
 ;; Generates fixtures with the optional reference interpreter, then runs the native-only path.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((python (sh/getenv-or "ALIEN_PARQUET_PYTHON" "/usr/bin/python3"))
-         (daemon (sh/getenv-or "ALIEN_PARQUET_DAEMON" "build/alien-ml-rt")))
+         (daemon-env (sh/getenv-or "ALIEN_PARQUET_DAEMON" "")))
     (cond
       ((not (sh/exec-p python)) (progn (print "[SKIP] m12 PyArrow fixtures: Python interpreter not found") 0))
       ((null (sh/which "timeout")) (progn (print "[SKIP] m12 PyArrow fixtures: timeout not found") 0))
       ((not (fx= (at (sh/exec-timeout 20 nil (list python "-c" "import numpy, pyarrow") "") 0) 0))
        (progn (print "[SKIP] m12 PyArrow fixtures: NumPy or PyArrow not found (set ALIEN_PARQUET_PYTHON)") 0))
-      ((not (sh/exec-p daemon)) (error "m12: build the daemon first"))
+      ((and (fx> (len daemon-env) 0) (not (sh/exec-p daemon-env))) (error "m12: ALIEN_PARQUET_DAEMON is not executable"))
       (t
-       (let* ((root (sh/mktemp-dir "m12-columnar"))
+       (let* ((daemon (daemon-bin! daemon-env))
+              (root (sh/mktemp-dir "m12-columnar"))
               (result (xa-try (lambda () -> bool
                                (let ((r (sh/exec-timeout 120 nil
                                           (list python "bench/ml/cpu_recsys/bench_parquet_ref.py" "fixture" root) "")))

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m10_fused_cpu_perf_test.aln -- CPU native whole-graph ml-compile-plan perf & parity gate
 ;;;
-;;; Verifies public ml-compile-plan on CPU fused f32 graphs without rebuilding the daemon:
+;;; Verifies public ml-compile-plan on CPU fused f32 graphs (daemon: --rt, ALIEN_ML_RT, or the ext/ml build cache):
 ;;;   1. Benchmark RMSNorm+GELU (64, 256) block (recreated from bench/ml/bench_ml.aln):
 ;;;      - 1 launch in both FusedPlan and daemon PLAN_INFO (ops=1, cgraph=0), zero JIT kernel ids,
 ;;;        and zero JIT artifacts written into a fresh XDG_CACHE_HOME.
@@ -30,7 +30,7 @@
 ;;;
 ;;; Usage:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_fused_cpu_perf_test.aln --out-elf /tmp/m10_fused_cpu
-;;;   /tmp/m10_fused_cpu --call main -- [--rt build/alien-ml-rt]
+;;;   /tmp/m10_fused_cpu --call main -- [--rt <alien-ml-rt binary>]
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -147,19 +147,20 @@
      (sub (car args) 5 (len (car args))))
     (t (find-rt-flag (cdr args)))))
 
-;; Resolves the prebuilt daemon binary from --rt, ALIEN_ML_RT, or build/alien-ml-rt without building.
-(def- resolve-rt-bin! () -> str (!io !fs-ro !exec !try)
+;; Resolves the daemon from --rt or ALIEN_ML_RT, else the ext/ml build cache, which is rebuilt whenever any ext/ml
+;; source changes; a prebuilt build/ binary is never used because nothing keeps it current with the sources.
+(def- resolve-rt-bin! () -> str (!io !fs !fs-ro !exec !try)
   (let* ((args (strip-runner-argv (cdr (sys-argv))))
          (flag-v (find-rt-flag args))
          (env-v (sh/getenv "ALIEN_ML_RT"))
          (raw (cond
                 ((and (stringp flag-v) (fx> (len flag-v) 0)) flag-v)
                 ((and (stringp env-v) (fx> (len env-v) 0)) env-v)
-                (t "build/alien-ml-rt")))
+                (t (let ((b (rt/rt-build-daemon "." nil)))
+                     (if (eq (car b) 'ok) (cdr b) (error (cat "M10_FUSED_CPU: rt-build-daemon failed: " (str (cdr b)))))))))
          (abs-p (sh/abs-path raw))
          (path (if (and (stringp abs-p) (fx> (len abs-p) 0)) abs-p raw)))
-    (assert-true (cat "prebuilt alien-ml-rt binary missing or not executable: " path
-                      " (pass --rt <bin> or build build/alien-ml-rt beforehand)")
+    (assert-true (cat "alien-ml-rt binary missing or not executable: " path " (check --rt or ALIEN_ML_RT)")
                  (and (sh/file-p path) (sh/exec-p path)))
     path))
 
