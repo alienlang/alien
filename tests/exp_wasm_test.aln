@@ -1063,6 +1063,161 @@
       (ck "return_call host results one slot short" "wasm: call stack exhausted"
         (run-cfg (w/wasmconfig-with-max-slots cfg 41) (tail-host-mod 0) hosts "f0")))))
 
+;; Function body declaring n locals of type t in a single run.
+(def- fbody-run ((n i64) (t i64) (code (list i64))) -> (list i64)
+  (let ((b (append (list 1) (uleb n) (list t) code (list 11))))
+    (append (uleb (length b)) b)))
+
+;; f0 (param i32 n) calls f1 n times; f1 declares 50000 v128 locals, so each call zeroes 200000 value slots.
+(def- zero-locals-mod () -> str
+  (multi-mod (list (ft (list 127) nil) (ft nil nil)) (list 0 1)
+    (list (fbody nil (list 3 64 16 1 32 0 65 1 107 34 0 13 0 11)) (fbody-run 50000 123 nil))))
+
+;; v128.const 0.
+(def- v128-zero () -> (list i64)
+  (list 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+;; n copies of the byte list xs prepended to acc.
+(def- rep-bytes ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (<= n 0) acc (rep-bytes xs (- n 1) (append xs acc))))
+
+;; f0 (param i32 n) loops with 1000 v128 operands: each of its n - 1 taken br_if moves them (4000 slots) one value down.
+(def- move-operands-mod () -> str
+  (multi-mod (list (ft (list 127) nil) (ft (repeat-vt 123 1000 nil) nil)) (list 0)
+    (list (fbody nil (rep-bytes (v128-zero) 1000
+                       (append (list 3 1) (v128-zero) (list 32 0 65 1 107 34 0 13 0) (rep-bytes (list 26) 1001 (list 11))))))))
+
+;; f0 throws tag 1 from inside depth trys that each catch only tag 0, under an outer catch_all.
+(def- nested-try-mod ((depth i64)) -> str
+  (wmod (list (ft nil nil)) nil (list 0) nil nil (list (list 0 0) (list 0 0)) nil (list (ex "f0" 0 0)) -1 nil -1
+    (list (fbody nil (append (list 6 64) (rep-bytes (list 6 64) depth (list 8 1)) (rep-bytes (list 7 0 11) depth (list 25 11))))) nil))
+
+;; f0 (param i32 n) catches a tag-0 exception carrying 1000 v128 values (4000 slots), drops it, then n times rethrows
+;; it into a catch_all, whose handler copies the payload each time.
+(def- rethrow-payload-mod () -> str
+  (wmod (list (ft (list 127) nil) (ft (repeat-vt 123 1000 nil) nil)) nil (list 0) nil nil (list (list 0 1)) nil (list (ex "f0" 0 0)) -1
+    nil -1
+    (list (fbody nil (append (list 6 64) (rep-bytes (v128-zero) 1000 (list 8 0 7 0)) (rep-bytes (list 26) 1000 nil)
+                       (list 3 64 6 64 9 2 25 11 32 0 65 1 107 34 0 13 0 11 11))))
+    nil))
+
+;; f0 (4000 i32 locals, so its frame fills the value stack exactly) throws a tag-0 exception carrying 1000 i32 values
+;; into a catch_all, which keeps the payload only inside the hidden record, and returns 42.
+(def- catch-all-top-mod () -> str
+  (wmod (list (ft nil (list 127)) (ft (repeat-vt 127 1000 nil) nil)) nil (list 0) nil nil (list (list 0 1)) nil (list (ex "f0" 0 0)) -1
+    nil -1 (list (fbody-run 4000 127 (append (list 6 64) (rep-bytes (list 65 7) 1000 (list 8 0 25 11 65 42))))) nil))
+
+;; f0 (param i32 i32) (result i32) adds its parameters: a 6-slot frame (2 parameters, the return record, 2 operands).
+(def- add2-mod () -> str
+  (multi-mod (list (ft (list 127 127) (list 127))) (list 0) (list (fbody nil (list 32 0 32 1 106)))))
+
+;; f0 (param i32) (result i32): a try with 1000 v128 results throws tag 1 when the parameter is nonzero and tag 0
+;; otherwise; catch 0 and catch_all each push 1000 v128 values, so either normal exit moves 4000 result slots down
+;; over the exception record, and f0 then drops them and returns 42.
+(def- catch-exit-mod () -> str
+  (wmod (list (ft (list 127) (list 127)) (ft nil (repeat-vt 123 1000 nil)) (ft nil nil)) nil (list 0) nil nil
+    (list (list 0 2) (list 0 2)) nil (list (ex "f0" 0 0)) -1 nil -1
+    (list (fbody nil (append (list 6 1 32 0 4 64 8 1 11 8 0 7 0) (rep-bytes (v128-zero) 1000 (list 25))
+                       (rep-bytes (v128-zero) 1000 (list 11)) (rep-bytes (list 26) 1000 (i32c 42)))))
+    nil))
+
+;; Body calling function g ([] -> [1000 v128]), dropping its 1000 results and returning 42.
+(def- drop-results-body ((g i64)) -> (list i64)
+  (fbody nil (append (list 16) (uleb g) (rep-bytes (list 26) 1000 (i32c 42)))))
+
+;; f5..f9 ([] -> [1000 v128]) push 1000 v128 values (4000 slots) and return them by end, return, br 0, a taken
+;; br_if 0 and br_table 0; f0..f4 ([] -> [i32]) each call the function five above, drop its results and return 42.
+(def- return-mod () -> str
+  (multi-mod (list (ft nil (list 127)) (ft nil (repeat-vt 123 1000 nil))) (list 0 0 0 0 0 1 1 1 1 1)
+    (list (drop-results-body 5) (drop-results-body 6) (drop-results-body 7) (drop-results-body 8) (drop-results-body 9)
+          (fbody nil (rep-bytes (v128-zero) 1000 nil)) (fbody nil (rep-bytes (v128-zero) 1000 (list 15)))
+          (fbody nil (rep-bytes (v128-zero) 1000 (list 12 0))) (fbody nil (rep-bytes (v128-zero) 1000 (append (i32c 1) (list 13 0))))
+          (fbody nil (rep-bytes (v128-zero) 1000 (append (i32c 0) (list 14 1 0 0)))))))
+
+;; Module importing env.wide ([1000 v128] -> []): f0 pushes 1000 v128 values (4000 slots), calls it and returns 42,
+;; and f1 pushes them and reaches it by return_call.
+(def- wide-host-mod () -> str
+  (wmod (list (ft (repeat-vt 123 1000 nil) nil) (ft nil (list 127)) (ft nil nil)) (list (append (nm "env") (nm "wide") (list 0 0)))
+    (list 1 2) nil nil nil nil (list (ex "f0" 0 1) (ex "f1" 0 2)) -1 nil -1
+    (list (fbody nil (rep-bytes (v128-zero) 1000 (append (list 16 0) (i32c 42)))) (fbody nil (rep-bytes (v128-zero) 1000 (list 18 0))))
+    nil))
+
+;; Host accepting any arguments and returning no results.
+(def- host-none ((args (list w/WasmVal))) -> (r/Result (list w/WasmVal) str)
+  (r/Ok nil))
+
+;; Fuel left after calling fname with args under fuel, or the error.
+(def- fuel-left ((bytes str) (fname str) (args (list w/WasmVal)) (fuel i64)) -> str
+  (fuel-left-with bytes (map) fname args fuel))
+
+;; Fuel left after calling fname of bytes instantiated with hosts, with args under fuel, or the error.
+(def- fuel-left-with ((bytes str) (hosts (map str w/HostFn)) (fname str) (args (list w/WasmVal)) (fuel i64)) -> str
+  (match (w/wasm-invoke-fuel (inst-of bytes hosts) fname args fuel)
+    ((r/Ok o) (str (w/wasmoutcome-fuel o)))
+    ((r/Err e) e)))
+
+;; Fuel and value-stack bounds match the interpreter's work and space: a call zeroing its locals, a branch, return or
+;; catch exit moving its operands, a host call passing its argument and result slots, a throw passing enclosing try
+;; regions and a handler copying its payload cost one more unit of fuel per 64 slots or per region, and neither a
+;; catch_all record nor an exported call claims stack slots it never uses.
+(def- t-work-bounds ((tl Tally)) -> Tally
+  (let ((zm (zero-locals-mod))
+        (mm (move-operands-mod))
+        (nt (nested-try-mod 1000))
+        (rp (rethrow-payload-mod))
+        (ce (catch-exit-mod))
+        (rm (return-mod))
+        (wh (wide-host-mod))
+        (hosts (map "env.wide" host-none))
+        (zero (list (w/wasm-i32 0)))
+        (one (list (w/wasm-i32 1))))
+    (->> tl
+      (ck "calls zeroing 200000 local slots run out of fuel" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of zm (map)) "f0" (list (w/wasm-i32 100)) 100000)))
+      (ck "fuel of a call zeroing 200000 local slots" "96867" (fuel-left zm "f0" one 100000))
+      (ck "fuel of a call zeroing 200000 local slots, exactly enough" "" (out-str (w/wasm-invoke-fuel (inst-of zm (map)) "f0" one 3133)))
+      (ck "fuel of a call zeroing 200000 local slots, one short" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of zm (map)) "f0" one 3132)))
+      (ck "branches moving 4000 operand slots run out of fuel" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of mm (map)) "f0" (list (w/wasm-i32 100)) 5000)))
+      (ck "fuel of a branch moving 4000 operand slots" "97924" (fuel-left mm "f0" (list (w/wasm-i32 2)) 100000))
+      (ck "throw past 1000 non-matching trys runs out of fuel" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of nt (map)) "f0" nil 500)))
+      (ck "fuel of a throw past 1000 non-matching trys" "98997" (fuel-left nt "f0" nil 100000))
+      (ck "rethrows copying a 4000-slot payload run out of fuel" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of rp (map)) "f0" (list (w/wasm-i32 1000)) 20000)))
+      (ck "fuel of handlers copying a 4000-slot payload" "97734" (fuel-left rp "f0" (list (w/wasm-i32 2)) 100000))
+      (ck "fuel of a catch exit moving 4000 result slots" "97931" (fuel-left ce "f0" zero 100000))
+      (ck "fuel of a catch exit moving 4000 result slots, exactly enough" "0" (fuel-left ce "f0" zero 2069))
+      (ck "fuel of a catch exit moving 4000 result slots, one short" "wasm: out of fuel" (fuel-left ce "f0" zero 2068))
+      (ck "fuel of a catch_all exit moving 4000 result slots" "97932" (fuel-left ce "f0" one 100000))
+      (ck "fuel of a catch_all exit moving 4000 result slots, exactly enough" "0" (fuel-left ce "f0" one 2068))
+      (ck "fuel of a catch_all exit moving 4000 result slots, one short" "wasm: out of fuel" (fuel-left ce "f0" one 2067))
+      (ck "fuel of an end returning 4000 result slots" "97934" (fuel-left rm "f0" nil 100000))
+      (ck "fuel of a return moving 4000 result slots" "97934" (fuel-left rm "f1" nil 100000))
+      (ck "fuel of a br to the function frame moving 4000 result slots" "97934" (fuel-left rm "f2" nil 100000))
+      (ck "fuel of a br_if to the function frame moving 4000 result slots" "97933" (fuel-left rm "f3" nil 100000))
+      (ck "fuel of a br_table to the function frame moving 4000 result slots" "97933" (fuel-left rm "f4" nil 100000))
+      (ck "fuel of an end returning 4000 result slots, exactly enough" "0" (fuel-left rm "f0" nil 2066))
+      (ck "fuel of an end returning 4000 result slots, one short" "wasm: out of fuel" (fuel-left rm "f0" nil 2065))
+      (ck "fuel of a br_if returning 4000 result slots, exactly enough" "0" (fuel-left rm "f3" nil 2067))
+      (ck "fuel of a br_if returning 4000 result slots, one short" "wasm: out of fuel" (fuel-left rm "f3" nil 2066))
+      (ck "fuel of a br_table returning 4000 result slots, exactly enough" "0" (fuel-left rm "f4" nil 2067))
+      (ck "fuel of a br_table returning 4000 result slots, one short" "wasm: out of fuel" (fuel-left rm "f4" nil 2066))
+      (ck "fuel of an export returning 4000 result slots" "98937" (fuel-left rm "f5" nil 100000))
+      (ck "fuel of an export returning 4000 result slots, exactly enough" "0" (fuel-left rm "f5" nil 1063))
+      (ck "fuel of an export returning 4000 result slots, one short" "wasm: out of fuel" (fuel-left rm "f5" nil 1062))
+      (ck "fuel of a host call passing 4000 argument slots" "98935" (fuel-left-with wh hosts "f0" nil 100000))
+      (ck "fuel of a host call passing 4000 argument slots, exactly enough" "0" (fuel-left-with wh hosts "f0" nil 1065))
+      (ck "fuel of a host call passing 4000 argument slots, one short" "wasm: out of fuel" (fuel-left-with wh hosts "f0" nil 1064))
+      (ck "fuel of a host return_call passing 4000 argument slots" "98937" (fuel-left-with wh hosts "f1" nil 100000))
+      (ck "catch_all of a 1000-value payload in a frame filling the value stack" "i32:42"
+        (out-str (w/wasm-invoke (inst-of (catch-all-top-mod) (map)) "f0" nil)))
+      (ck "two-parameter export within an exact max-slots" "i32:7"
+        (run-with (w/wasmconfig-with-max-slots (w/wasm-default-config) 6) (add2-mod) (list (w/wasm-i32 3) (w/wasm-i32 4))))
+      (ck "two-parameter export one slot over max-slots" "wasm: call stack exhausted"
+        (run-with (w/wasmconfig-with-max-slots (w/wasm-default-config) 5) (add2-mod) (list (w/wasm-i32 3) (w/wasm-i32 4)))))))
+
 ;; Host imports, instance persistence, memory access and the value helpers.
 (def- t-api ((tl Tally)) -> Tally
   (let* ((hm (host-mod))
@@ -1191,7 +1346,8 @@
               (t-vcases (all-vcases))
               (t-limits)
               (t-api)
-              (t-review))))
+              (t-review)
+              (t-work-bounds))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
