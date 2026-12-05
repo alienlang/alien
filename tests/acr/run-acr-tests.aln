@@ -210,7 +210,9 @@
          (err (at res 2))
          (ms (at res 3)))
     (cond
-      ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
+      ;; A migrate tier passes only when t56 reports the live io_uring -> epoll migration itself.
+      ((and (fx= rc 0) (s/contains out (cat "PASS " name))
+            (or (not migration-p) (s/contains out "live migration to epoll")))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
          (let* ((fallback-p (and t56-p (s/contains out "backend=epoll-fallback")))
@@ -689,6 +691,8 @@
                                  "t_r14_acr_fanout_churn"
                                  "t_r15_acr_timer_handoff_race"
                                  "t_r15_acr_http_churn_rss"
+                                 "t_r15_acr_conc_lazy_timers"
+                                 "t_r15_acr_conc_send_pin"
                                  "t_r28_acr_idle_reclaim"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
