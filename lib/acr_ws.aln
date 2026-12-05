@@ -3,6 +3,8 @@
 ;;; RFC 6455 framing (7/16/64-bit lengths, client masking, server enforcement,
 ;;; fragmentation reassembly, Ping->Pong auto-reply, Close handshake), and
 ;;; full-duplex-safe actor-native connections over lib/acr_net.aln & lib/acr_supervisor.aln.
+;;; WSS (WebSocket over TLS 1.3) support via lib/acr_tls.aln threading immutable TLSConnection
+;;; state through dedicated reader/writer actors (never reusing AEAD nonces).
 ;;; Usage:
 ;;;   (import acr_ws :as ws)
 ;;;   Compile with: build/alien --acr --strict-types --lib-dir lib --file app.aln ...
@@ -32,9 +34,14 @@
     acr-ws-ping
     acr-ws-recv
     acr-ws-recv-timeout
-    acr-ws-close)
+    acr-ws-close
+    acr-wss-serve
+    acr-wss-serve-opts
+    acr-wss-connect-pinned
+    acr-wss-connect-ca)
   (import acr_net :as net)
   (import acr_supervisor :as sup)
+  (import acr_tls :as tls)
 
   ;; ---------------------------------------------------------------------------
   ;; Public Data Structures
@@ -91,19 +98,24 @@
   (data WsWriterCmd
     (WsWriteFrame (reply-to (pid WsWriterReply)) (opcode i64) (fin bool) (payload str))
     (WsWriteClose (reply-to (pid WsWriterReply)) (code i64) (reason str) (shutdown-fd bool))
-    (WsWriterStop (reply-to (pid WsWriterReply))))
+    (WsWriterStop (reply-to (pid WsWriterReply)))
+    (WsWriteKeyUpdate))
 
   ;; Reply from writer actor confirming whether the frame/close completed, tagged with writer pid.
   (data WsWriterReply
     (WsWriteAck (from (pid WsWriterCmd)) (ok bool) (already-closed bool)))
 
   ;; Messages sent to a connection's dedicated reader actor.
+  ;; WsReaderPumpData / WsReaderPumpEof carry decrypted plaintext from a WSS connection's TLS pump.
   (data WsReaderCmd
     (WsReadMsg (reply-to (pid WsReaderReply)) (timeout-ms i64))
     (WsReaderDrainClose (reply-to (pid WsReaderReply)) (timeout-ms i64))
-    (WsReaderStop (reply-to (pid WsReaderReply))))
+    (WsReaderStop (reply-to (pid WsReaderReply)))
+    (WsReaderPumpData (chunk str))
+    (WsReaderPumpEof))
 
   ;; Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
+  ;; Callers drain stale answers and kill a reader that misses its deadline, so tags never go stale.
   (data WsReaderReply
     (WsReadAns (from (pid WsReaderCmd)) (msg (? WsMessage))))
 
@@ -819,8 +831,15 @@
   ;; 7. Dedicated Full-Duplex Writer & Reader Connection Actors
   ;; ---------------------------------------------------------------------------
 
+  ;; Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
+  (def- ws-flush-write-acks () -> bool !actors
+    (recv-match
+      ((WsWriteAck _ _ _) (ws-flush-write-acks))
+      ((:after 0) t)))
+
   ;; Synchronously request writer actor to transmit one frame, returning t on success.
   (def- writer-send-frame ((writer (pid WsWriterCmd)) (opcode i64) (fin bool) (payload str)) -> bool !actors
+    (ws-flush-write-acks)
     (let ((me (self)))
       (send writer (WsWriteFrame me opcode fin payload))
       (recv-match
@@ -829,6 +848,7 @@
 
   ;; Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
   (def- writer-send-close-ack ((writer (pid WsWriterCmd)) (code i64) (reason str) (shutdown-fd bool)) -> WsWriterReply !actors
+    (ws-flush-write-acks)
     (let ((me (self)))
       (send writer (WsWriteClose me code reason shutdown-fd))
       (recv-match
@@ -972,6 +992,20 @@
               (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
                 opcode (len payload) (if (fx= (len payload) 0) nil (list payload))))))))))
 
+  ;; After this side sent Close, keep reading (discarding in-flight data and Pong messages) until the
+  ;; peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
+  (def- ws-drain-close-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
+                             (writer (pid WsWriterCmd)) (deadline-ns i64)) -> (? WsMessage) (!io !actors)
+    (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
+      (if (fx<= rem-ms 0)
+        nil
+        (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes rem-ms writer 0 0 nil))
+               (msg (wsreadstep-msg step)))
+          (cond
+            ((or (null msg) (wsreadstep-terminal step)) msg)
+            ((or (eq (wsmessage-kind msg) 'close) (eq (wsmessage-kind msg) 'error)) msg)
+            (t (ws-drain-close-loop fd (wsreadstep-next-buf step) is-client max-frame-bytes writer deadline-ns)))))))
+
   ;; Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
   ;; Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
   (def- ws-reader-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
@@ -996,8 +1030,9 @@
            (progn
              (send reply-to (WsReadAns rself nil))
              'stopped)
-           (let ((step (ws-read-message-loop fd buf is-client max-frame-bytes timeout-ms writer 0 0 nil)))
-             (send reply-to (WsReadAns rself (wsreadstep-msg step)))
+           (let ((msg (ws-drain-close-loop fd buf is-client max-frame-bytes writer
+                        (+ (sys-time-ns) (* timeout-ms 1000000)))))
+             (send reply-to (WsReadAns rself msg))
              'stopped)))
         ((WsReaderStop reply-to)
          (send reply-to (WsReadAns rself nil))
@@ -1191,25 +1226,59 @@
       nil
       (writer-send-frame (wsconn-writer conn) 9 t payload)))
 
+  ;; Discard reader answers left over from an earlier call; receives are synchronous, so none are current.
+  (def- ws-flush-read-answers () -> bool !actors
+    (recv-match
+      ((WsReadAns _ _) (ws-flush-read-answers))
+      ((:after 0) t)))
+
+  ;; Retire a reader that missed its answer deadline: kill it, wait for its 'down so it can send nothing
+  ;; more, then drop any answer it sent meanwhile, so a late answer can never satisfy a later receive.
+  (def- ws-abandon-reader ((reader (pid WsReaderCmd))) -> bool !actors
+    (monitor reader)
+    (sup/exit-actor reader 'kill)
+    (recv-match
+      ((list 'down p _) :when (equal p reader) t)
+      ((:after 1000) nil))
+    (ws-flush-read-answers))
+
   ;; Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-  ;; Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout.
+  ;; Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
+  ;; answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
   (def acr-ws-recv-timeout ((conn WsConn) (timeout-ms i64)) -> (? WsMessage) !actors
     (let ((me (self))
           (reader (wsconn-reader conn)))
+      (ws-flush-read-answers)
       (send reader (WsReadMsg me timeout-ms))
       (if (fx< timeout-ms 0)
         (recv-match
           ((WsReadAns from msg) :when (equal from reader) msg))
         (recv-match
           ((WsReadAns from msg) :when (equal from reader) msg)
-          ((:after (fx+ timeout-ms 5000)) nil)))))
+          ((:after (fx+ timeout-ms 5000))
+           (ws-abandon-reader reader)
+           nil)))))
 
   ;; Receive the next WebSocket message using the connection's configured read timeout.
   (def acr-ws-recv ((conn WsConn)) -> (? WsMessage) !actors
     (acr-ws-recv-timeout conn (wsconn-timeout-ms conn)))
 
+  ;; Abandon a wedged Close handshake: kill the reader (and with it any TLS pump) and queue WsWriterStop,
+  ;; which the writer runs as soon as its bounded in-progress write returns, closing the socket exactly once.
+  (def- ws-force-teardown ((conn WsConn)) -> bool !actors
+    (let ((me (self))
+          (writer (wsconn-writer conn))
+          (reader (wsconn-reader conn)))
+      (sup/exit-actor reader 'kill)
+      (send writer (WsWriterStop me))
+      (recv-match
+        ((list 'down p _) :when (equal p reader) t)
+        ((:after 1000) nil))
+      (ws-flush-read-answers)))
+
   ;; Perform a clean, idempotent RFC 6455 Close handshake (validating UTF-8 reason and wire close code),
-  ;; stop helper actors, drain monitor notices, and close fd.
+  ;; stop helper actors, drain monitor notices, and close fd. Returns nil for an invalid code/reason or
+  ;; when the writer could not finish within 5 s (the connection is then torn down forcibly).
   (def acr-ws-close ((conn WsConn) (code i64) (reason str)) -> bool !actors
     (if (or (not (ws-valid-utf8-p reason))
             (and (fx<= code 0) (fx> (len reason) 0))
@@ -1218,6 +1287,8 @@
       (let ((me (self))
             (writer (wsconn-writer conn))
             (reader (wsconn-reader conn)))
+        (ws-flush-read-answers)
+        (ws-flush-write-acks)
         (monitor writer)
         (monitor reader)
         (send writer (WsWriteClose me code reason nil))
@@ -1226,32 +1297,37 @@
                           (if already 'already 'sent))
                          ((list 'down p _) :when (equal p writer) 'dead)
                          ((:after 5000) 'timeout))))
-          (if (eq w-state 'dead)
-            (progn
-              (recv-match
-                ((list 'down p _) :when (equal p reader) t)
-                ((:after 50) t))
-              t)
-            (progn
-              (if (eq w-state 'sent)
-                (send reader (WsReaderDrainClose me 500))
-                (send reader (WsReaderStop me)))
-              (recv-match
-                ((WsReadAns from _) :when (equal from reader) t)
-                ((list 'down p _) :when (equal p reader) t)
-                ((:after 600) nil))
-              (send writer (WsWriterStop me))
-              (recv-match
-                ((WsWriteAck from _ _) :when (equal from writer) t)
-                ((list 'down p _) :when (equal p writer) t)
-                ((:after 2000) nil))
-              (recv-match
-                ((list 'down p _) :when (equal p writer) t)
-                ((:after 200) nil))
-              (recv-match
-                ((list 'down p _) :when (equal p reader) t)
-                ((:after 200) nil))
-              t))))))
+          (cond
+            ((eq w-state 'dead)
+             (recv-match
+               ((list 'down p _) :when (equal p reader) t)
+               ((:after 50) t))
+             t)
+            ((eq w-state 'timeout)
+             (ws-force-teardown conn)
+             nil)
+            (t
+             (if (eq w-state 'sent)
+               (send reader (WsReaderDrainClose me 500))
+               (send reader (WsReaderStop me)))
+             (let ((answered (recv-match
+                               ((WsReadAns from _) :when (equal from reader) t)
+                               ((list 'down p _) :when (equal p reader) t)
+                               ((:after 1500) nil))))
+               (if answered nil (sup/exit-actor reader 'kill)))
+             (send writer (WsWriterStop me))
+             (recv-match
+               ((WsWriteAck from _ _) :when (equal from writer) t)
+               ((list 'down p _) :when (equal p writer) t)
+               ((:after 2000) nil))
+             (recv-match
+               ((list 'down p _) :when (equal p writer) t)
+               ((:after 200) nil))
+             (recv-match
+               ((list 'down p _) :when (equal p reader) t)
+               ((:after 200) nil))
+             (ws-flush-read-answers)
+             t))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 10. Supervised Green-Actor WebSocket Server (acr-ws-serve)
@@ -1435,4 +1511,745 @@
       (recv-match
         ((WsReaperStopped p) :when (equal p reaper) 'ok)
         ((:after 5000) 'timeout))
-      t)))
+      t))
+
+  ;; ===========================================================================
+  ;; 11. WSS (WebSocket over TLS 1.3) Transport Layer
+  ;; ===========================================================================
+  ;; TLS state ownership after the upgrade: the writer actor alone owns the sending half (it encrypts every
+  ;; frame and finally sends close_notify with its latest state), and a pump actor owns the receiving half,
+  ;; reading with no timeout because a TLS read that returns nil is terminal and is never retried. The pump
+  ;; forwards plaintext to the reader under a credit window, and the reader does all WebSocket framing on
+  ;; buffered plaintext, so a receive timeout never discards TLS record state.
+
+  ;; Result of reading an HTTP Upgrade header block from a TLS stream; both carry the latest TLS state.
+  (data WssTlsHdr
+    (WssTlsHdrOk (tconn tls/TLSConnection) (block str) (rest str))
+    (WssTlsHdrErr (tconn tls/TLSConnection) (tag sym) (detail str)))
+
+  ;; Result of parsing one WebSocket frame from buffered plaintext: bytes still needed past the offset,
+  ;; a complete frame and the bytes it used, or a protocol error with its close code.
+  (data WssParse
+    (WssParseNeed (need i64))
+    (WssParseFrame (fin bool) (opcode i64) (payload str) (used i64))
+    (WssParseErr (code i64) (detail str)))
+
+  ;; Messages accepted by a WSS TLS pump actor: credits returned by the reader as it consumes chunks.
+  (data WssPumpCmd
+    (WssPumpCredit (n i64)))
+
+  ;; WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
+  ;; count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+  (struct WssRd
+    (buf str)
+    (off i64)
+    (pend (list str))
+    (pend-len i64)
+    (need i64)
+    (frag-op i64)
+    (frag-len i64)
+    (frag-parts (list str))
+    (frag-count i64)
+    (eof bool)
+    (closed bool))
+
+  ;; One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
+  (struct WssRdOut
+    (st WssRd)
+    (msg (? WsMessage)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11a. TLS Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract the underlying TCP socket descriptor from a TLSConnection.
+  (def- wss-tls-fd ((conn tls/TLSConnection)) -> i64
+    (match conn
+      ((tls/TLSConnection f _ _ _ _ _ _ _ _ _ _) f)))
+
+  ;; Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
+  ;; is applied, which lets the pump notice an update the writer may owe.
+  (def- wss-peer-secret ((conn tls/TLSConnection)) -> str
+    (match conn
+      ((tls/TLSConnection _ client _ _ _ _ _ _ c-secret s-secret _) (if client s-secret c-secret))))
+
+  ;; True when the TLS state records that this endpoint owes the peer a KeyUpdate.
+  (def- wss-update-owed-p ((conn tls/TLSConnection)) -> bool
+    (tls/acr-tls-update-owed conn))
+
+  ;; Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
+  (def- wss-tls-write-all ((conn tls/TLSConnection) (data str)) -> (? tls/TLSConnection) !io
+    (tls/acr-tls-write conn data))
+
+  ;; Milliseconds left before an absolute deadline (at least 1 while time remains, 0 once expired).
+  (def- wss-ms-left ((deadline-ns i64)) -> i64 !io
+    (let ((left (- deadline-ns (sys-time-ns))))
+      (if (<= left 0) 0 (+ (/ left 1000000) 1))))
+
+  ;; Absolute deadline for a relative timeout, or -1 for an infinite (negative) timeout.
+  (def- wss-deadline ((timeout-ms i64)) -> i64 !io
+    (if (fx< timeout-ms 0) -1 (+ (sys-time-ns) (* timeout-ms 1000000))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11b. TLS HTTP Header Reading (single deadline across all reads)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read HTTP headers from TLS until "\r\n\r\n" (bounded by max-bytes and one absolute deadline). A nil
+  ;; TLS read is terminal, so every error returns the latest state for the caller to close.
+  (def- wss-tls-read-http-hdr ((conn tls/TLSConnection) (buf str) (max-bytes i64)
+                               (deadline-ns i64) (scan-from i64) (empty-budget i64)) -> WssTlsHdr !io
+    (let* ((blen (len buf))
+           (idx (if (fx= blen 0) -1 (string-find buf "\r\n\r\n" scan-from))))
+      (cond
+        ((fx>= idx 0)
+         (if (fx> idx max-bytes)
+           (WssTlsHdrErr conn 'too-large "header too large")
+           (let ((after (fx+ idx 4)))
+             (WssTlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+        ((fx>= blen (fx+ max-bytes 4))
+         (WssTlsHdrErr conn 'too-large "header too large"))
+        (t
+         (let ((ms (wss-ms-left deadline-ns)))
+           (if (fx<= ms 0)
+             (WssTlsHdrErr conn 'timeout "header read timeout")
+             (let ((rd (tls/acr-tls-read conn ms)))
+               (cond
+                 ((null rd) (WssTlsHdrErr conn 'eof "tls read failed"))
+                 ((not (stringp (cdr rd))) (WssTlsHdrErr (car rd) 'eof "unexpected eof in headers"))
+                 ((fx= (len (cdr rd)) 0)
+                  (if (fx<= empty-budget 0)
+                    (WssTlsHdrErr (car rd) 'eof "empty record flood")
+                    (wss-tls-read-http-hdr (car rd) buf max-bytes deadline-ns scan-from (fx- empty-budget 1))))
+                 (t
+                  (wss-tls-read-http-hdr (car rd) (cat buf (cdr rd)) max-bytes deadline-ns
+                    (if (fx> blen 3) (fx- blen 3) 0) 32))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11c. Pure Frame Parsing over Buffered Plaintext
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finish parsing once header and payload length are known: wait for the whole frame, then unmask it.
+  (def- wss-parse-body ((buf str) (off i64) (n i64) (fin bool) (opcode i64) (masked bool)
+                        (hlen i64) (plen i64)) -> WssParse
+    (let* ((mlen (if masked 4 0))
+           (total (fx+ (fx+ hlen mlen) plen)))
+      (if (fx< n total)
+        (WssParseNeed total)
+        (let* ((pstart (fx+ off (fx+ hlen mlen)))
+               (raw (sub buf pstart (fx+ pstart plen))))
+          (WssParseFrame fin opcode
+            (if masked (ws-xor-mask raw (sub buf (fx+ off hlen) (fx+ off (fx+ hlen 4)))) raw)
+            total)))))
+
+  ;; Parse and validate one RFC 6455 frame at buf[off..]: RSV, opcode, control-frame FIN and length,
+  ;; mask direction, minimal length encoding, and max-frame-bytes, reporting errors as soon as known.
+  (def- wss-parse-frame ((buf str) (off i64) (is-client bool) (max-frame-bytes i64)) -> WssParse
+    (let ((n (fx- (len buf) off)))
+      (if (fx< n 2)
+        (WssParseNeed 2)
+        (let* ((b0 (byte buf off))
+               (b1 (byte buf (fx+ off 1)))
+               (fin (not (fx= (fxand b0 128) 0)))
+               (rsv (fxand b0 112))
+               (opcode (fxand b0 15))
+               (masked (not (fx= (fxand b1 128) 0)))
+               (len7 (fxand b1 127))
+               (is-ctrl (fx>= opcode 8))
+               (hlen (cond ((fx= len7 126) 4) ((fx= len7 127) 10) (t 2))))
+          (cond
+            ((not (fx= rsv 0)) (WssParseErr 1002 "non-zero RSV bits"))
+            ((not (ws-valid-opcode-p opcode)) (WssParseErr 1002 "unsupported opcode"))
+            ((and is-ctrl (not fin)) (WssParseErr 1002 "fragmented control frame"))
+            ((and is-ctrl (fx> len7 125)) (WssParseErr 1002 "control frame payload > 125"))
+            ((and (not is-client) (not masked)) (WssParseErr 1002 "unmasked client frame"))
+            ((and is-client masked) (WssParseErr 1002 "masked server frame"))
+            ((fx<= len7 125)
+             (if (fx> len7 max-frame-bytes)
+               (WssParseErr 1009 "frame exceeds max-frame-bytes")
+               (wss-parse-body buf off n fin opcode masked 2 len7)))
+            ((fx< n hlen) (WssParseNeed hlen))
+            ((fx= len7 126)
+             (let ((plen (u16-be-at buf (fx+ off 2))))
+               (cond
+                 ((fx< plen 126) (WssParseErr 1002 "non-minimal 16-bit payload length"))
+                 ((fx> plen max-frame-bytes) (WssParseErr 1009 "frame exceeds max-frame-bytes"))
+                 (t (wss-parse-body buf off n fin opcode masked 4 plen)))))
+            (t
+             (let ((hi (u32-be-at buf (fx+ off 2)))
+                   (lo (u32-be-at buf (fx+ off 6)))
+                   (max-hi (fxshr max-frame-bytes 32))
+                   (max-lo (fxand max-frame-bytes 4294967295)))
+               (cond
+                 ((not (fx= (fxand hi 2147483648) 0)) (WssParseErr 1002 "64-bit payload length has MSB set"))
+                 ((and (fx= hi 0) (fx< lo 65536)) (WssParseErr 1002 "non-minimal 64-bit payload length"))
+                 ((or (fx> hi max-hi) (and (fx= hi max-hi) (fx> lo max-lo)))
+                  (WssParseErr 1009 "frame exceeds max-frame-bytes"))
+                 (t (wss-parse-body buf off n fin opcode masked 10 (fxor (fxshl hi 32) lo)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11d. WSS Reader Buffering and Message Reassembly
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum frames (including empty continuations) in one fragmented message.
+  (def- wss-max-fragments () -> i64 65536)
+
+  ;; Plaintext chunks the pump may forward before it must wait for reader credit.
+  (def- wss-pump-window () -> i64 16)
+
+  ;; Fresh reader state holding the plaintext left over from the HTTP upgrade.
+  (def- wss-rd-init ((leftover str)) -> WssRd
+    (make-wssrd leftover 0 nil 0 2 0 0 nil 0 nil nil))
+
+  ;; Copy a reader state with new buffer position, need, and fragment state.
+  (def- wss-rd-with ((st WssRd) (buf str) (off i64) (need i64) (frag-op i64) (frag-len i64)
+                     (frag-parts (list str)) (frag-count i64)) -> WssRd
+    (make-wssrd buf off (wssrd-pend st) (wssrd-pend-len st) need frag-op frag-len frag-parts frag-count
+      (wssrd-eof st) (wssrd-closed st)))
+
+  ;; Terminal reader state: every buffer released and further reads answered with nil.
+  (def- wss-rd-closed ((st WssRd)) -> WssRd
+    (make-wssrd "" 0 nil 0 2 0 0 nil 0 t t))
+
+  ;; Join pending chunks onto the unread tail of buf in one copy.
+  (def- wss-rd-compact ((st WssRd)) -> WssRd
+    (let* ((buf (wssrd-buf st))
+           (tail (sub buf (wssrd-off st) (len buf))))
+      (make-wssrd (bytes-concat (cons tail (reverse (wssrd-pend st)))) 0 nil 0 (wssrd-need st)
+        (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
+        (wssrd-eof st) (wssrd-closed st))))
+
+  ;; Queue one plaintext chunk from the pump without copying the buffer.
+  (def- wss-rd-add-chunk ((st WssRd) (chunk str)) -> WssRd
+    (make-wssrd (wssrd-buf st) (wssrd-off st) (cons chunk (wssrd-pend st)) (fx+ (wssrd-pend-len st) (len chunk))
+      (wssrd-need st) (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st)
+      (wssrd-eof st) (wssrd-closed st)))
+
+  ;; Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
+  (def- wss-rd-set-eof ((st WssRd)) -> WssRd
+    (make-wssrd (wssrd-buf st) (wssrd-off st) (wssrd-pend st) (wssrd-pend-len st) (wssrd-need st)
+      (wssrd-frag-op st) (wssrd-frag-len st) (wssrd-frag-parts st) (wssrd-frag-count st) t (wssrd-closed st)))
+
+  ;; Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
+  ;; a backpressured writer cannot stretch a receive past its deadline.
+  (def- wss-post-frame ((writer (pid WsWriterCmd)) (opcode i64) (payload str)) -> bool !actors
+    (let (((me (pid WsWriterReply)) (self)))
+      (send writer (WsWriteFrame me opcode t payload))))
+
+  ;; Queue a Close frame (at most once per connection) on the writer, optionally closing the transport.
+  (def- wss-post-close ((writer (pid WsWriterCmd)) (code i64) (reason str) (shutdown bool)) -> bool !actors
+    (let (((me (pid WsWriterReply)) (self)))
+      (send writer (WsWriteClose me code reason shutdown))))
+
+  ;; Fail the connection with a protocol error: queue the Close and deliver a terminal 'error message.
+  (def- wss-rd-fail ((writer (pid WsWriterCmd)) (code i64) (detail str)) -> WssRdOut !actors
+    (wss-post-close writer code detail nil)
+    (make-wssrdout (wss-rd-closed (wss-rd-init "")) (make-wsmessage 'error detail code)))
+
+  ;; Handle a validated peer Close frame: check status code and UTF-8 reason, echo Close, and finish.
+  (def- wss-rd-close-frame ((writer (pid WsWriterCmd)) (payload str)) -> WssRdOut !actors
+    (let ((plen (len payload))
+          (done (wss-rd-closed (wss-rd-init ""))))
+      (cond
+        ((fx= plen 0)
+         (wss-post-close writer 0 "" nil)
+         (make-wssrdout done (make-wsmessage 'close "" 1005)))
+        ((fx= plen 1) (wss-rd-fail writer 1002 "invalid close payload length"))
+        (t
+         (let ((code (u16-be-at payload 0))
+               (reason (if (fx> plen 2) (sub payload 2 plen) "")))
+           (cond
+             ((not (ws-valid-close-code-p code)) (wss-rd-fail writer 1002 "invalid close status code"))
+             ((not (ws-valid-utf8-p reason)) (wss-rd-fail writer 1007 "invalid UTF-8 in close reason"))
+             (t
+              (wss-post-close writer code reason nil)
+              (make-wssrdout done (make-wsmessage 'close reason code)))))))))
+
+  ;; Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
+  ;; chunk consumed; on timeout the state is returned unchanged with a nil message.
+  (def- wss-rd-wait ((st WssRd) (is-client bool) (max-frame-bytes i64) (writer (pid WsWriterCmd))
+                     (pump (? (pid WssPumpCmd))) (deadline-ns i64)) -> WssRdOut (!io !actors)
+    (let ((ms (if (< deadline-ns 0) -1 (wss-ms-left deadline-ns))))
+      (cond
+        ((fx= ms 0) (make-wssrdout st nil))
+        ((fx< ms 0)
+         (recv-match
+           ((WsReaderPumpData chunk)
+            (if (null pump) nil (send pump (WssPumpCredit 1)))
+            (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
+           ((WsReaderPumpEof)
+            (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))))
+        (t
+         (recv-match
+           ((WsReaderPumpData chunk)
+            (if (null pump) nil (send pump (WssPumpCredit 1)))
+            (wss-rd-next (wss-rd-add-chunk st chunk) is-client max-frame-bytes writer pump deadline-ns))
+           ((WsReaderPumpEof)
+            (wss-rd-next (wss-rd-set-eof st) is-client max-frame-bytes writer pump deadline-ns))
+           ((:after ms) (make-wssrdout st nil)))))))
+
+  ;; Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
+  ;; reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+  (def- wss-rd-frame ((st WssRd) (fin bool) (opcode i64) (payload str) (used i64) (is-client bool)
+                      (max-frame-bytes i64) (writer (pid WsWriterCmd)) (pump (? (pid WssPumpCmd)))
+                      (deadline-ns i64)) -> WssRdOut (!io !actors)
+    (let* ((frag-op (wssrd-frag-op st))
+           (frag-len (wssrd-frag-len st))
+           (parts (wssrd-frag-parts st))
+           (fcount (wssrd-frag-count st))
+           (buf (wssrd-buf st))
+           (off1 (fx+ (wssrd-off st) used))
+           (plen (len payload)))
+      (cond
+        ((fx= opcode 9)
+         (wss-post-frame writer 10 payload)
+         (wss-rd-next (wss-rd-with st buf off1 2 frag-op frag-len parts fcount)
+           is-client max-frame-bytes writer pump deadline-ns))
+        ((fx= opcode 10)
+         (let ((st1 (wss-rd-with st buf off1 2 frag-op frag-len parts fcount)))
+           (if (fx> frag-op 0)
+             (wss-rd-next st1 is-client max-frame-bytes writer pump deadline-ns)
+             (make-wssrdout st1 (make-wsmessage 'pong payload 0)))))
+        ((fx= opcode 8) (wss-rd-close-frame writer payload))
+        ((fx= opcode 0)
+         (cond
+           ((fx= frag-op 0) (wss-rd-fail writer 1002 "unexpected continuation frame"))
+           ((fx> plen (fx- max-frame-bytes frag-len))
+            (wss-rd-fail writer 1009 "fragmented message exceeds max-frame-bytes"))
+           ((fx>= fcount (wss-max-fragments))
+            (wss-rd-fail writer 1009 "fragmented message has too many frames"))
+           (fin
+            (let ((full (bytes-concat (reverse (if (fx= plen 0) parts (cons payload parts))))))
+              (if (and (fx= frag-op 1) (not (ws-valid-utf8-p full)))
+                (wss-rd-fail writer 1007 "invalid UTF-8 in text message")
+                (make-wssrdout (wss-rd-with st buf off1 2 0 0 nil 0)
+                  (make-wsmessage (if (fx= frag-op 1) 'text 'binary) full 0)))))
+           (t
+            (wss-rd-next (wss-rd-with st buf off1 2 frag-op (fx+ frag-len plen)
+                           (if (fx= plen 0) parts (cons payload parts)) (fx+ fcount 1))
+              is-client max-frame-bytes writer pump deadline-ns))))
+        ((fx> frag-op 0) (wss-rd-fail writer 1002 "data frame interleaved in fragmented message"))
+        (fin
+         (if (and (fx= opcode 1) (not (ws-valid-utf8-p payload)))
+           (wss-rd-fail writer 1007 "invalid UTF-8 in text frame")
+           (make-wssrdout (wss-rd-with st buf off1 2 0 0 nil 0)
+             (make-wsmessage (if (fx= opcode 1) 'text 'binary) payload 0))))
+        (t
+         (wss-rd-next (wss-rd-with st buf off1 2 opcode plen (if (fx= plen 0) nil (list payload)) 1)
+           is-client max-frame-bytes writer pump deadline-ns)))))
+
+  ;; Produce the next complete message from buffered plaintext, pulling pump chunks until the deadline.
+  ;; Pending chunks are joined only once enough bytes for the next parse step have arrived.
+  (def- wss-rd-next ((st WssRd) (is-client bool) (max-frame-bytes i64) (writer (pid WsWriterCmd))
+                     (pump (? (pid WssPumpCmd))) (deadline-ns i64)) -> WssRdOut (!io !actors)
+    (let ((avail (fx+ (fx- (len (wssrd-buf st)) (wssrd-off st)) (wssrd-pend-len st))))
+      (cond
+        ((wssrd-closed st) (make-wssrdout st nil))
+        ((and (not (null (wssrd-pend st))) (fx>= avail (wssrd-need st)))
+         (wss-rd-next (wss-rd-compact st) is-client max-frame-bytes writer pump deadline-ns))
+        (t
+         (match (wss-parse-frame (wssrd-buf st) (wssrd-off st) is-client max-frame-bytes)
+           ((WssParseErr code detail) (wss-rd-fail writer code detail))
+           ((WssParseFrame fin opcode payload used)
+            (wss-rd-frame st fin opcode payload used is-client max-frame-bytes writer pump deadline-ns))
+           ((WssParseNeed k)
+            (let ((st1 (wss-rd-with st (wssrd-buf st) (wssrd-off st) k (wssrd-frag-op st) (wssrd-frag-len st)
+                         (wssrd-frag-parts st) (wssrd-frag-count st))))
+              (cond
+                ((and (not (null (wssrd-pend st))) (fx>= avail k))
+                 (wss-rd-next (wss-rd-compact st1) is-client max-frame-bytes writer pump deadline-ns))
+                ((wssrd-eof st) (make-wssrdout (wss-rd-closed st) nil))
+                (t (wss-rd-wait st1 is-client max-frame-bytes writer pump deadline-ns))))))))))
+
+  ;; After the peer's Close was requested, keep reading (discarding in-flight data and Pongs) until the
+  ;; peer's Close, a protocol error, EOF, or the shared deadline.
+  (def- wss-rd-drain ((st WssRd) (is-client bool) (max-frame-bytes i64) (writer (pid WsWriterCmd))
+                      (pump (? (pid WssPumpCmd))) (deadline-ns i64)) -> (? WsMessage) (!io !actors)
+    (let* ((out (wss-rd-next st is-client max-frame-bytes writer pump deadline-ns))
+           (msg (wssrdout-msg out))
+           (st1 (wssrdout-st out)))
+      (cond
+        ((or (null msg) (wssrd-closed st1)) msg)
+        ((or (eq (wsmessage-kind msg) 'close) (eq (wsmessage-kind msg) 'error)) msg)
+        (t (wss-rd-drain st1 is-client max-frame-bytes writer pump deadline-ns)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11e. WSS Pump, Writer, and Reader Actors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collect returned credits without blocking, then block for credit while the window is full; a dead
+  ;; reader never returns credit, but its link then kills the pump.
+  (def- wss-pump-credits ((inflight i64)) -> i64 !actors
+    (if (fx>= inflight (wss-pump-window))
+      (recv-match
+        ((WssPumpCredit n) (wss-pump-credits (fx- inflight n))))
+      (recv-match
+        ((WssPumpCredit n) (wss-pump-credits (fx- inflight n)))
+        ((:after 0) inflight))))
+
+  ;; TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
+  ;; read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
+  ;; forwarding the data that followed, so replies to that data go out under the updated keys.
+  (def- wss-pump-loop ((conn tls/TLSConnection) (reader (pid WsReaderCmd)) (writer (pid WsWriterCmd))
+                       (peer-secret str) (inflight i64)) -> sym (!io !actors)
+    (let* ((credit (wss-pump-credits inflight))
+           (rd (tls/acr-tls-read conn -1)))
+      (cond
+        ((null rd)
+         (send reader (WsReaderPumpEof))
+         'tls-error)
+        ((not (stringp (cdr rd)))
+         (send reader (WsReaderPumpEof))
+         'close-notify)
+        (t
+         (let* ((c1 (car rd))
+                (chunk (cdr rd))
+                (sec1 (wss-peer-secret c1)))
+           (if (and (wss-update-owed-p c1) (not (equal sec1 peer-secret)))
+             (send writer (WsWriteKeyUpdate))
+             nil)
+           (if (fx= (len chunk) 0)
+             (wss-pump-loop c1 reader writer sec1 credit)
+             (progn
+               (send reader (WsReaderPumpData chunk))
+               (wss-pump-loop c1 reader writer sec1 (fx+ credit 1)))))))))
+
+  ;; Dedicated WSS writer actor serializing outgoing frames through TLS (never reuses AEAD nonces). It
+  ;; also answers a KeyUpdate the peer requested and sends close_notify with its latest state.
+  (def- wss-writer-loop ((conn (? tls/TLSConnection)) (is-client bool)
+                         (close-sent bool) (conn-closed bool)
+                         (owner (? (pid WsConnReply)))) -> sym (!io !fs-ro !actors)
+    (let ((wself (self)))
+      (recv-match
+        ((list 'down p reason) :when (and (not (null owner)) (equal p owner))
+         (if (and (eq reason 'normal) (not conn-closed) (not (null conn)))
+           (tls/acr-tls-close conn)
+           nil)
+         'owner-down)
+        ((WsWriteFrame reply-to opcode fin payload)
+         (if (or close-sent conn-closed (null conn))
+           (progn
+             (send reply-to (WsWriteAck wself nil t))
+             (wss-writer-loop conn is-client close-sent conn-closed owner))
+           (let* ((mask4 (if is-client (acr-ws-rand-bytes 4) ""))
+                  (wire (encode-ws-frame opcode fin is-client mask4 payload))
+                  (c1 (wss-tls-write-all conn wire))
+                  (ok (not (null c1))))
+             (send reply-to (WsWriteAck wself ok nil))
+             (wss-writer-loop (if ok c1 conn) is-client close-sent (not ok) owner))))
+        ((WsWriteKeyUpdate)
+         (if (or conn-closed (null conn))
+           (wss-writer-loop conn is-client close-sent conn-closed owner)
+           (let ((c1 (tls/acr-tls-key-update conn nil)))
+             (wss-writer-loop (if (null c1) conn c1) is-client close-sent (null c1) owner))))
+        ((WsWriteClose reply-to code reason shutdown-fd)
+         (let* ((already close-sent)
+                (c1 (if (or close-sent conn-closed (null conn))
+                      conn
+                      (let* ((payload (encode-close-payload code reason))
+                             (mask4 (if is-client (acr-ws-rand-bytes 4) ""))
+                             (wire (encode-ws-frame 8 t is-client mask4 payload)))
+                        (wss-tls-write-all conn wire))))
+                (ok (or close-sent conn-closed (null conn) (not (null c1))))
+                (write-failed (and (not close-sent) (not conn-closed) (not (null conn)) (null c1)))
+                (already-closed (or conn-closed write-failed))
+                (_cl (if (and shutdown-fd (not already-closed) (not (null c1)))
+                       (tls/acr-tls-close c1)
+                       nil))
+                (next-closed (or already-closed shutdown-fd)))
+           (send reply-to (WsWriteAck wself ok already))
+           (wss-writer-loop (if (null c1) conn c1) is-client t next-closed owner)))
+        ((WsWriterStop reply-to)
+         (if (and (not conn-closed) (not (null conn)))
+           (tls/acr-tls-close conn)
+           nil)
+         (send reply-to (WsWriteAck wself t t))
+         'stopped)
+        (_
+         (wss-writer-loop conn is-client close-sent conn-closed owner)))))
+
+  ;; Unlink (so its death cannot propagate back to the reader), kill the pump if still running, and wait
+  ;; briefly for its 'down so it is gone before the writer closes the socket.
+  (def- wss-stop-pump ((pump (? (pid WssPumpCmd)))) -> bool !actors
+    (if (null pump)
+      t
+      (progn
+        (sup/unlink pump)
+        (monitor pump)
+        (sup/exit-actor pump 'kill)
+        (recv-match
+          ((list 'down p _) :when (equal p pump) t)
+          ((:after 1000) nil)))))
+
+  ;; React to the reader reaching a terminal state: stop the pump, and on a client (which has no owning
+  ;; connection actor) ask the writer to close the transport so a dropped handle leaks nothing.
+  (def- wss-rd-terminal ((is-client bool) (writer (pid WsWriterCmd)) (pump (? (pid WssPumpCmd)))
+                         (owner (? (pid WsConnReply)))) -> bool !actors
+    (wss-stop-pump pump)
+    (if (and is-client (null owner))
+      (wss-post-close writer 0 "" t)
+      nil))
+
+  ;; Dedicated WSS reader actor: owns buffered plaintext and reassembly state, answers each request by its
+  ;; deadline, and leaves pump chunks in its mailbox between requests (preserving TLS backpressure).
+  (def- wss-reader-loop ((st WssRd) (is-client bool) (max-frame-bytes i64) (writer (pid WsWriterCmd))
+                         (pump (? (pid WssPumpCmd))) (owner (? (pid WsConnReply)))) -> sym (!io !actors)
+    (let ((rself (self)))
+      (recv-match
+        ((list 'down p _) :when (and (not (null owner)) (equal p owner))
+         (wss-stop-pump pump)
+         'owner-down)
+        ((WsReadMsg reply-to timeout-ms)
+         (let* ((out (wss-rd-next st is-client max-frame-bytes writer pump (wss-deadline timeout-ms)))
+                (st1 (wssrdout-st out))
+                (now-closed (and (wssrd-closed st1) (not (wssrd-closed st)))))
+           (if now-closed (wss-rd-terminal is-client writer pump owner) nil)
+           (send reply-to (WsReadAns rself (wssrdout-msg out)))
+           (wss-reader-loop st1 is-client max-frame-bytes writer (if (wssrd-closed st1) nil pump) owner)))
+        ((WsReaderDrainClose reply-to timeout-ms)
+         (let ((msg (if (wssrd-closed st)
+                      nil
+                      (wss-rd-drain st is-client max-frame-bytes writer pump (wss-deadline timeout-ms)))))
+           (wss-stop-pump pump)
+           (send reply-to (WsReadAns rself msg))
+           'stopped))
+        ((WsReaderStop reply-to)
+         (wss-stop-pump pump)
+         (send reply-to (WsReadAns rself nil))
+         'stopped)
+        ((WsWriteAck _ _ _)
+         (wss-reader-loop st is-client max-frame-bytes writer pump owner))
+        ((list 'down _ _)
+         (wss-reader-loop st is-client max-frame-bytes writer pump owner)))))
+
+  ;; Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
+  ;; linked pump with the receiving half (so killing the reader also stops the pump).
+  (def- wss-make-conn ((conn tls/TLSConnection) (is-client bool) (opts WsOpts) (leftover str)
+                       (path str) (headers (map str str)) (owner (? (pid WsConnReply)))) -> WsConn (!io !fs-ro !actors)
+    (let* ((max-fb (wsopts-max-frame-bytes opts))
+           (rd-tmo (wsopts-read-timeout-ms opts))
+           (fd (wss-tls-fd conn))
+           ((writer (pid WsWriterCmd))
+            (spawn (lambda ()
+              (if (not (null owner)) (monitor owner) nil)
+              (wss-writer-loop conn is-client nil nil owner))
+              nil))
+           ((reader (pid WsReaderCmd))
+            (spawn (lambda ()
+              (if (not (null owner)) (monitor owner) nil)
+              (let* (((rself (pid WsReaderCmd)) (self))
+                     ((pump (pid WssPumpCmd))
+                      (spawn (lambda ()
+                        (sup/link rself)
+                        (wss-pump-loop conn rself writer (wss-peer-secret conn) 0))
+                        nil)))
+                (wss-reader-loop (wss-rd-init leftover) is-client max-fb writer pump owner)))
+              nil)))
+      (make-wsconn fd is-client max-fb rd-tmo writer reader path headers)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11f. WSS Server: HTTP/1.1 Upgrade over TLS
+  ;; ---------------------------------------------------------------------------
+
+  ;; Send an HTTP rejection over TLS, then close with the state returned by that write (never an older
+  ;; one, so close_notify cannot reuse the response's AEAD nonce); a nil write already closed the socket.
+  (def- wss-reject ((conn tls/TLSConnection) (wire str)) -> bool !io
+    (let ((c1 (wss-tls-write-all conn wire)))
+      (if (null c1) nil (tls/acr-tls-close c1))))
+
+  ;; Perform HTTP/1.1 WebSocket Upgrade over an accepted TLS 1.3 connection. On any failure the TLS
+  ;; connection is closed here with its latest state and nil returned; the caller must not close it again.
+  (def- wss-upgrade-impl ((tls-conn tls/TLSConnection) (opts WsOpts)
+                          (owner (? (pid WsConnReply)))) -> (? WsConn) (!io !fs-ro !actors)
+    (let ((rd-tmo (wsopts-read-timeout-ms opts)))
+      (match (wss-tls-read-http-hdr tls-conn "" 16384 (wss-deadline (if (fx> rd-tmo 0) rd-tmo 15000)) 0 32)
+        ((WssTlsHdrErr c1 _ _)
+         (tls/acr-tls-close c1)
+         nil)
+        ((WssTlsHdrOk c1 block rest)
+         (let* ((blen (len block))
+                (first-crlf (string-find block "\r\n" 0))
+                (rline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
+                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
+                (path (if (head-framing-ok-p block) (parse-ws-req-line rline) nil))
+                (hdrs (if (null path) nil (parse-headers-loop block hdr-start blen (map)))))
+           (cond
+             ((or (null path) (null hdrs))
+              (wss-reject c1 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              nil)
+             ((not (equal (get-or hdrs "sec-websocket-version" "") "13"))
+              (wss-reject c1 (cat "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
+                                  "Content-Length: 0\r\nConnection: close\r\n\r\n"))
+              nil)
+             ((not (and (ws-valid-host-p (get-or hdrs "host" ""))
+                        (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
+                        (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
+                        (ws-valid-client-key-p (get-or hdrs "sec-websocket-key" ""))))
+              (wss-reject c1 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              nil)
+             (t
+              (let* ((accept (acr-ws-accept-key (get hdrs "sec-websocket-key")))
+                     (resp (cat "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                "Sec-WebSocket-Accept: " accept "\r\n\r\n"))
+                     (c2 (wss-tls-write-all c1 resp)))
+                (if (null c2)
+                  nil
+                  (wss-make-conn c2 nil opts rest path hdrs owner))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11g. WSS Client: TLS Connect + WS Upgrade
+  ;; ---------------------------------------------------------------------------
+
+  ;; Complete client-side HTTP/1.1 WebSocket Upgrade over an established TLS 1.3 connection, closing the
+  ;; TLS connection with its latest state on any failure.
+  (def- wss-client-upgrade ((tls-conn tls/TLSConnection) (host str) (port i64)
+                            (req-path str) (opts WsOpts)) -> (? WsConn) (!io !fs-ro !actors)
+    (let* ((rd-tmo (wsopts-read-timeout-ms opts))
+           (nonce16 (acr-ws-rand-bytes 16))
+           (ws-key (acr-ws-base64-encode nonce16))
+           (expected-accept (acr-ws-accept-key ws-key))
+           (req (cat "GET " req-path " HTTP/1.1\r\n"
+                     "Host: " host ":" (str port) "\r\n"
+                     "Upgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: " ws-key "\r\n"
+                     "Sec-WebSocket-Version: 13\r\n\r\n"))
+           (c1 (wss-tls-write-all tls-conn req)))
+      (if (null c1)
+        nil
+        (match (wss-tls-read-http-hdr c1 "" 16384 (wss-deadline (if (fx> rd-tmo 0) rd-tmo 15000)) 0 32)
+          ((WssTlsHdrErr c2 _ _)
+           (tls/acr-tls-close c2)
+           nil)
+          ((WssTlsHdrOk c2 block rest)
+           (let* ((blen (len block))
+                  (first-crlf (string-find block "\r\n" 0))
+                  (sline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
+                  (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
+                  (hdrs (if (and (head-framing-ok-p block) (ws-status-101-p sline))
+                          (parse-headers-loop block hdr-start blen (map))
+                          nil)))
+             (if (and (not (null hdrs))
+                      (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
+                      (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
+                      (not (has hdrs "sec-websocket-protocol"))
+                      (not (has hdrs "sec-websocket-extensions"))
+                      (bytes-ct-eq (get-or hdrs "sec-websocket-accept" "") expected-accept))
+               (wss-make-conn c2 t opts rest req-path hdrs nil)
+               (progn (tls/acr-tls-close c2) nil))))))))
+
+  ;; Connect as a WSS client with Ed25519 public key pinning.
+  (def acr-wss-connect-pinned ((host str) (port i64) (path str)
+                               (expected-pub str) (opts WsOpts)) -> (? WsConn) (!io !fs-ro !actors)
+    (let ((req-path (if (fx> (len path) 0) path "/"))
+          (rd-tmo (wsopts-read-timeout-ms opts)))
+      (if (not (and (wire-atom-p host) (wire-atom-p req-path)))
+        nil
+        (let ((tls-conn (tls/acr-tls-connect-pinned host port expected-pub rd-tmo)))
+          (if (null tls-conn)
+            nil
+            (wss-client-upgrade tls-conn host port req-path opts))))))
+
+  ;; Connect as a WSS client with CA-based certificate validation.
+  (def acr-wss-connect-ca ((host str) (port i64) (sni str) (path str)
+                           (ca-pem-or-path str) (opts WsOpts)) -> (? WsConn) (!io !fs-ro !actors)
+    (let ((req-path (if (fx> (len path) 0) path "/")))
+      (if (not (and (wire-atom-p host) (wire-atom-p req-path)))
+        nil
+        (let ((tls-conn (tls/acr-tls-connect-ca host port sni ca-pem-or-path)))
+          (if (null tls-conn)
+            nil
+            (wss-client-upgrade tls-conn host port req-path opts))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11h. WSS Server: Supervised Accept, Per-Connection TLS Handshake + WS Upgrade
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-connection WSS green actor: runs the TLS handshake on the raw socket the reaper already tracks
+  ;; (so a stalled client blocks only itself and is closed on stop), then upgrades and runs the handler.
+  (def- (wss-conn-actor r !e) ((cfd i64) (cert-der str) (priv-seed str)
+                               (handler (fn (WsConn) r !e)) (opts WsOpts)
+                               (reaper (pid WsReaperMsg))) -> sym (!io !fs-ro !actors !e)
+    (let* ((rd-tmo (wsopts-read-timeout-ms opts))
+           (tls-conn (tls/acr-tls-accept-fd cfd cert-der priv-seed (if (fx> rd-tmo 0) rd-tmo 15000))))
+      (if (null tls-conn)
+        (progn
+          (send reaper (WsReaperClosed (self)))
+          'bad-handshake)
+        (let ((ws-conn (wss-upgrade-impl tls-conn opts (self))))
+          (if (null ws-conn)
+            (progn
+              (send reaper (WsReaperClosed (self)))
+              'bad-upgrade)
+            (progn
+              (send reaper (WsReaperTrack (self) (wsconn-writer ws-conn) (wsconn-reader ws-conn)))
+              (funcall handler ws-conn)
+              (acr-ws-close ws-conn 1000 "")
+              (send reaper (WsReaperClosed (self)))
+              'ok))))))
+
+  ;; WSS reaper: takes ownership of each accepted socket before its handshake, spawns its connection
+  ;; actor, and closes sockets / kills helpers of crashed or (on stop) still-running connections.
+  (def- (wss-reaper-loop r !e) ((cert-der str) (priv-seed str)
+                                (handler (fn (WsConn) r !e)) (opts WsOpts)
+                                (reaper-self (pid WsReaperMsg))
+                                (active (map (pid WsConnReply) WsConnTrack))) -> sym (!io !fs-ro !actors !e)
+    (recv-match
+      ((list 'down cpid reason)
+       (if (and (pidp cpid) (has active cpid))
+         (progn
+           (if (not (eq reason 'normal))
+             (ws-reaper-cleanup (get active cpid))
+             nil)
+           (wss-reaper-loop cert-der priv-seed handler opts reaper-self (del active cpid)))
+         (wss-reaper-loop cert-der priv-seed handler opts reaper-self active)))
+      ((WsReaperAccept cfd)
+       (let ((cpid (spawn (lambda () (wss-conn-actor cfd cert-der priv-seed handler opts reaper-self)) nil)))
+         (monitor cpid)
+         (wss-reaper-loop cert-der priv-seed handler opts reaper-self
+           (put active cpid (make-wsconntrack cfd nil nil)))))
+      ((WsReaperTrack cpid writer reader)
+       (if (has active cpid)
+         (let ((tr (get active cpid)))
+           (wss-reaper-loop cert-der priv-seed handler opts reaper-self
+             (put active cpid (make-wsconntrack (wsconntrack-cfd tr) writer reader))))
+         (wss-reaper-loop cert-der priv-seed handler opts reaper-self active)))
+      ((WsReaperClosed cpid)
+       (wss-reaper-loop cert-der priv-seed handler opts reaper-self
+         (if (has active cpid) (del active cpid) active)))
+      ((WsReaperStop reply-to)
+       (let ((pending (ws-reaper-kill-all active (map-keys active)
+                        (make-wspendingdowns (map) (map) (map)))))
+         (ws-reaper-await-downs pending (+ (sys-time-ns) 2000000000)))
+       (send reply-to (WsReaperStopped reaper-self))
+       'stopped)
+      (_
+       (wss-reaper-loop cert-der priv-seed handler opts reaper-self active))))
+
+  ;; Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
+  ;; only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
+  ;; by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
+  (def (acr-wss-serve-opts r !e) ((port i64) (cert-der str) (priv-seed str)
+                                  (handler (fn (WsConn) r !e))
+                                  (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+    (let ((lp (net/acr-tcp-listen-opt port)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (bound-port (cdr lp))
+               (poll-ms (wsopts-accept-poll-ms opts))
+               (reaper (spawn (lambda ()
+                         (wss-reaper-loop cert-der priv-seed handler opts (self) (map)))
+                         nil))
+               (specs (list (list 'wss-listener ws-accept-loop (list lfd reaper poll-ms))))
+               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (_ready (recv-match
+                         ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
+                         ((:after 5000) 'timeout))))
+          (make-wsserver lfd bound-port sup-pid reaper)))))
+
+  ;; Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
+  (def (acr-wss-serve r !e) ((port i64) (cert-der str) (priv-seed str)
+                             (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+    (acr-wss-serve-opts port cert-der priv-seed handler (acr-ws-default-opts))))

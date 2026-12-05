@@ -11,13 +11,6 @@
 (def- xa-acr-a64-starts-with-p (s pfx)
   (and (stringp s) (string-eq-at s 0 pfx)))
 
-;; Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
-(def- xa-acr-a64-asm-root (roots name)
-  (cond
-    ((null roots) nil)
-    ((equal name (car (car roots))) (car roots))
-    (t (xa-acr-a64-asm-root (cdr roots) name))))
-
 ;; Verify lowered SSA argument types match the exact expected native ABI parameter types.
 (def- xa-acr-a64-asm-args-match (args types table)
   (cond
@@ -27,47 +20,51 @@
      (xa-acr-a64-asm-args-match (cdr args) (cdr types) table))
     (t nil)))
 
-;; Check a lowered call or tailcall against declared handwritten ASM root signatures.
-(def- xa-acr-a64-asm-sig-ok (args rets table roots)
-  (let ((root (xa-acr-a64-asm-root roots (xa-air-v-callee-name args))))
+;; Check a lowered call or tailcall against the indexed handwritten ASM root signature map.
+(def- xa-acr-a64-asm-sig-ok (args rets table roots-m)
+  (let ((root (xa-sb-get-val (xa-air-v-callee-name args) roots-m)))
     (or (null root)
         (and (equal (nth 2 root) rets)
              (xa-acr-a64-asm-args-match (cdr args) (nth 1 root) table)))))
 
 ;; Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
-(def- xa-acr-a64-check-asm-insts (is i n table roots)
+(def- xa-acr-a64-check-asm-insts (is i n table roots-m)
   (if (fx>= i n)
     t
     (let* ((ins (xa-air-v-inst-at is i))
            (op (xa-air-inst-op ins)))
       (if (and (xa-air-v-any-call-op-p op)
                (not (xa-acr-a64-asm-sig-ok (xa-air-inst-args ins)
-                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots)))
+                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots-m)))
         (error (cat "acr-compile-a64: ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins))))
-        (xa-acr-a64-check-asm-insts is (fx+ i 1) n table roots)))))
+        (xa-acr-a64-check-asm-insts is (fx+ i 1) n table roots-m)))))
 
 ;; Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
-(def- xa-acr-a64-check-asm-blocks (bs i n table rets roots)
+(def- xa-acr-a64-check-asm-blocks (bs i n table rets roots-m)
   (if (fx>= i n)
     t
     (let* ((b (xa-air-v-blk-at bs i))
            (is (xa-air-blk-insts b))
            (term (xa-air-blk-term b))
            (op (xa-air-term-op term)))
-      (xa-acr-a64-check-asm-insts is 0 (xa-air-v-ninsts is) table roots)
+      (xa-acr-a64-check-asm-insts is 0 (xa-air-v-ninsts is) table roots-m)
       (if (and (or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
-               (not (xa-acr-a64-asm-sig-ok (xa-air-term-args term) rets table roots)))
+               (not (xa-acr-a64-asm-sig-ok (xa-air-term-args term) rets table roots-m)))
         (error (cat "acr-compile-a64: ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term))))
-        (xa-acr-a64-check-asm-blocks bs (fx+ i 1) n table rets roots)))))
+        (xa-acr-a64-check-asm-blocks bs (fx+ i 1) n table rets roots-m)))))
 
-;; Check every lowered optional runtime routine against declared handwritten ASM root signatures.
-(def- xa-acr-a64-check-asm-calls (fs roots)
+;; Walk every lowered optional runtime routine against the indexed handwritten ASM root map.
+(def- xa-acr-a64-check-asm-calls-m (fs roots-m)
   (if (null fs)
     t
     (let* ((f (car fs))
            (bs (xa-air-fn-blocks f)))
-      (xa-acr-a64-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots)
-      (xa-acr-a64-check-asm-calls (cdr fs) roots))))
+      (xa-acr-a64-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots-m)
+      (xa-acr-a64-check-asm-calls-m (cdr fs) roots-m))))
+
+;; Check every lowered optional runtime routine against declared handwritten ASM root signatures.
+(def- xa-acr-a64-check-asm-calls (fs roots)
+  (xa-acr-a64-check-asm-calls-m fs (xa-acr-index-asm-roots roots (map))))
 
 ;;; ============================================================================
 ;;; 2. AArch64 Handwritten ASM Label Scanner & Checked Manifest Construction
@@ -174,13 +171,24 @@
 (def- xa-acr-a64-mk-raw (bid icnt poll-p tkind targ fall-p lbls-rev)
   (list bid icnt poll-p tkind targ fall-p lbls-rev))
 
-;; Partition compiled AArch64 IR into machine basic blocks, splitting immediately after every
-;; `(bl "rt_acr_poll")` so every intra-procedural poll-free path is exact.
-(def- xa-acr-a64-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc)
+;; Record any address-taken label operand from one non-terminating AArch64 instruction into refs.
+(def- xa-acr-a64-add-addr-ref (op ins refs)
+  (cond
+    ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
+     (xa-sb-put (nth 2 ins) t refs))
+    ((eq op 'adr-str-x)
+     (xa-sb-put (nth 3 ins) t refs))
+    ((or (eq op 'u64-lbl) (eq op 'addr))
+     (xa-sb-put (nth 1 ins) t refs))
+    (t refs)))
+
+;; Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
+;; label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")`.
+(def- xa-acr-a64-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc refs)
   (if (null xs)
     (if (or (fx> icnt 0) (not (null lbls-rev)))
-      (cons (reverse (cons (xa-acr-a64-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map)
-      (cons (reverse raw-acc) lbl-map))
+      (list (reverse (cons (xa-acr-a64-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map refs)
+      (list (reverse raw-acc) lbl-map refs))
     (let* ((ins (car xs))
            (rest (cdr xs))
            (op (if (pairp ins) (car ins) nil)))
@@ -190,38 +198,39 @@
            (if (fx> icnt 0)
              (let ((blk (xa-acr-a64-mk-raw bid icnt nil 'fall nil t lbls-rev))
                    (nbid (fx+ bid 1)))
-               (xa-acr-a64-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc)))
-             (xa-acr-a64-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc))))
+               (xa-acr-a64-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) refs))
+             (xa-acr-a64-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc refs))))
         ((eq op 'bl)
          (let ((tgt (nth 1 ins))
-               (nic (fx+ icnt 1)))
+               (nic (fx+ icnt 1))
+               (refs1 (xa-sb-put (nth 1 ins) t refs)))
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-a64-mk-raw bid nic t 'poll nil nil lbls-rev)))
-                (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+                (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs1)))
              ((xa-acr-a64-known-trap-p tgt)
               (let* ((has-brk (and (pairp rest) (pairp (car rest)) (eq (car (car rest)) 'brk)))
                      (rest1 (if has-brk (cdr rest) rest))
                      (nic1 (if has-brk (fx+ nic 1) nic))
                      (blk (xa-acr-a64-mk-raw bid nic1 nil 'trap tgt nil lbls-rev)))
-                (xa-acr-a64-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+                (xa-acr-a64-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs1)))
              (t
-              (xa-acr-a64-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc)))))
+              (xa-acr-a64-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc refs1)))))
         ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 2 ins) t lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
         ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 3 ins) t lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
         ((or (eq op 'b) (eq op 'b-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
         ((eq op 'ret)
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'ret nil nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
         ((eq op 'brk)
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'trap "brk" nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
         ((eq op 'br)
          (let* ((r (nth 1 ins))
                 (is-jtbl (and (pairp jst) (eq (nth 0 jst) 'loaded) (fx= (nth 1 jst) r)))
@@ -229,9 +238,10 @@
                        (if is-jtbl 'jtbl 'br-ind)
                        (if is-jtbl (nth 2 jst) r)
                        nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
         (t
-         (xa-acr-a64-cfg-split rest bid (fx+ icnt 1) (xa-acr-a64-step-jtbl op ins jst) lbls-rev lbl-map raw-acc))))))
+         (xa-acr-a64-cfg-split rest bid (fx+ icnt 1) (xa-acr-a64-step-jtbl op ins jst) lbls-rev lbl-map raw-acc
+           (xa-acr-a64-add-addr-ref op ins refs)))))))
 
 ;; True iff any label in lbls starts with prefix pfx.
 (def- xa-acr-a64-lbls-has-pfx-p (lbls pfx)
@@ -345,23 +355,6 @@
      t)
     (t (xa-acr-a64-lbls-global-p (cdr lbls)))))
 
-;; Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
-;; adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
-;; its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
-(def- xa-acr-a64-addr-refs (xs refs)
-  (if (null xs)
-    refs
-    (let* ((ins (car xs))
-           (op (if (pairp ins) (car ins) nil)))
-      (cond
-        ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
-         (xa-acr-a64-addr-refs (cdr xs) (xa-sb-put (nth 2 ins) t refs)))
-        ((eq op 'adr-str-x)
-         (xa-acr-a64-addr-refs (cdr xs) (xa-sb-put (nth 3 ins) t refs)))
-        ((or (eq op 'u64-lbl) (eq op 'addr) (eq op 'bl))
-         (xa-acr-a64-addr-refs (cdr xs) (xa-sb-put (nth 1 ins) t refs)))
-        (t (xa-acr-a64-addr-refs (cdr xs) refs))))))
-
 ;; True iff any label in lbls is in the address-taken label set refs.
 (def- xa-acr-a64-lbls-in-refs-p (lbls refs)
   (cond
@@ -399,9 +392,10 @@
 (def xa-acr-verify-post-ra-cfg-a64-opts (fn-name ir-list jtbl-map)
   (if (null ir-list)
     (error (cat "acr-cfg-a64: empty IR for " fn-name))
-    (let* ((sr (xa-acr-a64-cfg-split ir-list 0 0 nil nil (map) nil))
-           (raw-blks (car sr))
-           (lbl-map (cdr sr))
+    (let* ((sr (xa-acr-a64-cfg-split ir-list 0 0 nil nil (map) nil (map)))
+           (raw-blks (nth 0 sr))
+           (lbl-map (nth 1 sr))
+           (addr-refs (nth 2 sr))
            (raw-vec (xa-air-list-to-vec raw-blks))
            (nb (len raw-vec)))
       (if (fx<= nb 0)
@@ -410,7 +404,7 @@
                (icnt-v (nth 0 rr))
                (succs-v (nth 1 rr))
                (ext-v (nth 2 rr))
-               (roots (xa-acr-a64-collect-roots raw-vec 0 nb (xa-acr-a64-addr-refs ir-list (map)) nil))
+               (roots (xa-acr-a64-collect-roots raw-vec 0 nb addr-refs nil))
                (_e (xa-acr-a64-check-entry-tail roots (map) succs-v ext-v fn-name))
                (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                      "acr-cfg-a64: poll-free cycle detected in ")))
@@ -513,15 +507,15 @@
         t
         (error (cat "acr-compile-a64: post-RA AArch64 CFG verification failed in " fname))))))
 
-;; Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
+;; Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt-sv,
 ;; verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
-(def- xa-acr-a64-compile-user-loop (funcs fn-lbl-map data-map cmod preempt-p target sst mf)
+(def- xa-acr-a64-compile-user-loop (funcs fn-lbl-map data-map cmod preempt-p target sst mf sv-m)
   (if (null funcs)
     (list (xa-be-a64-stream-finish-chunk sst) cmod mf)
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn))
            (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-a64-compile-fn-with-tgt afn fn-lbl-map data-map cmod nil nil target)))
+           (res (xa-be-a64-compile-fn-with-tgt-sv afn fn-lbl-map data-map cmod nil nil target sv-m)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -534,15 +528,59 @@
           (xa-acr-a64-compile-user-loop (cdr funcs) fn-lbl-map data-map
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p target
             (xa-be-a64-stream-add-fn-ir ir-list 0 sst)
-            (xa-acr-a64-max-frame mf ir-list)))))))
+            (xa-acr-a64-max-frame mf ir-list) sv-m))))))
 
-;; Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
-(def- xa-acr-a64-compile-user-chunks (funcs fn-lbl-map data-map cmod preempt-p target mf)
+;; Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame, and packs one chunk.
+(def xa-acr-a64-par-compile-user-chunk (task)
+  (let* ((base-id (nth 0 task))
+         (chunk-funcs (nth 1 task))
+         (cmod (nth 2 task))
+         (fn-lbl-map (nth 3 task))
+         (data-map (nth 4 task))
+         (preempt-p (nth 5 task))
+         (sv-m (nth 6 task))
+         (m0 (xa-be-a64-cmod-chunk-init cmod base-id))
+         (r (xa-acr-a64-compile-user-loop chunk-funcs fn-lbl-map data-map m0 preempt-p
+              (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) 0 sv-m)))
+    (xa-air-ok r)))
+
+;; Fold the maximum frame byte claim across all parallel AArch64 worker chunk results.
+(def- xa-acr-a64-fold-chunk-mf (res-vec i n mf)
+  (if (fx>= i n)
+    mf
+    (let ((cr (at res-vec i)))
+      (if (xa-air-err-p cr)
+        (error (cdr cr))
+        (let ((cmf (nth 2 (cdr cr))))
+          (xa-acr-a64-fold-chunk-mf res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)))))))
+
+;; Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes),
+;; parallelizing across pmap-vec workers when >= 16 functions exist.
+(def- xa-acr-a64-compile-user-chunks (funcs fn-lbl-map data-map cmod preempt-p target mf sv-m)
   (if (null funcs)
     (list nil cmod mf)
-    (let ((r (xa-acr-a64-compile-user-loop funcs fn-lbl-map data-map cmod preempt-p target
-               (xa-be-a64-stream-new 0 nil) mf)))
-      (list (list (nth 0 r)) (nth 1 r) (nth 2 r)))))
+    (let ((nfuncs (xa-list-len funcs)))
+      (if (and (>= nfuncs 16) (null (xa-cmod-sandbox-p cmod)))
+        (let* ((nworkers (if (>= nfuncs 24) 8 4))
+               (cmodw (xa-air-strip-cmod-worker cmod (xa-cmod-xcmprof cmod)))
+               (id0 (xa-cmod-xcmid cmod))
+               (id-step 10000000)
+               (tasks (xa-air-split-chunks-rr funcs nworkers id0 id-step cmodw fn-lbl-map data-map preempt-p sv-m))
+               (res-vec (pmap-vec xa-acr-a64-par-compile-user-chunk tasks))
+               (mf1 (xa-acr-a64-fold-chunk-mf res-vec 0 nworkers mf))
+               (new-id (+ id0 (* (+ nworkers 1) id-step)))
+               (mres (xa-be-a64-par-merge-packed-res res-vec 0 nworkers cmod new-id nil
+                       (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod)
+                       (xa-cmod-xcmstrs cmod) (xa-cmod-xcmstrord cmod)
+                       (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod)
+                       (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod))))
+          (if (xa-air-err-p mres)
+            (error (cdr mres))
+            (let ((pl (cdr mres)))
+              (list (nth 0 pl) (nth 1 pl) mf1))))
+        (let ((r (xa-acr-a64-compile-user-loop funcs fn-lbl-map data-map cmod preempt-p target
+                   (xa-be-a64-stream-new 0 nil) mf sv-m)))
+          (list (list (nth 0 r)) (nth 1 r) (nth 2 r)))))))
 
 ;;; ============================================================================
 ;;; 5. Full AArch64 ACR Compilation Pipeline (Trusted Bundled Manifest Only)
@@ -582,11 +620,18 @@
           (t
            (let* ((vv (cdr vr))
                   (opt-data (nth 0 vv))
-                  (opt-rforms (nth 1 vv))
+                  (opt-rforms0 (nth 1 vv))
                   (opt-sigs (nth 2 vv))
                   (opt-lbls (nth 3 vv))
-                  (data-norm (nth 5 vv))
-                  ;; Live-lower optional Alien-S v2 ACR + dirty-I/O routines for AArch64.
+                  (data-norm0 (nth 5 vv))
+                  (user-lfuncs (xa-air-mod-funcs lmod1))
+                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
+                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map "aarch64"))
+                  (opt-rforms (nth 0 shaken))
+                  (data-norm (nth 1 shaken))
+                  ;; Live-lower only reachable optional Alien-S v2 ACR routines for AArch64.
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
                   (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
                   (opt-fns0 (xa-air-rt-lower-routines opt-rforms "aarch64" merged-sigs))
@@ -597,24 +642,23 @@
              (if (null (nth 0 ver))
                (error (cat "acr-compile-a64: optional AIR verification failed: "
                         (xa-be-a64-join-errs (nth 1 ver))))
-               (let* ((user-lfuncs (xa-air-mod-funcs lmod1))
-                      (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
+               (let* ((cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
                       (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
                       (ra-tgt (xa-air-ra-target-a64))
-                      ;; Compile user functions + top-init functions with post-RA AArch64 CFG checks.
-                      (u-pr (xa-acr-a64-compile-user-chunks (car f-sp) fn-lbl-map data-map cmod0p preempt-p ra-tgt 0))
+                      (sv-m (xa-be-a64-compute-sv-lbls user-lfuncs fn-lbl-map))
+                      ;; Compile user functions + top-init functions with post-RA AArch64 CFG checks (parallel when >= 16).
+                      (u-pr (xa-acr-a64-compile-user-chunks (car f-sp) fn-lbl-map data-map cmod0p preempt-p ra-tgt 0 sv-m))
                       (u-chunks (nth 0 u-pr))
                       (cmod0c1 (nth 1 u-pr))
-                      (t-pr (xa-acr-a64-compile-user-chunks (cdr f-sp) fn-lbl-map data-map cmod0c1 preempt-p ra-tgt (nth 2 u-pr)))
+                      (t-pr (xa-acr-a64-compile-user-chunks (cdr f-sp) fn-lbl-map data-map cmod0c1 preempt-p ra-tgt (nth 2 u-pr) sv-m))
                       (top-chunks (nth 0 t-pr))
                       (cmod0c (nth 1 t-pr))
                       ;; The green-stack guard margin covers the largest compiled user frame.
                       (mf (nth 2 t-pr))
-                      ;; Tree-shake stock AArch64 runtime from merged user + optional ACR + ASM refs.
+                      ;; Tree-shake stock AArch64 runtime from merged user + shaken optional ACR + ASM refs.
                       (bclo-tbl (xa-air-rt-bclo-table))
                       (bclo-refs2 (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
                       (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
-                      (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
                       (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
                       (asm-refs (xa-acr-rt-stock-asm-refs))
                       (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))

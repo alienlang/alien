@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 327 fns, 8 structs | 54 effectful]
+// [Alien pure view (ts) | 413 fns, 11 structs | 61 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -80,7 +80,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as acr_net from "./acr_net";
 
 export namespace acr_tls {
-  // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-key-update, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+  // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
   /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
   // local
@@ -1303,6 +1303,271 @@ export namespace acr_tls {
     }
   }
 
+  /** Concatenate 16 byte values into one AES state, round key or S-box row. */
+  // local
+  function bytes16(a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, f: bigint, g: bigint, h: bigint, i: bigint, j: bigint, k: bigint, l: bigint, m: bigint, n: bigint, o: bigint, p: bigint): string {
+    return (bytesByte(a) + bytesByte(b) + bytesByte(c) + bytesByte(d) + bytesByte(e) + bytesByte(f) + bytesByte(g) + bytesByte(h) + bytesByte(i) + bytesByte(j) + bytesByte(k) + bytesByte(l) + bytesByte(m) + bytesByte(n) + bytesByte(o) + bytesByte(p));
+  }
+
+  /** FIPS 197 forward S-box (SubBytes lookup table), indexed by the input byte. */
+  // local
+  function aesSbox(): string {
+    return bytesConcat(
+      [
+        bytes16(99n, 124n, 119n, 123n, 242n, 107n, 111n, 197n, 48n, 1n, 103n, 43n, 254n, 215n, 171n, 118n),
+        bytes16(202n, 130n, 201n, 125n, 250n, 89n, 71n, 240n, 173n, 212n, 162n, 175n, 156n, 164n, 114n, 192n),
+        bytes16(183n, 253n, 147n, 38n, 54n, 63n, 247n, 204n, 52n, 165n, 229n, 241n, 113n, 216n, 49n, 21n),
+        bytes16(4n, 199n, 35n, 195n, 24n, 150n, 5n, 154n, 7n, 18n, 128n, 226n, 235n, 39n, 178n, 117n),
+        bytes16(9n, 131n, 44n, 26n, 27n, 110n, 90n, 160n, 82n, 59n, 214n, 179n, 41n, 227n, 47n, 132n),
+        bytes16(83n, 209n, 0n, 237n, 32n, 252n, 177n, 91n, 106n, 203n, 190n, 57n, 74n, 76n, 88n, 207n),
+        bytes16(208n, 239n, 170n, 251n, 67n, 77n, 51n, 133n, 69n, 249n, 2n, 127n, 80n, 60n, 159n, 168n),
+        bytes16(81n, 163n, 64n, 143n, 146n, 157n, 56n, 245n, 188n, 182n, 218n, 33n, 16n, 255n, 243n, 210n),
+        bytes16(205n, 12n, 19n, 236n, 95n, 151n, 68n, 23n, 196n, 167n, 126n, 61n, 100n, 93n, 25n, 115n),
+        bytes16(96n, 129n, 79n, 220n, 34n, 42n, 144n, 136n, 70n, 238n, 184n, 20n, 222n, 94n, 11n, 219n),
+        bytes16(224n, 50n, 58n, 10n, 73n, 6n, 36n, 92n, 194n, 211n, 172n, 98n, 145n, 149n, 228n, 121n),
+        bytes16(231n, 200n, 55n, 109n, 141n, 213n, 78n, 169n, 108n, 86n, 244n, 234n, 101n, 122n, 174n, 8n),
+        bytes16(186n, 120n, 37n, 46n, 28n, 166n, 180n, 198n, 232n, 221n, 116n, 31n, 75n, 189n, 139n, 138n),
+        bytes16(112n, 62n, 181n, 102n, 72n, 3n, 246n, 14n, 97n, 53n, 87n, 185n, 134n, 193n, 29n, 158n),
+        bytes16(225n, 248n, 152n, 17n, 105n, 217n, 142n, 148n, 155n, 30n, 135n, 233n, 206n, 85n, 40n, 223n),
+        bytes16(140n, 161n, 137n, 13n, 191n, 230n, 66n, 104n, 65n, 153n, 45n, 15n, 176n, 84n, 187n, 22n)
+      ]
+    );
+  }
+
+  /** GF(2^8) doubling modulo the AES polynomial x^8+x^4+x^3+x+1, branch-free in the input byte. */
+  // local
+  function aesXtime(a: bigint): bigint {
+    return ((al_wrap((a << 1n)) & 255n) ^ (27n & al_wrap((0n - (a >> 7n)))));
+  }
+
+  /** Expand a 16-byte AES-128 key into the 176-byte schedule of 11 round keys. */
+  // local
+  function aes128KeySchedule(key: string, sbox: string): string {
+    return aes128KsRound(key, sbox, 1n, 1n);
+  }
+
+  /** Append one round key derived from the previous one with RotWord, SubWord and Rcon. */
+  // local
+  function aes128KsRound(ks: string, sbox: string, round: bigint, rcon: bigint): string {
+    if ((round > 10n)) {
+      return ks;
+    } else {
+      const p = al_wrap((al_wrap((round - 1n)) * 16n));
+      const a = al_at(ks, al_wrap((p + 12n)));
+      const b = al_at(ks, al_wrap((p + 13n)));
+      const c = al_at(ks, al_wrap((p + 14n)));
+      const d = al_at(ks, al_wrap((p + 15n)));
+      const w00 = ((al_at(sbox, b) ^ rcon) ^ al_at(ks, p));
+      const w01 = (al_at(sbox, c) ^ al_at(ks, al_wrap((p + 1n))));
+      const w02 = (al_at(sbox, d) ^ al_at(ks, al_wrap((p + 2n))));
+      const w03 = (al_at(sbox, a) ^ al_at(ks, al_wrap((p + 3n))));
+      const w10 = (w00 ^ al_at(ks, al_wrap((p + 4n))));
+      const w11 = (w01 ^ al_at(ks, al_wrap((p + 5n))));
+      const w12 = (w02 ^ al_at(ks, al_wrap((p + 6n))));
+      const w13 = (w03 ^ al_at(ks, al_wrap((p + 7n))));
+      const w20 = (w10 ^ al_at(ks, al_wrap((p + 8n))));
+      const w21 = (w11 ^ al_at(ks, al_wrap((p + 9n))));
+      const w22 = (w12 ^ al_at(ks, al_wrap((p + 10n))));
+      const w23 = (w13 ^ al_at(ks, al_wrap((p + 11n))));
+      const w30 = (w20 ^ al_at(ks, al_wrap((p + 12n))));
+      const w31 = (w21 ^ al_at(ks, al_wrap((p + 13n))));
+      const w32 = (w22 ^ al_at(ks, al_wrap((p + 14n))));
+      const w33 = (w23 ^ al_at(ks, al_wrap((p + 15n))));
+      return aes128KsRound((ks + bytes16(w00, w01, w02, w03, w10, w11, w12, w13, w20, w21, w22, w23, w30, w31, w32, w33)), sbox, al_wrap((round + 1n)), aesXtime(rcon));
+    }
+  }
+
+  /** MixColumns one column whose four bytes already went through SubBytes and ShiftRows. */
+  // local
+  function aesMixColumn(s0: bigint, s1: bigint, s2: bigint, s3: bigint, ks: string, rk: bigint): string {
+    const x0 = aesXtime(s0);
+    const x1 = aesXtime(s1);
+    const x2 = aesXtime(s2);
+    const x3 = aesXtime(s3);
+    return (bytesByte((((x0 ^ (x1 ^ s1)) ^ (s2 ^ s3)) ^ al_at(ks, rk))) + bytesByte((((s0 ^ (x1 ^ (x2 ^ s2))) ^ s3) ^ al_at(ks, al_wrap((rk + 1n))))) + bytesByte((((s0 ^ s1) ^ (x2 ^ (x3 ^ s3))) ^ al_at(ks, al_wrap((rk + 2n))))) + bytesByte(((((x0 ^ s0) ^ s1) ^ (s2 ^ x3)) ^ al_at(ks, al_wrap((rk + 3n))))));
+  }
+
+  /** One middle AES round: SubBytes, ShiftRows, MixColumns and AddRoundKey. */
+  // local
+  function aesRound(st: string, ks: string, sbox: string, round: bigint): string {
+    const rk = al_wrap((round * 16n));
+    return (aesMixColumn(al_at(sbox, al_at(st, 0n)), al_at(sbox, al_at(st, 5n)), al_at(sbox, al_at(st, 10n)), al_at(sbox, al_at(st, 15n)), ks, rk) + aesMixColumn(al_at(sbox, al_at(st, 4n)), al_at(sbox, al_at(st, 9n)), al_at(sbox, al_at(st, 14n)), al_at(sbox, al_at(st, 3n)), ks, al_wrap((rk + 4n))) + aesMixColumn(al_at(sbox, al_at(st, 8n)), al_at(sbox, al_at(st, 13n)), al_at(sbox, al_at(st, 2n)), al_at(sbox, al_at(st, 7n)), ks, al_wrap((rk + 8n))) + aesMixColumn(al_at(sbox, al_at(st, 12n)), al_at(sbox, al_at(st, 1n)), al_at(sbox, al_at(st, 6n)), al_at(sbox, al_at(st, 11n)), ks, al_wrap((rk + 12n))));
+  }
+
+  /** Final AES-128 round (no MixColumns) keyed by round key 10 at offset 160. */
+  // local
+  function aesLastRound(st: string, ks: string, sbox: string): string {
+    return bytes16((al_at(sbox, al_at(st, 0n)) ^ al_at(ks, 160n)), (al_at(sbox, al_at(st, 5n)) ^ al_at(ks, 161n)), (al_at(sbox, al_at(st, 10n)) ^ al_at(ks, 162n)), (al_at(sbox, al_at(st, 15n)) ^ al_at(ks, 163n)), (al_at(sbox, al_at(st, 4n)) ^ al_at(ks, 164n)), (al_at(sbox, al_at(st, 9n)) ^ al_at(ks, 165n)), (al_at(sbox, al_at(st, 14n)) ^ al_at(ks, 166n)), (al_at(sbox, al_at(st, 3n)) ^ al_at(ks, 167n)), (al_at(sbox, al_at(st, 8n)) ^ al_at(ks, 168n)), (al_at(sbox, al_at(st, 13n)) ^ al_at(ks, 169n)), (al_at(sbox, al_at(st, 2n)) ^ al_at(ks, 170n)), (al_at(sbox, al_at(st, 7n)) ^ al_at(ks, 171n)), (al_at(sbox, al_at(st, 12n)) ^ al_at(ks, 172n)), (al_at(sbox, al_at(st, 1n)) ^ al_at(ks, 173n)), (al_at(sbox, al_at(st, 6n)) ^ al_at(ks, 174n)), (al_at(sbox, al_at(st, 11n)) ^ al_at(ks, 175n)));
+  }
+
+  /** XOR two 16-byte blocks in four 32-bit lanes. */
+  // local
+  function block16Xor(a: string, b: string): string {
+    return (bytesU32((bytesU32At(a, 0n) ^ bytesU32At(b, 0n))) + bytesU32((bytesU32At(a, 4n) ^ bytesU32At(b, 4n))) + bytesU32((bytesU32At(a, 8n) ^ bytesU32At(b, 8n))) + bytesU32((bytesU32At(a, 12n) ^ bytesU32At(b, 12n))));
+  }
+
+  /** Run AES-128 rounds 1..9, then the final round. */
+  // local
+  function aes128Rounds(st: string, ks: string, sbox: string, round: bigint): string {
+    if ((round === 10n)) {
+      return aesLastRound(st, ks, sbox);
+    } else {
+      return aes128Rounds(aesRound(st, ks, sbox, round), ks, sbox, al_wrap((round + 1n)));
+    }
+  }
+
+  /** Encrypt one 16-byte block with an expanded AES-128 key schedule. */
+  // local
+  function aes128Block(input: string, ks: string, sbox: string): string {
+    return aes128Rounds(block16Xor(input, al_sub(ks, 0n, 16n)), ks, sbox, 1n);
+  }
+
+  /**
+   * Multiply the 16-byte block x by H=(h0,h1,h2,h3) in GF(2^128) (SP 800-38D Algorithm 1). Big-endian
+   * 32-bit lanes and all-ones masks keep every step branch-free in the secret bits of x and H.
+   */
+  // local
+  function gf128MulLoop(x: string, i: bigint, v0: bigint, v1: bigint, v2: bigint, v3: bigint, z0: bigint, z1: bigint, z2: bigint, z3: bigint): string {
+    if ((i === 128n)) {
+      return (bytesU32Be(z0) + bytesU32Be(z1) + bytesU32Be(z2) + bytesU32Be(z3));
+    } else {
+      const m = al_wrap((0n - ((al_at(x, (i >> 3n)) >> (al_wrap((7n - (i & 7n))) & 63n)) & 1n)));
+      const r = (al_wrap((0n - (v3 & 1n))) & 3774873600n);
+      return gf128MulLoop(x, al_wrap((i + 1n)), ((v0 >> 1n) ^ r), ((v1 >> 1n) | al_wrap(((v0 & 1n) << 31n))), ((v2 >> 1n) | al_wrap(((v1 & 1n) << 31n))), ((v3 >> 1n) | al_wrap(((v2 & 1n) << 31n))), (z0 ^ (v0 & m)), (z1 ^ (v1 & m)), (z2 ^ (v2 & m)), (z3 ^ (v3 & m)));
+    }
+  }
+
+  /** Multiply a 16-byte block by the 16-byte hash subkey h. */
+  // local
+  function gf128Mul(x: string, h: string): string {
+    return gf128MulLoop(x, 0n, u32BeAt(h, 0n), u32BeAt(h, 4n), u32BeAt(h, 8n), u32BeAt(h, 12n), 0n, 0n, 0n, 0n);
+  }
+
+  /** Absorb data into the GHASH state y, zero-padding the final partial block. */
+  // local
+  function ghashBlocks(h: string, data: string, y: string, off: bigint): string {
+    const n = al_len(data);
+    if ((off >= n)) {
+      return y;
+    } else {
+      const block = (
+        (al_wrap((off + 16n)) <= n)
+          ? al_sub(data, off, al_wrap((off + 16n)))
+          : (al_sub(data, off, n) + zeroBytes(al_wrap((al_wrap((off + 16n)) - n))))
+      );
+      return ghashBlocks(h, data, gf128Mul(block16Xor(y, block), h), al_wrap((off + 16n)));
+    }
+  }
+
+  /** Encode a byte length as the 64-bit big-endian bit count used by the GHASH length block. */
+  // local
+  function ghashBitLength(n: bigint): string {
+    return (bytesU32Be((n >> 29n)) + bytesU32Be((al_wrap((n << 3n)) & 4294967295n)));
+  }
+
+  /** GHASH_H(A, C) over the AAD, the ciphertext and their bit lengths. */
+  // local
+  function ghash(h: string, aad: string, ct: string): string {
+    const y = ghashBlocks(h, aad, zeroBytes(16n), 0n);
+    const y_2 = ghashBlocks(h, ct, y, 0n);
+    return gf128Mul(block16Xor(y_2, (ghashBitLength(al_len(aad)) + ghashBitLength(al_len(ct)))), h);
+  }
+
+  /** CTR keystream XOR from counter block nonce||ctr, incrementing only the low 32 bits (inc32). */
+  // local
+  function aesGcmCtr(data: string, ks: string, sbox: string, nonce: string, ctr: bigint, off: bigint, acc: readonly string[]): string {
+    const n = al_len(data);
+    if ((off >= n)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      const pad = aes128Block((nonce + bytesU32Be(ctr)), ks, sbox);
+      const out = (
+        (al_wrap((off + 16n)) <= n)
+          ? block16Xor(al_sub(data, off, al_wrap((off + 16n))), pad)
+          : bytesXor(al_sub(data, off, n), al_sub(pad, 0n, al_wrap((n - off))))
+      );
+      return aesGcmCtr(data, ks, sbox, nonce, (al_wrap((ctr + 1n)) & 4294967295n), al_wrap((off + 16n)), cons(out, acc));
+    }
+  }
+
+  /** Tag for ciphertext ct: GHASH xor E(K, J0) with J0 = nonce||1 for 96-bit nonces. */
+  // local
+  function aesGcmTag(ks: string, sbox: string, nonce: string, aad: string, ct: string): string {
+    return block16Xor(ghash(aes128Block(zeroBytes(16n), ks, sbox), aad, ct), aes128Block((nonce + bytesU32Be(1n)), ks, sbox));
+  }
+
+  /** Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks. */
+  // local
+  function aesGcmInputsOk(key: string, nonce: string, n: bigint): boolean {
+    return (
+      al_bool((al_len(key) === 16n)) &&
+      (al_bool((al_len(nonce) === 12n)) && (al_bool((n >= 0n)) && al_bool((n <= 68719476704n))))
+    );
+  }
+
+  /** AES-128-GCM encrypt: returns ciphertext || 16-byte tag; errors on a bad key or nonce length. */
+  export function aes128GcmEncrypt(key: string, nonce: string, aad: string, plaintext: string): string {
+    if ((!(al_truthy(aesGcmInputsOk(key, nonce, al_len(plaintext)))))) {
+      throw new Error("AES-128-GCM requires a 16-byte key and a 12-byte nonce");
+    } else {
+      const sbox = aesSbox();
+      const ks = aes128KeySchedule(key, sbox);
+      const ct = aesGcmCtr(plaintext, ks, sbox, nonce, 2n, 0n, null);
+      return (ct + aesGcmTag(ks, sbox, nonce, aad, ct));
+    }
+  }
+
+  /**
+   * AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
+   * constant time before any plaintext is produced).
+   */
+  export function aes128GcmDecrypt(key: string, nonce: string, aad: string, ciphertextTag: string): string | null {
+    const total = al_len(ciphertextTag);
+    if (((total < 16n) || (!(al_truthy(aesGcmInputsOk(key, nonce, al_wrap((total - 16n)))))))) {
+      return null;
+    } else {
+      const ct = al_sub(ciphertextTag, 0n, al_wrap((total - 16n)));
+      const tag = al_sub(ciphertextTag, al_wrap((total - 16n)), total);
+      const sbox = aesSbox();
+      const ks = aes128KeySchedule(key, sbox);
+      if (al_truthy(bytesCtEq(tag, aesGcmTag(ks, sbox, nonce, aad, ct)))) {
+        return aesGcmCtr(ct, ks, sbox, nonce, 2n, 0n, null);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305. */
+  // local
+  function tlsAeadEncrypt(key: string, nonce: string, aad: string, plaintext: string): string {
+    if ((al_len(key) === 16n)) {
+      return aes128GcmEncrypt(key, nonce, aad, plaintext);
+    } else {
+      return aeadEncrypt(key, nonce, aad, plaintext);
+    }
+  }
+
+  /** Record deprotection by key length, mirroring tls-aead-encrypt; nil on any authentication failure. */
+  // local
+  function tlsAeadDecrypt(key: string, nonce: string, aad: string, ct: string): string | null {
+    if ((al_len(key) === 16n)) {
+      return aes128GcmDecrypt(key, nonce, aad, ct);
+    } else {
+      return aeadDecrypt(key, nonce, aad, ct);
+    }
+  }
+
+  /** AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32. */
+  // local
+  function tlsCipherKeyLen(cipher: bigint): bigint {
+    if ((cipher === 4865n)) {
+      return 16n;
+    } else {
+      return 32n;
+    }
+  }
+
   /** HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm). */
   export function hkdfExtract(salt: string, ikm: string): string {
     return hmacSha256(salt, ikm);
@@ -1353,17 +1618,17 @@ export namespace acr_tls {
     return zeroBytes(32n);
   }
 
-  /** Derive TLS 1.3 handshake secrets from shared secret and hello transcript hash. */
+  /** Derive TLS 1.3 handshake secrets; key-len is the suite AEAD key size (16 AES-128-GCM, 32 ChaCha20). */
   // local
-  function tls13DeriveHsSecrets(sharedSecret: string, helloHash: string): ReadonlyMap<string, string> {
+  function tls13DeriveHsSecrets(sharedSecret: string, helloHash: string, keyLen: bigint): ReadonlyMap<string, string> {
     const earlySecret = hkdfExtract(zeroKey(), zeroKey());
     const derived = deriveSecret(earlySecret, "derived", "");
     const hsSecret = hkdfExtract(derived, sharedSecret);
     const cHs = hkdfExpandLabel(hsSecret, "c hs traffic", helloHash, 32n);
     const sHs = hkdfExpandLabel(hsSecret, "s hs traffic", helloHash, 32n);
-    const cKey = hkdfExpandLabel(cHs, "key", "", 32n);
+    const cKey = hkdfExpandLabel(cHs, "key", "", keyLen);
     const cIv = hkdfExpandLabel(cHs, "iv", "", 12n);
-    const sKey = hkdfExpandLabel(sHs, "key", "", 32n);
+    const sKey = hkdfExpandLabel(sHs, "key", "", keyLen);
     const sIv = hkdfExpandLabel(sHs, "iv", "", 12n);
     return new Map([
       [sym("hs-secret"), hsSecret],
@@ -1376,16 +1641,16 @@ export namespace acr_tls {
     ]);
   }
 
-  /** Derive TLS 1.3 application secrets. */
+  /** Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len. */
   // local
-  function tls13DeriveAppSecrets(hsSecret: string, fullHash: string): ReadonlyMap<string, string> {
+  function tls13DeriveAppSecrets(hsSecret: string, fullHash: string, keyLen: bigint): ReadonlyMap<string, string> {
     const derived = deriveSecret(hsSecret, "derived", "");
     const master = hkdfExtract(derived, zeroKey());
     const cAp = hkdfExpandLabel(master, "c ap traffic", fullHash, 32n);
     const sAp = hkdfExpandLabel(master, "s ap traffic", fullHash, 32n);
-    const cKey = hkdfExpandLabel(cAp, "key", "", 32n);
+    const cKey = hkdfExpandLabel(cAp, "key", "", keyLen);
     const cIv = hkdfExpandLabel(cAp, "iv", "", 12n);
-    const sKey = hkdfExpandLabel(sAp, "key", "", 32n);
+    const sKey = hkdfExpandLabel(sAp, "key", "", keyLen);
     const sIv = hkdfExpandLabel(sAp, "iv", "", 12n);
     return new Map([
       [sym("c-key"), cKey],
@@ -2490,6 +2755,352 @@ export namespace acr_tls {
     }
   }
 
+  /** 2^256: ladder scalars are shifted into [2^256, 2^257) so every signature runs 257 ladder steps. */
+  // macro
+  export function p256Two256(): unknown {
+    return 115792089237316195423570985008687907853269984665640564039457584007913129639936n;
+  }
+
+  /** The NIST P-256 base point G in Jacobian form. */
+  // local
+  function p256Generator(): P256Point {
+    return makeP256point(
+      "48439561293906451759052585252797914202762949526041747995844080717082404635286",
+      "36134250956749795798585127919587881956611106672985015071877198253568414405109",
+      "1"
+    );
+  }
+
+  /**
+   * Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
+   * Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
+   */
+  // local
+  function p256Ladder(kb: string, i: bigint, r0: P256Point, r1: P256Point): P256Point {
+    if ((i < 0n)) {
+      return r0;
+    } else {
+      const bit = ((al_at(kb, al_wrap((32n - (i >> 3n)))) >> ((i & 7n) & 63n)) & 1n);
+      const sum_2 = p256Add(r0, r1);
+      const dbl = p256Double(((bit === 1n) ? r1 : r0));
+      if ((bit === 1n)) {
+        return p256Ladder(kb, al_wrap((i - 1n)), sum_2, dbl);
+      } else {
+        return p256Ladder(kb, al_wrap((i - 1n)), dbl, sum_2);
+      }
+    }
+  }
+
+  /**
+   * Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) has bit 256 set and
+   * is congruent to k, so the ladder length never depends on the leading zero bits of k.
+   */
+  // local
+  function p256MulBaseSecret(kb: string): P256Point {
+    const k1 = (beToInt(kb) + p256N());
+    const k2 = ((k1 < p256Two256()) ? (k1 + p256N()) : k1);
+    return p256Ladder(intToBe(k2, 33n), 255n, p256Generator(), p256Double(p256Generator()));
+  }
+
+  /** Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point. */
+  // local
+  function p256EncodeAffine(p: P256Point): string {
+    const zi = modPow(p256Z(p), (p256P() - 2n), p256P());
+    const zi2 = p256Mod((zi * zi));
+    const zi3 = p256Mod((zi2 * zi));
+    return (bytesByte(4n) + intToBe(p256Mod((p256X(p) * zi2)), 32n) + intToBe(p256Mod((p256Y(p) * zi3)), 32n));
+  }
+
+  /** A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n. */
+  // local
+  function p256ScalarOk(d: string): boolean {
+    return (
+      (al_len(d) === 32n)
+        ? (() => {
+          const v = beToInt(d);
+          return (al_bool((v > 0n)) && al_bool((v < p256N())));
+        })()
+        : null
+    );
+  }
+
+  /** Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range. */
+  export function ecdsaP256PublicKey(privateKey: string): string | null {
+    if ((!al_truthy(p256ScalarOk(privateKey)))) {
+      return null;
+    } else {
+      return p256EncodeAffine(p256MulBaseSecret(privateKey));
+    }
+  }
+
+  /** Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i). */
+  // local
+  function derUint32Bytes(v: string, i: bigint): string {
+    if (((i < 31n) && (al_at(v, i) === 0n))) {
+      return derUint32Bytes(v, al_wrap((i + 1n)));
+    } else if ((al_at(v, i) >= 128n)) {
+      return derWrap(2n, (bytesByte(0n) + al_sub(v, i, 32n)));
+    } else {
+      return derWrap(2n, al_sub(v, i, 32n));
+    }
+  }
+
+  /** One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero. */
+  // local
+  function ecdsaP256SignWith(dBytes: string, zBytes: string, kb: string): string | null {
+    const d = beToInt(dBytes);
+    const z = beToInt(zBytes);
+    const k = beToInt(kb);
+    const r = al_mod(al_int(p256AffineX(p256MulBaseSecret(kb))), p256N());
+    const s = al_mod((modPow(k, (p256N() - 2n), p256N()) * (z + (r * d))), p256N());
+    if (((r === 0n) || (s === 0n))) {
+      return null;
+    } else {
+      return derSeq((derUint32Bytes(intToBe(r, 32n), 0n) + derUint32Bytes(intToBe(s, 32n), 0n)));
+    }
+  }
+
+  /**
+   * RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
+   * nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
+   */
+  // local
+  function ecdsaRfc6979Loop(d: string, z: string, kk: string, v0: string, tries: bigint): string | null {
+    if ((tries <= 0n)) {
+      return null;
+    } else {
+      const v = hmacSha256(kk, v0);
+      const sig = (al_truthy(p256ScalarOk(v)) ? ecdsaP256SignWith(d, z, v) : null);
+      if ((!(sig === null))) {
+        return sig;
+      } else {
+        const kk2 = hmacSha256(kk, (v + bytesByte(0n)));
+        return ecdsaRfc6979Loop(d, z, kk2, hmacSha256(kk2, v), al_wrap((tries - 1n)));
+      }
+    }
+  }
+
+  /**
+   * Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
+   * outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+   */
+  export function ecdsaP256Sign(privateKey: string, msg: string): string | null {
+    if ((!al_truthy(p256ScalarOk(privateKey)))) {
+      return null;
+    } else {
+      const h1 = intToBe(al_mod(beToInt(sha256(msg)), p256N()), 32n);
+      const one = bytesU64(72340172838076673n);
+      const v0 = (one + one + one + one);
+      const k1 = hmacSha256(zeroBytes(32n), (v0 + bytesByte(0n) + privateKey + h1));
+      const v1 = hmacSha256(k1, v0);
+      const k2 = hmacSha256(k1, (v1 + bytesByte(1n) + privateKey + h1));
+      return ecdsaRfc6979Loop(privateKey, h1, k2, hmacSha256(k2, v1), 64n);
+    }
+  }
+
+  /** DER OID value octets for id-ecPublicKey (1.2.840.10045.2.1). */
+  // local
+  function oidEcPublicKey(): string {
+    return (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(206n) + bytesByte(61n) + bytesByte(2n) + bytesByte(1n));
+  }
+
+  /** DER OID value octets for prime256v1 / secp256r1 (1.2.840.10045.3.1.7). */
+  // local
+  function oidPrime256v1(): string {
+    return (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(206n) + bytesByte(61n) + bytesByte(3n) + bytesByte(1n) + bytesByte(7n));
+  }
+
+  /** True when tlv is an OID TLV whose value octets equal oid. */
+  // local
+  function derTlvOidIs(der: string, tlv: readonly bigint[] | null, oid: string): boolean {
+    return (
+      al_bool((!(tlv === null))) &&
+      (al_bool((nth(0n, tlv) === 6n)) && al_equal(al_sub(der, nth(1n, tlv), nth(2n, tlv)), oid))
+    );
+  }
+
+  /** Check optional ECPrivateKey [1] publicKey: absent, or a BIT STRING holding exactly d*G. */
+  // local
+  function sec1PublicOk(der: string, tlv: readonly bigint[] | null, end: bigint, d: string): boolean {
+    if ((tlv === null)) {
+      return true;
+    } else if (((!(nth(0n, tlv) === 161n)) || (!(nth(3n, tlv) === end)))) {
+      return null;
+    } else {
+      const bits = derReadTlv(der, nth(1n, tlv), nth(2n, tlv));
+      return (
+        al_bool((!(bits === null))) &&
+        (
+          al_bool((nth(0n, bits) === 3n)) &&
+          (
+            al_bool((nth(3n, bits) === nth(2n, tlv))) &&
+            (
+              al_bool((al_wrap((nth(2n, bits) - nth(1n, bits))) === 66n)) &&
+              (
+                al_bool((al_at(der, nth(1n, bits)) === 0n)) &&
+                al_equal(al_sub(der, al_wrap((nth(1n, bits) + 1n)), nth(2n, bits)), ecdsaP256PublicKey(d))
+              )
+            )
+          )
+        )
+      );
+    }
+  }
+
+  /**
+   * Parse a SEC 1 ECPrivateKey spanning der[start..end) on prime256v1: version 1, a 32-byte scalar in
+   * [1, n), optional [0] curve (required unless curve-known) and optional [1] matching public key.
+   */
+  // local
+  function parseSec1P256(der: string, start: bigint, end: bigint, curveKnown: boolean): string | null {
+    const seq = derReadTlv(der, start, end);
+    const okSeq = (
+      al_bool((!(seq === null))) &&
+      (al_bool((nth(0n, seq) === 48n)) && al_bool((nth(3n, seq) === end)))
+    );
+    const ver = (al_truthy(okSeq) ? derReadTlv(der, nth(1n, seq), nth(2n, seq)) : null);
+    const okVer = (
+      al_bool((!(ver === null))) &&
+      (
+        al_bool((nth(0n, ver) === 2n)) &&
+        (
+          al_bool((al_wrap((nth(2n, ver) - nth(1n, ver))) === 1n)) &&
+          al_bool((al_at(der, nth(1n, ver)) === 1n))
+        )
+      )
+    );
+    const key = (al_truthy(okVer) ? derReadTlv(der, nth(3n, ver), nth(2n, seq)) : null);
+    if (((key === null) ||
+      (!(nth(0n, key) === 4n)) ||
+      (!(al_wrap((nth(2n, key) - nth(1n, key))) === 32n)))) {
+      return null;
+    } else {
+      const d = al_sub(der, nth(1n, key), nth(2n, key));
+      const stop = nth(2n, seq);
+      const afterKey = nth(3n, key);
+      const t0 = ((afterKey === stop) ? null : derReadTlv(der, afterKey, stop));
+      const params = (((!(t0 === null)) && (nth(0n, t0) === 160n)) ? t0 : null);
+      const afterParams = ((params === null) ? afterKey : nth(3n, params));
+      const t1 = ((afterParams === stop) ? null : derReadTlv(der, afterParams, stop));
+      const curve = ((params === null) ? null : derReadTlv(der, nth(1n, params), nth(2n, params)));
+      const curveOk = (
+        (params === null)
+          ? curveKnown
+          : (
+            al_truthy(derTlvOidIs(der, curve, oidPrime256v1()))
+              ? al_bool((nth(3n, curve) === nth(2n, params)))
+              : null
+          )
+      );
+      if ((((afterParams === stop) || (!(t1 === null))) &&
+        al_truthy(curveOk) &&
+        al_truthy(p256ScalarOk(d)) &&
+        al_truthy(sec1PublicOk(der, t1, stop, d)))) {
+        return d;
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Parse a PKCS #8 PrivateKeyInfo for Ed25519 (32-byte CurvePrivateKey) or id-ecPublicKey on prime256v1. */
+  // local
+  function parsePkcs8Key(der: string): [string, string] | null {
+    const seq = derReadTlv(der, 0n, al_len(der));
+    const okSeq = (
+      al_bool((!(seq === null))) &&
+      (al_bool((nth(0n, seq) === 48n)) && al_bool((nth(3n, seq) === al_len(der))))
+    );
+    const ver = (al_truthy(okSeq) ? derReadTlv(der, nth(1n, seq), nth(2n, seq)) : null);
+    const okVer = (
+      al_bool((!(ver === null))) &&
+      (
+        al_bool((nth(0n, ver) === 2n)) &&
+        (
+          al_bool((al_wrap((nth(2n, ver) - nth(1n, ver))) === 1n)) &&
+          al_bool((al_at(der, nth(1n, ver)) <= 1n))
+        )
+      )
+    );
+    const alg = (al_truthy(okVer) ? derReadTlv(der, nth(3n, ver), nth(2n, seq)) : null);
+    const oid = (
+      ((alg === null) || (!(nth(0n, alg) === 48n)))
+        ? null
+        : derReadTlv(der, nth(1n, alg), nth(2n, alg))
+    );
+    const key = ((oid === null) ? null : derReadTlv(der, nth(3n, alg), nth(2n, seq)));
+    if (((key === null) || (!(nth(0n, key) === 4n)))) {
+      return null;
+    } else if ((al_truthy(derTlvOidIs(der, oid, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) &&
+      (nth(3n, oid) === nth(2n, alg)))) {
+      const inner = derReadTlv(der, nth(1n, key), nth(2n, key));
+      if (((!(inner === null)) &&
+        (nth(0n, inner) === 4n) &&
+        (nth(3n, inner) === nth(2n, key)) &&
+        (al_wrap((nth(2n, inner) - nth(1n, inner))) === 32n))) {
+        return cons(sym("ed25519"), al_sub(der, nth(1n, inner), nth(2n, inner)));
+      } else {
+        return null;
+      }
+    } else if (al_truthy(derTlvOidIs(der, oid, oidEcPublicKey()))) {
+      const curve = ((nth(3n, oid) === nth(2n, alg)) ? null : derReadTlv(der, nth(3n, oid), nth(2n, alg)));
+      if ((al_truthy(derTlvOidIs(der, curve, oidPrime256v1())) && (nth(3n, curve) === nth(2n, alg)))) {
+        const d = parseSec1P256(der, nth(1n, key), nth(2n, key), true);
+        if ((d === null)) {
+          return null;
+        } else {
+          return cons(sym("p256"), d);
+        }
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+
+  /** Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed. */
+  // local
+  function pemBlock(pem: string, label: string): string | null {
+    const begin = ("-----BEGIN " + label + "-----");
+    const finish = ("-----END " + label + "-----");
+    const at = stringFind(pem, begin, 0n);
+    if ((at < 0n)) {
+      return null;
+    } else {
+      const body = al_wrap((at + al_len(begin)));
+      const stop = stringFind(pem, finish, body);
+      if ((stop < 0n)) {
+        return null;
+      } else {
+        return base64DecodeLoop(al_sub(pem, body, stop), 0n, 0n, 0n, null, null);
+      }
+    }
+  }
+
+  /**
+   * Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
+   * (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+   */
+  export function acrTlsParseEcKey(pem: string): [string, string] | null {
+    const sec1 = pemBlock(pem, "EC PRIVATE KEY");
+    if ((!(sec1 === null))) {
+      const d = parseSec1P256(sec1, 0n, al_len(sec1), null);
+      if ((d === null)) {
+        return null;
+      } else {
+        return cons(sym("p256"), d);
+      }
+    } else {
+      const pk8 = pemBlock(pem, "PRIVATE KEY");
+      if ((pk8 === null)) {
+        return null;
+      } else {
+        return parsePkcs8Key(pk8);
+      }
+    }
+  }
+
   /** Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced. */
   // local
   function mgf1Loop(seed: string, maskLen: bigint, counter: bigint, acc: string): string {
@@ -2671,8 +3282,20 @@ export namespace acr_tls {
   export type TLSRecord = [bigint, string, string];
 
   /**
+   * Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
+   * 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
+   */
+  export interface TLSMeta {
+    readonly updateOwed: boolean;
+    readonly cipher: bigint;
+    readonly alpn: string;
+    readonly peerCert: string;
+  }
+
+  /**
    * Opaque application traffic state; use only the latest returned state for each socket. It keeps
-   * both traffic secrets for KeyUpdate and whether this side still owes the peer its own KeyUpdate.
+   * both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
+   * interface: lib/acr_http.aln and tests match all 11 positions to read fd.
    */
   export interface TLSConnection {
     readonly fd: bigint;
@@ -2685,8 +3308,45 @@ export namespace acr_tls {
     readonly sSeq: Word64;
     readonly cSecret: string;
     readonly sSecret: string;
-    readonly updateOwed: boolean;
+    readonly meta: TLSMeta;
   }
+
+  /**
+   * Client handshake profile: SNI, optional Ed25519 pin, CA bundle and whether it is enforced, offered
+   * suites in preference order, offered ALPN protocols, and the optional mTLS chain and signing key.
+   */
+  export interface TLSClientCfg {
+    readonly sni: string;
+    readonly pin: string;
+    readonly caPem: string;
+    readonly requireCa: boolean;
+    readonly ciphers: readonly bigint[];
+    readonly alpn: readonly string[];
+    readonly certChain: readonly string[];
+    readonly key: string;
+    readonly keyKind: string;
+  }
+
+  /**
+   * Server handshake profile: certificate chain, signing key and kind ('ed25519 or 'p256), ALPN protocols in
+   * server preference order, client trust anchors (non-empty requests a client certificate), whether a
+   * client certificate is mandatory, and an optional single permitted suite (0 accepts the client's order).
+   */
+  export interface TLSServerCfg {
+    readonly chain: readonly string[];
+    readonly key: string;
+    readonly keyKind: string;
+    readonly alpn: readonly string[];
+    readonly clientRoots: readonly X509Certificate[];
+    readonly requireClient: boolean;
+    readonly cipherPref: bigint;
+  }
+
+  /**
+   * Parsed ClientHello: X25519 share ("" asks for a retry), legacy session ID, supported offered suites in
+   * client order, offered ALPN protocols, and the raw signature_algorithms extension.
+   */
+  export type TLSHello = [string, string, readonly bigint[], readonly string[], string];
 
   /** One reassembled handshake message, unconsumed data, and the next record sequence number. */
   export type TLSHandshake = [string, string, Word64];
@@ -2744,7 +3404,7 @@ export namespace acr_tls {
     } else {
       const inner = (body + bytesByte(ct));
       const aad = tlsHeader(23n, al_wrap((al_len(inner) + 16n)));
-      const encrypted = aeadEncrypt(key, tlsNonce(iv, seq), aad, inner);
+      const encrypted = tlsAeadEncrypt(key, tlsNonce(iv, seq), aad, inner);
       return acrTcpWrite(fd, (aad + encrypted), 10000n);
     }
   }
@@ -2866,7 +3526,7 @@ export namespace acr_tls {
     if (((!(al_at(rec, 0n) === 23n)) || (!al_truthy(tlsSeqOk(seq))))) {
       return null;
     } else {
-      const inner = aeadDecrypt(key, tlsNonce(iv, seq), al_at(rec, 1n), al_at(rec, 2n));
+      const inner = tlsAeadDecrypt(key, tlsNonce(iv, seq), al_at(rec, 1n), al_at(rec, 2n));
       if (((inner === null) || (al_len(inner) > 16624n))) {
         return null;
       } else {
@@ -2931,6 +3591,15 @@ export namespace acr_tls {
     }
   }
 
+  /** Match a handshake type against an expectation; 1311 admits CertificateRequest (13) or Certificate (11). */
+  // local
+  function tlsHsTypeOk(got: bigint, want: bigint): boolean {
+    return (
+      al_bool((got === want)) ||
+      (al_bool((want === 1311n)) && (al_bool((got === 13n)) || al_bool((got === 11n))))
+    );
+  }
+
   /**
    * Reassemble one expected message across record boundaries before deadline, with a 256 KiB message cap.
    * Only allows a single dummy CCS before the first byte of the expected message.
@@ -2939,7 +3608,7 @@ export namespace acr_tls {
   /** @caps !io */
   function tlsReadHs(fd: bigint, deadline: bigint, key: string, iv: string, seq: Word64, buf: string, expectedType: bigint, allowCcs: boolean): TLSHandshake | null {
     const n = al_len(buf);
-    if (((n > 0n) && (!(al_at(buf, 0n) === expectedType)))) {
+    if (((n > 0n) && (!(al_truthy(tlsHsTypeOk(al_at(buf, 0n), expectedType)))))) {
       return null;
     } else if ((n < 4n)) {
       const part = tlsReadHsFragment(fd, deadline, key, iv, seq, (al_truthy(allowCcs) ? al_bool((n === 0n)) : null));
@@ -2995,10 +3664,123 @@ export namespace acr_tls {
     return null;
   }
 
-  /** Build ClientHello handshake message, omitting RFC 6066 SNI for empty or IP-literal hosts. */
+  /** Encode u16 identifiers in order. */
   // local
-  function tlsBuildClientHello(random: string, pubKey: string, sniHost: string): string {
-    const ciphers = (bytesU16Be(2n) + bytesByte(19n) + bytesByte(3n));
+  function tlsU16List(ids: readonly bigint[], acc: readonly string[]): string {
+    if ((ids === null)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      return tlsU16List(tail(ids), cons(bytesU16Be(head(ids)), acc));
+    }
+  }
+
+  /** A comma-separated ALPN option is "" (no ALPN) or names of 1..255 bytes with no empty entries. */
+  // local
+  function tlsAlpnCsvOk(s: string, off: bigint): boolean {
+    return (
+      (al_len(s) === 0n)
+        ? true
+        : (() => {
+          const comma = bytesFindByte(s, off, 44n);
+          const stop = ((comma < 0n) ? al_len(s) : comma);
+          const n = al_wrap((stop - off));
+          return (
+            (n > 0n)
+              ? ((n <= 255n) ? ((comma < 0n) ? true : tlsAlpnCsvOk(s, al_wrap((comma + 1n)))) : null)
+              : null
+          );
+        })()
+    );
+  }
+
+  /** Split a validated comma-separated ALPN option into protocol names in order. */
+  // local
+  function tlsAlpnCsv(s: string, off: bigint, acc: readonly string[]): readonly string[] {
+    if ((al_len(s) === 0n)) {
+      return null;
+    } else {
+      const comma = bytesFindByte(s, off, 44n);
+      if ((comma < 0n)) {
+        return reverse(cons(al_sub(s, off, al_len(s)), acc));
+      } else {
+        return tlsAlpnCsv(s, al_wrap((comma + 1n)), cons(al_sub(s, off, comma), acc));
+      }
+    }
+  }
+
+  /** RFC 7301 ProtocolNameList body: each name as a u8 length and its bytes. */
+  // local
+  function tlsAlpnWire(names: readonly string[], acc: readonly string[]): string {
+    if ((names === null)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      return tlsAlpnWire(tail(names), cons((bytesByte(al_len(head(names))) + head(names)), acc));
+    }
+  }
+
+  /** The application_layer_protocol_negotiation extension (type 16) for names, or "" when names is empty. */
+  // local
+  function tlsAlpnExt(names: readonly string[]): string {
+    if ((names === null)) {
+      return "";
+    } else {
+      const body = tlsAlpnWire(names, null);
+      return (bytesU16Be(16n) + bytesU16Be(al_wrap((2n + al_len(body)))) + bytesU16Be(al_len(body)) + body);
+    }
+  }
+
+  /** Decode ProtocolNameList entries in s[off..end); nil when a name is empty or overruns the vector. */
+  // local
+  function tlsAlpnNames(s: string, off: bigint, end: bigint, acc: readonly string[]): readonly string[] | null {
+    if ((off === end)) {
+      return reverse(acc);
+    } else {
+      const n = al_at(s, off);
+      const next = al_wrap((al_wrap((off + 1n)) + n));
+      if (((n === 0n) || (next > end))) {
+        return null;
+      } else {
+        return tlsAlpnNames(s, next, end, cons(al_sub(s, al_wrap((off + 1n)), next), acc));
+      }
+    }
+  }
+
+  /** Decode an ALPN extension body: a u16-length vector covering the body with at least one name, else nil. */
+  // local
+  function tlsAlpnParse(body: string): readonly string[] | null {
+    const n = al_len(body);
+    if (((n < 3n) || (!(u16BeAt(body, 0n) === al_wrap((n - 2n)))))) {
+      return null;
+    } else {
+      return tlsAlpnNames(body, 2n, n, null);
+    }
+  }
+
+  /** Exact string membership. */
+  // local
+  function strMember(x: string, xs: readonly string[]): boolean {
+    return ((!(xs === null)) ? (al_equal(x, head(xs)) ? true : strMember(x, tail(xs))) : null);
+  }
+
+  /** RFC 7301 server selection: the first server protocol the client also offered, else "". */
+  // local
+  function tlsAlpnSelect(server: readonly string[], client: readonly string[]): string {
+    if ((server === null)) {
+      return "";
+    } else if (al_truthy(strMember(head(server), client))) {
+      return head(server);
+    } else {
+      return tlsAlpnSelect(tail(server), client);
+    }
+  }
+
+  /**
+   * Build ClientHello offering ciphers in preference order and ALPN names, omitting RFC 6066 SNI for
+   * empty or IP-literal hosts.
+   */
+  // local
+  function tlsBuildClientHello(random: string, pubKey: string, sniHost: string, cipherIds: readonly bigint[], alpn: readonly string[]): string {
+    const ciphers = (bytesU16Be(al_wrap((2n * al_len(cipherIds)))) + tlsU16List(cipherIds, null));
     const comp = (bytesByte(1n) + bytesByte(0n));
     const extVer = (bytesU16Be(43n) + bytesU16Be(3n) + bytesByte(2n) + bytesByte(3n) + bytesByte(4n));
     const extGrp = (bytesU16Be(10n) + bytesU16Be(4n) + bytesU16Be(2n) + bytesU16Be(29n));
@@ -3013,18 +3795,18 @@ export namespace acr_tls {
           return (bytesU16Be(0n) + bytesU16Be(al_wrap((2n + al_len(sniE)))) + bytesU16Be(al_len(sniE)) + sniE);
         })()
     );
-    const exts = (extSni + extVer + extGrp + extSig + extKs);
+    const exts = (extSni + extVer + extGrp + extSig + extKs + tlsAlpnExt(alpn));
     const chBody = (bytesByte(3n) + bytesByte(3n) + random + bytesByte(0n) + ciphers + comp + bytesU16Be(al_len(exts)) + exts);
     return (bytesByte(1n) + bytesU24Be(al_len(chBody)) + chBody);
   }
 
-  /** Build ServerHello handshake message. */
+  /** Build ServerHello selecting cipher. */
   // local
-  function tlsBuildServerHello(random: string, pubKey: string, sessionId: string): string {
+  function tlsBuildServerHello(random: string, pubKey: string, sessionId: string, cipher: bigint): string {
     const extVer = (bytesU16Be(43n) + bytesU16Be(2n) + bytesByte(3n) + bytesByte(4n));
     const extKs = (bytesU16Be(51n) + bytesU16Be(36n) + bytesU16Be(29n) + bytesU16Be(32n) + pubKey);
     const exts = (extVer + extKs);
-    const shBody = (bytesByte(3n) + bytesByte(3n) + random + bytesByte(al_len(sessionId)) + sessionId + bytesByte(19n) + bytesByte(3n) + bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
+    const shBody = (bytesByte(3n) + bytesByte(3n) + random + bytesByte(al_len(sessionId)) + sessionId + bytesU16Be(cipher) + bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
     return (bytesByte(2n) + bytesU24Be(al_len(shBody)) + shBody);
   }
 
@@ -3111,12 +3893,35 @@ export namespace acr_tls {
     }
   }
 
+  /** Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order. */
+  // local
+  function tlsSupportedSuites(s: string, off: bigint, end: bigint, acc: readonly bigint[]): readonly bigint[] {
+    if ((off >= end)) {
+      return reverse(acc);
+    } else {
+      const id = u16BeAt(s, off);
+      return tlsSupportedSuites(s, al_wrap((off + 2n)), end, (
+        (((id === 4865n) || (id === 4867n)) && (!(al_truthy(i64Member(id, acc)))))
+          ? cons(id, acc)
+          : acc
+      ));
+    }
+  }
+
+  /** Fixnum membership. */
+  // local
+  function i64Member(x: bigint, xs: readonly bigint[]): boolean {
+    return ((!(xs === null)) ? ((x === head(xs)) ? true : i64Member(x, tail(xs))) : null);
+  }
+
   /**
    * Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
    * The share is "" when X25519 is offered in supported_groups without a key share (retry needed).
+   * A present but malformed ALPN extension, or a signature_algorithms list that is not a well-formed
+   * vector, rejects the hello; the caller checks the offered schemes against its key.
    */
   // local
-  function tlsParseClientHello(ch: string): [string, string] | null {
+  function tlsParseClientHello(ch: string): TLSHello | null {
     if (((al_len(ch) < 45n) || (!(u16BeAt(ch, 4n) === 771n)))) {
       return null;
     } else {
@@ -3128,10 +3933,11 @@ export namespace acr_tls {
       } else {
         const csLen = u16BeAt(ch, off);
         const cm = al_wrap((csStart + csLen));
+        const suites = ((cm > al_len(ch)) ? null : tlsSupportedSuites(ch, csStart, cm, null));
         if (((csLen < 2n) ||
           ((csLen & 1n) === 1n) ||
           (al_wrap((cm + 4n)) > al_len(ch)) ||
-          (!(al_truthy(tlsU16Member(ch, csStart, cm, 4867n)))) ||
+          (suites === null) ||
           (!(u16BeAt(ch, cm) === 256n)))) {
           return null;
         } else {
@@ -3139,7 +3945,7 @@ export namespace acr_tls {
           if (((ext === null) ||
             (!(al_truthy(tlsIdOffered(al_map_get_or(ext, 43n, ""), 1n, 772n)))) ||
             (!(al_truthy(tlsIdOffered(al_map_get_or(ext, 10n, ""), 2n, 29n)))) ||
-            (!(al_truthy(tlsIdOffered(al_map_get_or(ext, 13n, ""), 2n, 2055n)))))) {
+            (!(al_truthy(tlsSigalgsOk(al_map_get_or(ext, 13n, ""))))))) {
             return null;
           } else {
             const shares = al_map_get_or(ext, 51n, "");
@@ -3148,14 +3954,35 @@ export namespace acr_tls {
                 ? tlsChShare(shares, 2n, "", new Map())
                 : null
             );
-            if ((pub === null)) {
+            const alpn = (ext.has(16n) ? tlsAlpnParse(ext.get(16n)) : null);
+            if (((pub === null) || (ext.has(16n) && (alpn === null)))) {
               return null;
             } else {
-              return cons(pub, al_sub(ch, 39n, off));
+              return [pub, al_sub(ch, 39n, off), suites, alpn, ext.get(13n)];
             }
           }
         }
       }
+    }
+  }
+
+  /** A signature_algorithms body: a u16-length vector of at least one u16 scheme covering the body. */
+  // local
+  function tlsSigalgsOk(body: string): boolean {
+    const n = al_len(body);
+    return (
+      al_bool((n >= 4n)) &&
+      (al_bool(((n & 1n) === 0n)) && al_bool((u16BeAt(body, 0n) === al_wrap((n - 2n)))))
+    );
+  }
+
+  /** The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519. */
+  // local
+  function tlsKeyScheme(kind: string): bigint {
+    if (al_eq(kind, sym("p256"))) {
+      return 1027n;
+    } else {
+      return 2055n;
     }
   }
 
@@ -3203,11 +4030,12 @@ export namespace acr_tls {
   /**
    * Build a HelloRetryRequest (RFC 8446 4.1.4) that selects X25519 and echoes the legacy session ID.
    * Its random is the fixed SHA-256("HelloRetryRequest") value that marks a retry.
+   * The suite is the one the ServerHello will repeat.
    */
   // local
-  function tlsBuildHrr(sessionId: string): string {
+  function tlsBuildHrr(sessionId: string, cipher: bigint): string {
     const exts = (bytesU16Be(43n) + bytesU16Be(2n) + bytesU16Be(772n) + bytesU16Be(51n) + bytesU16Be(2n) + bytesU16Be(29n));
-    const body = (bytesU16Be(771n) + tlsHrrRandom() + bytesByte(al_len(sessionId)) + sessionId + bytesU16Be(4867n) + bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
+    const body = (bytesU16Be(771n) + tlsHrrRandom() + bytesByte(al_len(sessionId)) + sessionId + bytesU16Be(cipher) + bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
     return (bytesByte(2n) + bytesU24Be(al_len(body)) + body);
   }
 
@@ -3225,13 +4053,16 @@ export namespace acr_tls {
     );
   }
 
-  /** Require the offered TLS version, cipher, group, and valid random; this client sent an empty legacy session ID. */
+  /**
+   * Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
+   * an empty legacy session ID. Returns (cons suite server-share).
+   */
   // local
-  function tlsParseServerHello(sh: string): string | null {
+  function tlsParseServerHello(sh: string, offered: readonly bigint[]): [bigint, string] | null {
     if (((al_len(sh) < 44n) ||
       (!(u16BeAt(sh, 4n) === 771n)) ||
       (!(al_at(sh, 38n) === 0n)) ||
-      (!(u16BeAt(sh, 39n) === 4867n)) ||
+      (!(al_truthy(i64Member(u16BeAt(sh, 39n), offered)))) ||
       (!(al_at(sh, 41n) === 0n)) ||
       (!al_truthy(tlsShRandomOk(sh))))) {
       return null;
@@ -3244,7 +4075,7 @@ export namespace acr_tls {
       } else {
         const share = al_map_get_or(ext, 51n, "");
         if (((al_len(share) === 36n) && (u16BeAt(share, 0n) === 29n) && (u16BeAt(share, 2n) === 32n))) {
-          return al_sub(share, 4n, 36n);
+          return cons(u16BeAt(sh, 39n), al_sub(share, 4n, 36n));
         } else {
           return null;
         }
@@ -3320,7 +4151,11 @@ export namespace acr_tls {
                                                                                       al_truthy(edWindowSelfCheck())
                                                                                         ? (
                                                                                           al_truthy(tlsPostHsSelfCheck())
-                                                                                            ? (al_truthy(httpsSelfCheck()) ? tlsCertMsgSelfCheck() : null)
+                                                                                            ? (
+                                                                                              al_truthy(httpsSelfCheck())
+                                                                                                ? (al_truthy(tlsCertMsgSelfCheck()) ? tlsAesAlpnSelfCheck() : null)
+                                                                                                : null
+                                                                                            )
                                                                                             : null
                                                                                         )
                                                                                         : null
@@ -3339,6 +4174,155 @@ export namespace acr_tls {
                                                             )
                                                             : null
                                                         )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /** Pack four big-endian 32-bit words, for fixed test vectors. */
+  // local
+  function beWords(a: bigint, b: bigint, c: bigint, d: bigint): string {
+    return (bytesU32Be(a) + bytesU32Be(b) + bytesU32Be(c) + bytesU32Be(d));
+  }
+
+  /** NIST GCM test cases 1 and 2 (all-zero key and IV), tag tamper rejection, and ALPN option and wire rules. */
+  // local
+  function tlsAesAlpnSelfCheck(): boolean {
+    const k = zeroBytes(16n);
+    const iv = zeroBytes(12n);
+    const tc1 = aes128GcmEncrypt(k, iv, "", "");
+    const tc2 = aes128GcmEncrypt(k, iv, "", zeroBytes(16n));
+    const bad = (al_sub(tc2, 0n, 31n) + bytesByte((al_at(tc2, 31n) ^ 1n)));
+    const wire = tlsAlpnWire(["h2", "http/1.1"], null);
+    return (
+      al_equal(tc1, beWords(1491270862n, 4202573921n, 914300247n, 2766619994n))
+        ? (
+          al_equal(tc2, (beWords(59300558n, 1622582162n, 4079534777n, 1907555960n) + beWords(2876131284n, 753669053n, 4114245554n, 307740127n)))
+            ? (
+              al_equal(aes128GcmDecrypt(k, iv, "", tc2), zeroBytes(16n))
+                ? (
+                  (aes128GcmDecrypt(k, iv, "", bad) === null)
+                    ? (
+                      (aes128GcmDecrypt(k, iv, "x", tc2) === null)
+                        ? (
+                          al_truthy(tlsAlpnCsvOk("", 0n))
+                            ? (
+                              al_truthy(tlsAlpnCsvOk("h2,http/1.1", 0n))
+                                ? (
+                                  (!(al_truthy(tlsAlpnCsvOk(",h2", 0n))))
+                                    ? (
+                                      (!(al_truthy(tlsAlpnCsvOk("h2,", 0n))))
+                                        ? (
+                                          (!(al_truthy(tlsAlpnCsvOk("a,,b", 0n))))
+                                            ? (
+                                              al_equal(tlsAlpnCsv("h2,http/1.1", 0n, null), ["h2", "http/1.1"])
+                                                ? (
+                                                  al_equal(tlsAlpnParse((bytesU16Be(al_len(wire)) + wire)), ["h2", "http/1.1"])
+                                                    ? (
+                                                      (tlsAlpnParse((bytesU16Be(3n) + bytesByte(0n) + "h2")) === null)
+                                                        ? (
+                                                          (tlsAlpnParse((bytesU16Be(3n) + bytesByte(3n) + "h2")) === null)
+                                                            ? (
+                                                              (tlsAlpnParse(bytesU16Be(0n)) === null)
+                                                                ? (
+                                                                  al_equal(tlsAlpnSelect(["h2", "http/1.1"], ["http/1.1", "h2"]), "h2")
+                                                                    ? (al_equal(tlsAlpnSelect(["h2"], ["http/1.1"]), "") ? tlsNegotiationSelfCheck() : null)
+                                                                    : null
+                                                                )
+                                                                : null
+                                                            )
+                                                            : null
+                                                        )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /**
+   * Client-side negotiation guards: EncryptedExtensions may only select one offered ALPN protocol, the
+   * ServerHello suite must be one this client offered, and CertificateRequest/empty Certificate framing.
+   */
+  // local
+  function tlsNegotiationSelfCheck(): boolean {
+    const h2 = tlsAlpnExt(["h2"]);
+    const h2Body = al_sub(h2, 4n, al_len(h2));
+    const two = tlsAlpnExt(["h2", "http/1.1"]);
+    const twoBody = al_sub(two, 4n, al_len(two));
+    const sh = tlsBuildServerHello(zeroBytes(32n), zeroBytes(32n), "", 4865n);
+    const cr = tlsBuildCertRequest();
+    return (
+      al_equal(tlsEeAlpn(new Map(), null), "")
+        ? (
+          al_equal(tlsEeAlpn(new Map(), ["h2"]), "")
+            ? (
+              al_equal(tlsEeAlpn(new Map([[16n, h2Body]]), ["http/1.1", "h2"]), "h2")
+                ? (
+                  (tlsEeAlpn(new Map([[16n, h2Body]]), ["http/1.1"]) === null)
+                    ? (
+                      (tlsEeAlpn(new Map([[16n, h2Body]]), null) === null)
+                        ? (
+                          (tlsEeAlpn(new Map([[16n, twoBody]]), ["h2", "http/1.1"]) === null)
+                            ? (
+                              (tlsEeAlpn(new Map([[5n, ""]]), null) === null)
+                                ? (
+                                  (!(tlsParseServerHello(sh, [4867n, 4865n]) === null))
+                                    ? (
+                                      (tlsParseServerHello(sh, [4867n]) === null)
+                                        ? (
+                                          al_equal(tlsParseCertRequest(cr), al_sub(cr, 11n, al_len(cr)))
+                                            ? (
+                                              (tlsParseCertRequest((al_sub(cr, 0n, 4n) + bytesByte(1n) + al_sub(cr, 5n, al_len(cr)))) === null)
+                                                ? (
+                                                  (tlsParseCertRequest((bytesByte(13n) + bytesU24Be(3n) + bytesByte(0n) + bytesU16Be(0n))) === null)
+                                                    ? (
+                                                      al_truthy(tlsEmptyCertMsg(tlsBuildCert(null)))
+                                                        ? al_bool((!al_truthy(tlsEmptyCertMsg(tlsBuildCert(["x"])))))
                                                         : null
                                                     )
                                                     : null
@@ -3388,28 +4372,58 @@ export namespace acr_tls {
     );
   }
 
-  /** Build EncryptedExtensions (empty). */
+  /** Build EncryptedExtensions carrying only the selected ALPN protocol, if any. */
   // local
-  function tlsBuildEe(): string {
-    const body = bytesU16Be(0n);
+  function tlsBuildEe(alpn: string): string {
+    const exts = (al_equal(alpn, "") ? "" : tlsAlpnExt([alpn]));
+    const body = (bytesU16Be(al_len(exts)) + exts);
     return (bytesByte(8n) + bytesU24Be(al_len(body)) + body);
   }
 
-  /** Build Certificate message. */
+  /** CertificateEntry list for a leaf-first DER chain, each with an empty extension vector. */
   // local
-  function tlsBuildCert(certDer: string): string {
-    const entry = (bytesU24Be(al_len(certDer)) + certDer + bytesU16Be(0n));
-    const clist = (bytesByte(0n) + bytesU24Be(al_len(entry)) + entry);
+  function tlsCertEntries(ders: readonly string[], acc: readonly string[]): string {
+    if ((ders === null)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      return tlsCertEntries(tail(ders), cons((bytesU24Be(al_len(head(ders))) + head(ders) + bytesU16Be(0n)), acc));
+    }
+  }
+
+  /** Build a Certificate message with an empty request context; an empty chain is the mTLS "no certificate". */
+  // local
+  function tlsBuildCert(ders: readonly string[]): string {
+    const entries = tlsCertEntries(ders, null);
+    const clist = (bytesByte(0n) + bytesU24Be(al_len(entries)) + entries);
     return (bytesByte(11n) + bytesU24Be(al_len(clist)) + clist);
   }
 
-  /** Build CertificateVerify message. */
+  /**
+   * Build CertificateVerify with the server or client RFC 8446 context, signing with Ed25519 or
+   * ECDSA-P256-SHA256; nil when the signing key is unusable.
+   */
   // local
-  function tlsBuildCv(seed: string, th: string): string {
-    const ctx = tlsCvContext(th);
-    const sig = ed25519Sign(seed, ctx);
-    const body = (bytesByte(8n) + bytesByte(7n) + bytesU16Be(al_len(sig)) + sig);
-    return (bytesByte(15n) + bytesU24Be(al_len(body)) + body);
+  function tlsBuildCv(key: string, kind: string, th: string, client: boolean): string | null {
+    const ctx = tlsCvContext(th, client);
+    const sig = (al_eq(kind, sym("p256")) ? ecdsaP256Sign(key, ctx) : ((al_len(key) === 32n) ? ed25519Sign(key, ctx) : null));
+    if ((sig === null)) {
+      return null;
+    } else {
+      const body = (bytesU16Be(tlsKeyScheme(kind)) + bytesU16Be(al_len(sig)) + sig);
+      return (bytesByte(15n) + bytesU24Be(al_len(body)) + body);
+    }
+  }
+
+  /**
+   * CertificateRequest with an empty context and the schemes this server verifies: ed25519,
+   * ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
+   */
+  // local
+  function tlsBuildCertRequest(): string {
+    const algs = (bytesU16Be(6n) + bytesU16Be(2055n) + bytesU16Be(1027n) + bytesU16Be(2052n));
+    const exts = (bytesU16Be(13n) + bytesU16Be(al_len(algs)) + algs);
+    const body = (bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
+    return (bytesByte(13n) + bytesU24Be(al_len(body)) + body);
   }
 
   /** Build Finished message. */
@@ -3426,11 +4440,11 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsConnectImpl(host: string, port: bigint, sni: string, pinPub: string, caPem: string, requireCa: boolean, timeoutMs: bigint): TLSConnection | null {
-    if ((al_truthy(requireCa) &&
-      ((!al_truthy(httpsWireAtomP(sni))) ||
-        al_equal(caPem, "") ||
-        (x509ParseRoots(acrTlsParsePem(caPem), null) === null)))) {
+  function tlsConnectImpl(host: string, port: bigint, cfg: TLSClientCfg, timeoutMs: bigint): TLSConnection | null {
+    if ((al_truthy(tlsclientcfgRequireCa(cfg)) &&
+      ((!al_truthy(httpsWireAtomP(tlsclientcfgSni(cfg)))) ||
+        al_equal(tlsclientcfgCaPem(cfg), "") ||
+        (x509ParseRoots(acrTlsParsePem(tlsclientcfgCaPem(cfg)), null) === null)))) {
       return null;
     } else {
       const deadline = tlsDeadline(timeoutMs);
@@ -3440,25 +4454,36 @@ export namespace acr_tls {
       } else {
         const priv = random32();
         const pub = x25519Base(priv);
-        const ch = tlsBuildClientHello(random32(), pub, sni);
+        const ch = tlsBuildClientHello(random32(), pub, tlsclientcfgSni(cfg), tlsclientcfgCiphers(cfg), tlsclientcfgAlpn(cfg));
         const wr = tlsWriteRecord(fd, 22n, ch);
         const rec = ((wr === null) ? null : tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 2n, null));
         if (((rec === null) || (!(al_equal(al_at(rec, 1n), ""))))) {
           return tlsAbort(fd);
         } else {
           const sh = al_at(rec, 0n);
-          const spub = tlsParseServerHello(sh);
-          const shared = ((spub === null) ? null : tlsSharedSecret(priv, spub));
-          if ((shared === null)) {
+          const parsed = tlsParseServerHello(sh, tlsclientcfgCiphers(cfg));
+          if ((parsed === null)) {
             return tlsAbort(fd);
           } else {
-            const tr = (ch + sh);
-            const hk = tls13DeriveHsSecrets(shared, sha256(tr));
-            return tlsClientProcessHs(fd, hk, tr, pinPub, caPem, requireCa, sni, deadline);
+            const shared = tlsSharedSecret(priv, tail(parsed));
+            const cipher = head(parsed);
+            if ((shared === null)) {
+              return tlsAbort(fd);
+            } else {
+              const tr = (ch + sh);
+              const hk = tls13DeriveHsSecrets(shared, sha256(tr), tlsCipherKeyLen(cipher));
+              return tlsClientProcessHs(fd, hk, tr, cfg, deadline, cipher);
+            }
           }
         }
       }
     }
+  }
+
+  /** Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate. */
+  // local
+  function tlsClientCfg(sni: string, pin: string, caPem: string, requireCa: boolean): TLSClientCfg {
+    return makeTlsclientcfg(sni, pin, caPem, requireCa, [4867n, 4865n], null, null, "", sym("none"));
   }
 
   /**
@@ -3470,7 +4495,7 @@ export namespace acr_tls {
     if ((!(al_len(expectedPub) === 32n))) {
       return null;
     } else {
-      return tlsConnectImpl(host, port, host, expectedPub, "", null, timeoutMs);
+      return tlsConnectImpl(host, port, tlsClientCfg(host, expectedPub, "", null), timeoutMs);
     }
   }
 
@@ -3480,7 +4505,7 @@ export namespace acr_tls {
    */
   /** @caps (!io !fs-ro) */
   export function acrTlsConnect(host: string, port: bigint, timeoutMs: bigint): TLSConnection | null {
-    return tlsConnectImpl(host, port, host, "", "", null, timeoutMs);
+    return tlsConnectImpl(host, port, tlsClientCfg(host, "", "", null), timeoutMs);
   }
 
   /**
@@ -3493,7 +4518,126 @@ export namespace acr_tls {
       return null;
     } else {
       const pem = x509LoadCaArgument(caPemOrPath);
-      return tlsConnectImpl(host, port, sni, "", pem, true, 15000n);
+      return tlsConnectImpl(host, port, tlsClientCfg(sni, "", pem, true), 15000n);
+    }
+  }
+
+  /** Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits. */
+  // local
+  function tlsOptMs(opts: ReadonlyMap<string, string>, key: string, default_: bigint): bigint {
+    const s = al_map_get_or(opts, key, "");
+    if ((al_len(s) === 0n)) {
+      return default_;
+    } else if (((al_len(s) > 9n) || (!(al_truthy(httpDigitsOk(s, 0n)))))) {
+      return -2n;
+    } else {
+      return decimalAt(s, 0n, 0n);
+    }
+  }
+
+  /** Read a PEM option that is inline text (contains "-----BEGIN ") or else a file path; "" stays "". */
+  // local
+  /** @caps !fs-ro */
+  function tlsLoadPemArgument(pemOrPath: string): string {
+    if ((al_len(pemOrPath) === 0n)) {
+      return "";
+    } else if ((stringFind(pemOrPath, "-----BEGIN ", 0n) >= 0n)) {
+      return pemOrPath;
+    } else {
+      return readFile(pemOrPath);
+    }
+  }
+
+  /** Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown. */
+  // local
+  function tlsClientSuites(s: string): readonly bigint[] | null {
+    if (al_equal(s, "")) {
+      return [4867n, 4865n];
+    } else if (al_equal(s, "aes128gcm")) {
+      return [4865n];
+    } else if (al_equal(s, "chacha20")) {
+      return [4867n];
+    } else {
+      return null;
+    }
+  }
+
+  /** Server suite option: 0 follows the client's order, else the only permitted suite; -1 if unknown. */
+  // local
+  function tlsServerSuite(s: string): bigint {
+    if (al_equal(s, "")) {
+      return 0n;
+    } else if (al_equal(s, "aes128gcm")) {
+      return 4865n;
+    } else if (al_equal(s, "chacha20")) {
+      return 4867n;
+    } else {
+      return -1n;
+    }
+  }
+
+  /**
+   * Client mTLS identity from options as (cons (cons kind key) chain): 'client-cert-pem / 'client-key-pem
+   * (PEM text or paths), or raw 'client-cert-der / 'client-key / 'client-key-kind. Kind 'none means no
+   * identity is configured; nil means it is incomplete, unparsable or holds an out-of-range key.
+   */
+  // local
+  /** @caps !fs-ro */
+  function tlsClientIdentity(opts: ReadonlyMap<string, string>): [[string, string], readonly string[]] | null {
+    const certPem = tlsLoadPemArgument(al_map_get_or(opts, sym("client-cert-pem"), ""));
+    const keyPem = tlsLoadPemArgument(al_map_get_or(opts, sym("client-key-pem"), ""));
+    const certDer = al_map_get_or(opts, sym("client-cert-der"), "");
+    const rawKey = al_map_get_or(opts, sym("client-key"), "");
+    const kindS = al_map_get_or(opts, sym("client-key-kind"), "");
+    const chain = (al_equal(certPem, "") ? (al_equal(certDer, "") ? null : [certDer]) : acrTlsParsePem(certPem));
+    const key = ((!(al_equal(keyPem, ""))) ? acrTlsParseEcKey(keyPem) : (al_equal(rawKey, "") ? null : (al_equal(kindS, "p256") ? cons(sym("p256"), rawKey) : ((al_equal(kindS, "") || al_equal(kindS, "ed25519")) ? cons(sym("ed25519"), rawKey) : null))));
+    if (((chain === null) && al_equal(keyPem, "") && al_equal(rawKey, ""))) {
+      return cons(cons(sym("none"), ""), null);
+    } else if (((chain === null) || (key === null) || (!(al_len(tail(key)) === 32n)))) {
+      return null;
+    } else if ((al_eq(head(key), sym("p256")) && (!al_truthy(p256ScalarOk(tail(key)))))) {
+      return null;
+    } else {
+      return cons(key, chain);
+    }
+  }
+
+  /**
+   * Connect with an options map (all values strings): 'ca-pem (PEM or path; when set the server chain and
+   * sni are verified, failing closed), 'pin (32-byte Ed25519 key), 'alpn ("h2,http/1.1"), 'cipher-pref
+   * ("aes128gcm" or "chacha20"), 'timeout-ms, and the client identity options of tls-client-identity.
+   * Invalid options return nil before connecting.
+   */
+  /** @caps (!io !fs-ro) */
+  export function acrTlsConnectOpts(host: string, port: bigint, sni: string, opts: ReadonlyMap<string, string>): TLSConnection | null {
+    const caArg = al_map_get_or(opts, sym("ca-pem"), "");
+    const pin = al_map_get_or(opts, sym("pin"), "");
+    const alpnS = al_map_get_or(opts, sym("alpn"), "");
+    const suites = tlsClientSuites(al_map_get_or(opts, sym("cipher-pref"), ""));
+    const timeout = tlsOptMs(opts, sym("timeout-ms"), 15000n);
+    const ident = tlsClientIdentity(opts);
+    if (((suites === null) ||
+      (ident === null) ||
+      (timeout < 0n) ||
+      (!(al_truthy(tlsAlpnCsvOk(alpnS, 0n)))) ||
+      (!(al_equal(pin, "") || (al_len(pin) === 32n))) ||
+      ((!(al_equal(caArg, ""))) && (!al_truthy(httpsWireAtomP(sni)))))) {
+      return null;
+    } else {
+      const pem = (al_equal(caArg, "") ? "" : x509LoadCaArgument(caArg));
+      const hasId = al_bool((!(al_eq(head(head(ident)), sym("none")))));
+      const cfg = makeTlsclientcfg(
+        sni,
+        pin,
+        pem,
+        al_bool((!(al_equal(caArg, "")))),
+        suites,
+        tlsAlpnCsv(alpnS, 0n, null),
+        (al_truthy(hasId) ? tail(ident) : null),
+        (al_truthy(hasId) ? tail(head(ident)) : ""),
+        (al_truthy(hasId) ? head(head(ident)) : sym("none"))
+      );
+      return tlsConnectImpl(host, port, cfg, timeout);
     }
   }
 
@@ -3578,6 +4722,7 @@ export namespace acr_tls {
     readonly keyCertSign: boolean;
     readonly digitalSignature: boolean;
     readonly ekuServerAuth: boolean;
+    readonly ekuClientAuth: boolean;
   }
 
   /** Parsed certificate fields required by path and endpoint validation. */
@@ -3601,6 +4746,7 @@ export namespace acr_tls {
     readonly digitalSignature: boolean;
     readonly ekuServerAuth: boolean;
     readonly publicKey: X509PublicKey;
+    readonly ekuClientAuth: boolean;
   }
 
   /** Compare an OID value against its compact DER value octets. */
@@ -3875,10 +5021,13 @@ export namespace acr_tls {
     }
   }
 
-  /** Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature, EKU. */
+  /**
+   * Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature,
+   * EKU serverAuth and EKU clientAuth (an absent EKU permits every purpose).
+   */
   // local
   function x509ExtensionDefaults(): X509Extensions {
-    return makeX509extensions(null, null, null, null, -1n, null, null, null, true);
+    return makeX509extensions(null, null, null, null, -1n, null, null, null, true, true);
   }
 
   /** Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER. */
@@ -3927,11 +5076,14 @@ export namespace acr_tls {
     }
   }
 
-  /** Validate all EKU OID TLVs in a SEQUENCE and return (cons t has-server-auth), or nil on malformed DER. */
+  /**
+   * Validate all EKU OID TLVs in a SEQUENCE and return (cons has-server-auth has-client-auth), where
+   * anyExtendedKeyUsage grants both, or nil on malformed DER.
+   */
   // local
-  function x509EkuWalk(buf: string, off: bigint, end: bigint, found: boolean): [boolean, boolean] | null {
+  function x509EkuWalk(buf: string, off: bigint, end: bigint, server: boolean, client: boolean): [boolean, boolean] | null {
     if ((off >= end)) {
-      return cons(true, found);
+      return cons(server, client);
     } else {
       const tlv = derReadTlv(buf, off, end);
       if (((tlv === null) ||
@@ -3941,15 +5093,9 @@ export namespace acr_tls {
         return null;
       } else {
         const ov = al_sub(buf, nth(1n, tlv), nth(2n, tlv));
-        const hit = (
-          al_truthy(found)
-            ? found
-            : (
-              al_equal(ov, (bytesByte(43n) + bytesByte(6n) + bytesByte(1n) + bytesByte(5n) + bytesByte(5n) + bytesByte(7n) + bytesByte(3n) + bytesByte(1n))) ||
-              al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(37n) + bytesByte(0n)))
-            )
-        );
-        return x509EkuWalk(buf, nth(3n, tlv), end, hit);
+        const kp = (bytesByte(43n) + bytesByte(6n) + bytesByte(1n) + bytesByte(5n) + bytesByte(5n) + bytesByte(7n) + bytesByte(3n));
+        const any = al_equal(ov, (bytesByte(85n) + bytesByte(29n) + bytesByte(37n) + bytesByte(0n)));
+        return x509EkuWalk(buf, nth(3n, tlv), end, (al_truthy(server) ? server : (al_truthy(any) ? any : al_equal(ov, (kp + bytesByte(1n))))), (al_truthy(client) ? client : (al_truthy(any) ? any : al_equal(ov, (kp + bytesByte(2n))))));
       }
     }
   }
@@ -3988,7 +5134,8 @@ export namespace acr_tls {
               x509extensionsKeyUsagePresent(state),
               x509extensionsKeyCertSign(state),
               x509extensionsDigitalSignature(state),
-              x509extensionsEkuServerAuth(state)
+              x509extensionsEkuServerAuth(state),
+              x509extensionsEkuClientAuth(state)
             );
           }
         }
@@ -4021,7 +5168,8 @@ export namespace acr_tls {
               true,
               al_bool((!((b0 & 4n) === 0n))),
               al_bool((!((b0 & 128n) === 0n))),
-              x509extensionsEkuServerAuth(state)
+              x509extensionsEkuServerAuth(state),
+              x509extensionsEkuClientAuth(state)
             );
           }
         }
@@ -4033,7 +5181,7 @@ export namespace acr_tls {
           (nth(1n, seq) >= nth(2n, seq)))) {
           return null;
         } else {
-          const ek = x509EkuWalk(buf, nth(1n, seq), nth(2n, seq), null);
+          const ek = x509EkuWalk(buf, nth(1n, seq), nth(2n, seq), null, null);
           if ((ek === null)) {
             return null;
           } else {
@@ -4046,6 +5194,7 @@ export namespace acr_tls {
               x509extensionsKeyUsagePresent(state),
               x509extensionsKeyCertSign(state),
               x509extensionsDigitalSignature(state),
+              head(ek),
               tail(ek)
             );
           }
@@ -4091,7 +5240,8 @@ export namespace acr_tls {
           x509extensionsKeyUsagePresent(state),
           x509extensionsKeyCertSign(state),
           x509extensionsDigitalSignature(state),
-          x509extensionsEkuServerAuth(state)
+          x509extensionsEkuServerAuth(state),
+          x509extensionsEkuClientAuth(state)
         );
       }
     }
@@ -4226,7 +5376,8 @@ export namespace acr_tls {
               x509extensionsKeyCertSign(ext),
               x509extensionsDigitalSignature(ext),
               x509extensionsEkuServerAuth(ext),
-              key
+              key,
+              x509extensionsEkuClientAuth(ext)
             );
           }
         }
@@ -4409,43 +5560,70 @@ export namespace acr_tls {
     }
   }
 
-  /** Try every matching intermediate candidate in cands and continue path building toward roots. */
+  /** EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent). */
   // local
-  function x509TryIntermediates(cert: X509Certificate, cands: readonly X509Certificate[], allInter: readonly X509Certificate[], roots: readonly X509Certificate[], now: bigint, caBelow: bigint, depth: bigint): boolean {
+  function x509EkuPermits(cert: X509Certificate, clientAuth: boolean): boolean {
+    if (al_truthy(clientAuth)) {
+      return x509certificateEkuClientAuth(cert);
+    } else {
+      return x509certificateEkuServerAuth(cert);
+    }
+  }
+
+  /** Drop every intermediate whose DER equals used, so a path never revisits a certificate. */
+  // local
+  function x509Without(certs: readonly X509Certificate[], used: X509Certificate, acc: readonly X509Certificate[]): readonly X509Certificate[] {
+    if ((certs === null)) {
+      return reverse(acc);
+    } else if (al_equal(x509certificateDer(head(certs)), x509certificateDer(used))) {
+      return x509Without(tail(certs), used, acc);
+    } else {
+      return x509Without(tail(certs), used, cons(head(certs), acc));
+    }
+  }
+
+  /**
+   * Try every matching intermediate candidate in cands and continue path building toward roots; each
+   * intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
+   * from the remaining pool, so cross-signing peer-supplied CAs cannot loop and the search is bounded by
+   * the pool size (which mTLS servers cap via tls-max-client-chain).
+   */
+  // local
+  function x509TryIntermediates(cert: X509Certificate, cands: readonly X509Certificate[], allInter: readonly X509Certificate[], roots: readonly X509Certificate[], now: bigint, caBelow: bigint, depth: bigint, clientAuth: boolean): boolean {
     if ((cands === null)) {
       return null;
-    } else if ((al_truthy(x509certificateEkuServerAuth(head(cands))) &&
+    } else if ((al_truthy(x509EkuPermits(head(cands), clientAuth)) &&
       al_truthy(x509IssuerSignsCert(cert, head(cands), now, caBelow)) &&
-      al_truthy(x509ValidatePathLoop(head(cands), allInter, roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)))))) {
+      al_truthy(x509ValidatePathLoop(head(cands), x509Without(allInter, head(cands), null), roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)), clientAuth)))) {
       return true;
     } else {
-      return x509TryIntermediates(cert, tail(cands), allInter, roots, now, caBelow, depth);
+      return x509TryIntermediates(cert, tail(cands), allInter, roots, now, caBelow, depth, clientAuth);
     }
   }
 
   /** Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints. */
   // local
-  function x509ValidatePathLoop(cert: X509Certificate, intermediates: readonly X509Certificate[], roots: readonly X509Certificate[], now: bigint, caBelow: bigint, depth: bigint): boolean {
+  function x509ValidatePathLoop(cert: X509Certificate, intermediates: readonly X509Certificate[], roots: readonly X509Certificate[], now: bigint, caBelow: bigint, depth: bigint, clientAuth: boolean): boolean {
     if ((depth > 16n)) {
       return null;
     } else {
       return al_or(
         x509TryRoots(cert, roots, now, caBelow),
-        () => x509TryIntermediates(cert, intermediates, intermediates, roots, now, caBelow, depth)
+        () => x509TryIntermediates(cert, intermediates, intermediates, roots, now, caBelow, depth, clientAuth)
       );
     }
   }
 
-  /** Require leaf digitalSignature when keyUsage is present and EKU serverAuth when EKU is present. */
+  /** Require leaf digitalSignature when keyUsage is present and the purpose EKU when EKU is present. */
   // local
-  function x509LeafUsageOk(cert: X509Certificate): boolean {
+  function x509LeafUsageOk(cert: X509Certificate, clientAuth: boolean): boolean {
     return (
       al_truthy((
         (!al_truthy(x509certificateKeyUsagePresent(cert)))
           ? true
           : x509certificateDigitalSignature(cert)
       ))
-        ? x509certificateEkuServerAuth(cert)
+        ? x509EkuPermits(cert, clientAuth)
         : null
     );
   }
@@ -4466,12 +5644,48 @@ export namespace acr_tls {
                       ? (
                         (now <= x509certificateNotAfter(leaf))
                           ? (
-                            al_truthy(x509LeafUsageOk(leaf))
+                            al_truthy(x509LeafUsageOk(leaf, null))
                               ? (
                                 al_truthy(x509EndpointMatch(hostname, x509certificateSanDnsNames(leaf), x509certificateSanIpNames(leaf), x509certificateCommonName(leaf), x509certificateSanPresent(leaf)))
-                                  ? x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n)
+                                  ? x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, null)
                                   : null
                               )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  );
+                })()
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /**
+   * Validate an mTLS client chain (no endpoint name): leaf validity, digitalSignature and clientAuth usage,
+   * and a path to one client trust anchor whose intermediates also permit clientAuth.
+   */
+  // local
+  function x509ValidateClientChain(chain: readonly X509Certificate[], roots: readonly X509Certificate[], now: bigint): boolean {
+    return (
+      (!(chain === null))
+        ? (
+          (!(roots === null))
+            ? (
+              (now >= 0n)
+                ? (() => {
+                  const leaf = head(chain);
+                  return (
+                    (now >= x509certificateNotBefore(leaf))
+                      ? (
+                        (now <= x509certificateNotAfter(leaf))
+                          ? (
+                            al_truthy(x509LeafUsageOk(leaf, true))
+                              ? x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, true)
                               : null
                           )
                           : null
@@ -4594,15 +5808,18 @@ export namespace acr_tls {
     }
   }
 
-  /** Bind the signature to the RFC 8446 server context and handshake hash. */
+  /** Bind the signature to the RFC 8446 server or client CertificateVerify context and handshake hash. */
   // local
-  function tlsCvContext(thHash: string): string {
-    return ("                                                                " + "TLS 1.3, server CertificateVerify" + bytesByte(0n) + thHash);
+  function tlsCvContext(thHash: string, client: boolean): string {
+    return ("                                                                " + (al_truthy(client) ? "TLS 1.3, client CertificateVerify" : "TLS 1.3, server CertificateVerify") + bytesByte(0n) + thHash);
   }
 
-  /** Parse and verify a supported TLS 1.3 CertificateVerify signature. */
+  /**
+   * Parse and verify a supported TLS 1.3 CertificateVerify signature over the transcript, using the client
+   * context when client is true (mTLS) and the server context otherwise.
+   */
   // local
-  function tlsVerifyCv(msg: string, certPub: X509PublicKey, transcript: string): boolean {
+  function tlsVerifyCv(msg: string, certPub: X509PublicKey, transcript: string, client: boolean): boolean {
     if ((al_len(msg) < 8n)) {
       return null;
     } else {
@@ -4612,7 +5829,7 @@ export namespace acr_tls {
         return null;
       } else {
         const sig = al_sub(msg, 8n, al_wrap((8n + sigLen)));
-        const ctx = tlsCvContext(sha256(transcript));
+        const ctx = tlsCvContext(sha256(transcript), client);
         if (((scheme === 2055n) && al_eq(x509publickeyKind(certPub), sym("ed25519")) && (sigLen === 64n))) {
           return ed25519Verify(x509publickeyKey(certPub), ctx, sig);
         } else if (((scheme === 1027n) && al_eq(x509publickeyKind(certPub), sym("p256")))) {
@@ -4627,13 +5844,16 @@ export namespace acr_tls {
   }
 
   /**
-   * Read EncryptedExtensions, Certificate, CertificateVerify and Finished in exactly that order.
+   * Read EncryptedExtensions, an optional CertificateRequest, Certificate, CertificateVerify and Finished
+   * in exactly that order (1311 admits CertificateRequest or Certificate right after EncryptedExtensions).
    * Each complete message is hashed once, regardless of where records split or coalesce it.
    * Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
+   * alpn is the accepted ALPN protocol, creq the requested signature_algorithms ("" without a request)
+   * and peer the server leaf DER.
    */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsClientFlight(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, pin: string, caPem: string, requireCa: boolean, sni: string, deadline: bigint, expected: bigint, seq: Word64, buf: string, pub: X509PublicKey): TLSConnection | null {
+  function tlsClientFlight(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, cfg: TLSClientCfg, deadline: bigint, expected: bigint, seq: Word64, buf: string, pub: X509PublicKey, cipher: bigint, alpn: string, creq: string, peer: string): TLSConnection | null {
     const allowCcs = (
       al_bool((expected === 8n)) &&
       (al_bool((word64Hi(seq) === 0n)) && (al_bool((word64Lo(seq) === 0n)) && al_equal(buf, "")))
@@ -4647,12 +5867,22 @@ export namespace acr_tls {
       const next = al_at(part, 2n);
       if ((expected === 8n)) {
         const ext = tlsExtAt(msg, 4n);
-        if (((ext === null) || (!al_truthy(tlsEeValid(ext))))) {
+        const sel = ((ext === null) ? null : tlsEeAlpn(ext, tlsclientcfgAlpn(cfg)));
+        if ((sel === null)) {
           return tlsAbort(fd);
         } else {
-          return tlsClientFlight(fd, hk, (tr + msg), pin, caPem, requireCa, sni, deadline, 11n, next, rest, pub);
+          return tlsClientFlight(fd, hk, (tr + msg), cfg, deadline, 1311n, next, rest, pub, cipher, sel, creq, peer);
         }
-      } else if ((expected === 11n)) {
+      } else if ((al_at(msg, 0n) === 13n)) {
+        const algs = tlsParseCertRequest(msg);
+        if ((algs === null)) {
+          return tlsAbort(fd);
+        } else {
+          return tlsClientFlight(fd, hk, (tr + msg), cfg, deadline, 11n, next, rest, pub, cipher, alpn, algs, peer);
+        }
+      } else if ((al_at(msg, 0n) === 11n)) {
+        const requireCa = tlsclientcfgRequireCa(cfg);
+        const pin = tlsclientcfgPin(cfg);
         const ders = tlsExtractCertChain(msg);
         const edKey = ((ders === null) ? null : tlsExtractCertEd25519Pub(head(ders)));
         const fastKey = ((edKey === null) ? null : makeX509publickey(sym("ed25519"), edKey, 0n));
@@ -4663,11 +5893,15 @@ export namespace acr_tls {
         );
         const leaf = ((chain === null) ? null : head(chain));
         const key = ((fastKey === null) ? ((leaf === null) ? null : x509certificatePublicKey(leaf)) : fastKey);
-        const roots = ((!al_truthy(requireCa)) ? null : x509ParseRoots(acrTlsParsePem(caPem), null));
+        const roots = ((!al_truthy(requireCa)) ? null : x509ParseRoots(acrTlsParsePem(tlsclientcfgCaPem(cfg)), null));
         const trusted = (
           (!al_truthy(requireCa))
             ? true
-            : ((!(roots === null)) ? x509ValidateChain(chain, roots, sni, x509NowSeconds()) : null)
+            : (
+              (!(roots === null))
+                ? x509ValidateChain(chain, roots, tlsclientcfgSni(cfg), x509NowSeconds())
+                : null
+            )
         );
         const pinned = (
           al_equal(pin, "")
@@ -4681,17 +5915,17 @@ export namespace acr_tls {
         if (((key === null) || (!al_truthy(trusted)) || (!al_truthy(pinned)))) {
           return tlsAbort(fd);
         } else {
-          return tlsClientFlight(fd, hk, (tr + msg), pin, caPem, requireCa, sni, deadline, 15n, next, rest, key);
+          return tlsClientFlight(fd, hk, (tr + msg), cfg, deadline, 15n, next, rest, key, cipher, alpn, creq, head(ders));
         }
       } else if ((expected === 15n)) {
-        if (al_truthy(tlsVerifyCv(msg, pub, tr))) {
-          return tlsClientFlight(fd, hk, (tr + msg), pin, caPem, requireCa, sni, deadline, 20n, next, rest, pub);
+        if (al_truthy(tlsVerifyCv(msg, pub, tr, null))) {
+          return tlsClientFlight(fd, hk, (tr + msg), cfg, deadline, 20n, next, rest, pub, cipher, alpn, creq, peer);
         } else {
           return tlsAbort(fd);
         }
       } else if ((expected === 20n)) {
         if ((al_equal(rest, "") && al_truthy(tlsFinishedOk(msg, hk.get(sym("s-hs")), sha256(tr))))) {
-          return tlsClientSendFinished(fd, hk, sha256((tr + msg)));
+          return tlsClientSendFinished(fd, hk, cfg, (tr + msg), cipher, alpn, creq, peer);
         } else {
           return tlsAbort(fd);
         }
@@ -4701,31 +5935,58 @@ export namespace acr_tls {
     }
   }
 
-  /** This ClientHello requests only the optional SNI acknowledgement or supported group hint in EE. */
+  /**
+   * Validate EncryptedExtensions for this ClientHello: only the empty SNI acknowledgement, a well-formed
+   * supported_groups hint and, when ALPN was offered, exactly one offered protocol. Returns the selected
+   * protocol ("" when none) or nil to reject.
+   */
   // local
-  function tlsEeValid(ext: ReadonlyMap<bigint, string>): boolean {
+  function tlsEeAlpn(ext: ReadonlyMap<bigint, string>, offered: readonly string[]): string | null {
     const sni = al_bool(ext.has(0n));
     const groups = al_bool(ext.has(10n));
-    return (
-      (al_len(ext) === al_wrap(((al_truthy(sni) ? 1n : 0n) + (al_truthy(groups) ? 1n : 0n))))
-        ? (
-          ((!al_truthy(sni)) || al_equal(ext.get(0n), ""))
-            ? (
-              (!al_truthy(groups))
-                ? true
-                : (() => {
-                  const ids = ext.get(10n);
-                  const n = al_len(ids);
-                  return (
-                    al_bool((n >= 4n)) &&
-                    (al_bool(((n & 1n) === 0n)) && al_bool((u16BeAt(ids, 0n) === al_wrap((n - 2n)))))
-                  );
-                })()
-            )
-            : null
-        )
-        : null
-    );
+    const alpn = al_bool(ext.has(16n));
+    if (((al_len(ext) === al_wrap((al_wrap(((al_truthy(sni) ? 1n : 0n) + (al_truthy(groups) ? 1n : 0n))) + (al_truthy(alpn) ? 1n : 0n)))) &&
+      ((!al_truthy(sni)) || al_equal(ext.get(0n), "")) &&
+      ((!al_truthy(groups)) ||
+        al_truthy((() => {
+          const ids = ext.get(10n);
+          const n = al_len(ids);
+          return (
+            al_bool((n >= 4n)) &&
+            (al_bool(((n & 1n) === 0n)) && al_bool((u16BeAt(ids, 0n) === al_wrap((n - 2n)))))
+          );
+        })())))) {
+      if ((!al_truthy(alpn))) {
+        return "";
+      } else {
+        const names = tlsAlpnParse(ext.get(16n));
+        if (((!(names === null)) && (tail(names) === null) && al_truthy(strMember(head(names), offered)))) {
+          return head(names);
+        } else {
+          return null;
+        }
+      }
+    } else {
+      return null;
+    }
+  }
+
+  /**
+   * Parse an in-handshake CertificateRequest: empty context and a well-formed extension vector holding
+   * signature_algorithms. Returns that extension body, or nil to reject.
+   */
+  // local
+  function tlsParseCertRequest(msg: string): string | null {
+    if (((al_len(msg) < 7n) || (!(al_at(msg, 4n) === 0n)))) {
+      return null;
+    } else {
+      const ext = tlsExtAt(msg, 5n);
+      if (((!(ext === null)) && ext.has(13n) && al_truthy(tlsSigalgsOk(ext.get(13n))))) {
+        return ext.get(13n);
+      } else {
+        return null;
+      }
+    }
   }
 
   /** Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes. */
@@ -4737,13 +5998,13 @@ export namespace acr_tls {
   /** Start the authenticated server flight with EncryptedExtensions, before accepting any certificate. */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsClientProcessHs(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, pin: string, caPem: string, requireCa: boolean, sni: string, deadline: bigint): TLSConnection | null {
-    return tlsClientFlight(fd, hk, tr, pin, caPem, requireCa, sni, deadline, 8n, tlsSeqZero(), "", makeX509publickey(sym("none"), "", 0n));
+  function tlsClientProcessHs(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, cfg: TLSClientCfg, deadline: bigint, cipher: bigint): TLSConnection | null {
+    return tlsClientFlight(fd, hk, tr, cfg, deadline, 8n, tlsSeqZero(), "", makeX509publickey(sym("none"), "", 0n), cipher, "", "", "");
   }
 
   /** Install application traffic keys and secrets only after the expected Finished is verified. */
   // local
-  function tlsAppConnection(fd: bigint, ak: ReadonlyMap<string, string>, client: boolean): TLSConnection {
+  function tlsAppConnection(fd: bigint, ak: ReadonlyMap<string, string>, client: boolean, cipher: bigint, alpn: string, peer: string): TLSConnection {
     return makeTlsconnection(
       fd,
       client,
@@ -4755,20 +6016,49 @@ export namespace acr_tls {
       tlsSeqZero(),
       ak.get(sym("c-ap")),
       ak.get(sym("s-ap")),
-      null
+      makeTlsmeta(null, cipher, alpn, peer)
     );
   }
 
-  /** Send the client Finished before installing application keys. */
+  /**
+   * Send the client's second flight, then install application keys derived from the transcript through
+   * server Finished (tr). After a CertificateRequest it first sends Certificate (empty when no identity is
+   * configured or the server did not offer this key's scheme) and, with a certificate, CertificateVerify.
+   */
   // local
   /** @caps !io */
-  function tlsClientSendFinished(fd: bigint, hk: ReadonlyMap<string, string>, fh: string): TLSConnection | null {
-    const msg = tlsBuildFinished(hk.get(sym("c-hs")), fh);
-    if ((tlsWriteEnc(fd, hk.get(sym("c-key")), hk.get(sym("c-iv")), tlsSeqZero(), 22n, msg) === null)) {
+  function tlsClientSendFinished(fd: bigint, hk: ReadonlyMap<string, string>, cfg: TLSClientCfg, tr: string, cipher: bigint, alpn: string, creq: string, peer: string): TLSConnection | null {
+    const kind = tlsclientcfgKeyKind(cfg);
+    const asked = al_bool((!(al_equal(creq, ""))));
+    const useCert = (
+      al_truthy(asked)
+        ? ((!(tlsclientcfgCertChain(cfg) === null)) ? tlsIdOffered(creq, 2n, tlsKeyScheme(kind)) : null)
+        : null
+    );
+    const certMsg = ((!al_truthy(asked)) ? "" : (al_truthy(useCert) ? tlsBuildCert(tlsclientcfgCertChain(cfg)) : tlsBuildCert(null)));
+    const tr2 = (tr + certMsg);
+    const cv = (al_truthy(useCert) ? tlsBuildCv(tlsclientcfgKey(cfg), kind, sha256(tr2), true) : "");
+    if ((cv === null)) {
       return tlsAbort(fd);
     } else {
-      return tlsAppConnection(fd, tls13DeriveAppSecrets(hk.get(sym("hs-secret")), fh), true);
+      const ck = hk.get(sym("c-key"));
+      const civ = hk.get(sym("c-iv"));
+      const fin = tlsBuildFinished(hk.get(sym("c-hs")), sha256((tr2 + cv)));
+      const s1 = tlsWriteHs(fd, ck, civ, tlsSeqZero(), certMsg, 0n);
+      const s2 = ((s1 === null) ? null : tlsWriteHs(fd, ck, civ, s1, cv, 0n));
+      const s3 = ((s2 === null) ? null : tlsWriteHs(fd, ck, civ, s2, fin, 0n));
+      if ((s3 === null)) {
+        return tlsAbort(fd);
+      } else {
+        return tlsAppConnection(fd, tls13DeriveAppSecrets(hk.get(sym("hs-secret")), sha256(tr), tlsCipherKeyLen(cipher)), true, cipher, alpn, peer);
+      }
     }
+  }
+
+  /** Default server profile for an Ed25519 leaf: no ALPN, no client authentication, client suite order. */
+  // local
+  function tlsServerCfg(certDer: string, seed: string): TLSServerCfg {
+    return makeTlsservercfg([certDer], seed, sym("ed25519"), null, null, null, 0n);
   }
 
   /**
@@ -4781,8 +6071,84 @@ export namespace acr_tls {
     if ((fd === null)) {
       return null;
     } else {
-      return tlsServerHs(fd, certDer, privSeed, tlsDeadline(timeoutMs));
+      return tlsServerHs(fd, tlsServerCfg(certDer, privSeed), tlsDeadline(timeoutMs));
     }
+  }
+
+  /** A boolean option is set unless absent, "0", "false" or "no". */
+  // local
+  function tlsOptFlag(opts: ReadonlyMap<string, string>, key: string): boolean {
+    const s = al_map_get_or(opts, key, "");
+    return al_bool((!(al_equal(s, "") || al_equal(s, "0") || al_equal(s, "false") || al_equal(s, "no"))));
+  }
+
+  /**
+   * Accept with an options map (all values strings): 'key-kind ("ed25519" default, or "p256" with a
+   * 32-byte scalar from acr-tls-parse-ec-key), 'alpn (server preference, "h2,http/1.1"), 'cipher-pref
+   * ("aes128gcm" or "chacha20" to permit only that suite), 'timeout-ms, 'client-ca-pem (PEM or path; sends
+   * CertificateRequest and verifies any client chain for clientAuth) and 'require-client-cert (reject
+   * clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
+   */
+  /** @caps (!io !fs-ro) */
+  export function acrTlsAcceptOpts(lfd: bigint, certDer: string, key: string, opts: ReadonlyMap<string, string>): TLSConnection | null {
+    const kindS = al_map_get_or(opts, sym("key-kind"), "ed25519");
+    const kind = (al_equal(kindS, "p256") ? sym("p256") : (al_equal(kindS, "ed25519") ? sym("ed25519") : sym("none")));
+    const alpnS = al_map_get_or(opts, sym("alpn"), "");
+    const caArg = al_map_get_or(opts, sym("client-ca-pem"), "");
+    const roots = (al_equal(caArg, "") ? null : x509ParseRoots(acrTlsParsePem(x509LoadCaArgument(caArg)), null));
+    const required = tlsOptFlag(opts, sym("require-client-cert"));
+    const pref = tlsServerSuite(al_map_get_or(opts, sym("cipher-pref"), ""));
+    const timeout = tlsOptMs(opts, sym("timeout-ms"), 10000n);
+    if ((al_eq(kind, sym("none")) ||
+      (!(al_len(key) === 32n)) ||
+      (al_eq(kind, sym("p256")) && (!al_truthy(p256ScalarOk(key)))) ||
+      al_equal(certDer, "") ||
+      (!(al_truthy(tlsAlpnCsvOk(alpnS, 0n)))) ||
+      (pref < 0n) ||
+      (timeout < 0n) ||
+      ((!(al_equal(caArg, ""))) && (roots === null)) ||
+      (al_truthy(required) && (roots === null)))) {
+      return null;
+    } else {
+      const fd = acrTcpAccept(lfd, timeout);
+      if ((fd === null)) {
+        return null;
+      } else {
+        return tlsServerHs(fd, makeTlsservercfg([certDer], key, kind, tlsAlpnCsv(alpnS, 0n, null), roots, required, pref), tlsDeadline(timeout));
+      }
+    }
+  }
+
+  /**
+   * Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
+   * configured one if offered), provided it offers this key's signature scheme and, when both sides list
+   * ALPN protocols, at least one is shared (RFC 7301 no_application_protocol otherwise).
+   */
+  // local
+  function tlsServerPick(hello: TLSHello, cfg: TLSServerCfg): bigint {
+    const suites = al_at(hello, 2n);
+    const pref = tlsservercfgCipherPref(cfg);
+    const cipher = ((pref === 0n) ? head(suites) : (al_truthy(i64Member(pref, suites)) ? pref : 0n));
+    const salpn = tlsservercfgAlpn(cfg);
+    const calpn = al_at(hello, 3n);
+    if (((cipher === 0n) ||
+      (!(al_truthy(tlsIdOffered(al_at(hello, 4n), 2n, tlsKeyScheme(tlsservercfgKeyKind(cfg)))))))) {
+      return 0n;
+    } else if (((!(salpn === null)) && (!(calpn === null)) && al_equal(tlsAlpnSelect(salpn, calpn), ""))) {
+      return 0n;
+    } else {
+      return cipher;
+    }
+  }
+
+  /**
+   * Run the TLS 1.3 server handshake on an already-accepted socket the caller owns until it returns,
+   * so the accept loop never blocks on a slow client. timeout-ms bounds the whole handshake; on failure
+   * the socket is closed and nil returned.
+   */
+  /** @caps (!io !fs-ro) */
+  export function acrTlsAcceptFd(fd: bigint, certDer: string, privSeed: string, timeoutMs: bigint): TLSConnection | null {
+    return tlsServerHs(fd, tlsServerCfg(certDer, privSeed), tlsDeadline(timeoutMs));
   }
 
   /**
@@ -4791,34 +6157,40 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsServerHs(fd: bigint, certDer: string, seed: string, deadline: bigint): TLSConnection | null {
+  function tlsServerHs(fd: bigint, cfg: TLSServerCfg, deadline: bigint): TLSConnection | null {
     const rec = tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 1n, null);
     if (((rec === null) ||
       (!(al_equal(al_at(rec, 1n), ""))) ||
-      (al_len(certDer) > 262131n) ||
-      (!(al_len(seed) === 32n)))) {
+      (al_len(tlsBuildCert(tlsservercfgChain(cfg))) > 262144n) ||
+      (!(al_len(tlsservercfgKey(cfg)) === 32n)))) {
       return tlsAbort(fd);
     } else {
       const ch = al_at(rec, 0n);
       const hello = tlsParseClientHello(ch);
       if ((hello === null)) {
         return tlsAbort(fd);
-      } else if (al_equal(head(hello), "")) {
-        return tlsServerRetry(fd, certDer, seed, deadline, ch, tail(hello));
       } else {
-        return tlsServerHello(fd, certDer, seed, deadline, ch, hello, null);
+        const cipher = tlsServerPick(hello, cfg);
+        if ((cipher === 0n)) {
+          return tlsAbort(fd);
+        } else if (al_equal(al_at(hello, 0n), "")) {
+          return tlsServerRetry(fd, cfg, deadline, ch, hello, cipher);
+        } else {
+          return tlsServerHello(fd, cfg, deadline, ch, hello, cipher, null);
+        }
       }
     }
   }
 
   /**
    * Send HelloRetryRequest (plus the compatibility CCS), then require the second ClientHello to carry an
-   * X25519 share and the same session ID. The transcript restarts with message_hash(ClientHello1).
+   * X25519 share, the same session ID and the retry's suite. The transcript restarts with message_hash(ClientHello1).
    */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsServerRetry(fd: bigint, certDer: string, seed: string, deadline: bigint, ch1: string, sid: string): TLSConnection | null {
-    const hrr = tlsBuildHrr(sid);
+  function tlsServerRetry(fd: bigint, cfg: TLSServerCfg, deadline: bigint, ch1: string, hello1: TLSHello, cipher: bigint): TLSConnection | null {
+    const sid = al_at(hello1, 1n);
+    const hrr = tlsBuildHrr(sid, cipher);
     const sent = (
       al_bool((!(tlsWriteRecord(fd, 22n, hrr) === null))) &&
       (al_equal(sid, "") || al_bool((!(tlsWriteRecord(fd, 20n, bytesByte(1n)) === null))))
@@ -4829,10 +6201,15 @@ export namespace acr_tls {
     } else {
       const ch2 = al_at(rec, 0n);
       const hello = tlsParseClientHello(ch2);
-      if (((hello === null) || al_equal(head(hello), "") || (!(al_equal(tail(hello), sid))))) {
+      if ((hello === null)) {
+        return tlsAbort(fd);
+      } else if ((al_equal(al_at(hello, 0n), "") ||
+        (!(al_equal(al_at(hello, 1n), sid))) ||
+        (tlsServerPick(hello, cfg) === 0n) ||
+        (!(al_truthy(i64Member(cipher, al_at(hello, 2n))))))) {
         return tlsAbort(fd);
       } else {
-        return tlsServerHello(fd, certDer, seed, deadline, (bytesByte(254n) + bytesU24Be(32n) + sha256(ch1) + hrr + ch2), hello, true);
+        return tlsServerHello(fd, cfg, deadline, (bytesByte(254n) + bytesU24Be(32n) + sha256(ch1) + hrr + ch2), hello, cipher, true);
       }
     }
   }
@@ -4843,61 +6220,153 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsServerHello(fd: bigint, certDer: string, seed: string, deadline: bigint, prefix: string, hello: [string, string], ccsSent: boolean): TLSConnection | null {
+  function tlsServerHello(fd: bigint, cfg: TLSServerCfg, deadline: bigint, prefix: string, hello: TLSHello, cipher: bigint, ccsSent: boolean): TLSConnection | null {
     const priv = random32();
-    const shared = tlsSharedSecret(priv, head(hello));
+    const shared = tlsSharedSecret(priv, al_at(hello, 0n));
+    const sid = al_at(hello, 1n);
     if ((shared === null)) {
       return tlsAbort(fd);
     } else {
-      const sh = tlsBuildServerHello(random32(), x25519Base(priv), tail(hello));
+      const sh = tlsBuildServerHello(random32(), x25519Base(priv), sid, cipher);
       const tr = (prefix + sh);
-      const hk = tls13DeriveHsSecrets(shared, sha256(tr));
+      const hk = tls13DeriveHsSecrets(shared, sha256(tr), tlsCipherKeyLen(cipher));
       if (((tlsWriteRecord(fd, 22n, sh) === null) ||
         ((!al_truthy(ccsSent)) &&
-          (!(al_equal(tail(hello), ""))) &&
+          (!(al_equal(sid, ""))) &&
           (tlsWriteRecord(fd, 20n, bytesByte(1n)) === null)))) {
         return tlsAbort(fd);
       } else {
-        return tlsServerSendFlight(fd, hk, tr, certDer, seed, deadline);
+        return tlsServerSendFlight(fd, cfg, hk, tr, deadline, cipher, tlsAlpnSelect(tlsservercfgAlpn(cfg), al_at(hello, 3n)));
       }
     }
   }
 
-  /** Write server flight messages, splitting large messages without resetting their sequence number. */
+  /**
+   * Write EncryptedExtensions, CertificateRequest (when client roots are configured), Certificate,
+   * CertificateVerify and Finished, splitting large messages without resetting their sequence number.
+   */
   // local
-  /** @caps !io */
-  function tlsServerSendFlight(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, der: string, seed: string, deadline: bigint): TLSConnection | null {
+  /** @caps (!io !fs-ro) */
+  function tlsServerSendFlight(fd: bigint, cfg: TLSServerCfg, hk: ReadonlyMap<string, string>, tr: string, deadline: bigint, cipher: bigint, alpn: string): TLSConnection | null {
     const sk = hk.get(sym("s-key"));
     const iv = hk.get(sym("s-iv"));
-    const ee = tlsBuildEe();
-    const cert = tlsBuildCert(der);
-    const tr_2 = (tr + ee + cert);
-    const cv = tlsBuildCv(seed, sha256(tr_2));
-    const tr_3 = (tr_2 + cv);
-    const fin = tlsBuildFinished(hk.get(sym("s-hs")), sha256(tr_3));
-    const seq = tlsWriteHs(fd, sk, iv, tlsSeqZero(), ee, 0n);
-    const seq_2 = ((seq === null) ? null : tlsWriteHs(fd, sk, iv, seq, cert, 0n));
-    const seq_3 = ((seq_2 === null) ? null : tlsWriteHs(fd, sk, iv, seq_2, cv, 0n));
-    const seq_4 = ((seq_3 === null) ? null : tlsWriteHs(fd, sk, iv, seq_3, fin, 0n));
-    if ((seq_4 === null)) {
+    const ee = tlsBuildEe(alpn);
+    const cr = ((tlsservercfgClientRoots(cfg) === null) ? "" : tlsBuildCertRequest());
+    const cert = tlsBuildCert(tlsservercfgChain(cfg));
+    const tr_2 = (tr + ee + cr + cert);
+    const cv = tlsBuildCv(tlsservercfgKey(cfg), tlsservercfgKeyKind(cfg), sha256(tr_2), null);
+    if ((cv === null)) {
       return tlsAbort(fd);
     } else {
-      return tlsServerReadFin(fd, hk, sha256((tr_3 + fin)), deadline);
+      const tr_3 = (tr_2 + cv);
+      const fin = tlsBuildFinished(hk.get(sym("s-hs")), sha256(tr_3));
+      const seq = tlsWriteHs(fd, sk, iv, tlsSeqZero(), ee, 0n);
+      const seq_2 = ((seq === null) ? null : tlsWriteHs(fd, sk, iv, seq, cr, 0n));
+      const seq_3 = ((seq_2 === null) ? null : tlsWriteHs(fd, sk, iv, seq_2, cert, 0n));
+      const seq_4 = ((seq_3 === null) ? null : tlsWriteHs(fd, sk, iv, seq_3, cv, 0n));
+      const seq_5 = ((seq_4 === null) ? null : tlsWriteHs(fd, sk, iv, seq_4, fin, 0n));
+      if ((seq_5 === null)) {
+        return tlsAbort(fd);
+      } else {
+        return tlsServerReadFin(fd, cfg, hk, (tr_3 + fin), deadline, cipher, alpn);
+      }
     }
   }
 
-  /** Verify the reassembled client Finished, then derive application keys up to server Finished. */
+  /** True for the mTLS "no certificate" Certificate: empty context and empty certificate_list. */
+  // local
+  function tlsEmptyCertMsg(msg: string): boolean {
+    return (
+      al_bool((al_len(msg) === 8n)) &&
+      (al_bool((al_at(msg, 4n) === 0n)) && al_bool((u24BeAt(msg, 5n) === 0n)))
+    );
+  }
+
+  /**
+   * Read the client's second flight. Without client authentication only Finished is expected; otherwise
+   * Certificate comes first, and an empty one is accepted only when a client certificate is optional.
+   * tr runs through server Finished and keys the application secrets.
+   */
+  // local
+  /** @caps (!io !fs-ro) */
+  function tlsServerReadFin(fd: bigint, cfg: TLSServerCfg, hk: ReadonlyMap<string, string>, tr: string, deadline: bigint, cipher: bigint, alpn: string): TLSConnection | null {
+    if ((tlsservercfgClientRoots(cfg) === null)) {
+      return tlsServerClientFin(fd, hk, tr, tr, deadline, tlsSeqZero(), "", true, cipher, alpn, "");
+    } else {
+      const cm = tlsReadHs(fd, deadline, hk.get(sym("c-key")), hk.get(sym("c-iv")), tlsSeqZero(), "", 11n, true);
+      if ((cm === null)) {
+        return tlsAbort(fd);
+      } else if (al_truthy(tlsEmptyCertMsg(al_at(cm, 0n)))) {
+        if (al_truthy(tlsservercfgRequireClient(cfg))) {
+          return tlsAbort(fd);
+        } else {
+          return tlsServerClientFin(fd, hk, tr, (tr + al_at(cm, 0n)), deadline, al_at(cm, 2n), al_at(cm, 1n), null, cipher, alpn, "");
+        }
+      } else {
+        return tlsServerClientCert(fd, cfg, hk, tr, deadline, cm, cipher, alpn);
+      }
+    }
+  }
+
+  /**
+   * Most certificates (leaf plus intermediates) an unauthenticated mTLS client may present; this bounds
+   * path-building work done before any client signature is checked.
+   */
+  // local
+  function tlsMaxClientChain(): bigint {
+    return 5n;
+  }
+
+  /**
+   * Authenticate a client Certificate: the chain must validate to a client root for clientAuth, then its
+   * CertificateVerify must sign the transcript through that Certificate with the client context.
+   */
+  // local
+  /** @caps (!io !fs-ro) */
+  function tlsServerClientCert(fd: bigint, cfg: TLSServerCfg, hk: ReadonlyMap<string, string>, tr: string, deadline: bigint, cm: TLSHandshake, cipher: bigint, alpn: string): TLSConnection | null {
+    const msg = al_at(cm, 0n);
+    const ders = tlsExtractCertChain(msg);
+    const chain = (((ders === null) || (al_len(ders) > tlsMaxClientChain())) ? null : x509ParseList(ders, null));
+    const trusted = (
+      (!(chain === null))
+        ? x509ValidateClientChain(chain, tlsservercfgClientRoots(cfg), x509NowSeconds())
+        : null
+    );
+    if ((!al_truthy(trusted))) {
+      return tlsAbort(fd);
+    } else {
+      const tr2 = (tr + msg);
+      const cv = tlsReadHs(fd, deadline, hk.get(sym("c-key")), hk.get(sym("c-iv")), al_at(cm, 2n), al_at(cm, 1n), 15n, null);
+      if (((cv === null) ||
+        (!(al_truthy(tlsVerifyCv(al_at(cv, 0n), x509certificatePublicKey(head(chain)), tr2, true)))))) {
+        return tlsAbort(fd);
+      } else {
+        return tlsServerClientFin(fd, hk, tr, (tr2 + al_at(cv, 0n)), deadline, al_at(cv, 2n), al_at(cv, 1n), null, cipher, alpn, head(ders));
+      }
+    }
+  }
+
+  /**
+   * Verify the reassembled client Finished over ftr (the transcript through the client's last message),
+   * then derive application keys from tr (through server Finished).
+   */
   // local
   /** @caps !io */
-  function tlsServerReadFin(fd: bigint, hk: ReadonlyMap<string, string>, fh: string, deadline: bigint): TLSConnection | null {
-    const fin = tlsReadHs(fd, deadline, hk.get(sym("c-key")), hk.get(sym("c-iv")), tlsSeqZero(), "", 20n, true);
+  function tlsServerClientFin(fd: bigint, hk: ReadonlyMap<string, string>, tr: string, ftr: string, deadline: bigint, seq: Word64, buf: string, allowCcs: boolean, cipher: bigint, alpn: string, peer: string): TLSConnection | null {
+    const fin = tlsReadHs(fd, deadline, hk.get(sym("c-key")), hk.get(sym("c-iv")), seq, buf, 20n, allowCcs);
     if (((!(fin === null)) &&
       al_equal(al_at(fin, 1n), "") &&
-      al_truthy(tlsFinishedOk(al_at(fin, 0n), hk.get(sym("c-hs")), fh)))) {
-      return tlsAppConnection(fd, tls13DeriveAppSecrets(hk.get(sym("hs-secret")), fh), null);
+      al_truthy(tlsFinishedOk(al_at(fin, 0n), hk.get(sym("c-hs")), sha256(ftr))))) {
+      return tlsAppConnection(fd, tls13DeriveAppSecrets(hk.get(sym("hs-secret")), sha256(tr), tlsCipherKeyLen(cipher)), null, cipher, alpn, peer);
     } else {
       return tlsAbort(fd);
     }
+  }
+
+  /** Whether this side still owes the peer its own KeyUpdate. */
+  // local
+  function tlsUpdateOwed(c: TLSConnection): boolean {
+    return tlsmetaUpdateOwed(tlsconnectionMeta(c));
   }
 
   /** Copy the state with one direction's traffic secret, key, IV and sequence replaced. */
@@ -4914,14 +6383,17 @@ export namespace acr_tls {
       (al_truthy(clientDir) ? tlsconnectionSSeq(c) : seq),
       (al_truthy(clientDir) ? secret : tlsconnectionCSecret(c)),
       (al_truthy(clientDir) ? tlsconnectionSSecret(c) : secret),
-      owed
+      (() => {
+        const m = tlsconnectionMeta(c);
+        return makeTlsmeta(owed, tlsmetaCipher(m), tlsmetaAlpn(m), tlsmetaPeerCert(m));
+      })()
     );
   }
 
   /** Copy the state with one current direction's record sequence advanced. */
   // local
   function tlsUpdateSeq(c: TLSConnection, clientDir: boolean, seq: Word64): TLSConnection {
-    return tlsSetDir(c, clientDir, (al_truthy(clientDir) ? tlsconnectionCSecret(c) : tlsconnectionSSecret(c)), (al_truthy(clientDir) ? tlsconnectionCKey(c) : tlsconnectionSKey(c)), (al_truthy(clientDir) ? tlsconnectionCIv(c) : tlsconnectionSIv(c)), seq, tlsconnectionUpdateOwed(c));
+    return tlsSetDir(c, clientDir, (al_truthy(clientDir) ? tlsconnectionCSecret(c) : tlsconnectionSSecret(c)), (al_truthy(clientDir) ? tlsconnectionCKey(c) : tlsconnectionSKey(c)), (al_truthy(clientDir) ? tlsconnectionCIv(c) : tlsconnectionSIv(c)), seq, tlsUpdateOwed(c));
   }
 
   /**
@@ -4931,7 +6403,7 @@ export namespace acr_tls {
   // local
   function tlsRotate(c: TLSConnection, clientDir: boolean, owed: boolean): TLSConnection {
     const next = hkdfExpandLabel((al_truthy(clientDir) ? tlsconnectionCSecret(c) : tlsconnectionSSecret(c)), "traffic upd", "", 32n);
-    return tlsSetDir(c, clientDir, next, hkdfExpandLabel(next, "key", "", 32n), hkdfExpandLabel(next, "iv", "", 12n), tlsSeqZero(), owed);
+    return tlsSetDir(c, clientDir, next, hkdfExpandLabel(next, "key", "", tlsCipherKeyLen(tlsmetaCipher(tlsconnectionMeta(c)))), hkdfExpandLabel(next, "iv", "", 12n), tlsSeqZero(), owed);
   }
 
   /** This endpoint's write sequence (the client direction for a client). */
@@ -4982,7 +6454,7 @@ export namespace acr_tls {
    */
   /** @caps !io */
   export function acrTlsWrite(conn: TLSConnection, data: string): TLSConnection | null {
-    const c = (al_truthy(tlsconnectionUpdateOwed(conn)) ? tlsSendKeyUpdate(conn, null) : conn);
+    const c = (al_truthy(tlsUpdateOwed(conn)) ? tlsSendKeyUpdate(conn, null) : conn);
     if (((c === null) || (!al_truthy(tlsSeqOk(tlsWriteSeq(c)))))) {
       return tlsAbort(tlsconnectionFd(conn));
     } else {
@@ -5083,7 +6555,7 @@ export namespace acr_tls {
           return null;
         }
       } else if (((al_at(m, 0n) === 24n) && al_truthy(aligned) && (tail(msgs) === null) && (al_at(m, 4n) <= 1n))) {
-        return tlsRotate(c, al_bool((!al_truthy(tlsconnectionClient(c)))), al_or(tlsconnectionUpdateOwed(c), () => al_bool((al_at(m, 4n) === 1n))));
+        return tlsRotate(c, al_bool((!al_truthy(tlsconnectionClient(c)))), al_or(tlsUpdateOwed(c), () => al_bool((al_at(m, 4n) === 1n))));
       } else {
         return null;
       }
@@ -5147,7 +6619,19 @@ export namespace acr_tls {
   function tlsPostHsSelfCheck(): boolean {
     const sec = zeroBytes(32n);
     const iv = zeroBytes(12n);
-    const conn = makeTlsconnection(-1n, true, sec, iv, sec, iv, tlsSeqZero(), makeWord64(0n, 7n), sec, sec, null);
+    const conn = makeTlsconnection(
+      -1n,
+      true,
+      sec,
+      iv,
+      sec,
+      iv,
+      tlsSeqZero(),
+      makeWord64(0n, 7n),
+      sec,
+      sec,
+      makeTlsmeta(null, 4867n, "", "")
+    );
     const ku = (bytesByte(24n) + bytesU24Be(1n) + bytesByte(1n));
     const nst = (bytesByte(4n) + bytesU24Be(15n) + bytesU32Be(3600n) + bytesU32Be(0n) + bytesByte(1n) + "a" + bytesU16Be(1n) + "b" + bytesU16Be(0n));
     const both = tlsPhSplit((nst + ku), 0n, null, 0n, -1n, null, true);
@@ -5162,7 +6646,7 @@ export namespace acr_tls {
     return (
       (!(rot === null))
         ? (
-          al_truthy(tlsconnectionUpdateOwed(rot))
+          al_truthy(tlsUpdateOwed(rot))
             ? (
               al_equal(tlsconnectionSSecret(rot), hkdfExpandLabel(sec, "traffic upd", "", 32n)) &&
               (
@@ -5228,6 +6712,29 @@ export namespace acr_tls {
     const client = tlsconnectionClient(conn);
     tlsWriteEnc(fd, (al_truthy(client) ? tlsconnectionCKey(conn) : tlsconnectionSKey(conn)), (al_truthy(client) ? tlsconnectionCIv(conn) : tlsconnectionSIv(conn)), tlsWriteSeq(conn), 21n, bytesU16Be(256n));
     return acrTcpClose(fd);
+  }
+
+  /** Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256). */
+  export function acrTlsCipher(conn: TLSConnection): bigint {
+    return tlsmetaCipher(tlsconnectionMeta(conn));
+  }
+
+  /** Negotiated ALPN protocol, or "" when none was agreed. */
+  export function acrTlsAlpn(conn: TLSConnection): string {
+    return tlsmetaAlpn(tlsconnectionMeta(conn));
+  }
+
+  /** Whether this endpoint owes the peer a TLS 1.3 KeyUpdate response. */
+  export function acrTlsUpdateOwed(conn: TLSConnection): boolean {
+    return tlsmetaUpdateOwed(tlsconnectionMeta(conn));
+  }
+
+  /**
+   * DER leaf certificate the peer authenticated with: the server certificate on a client connection, the
+   * verified client certificate on an mTLS server connection, or "" when the peer sent none.
+   */
+  export function acrTlsPeerCert(conn: TLSConnection): string {
+    return tlsmetaPeerCert(tlsconnectionMeta(conn));
   }
 
   /** Bytes allowed before the blank line ending an HTTP header block (the lib/acr_http.aln default). */
@@ -5508,7 +7015,7 @@ export namespace acr_tls {
   // local
   /** @caps (!io !fs-ro !actors !dyn) */
   function acrHttpsHandleConn<R>(fd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)): boolean {
-    const conn = tlsServerHs(fd, certDer, privSeed, tlsDeadline(10000n));
+    const conn = tlsServerHs(fd, tlsServerCfg(certDer, privSeed), tlsDeadline(10000n));
     if ((conn === null)) {
       return null;
     } else {
@@ -6053,7 +7560,7 @@ export namespace acr_tls {
     } else {
       const deadline = tlsDeadline(timeoutMs);
       const pem = x509LoadCaArgument(caPemOrPath);
-      return acrHttpsRequestConnection(tlsConnectImpl(host, port, sni, "", pem, true, timeoutMs), httpsHostHeader(sni), method, reqPath, body, deadline);
+      return acrHttpsRequestConnection(tlsConnectImpl(host, port, tlsClientCfg(sni, "", pem, true), timeoutMs), httpsHostHeader(sni), method, reqPath, body, deadline);
     }
   }
 

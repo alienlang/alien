@@ -1,17 +1,6 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 31 fns, 0 structs | 7 effectful]
 -module(alien_mod).
--export([xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_all/0]).
-
-%% Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
-% local
-xa_acr_c_asm_root(Roots, Name) ->
-    case (Roots =:= nil orelse Roots =:= []) of
-        true -> nil;
-        false -> case (Name =:= al_car(al_car(Roots))) of
-            true -> al_car(Roots);
-            false -> xa_acr_c_asm_root(al_cdr(Roots), Name)
-        end
-    end.
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -27,10 +16,10 @@ xa_acr_c_asm_args_match(Args, Types, Table) ->
         end
     end.
 
-%% Check a lowered call or tailcall against declared handwritten ASM root signatures.
+%% Check a lowered call or tailcall against the indexed handwritten ASM root signature map.
 % local
-xa_acr_c_asm_sig_ok(Args, Rets, Table, Roots) ->
-    Root = xa_acr_c_asm_root(Roots, xa_air_v_callee_name(Args)),
+xa_acr_c_asm_sig_ok(Args, Rets, Table, RootsM) ->
+    Root = xa_sb_get_val(xa_air_v_callee_name(Args), RootsM),
     case (Root =:= nil orelse Root =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
@@ -43,7 +32,7 @@ xa_acr_c_asm_sig_ok(Args, Rets, Table, Roots) ->
 
 %% Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 % local
-xa_acr_c_check_asm_insts(Is, I, N, Table, Roots) ->
+xa_acr_c_check_asm_insts(Is, I, N, Table, RootsM) ->
     case (I >= N) of
         true -> true;
         false ->
@@ -54,16 +43,16 @@ xa_acr_c_check_asm_insts(Is, I, N, Table, Roots) ->
                     xa_air_inst_args(Ins),
                     xa_acr_param_types(xa_air_inst_dsts(Ins), nil),
                     Table,
-                    Roots
+                    RootsM
                 )))) of
                 true -> error(("acr-compile: ASM call signature mismatch: " ++ xa_air_v_callee_name(xa_air_inst_args(Ins))));
-                false -> xa_acr_c_check_asm_insts(Is, al_wrap((I + 1)), N, Table, Roots)
+                false -> xa_acr_c_check_asm_insts(Is, al_wrap((I + 1)), N, Table, RootsM)
             end
     end.
 
 %% Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
 % local
-xa_acr_c_check_asm_blocks(Bs, I, N, Table, Rets, Roots) ->
+xa_acr_c_check_asm_blocks(Bs, I, N, Table, Rets, RootsM) ->
     case (I >= N) of
         true -> true;
         false ->
@@ -71,30 +60,35 @@ xa_acr_c_check_asm_blocks(Bs, I, N, Table, Rets, Roots) ->
             Is = xa_air_blk_insts(B),
             Term = xa_air_blk_term(B),
             Op = xa_air_term_op(Term),
-            xa_acr_c_check_asm_insts(Is, 0, xa_air_v_ninsts(Is), Table, Roots),
+            xa_acr_c_check_asm_insts(Is, 0, xa_air_v_ninsts(Is), Table, RootsM),
             case (((Op =:= "tailcall.rt") orelse (Op =:= "tailcall") orelse (Op =:= "tailcall.u")) andalso
-                (not al_truthy(xa_acr_c_asm_sig_ok(xa_air_term_args(Term), Rets, Table, Roots)))) of
+                (not al_truthy(xa_acr_c_asm_sig_ok(xa_air_term_args(Term), Rets, Table, RootsM)))) of
                 true -> error(("acr-compile: ASM tailcall signature mismatch: " ++ xa_air_v_callee_name(xa_air_term_args(Term))));
-                false -> xa_acr_c_check_asm_blocks(Bs, al_wrap((I + 1)), N, Table, Rets, Roots)
+                false -> xa_acr_c_check_asm_blocks(Bs, al_wrap((I + 1)), N, Table, Rets, RootsM)
             end
     end.
 
-%% Check every lowered optional runtime routine against declared handwritten ASM root signatures.
+%% Walk every lowered optional runtime routine against the indexed handwritten ASM root map.
 % local
-xa_acr_c_check_asm_calls(Fs, Roots) ->
+xa_acr_c_check_asm_calls_m(Fs, RootsM) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> true;
         false ->
             F = al_car(Fs),
             Bs = xa_air_fn_blocks(F),
-            xa_acr_c_check_asm_blocks(Bs, 0, xa_air_v_nblks(Bs), xa_air_fn_valtbl(F), xa_air_fn_rets(F), Roots),
-            xa_acr_c_check_asm_calls(al_cdr(Fs), Roots)
+            xa_acr_c_check_asm_blocks(Bs, 0, xa_air_v_nblks(Bs), xa_air_fn_valtbl(F), xa_air_fn_rets(F), RootsM),
+            xa_acr_c_check_asm_calls_m(al_cdr(Fs), RootsM)
     end.
 
-%% Optimize one compiled x86-64 user function IR list using -O2 or module-configured peephole rules.
+%% Check every lowered optional runtime routine against declared handwritten ASM root signatures.
+% local
+xa_acr_c_check_asm_calls(Fs, Roots) ->
+    xa_acr_c_check_asm_calls_m(Fs, xa_acr_index_asm_roots(Roots, #{})).
+
+%% Optimize one compiled x86-64 user function IR list, matching stock non-sandbox -O2 peephole quality.
 % local
 xa_acr_c_peephole(IrList, Cmod, O2P) ->
-    case al_truthy(O2P) of
+    case (al_truthy(O2P) orelse al_null(xa_cmod_sandbox_p(Cmod))) of
         true -> xa_peephole_o2(IrList);
         false -> xa_peephole_for_mod(IrList, Cmod)
     end.
@@ -160,11 +154,19 @@ xa_acr_c_max_frame(Mf, IrList) ->
         false -> Mf
     end.
 
-%% Compile and check one function before handing IR to either assembler path.
+%% Compile and check one function with a pre-allocated RA target before handing IR to either assembler path.
 % local
-xa_acr_c_compile_one(Afn, FnLblMap, DataMap, Cmod, O2P, PreemptP) ->
+xa_acr_c_compile_one(Afn, FnLblMap, DataMap, Cmod, O2P, PreemptP, Target) ->
     OldData = xa_cmod_xcmdata(Cmod),
-    Res = xa_be_x64_compile_fn(Afn, FnLblMap, DataMap, Cmod, nil),
+    Res = xa_be_x64_compile_fn_with_tgt(
+        Afn,
+        FnLblMap,
+        DataMap,
+        Cmod,
+        nil,
+        (not al_null(xa_cmod_sandbox_p(Cmod))),
+        Target
+    ),
     case al_truthy(xa_air_err_p(Res)) of
         true -> error(al_cdr(Res));
         false ->
@@ -179,33 +181,238 @@ xa_acr_c_compile_one(Afn, FnLblMap, DataMap, Cmod, O2P, PreemptP) ->
             al_cons(Opt, xa_par_reset_code(NewCmod))
     end.
 
-%% Stream checked non-top user definitions, retaining their maximum frame claim.
+%% Stream checked non-top user definitions sequentially, retaining their maximum frame claim.
 % local
-xa_acr_c_compile_user_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Sst, Mf) ->
+xa_acr_c_compile_user_fns_seq(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Target, Sst, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> [Cmod, Sst, Mf];
         false ->
-            R = xa_acr_c_compile_one(al_car(Funcs), FnLblMap, DataMap, Cmod, O2P, PreemptP),
+            R = xa_acr_c_compile_one(al_car(Funcs), FnLblMap, DataMap, Cmod, O2P, PreemptP, Target),
             Ir = al_car(R),
-            xa_acr_c_compile_user_fns(
+            xa_acr_c_compile_user_fns_seq(
                 al_cdr(Funcs),
                 FnLblMap,
                 DataMap,
                 al_cdr(R),
                 O2P,
                 PreemptP,
+                Target,
                 xa_stream_add_fn_ir(Ir, 4194304, Sst),
                 xa_acr_c_max_frame(Mf, Ir)
             )
     end.
 
+%% Compile, verify post-RA CFG, and stream one parallel worker's chunk of ACR user functions.
+% local
+xa_acr_c_par_compile_user_loop(Funcs, FnLblMap, DataMap, Mod, O2P, PreemptP, Target, Sst, Sdefs, Mf) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> [Mod, Sst, Sdefs, Mf];
+        false ->
+            R = xa_acr_c_compile_one(al_car(Funcs), FnLblMap, DataMap, Mod, O2P, PreemptP, Target),
+            Opt = al_car(R),
+            Nmod = al_cdr(R),
+            Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
+            xa_acr_c_par_compile_user_loop(
+                al_cdr(Funcs),
+                FnLblMap,
+                DataMap,
+                Nmod,
+                O2P,
+                PreemptP,
+                Target,
+                al_car(Streamed),
+                al_cdr(Streamed),
+                xa_acr_c_max_frame(Mf, Opt)
+            )
+    end.
+
+%% Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
+xa_acr_c_par_compile_user_chunk(Task) ->
+    BaseId = al_nth(0, Task),
+    ChunkFuncs = al_nth(1, Task),
+    Mod1b = al_nth(2, Task),
+    FnLblMap = al_nth(3, Task),
+    DataMap = al_nth(4, Task),
+    O2P = al_nth(5, Task),
+    PreemptP = al_nth(6, Task),
+    M0 = xa_cmod_upd(
+        Mod1b,
+        ':code',
+        nil,
+        ':cold',
+        nil,
+        ':id',
+        BaseId,
+        ':lams',
+        nil,
+        ':symord',
+        nil,
+        ':strord',
+        nil,
+        ':bigord',
+        nil,
+        ':quos',
+        nil,
+        ':data',
+        nil
+    ),
+    Target = xa_air_ra_target_x64(),
+    Res = xa_acr_c_par_compile_user_loop(
+        ChunkFuncs,
+        FnLblMap,
+        DataMap,
+        M0,
+        O2P,
+        PreemptP,
+        Target,
+        xa_stream_new(0, nil),
+        nil,
+        0
+    ),
+    MfMod = al_nth(0, Res),
+    Csst = al_nth(1, Res),
+    Sdefs = al_nth(2, Res),
+    ChunkMf = al_nth(3, Res),
+    Cpos0 = al_car(Csst),
+    Cpad = xa_align16_pad(Cpos0),
+    Cpos = al_wrap((Cpos0 + Cpad)),
+    Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
+    Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
+    [
+        Cpos,
+        al_nth(0, Packed),
+        al_nth(1, Packed),
+        al_nth(2, Packed),
+        Sdefs,
+        xa_cmod_xcmcold(MfMod),
+        xa_cmod_xcmsymord(MfMod),
+        xa_cmod_xcmstrord(MfMod),
+        xa_cmod_xcmbigord(MfMod),
+        xa_cmod_xcmquos(MfMod),
+        xa_cmod_xcmdata(MfMod),
+        ChunkMf
+    ].
+
+%% Fold the maximum frame byte claim across all parallel x86-64 worker chunk results.
+% local
+xa_acr_c_fold_chunk_mf(ResVec, I, N, Mf) ->
+    case (I >= N) of
+        true -> Mf;
+        false ->
+            Cmf = al_nth(11, al_at(ResVec, I)),
+            xa_acr_c_fold_chunk_mf(
+                ResVec,
+                al_wrap((I + 1)),
+                N,
+                case (Cmf > Mf) of
+                    true -> Cmf;
+                    false -> Mf
+                end
+            )
+    end.
+
+%% Compile and post-RA verify non-top user functions using parallel pmap-vec workers when >= 16 functions exist.
+% local
+xa_acr_c_compile_user_fns(Funcs, ModData, FnLblMap, DataMap, Cmod, O2P, PreemptP, Sst, Mf) ->
+    NFns = xa_list_len(Funcs),
+    case ((NFns >= 16) andalso al_null(xa_cmod_sandbox_p(Cmod))) of
+        true ->
+            Cmodp = xa_air_preintern_data_loop(ModData, Cmod),
+            Cmodw = xa_air_strip_cmod_worker(Cmodp, xa_cmod_xcmprof(Cmodp)),
+            Nworkers = case (NFns >= 32) of
+                true -> 8;
+                false -> 4
+            end,
+            Id0 = xa_cmod_xcmid(Cmodp),
+            Tasks = xa_air_split_chunks_rr(Funcs, Nworkers, Id0, 10000000, Cmodw, FnLblMap, DataMap, O2P, PreemptP),
+            ResVec = pmap_vec(fun xa_acr_c_par_compile_user_chunk/1, Tasks),
+            Mf1 = xa_acr_c_fold_chunk_mf(ResVec, 0, al_len(ResVec), Mf),
+            Pos0 = al_car(Sst),
+            Pad0 = xa_align16_pad(Pos0),
+            Pos0a = al_wrap((Pos0 + Pad0)),
+            Acc0a = xa_push_nops(Pad0, al_nth(2, Sst)),
+            Merged = xa_par_merge_chunks_opts(
+                ResVec,
+                0,
+                Cmodp,
+                4194304,
+                Pos0a,
+                al_nth(1, Sst),
+                Acc0a,
+                xa_cmod_xcmcold(Cmodp),
+                xa_cmod_xcmsyms(Cmodp),
+                xa_cmod_xcmsymord(Cmodp),
+                xa_cmod_xcmstrs(Cmodp),
+                xa_cmod_xcmstrord(Cmodp),
+                xa_cmod_xcmbigs(Cmodp),
+                xa_cmod_xcmbigord(Cmodp),
+                xa_cmod_xcmquos(Cmodp),
+                xa_cmod_xcmdata(Cmodp),
+                true
+            ),
+            [al_car(Merged), al_cdr(Merged), Mf1];
+        false ->
+            xa_acr_c_compile_user_fns_seq(
+                Funcs,
+                FnLblMap,
+                DataMap,
+                Cmod,
+                O2P,
+                PreemptP,
+                xa_air_ra_target_x64(),
+                Sst,
+                Mf
+            )
+    end.
+
+%% Compile shaken optional ACR runtime routines in parallel via pmap-vec when >= 16 routines survive.
+% local
+xa_acr_c_compile_opt_fns(OptFns, OptData, MergedLbls, OptDm, Cmod0d, Sst2) ->
+    NOpt = xa_list_len(OptFns),
+    case ((NOpt >= 16) andalso al_null(xa_cmod_sandbox_p(Cmod0d))) of
+        true ->
+            Cmodp = xa_air_preintern_data_loop(OptData, Cmod0d),
+            Cmodw = xa_air_strip_cmod_worker(Cmodp, xa_cmod_xcmprof(Cmodp)),
+            Nworkers = case (NOpt >= 32) of
+                true -> 8;
+                false -> 4
+            end,
+            Id0 = xa_cmod_xcmid(Cmodp),
+            Tasks = xa_air_split_chunks_rr(OptFns, Nworkers, Id0, 10000000, Cmodw, MergedLbls, OptDm, nil, nil),
+            ResVec = pmap_vec('xa-air-par-compile-chunk', Tasks),
+            Pos0 = al_car(Sst2),
+            Pad0 = xa_align16_pad(Pos0),
+            Pos0a = al_wrap((Pos0 + Pad0)),
+            Acc0a = xa_push_nops(Pad0, al_nth(2, Sst2)),
+            xa_par_merge_chunks_opts(
+                ResVec,
+                0,
+                Cmodp,
+                4194304,
+                Pos0a,
+                al_nth(1, Sst2),
+                Acc0a,
+                xa_cmod_xcmcold(Cmodp),
+                xa_cmod_xcmsyms(Cmodp),
+                xa_cmod_xcmsymord(Cmodp),
+                xa_cmod_xcmstrs(Cmodp),
+                xa_cmod_xcmstrord(Cmodp),
+                xa_cmod_xcmbigs(Cmodp),
+                xa_cmod_xcmbigord(Cmodp),
+                xa_cmod_xcmquos(Cmodp),
+                xa_cmod_xcmdata(Cmodp),
+                true
+            );
+        false -> xa_air_compile_fns_loop(OptFns, MergedLbls, OptDm, Cmod0d, nil, Sst2)
+    end.
+
 %% Collect sequential top-init IR while retaining its contribution to the frame guard.
 % local
-xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc, Mf) ->
+xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Target, Acc, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> [Cmod, lists:reverse(Acc), Mf];
         false ->
-            R = xa_acr_c_compile_one(al_car(Funcs), FnLblMap, DataMap, Cmod, O2P, PreemptP),
+            R = xa_acr_c_compile_one(al_car(Funcs), FnLblMap, DataMap, Cmod, O2P, PreemptP, Target),
             Ir = al_car(R),
             xa_acr_c_compile_top_fns(
                 al_cdr(Funcs),
@@ -214,6 +421,7 @@ xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc, Mf)
                 al_cdr(R),
                 O2P,
                 PreemptP,
+                Target,
                 al_cons(Ir, Acc),
                 xa_acr_c_max_frame(Mf, Ir)
             )
@@ -363,11 +571,21 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                     true -> error("acr-compile: unexpected bridge-map in bundled ACR runtime manifest");
                     false -> Vv = al_cdr(Vr),
                     OptData = al_nth(0, Vv),
-                    OptRforms = al_nth(1, Vv),
+                    OptRforms0 = al_nth(1, Vv),
                     OptSigs = al_nth(2, Vv),
                     OptLbls = al_nth(3, Vv),
                     AsmNorm = al_nth(4, Vv),
-                    DataNorm = al_nth(5, Vv),
+                    DataNorm0 = al_nth(5, Vv),
+                    UserLfuncs = xa_air_mod_funcs(Lmod1),
+                    URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
+                    OptUserRefs = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
+                        true -> URefs0;
+                        false -> xa_rev_prepend(BcloRefs1, URefs0)
+                    end,
+                    AsmOptRefs = xa_acr_scan_x64_asm_refs(AsmNorm, nil),
+                    Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, "x86-64"),
+                    OptRforms = al_nth(0, Shaken),
+                    DataNorm = al_nth(1, Shaken),
                     MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
                     MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
                     OptFns0 = xa_air_rt_lower_routines(OptRforms, "x86-64", MergedSigs),
@@ -378,8 +596,6 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                     case al_null(al_nth(0, Ver)) of
                         true -> error(("acr-compile: optional AIR verification failed: " ++ xa_be_x64_join_errs(al_nth(1, Ver))));
                         false ->
-                            UserLfuncs = xa_air_mod_funcs(Lmod1),
-                            URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
                             URefs1 = xa_air_rt_shake_scan_mod_fns(OptFns, URefs0),
                             AsmRefs = xa_acr_rt_stock_asm_refs(),
                             URefs = case (AsmRefs =:= nil orelse AsmRefs =:= []) of
@@ -391,7 +607,7 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                             Sst2 = al_nth(1, S2),
                             BcloRefs = al_nth(2, S2),
                             OptDm = xa_be_x64_build_data_map_loop(OptData, #{}),
-                            Opr = xa_air_compile_fns_loop(OptFns, MergedLbls, OptDm, Cmod0d, nil, Sst2),
+                            Opr = xa_acr_c_compile_opt_fns(OptFns, OptData, MergedLbls, OptDm, Cmod0d, Sst2),
                             CmodOpt = xa_cmod_upd(al_car(Opr), ':code', nil),
                             SstOpt0 = al_cdr(Opr),
                             SstOpt = case (AsmNorm =:= nil orelse AsmNorm =:= []) of
@@ -399,10 +615,30 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                                 false -> xa_stream_add_ir(AsmNorm, 4194304, SstOpt0)
                             end,
                             FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(CmodOpt), nil, nil),
-                            Fpr = xa_acr_c_compile_user_fns(al_car(FSp), FnLblMap, DataMap, CmodOpt, O2P, PreemptP, SstOpt, 0),
+                            Fpr = xa_acr_c_compile_user_fns(
+                                al_car(FSp),
+                                xa_air_mod_data(Lmod1),
+                                FnLblMap,
+                                DataMap,
+                                CmodOpt,
+                                O2P,
+                                PreemptP,
+                                SstOpt,
+                                0
+                            ),
                             Cmod1 = xa_cmod_upd(al_nth(0, Fpr), ':code', nil),
                             Sst3 = al_nth(1, Fpr),
-                            Tpr = xa_acr_c_compile_top_fns(al_cdr(FSp), FnLblMap, DataMap, Cmod1, O2P, PreemptP, nil, al_nth(2, Fpr)),
+                            Tpr = xa_acr_c_compile_top_fns(
+                                al_cdr(FSp),
+                                FnLblMap,
+                                DataMap,
+                                Cmod1,
+                                O2P,
+                                PreemptP,
+                                xa_air_ra_target_x64(),
+                                nil,
+                                al_nth(2, Fpr)
+                            ),
                             Ipr = xa_air_m4b_compile_init_program(al_nth(0, Tpr), TopFn, Sst3),
                             Modf = al_car(Ipr),
                             Sstf = xa_air_stream_irs(al_nth(1, Tpr), al_cdr(Ipr)),
@@ -543,6 +779,12 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

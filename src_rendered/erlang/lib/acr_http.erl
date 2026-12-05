@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 125 fns, 6 structs | 61 effectful]
-% effects: spawn=6
+% [Alien pure view (erlang) | 145 fns, 8 structs | 77 effectful]
+% effects: spawn=7
 -module(acr_http).
--export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpreapermsg/0]).
+-export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
+-export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpreapermsg/0, httpresponsevalue/0, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -49,6 +49,21 @@
 %% Messages accepted by the HTTPS connection reaper: (list 'accept-tls conn), (list 'track-writer wpid),
 %% (list 'closed conn-pid) and (list 'stop reply-to).
 %% -type httpsreapermsg() :: list(atom() | acr_tls:tlsconnection() | pid()).
+
+%% The manager transfers idle sockets; callers perform all connect/write/read operations.
+%% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
+
+%% A client response has textual fields, a numeric status, and normalized response headers.
+-type httpresponsevalue() :: string() | integer() | #{string() => string() | list(string())}.
+
+%% Replies are correlated with the pool PID so independent pools can share a caller mailbox.
+%% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
+
+%% Each origin has a bounded list of truly idle sockets with monotonic expiries.
+-type httppoolidle() :: #{string() => list({integer(), integer()})}.
+
+%% Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
+-type httppoolpending() :: #{pid() => {integer(), integer()}}.
 
 % module acr_http
 
@@ -715,32 +730,6 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, Strict) ->
             end
     end.
 
-%% Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
-%% parser; the exact Connection line proves there are no body-framing fields or close tokens.
-% local
-% -spec parse_common_request_headers(string(), integer(), integer()) -> #{string() => string()} | nil.
-parse_common_request_headers(Raw, Pos, N) ->
-    case (not al_truthy(string_eq_at(Raw, Pos, "Host: "))) of
-        true -> nil;
-        false ->
-            ValueStart = al_wrap((Pos + 6)),
-            HostEol = string_find(Raw, "\r\n", ValueStart),
-            ConnPos = al_wrap((HostEol + 2)),
-            case ((HostEol >= ValueStart) andalso
-                (N =:= al_wrap((ConnPos + 22))) andalso
-                al_truthy(string_eq_at(Raw, ConnPos, "Connection: keep-alive")) andalso
-                al_truthy(no_ctl_loop(Raw, ValueStart, HostEol))) of
-                true ->
-                    Lo = trim_left_idx(Raw, ValueStart, HostEol),
-                    Hi = trim_right_idx(Raw, Lo, HostEol),
-                    #{"host" => case (Lo =:= Hi) of
-    true -> "";
-    false -> al_sub(Raw, Lo, Hi)
-end, "connection" => "keep-alive"};
-                false -> nil
-            end
-    end.
-
 %% Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
 % local
 % -spec intern_method(string(), integer(), integer()) -> string().
@@ -909,12 +898,11 @@ should_keep_alive_p(Version, Headers) ->
         end
     end.
 
-%% Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
-%% #('ok header-block rest-buf) or #(err-tag detail "").
+%% Finds the delimiter within max-bytes without copying the head, returning buffer and offset.
 % local
 % !caps: !io
-% -spec read_header_block(integer(), string(), integer(), integer(), integer()) -> rdres().
-read_header_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
+% -spec read_header_range(integer(), string(), integer(), integer(), integer()) -> {atom(), string(), integer()}.
+read_header_range(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
     Blen = al_len(Buf),
     case (Blen =:= 0) of
         true ->
@@ -925,30 +913,21 @@ read_header_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
             end,
             Chunk = acr_net:acr_tcp_read_opt(Fd, Want, TimeoutMs),
             case (Chunk =:= nil orelse Chunk =:= []) of
-                true -> al_vec([timeout, "header read timeout", ""]);
+                true -> al_vec([timeout, "header read timeout", 0]);
                 false -> case (al_len(Chunk) =:= 0) of
-                    true -> al_vec([eof, "clean eof", ""]);
-                    false -> read_header_block(Fd, Chunk, MaxBytes, TimeoutMs, 0)
+                    true -> al_vec([eof, "clean eof", 0]);
+                    false -> read_header_range(Fd, Chunk, MaxBytes, TimeoutMs, 0)
                 end
             end;
         false ->
             Idx = string_find(Buf, "\r\n\r\n", ScanFrom),
             case (Idx >= 0) of
                 true -> case (Idx > MaxBytes) of
-                    true -> al_vec(['too-large', "header too large", ""]);
-                    false ->
-                        After = al_wrap((Idx + 4)),
-                        al_vec([
-                            ok,
-                            al_sub(Buf, 0, Idx),
-                            case (After =:= Blen) of
-                                true -> "";
-                                false -> al_sub(Buf, After, Blen)
-                            end
-                        ])
+                    true -> al_vec(['too-large', "header too large", 0]);
+                    false -> al_vec([ok, Buf, Idx])
                 end;
                 false -> case (Blen >= al_wrap((MaxBytes + 4))) of
-                    true -> al_vec(['too-large', "header too large", ""]);
+                    true -> al_vec(['too-large', "header too large", 0]);
                     false -> Rem_1 = al_wrap((al_wrap((MaxBytes + 4)) - Blen)),
                     Want_1 = case (Rem_1 < 4096) of
                         true -> Rem_1;
@@ -956,19 +935,41 @@ read_header_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
                     end,
                     Chunk_1 = acr_net:acr_tcp_read_opt(Fd, Want_1, TimeoutMs),
                     case (Chunk_1 =:= nil orelse Chunk_1 =:= []) of
-                        true -> al_vec([timeout, "header read timeout", ""]);
+                        true -> al_vec([timeout, "header read timeout", 0]);
                         false -> case (al_len(Chunk_1) =:= 0) of
-                            true -> al_vec(['eof-partial', "unexpected eof in headers", ""]);
+                            true -> al_vec(['eof-partial', "unexpected eof in headers", 0]);
                             false -> NextBuf = (Buf ++ Chunk_1),
                             NextScan = case (Blen > 3) of
                                 true -> al_wrap((Blen - 3));
                                 false -> 0
                             end,
-                            read_header_block(Fd, NextBuf, MaxBytes, TimeoutMs, NextScan)
+                            read_header_range(Fd, NextBuf, MaxBytes, TimeoutMs, NextScan)
                         end
                     end
                 end
             end
+    end.
+
+%% Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
+% local
+% -spec after_header(string(), integer()) -> string().
+after_header(Buf, Idx) ->
+    Start = al_wrap((Idx + 4)),
+    N = al_len(Buf),
+    case (Start =:= N) of
+        true -> "";
+        false -> al_sub(Buf, Start, N)
+    end.
+
+%% Materializes both parts for consumers that need an independent header string.
+% local
+% !caps: !io
+% -spec read_header_block(integer(), string(), integer(), integer(), integer()) -> rdres().
+read_header_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
+    Hr = read_header_range(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom),
+    case (al_at(Hr, 0) =:= ok) of
+        true -> al_vec([ok, al_sub(al_at(Hr, 1), 0, al_at(Hr, 2)), after_header(al_at(Hr, 1), al_at(Hr, 2))]);
+        false -> al_vec([al_at(Hr, 0), al_at(Hr, 1), ""])
     end.
 
 %% Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
@@ -1951,8 +1952,38 @@ end}),
 route_method_ok_p(RouteMethod, ReqMethod) ->
     ((RouteMethod =:= "*") orelse (RouteMethod =:= ReqMethod)).
 
-%% Dispatches req against routes list: supports (list 'prefix method prefix handler)
-%% and (list method pattern handler) where trailing "*" denotes a prefix route.
+%% Normalizes trailing-star patterns at router construction, not on every request.
+% local
+% -spec normalize_routes(list(R), list(R)) -> list(R).
+normalize_routes(Routes, Acc) ->
+    case (Routes =:= nil orelse Routes =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Route = case (0 =:= 1) of
+                true -> route;
+                false -> al_car(Routes)
+            end,
+            case ((is_list(Route) andalso Route =/= []) andalso (not (al_car(Route) =:= prefix))) of
+                true ->
+                    Pattern = al_nth(1, Route),
+                    N = case is_list(Pattern) of
+                        true -> al_len(Pattern);
+                        false -> 0
+                    end,
+                    case ((N > 0) andalso (al_at(Pattern, al_wrap((N - 1))) =:= 42)) of
+                        true ->
+                            Normalized = case (0 =:= 1) of
+                                true -> route;
+                                false -> [prefix, al_nth(0, Route), al_sub(Pattern, 0, al_wrap((N - 1))), al_nth(2, Route)]
+                            end,
+                            normalize_routes(al_cdr(Routes), al_cons(Normalized, Acc));
+                        false -> normalize_routes(al_cdr(Routes), al_cons(al_car(Routes), Acc))
+                    end;
+                false -> normalize_routes(al_cdr(Routes), al_cons(al_car(Routes), Acc))
+            end
+    end.
+
+%% Dispatches exact and normalized prefix routes in original declaration order.
 % local
 % !caps: (!io !actors !dyn)
 % -spec router_dispatch_loop(list(R), #{atom() => V}, string(), string()) -> #{atom() => W}.
@@ -1976,15 +2007,7 @@ router_dispatch_loop(Routes, Req, Method, Path) ->
                     true -> Rm_1 = al_nth(0, R0),
                     Rp_1 = al_nth(1, R0),
                     Rfn_1 = al_nth(2, R0),
-                    Rplen = al_len(Rp_1),
-                    Matched = case (not al_truthy(route_method_ok_p(Rm_1, Method))) of
-                        true -> nil;
-                        false -> case ((Rplen > 0) andalso (al_at(Rp_1, al_wrap((Rplen - 1))) =:= 42)) of
-                            true -> starts_with_p(Path, al_sub(Rp_1, 0, al_wrap((Rplen - 1))));
-                            false -> (Path =:= Rp_1)
-                        end
-                    end,
-                    case al_truthy(Matched) of
+                    case (al_truthy(route_method_ok_p(Rm_1, Method)) andalso (Path =:= Rp_1)) of
                         true -> Rfn_1(Req);
                         false -> router_dispatch_loop(al_cdr(Routes), Req, Method, Path)
                     end;
@@ -1997,11 +2020,12 @@ router_dispatch_loop(Routes, Req, Method, Path) ->
 % !caps: (!io !actors !dyn)
 % -spec acr_http_router(list(R)) -> fun((#{atom() => V}) -> #{atom() => W}).
 acr_http_router(Routes) ->
+    Normalized = normalize_routes(Routes, nil),
     fun(Req) -> Rq = case (0 =:= 1) of
             true -> req;
             false -> Req
         end,
-        router_dispatch_loop(Routes, Req, maps:get(':method', Rq, nil), maps:get(':path', Rq, nil)) end.
+        router_dispatch_loop(Normalized, Req, maps:get(':method', Rq, nil), maps:get(':path', Rq, nil)) end.
 
 %% Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
 %% or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
@@ -2014,34 +2038,18 @@ read_http_request(Fd, Buf, Cfg) ->
     MaxBody = maps:get(':max-body-bytes', Cfg, nil),
     RdTmo = maps:get(':read-timeout-ms', Cfg, nil),
     WrTmo = maps:get(':write-timeout-ms', Cfg, nil),
-    Hr = read_header_block(Fd, Buf, MaxHdr, RdTmo, 0),
+    Hr = read_header_range(Fd, Buf, MaxHdr, RdTmo, 0),
     case (not (al_at(Hr, 0) =:= ok)) of
         true -> al_vec([al_at(Hr, 0), al_at(Hr, 1), nil, ""]);
         false ->
             HdrBlock = al_at(Hr, 1),
-            Rest0 = al_at(Hr, 2),
-            Hblen = al_len(HdrBlock),
-            FirstCrlf = string_find(HdrBlock, "\r\n", 0),
-            RlineEnd = case (FirstCrlf >= 0) of
-                true -> FirstCrlf;
-                false -> Hblen
-            end,
-            HdrStart = case (FirstCrlf >= 0) of
-                true -> al_wrap((FirstCrlf + 2));
-                false -> Hblen
-            end,
-            CommonHeaders = parse_common_request_headers(HdrBlock, HdrStart, Hblen),
-            Rl = case ((not (CommonHeaders =:= nil orelse CommonHeaders =:= [])) orelse
-                al_truthy(head_framing_ok_p(HdrBlock))) of
-                true -> parse_request_line_range(HdrBlock, RlineEnd);
-                false -> al_vec([err, "invalid header framing", "", "", ""])
-            end,
+            Hblen = al_at(Hr, 2),
+            Rest0 = after_header(HdrBlock, Hblen),
+            RlineEnd = string_find(HdrBlock, "\r\n", 0),
+            HdrStart = al_wrap((RlineEnd + 2)),
+            Rl = parse_request_line_range(HdrBlock, RlineEnd),
             Headers = case (al_at(Rl, 0) =:= ok) of
-                true ->
-                    case (CommonHeaders =:= nil orelse CommonHeaders =:= []) of
-                        true -> parse_headers_loop(HdrBlock, HdrStart, Hblen, #{}, #{}, 0, true);
-                        false -> CommonHeaders
-                    end;
+                true -> parse_headers_loop(HdrBlock, HdrStart, Hblen, #{}, #{}, 0, true);
                 false -> nil
             end,
             case (not (al_at(Rl, 0) =:= ok)) of
@@ -2052,19 +2060,13 @@ read_http_request(Fd, Buf, Cfg) ->
                     Path = al_at(Rl, 2),
                     Query = al_at(Rl, 3),
                     Version = al_at(Rl, 4),
-                    Ka = case (not (CommonHeaders =:= nil orelse CommonHeaders =:= [])) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            should_keep_alive_p(Version, Headers)
-                    end,
-                    HasTe = ((CommonHeaders =:= nil orelse CommonHeaders =:= []) andalso
-                        maps:is_key("transfer-encoding", Headers)),
+                    Ka = should_keep_alive_p(Version, Headers),
+                    HasTe = maps:is_key("transfer-encoding", Headers),
                     Te = case al_truthy(HasTe) of
                         true -> maps:get("transfer-encoding", Headers, nil);
                         false -> ""
                     end,
-                    HasCl = ((CommonHeaders =:= nil orelse CommonHeaders =:= []) andalso
-                        maps:is_key("content-length", Headers)),
+                    HasCl = maps:is_key("content-length", Headers),
                     case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
                         true -> al_vec(['bad-request', "conflicting transfer-encoding and content-length", nil, ""]);
                         false -> case al_truthy(HasTe) of
@@ -2312,38 +2314,140 @@ accept_loop_actor(Lfd, Reaper, PollMs) ->
     end,
     accept_loop_actor(Lfd, Reaper, PollMs).
 
-%% Binds, supervises and wires the server actors for acr-http-start, returning the handle map or nil.
+%% Closes every listener acquired by this server, including partial groups on bind failure.
+% local
+% !caps: !io
+% -spec close_http_listeners(list(integer())) -> boolean().
+close_http_listeners(Listeners) ->
+    case (Listeners =:= nil orelse Listeners =:= []) of
+        true -> true;
+        false ->
+            acr_net:acr_tcp_close(al_car(Listeners)),
+            close_http_listeners(al_cdr(Listeners))
+    end.
+
+%% Binds the rest of a reuseport group to the first socket's address and actual port.
+% local
+% !caps: !io
+% -spec bind_http_listeners(integer(), integer(), list(integer())) -> list(integer()).
+bind_http_listeners(Port, Remaining, Listeners) ->
+    case (Remaining =< 0) of
+        true -> lists:reverse(Listeners);
+        false ->
+            Lp = acr_net:acr_tcp_listen_reuseport_opt(Port),
+            case (Lp =:= nil orelse Lp =:= []) of
+                true ->
+                    close_http_listeners(Listeners),
+                    nil;
+                false -> bind_http_listeners(Port, al_wrap((Remaining - 1)), al_cons(al_car(Lp), Listeners))
+            end
+    end.
+
+%% Repeats a shared listener for concurrent accept actors without binding the port again.
+% local
+% -spec http_shared_listeners(integer(), integer()) -> list(integer()).
+http_shared_listeners(Fd, N) ->
+    case (N =< 0) of
+        true -> nil;
+        false -> al_cons(Fd, http_shared_listeners(Fd, al_wrap((N - 1))))
+    end.
+
+%% Builds supervisor specs for all listeners so shutdown covers the entire group.
 % local
 % !caps: (!io !actors !dyn)
-% -spec http_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil) -> #{atom() => X} | nil.
-http_start_impl(Port, Handler, Opts) ->
-    Lp = acr_net:acr_tcp_listen_opt(Port),
+% -spec http_listener_specs(list(integer()), pid(), integer(), list(E)) -> list(E).
+http_listener_specs(Listeners, Reaper, PollMs, Acc) ->
+    case (Listeners =:= nil orelse Listeners =:= []) of
+        true -> Acc;
+        false ->
+            Spec = case (0 =:= 1) of
+                true -> spec;
+                false -> ['http-listener', fun accept_loop_actor/3, [al_car(Listeners), Reaper, PollMs]]
+            end,
+            http_listener_specs(al_cdr(Listeners), Reaper, PollMs, al_cons(Spec, Acc))
+    end.
+
+%% Acquires all listeners before starting actors, returning nil if any bind fails.
+% local
+% !caps: (!io !actors !dyn)
+% -spec http_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil, integer(), boolean()) -> #{atom() => X} | nil.
+http_start_impl(Port, Handler, Opts, N, Reuseport) ->
+    Lp = case al_truthy(Reuseport) of
+        true -> acr_net:acr_tcp_listen_reuseport_opt(Port);
+        false -> acr_net:acr_tcp_listen_opt(Port)
+    end,
     case (Lp =:= nil orelse Lp =:= []) of
         true -> nil;
         false ->
             Lfd = al_car(Lp),
             BoundPort = al_cdr(Lp),
-            Cfg = #{':read-timeout-ms' => opt_i64(Opts, ':read-timeout-ms', 15000), ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
-            PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
-            Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
-            Specs = [['http-listener', fun accept_loop_actor/3, [Lfd, Reaper, PollMs]]],
-            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
-            _Ready = receive
-                ['sup-ready', P, _] when (P =:= SupPid) -> ok
-            after 5000 ->
-                timeout
+            Listeners = case al_truthy(Reuseport) of
+                true ->
+                    bind_http_listeners(
+                        case (Port < 0) of
+                            true -> al_wrap((0 - BoundPort));
+                            false -> BoundPort
+                        end,
+                        al_wrap((N - 1)),
+                        [Lfd]
+                    );
+                false -> [Lfd]
             end,
-            hrec(#{':lfd' => Lfd, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper})
+            AcceptListeners = case al_truthy(Reuseport) of
+                true -> Listeners;
+                false -> http_shared_listeners(Lfd, N)
+            end,
+            case (Listeners =:= nil orelse Listeners =:= []) of
+                true -> nil;
+                false ->
+                    Cfg = #{':read-timeout-ms' => opt_i64(Opts, ':read-timeout-ms', 15000), ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
+                    PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
+                    Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
+                    Specs = http_listener_specs(AcceptListeners, Reaper, PollMs, nil),
+                    SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+                    Handle = hrec(#{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper}),
+                    receive
+                        ['sup-ready', P, _] when (P =:= SupPid) -> Handle
+                    after 5000 ->
+                        acr_http_stop(Handle),
+                        nil
+                    end
+            end
     end.
 
-%% Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
-%% Returns a server handle map on success, or nil if binding fails (gradual result, like acr_net's compat API).
+%% Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
+%% :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
 % !caps: (!io !actors !dyn)
 % -spec acr_http_start(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil) -> R.
 acr_http_start(Port, Handler, Opts) ->
+    N = opt_i64(
+        Opts,
+        ':acceptors',
+        case (Port < 0) of
+            true -> 1;
+            false -> 4
+        end
+    ),
+    Reuseport = (is_map(Opts) andalso
+        maps:is_key(':reuseport', Opts) andalso
+        (not al_null(maps:get(':reuseport', Opts, nil)))),
     Srv = case (0 =:= 1) of
         true -> server;
-        false -> http_start_impl(Port, Handler, Opts)
+        false ->
+            http_start_impl(
+                Port,
+                Handler,
+                Opts,
+                case (N < 1) of
+                    true -> 1;
+                    false ->
+                        case (N > 16) of
+                            true -> 16;
+                            false -> N
+                        end
+                end,
+                Reuseport
+            )
     end,
     Srv.
 
@@ -2368,7 +2472,7 @@ acr_http_port(Handle) ->
     end,
     maps:get(':port', H, nil).
 
-%% Cleanly stops a running HTTP server: shuts down supervisor, closes listener socket, and stops reaper.
+%% Closes listeners and requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
 % !caps: (!io !actors)
 % -spec acr_http_stop(#{atom() => V}) -> boolean().
 acr_http_stop(Handle0) ->
@@ -2381,17 +2485,20 @@ acr_http_stop(Handle0) ->
     Reaper = maps:get(':reaper', Handle, nil),
     Me = self(),
     (SupPid ! [stop, Me]),
-    acr_net:acr_tcp_close(Lfd),
-    receive
-        ['sup-stopped', P] when (P =:= SupPid) -> ok
+    case maps:is_key(':listeners', Handle) of
+        true -> close_http_listeners(maps:get(':listeners', Handle, nil));
+        false -> acr_net:acr_tcp_close(Lfd)
+    end,
+    AcceptorsStopped = receive
+        ['sup-stopped', P] when (P =:= SupPid) -> true
     after 5000 ->
-        timeout
+        nil
     end,
     (Reaper ! [stop, Me]),
-    receive
-        ['reaper-stopped', P_1] when (P_1 =:= Reaper) -> ok
+    ReaperStopped = receive
+        ['reaper-stopped', P_1] when (P_1 =:= Reaper) -> true
     after 5000 ->
-        timeout
+        nil
     end,
     true.
 
@@ -2787,11 +2894,11 @@ end, H2)
 %% responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
 % local
 % !caps: !io
-% -spec read_http_response_loop(integer(), string(), string(), integer(), integer()) -> #{atom() => V} | nil.
+% -spec read_http_response_loop(integer(), string(), string(), integer(), integer()) -> {#{atom() => V} | nil, boolean()}.
 read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
     Hr = read_header_block(Fd, Buf, 65536, TimeoutMs, 0),
     case (not (al_at(Hr, 0) =:= ok)) of
-        true -> nil;
+        true -> [nil];
         false ->
             HdrBlock = al_at(Hr, 1),
             Rest0 = al_at(Hr, 2),
@@ -2807,7 +2914,7 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
             end,
             Sl = parse_status_line(Sline),
             case (not (al_at(Sl, 0) =:= ok)) of
-                true -> nil;
+                true -> [nil];
                 false ->
                     Version = al_at(Sl, 1),
                     Status = al_at(Sl, 2),
@@ -2824,45 +2931,56 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
                     end,
                     HasCl = maps:is_key("content-length", Headers),
                     IsInterim = ((Status >= 100) andalso (Status < 200) andalso (not (Status =:= 101))),
-                    NoBody = ((Method =:= "HEAD") orelse (Status =:= 101) orelse (Status =:= 204) orelse (Status =:= 304)),
+                    Upgrade = ((Status =:= 101) orelse
+                        ((Method =:= "CONNECT") andalso (Status >= 200) andalso (Status < 300))),
+                    NoBody = case Upgrade of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            ((Method =:= "HEAD") orelse (Status =:= 204) orelse (Status =:= 304))
+                    end,
                     case al_truthy(IsInterim) of
                         true -> case (Rem1xx =< 0) of
-                            true -> nil;
+                            true -> [nil];
                             false -> read_http_response_loop(Fd, Rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)))
                         end;
-                        false -> case al_truthy(NoBody) of
-                            true -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""});
-                            false -> case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
-                                true -> nil;
-                                false -> case al_truthy(HasTe) of
-                                    true -> case (not (ascii_lower(trim_ows(Te)) =:= "chunked")) of
-                                        true -> nil;
-                                        false ->
-                                            Br = read_chunked_loop(Fd, Rest0, 16777216, TimeoutMs, 0, nil),
-                                            case (not (al_at(Br, 0) =:= ok)) of
-                                                true -> nil;
-                                                false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)})
-                                            end
-                                    end;
-                                    false -> case al_truthy(HasCl) of
-                                        true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
-                                        case ((Cl < 0) orelse (Cl > 16777216)) of
-                                            true -> nil;
-                                            false ->
-                                                Br_1 = read_exact_body(Fd, Rest0, Cl, TimeoutMs),
-                                                case (not (al_at(Br_1, 0) =:= ok)) of
-                                                    true -> nil;
-                                                    false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_1, 1)})
-                                                end
+                        false -> case (Headers0 =:= nil orelse Headers0 =:= []) of
+                            true -> [nil];
+                            false -> case al_truthy(NoBody) of
+                                true -> [hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""})];
+                                false -> case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
+                                    true -> [nil];
+                                    false -> Cl = case al_truthy(HasCl) of
+                                        true -> parse_nonneg_int(maps:get("content-length", Headers, nil));
+                                        false -> -1
+                                    end,
+                                    Br = case al_truthy(HasTe) of
+                                        true -> case (ascii_lower(trim_ows(Te)) =:= "chunked") of
+                                            true -> read_chunked_loop(Fd, Rest0, 16777216, TimeoutMs, 0, nil);
+                                            false -> al_vec([err, "unsupported transfer encoding", ""])
                                         end;
-                                        false -> Br_2 = case (al_len(Rest0) > 0) of
-                                            true -> read_until_eof_loop(Fd, 16777216, TimeoutMs, al_len(Rest0), [Rest0]);
-                                            false -> read_until_eof_loop(Fd, 16777216, TimeoutMs, 0, nil)
-                                        end,
-                                        case (not (al_at(Br_2, 0) =:= ok)) of
-                                            true -> nil;
-                                            false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_2, 1)})
+                                        false -> case al_truthy(HasCl) of
+                                            true -> case ((Cl >= 0) andalso (Cl =< 16777216)) of
+                                                true -> read_exact_body(Fd, Rest0, Cl, TimeoutMs);
+                                                false -> al_vec([err, "invalid content length", ""])
+                                            end;
+                                            false -> case (al_len(Rest0) > 0) of
+                                                true -> read_until_eof_loop(Fd, 16777216, TimeoutMs, al_len(Rest0), [Rest0]);
+                                                false -> read_until_eof_loop(Fd, 16777216, TimeoutMs, 0, nil)
+                                            end
                                         end
+                                    end,
+                                    case (not (al_at(Br, 0) =:= ok)) of
+                                        true -> [nil];
+                                        false ->
+                                            al_cons(hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)}), case (al_truthy(HasTe) orelse al_truthy(HasCl)) of
+    true ->
+        case (al_len(al_at(Br, 2)) =:= 0) of
+            true ->
+                should_keep_alive_p(Version, Headers);
+            false -> nil
+        end;
+    false -> nil
+end)
                                     end
                                 end
                             end
@@ -2876,7 +2994,7 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
 % !caps: !io
 % -spec read_http_response(integer(), string(), integer()) -> #{atom() => V} | nil.
 read_http_response(Fd, Method, TimeoutMs) ->
-    read_http_response_loop(Fd, "", Method, TimeoutMs, 16).
+    al_car(read_http_response_loop(Fd, "", Method, TimeoutMs, 16)).
 
 %% Validates the request target and performs the request for acr-http-request, returning the response or nil.
 % local
@@ -3167,6 +3285,366 @@ acr_https_session_request(Sess, Method, Path, Headers, Body, TimeoutMs) ->
 acr_https_session_close(Sess) ->
     acr_tls:acr_tls_close(httpssession_conn(Sess)).
 
+%% Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
+% !caps: (!io !actors !dyn)
+% -spec acr_http_serve_multi(integer(), fun((#{atom() => V}) -> #{atom() => W}), integer(), #{atom() => U} | nil) -> R.
+acr_http_serve_multi(Port, Handler, NAcceptors, Opts) ->
+    Srv = case (0 =:= 1) of
+        true -> server;
+        false ->
+            http_start_impl(
+                Port,
+                Handler,
+                Opts,
+                case (NAcceptors < 1) of
+                    true -> 1;
+                    false ->
+                        case (NAcceptors > 16) of
+                            true -> 16;
+                            false -> NAcceptors
+                        end
+                end,
+                true
+            )
+    end,
+    Srv.
+
+%% Closes expired entries without probing TCP or waiting for network activity.
+% local
+% !caps: !io
+% -spec pool_expire_entries(list({integer(), integer()}), integer(), boolean()) -> list({integer(), integer()}).
+pool_expire_entries(Entries, Now, Stop) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> nil;
+        false -> case (al_truthy(Stop) orelse (al_cdr(al_car(Entries)) =< Now)) of
+            true -> acr_net:acr_tcp_close(al_car(al_car(Entries))),
+            pool_expire_entries(al_cdr(Entries), Now, Stop);
+            false -> al_cons(al_car(Entries), pool_expire_entries(al_cdr(Entries), Now, Stop))
+        end
+    end.
+
+%% Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+% local
+% !caps: !io
+% -spec pool_expire_pending(httppoolpending(), list(pid()), integer(), boolean()) -> httppoolpending().
+pool_expire_pending(Pending, Keys, Now, Stop) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Pending;
+        false ->
+            Entry = maps:get(al_car(Keys), Pending, nil),
+            case (al_truthy(Stop) orelse (al_cdr(Entry) =< Now)) of
+                true ->
+                    acr_net:acr_tcp_close(al_car(Entry)),
+                    pool_expire_pending(maps:remove(al_car(Keys), Pending), al_cdr(Keys), Now, Stop);
+                false -> pool_expire_pending(Pending, al_cdr(Keys), Now, Stop)
+            end
+    end.
+
+%% Counts sockets rather than origins for the public idle statistic.
+% local
+% -spec pool_idle_count(httppoolidle(), list(string())) -> integer().
+pool_idle_count(Idle, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> 0;
+        false -> al_wrap((al_len(maps:get(al_car(Keys), Idle, nil)) + pool_idle_count(Idle, al_cdr(Keys))))
+    end.
+
+%% Releases expired sockets during a sweep, or all sockets on graceful stop.
+% local
+% !caps: !io
+% -spec pool_expire_idle(httppoolidle(), list(string()), integer(), boolean()) -> httppoolidle().
+pool_expire_idle(Idle, Keys, NowNs, Stop) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Idle;
+        false ->
+            Key = al_car(Keys),
+            Entries = pool_expire_entries(maps:get(Key, Idle, nil), NowNs, Stop),
+            pool_expire_idle(
+                case (Entries =:= nil orelse Entries =:= []) of
+                    true -> maps:remove(Key, Idle);
+                    false -> al_put(Idle, Key, Entries)
+                end,
+                al_cdr(Keys),
+                NowNs,
+                Stop
+            )
+    end.
+
+%% Reports write completion separately so stale-cache failures are not counted as hits.
+% local
+% !caps: !io
+% -spec pool_exchange(integer(), string(), string(), integer()) -> {#{atom() => httpresponsevalue()} | nil, boolean(), boolean()}.
+pool_exchange(Fd, Wire, Method, TimeoutMs) ->
+    Nw = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
+    case ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))) of
+        true ->
+            Result = case (0 =:= 1) of
+                true -> response;
+                false -> read_http_response_loop(Fd, "", Method, TimeoutMs, 16)
+            end,
+            al_vec([al_car(Result), al_cdr(Result), true]);
+        false -> al_vec([nil, nil, nil])
+    end.
+
+%% Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+% local
+% !caps: (!io !actors)
+% -spec pool_actor_loop(integer(), integer(), httppoolidle(), httppoolpending(), integer(), integer()) -> atom().
+pool_actor_loop(Limit, IdleNs, OldIdle, OldPending, Hits, Misses) ->
+    Got = receive AlMsg_1 -> AlMsg_1 after 1000 -> nil end,
+    Now = acr_net:acr_monotonic_ns(),
+    Idle = pool_expire_idle(OldIdle, maps:keys(OldIdle), Now, nil),
+    Pending = pool_expire_pending(OldPending, maps:keys(OldPending), Now, nil),
+    case case (Got =:= nil orelse Got =:= []) of
+    true -> nil;
+    false -> al_cdr(Got)
+end of
+        {httppoolcheckout, ReplyTo, Nonce, Key, Deadline} -> Entries = al_map_get_or(Idle, Key, nil),
+        Cached = case ((Entries =:= nil orelse Entries =:= []) orelse (Now >= Deadline)) of
+            true -> nil;
+            false -> al_car(Entries)
+        end,
+        Rest = case (Cached =:= nil orelse Cached =:= []) of
+            true -> Idle;
+            false -> case al_null(al_cdr(Entries)) of
+                true -> maps:remove(Key, Idle);
+                false -> al_put(Idle, Key, al_cdr(Entries))
+            end
+        end,
+        (ReplyTo ! {httppoolsocket, self(), Nonce, case (Cached =:= nil orelse Cached =:= []) of
+    true -> nil;
+    false -> al_car(Cached)
+end}),
+        pool_actor_loop(
+            Limit,
+            IdleNs,
+            Rest,
+            case (Cached =:= nil orelse Cached =:= []) of
+                true -> Pending;
+                false -> al_put(Pending, ReplyTo, al_cons(al_car(Cached), Deadline))
+            end,
+            Hits,
+            Misses
+        );
+        {httppoolclaim, ReplyTo_1} -> pool_actor_loop(Limit, IdleNs, Idle, maps:remove(ReplyTo_1, Pending), Hits, Misses);
+        {httppoolcheckin, ReplyTo_2, Nonce_1, Key_1, Fd, Hit, Miss} -> Entries_1 = al_map_get_or(Idle, Key_1, nil),
+        Retain = ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Entries_1) < Limit)),
+        NextIdle = case al_truthy(Retain) of
+            true -> al_put(Idle, Key_1, al_cons(al_cons(Fd, al_wrap((Now + IdleNs))), Entries_1));
+            false -> Idle
+        end,
+        case ((not (Fd =:= nil orelse Fd =:= [])) andalso (not al_truthy(Retain))) of
+            true -> acr_net:acr_tcp_close(Fd);
+            false -> nil
+        end,
+        (ReplyTo_2 ! {httppoolreturned, self(), Nonce_1}),
+        pool_actor_loop(
+            Limit,
+            IdleNs,
+            NextIdle,
+            Pending,
+            case al_truthy(Hit) of
+                true -> al_wrap((Hits + 1));
+                false -> Hits
+            end,
+            case al_truthy(Miss) of
+                true -> al_wrap((Misses + 1));
+                false -> Misses
+            end
+        );
+        {httppoolstats, ReplyTo_3, Nonce_2} -> (ReplyTo_3 ! {httppoolcounts, self(), Nonce_2, #{hits => Hits, misses => Misses, idle => pool_idle_count(Idle, maps:keys(Idle))}}),
+        pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses);
+        {httppoolstop, ReplyTo_4, Nonce_3} -> pool_expire_idle(Idle, maps:keys(Idle), Now, true),
+        pool_expire_pending(Pending, maps:keys(Pending), Now, true),
+        (ReplyTo_4 ! {httppoolstopped, self(), Nonce_3}),
+        stopped;
+        _ -> pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses)
+    end.
+
+%% Rejects caller-controlled framing and connection headers, including case aliases and lists.
+% local
+% -spec pool_headers_safe_p(#{K => U}, list(K)) -> boolean().
+pool_headers_safe_p(Headers, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> true;
+        false ->
+            Name = ascii_lower(trim_ows(al_str(al_car(Keys)))),
+            case (not ((Name =:= "transfer-encoding") orelse
+                (Name =:= "content-length") orelse
+                (Name =:= "connection"))) of
+                true ->
+                    pool_headers_safe_p(Headers, al_cdr(Keys));
+                false -> nil
+            end
+    end.
+
+%% Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS.
+% local
+% !caps: (!io !actors)
+% -spec pool_caller_exchange(pid(), string(), integer() | nil, string(), integer(), string(), string(), integer()) -> #{atom() => httpresponsevalue()} | nil.
+pool_caller_exchange(Pool, Key, Cached, Host, Port, Method, Wire, TimeoutMs) ->
+    Clean = ((not (Cached =:= nil orelse Cached =:= [])) andalso
+        al_null(acr_net:acr_tcp_read_opt(Cached, 1, 0))),
+    Fd = case al_truthy(Clean) of
+        true -> Cached;
+        false ->
+            case (not (Cached =:= nil orelse Cached =:= [])) of
+                true -> acr_net:acr_tcp_close(Cached);
+                false -> nil
+            end,
+            acr_net:acr_tcp_connect_opt(Host, Port, TimeoutMs)
+    end,
+    First = case (Fd =:= nil orelse Fd =:= []) of
+        true -> al_vec([nil, nil, nil]);
+        false -> pool_exchange(Fd, Wire, Method, TimeoutMs)
+    end,
+    Retry = case al_truthy(Clean) of
+        true ->
+            (((not al_truthy(al_at(First, 2))) orelse al_null(al_at(First, 0))) andalso
+                ((Method =:= "GET") orelse (Method =:= "HEAD") orelse (Method =:= "OPTIONS")));
+        false -> nil
+    end,
+    Fresh = case al_truthy(Retry) of
+        true ->
+            case (not (Fd =:= nil orelse Fd =:= [])) of
+                true -> acr_net:acr_tcp_close(Fd);
+                false -> nil
+            end,
+            acr_net:acr_tcp_connect_opt(Host, Port, TimeoutMs);
+        false -> Fd
+    end,
+    Result = case al_truthy(Retry) of
+        true ->
+            case (Fresh =:= nil orelse Fresh =:= []) of
+                true -> al_vec([nil, nil, nil]);
+                false -> pool_exchange(Fresh, Wire, Method, TimeoutMs)
+            end;
+        false -> First
+    end,
+    Retain = case (not (Fresh =:= nil orelse Fresh =:= [])) of true -> al_at(Result, 1); false -> nil end,
+    Hit = case al_truthy(Clean) of
+        true ->
+            case al_truthy(al_at(First, 2)) of true -> (not al_null(al_at(First, 0))); false -> nil end;
+        false -> nil
+    end,
+    case ((not (Fresh =:= nil orelse Fresh =:= [])) andalso (not al_truthy(Retain))) of
+        true -> acr_net:acr_tcp_close(Fresh);
+        false -> nil
+    end,
+    begin
+        Nonce = acr_net:acr_monotonic_ns(),
+        (Pool ! {httppoolcheckin, self(), Nonce, Key, case al_truthy(Retain) of
+    true -> Fresh;
+    false -> nil
+end, Hit, case (not al_truthy(Clean)) of
+    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+    _ ->
+        Retry
+end}),
+        receive
+            {httppoolreturned, From, Tag} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> true
+        after 2000 ->
+            case (al_truthy(Retain) andalso (not (Fresh =:= nil orelse Fresh =:= []))) of
+                true -> acr_net:acr_tcp_close(Fresh);
+                false -> nil
+            end,
+            nil
+        end
+    end,
+    al_at(Result, 0).
+
+%% Starts a bounded per-origin idle pool; caller actors perform exchanges concurrently.
+% !caps: (!io !actors)
+% -spec acr_http_pool_start(integer(), integer()) -> pid().
+acr_http_pool_start(MaxIdlePerHost, IdleTimeoutMs) ->
+    IdleMs = case ((MaxIdlePerHost =< 0) orelse (IdleTimeoutMs < 0)) of
+        true -> 0;
+        false -> case (IdleTimeoutMs > 86400000) of
+            true -> 86400000;
+            false -> IdleTimeoutMs
+        end
+    end,
+    spawn(fun() -> al_apply(fun() -> pool_actor_loop(MaxIdlePerHost, al_wrap((IdleMs * 1000000)), #{}, #{}, 0, 0) end, nil) end).
+
+%% Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
+% local
+% !caps: (!io !actors)
+% -spec pool_request_impl(pid(), string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> #{atom() => httpresponsevalue()} | nil.
+pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
+    ReqPath = case (al_len(Path) > 0) of
+        true -> Path;
+        false -> "/"
+    end,
+    case (not (al_truthy(token_range_p(Method, 0, al_len(Method))) andalso
+        al_truthy(wire_atom_p(ReqPath)) andalso
+        al_truthy(wire_atom_p(Host)) andalso
+        ((Headers =:= nil orelse Headers =:= []) orelse
+            al_truthy(pool_headers_safe_p(Headers, maps:keys(Headers)))))) of
+        true -> nil;
+        false ->
+            Wire = format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, true),
+            Nonce = acr_net:acr_monotonic_ns(),
+            Key = (Host ++ ":" ++ al_str(Port)),
+            IoMs = case (TimeoutMs < 0) of
+                true -> 15000;
+                false -> case (TimeoutMs > 86400000) of
+                    true -> 86400000;
+                    false -> TimeoutMs
+                end
+            end,
+            Deadline = al_wrap((Nonce + 2000000000)),
+            (Pool ! {httppoolcheckout, self(), Nonce, Key, Deadline}),
+            receive
+                {httppoolsocket, From, Tag, Fd} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> case (acr_net:acr_monotonic_ns() >= Deadline) of
+                    true ->
+                        case (not (Fd =:= nil orelse Fd =:= [])) of
+                            true -> acr_net:acr_tcp_close(Fd);
+                            false -> nil
+                        end,
+                        nil;
+                    false ->
+                        (Pool ! {httppoolclaim, self()}),
+                        pool_caller_exchange(Pool, Key, Fd, Host, Port, Method, Wire, IoMs)
+                end
+            after 2000 ->
+                nil
+            end
+    end.
+
+%% Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers.
+% !caps: (!io !actors)
+% -spec acr_http_pool_request(pid(), string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> R.
+acr_http_pool_request(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
+    Response = case (0 =:= 1) of
+        true -> response;
+        false -> pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs)
+    end,
+    Response.
+
+%% Returns counts of reused, newly opened, and currently cached sockets.
+% !caps: (!io !actors)
+% -spec acr_http_pool_stats(pid()) -> #{atom() => integer()}.
+acr_http_pool_stats(Pool) ->
+    Nonce = sys_time_ns(),
+    (Pool ! {httppoolstats, self(), Nonce}),
+    receive
+        {httppoolcounts, From, Tag, Counts} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> Counts
+    after 2000 ->
+        #{hits => 0, misses => 0, idle => 0}
+    end.
+
+%% Stops the pool, releasing idle sockets before acknowledging completion.
+% !caps: (!io !actors)
+% -spec acr_http_pool_stop(pid()) -> boolean().
+acr_http_pool_stop(Pool) ->
+    Nonce = sys_time_ns(),
+    (Pool ! {httppoolstop, self(), Nonce}),
+    receive
+        {httppoolstopped, From, Tag} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> true
+    after 2000 ->
+        nil
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -3210,6 +3688,13 @@ al_at(L, I) when is_list(L) ->
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
 
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
     Len = length(L),
@@ -3249,4 +3734,8 @@ al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 
