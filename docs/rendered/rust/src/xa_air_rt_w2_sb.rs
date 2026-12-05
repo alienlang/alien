@@ -4508,6 +4508,7 @@ pub fn xa_air_rt_w2s_jev_routines() -> Val {
                                     vec![sym("=="), sym("sub"), 88],
                                     vec![sym("=="), sym("sub"), 136],
                                     vec![sym("=="), sym("sub"), 184],
+                                    vec![sym("=="), sym("sub"), 208],
                                     vec![sym("=="), sym("sub"), 216],
                                     vec![sym("=="), sym("sub"), 248]
                                 ],

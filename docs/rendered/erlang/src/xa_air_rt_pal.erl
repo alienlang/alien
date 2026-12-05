@@ -3343,6 +3343,18 @@ xa_air_rt_pal_ffi_routines() ->
                     'let*',
                     [[ov, i64, ['-', wd, 5]], [hdr, i64, [load, i64, ['i64->ptr', ov], 0]]],
                     ['if', ['!=', ['and', hdr, 248], 56], [tailcall, "rt_w1d_err_not_f64v_val", wd]],
+                    [
+                        'let*',
+                        [
+                            [nchk, i64, [call, "rt_ffi_val_to_i64", nv]],
+                            [dlen0, i64, [load, i64, ['i64->ptr', ['-', wd, 5]], 8]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['<', nchk, 0], ['!=', nchk, dlen0]],
+                            [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                        ]
+                    ],
                     ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_read_f64_vec", pv, nv]],
                     [
                         'let*',
