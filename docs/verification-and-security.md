@@ -118,7 +118,7 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
 
 | Safety Guarantee | Rust (Borrow Checker) | Alien (`--verify-native` / `--verify`) |
 |---|---|---|
-| Memory safety without `unsafe` | Proven in safe subset ([`mini_alien.rs`](../bench/mini_alien.rs) still needed 2 `unsafe` blocks, 9 FFI sites, 123 `mut` bindings, 10 `RefCell`s: **145** static hazards) | Guaranteed by strict immutability + managed GC (**0** static hazards in [`mini_alien.aln`](../bench/mini_alien.aln)) |
+| Memory safety without `unsafe` | Proven in safe subset ([`mini_alien.rs`](../bench/mini_alien.rs) still needed 2 `unsafe` blocks, 9 FFI sites, 124 `mut` bindings, 10 `RefCell`s, 1 raw-pointer dereference: **146** static hazards) | Guaranteed by strict immutability + managed GC (**0** static hazards in [`mini_alien.aln`](../bench/mini_alien.aln)) |
 | Pure-by-default effect isolation | No (any `fn` can perform I/O, mutate statics/interior state, or call FFI) | Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`) |
 | Array / vector bounds without runtime panics | Runtime bounds checks panic on out-of-bounds access | Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L1332), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L1346)) with zero runtime panic |
 | Arbitrary postconditions & business invariants | Runtime `assert!` / `debug_assert!` or unit tests only | Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`) |
@@ -227,7 +227,7 @@ build/alien-lean --self-test
 - Safe stdlib helpers: [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aMapGetOr`](../tools/xa_lean.aln#L4022) + [`aMapGetOrList_remove_ne`](../tools/xa_lean.aln#L4053) with key-safety and NaN guards), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aVecGetOr`](../tools/xa_lean.aln#L4094) with an [`aUnmodelled`](../tools/xa_lean.aln#L3770) ADT-tag guard), and [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aListHeadOr`](../tools/xa_lean.aln#L3974))
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
-- On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **4.99x less handwritten proof LOC** and **53x fewer hypotheses** than C11 (`103 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 universal theorems).
+- On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **4.99x less handwritten proof LOC** and **53x fewer hypotheses** than C11 (`103 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 968 hazards` across 7 universal theorems).
 
 *(CLI note: `--verify` and `--verify-native` compose cleanly with `--strict-types` to enforce complete user annotations before formal verification; `--verify`, `--verify-native`, and `--lean` all operate on source and reject `--no-typecheck` and `--target aarch64-linux` fail-closed; `--verify` and `--verify-native` also reject `--aln-manifest`, non-`none` `--caps`, and `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified, and `--verify` additionally rejects `--xao-cache`.)*
 
