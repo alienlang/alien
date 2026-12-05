@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 310 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 309 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -18361,7 +18361,30 @@ func xaAirRtBcloTable() any {
 		},
 		m0,
 	)
-	return m1
+	m2 := xaAirRtBcloAddSpecs(
+		[]any{
+			[]any{"ffi_ptr_add", 2, "rt_ffi_ptr_add"},
+			[]any{"ffi_read_bytes", 2, "rt_ffi_read_bytes"},
+			[]any{"ffi_write_bytes", 3, "rt_ffi_write_bytes"},
+			[]any{"ffi_read_str", 2, "rt_ffi_read_str"},
+			[]any{"ffi_read_cstr", 2, "rt_ffi_read_cstr"},
+			[]any{"ffi_read_i64", 2, "rt_ffi_read_i64"},
+			[]any{"ffi_write_i64", 3, "rt_ffi_write_i64"},
+			[]any{"ffi_read_f64", 2, "rt_ffi_read_f64"},
+			[]any{"ffi_write_f64", 3, "rt_ffi_write_f64"},
+			[]any{"ffi_read_u8", 2, "rt_ffi_read_u8"},
+			[]any{"ffi_write_u8", 3, "rt_ffi_write_u8"},
+			[]any{"ffi_memcpy", 3, "rt_ffi_memcpy"},
+			[]any{"ffi_memset", 3, "rt_ffi_memset"},
+			[]any{"ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"},
+			[]any{"ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"},
+			[]any{"ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"},
+			[]any{"ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"},
+			[]any{"ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"},
+		},
+		m1,
+	)
+	return m2
 }
 
 // Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
@@ -18977,14 +19000,10 @@ func xaAirRtPalDataLabelSet(ds any, m any) any {
 	}
 }
 
-// Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
-func xaAirRtPalFfiStrP(nm any) any {
-	return ((alLen(nm) >= 9) && alEqual(alSub(nm, 0, 9), "rt_d_ffi_"))
-}
-
-// Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
-// targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
-func xaAirRtDropPalData(forms any, palM any, keepFfi any, acc any) any {
+// Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+// strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+// references them, so they never enter a static binary.
+func xaAirRtDropPalData(forms any, palM any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -18992,14 +19011,12 @@ func xaAirRtDropPalData(forms any, palM any, keepFfi any, acc any) any {
 		return xaAirRtDropPalData(
 			alTail(forms),
 			palM,
-			keepFfi,
 			func() any {
 				if (pairp(f) &&
 					alEqual(xaAirRtKwStr(alHead(f)), "data") &&
 					pairp(alTail(f)) &&
 					stringp(nth(1, f)) &&
-					alTruthy(xaSbHasP(nth(1, f), palM)) &&
-					(!(alTruthy(keepFfi) && alTruthy(xaAirRtPalFfiStrP(nth(1, f)))))) {
+					alTruthy(xaSbHasP(nth(1, f), palM))) {
 					return acc
 				} else {
 					return alCons(f, acc)
@@ -19060,18 +19077,7 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimDat
 	bcloTbl := xaAirRtBcloTable()
 	visited := func() any { if alTruthy(trimData) { return xaAirRtRawWorklistIndexed(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl, index) }; return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl) }()
 	keptForms0 := xaAirRtRawFilterForms(forms, visited, nil)
-	keptForms := func() any {
-		if alTruthy(xaAirRtStaticTargetP(target)) {
-			return xaAirRtDropPalData(
-				keptForms0,
-				xaAirRtPalDataLabelSet(xaAirRtPalData(), map[any]any{}),
-				(!(xaSbGet("rt_ffi_trap_msg", visited) == nil)),
-				nil,
-			)
-		} else {
-			return keptForms0
-		}
-	}()
+	keptForms := func() any { if alTruthy(xaAirRtStaticTargetP(target)) { return xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), map[any]any{}), nil) }; return keptForms0 }()
 	dr := xaAirRtSplitModItems(keptForms, nil, nil)
 	return []any{
 		func() any { if alTruthy(trimData) { return xaAirRtRawLiveData(alHead(dr), visited, nil) }; return alHead(dr) }(),

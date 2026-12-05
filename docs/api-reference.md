@@ -188,7 +188,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt.aln#L7043)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt.aln#L7058)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L165) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys.aln#L5887) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt.aln#L5979) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -224,7 +224,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`#(...)`](../src/xa_air_lower.aln#L4954) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
+| [`#(...)`](../src/xa_air_lower.aln#L4956) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
 | [`vec`](../src/xa_air_rt.aln#L5728) | `(vec x ...)` | `pure` | Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
 | [`vecp`](../src/xa_air_rt.aln#L4046) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
 | [`vec-len`](../src/xa_air_rt.aln#L5761) | `(vec-len v)` | `pure` | Number of elements in flat vector or tuple `v`. |
@@ -238,7 +238,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`map`](../src/xa_air_lower.aln#L3364) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). As a first-class value (`(apply map kvs)`, `(funcall map k v)`, or an argument to a higher-order function) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
+| [`map`](../src/xa_air_lower.aln#L3366) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). As a first-class value (`(apply map kvs)`, `(funcall map k v)`, or an argument to a higher-order function) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
 | [`make-map`](../src/xa_air_rt_w1_data.aln#L2223) | `(make-map)` | `pure` | Construct an empty HAMT map. |
 | [`map-get`](../src/xa_air_rt_w1_data.aln#L2329) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). |
 | [`map-put`](../src/xa_air_rt_w1_data.aln#L3225) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP on `(!map K V)`; explicit equivalent of `put`). |
@@ -500,10 +500,10 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_analysis.aln#L5762)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
+| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_analysis.aln#L5764)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
 | [`pmap-vec`](../src/xa_air_rt_w2_par.aln#L5114) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
 | [`pfold`](../src/xa_air_rt_w2_par.aln#L5225) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
-| `future` ([`xa-mac-rw-future`](../src/xa_comp_analysis.aln#L5777)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
+| `future` ([`xa-mac-rw-future`](../src/xa_comp_analysis.aln#L5779)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
 | [`force`](../src/xa_air_rt_w2_par.aln#L5665) | `(force fut)` | `pure` | Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments. |
 | [`futurep`](../src/xa_air_rt_w2_par.aln#L5615) | `(futurep x)` | `pure` | `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`. |
 
@@ -520,7 +520,7 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 | [`send`](../src/xa_air_rt_w2_par.aln#L6376) | `(send p msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids.) |
 | [`recv`](../src/xa_air_rt_w2_par.aln#L6498) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
 | [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L6511) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
-| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_analysis.aln#L5617)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
+| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_analysis.aln#L5619)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
 | [`monitor`](../src/xa_air_rt_w2_par.aln#L6604) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
 | [`make-pid`](../src/xa_air_rt_w2_par.aln#L6010) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
 | [`node-listen`](../src/xa_air_rt_w2_par.aln#L7348) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 832 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 836 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -814,7 +814,6 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
             al_equal(rt_name, "rt_b_send") or
             al_equal(rt_name, "rt_b_sys_rename") or
             al_equal(rt_name, "rt_b_sys_exec") or
-            al_equal(rt_name, "rt_b_sys_fd_read_bytes") or
             al_equal(rt_name, "rt_b_slice_ref") or
             al_equal(rt_name, "rt_b_slice_eq")):
             return 2
@@ -822,13 +821,8 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
             al_equal(rt_name, "rt_b_string_eq_at") or
             al_equal(rt_name, "rt_b_string_find") or
             al_equal(rt_name, "rt_b_slice") or
-            al_equal(rt_name, "rt_b_shm_ring_call") or
-            al_equal(rt_name, "rt_b_sys_fd_read_ptr") or
-            al_equal(rt_name, "rt_b_sys_fd_read_exact_ptr") or
-            al_equal(rt_name, "rt_b_sys_fd_write_ptr")):
+            al_equal(rt_name, "rt_b_shm_ring_call")):
             return 3
-        elif al_equal(rt_name, "rt_b_sys_fd_write_bytes"):
-            return 4
         elif (al_equal(rt_name, "rt_b_sys_argv") or
             al_equal(rt_name, "rt_b_sys_time_ns") or
             al_equal(rt_name, "rt_b_sys_getcwd") or
@@ -938,11 +932,8 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_f64_box") or
             al_equal(rt_name, "rt_f64_box_slow") or
             al_equal(rt_name, "rt_f64_to_str_raw") or
-            al_equal(rt_name, "rt_fbip_reverse") or
-            al_equal(rt_name, "rt_ffi_alloc_buf")):
+            al_equal(rt_name, "rt_fbip_reverse")):
             return 1
-        elif al_equal(rt_name, "rt_ffi_free_buf"):
-            return 2
         elif (al_equal(rt_name, "rt_fbip_vec_set") or al_equal(rt_name, "rt_fbip_map_put")):
             return 3
         else:
@@ -1999,7 +1990,7 @@ def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
     fscan_fl = tail(fscan)
     has_call = al_bool((not al_num_eq((fscan_fl & 1), 0)))
     has_simd = xa_be_x64_vregs_has_simd_p(vregs, 0, nv)
-    live_m = xa_be_x64_live_vids_map(xa_air_ra_ivinfo_ivs(xa_air_ra_res_ivinfo(ra_res)), {})
+    live_m = xa_be_x64_live_vids(xa_air_ra_ivinfo_ivs(xa_air_ra_res_ivinfo(ra_res)), nv)
     pc_tmp = xa_be_x64_parcopies_need_tmp_p(xa_air_ra_res_parcopies(ra_res))
     saved_roots = xa_be_x64_extract_root_regs(xa_air_ra_res_saved_roots(ra_res), None)
     k_roots = xa_list_len(saved_roots)
@@ -3737,6 +3728,56 @@ def xa_be_x64_live_vids_map(ivs, m):
         s = xa_air_ra_iv_start(iv)
         return xa_be_x64_live_vids_map(tail(ivs), (map_put(m, xa_air_ra_iv_vid(iv), True) if (s >= 0) else m))
 
+# Largest vreg id a dense live-set bit table covers: 4000 slots (32000 bytes) stay below the 32 KiB young-generation
+# object limit and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+def xa_be_x64_live_vids_cap() -> int:
+    return 4000
+
+# Sets slot `vid` of an `nv`-slot dense live-set bit table for every interval with a valid start position, or nil
+# for an interval whose vreg id falls outside the table (RA leaves ids equal to their vreg index except on its
+# restart path), which sends the caller back to the hash set.
+# local
+# !unique: v: !i64-vec
+def xa_be_x64_live_vids_fill(ivs, v: list[int], nv: int):
+    if (ivs is None):
+        return v
+    else:
+        iv = head(ivs)
+        s = xa_air_ra_iv_start(iv)
+        vid = xa_air_ra_iv_vid(iv)
+        if (s < 0):
+            return xa_be_x64_live_vids_fill(tail(ivs), v, nv)
+        elif (numberp(vid) and (vid >= 0) and (vid < nv)):
+            return xa_be_x64_live_vids_fill(tail(ivs), i64_vec_set(v, vid, 1), nv)
+        else:
+            return None
+
+# Live-vreg set of an RA interval list over `nv` vregs as a dense bit table, falling back to the hash set past the
+# dense cap or for an out-of-range id. Read it only through xa-be-x64-live-vid-p: a function's hundreds of live
+# vreg ids cost one vector slot each here instead of a hashed map insertion.
+def xa_be_x64_live_vids(ivs, nv: int):
+    if ((nv <= 0) or (nv > xa_be_x64_live_vids_cap())):
+        return xa_be_x64_live_vids_map(ivs, {})
+    else:
+        v = xa_be_x64_live_vids_fill(ivs, ([0] * nv), nv)
+        if (v is None):
+            return xa_be_x64_live_vids_map(ivs, {})
+        else:
+            return v
+
+# True when vreg id `vid` has a live RA interval in either live-set representation (a nil id is never live).
+def xa_be_x64_live_vid_p(live_m, vid):
+    if isinstance(live_m, list):
+        return (
+            numberp(vid) and
+            (
+                al_bool((vid >= 0)) and
+                (al_bool((vid < al_len(live_m))) and al_bool(al_num_eq(al_vec_ref(live_m, vid), 1)))
+            )
+        )
+    else:
+        return al_bool((vid in live_m))
+
 # Bounds-check an overflow argument slot against the 1024-qword gs:[512..] thread-context buffer.
 def xa_be_x64_extra_arg_slot_ok_p(eidx, rk):
     nq = (2 if al_eq(rk, sym("simd")) else 1)
@@ -3759,7 +3800,7 @@ def xa_be_x64_entry_param_split(params, gidx, fidx, eidx, loc_map, vmap, live_m,
         simd_p = al_eq(rk, sym("simd"))
         vid0 = vmap.get(pname)
         vid = (-1 if (vid0 is None) else vid0)
-        live_p = (al_bool((vid >= 0)) and al_bool((vid in live_m)))
+        live_p = (xa_be_x64_live_vid_p(live_m, vid) if (vid >= 0) else None)
         loc_raw = (None if (not al_truthy(live_p)) else loc_map.get(vid))
         loc = (
             [sym("simd-slot"), nth(1, loc_raw)]
@@ -3863,7 +3904,7 @@ def xa_be_x64_clo_self_pairs(vids, loc_map, live_m, acc):
         return reverse(acc)
     else:
         vid = head(vids)
-        live_p = al_bool((vid in live_m))
+        live_p = xa_be_x64_live_vid_p(live_m, vid)
         loc = (loc_map.get(vid) if al_truthy(live_p) else None)
         return xa_be_x64_clo_self_pairs(tail(vids), loc_map, live_m, (acc if (loc is None) else cons(cons(loc, "r10"), acc)))
 
@@ -6476,7 +6517,7 @@ def xa_be_x64_emit_mv_gpr_recv_core(ra_locs, xlocs, live_flags, fr, skip_clear_m
 # Check whether a named AIR vreg has a live RA interval (used to skip storing dead results).
 def xa_be_x64_vname_live_p(vname, vmap, live_m):
     vid = vmap.get(vname)
-    return (al_bool((not (vid is None))) and al_bool((vid in live_m)))
+    return (xa_be_x64_live_vid_p(live_m, vid) if (not (vid is None)) else None)
 
 # Partition call return destinations into GPR return lanes and xmm0..xmm7 FP/SIMD parcopy pairs.
 def xa_be_x64_split_recv_dsts(dsts, loc_map, vmap, fr, fidx, gpr_ra, gpr_xl, gpr_live, fp_pairs):
@@ -6489,7 +6530,7 @@ def xa_be_x64_split_recv_dsts(dsts, loc_map, vmap, fr, fidx, gpr_ra, gpr_xl, gpr
         rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(dty))
         fp_or_simd = (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd")))
         vid = vmap.get(dname)
-        live_p = al_bool((vid in xa_be_x64_fr_live_m(fr)))
+        live_p = xa_be_x64_live_vid_p(xa_be_x64_fr_live_m(fr), vid)
         loc0 = loc_map.get(vid)
         loc = (
             [sym("simd-slot"), nth(1, loc0)]
@@ -12721,7 +12762,7 @@ def xa_be_x64_collect_handler_params(params, loc_map, vmap, fr, ra_acc, xl_acc, 
     else:
         pname = xa_air_v_param_name(head(params))
         vid = vmap.get(pname)
-        live_p = al_bool((vid in xa_be_x64_fr_live_m(fr)))
+        live_p = xa_be_x64_live_vid_p(xa_be_x64_fr_live_m(fr), vid)
         raloc = loc_map.get(vid)
         xloc = xa_be_x64_resolve_loc(raloc, fr)
         return xa_be_x64_collect_handler_params(tail(params), loc_map, vmap, fr, cons(raloc, ra_acc), cons(xloc, xl_acc), cons(live_p, live_acc))
@@ -18386,25 +18427,6 @@ def xa_be_x64_list_longer_p(xs, n):
     else:
         return xa_be_x64_list_longer_p(tail(xs), al_wrap((n - 1)))
 
-# Collect `label -> (list rev-code cc E B1)` for unaligned loop-header candidates of the hot IR (a local label some
-# `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line test, one invertible `jcc E`, then the body
-# label B1).
-def xa_be_x64_dup_hdrs(xs, cold_first, prev_op, jm, hdrs):
-    if ((xs is None) or ((not (cold_first is None)) and al_equal(head(xs), cold_first))):
-        return hdrs
-    elif (al_num_eq(head(head(xs)), 0) and
-        (not al_num_eq(prev_op, 51)) and
-        (nth(1, head(xs)) in jm) and
-        al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(xs))))):
-        hdr = xa_be_x64_rot_hdr(tail(xs), 0, None)
-        return xa_be_x64_dup_hdrs(tail(xs), cold_first, 0, jm, (
-            map_put(hdrs, nth(1, head(xs)), [nth(0, hdr), nth(1, hdr), nth(2, hdr), nth(3, hdr)])
-            if ((not (hdr is None)) and (not al_truthy(xa_be_x64_list_longer_p(nth(0, hdr), 6))))
-            else hdrs
-        ))
-    else:
-        return xa_be_x64_dup_hdrs(tail(xs), cold_first, head(head(xs)), jm, hdrs)
-
 # Replace each hot back-edge `jmp H` to a collected unaligned loop header by a copy of H's test that branches back
 # into the body: `H-test; j!cc B1; jmp E` (loop inversion by duplication). Every iteration then skips the jump to
 # the header while the loop entry still falls into the original test. `seen` holds the headers already passed.
@@ -18429,21 +18451,52 @@ def xa_be_x64_dup_back_edges(xs, hdrs, seen, cold_first, in_cold, acc, ref):
         else:
             return xa_be_x64_dup_back_edges(tail(xs), hdrs, seen, cold_first, cold1, cons(ins, acc), ref)
 
-# Collect `label -> code` for small return blocks some `jmp` targets (per `jm`): a local label followed by at most 4
-# straight-line instructions and `ret` (the code includes the `ret`). Only blocks that end the function path are
-# copied, so no edge is lost.
-def xa_be_x64_ret_blocks(xs, jm, m):
+# One walk collecting both halves of the layout pass's label survey: `label -> (list rev-code cc E B1)` for unaligned
+# loop-header candidates (a local label some `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line
+# test, one invertible `jcc E`, then the body label B1) and `label -> code` for every local label whose block is a
+# small return block (a local label followed by at most 4 straight-line instructions and `ret`, the `ret`
+# included). Headers stop at `cold-first` (rotation never moves cold code); return
+# blocks span the whole list and are collected for all local labels, not only the jmp-targeted ones, because header
+# duplication grows the jump-target set with the header exits and must not pay a second traversal to see them.
+# Back-edge duplication only rewrites `jmp H` edges, which `xa-be-x64-ret-body` already refuses, so no return block
+# it collected here changes and none appears. Returns `(hdrs . rets)`.
+# local
+def xa_be_x64_hdr_ret_scan(xs, cold_first, prev_op: int, in_cold, jm, hdrs, rets):
     if (xs is None):
-        return m
+        return cons(hdrs, rets)
     else:
         ins = head(xs)
-        if (al_num_eq(head(ins), 0) and
-            (nth(1, ins) in jm) and
-            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
+        cold1 = (
+            in_cold
+            if al_truthy(in_cold)
+            else (al_bool((not (cold_first is None))) and al_equal(ins, cold_first))
+        )
+        if (al_num_eq(head(ins), 0) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
+            lbl = nth(1, ins)
+            tgt_p = al_bool((lbl in jm))
+            hdr = (
+                None
+                if (al_truthy(cold1) or al_num_eq(prev_op, 51) or (not al_truthy(tgt_p)))
+                else xa_be_x64_rot_hdr(tail(xs), 0, None)
+            )
             body = xa_be_x64_ret_body(tail(xs), 0, None)
-            return xa_be_x64_ret_blocks(tail(xs), jm, (m if (body is None) else map_put(m, nth(1, ins), body)))
+            return xa_be_x64_hdr_ret_scan(tail(xs), cold_first, 0, cold1, jm, (
+                map_put(hdrs, lbl, [nth(0, hdr), nth(1, hdr), nth(2, hdr), nth(3, hdr)])
+                if ((not (hdr is None)) and (not al_truthy(xa_be_x64_list_longer_p(nth(0, hdr), 6))))
+                else hdrs
+            ), (rets if (body is None) else map_put(rets, lbl, body)))
         else:
-            return xa_be_x64_ret_blocks(tail(xs), jm, m)
+            return xa_be_x64_hdr_ret_scan(tail(xs), cold_first, head(ins), cold1, jm, hdrs, rets)
+
+# Keep only the surveyed return blocks whose label some `jmp` targets (per `jm`): the set xa-be-x64-dup-ret-jumps
+# may copy, so no edge is lost by duplicating a block that only ends a function path.
+# local
+def xa_be_x64_rets_for_tgts(ks, rets, jm, m):
+    if (ks is None):
+        return m
+    else:
+        k = head(ks)
+        return xa_be_x64_rets_for_tgts(tail(ks), rets, jm, (map_put(m, k, rets.get(k)) if (k in jm) else m))
 
 # Return the forward code of a return block body (up to and including `ret`, at most 4 plain instructions), or nil.
 def xa_be_x64_ret_body(xs, k, acc):
@@ -18511,14 +18564,21 @@ def xa_be_x64_hdr_exits(ks, hdrs, m):
 def xa_be_x64_loop_layout(xs, ref, cold_first, has51_p, jm0):
     rot = (xa_be_x64_rotate_loops(xs, ref, cold_first, None) if al_truthy(has51_p) else cons(xs, ref))
     jm = (xa_be_x64_jmp_tgts(head(rot), {}) if al_truthy(has51_p) else jm0)
-    hdrs = (jm if al_num_eq(al_len(jm), 0) else xa_be_x64_dup_hdrs(head(rot), cold_first, 0, jm, {}))
+    hr = (
+        cons(jm, jm)
+        if al_num_eq(al_len(jm), 0)
+        else xa_be_x64_hdr_ret_scan(head(rot), cold_first, 0, None, jm, {}, {})
+    )
+    hdrs = head(hr)
+    rets0 = tail(hr)
+    no_hdr = al_bool(al_num_eq(al_len(hdrs), 0))
     dup = (
         rot
-        if al_num_eq(al_len(hdrs), 0)
+        if al_truthy(no_hdr)
         else xa_be_x64_dup_back_edges(head(rot), hdrs, {}, cold_first, None, None, tail(rot))
     )
-    jm2 = xa_be_x64_hdr_exits(map_keys(hdrs), hdrs, jm)
-    rets = (jm2 if al_num_eq(al_len(jm2), 0) else xa_be_x64_ret_blocks(head(dup), jm2, {}))
+    jm2 = (jm if al_truthy(no_hdr) else xa_be_x64_hdr_exits(map_keys(hdrs), hdrs, jm))
+    rets = (jm2 if al_num_eq(al_len(jm2), 0) else xa_be_x64_rets_for_tgts(map_keys(rets0), rets0, jm2, {}))
     if al_num_eq(al_len(rets), 0):
         return dup
     else:

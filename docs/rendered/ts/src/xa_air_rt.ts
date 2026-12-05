@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 310 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 309 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14004,7 +14004,27 @@ export function xaAirRtBcloTable(): unknown {
     ["hmac_sha256", 2n],
     ["xa_jit_sandbox_isolated", -1n]
   ], m0);
-  return m1;
+  const m2 = xaAirRtBcloAddSpecs([
+    ["ffi_ptr_add", 2n, "rt_ffi_ptr_add"],
+    ["ffi_read_bytes", 2n, "rt_ffi_read_bytes"],
+    ["ffi_write_bytes", 3n, "rt_ffi_write_bytes"],
+    ["ffi_read_str", 2n, "rt_ffi_read_str"],
+    ["ffi_read_cstr", 2n, "rt_ffi_read_cstr"],
+    ["ffi_read_i64", 2n, "rt_ffi_read_i64"],
+    ["ffi_write_i64", 3n, "rt_ffi_write_i64"],
+    ["ffi_read_f64", 2n, "rt_ffi_read_f64"],
+    ["ffi_write_f64", 3n, "rt_ffi_write_f64"],
+    ["ffi_read_u8", 2n, "rt_ffi_read_u8"],
+    ["ffi_write_u8", 3n, "rt_ffi_write_u8"],
+    ["ffi_memcpy", 3n, "rt_ffi_memcpy"],
+    ["ffi_memset", 3n, "rt_ffi_memset"],
+    ["ffi_read_f64_vec", 2n, "rt_ffi_read_f64_vec"],
+    ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
+    ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],
+    ["ffi_read_i64_vec", 2n, "rt_ffi_read_i64_vec"],
+    ["ffi_write_i64_vec", 3n, "rt_ffi_write_i64_vec"]
+  ], m1);
+  return m2;
 }
 
 /**
@@ -14571,27 +14591,22 @@ export function xaAirRtPalDataLabelSet(ds: unknown, m: unknown): unknown {
   }
 }
 
-/** Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins. */
-export function xaAirRtPalFfiStrP(nm: unknown): unknown {
-  return (al_bool((al_len(nm) >= 9n)) && al_equal(al_sub(nm, 0n, 9n), "rt_d_ffi_"));
-}
-
 /**
- * Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
- * targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
+ * Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+ * strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+ * references them, so they never enter a static binary.
  */
-export function xaAirRtDropPalData(forms: unknown, palM: unknown, keepFfi: unknown, acc: unknown): unknown {
+export function xaAirRtDropPalData(forms: unknown, palM: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
     const f = head(forms);
-    return xaAirRtDropPalData(tail(forms), palM, keepFfi, (
+    return xaAirRtDropPalData(tail(forms), palM, (
       (pairp(f) &&
         al_equal(xaAirRtKwStr(head(f)), "data") &&
         pairp(tail(f)) &&
         stringp(nth(1n, f)) &&
-        al_truthy(xaSbHasP(nth(1n, f), palM)) &&
-        (!(al_truthy(keepFfi) && al_truthy(xaAirRtPalFfiStrP(nth(1n, f))))))
+        al_truthy(xaSbHasP(nth(1n, f), palM)))
         ? acc
         : cons(f, acc)
     ));
@@ -14650,7 +14665,7 @@ export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, ex
   const keptForms0 = xaAirRtRawFilterForms(forms, visited, null);
   const keptForms = (
     al_truthy(xaAirRtStaticTargetP(target))
-      ? xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), new Map()), al_bool((!(xaSbGet("rt_ffi_trap_msg", visited) === null))), null)
+      ? xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), new Map()), null)
       : keptForms0
   );
   const dr = xaAirRtSplitModItems(keptForms, null, null);
