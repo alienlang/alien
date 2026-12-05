@@ -2,8 +2,10 @@
 ;;;
 ;;; Instantiates a module with a 100000-slot table and 2000 active element segments (each segment once copied the
 ;;; whole table: 1.07 s) and validates a function with 5000 nested blocks and a 60000-entry br_table to the outermost
-;;; label (label lookup once walked the control stack: 1.2 s). Each case must be correct and finish in under its limit
-;;; (the best of 5 runs, so a loaded host does not fail the gate). Prints one "[TIME]" line per case and "SCALE_OK".
+;;; label (label lookup once walked the control stack: 1.2 s). It also runs 2000 throw/catch rounds in a function
+;;; holding 200000 later try regions and 2000 throws past 200000 non-matching catch clauses of one try (each throw once
+;;; scanned every region or clause: 0.7 s and 1 s). Each case must be correct and finish in under its limit (the best
+;;; of 5 runs, so a loaded host does not fail the gate). Prints one "[TIME]" line per case and "SCALE_OK".
 
 (import exp.wasm :as w)
 (import result :as r)
@@ -69,6 +71,25 @@
     (bstr (append (list 0 97 115 109 1 0 0 0) (sec 1 (list 1 96 0 0)) (sec 3 (list 1 0))
                   (sec 10 (append (list 1) (uleb (length body)) body))))))
 
+;; Exception module: f0 (param i32 n) runs `try (throw tag 1) <handler> end` n times inside its first try region, then
+;; returns n; `tail` follows the return as dead code. Tags 0 and 1 have type [] -> [].
+(def- throw-module ((handler (list i64)) (tail (list i64))) -> str
+  (let ((body (append (list 0 3 64 6 64 8 1) handler (list 11 32 0 65 1 107 34 0 13 0 11 32 0 15) tail (list 11))))
+    (bstr (append (list 0 97 115 109 1 0 0 0) (sec 1 (list 2 96 1 127 1 127 96 0 0)) (sec 3 (list 1 0)) (sec 13 (list 2 0 1 0 1))
+                  (sec 7 (list 1 2 102 48 0 0)) (sec 10 (append (list 1) (uleb (length body)) body))))))
+
+;; Instance of bytes (compiled and instantiated outside the timed calls), or the error.
+(def- instance-of ((bytes str)) -> (r/Result w/WasmInstance str)
+  (match (w/wasm-compile bytes)
+    ((r/Err e) (r/Err e))
+    ((r/Ok m) (w/wasm-instantiate m (map)))))
+
+;; Result of calling f0 of inst with n, as text.
+(def- call-f0 ((inst (r/Result w/WasmInstance str)) (n i64)) -> str
+  (match inst
+    ((r/Err e) e)
+    ((r/Ok i) (match (w/wasm-invoke i "f0" (list (w/wasm-i32 n))) ((r/Ok o) (w/wasm-vals-str (w/wasmoutcome-vals o))) ((r/Err e) e)))))
+
 ;; Result of instantiating bytes and calling f0, as text.
 (def- instantiate-and-call ((bytes str)) -> str
   (match (w/wasm-compile bytes)
@@ -105,6 +126,10 @@
 (def main () -> str !io
   (let* ((tm (table-module))
          (dm (deep-module))
+         (sib (instance-of (throw-module (list 25) (rep (list 6 64 11) 200000 nil))))
+         (cls (instance-of (throw-module (rep (list 7 0) 200000 (list 25)) nil)))
          (a (timed "instantiate a 100000-slot table with 2000 active segments" (lambda () (instantiate-and-call tm)) "i32:7" 100))
-         (b (timed "validate 5000 nested blocks with a 60000-entry br_table" (lambda () (validity dm)) "valid" 200)))
-    (if (and a b) "SCALE_OK" "SCALE_FAIL")))
+         (b (timed "validate 5000 nested blocks with a 60000-entry br_table" (lambda () (validity dm)) "valid" 200))
+         (c (timed "2000 throws in a function with 200000 later try regions" (lambda () (call-f0 sib 2000)) "i32:0" 100))
+         (d (timed "2000 throws past 200000 non-matching catch clauses" (lambda () (call-f0 cls 2000)) "i32:0" 100)))
+    (if (and a b c d) "SCALE_OK" "SCALE_FAIL")))
