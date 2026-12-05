@@ -537,8 +537,10 @@
       (store i64 (i64->ptr (+ (tc-load base) 424)) 0 1)
       (tailcall "rt_fatal_str" (data "rt_d_w1s_sb_mem")))
 
-    ;; Cold remembered-set growth helper: doubles the remset mmap buffer and appends slot_addr.
-    (routine "rt_w1s_rem_grow_and_push" ((slot_addr i64)) -> ()
+    ;; Double the remembered-set mmap buffer (512 entries for the first one), keeping its entries: 1 on success, 0 when
+    ;; the new buffer cannot be mapped (nothing changes). rt_w1s_arena_evac_val grows through it so a failure can undo
+    ;; the evacuation before raising.
+    (routine "rt_w1s_rem_try_grow" () -> (i64)
       (attrs noguard)
       (let* ((cnt i64 (tc-load remset-count))
              (cap i64 (tc-load remset-cap))
@@ -547,14 +549,23 @@
              (nbytes i64 (shl ncap 3))
              (m i64 (sys mmap 0 nbytes 3 34 -1 0)))
         (if (or (<= m 0) (u> m -4096))
-          (progn (call-void "rt_gc_oom") (ret)))
+          (ret 0))
         (if (and (!= buf 0) (> cnt 0))
           (memcpy (i64->ptr m) (i64->ptr buf) (shl cnt 3)))
         (if (and (!= buf 0) (> cap 0))
           (sys-void munmap buf (shl cap 3)))
         (tc-store remset-buf m)
         (tc-store remset-cap ncap)
-        (storex i64 (i64->ptr m) cnt 8 0 slot_addr)
+        (ret 1)))
+
+    ;; Cold remembered-set growth helper: doubles the remset buffer (rt_w1s_rem_try_grow, OOM on failure) and appends
+    ;; slot_addr.
+    (routine "rt_w1s_rem_grow_and_push" ((slot_addr i64)) -> ()
+      (attrs noguard)
+      (if (== (call "rt_w1s_rem_try_grow") 0)
+        (progn (call-void "rt_gc_oom") (ret)))
+      (let ((cnt i64 (tc-load remset-count)))
+        (storex i64 (i64->ptr (tc-load remset-buf)) cnt 8 0 slot_addr)
         (tc-store remset-count (+ cnt 1))))
 
     ;; Frameless generational + cross-arena write barrier: stores vw, fast-exits immediately on immediate values
@@ -978,7 +989,9 @@
               (ret (or dst tg)))))))
 
     ;; Fused Cheney BFS arena evacuator: copies reachable objects in [a_s, a_e) into old-gen without per-object
-    ;; or per-slot calls, invoking rt_rem_slot only for references to older nursery objects outside [a_s, a_e).
+    ;; or per-slot calls, invoking rt_rem_slot only for references to older nursery objects outside [a_s, a_e). A full
+    ;; remembered set is grown before that call, so rt_rem_slot never raises with forwarding headers written and
+    ;; old-bump not yet past the copies; a failed growth undoes the evacuation (rt_w1s_arena_evac_abort) and raises.
     (routine "rt_w1s_arena_evac_val" ((v_i i64) (a_s i64) (a_e i64)) -> (i64)
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
@@ -1058,7 +1071,11 @@
                             (store i64 (i64->ptr sb) 0 (or to_p tg))
                             (set! to_p (+ to_p ctot))))))
                       (if (u< (- obj ns) nsz)
-                        (call-void "rt_rem_slot" sb ov))))))
+                        (progn
+                          (if (or (== (tc-load remset-buf) 0) (>= (tc-load remset-count) (tc-load remset-cap)))
+                            (if (== (call "rt_w1s_rem_try_grow") 0)
+                              (progn (call-void "rt_w1s_arena_evac_abort" v_i ob0 to_p a_s asz) (ret root_i))))
+                          (call-void "rt_rem_slot" sb ov)))))))
               (set! sb (+ sb 8)))))
         (tc-store old-bump to_p)
         (let ((evac_bytes i64 (- to_p ob0)))
@@ -1077,6 +1094,60 @@
               (store i64 (i64->ptr (+ tc 408)) 0 cur_hp))))
         (call-void "rt_w1s_arena_do_reset" tc a_s)
         (ret root_i)))
+
+    ;; Pointer-slot window [sb, se) of the heap object at p with header hdr, by the subtag rules of the
+    ;; rt_w1s_arena_evac_val scan (sb == se for a pointer-free subtag).
+    (routine "rt_w1s_evac_slots" ((p i64) (hdr i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((sub i64 (and hdr 248)))
+        (if (== sub 8) (ret (+ p 8) (+ p 24)))
+        (if (or (== sub 232) (== sub 32)) (ret (+ p (if (== sub 32) 32 16)) (+ p (shr hdr 8))))
+        (if (== sub 104) (ret (+ p 16) (+ (+ p 16) (shl (load i64 (i64->ptr p) 8) 3))))
+        (if (== sub 168) (ret (+ p 16) (+ p 24)))
+        (if (or (== sub 24) (== sub 40) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
+          (ret (+ p 8) (+ p 16)))
+        (ret p p)))
+
+    ;; Undo one forwarding of an aborted rt_w1s_arena_evac_val for tagged word w: an object in [a_s, a_s + asz) whose
+    ;; header forwards to its old-gen copy gets that header back, and the copy's first word then holds the object.
+    (routine "rt_w1s_evac_unfwd" ((w i64) (a_s i64) (asz i64)) -> ()
+      (attrs noguard)
+      (let ((tg i64 (and w 7)))
+        (if (u>= (- tg 1) 6) (ret))
+        (let ((obj i64 (- w tg)))
+          (if (u>= (- obj a_s) asz) (ret))
+          (let ((h i64 (load i64 (i64->ptr obj) 0)))
+            (if (== (and h 1) 0) (ret))
+            (store i64 (i64->ptr obj) 0 (load i64 (i64->ptr (- h 1)) 0))
+            (store i64 (i64->ptr (- h 1)) 0 obj)))))
+
+    ;; Abort rt_w1s_arena_evac_val after its remembered set failed to grow, then raise the OOM. Every arena object it
+    ;; forwarded gets its header back: the root first, then the copies [ob0, to_p) in their BFS order, where each copy's
+    ;; first word names its restored original, whose untouched slots name the next forwarded objects. The
+    ;; remembered-set entries the evacuation added (its slots in [ob0, to_p), the buffer's tail) and old-bump roll
+    ;; back, so a caught OOM finds the arena unchanged, with no object forwarded into abandoned old-gen space and no
+    ;; entry naming it.
+    (routine "rt_w1s_arena_evac_abort" ((v_i i64) (ob0 i64) (to_p i64) (a_s i64) (asz i64)) -> ()
+      (attrs noguard noreturn)
+      (call-void "rt_w1s_evac_unfwd" v_i a_s asz)
+      (let ((scan i64 ob0))
+        (while (u< scan to_p)
+          (let ((o i64 (load i64 (i64->ptr scan) 0)))
+            (if (u>= (- o a_s) asz) (break))
+            (let ((hdr i64 (load i64 (i64->ptr o) 0)))
+              (let-mv ((sb i64) (se i64)) (call "rt_w1s_evac_slots" o hdr)
+                (let ((sp i64 sb))
+                  (while (u< sp se)
+                    (call-void "rt_w1s_evac_unfwd" (load i64 (i64->ptr sp) 0) a_s asz)
+                    (set! sp (+ sp 8)))))
+              (set! scan (+ scan (shr hdr 8)))))))
+      (let ((cnt i64 (tc-load remset-count))
+            (rbuf i64 (tc-load remset-buf)))
+        (while (and (> cnt 0) (u< (- (loadx i64 (i64->ptr rbuf) (- cnt 1) 8 0) ob0) (- to_p ob0)))
+          (set! cnt (- cnt 1)))
+        (tc-store remset-count cnt))
+      (tc-store old-bump ob0)
+      (tailcall "rt_gc_oom"))
 
     ;; 1 when a whole-object remembered-set entry (rt_w2s_rem_push_obj) at index >= from names a block whose header is
     ;; now pointer-bearing (a subtag the minor GC scans), else 0. rt_arena_exit passes the remset count at frame entry,
@@ -2479,6 +2550,10 @@
                 (to_e i64 alt_e))
             (if (or (== to_s 0) (u< (- to_e to_s) nsz))
               (progn
+                ;; Forget the alt region before unmapping it: a failed mmap below (a catchable OOM) must not leave
+                ;; old-alt naming unmapped memory for the next collection to reuse as its nursery or unmap again.
+                (tc-store old-alt-start 0)
+                (tc-store old-alt-end 0)
                 (if (and (!= to_s 0) (u> to_e to_s))
                   (sys-void munmap to_s (- to_e to_s)))
                 (let ((m i64 (sys mmap 0 nsz 3 34 -1 0)))

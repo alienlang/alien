@@ -6309,7 +6309,9 @@ export function xaAirRtPalCompatRoutines(): unknown {
  * Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
  * reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
  * Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
- * past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
+ * past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
+ * air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
+ * and the scalar marshalers only compute, compare or convert integers and floats.
  */
 export function xaAirRtPalFfiRoutines(): unknown {
   return [
@@ -6322,6 +6324,16 @@ export function xaAirRtPalFfiRoutines(): unknown {
       [sym("attrs"), sym("noguard"), sym("noreturn")],
       [sym("call-void"), "rt_sb_cap_err"],
       [sym("ret"), [null]]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_sb_cap_i64",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_sb_cap_err"],
+      [sym("ret"), 0n]
     ],
     [
       sym("routine"),
@@ -6548,6 +6560,11 @@ export function xaAirRtPalFfiRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
+        sym("if"),
         [sym("=="), sym("p"), 0n],
         [
           sym("progn"),
@@ -6607,6 +6624,11 @@ export function xaAirRtPalFfiRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_i64"]
+      ],
       [
         sym("let"),
         [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
