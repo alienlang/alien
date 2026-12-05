@@ -74,13 +74,14 @@
 
 ;; Push one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION).
 (def xa-obj-coff-push-aux-sec (sec-len nrelocs sec-num acc)
-  (let* ((nr16 (if (fx>= nrelocs 65535) 65535 nrelocs))
-         (a1 (xa-obj-elf-push-u32 sec-len acc))
-         (a2 (xa-obj-elf-push-u16 nr16 a1))
-         (a3 (xa-obj-elf-push-u16 0 a2))
-         (a4 (xa-obj-elf-push-u32 0 a3))
-         (a5 (xa-obj-elf-push-u16 sec-num a4)))
-    (xa-obj-elf-push-zeros 4 a5)))
+  (let ((nr16 (if (fx>= nrelocs 65535) 65535 nrelocs)))
+    (->> acc
+      (xa-obj-elf-push-u32 sec-len)
+      (xa-obj-elf-push-u16 nr16)
+      (xa-obj-elf-push-u16 0)
+      (xa-obj-elf-push-u32 0)
+      (xa-obj-elf-push-u16 sec-num)
+      (xa-obj-elf-push-zeros 4))))
 
 ;; Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
 (def xa-obj-coff-push-reloc (vaddr sym-idx rtype acc)
@@ -222,11 +223,16 @@
            (p1 (->> prev
                  (xa-obj-elf-push-u32 fn-start)
                  (xa-obj-elf-push-u32 fn-end)
-                 (xa-obj-elf-push-u32 xoff)))
-           (pr1 (cons (list poff 0 3) prel-rev))
-           (pr2 (cons (list (fx+ poff 4) 0 3) pr1))
-           (pr3 (cons (list (fx+ poff 8) 8 3) pr2)))
-      (xa-obj-coff-build-unwind-loop (cdr entries) x2 (fx+ xoff uinfo-sz) p1 (fx+ poff 12) pr3))))
+                 (xa-obj-elf-push-u32 xoff))))
+      (->> prel-rev
+        (cons (list poff 0 3))
+        (cons (list (fx+ poff 4) 0 3))
+        (cons (list (fx+ poff 8) 8 3))
+        (xa-obj-coff-build-unwind-loop (cdr entries)
+          x2
+          (fx+ xoff uinfo-sz)
+          p1
+          (fx+ poff 12))))))
 
 ;; Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
 (def xa-obj-coff-sec-num (sec)
@@ -305,26 +311,28 @@
            (nextoff (xa-obj-tr-nextoff r))
            (delta (if (fx> nextoff off) (fx- nextoff off) 4))
            (trailing (fx- delta 4)))
-      (if (or (< off 0) (> (+ off 4) text-sz))
-        (error (cat "xa-obj-coff-emit: .text reloc offset out of bounds: " (str off)))
-        (if (or (< trailing 0) (> trailing 5))
-          (error (cat "xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: " (str trailing)))
-          (let ((rtype (fx+ 4 trailing)))
-            (if (or (eq skind 'ext) (equal skind "ext"))
-              (let ((sidx (get ext-m sname)))
-                (if (null sidx)
-                  (error (cat "xa-obj-coff-emit: undefined external symbol: " sname))
-                  (let ((pm1 (if (not (fx= addend 0)) (xa-obj-coff-patch-u32 patch-m off addend) patch-m)))
-                    (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
-                      (cons (list off sidx rtype) acc)))))
-              (let ((hit (get local-m sname)))
-                (if (null hit)
-                  (error (cat "xa-obj-coff-emit: undefined local symbol: " sname))
-                  (let* ((sidx (car hit))
-                         (inl (+ (cdr hit) addend))
-                         (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
-                    (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
-                      (cons (list off sidx rtype) acc))))))))))))
+      (cond
+        ((or (< off 0) (> (+ off 4) text-sz))
+         (error (cat "xa-obj-coff-emit: .text reloc offset out of bounds: " (str off))))
+        ((or (< trailing 0) (> trailing 5))
+         (error (cat "xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: " (str trailing))))
+        (t
+         (let ((rtype (fx+ 4 trailing)))
+           (if (or (eq skind 'ext) (equal skind "ext"))
+             (let ((sidx (get ext-m sname)))
+               (if (null sidx)
+                 (error (cat "xa-obj-coff-emit: undefined external symbol: " sname))
+                 (let ((pm1 (if (not (fx= addend 0)) (xa-obj-coff-patch-u32 patch-m off addend) patch-m)))
+                   (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
+                     (cons (list off sidx rtype) acc)))))
+             (let ((hit (get local-m sname)))
+               (if (null hit)
+                 (error (cat "xa-obj-coff-emit: undefined local symbol: " sname))
+                 (let* ((sidx (car hit))
+                        (inl (+ (cdr hit) addend))
+                        (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
+                   (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
+                     (cons (list off sidx rtype) acc))))))))))))
 
 ;; Resolve .data 64-bit relocations into (relocs . patch-map) for inline COFF ADDR64 patching.
 (def xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m patch-m acc)
@@ -335,23 +343,25 @@
            (skind (xa-obj-dr-skind r))
            (sname (xa-obj-dr-sname r))
            (addend (xa-obj-dr-addend r)))
-      (if (or (< off 0) (> (+ off 8) data-sz))
-        (error (cat "xa-obj-coff-emit: .data reloc offset out of bounds: " (str off)))
-        (if (or (eq skind 'ext) (equal skind "ext"))
-          (let ((sidx (get ext-m sname)))
-            (if (null sidx)
-              (error (cat "xa-obj-coff-emit: undefined external .data symbol: " sname))
-              (let ((pm1 (xa-obj-coff-patch-u64 patch-m off addend)))
-                (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                  (cons (list off sidx 1) acc)))))
-          (let ((hit (get local-m sname)))
-            (if (null hit)
-              (error (cat "xa-obj-coff-emit: undefined local .data symbol: " sname))
-              (let* ((sidx (car hit))
-                     (inl (+ (cdr hit) addend))
-                     (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
-                (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                  (cons (list off sidx 1) acc))))))))))
+      (cond
+        ((or (< off 0) (> (+ off 8) data-sz))
+         (error (cat "xa-obj-coff-emit: .data reloc offset out of bounds: " (str off))))
+        ((or (eq skind 'ext) (equal skind "ext"))
+         (let ((sidx (get ext-m sname)))
+           (if (null sidx)
+             (error (cat "xa-obj-coff-emit: undefined external .data symbol: " sname))
+             (let ((pm1 (xa-obj-coff-patch-u64 patch-m off addend)))
+               (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
+                 (cons (list off sidx 1) acc))))))
+        (t
+         (let ((hit (get local-m sname)))
+           (if (null hit)
+             (error (cat "xa-obj-coff-emit: undefined local .data symbol: " sname))
+             (let* ((sidx (car hit))
+                    (inl (+ (cdr hit) addend))
+                    (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
+               (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
+                 (cons (list off sidx 1) acc))))))))))
 
 ;; Emit a COFF relocation table (prepending NRELOC_OVFL sentinel when count >= 65535).
 (def xa-obj-coff-push-relocs-loop (rels acc)

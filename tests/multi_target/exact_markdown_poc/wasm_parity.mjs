@@ -85,6 +85,7 @@ if (corpus.length === 0) {
   console.error('[FAIL] corpus.jsonl is empty');
   process.exit(1);
 }
+if (process.env.EXACT_GC_STRESS) exp.alien_wasm_gc_stress(1);
 for (const c of corpus) {
   try {
     const act = callWasm(enc.encode(c.src), c.rev, c.name);
@@ -99,11 +100,14 @@ for (const c of corpus) {
   }
 }
 const corpusPass = pass;
+if (process.env.EXACT_GC_STRESS) {
+  if (exp.alien_wasm_gc_stress_count() === 0n) throw Error("GC stress did not run");
+  exp.alien_wasm_gc_stress(0);
+}
 
 // 2. docs.mjs documents.
 const docs = readdirSync(docsDir).filter((f) => f.endsWith('.md')).sort();
 for (const f of docs) {
-  await fresh();
   const src = readFileSync(join(docsDir, f));
   const want = readFileSync(join(expDir, `${f}.json`), 'utf8');
   try {
@@ -167,4 +171,4 @@ for (const i of issues) console.log(`[KNOWN_ISSUE] wasm32 backend: ${i}`);
 console.log(
   `WASM_PARITY ${runtime}: corpus=${corpusPass}/${corpus.length} docs=${pass - corpusPass}/${docs.length} known_limit=${limits.length} known_issue=${issues.length} fail=${fail}`,
 );
-process.exit(fail > 0 ? 1 : 0);
+process.exit(fail || limits.length || issues.length ? 1 : 0);
