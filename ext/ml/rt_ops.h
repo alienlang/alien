@@ -351,42 +351,103 @@ static void rt_int_unary(RtUnaryOp uop, const RtSlot *in, RtSlot *out, int64_t n
     }
 }
 
-/* libm f32 SiLU/GELU: the whole function on builds without AVX-512 and, with AVX-512, only the
- * lanes outside the polynomial range (|x| > 87 for SiLU, |x| > 12 for GELU, or NaN). Infinite
- * inputs take the limits (silu(-inf) == gelu(-inf) == 0, +inf -> +inf) instead of -inf * 0 == NaN. */
-/* |x|'s IEEE bit pattern: for non-negative floats the integer order is the numeric order, and every
- * NaN or infinity sorts above every finite value, so range tests on it never touch the FPU (a compiler
- * may turn a quiet FP compare into a signaling one, raising FE_INVALID on NaN). */
-static inline uint32_t rt_f32_abs_bits(float x) {
+/* x's IEEE bit pattern, and |x|'s: for non-negative floats the integer order is the numeric order, and
+ * every NaN or infinity sorts above every finite value, so range, sign and NaN tests on them never touch
+ * the FPU (a compiler may turn a quiet FP compare into a signaling one, or if-convert a branch so the
+ * compare also runs on a NaN it was meant to skip, raising FE_INVALID). */
+static inline uint32_t rt_f32_bits(float x) {
     uint32_t u;
     memcpy(&u, &x, sizeof u);
-    return u & 0x7fffffffu;
+    return u;
+}
+
+static inline uint32_t rt_f32_abs_bits(float x) {
+    return rt_f32_bits(x) & 0x7fffffffu;
+}
+
+/* libm f32 exp/tanh/sigmoid/SiLU/GELU: the whole function on builds without AVX-512 and, with
+ * AVX-512, only the lanes outside the polynomial range (|x| > 87 for exp, sigmoid and SiLU, |x| > 10
+ * for tanh, |x| > 12 for GELU, or NaN). Every decision is an integer test on the bits, a NaN returns
+ * unchanged, and no intermediate can overflow, so +-Inf, +-FLT_MAX and NaN raise no FE_INVALID,
+ * FE_OVERFLOW or FE_DIVBYZERO (a daemon trapping them survives). Infinite inputs take the limits
+ * (silu(-inf) == gelu(-inf) == 0, +inf -> +inf) instead of -inf * 0 == NaN. */
+static inline float rt_exp_libm_f32(float x) {
+    uint32_t u = rt_f32_bits(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return x;
+    /* expf overflows above 0x1.62e42ep6f (88.7228, bits 0x42b17217): return its +Inf without FE_OVERFLOW. */
+    if (u > 0x42b17217u && u <= 0x7f800000u) return INFINITY;
+    return expf(x);
+}
+
+static inline float rt_tanh_libm_f32(float x) {
+    if (rt_f32_abs_bits(x) > 0x7f800000u) return x;
+    return tanhf(x);
+}
+
+/* 1 / (1 + e^-x) for x >= +0, e^x / (1 + e^x) for x <= -0 (both give 0.5 at zero). */
+static inline float rt_sigmoid_libm_f32(float x) {
+    uint32_t u = rt_f32_bits(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return x;
+    if (u >> 31) {
+        float e = expf(x);
+        return e / (1.0f + e);
+    }
+    return 1.0f / (1.0f + expf(-x));
 }
 
 static inline float rt_silu_libm_f32(float x) {
-    if (rt_f32_abs_bits(x) > 0x7f800000u) return x;  /* NaN propagates without FE_INVALID */
-    if (isinf(x)) return x > 0.0f ? x : 0.0f;
-    float s = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-    return x * s;
+    uint32_t u = rt_f32_bits(x), ax = u & 0x7fffffffu;
+    if (ax > 0x7f800000u) return x;
+    if (ax == 0x7f800000u) return (u >> 31) ? 0.0f : x;
+    return x * rt_sigmoid_libm_f32(x);
 }
 
 static inline float rt_gelu_libm_f32(float x) {
     static const float INV_SQRT2_F = 0.7071067811865475f;
-    if (rt_f32_abs_bits(x) > 0x7f800000u) return x;
-    if (isinf(x)) return x > 0.0f ? x : 0.0f;
-    return (x < -2.0f) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))
-                       : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
+    uint32_t u = rt_f32_bits(x), ax = u & 0x7fffffffu;
+    if (ax > 0x7f800000u) return x;
+    if (ax == 0x7f800000u) return (u >> 31) ? 0.0f : x;
+    return ((u >> 31) && ax > 0x40000000u) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))     /* x < -2 */
+                                           : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
 }
 
 #if defined(__AVX512F__)
-/* SiLU of 16 lanes through the polynomial exp; a lane's result is meaningful only for |x| <= 87. */
-static inline __m512 rt_avx512_silu_poly_ps(__m512 vx) {
+/* Sigmoid of 16 lanes through the polynomial exp; a lane's result is meaningful only for |x| <= 87. */
+static inline __m512 rt_avx512_sigmoid_poly_ps(__m512 vx) {
     const __m512 vone = _mm512_set1_ps(1.0f);
     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), _mm512_set1_epi32(0x7fffffff)));
     __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(_mm512_set1_ps(-1.0f), ax));
     __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
     __mmask16 neg = _mm512_cmp_ps_mask(vx, _mm512_setzero_ps(), _CMP_LT_OQ);
-    return _mm512_mul_ps(vx, _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv)));
+    return _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
+}
+
+/* SiLU (x * sigmoid(x)) of 16 lanes; a lane's result is meaningful only for |x| <= 87. */
+static inline __m512 rt_avx512_silu_poly_ps(__m512 vx) {
+    return _mm512_mul_ps(vx, rt_avx512_sigmoid_poly_ps(vx));
+}
+
+/* tanh of 16 lanes as sign(x) * (1 - e) / (1 + e) with e = exp(-2|x|); a lane's result is meaningful
+ * only for |x| <= 10. Below 1/16, (1 - e) / (1 + e) cancels badly; the odd Taylor polynomial
+ * x * (1 + x^2 * (-1/3 + x^2 * (2/15 - x^2 * 17/315))) is accurate to well under 1 ULP there and keeps
+ * tanh(-0.0f) == -0.0f. */
+static inline __m512 rt_avx512_tanh_poly_ps(__m512 vx) {
+    const __m512 vone = _mm512_set1_ps(1.0f);
+    __m512i vxi = _mm512_castps_si512(vx);
+    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(vxi, _mm512_set1_epi32(0x7fffffff)));
+    __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(_mm512_set1_ps(-2.0f), ax));
+    __m512 t = _mm512_div_ps(_mm512_sub_ps(vone, e), _mm512_add_ps(vone, e));
+    __m512 res = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(t),
+                                                     _mm512_and_si512(vxi, _mm512_set1_epi32(INT32_MIN))));
+    __mmask16 sm = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.0625f), _CMP_LT_OQ);
+    if (__builtin_expect(sm != 0, 0)) {
+        __m512 x2 = _mm512_mul_ps(vx, vx);
+        __m512 q = _mm512_sub_ps(_mm512_set1_ps(2.0f / 15.0f), _mm512_mul_ps(x2, _mm512_set1_ps(17.0f / 315.0f)));
+        q = _mm512_add_ps(_mm512_set1_ps(-1.0f / 3.0f), _mm512_mul_ps(x2, q));
+        q = _mm512_add_ps(vone, _mm512_mul_ps(x2, q));
+        res = _mm512_mask_mov_ps(res, sm, _mm512_mul_ps(vx, q));
+    }
+    return res;
 }
 
 /* Erf-form GELU of 16 lanes (A&S 7.1.26 erfc approximation times the polynomial exp); a lane's result
@@ -423,26 +484,93 @@ static inline __m512 rt_avx512_fix_lanes_ps(__m512 r, __m512 vx, __mmask16 bad, 
     return _mm512_mask_loadu_ps(r, bad, lanes);
 }
 
-/* Lane-wise SiLU / GELU: every lane is a function of its own input alone (the polynomial in range,
- * libm outside it), so an element's value never depends on its flat offset or its neighbours. The
- * out-of-range lanes are zeroed before the polynomial runs, so +-Inf, +-FLT_MAX or NaN never reach it
- * (no spurious FE_INVALID / FE_OVERFLOW, hence no SIGFPE under FP traps); libm fills them afterwards. */
+/* A lane-wise kernel's path for a vector with out-of-range lanes: the polynomial with those lanes
+ * zeroed first (so +-Inf, +-FLT_MAX or NaN never reach it), then the trap-safe libm helper on them.
+ * Out of line and cold so the hot loops keep their polynomial constants in registers. */
+static __attribute__((noinline, cold)) __m512 rt_avx512_bad_lanes_ps(__m512 vx, __mmask16 bad,
+                                                                      __m512 (*poly)(__m512), float (*libm)(float)) {
+    return rt_avx512_fix_lanes_ps(poly(_mm512_mask_mov_ps(vx, bad, _mm512_setzero_ps())), vx, bad, libm);
+}
+
+/* Lane-wise exp / tanh / sigmoid / SiLU / GELU: every lane is a function of its own input alone (the
+ * polynomial in range, libm outside it), so an element's value never depends on its flat offset or
+ * its neighbours. The polynomial runs on the raw vector only when the integer range test passes on
+ * every lane; otherwise rt_avx512_bad_lanes_ps keeps rejected lanes away from it (no spurious
+ * FE_INVALID / FE_OVERFLOW, hence no SIGFPE under FP traps). rt_avx512_exp_ps itself stays the raw
+ * |x| <= 87 polynomial for callers that clamp their own inputs. */
+static inline __m512 rt_avx512_exp_full_ps(__m512 vx) {
+    __mmask16 bad = rt_avx512_out_of_range(vx, 87.0f);
+    if (__builtin_expect(bad == 0, 1)) return rt_avx512_exp_ps(vx);
+    return rt_avx512_bad_lanes_ps(vx, bad, rt_avx512_exp_ps, rt_exp_libm_f32);
+}
+
+static inline __m512 rt_avx512_tanh_ps(__m512 vx) {
+    __mmask16 bad = rt_avx512_out_of_range(vx, 10.0f);
+    if (__builtin_expect(bad == 0, 1)) return rt_avx512_tanh_poly_ps(vx);
+    return rt_avx512_bad_lanes_ps(vx, bad, rt_avx512_tanh_poly_ps, rt_tanh_libm_f32);
+}
+
+static inline __m512 rt_avx512_sigmoid_ps(__m512 vx) {
+    __mmask16 bad = rt_avx512_out_of_range(vx, 87.0f);
+    if (__builtin_expect(bad == 0, 1)) return rt_avx512_sigmoid_poly_ps(vx);
+    return rt_avx512_bad_lanes_ps(vx, bad, rt_avx512_sigmoid_poly_ps, rt_sigmoid_libm_f32);
+}
+
 static inline __m512 rt_avx512_silu_ps(__m512 vx) {
     __mmask16 bad = rt_avx512_out_of_range(vx, 87.0f);
-    __m512 r = rt_avx512_silu_poly_ps(_mm512_mask_mov_ps(vx, bad, _mm512_setzero_ps()));
-    return __builtin_expect(bad == 0, 1) ? r : rt_avx512_fix_lanes_ps(r, vx, bad, rt_silu_libm_f32);
+    if (__builtin_expect(bad == 0, 1)) return rt_avx512_silu_poly_ps(vx);
+    return rt_avx512_bad_lanes_ps(vx, bad, rt_avx512_silu_poly_ps, rt_silu_libm_f32);
 }
 
 static inline __m512 rt_avx512_gelu_ps(__m512 vx) {
     __mmask16 bad = rt_avx512_out_of_range(vx, 12.0f);
-    __m512 r = rt_avx512_gelu_poly_ps(_mm512_mask_mov_ps(vx, bad, _mm512_setzero_ps()));
-    return __builtin_expect(bad == 0, 1) ? r : rt_avx512_fix_lanes_ps(r, vx, bad, rt_gelu_libm_f32);
+    if (__builtin_expect(bad == 0, 1)) return rt_avx512_gelu_poly_ps(vx);
+    return rt_avx512_bad_lanes_ps(vx, bad, rt_avx512_gelu_poly_ps, rt_gelu_libm_f32);
+}
+
+/* Mask of the low n lanes, 0 < n < 16. */
+static inline __mmask16 rt_avx512_tail_mask(int64_t n) {
+    return (__mmask16)((1u << (unsigned)n) - 1u);
+}
+
+/* dst[0, n) = kern(src[0, n)) for a lane-wise kernel: the < 16 tail runs the same kernel under a mask
+ * (masked-off lanes load as 0.0f, which is in every range, and are never stored), so each element
+ * takes one per-lane path wherever it sits in the buffer. dst may equal src. */
+static inline void rt_avx512_map_ps(float *dst, const float *src, int64_t n, __m512 (*kern)(__m512)) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) _mm512_storeu_ps(dst + i, kern(_mm512_loadu_ps(src + i)));
+    if (i < n) {
+        __mmask16 m = rt_avx512_tail_mask(n - i);
+        _mm512_mask_storeu_ps(dst + i, m, kern(_mm512_maskz_loadu_ps(m, src + i)));
+    }
 }
 #endif
 
-/* Scalar f32 SiLU/GELU equal to one lane of the AVX-512 kernels above, so the scalar tails and
- * per-element fallbacks of EW_UNARY, GEMM_EPI, EW_CHAIN and CPU_FUSED plans all match their vector
- * bodies bit for bit (a [1, d] row equals that row inside [m, d] for any d). libm without AVX-512. */
+/* Scalar f32 exp/tanh/sigmoid/SiLU/GELU equal to one lane of the AVX-512 kernels above, so the scalar
+ * tails and per-element fallbacks of EW_UNARY, GEMM_EPI, EW_CHAIN and CPU_FUSED plans all match their
+ * vector bodies bit for bit (a [1, d] row equals that row inside [m, d] for any d). The trap-safe libm
+ * helpers without AVX-512. */
+static inline float rt_exp_f32(float x) {
+#if defined(__AVX512F__)
+    if (rt_f32_abs_bits(x) <= rt_f32_abs_bits(87.0f)) return _mm_cvtss_f32(_mm512_castps512_ps128(rt_avx512_exp_ps(_mm512_set1_ps(x))));
+#endif
+    return rt_exp_libm_f32(x);
+}
+
+static inline float rt_tanh_f32(float x) {
+#if defined(__AVX512F__)
+    if (rt_f32_abs_bits(x) <= rt_f32_abs_bits(10.0f)) return _mm_cvtss_f32(_mm512_castps512_ps128(rt_avx512_tanh_poly_ps(_mm512_set1_ps(x))));
+#endif
+    return rt_tanh_libm_f32(x);
+}
+
+static inline float rt_sigmoid_f32(float x) {
+#if defined(__AVX512F__)
+    if (rt_f32_abs_bits(x) <= rt_f32_abs_bits(87.0f)) return _mm_cvtss_f32(_mm512_castps512_ps128(rt_avx512_sigmoid_poly_ps(_mm512_set1_ps(x))));
+#endif
+    return rt_sigmoid_libm_f32(x);
+}
+
 static inline float rt_silu_f32(float x) {
 #if defined(__AVX512F__)
     if (rt_f32_abs_bits(x) <= rt_f32_abs_bits(87.0f)) return _mm_cvtss_f32(_mm512_castps512_ps128(rt_avx512_silu_poly_ps(_mm512_set1_ps(x))));
@@ -544,129 +672,46 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 for (; i < n; ++i) op_p[i] = 1.0f / sqrtf(ip[i]);
                 break;
             }
-            /* exp, tanh and sigmoid keep the 16-lane polynomial body with a libm tail and whole-group libm
-             * fallback: CPU_FUSED plans (rt_plan.h rt_cpu_fused_scalar/rt_cpu_fused_activation) mirror
-             * exactly this grouping bit for bit, so the two must switch to lane-wise kernels together. */
-            case UOP_EXP: {
+            /* exp, tanh, sigmoid, SiLU and GELU run lane-wise (see rt_avx512_map_ps), so CPU_FUSED plans,
+             * GEMM_EPI and EW_CHAIN match them bit for bit through the same kernels and scalar helpers. */
+            case UOP_EXP:
 #if defined(__AVX512F__)
-                __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-                __m512 vlim = _mm512_set1_ps(87.0f);
-                for (; i + 16 <= n; i += 16) {
-                    __m512 vx = _mm512_loadu_ps(ip + i);
-                    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                    if (__builtin_expect(bad == 0, 1)) {
-                        _mm512_storeu_ps(op_p + i, rt_avx512_exp_ps(vx));
-                    } else {
-                        for (int64_t j = 0; j < 16; ++j) op_p[i + j] = expf(ip[i + j]);
-                    }
-                }
+                rt_avx512_map_ps(op_p, ip, n, rt_avx512_exp_full_ps);
+#else
+                for (i = 0; i < n; ++i) op_p[i] = rt_exp_f32(ip[i]);
 #endif
-                for (; i < n; ++i) op_p[i] = expf(ip[i]);
                 break;
-            }
             case UOP_LOG:
                 for (i = 0; i < n; ++i) op_p[i] = logf(ip[i]);
                 break;
-            case UOP_TANH: {
+            case UOP_TANH:
 #if defined(__AVX512F__)
-                __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-                __m512i vsign_mask = _mm512_set1_epi32((int)0x80000000u);
-                __m512 vlim = _mm512_set1_ps(10.0f);
-                /* Below 1/16, (1 - e) / (1 + e) cancels badly; the odd Taylor polynomial
-                 * x * (1 + x^2 * (-1/3 + x^2 * (2/15 - x^2 * 17/315))) is accurate to well
-                 * under 1 ULP there and keeps tanh(-0.0f) == -0.0f. */
-                __m512 vtiny = _mm512_set1_ps(0.0625f);
-                __m512 vm2 = _mm512_set1_ps(-2.0f);
-                __m512 vone = _mm512_set1_ps(1.0f);
-                __m512 vc3 = _mm512_set1_ps(-1.0f / 3.0f);
-                __m512 vc5 = _mm512_set1_ps(2.0f / 15.0f);
-                __m512 vc7 = _mm512_set1_ps(17.0f / 315.0f);
-                for (; i + 16 <= n; i += 16) {
-                    __m512 vx = _mm512_loadu_ps(ip + i);
-                    __m512i vxi = _mm512_castps_si512(vx);
-                    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(vxi, vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                    if (__builtin_expect(bad == 0, 1)) {
-                        __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm2, ax));
-                        __m512 t = _mm512_div_ps(_mm512_sub_ps(vone, e), _mm512_add_ps(vone, e));
-                        __m512 res = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(t),
-                                                                         _mm512_and_si512(vxi, vsign_mask)));
-                        __mmask16 sm = _mm512_cmp_ps_mask(ax, vtiny, _CMP_LT_OQ);
-                        if (__builtin_expect(sm != 0, 0)) {
-                            __m512 x2 = _mm512_mul_ps(vx, vx);
-                            __m512 q = _mm512_sub_ps(vc5, _mm512_mul_ps(x2, vc7));
-                            q = _mm512_add_ps(vc3, _mm512_mul_ps(x2, q));
-                            q = _mm512_add_ps(vone, _mm512_mul_ps(x2, q));
-                            res = _mm512_mask_mov_ps(res, sm, _mm512_mul_ps(vx, q));
-                        }
-                        _mm512_storeu_ps(op_p + i, res);
-                    } else {
-                        for (int64_t j = 0; j < 16; ++j) op_p[i + j] = tanhf(ip[i + j]);
-                    }
-                }
+                rt_avx512_map_ps(op_p, ip, n, rt_avx512_tanh_ps);
+#else
+                for (i = 0; i < n; ++i) op_p[i] = rt_tanh_f32(ip[i]);
 #endif
-                for (; i < n; ++i) op_p[i] = tanhf(ip[i]);
                 break;
-            }
-            case UOP_SIGMOID: {
+            case UOP_SIGMOID:
 #if defined(__AVX512F__)
-                __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-                __m512 vlim = _mm512_set1_ps(87.0f);
-                __m512 vzero = _mm512_setzero_ps();
-                __m512 vone = _mm512_set1_ps(1.0f);
-                __m512 vm1 = _mm512_set1_ps(-1.0f);
-                for (; i + 16 <= n; i += 16) {
-                    __m512 vx = _mm512_loadu_ps(ip + i);
-                    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                    if (__builtin_expect(bad == 0, 1)) {
-                        __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm1, ax));
-                        __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
-                        __mmask16 neg = _mm512_cmp_ps_mask(vx, vzero, _CMP_LT_OQ);
-                        __m512 res = _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
-                        _mm512_storeu_ps(op_p + i, res);
-                    } else {
-                        for (int64_t j = 0; j < 16; ++j) {
-                            float x = ip[i + j];
-                            op_p[i + j] = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-                        }
-                    }
-                }
+                rt_avx512_map_ps(op_p, ip, n, rt_avx512_sigmoid_ps);
+#else
+                for (i = 0; i < n; ++i) op_p[i] = rt_sigmoid_f32(ip[i]);
 #endif
-                for (; i < n; ++i) {
-                    float x = ip[i];
-                    op_p[i] = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-                }
                 break;
-            }
-            case UOP_SILU: {
+            case UOP_SILU:
 #if defined(__AVX512F__)
-                for (; i + 16 <= n; i += 16)
-                    _mm512_storeu_ps(op_p + i, rt_avx512_silu_ps(_mm512_loadu_ps(ip + i)));
-                if (i < n) {
-                    /* The < 16 tail runs the same lane-wise kernel under a mask. */
-                    __mmask16 m = (__mmask16)((1u << (unsigned)(n - i)) - 1u);
-                    _mm512_mask_storeu_ps(op_p + i, m, rt_avx512_silu_ps(_mm512_maskz_loadu_ps(m, ip + i)));
-                    i = n;
-                }
+                rt_avx512_map_ps(op_p, ip, n, rt_avx512_silu_ps);
+#else
+                for (i = 0; i < n; ++i) op_p[i] = rt_silu_f32(ip[i]);
 #endif
-                for (; i < n; ++i) op_p[i] = rt_silu_f32(ip[i]);
                 break;
-            }
-            case UOP_GELU: {
+            case UOP_GELU:
 #if defined(__AVX512F__)
-                for (; i + 16 <= n; i += 16)
-                    _mm512_storeu_ps(op_p + i, rt_avx512_gelu_ps(_mm512_loadu_ps(ip + i)));
-                if (i < n) {
-                    __mmask16 m = (__mmask16)((1u << (unsigned)(n - i)) - 1u);
-                    _mm512_mask_storeu_ps(op_p + i, m, rt_avx512_gelu_ps(_mm512_maskz_loadu_ps(m, ip + i)));
-                    i = n;
-                }
+                rt_avx512_map_ps(op_p, ip, n, rt_avx512_gelu_ps);
+#else
+                for (i = 0; i < n; ++i) op_p[i] = rt_gelu_f32(ip[i]);
 #endif
-                for (; i < n; ++i) op_p[i] = rt_gelu_f32(ip[i]);
                 break;
-            }
             case UOP_SIN:
                 for (i = 0; i < n; ++i) op_p[i] = sinf(ip[i]);
                 break;
