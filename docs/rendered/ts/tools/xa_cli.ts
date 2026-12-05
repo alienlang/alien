@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -743,7 +744,7 @@ export function xacEmitJsonErrFn(stage: string, msg: string, defaultFn: string, 
         ",\"error\":",
         xacJsonStr(core),
         ",\"rc\":",
-        String(rc),
+        al_str(rc),
         ",\"ms\":",
         ms,
         "}"
@@ -825,7 +826,7 @@ export function xacFormatMs(dtNs: bigint): string {
   const tenths = al_div((safeDt + 50000n), 100000n);
   const whole = al_div(tenths, 10n);
   const frac = al_mod(tenths, 10n);
-  return (String(whole) + "." + String(frac));
+  return (al_str(whole) + "." + al_str(frac));
 }
 
 /** Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits. */
@@ -1709,7 +1710,7 @@ export function xacPrintHelp(): bigint {
   print("Usage: alien [options]");
   print("");
   print("Modes:");
-  print(("  --assemble [dir]          Assemble " + String(al_len(xacCompilerModules())) + " compiler .aln modules -> <dir>/xa_compiler_all.aln"));
+  print(("  --assemble [dir]          Assemble " + al_str(al_len(xacCompilerModules())) + " compiler .aln modules -> <dir>/xa_compiler_all.aln"));
   print("  --file <path>             Input .aln source file to compile or extract");
   print("  --aln-manifest <path>     Manifest file listing .aln sources to compile");
   print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler");
@@ -1906,7 +1907,7 @@ export function xacSetAcrWorkers(raw: string, rest: XacStrList, opts: XacOpts): 
   if (((val === null) || (val < 1n) || (val > 64n))) {
     return cons(null, ("invalid --acr-workers value: " + raw + " (expected integer 1..64)"));
   } else {
-    return xacParseArgsLoop(rest, mapPut(opts, "acr-workers", String(val)));
+    return xacParseArgsLoop(rest, mapPut(opts, "acr-workers", al_str(val)));
   }
 }
 
@@ -2760,7 +2761,7 @@ export function xacDoAssemble(dir: string, opts: XacOpts, emitOk: boolean, t0: b
                 "{\"ok\":true,\"stage\":\"assemble\",\"out\":",
                 xacJsonStr(outPath),
                 ",\"bytes\":",
-                String(al_len(prog)),
+                al_str(al_len(prog)),
                 ",\"ms\":",
                 ms,
                 "}"
@@ -2768,7 +2769,7 @@ export function xacDoAssemble(dir: string, opts: XacOpts, emitOk: boolean, t0: b
             )
           );
         } else {
-          print(("Assembled " + String(al_len(xacCompilerModules())) + " modules -> " + outPath + " (" + String(al_len(prog)) + " B) in " + ms + " ms"));
+          print(("Assembled " + al_str(al_len(xacCompilerModules())) + " modules -> " + outPath + " (" + al_str(al_len(prog)) + " B) in " + ms + " ms"));
         }
       }
       return 0n;
@@ -3284,7 +3285,7 @@ export function xacDoDaemonStart(opts: XacOpts, selfDir: string, t0: bigint): bi
     const pidfile = xacPathJoin(ddir, "daemon.pid");
     const lockdir = xacPathJoin(ddir, "start.lock");
     if ((al_len(sock) > 107n)) {
-      return xacErrOpts(opts, "daemon-start", ("daemon socket path is " + String(al_len(sock)) + " bytes, over the 107-byte AF_UNIX sun_path limit: " + sock + " -- pass a shorter --daemon-dir or a shorter XDG_RUNTIME_DIR"), 1n, t0);
+      return xacErrOpts(opts, "daemon-start", ("daemon socket path is " + al_str(al_len(sock)) + " bytes, over the 107-byte AF_UNIX sun_path limit: " + sock + " -- pass a shorter --daemon-dir or a shorter XDG_RUNTIME_DIR"), 1n, t0);
     } else if ((fingerprint === null)) {
       return xacErrOpts(opts, "daemon-start", "could not fingerprint compiler", 1n, t0);
     } else if ((!(al_truthy(xacAcquireStartLock(lockdir, 100n))))) {
@@ -4231,7 +4232,7 @@ function xacBuildSummarySized(opts: XacOpts, binPath: string, backend: string, t
   const sz = ((knownSz >= 0n) ? knownSz : xacFileSize(binPath));
   const ms = xacFormatMs((t1 - t0));
   const desc = (al_truthy(xacNonX64TargetP(opts)) ? ("target=" + opts.get("target")) : ("backend=" + backend));
-  return print(("Built " + binPath + " (" + String(sz) + " B, " + desc + ") in " + ms + " ms"));
+  return print(("Built " + binPath + " (" + al_str(sz) + " B, " + desc + ") in " + ms + " ms"));
 }
 
 /** Print the human-readable build summary line with output size, backend/target, and elapsed ms. */
@@ -4255,7 +4256,7 @@ function xacEmitBuildOkSized(opts: XacOpts, binPath: string, backend: string, er
           "{\"ok\":true,\"stage\":\"compile\",\"bin\":",
           xacJsonStr(binPath),
           ",\"bytes\":",
-          String(sz),
+          al_str(sz),
           ",\"backend\":",
           xacJsonStr(backend),
           tgtJson,
@@ -5822,14 +5823,14 @@ export function xacDupDefName(f: unknown): unknown {
   if ((pairp(f) &&
     pairp(tail(f)) &&
     symbolp(head(f)) &&
-    (al_equal(String(head(f)), "def") ||
-      al_equal(String(head(f)), "defun") ||
-      al_equal(String(head(f)), "def-") ||
-      al_equal(String(head(f)), "defun-local")))) {
+    (al_equal(al_str(head(f)), "def") ||
+      al_equal(al_str(head(f)), "defun") ||
+      al_equal(al_str(head(f)), "def-") ||
+      al_equal(al_str(head(f)), "defun-local")))) {
     const hdr = nth(1n, f);
     const nm = (symbolp(hdr) ? hdr : ((pairp(hdr) && symbolp(head(hdr))) ? head(hdr) : null));
     if (al_truthy(nm)) {
-      return cons(String(nm), (al_equal(String(head(f)), "def") || al_equal(String(head(f)), "defun")));
+      return cons(al_str(nm), (al_equal(al_str(head(f)), "def") || al_equal(al_str(head(f)), "defun")));
     } else {
       return null;
     }
@@ -5911,12 +5912,12 @@ export function xacTopDefName(f: unknown): unknown {
   if ((pairp(f) &&
     symbolp(head(f)) &&
     pairp(tail(f)) &&
-    al_truthy(xacStrListContainsP(["def", "defun", "def-", "defun-local"], String(head(f)))))) {
+    al_truthy(xacStrListContainsP(["def", "defun", "def-", "defun-local"], al_str(head(f)))))) {
     const nm = nth(1n, f);
     if (symbolp(nm)) {
-      return String(nm);
+      return al_str(nm);
     } else if ((pairp(nm) && symbolp(head(nm)) && pairp(tail(nm)))) {
-      return String(head(nm));
+      return al_str(head(nm));
     } else {
       return null;
     }
@@ -5929,7 +5930,7 @@ export function xacTopDefName(f: unknown): unknown {
 export function xacExportNamesP(syms: unknown, nm: string): boolean {
   if ((!pairp(syms))) {
     return null;
-  } else if ((symbolp(head(syms)) && al_equal(String(head(syms)), nm))) {
+  } else if ((symbolp(head(syms)) && al_equal(al_str(head(syms)), nm))) {
     return true;
   } else {
     return xacExportNamesP(tail(syms), nm);
@@ -5942,7 +5943,7 @@ export function xacRunShadowScan(forms: unknown, fn: string, acc: readonly unkno
     return acc;
   } else {
     const f = head(forms);
-    const hd = ((pairp(f) && symbolp(head(f))) ? String(head(f)) : "");
+    const hd = ((pairp(f) && symbolp(head(f))) ? al_str(head(f)) : "");
     const nm = xacTopDefName(f);
     return xacRunShadowScan(tail(forms), fn, (al_equal(hd, "export") ? [
       al_at(acc, 0n),
@@ -7627,7 +7628,7 @@ export function xacFormatBadModArg(arg: unknown): string {
   } else if (al_eq(arg, true)) {
     return "t";
   } else if (symbolp(arg)) {
-    return String(arg);
+    return al_str(arg);
   } else {
     return formatSexp(arg);
   }
@@ -7642,7 +7643,7 @@ export function xacCheckImportForm(form: [unknown, unknown], curMod: unknown, se
     if ((!symbolp(arg))) {
       return cons(null, ("Security error: invalid module name: " + xacFormatBadModArg(arg)));
     } else {
-      const nm = String(arg);
+      const nm = al_str(arg);
       if ((!al_truthy(xacValidModNameP(nm)))) {
         return cons(null, ("Security error: invalid module name: " + nm));
       } else if (((!(curMod === null)) && al_equal(nm, curMod))) {
@@ -7677,7 +7678,7 @@ export function xacScanAstModsLoop(forms: unknown, inlines: XacStrSet, seenImps:
   } else {
     const f = head(forms);
     if ((pairp(f) && al_eq(head(f), sym("module")))) {
-      const mname = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? String(head(tail(f))) : null);
+      const mname = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? al_str(head(tail(f))) : null);
       const in2 = ((!(mname === null)) ? mapPut(inlines, mname, true) : inlines);
       return xacLetOk((cr(
         (
@@ -8007,7 +8008,7 @@ export function xacBangSymP(x: unknown): boolean {
   return (
     symbolp(x)
       ? (() => {
-        const s = String(x);
+        const s = al_str(x);
         return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
       })()
       : null
@@ -8016,7 +8017,7 @@ export function xacBangSymP(x: unknown): boolean {
 
 /** Lowercase a symbol name and strip a leading '!' if present. */
 export function xacUnbangStr(sym_2: string): string {
-  const s = stringDowncase(String(sym_2));
+  const s = stringDowncase(al_str(sym_2));
   if (((al_len(s) > 1n) && (al_at(s, 0n) === 33n))) {
     return al_sub(s, 1n, al_len(s));
   } else {
@@ -8026,7 +8027,7 @@ export function xacUnbangStr(sym_2: string): string {
 
 /** Test whether an AST node is the return-type arrow symbol '->'. */
 export function xacArrowSymP(x: unknown): boolean {
-  return (symbolp(x) && al_equal(stringDowncase(String(x)), "->"));
+  return (symbolp(x) && al_equal(stringDowncase(al_str(x)), "->"));
 }
 
 /** Check whether a lowercased capability name (including 'dyn') is recognized in function signatures. */
@@ -8198,9 +8199,9 @@ export function xacTparamCnt(hdr: unknown): bigint {
 /** Extract the lowercased type name from a struct/data header symbol or parameterized list. */
 export function xacTypeHdrName(hdr: unknown): unknown {
   if (symbolp(hdr)) {
-    return stringDowncase(String(hdr));
+    return stringDowncase(al_str(hdr));
   } else if ((pairp(hdr) && symbolp(head(hdr)))) {
-    return stringDowncase(String(head(hdr)));
+    return stringDowncase(al_str(head(hdr)));
   } else {
     return null;
   }
@@ -8224,9 +8225,9 @@ export function xacParseImpAliasOnly(opts: unknown, alias: unknown, onlys: reado
   } else {
     const kw = head(opts);
     if ((symbolp(kw) && pairp(tail(opts)))) {
-      const ks = stringDowncase(String(kw));
+      const ks = stringDowncase(al_str(kw));
       if (al_equal(ks, ":as")) {
-        const al = (symbolp(head(tail(opts))) ? stringDowncase(String(head(tail(opts)))) : alias);
+        const al = (symbolp(head(tail(opts))) ? stringDowncase(al_str(head(tail(opts)))) : alias);
         return xacParseImpAliasOnly(tail(tail(opts)), al, onlys, hasOnly);
       } else if (al_equal(ks, ":only")) {
         const ol = ((xacProperListLenLoop(head(tail(opts)), 0n) >= 0n) ? head(tail(opts)) : onlys);
@@ -8262,7 +8263,7 @@ export function xacSymNamesLoop(xs: readonly unknown[], acc: XacStrList): XacStr
   if ((xs === null)) {
     return reverse(acc);
   } else if (symbolp(head(xs))) {
-    return xacSymNamesLoop(tail(xs), cons(stringDowncase(String(head(xs))), acc));
+    return xacSymNamesLoop(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
   } else {
     return xacSymNamesLoop(tail(xs), acc);
   }
@@ -8273,7 +8274,7 @@ export function xacApplyImpTypes(f: [unknown, unknown], curMod: unknown, tmap: X
   if ((!(pairp(tail(f)) && symbolp(head(tail(f)))))) {
     return tmap;
   } else {
-    const tm = stringDowncase(String(head(tail(f))));
+    const tm = stringDowncase(al_str(head(tail(f))));
     const parsed = xacParseImpAliasOnly(tail(tail(f)), null, null, null);
     const al = al_at(parsed, 0n);
     const onlys = al_at(parsed, 1n);
@@ -8307,9 +8308,9 @@ export function xacCollectTdeclsLoop(forms: readonly unknown[], curMod: unknown,
     if ((!(pairp(f) && symbolp(head(f))))) {
       return xacCollectTdeclsLoop(rem, curMod, tmap, mexps, mtyps);
     } else {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "module") && pairp(tail(f)) && symbolp(head(tail(f))))) {
-        const mname = stringDowncase(String(head(tail(f))));
+        const mname = stringDowncase(al_str(head(tail(f))));
         const inTmap = xacCollectTdeclsLoop(tail(tail(f)), mname, tmap, mexps, mtyps);
         return xacCollectTdeclsLoop(rem, curMod, inTmap, mexps, mtyps);
       } else if (((al_equal(hn, "struct") ||
@@ -8349,9 +8350,9 @@ export function xacResolveImpTmapLoop(forms: readonly unknown[], curMod: unknown
     if ((!(pairp(f) && symbolp(head(f))))) {
       return xacResolveImpTmapLoop(rem, curMod, tmap, mexps, mtyps);
     } else {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "module") && pairp(tail(f)) && symbolp(head(tail(f))))) {
-        const mname = stringDowncase(String(head(tail(f))));
+        const mname = stringDowncase(al_str(head(tail(f))));
         const mt = mtyps.get(mname);
         const modT = ((mt === null) ? tmap : xacBindImportedTkeys(mapKeys(mt), mname, null, true, tmap));
         const _sub = xacResolveImpTmapLoop(tail(tail(f)), mname, modT, mexps, mtyps);
@@ -8395,7 +8396,7 @@ export function xacOrTypeExprP(p0: unknown, tmap: XacStrIntMap): boolean {
         symbolp(head(p0))
           ? (
             (!(head(p0) === null))
-              ? (al_equal(stringDowncase(String(head(p0))), "or") ? xacTypeExprP(p0, tmap) : null)
+              ? (al_equal(stringDowncase(al_str(head(p0))), "or") ? xacTypeExprP(p0, tmap) : null)
               : null
           )
           : null
@@ -8409,7 +8410,7 @@ export function xacFnEffSymP(x: unknown, allowPure: boolean): boolean {
   if ((!symbolp(x))) {
     return null;
   } else {
-    const raw = String(x);
+    const raw = al_str(x);
     return (
       (al_len(raw) > 1n)
         ? (
@@ -8509,7 +8510,7 @@ export function xacTargListP(xs: unknown, tmap: XacStrIntMap): boolean {
 /** Validate whether an AST form is a recognized primitive, compound, or declared user type expression. */
 export function xacTypeExprP(expr: unknown, tmap: XacStrIntMap): boolean {
   if (symbolp(expr)) {
-    const ls = stringDowncase(String(expr));
+    const ls = stringDowncase(al_str(expr));
     return al_or(xacKnownPrimTypeP(expr), () => al_bool((al_map_get_or(tmap, ls, -1n) === 0n)));
   } else if ((pairp(expr) &&
     (xacProperListLenLoop(expr, 0n) >= 0n) &&
@@ -8518,7 +8519,7 @@ export function xacTypeExprP(expr: unknown, tmap: XacStrIntMap): boolean {
     (!(al_eq(head(expr), true))))) {
     const hd = head(expr);
     const args = tail(expr);
-    const hs = stringDowncase(String(hd));
+    const hs = stringDowncase(al_str(hd));
     const s = xacUnbangStr(hd);
     const n = xacProperListLenLoop(args, 0n);
     if (al_equal(s, "vec")) {
@@ -8573,7 +8574,7 @@ export function xacRetMentionsResultLoop(stk: readonly unknown[]): boolean {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      if (al_equal(stringDowncase(String(e)), "result")) {
+      if (al_equal(stringDowncase(al_str(e)), "result")) {
         return true;
       } else {
         return xacRetMentionsResultLoop(rem);
@@ -8581,7 +8582,7 @@ export function xacRetMentionsResultLoop(stk: readonly unknown[]): boolean {
     } else if (pairp(e)) {
       const hd = head(e);
       if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
         return xacRetMentionsResultLoop(rem);
       } else {
         return xacRetMentionsResultLoop(cons(head(e), cons(tail(e), rem)));
@@ -8599,7 +8600,7 @@ export function xacRetPredHeadP(p0: unknown): boolean {
       ? (
         symbolp(head(p0))
           ? (() => {
-            const s = stringDowncase(String(head(p0)));
+            const s = stringDowncase(al_str(head(p0)));
             return (
               al_equal(s, "=") ||
               (
@@ -8694,7 +8695,7 @@ export function xacRetHasRefinementP(rawret: unknown, tmap: XacStrIntMap, resIsT
     } else if ((!symbolp(t0))) {
       return true;
     } else {
-      const ts = stringDowncase(String(t0));
+      const ts = stringDowncase(al_str(t0));
       const ar = al_map_get_or(tmap, ts, -1n);
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
@@ -8737,11 +8738,11 @@ export function xacHdrResultTparamP(hdr: unknown): boolean {
 export function xacSymListHasResultP(xs: unknown): boolean {
   if ((!pairp(xs))) {
     return null;
-  } else if ((symbolp(head(xs)) && al_equal(stringDowncase(String(head(xs))), "result"))) {
+  } else if ((symbolp(head(xs)) && al_equal(stringDowncase(al_str(head(xs))), "result"))) {
     return true;
   } else if ((pairp(head(xs)) &&
     symbolp(head(head(xs))) &&
-    al_equal(stringDowncase(String(head(head(xs)))), "result"))) {
+    al_equal(stringDowncase(al_str(head(head(xs)))), "result"))) {
     return true;
   } else {
     return xacSymListHasResultP(tail(xs));
@@ -8756,7 +8757,7 @@ export function xacDefHeaderP(hdr: unknown): boolean {
 /** Scan leading requires/ensures/decreases contract clauses to check if any non-empty ensures clause is present. */
 export function xacSplitContractsHasEnsP(forms: unknown, hasEns: boolean): boolean {
   if ((pairp(forms) && pairp(tail(forms)) && pairp(head(forms)) && symbolp(head(head(forms))))) {
-    const hd = stringDowncase(String(head(head(forms))));
+    const hd = stringDowncase(al_str(head(head(forms))));
     if (al_equal(hd, "ensures")) {
       return xacSplitContractsHasEnsP(tail(forms), (al_truthy(hasEns) ? hasEns : pairp(tail(head(forms)))));
     } else if ((al_equal(hd, "requires") || al_equal(hd, "decreases"))) {
@@ -8813,7 +8814,7 @@ export function xacIsImplFormP(f: unknown): boolean {
     pairp(f) &&
     (
       symbolp(head(f)) &&
-      (al_equal(stringDowncase(String(head(f))), "impl") && (pairp(tail(f)) && pairp(head(tail(f)))))
+      (al_equal(stringDowncase(al_str(head(f))), "impl") && (pairp(tail(f)) && pairp(head(tail(f)))))
     )
   );
 }
@@ -8839,7 +8840,7 @@ export function xacCountContractsLoop(forms: readonly unknown[], acc: bigint, cu
       pairp(tail(f)) &&
       symbolp(head(tail(f))) &&
       pairp(tail(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
+      const mname = stringDowncase(al_str(head(tail(f))));
       const mt = mtyps.get(mname);
       const modT = ((mt === null) ? baseTmap : xacBindImportedTkeys(mapKeys(mt), mname, null, true, baseTmap));
       const subCnt = xacCountContractsLoop(tail(tail(f)), 0n, mname, modT, modT, mexps, mtyps);
@@ -8866,9 +8867,9 @@ export function xacCollectModTdeclsState(forms: readonly unknown[], curMod: unkn
     if ((!(pairp(f) && symbolp(head(f))))) {
       return xacCollectModTdeclsState(rem, curMod, tmap, mtyps);
     } else {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "module") && pairp(tail(f)) && symbolp(head(tail(f))))) {
-        const mname = stringDowncase(String(head(tail(f))));
+        const mname = stringDowncase(al_str(head(tail(f))));
         const sub = xacCollectModTdeclsState(tail(tail(f)), mname, tmap, mtyps);
         return xacCollectModTdeclsState(rem, curMod, head(sub), tail(sub));
       } else if (((al_equal(hn, "struct") ||
@@ -8924,7 +8925,7 @@ export function xacParamsHaveRefinementP(params: unknown): boolean {
 /** Scan leading contract clauses to check if any requires, ensures, or decreases specification is present. */
 export function xacSplitContractsHasAnyP(forms: unknown, hasC: boolean): boolean {
   if ((pairp(forms) && pairp(tail(forms)) && pairp(head(forms)) && symbolp(head(head(forms))))) {
-    const hd = stringDowncase(String(head(head(forms))));
+    const hd = stringDowncase(al_str(head(head(forms))));
     if ((al_equal(hd, "ensures") || al_equal(hd, "requires") || al_equal(hd, "decreases"))) {
       return xacSplitContractsHasAnyP(tail(forms), (al_truthy(hasC) ? hasC : pairp(tail(head(forms)))));
     } else {
@@ -9041,10 +9042,10 @@ export function xacVerifyProjectForms(forms: readonly unknown[], acc: readonly u
       if ((!al_truthy(xacLawFormValidP(f)))) {
         return cons(
           null,
-          ("Malformed " + String(head(f)) + ": expected (name (vars...) lhs rhs) with valid, distinct variables")
+          ("Malformed " + al_str(head(f)) + ": expected (name (vars...) lhs rhs) with valid, distinct variables")
         );
       } else if (seen.has(head(tail(f)))) {
-        return cons(null, ("Duplicate law name '" + String(head(tail(f))) + "'"));
+        return cons(null, ("Duplicate law name '" + al_str(head(tail(f))) + "'"));
       } else {
         return xacVerifyProjectForms(rem, acc, al_wrap((laws + 1n)), mapPut(seen, head(tail(f)), true));
       }
@@ -9061,7 +9062,7 @@ export function xacVerifyProjectForms(forms: readonly unknown[], acc: readonly u
 
 /** Lowercased base name of a symbol after its last '/' module qualifier. */
 export function xacSymBaseName(s: unknown): string {
-  const low = stringDowncase(String(s));
+  const low = stringDowncase(al_str(s));
   const i = xacLastSlashIdx(low, 0n, -1n);
   if ((i < 0n)) {
     return low;
@@ -9185,7 +9186,7 @@ export function xacPruneSplitLoop(forms: readonly unknown[], cands: readonly unk
   } else {
     const f = head(forms);
     if ((pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
+      const mname = stringDowncase(al_str(head(tail(f))));
       const modT = xacPruneModTmap(mname, baseTmap, mtyps);
       const sub = xacPruneSplitBody(tail(tail(f)), cands, roots, mname, modT, mtyps);
       return xacPruneSplitLoop(tail(forms), head(sub), tail(sub), baseTmap, mtyps);
@@ -9288,7 +9289,7 @@ export function xacPruneFormsLoop(forms: readonly unknown[], kept: XacStrSet, dr
       (
         (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f))))
           ? (() => {
-            const mname = stringDowncase(String(head(tail(f))));
+            const mname = stringDowncase(al_str(head(tail(f))));
             const modT = xacPruneModTmap(mname, baseTmap, mtyps);
             return cons(
               sym("module"),
@@ -9390,7 +9391,7 @@ export function xacCountNativeLoop(forms: readonly unknown[], sAcc: bigint, lAcc
       pairp(tail(f)) &&
       symbolp(head(tail(f))) &&
       pairp(tail(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
+      const mname = stringDowncase(al_str(head(tail(f))));
       const mt = mtyps.get(mname);
       const modT0 = ((mt === null) ? baseTmap : xacBindImportedTkeys(mapKeys(mt), mname, null, true, baseTmap));
       const modT = xacResolveImpTmapLoop(tail(tail(f)), mname, modT0, mexps, mtyps);
@@ -9590,7 +9591,7 @@ export function xacRunOptForVerify(opts: XacOpts, selfDir: string, srcPath: stri
           xacRmTempDir(tmpDir);
           return cons(
             null,
-            ("alien-opt rewrite verification failed (rewritten=" + ((rw === null) ? "missing" : String(rw)) + ", verified=" + ((vf === null) ? "missing" : String(vf)) + ")")
+            ("alien-opt rewrite verification failed (rewritten=" + ((rw === null) ? "missing" : al_str(rw)) + ", verified=" + ((vf === null) ? "missing" : al_str(vf)) + ")")
           );
         } else {
           if ((al_truthy(wantStats) && (opts.get("json") === null))) {
@@ -9938,7 +9939,7 @@ export function xacVerifyOptCert(leanExe: string, optDir: string, selfDir: strin
     } else if (((thmCnt < (2n + expectedRw)) || (soundCnt < expectedRw))) {
       return cons(
         null,
-        ("alien-opt Lean certificate incomplete: opt_theorems=" + String(thmCnt) + " (opt_*_sound=" + String(soundCnt) + "), required >= " + String((2n + expectedRw)) + " for rewritten=" + String(expectedRw))
+        ("alien-opt Lean certificate incomplete: opt_theorems=" + al_str(thmCnt) + " (opt_*_sound=" + al_str(soundCnt) + "), required >= " + al_str((2n + expectedRw)) + " for rewritten=" + al_str(expectedRw))
       );
     } else {
       const rulesPath = xacResolveOptRulesLean(selfDir);
@@ -10020,12 +10021,12 @@ export function xacEmitVerifyOk(opts: XacOpts, path: string, source: string, con
             ",\"optimized_contracts_checked\":",
             (al_truthy(opts.get("opt")) ? "true" : "false"),
             ",\"pure\":true,\"caps\":\"none\",\"lean_exit\":0,\"contracts\":",
-            String(contracts),
+            al_str(contracts),
             ",\"theorems\":",
-            String(theorems),
-            ((optThms > 0n) ? (",\"opt_theorems\":" + String(optThms)) : ""),
+            al_str(theorems),
+            ((optThms > 0n) ? (",\"opt_theorems\":" + al_str(optThms)) : ""),
             ",\"sorry\":0,\"lean_lines\":",
-            String(leanLines),
+            al_str(leanLines),
             ",\"ms\":",
             ms,
             "}"
@@ -10033,7 +10034,7 @@ export function xacEmitVerifyOk(opts: XacOpts, path: string, source: string, con
         )
       );
     } else {
-      print(("[VERIFIED] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, Lean 4 kernel exit=0" + ", contracts=" + String(contracts) + ", theorems=" + String(theorems) + ((optThms > 0n) ? (", opt_theorems=" + String(optThms)) : "") + ", sorry=0 (" + String(leanLines) + " lines) in " + ms + " ms"));
+      print(("[VERIFIED] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, Lean 4 kernel exit=0" + ", contracts=" + al_str(contracts) + ", theorems=" + al_str(theorems) + ((optThms > 0n) ? (", opt_theorems=" + al_str(optThms)) : "") + ", sorry=0 (" + al_str(leanLines) + " lines) in " + ms + " ms"));
     }
     return 0n;
   }
@@ -10072,13 +10073,13 @@ export function xacVerifyLeanKernel(opts: XacOpts, fileP: string, leanBin: strin
         return xacErrOpts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1n, t0);
       } else if ((specTheorems < contractsCnt)) {
         xacRmTempDir(leanDir);
-        return xacErrOpts(opts, "verify", ("Lean proof count (" + String(specTheorems) + ") < declared contracts (" + String(contractsCnt) + ")"), 1n, t0);
+        return xacErrOpts(opts, "verify", ("Lean proof count (" + al_str(specTheorems) + ") < declared contracts (" + al_str(contractsCnt) + ")"), 1n, t0);
       } else if ((lawTheorems < lawsCnt)) {
         xacRmTempDir(leanDir);
-        return xacErrOpts(opts, "verify", ("Lean law proof count (" + String(lawTheorems) + ") < declared laws (" + String(lawsCnt) + ")"), 1n, t0);
+        return xacErrOpts(opts, "verify", ("Lean law proof count (" + al_str(lawTheorems) + ") < declared laws (" + al_str(lawsCnt) + ")"), 1n, t0);
       } else if ((specLawTheorems < (contractsCnt + lawsCnt))) {
         xacRmTempDir(leanDir);
-        return xacErrOpts(opts, "verify", ("Lean spec+law proof count (" + String(specLawTheorems) + ") < declared contracts + laws (" + String((contractsCnt + lawsCnt)) + ")"), 1n, t0);
+        return xacErrOpts(opts, "verify", ("Lean spec+law proof count (" + al_str(specLawTheorems) + ") < declared contracts + laws (" + al_str((contractsCnt + lawsCnt)) + ")"), 1n, t0);
       } else {
         if ((!(thmNames === null))) {
           const axCmds = xacBuildPrintAxiomsLoop(modName, thmNames, null);
@@ -10200,7 +10201,7 @@ export function xacRunOptForVerifyNative(opts: XacOpts, selfDir: string, verifyB
           xacRmTempDir(tmpDir);
           return cons(
             null,
-            ("alien-opt rewrite verification failed (rewritten=" + ((rw === null) ? "missing" : String(rw)) + ", verified=" + ((vf === null) ? "missing" : String(vf)) + ")")
+            ("alien-opt rewrite verification failed (rewritten=" + ((rw === null) ? "missing" : al_str(rw)) + ", verified=" + ((vf === null) ? "missing" : al_str(vf)) + ")")
           );
         } else {
           const exEq = sysExec([verifyBin, "--equiv-orig", srcPath, "--file", snapOpt, "--stats"], "");
@@ -10217,7 +10218,7 @@ export function xacRunOptForVerifyNative(opts: XacOpts, selfDir: string, verifyB
             xacRmTempDir(tmpDir);
             return cons(
               null,
-              ("alien-opt rewrite count mismatch (opt reported rewritten=" + String(rw) + ", verifier observed rewritten=" + String(eqRw) + ")")
+              ("alien-opt rewrite count mismatch (opt reported rewritten=" + al_str(rw) + ", verifier observed rewritten=" + al_str(eqRw) + ")")
             );
           } else if (((eqRw > 0n) && (eqCerts === 0n))) {
             xacRmTempDir(tmpDir);
@@ -10256,19 +10257,19 @@ export function xacEmitVerifyNativeOk(opts: XacOpts, path: string, source: strin
             ",\"optimized_contracts_checked\":",
             (al_truthy(opts.get("opt")) ? "true" : "false"),
             ",\"pure\":true,\"caps\":\"none\",\"contracts\":",
-            String(contracts),
+            al_str(contracts),
             ",\"specs\":",
-            String(specs),
+            al_str(specs),
             ",\"laws\":",
-            String(laws),
+            al_str(laws),
             ",\"vcs\":",
-            String(vcs),
+            al_str(vcs),
             ",\"kernel_certs\":",
-            String(certs),
-            ((optRw > 0n) ? (",\"opt_rewrites_verified\":" + String(optRw)) : ""),
+            al_str(certs),
+            ((optRw > 0n) ? (",\"opt_rewrites_verified\":" + al_str(optRw)) : ""),
             (
               al_truthy(opts.get("opt"))
-                ? (",\"opt_equiv_verified\":true,\"opt_equiv_certs\":" + String(optCerts))
+                ? (",\"opt_equiv_verified\":true,\"opt_equiv_certs\":" + al_str(optCerts))
                 : ""
             ),
             ",\"ms\":",
@@ -10278,7 +10279,7 @@ export function xacEmitVerifyNativeOk(opts: XacOpts, path: string, source: strin
         )
       );
     } else {
-      print(("[VERIFIED-NATIVE] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, native kernel exit=0" + ", contracts=" + String(contracts) + ", specs=" + String(specs) + ", laws=" + String(laws) + ", vcs=" + String(vcs) + ", kernel_certs=" + String(certs) + ((optRw > 0n) ? (", opt_verified=" + String(optRw)) : "") + (al_truthy(opts.get("opt")) ? (", opt_equiv_certs=" + String(optCerts)) : "") + " in " + ms + " ms"));
+      print(("[VERIFIED-NATIVE] " + path + " (SHA-256 " + digest + ")" + ": pure --caps none OK, native kernel exit=0" + ", contracts=" + al_str(contracts) + ", specs=" + al_str(specs) + ", laws=" + al_str(laws) + ", vcs=" + al_str(vcs) + ", kernel_certs=" + al_str(certs) + ((optRw > 0n) ? (", opt_verified=" + al_str(optRw)) : "") + (al_truthy(opts.get("opt")) ? (", opt_equiv_certs=" + al_str(optCerts)) : "") + " in " + ms + " ms"));
     }
     return 0n;
   }
@@ -10316,9 +10317,9 @@ export function xacVerifyNativeFile(opts: XacOpts, compiler: string, verifyBin: 
         if (((specs === null) || (laws === null) || (vcs === null) || (certs === null))) {
           return xacErrOpts(opts, "verify-native", "alien-verify did not emit verifiable stats", 1n, t0);
         } else if ((specs < contractsCnt)) {
-          return xacErrOpts(opts, "verify-native", ("native verifier spec count (" + String(specs) + ") < declared contracts (" + String(contractsCnt) + ")"), 1n, t0);
+          return xacErrOpts(opts, "verify-native", ("native verifier spec count (" + al_str(specs) + ") < declared contracts (" + al_str(contractsCnt) + ")"), 1n, t0);
         } else if ((laws < lawsCnt)) {
-          return xacErrOpts(opts, "verify-native", ("native verifier law count (" + String(laws) + ") < declared laws (" + String(lawsCnt) + ")"), 1n, t0);
+          return xacErrOpts(opts, "verify-native", ("native verifier law count (" + al_str(laws) + ") < declared laws (" + al_str(lawsCnt) + ")"), 1n, t0);
         } else if (al_truthy(emitOk)) {
           return xacEmitVerifyNativeOk(opts, label, source, contractsCnt, specs, laws, vcs, certs, optRw, optCerts, t0);
         } else {
@@ -10602,14 +10603,14 @@ export function xacReadStream(p: string, fdn: string): XacResult<string> {
       : "exec /usr/bin/head -c \"$1\" -- \"$2\""
   );
   const ex = sysExec(
-    ["/bin/sh", "-c", script, "_", String(al_wrap((cap + 1n))), ((al_len(fdn) > 0n) ? fdn : p)],
+    ["/bin/sh", "-c", script, "_", al_str(al_wrap((cap + 1n))), ((al_len(fdn) > 0n) ? fdn : p)],
     ""
   );
   const out = nth(1n, ex);
   if ((!(nth(0n, ex) === 0n))) {
     return cons(null, ("cannot read input " + p + ": " + xacTrim(nth(2n, ex))));
   } else if ((al_len(out) > cap)) {
-    return cons(null, ("input " + p + " exceeds " + String(cap) + " byte limit"));
+    return cons(null, ("input " + p + " exceeds " + al_str(cap) + " byte limit"));
   } else {
     return cons(true, out);
   }
@@ -11145,7 +11146,7 @@ export function xacRcCheckAll(items: XacStrList, i: bigint): unknown {
     if ((e === null)) {
       return xacRcCheckAll(tail(items), al_wrap((i + 1n)));
     } else {
-      return ("snippet " + String(i) + ": " + e);
+      return ("snippet " + al_str(i) + ": " + e);
     }
   }
 }

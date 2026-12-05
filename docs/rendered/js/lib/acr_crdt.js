@@ -2,6 +2,7 @@
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 function al_equal(a, b) { // equal: structural; returns true or null
@@ -466,7 +467,7 @@ function acr_crdt__orsetNew() {
 // local
 /** @param {string} replica @param {bigint} seq @returns {string} */
 function acr_crdt__makeDot(replica, seq) {
-  return (String(al_len(replica)) + ":" + replica + ":" + String(seq));
+  return (al_str(al_len(replica)) + ":" + replica + ":" + al_str(seq));
 }
 
 /**
@@ -664,7 +665,7 @@ function acr_crdt__vcCanonLoop(ks, vc, acc) {
   } else {
     const k = head(ks);
     const v = al_map_get_or(vc, k, 0n);
-    const chunk = (String(al_len(k)) + ":" + k + "=" + String(v) + ";");
+    const chunk = (al_str(al_len(k)) + ":" + k + "=" + al_str(v) + ";");
     return acr_crdt__vcCanonLoop(tail(ks), vc, cons(chunk, acc));
   }
 }
@@ -676,7 +677,7 @@ function acr_crdt__mventryKey(e) {
   const vc = acr_crdt__mventryVc(e);
   const cks = acr_crdt__vcCanonLoop(acr_crdt__sortStrings(mapKeys(vc)), vc, null);
   const v = acr_crdt__mventryVal(e);
-  return (String(al_len(cks)) + ":" + cks + String(al_len(v)) + ":" + v);
+  return (al_str(al_len(cks)) + ":" + cks + al_str(al_len(v)) + ":" + v);
 }
 
 /** Strict total order on MVEntry via canonical key. */
@@ -818,14 +819,14 @@ function acr_crdt__mvregMerge(a, b) {
 // local
 /** @param {string} s @returns {string} */
 function acr_crdt__encStr(s) {
-  return (String(al_len(s)) + ":" + s);
+  return (al_str(al_len(s)) + ":" + s);
 }
 
 /** Encode a signed fixnum terminated by ";". */
 // local
 /** @param {bigint} n @returns {string} */
 function acr_crdt__encI64(n) {
-  return (String(n) + ";");
+  return (al_str(n) + ";");
 }
 
 /**

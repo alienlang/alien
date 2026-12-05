@@ -2,6 +2,7 @@
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -416,7 +417,7 @@ export function xaAirM4bTmplEvents(lut: unknown, s: unknown, i: unknown, end: un
       const ev = xaAirM4bTmplEvent(lut, s, c, colon, j, dict_2, xaAirM4bCmodSetId(mod, al_wrap((xaCmodXcmid(mod) + al_wrap((id - nextId))))));
       const pfx = head(ev);
       const m1 = nth(2n, ev);
-      return xaAirM4bTmplEvents(lut, s, al_wrap((j + 1n)), end, dict_2, al_wrap((id + 1n)), m1, xaSbPut((pfx + String(id)), xaObjSym(pfx, nth(1n, ev), m1), labels));
+      return xaAirM4bTmplEvents(lut, s, al_wrap((j + 1n)), end, dict_2, al_wrap((id + 1n)), m1, xaSbPut((pfx + al_str(id)), xaObjSym(pfx, nth(1n, ev), m1), labels));
     }
   }
 }
