@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (35 top-level modules: 29 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (36 top-level modules: 30 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -331,6 +331,16 @@ Zero-dependency RFC 8949 CBOR codec with Core Deterministic Encoding and diagnos
   - `tests/exp_cbor_test.aln` has 515 checks and runs at `-O1`, `-O2`, GC64K and AArch64 `-O2` under `qemu-aarch64`. It covers all 81 Appendix A vectors, every head-width boundary, binary16/32/64 subnormals and NaN payloads, UTF-8 and chunk rules, Section 4.2.1 key order, duplicates (including map keys inside keys), limits and clamping, BigInt, float and string arguments to every constructor, setter and offset, the 512-level equality limit, and exhaustive 1-, 2- and 3-byte input sweeps.
   - `tests/exp_cbor_bomb_time.aln` rejects 10 length, nesting, item and size bombs in under 1 ms each and checks the real 64 MiB caps, including an exactly 64 MiB indefinite-length array map key. It also requires 63 nested map keys around a 50,000-item array or 2 MiB of UTF-8 to decode, and 511 nested map keys around 1 MiB of UTF-8 to encode, in under 50 ms each (previously 1.5 s, 15 s and 1.9 s), and a 100,000-entry map to decode, encode and print in well under 1 s.
   - A differential run against an independent Python decoder and encoder (two seeds: 18,630 valid, deterministic, indefinite-length, float and mutated payloads, plus 141,081 float encodings covering every binary16 pattern) found no mismatches in acceptance, canonical bytes or diagnostic text at `-O1`, `-O2`, GC64K and AArch64.
+
+### `exp.xml` ([`xml.aln`](xml.aln))
+
+Pure UTF-8 XML 1.0 Fifth Edition parser and DOM (`--caps none --strict-types`). `xml-parse` and `xml-parse-opts source opts` return `Ok XmlDoc` or `Err "xml: ..."`. DTDs and user-defined entities are not supported or fetched.
+
+- **DOM and queries:** `xmldoc-root`, `xmldoc-before`, and `xmldoc-after` expose the root and ordered prolog/epilog nodes. Use `xml-kind`, `xml-name`, `xml-content`, `xml-attrs`, and `xml-children` to inspect nodes; `xml-attr` returns an `Option`. `xml-text` joins descendant text and CDATA. `xml-find-all doc "item"` searches in preorder; `xml-find-path doc (list "root" "items" "item")` follows immediate children from the root. Queries match lexical names.
+- **Namespaces:** `xml-resolve-ns doc` separately checks Namespaces in XML 1.0 and returns the resolved root (`XmlNsElem`), with ordered regular attributes and resolved element children. `XmlName` exposes a URI (empty for no namespace) and local name. Use `xmlnselem-source` for the original mixed content. Unbound prefixes and duplicate expanded attributes are errors. Namespace URIs are compared as opaque identifiers and never fetched.
+- **Limits and output:** `xml-opts bytes depth nodes attrs comments? pi? cdata?` clamps exact integers (including BigInts) to `0..64 MiB`, `0..256`, `0..500,000`, and `0..256` respectively. `xml-default-opts` uses the hard caps and preserves all node kinds. Discarded nodes still count; converting CDATA to text coalesces adjacent text. `xml-format[-opts]` checks the encoded byte count before allocating and preserves the DOM under `xml-equal?` on reparse when the output fits. Its canonical spelling preserves attribute order; it is not W3C Canonical XML, and it omits the BOM and XML declaration.
+
+Run `./tests/run_exp_pkg_test.aln xml` for zero-caps conformance, AArch64, hard size limits and the 100,000-element timing guard.
 
 ## Scripting Extensions (`SCRIPTING.md`)
 
