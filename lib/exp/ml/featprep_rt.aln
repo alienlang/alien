@@ -1,0 +1,267 @@
+;;; CPU feature preprocessing RPCs and FeatureSpec execution.
+(module exp.ml.featprep_rt
+  (import exp.ml.featprep :as fp)
+  (import exp.ml.runtime :as rt)
+  (import exp.ml.exec_rt :as ex)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.recsys :as rec)
+  (import exp.ml.data :as data)
+  (import exp.str :as s)
+  (export hash-ids! hash-bytes! hash-bucket! hashed-cross!
+          vocab-build! vocab-remap! dense-transform! dense-stats! quantile-boundaries! list-slice!
+          FeatureBatch featurebatch-dense featurebatch-sparse featurebatch-handles
+          featprep-run! featprep-run-shard!)
+
+  ;; Owns the listed daemon handles once; singleton sparse bags share offsets.
+  ;; Free with rt-free or let the enclosing epoch reclaim the batch.
+  (struct FeatureBatch
+    (dense ten/Tensor)
+    (sparse (list rec/CsrBag))
+    (handles (list i64)))
+
+  ;; Frames one synchronous request and rejects replies for other requests.
+  (def- handle-rpc ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((id (str (fx+ 1 (fxand (sys-time-ns) 1073741823))))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " id " " cmd)))
+           (prefix (cat "OK " id " ")))
+      (if (eq (car rr) 'err) rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "ERR ") (cons 'err resp))
+            ((s/starts-with resp prefix)
+             (let ((h (s/parse-int-strict (sub resp (len prefix) (len resp)))))
+               (if (and (numberp h) (> h 0) (<= h 1152921504606846975))
+                 (cons 'ok h) (cons 'err (cat "feature RPC: invalid handle: " resp)))))
+            (t (cons 'err (cat "feature RPC: unexpected response: " resp))))))))
+
+  ;; Renders the full unsigned seed, even beyond the fixnum range.
+  (def- seed-text ((seed fp/U64)) -> str
+    (str (+ (car seed) (* (cdr seed) 4294967296))))
+
+  ;; Validates hash names before interpolating them into the wire command.
+  (def- hash-rpc ((sess rt/RtSession) (op str) (alg sym) (seed fp/U64) (args str)) -> (pair sym any) (!io !net !try)
+    (if (fp/hash-seed-valid-p alg seed)
+      (handle-rpc sess (cat op " " (str alg) " " (seed-text seed) " " args))
+      (cons 'err "feature hash: invalid algorithm or seed")))
+
+  ;; Hashes i64 IDs and returns a u64 handle; download bytes for all 64 bits.
+  (def hash-ids! ((sess rt/RtSession) (alg sym) (seed fp/U64) (ids i64)) -> (pair sym any) (!io !net !try)
+    (hash-rpc sess "HASH_IDS" alg seed (str ids)))
+
+  ;; Hashes each byte string from paired i64 offsets and u8 data handles.
+  (def hash-bytes! ((sess rt/RtSession) (alg sym) (seed fp/U64) (offsets i64) (bytes i64)) -> (pair sym any) (!io !net !try)
+    (hash-rpc sess "HASH_BYTES" alg seed (cat (str offsets) " " (str bytes))))
+
+  ;; Emits i64 bucket IDs via unsigned modulo. When bytes is nil, input is IDs.
+  (def hash-bucket! ((sess rt/RtSession) (alg sym) (seed fp/U64) (buckets i64)
+                      (input i64) (bytes (? i64))) -> (pair sym any) (!io !net !try)
+    (hash-rpc sess "HASH_BUCKET" alg seed (cat (str buckets) " " (str input)
+                                            (if (null bytes) "" (cat " " (str bytes))))))
+
+  ;; Collects decimal handle tokens in wire order.
+  (def- handle-tokens ((hs (list i64)) (acc (list str))) -> (list str)
+    (if (null hs) (reverse acc) (handle-tokens (cdr hs) (cons (str (car hs)) acc))))
+
+  ;; Formats handle operands without passing arbitrary tokens to the daemon.
+  (def- handle-args ((hs (list i64))) -> str
+    (s/join-nonempty (handle-tokens hs nil) " "))
+
+  ;; Hashes ordered concatenated little-endian IDs into categorical buckets.
+  (def hashed-cross! ((sess rt/RtSession) (seed fp/U64) (buckets i64) (columns (list i64))) -> (pair sym any) (!io !net !try)
+    (if (fp/hash-seed-valid-p 'xxh64 seed)
+      (handle-rpc sess (cat "HASHED_CROSS " (seed-text seed) " " (str buckets) " " (handle-args columns)))
+      (cons 'err "hashed cross: invalid seed")))
+
+  ;; Builds a tensor-backed vocab handle. Missing counts default to one per ID.
+  (def vocab-build! ((sess rt/RtSession) (ids i64) (counts (? i64)) (min-count i64)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "VOCAB_BUILD " (str ids) " " (if (null counts) "none" (str counts)) " " (str min-count))))
+
+  ;; Categorifies i64 IDs, appending seeded xxHash64 buckets after known IDs.
+  (def vocab-remap! ((sess rt/RtSession) (ids i64) (table i64) (num-oov i64) (seed fp/U64)) -> (pair sym any) (!io !net !try)
+    (if (fp/hash-seed-valid-p 'xxh64 seed)
+      (handle-rpc sess (cat "VOCAB_REMAP " (str ids) " " (str table) " " (str num-oov) " " (seed-text seed)))
+      (cons 'err "vocab remap: invalid seed")))
+
+  ;; Applies f64 config rows to equal-length f32 columns into a row-major f32 handle.
+  (def dense-transform! ((sess rt/RtSession) (params i64) (columns (list i64))) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "DENSE_TRANSFORM " (str params) " " (handle-args columns))))
+
+  ;; Fits finite values, returning an f64 handle [count, mean, M2, min, max].
+  (def dense-stats! ((sess rt/RtSession) (column i64)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "DENSE_STATS " (str column))))
+
+  ;; Fits sorted, distinct f32 edges from a finite sample for rt-bucketize.
+  (def quantile-boundaries! ((sess rt/RtSession) (sample i64) (num-buckets i64)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "QUANTILE_BOUNDARIES " (str sample) " " (str num-buckets))))
+
+  ;; Slices each CSR row then optionally deduplicates; returns packed [offsets, values].
+  (def list-slice! ((sess rt/RtSession) (values i64) (offsets i64) (n i64) (last bool) (unique bool)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "LIST_SLICE " (str values) " " (str offsets) " " (str n)
+                         (if last " 1" " 0") (if unique " 1" " 0"))))
+
+  ;; Unwraps inside an epoch transaction, where the fault boundary reclaims temporaries.
+  (def- must ((r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
+
+  ;; Uploads or borrows a contiguous zero-offset tensor with the requested dtype and size.
+  (def- tensor-handle! ((sess rt/RtSession) (x ten/Tensor) (dtype sym) (n i64)) -> i64 (!io !fs !net !try)
+    (if (and (eq (ten/tensor-dtype x) dtype) (fx= (ten/tensor-numel x) n)
+             (or (not (ten/tensor-is-rt-p x))
+                 (and (fx= (ten/tensor-offset x) 0) (ten/tensor-contiguous-p x))))
+      (ten/tensor-rt-handle (must (ex/ml-upload-tensor! sess x)))
+      (error "feature input: unexpected tensor dtype, size or view")))
+
+  ;; Resolves one scalar column from its packed vector or Tensor representation.
+  (def- column-handle! ((sess rt/RtSession) (cols (map str any)) (name str) (dtype sym) (rows i64)) -> i64 (!io !fs !net !try)
+    (let ((x (map-get-or cols name nil)))
+      (cond
+        ((and (eq dtype 'f32) (f32-vecp x) (fx= (len x) rows)) (must (rt/rt-upload-f32 sess x)))
+        ((and (eq dtype 'i64) (i64-vecp x) (fx= (len x) rows)) (must (rt/rt-upload-i64 sess x)))
+        ((and (ten/tensor-p x) (or (equal (ten/tensor-shape x) (list rows))
+                                  (equal (ten/tensor-shape x) (list rows 1))))
+         (tensor-handle! sess x dtype rows))
+        (t (error (cat "feature input: missing or invalid scalar column " name))))))
+
+  ;; Flattens dense config rows into the wire ordering with one packed allocation.
+  (def- dense-params ((xs (list fp/DenseFeature)) (i i64) (acc (list f64))) -> (list f64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= i 8) (dense-params (cdr xs) 0 acc))
+      (t (dense-params xs (fx+ i 1) (cons (at (fp/densefeature-params (car xs)) i) acc)))))
+
+  ;; Uploads the named dense inputs in feature order.
+  (def- dense-inputs! ((sess rt/RtSession) (xs (list fp/DenseFeature)) (cols (map str any))
+                       (rows i64) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+    (if (null xs) (reverse acc)
+      (dense-inputs! sess (cdr xs) cols rows
+                     (cons (column-handle! sess cols (fp/densefeature-source (car xs)) 'f32 rows) acc))))
+
+  ;; Uploads dense columns and groups their configs into one fused transform.
+  (def- run-dense! ((sess rt/RtSession) (xs (list fp/DenseFeature)) (cols (map str any)) (rows i64)) -> i64 (!io !fs !net !try)
+    (if (null xs) (must (rt/rt-fill sess 'f32 0 0.0))
+      (let* ((params (f64-vec-from-list (dense-params xs 0 nil)))
+             (cfg (must (rt/rt-upload-f64 sess params)))
+             (hs (dense-inputs! sess xs cols rows nil)))
+        (must (dense-transform! sess cfg hs)))))
+
+  ;; Extracts a contiguous span into a new daemon buffer, including empty spans.
+  (def- slice-handle! ((sess rt/RtSession) (h i64) (off i64) (n i64)) -> i64 (!io !net !try)
+    (must (rt/rt-copy-strided sess h off (list n) (list 1) n 0 (list 1))))
+
+  ;; Splits packed slice output into CsrBag's two handles without downloading values.
+  (def- run-list! ((sess rt/RtSession) (x any) (f fp/SparseFeature) (rows i64)) -> rec/CsrBag (!io !fs !fs-ro !net !try)
+    (if (not (and (rec/csrbag-p x) (fx= (rec/csrbag-batch-size x) rows) (null (rec/csrbag-weights x))))
+      (error "feature input: expected unweighted CsrBag with matching batch size")
+      (let* ((v (rec/csrbag-values x))
+             (n (ten/tensor-numel v))
+             (vh (tensor-handle! sess v 'i64 n))
+             (oh (tensor-handle! sess (rec/csrbag-offsets x) 'i64 (fx+ rows 1)))
+             (packed (must (list-slice! sess vh oh (fp/sparsefeature-limit f)
+                                       (fp/sparsefeature-last f) (fp/sparsefeature-unique f))))
+             (tail (slice-handle! sess packed rows 1))
+             (nnz (i64-vec-ref (must (rt/rt-download-i64 sess tail)) 0))
+             (out-off (slice-handle! sess packed 0 (fx+ rows 1)))
+             (out-val (slice-handle! sess packed (fx+ rows 1) nnz)))
+        (rec/make-csrbag rows (ten/tensor-from-rt-handle out-val 'i64 (list nnz))
+                         (ten/tensor-from-rt-handle out-off 'i64 (list (fx+ rows 1))) nil))))
+
+  ;; Uploads the two or three ordered cross operands.
+  (def- cross-inputs! ((sess rt/RtSession) (names (list str)) (cols (map str any)) (rows i64)
+                       (acc (list i64))) -> (list i64) (!io !fs !net !try)
+    (if (null names) (reverse acc)
+      (cross-inputs! sess (cdr names) cols rows (cons (column-handle! sess cols (car names) 'i64 rows) acc))))
+
+  ;; Dispatches a categorical transform that emits one value per row.
+  (def- run-categorical! ((sess rt/RtSession) (f fp/SparseFeature) (cols (map str any)) (rows i64)) -> i64 (!io !fs !net !try)
+    (let* ((kind (fp/sparsefeature-kind f))
+           (names (fp/sparsefeature-sources f))
+           (name (car names))
+           (alg (fp/sparsefeature-alg f))
+           (seed (fp/sparsefeature-seed f))
+           (buckets (fp/sparsefeature-buckets f)))
+      (cond
+        ((eq kind 'bytes)
+         (let ((x (map-get-or cols name nil)))
+           (if (and (fp/bytecolumn-p x) (fx= (len (fp/bytecolumn-offsets x)) (fx+ rows 1)))
+             (let* ((off (must (rt/rt-upload-i64 sess (fp/bytecolumn-offsets x))))
+                    (raw (fp/bytecolumn-bytes x))
+                    (bv (must (rt/rt-upload-bytes sess 'u8 (len raw) raw))))
+               (must (hash-bucket! sess alg seed buckets off bv)))
+             (error (cat "feature input: missing or invalid byte column " name)))))
+        ((eq kind 'cross)
+         (must (hashed-cross! sess seed buckets (cross-inputs! sess names cols rows nil))))
+        (t (let ((h (column-handle! sess cols name 'i64 rows)))
+             (if (eq kind 'vocab)
+               (must (vocab-remap! sess h (fp/sparsefeature-table f) buckets seed))
+               (must (hash-bucket! sess alg seed buckets h nil))))))))
+
+  ;; Executes the sparse plan, sharing one identity offset tensor across scalar outputs.
+  (def- run-sparse! ((sess rt/RtSession) (xs (list fp/SparseFeature)) (cols (map str any)) (rows i64)
+                     (shared (? ten/Tensor)) (acc (list rec/CsrBag)) (keep (list i64))) -> (pair (list rec/CsrBag) (list i64))
+    (!io !fs !fs-ro !net !try)
+    (if (null xs) (cons (reverse acc) keep)
+      (let* ((f (car xs))
+             (kind (fp/sparsefeature-kind f)))
+        (if (eq kind 'list)
+          (let* ((x (map-get-or cols (car (fp/sparsefeature-sources f)) nil))
+                 (bag (run-list! sess x f rows)))
+            (run-sparse! sess (cdr xs) cols rows shared (cons bag acc)
+                         (cons (ten/tensor-rt-handle (rec/csrbag-offsets bag))
+                               (cons (ten/tensor-rt-handle (rec/csrbag-values bag)) keep))))
+          (let* ((v (run-categorical! sess f cols rows))
+                 (o (if (null shared)
+                      (ten/tensor-from-rt-handle (must (rt/rt-arange sess 'i64 (fx+ rows 1))) 'i64 (list (fx+ rows 1)))
+                      shared))
+                 (bag (rec/make-csrbag rows (ten/tensor-from-rt-handle v 'i64 (list rows)) o nil)))
+            (run-sparse! sess (cdr xs) cols rows o (cons bag acc)
+                         (cons v (if (null shared) (cons (ten/tensor-rt-handle o) keep) keep))))))))
+
+  ;; Runs preprocessing over packed columns or borrowed tensors. Returns daemon-
+  ;; backed dense [B, Nd] and per-feature CsrBags in FeatureSpec order.
+  (def featprep-run! ((sess rt/RtSession) (spec fp/FeatureSpec) (cols (map str any)) (rows i64)) -> (pair sym any)
+    (!io !fs !fs-ro !net !try)
+    (if (or (fx< rows 0) (fx> rows 8589934591) (not (fp/feature-spec-valid-p spec)))
+      (cons 'err "feature spec: invalid parameters or row count")
+      (rt/with-ml-epoch sess
+        (lambda ()
+          (let* ((ds (fp/featurespec-dense spec))
+                 (dh (run-dense! sess ds cols rows))
+                 (csr (run-sparse! sess (fp/featurespec-sparse spec) cols rows nil nil (list dh))))
+            (make-featurebatch (ten/tensor-from-rt-handle dh 'f32 (list rows (len ds))) (car csr) (cdr csr))))
+        featurebatch-handles)))
+
+  ;; Loads one numeric or jagged source from a shard, reusing repeated sources.
+  (def- shard-columns ((shard data/AlnDataShard) (names (list str)) (start i64) (end i64)
+                       (jagged bool) (cols (map str any))) -> (map str any)
+    (if (null names) cols
+      (let* ((name (car names))
+             (x (if (has cols name) (get cols name)
+                  (must (if jagged (data/alndata-read-jagged-batch shard name start end)
+                           (data/alndata-read-dense-batch shard name start end))))))
+        (shard-columns shard (cdr names) start end jagged (put cols name x)))))
+
+  ;; Loads sparse shard inputs. ALNDATA1 does not encode byte-string columns.
+  (def- shard-sparse ((shard data/AlnDataShard) (xs (list fp/SparseFeature)) (start i64) (end i64)
+                      (cols (map str any))) -> (map str any)
+    (if (null xs) cols
+      (let* ((f (car xs))
+             (kind (fp/sparsefeature-kind f)))
+        (if (eq kind 'bytes) (error "ALNDATA1 does not store byte strings; use a ByteColumn in featprep-run!")
+          (shard-sparse shard (cdr xs) start end
+                        (shard-columns shard (fp/sparsefeature-sources f) start end (eq kind 'list) cols))))))
+
+  ;; Extracts dense source names for the shard loader.
+  (def- dense-sources ((xs (list fp/DenseFeature)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (dense-sources (cdr xs) (cons (fp/densefeature-source (car xs)) acc))))
+
+  ;; Reads a nonempty numeric/jagged row interval from an open ALNDATA1 shard.
+  (def featprep-run-shard! ((sess rt/RtSession) (spec fp/FeatureSpec) (shard data/AlnDataShard) (start i64) (end i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (or (fx< start 0) (fx<= end start) (fx> end (data/alndatashard-num-rows shard)) (not (fp/feature-spec-valid-p spec)))
+      (cons 'err "feature shard: invalid range or spec")
+      (let ((r (xa-try (lambda ()
+                        (shard-sparse shard (fp/featurespec-sparse spec) start end
+                          (shard-columns shard (dense-sources (fp/featurespec-dense spec) nil) start end nil (map)))))))
+        (if (eq (at r 0) 'ok)
+          (featprep-run! sess spec (at r 1) (fx- end start))
+          (cons 'err (at r 1)))))))
