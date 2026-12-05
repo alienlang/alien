@@ -10924,6 +10924,20 @@
           nil))
       nil)))
 
+;; Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
+;; overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
+(def- xa-be-x64-peep-feeds-fx-guard-p ((d i64) xs (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((and (fx= op 25) (or (fx= (nth 1 ins) d) (fx= (nth 2 ins) d))) t)
+        ((and (or (fx= op 13) (fx= op 31)) (fx= (nth 1 ins) d) (equal (nth 2 ins) 7)) t)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 75)) nil)
+        ((xa-be-x64-peep-overwrites-gpr-p ins d) nil)
+        (t (xa-be-x64-peep-feeds-fx-guard-p d (cdr xs) (fx- fuel 1)))))))
+
 ;; Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 ;; exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 ;; elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
@@ -11020,7 +11034,8 @@
                      (or (and (not (null c1)) (fx= c1 s))
                          (and (not (null c2)) (fx= c2 d)))))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-             ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc))
+             ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc)
+                   (not (xa-be-x64-peep-feeds-fx-guard-p d r1 4)))
               (xa-be-x64-peep-run-ex (cons (list 4 d sc) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
              ((and (not (fx= d 4)) (not (fx= s 4)) (not (fx= d 5)) (not (fx= s 5))
                    (pairp r1)
@@ -19150,9 +19165,27 @@
            (xa-be-x64-ext-tail-lbls
              (list (list 0 10) (list 7 "rt_tail_guard") (list 0 20) (list 7 "xfn_other"))
              (map)))
+         ;; const-m must NOT replace `(1 d s)` with `(4 d sc)` when `d` feeds a fixnum tag guard `(25 d r2); (13 d 7)`.
+         (p2-fxguard-const
+           (xa-be-x64-peep-run-ex
+             (list (list 0 "xfn_fxg_c")
+                   (list 10 2 7)
+                   (list 5 "ne" 10)
+                   (list 1 1 2)
+                   (list 25 1 0)
+                   (list 13 1 7)
+                   (list 5 "ne" 20)
+                   (list 148 6 2 0 0 0)
+                   (list 0 10)
+                   (list 21)
+                   (list 0 20)
+                   (list 75))
+             (cons (put (put (map) 10 t) 20 t) (map)) -1000000000 nil nil nil nil nil nil nil (map) nil))
          (peep2-ok
            (and (not (null p2-mod))
              (not (xa-air-err-p p2-res))
+             (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 1 1 2))
+             (not (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 4 1 7)))
              (xa-be-x64-ir-has-exact-op-p p2-mv-tcst (list 150 224 0))
              (null p2-sw-drop-et)
              (xa-be-x64-ir-has-exact-op-p p2-ripr-peep11 (list 1 0 11))

@@ -4259,11 +4259,12 @@ export function xavFxGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiS
 }
 
 /**
- * Identify a 64-bit zero-equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`) or `(10 r 0)` (`cmpq r, 0`)
- * followed by `(5|6 "e"|"ne" tgt)`. On the ZF=1 successor edge (`z-blk`), `r` is provably 64-bit 0 (Alien tagged
- * fixnum 0), returning `(values z-blk (xav-bit r))` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+ * Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
+ * or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
+ * On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
+ * hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
  */
-export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fallBlk: bigint): unknown {
+export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fallBlk: bigint, eq0: unknown): unknown {
   const i0 = al_wrap((e - 1n));
   if ((i0 < al_wrap((s + 1n)))) {
     return [-1n, 0n];
@@ -4272,7 +4273,12 @@ export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: Xa
     const op0 = head(ins0);
     const ins1 = al_at(imap, al_wrap((i0 - 1n)));
     const op1 = head(ins1);
-    const r = (((op1 === 28n) && numberp(nth(1n, ins1)) && al_equal(nth(1n, ins1), nth(2n, ins1))) ? nth(1n, ins1) : (((op1 === 10n) && numberp(nth(1n, ins1)) && al_equal(nth(2n, ins1), 0n)) ? nth(1n, ins1) : -1n));
+    const r = (((op1 === 28n) && numberp(nth(1n, ins1)) && al_equal(nth(1n, ins1), nth(2n, ins1))) ? nth(1n, ins1) : (((op1 === 10n) &&
+      numberp(nth(1n, ins1)) &&
+      numberp(nth(2n, ins1)) &&
+      (!(f64p(nth(2n, ins1)))) &&
+      al_truthy(xavI32OkP(nth(2n, ins1))) &&
+      ((nth(2n, ins1) & 7n) === 0n)) ? nth(1n, ins1) : -1n));
     if (((r < 0n) || (r >= 16n) || (!((op0 === 5n) || (op0 === 6n))))) {
       return [-1n, 0n];
     } else {
@@ -4287,7 +4293,9 @@ export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: Xa
       if ((zBlk < 0n)) {
         return [-1n, 0n];
       } else {
-        return [zBlk, xavBit(r)];
+        const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 1n)), xavEqToVids(eq0, 0n, new Map()), 16n);
+        const v1 = al_map_get_or(vids, r, r);
+        return [zBlk, xavVidMatchMaskLoop(vids, v1, v1, 0n, 0n)];
       }
     }
   }
@@ -9310,7 +9318,7 @@ export function xavAmirWlLoop(wl: XaiIntList, nb: bigint, bmap: XaiIntListMap, i
     return [gb, gm, -1n, 0n];
   } else {
     const [ib, im] = xavImplGuardEdge(imap, s, e, l2b, al_wrap((b + 1n)), (pairp(pre) ? tail(pre) : null));
-    const [zb, zm] = xavZeroGuardEdge(imap, s, e, l2b, al_wrap((b + 1n)));
+    const [zb, zm] = xavZeroGuardEdge(imap, s, e, l2b, al_wrap((b + 1n)), (pairp(pre) ? head(pre) : null));
     if ((ib >= 0n)) {
       return [ib, im, zb, zm];
     } else {
@@ -10386,7 +10394,10 @@ export function xavAirNegativeTests(): unknown {
     xavAmirNeg("air-mir-neg-fx-guard-alloc-imul-launder", "xfn_aneg142", 2n, true, [0n, "xfn_aneg142"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 12n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg143", 2n, true, [0n, "xfn_aneg143"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -56n, 0n], [2n, 1n, 5n, -56n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-zero-guard-polarity", "xfn_aneg144", 2n, true, [0n, "xfn_aneg144"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "e", 0n], [141n, 0n], [28n, 0n, 0n], [5n, "e", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2n, true, [0n, "xfn_aneg145"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [28n, 0n, 0n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+    xavAmirNeg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2n, true, [0n, "xfn_aneg145"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [28n, 0n, 0n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146", 2n, true, [0n, "xfn_aneg146"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2n, true, [0n, "xfn_aneg147"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 64n], [5n, "e", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2n, true, [0n, "xfn_aneg148"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [4n, 0n, 7n], [28n, 7n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 7n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
   ];
 }
 
@@ -10412,7 +10423,9 @@ export function xavAirMirPositiveTests(): unknown {
       "air-mir-pos-empty-dump",
       [sym("xa-air-mir-dump"), "m4b", [sym("air-module"), sym("m")], [sym("air-module"), sym("m")], null]
     ),
-    xavAmirPos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2n, true, [0n, "xfn_apos8"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "e", 0n], [141n, 0n], [28n, 0n, 0n], [5n, "e", 1n], [7n, 9n], [0n, 1n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+    xavAmirPos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2n, true, [0n, "xfn_apos8"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "e", 0n], [141n, 0n], [28n, 0n, 0n], [5n, "e", 1n], [7n, 9n], [0n, 1n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-fixconst-guard", "xfn_apos9", 2n, true, [0n, "xfn_apos9"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 64n], [5n, "ne", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2n, true, [0n, "xfn_apos10"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 2n, 7n], [1n, 0n, 2n], [28n, 2n, 2n], [5n, "ne", 9n], [148n, 1n, 0n, 2n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
   ];
 }
 
@@ -10887,6 +10900,18 @@ export function xavAirNegExpected(): XaiStrPairList {
     cons(
       "air-mir-neg-zero-guard-rbp-copy",
       "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-fixconst-guard-nontag0",
+      "xfn_aneg146@12: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-fixconst-guard-polarity",
+      "xfn_aneg147@12: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-zero-guard-copy-clobbered",
+      "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"
     )
   ];
 }
