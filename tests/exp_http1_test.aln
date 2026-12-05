@@ -578,6 +578,42 @@
         (match (http/http-parse-cache-control "max-age") ((res/Err _) t) ((res/Ok _) nil)))
       (ck "cache-control reject no-store with value"
         (match (http/http-parse-cache-control "no-store=1") ((res/Err _) t) ((res/Ok _) nil)))
+      ;; RFC 9111 section 1.2.2: an overflowing delta-seconds is 2^31, never an error that drops private/no-store
+      (ck "cache-control overflowing delta-seconds saturate at 2^31 and keep private + no-store"
+        (match (http/http-parse-cache-control
+                 (cat "private, max-age=99999999999999999999999, no-store, s-maxage=1152921504606846976, "
+                      "stale-if-error=00000000000000000000000000004294967296, min-fresh=2147483647, "
+                      "stale-while-revalidate=2147483649"))
+          ((res/Ok cc)
+           (and (http/httpcachecontrol-private? cc)
+                (http/httpcachecontrol-no-store? cc)
+                (opt-i64-eq? (http/httpcachecontrol-max-age cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-s-maxage cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-stale-if-error cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-min-fresh cc) (res/Some 2147483647))
+                (opt-i64-eq? (http/httpcachecontrol-stale-while-revalidate cc) (res/Some 2147483648))
+                (fx= (len (http/httpcachecontrol-directives cc)) 7)))
+          ((res/Err _) nil)))
+      (ck "cache-control saturated max-stale and quoted max-age"
+        (match (http/http-parse-cache-control "max-stale=184467440737095516160, max-age=\"99999999999999999999\"")
+          ((res/Ok cc)
+           (and (opt-i64-eq? (http/httpcachecontrol-max-stale cc) (res/Some 2147483648))
+                (opt-i64-eq? (http/httpcachecontrol-max-age cc) (res/Some 2147483648))))
+          ((res/Err _) nil)))
+      (ck "cache-control still rejects non-digits after a saturating prefix"
+        (and (match (http/http-parse-cache-control "max-age=99999999999999999999x") ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-cache-control "s-maxage=1a") ((res/Err _) t) ((res/Ok _) nil))))
+      ;; RFC 9111 section 4.2.1: the first occurrence of a repeated directive is used
+      (ck "cache-control repeated delta-seconds keep the first occurrence"
+        (match (http/http-parse-cache-control
+                 "max-age=0, max-age=31536000, s-maxage=5, s-maxage=\"7\", max-stale=3, max-stale=9, min-fresh=1, min-fresh=2")
+          ((res/Ok cc)
+           (and (opt-i64-eq? (http/httpcachecontrol-max-age cc) (res/Some 0))
+                (opt-i64-eq? (http/httpcachecontrol-s-maxage cc) (res/Some 5))
+                (opt-i64-eq? (http/httpcachecontrol-max-stale cc) (res/Some 3))
+                (opt-i64-eq? (http/httpcachecontrol-min-fresh cc) (res/Some 1))
+                (fx= (len (http/httpcachecontrol-directives cc)) 8)))
+          ((res/Err _) nil)))
       ;; http-parse-byte-range and http-resolve-byte-range
       (ck "byte-range multi-spec + 64-bit offsets"
         (match (http/http-parse-byte-range "BYTES=0-499, 500-, -200, 10000000000-20000000000")
