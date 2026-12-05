@@ -713,12 +713,15 @@ def acr_grpc__grpc_parse_timeout(s: str) -> int:
         else:
             return -1
 
-# Format a positive millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+# Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+# one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
 def acr_grpc__grpc_format_timeout(ms: int) -> str:
-    if (ms <= 99999999):
+    if (ms <= 0):
+        return "0m"
+    elif (ms <= 99999999):
         return (str(ms) + "m")
     else:
-        return (str(acr_grpc__imin(acr_grpc__ceil_div(ms, 1000), 99999999)) + "S")
+        return (str(acr_grpc__imin(al_wrap((al_wrap((ms // 1000)) + (0 if al_num_eq((ms % 1000), 0) else 1))), 99999999)) + "S")
 
 # Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
 def acr_grpc__grpc_http_status_to_code(status: int) -> int:
