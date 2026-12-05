@@ -16,6 +16,16 @@
 ;;;   5. CPU_FUSED plan wire parser and runtime negative tests (forward ref, bogus layout,
 ;;;      missing fields, mismatched input size without leaking handles).
 ;;;   6. Small graphs still load Alien-S-GPU kernels, and fast-math still optimizes signed-zero identities.
+;;;   7. silu/gelu/exp/tanh/sigmoid are lane-wise in every CPU executor: EW_UNARY [1, w] == row 0 of [2, w]
+;;;      (w = 1, 7, 15, 16, 17, 63, 64, 65, 100, 1037, second row in range or all edge values), CPU_FUSED
+;;;      and EW_CHAIN == EW_UNARY, an edge lane never moves its neighbours, a five-activation (1037) chain
+;;;      compiles to one CPU_FUSED launch == eager, and GEMM_EPI at N = 19 == GEMM + EW_UNARY (gelu_tanh ==
+;;;      its eager composition), all bitwise.
+;;;   8. GCC and Clang daemons trapping FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO survive +-Inf, +-FLT_MAX,
+;;;      NaN, -0.0 and denormals in the 16-lane body and the masked tail of all five ops (EW_UNARY,
+;;;      CPU_FUSED, EW_CHAIN, GEMM_EPI), with every executor bitwise equal inside the trapping daemon and
+;;;      the build-independent edge lanes equal to the normal daemon; a sqrt(-1) control proves the
+;;;      traps are live. Both builds are cached under ext/ml/build/ by source hash.
 ;;;
 ;;; Usage:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_fused_cpu_perf_test.aln --out-elf /tmp/m10_fused_cpu
@@ -31,6 +41,8 @@
 (import exp.ml.runtime :as rt)
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.fuse_rt :as frt)
+(import exp.ml.num :as num)
+(import exp.ml.plan_opt_rt :as popt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, formatting, and CLI argument parsing
@@ -844,6 +856,412 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; Gate 7: lane-wise exp/tanh/sigmoid/silu/gelu in every CPU executor
+;; ---------------------------------------------------------------------------
+
+;; The five f32 activations whose AVX-512 kernels are lane-wise in EW_UNARY, CPU_FUSED, GEMM_EPI and EW_CHAIN.
+(def- lane-ops () -> (list str)
+  (list "silu" "gelu" "exp" "tanh" "sigmoid"))
+
+;; Row widths straddling the 16-lane boundaries, plus the d_ff = 100 and 1037-element tails.
+(def- lane-widths () -> (list i64)
+  (list 1 7 15 16 17 63 64 65 100 1037))
+
+;; f32 FLT_MAX as an f64.
+(def- flt-max () -> f64
+  3.4028234663852886e38)
+
+;; Values outside every polynomial range (|x| beyond 10, 12 or 87, +-Inf, +-FLT_MAX, NaN), -0.0 and denormals.
+(def- edge-vals () -> (list f64)
+  (list (num/f64-inf) (num/f64-ninf) (flt-max) (f64- 0.0 (flt-max)) (num/f64-nan) -0.0 1.0e-40 -1.0e-40
+        100.0 -100.0 88.75 -104.0 87.5 -87.5 12.5 -10.5))
+
+;; n deterministic values in [-48, 48] * scale from seed, with an edge value in every 5th lane when edges is set.
+(def- lane-vals ((n i64) (seed i64) (edges bool) (scale f64)) -> (list f64)
+  (lane-vals-loop n 0 seed edges scale (edge-vals) nil))
+
+;; Accumulates lane-vals in reverse.
+(def- lane-vals-loop ((n i64) (i i64) (seed i64) (edges bool) (scale f64) (ev (list f64)) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (if (and edges (fx= (fxmod (fx+ i seed) 5) 0))
+               (nth (fxmod (fx+ (fx* i 7) seed) (length ev)) ev)
+               (f64* scale (f64 (fx- (fxmod (fx+ (fx* i 29) (fx* seed 13)) 97) 48))))))
+      (lane-vals-loop n (fx+ i 1) seed edges scale ev (cons v acc)))))
+
+;; n edge values (every lane outside the polynomial ranges or exceptional), cycled from seed.
+(def- edge-row ((n i64) (seed i64)) -> (list f64)
+  (edge-row-loop n 0 seed (edge-vals) nil))
+
+;; Accumulates edge-row in reverse.
+(def- edge-row-loop ((n i64) (i i64) (seed i64) (ev (list f64)) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (edge-row-loop n (fx+ i 1) seed ev (cons (nth (fxmod (fx+ i seed) (length ev)) ev) acc))))
+
+;; Returns xs with element i replaced by v.
+(def- set-nth-f64 ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+  (cond ((null xs) nil)
+        ((fx= i 0) (cons v (cdr xs)))
+        (t (cons (car xs) (set-nth-f64 (cdr xs) (fx- i 1) v)))))
+
+;; Uploads xs as an f32 buffer and returns its handle.
+(def- up-f32! ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (assert-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list xs))))
+
+;; Downloads handle h as raw f32 bytes, then frees h.
+(def- take-bytes! ((sess rt/RtSession) (h i64)) -> str (!io !fs-ro !net !try)
+  (let ((b (assert-ok "download raw f32" (rt/rt-download-bytes sess h))))
+    (assert-ok "free output" (rt/rt-free sess h))
+    b))
+
+;; Frees every handle in hs.
+(def- free-handles! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (assert-ok "free handle" (rt/rt-free sess (car hs)))))
+      (free-handles! sess (cdr hs)))))
+
+;; EW_UNARY op over xs, as raw f32 bytes.
+(def- unary-bytes! ((sess rt/RtSession) (op str) (xs (list f64))) -> str (!io !fs !fs-ro !net !try)
+  (let* ((h (up-f32! sess xs))
+         (o (assert-ok (cat "EW_UNARY " op) (rt/rt-ew-unary sess op h))))
+    (assert-ok "free unary input" (rt/rt-free sess h))
+    (take-bytes! sess o)))
+
+;; A one-instruction CPU_FUSED plan applying op to a rows x cols input, run on xs, as raw f32 bytes.
+(def- fused-bytes! ((sess rt/RtSession) (op str) (rows i64) (cols i64) (xs (list f64))) -> str (!io !fs !fs-ro !net !try)
+  (let* ((lay (if (fx= rows 1) "1" "3"))
+         (line (cat "CPU_FUSED " (str rows) " " (str cols) " input:0:" lay " " op ":0:" lay))
+         (pid (assert-ok line (rt/rt-plan-create sess 1 (list 0) (list line))))
+         (h (up-f32! sess xs))
+         (outs (assert-ok (cat "run " line) (rt/rt-plan-run sess pid (list h) nil))))
+    (assert-ok "free fused input" (rt/rt-free sess h))
+    (assert-ok "free fused plan" (rt/rt-plan-free sess pid))
+    (take-bytes! sess (car outs))))
+
+;; A single-step EW_CHAIN of op over xs, as raw f32 bytes.
+(def- chain-bytes! ((sess rt/RtSession) (op str) (xs (list f64))) -> str (!io !fs !fs-ro !net !try)
+  (let* ((h (up-f32! sess xs))
+         (o (assert-ok (cat "EW_CHAIN " op) (popt/rt-ew-chain! sess h (list op)))))
+    (assert-ok "free chain input" (rt/rt-free sess h))
+    (take-bytes! sess o)))
+
+;; Checks op at width w: [1, w] == row 0 of [2, w] under an in-range and an all-edge second row, and
+;; CPU_FUSED and EW_CHAIN == EW_UNARY on the same rows (also 2 x w CPU_FUSED when 16 divides w).
+(def- lane-width-case! ((sess rt/RtSession) (op str) (w i64) (edges bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((row0 (lane-vals w (fx+ w 3) edges 0.123))
+         (in1 (lane-vals w (fx+ w 11) nil 0.123))
+         (bad1 (edge-row w w))
+         (tag (cat op " w=" (str w) (if edges " with edge lanes" "")))
+         (one (unary-bytes! sess op row0))
+         (two-in (unary-bytes! sess op (append row0 in1)))
+         (two-bad (unary-bytes! sess op (append row0 bad1)))
+         (nb (fx* 4 w)))
+    (assert-raw-f32-eq! (cat tag ": [1,w] == row 0 of [2,w] (in-range row 1)") one (sub two-in 0 nb) w)
+    (assert-raw-f32-eq! (cat tag ": [1,w] == row 0 of [2,w] (edge row 1)") one (sub two-bad 0 nb) w)
+    (assert-raw-f32-eq! (cat tag ": CPU_FUSED 1 x w == EW_UNARY") one (fused-bytes! sess op 1 w row0) w)
+    (assert-raw-f32-eq! (cat tag ": EW_CHAIN == EW_UNARY") one (chain-bytes! sess op row0) w)
+    (if (fx= (fxmod w 16) 0)
+      (assert-raw-f32-eq! (cat tag ": CPU_FUSED 2 x w == EW_UNARY [2,w]") two-bad
+                          (fused-bytes! sess op 2 w (append row0 bad1)) (fx* 2 w))
+      t)))
+
+;; Runs lane-width-case! for op over every width in ws, without and with edge lanes in row 0.
+(def- lane-widths-op! ((sess rt/RtSession) (op str) (ws (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ws)
+    t
+    (let* ((_a (lane-width-case! sess op (car ws) nil))
+           (_b (lane-width-case! sess op (car ws) t)))
+      (lane-widths-op! sess op (cdr ws)))))
+
+;; An out-of-range lane never moves its in-range neighbours: 45 in-range lanes (two 16-lane groups and a
+;; 13-lane tail) against the same lanes with NaN, +Inf and 100 written over lanes 5, 20 and 40.
+(def- lane-isolation! ((sess rt/RtSession) (op str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base (lane-vals 45 17 nil 0.123))
+         (bad (set-nth-f64 (set-nth-f64 (set-nth-f64 base 5 (num/f64-nan)) 20 (num/f64-inf)) 40 100.0))
+         (a (unary-bytes! sess op base))
+         (b (unary-bytes! sess op bad))
+         (keep (lambda (s) (list (sub s 0 20) (sub s 24 80) (sub s 84 160) (sub s 164 180)))))
+    (assert-true (cat op ": in-range lanes ignore NaN/+Inf/100 neighbours in body and tail (bitwise)")
+                 (equal (funcall keep a) (funcall keep b)))))
+
+;; Builds a rank-1 graph chaining all five activations (with adds and a multiply between them).
+(def- make-lane-chain-fn () -> any
+  (lambda (ins)
+    (let* ((x (nth 0 ins))
+           (t1 (ops/t-gelu x))
+           (t2 (ops/t-silu (ops/t-add t1 x)))
+           (t3 (ops/t-sigmoid t2))
+           (t4 (ops/t-tanh (ops/t-mul t3 x)))
+           (t5 (ops/t-exp t4)))
+      (ops/t-add t5 t2))))
+
+;; ml-compile-plan of the five-activation chain on (1037) lowers to one CPU_FUSED launch whose 16-lane
+;; tiles and 13 scalar tail columns equal eager EW_UNARY bitwise, edge lanes included.
+(def- lane-chain-1037! ((sess rt/RtSession) (cache-dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((fn (make-lane-chain-fn))
+         (cg (assert-ok "gate7b compile" (frt/ml-compile-plan sess "lane_chain_1037" 1 fn '(("x" f32 (1037))) nil)))
+         (_s (assert-native-1-launch! "gate7b five-activation chain (1037)" sess cg cache-dir))
+         (rt-ins (upload-list! sess (list (ten/tensor-from-f32-list '(1037) (lane-vals 1037 5 t 0.05)))))
+         (eager-b (run-eager-bytes! sess fn rt-ins))
+         (fused-b (run-compiled-bytes! sess cg rt-ins)))
+    (assert-raw-f32-eq! "gate7b five-activation chain (1037) fused == eager" eager-b fused-b 1037)
+    (free-tensor-list! sess rt-ins)
+    (assert-ok "gate7b free" (frt/ml-free-compiled! sess cg))))
+
+;; Uploads the operands of a 7 x 19 x 13 GEMM_EPI whose residual carries edge values; returns (a b bias res).
+(def- gemm-epi-operands! ((sess rt/RtSession) (finite bool)) -> (list i64) (!io !fs !net !try)
+  (let ((res (lane-vals 133 24 t 0.02)))
+    (list (up-f32! sess (lane-vals 91 21 nil 0.02))
+          (up-f32! sess (lane-vals 247 22 nil 0.02))
+          (up-f32! sess (lane-vals 19 23 nil 0.02))
+          (up-f32! sess (if finite (drop-nonfinite-lows res) res)))))
+
+;; Replaces NaN and -Inf (where gelu_tanh's limit 0 differs from the composition's NaN) with 2.5.
+(def- drop-nonfinite-lows ((xs (list f64))) -> (list f64)
+  (cond ((null xs) nil)
+        ((or (num/f64-nan-p (car xs)) (f64= (car xs) (num/f64-ninf))) (cons 2.5 (drop-nonfinite-lows (cdr xs))))
+        (t (cons (car xs) (drop-nonfinite-lows (cdr xs))))))
+
+;; Runs GEMM_EPI act over the 7 x 19 x 13 operands hs and returns its output handle.
+(def- gemm-epi! ((sess rt/RtSession) (act sym) (hs (list i64))) -> i64 (!io !net !try)
+  (assert-ok (cat "GEMM_EPI " (symbol-to-string act))
+             (popt/rt-gemm-epi! sess act (nth 0 hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) 7 19 13 nil nil)))
+
+;; GEMM_EPI act at N = 19 (in-tile epilogue on 19-column row segments) == GEMM_EPI none then a flat
+;; EW_UNARY act pass, bitwise, with edge values arriving through the residual; tag names the gate.
+(def- gemm-epi-lane-case! ((sess rt/RtSession) (act sym) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hs (gemm-epi-operands! sess nil))
+         (lin (gemm-epi! sess 'none hs))
+         (want (take-bytes! sess (assert-ok "EW_UNARY act" (rt/rt-ew-unary sess (symbol-to-string act) lin))))
+         (got (take-bytes! sess (gemm-epi! sess act hs))))
+    (assert-raw-f32-eq! (cat tag " GEMM_EPI " (symbol-to-string act) " 7x19 == GEMM_EPI none + EW_UNARY") want got 133)
+    (free-handles! sess (cons lin hs))))
+
+;; Op lines computing 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) from p:0 with eager f32 ops.
+(def- gelu-tanh-ops ((n i64)) -> (list str)
+  (let ((fill (lambda (v) (cat "FILL f32 " (str n) " " (popt/f32-hex-wire v)))))
+    (list "EW_BINARY mul p:0 p:0" "EW_BINARY mul r:0 p:0" (funcall fill 0.044715) "EW_BINARY mul r:2 r:1"
+          "EW_BINARY add p:0 r:3" (funcall fill 0.7978845608028654) "EW_BINARY mul r:5 r:4" "EW_UNARY tanh r:6"
+          (funcall fill 1.0) "EW_BINARY add r:8 r:7" (funcall fill 0.5) "EW_BINARY mul r:10 p:0"
+          "EW_BINARY mul r:11 r:9")))
+
+;; GEMM_EPI gelu_tanh equals the eager composition bit for bit on finite (and +Inf) inputs: its tanh is
+;; the lane-wise EW_UNARY kernel, and beyond |x| = 10 the result is exactly x or -0.0; tag names the gate.
+(def- gemm-epi-gelu-tanh-exact! ((sess rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hs (gemm-epi-operands! sess t))
+         (lin (gemm-epi! sess 'none hs))
+         (pid (assert-ok "gelu_tanh composition plan" (rt/rt-plan-create sess 1 (list 12) (gelu-tanh-ops 133))))
+         (outs (assert-ok "gelu_tanh composition run" (rt/rt-plan-run sess pid (list lin) nil)))
+         (want (take-bytes! sess (car outs)))
+         (got (take-bytes! sess (gemm-epi! sess 'gelu_tanh hs))))
+    (assert-raw-f32-eq! (cat tag " GEMM_EPI gelu_tanh 7x19 == eager composition") want got 133)
+    (assert-ok "free composition plan" (rt/rt-plan-free sess pid))
+    (free-handles! sess (cons lin hs))))
+
+;; Runs lane-widths-op! over every width and lane-isolation! for each op in ops.
+(def- lane-ops-loop! ((sess rt/RtSession) (ops (list str))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ops)
+    t
+    (let* ((_w (lane-widths-op! sess (car ops) (lane-widths)))
+           (_i (lane-isolation! sess (car ops))))
+      (lane-ops-loop! sess (cdr ops)))))
+
+;; True when every lane of gelu_tanh output bits out beyond |x| = 10 (or non-finite) in input bits lin is
+;; exactly x (x > 10 or +Inf), -0.0 (x < -10), +0.0 (-Inf) or a NaN (NaN): the edge results of any build.
+(def- gelu-tanh-edge-lanes-ok ((lin str) (out str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((x (bytes-u32-at lin (fx* i 4)))
+           (y (bytes-u32-at out (fx* i 4)))
+           (ax (fxand x 2147483647))
+           (ok (cond ((fx> ax 2139095040) (fx> (fxand y 2147483647) 2139095040))
+                     ((fx<= ax 1092616192) t)
+                     ((fx< x 2147483648) (fx= y x))
+                     ((fx= ax 2139095040) (fx= y 0))
+                     (t (fx= y 2147483648)))))
+      (and ok (gelu-tanh-edge-lanes-ok lin out (fx+ i 1) n)))))
+
+;; GEMM_EPI gelu_tanh with edge values arriving through the residual returns their exact edge results.
+(def- gemm-epi-gelu-tanh-edges! ((sess rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hs (gemm-epi-operands! sess nil))
+         (lin-h (gemm-epi! sess 'none hs))
+         (lin (assert-ok "download GEMM_EPI none" (rt/rt-download-bytes sess lin-h)))
+         (out (take-bytes! sess (gemm-epi! sess 'gelu_tanh hs))))
+    (assert-true (cat tag " GEMM_EPI gelu_tanh edge lanes (|x| > 10, +-Inf, NaN) are exact") (gelu-tanh-edge-lanes-ok lin out 0 133))
+    (free-handles! sess (cons lin-h hs))))
+
+;; Gate 7: every activation is lane-wise, so position, executor and neighbours never change a bit.
+(def- gate7-lane-exact! ((sess rt/RtSession) (cache-dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (progn
+    (lane-ops-loop! sess (lane-ops))
+    (print "[PASS] Gate 7a silu/gelu/exp/tanh/sigmoid: [1,w] == row 0 of [2,w], CPU_FUSED == EW_CHAIN == EW_UNARY (w = 1..1037), isolated edge lanes, bitwise")
+    (lane-chain-1037! sess cache-dir)
+    (print "[PASS] Gate 7b five-activation chain (1037): 1 CPU_FUSED launch == eager bitwise (edge lanes in tiles and tail)")
+    (gemm-epi-lane-case! sess 'sigmoid "gate7c")
+    (gemm-epi-lane-case! sess 'silu "gate7c")
+    (gemm-epi-lane-case! sess 'gelu "gate7c")
+    (gemm-epi-gelu-tanh-exact! sess "gate7c")
+    (gemm-epi-gelu-tanh-edges! sess "gate7c")
+    (assert-no-leaks! "gate7 after free" sess)
+    (print "[PASS] Gate 7c GEMM_EPI sigmoid/silu/gelu 7x19 == GEMM + EW_UNARY, gelu_tanh == eager composition with exact edge lanes, bitwise")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 8: FE_INVALID / FE_OVERFLOW / FE_DIVBYZERO trapping daemons (GCC and Clang)
+;; ---------------------------------------------------------------------------
+
+;; Flags of the trapping daemon build: the -O3 -march=native flags of rt-build-daemon.
+(def- trap-cflags () -> (list str)
+  (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+;; The wrapper that enables the traps in main before the daemon starts.
+(def- trap-wrapper-src () -> str
+  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
+       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
+       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
+       "    return rt_daemon_main(argc, argv);\n}\n"))
+
+;; Keeps the C sources and headers of a directory listing.
+(def- c-h-names ((names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) acc)
+        ((or (s/ends-with (car names) ".c") (s/ends-with (car names) ".h")) (c-h-names (cdr names) (cons (car names) acc)))
+        (t (c-h-names (cdr names) acc))))
+
+;; "name:sha256" lines for files in dir.
+(def- file-digests ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    (reverse acc)
+    (file-digests dir (cdr names)
+                  (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names)))))) acc))))
+
+;; The first "flags" line of /proc/cpuinfo (-march=native binaries are host-specific), or "".
+(def- cpu-flags-line ((lines (list str))) -> str
+  (cond ((null lines) "")
+        ((s/starts-with (car lines) "flags") (car lines))
+        (t (cpu-flags-line (cdr lines)))))
+
+;; Content key of a trapping daemon build: every ext/ml/*.c and *.h, the compiler path and version,
+;; the flags, the wrapper and the host CPU flags.
+(def- trap-build-key ((ml-dir str) (cc str)) -> str (!fs-ro !exec)
+  (let* ((ver (at (sh/exec-cmd (list cc "--version") "") 1))
+         (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
+         (head (string-join (cons cc (append (trap-cflags) (list ver cpu (trap-wrapper-src)))) "\n")))
+    (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n")))))
+
+;; Builds the runtime with FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO trapping enabled in main, or reuses
+;; the ext/ml/build/ binary whose sidecar holds the same content key (a rebuild costs ~90 s per compiler).
+(def- trap-daemon! ((cc str) (tag str) (tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((ml-dir (sh/abs-path "ext/ml"))
+         (bdir (sh/path-join ml-dir "build"))
+         (key (trap-build-key ml-dir cc))
+         (out (sh/path-join bdir (cat "alien-ml-rt-fptrap-" tag)))
+         (side (cat out ".sha256")))
+    (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key))
+      out
+      (let* ((_mk (assert-true (cat "mkdir " bdir) (sh/mkdir-p bdir)))
+             (src (sh/path-join tmpdir (cat "rt_fptrap_" tag ".c")))
+             (_w (write-file src (trap-wrapper-src)))
+             (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
+             (rc (sh/exec-cmd (append (cons cc (trap-cflags)) (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")) "")))
+        (assert-true (cat "trapping daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
+        (sys-rename tmp out)
+        (write-file side (cat key "\n"))
+        out))))
+
+;; Inputs for the trap checks: +-Inf, +-FLT_MAX, NaN, -0.0, +-denormal, 100 and -104 at lanes 3..12 of a
+;; 16-lane body (the same edges fill a 7-lane masked tail).
+(def- trap-body () -> (list f64)
+  (append (list 0.5 -1.25 2.0)
+          (append (list (num/f64-inf) (num/f64-ninf) (flt-max) (f64- 0.0 (flt-max)) (num/f64-nan) -0.0 1.0e-40 -1.0e-40 100.0 -104.0)
+                  (list 3.5 -0.0625 7.0))))
+
+;; The 7-lane tail of edge values.
+(def- trap-tail () -> (list f64)
+  (list (num/f64-inf) (num/f64-ninf) (flt-max) (f64- 0.0 (flt-max)) (num/f64-nan) -0.0 1.0e-40))
+
+;; Expected op values at +Inf, -Inf, FLT_MAX, -FLT_MAX and -0.0 (the libm limits).
+(def- trap-limits ((op str)) -> (list f64)
+  (cond ((equal op "exp") (list (num/f64-inf) 0.0 (num/f64-inf) 0.0 1.0))
+        ((equal op "tanh") (list 1.0 -1.0 1.0 -1.0 0.0))
+        ((equal op "sigmoid") (list 1.0 0.0 1.0 0.0 0.5))
+        (t (list (num/f64-inf) 0.0 (flt-max) 0.0 0.0))))
+
+;; 16 lanes whose results are exact in every build (libm limits beyond every polynomial range, NaN
+;; passed through, signed zero), so any daemon (AVX-512, AVX2, scalar or sanitized) must agree bitwise.
+(def- trap-exact-lanes () -> (list f64)
+  (let ((e (list (num/f64-inf) (num/f64-ninf) (flt-max) (f64- 0.0 (flt-max)) (num/f64-nan) -0.0 100.0 -104.0)))
+    (append e e)))
+
+;; Runs op on the trapping daemon ts in EW_UNARY (16-lane body, 7-lane masked tail, both), CPU_FUSED
+;; (1 x 16 tile, 1 x 7 scalar tail, 1 x 23 both) and EW_CHAIN, all bitwise equal to ts's own EW_UNARY
+;; (body + tail == body ++ tail), checks the libm limits, and compares the build-independent edge lanes
+;; with the normal daemon sess.
+(def- trap-op! ((ts rt/RtSession) (sess rt/RtSession) (op str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((body (trap-body))
+         (tail (trap-tail))
+         (both (append body tail))
+         (exact (trap-exact-lanes))
+         (u-body (unary-bytes! ts op body))
+         (u-tail (unary-bytes! ts op tail))
+         (u-both (unary-bytes! ts op both))
+         (hb (up-f32! ts body))
+         (ho (assert-ok (cat "trap EW_UNARY " op) (rt/rt-ew-unary ts op hb)))
+         (got (assert-ok "trap body download" (rt/rt-download-f32 ts ho)))
+         (_fr (free-handles! ts (list hb ho)))
+         (lim (trap-limits op)))
+    (assert-raw-f32-eq! (cat "trap " op " EW_UNARY body+tail == body ++ tail") (cat u-body u-tail) u-both 23)
+    (assert-raw-f32-eq! (cat "trap " op " CPU_FUSED 1x16") u-body (fused-bytes! ts op 1 16 body) 16)
+    (assert-raw-f32-eq! (cat "trap " op " CPU_FUSED 1x7") u-tail (fused-bytes! ts op 1 7 tail) 7)
+    (assert-raw-f32-eq! (cat "trap " op " CPU_FUSED 1x23") u-both (fused-bytes! ts op 1 23 both) 23)
+    (assert-raw-f32-eq! (cat "trap " op " EW_CHAIN body+tail") u-both (chain-bytes! ts op both) 23)
+    (assert-raw-f32-eq! (cat "trap " op " exact edge lanes == normal daemon") (unary-bytes! sess op exact)
+                        (unary-bytes! ts op exact) 16)
+    (assert-true (cat op "(+Inf, -Inf, FLT_MAX, -FLT_MAX, -0.0) == libm limits")
+                 (and (f64= (at got 3) (nth 0 lim)) (f64= (at got 4) (nth 1 lim)) (f64= (at got 5) (nth 2 lim))
+                      (f64= (at got 6) (nth 3 lim)) (f64= (at got 8) (nth 4 lim))))
+    (assert-true (cat op "(NaN) is NaN") (num/f64-nan-p (at got 7)))))
+
+;; Runs trap-op! for each op in ops.
+(def- trap-ops-loop! ((ts rt/RtSession) (sess rt/RtSession) (ops (list str))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ops)
+    t
+    (let ((_o (trap-op! ts sess (car ops))))
+      (trap-ops-loop! ts sess (cdr ops)))))
+
+;; Runs the Gate 8 checks on a trapping daemon built with cc, then proves its traps are live.
+(def- trap-cc! ((sess rt/RtSession) (tmpdir str) (cc str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((ts (assert-ok (cat "start " tag " trapping daemon") (rt/rt-start (trap-daemon! cc tag tmpdir) "cpu"))))
+    (trap-ops-loop! ts sess (lane-ops))
+    (gemm-epi-lane-case! ts 'sigmoid (cat "trap " tag))
+    (gemm-epi-lane-case! ts 'silu (cat "trap " tag))
+    (gemm-epi-lane-case! ts 'gelu (cat "trap " tag))
+    (gemm-epi-gelu-tanh-edges! ts (cat "trap " tag))
+    (assert-no-leaks! (cat tag " trapping daemon") ts)
+    (let* ((h (assert-ok "upload -1" (rt/rt-upload-f32 ts (f32-vec-from-list (list -1.0)))))
+           (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" h))))
+           (_st (xa-try (lambda () (rt/rt-stop ts)))))
+      (assert-true (cat "control: sqrt(-1) kills the " tag " trapping daemon (traps are live)")
+                   (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok)))))
+    (print (cat "[PASS] Gate 8 (" tag "): silu/gelu/exp/tanh/sigmoid on +-Inf, +-FLT_MAX, NaN, -0.0, denormals raise no "
+                "FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO in EW_UNARY, CPU_FUSED, EW_CHAIN or GEMM_EPI (16-lane body and tail); "
+                "executors bitwise equal, exact edge lanes == normal daemon"))
+    t))
+
+;; Gate 8: GCC and Clang daemons that trap FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO survive every edge value.
+(def- gate8-fp-traps! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((gcc (sh/sys-which "gcc"))
+        (clang (sh/sys-which "clang")))
+    (if (null gcc)
+      (print "[SKIP] Gate 8 GCC trapping daemon: gcc not found")
+      (trap-cc! sess tmpdir gcc "gcc"))
+    (if (null clang)
+      (print "[SKIP] Gate 8 Clang trapping daemon: clang not found")
+      (trap-cc! sess tmpdir clang "clang"))
+    t))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -888,6 +1306,9 @@
                             (gate2-cold-compile-block! sess cache-dir)
                             (gate4a-rank1-tail! sess cache-dir)
                             (gate5-cpu-fused-wire-negative! sess cache-dir)
+                            ;; Gate 7 checks the cache stays JIT-free, so it runs before Gate 6 loads a kernel.
+                            (gate7-lane-exact! sess cache-dir)
+                            (gate8-fp-traps! sess tmpdir)
                             (gate6-legacy! sess)
                             t)))
                       (_st (rt/rt-stop sess)))
