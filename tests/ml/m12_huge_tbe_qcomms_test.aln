@@ -14,6 +14,7 @@
 (import exp.ml.num :as num)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.tensor :as ten)
+(import exp.ml.gpu_fe :as fe)
 (import exp.ml.runtime :as rt)
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.dist :as dist)
@@ -250,21 +251,63 @@
       (assert-f32-vec-exact "mmap-q4-fwd" (assert-ok "dl" (rt/rt-download-f32 sess r-q4))
                             (assert-ok "dl" (rt/rt-download-f32 sess m-q4)))
 
-      ;; 1b. Read-only mmap MUST reject TBE_BWD_ADAGRAD and TBE_BWD_ADAGRAD_SR with ERR_INVALID_ARG.
+      ;; 1b. Read-only mmap MUST reject in-place TBE_BWD_ADAGRAD / TBE_BWD_ADAGRAD_SR with ERR_INVALID_ARG,
+      ;; while out-of-place (in_place=nil) succeeds cleanly and matches RAM bit-identically (LOW-1).
       (let* ((h-acc (assert-ok "up-acc" (rt/rt-upload-f32 sess (f32-vec-make total-rows 0.0))))
              (h-dout (assert-ok "up-dout" (rt/rt-upload-f32 sess (make-f32-pattern (fx* batch (fx* num-t dim)) 0.2)))))
         (assert-err-contains "ro-mmap-bwd-inplace"
                              (rt/rt-tbe-bwd-adagrad sess hm-f32 h-acc h-dout h-ro h-idx h-bo nil
                                                     batch num-t dim 0.05 1.0e-5 0.0 0 t)
                              "ERR_INVALID_ARG")
-        (assert-err-contains "ro-mmap-bwd-outofplace"
-                             (rt/rt-tbe-bwd-adagrad sess hm-f32 h-acc h-dout h-ro h-idx h-bo nil
-                                                    batch num-t dim 0.05 1.0e-5 0.0 0 nil)
-                             "ERR_INVALID_ARG")
         (assert-err-contains "ro-mmap-bwd-sr"
                              (tbert/tbe-bwd-adagrad-sr! sess hm-bf16 h-acc h-dout h-ro h-idx h-bo nil
                                                         batch num-t dim 0.05 1.0e-5 0.0 0 t 1 42 0)
                              "ERR_INVALID_ARG")
+        ;; Out-of-place (in_place=nil) on read-only mmap allocates fresh heap outputs matching RAM.
+        (let* ((oop-mm (assert-ok "ro-mmap-bwd-oop"
+                                  (rt/rt-tbe-bwd-adagrad sess hm-f32 h-acc h-dout h-ro h-idx h-bo nil
+                                                         batch num-t dim 0.05 1.0e-5 0.01 0 nil)))
+               (oop-ram (assert-ok "ram-bwd-oop"
+                                   (rt/rt-tbe-bwd-adagrad sess h-w-f32 h-acc h-dout h-ro h-idx h-bo nil
+                                                          batch num-t dim 0.05 1.0e-5 0.01 0 nil)))
+               (v-oop-mm (assert-ok "dl-oop-mm" (rt/rt-download-f32 sess (car oop-mm))))
+               (v-oop-ram (assert-ok "dl-oop-ram" (rt/rt-download-f32 sess (car oop-ram))))
+               (a-oop-mm (assert-ok "dl-aoop-mm" (rt/rt-download-f32 sess (cdr oop-mm))))
+               (a-oop-ram (assert-ok "dl-aoop-ram" (rt/rt-download-f32 sess (cdr oop-ram)))))
+          (assert-f32-vec-exact "ro-mmap-oop-w" v-oop-ram v-oop-mm)
+          (assert-f32-vec-exact "ro-mmap-oop-acc" a-oop-ram a-oop-mm)
+          (rt/rt-free sess (car oop-mm))
+          (rt/rt-free sess (cdr oop-mm))
+          (rt/rt-free sess (car oop-ram))
+          (rt/rt-free sess (cdr oop-ram)))
+
+        ;; 1b-2. HIGH-1 regression: read-only mmap MUST be rejected as writable slice in direct
+        ;; KERNEL_LAUNCH AND in PLAN_RUN with both w:f32:p:0 and w:f32:h:<w> without crashing daemon!
+        (let* ((k-poke (assert-ok "poke-parse"
+                                  (fe/parse-kernel
+                                    '(def-kernel test-m12-ro-mmap-poke
+                                       ((out (slice f32 global mut)))
+                                       (:block (1 1 1))
+                                       (put! out (cast i64 0) 42.0)))))
+               (kid (assert-ok "load-poke" (rt/rt-kernel-load sess k-poke)))
+               (pid-p (assert-ok "plan-p"
+                                 (rt/rt-plan-create sess 1 '()
+                                   (list (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 1 1 1 0 1 w:f32:p:0")))))
+               (pid-h (assert-ok "plan-h"
+                                 (rt/rt-plan-create sess 0 '()
+                                   (list (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 1 1 1 0 1 w:f32:h:" (str hm-f32)))))))
+          (assert-err-contains "ro-mmap-direct-klaunch"
+                               (rt/rt-kernel-launch sess kid '(1 1 1) '(1 1 1) nil (list (list 'w 'f32 hm-f32)))
+                               "ERR_INVALID_ARG")
+          (assert-err-contains "ro-mmap-plan-p"
+                               (rt/rt-plan-run sess pid-p (list hm-f32) '())
+                               "ERR_INVALID_ARG")
+          (assert-err-contains "ro-mmap-plan-h"
+                               (rt/rt-plan-run sess pid-h '() '())
+                               "ERR_INVALID_ARG")
+          (assert-ok "ping-after-plan-ro" (rt/rt-ping sess))
+          (assert-ok "free-plan-p" (rt/rt-plan-free sess pid-p))
+          (assert-ok "free-plan-h" (rt/rt-plan-free sess pid-h)))
 
         ;; 1c. Writable mmap TBE_BWD_ADAGRAD matches RAM bit-identically and persists to file!
         (let* ((p-rw (sh/path-join tmpdir "tbe_f32_rw.bin"))
@@ -341,6 +384,38 @@
                            "ERR_INVALID_ARG")
       (assert-err-contains "mmap-overflow" (rt/rt-tbe-mmap-open sess p-f32 "f32" 100000000000000000 nil)
                            "ERR_INVALID_ARG"))
+
+    ;; 1d-2. MEDIUM-1 regression: external truncation to 0 after mmap MUST return ERR_IO
+    ;; cleanly (scoped SIGBUS recovery) for TBE_FWD, TBE_QUANT_FWD, and TBE_BWD_ADAGRAD,
+    ;; and daemon MUST remain alive and healthy (rt-ping OK).
+    (let* ((p-trunc (sh/path-join tmpdir "tbe_trunc.bin"))
+           (p-qtrunc (sh/path-join tmpdir "tbe_qtrunc.bin"))
+           (_wt1 (write-file p-trunc b-f32))
+           (_wt2 (write-file p-qtrunc b-q8))
+           (hm-tr (assert-ok "mmap-trunc" (rt/rt-tbe-mmap-open sess p-trunc "f32" w-numel nil)))
+           (hm-qtr (assert-ok "mmap-qtrunc" (rt/rt-tbe-mmap-open sess p-qtrunc "u8" (len b-q8) nil)))
+           (ok-fwd (assert-ok "trunc-pre-fwd" (rt/rt-tbe-fwd sess hm-tr h-ro h-idx h-bo nil batch num-t dim 0)))
+           (h-tacc (assert-ok "trunc-acc" (rt/rt-upload-f32 sess (f32-vec-make total-rows 0.0))))
+           (h-tdout (assert-ok "trunc-dout" (rt/rt-upload-f32 sess (make-f32-pattern (fx* batch (fx* num-t dim)) 0.1)))))
+      (rt/rt-free sess ok-fwd)
+      ;; Truncate both backing files externally to 0 bytes.
+      (write-file p-trunc "")
+      (write-file p-qtrunc "")
+      (assert-err-contains "trunc-tbe-fwd-sigbus"
+                           (rt/rt-tbe-fwd sess hm-tr h-ro h-idx h-bo nil batch num-t dim 0)
+                           "ERR_IO")
+      (assert-err-contains "trunc-tbe-quant-fwd-sigbus"
+                           (rt/rt-tbe-quant-fwd sess hm-qtr h-q8-p h-ro h-idx h-bo nil batch num-t dim 8 0)
+                           "ERR_IO")
+      (assert-err-contains "trunc-tbe-bwd-sigbus"
+                           (rt/rt-tbe-bwd-adagrad sess hm-tr h-tacc h-tdout h-ro h-idx h-bo nil
+                                                  batch num-t dim 0.05 1.0e-5 0.0 0 nil)
+                           "ERR_IO")
+      (assert-ok "ping-after-sigbus" (rt/rt-ping sess))
+      (rt/rt-free sess h-tdout)
+      (rt/rt-free sess h-tacc)
+      (rt/rt-free sess hm-qtr)
+      (rt/rt-free sess hm-tr))
 
     ;; 1e. Multi-GB (1.0 GiB) out-of-core mmap TBE lookup with low RSS proof.
     (let* ((big-rows 4194304)
@@ -575,6 +650,29 @@
     (rt/rt-free sess h-pi)
     (rt/rt-free sess h))
 
+  ;; LOW-4 regression: INFO accounts active_dyn_tables, active_handles, and dyn_emb_bytes,
+  ;; and excessive metadata bytes (max_rows=2^29) are rejected with ERR_RANGE before allocation.
+  (let* ((cfg-acct (de/dyn-emb-config 64 16 'f32 'lru 0.1 11))
+         (h-acct (assert-ok "acct-create" (dert/dyn-emb-create! sess cfg-acct)))
+         (info-live (assert-ok "acct-info" (rt/rt-info sess)))
+         (ah-live (s/parse-int-strict (map-get-or info-live "active_handles" "-1")))
+         (adt-live (s/parse-int-strict (map-get-or info-live "active_dyn_tables" "-1")))
+         (ab-live (s/parse-int-strict (map-get-or info-live "active_bytes" "-1")))
+         (db-live (s/parse-int-strict (map-get-or info-live "dyn_emb_bytes" "-1"))))
+    (assert-eq "dyn INFO active_handles == 1" 1 ah-live)
+    (assert-eq "dyn INFO active_dyn_tables == 1" 1 adt-live)
+    (assert-true "dyn INFO dyn_emb_bytes > 0" (fx> db-live 0))
+    (assert-true "dyn INFO active_bytes >= dyn_emb_bytes" (fx>= ab-live db-live))
+    (rt/rt-free sess h-acct)
+    (let* ((info-after (assert-ok "acct-info-after" (rt/rt-info sess)))
+           (adt-after (s/parse-int-strict (map-get-or info-after "active_dyn_tables" "-1")))
+           (db-after (s/parse-int-strict (map-get-or info-after "dyn_emb_bytes" "-1"))))
+      (assert-eq "dyn INFO active_dyn_tables == 0" 0 adt-after)
+      (assert-eq "dyn INFO dyn_emb_bytes == 0" 0 db-after)))
+  (assert-err-contains "dyn-meta-cap"
+                       (dert/dyn-emb-create! sess (de/dyn-emb-config 536870912 1 'f32 'lru 0.1 1))
+                       "ERR_RANGE")
+
   (assert-no-handles! sess "Gate 2")
   (print "  [OK] Gate 2 passed (f32/bf16, LRU/LFU exact ref parity, sparse Adagrad, churn, epochs)"))
 
@@ -643,6 +741,13 @@
                  (assert-eq "wb-bf16 exact" (dist/qcomms-wire-bytes ss rank 'bf16 row-dim) wb-bf16)
                  (assert-eq "wb-f16 exact" (dist/qcomms-wire-bytes ss rank 'f16 row-dim) wb-f16)
                  (assert-eq "wb-int8 exact" (dist/qcomms-wire-bytes ss rank 'int8 row-dim) wb-int8)
+                 ;; LOW-2 regression: f32 wire_bytes also excludes self slice consistently.
+                 (let* ((r-f32q (assert-ok "a2a-f32q" (dist/dist-all-to-all-v-quant-with-bytes! pg 4 in-t 'f32 row-dim ss rs (list rtot))))
+                        (t-f32q (car r-f32q))
+                        (wb-f32q (car (cdr (cdr r-f32q)))))
+                   (assert-eq "wb-f32 excludes self" peer-uncomp wb-f32q)
+                   (assert-eq "wb-f32 exact" (dist/qcomms-wire-bytes ss rank 'f32 row-dim) wb-f32q)
+                   (rt/rt-free sess (ten/tensor-rt-handle t-f32q)))
                  (rt/rt-free sess (ten/tensor-rt-handle t-f32))
                  (rt/rt-free sess (ten/tensor-rt-handle t-bf16))
                  (rt/rt-free sess (ten/tensor-rt-handle t-f16))
@@ -772,6 +877,154 @@
         (write-file out-path (format-sexp (list 'err (str (at res 1)))))
         1))))
 
+;; Packs a list of raw 32-bit IEEE-754 integers into a little-endian !u8-vec.
+(def fill-f32-bits-loop ((buf !u8-vec) (off i64) (bits-list (list i64))) -> !u8-vec
+  (if (null bits-list)
+    buf
+    (let* ((u (car bits-list))
+           (b0 (fxand u 255))
+           (b1 (fxand (fx/ u 256) 255))
+           (b2 (fxand (fx/ u 65536) 255))
+           (b3 (fxand (fx/ u 16777216) 255)))
+      (fill-f32-bits-loop (put (put (put (put buf off b0) (fx+ off 1) b1) (fx+ off 2) b2) (fx+ off 3) b3)
+                          (fx+ off 4) (cdr bits-list)))))
+
+;; Builds a u8-vec of raw IEEE-754 f32 bytes from a list of 32-bit integers.
+(def make-f32-from-bits (bits-list)
+  (let (((buf !u8-vec) (u8-vec-make (fx* (length bits-list) 4) 0)))
+    (fill-f32-bits-loop buf 0 bits-list)))
+
+;; MEDIUM-2 regression worker: rank0 passes NaN in peer slice (seq=1) and self slice (seq=2);
+;; both ranks MUST fail fast (< 2s vs 8s timeout) with ERR_INVALID_ARG without aborting pg,
+;; then seq=3 bf16 MUST succeed cleanly!
+(def run-worker-qcomms-nan! (rank world port rt-bin out-path) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "wn-start" (rt/rt-start rt-bin "cpu")))
+         (res
+           (xa-try
+             (lambda ()
+               (let* ((pg (assert-ok "wn-init" (dist/dist-init! sess 1 rank world "tcp" "127.0.0.1" port "qnan-tok" 8000)))
+                      (pg-id (dist/distgroup-pg-id pg))
+                      (clean-v (f32-vec-from-list '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+                      (h-clean (assert-ok "up-clean" (rt/rt-upload-f32 sess clean-v)))
+                      ;; IEEE-754 f32 bits: 1.0..7.0 and qNaN (0x7fc00000 = 2143289344).
+                      (peer-nan-bytes (make-f32-from-bits
+                                        (list (bc/f32-to-bits 1.0) (bc/f32-to-bits 2.0)
+                                              (bc/f32-to-bits 3.0) (bc/f32-to-bits 4.0)
+                                              (bc/f32-to-bits 5.0) (bc/f32-to-bits 6.0)
+                                              (bc/f32-to-bits 7.0) 2143289344)))
+                      (self-nan-bytes (make-f32-from-bits
+                                        (list 2143289344 (bc/f32-to-bits 2.0)
+                                              (bc/f32-to-bits 3.0) (bc/f32-to-bits 4.0)
+                                              (bc/f32-to-bits 5.0) (bc/f32-to-bits 6.0)
+                                              (bc/f32-to-bits 7.0) (bc/f32-to-bits 8.0))))
+                      (h-pnan (assert-ok "up-pnan" (rt/rt-upload-bytes sess "f32" 8 peer-nan-bytes)))
+                      (h-snan (assert-ok "up-snan" (rt/rt-upload-bytes sess "f32" 8 self-nan-bytes)))
+                      (in1 (if (fx= rank 0) h-pnan h-clean))
+                      (t0 (sys-time-ns))
+                      (r1 (rt/rt-dist-all-to-all-v-quant sess pg-id 1 in1 "int8" 4 '(4 4) '(4 4)))
+                      (t1 (sys-time-ns))
+                      (ms1 (f64/ (f64 (fx- t1 t0)) 1000000.0))
+                      (in2 (if (fx= rank 0) h-snan h-clean))
+                      (t2 (sys-time-ns))
+                      (r2 (rt/rt-dist-all-to-all-v-quant sess pg-id 2 in2 "int8" 4 '(4 4) '(4 4)))
+                      (t3 (sys-time-ns))
+                      (ms2 (f64/ (f64 (fx- t3 t2)) 1000000.0))
+                      ;; Next collective (seq=3, bf16) MUST succeed cleanly on the same pg!
+                      (r3 (assert-ok "post-nan-bf16"
+                                     (rt/rt-dist-all-to-all-v-quant sess pg-id 3 h-clean "bf16" 4 '(4 4) '(4 4))))
+                      (out3 (assert-ok "dl-post-nan" (rt/rt-download-f32 sess (car r3)))))
+                 (assert-err-contains "peer-nan-err" r1 "ERR_INVALID_ARG")
+                 (assert-true (cat "peer-nan fast ms=" (str ms1)) (f64< ms1 2000.0))
+                 (assert-err-contains "self-nan-err" r2 "ERR_INVALID_ARG")
+                 (assert-true (cat "self-nan fast ms=" (str ms2)) (f64< ms2 2000.0))
+                 (assert-eq "post-nan bf16 len" 8 (f32-vec-len out3))
+                 (assert-true "post-nan bf16 val0" (f64< (f64-abs (f64- (f32-vec-ref out3 0) (if (fx= rank 0) 1.0 5.0))) 0.05))
+                 (rt/rt-free sess (car r3))
+                 (rt/rt-free sess h-snan)
+                 (rt/rt-free sess h-pnan)
+                 (rt/rt-free sess h-clean)
+                 (dist/dist-destroy! pg)
+                 (assert-no-handles! sess "qcomms-nan-worker")
+                 (list 'ok rank ms1 ms2)))))
+         (_st (rt/rt-stop sess)))
+    (if (eq (at res 0) 'ok)
+      (progn (write-file out-path (format-sexp (at res 1))) 0)
+      (progn (write-file out-path (format-sexp (list 'err (str (at res 1))))) 1))))
+
+;; Fills one row of length row-dim with min, max, and mirrored test value at col 3 (AVX body) and col 16 (scalar tail).
+(def fill-bitexact-row-loop ((v !f32-vec) (base i64) (d i64) (row-dim i64) (mn f64) (mx f64) (target f64)) -> !f32-vec
+  (if (fx>= d row-dim)
+    v
+    (let ((val (cond
+                 ((fx= d 0) mn)
+                 ((fx= d 1) mx)
+                 ((or (fx= d 3) (fx= d 16) (fx= d 19)) target)
+                 (t (f64+ mn (f64* (f64- mx mn) (f64/ (f64 d) (f64 row-dim))))))))
+      (fill-bitexact-row-loop (put v (fx+ base d) val) base (fx+ d 1) row-dim mn mx target))))
+
+;; Builds nrows * row-dim f32-vec containing reviewer's exact -0.143865079 plus 31 varied boundary rows.
+(def fill-bitexact-rows-loop ((v !f32-vec) (r i64) (nrows i64) (row-dim i64)) -> !f32-vec
+  (if (fx>= r nrows)
+    v
+    (let* ((mn (if (fx= r 0) -1.0 (f64- -1.5 (f64* 0.037 (f64 r)))))
+           (mx (if (fx= r 0) 1.4313725233 (f64+ 1.1 (f64* 0.041 (f64 r)))))
+           (target (if (fx= r 0) -0.143865079 (f64+ mn (f64* (f64- mx mn) (f64/ (f64+ 0.5 (f64 (fxmod (fx* r 17) 254))) 255.0))))))
+      (fill-bitexact-rows-loop (fill-bitexact-row-loop v (fx* r row-dim) 0 row-dim mn mx target)
+                               (fx+ r 1) nrows row-dim))))
+
+;; Allocates and fills nrows * row-dim f32-vec for MEDIUM-3 bit-exact regression.
+(def make-bitexact-rows (nrows row-dim)
+  (let (((v !f32-vec) (f32-vec-make (fx* nrows row-dim) 0.0)))
+    (fill-bitexact-rows-loop v 0 nrows row-dim)))
+
+;; Verifies AVX body col 3 == scalar tail col 16 bit-for-bit across all rows in D=17 and matches D=32.
+(def check-bitexact-rows-loop (v17 v32 r nrows)
+  (if (fx>= r nrows)
+    t
+    (let* ((b17-body (bc/f32-to-bits (f32-vec-ref v17 (fx+ (fx* r 17) 3))))
+           (b17-tail (bc/f32-to-bits (f32-vec-ref v17 (fx+ (fx* r 17) 16))))
+           (b32-body (bc/f32-to-bits (f32-vec-ref v32 (fx+ (fx* r 32) 3))))
+           (b32-hi (bc/f32-to-bits (f32-vec-ref v32 (fx+ (fx* r 32) 19)))))
+      (assert-eq (cat "int8 D=17 body==tail row=" (str r)) b17-body b17-tail)
+      (assert-eq (cat "int8 D=17==D=32 body row=" (str r)) b17-body b32-body)
+      (assert-eq (cat "int8 D=32 lane3==lane19 row=" (str r)) b32-body b32-hi)
+      (check-bitexact-rows-loop v17 v32 (fx+ r 1) nrows))))
+
+;; MEDIUM-3 regression worker: verifies int8 QComms AVX-512 body vs scalar tail bit-exactness (D=17, D=32).
+(def run-worker-qcomms-bitexact! (rank world port rt-bin out-path) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "wb-start" (rt/rt-start rt-bin "cpu")))
+         (res
+           (xa-try
+             (lambda ()
+               (let* ((pg (assert-ok "wb-init" (dist/dist-init! sess 1 rank world "tcp" "127.0.0.1" port "qbe-tok" 15000)))
+                      (pg-id (dist/distgroup-pg-id pg))
+                      (nrows 32)
+                      (n17 (fx* nrows 17))
+                      (n32 (fx* nrows 32))
+                      (v17-in (make-bitexact-rows (fx* 2 nrows) 17))
+                      (v32-in (make-bitexact-rows (fx* 2 nrows) 32))
+                      (h17 (assert-ok "up-17" (rt/rt-upload-f32 sess v17-in)))
+                      (h32 (assert-ok "up-32" (rt/rt-upload-f32 sess v32-in)))
+                      (r17 (assert-ok "a2a-17" (rt/rt-dist-all-to-all-v-quant sess pg-id 1 h17 "int8" 17 (list n17 n17) (list n17 n17))))
+                      (r32 (assert-ok "a2a-32" (rt/rt-dist-all-to-all-v-quant sess pg-id 2 h32 "int8" 32 (list n32 n32) (list n32 n32))))
+                      (o17 (assert-ok "dl-17" (rt/rt-download-f32 sess (car r17))))
+                      (o32 (assert-ok "dl-32" (rt/rt-download-f32 sess (car r32))))
+                      ;; Check peer-received slice (for rank 0 that's rows [nrows..2*nrows-1] from rank 1;
+                      ;; for rank 1 that's rows [0..nrows-1] from rank 0).
+                      (peer-row0 (if (fx= rank 0) nrows 0)))
+                 (check-bitexact-rows-loop o17 o32 peer-row0 (fx+ peer-row0 nrows))
+                 (rt/rt-free sess (car r32))
+                 (rt/rt-free sess (car r17))
+                 (rt/rt-free sess h32)
+                 (rt/rt-free sess h17)
+                 (dist/dist-destroy! pg)
+                 (assert-no-handles! sess "qcomms-bitexact-worker")
+                 (list 'ok rank)))))
+         (_st (rt/rt-stop sess)))
+    (if (eq (at res 0) 'ok)
+      (progn (write-file out-path (format-sexp (at res 1))) 0)
+      (progn (write-file out-path (format-sexp (list 'err (str (at res 1))))) 1))))
+
 ;; Runs a mismatched-quant-dtype preflight worker (rank 0 uses bf16, rank 1 uses int8 -> must ERR).
 (def run-worker-qcomms-mismatch! (rank world port rt-bin out-path) (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (assert-ok "wm-start" (rt/rt-start rt-bin "cpu")))
@@ -884,6 +1137,15 @@
     (assert-err-contains "qcomms-indivisible-int8"
                          (dist/dist-all-to-all-v-quant! pg1 1 t1 'int8 4 '(10) '(10) '(10))
                          "divisible")
+    ;; LOW-3 regression: int8 with row_dim < 3 rejected cleanly at both client and daemon.
+    (assert-err-contains "qcomms-tiny-rowdim-client"
+                         (dist/dist-all-to-all-v-quant! pg1 1 t1 'int8 2 '(10) '(10) '(10))
+                         "row-dim >= 3")
+    (let ((ht1 (assert-ok "up-t1" (rt/rt-upload-f32 sess (make-f32-pattern 10 0.1)))))
+      (assert-err-contains "qcomms-tiny-rowdim-rt"
+                           (rt/rt-dist-all-to-all-v-quant sess 1 1 ht1 "int8" 2 '(10) '(10))
+                           "ERR_INVALID_ARG")
+      (rt/rt-free sess ht1))
     (dist/dist-destroy! pg1))
 
   ;; Multi-process direct QComms AllToAllv W=2 and W=4.
@@ -903,6 +1165,16 @@
     (assert-eq "mm rank0 ok" 'ok (car (car mm)))
     (assert-eq "mm rank1 ok" 'ok (car (car (cdr mm)))))
 
+  ;; MEDIUM-2 regression: W=2 int8 NaN fails fast on both ranks, pg stays healthy for next bf16!
+  (let ((nr (run-workers! self-bin rt-bin tmpdir "qnan_w2" "qcomms-nan" 2 (fx+ base-port 12))))
+    (assert-eq "nan rank0 ok" 'ok (car (car nr)))
+    (assert-eq "nan rank1 ok" 'ok (car (car (cdr nr)))))
+
+  ;; MEDIUM-3 regression: W=2 int8 AVX-512 body vs scalar tail bit-exactness (D=17, D=32).
+  (let ((br (run-workers! self-bin rt-bin tmpdir "qbe_w2" "qcomms-bitexact" 2 (fx+ base-port 14))))
+    (assert-eq "bitexact rank0 ok" 'ok (car (car br)))
+    (assert-eq "bitexact rank1 ok" 'ok (car (car (cdr br)))))
+
   (assert-no-handles! sess "Gate 3")
   (print "  [OK] Gate 3 passed (bf16/f16 2.0x, int8 3.56x wire reduction, W=2 & W=4 sharded fwd+bwd, mismatch guard)"))
 
@@ -921,6 +1193,8 @@
           ((equal scenario "qcomms-a2a") (run-worker-qcomms-a2a! rank world port rt-bin out-path))
           ((equal scenario "sharded-quant") (run-worker-sharded-quant! rank world port rt-bin out-path))
           ((equal scenario "qcomms-mismatch") (run-worker-qcomms-mismatch! rank world port rt-bin out-path))
+          ((equal scenario "qcomms-nan") (run-worker-qcomms-nan! rank world port rt-bin out-path))
+          ((equal scenario "qcomms-bitexact") (run-worker-qcomms-bitexact! rank world port rt-bin out-path))
           (t (error (cat "unknown worker scenario: " scenario)))))
       (let* ((rt-cli (cli-flag-or argv "--rt-bin" ""))
              (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
