@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 97 fns, 16 structs | 37 effectful]
-// effects: spawn=4
+// [Alien pure view (js) | 143 fns, 21 structs | 70 effectful]
+// effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -79,11 +79,13 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_ws
 
-// export: wsconn, wsmessage, wsserver, wsopts, make-wsopts, wsopts-max-frame-bytes, wsopts-read-timeout-ms, wsopts-write-timeout-ms, wsopts-accept-poll-ms, wsmessage-kind, wsmessage-data, wsmessage-code, wsconn-path, wsconn-headers, wsconn-is-client, wsconn-max-frame-bytes, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, acr-ws-rand-bytes, acr-ws-default-opts, acr-ws-upgrade, acr-ws-serve-opts, acr-ws-serve, acr-ws-port, acr-ws-stop, acr-ws-connect-opts, acr-ws-connect, acr-ws-send-text, acr-ws-send-binary, acr-ws-send-fragment, acr-ws-ping, acr-ws-recv, acr-ws-recv-timeout, acr-ws-close
+// export: wsconn, wsmessage, wsserver, wsopts, make-wsopts, wsopts-max-frame-bytes, wsopts-read-timeout-ms, wsopts-write-timeout-ms, wsopts-accept-poll-ms, wsmessage-kind, wsmessage-data, wsmessage-code, wsconn-path, wsconn-headers, wsconn-is-client, wsconn-max-frame-bytes, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, acr-ws-rand-bytes, acr-ws-default-opts, acr-ws-upgrade, acr-ws-serve-opts, acr-ws-serve, acr-ws-port, acr-ws-stop, acr-ws-connect-opts, acr-ws-connect, acr-ws-send-text, acr-ws-send-binary, acr-ws-send-fragment, acr-ws-ping, acr-ws-recv, acr-ws-recv-timeout, acr-ws-close, acr-wss-serve, acr-wss-serve-opts, acr-wss-connect-pinned, acr-wss-connect-ca
 
 // import acr_net as net
 
 // import acr_supervisor as sup
+
+// import acr_tls as tls
 
 /**
  * Configuration options for WebSocket servers, upgrades, and clients.
@@ -151,29 +153,41 @@ class AcrWs__WsServer {
 /** @typedef {(AcrWs__WsWriterReply | AcrWs__WsReaderReply)} AcrWs__WsConnReply */
 
 /** Messages sent to a connection's dedicated writer actor. */
-/** @typedef {{ tag: "AcrWs__WsWriteFrame", replyTo: Pid<AcrWs__WsWriterReply>, opcode: bigint, fin: boolean, payload: string } | { tag: "AcrWs__WsWriteClose", replyTo: Pid<AcrWs__WsWriterReply>, code: bigint, reason: string, shutdownFd: boolean } | { tag: "AcrWs__WsWriterStop", replyTo: Pid<AcrWs__WsWriterReply> }} AcrWs__WsWriterCmd */
+/** @typedef {{ tag: "AcrWs__WsWriteFrame", replyTo: Pid<AcrWs__WsWriterReply>, opcode: bigint, fin: boolean, payload: string } | { tag: "AcrWs__WsWriteClose", replyTo: Pid<AcrWs__WsWriterReply>, code: bigint, reason: string, shutdownFd: boolean } | { tag: "AcrWs__WsWriterStop", replyTo: Pid<AcrWs__WsWriterReply> } | { tag: "AcrWs__WsWriteKeyUpdate" }} AcrWs__WsWriterCmd */
 /** @param {Pid<AcrWs__WsWriterReply>} replyTo @param {bigint} opcode @param {boolean} fin @param {string} payload @returns {AcrWs__WsWriterCmd} */
 function AcrWs__WsWriteFrame(replyTo, opcode, fin, payload) { return { tag: "AcrWs__WsWriteFrame", replyTo, opcode, fin, payload }; }
 /** @param {Pid<AcrWs__WsWriterReply>} replyTo @param {bigint} code @param {string} reason @param {boolean} shutdownFd @returns {AcrWs__WsWriterCmd} */
 function AcrWs__WsWriteClose(replyTo, code, reason, shutdownFd) { return { tag: "AcrWs__WsWriteClose", replyTo, code, reason, shutdownFd }; }
 /** @param {Pid<AcrWs__WsWriterReply>} replyTo @returns {AcrWs__WsWriterCmd} */
 function AcrWs__WsWriterStop(replyTo) { return { tag: "AcrWs__WsWriterStop", replyTo }; }
+/** @returns {AcrWs__WsWriterCmd} */
+function AcrWs__WsWriteKeyUpdate() { return { tag: "AcrWs__WsWriteKeyUpdate" }; }
 
 /** Reply from writer actor confirming whether the frame/close completed, tagged with writer pid. */
 /** @typedef {{ tag: "AcrWs__WsWriteAck", from: Pid<AcrWs__WsWriterCmd>, ok: boolean, alreadyClosed: boolean }} AcrWs__WsWriterReply */
 /** @param {Pid<AcrWs__WsWriterCmd>} from @param {boolean} ok @param {boolean} alreadyClosed @returns {AcrWs__WsWriterReply} */
 function AcrWs__WsWriteAck(from, ok, alreadyClosed) { return { tag: "AcrWs__WsWriteAck", from, ok, alreadyClosed }; }
 
-/** Messages sent to a connection's dedicated reader actor. */
-/** @typedef {{ tag: "AcrWs__WsReadMsg", replyTo: Pid<AcrWs__WsReaderReply>, timeoutMs: bigint } | { tag: "AcrWs__WsReaderDrainClose", replyTo: Pid<AcrWs__WsReaderReply>, timeoutMs: bigint } | { tag: "AcrWs__WsReaderStop", replyTo: Pid<AcrWs__WsReaderReply> }} AcrWs__WsReaderCmd */
+/**
+ * Messages sent to a connection's dedicated reader actor.
+ * WsReaderPumpData / WsReaderPumpEof carry decrypted plaintext from a WSS connection's TLS pump.
+ */
+/** @typedef {{ tag: "AcrWs__WsReadMsg", replyTo: Pid<AcrWs__WsReaderReply>, timeoutMs: bigint } | { tag: "AcrWs__WsReaderDrainClose", replyTo: Pid<AcrWs__WsReaderReply>, timeoutMs: bigint } | { tag: "AcrWs__WsReaderStop", replyTo: Pid<AcrWs__WsReaderReply> } | { tag: "AcrWs__WsReaderPumpData", chunk: string } | { tag: "AcrWs__WsReaderPumpEof" }} AcrWs__WsReaderCmd */
 /** @param {Pid<AcrWs__WsReaderReply>} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
 function AcrWs__WsReadMsg(replyTo, timeoutMs) { return { tag: "AcrWs__WsReadMsg", replyTo, timeoutMs }; }
 /** @param {Pid<AcrWs__WsReaderReply>} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
 function AcrWs__WsReaderDrainClose(replyTo, timeoutMs) { return { tag: "AcrWs__WsReaderDrainClose", replyTo, timeoutMs }; }
 /** @param {Pid<AcrWs__WsReaderReply>} replyTo @returns {AcrWs__WsReaderCmd} */
 function AcrWs__WsReaderStop(replyTo) { return { tag: "AcrWs__WsReaderStop", replyTo }; }
+/** @param {string} chunk @returns {AcrWs__WsReaderCmd} */
+function AcrWs__WsReaderPumpData(chunk) { return { tag: "AcrWs__WsReaderPumpData", chunk }; }
+/** @returns {AcrWs__WsReaderCmd} */
+function AcrWs__WsReaderPumpEof() { return { tag: "AcrWs__WsReaderPumpEof" }; }
 
-/** Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid. */
+/**
+ * Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
+ * Callers drain stale answers and kill a reader that misses its deadline, so tags never go stale.
+ */
 /** @typedef {{ tag: "AcrWs__WsReadAns", from: Pid<AcrWs__WsReaderCmd>, msg: (AcrWs__WsMessage | null) }} AcrWs__WsReaderReply */
 /** @param {Pid<AcrWs__WsReaderCmd>} from @param {(AcrWs__WsMessage | null)} msg @returns {AcrWs__WsReaderReply} */
 function AcrWs__WsReadAns(from, msg) { return { tag: "AcrWs__WsReadAns", from, msg }; }
@@ -1258,10 +1272,27 @@ function acr_ws__readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs) {
   return null;
 }
 
+/** Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous). */
+// local
+/** @caps !actors @returns {boolean} */
+function acr_ws__wsFlushWriteAcks() {
+  const __xar_msg = recvTimeout(0n); // recv-match
+  if (__xar_msg === null) {
+    return true;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
+      return acr_ws__wsFlushWriteAcks();
+    }
+    return null;
+  }
+}
+
 /** Synchronously request writer actor to transmit one frame, returning t on success. */
 // local
 /** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} opcode @param {boolean} fin @param {string} payload @caps !actors @returns {boolean} */
 function acr_ws__writerSendFrame(writer, opcode, fin, payload) {
+  acr_ws__wsFlushWriteAcks();
   const me = self();
   send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload));
   const __xar_msg = recvTimeout(30000n); // recv-match
@@ -1284,6 +1315,7 @@ function acr_ws__writerSendFrame(writer, opcode, fin, payload) {
 // local
 /** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} code @param {string} reason @param {boolean} shutdownFd @caps !actors @returns {AcrWs__WsWriterReply} */
 function acr_ws__writerSendCloseAck(writer, code, reason, shutdownFd) {
+  acr_ws__wsFlushWriteAcks();
   const me = self();
   send(writer, AcrWs__WsWriteClose(me, code, reason, shutdownFd));
   const __xar_msg = recvTimeout(15000n); // recv-match
@@ -1514,6 +1546,30 @@ function acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, 
 }
 
 /**
+ * After this side sent Close, keep reading (discarding in-flight data and Pong messages) until the
+ * peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
+ */
+// local
+/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} deadlineNs @caps (!io !actors) @returns {(AcrWs__WsMessage | null)} */
+function acr_ws__wsDrainCloseLoop(fd, buf, isClient, maxFrameBytes, writer, deadlineNs) {
+  const remMs = al_div((deadlineNs - sysTimeNs()), 1000000n);
+  if ((remMs <= 0n)) {
+    return null;
+  } else {
+    const step = acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, remMs, writer, 0n, 0n, null);
+    const msg = acr_ws__wsreadstepMsg(step);
+    if (((msg === null) || al_truthy(acr_ws__wsreadstepTerminal(step)))) {
+      return msg;
+    } else if ((al_eq(acr_ws__wsmessageKind(msg), sym("close")) ||
+      al_eq(acr_ws__wsmessageKind(msg), sym("error")))) {
+      return msg;
+    } else {
+      return acr_ws__wsDrainCloseLoop(fd, acr_ws__wsreadstepNextBuf(step), isClient, maxFrameBytes, writer, deadlineNs);
+    }
+  }
+}
+
+/**
  * Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
  * Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
  */
@@ -1550,8 +1606,8 @@ function acr_ws__wsReaderLoop(fd, buf, isClient, maxFrameBytes, writer, closed, 
       send(replyTo, AcrWs__WsReadAns(rself, null));
       return sym("stopped");
     } else {
-      const step = acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0n, 0n, null);
-      send(replyTo, AcrWs__WsReadAns(rself, acr_ws__wsreadstepMsg(step)));
+      const msg = acr_ws__wsDrainCloseLoop(fd, buf, isClient, maxFrameBytes, writer, (sysTimeNs() + (timeoutMs * 1000000n)));
+      send(replyTo, AcrWs__WsReadAns(rself, msg));
       return sym("stopped");
     }
   }
@@ -1812,14 +1868,57 @@ function acr_ws__acrWsPing(conn, payload) {
   }
 }
 
+/** Discard reader answers left over from an earlier call; receives are synchronous, so none are current. */
+// local
+/** @caps !actors @returns {boolean} */
+function acr_ws__wsFlushReadAnswers() {
+  const __xar_msg = recvTimeout(0n); // recv-match
+  if (__xar_msg === null) {
+    return true;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns")) {
+      return acr_ws__wsFlushReadAnswers();
+    }
+    return null;
+  }
+}
+
+/**
+ * Retire a reader that missed its answer deadline: kill it, wait for its 'down so it can send nothing
+ * more, then drop any answer it sent meanwhile, so a late answer can never satisfy a later receive.
+ */
+// local
+/** @param {Pid<AcrWs__WsReaderCmd>} reader @caps !actors @returns {boolean} */
+function acr_ws__wsAbandonReader(reader) {
+  monitor(reader);
+  sup.exitActor(reader, sym("kill"));
+  {
+    const __xar_msg = recvTimeout(1000n); // recv-match
+    if (__xar_msg === null) {
+      null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+        ((p) => al_equal(p, reader))(head(tail(__xar_m))))) {
+        const p = head(tail(__xar_m));
+        true;
+      }
+    }
+  }
+  return acr_ws__wsFlushReadAnswers();
+}
+
 /**
  * Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
- * Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout.
+ * Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
+ * answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
  */
 /** @param {AcrWs__WsConn} conn @param {bigint} timeoutMs @caps !actors @returns {(AcrWs__WsMessage | null)} */
 function acr_ws__acrWsRecvTimeout(conn, timeoutMs) {
   const me = self();
   const reader = acr_ws__wsconnReader(conn);
+  acr_ws__wsFlushReadAnswers();
   send(reader, AcrWs__WsReadMsg(me, timeoutMs));
   if ((timeoutMs < 0n)) {
     const __xar_msg = recv(); // recv-match
@@ -1834,6 +1933,7 @@ function acr_ws__acrWsRecvTimeout(conn, timeoutMs) {
   } else {
     const __xar_msg = recvTimeout(al_wrap((timeoutMs + 5000n))); // recv-match
     if (__xar_msg === null) {
+      acr_ws__wsAbandonReader(reader);
       return null;
     } else {
       const __xar_m = __xar_msg[1];
@@ -1856,8 +1956,37 @@ function acr_ws__acrWsRecv(conn) {
 }
 
 /**
+ * Abandon a wedged Close handshake: kill the reader (and with it any TLS pump) and queue WsWriterStop,
+ * which the writer runs as soon as its bounded in-progress write returns, closing the socket exactly once.
+ */
+// local
+/** @param {AcrWs__WsConn} conn @caps !actors @returns {boolean} */
+function acr_ws__wsForceTeardown(conn) {
+  const me = self();
+  const writer = acr_ws__wsconnWriter(conn);
+  const reader = acr_ws__wsconnReader(conn);
+  sup.exitActor(reader, sym("kill"));
+  send(writer, AcrWs__WsWriterStop(me));
+  {
+    const __xar_msg = recvTimeout(1000n); // recv-match
+    if (__xar_msg === null) {
+      null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+        ((p) => al_equal(p, reader))(head(tail(__xar_m))))) {
+        const p = head(tail(__xar_m));
+        true;
+      }
+    }
+  }
+  return acr_ws__wsFlushReadAnswers();
+}
+
+/**
  * Perform a clean, idempotent RFC 6455 Close handshake (validating UTF-8 reason and wire close code),
- * stop helper actors, drain monitor notices, and close fd.
+ * stop helper actors, drain monitor notices, and close fd. Returns nil for an invalid code/reason or
+ * when the writer could not finish within 5 s (the connection is then torn down forcibly).
  */
 /** @param {AcrWs__WsConn} conn @param {bigint} code @param {string} reason @caps !actors @returns {boolean} */
 function acr_ws__acrWsClose(conn, code, reason) {
@@ -1869,6 +1998,8 @@ function acr_ws__acrWsClose(conn, code, reason) {
     const me = self();
     const writer = acr_ws__wsconnWriter(conn);
     const reader = acr_ws__wsconnReader(conn);
+    acr_ws__wsFlushReadAnswers();
+    acr_ws__wsFlushWriteAcks();
     monitor(writer);
     monitor(reader);
     send(writer, AcrWs__WsWriteClose(me, code, reason, null));
@@ -1913,6 +2044,9 @@ function acr_ws__acrWsClose(conn, code, reason) {
         }
       }
       return true;
+    } else if (al_eq(wState, sym("timeout"))) {
+      acr_ws__wsForceTeardown(conn);
+      return null;
     } else {
       if (al_eq(wState, sym("sent"))) {
         send(reader, AcrWs__WsReaderDrainClose(me, 500n));
@@ -1920,20 +2054,31 @@ function acr_ws__acrWsClose(conn, code, reason) {
         send(reader, AcrWs__WsReaderStop(me));
       }
       {
-        const __xar_msg = recvTimeout(600n); // recv-match
-        if (__xar_msg === null) {
+        const answered = (() => {
+          const __xar_msg = recvTimeout(1500n); // recv-match
+          if (__xar_msg === null) {
+            return null;
+          } else {
+            const __xar_m = __xar_msg[1];
+            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns")) {
+              const from = __xar_m.from;
+              if (al_equal(from, reader)) {
+                return true;
+              }
+            }
+            if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+              const p = head(tail(__xar_m));
+              if (al_equal(p, reader)) {
+                return true;
+              }
+            }
+            return null;
+          }
+        })();
+        if (al_truthy(answered)) {
           null;
         } else {
-          const __xar_m = __xar_msg[1];
-          if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReadAns") &&
-            ((from) => al_equal(from, reader))(__xar_m.from))) {
-            const from = __xar_m.from;
-            true;
-          } else if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
-            ((p) => al_equal(p, reader))(head(tail(__xar_m))))) {
-            const p = head(tail(__xar_m));
-            true;
-          }
+          sup.exitActor(reader, sym("kill"));
         }
       }
       send(writer, AcrWs__WsWriterStop(me));
@@ -1980,6 +2125,7 @@ function acr_ws__acrWsClose(conn, code, reason) {
           }
         }
       }
+      acr_ws__wsFlushReadAnswers();
       return true;
     }
   }
@@ -2290,5 +2436,1162 @@ function acr_ws__acrWsStop(srv) {
     }
   }
   return true;
+}
+
+/** Result of reading an HTTP Upgrade header block from a TLS stream; both carry the latest TLS state. */
+/** @typedef {{ _tag: "AcrWs__WssTlsHdrOk", tconn: tls.Tlsconnection, block: string, rest: string } | { _tag: "AcrWs__WssTlsHdrErr", tconn: tls.Tlsconnection, tag: string, detail: string }} AcrWs__WssTlsHdr */
+/** @param {tls.Tlsconnection} tconn @param {string} block @param {string} rest @returns {AcrWs__WssTlsHdr} */
+function AcrWs__WssTlsHdrOk(tconn, block, rest) { return { _tag: "AcrWs__WssTlsHdrOk", tconn, block, rest }; }
+/** @param {tls.Tlsconnection} tconn @param {string} tag @param {string} detail @returns {AcrWs__WssTlsHdr} */
+function AcrWs__WssTlsHdrErr(tconn, tag, detail) { return { _tag: "AcrWs__WssTlsHdrErr", tconn, tag, detail }; }
+
+/**
+ * Result of parsing one WebSocket frame from buffered plaintext: bytes still needed past the offset,
+ * a complete frame and the bytes it used, or a protocol error with its close code.
+ */
+/** @typedef {{ tag: "AcrWs__WssParseNeed", need: bigint } | { tag: "AcrWs__WssParseFrame", fin: boolean, opcode: bigint, payload: string, used: bigint } | { tag: "AcrWs__WssParseErr", code: bigint, detail: string }} AcrWs__WssParse */
+/** @param {bigint} need @returns {AcrWs__WssParse} */
+function AcrWs__WssParseNeed(need) { return { tag: "AcrWs__WssParseNeed", need }; }
+/** @param {boolean} fin @param {bigint} opcode @param {string} payload @param {bigint} used @returns {AcrWs__WssParse} */
+function AcrWs__WssParseFrame(fin, opcode, payload, used) { return { tag: "AcrWs__WssParseFrame", fin, opcode, payload, used }; }
+/** @param {bigint} code @param {string} detail @returns {AcrWs__WssParse} */
+function AcrWs__WssParseErr(code, detail) { return { tag: "AcrWs__WssParseErr", code, detail }; }
+
+/** Messages accepted by a WSS TLS pump actor: credits returned by the reader as it consumes chunks. */
+/** @typedef {{ tag: "AcrWs__WssPumpCredit", n: bigint }} AcrWs__WssPumpCmd */
+/** @param {bigint} n @returns {AcrWs__WssPumpCmd} */
+function AcrWs__WssPumpCredit(n) { return { tag: "AcrWs__WssPumpCredit", n }; }
+
+/**
+ * WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
+ * count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+ */
+class AcrWs__WssRd {
+  constructor(buf, off, pend, pendLen, need, fragOp, fragLen, fragParts, fragCount, eof, closed) {
+    this.buf = buf;
+    this.off = off;
+    this.pend = pend;
+    this.pendLen = pendLen;
+    this.need = need;
+    this.fragOp = fragOp;
+    this.fragLen = fragLen;
+    this.fragParts = fragParts;
+    this.fragCount = fragCount;
+    this.eof = eof;
+    this.closed = closed;
+    Object.freeze(this);
+  }
+}
+
+/** One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF). */
+class AcrWs__WssRdOut {
+  constructor(st, msg) {
+    this.st = st;
+    this.msg = msg;
+    Object.freeze(this);
+  }
+}
+
+/** Extract the underlying TCP socket descriptor from a TLSConnection. */
+// local
+/** @param {tls.Tlsconnection} conn @returns {bigint} */
+function acr_ws__wssTlsFd(conn) {
+  const __xar_m = conn;
+  if (false) {
+    return f;
+  }
+  return null;
+}
+
+/**
+ * Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
+ * is applied, which lets the pump notice an update the writer may owe.
+ */
+// local
+/** @param {tls.Tlsconnection} conn @returns {string} */
+function acr_ws__wssPeerSecret(conn) {
+  const __xar_m = conn;
+  if (false) {
+    if (al_truthy(client)) {
+      return sSecret;
+    } else {
+      return cSecret;
+    }
+  }
+  return null;
+}
+
+/** True when the TLS state records that this endpoint owes the peer a KeyUpdate. */
+// local
+/** @param {tls.Tlsconnection} conn @returns {boolean} */
+function acr_ws__wssUpdateOwedP(conn) {
+  return tls.acrTlsUpdateOwed(conn);
+}
+
+/** Write complete plaintext data through TLS, returning the updated connection or nil (socket closed). */
+// local
+/** @param {tls.Tlsconnection} conn @param {string} data @caps !io @returns {(tls.Tlsconnection | null)} */
+function acr_ws__wssTlsWriteAll(conn, data) {
+  return tls.acrTlsWrite(conn, data);
+}
+
+/** Milliseconds left before an absolute deadline (at least 1 while time remains, 0 once expired). */
+// local
+/** @param {bigint} deadlineNs @caps !io @returns {bigint} */
+function acr_ws__wssMsLeft(deadlineNs) {
+  const left = (deadlineNs - sysTimeNs());
+  if ((left <= 0n)) {
+    return 0n;
+  } else {
+    return (al_div(left, 1000000n) + 1n);
+  }
+}
+
+/** Absolute deadline for a relative timeout, or -1 for an infinite (negative) timeout. */
+// local
+/** @param {bigint} timeoutMs @caps !io @returns {bigint} */
+function acr_ws__wssDeadline(timeoutMs) {
+  if ((timeoutMs < 0n)) {
+    return -1n;
+  } else {
+    return (sysTimeNs() + (timeoutMs * 1000000n));
+  }
+}
+
+/**
+ * Read HTTP headers from TLS until "\r\n\r\n" (bounded by max-bytes and one absolute deadline). A nil
+ * TLS read is terminal, so every error returns the latest state for the caller to close.
+ */
+// local
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} maxBytes @param {bigint} deadlineNs @param {bigint} scanFrom @param {bigint} emptyBudget @caps !io @returns {AcrWs__WssTlsHdr} */
+function acr_ws__wssTlsReadHttpHdr(conn, buf, maxBytes, deadlineNs, scanFrom, emptyBudget) {
+  const blen = al_len(buf);
+  const idx = ((blen === 0n) ? -1n : stringFind(buf, "\r\n\r\n", scanFrom));
+  if ((idx >= 0n)) {
+    if ((idx > maxBytes)) {
+      return AcrWs__WssTlsHdrErr(conn, sym("too-large"), "header too large");
+    } else {
+      const after = al_wrap((idx + 4n));
+      return AcrWs__WssTlsHdrOk(conn, al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
+    }
+  } else if ((blen >= al_wrap((maxBytes + 4n)))) {
+    return AcrWs__WssTlsHdrErr(conn, sym("too-large"), "header too large");
+  } else {
+    const ms = acr_ws__wssMsLeft(deadlineNs);
+    if ((ms <= 0n)) {
+      return AcrWs__WssTlsHdrErr(conn, sym("timeout"), "header read timeout");
+    } else {
+      const rd = tls.acrTlsRead(conn, ms);
+      if ((rd === null)) {
+        return AcrWs__WssTlsHdrErr(conn, sym("eof"), "tls read failed");
+      } else if ((!stringp(tail(rd)))) {
+        return AcrWs__WssTlsHdrErr(head(rd), sym("eof"), "unexpected eof in headers");
+      } else if ((al_len(tail(rd)) === 0n)) {
+        if ((emptyBudget <= 0n)) {
+          return AcrWs__WssTlsHdrErr(head(rd), sym("eof"), "empty record flood");
+        } else {
+          return acr_ws__wssTlsReadHttpHdr(head(rd), buf, maxBytes, deadlineNs, scanFrom, al_wrap((emptyBudget - 1n)));
+        }
+      } else {
+        return acr_ws__wssTlsReadHttpHdr(head(rd), (buf + tail(rd)), maxBytes, deadlineNs, ((blen > 3n) ? al_wrap((blen - 3n)) : 0n), 32n);
+      }
+    }
+  }
+}
+
+/** Finish parsing once header and payload length are known: wait for the whole frame, then unmask it. */
+// local
+/** @param {string} buf @param {bigint} off @param {bigint} n @param {boolean} fin @param {bigint} opcode @param {boolean} masked @param {bigint} hlen @param {bigint} plen @returns {AcrWs__WssParse} */
+function acr_ws__wssParseBody(buf, off, n, fin, opcode, masked, hlen, plen) {
+  const mlen = (al_truthy(masked) ? 4n : 0n);
+  const total = al_wrap((al_wrap((hlen + mlen)) + plen));
+  if ((n < total)) {
+    return AcrWs__WssParseNeed(total);
+  } else {
+    const pstart = al_wrap((off + al_wrap((hlen + mlen))));
+    const raw = al_sub(buf, pstart, al_wrap((pstart + plen)));
+    return AcrWs__WssParseFrame(
+      fin,
+      opcode,
+      (
+        al_truthy(masked)
+          ? acr_ws__wsXorMask(raw, al_sub(buf, al_wrap((off + hlen)), al_wrap((off + al_wrap((hlen + 4n))))))
+          : raw
+      ),
+      total
+    );
+  }
+}
+
+/**
+ * Parse and validate one RFC 6455 frame at buf[off..]: RSV, opcode, control-frame FIN and length,
+ * mask direction, minimal length encoding, and max-frame-bytes, reporting errors as soon as known.
+ */
+// local
+/** @param {string} buf @param {bigint} off @param {boolean} isClient @param {bigint} maxFrameBytes @returns {AcrWs__WssParse} */
+function acr_ws__wssParseFrame(buf, off, isClient, maxFrameBytes) {
+  const n = al_wrap((al_len(buf) - off));
+  if ((n < 2n)) {
+    return AcrWs__WssParseNeed(2n);
+  } else {
+    const b0 = al_at(buf, off);
+    const b1 = al_at(buf, al_wrap((off + 1n)));
+    const fin = al_bool((!((b0 & 128n) === 0n)));
+    const rsv = (b0 & 112n);
+    const opcode = (b0 & 15n);
+    const masked = al_bool((!((b1 & 128n) === 0n)));
+    const len7 = (b1 & 127n);
+    const isCtrl = al_bool((opcode >= 8n));
+    const hlen = ((len7 === 126n) ? 4n : ((len7 === 127n) ? 10n : 2n));
+    if ((!(rsv === 0n))) {
+      return AcrWs__WssParseErr(1002n, "non-zero RSV bits");
+    } else if ((!al_truthy(acr_ws__wsValidOpcodeP(opcode)))) {
+      return AcrWs__WssParseErr(1002n, "unsupported opcode");
+    } else if ((al_truthy(isCtrl) && (!al_truthy(fin)))) {
+      return AcrWs__WssParseErr(1002n, "fragmented control frame");
+    } else if ((al_truthy(isCtrl) && (len7 > 125n))) {
+      return AcrWs__WssParseErr(1002n, "control frame payload > 125");
+    } else if (((!al_truthy(isClient)) && (!al_truthy(masked)))) {
+      return AcrWs__WssParseErr(1002n, "unmasked client frame");
+    } else if ((al_truthy(isClient) && al_truthy(masked))) {
+      return AcrWs__WssParseErr(1002n, "masked server frame");
+    } else if ((len7 <= 125n)) {
+      if ((len7 > maxFrameBytes)) {
+        return AcrWs__WssParseErr(1009n, "frame exceeds max-frame-bytes");
+      } else {
+        return acr_ws__wssParseBody(buf, off, n, fin, opcode, masked, 2n, len7);
+      }
+    } else if ((n < hlen)) {
+      return AcrWs__WssParseNeed(hlen);
+    } else if ((len7 === 126n)) {
+      const plen = acr_ws__u16BeAt(buf, al_wrap((off + 2n)));
+      if ((plen < 126n)) {
+        return AcrWs__WssParseErr(1002n, "non-minimal 16-bit payload length");
+      } else if ((plen > maxFrameBytes)) {
+        return AcrWs__WssParseErr(1009n, "frame exceeds max-frame-bytes");
+      } else {
+        return acr_ws__wssParseBody(buf, off, n, fin, opcode, masked, 4n, plen);
+      }
+    } else {
+      const hi = acr_ws__u32BeAt(buf, al_wrap((off + 2n)));
+      const lo = acr_ws__u32BeAt(buf, al_wrap((off + 6n)));
+      const maxHi = (maxFrameBytes >> 32n);
+      const maxLo = (maxFrameBytes & 4294967295n);
+      if ((!((hi & 2147483648n) === 0n))) {
+        return AcrWs__WssParseErr(1002n, "64-bit payload length has MSB set");
+      } else if (((hi === 0n) && (lo < 65536n))) {
+        return AcrWs__WssParseErr(1002n, "non-minimal 64-bit payload length");
+      } else if (((hi > maxHi) || ((hi === maxHi) && (lo > maxLo)))) {
+        return AcrWs__WssParseErr(1009n, "frame exceeds max-frame-bytes");
+      } else {
+        return acr_ws__wssParseBody(buf, off, n, fin, opcode, masked, 10n, (al_wrap((hi << 32n)) | lo));
+      }
+    }
+  }
+}
+
+/** Maximum frames (including empty continuations) in one fragmented message. */
+// local
+/** @returns {bigint} */
+function acr_ws__wssMaxFragments() {
+  return 65536n;
+}
+
+/** Plaintext chunks the pump may forward before it must wait for reader credit. */
+// local
+/** @returns {bigint} */
+function acr_ws__wssPumpWindow() {
+  return 16n;
+}
+
+/** Fresh reader state holding the plaintext left over from the HTTP upgrade. */
+// local
+/** @param {string} leftover @returns {AcrWs__WssRd} */
+function acr_ws__wssRdInit(leftover) {
+  return acr_ws__makeWssrd(leftover, 0n, null, 0n, 2n, 0n, 0n, null, 0n, null, null);
+}
+
+/** Copy a reader state with new buffer position, need, and fragment state. */
+// local
+/** @param {AcrWs__WssRd} st @param {string} buf @param {bigint} off @param {bigint} need @param {bigint} fragOp @param {bigint} fragLen @param {readonly string[]} fragParts @param {bigint} fragCount @returns {AcrWs__WssRd} */
+function acr_ws__wssRdWith(st, buf, off, need, fragOp, fragLen, fragParts, fragCount) {
+  return acr_ws__makeWssrd(
+    buf,
+    off,
+    acr_ws__wssrdPend(st),
+    acr_ws__wssrdPendLen(st),
+    need,
+    fragOp,
+    fragLen,
+    fragParts,
+    fragCount,
+    acr_ws__wssrdEof(st),
+    acr_ws__wssrdClosed(st)
+  );
+}
+
+/** Terminal reader state: every buffer released and further reads answered with nil. */
+// local
+/** @param {AcrWs__WssRd} st @returns {AcrWs__WssRd} */
+function acr_ws__wssRdClosed(st) {
+  return acr_ws__makeWssrd("", 0n, null, 0n, 2n, 0n, 0n, null, 0n, true, true);
+}
+
+/** Join pending chunks onto the unread tail of buf in one copy. */
+// local
+/** @param {AcrWs__WssRd} st @returns {AcrWs__WssRd} */
+function acr_ws__wssRdCompact(st) {
+  const buf = acr_ws__wssrdBuf(st);
+  const tail_2 = al_sub(buf, acr_ws__wssrdOff(st), al_len(buf));
+  return acr_ws__makeWssrd(
+    bytesConcat(cons(tail_2, reverse(acr_ws__wssrdPend(st)))),
+    0n,
+    null,
+    0n,
+    acr_ws__wssrdNeed(st),
+    acr_ws__wssrdFragOp(st),
+    acr_ws__wssrdFragLen(st),
+    acr_ws__wssrdFragParts(st),
+    acr_ws__wssrdFragCount(st),
+    acr_ws__wssrdEof(st),
+    acr_ws__wssrdClosed(st)
+  );
+}
+
+/** Queue one plaintext chunk from the pump without copying the buffer. */
+// local
+/** @param {AcrWs__WssRd} st @param {string} chunk @returns {AcrWs__WssRd} */
+function acr_ws__wssRdAddChunk(st, chunk) {
+  return acr_ws__makeWssrd(
+    acr_ws__wssrdBuf(st),
+    acr_ws__wssrdOff(st),
+    cons(chunk, acr_ws__wssrdPend(st)),
+    al_wrap((acr_ws__wssrdPendLen(st) + al_len(chunk))),
+    acr_ws__wssrdNeed(st),
+    acr_ws__wssrdFragOp(st),
+    acr_ws__wssrdFragLen(st),
+    acr_ws__wssrdFragParts(st),
+    acr_ws__wssrdFragCount(st),
+    acr_ws__wssrdEof(st),
+    acr_ws__wssrdClosed(st)
+  );
+}
+
+/** Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error). */
+// local
+/** @param {AcrWs__WssRd} st @returns {AcrWs__WssRd} */
+function acr_ws__wssRdSetEof(st) {
+  return acr_ws__makeWssrd(
+    acr_ws__wssrdBuf(st),
+    acr_ws__wssrdOff(st),
+    acr_ws__wssrdPend(st),
+    acr_ws__wssrdPendLen(st),
+    acr_ws__wssrdNeed(st),
+    acr_ws__wssrdFragOp(st),
+    acr_ws__wssrdFragLen(st),
+    acr_ws__wssrdFragParts(st),
+    acr_ws__wssrdFragCount(st),
+    true,
+    acr_ws__wssrdClosed(st)
+  );
+}
+
+/**
+ * Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
+ * a backpressured writer cannot stretch a receive past its deadline.
+ */
+// local
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} opcode @param {string} payload @caps !actors @returns {boolean} */
+function acr_ws__wssPostFrame(writer, opcode, payload) {
+  const me = self();
+  return send(writer, AcrWs__WsWriteFrame(me, opcode, true, payload));
+}
+
+/** Queue a Close frame (at most once per connection) on the writer, optionally closing the transport. */
+// local
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} code @param {string} reason @param {boolean} shutdown @caps !actors @returns {boolean} */
+function acr_ws__wssPostClose(writer, code, reason, shutdown) {
+  const me = self();
+  return send(writer, AcrWs__WsWriteClose(me, code, reason, shutdown));
+}
+
+/** Fail the connection with a protocol error: queue the Close and deliver a terminal 'error message. */
+// local
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} code @param {string} detail @caps !actors @returns {AcrWs__WssRdOut} */
+function acr_ws__wssRdFail(writer, code, detail) {
+  acr_ws__wssPostClose(writer, code, detail, null);
+  return acr_ws__makeWssrdout(
+    acr_ws__wssRdClosed(acr_ws__wssRdInit("")),
+    acr_ws__makeWsmessage(sym("error"), detail, code)
+  );
+}
+
+/** Handle a validated peer Close frame: check status code and UTF-8 reason, echo Close, and finish. */
+// local
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {string} payload @caps !actors @returns {AcrWs__WssRdOut} */
+function acr_ws__wssRdCloseFrame(writer, payload) {
+  const plen = al_len(payload);
+  const done = acr_ws__wssRdClosed(acr_ws__wssRdInit(""));
+  if ((plen === 0n)) {
+    acr_ws__wssPostClose(writer, 0n, "", null);
+    return acr_ws__makeWssrdout(done, acr_ws__makeWsmessage(sym("close"), "", 1005n));
+  } else if ((plen === 1n)) {
+    return acr_ws__wssRdFail(writer, 1002n, "invalid close payload length");
+  } else {
+    const code = acr_ws__u16BeAt(payload, 0n);
+    const reason = ((plen > 2n) ? al_sub(payload, 2n, plen) : "");
+    if ((!al_truthy(acr_ws__wsValidCloseCodeP(code)))) {
+      return acr_ws__wssRdFail(writer, 1002n, "invalid close status code");
+    } else if ((!al_truthy(acr_ws__wsValidUtf8P(reason)))) {
+      return acr_ws__wssRdFail(writer, 1007n, "invalid UTF-8 in close reason");
+    } else {
+      acr_ws__wssPostClose(writer, code, reason, null);
+      return acr_ws__makeWssrdout(done, acr_ws__makeWsmessage(sym("close"), reason, code));
+    }
+  }
+}
+
+/**
+ * Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
+ * chunk consumed; on timeout the state is returned unchanged with a nil message.
+ */
+// local
+/** @param {AcrWs__WssRd} st @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @param {bigint} deadlineNs @caps (!io !actors) @returns {AcrWs__WssRdOut} */
+function acr_ws__wssRdWait(st, isClient, maxFrameBytes, writer, pump, deadlineNs) {
+  const ms = ((deadlineNs < 0n) ? -1n : acr_ws__wssMsLeft(deadlineNs));
+  if ((ms === 0n)) {
+    return acr_ws__makeWssrdout(st, null);
+  } else if ((ms < 0n)) {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaderPumpData")) {
+      const chunk = __xar_msg.chunk;
+      if ((pump === null)) {
+        null;
+      } else {
+        send(pump, AcrWs__WssPumpCredit(1n));
+      }
+      return acr_ws__wssRdNext(acr_ws__wssRdAddChunk(st, chunk), isClient, maxFrameBytes, writer, pump, deadlineNs);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaderPumpEof")) {
+      return acr_ws__wssRdNext(acr_ws__wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs);
+    }
+    return null;
+  } else {
+    const __xar_msg = recvTimeout(ms); // recv-match
+    if (__xar_msg === null) {
+      return acr_ws__makeWssrdout(st, null);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReaderPumpData")) {
+        const chunk = __xar_m.chunk;
+        if ((pump === null)) {
+          null;
+        } else {
+          send(pump, AcrWs__WssPumpCredit(1n));
+        }
+        return acr_ws__wssRdNext(acr_ws__wssRdAddChunk(st, chunk), isClient, maxFrameBytes, writer, pump, deadlineNs);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsReaderPumpEof")) {
+        return acr_ws__wssRdNext(acr_ws__wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs);
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
+ * reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+ */
+// local
+/** @param {AcrWs__WssRd} st @param {boolean} fin @param {bigint} opcode @param {string} payload @param {bigint} used @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @param {bigint} deadlineNs @caps (!io !actors) @returns {AcrWs__WssRdOut} */
+function acr_ws__wssRdFrame(st, fin, opcode, payload, used, isClient, maxFrameBytes, writer, pump, deadlineNs) {
+  const fragOp = acr_ws__wssrdFragOp(st);
+  const fragLen = acr_ws__wssrdFragLen(st);
+  const parts = acr_ws__wssrdFragParts(st);
+  const fcount = acr_ws__wssrdFragCount(st);
+  const buf = acr_ws__wssrdBuf(st);
+  const off1 = al_wrap((acr_ws__wssrdOff(st) + used));
+  const plen = al_len(payload);
+  if ((opcode === 9n)) {
+    acr_ws__wssPostFrame(writer, 10n, payload);
+    return acr_ws__wssRdNext(acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount), isClient, maxFrameBytes, writer, pump, deadlineNs);
+  } else if ((opcode === 10n)) {
+    const st1 = acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount);
+    if ((fragOp > 0n)) {
+      return acr_ws__wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+    } else {
+      return acr_ws__makeWssrdout(st1, acr_ws__makeWsmessage(sym("pong"), payload, 0n));
+    }
+  } else if ((opcode === 8n)) {
+    return acr_ws__wssRdCloseFrame(writer, payload);
+  } else if ((opcode === 0n)) {
+    if ((fragOp === 0n)) {
+      return acr_ws__wssRdFail(writer, 1002n, "unexpected continuation frame");
+    } else if ((plen > al_wrap((maxFrameBytes - fragLen)))) {
+      return acr_ws__wssRdFail(writer, 1009n, "fragmented message exceeds max-frame-bytes");
+    } else if ((fcount >= acr_ws__wssMaxFragments())) {
+      return acr_ws__wssRdFail(writer, 1009n, "fragmented message has too many frames");
+    } else if (al_truthy(fin)) {
+      const full = bytesConcat(reverse(((plen === 0n) ? parts : cons(payload, parts))));
+      if (((fragOp === 1n) && (!al_truthy(acr_ws__wsValidUtf8P(full))))) {
+        return acr_ws__wssRdFail(writer, 1007n, "invalid UTF-8 in text message");
+      } else {
+        return acr_ws__makeWssrdout(
+          acr_ws__wssRdWith(st, buf, off1, 2n, 0n, 0n, null, 0n),
+          acr_ws__makeWsmessage(((fragOp === 1n) ? sym("text") : sym("binary")), full, 0n)
+        );
+      }
+    } else {
+      return acr_ws__wssRdNext(acr_ws__wssRdWith(st, buf, off1, 2n, fragOp, al_wrap((fragLen + plen)), ((plen === 0n) ? parts : cons(payload, parts)), al_wrap((fcount + 1n))), isClient, maxFrameBytes, writer, pump, deadlineNs);
+    }
+  } else if ((fragOp > 0n)) {
+    return acr_ws__wssRdFail(writer, 1002n, "data frame interleaved in fragmented message");
+  } else if (al_truthy(fin)) {
+    if (((opcode === 1n) && (!al_truthy(acr_ws__wsValidUtf8P(payload))))) {
+      return acr_ws__wssRdFail(writer, 1007n, "invalid UTF-8 in text frame");
+    } else {
+      return acr_ws__makeWssrdout(
+        acr_ws__wssRdWith(st, buf, off1, 2n, 0n, 0n, null, 0n),
+        acr_ws__makeWsmessage(((opcode === 1n) ? sym("text") : sym("binary")), payload, 0n)
+      );
+    }
+  } else {
+    return acr_ws__wssRdNext(acr_ws__wssRdWith(st, buf, off1, 2n, opcode, plen, ((plen === 0n) ? null : [payload]), 1n), isClient, maxFrameBytes, writer, pump, deadlineNs);
+  }
+}
+
+/**
+ * Produce the next complete message from buffered plaintext, pulling pump chunks until the deadline.
+ * Pending chunks are joined only once enough bytes for the next parse step have arrived.
+ */
+// local
+/** @param {AcrWs__WssRd} st @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @param {bigint} deadlineNs @caps (!io !actors) @returns {AcrWs__WssRdOut} */
+function acr_ws__wssRdNext(st, isClient, maxFrameBytes, writer, pump, deadlineNs) {
+  const avail = al_wrap((al_wrap((al_len(acr_ws__wssrdBuf(st)) - acr_ws__wssrdOff(st))) + acr_ws__wssrdPendLen(st)));
+  if (al_truthy(acr_ws__wssrdClosed(st))) {
+    return acr_ws__makeWssrdout(st, null);
+  } else if (((!(acr_ws__wssrdPend(st) === null)) && (avail >= acr_ws__wssrdNeed(st)))) {
+    return acr_ws__wssRdNext(acr_ws__wssRdCompact(st), isClient, maxFrameBytes, writer, pump, deadlineNs);
+  } else {
+    const __xar_m = acr_ws__wssParseFrame(acr_ws__wssrdBuf(st), acr_ws__wssrdOff(st), isClient, maxFrameBytes);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WssParseErr")) {
+      const code = __xar_m.code;
+      const detail = __xar_m.detail;
+      return acr_ws__wssRdFail(writer, code, detail);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WssParseFrame")) {
+      const fin = __xar_m.fin;
+      const opcode = __xar_m.opcode;
+      const payload = __xar_m.payload;
+      const used = __xar_m.used;
+      return acr_ws__wssRdFrame(st, fin, opcode, payload, used, isClient, maxFrameBytes, writer, pump, deadlineNs);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WssParseNeed")) {
+      const k = __xar_m.need;
+      const st1 = acr_ws__wssRdWith(st, acr_ws__wssrdBuf(st), acr_ws__wssrdOff(st), k, acr_ws__wssrdFragOp(st), acr_ws__wssrdFragLen(st), acr_ws__wssrdFragParts(st), acr_ws__wssrdFragCount(st));
+      if (((!(acr_ws__wssrdPend(st) === null)) && (avail >= k))) {
+        return acr_ws__wssRdNext(acr_ws__wssRdCompact(st1), isClient, maxFrameBytes, writer, pump, deadlineNs);
+      } else if (al_truthy(acr_ws__wssrdEof(st))) {
+        return acr_ws__makeWssrdout(acr_ws__wssRdClosed(st), null);
+      } else {
+        return acr_ws__wssRdWait(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * After the peer's Close was requested, keep reading (discarding in-flight data and Pongs) until the
+ * peer's Close, a protocol error, EOF, or the shared deadline.
+ */
+// local
+/** @param {AcrWs__WssRd} st @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @param {bigint} deadlineNs @caps (!io !actors) @returns {(AcrWs__WsMessage | null)} */
+function acr_ws__wssRdDrain(st, isClient, maxFrameBytes, writer, pump, deadlineNs) {
+  const out = acr_ws__wssRdNext(st, isClient, maxFrameBytes, writer, pump, deadlineNs);
+  const msg = acr_ws__wssrdoutMsg(out);
+  const st1 = acr_ws__wssrdoutSt(out);
+  if (((msg === null) || al_truthy(acr_ws__wssrdClosed(st1)))) {
+    return msg;
+  } else if ((al_eq(acr_ws__wsmessageKind(msg), sym("close")) ||
+    al_eq(acr_ws__wsmessageKind(msg), sym("error")))) {
+    return msg;
+  } else {
+    return acr_ws__wssRdDrain(st1, isClient, maxFrameBytes, writer, pump, deadlineNs);
+  }
+}
+
+/**
+ * Collect returned credits without blocking, then block for credit while the window is full; a dead
+ * reader never returns credit, but its link then kills the pump.
+ */
+// local
+/** @param {bigint} inflight @caps !actors @returns {bigint} */
+function acr_ws__wssPumpCredits(inflight) {
+  if ((inflight >= acr_ws__wssPumpWindow())) {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WssPumpCredit")) {
+      const n = __xar_msg.n;
+      return acr_ws__wssPumpCredits(al_wrap((inflight - n)));
+    }
+    return null;
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return inflight;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WssPumpCredit")) {
+        const n = __xar_m.n;
+        return acr_ws__wssPumpCredits(al_wrap((inflight - n)));
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
+ * read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
+ * forwarding the data that followed, so replies to that data go out under the updated keys.
+ */
+// local
+/** @param {tls.Tlsconnection} conn @param {Pid<AcrWs__WsReaderCmd>} reader @param {Pid<AcrWs__WsWriterCmd>} writer @param {string} peerSecret @param {bigint} inflight @caps (!io !actors) @returns {string} */
+function acr_ws__wssPumpLoop(conn, reader, writer, peerSecret, inflight) {
+  const credit = acr_ws__wssPumpCredits(inflight);
+  const rd = tls.acrTlsRead(conn, -1n);
+  if ((rd === null)) {
+    send(reader, AcrWs__WsReaderPumpEof());
+    return sym("tls-error");
+  } else if ((!stringp(tail(rd)))) {
+    send(reader, AcrWs__WsReaderPumpEof());
+    return sym("close-notify");
+  } else {
+    const c1 = head(rd);
+    const chunk = tail(rd);
+    const sec1 = acr_ws__wssPeerSecret(c1);
+    if ((al_truthy(acr_ws__wssUpdateOwedP(c1)) && (!(al_equal(sec1, peerSecret))))) {
+      send(writer, AcrWs__WsWriteKeyUpdate());
+    }
+    if ((al_len(chunk) === 0n)) {
+      return acr_ws__wssPumpLoop(c1, reader, writer, sec1, credit);
+    } else {
+      send(reader, AcrWs__WsReaderPumpData(chunk));
+      return acr_ws__wssPumpLoop(c1, reader, writer, sec1, al_wrap((credit + 1n)));
+    }
+  }
+}
+
+/**
+ * Dedicated WSS writer actor serializing outgoing frames through TLS (never reuses AEAD nonces). It
+ * also answers a KeyUpdate the peer requested and sends close_notify with its latest state.
+ */
+// local
+/** @param {(tls.Tlsconnection | null)} conn @param {boolean} isClient @param {boolean} closeSent @param {boolean} connClosed @param {(Pid<AcrWs__WsConnReply> | null)} owner @caps (!io !fs-ro !actors) @returns {string} */
+function acr_ws__wssWriterLoop(conn, isClient, closeSent, connClosed, owner) {
+  const wself = self();
+  const __xar_msg = recv(); // recv-match
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    if (((!(owner === null)) && al_equal(p, owner))) {
+      if ((al_eq(reason, sym("normal")) && (!al_truthy(connClosed)) && (!(conn === null)))) {
+        tls.acrTlsClose(conn);
+      }
+      return sym("owner-down");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriteFrame")) {
+    const replyTo = __xar_msg.replyTo;
+    const opcode = __xar_msg.opcode;
+    const fin = __xar_msg.fin;
+    const payload = __xar_msg.payload;
+    if ((al_truthy(closeSent) || al_truthy(connClosed) || (conn === null))) {
+      send(replyTo, AcrWs__WsWriteAck(wself, null, true));
+      return acr_ws__wssWriterLoop(conn, isClient, closeSent, connClosed, owner);
+    } else {
+      const mask4 = (al_truthy(isClient) ? acr_ws__acrWsRandBytes(4n) : "");
+      const wire = acr_ws__encodeWsFrame(opcode, fin, isClient, mask4, payload);
+      const c1 = acr_ws__wssTlsWriteAll(conn, wire);
+      const ok = al_bool((!(c1 === null)));
+      send(replyTo, AcrWs__WsWriteAck(wself, ok, null));
+      return acr_ws__wssWriterLoop((al_truthy(ok) ? c1 : conn), isClient, closeSent, al_bool((!al_truthy(ok))), owner);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriteKeyUpdate")) {
+    if ((al_truthy(connClosed) || (conn === null))) {
+      return acr_ws__wssWriterLoop(conn, isClient, closeSent, connClosed, owner);
+    } else {
+      const c1 = tls.acrTlsKeyUpdate(conn, null);
+      return acr_ws__wssWriterLoop(((c1 === null) ? conn : c1), isClient, closeSent, al_bool((c1 === null)), owner);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriteClose")) {
+    const replyTo = __xar_msg.replyTo;
+    const code = __xar_msg.code;
+    const reason = __xar_msg.reason;
+    const shutdownFd = __xar_msg.shutdownFd;
+    const already = closeSent;
+    const c1 = (
+      (al_truthy(closeSent) || al_truthy(connClosed) || (conn === null))
+        ? conn
+        : (() => {
+          const payload = acr_ws__encodeClosePayload(code, reason);
+          const mask4 = (al_truthy(isClient) ? acr_ws__acrWsRandBytes(4n) : "");
+          const wire = acr_ws__encodeWsFrame(8n, true, isClient, mask4, payload);
+          return acr_ws__wssTlsWriteAll(conn, wire);
+        })()
+    );
+    const ok = (
+      al_truthy(closeSent)
+        ? closeSent
+        : (al_truthy(connClosed) ? connClosed : (al_bool((conn === null)) || al_bool((!(c1 === null)))))
+    );
+    const writeFailed = (
+      al_bool((!al_truthy(closeSent))) &&
+      (al_bool((!al_truthy(connClosed))) && (al_bool((!(conn === null))) && al_bool((c1 === null))))
+    );
+    const alreadyClosed = (al_truthy(connClosed) ? connClosed : writeFailed);
+    const _cl = (
+      (al_truthy(shutdownFd) && (!al_truthy(alreadyClosed)) && (!(c1 === null)))
+        ? tls.acrTlsClose(c1)
+        : null
+    );
+    const nextClosed = (al_truthy(alreadyClosed) ? alreadyClosed : shutdownFd);
+    send(replyTo, AcrWs__WsWriteAck(wself, ok, already));
+    return acr_ws__wssWriterLoop(((c1 === null) ? conn : c1), isClient, true, nextClosed, owner);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriterStop")) {
+    const replyTo = __xar_msg.replyTo;
+    if (((!al_truthy(connClosed)) && (!(conn === null)))) {
+      tls.acrTlsClose(conn);
+    }
+    send(replyTo, AcrWs__WsWriteAck(wself, true, true));
+    return sym("stopped");
+  }
+  return acr_ws__wssWriterLoop(conn, isClient, closeSent, connClosed, owner);
+}
+
+/**
+ * Unlink (so its death cannot propagate back to the reader), kill the pump if still running, and wait
+ * briefly for its 'down so it is gone before the writer closes the socket.
+ */
+// local
+/** @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @caps !actors @returns {boolean} */
+function acr_ws__wssStopPump(pump) {
+  if ((pump === null)) {
+    return true;
+  } else {
+    sup.unlink(pump);
+    monitor(pump);
+    sup.exitActor(pump, sym("kill"));
+    const __xar_msg = recvTimeout(1000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, pump)) {
+          return true;
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * React to the reader reaching a terminal state: stop the pump, and on a client (which has no owning
+ * connection actor) ask the writer to close the transport so a dropped handle leaks nothing.
+ */
+// local
+/** @param {boolean} isClient @param {Pid<AcrWs__WsWriterCmd>} writer @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @param {(Pid<AcrWs__WsConnReply> | null)} owner @caps !actors @returns {boolean} */
+function acr_ws__wssRdTerminal(isClient, writer, pump, owner) {
+  acr_ws__wssStopPump(pump);
+  if ((al_truthy(isClient) && (owner === null))) {
+    return acr_ws__wssPostClose(writer, 0n, "", true);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Dedicated WSS reader actor: owns buffered plaintext and reassembly state, answers each request by its
+ * deadline, and leaves pump chunks in its mailbox between requests (preserving TLS backpressure).
+ */
+// local
+/** @param {AcrWs__WssRd} st @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {(Pid<AcrWs__WssPumpCmd> | null)} pump @param {(Pid<AcrWs__WsConnReply> | null)} owner @caps (!io !actors) @returns {string} */
+function acr_ws__wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner) {
+  const rself = self();
+  const __xar_msg = recv(); // recv-match
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    if (((!(owner === null)) && al_equal(p, owner))) {
+      acr_ws__wssStopPump(pump);
+      return sym("owner-down");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReadMsg")) {
+    const replyTo = __xar_msg.replyTo;
+    const timeoutMs = __xar_msg.timeoutMs;
+    const out = acr_ws__wssRdNext(st, isClient, maxFrameBytes, writer, pump, acr_ws__wssDeadline(timeoutMs));
+    const st1 = acr_ws__wssrdoutSt(out);
+    const nowClosed = (al_truthy(acr_ws__wssrdClosed(st1)) ? al_bool((!al_truthy(acr_ws__wssrdClosed(st)))) : null);
+    if (al_truthy(nowClosed)) {
+      acr_ws__wssRdTerminal(isClient, writer, pump, owner);
+    }
+    send(replyTo, AcrWs__WsReadAns(rself, acr_ws__wssrdoutMsg(out)));
+    return acr_ws__wssReaderLoop(st1, isClient, maxFrameBytes, writer, (al_truthy(acr_ws__wssrdClosed(st1)) ? null : pump), owner);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaderDrainClose")) {
+    const replyTo = __xar_msg.replyTo;
+    const timeoutMs = __xar_msg.timeoutMs;
+    const msg = (
+      al_truthy(acr_ws__wssrdClosed(st))
+        ? null
+        : acr_ws__wssRdDrain(st, isClient, maxFrameBytes, writer, pump, acr_ws__wssDeadline(timeoutMs))
+    );
+    acr_ws__wssStopPump(pump);
+    send(replyTo, AcrWs__WsReadAns(rself, msg));
+    return sym("stopped");
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaderStop")) {
+    const replyTo = __xar_msg.replyTo;
+    acr_ws__wssStopPump(pump);
+    send(replyTo, AcrWs__WsReadAns(rself, null));
+    return sym("stopped");
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsWriteAck")) {
+    return acr_ws__wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    return acr_ws__wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner);
+  }
+  return null;
+}
+
+/**
+ * Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
+ * linked pump with the receiving half (so killing the reader also stops the pump).
+ */
+// local
+/** @param {tls.Tlsconnection} conn @param {boolean} isClient @param {AcrWs__WsOpts} opts @param {string} leftover @param {string} path @param {ReadonlyMap<string, string>} headers @param {(Pid<AcrWs__WsConnReply> | null)} owner @caps (!io !fs-ro !actors) @returns {AcrWs__WsConn} */
+function acr_ws__wssMakeConn(conn, isClient, opts, leftover, path, headers, owner) {
+  const maxFb = acr_ws__wsoptsMaxFrameBytes(opts);
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  const fd = acr_ws__wssTlsFd(conn);
+  const writer = spawn(
+    (() => {
+      if ((!(owner === null))) {
+        monitor(owner);
+      }
+      return acr_ws__wssWriterLoop(conn, isClient, null, null, owner);
+    }),
+    null
+  );
+  const reader = spawn(
+    (() => {
+      if ((!(owner === null))) {
+        monitor(owner);
+      }
+      const rself = self();
+      const pump = spawn(
+        (() => {
+          sup.link(rself);
+          return acr_ws__wssPumpLoop(conn, rself, writer, acr_ws__wssPeerSecret(conn), 0n);
+        }),
+        null
+      );
+      return acr_ws__wssReaderLoop(acr_ws__wssRdInit(leftover), isClient, maxFb, writer, pump, owner);
+    }),
+    null
+  );
+  return acr_ws__makeWsconn(fd, isClient, maxFb, rdTmo, writer, reader, path, headers);
+}
+
+/**
+ * Send an HTTP rejection over TLS, then close with the state returned by that write (never an older
+ * one, so close_notify cannot reuse the response's AEAD nonce); a nil write already closed the socket.
+ */
+// local
+/** @param {tls.Tlsconnection} conn @param {string} wire @caps !io @returns {boolean} */
+function acr_ws__wssReject(conn, wire) {
+  const c1 = acr_ws__wssTlsWriteAll(conn, wire);
+  if ((c1 === null)) {
+    return null;
+  } else {
+    return tls.acrTlsClose(c1);
+  }
+}
+
+/**
+ * Perform HTTP/1.1 WebSocket Upgrade over an accepted TLS 1.3 connection. On any failure the TLS
+ * connection is closed here with its latest state and nil returned; the caller must not close it again.
+ */
+// local
+/** @param {tls.Tlsconnection} tlsConn @param {AcrWs__WsOpts} opts @param {(Pid<AcrWs__WsConnReply> | null)} owner @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__wssUpgradeImpl(tlsConn, opts, owner) {
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  const __xar_m = acr_ws__wssTlsReadHttpHdr(tlsConn, "", 16384n, acr_ws__wssDeadline(((rdTmo > 0n) ? rdTmo : 15000n)), 0n, 32n);
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WssTlsHdrErr")) {
+    const c1 = __xar_m.tconn;
+    tls.acrTlsClose(c1);
+    return null;
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WssTlsHdrOk")) {
+    const c1 = __xar_m.tconn;
+    const block = __xar_m.block;
+    const rest = __xar_m.rest;
+    const blen = al_len(block);
+    const firstCrlf = stringFind(block, "\r\n", 0n);
+    const rline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
+    const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
+    const path = (al_truthy(acr_ws__headFramingOkP(block)) ? acr_ws__parseWsReqLine(rline) : null);
+    const hdrs = ((path === null) ? null : acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map()));
+    if (((path === null) || (hdrs === null))) {
+      acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return null;
+    } else if ((!(al_equal(al_map_get_or(hdrs, "sec-websocket-version", ""), "13")))) {
+      acr_ws__wssReject(c1, ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" + "Content-Length: 0\r\nConnection: close\r\n\r\n"));
+      return null;
+    } else if ((!(al_truthy(acr_ws__wsValidHostP(al_map_get_or(hdrs, "host", ""))) &&
+      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
+      al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
+      al_truthy(acr_ws__wsValidClientKeyP(al_map_get_or(hdrs, "sec-websocket-key", "")))))) {
+      acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return null;
+    } else {
+      const accept = acr_ws__acrWsAcceptKey(hdrs.get("sec-websocket-key"));
+      const resp = ("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+      const c2 = acr_ws__wssTlsWriteAll(c1, resp);
+      if ((c2 === null)) {
+        return null;
+      } else {
+        return acr_ws__wssMakeConn(c2, null, opts, rest, path, hdrs, owner);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Complete client-side HTTP/1.1 WebSocket Upgrade over an established TLS 1.3 connection, closing the
+ * TLS connection with its latest state on any failure.
+ */
+// local
+/** @param {tls.Tlsconnection} tlsConn @param {string} host @param {bigint} port @param {string} reqPath @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__wssClientUpgrade(tlsConn, host, port, reqPath, opts) {
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  const nonce16 = acr_ws__acrWsRandBytes(16n);
+  const wsKey = acr_ws__acrWsBase64Encode(nonce16);
+  const expectedAccept = acr_ws__acrWsAcceptKey(wsKey);
+  const req = ("GET " + reqPath + " HTTP/1.1\r\n" + "Host: " + host + ":" + String(port) + "\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + "Sec-WebSocket-Key: " + wsKey + "\r\n" + "Sec-WebSocket-Version: 13\r\n\r\n");
+  const c1 = acr_ws__wssTlsWriteAll(tlsConn, req);
+  if ((c1 === null)) {
+    return null;
+  } else {
+    const __xar_m = acr_ws__wssTlsReadHttpHdr(c1, "", 16384n, acr_ws__wssDeadline(((rdTmo > 0n) ? rdTmo : 15000n)), 0n, 32n);
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WssTlsHdrErr")) {
+      const c2 = __xar_m.tconn;
+      tls.acrTlsClose(c2);
+      return null;
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrWs__WssTlsHdrOk")) {
+      const c2 = __xar_m.tconn;
+      const block = __xar_m.block;
+      const rest = __xar_m.rest;
+      const blen = al_len(block);
+      const firstCrlf = stringFind(block, "\r\n", 0n);
+      const sline = ((firstCrlf >= 0n) ? al_sub(block, 0n, firstCrlf) : block);
+      const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : blen);
+      const hdrs = (
+        (al_truthy(acr_ws__headFramingOkP(block)) && al_truthy(acr_ws__wsStatus101P(sline)))
+          ? acr_ws__parseHeadersLoop(block, hdrStart, blen, new Map())
+          : null
+      );
+      if (((!(hdrs === null)) &&
+        al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "upgrade", ""), "websocket")) &&
+        al_truthy(acr_ws__headerHasTokenCi(al_map_get_or(hdrs, "connection", ""), "upgrade")) &&
+        (!hdrs.has("sec-websocket-protocol")) &&
+        (!hdrs.has("sec-websocket-extensions")) &&
+        al_truthy(acr_ws__bytesCtEq(al_map_get_or(hdrs, "sec-websocket-accept", ""), expectedAccept)))) {
+        return acr_ws__wssMakeConn(c2, true, opts, rest, reqPath, hdrs, null);
+      } else {
+        tls.acrTlsClose(c2);
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+/** Connect as a WSS client with Ed25519 public key pinning. */
+/** @param {string} host @param {bigint} port @param {string} path @param {string} expectedPub @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__acrWssConnectPinned(host, port, path, expectedPub, opts) {
+  const reqPath = ((al_len(path) > 0n) ? path : "/");
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  if ((!(al_truthy(acr_ws__wireAtomP(host)) && al_truthy(acr_ws__wireAtomP(reqPath))))) {
+    return null;
+  } else {
+    const tlsConn = tls.acrTlsConnectPinned(host, port, expectedPub, rdTmo);
+    if ((tlsConn === null)) {
+      return null;
+    } else {
+      return acr_ws__wssClientUpgrade(tlsConn, host, port, reqPath, opts);
+    }
+  }
+}
+
+/** Connect as a WSS client with CA-based certificate validation. */
+/** @param {string} host @param {bigint} port @param {string} sni @param {string} path @param {string} caPemOrPath @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+function acr_ws__acrWssConnectCa(host, port, sni, path, caPemOrPath, opts) {
+  const reqPath = ((al_len(path) > 0n) ? path : "/");
+  if ((!(al_truthy(acr_ws__wireAtomP(host)) && al_truthy(acr_ws__wireAtomP(reqPath))))) {
+    return null;
+  } else {
+    const tlsConn = tls.acrTlsConnectCa(host, port, sni, caPemOrPath);
+    if ((tlsConn === null)) {
+      return null;
+    } else {
+      return acr_ws__wssClientUpgrade(tlsConn, host, port, reqPath, opts);
+    }
+  }
+}
+
+/**
+ * Per-connection WSS green actor: runs the TLS handshake on the raw socket the reaper already tracks
+ * (so a stalled client blocks only itself and is closed on stop), then upgrades and runs the handler.
+ */
+// local
+/** @template R @param {bigint} cfd @param {string} certDer @param {string} privSeed @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid<AcrWs__WsReaperMsg>} reaper @caps (!io !fs-ro !actors !e) @returns {string} */
+function acr_ws__wssConnActor(cfd, certDer, privSeed, handler, opts, reaper) {
+  const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
+  const tlsConn = tls.acrTlsAcceptFd(cfd, certDer, privSeed, ((rdTmo > 0n) ? rdTmo : 15000n));
+  if ((tlsConn === null)) {
+    send(reaper, AcrWs__WsReaperClosed(self()));
+    return sym("bad-handshake");
+  } else {
+    const wsConn = acr_ws__wssUpgradeImpl(tlsConn, opts, self());
+    if ((wsConn === null)) {
+      send(reaper, AcrWs__WsReaperClosed(self()));
+      return sym("bad-upgrade");
+    } else {
+      send(
+        reaper,
+        AcrWs__WsReaperTrack(self(), acr_ws__wsconnWriter(wsConn), acr_ws__wsconnReader(wsConn))
+      );
+      handler(wsConn);
+      acr_ws__acrWsClose(wsConn, 1000n, "");
+      send(reaper, AcrWs__WsReaperClosed(self()));
+      return sym("ok");
+    }
+  }
+}
+
+/**
+ * WSS reaper: takes ownership of each accepted socket before its handshake, spawns its connection
+ * actor, and closes sockets / kills helpers of crashed or (on stop) still-running connections.
+ */
+// local
+/** @template R @param {string} certDer @param {string} privSeed @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid<AcrWs__WsReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<AcrWs__WsConnReply>, AcrWs__WsConnTrack>} active @caps (!io !fs-ro !actors !e) @returns {string} */
+function acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active) {
+  const __xar_msg = recv(); // recv-match
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const cpid = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    if ((al_truthy(pidp(cpid)) && active.has(cpid))) {
+      if ((!(al_eq(reason, sym("normal"))))) {
+        acr_ws__wsReaperCleanup(active.get(cpid));
+      }
+      return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, mapDel(active, cpid));
+    } else {
+      return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperAccept")) {
+    const cfd = __xar_msg.cfd;
+    const cpid = spawn(
+      (() => {
+        return acr_ws__wssConnActor(cfd, certDer, privSeed, handler, opts, reaperSelf);
+      }),
+      null
+    );
+    monitor(cpid);
+    return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, mapPut(active, cpid, acr_ws__makeWsconntrack(cfd, null, null)));
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperTrack")) {
+    const cpid = __xar_msg.cpid;
+    const writer = __xar_msg.writer;
+    const reader = __xar_msg.reader;
+    if (active.has(cpid)) {
+      const tr = active.get(cpid);
+      return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, mapPut(active, cpid, acr_ws__makeWsconntrack(acr_ws__wsconntrackCfd(tr), writer, reader)));
+    } else {
+      return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperClosed")) {
+    const cpid = __xar_msg.cpid;
+    return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, (active.has(cpid) ? mapDel(active, cpid) : active));
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrWs__WsReaperStop")) {
+    const replyTo = __xar_msg.replyTo;
+    {
+      const pending = acr_ws__wsReaperKillAll(active, mapKeys(active), acr_ws__makeWspendingdowns(new Map(), new Map(), new Map()));
+      acr_ws__wsReaperAwaitDowns(pending, (sysTimeNs() + 2000000000n));
+    }
+    send(replyTo, AcrWs__WsReaperStopped(reaperSelf));
+    return sym("stopped");
+  }
+  return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active);
+}
+
+/**
+ * Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
+ * only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
+ * by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
+ */
+/** @template R @param {bigint} port @param {string} certDer @param {string} privSeed @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @caps (!io !fs-ro !actors !dyn !e) @returns {(AcrWs__WsServer | null)} */
+function acr_ws__acrWssServeOpts(port, certDer, privSeed, handler, opts) {
+  const lp = net.acrTcpListenOpt(port);
+  if ((lp === null)) {
+    return null;
+  } else {
+    const lfd = head(lp);
+    const boundPort = tail(lp);
+    const pollMs = acr_ws__wsoptsAcceptPollMs(opts);
+    const reaper = spawn(
+      (() => {
+        return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, self(), new Map());
+      }),
+      null
+    );
+    const specs = [[sym("wss-listener"), acr_ws__wsAcceptLoop, [lfd, reaper, pollMs]]];
+    const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+    const _ready = (() => {
+      const __xar_msg = recvTimeout(5000n); // recv-match
+      if (__xar_msg === null) {
+        return sym("timeout");
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-ready")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (al_equal(p, supPid)) {
+            return sym("ok");
+          }
+        }
+        return null;
+      }
+    })();
+    return acr_ws__makeWsserver(lfd, boundPort, supPid, reaper);
+  }
+}
+
+/** Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts. */
+/** @template R @param {bigint} port @param {string} certDer @param {string} privSeed @param {((a0: AcrWs__WsConn) => R)} handler @caps (!io !fs-ro !actors !dyn !e) @returns {(AcrWs__WsServer | null)} */
+function acr_ws__acrWssServe(port, certDer, privSeed, handler) {
+  return acr_ws__acrWssServeOpts(port, certDer, privSeed, handler, acr_ws__acrWsDefaultOpts());
 }
 

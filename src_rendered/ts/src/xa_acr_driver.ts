@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 56 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 65 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -651,15 +651,12 @@ export function xaAcrFilterBridgedLfuncs(lfuncs: unknown, bridgeMapByUser: unkno
   }
 }
 
-/** Resolve a statically named ASM root to its full signature. */
-// local
-function xaAcrAsmRoot(roots: unknown, name: unknown): unknown {
+/** Index handwritten ASM root signatures into a map (name -> root-entry) for O(1) call-site lookup. */
+export function xaAcrIndexAsmRoots(roots: unknown, acc: unknown): unknown {
   if ((roots === null)) {
-    return null;
-  } else if (al_equal(name, head(head(roots)))) {
-    return head(roots);
+    return acc;
   } else {
-    return xaAcrAsmRoot(tail(roots), name);
+    return xaAcrIndexAsmRoots(tail(roots), xaSbPut(head(head(roots)), head(roots), acc));
   }
 }
 
@@ -679,8 +676,8 @@ function xaAcrAsmArgsMatch(args: unknown, types: unknown, table: unknown): unkno
 
 /** AIR's built-in verifier does not enforce handwritten call.rt signatures. */
 // local
-function xaAcrAsmSignatureOk(args: unknown, rets: unknown, table: unknown, roots: unknown): unknown {
-  const root = xaAcrAsmRoot(roots, xaAirVCalleeName(args));
+function xaAcrAsmSignatureOk(args: unknown, rets: unknown, table: unknown, rootsM: unknown): unknown {
+  const root = xaSbGetVal(xaAirVCalleeName(args), rootsM);
   return (
     (root === null)
       ? true
@@ -688,26 +685,26 @@ function xaAcrAsmSignatureOk(args: unknown, rets: unknown, table: unknown, roots
   );
 }
 
-/** Walk lowered calls, not source syntax, so type checks see actual SSA arguments. */
+/** Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch. */
 // local
-function xaAcrCheckAsmInsts(is: unknown, i: unknown, n: unknown, table: unknown, roots: unknown): unknown {
+function xaAcrCheckAsmInsts(is: unknown, i: unknown, n: unknown, table: unknown, rootsM: unknown, pfx: unknown): unknown {
   if ((i >= n)) {
     return true;
   } else {
     const ins = xaAirVInstAt(is, i);
     const op = xaAirInstOp(ins);
     if ((al_truthy(xaAirVAnyCallOpP(op)) &&
-      (!(al_truthy(xaAcrAsmSignatureOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, roots)))))) {
-      throw new Error(("acr-adapter: ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins))));
+      (!(al_truthy(xaAcrAsmSignatureOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, rootsM)))))) {
+      throw new Error((pfx + (": ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins)))));
     } else {
-      return xaAcrCheckAsmInsts(is, al_wrap((i + 1n)), n, table, roots);
+      return xaAcrCheckAsmInsts(is, al_wrap((i + 1n)), n, table, rootsM, pfx);
     }
   }
 }
 
 /** Tail calls use the enclosing ABI return type instead of lowered destinations. */
 // local
-function xaAcrCheckAsmBlocks(bs: unknown, i: unknown, n: unknown, table: unknown, rets: unknown, roots: unknown): unknown {
+function xaAcrCheckAsmBlocks(bs: unknown, i: unknown, n: unknown, table: unknown, rets: unknown, rootsM: unknown, pfx: unknown): unknown {
   if ((i >= n)) {
     return true;
   } else {
@@ -715,26 +712,233 @@ function xaAcrCheckAsmBlocks(bs: unknown, i: unknown, n: unknown, table: unknown
     const is = xaAirBlkInsts(b);
     const term = xaAirBlkTerm(b);
     const op = xaAirTermOp(term);
-    xaAcrCheckAsmInsts(is, 0n, xaAirVNinsts(is), table, roots);
+    xaAcrCheckAsmInsts(is, 0n, xaAirVNinsts(is), table, rootsM, pfx);
     if (((al_equal(op, "tailcall.rt") || al_equal(op, "tailcall") || al_equal(op, "tailcall.u")) &&
-      (!(al_truthy(xaAcrAsmSignatureOk(xaAirTermArgs(term), rets, table, roots)))))) {
-      throw new Error(("acr-adapter: ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term))));
+      (!(al_truthy(xaAcrAsmSignatureOk(xaAirTermArgs(term), rets, table, rootsM)))))) {
+      throw new Error((pfx + (": ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term)))));
     } else {
-      return xaAcrCheckAsmBlocks(bs, al_wrap((i + 1n)), n, table, rets, roots);
+      return xaAcrCheckAsmBlocks(bs, al_wrap((i + 1n)), n, table, rets, rootsM, pfx);
     }
   }
 }
 
-/** Check all handwritten call boundaries before emitting native code. */
-export function xaAcrCheckAsmCalls(fs: unknown, roots: unknown): unknown {
+/** Walk every lowered optional routine against the indexed handwritten ASM root map with error prefix pfx. */
+export function xaAcrCheckAsmCallsM(fs: unknown, rootsM: unknown, pfx: unknown): unknown {
   if ((fs === null)) {
     return true;
   } else {
     const f = head(fs);
     const bs = xaAirFnBlocks(f);
-    xaAcrCheckAsmBlocks(bs, 0n, xaAirVNblks(bs), xaAirFnValtbl(f), xaAirFnRets(f), roots);
-    return xaAcrCheckAsmCalls(tail(fs), roots);
+    xaAcrCheckAsmBlocks(bs, 0n, xaAirVNblks(bs), xaAirFnValtbl(f), xaAirFnRets(f), rootsM, pfx);
+    return xaAcrCheckAsmCallsM(tail(fs), rootsM, pfx);
   }
+}
+
+/** Check all handwritten call boundaries before emitting native code. */
+export function xaAcrCheckAsmCalls(fs: unknown, roots: unknown): unknown {
+  return xaAcrCheckAsmCallsM(fs, xaAcrIndexAsmRoots(roots, new Map()), "acr-adapter");
+}
+
+/** Match one normalized 6-instruction xa-rt-data-bclo record at the head of xs; returns (list clbl flbl tail) or nil. */
+// local
+function xaAcrDataBcloAtP(xs: unknown): unknown {
+  if (((xs === null) || (tail(xs) === null) || (tail(tail(xs)) === null))) {
+    return null;
+  } else {
+    const i0 = head(xs);
+    const xs1 = tail(xs);
+    const i1 = head(xs1);
+    const xs2 = tail(xs1);
+    const i2 = head(xs2);
+    const xs3 = tail(xs2);
+    if ((pairp(i0) &&
+      (head(i0) === 0n) &&
+      stringp(nth(1n, i0)) &&
+      pairp(i1) &&
+      (head(i1) === 46n) &&
+      al_equal(nth(1n, i1), 10272n) &&
+      pairp(i2) &&
+      (head(i2) === 47n) &&
+      stringp(nth(1n, i2)) &&
+      pairp(xs3) &&
+      pairp(tail(xs3)) &&
+      pairp(tail(tail(xs3))))) {
+      const i3 = head(xs3);
+      const xs4 = tail(xs3);
+      const i4 = head(xs4);
+      const xs5 = tail(xs4);
+      const i5 = head(xs5);
+      if ((pairp(i3) &&
+        (head(i3) === 46n) &&
+        pairp(i4) &&
+        (head(i4) === 46n) &&
+        al_equal(nth(1n, i4), 0n) &&
+        pairp(i5) &&
+        (head(i5) === 46n) &&
+        al_equal(nth(1n, i5), 7n))) {
+        return [nth(1n, i0), nth(1n, i2), tail(xs5)];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Scan normalized static .data IR into (cons bclo-target-map non-bclo-relocs) for optional runtime shaking. */
+// local
+function xaAcrScanDataBclos(xs: unknown, bcloM: unknown, extraRelocs: unknown): unknown {
+  if ((xs === null)) {
+    return cons(bcloM, extraRelocs);
+  } else {
+    const hit = xaAcrDataBcloAtP(xs);
+    if ((!(hit === null))) {
+      return xaAcrScanDataBclos(nth(2n, hit), xaSbPut(nth(0n, hit), nth(1n, hit), bcloM), extraRelocs);
+    } else {
+      const ins = head(xs);
+      return xaAcrScanDataBclos(tail(xs), bcloM, (
+        (pairp(ins) && (head(ins) === 47n) && stringp(nth(1n, ins)))
+          ? cons(nth(1n, ins), extraRelocs)
+          : extraRelocs
+      ));
+    }
+  }
+}
+
+/** Keep all non-bclo static .data items and only bclo records whose target routine survived tree-shaking. */
+// local
+function xaAcrShakeDataNorm(xs: unknown, visited: unknown, aliasM0: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const hit = xaAcrDataBcloAtP(xs);
+    if ((!(hit === null))) {
+      const flbl = nth(1n, hit);
+      const canon = xaSbGetVal(flbl, aliasM0);
+      const keep = ((canon === null) ? true : xaSbHasP(canon, visited));
+      if (al_truthy(keep)) {
+        const xs1 = tail(xs);
+        const xs2 = tail(xs1);
+        const xs3 = tail(xs2);
+        const xs4 = tail(xs3);
+        const xs5 = tail(xs4);
+        return xaAcrShakeDataNorm(nth(2n, hit), visited, aliasM0, cons(
+          head(xs5),
+          cons(head(xs4), cons(head(xs3), cons(head(xs2), cons(head(xs1), cons(head(xs), acc)))))
+        ));
+      } else {
+        return xaAcrShakeDataNorm(nth(2n, hit), visited, aliasM0, acc);
+      }
+    } else {
+      return xaAcrShakeDataNorm(tail(xs), visited, aliasM0, cons(head(xs), acc));
+    }
+  }
+}
+
+/** Map each bclo label clbl in bclo-m to the canonical optional routine name of its target flbl. */
+// local
+function xaAcrAddBcloAliases(ks: unknown, bcloM: unknown, aliasM0: unknown, aliasM: unknown): unknown {
+  if ((ks === null)) {
+    return aliasM;
+  } else {
+    const clbl = head(ks);
+    const flbl = xaSbGetVal(clbl, bcloM);
+    const canon = (stringp(flbl) ? xaSbGetVal(flbl, aliasM0) : null);
+    return xaAcrAddBcloAliases(tail(ks), bcloM, aliasM0, ((canon === null) ? aliasM : xaSbPut(clbl, canon, aliasM)));
+  }
+}
+
+/** Map every fn-lbl-map key (e.g. __acr_b_*) whose target routine is in alias-m0 to that canonical routine name. */
+// local
+function xaAcrAddFnlblAliases(ks: unknown, fnLblMap: unknown, aliasM0: unknown, aliasM: unknown): unknown {
+  if ((ks === null)) {
+    return aliasM;
+  } else {
+    const k = head(ks);
+    const ent = xaSbGetVal(k, fnLblMap);
+    const rtgt = (pairp(ent) ? nth(0n, ent) : null);
+    const canon = (stringp(rtgt) ? xaSbGetVal(rtgt, aliasM0) : null);
+    return xaAcrAddFnlblAliases(tail(ks), fnLblMap, aliasM0, ((canon === null) ? aliasM : xaSbPut(k, canon, aliasM)));
+  }
+}
+
+/** Collect all string label references from normalized x86-64 handwritten ASM IR (jcc, jmp, call, rip-rel, quad-label). */
+export function xaAcrScanX64AsmRefs(insts: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    const op = (pairp(ins) ? head(ins) : -1n);
+    if (((op === 5n) || (op === 15n) || (op === 16n))) {
+      const t2 = nth(2n, ins);
+      return xaAcrScanX64AsmRefs(tail(insts), (stringp(t2) ? cons(t2, acc) : acc));
+    } else if (((op === 7n) || (op === 9n) || (op === 17n) || (op === 47n))) {
+      const t1 = nth(1n, ins);
+      return xaAcrScanX64AsmRefs(tail(insts), (stringp(t1) ? cons(t1, acc) : acc));
+    } else {
+      return xaAcrScanX64AsmRefs(tail(insts), acc);
+    }
+  }
+}
+
+/** Collect all string label references from AArch64 handwritten ASM IR (branches, calls, adr, reloc words). */
+export function xaAcrScanA64AsmRefs(insts: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    const op = (pairp(ins) ? head(ins) : null);
+    if ((al_eq(op, sym("b")) ||
+      al_eq(op, sym("b-far")) ||
+      al_eq(op, sym("bl")) ||
+      al_eq(op, sym("u64-lbl")) ||
+      al_eq(op, sym("addr")))) {
+      const t1 = nth(1n, ins);
+      return xaAcrScanA64AsmRefs(tail(insts), (stringp(t1) ? cons(t1, acc) : acc));
+    } else if ((al_eq(op, sym("bcond")) ||
+      al_eq(op, sym("bcond-far")) ||
+      al_eq(op, sym("cbz")) ||
+      al_eq(op, sym("cbnz")) ||
+      al_eq(op, sym("cbz-far")) ||
+      al_eq(op, sym("cbnz-far")) ||
+      al_eq(op, sym("adr-lbl")) ||
+      al_eq(op, sym("adr-lbl-add")) ||
+      al_eq(op, sym("adr-ldr-x")))) {
+      const t2 = nth(2n, ins);
+      return xaAcrScanA64AsmRefs(tail(insts), (stringp(t2) ? cons(t2, acc) : acc));
+    } else if ((al_eq(op, sym("tbz")) ||
+      al_eq(op, sym("tbnz")) ||
+      al_eq(op, sym("tbz-far")) ||
+      al_eq(op, sym("tbnz-far")) ||
+      al_eq(op, sym("adr-str-x")))) {
+      const t3 = nth(3n, ins);
+      return xaAcrScanA64AsmRefs(tail(insts), (stringp(t3) ? cons(t3, acc) : acc));
+    } else {
+      return xaAcrScanA64AsmRefs(tail(insts), acc);
+    }
+  }
+}
+
+/**
+ * Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
+ * Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
+ * bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+ */
+export function xaAcrShakeOptBundle(optRforms: unknown, dataNorm: unknown, asmRefs: unknown, userRefs: unknown, fnLblMap: unknown, target: unknown): unknown {
+  const ds = xaAcrScanDataBclos(dataNorm, new Map(), null);
+  const bcloM = head(ds);
+  const extraRelocs = tail(ds);
+  const maps = xaAirRtRawBuildMapsAndLbls(optRforms, new Map(), new Map(), new Map(), null, new Map());
+  const bodyM = nth(0n, maps);
+  const aliasM0 = nth(1n, maps);
+  const aliasM1 = xaAcrAddBcloAliases(mapKeys(bcloM), bcloM, aliasM0, aliasM0);
+  const aliasM = xaAcrAddFnlblAliases(mapKeys(fnLblMap), fnLblMap, aliasM0, aliasM1);
+  const wl0 = xaRevPrepend(asmRefs, xaRevPrepend(extraRelocs, userRefs));
+  const visited = xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, new Map());
+  const keptRforms = xaAirRtRawFilterForms(optRforms, visited, null);
+  const keptData = xaAcrShakeDataNorm(dataNorm, visited, aliasM0, null);
+  return [keptRforms, keptData, visited];
 }
 
 /**

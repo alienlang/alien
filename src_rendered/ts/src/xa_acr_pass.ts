@@ -102,8 +102,12 @@ function xaAcrPHookInfo(nm: unknown): unknown {
       return ["rt_acr_exit_signal", "actors", 2n];
     } else if (al_equal(b, "__acr_rt_demonitor")) {
       return ["rt_acr_demonitor", "actors", 1n];
+    } else if (al_equal(b, "__acr_rt_monotonic_ns")) {
+      return ["rt_acr_monotonic_ns", "io", 1n];
     } else if (al_equal(b, "__acr_rt_tcp_listen")) {
       return ["rt_acr_tcp_listen", "io", 1n];
+    } else if (al_equal(b, "__acr_rt_tcp_listen_reuseport")) {
+      return ["rt_acr_tcp_listen_reuseport", "io", 1n];
     } else if (al_equal(b, "__acr_rt_tcp_accept")) {
       return ["rt_acr_tcp_accept", "io", 2n];
     } else if (al_equal(b, "__acr_rt_tcp_connect")) {
@@ -116,6 +120,8 @@ function xaAcrPHookInfo(nm: unknown): unknown {
       return ["rt_acr_tcp_close", "io", 1n];
     } else if (al_equal(b, "__acr_rt_tcp6_listen")) {
       return ["rt_acr_tcp6_listen", "io", 1n];
+    } else if (al_equal(b, "__acr_rt_tcp6_listen_reuseport")) {
+      return ["rt_acr_tcp6_listen_reuseport", "io", 1n];
     } else if (al_equal(b, "__acr_rt_tcp6_connect")) {
       return ["rt_acr_tcp6_connect", "io", 3n];
     } else if (al_equal(b, "__acr_rt_udp_bind")) {
