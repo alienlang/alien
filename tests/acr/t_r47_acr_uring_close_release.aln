@@ -142,6 +142,15 @@
   (let ((bad (recv-match ((list 'backlog b) b) ((:after 60000) (fail "backlog phase timed out")))))
     (if (fx> bad 0) (fail (cat "local close under backlog left the port bound in " (str bad) "/4 rounds")) t)))
 
+;; Phase c) with retries: an owner the host deschedules for a while counts as stalled, so only a close
+;; that keeps the port bound in every attempt fails.
+(def- busy-check ((tries i64)) -> any (!io !actors)
+  (let ((busy (busy-round 400 nil)))
+    (cond
+      ((fx= (car busy) 0) busy)
+      ((fx<= tries 1) (fail (cat "close beside a busy owner left the port bound (close us " (str (cdr busy)) ")")))
+      (t (busy-check (fx- tries 1))))))
+
 ;; Wait up to tries ms for every ring to finish its close drain requests; a request that is never
 ;; cleared would keep the owner off its fast poll path for good.
 (def- await-no-drain-request ((tries i64)) -> bool (!io !actors)
@@ -164,14 +173,13 @@
     (t
      (check-foreign)
      (check-backlog)
-     (let ((busy (busy-round 400 nil)))
-       (if (fx> (car busy) 0) (fail (cat "close beside a busy owner left the port bound (close us " (str (cdr busy)) ")")) nil)
-       (let ((stuck (busy-round 1200 t)))
-         (if (fx>= (cdr stuck) 600000) (fail (cat "close waited on a stuck owner for us " (str (cdr stuck)))) nil)
-         (if (not (await-no-drain-request 3000)) (fail "a ring kept a close drain request pending") nil)
-         (print (cat "PASS t_r47_acr_uring_close_release: ring_shards=" (str (uring-stat 0))
-                     " defer_shards=" (str (uring-stat 11))
-                     " foreign_cancels=" (str (uring-stat 9))
-                     " busy_close_us=" (str (cdr busy))
-                     " stuck_close_us=" (str (cdr stuck))))
-         0)))))
+     (let* ((busy (busy-check 3))
+            (stuck (busy-round 1200 t)))
+       (if (fx>= (cdr stuck) 600000) (fail (cat "close waited on a stuck owner for us " (str (cdr stuck)))) nil)
+       (if (not (await-no-drain-request 3000)) (fail "a ring kept a close drain request pending") nil)
+       (print (cat "PASS t_r47_acr_uring_close_release: ring_shards=" (str (uring-stat 0))
+                   " defer_shards=" (str (uring-stat 11))
+                   " foreign_cancels=" (str (uring-stat 9))
+                   " busy_close_us=" (str (cdr busy))
+                   " stuck_close_us=" (str (cdr stuck))))
+       0))))

@@ -234989,7 +234989,7 @@ WE U2 ^ !WE0 xA8w
     ;; Only the owner can submit a cancel and run its task work, so a foreign closer waits here for
     ;; ticket tk to drain before closing: a live kernel poll would keep the socket (a UDP port) alive.
     ;; Re-nudge the owner and serve this worker's ring meanwhile. A sleeping owner wakes on the nudge
-    ;; and a running one polls within a few ticks; give up after 20 ms without either, after a second,
+    ;; and a running one polls within a few ticks; give up after 50 ms without either, after a second,
     ;; on retirement, or once the ring is gone. +304 then marks the stall so later closers skip it.
     (routine "rt_acr_uring_await_ack" ((sb i64) (r i64) (tk i64)) -> ()
       (attrs noguard)
@@ -235006,7 +235006,7 @@ WE U2 ^ !WE0 xA8w
                                    (== (load i64 (i64->ptr r) 304) (+ ack 1))) 1 0)))
             (if (and (== done 0) (!= t0 0))
               (let ((now i64 (call "rt_w1s_now_ns")))
-                (if (or (< now t0) (> (- now t0) 1000000000) (> (- now tp) 20000000))
+                (if (or (< now t0) (> (- now t0) 1000000000) (> (- now tp) 50000000))
                   (progn (store i64 (i64->ptr r) 304 (+ ack 1)) (set! done 1)))))
             (call-void "rt_spin_unlock" sb)
             (if (!= done 0) (ret)))
