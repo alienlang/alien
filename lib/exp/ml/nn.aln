@@ -213,9 +213,9 @@
   ;; Applies SwiGLU feed-forward network: linear(w_down, silu(linear(w_gate, x)) * linear(w_up, x)).
   (def swiglu-fwd ((w-gate ten/Tensor) (w-up ten/Tensor)
                    (w-down ten/Tensor) (x ten/Tensor)) -> ten/Tensor
-    (let* ((gate (ops/t-silu (linear-fwd w-gate nil x)))
+    (let* ((gate (linear-fwd w-gate nil x))
            (up (linear-fwd w-up nil x)))
-      (linear-fwd w-down nil (ops/t-mul gate up))))
+      (linear-fwd w-down nil (ops/t-swiglu gate up))))
 
   ;; Applies causal multi-head self-attention with NeoX RoPE on x of shape (B, S, D).
   (def causal-mha-fwd ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor) (wo ten/Tensor)
@@ -245,9 +245,8 @@
                      (q (ten/t-transpose (ten/t-reshape q-proj (list b s n-heads dh)) 1 2))
                      (k (ten/t-transpose (ten/t-reshape k-proj (list b s n-heads dh)) 1 2))
                      (v (ten/t-transpose (ten/t-reshape v-proj (list b s n-heads dh)) 1 2))
-                     (q-rot (ops/t-rope q rope-base))
-                     (k-rot (ops/t-rope k rope-base))
-                     (attn (ops/t-causal-sdpa q-rot k-rot v))
+                     (rotated (ops/t-rope-pair-offset q k rope-base 0))
+                     (attn (ops/t-causal-sdpa (car rotated) (cdr rotated) v))
                      (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2))
                                             (list b s d))))
                 (linear-fwd wo nil merged)))))))))

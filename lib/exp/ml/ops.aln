@@ -23,11 +23,32 @@
           ;; CR1-W2 begin
           t-dot-interact t-dot-interact-bwd t-tbe-fwd
           ;; CR1-W2 end
-          t-softmax t-log-softmax t-rmsnorm t-layernorm
+          t-softmax t-log-softmax t-rmsnorm t-layernorm t-gelu-tanh t-swiglu
           ;; CR1-W3 begin
           t-layer-norm t-layer-norm-bwd
           ;; CR1-W3 end
-          t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa)
+          t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa t-decode-attention
+          CpuFusion tensor-cpu-fusion cpufusion-verb cpufusion-inputs cpufusion-args with-cpu-fusion)
+
+  ;; Optional eager CPU lowering. Portable consumers still see the complete primitive op.
+  (struct CpuFusion (verb sym) (inputs (list (? ten/Tensor))) (args (list any)))
+
+  ;; Reads the eager CPU plan without changing the Tensor node fields used by capture or AD.
+  (def tensor-cpu-fusion ((x ten/Tensor)) -> (? CpuFusion)
+    (let ((n (ten/tensor-node x)))
+      (if (and (pairp n) (eq (car n) 'op) (pairp (cddr (cddr n))))
+        (let ((hint (at n 4)))
+          (if (cpufusion-p hint) hint nil))
+        nil)))
+
+  ;; Annotates a validated primitive graph without changing its portable content address.
+  ;; Callers must establish that the opcode implements the supplied expression.
+  (def with-cpu-fusion ((x ten/Tensor) (verb sym) (inputs (list (? ten/Tensor))) (args (list any))) -> ten/Tensor
+    (let ((n (ten/tensor-node x)))
+      (ten/make-tensor (ten/tensor-id-lo x) (ten/tensor-id-hi x) (ten/tensor-dtype x)
+                       (ten/tensor-shape x) (ten/tensor-strides x) (ten/tensor-offset x)
+                       (ten/tensor-storage x)
+                       (list 'op (cadr n) (at n 2) (at n 3) (make-cpufusion verb inputs args)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Internal validation and shape helpers
@@ -90,11 +111,28 @@
       ((fx= (car a) (car b)) (list-i64-eq (cdr a) (cdr b)))
       (t nil)))
 
-  ;; Expands a Tensor to target-shape if its shape differs.
+  ;; Reuses a validated input shape for scalar/equal broadcasts instead of reversing both shapes.
+  (def- broadcast-shape ((fn-name str) (a (list i64)) (b (list i64))) -> (list i64)
+    (if (or (null a) (null b) (list-i64-eq a b))
+      (let ((shape (if (null a) b a)))
+        (if (sh/shape-valid-p shape) shape
+          (error (cat fn-name ": broadcast: invalid input shape"))))
+      (unwrap-shape fn-name (sh/shape-broadcast a b))))
+
+  ;; Builds a zero stride for each target axis of a rank-zero view.
+  (def- zero-strides ((shape (list i64)) (out (list i64))) -> (list i64)
+    (if (null shape) out
+      (zero-strides (cdr shape) (cons 0 out))))
+
+  ;; Expands to an already validated shape, preserving the canonical scalar-view ID.
   (def- maybe-expand ((x ten/Tensor) (target-shape (list i64))) -> ten/Tensor
-    (if (list-i64-eq (ten/tensor-shape x) target-shape)
-      x
-      (ten/t-expand x target-shape)))
+    (let ((shape (ten/tensor-shape x)))
+      (cond
+        ((list-i64-eq shape target-shape) x)
+        ((and (null shape) (null (ten/tensor-strides x)))
+         (ten/make-view-tensor 'expand x target-shape (zero-strides target-shape nil)
+                               (ten/tensor-offset x) (list target-shape)))
+        (t (ten/t-expand x target-shape)))))
 
   ;; Builds a unary op Tensor preserving input dtype and shape.
   (def- make-unary ((op sym) (x ten/Tensor)) -> ten/Tensor
@@ -117,7 +155,7 @@
                (out-dt (if (null out-dt-override) dta out-dt-override)))
           (if (list-i64-eq sa sb)
             (ten/make-op-tensor op out-dt sa (list a b) '())
-            (let* ((out-shape (unwrap-shape fn-name (sh/shape-broadcast sa sb)))
+            (let* ((out-shape (broadcast-shape fn-name sa sb))
                    (ae (maybe-expand a out-shape))
                    (be (maybe-expand b out-shape)))
               (ten/make-op-tensor op out-dt out-shape (list ae be) '())))))))
@@ -252,8 +290,8 @@
       ((not (eq (ten/tensor-dtype x) (ten/tensor-dtype y)))
        (error "t-where: branch tensors must have matching dtypes"))
       (t
-       (let* ((sh-xy (unwrap-shape "t-where" (sh/shape-broadcast (ten/tensor-shape x) (ten/tensor-shape y))))
-              (out-sh (unwrap-shape "t-where" (sh/shape-broadcast (ten/tensor-shape cond-t) sh-xy)))
+       (let* ((sh-xy (broadcast-shape "t-where" (ten/tensor-shape x) (ten/tensor-shape y)))
+              (out-sh (broadcast-shape "t-where" (ten/tensor-shape cond-t) sh-xy))
               (ce (maybe-expand cond-t out-sh))
               (xe (maybe-expand x out-sh))
               (ye (maybe-expand y out-sh)))
@@ -301,10 +339,20 @@
   ;; Linear layer: x @ transpose(w, -2, -1) + bias (when bias is non-nil).
   (def t-linear ((x ten/Tensor) (w ten/Tensor) (bias any)) -> ten/Tensor
     (let* ((wt (ten/t-transpose w -2 -1))
-           (y (t-matmul x wt)))
-      (if (null bias)
-        y
-        (t-add y bias))))
+           (y (t-matmul x wt))
+           (out (if (null bias) y (t-add y bias)))
+           (ws (ten/tensor-shape w)))
+      (if (and (eq (ten/tensor-dtype x) 'f32) (fx= (ten/tensor-rank w) 2)
+               ;; A low-rank effective weight rewrites this matmul into an add. Do not densify it.
+               (eq (cadr (ten/tensor-node y)) 'matmul)
+               (fx> (car ws) 0) (fx> (cadr ws) 0)
+               (or (null bias) (equal (ten/tensor-shape bias) (list (car ws)))))
+        (let* ((k (cadr ws))
+               (m (fx/ (ten/tensor-numel x) k)))
+          (if (fx> m 0)
+            (with-cpu-fusion out 'linear-bias (list x w bias) (list m (car ws) k))
+            out))
+        out)))
 
   ;; ---------------------------------------------------------------------------
   ;; Reductions
@@ -453,8 +501,11 @@
       (if (fx= (ten/tensor-numel x) 0)
         x
         (let* ((m (reduce-axis 'reduce-max x info t))
-               (e (t-exp (t-sub x m))))
-          (t-div e (reduce-axis 'sum e info t))))))
+               (e (t-exp (t-sub x m)))
+               (out (t-div e (reduce-axis 'sum e info t))))
+          (if (and (eq (ten/tensor-dtype x) 'f32) (fx= (at info 4) 1))
+            (with-cpu-fusion out 'softmax-fwd (list x) (list (at info 2) (at info 3)))
+            out)))))
 
   ;; Widens half-precision normalization and casts back once, preserving an empty input's shape.
   (def t-log-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
@@ -477,6 +528,14 @@
       (t-cast p acc-dt)
       (error "normalization: affine parameter dtype must match input dtype")))
 
+  ;; Finds the width of a non-scalar row and checks the affine vectors for eager CPU fusion.
+  (def- norm-cpu-cols ((x ten/Tensor) (w ten/Tensor) (b any)) -> i64
+    (let ((cols (nth-i64 (ten/tensor-shape x) (fx- (ten/tensor-rank x) 1))))
+      (if (and (fx> cols 0) (equal (ten/tensor-shape w) (list cols))
+               (or (null b) (equal (ten/tensor-shape b) (list cols))))
+        cols
+        0)))
+
   ;; Root Mean Square Layer Normalization over the last dimension, preserving the input dtype.
   (def t-rmsnorm ((x ten/Tensor) (w ten/Tensor) (eps f64)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x))
@@ -484,8 +543,14 @@
            (a (t-cast x acc-dt))
            (ms (t-mean (t-mul a a) -1 t))
            (eps-t (ten/tensor-full '() acc-dt eps))
-           (normed (t-mul (t-mul a (t-rsqrt (t-add ms eps-t))) (norm-param w dt acc-dt))))
-      (t-cast normed dt)))
+           (normed (t-mul (t-mul a (t-rsqrt (t-add ms eps-t))) (norm-param w dt acc-dt)))
+           (out (t-cast normed dt)))
+      (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0) (num/f64-finite-p eps) (f64> eps 0.0))
+        (let ((cols (norm-cpu-cols x w nil)))
+          (if (fx> cols 0)
+            (with-cpu-fusion out 'rmsnorm-fwd (list x w) (list (fx/ (ten/tensor-numel x) cols) cols eps))
+            out))
+        out)))
 
   ;; Layer Normalization over the last dimension with optional bias and widened statistics.
   (def t-layernorm ((x ten/Tensor) (w ten/Tensor) (b any) (eps f64)) -> ten/Tensor
@@ -496,8 +561,36 @@
            (xc (t-sub a mu))
            (var (t-mean (t-mul xc xc) -1 t))
            (eps-t (ten/tensor-full '() acc-dt eps))
-           (normed (t-mul (t-mul xc (t-rsqrt (t-add var eps-t))) (norm-param w dt acc-dt))))
-      (t-cast (if (null b) normed (t-add normed (norm-param b dt acc-dt))) dt)))
+           (normed (t-mul (t-mul xc (t-rsqrt (t-add var eps-t))) (norm-param w dt acc-dt)))
+           (out (t-cast (if (null b) normed (t-add normed (norm-param b dt acc-dt))) dt)))
+      (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0) (num/f64-finite-p eps) (f64> eps 0.0))
+        (let ((cols (norm-cpu-cols x w b)))
+          (if (fx> cols 0)
+            (with-cpu-fusion out 'layernorm-fwd (list x w b) (list (fx/ (ten/tensor-numel x) cols) cols eps))
+            out))
+        out)))
+
+  ;; Builds GPT-2's tanh GELU while retaining the portable primitive graph and its derivative.
+  (def t-gelu-tanh ((x ten/Tensor)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x))
+           (half (ten/tensor-full nil dt 0.5))
+           (one (ten/tensor-full nil dt 1.0))
+           (cubic (ten/tensor-full nil dt 0.044715))
+           (sqrt-two-over-pi (ten/tensor-full nil dt 0.7978845608028654))
+           (x3 (t-mul (t-mul x x) x))
+           (u (t-mul sqrt-two-over-pi (t-add x (t-mul cubic x3))))
+           (out (t-mul (t-mul half x) (t-add one (t-tanh u)))))
+      (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0))
+        (with-cpu-fusion out 'gelu-tanh-fwd (list x) nil)
+        out)))
+
+  ;; Applies the SiLU gate to an up projection with the usual portable broadcasting fallback.
+  (def t-swiglu ((gate ten/Tensor) (up ten/Tensor)) -> ten/Tensor
+    (let ((out (t-mul (t-silu gate) up)))
+      (if (and (eq (ten/tensor-dtype gate) 'f32) (fx> (ten/tensor-numel gate) 0)
+               (equal (ten/tensor-shape gate) (ten/tensor-shape up)))
+        (with-cpu-fusion out 'swiglu-fwd (list gate up) nil)
+        out)))
 
   ;; CR1-W3 begin
   ;; Fused LayerNorm op lowered directly to CPU LAYERNORM_FWD (f32 over the last dimension).
@@ -597,8 +690,11 @@
                 (masked-nll (t-where valid (t-neg gathered) zero))
                 (total-loss (t-sum masked-nll nil nil))
                 (valid-count (t-sum (t-cast valid acc-dt) nil nil))
-                (denom (t-max valid-count (ten/tensor-full '() acc-dt 1.0))))
-           (t-cast (t-div total-loss denom) dt))))))
+                (denom (t-max valid-count (ten/tensor-full '() acc-dt 1.0)))
+                (out (t-cast (t-div total-loss denom) dt)))
+           (if (and (eq dt 'f32) (fx> n 0))
+             (with-cpu-fusion out 'ce-fwd (list logits wide-targets) (list n c ignore-index))
+             out))))))
 
   ;; Checks the shared shape contract before constructing a RoPE table.
   (def- rope-shape ((x ten/Tensor)) -> (list i64)
@@ -653,11 +749,22 @@
            (out2 (t-add (t-mul x1 sin-t) (t-mul x2 cos-t))))
       (t-cast (t-concat (list out1 out2) -1) (ten/tensor-dtype x))))
 
+  ;; Keeps the portable phase-table graph and offers an equivalent NeoX CPU kernel.
+  (def- rope-rotate-with-hint ((x ten/Tensor) (shape (list i64)) (tables (pair ten/Tensor ten/Tensor))
+                              (base f64) (pos-offset i64)) -> ten/Tensor
+    (let* ((d (nth-i64 shape 3))
+           (out (rope-rotate x d tables)))
+      (if (and (eq (ten/tensor-dtype x) 'f32) (fx> (ten/tensor-numel x) 0))
+        (with-cpu-fusion out 'rope-neox-fwd (list x)
+                         (list (car shape) (cadr shape) (nth-i64 shape 2) d pos-offset base))
+        out)))
+
   ;; Applies NeoX half-split rotary embedding to (B, H, S, D), starting at pos-offset.
   (def t-rope-offset ((x ten/Tensor) (base f64) (pos-offset i64)) -> ten/Tensor
     (let* ((shape (rope-shape x))
-           (d (nth-i64 shape 3)))
-      (rope-rotate x d (rope-tables (nth-i64 shape 2) d (ten/tensor-dtype x) base pos-offset))))
+           (d (nth-i64 shape 3))
+           (tables (rope-tables (nth-i64 shape 2) d (ten/tensor-dtype x) base pos-offset)))
+      (rope-rotate-with-hint x shape tables base pos-offset)))
 
   ;; Rotates query and key tensors with one table, even when their head counts differ.
   (def t-rope-pair-offset ((q ten/Tensor) (k ten/Tensor) (base f64) (pos-offset i64)) -> (pair ten/Tensor ten/Tensor)
@@ -668,7 +775,8 @@
            (dt (ten/tensor-dtype q)))
       (if (and (fx= s (nth-i64 ks 2)) (fx= d (nth-i64 ks 3)) (eq dt (ten/tensor-dtype k)))
         (let ((tables (rope-tables s d dt base pos-offset)))
-          (cons (rope-rotate q d tables) (rope-rotate k d tables)))
+          (cons (rope-rotate-with-hint q qs tables base pos-offset)
+                (rope-rotate-with-hint k ks tables base pos-offset)))
         (error "t-rope-pair-offset: query and key must match in length, width, and dtype"))))
 
   ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
@@ -691,6 +799,30 @@
          (let* ((pos (ten/tensor-arange s 'i64))
                 (future (t-lt (ten/t-unsqueeze pos 1) (ten/t-unsqueeze pos 0))))
            (t-where future (ten/tensor-full '() dt (num/f64-ninf)) scores))))))
+
+  ;; Selects CPU SDPA only for dense matching head batches with one common Q/K/V width.
+  (def- maybe-fuse-sdpa ((out ten/Tensor) (q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
+                        (causal bool) (scale f64)) -> ten/Tensor
+    (let* ((qs (ten/tensor-shape q))
+           (ks (ten/tensor-shape k))
+           (vs (ten/tensor-shape v)))
+      (if (and (eq (ten/tensor-dtype q) 'f32) (fx> (ten/tensor-numel out) 0)
+               (fx= (ten/tensor-rank q) 4) (fx= (ten/tensor-rank k) 4)
+               (equal ks vs) (fx= (car qs) (car ks)) (fx= (cadr qs) (cadr ks))
+               (fx= (nth-i64 qs 3) (nth-i64 ks 3)) (fx> (nth-i64 ks 2) 0))
+        (let ((scale32 (num/f32-round scale)))
+          (if (and (num/f64-finite-p scale32) (f64> scale32 0.0))
+            (with-cpu-fusion out 'sdpa-fwd (list q k v)
+                             (list (fx* (car qs) (cadr qs)) (nth-i64 qs 2) (nth-i64 ks 2)
+                                   (nth-i64 qs 3) causal scale32))
+            out))
+        out)))
+
+  ;; Scores a decode query against the entire supplied KV cache, with no causal mask.
+  (def t-decode-attention ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (scale f64)) -> ten/Tensor
+    (let* ((scores (t-mul (t-matmul q (ten/t-transpose k -2 -1)) (ten/tensor-full nil (ten/tensor-dtype q) scale)))
+           (out (t-matmul (t-softmax scores -1) v)))
+      (maybe-fuse-sdpa out q k v nil scale)))
 
   ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).
   (def t-causal-sdpa ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)) -> ten/Tensor
@@ -722,10 +854,10 @@
            (if (fx<= d 0)
              (error "t-causal-sdpa: head dimension D must be positive")
              (let* ((kt (ten/t-transpose k -2 -1))
-                    (scale (ten/tensor-full '() dt (f64/ 1.0 (f64sqrt (f64 d)))))
-                    (scores (t-mul (t-matmul q kt) scale))
+                    (scale (f64/ 1.0 (f64sqrt (f64 d))))
+                    (scores (t-mul (t-matmul q kt) (ten/tensor-full '() dt scale)))
                     (weights (t-softmax (t-mask-causal-scores scores s) -1)))
-               (t-matmul weights v))))))))
+               (maybe-fuse-sdpa (t-matmul weights v) q k v t scale))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fused RecSys, Jagged Sequence, and Sorting/Bucketing Ops (Standard Open-Source APIs)
