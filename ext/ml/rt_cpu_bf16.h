@@ -9,11 +9,14 @@
  *     with __AVX512BF16__ && __AVX512F__.
  *   - Hardware vdpbf16ps flushes bf16 inputs and FP32 results that are
  *     subnormal to zero and uses round-to-nearest-even (RNE). The final BF16
- *     conversion matches rt_f32_to_bf16 (including quieting NaNs).
+ *     conversion matches rt_f32_to_bf16 (including quieting NaNs). Hardware
+ *     can avoid intermediate product overflow that separate FP32 multiply
+ *     and add would incur, changing finite/Inf/NaN results at extreme scales.
  *   - Each output accumulates over the full K dimension on one worker, with
  *     no intermediate BF16 rounding. K-pair order is fixed; transposed GEMV
- *     reduces 16 lanes in a fixed tree. Results are independent of scheduling
- *     and thread count, but need not match the scalar path bit-for-bit.
+ *     (M == 1) reduces 16 lanes in a fixed tree. Results are independent of
+ *     scheduling and thread count, but need not match the scalar path or,
+ *     for transposed GEMV, the same row computed in an M > 1 GEMM.
  *     On the m11 fixtures: exact on small integer inputs with exact FP32
  *     sums; at most 2^-7 relative error for |reference| >= 1e-2 and at most
  *     1e-4 absolute error on smaller typical outputs.
@@ -33,6 +36,8 @@
 #else
 #define RT_CPU_HAS_AVX512_BF16 0
 #endif
+
+typedef union RtBf16GemmScratch RtBf16GemmScratch;
 
 #if RT_CPU_HAS_AVX512_BF16
 
@@ -517,24 +522,52 @@ static void rt_bf16_ukernel_mx32(const uint32_t * __restrict__ ap,
     }
 }
 
+enum {
+    SK_MC = 96,   /* 8 * 12 */
+    SK_NC = 192,  /* 6 * 32 */
+    SK_KC = 512,  /* 256 pairs */
+    SK_NR = 32,
+    BF16_MC = 144,  /* 12 * 12 */
+    BF16_NC = 192,  /* 6 * 32 */
+    BF16_KC = 256,  /* 128 pairs */
+    BF16_NR = 32
+};
+
+/* One aligned workspace per participating worker, owned by the operation.
+ * Keeping the panels off stack also keeps small pthread stacks usable. */
+union RtBf16GemmScratch {
+    struct {
+        _Alignas(64) uint32_t packA[SK_MC * (SK_KC / 2)];
+        _Alignas(64) uint32_t packB[SK_NC * (SK_KC / 2)];
+    } singlek;
+    struct {
+        _Alignas(64) uint32_t packA[BF16_MC * (BF16_KC / 2)];
+        _Alignas(64) uint32_t packB[BF16_NC * (BF16_KC / 2)];
+        _Alignas(64) float accC[BF16_MC * BF16_NC];
+    } multik;
+};
+
+/* Reserve scratch only for the threads rt_pool_run can actually use. */
+static RtBf16GemmScratch *rt_bf16_alloc_gemm_scratch(RtPool *pool, int max_t) {
+    int nt = 1;
+    if (max_t > 1) {
+        if (!pool->initialized) rt_pool_init(pool);
+        nt = max_t < pool->nthreads ? max_t : pool->nthreads;
+    }
+    return aligned_alloc(_Alignof(RtBf16GemmScratch), (size_t)nt * sizeof(RtBf16GemmScratch));
+}
+
 /* Single-K-pass BF16 GEMM (K <= 512): packs each B macro-panel once across all
  * rows [m_start, m_end) and accumulates purely in ZMM registers (zero accC traffic). */
 static void rt_cpu_bf16_gemm_tile_singlek(const uint16_t *A, const uint16_t *B, uint16_t *C,
                                           int64_t M, int64_t N, int64_t K,
                                           bool trans_a, bool trans_b,
                                           int64_t m_start, int64_t m_end,
-                                          int64_t n_start, int64_t n_end) {
-    enum {
-        SK_MC = 96,   /* 8 * 12 */
-        SK_NC = 192,  /* 6 * 32 */
-        SK_KC = 512,  /* 256 pairs */
-        SK_NR = 32,
-        SK_KP_MAX = SK_KC / 2,
-        SK_NP_MAX = SK_NC / SK_NR
-    };
+                                          int64_t n_start, int64_t n_end,
+                                          RtBf16GemmScratch *scratch) {
     const int64_t kc_pairs = (K + 1) / 2;
-    _Alignas(64) uint32_t packA[SK_MC * SK_KP_MAX];
-    _Alignas(64) uint32_t packB[SK_NP_MAX * SK_KP_MAX * SK_NR];
+    uint32_t *packA = scratch->singlek.packA;
+    uint32_t *packB = scratch->singlek.packB;
 
     for (int64_t jc = n_start; jc < n_end; jc += SK_NC) {
         const int64_t nc = (n_end - jc < SK_NC) ? (n_end - jc) : SK_NC;
@@ -600,19 +633,11 @@ static void rt_cpu_bf16_gemm_tile_multik(const uint16_t *A, const uint16_t *B, u
                                          int64_t M, int64_t N, int64_t K,
                                          bool trans_a, bool trans_b,
                                          int64_t m_start, int64_t m_end,
-                                         int64_t n_start, int64_t n_end) {
-    enum {
-        BF16_MC = 144,  /* 12 * 12 */
-        BF16_NC = 192,  /* 6 * 32 */
-        BF16_KC = 256,  /* 128 pairs */
-        BF16_NR = 32,
-        BF16_KP_MAX = BF16_KC / 2,
-        BF16_NP_MAX = BF16_NC / BF16_NR
-    };
-
-    _Alignas(64) uint32_t packA[BF16_MC * BF16_KP_MAX];
-    _Alignas(64) uint32_t packB[BF16_NP_MAX * BF16_KP_MAX * BF16_NR];
-    _Alignas(64) float accC[BF16_MC * BF16_NC];
+                                         int64_t n_start, int64_t n_end,
+                                         RtBf16GemmScratch *scratch) {
+    uint32_t *packA = scratch->multik.packA;
+    uint32_t *packB = scratch->multik.packB;
+    float *accC = scratch->multik.accC;
 
     for (int64_t jc = n_start; jc < n_end; jc += BF16_NC) {
         const int64_t nc = (n_end - jc < BF16_NC) ? (n_end - jc) : BF16_NC;
@@ -684,7 +709,8 @@ static void rt_cpu_bf16_gemm_tile(const uint16_t *A, const uint16_t *B, uint16_t
                                   int64_t M, int64_t N, int64_t K,
                                   bool trans_a, bool trans_b,
                                   int64_t m_start, int64_t m_end,
-                                  int64_t n_start, int64_t n_end) {
+                                  int64_t n_start, int64_t n_end,
+                                  RtBf16GemmScratch *scratch) {
     if (m_start >= m_end || n_start >= n_end) return;
     if (K <= 0) {
         for (int64_t i = m_start; i < m_end; ++i) {
@@ -692,12 +718,12 @@ static void rt_cpu_bf16_gemm_tile(const uint16_t *A, const uint16_t *B, uint16_t
         }
         return;
     }
-    if (K <= 512) {
+    if (K <= SK_KC) {
         rt_cpu_bf16_gemm_tile_singlek(A, B, C, M, N, K, trans_a, trans_b,
-                                      m_start, m_end, n_start, n_end);
+                                      m_start, m_end, n_start, n_end, scratch);
     } else {
         rt_cpu_bf16_gemm_tile_multik(A, B, C, M, N, K, trans_a, trans_b,
-                                     m_start, m_end, n_start, n_end);
+                                     m_start, m_end, n_start, n_end, scratch);
     }
 }
 
