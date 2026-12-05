@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 373 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 378 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9047,6 +9047,98 @@ export function xaStreamResolveLoop(revacc: unknown, tbl: unknown, out: unknown)
 }
 
 /**
+ * Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
+ * initialized records, or members of a range traversed through start/end labels.
+ */
+// local
+function xaRtBssBufferP(lbl: unknown): unknown {
+  return (
+    al_equal(lbl, "rt_actor_buckets") ||
+    (
+      al_equal(lbl, "rt_pool_l0_inline_job") ||
+      (
+        al_equal(lbl, "rt_pool_l1_inline_job") ||
+        (
+          al_equal(lbl, "rt_peer_buckets") ||
+          (
+            al_equal(lbl, "rt_conn_pend") ||
+            (
+              al_equal(lbl, "rt_hs_slots") ||
+              (
+                al_equal(lbl, "rt_unix_fd_tab") ||
+                (
+                  al_equal(lbl, "rt_shm_tab") ||
+                  (
+                    al_equal(lbl, "rt_proc_tab") ||
+                    (al_equal(lbl, "rt_pal_futex_table") || al_equal(lbl, "rt_lib_init_errbuf"))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Recognize an optional alignment before the next object in either target's data IR. */
+// local
+function xaRtBssNextLabelP(forms: unknown, labelOp: unknown): unknown {
+  const op = caar(forms);
+  return (
+    al_bool((forms === null)) ||
+    (
+      al_eq(op, labelOp) ||
+      (
+        (al_eq(op, 50n) || (al_eq(op, 51n) || (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))))) &&
+        al_eq(head(head(tail(forms))), labelOp)
+      )
+    )
+  );
+}
+
+/**
+ * Collect NOBITS offsets without encoding zero bytes. Only remove whole aligned-size runs,
+ * so every remaining directive sees the same offset modulo the strongest data alignment (16).
+ */
+// local
+function xaRtBssSplitLoop(forms: unknown, labelOp: unknown, zeroOp: unknown, acc: unknown, size: unknown, labels: unknown): unknown {
+  if ((forms === null)) {
+    return cons(reverse(acc), cons(size, reverse(labels)));
+  } else {
+    const f = head(forms);
+    const rem = tail(forms);
+    const z = head(rem);
+    const n = ((al_eq(head(f), labelOp) && al_eq(head(z), zeroOp)) ? nth(1n, z) : 0n);
+    if (((n > 0n) &&
+      ((n & 15n) === 0n) &&
+      al_truthy(xaRtBssBufferP(nth(1n, f))) &&
+      (!(al_eq(caar(acc), labelOp))) &&
+      al_truthy(xaRtBssNextLabelP(tail(rem), labelOp)))) {
+      return xaRtBssSplitLoop(tail(rem), labelOp, zeroOp, acc, al_wrap((size + n)), cons(cons(nth(1n, f), size), labels));
+    } else {
+      return xaRtBssSplitLoop(rem, labelOp, zeroOp, cons(f, acc), size, labels);
+    }
+  }
+}
+
+/** Partition the runtime data IR before layout, returning (file-forms bss-size . bss-label-offsets). */
+export function xaRtBssSplit(forms: unknown, labelOp: unknown, zeroOp: unknown): unknown {
+  return xaRtBssSplitLoop(forms, labelOp, zeroOp, null, 0n, null);
+}
+
+/** Bind the relocated zero-buffer labels in a static address table or an object offset map. */
+export function xaRtBssBindLabels(labels: unknown, base: unknown, tbl: unknown): unknown {
+  if ((labels === null)) {
+    return tbl;
+  } else {
+    const lblOff = head(labels);
+    return xaRtBssBindLabels(tail(labels), base, xaLblPut(head(lblOff), al_wrap((base + tail(lblOff))), tbl));
+  }
+}
+
+/**
  * Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
  * `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
  */
@@ -9057,18 +9149,21 @@ export function xaStreamFinishElfOpts(sst: unknown, rtdata: unknown, udata: unkn
   const codeacc = nth(2n, sst);
   const dataoff = xaPageAlign(codeend);
   const datavaddr = (vbase + dataoff);
-  const prd = xaPass1Data(rtdata, 0n, datavaddr, tbl1);
+  const rtSplit = xaRtBssSplit(rtdata, 0n, 49n);
+  const prd = xaPass1Data(head(rtSplit), 0n, datavaddr, tbl1);
   const rtnorm = head(prd);
   const rtdsz = head(tail(prd));
   const pud = xaPass1Data(udata, rtdsz, datavaddr, tail(tail(prd)));
   const unorm = head(pud);
   const datasz = head(tail(pud));
   const tbl2 = tail(tail(pud));
-  const bsspad = xaAlign8Pad(datasz);
-  const bssvaddr = ((datavaddr + datasz) + bsspad);
-  const tbl3 = xaLblPut("xa_bss_base", bssvaddr, tbl2);
+  const bssbase = al_wrap((datasz + xaAlign8Pad(datasz)));
+  const bssend = al_wrap((bssbase + bsssize));
+  const rtBssSize = head(tail(rtSplit));
+  const rtBssBase = ((rtBssSize === 0n) ? bssend : al_wrap((bssend + xaAlign16Pad(bssend))));
+  const tbl3 = xaRtBssBindLabels(tail(tail(rtSplit)), al_wrap((datavaddr + rtBssBase)), xaLblPut("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2));
   const entry = xaLookupLabel("_start", tbl3);
-  const dmemsz = ((datasz + bsspad) + bsssize);
+  const dmemsz = al_wrap((rtBssBase + rtBssSize));
   const padlen = (dataoff - codeend);
   const r5a = xaPass2RawLoop(rtnorm, 0n, datavaddr, tbl3, null);
   const r5 = xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a);
@@ -9479,8 +9574,9 @@ export function xaEmitX64ObjBundle(codeInsts: unknown, dataInsts: unknown, bssSi
       : bssPairs0
   );
   const bssR = xaObjX64IndexBss(bssPairs, new Map(), null);
-  const bssM = head(bssR);
-  const bssSyms = tail(bssR);
+  const rtBssLabels = xaObjX64OptGet(opts, sym("rt-bss-labels"), null);
+  const bssM = xaRtBssBindLabels(rtBssLabels, 0n, head(bssR));
+  const bssSyms = xaAppendFast(tail(bssR), xaObjX64MkSecSyms(rtBssLabels, sym("bss"), bssSize, sym("obj"), null));
   const extM = xaObjX64StrSet(extSyms, new Map());
   const textSyms = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
   const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
