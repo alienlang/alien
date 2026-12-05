@@ -1032,6 +1032,48 @@
       ((equal nr "simd") 'simd)
       (t 'raw-int))))
 
+;; Vreg id of AIR variable `nm` in a name table: a name -> id map, or a function value table whose `(vid ty ...)` entries
+;; carry the bridge ids (see `xa-air-ra-bridge-vregs-v`); nil when absent.
+(def xa-air-ra-vmap-get (vmap nm)
+  (let ((v (get vmap nm)))
+    (if (pairp v) (car v) v)))
+
+;; Representation of vreg `vid` in a rep table: a vector indexed by vreg id, or a vid -> rep map; nil when absent.
+(def xa-air-ra-vrep-get (vrep vid)
+  (if (vecp vrep)
+    (if (and (numberp vid) (fx>= vid 0) (fx< vid (vec-len vrep))) (vec-ref vrep vid) nil)
+    (get vrep vid)))
+
+;; Bridge vregs for the ordered variables `vars` with no map insert per variable: `(list vmap vrep vregs)` with the same
+;; ids as `xa-air-ra-bridge-vregs-loop`, where vrep is the rep vector indexed by vreg id and vmap is `valtbl` itself
+;; when its entries already carry every variable's position as their id (a freshly rebuilt table holding exactly the
+;; variables), else a name -> id map. Read both through `xa-air-ra-vmap-get` and `xa-air-ra-vrep-get`.
+(def xa-air-ra-bridge-vregs-v (vars valtbl)
+  (let ((r (xa-air-ra-bridge-vregs-scan vars valtbl 0 t nil nil)))
+    (list (if (and (vec-ref r 0) (not (null valtbl)) (fx= (map-len valtbl) (vec-ref r 1)))
+            valtbl
+            (xa-air-ra-bridge-vmap-loop vars 0 (map)))
+          (xa-air-list-to-vec (reverse (vec-ref r 2)))
+          (xa-air-list-to-vec (reverse (vec-ref r 3))))))
+
+;; One pass of `xa-air-ra-bridge-vregs-v`: `(vec ok n reps-rev vregs-rev)`, `ok` while each variable's value-table
+;; entry holds its own position as the id.
+(def xa-air-ra-bridge-vregs-scan (vars valtbl vid ok reps acc)
+  (if (null vars)
+    (vec ok vid reps acc)
+    (let* ((nm (car vars))
+           (ent (if (null valtbl) nil (get valtbl nm)))
+           (ty (nth 1 ent))
+           (rep (xa-air-ra-norm-rep (if (null ty) "val" ty))))
+      (xa-air-ra-bridge-vregs-scan (cdr vars) valtbl (fx+ vid 1)
+        (and ok (pairp ent) (eq (car ent) vid))
+        (cons rep reps)
+        (cons (vec vid nm rep) acc)))))
+
+;; Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
+(def xa-air-ra-bridge-vmap-loop (vars vid vmap)
+  (if (null vars) vmap (xa-air-ra-bridge-vmap-loop (cdr vars) (fx+ vid 1) (put vmap (car vars) vid))))
+
 ;; AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
 ;; Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
 (def xa-air-ra-bridge-vregs-loop (vars valtbl vid vmap vrep-m acc)
@@ -1061,7 +1103,7 @@
   (if (null params)
     (reverse acc)
     (let* ((nm (xa-air-v-param-name (car params)))
-           (vid (get vmap nm)))
+           (vid (xa-air-ra-vmap-get vmap nm)))
       (xa-air-ra-bridge-param-vids
         (cdr params)
         vmap
@@ -1113,7 +1155,7 @@
 (def xa-air-ra-bridge-dst-vids (dsts vmap acc)
   (if (null dsts)
     (reverse acc)
-    (let ((vid (get vmap (xa-air-v-dst-name (car dsts)))))
+    (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-dst-name (car dsts)))))
       (xa-air-ra-bridge-dst-vids (cdr dsts) vmap (if (null vid) acc (cons vid acc))))))
 
 ;; Build uses preserving raw argument positions!
@@ -1124,10 +1166,10 @@
     (let ((a (car raw-args)))
       (if (not (eq (xa-air-v-op-tag a) 'var))
         (xa-air-ra-bridge-build-uses-raw (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m opstr target call-p clo-call-p x64-p gidx fidx acc)
-        (let ((vid (get vmap (xa-air-v-op-arg1 a))))
+        (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 a))))
           (if (null vid)
             (xa-air-ra-bridge-build-uses-raw (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m opstr target call-p clo-call-p x64-p gidx fidx acc)
-            (let* ((rep0 (get vrep-m vid))
+            (let* ((rep0 (xa-air-ra-vrep-get vrep-m vid))
                    (rep (if (null rep0) "val" rep0))
                    (rk (xa-air-ra-rep-kind rep))
                    (targs (xa-air-ra-tgt-args target))
@@ -1169,7 +1211,7 @@
   (if (null dvids)
     (reverse acc)
     (let* ((vid (car dvids))
-           (rep0 (get vrep-m vid))
+           (rep0 (xa-air-ra-vrep-get vrep-m vid))
            (rep (if (null rep0) "val" rep0))
            (rk (xa-air-ra-rep-kind rep))
            (trets (xa-air-ra-tgt-rets target))
@@ -1276,7 +1318,7 @@
     (let ((pvid (car params))
           (aop (car args)))
       (if (eq (xa-air-v-op-tag aop) 'var)
-        (let ((vid (get vmap (xa-air-v-op-arg1 aop))))
+        (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 aop))))
           (if (null vid)
             (xa-air-ra-bridge-edge-pairs (cdr params) (cdr args) vmap acc)
             (xa-air-ra-bridge-edge-pairs (cdr params) (cdr args) vmap
@@ -6177,7 +6219,7 @@
 ;; Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 (def xa-air-ra-parcopy-tag-loc (vid loc vrep-m)
   (if (and (xa-air-ra-raw-slot-p loc) (not (null vrep-m)))
-    (let ((rep (get vrep-m vid)))
+    (let ((rep (xa-air-ra-vrep-get vrep-m vid)))
       (if (and (not (null rep)) (equal rep "simd"))
         (list 'simd-slot (nth 1 loc))
         loc))

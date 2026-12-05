@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1010 fns, 0 structs | 112 effectful]
+// [Alien pure view (go) | 1030 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -2178,23 +2178,22 @@ func xaCompileAirX64ToJitSandbox(forms0 any, symalist any, jitvbase any, caps an
 }
 
 // Find the JIT host's runtime architecture marker in its `rt_jit_symtab` alist: `air-a64` (AArch64 takes precedence
-// if both markers are present), `air-x64`, or nil when the table carries neither marker.
+// if both markers are present), `air-x64`, or nil when the table carries neither marker. `xa-jit-sym-skip` with the
+// marker lengths 13 and 17 (mask 139264) jumps between the only entries a marker name could match.
 func xaJitHostKind(symalist any, airX64P any) any {
-	if (symalist == nil) {
+	c := xaJitSymSkip(symalist, 139264)
+	if (c == nil) {
 		if alTruthy(airX64P) {
 			return alSym("air-x64")
 		} else {
 			return nil
 		}
+	} else if alEqual(alHead(alHead(c)), "__xa_arch_a64") {
+		return alSym("air-a64")
+	} else if alEqual(alHead(alHead(c)), "__xa_arch_x64_air") {
+		return xaJitHostKind(alTail(c), true)
 	} else {
-		nm := alHead(alHead(symalist))
-		if alEqual(nm, "__xa_arch_a64") {
-			return alSym("air-a64")
-		} else if alEqual(nm, "__xa_arch_x64_air") {
-			return xaJitHostKind(alTail(symalist), true)
-		} else {
-			return xaJitHostKind(alTail(symalist), airX64P)
-		}
+		return xaJitHostKind(alTail(c), airX64P)
 	}
 }
 
@@ -2411,34 +2410,39 @@ func xaJitAlnWholeP(hmod any, symalist any) any {
 	} else if (alLen(need) == 0) {
 		return nil
 	} else {
-		return (!(alLen(xaBeX64JitExtNeed(symalist, need, map[any]any{})) == alLen(need)))
+		return (!(alLen(xaJitExtTable(symalist, need)) == alLen(need)))
 	}
 }
 
-// Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
-// the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
-// every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
-// lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
-// the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
-// codegen, optimized, register-allocated and JIT-compiled.
+// Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit: every front-end, lowering,
+// codegen, link and init diagnostic of the whole program fires as in the whole-program compile (`xa-jit-aln-canon`).
+// After user macro expansion the overlapped pipeline (`xa-jit-aln-overlap`) runs; if it raises anything, the
+// backend's whole-program JIT front end and the canonical demand compile run instead, outside the trap, so every
+// error (and which error wins) is exactly the canonical one. User macros are pure (sandboxed expanders), so the
+// fallback may expand them again.
 // !caps: (!jit !io !try)
 func xaJitAlnCompileX64(forms any, symalist any, jitvbase any, entry any) any {
-	fr := xaBeX64JitFrontend(forms)
-	full := alHead(fr)
-	kept := xaJitAlnDemandShake(full, alTail(fr), entry)
-	if (xaListLen(xaCmodXcmfunord(kept)) == xaListLen(xaCmodXcmfunord(full))) {
-		return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase)
-	} else if alTruthy(xaJitAlnFfiP(full)) {
-		return xaBeX64CompileJitFromCmod(full, symalist, jitvbase)
+	uforms := xaExpandUserMacros(forms)
+	embed := alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) })
+	r := xaTry(
+		func() any {
+			return xaJitAlnOverlap(uforms, embed, symalist, jitvbase, entry)
+		},
+	)
+	if alEqual(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
 	} else {
-		lr := xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0), []any{"jit", true, nil})
-		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-		if alTruthy(xaJitAlnWholeP(hmod, symalist)) {
-			return xaBeX64CompileJitFromCmod(full, symalist, jitvbase)
-		} else {
-			return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase)
-		}
+		fr := xaBeX64JitFrontend(forms)
+		return xaJitAlnCanon(alHead(fr), alTail(fr), symalist, jitvbase, entry)
 	}
+}
+
+// Function count from which `xa-jit-x64-from-cmod` fans its optimizer and codegen out over the worker pool
+// (`xa-air-opt-hl-fns`, `xa-be-x64-jit-compile-irs`). A parallel map nested in a pool task runs inline, so a module
+// this large compiles on the calling thread after the overlapped checks rather than inside one of their tasks (the
+// checks themselves, and the diagnostics lowering, are single-threaded).
+func xaJitAlnParMin() any {
+	return 24
 }
 
 // W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
@@ -2450,7 +2454,7 @@ func xaJitCompile(forms any, symalist any, jitvbase any) any {
 	case alSym("air-a64"):
 		return xaBeA64CompileJit(forms, symalist, jitvbase)
 	case alSym("air-x64"):
-		return xaBeX64CompileJit(forms, symalist, jitvbase)
+		return xaJitX64Compile(forms, symalist, jitvbase)
 	default:
 		panic("xa-jit-compile: the JIT host runtime carries no architecture marker")
 	}
@@ -2470,7 +2474,7 @@ func xaJitCompileDemand(forms any, symalist any, jitvbase any, entry any) any {
 		if (stringp(entry) && (alLen(entry) > 0)) {
 			return xaJitAlnCompileX64(forms, symalist, jitvbase, entry)
 		} else {
-			return xaBeX64CompileJit(forms, symalist, jitvbase)
+			return xaJitX64Compile(forms, symalist, jitvbase)
 		}
 	default:
 		panic("xa-jit-compile: the JIT host runtime carries no architecture marker")
@@ -21047,12 +21051,23 @@ func xaObjA64HasFnP(fns any, nm any) any {
 	}
 }
 
-// Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
-// (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
-// never start a thread keep their runtime list and get no extra IR.
-func xaObjA64ApplePthreadSwap(appleP any, fns any) any {
-	if (alTruthy(appleP) && alTruthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline"))) {
+// Apple and Android objects (pthread-p): replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+// machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
+// Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
+func xaObjA64ApplePthreadSwap(pthreadP any, fns any) any {
+	if (alTruthy(pthreadP) && alTruthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline"))) {
 		return alCons(xaAirRtPalDropFallbackTramp(fns, nil), xaAirRtPalA64PthreadTrampIr())
+	} else {
+		return alCons(fns, nil)
+	}
+}
+
+// x86-64 Android (tc-r15) objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+// machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
+// Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
+func xaObjX64AndroidPthreadSwap(androidP any, fns any) any {
+	if (alTruthy(androidP) && alTruthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline"))) {
+		return alCons(xaAirRtPalDropFallbackTramp(fns, nil), xaAirRtPalX64PthreadTrampIr())
 	} else {
 		return alCons(fns, nil)
 	}
@@ -21231,7 +21246,11 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	ur := xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, nil)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
-	rr := xaObjX64CompileFnsTd(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, nil)
+	pswap := xaObjX64AndroidPthreadSwap(
+		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
+		xaAirModFuncs(rtMod),
+	)
+	rr := xaObjX64CompileFnsTd(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, nil)
 	cmod3 := alHead(rr)
 	rtIrs := alTail(rr)
 	ipr := xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P)
@@ -21241,7 +21260,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	t0 := xaAirM4bTrampCloIrOpts(nil, tcR15P)
 	t1 := xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, alOr(libP, func() any { return hasFfi }))
 	t2 := xaAirM4bTrampParSbIrOpts(t1, tcR15P)
-	trampIr := reverse(xaAirM4bTrampShaniIr(t2))
+	trampIr := xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), alTail(pswap))
 	expIr := xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, nil)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
 	saP := xaObjSaAnchorP(libP, exps, cbs)
@@ -21313,43 +21332,6 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	}
 }
 
-// Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
-// every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
-// name, find the full runtime, matching the `--out-elf` JIT build.
-func xaObjA64JitRoots(usesJitP any, roots any) any {
-	if alTruthy(usesJitP) {
-		bcloTbl := xaAirRtBcloTable()
-		return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", xaBeA64CollectBcloFlbls(mapKeys(bcloTbl), bcloTbl, xaRevPrepend(xaAirRtJitSyms(), roots)))))
-	} else {
-		return roots
-	}
-}
-
-// Add the labels of every IR list in `irs` to a membership map.
-func xaObjA64IrsLabelSet(irs any, m any) any {
-	if (irs == nil) {
-		return m
-	} else {
-		return xaObjA64IrsLabelSet(alTail(irs), xaObjA64LabelSet(alHead(irs), m))
-	}
-}
-
-// `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
-// code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
-func xaObjA64JitSyms(usesJitP any, rtLblMap any, trampIr any, rtIrs any, rtData0 any) any {
-	if alTruthy(usesJitP) {
-		defLbls := func() any {
-			__th_1 := alPut(map[any]any{}, "xa_bss_base", true)
-			__th_2 := xaObjA64LabelSet(trampIr, __th_1)
-			__th_3 := xaObjA64IrsLabelSet(rtIrs, __th_2)
-			return xaObjA64LabelSet(rtData0, __th_3)
-		}()
-		return xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtLblMap), defLbls, nil)
-	} else {
-		return nil
-	}
-}
-
 // Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	appleP := xaTgtAppleP(tgtDesc)
@@ -21358,11 +21340,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
-	usesJitP := xaAirRtModUsesJitP(lmod)
-	extraRoots := xaObjA64JitRoots(
-		usesJitP,
-		xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)),
-	)
+	extraRoots := xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls))
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
@@ -21374,14 +21352,17 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
-	pswap := xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod))
+	pswap := xaObjA64ApplePthreadSwap(
+		alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
+		xaAirModFuncs(rtMod),
+	)
 	rr := xaObjA64CompileFns(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, nil)
 	cmod3 := alHead(rr)
 	rtIrs := alTail(rr)
 	ipr := xaBeA64InitProgramIr(cmod3, topFn, fnLblMap)
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
-	bcloRefs := func() any { if alTruthy(usesJitP) { return mapKeys(bcloTbl) }; return xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf)) }()
+	bcloRefs := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
 	trampIr := xaAppendFast(
 		xaObjA64RtTramps(
 			alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
@@ -21425,16 +21406,8 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	)
 	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
 	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
-	rtDataPal := xaBeA64RtDataPal(appleP)
-	jitSyms := xaObjA64JitSyms(
-		usesJitP,
-		rtLblMap,
-		trampIr,
-		rtIrs,
-		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), rtDataPal),
-	)
 	rtSplit := xaRtBssSplit(
-		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), rtDataPal),
+		xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), xaBeA64RtDataPal(appleP)),
 		alSym("lbl"),
 		alSym("zeros"),
 	)
@@ -21908,5 +21881,439 @@ func xaCompileAirObjCli() any {
 		nurseryBytes,
 	)
 	return 0
+}
+
+// The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60
+// and more always pass), see `xa-jit-sym-len-mask`. A call-free loop (one tag and one length test per entry, no string
+// comparison or hashing) that walks the ~1,170-entry runtime alist in registers; it takes `(car (car cell))` of every
+// cell it passes, so a malformed alist raises exactly where a name-comparing walk would.
+// local
+func xaJitSymSkip(symalist any, lmask any) any {
+	if (symalist == nil) {
+		return nil
+	} else {
+		nm := alHead(alHead(symalist))
+		if (stringp(nm) &&
+			alTruthy(func() any {
+				n := alLen(nm)
+				return ((n >= 60) || (!((lmask & alWrap(alShl(1, n))) == 0)))
+			}())) {
+			return symalist
+		} else {
+			return xaJitSymSkip(alTail(symalist), lmask)
+		}
+	}
+}
+
+// Bit `n` of the result is set for every name length `n` < 60 in `names`; -1 (every bit) once a name is 60 bytes or
+// longer, so `xa-jit-sym-skip` can rule out an alist entry by its length alone without missing a needed name.
+// local
+func xaJitSymLenMask(names any, mask any) any {
+	if (names == nil) {
+		return mask
+	} else if (mask < 0) {
+		return mask
+	} else {
+		n := alLen(alHead(names))
+		return xaJitSymLenMask(
+			alTail(names),
+			func() any { if (n < 60) { return (mask | alWrap(alShl(1, n))) }; return -1 }(),
+		)
+	}
+}
+
+// Bind the host symbols in `need` to their `rt_jit_symtab` addresses in one walk over `symalist`, inserting exactly
+// what `xa-be-x64-jit-ext-need` inserts in the same order (only names in `need`; a later duplicate wins), so the
+// external table and the linked bytes are identical. `xa-jit-sym-skip` passes over every entry whose name length bit
+// is clear in `lmask` (`xa-jit-sym-len-mask` of the needed names) without hashing its name: a unit typically needs a
+// handful of the ~1,170 host symbols, so only the few same-length names reach the string-keyed `need` probe.
+// local
+func xaJitExtBind(symalist any, need any, lmask any, tbl any) any {
+	c := xaJitSymSkip(symalist, lmask)
+	if (c == nil) {
+		return tbl
+	} else {
+		ent := alHead(c)
+		nm := alHead(ent)
+		return xaJitExtBind(
+			alTail(c),
+			need,
+			lmask,
+			func() any { if alHas(need, nm) { return alPut(tbl, nm, alTail(ent)) }; return tbl }(),
+		)
+	}
+}
+
+// The external table of a unit needing the host symbols in `need` (empty when it needs none).
+func xaJitExtTable(symalist any, need any) any {
+	if (alLen(need) == 0) {
+		return map[any]any{}
+	} else {
+		return xaJitExtBind(symalist, need, xaJitSymLenMask(mapKeys(need), 0), map[any]any{})
+	}
+}
+
+// `xa-be-x64-emit-jit` (keep the two in step) with the host-symbol table bound by `xa-jit-ext-table`: links user, init
+// and top-level IR plus data into a W^X JIT package at `jitvbase` (user functions precede `xa_init_program`, top-level
+// code and far veneers follow it). The table holds only the externals the unit references (per call, nothing shared
+// or stale across threads or units) and doubles as the assembler seed, so the package is byte-identical to the
+// backend entry's (`xa-compile-air-x64-to-jit`).
+func xaJitX64Emit(uIrs any, initIr any, topIrs any, udata any, symalist any, jitvbase any) any {
+	uN := xaBeX64JitNormIrs(uIrs, nil)
+	initN := xaNormInsts(initIr)
+	topN := xaBeX64JitNormIrs(topIrs, nil)
+	udataN := xaNormInsts(udata)
+	localLbls := func() any {
+		__th_1 := map[any]any{}
+		__th_2 := xaBeX64JitCollectIrsLbls(uN, __th_1)
+		__th_3 := xaBeX64JitCollectLbls(initN, __th_2)
+		__th_4 := xaBeX64JitCollectIrsLbls(topN, __th_3)
+		return xaBeX64JitCollectLbls(udataN, __th_4)
+	}()
+	need := func() any {
+		__th_1 := map[any]any{}
+		__th_2 := xaBeX64JitNeedIrs(uN, localLbls, __th_1)
+		__th_3 := xaBeX64JitNeedLbls(initN, localLbls, __th_2)
+		__th_4 := xaBeX64JitNeedIrs(topN, localLbls, __th_3)
+		return xaBeX64JitNeedLbls(udataN, localLbls, __th_4)
+	}()
+	extTbl := xaJitExtTable(symalist, need)
+	jc := []any{localLbls, extTbl, jitvbase}
+	sst0 := xaStreamNew(0, extTbl)
+	r1 := xaBeX64JitStreamIrs(uN, jc, 0, map[any]any{}, nil, sst0)
+	r2 := xaBeX64JitStreamIrs([]any{initN}, jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1))
+	r3 := xaBeX64JitStreamIrs(topN, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2))
+	venRev := nth(3, r3)
+	sst4 := func() any { if (venRev == nil) { return nth(0, r3) }; return xaStreamAddIr(reverse(venRev), jitvbase, nth(0, r3)) }()
+	return xaStreamFinishJit(sst4, xaBeX64JitRewriteData(udataN, localLbls, extTbl, nil), jitvbase)
+}
+
+// `xa-be-x64-compile-jit-from-cmod` (keep the two in step) linked by `xa-jit-x64-emit`: lowers a prepared cmod through
+// AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for sandboxes) to x86-64 and links a W^X
+// JIT package; the top-level function and its lifted lambdas are split past `xa_init_program` like the AOT layout.
+func xaJitX64FromCmod(cmod0 any, symalist any, jitvbase any) any {
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"jit", true, nil})
+	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+	hfuncs0 := xaAirModFuncs(hmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
+	dataMap := xaAirBuildDataMapLoop(xaAirModData(hmod), map[any]any{})
+	sb := (!(xaCmodSandboxP(cmod0b) == nil))
+	lmod := func() any { if alTruthy(sb) { return xaAirOptVerifyHmod(true, hmod) }; return xaAirOptCompileHmod(nil, hmod) }()
+	target := xaAirRaTargetX64()
+	fSp := xaAirSplitTopFn(xaAirModFuncs(lmod), topFn, xaCmodXcmfuns(cmod0b), nil, nil)
+	upr := xaBeX64JitCompileIrs(
+		alHead(fSp),
+		fnLblMap,
+		dataMap,
+		cmod0b,
+		sb,
+		sb,
+		(!alTruthy(sb)),
+		target,
+		nil,
+	)
+	tpr := xaBeX64JitCompileIrs(alTail(fSp), fnLblMap, dataMap, alTail(upr), sb, sb, nil, target, nil)
+	ipr := xaBeX64JitInitProgramIr(alTail(tpr), topFn, fnLblMap)
+	return xaJitX64Emit(
+		alHead(upr),
+		alTail(ipr),
+		alHead(tpr),
+		xaBuildUserData(alHead(ipr)),
+		symalist,
+		jitvbase,
+	)
+}
+
+// x86-64 W^X JIT compile of raw forms (the backend's whole-program JIT front end, then `xa-jit-x64-from-cmod`).
+// !caps: (!jit !io !try)
+func xaJitX64Compile(forms any, symalist any, jitvbase any) any {
+	return xaJitX64FromCmod(alHead(xaBeX64JitFrontend(forms)), symalist, jitvbase)
+}
+
+// Front end of the overlapped demand compile from the prepared forms `mforms` through the function-caps check: scan,
+// `&rest` lowering, export uniqueness and function caps, the steps `xa-be-x64-jit-frontend` runs between its stdlib
+// prelude and its uniqueness check (keep the two in step; the canonical fallback calls that front end itself).
+// !caps: (!jit !io !try)
+func xaJitAlnFeMod(mforms any) any {
+	noTc := xaCliNoTypecheckP()
+	strictTc := xaCliStrictTypesP()
+	mod0a := xaCmodNew()
+	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodSetO2(mod0a, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
+	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(mforms, mod0))
+	return xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)
+}
+
+// `xa-prep-forms-with` of the user-macro-expanded forms for the overlapped compile, returning `(forms . rchk)`. With
+// the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
+// in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
+// hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
+func xaJitAlnPrepFast(uforms any, embed any) any {
+	if alTruthy(embed) {
+		return alCons(xaPrepFormsWith(uforms, true), nil)
+	} else {
+		flags := xaFeScanFormsOpts(uforms, nil)
+		forms := func() any { if (!(alEqual((flags & 1), 0))) { return xaNvlForms(uforms) }; return uforms }()
+		hasmod := (!(alEqual((flags & 2), 0)))
+		modded := func() any { if alTruthy(hasmod) { return xaExpandModules(forms) }; return forms }()
+		expanded := func() any {
+			if alTruthy(hasmod) {
+				return xaExpandMacros(modded)
+			} else if (!(alEqual((flags & 4), 0))) {
+				return xaExpandMacrosBody(modded, 0)
+			} else if alTruthy(xaTrNeedsP(modded)) {
+				return xaExpandMacrosBody(modded, 0)
+			} else {
+				return modded
+			}
+		}()
+		return alCons(expanded, alCons(uforms, expanded))
+	}
+}
+
+// Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
+// check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
+// raises and sends the compile down the canonical order; returns t.
+func xaJitAlnChkPrep(rchk any) any {
+	if (rchk == nil) {
+		return true
+	} else if alEqual(xaPrepFormsWith(alHead(rchk), nil), alTail(rchk)) {
+		return true
+	} else {
+		panic("xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with")
+	}
+}
+
+// Canonical demand compile of a checked module: the whole program `full` goes through the same AIR lowering call the
+// whole-program compile makes when the shake drops anything, so every lowering diagnostic fires in code that never
+// runs. A unit with FFI declarations, or whose lowered module `xa-jit-aln-whole-p` flags (codegen, link or init
+// failures the shaken compile would skip), takes the whole-program compile; otherwise only the functions that `entry`
+// and the top-level forms reach are lowered for codegen, optimized, register-allocated and JIT-compiled.
+func xaJitAlnCanon(full any, uforms any, symalist any, jitvbase any, entry any) any {
+	kept := xaJitAlnDemandShake(full, uforms, entry)
+	if (xaListLen(xaCmodXcmfunord(kept)) == xaListLen(xaCmodXcmfunord(full))) {
+		return xaJitX64FromCmod(kept, symalist, jitvbase)
+	} else if alTruthy(xaJitAlnFfiP(full)) {
+		return xaJitX64FromCmod(full, symalist, jitvbase)
+	} else if alEq(xaJitAlnDiag(full, symalist), alSym("whole")) {
+		return xaJitX64FromCmod(full, symalist, jitvbase)
+	} else {
+		return xaJitX64FromCmod(kept, symalist, jitvbase)
+	}
+}
+
+// Diagnostics half of a demand compile: lower the whole checked module with the whole-program compile's AIR lowering
+// call (raising the same lowering diagnostics) and report `whole` when `xa-jit-aln-whole-p` finds a codegen, link or
+// init failure the shaken compile would skip, else `kept`.
+func xaJitAlnDiag(full any, symalist any) any {
+	lr := xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0), []any{"jit", true, nil})
+	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+	if alTruthy(xaJitAlnWholeP(hmod, symalist)) {
+		return alSym("whole")
+	} else {
+		return alSym("kept")
+	}
+}
+
+// `xa-jit-aln-whole-p` evidence of one slice of a module's scanned definitions, lowered exactly as
+// `xa-air-l-lower-mod-cmod-opts` lowers them (the module's resolved signatures `fn-sigs`, FFI callback table `cbt`
+// and options, fresh lowering state) and raising its first lowering error: the slice's `call.rt` target set (nil on
+// an FFI call) consed with whether every data item it produced builds at JIT init.
+func xaJitAlnDiagChunk(defs any, fnSigs any, cbt any, pureClo any, topFn any) any {
+	if (defs == nil) {
+		return alCons(map[any]any{}, true)
+	} else {
+		st0 := xaAirLMkSt(fnSigs, cbt, nil, 0)
+		st0a := xaAirLStSetOpts(st0, pureClo, nil, nil, topFn)
+		lr := xaAirLLowerDefsLoop(defs, st0a, nil)
+		if alTruthy(xaAirErrP(lr)) {
+			panic(alTail(lr))
+		} else {
+			return alCons(xaJitAlnScanFns(alHead(alTail(lr)), map[any]any{}), xaJitAlnDataOkP(alTail(alTail(lr))))
+		}
+	}
+}
+
+// Add every key of the `call.rt` target set `m` to `acc`.
+func xaJitAlnNeedUnion(ks any, m any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaJitAlnNeedUnion(alTail(ks), m, alPut(acc, alHead(ks), true))
+	}
+}
+
+// `xa-jit-aln-whole-p` over the per-slice evidence `rs` of `xa-jit-aln-diag-chunk`: t on an FFI call, on data the init
+// could reject, or when the slices' `call.rt` targets are not all bound in `symalist`.
+func xaJitAlnDiagWholeP(rs any, symalist any, need any) any {
+	if (rs == nil) {
+		if (alLen(need) == 0) {
+			return nil
+		} else {
+			return (!(alLen(xaJitExtTable(symalist, need)) == alLen(need)))
+		}
+	} else if (alHead(alHead(rs)) == nil) {
+		return true
+	} else if (!alTruthy(alTail(alHead(rs)))) {
+		return true
+	} else {
+		return xaJitAlnDiagWholeP(
+			alTail(rs),
+			symalist,
+			xaJitAlnNeedUnion(mapKeys(alHead(alHead(rs))), alHead(alHead(rs)), need),
+		)
+	}
+}
+
+// Parallel `xa-jit-aln-diag` of the overlapped demand compile: the whole-program AIR scan of `full` (closed-world
+// analysis and resolved signatures, raising its diagnostics), then its definitions lowered as four LPT-balanced slices
+// in one nested `par-let`, each returning only the small `xa-jit-aln-whole-p` evidence (no lowered CFG crosses
+// threads). Lowering a definition depends only on the scan result, so a slice raises exactly the errors the
+// sequential lowering raises for its definitions (the AOT build lowers whole programs the same way); the effect
+// fixpoint that follows lowering only rewrites effect masks, which no part of the verdict reads.
+func xaJitAlnDiagPar(full any, symalist any) any {
+	op := xaAirLCmodParseOpts([]any{"jit", true, nil})
+	pureClo := xaAirLCmodPureCloP(full, nth(1, op))
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(full), 0)
+	sr := xaAirLScanCmod(full, topFn, nth(2, op))
+	if alTruthy(xaAirErrP(sr)) {
+		panic(alTail(sr))
+	} else {
+		fnSigs := nth(0, alTail(sr))
+		cbt := xaAirLCbDataTbl(xaFfiCollectCallbackMap(full))
+		ch := xaAirLptPartition(xaAirWeightDefsLoop(nth(1, alTail(sr)), nil), 4)
+		rs := func() any {
+			// par-let
+			r0 := xaJitAlnDiagChunk(nth(0, ch), fnSigs, cbt, pureClo, topFn)
+			r1 := xaJitAlnDiagChunk(nth(1, ch), fnSigs, cbt, pureClo, topFn)
+			r2 := xaJitAlnDiagChunk(nth(2, ch), fnSigs, cbt, pureClo, topFn)
+			r3 := xaJitAlnDiagChunk(nth(3, ch), fnSigs, cbt, pureClo, topFn)
+			return []any{r0, r1, r2, r3}
+		}()
+		if alTruthy(xaJitAlnDiagWholeP(rs, symalist, map[any]any{})) {
+			return alSym("whole")
+		} else {
+			return alSym("kept")
+		}
+	}
+}
+
+// Deferred uniqueness check of the overlapped demand compile: `xa-check-unique-mod` validates and hands back its
+// module unchanged, which this re-verifies (a check that rewrote its module raises here, so the compile falls back
+// to the canonical order); returns t.
+func xaJitAlnChkUnique(mod any) any {
+	if alEq(xaCheckUniqueMod(mod), mod) {
+		return true
+	} else {
+		panic("xa-jit-aln: the uniqueness check changed its module")
+	}
+}
+
+// `xa-jit-x64-from-cmod` of `mod` overlapped with the deferred prelude, uniqueness and generic type checks:
+// inside one `par-let` when `mod` compiles sequentially anyway, else after them on the calling thread (see
+// `xa-jit-aln-par-min`).
+func xaJitAlnCheckedCompile(rchk any, mod1c any, gchk any, mod any, symalist any, jitvbase any) any {
+	if (xaListLen(xaCmodXcmfunord(mod)) >= xaJitAlnParMin()) {
+		_c := func() any {
+			// par-let
+			cr := xaJitAlnChkPrep(rchk)
+			cu := xaJitAlnChkUnique(mod1c)
+			cg := xaAirRunDeferredChk(gchk)
+			return alAnd(cr, func() any { return alAnd(cu, func() any { return cg }) })
+		}()
+		return xaJitX64FromCmod(mod, symalist, jitvbase)
+	} else {
+		// par-let
+		cr := xaJitAlnChkPrep(rchk)
+		cu := xaJitAlnChkUnique(mod1c)
+		cg := xaAirRunDeferredChk(gchk)
+		p := xaJitX64FromCmod(mod, symalist, jitvbase)
+		return p
+	}
+}
+
+// Unquoted AST weight of the functions `names` of a module (`funs` records, see `xa-air-expr-weight-loop`), added to
+// `acc` and capped near `lim`.
+func xaJitAlnModWeight(names any, funs any, acc any, lim any) any {
+	if ((names == nil) || (acc >= lim)) {
+		return acc
+	} else {
+		hit := xaSbGet(alHead(names), funs)
+		return xaJitAlnModWeight(
+			alTail(names),
+			funs,
+			func() any { if (hit == nil) { return acc }; return xaAirExprWeightLoop([]any{nth(3, alTail(hit))}, acc, lim) }(),
+			lim,
+		)
+	}
+}
+
+// True when a checked demand module is large enough for the overlapped wave to pay for entering the worker pool
+// (thread start-up, the shared-heap publication GC): 8192 weight units of whole-program diagnostics lowering, or 2048
+// when the generic type checker (`gchk`, typically the embedded stdlib's typed helpers) rides along. Smaller units
+// stay single-threaded.
+func xaJitAlnOverlapWorthP(full any, gchk any) any {
+	w := xaJitAlnModWeight(xaCmodXcmfunord(full), xaCmodXcmfuns(full), 0, 8192)
+	return ((w >= 8192) || ((!(gchk == nil)) && (w >= 2048)))
+}
+
+// Overlapped demand compile from the user-macro-expanded forms: the same front end and decisions as the canonical
+// order (`xa-be-x64-jit-frontend`, `xa-jit-aln-canon`) on the same module, with the validation-only checks (the
+// prelude's reserved-name check, uniqueness, and the generic type checker handed back by
+// `xa-infer-types-mod-core`) deferred into one `par-let` wave together with the parallel whole-program diagnostics
+// lowering and the speculative compile of the kept functions; a compile that turns out to need the whole program
+// recompiles it afterwards. Every check runs before a package is returned and deferring changes no module, so the
+// package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
+// !caps: (!jit !io !try)
+func xaJitAlnOverlap(uforms any, embed any, symalist any, jitvbase any, entry any) any {
+	pr := xaJitAlnPrepFast(uforms, embed)
+	rchk := alTail(pr)
+	mod1c := xaJitAlnFeMod(alHead(pr))
+	tr := xaInferTypesModCore(xaInferFixparams(xaShakeMod(mod1c, nil)), true, true, true)
+	full := alHead(tr)
+	gchk := alTail(tr)
+	kept := xaJitAlnDemandShake(full, uforms, entry)
+	nk := xaListLen(xaCmodXcmfunord(kept))
+	if (!(alTruthy(xaJitAlnOverlapWorthP(full, gchk)))) {
+		_r := xaJitAlnChkPrep(rchk)
+		_u := xaJitAlnChkUnique(mod1c)
+		_g := xaAirRunDeferredChk(gchk)
+		return xaJitAlnCanon(full, uforms, symalist, jitvbase, entry)
+	} else if (nk == xaListLen(xaCmodXcmfunord(full))) {
+		return xaJitAlnCheckedCompile(rchk, mod1c, gchk, kept, symalist, jitvbase)
+	} else if alTruthy(xaJitAlnFfiP(full)) {
+		return xaJitAlnCheckedCompile(rchk, mod1c, gchk, full, symalist, jitvbase)
+	} else if (nk >= xaJitAlnParMin()) {
+		d := func() any {
+			// par-let
+			cr := xaJitAlnChkPrep(rchk)
+			cu := xaJitAlnChkUnique(mod1c)
+			cg := xaAirRunDeferredChk(gchk)
+			w := xaJitAlnDiagPar(full, symalist)
+			return w
+		}()
+		return xaJitX64FromCmod(
+			func() any { if alEq(d, alSym("whole")) { return full }; return kept }(),
+			symalist,
+			jitvbase,
+		)
+	} else {
+		r := func() any {
+			// par-let
+			cr := xaJitAlnChkPrep(rchk)
+			cu := xaJitAlnChkUnique(mod1c)
+			cg := xaAirRunDeferredChk(gchk)
+			w := xaJitAlnDiagPar(full, symalist)
+			p := xaJitX64FromCmod(kept, symalist, jitvbase)
+			return alCons(w, p)
+		}()
+		if alEq(alHead(r), alSym("whole")) {
+			return xaJitX64FromCmod(full, symalist, jitvbase)
+		} else {
+			return alTail(r)
+		}
+	}
 }
 

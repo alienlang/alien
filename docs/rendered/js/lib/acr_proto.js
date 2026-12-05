@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 87 fns, 4 structs | 0 effectful]
+// [Alien pure view (js) | 90 fns, 4 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -705,10 +705,103 @@ function acr_proto__protoFieldBytes(num, data) {
   }
 }
 
-/** Encode a length-delimited UTF-8 string field with field number num. */
+/** Return t iff b is a UTF-8 continuation byte (0x80..0xBF). */
+// local
+/** @param {bigint} b @returns {boolean} */
+function acr_proto__utf8ContP(b) {
+  return (al_bool((b >= 128n)) && al_bool((b <= 191n)));
+}
+
+/** Validate RFC 3629 UTF-8 bytes in s starting at pos (rejecting overlongs, surrogates, and > U+10FFFF). */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @returns {boolean} */
+function acr_proto__validUtf8Loop(s, pos, n) {
+  if ((pos >= n)) {
+    return true;
+  } else {
+    const b0 = al_at(s, pos);
+    if ((b0 < 128n)) {
+      return acr_proto__validUtf8Loop(s, al_wrap((pos + 1n)), n);
+    } else if (((b0 >= 194n) && (b0 <= 223n))) {
+      if (((al_wrap((pos + 1n)) < n) && al_truthy(acr_proto__utf8ContP(al_at(s, al_wrap((pos + 1n))))))) {
+        return acr_proto__validUtf8Loop(s, al_wrap((pos + 2n)), n);
+      } else {
+        return null;
+      }
+    } else if (((b0 >= 224n) && (b0 <= 239n))) {
+      if ((al_wrap((pos + 2n)) >= n)) {
+        return null;
+      } else {
+        const b1 = al_at(s, al_wrap((pos + 1n)));
+        const b2 = al_at(s, al_wrap((pos + 2n)));
+        if ((!al_truthy(acr_proto__utf8ContP(b2)))) {
+          return null;
+        } else if ((b0 === 224n)) {
+          if (((b1 >= 160n) && (b1 <= 191n))) {
+            return acr_proto__validUtf8Loop(s, al_wrap((pos + 3n)), n);
+          } else {
+            return null;
+          }
+        } else if ((b0 === 237n)) {
+          if (((b1 >= 128n) && (b1 <= 159n))) {
+            return acr_proto__validUtf8Loop(s, al_wrap((pos + 3n)), n);
+          } else {
+            return null;
+          }
+        } else if (al_truthy(acr_proto__utf8ContP(b1))) {
+          return acr_proto__validUtf8Loop(s, al_wrap((pos + 3n)), n);
+        } else {
+          return null;
+        }
+      }
+    } else if (((b0 >= 240n) && (b0 <= 244n))) {
+      if ((al_wrap((pos + 3n)) >= n)) {
+        return null;
+      } else {
+        const b1 = al_at(s, al_wrap((pos + 1n)));
+        const b2 = al_at(s, al_wrap((pos + 2n)));
+        const b3 = al_at(s, al_wrap((pos + 3n)));
+        if ((!(al_truthy(acr_proto__utf8ContP(b2)) && al_truthy(acr_proto__utf8ContP(b3))))) {
+          return null;
+        } else if ((b0 === 240n)) {
+          if (((b1 >= 144n) && (b1 <= 191n))) {
+            return acr_proto__validUtf8Loop(s, al_wrap((pos + 4n)), n);
+          } else {
+            return null;
+          }
+        } else if ((b0 === 244n)) {
+          if (((b1 >= 128n) && (b1 <= 143n))) {
+            return acr_proto__validUtf8Loop(s, al_wrap((pos + 4n)), n);
+          } else {
+            return null;
+          }
+        } else if (al_truthy(acr_proto__utf8ContP(b1))) {
+          return acr_proto__validUtf8Loop(s, al_wrap((pos + 4n)), n);
+        } else {
+          return null;
+        }
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Return t iff s is valid RFC 3629 UTF-8. */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_proto__validUtf8P(s) {
+  return acr_proto__validUtf8Loop(s, 0n, al_len(s));
+}
+
+/** Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8. */
 /** @param {bigint} num @param {string} s @returns {Result<string, string>} */
 function acr_proto__protoFieldString(num, s) {
-  return acr_proto__protoFieldBytes(num, s);
+  if ((!al_truthy(acr_proto__validUtf8P(s)))) {
+    return err("proto: string field contains invalid UTF-8");
+  } else {
+    return acr_proto__protoFieldBytes(num, s);
+  }
 }
 
 /** Encode an embedded length-delimited submessage with field number num. */
@@ -717,7 +810,10 @@ function acr_proto__protoFieldSubmsg(num, msgBytes) {
   return acr_proto__protoFieldBytes(num, msgBytes);
 }
 
-/** Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat. */
+/**
+ * Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat,
+ * verifying each field number and that wire-type matches the ProtoVal variant.
+ */
 // local
 /** @param {readonly AcrProto__ProtoField[]} fs @param {readonly string[]} acc @returns {Result<string, string>} */
 function acr_proto__encodeFieldsLoop(fs, acc) {
@@ -726,22 +822,33 @@ function acr_proto__encodeFieldsLoop(fs, acc) {
   } else {
     const f = head(fs);
     const num = acr_proto__protofieldNum(f);
+    const wt = acr_proto__protofieldWireType(f);
     if (((num < 1n) || (num > 536870911n))) {
       return err("tag: field number out of valid range 1..536870911");
     } else {
       const __xar_m = acr_proto__protofieldVal(f);
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbVarint")) {
         const u = __xar_m.val;
-        return acr_proto__encodeFieldsLoop(tail(fs), cons(acr_proto__protoEncodeVarintU64(u), cons(acr_proto__encodeTagRaw(num, 0n), acc)));
+        if ((wt === 0n)) {
+          return acr_proto__encodeFieldsLoop(tail(fs), cons(acr_proto__protoEncodeVarintU64(u), cons(acr_proto__encodeTagRaw(num, 0n), acc)));
+        } else {
+          return err("proto: ProtoField wire-type does not match PbVarint");
+        }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFixed64")) {
         const u = __xar_m.val;
-        return acr_proto__encodeFieldsLoop(tail(fs), cons(acr_proto__protoEncodeFixed64U64(u), cons(acr_proto__encodeTagRaw(num, 1n), acc)));
+        if ((wt === 1n)) {
+          return acr_proto__encodeFieldsLoop(tail(fs), cons(acr_proto__protoEncodeFixed64U64(u), cons(acr_proto__encodeTagRaw(num, 1n), acc)));
+        } else {
+          return err("proto: ProtoField wire-type does not match PbFixed64");
+        }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbBytes")) {
         const bs = __xar_m.val;
         const blen = al_len(bs);
-        if ((blen > 16777216n)) {
+        if ((!(wt === 2n))) {
+          return err("proto: ProtoField wire-type does not match PbBytes");
+        } else if ((blen > 16777216n)) {
           return err("proto: length-delimited field exceeds 16 MiB bound");
         } else {
           return acr_proto__encodeFieldsLoop(tail(fs), cons(bs, cons(acr_proto__encodeVarintPos(blen), cons(acr_proto__encodeTagRaw(num, 2n), acc))));
@@ -749,7 +856,11 @@ function acr_proto__encodeFieldsLoop(fs, acc) {
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFixed32")) {
         const v = __xar_m.val;
-        return acr_proto__encodeFieldsLoop(tail(fs), cons(bytesU32(acr_proto__u32(v)), cons(acr_proto__encodeTagRaw(num, 5n), acc)));
+        if ((wt === 5n)) {
+          return acr_proto__encodeFieldsLoop(tail(fs), cons(bytesU32(acr_proto__u32(v)), cons(acr_proto__encodeTagRaw(num, 5n), acc)));
+        } else {
+          return err("proto: ProtoField wire-type does not match PbFixed32");
+        }
       }
       return null;
     }
@@ -762,25 +873,47 @@ function acr_proto__protoEncodeFields(fields) {
   return acr_proto__encodeFieldsLoop(fields, null);
 }
 
-/** Encode a list of varints into packed payload bytes. */
+/** Encode a list of varints into packed payload bytes, failing fast on count or 16 MiB bounds. */
 // local
-/** @param {readonly bigint[]} xs @param {readonly string[]} acc @returns {string} */
-function acr_proto__packVarints(xs, acc) {
+/** @param {readonly bigint[]} xs @param {bigint} cnt @param {bigint} nbytes @param {readonly string[]} acc @returns {Result<string, string>} */
+function acr_proto__packVarints(xs, cnt, nbytes, acc) {
   if ((xs === null)) {
-    return bytesConcat(reverse(acc));
+    return ok(bytesConcat(reverse(acc)));
+  } else if ((cnt >= 1048576n)) {
+    return err("packed: exceeds maximum element count");
   } else {
-    return acr_proto__packVarints(tail(xs), cons(acr_proto__protoEncodeVarint(head(xs)), acc));
+    const chunk = acr_proto__protoEncodeVarint(head(xs));
+    const nextBytes = al_wrap((nbytes + al_len(chunk)));
+    if ((nextBytes > 16777216n)) {
+      return err("proto: length-delimited field exceeds 16 MiB bound");
+    } else {
+      return acr_proto__packVarints(tail(xs), al_wrap((cnt + 1n)), nextBytes, cons(chunk, acc));
+    }
   }
 }
 
-/** Encode a packed repeated varint field with field number num. */
+/** Encode a packed repeated varint field with field number num (always validating num). */
 /** @param {bigint} num @param {readonly bigint[]} xs @returns {Result<string, string>} */
 function acr_proto__protoEncodePackedVarint(num, xs) {
-  if ((xs === null)) {
-    return ok("");
-  } else {
-    return acr_proto__protoFieldBytes(num, acr_proto__packVarints(xs, null));
+  const __xar_m = acr_proto__protoEncodeTag(num, 2n);
+  if (false) {
+    return err(e);
   }
+  if (false) {
+    if ((xs === null)) {
+      return ok("");
+    } else {
+      const __xar_m_2 = acr_proto__packVarints(xs, 0n, 0n, null);
+      if (false) {
+        return err(e);
+      }
+      if (false) {
+        return ok((tag + acr_proto__encodeVarintPos(al_len(payload)) + payload));
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 /** Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path. */
@@ -821,28 +954,54 @@ function acr_proto__unpackVarints(data, n, pos, count, acc) {
 /** Decode a packed repeated varint payload into a list of i64 values. */
 /** @param {string} data @returns {Result<readonly bigint[], string>} */
 function acr_proto__protoDecodePackedVarint(data) {
-  return acr_proto__unpackVarints(data, al_len(data), 0n, 0n, null);
-}
-
-/** Encode a list of sint64 values into packed ZigZag varint bytes. */
-// local
-/** @param {readonly bigint[]} xs @param {readonly string[]} acc @returns {string} */
-function acr_proto__packSint64s(xs, acc) {
-  if ((xs === null)) {
-    return bytesConcat(reverse(acc));
+  if ((al_len(data) > 16777216n)) {
+    return err("proto: length-delimited field exceeds 16 MiB bound");
   } else {
-    return acr_proto__packSint64s(tail(xs), cons(acr_proto__protoEncodeSint64(head(xs)), acc));
+    return acr_proto__unpackVarints(data, al_len(data), 0n, 0n, null);
   }
 }
 
-/** Encode a packed repeated sint64 field with field number num. */
+/** Encode a list of sint64 values into packed ZigZag varint bytes, failing fast on bounds. */
+// local
+/** @param {readonly bigint[]} xs @param {bigint} cnt @param {bigint} nbytes @param {readonly string[]} acc @returns {Result<string, string>} */
+function acr_proto__packSint64s(xs, cnt, nbytes, acc) {
+  if ((xs === null)) {
+    return ok(bytesConcat(reverse(acc)));
+  } else if ((cnt >= 1048576n)) {
+    return err("packed: exceeds maximum element count");
+  } else {
+    const chunk = acr_proto__protoEncodeSint64(head(xs));
+    const nextBytes = al_wrap((nbytes + al_len(chunk)));
+    if ((nextBytes > 16777216n)) {
+      return err("proto: length-delimited field exceeds 16 MiB bound");
+    } else {
+      return acr_proto__packSint64s(tail(xs), al_wrap((cnt + 1n)), nextBytes, cons(chunk, acc));
+    }
+  }
+}
+
+/** Encode a packed repeated sint64 field with field number num (always validating num). */
 /** @param {bigint} num @param {readonly bigint[]} xs @returns {Result<string, string>} */
 function acr_proto__protoEncodePackedSint64(num, xs) {
-  if ((xs === null)) {
-    return ok("");
-  } else {
-    return acr_proto__protoFieldBytes(num, acr_proto__packSint64s(xs, null));
+  const __xar_m = acr_proto__protoEncodeTag(num, 2n);
+  if (false) {
+    return err(e);
   }
+  if (false) {
+    if ((xs === null)) {
+      return ok("");
+    } else {
+      const __xar_m_2 = acr_proto__packSint64s(xs, 0n, 0n, null);
+      if (false) {
+        return err(e);
+      }
+      if (false) {
+        return ok((tag + acr_proto__encodeVarintPos(al_len(payload)) + payload));
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 /** Decode packed repeated sint64 values from a length-delimited byte slice. */
@@ -868,28 +1027,48 @@ function acr_proto__unpackSint64s(data, n, pos, count, acc) {
 /** Decode a packed repeated sint64 payload into a list of i64 values. */
 /** @param {string} data @returns {Result<readonly bigint[], string>} */
 function acr_proto__protoDecodePackedSint64(data) {
-  return acr_proto__unpackSint64s(data, al_len(data), 0n, 0n, null);
-}
-
-/** Encode a list of fixed32 values into packed 4-byte LE chunks. */
-// local
-/** @param {readonly bigint[]} xs @param {readonly string[]} acc @returns {string} */
-function acr_proto__packFixed32s(xs, acc) {
-  if ((xs === null)) {
-    return bytesConcat(reverse(acc));
+  if ((al_len(data) > 16777216n)) {
+    return err("proto: length-delimited field exceeds 16 MiB bound");
   } else {
-    return acr_proto__packFixed32s(tail(xs), cons(acr_proto__protoEncodeFixed32(head(xs)), acc));
+    return acr_proto__unpackSint64s(data, al_len(data), 0n, 0n, null);
   }
 }
 
-/** Encode a packed repeated fixed32 field with field number num. */
+/** Encode a list of fixed32 values into packed 4-byte LE chunks, failing fast on bounds. */
+// local
+/** @param {readonly bigint[]} xs @param {bigint} cnt @param {readonly string[]} acc @returns {Result<string, string>} */
+function acr_proto__packFixed32s(xs, cnt, acc) {
+  if ((xs === null)) {
+    return ok(bytesConcat(reverse(acc)));
+  } else if ((cnt >= 1048576n)) {
+    return err("packed: exceeds maximum element count");
+  } else {
+    return acr_proto__packFixed32s(tail(xs), al_wrap((cnt + 1n)), cons(acr_proto__protoEncodeFixed32(head(xs)), acc));
+  }
+}
+
+/** Encode a packed repeated fixed32 field with field number num (always validating num). */
 /** @param {bigint} num @param {readonly bigint[]} xs @returns {Result<string, string>} */
 function acr_proto__protoEncodePackedFixed32(num, xs) {
-  if ((xs === null)) {
-    return ok("");
-  } else {
-    return acr_proto__protoFieldBytes(num, acr_proto__packFixed32s(xs, null));
+  const __xar_m = acr_proto__protoEncodeTag(num, 2n);
+  if (false) {
+    return err(e);
   }
+  if (false) {
+    if ((xs === null)) {
+      return ok("");
+    } else {
+      const __xar_m_2 = acr_proto__packFixed32s(xs, 0n, null);
+      if (false) {
+        return err(e);
+      }
+      if (false) {
+        return ok((tag + acr_proto__encodeVarintPos(al_len(payload)) + payload));
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 /** Decode packed repeated fixed32 values from a length-delimited byte slice. */
@@ -915,32 +1094,50 @@ function acr_proto__unpackFixed32s(data, n, pos, count, acc) {
 /** Decode a packed repeated fixed32 payload into a list of unsigned 32-bit i64 values. */
 /** @param {string} data @returns {Result<readonly bigint[], string>} */
 function acr_proto__protoDecodePackedFixed32(data) {
-  if ((!(al_mod(al_len(data), 4n) === 0n))) {
+  if ((al_len(data) > 16777216n)) {
+    return err("proto: length-delimited field exceeds 16 MiB bound");
+  } else if ((!(al_mod(al_len(data), 4n) === 0n))) {
     return err("packed fixed32: byte length is not a multiple of 4");
   } else {
     return acr_proto__unpackFixed32s(data, al_len(data), 0n, 0n, null);
   }
 }
 
-/** Encode a list of fixed64 values into packed 8-byte LE chunks. */
+/** Encode a list of fixed64 values into packed 8-byte LE chunks, failing fast on bounds. */
 // local
-/** @param {readonly bigint[]} xs @param {readonly string[]} acc @returns {string} */
-function acr_proto__packFixed64s(xs, acc) {
+/** @param {readonly bigint[]} xs @param {bigint} cnt @param {readonly string[]} acc @returns {Result<string, string>} */
+function acr_proto__packFixed64s(xs, cnt, acc) {
   if ((xs === null)) {
-    return bytesConcat(reverse(acc));
+    return ok(bytesConcat(reverse(acc)));
+  } else if ((cnt >= 1048576n)) {
+    return err("packed: exceeds maximum element count");
   } else {
-    return acr_proto__packFixed64s(tail(xs), cons(acr_proto__protoEncodeFixed64(head(xs)), acc));
+    return acr_proto__packFixed64s(tail(xs), al_wrap((cnt + 1n)), cons(acr_proto__protoEncodeFixed64(head(xs)), acc));
   }
 }
 
-/** Encode a packed repeated fixed64 field with field number num. */
+/** Encode a packed repeated fixed64 field with field number num (always validating num). */
 /** @param {bigint} num @param {readonly bigint[]} xs @returns {Result<string, string>} */
 function acr_proto__protoEncodePackedFixed64(num, xs) {
-  if ((xs === null)) {
-    return ok("");
-  } else {
-    return acr_proto__protoFieldBytes(num, acr_proto__packFixed64s(xs, null));
+  const __xar_m = acr_proto__protoEncodeTag(num, 2n);
+  if (false) {
+    return err(e);
   }
+  if (false) {
+    if ((xs === null)) {
+      return ok("");
+    } else {
+      const __xar_m_2 = acr_proto__packFixed64s(xs, 0n, null);
+      if (false) {
+        return err(e);
+      }
+      if (false) {
+        return ok((tag + acr_proto__encodeVarintPos(al_len(payload)) + payload));
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 /** Decode packed repeated fixed64 values from a length-delimited byte slice. */
@@ -966,7 +1163,9 @@ function acr_proto__unpackFixed64s(data, n, pos, count, acc) {
 /** Decode a packed repeated fixed64 payload into a list of i64 values. */
 /** @param {string} data @returns {Result<readonly bigint[], string>} */
 function acr_proto__protoDecodePackedFixed64(data) {
-  if ((!(al_mod(al_len(data), 8n) === 0n))) {
+  if ((al_len(data) > 16777216n)) {
+    return err("proto: length-delimited field exceeds 16 MiB bound");
+  } else if ((!(al_mod(al_len(data), 8n) === 0n))) {
     return err("packed fixed64: byte length is not a multiple of 8");
   } else {
     return acr_proto__unpackFixed64s(data, al_len(data), 0n, 0n, null);

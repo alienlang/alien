@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 89 fns, 7 structs | 14 effectful]
+// [Alien pure view (js) | 92 fns, 7 structs | 14 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,6 +7,17 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
   for (const ch of s) {
@@ -57,7 +68,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_pg
 
-// export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
+// export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
 // import acr_net as net
 
@@ -109,6 +120,12 @@ function acr_pg__pgMaxQueryMsgs() {
 /** @returns {bigint} */
 function acr_pg__pgMaxStartupLen() {
   return 10000n;
+}
+
+/** Maximum field pairs accepted in a single ErrorResponse or NoticeResponse message. */
+/** @returns {bigint} */
+function acr_pg__pgMaxErrFields() {
+  return 256n;
 }
 
 /** Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1. */
@@ -563,21 +580,44 @@ function acr_pg__u32P(v) {
   return (al_bool((v >= 0n)) && al_bool((v <= 4294967295n)));
 }
 
-/**
- * Validate (key . val) startup parameters: non-empty NUL-free keys (an empty key would end the
- * parameter list early) and NUL-free values.
- */
+/** Validate extra startup parameters: reject empty keys, NUL bytes, and keys overriding user/database. */
 // local
-/** @param {readonly [string, string][]} ps @returns {boolean} */
-function acr_pg__startupParamsOkP(ps) {
+/** @param {readonly [string, string][]} ps @param {boolean} hasDb @returns {boolean} */
+function acr_pg__extraStartupParamsOkP(ps, hasDb) {
   if ((ps === null)) {
     return true;
-  } else if (((al_len(head(head(ps))) === 0n) ||
-    al_truthy(acr_pg__hasNul(head(head(ps)))) ||
-    al_truthy(acr_pg__hasNul(tail(head(ps)))))) {
-    return null;
   } else {
-    return acr_pg__startupParamsOkP(tail(ps));
+    const k = head(head(ps));
+    const v = tail(head(ps));
+    if (((al_len(k) === 0n) || al_truthy(acr_pg__hasNul(k)) || al_truthy(acr_pg__hasNul(v)))) {
+      return null;
+    } else if (al_equal(k, "user")) {
+      return null;
+    } else if ((al_truthy(hasDb) && al_equal(k, "database"))) {
+      return null;
+    } else {
+      return acr_pg__extraStartupParamsOkP(tail(ps), hasDb);
+    }
+  }
+}
+
+/** Compute exact wire size of startup parameters, stopping early once acc exceeds limit. */
+// local
+/** @param {readonly [string, string][]} ps @param {bigint} acc @param {bigint} limit @returns {bigint} */
+function acr_pg__startupParamsSize(ps, acc, limit) {
+  if ((acc > limit)) {
+    return acc;
+  } else if ((ps === null)) {
+    return acc;
+  } else {
+    const kv = head(ps);
+    const klen = al_len(head(kv));
+    const vlen = al_len(tail(kv));
+    if (((klen > limit) || (vlen > limit))) {
+      return al_wrap((limit + 1n));
+    } else {
+      return acr_pg__startupParamsSize(tail(ps), al_wrap((al_wrap((al_wrap((acc + klen)) + vlen)) + 2n)), limit);
+    }
   }
 }
 
@@ -595,24 +635,24 @@ function acr_pg__encodeStartupParams(ps, acc) {
 
 /**
  * Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
- * closed on an empty user, any NUL byte, an empty parameter key, or a frame above PG-MAX-STARTUP-LEN.
+ * closed on an empty user, NUL bytes, empty/override parameter keys, or frames above PG-MAX-STARTUP-LEN.
  */
 /** @param {string} user @param {string} database @param {readonly [string, string][]} params @returns {Result<string, string>} */
 function acr_pg__pgEncodeStartup(user, database, params) {
-  const base = cons(
-    cons("user", user),
-    ((al_len(database) > 0n) ? cons(cons("database", database), params) : params)
-  );
+  const hasDb = al_bool((al_len(database) > 0n));
   if ((al_len(user) === 0n)) {
     return err("protocol: empty Postgres user");
-  } else if ((!al_truthy(acr_pg__startupParamsOkP(base)))) {
-    return err("protocol: NUL byte or empty key in Postgres startup parameters");
+  } else if ((al_truthy(acr_pg__hasNul(user)) || al_truthy(acr_pg__hasNul(database)))) {
+    return err("protocol: NUL byte in Postgres user or database");
+  } else if ((!(al_truthy(acr_pg__extraStartupParamsOkP(params, hasDb))))) {
+    return err("protocol: invalid, NUL, or reserved key in Postgres startup parameters");
   } else {
-    const pbytes = (acr_pg__encodeStartupParams(base, null) + bytesByte(0n));
-    const total = al_wrap((8n + al_len(pbytes)));
+    const base = cons(cons("user", user), (al_truthy(hasDb) ? cons(cons("database", database), params) : params));
+    const total = acr_pg__startupParamsSize(base, 9n, 10000n);
     if ((total > 10000n)) {
       return err("limit: Postgres StartupMessage exceeds 10000 bytes");
     } else {
+      const pbytes = (acr_pg__encodeStartupParams(base, null) + bytesByte(0n));
       return ok(bytesConcat([acr_pg__encodeI32Be(total), acr_pg__encodeI32Be(196608n), pbytes]));
     }
   }
@@ -743,7 +783,12 @@ function acr_pg__colDescsMeasure(cols, cnt, blen) {
       al_truthy(acr_pg__i16P(acr_pg__pgcoldescTypeSize(c))) &&
       al_truthy(acr_pg__i32P(acr_pg__pgcoldescTypeMod(c))) &&
       al_truthy(acr_pg__i16P(acr_pg__pgcoldescFmtCode(c))))) {
-      return acr_pg__colDescsMeasure(tail(cols), al_wrap((cnt + 1n)), al_wrap((blen + al_wrap((al_len(acr_pg__pgcoldescName(c)) + 19n)))));
+      const nlen = al_len(acr_pg__pgcoldescName(c));
+      return acr_pg__colDescsMeasure(tail(cols), al_wrap((cnt + 1n)), (
+        ((blen > 16777212n) || (nlen > 16777212n))
+          ? 16777213n
+          : al_wrap((blen + al_wrap((nlen + 19n))))
+      ));
     } else {
       return cons(-1n, 0n);
     }
@@ -811,7 +856,12 @@ function acr_pg__dataRowMeasure(fields, cnt, blen) {
     return cons(cnt, blen);
   } else {
     const f = head(fields);
-    return acr_pg__dataRowMeasure(tail(fields), al_wrap((cnt + 1n)), al_wrap((blen + al_wrap((4n + ((f === null) ? 0n : al_len(f)))))));
+    const flen = ((f === null) ? 0n : al_len(f));
+    return acr_pg__dataRowMeasure(tail(fields), al_wrap((cnt + 1n)), (
+      ((blen > 16777212n) || (flen > 16777212n))
+        ? 16777213n
+        : al_wrap((blen + al_wrap((4n + flen))))
+    ));
   }
 }
 
@@ -867,6 +917,24 @@ function acr_pg__errFieldsOkP(fields) {
   }
 }
 
+/** Compute exact ErrorResponse body byte length, stopping early once acc exceeds limit. */
+// local
+/** @param {readonly [bigint, string][]} fields @param {bigint} acc @param {bigint} limit @returns {bigint} */
+function acr_pg__errFieldsBodySize(fields, acc, limit) {
+  if ((acc > limit)) {
+    return acc;
+  } else if ((fields === null)) {
+    return acc;
+  } else {
+    const vlen = al_len(tail(head(fields)));
+    if ((vlen > limit)) {
+      return al_wrap((limit + 1n));
+    } else {
+      return acr_pg__errFieldsBodySize(tail(fields), al_wrap((al_wrap((acc + 2n)) + vlen)), limit);
+    }
+  }
+}
+
 /** Encode error/notice field pairs followed by a terminating NUL byte. */
 // local
 /** @param {readonly [bigint, string][]} fields @param {readonly string[]} acc @returns {string} */
@@ -879,13 +947,17 @@ function acr_pg__encodeErrFields(fields, acc) {
   }
 }
 
-/** Encode a backend ErrorResponse ('E') message from (field-code . text) pairs. */
+/** Encode a backend ErrorResponse ('E') message from at most PG-MAX-ERR-FIELDS (code . text) pairs. */
 /** @param {readonly [bigint, string][]} fields @returns {Result<string, string>} */
 function acr_pg__pgEncodeError(fields) {
-  if (al_truthy(acr_pg__errFieldsOkP(fields))) {
-    return acr_pg__encodeTaggedMsg(69n, acr_pg__encodeErrFields(fields, null));
-  } else {
+  if ((al_len(fields) > 256n)) {
+    return err("limit: ErrorResponse exceeds 256 fields");
+  } else if ((!al_truthy(acr_pg__errFieldsOkP(fields)))) {
     return err("protocol: invalid ErrorResponse field code or NUL in text");
+  } else if ((acr_pg__errFieldsBodySize(fields, 1n, 16777212n) > 16777212n)) {
+    return err("limit: Postgres message body exceeds 16 MiB");
+  } else {
+    return acr_pg__encodeTaggedMsg(69n, acr_pg__encodeErrFields(fields, null));
   }
 }
 
@@ -968,13 +1040,10 @@ function acr_pg__decodeDataRowFields(buf, pos, end, rem, acc) {
   }
 }
 
-/**
- * Decode (code . text) pairs from an ErrorResponse or NoticeResponse body whose terminating NUL
- * must be its last byte.
- */
+/** Decode at most PG-MAX-ERR-FIELDS (code . text) pairs from an ErrorResponse or NoticeResponse body. */
 // local
-/** @param {string} buf @param {bigint} pos @param {bigint} end @param {readonly [bigint, string][]} acc @returns {Result<readonly [bigint, string][], string>} */
-function acr_pg__decodeErrFields(buf, pos, end, acc) {
+/** @param {string} buf @param {bigint} pos @param {bigint} end @param {bigint} count @param {readonly [bigint, string][]} acc @returns {Result<readonly [bigint, string][], string>} */
+function acr_pg__decodeErrFields(buf, pos, end, count, acc) {
   if ((pos >= end)) {
     return err("protocol: ErrorResponse missing terminating NUL byte");
   } else {
@@ -985,13 +1054,15 @@ function acr_pg__decodeErrFields(buf, pos, end, acc) {
       } else {
         return err("protocol: trailing bytes in ErrorResponse");
       }
+    } else if ((count >= 256n)) {
+      return err("limit: ErrorResponse exceeds 256 fields");
     } else {
       const __xar_m = acr_pg__readCstr(buf, al_wrap((pos + 1n)), end);
       if (false) {
         return err(e);
       }
       if (false) {
-        return acr_pg__decodeErrFields(buf, tail(sp), end, cons(cons(code, head(sp)), acc));
+        return acr_pg__decodeErrFields(buf, tail(sp), end, al_wrap((count + 1n)), cons(cons(code, head(sp)), acc));
       }
       return null;
     }
@@ -1131,7 +1202,7 @@ function acr_pg__decodePgBody(tag, buf, bstart, bend) {
       return err("protocol: EmptyQueryResponse must be empty");
     }
   } else if ((tag === 69n)) {
-    const __xar_m = acr_pg__decodeErrFields(buf, bstart, bend, null);
+    const __xar_m = acr_pg__decodeErrFields(buf, bstart, bend, 0n, null);
     if (false) {
       return err(e);
     }
@@ -1140,7 +1211,7 @@ function acr_pg__decodePgBody(tag, buf, bstart, bend) {
     }
     return null;
   } else if ((tag === 78n)) {
-    const __xar_m = acr_pg__decodeErrFields(buf, bstart, bend, null);
+    const __xar_m = acr_pg__decodeErrFields(buf, bstart, bend, 0n, null);
     if (false) {
       return err(e);
     }
@@ -1217,10 +1288,14 @@ function acr_pg__findErrField(fields, code) {
   }
 }
 
-/** Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string. */
+/**
+ * Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string, falling back
+ * to the non-localized 'V' severity field when localized 'S' is absent.
+ */
 /** @param {readonly [bigint, string][]} fields @returns {string} */
 function acr_pg__pgErrorMessage(fields) {
-  const sev = acr_pg__findErrField(fields, 83n);
+  const sevS = acr_pg__findErrField(fields, 83n);
+  const sev = ((sevS === null) ? acr_pg__findErrField(fields, 86n) : sevS);
   const sqlstate = acr_pg__findErrField(fields, 67n);
   const msg = acr_pg__findErrField(fields, 77n);
   return (((sev === null) ? "ERROR" : sev) + ((sqlstate === null) ? "" : (" [" + sqlstate + "]")) + ": " + ((msg === null) ? "unknown Postgres error" : msg));
@@ -1456,6 +1531,9 @@ function acr_pg__pgStartupLoop(fd, cur, user, password, deadline, bpid, bsec, pa
       const fs = __xar_m_2.fields;
       return err(acr_pg__pgErrorMessage(fs));
     }
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgNoticeResp")) {
+      return acr_pg__pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, authSt);
+    }
     if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgReadyForQuery")) {
       if ((authSt === 2n)) {
         return ok(acr_pg__makePgstartupstate(bpid, bsec, reverse(params), acr_pg__curRest(nbuf)));
@@ -1463,7 +1541,15 @@ function acr_pg__pgStartupLoop(fd, cur, user, password, deadline, bpid, bsec, pa
         return err("auth: ReadyForQuery before AuthenticationOk");
       }
     }
-    return acr_pg__pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, authSt);
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgUnknown")) {
+      const utag = __xar_m_2.tag;
+      if ((utag === 118n)) {
+        return acr_pg__pgStartupLoop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, authSt);
+      } else {
+        return err("protocol: unexpected backend message during Postgres startup");
+      }
+    }
+    return err("protocol: unexpected backend message during Postgres startup");
   }
   return null;
 }
@@ -1483,14 +1569,13 @@ function acr_pg__rowBytes(fs, acc) {
 /**
  * Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
  * Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
- * Results are bounded by PG-MAX-ROWS rows, PG-MAX-RESULT-BYTES payload bytes, and PG-MAX-QUERY-MSGS
- * other messages. One CopyIn/CopyBoth request is refused with CopyFail; CopyOut (COPY TO STDOUT),
- * stray CopyData/CopyDone, or a repeated CopyIn fail closed. If the server closes the socket after an
- * ErrorResponse (e.g. FATAL), that diagnostic is kept in the returned error.
+ * Each DataRow must match the active RowDescription column count. Results are bounded by PG-MAX-ROWS,
+ * PG-MAX-RESULT-BYTES, and PG-MAX-QUERY-MSGS. One CopyIn/CopyBoth request is refused with CopyFail;
+ * CopyOut, stray CopyData/CopyDone, or repeated CopyIn fail closed.
  */
 // local
-/** @param {bigint} fd @param {[string, bigint]} cur @param {bigint} deadline @param {readonly AcrPg__PgColDesc[]} cols @param {readonly (readonly (string | null)[])[]} rows @param {bigint} nrows @param {bigint} nbytes @param {string} tag @param {(string | null)} errMsg @param {bigint} steps @param {boolean} copyFailed @caps !io @returns {Result<[Result<AcrPg__PgQueryResult, string>, [string, bigint]], string>} */
-function acr_pg__pgQueryLoop(fd, cur, deadline, cols, rows, nrows, nbytes, tag, errMsg, steps, copyFailed) {
+/** @param {bigint} fd @param {[string, bigint]} cur @param {bigint} deadline @param {readonly AcrPg__PgColDesc[]} cols @param {boolean} hasRd @param {bigint} ncols @param {readonly (readonly (string | null)[])[]} rows @param {bigint} nrows @param {bigint} nbytes @param {string} tag @param {(string | null)} errMsg @param {bigint} steps @param {boolean} copyFailed @caps !io @returns {Result<[Result<AcrPg__PgQueryResult, string>, [string, bigint]], string>} */
+function acr_pg__pgQueryLoop(fd, cur, deadline, cols, hasRd, ncols, rows, nrows, nbytes, tag, errMsg, steps, copyFailed) {
   const __xar_m = (
   (steps >= 65536n)
     ? err("limit: Postgres query exceeded 65536 non-DataRow messages")
@@ -1510,29 +1595,32 @@ function acr_pg__pgQueryLoop(fd, cur, deadline, cols, rows, nrows, nbytes, tag, 
     const __xar_m_2 = msg;
     if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgRowDesc")) {
       const cs = __xar_m_2.cols;
-      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cs, rows, nrows, nbytes, tag, errMsg, next, copyFailed);
+      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cs, true, al_len(cs), rows, nrows, nbytes, tag, errMsg, next, copyFailed);
     }
     if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgDataRow")) {
       const fs = __xar_m_2.fields;
       const nb = acr_pg__rowBytes(fs, nbytes);
-      if ((nrows >= 100000n)) {
+      if (((!al_truthy(hasRd)) || (!(al_len(fs) === ncols)))) {
+        return err("protocol: DataRow column count does not match RowDescription");
+      } else if ((nrows >= 100000n)) {
         return err("limit: Postgres query result exceeded 100000 rows");
       } else if ((nb > 67108864n)) {
         return err("limit: Postgres query result exceeded 64 MiB");
       } else {
-        return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, cons(fs, rows), al_wrap((nrows + 1n)), nb, tag, errMsg, steps, copyFailed);
+        return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, hasRd, ncols, cons(fs, rows), al_wrap((nrows + 1n)), nb, tag, errMsg, steps, copyFailed);
       }
     }
     if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgCmdComplete")) {
       const ctag = __xar_m_2.tag;
-      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, ctag, errMsg, next, copyFailed);
+      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, null, 0n, rows, nrows, nbytes, ctag, errMsg, next, copyFailed);
     }
     if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgEmptyQuery")) {
-      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, "", errMsg, next, copyFailed);
+      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, null, 0n, rows, nrows, nbytes, "", errMsg, next, copyFailed);
     }
     if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgErrorResp")) {
       const fs = __xar_m_2.fields;
-      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, acr_pg__pgErrorMessage(fs), next, copyFailed);
+      const firstErr = ((errMsg === null) ? acr_pg__pgErrorMessage(fs) : errMsg);
+      return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, null, 0n, rows, nrows, nbytes, tag, firstErr, next, copyFailed);
     }
     if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2._tag === "AcrPg__PgReadyForQuery")) {
       if ((!(errMsg === null))) {
@@ -1547,7 +1635,7 @@ function acr_pg__pgQueryLoop(fd, cur, deadline, cols, rows, nrows, nbytes, tag, 
         if (al_truthy(copyFailed)) {
           return err("protocol: repeated CopyInResponse after CopyFail");
         } else if (al_truthy(acr_pg__writeMsg(fd, acr_pg__pgEncodeCopyFail("COPY is not supported by acr_pg"), deadline))) {
-          return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, true);
+          return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, hasRd, ncols, rows, nrows, nbytes, tag, errMsg, next, true);
         } else {
           return err("io: failed sending CopyFail");
         }
@@ -1556,10 +1644,10 @@ function acr_pg__pgQueryLoop(fd, cur, deadline, cols, rows, nrows, nbytes, tag, 
       } else if (((utag === 100n) || (utag === 99n))) {
         return err("protocol: unexpected CopyData/CopyDone outside COPY");
       } else {
-        return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, copyFailed);
+        return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, hasRd, ncols, rows, nrows, nbytes, tag, errMsg, next, copyFailed);
       }
     }
-    return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, errMsg, next, copyFailed);
+    return acr_pg__pgQueryLoop(fd, nbuf, deadline, cols, hasRd, ncols, rows, nrows, nbytes, tag, errMsg, next, copyFailed);
   }
   return null;
 }
@@ -1576,28 +1664,34 @@ function acr_pg__pgConnLoop(fd, buf, timeoutMs, closed) {
     const reply = __xar_msg.reply;
     const ref = __xar_msg.ref;
     const sql = __xar_msg.sql;
-    const deadline = acr_pg__deadlineAfter(timeoutMs);
-    const wire = acr_pg__pgEncodeQuery(sql);
     if (al_truthy(closed)) {
       send(reply, AcrPg__PgQueryReply(ref, err("io: Postgres connection closed")));
       return acr_pg__pgConnLoop(fd, buf, timeoutMs, true);
-    } else if (al_truthy(acr_pg__isErrP(wire))) {
-      send(reply, AcrPg__PgQueryReply(ref, err("protocol: NUL byte in Postgres simple-query SQL")));
-      return acr_pg__pgConnLoop(fd, buf, timeoutMs, null);
-    } else if ((!(al_truthy(acr_pg__writeMsg(fd, wire, deadline))))) {
-      net.acrTcpClose(fd);
-      send(reply, AcrPg__PgQueryReply(ref, err("io: failed writing Query message")));
-      return acr_pg__pgConnLoop(fd, "", timeoutMs, true);
     } else {
-      const __xar_m = acr_pg__pgQueryLoop(fd, cons(buf, 0n), deadline, null, null, 0n, 0n, "", null, 0n, null);
+      const __xar_m = acr_pg__pgEncodeQuery(sql);
       if (false) {
-        send(reply, AcrPg__PgQueryReply(ref, head(p)));
-        return acr_pg__pgConnLoop(fd, acr_pg__curRest(tail(p)), timeoutMs, null);
+        send(reply, AcrPg__PgQueryReply(ref, err(e)));
+        return acr_pg__pgConnLoop(fd, buf, timeoutMs, null);
       }
       if (false) {
-        net.acrTcpClose(fd);
-        send(reply, AcrPg__PgQueryReply(ref, err(e)));
-        return acr_pg__pgConnLoop(fd, "", timeoutMs, true);
+        const deadline = acr_pg__deadlineAfter(timeoutMs);
+        if ((!(al_truthy(acr_pg__tcpWriteAll(fd, wbytes, deadline))))) {
+          net.acrTcpClose(fd);
+          send(reply, AcrPg__PgQueryReply(ref, err("io: failed writing Query message")));
+          return acr_pg__pgConnLoop(fd, "", timeoutMs, true);
+        } else {
+          const __xar_m_2 = acr_pg__pgQueryLoop(fd, cons(buf, 0n), deadline, null, null, 0n, null, 0n, 0n, "", null, 0n, null);
+          if (false) {
+            send(reply, AcrPg__PgQueryReply(ref, head(p)));
+            return acr_pg__pgConnLoop(fd, acr_pg__curRest(tail(p)), timeoutMs, null);
+          }
+          if (false) {
+            net.acrTcpClose(fd);
+            send(reply, AcrPg__PgQueryReply(ref, err(e)));
+            return acr_pg__pgConnLoop(fd, "", timeoutMs, true);
+          }
+          return null;
+        }
       }
       return null;
     }
@@ -1723,6 +1817,8 @@ function acr_pg__drainPgReplies() {
 function acr_pg__pgQuery(conn, sql) {
   if (al_truthy(acr_pg__hasNul(sql))) {
     return err("protocol: NUL byte in Postgres simple-query SQL");
+  } else if ((al_len(sql) > 16777211n)) {
+    return err("limit: Postgres message body exceeds 16 MiB");
   } else {
     acr_pg__drainPgReplies();
     const actor = acr_pg__pgconnActor(conn);

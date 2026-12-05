@@ -4017,9 +4017,15 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                         false -> xa_air_rt_apply_k_val(al_cons(al_cdr(Fr), "f64"), Kstk, St)
                                     end;
                                     false -> case (Hd =:= "arch-id") of
-                                        true -> Aid = case (xa_air_rt_st_target(St) =:= "aarch64") of
+                                        true -> Tg = xa_air_rt_st_target(St),
+                                        Ch = xa_air_rt_target_chain(Tg),
+                                        Aid = case (Tg =:= "aarch64") of
                                             true -> 1;
-                                            false -> 0
+                                            false -> case (al_truthy(xa_air_rt_in_list_p("android", Ch)) andalso
+                                                al_truthy(xa_air_rt_in_list_p("aarch64", Ch))) of
+                                                true -> 1;
+                                                false -> 0
+                                            end
                                         end,
                                         xa_air_rt_apply_k_val(al_cons(['imm-i', Aid], "i64"), Kstk, St);
                                         false -> case (Hd =:= "alloca") of

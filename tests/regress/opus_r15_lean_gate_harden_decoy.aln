@@ -5,9 +5,9 @@
 ;; forged `#print "<text>"` line, a theorem hidden on a namespace command line, a duplicated audit, an
 ;; unbalanced scope, the `elab` / `import Lean` + `run_cmd` / `macro ... : command` metaprogramming routes that
 ;; can forge an axiom report, guillemet identifiers (`«private»`, `«end»`) that used to poison the scanner,
-;; declarations and `#` commands hidden behind non-ASCII Lean punctuation (`⟨0, 0⟩theorem`), and an audit
-;; resolved against a declaration that does not exist yet. The legitimate cases (a tactic `macro`, an `«end»`
-;; identifier, an `| end` constructor, a dotted `namespace A.B` closed by `end B`) must still be accepted.
+;; declarations and `#` commands behind non-ASCII Lean punctuation, and an audit resolved before its declaration.
+;; The gate deliberately rejects guillemet identifiers in code. The honest control exercises guillemets as text.
+;; Tactic macros, constructors named `end`, and dotted namespaces (`namespace A.B` closed by `end B`) remain legal.
 ;; Each fixture runs through the real gate CLI (`run_verify.aln --audit-lean-file`).
 ;; `noa64`: this drives host toolchain binaries and is target independent, so one architecture suffices.
 
@@ -35,11 +35,13 @@
       (sys-unlink p)
       rc)))
 
-;; Audit the eight masking attacks plus the honest control and the four legitimate spellings they resemble.
+;; Audit the masking cases and the honest controls through the gate CLI.
 (def gate-cases (root dir) (!fs-rw !exec)
   (list
     (gate-case root dir "honest"
       (cat "namespace AlienProofs\n"
+           "-- «end» in a comment is not an identifier.\n"
+           "def msg : String := \"«end»\"\n"
            "theorem hidden_trust : True := trivial\n"
            "#print axioms hidden_trust\n"
            "end AlienProofs\n"
@@ -110,7 +112,8 @@
            "theorem evil_hidden : True := trivial\n"
            "#print axioms alias_ok\n"
            "end AlienProofs\n"))
-    (gate-case root dir "guillemet_end_ok"
+    ;; Even an otherwise honest proof file may not use a guillemet-escaped identifier in code.
+    (gate-case root dir "guillemet_end_code"
       (cat "namespace AlienProofs\n"
            "abbrev «end» : Nat := 1\n"
            "theorem t : True := trivial\n"

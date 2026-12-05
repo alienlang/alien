@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 766 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 771 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1423,6 +1423,60 @@ def xa_air_ra_rep_kind(rep):
     else:
         return sym("raw-int")
 
+# Vreg id of AIR variable `nm` in a name table: a name -> id map, or a function value table whose `(vid ty ...)` entries
+# carry the bridge ids (see `xa-air-ra-bridge-vregs-v`); nil when absent.
+def xa_air_ra_vmap_get(vmap, nm):
+    v = vmap.get(nm)
+    if pairp(v):
+        return head(v)
+    else:
+        return v
+
+# Representation of vreg `vid` in a rep table: a vector indexed by vreg id, or a vid -> rep map; nil when absent.
+def xa_air_ra_vrep_get(vrep, vid):
+    if vecp(vrep):
+        if (numberp(vid) and (vid >= 0) and (vid < al_len(vrep))):
+            return al_vec_ref(vrep, vid)
+        else:
+            return None
+    else:
+        return vrep.get(vid)
+
+# Bridge vregs for the ordered variables `vars` with no map insert per variable: `(list vmap vrep vregs)` with the same
+# ids as `xa-air-ra-bridge-vregs-loop`, where vrep is the rep vector indexed by vreg id and vmap is `valtbl` itself
+# when its entries already carry every variable's position as their id (a freshly rebuilt table holding exactly the
+# variables), else a name -> id map. Read both through `xa-air-ra-vmap-get` and `xa-air-ra-vrep-get`.
+def xa_air_ra_bridge_vregs_v(vars, valtbl):
+    r = xa_air_ra_bridge_vregs_scan(vars, valtbl, 0, True, None, None)
+    return [
+        (
+            valtbl
+            if (al_truthy(r[0]) and (not (valtbl is None)) and al_num_eq(al_len(valtbl), r[1]))
+            else xa_air_ra_bridge_vmap_loop(vars, 0, {})
+        ),
+        xa_air_list_to_vec(reverse(r[2])),
+        xa_air_list_to_vec(reverse(r[3]))
+    ]
+
+# One pass of `xa-air-ra-bridge-vregs-v`: `(vec ok n reps-rev vregs-rev)`, `ok` while each variable's value-table
+# entry holds its own position as the id.
+def xa_air_ra_bridge_vregs_scan(vars, valtbl, vid, ok, reps, acc):
+    if (vars is None):
+        return [ok, vid, reps, acc]
+    else:
+        nm = head(vars)
+        ent = (None if (valtbl is None) else valtbl.get(nm))
+        ty = nth(1, ent)
+        rep = xa_air_ra_norm_rep(("val" if (ty is None) else ty))
+        return xa_air_ra_bridge_vregs_scan(tail(vars), valtbl, al_wrap((vid + 1)), ((pairp(ent) and al_eq(head(ent), vid)) if al_truthy(ok) else None), cons(rep, reps), cons([vid, nm, rep], acc))
+
+# Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
+def xa_air_ra_bridge_vmap_loop(vars, vid, vmap):
+    if (vars is None):
+        return vmap
+    else:
+        return xa_air_ra_bridge_vmap_loop(tail(vars), al_wrap((vid + 1)), map_put(vmap, head(vars), vid))
+
 # AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
 # Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
 def xa_air_ra_bridge_vregs_loop(vars, valtbl, vid, vmap, vrep_m, acc):
@@ -1449,7 +1503,7 @@ def xa_air_ra_bridge_param_vids(params, vmap, acc):
         return reverse(acc)
     else:
         nm = xa_air_v_param_name(head(params))
-        vid = vmap.get(nm)
+        vid = xa_air_ra_vmap_get(vmap, nm)
         return xa_air_ra_bridge_param_vids(tail(params), vmap, (acc if (vid is None) else cons(vid, acc)))
 
 # Builds a block-indexed vector of formal parameter vreg ID lists for edge-copy construction.
@@ -1654,7 +1708,7 @@ def xa_air_ra_bridge_dst_vids(dsts, vmap, acc):
     if (dsts is None):
         return reverse(acc)
     else:
-        vid = vmap.get(xa_air_v_dst_name(head(dsts)))
+        vid = xa_air_ra_vmap_get(vmap, xa_air_v_dst_name(head(dsts)))
         return xa_air_ra_bridge_dst_vids(tail(dsts), vmap, (acc if (vid is None) else cons(vid, acc)))
 
 # Build uses preserving raw argument positions!
@@ -1667,11 +1721,11 @@ def xa_air_ra_bridge_build_uses_raw(raw_args, raw_idx, vmap, vrep_m, opstr, targ
         if (not al_eq(xa_air_v_op_tag(a), sym("var"))):
             return xa_air_ra_bridge_build_uses_raw(tail(raw_args), al_wrap((raw_idx + 1)), vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx, fidx, acc)
         else:
-            vid = vmap.get(xa_air_v_op_arg1(a))
+            vid = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(a))
             if (vid is None):
                 return xa_air_ra_bridge_build_uses_raw(tail(raw_args), al_wrap((raw_idx + 1)), vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx, fidx, acc)
             else:
-                rep0 = vrep_m.get(vid)
+                rep0 = xa_air_ra_vrep_get(vrep_m, vid)
                 rep = ("val" if (rep0 is None) else rep0)
                 rk = xa_air_ra_rep_kind(rep)
                 targs = xa_air_ra_tgt_args(target)
@@ -1701,7 +1755,7 @@ def xa_air_ra_bridge_build_defs(dvids, idx, vrep_m, opstr, target, call_p, ret_p
         return reverse(acc)
     else:
         vid = head(dvids)
-        rep0 = vrep_m.get(vid)
+        rep0 = xa_air_ra_vrep_get(vrep_m, vid)
         rep = ("val" if (rep0 is None) else rep0)
         rk = xa_air_ra_rep_kind(rep)
         trets = xa_air_ra_tgt_rets(target)
@@ -1833,7 +1887,7 @@ def xa_air_ra_bridge_edge_pairs(params, args, vmap, acc):
         pvid = head(params)
         aop = head(args)
         if al_eq(xa_air_v_op_tag(aop), sym("var")):
-            vid = vmap.get(xa_air_v_op_arg1(aop))
+            vid = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(aop))
             if (vid is None):
                 return xa_air_ra_bridge_edge_pairs(tail(params), tail(args), vmap, acc)
             else:
@@ -7647,7 +7701,7 @@ def xa_air_ra_build_scrub_plan_fast(ae_list, blks, ord_rem, blk_spans, ivs, loc_
 # Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 def xa_air_ra_parcopy_tag_loc(vid, loc, vrep_m):
     if (al_truthy(xa_air_ra_raw_slot_p(loc)) and (not (vrep_m is None))):
-        rep = vrep_m.get(vid)
+        rep = xa_air_ra_vrep_get(vrep_m, vid)
         if ((not (rep is None)) and al_equal(rep, "simd")):
             return [sym("simd-slot"), nth(1, loc)]
         else:

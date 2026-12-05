@@ -1,0 +1,46 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Round 33 second-expansion regression: `__xa_type_meta` must survive the sandbox front ends'
+;; second macro-expansion pass (`xa-ta-has-alias-p` / `xa-ta-rw-top-loop`) so `--strict-types`
+;; rejects forbidden type aliases (`any`, unparameterized `vec`) in `--sandbox`, `--safe-jit`,
+;; and `--eval-fast` exactly as it does in AOT compilation, while valid aliases still pass.
+
+;; Runs one probe through --sandbox or --safe-jit with --strict-types and returns stdout + stderr.
+(def- w10t-run ((path str) (flag str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (list "./build/alien" "--jit-aln" path flag "--strict-types" "--run" "g") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; Runs one probe through the warm --eval-fast daemon with --strict-types and returns stdout + stderr.
+(def- w10t-ef ((ddir str) (src str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (list "./build/alien" "--eval-fast" src "--strict-types" "--run" "g" "--daemon-dir" ddir) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when needle occurs in hay.
+(def- w10t-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Verifies forbidden aliases fail and valid aliases succeed across --sandbox, --safe-jit and --eval-fast.
+(def main () (!io !fs !exec !try)
+  (let* ((tag (str (sys-time-ns)))
+         (path (cat "/tmp/alien_w10_tmeta_" (cat tag ".aln")))
+         (ddir (cat "/tmp/alien_w10_tdm_" tag))
+         (_mk (sys-mkdir ddir))
+         (_ds (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--daemon-start" "--daemon-dir" ddir) ""))
+         (bad-any "(type bad any)\n(def g () -> i64 42)\n")
+         (bad-vec "(type bad vec)\n(def g () -> i64 42)\n")
+         (good-src "(type m (map str i64))\n(struct s (f m))\n(def g () -> i64 (len (s-f (make-s (map-put (map) \"a\" 1)))))\n")
+         (_w1 (write-file path bad-any))
+         (sb-any (w10t-has (w10t-run path "--sandbox") "explicit 'any' is forbidden in alias target"))
+         (sj-any (w10t-has (w10t-run path "--safe-jit") "explicit 'any' is forbidden in alias target"))
+         (ef-any (w10t-has (w10t-ef ddir bad-any) "explicit 'any' is forbidden in alias target"))
+         (_w2 (write-file path bad-vec))
+         (sb-vec (w10t-has (w10t-run path "--sandbox") "unparameterized container 'vec' is forbidden in alias target"))
+         (sj-vec (w10t-has (w10t-run path "--safe-jit") "unparameterized container 'vec' is forbidden in alias target"))
+         (ef-vec (w10t-has (w10t-ef ddir bad-vec) "unparameterized container 'vec' is forbidden in alias target"))
+         (_w3 (write-file path good-src))
+         (sb-ok (equal (w10t-run path "--sandbox") "1\n"))
+         (sj-ok (equal (w10t-run path "--safe-jit") "1\n"))
+         (ef-ok (equal (w10t-ef ddir good-src) "1\n"))
+         (_dp (sys-exec (list "./build/alien" "--daemon-stop" "--daemon-dir" ddir) ""))
+         (_rm1 (xa-try (lambda () (sys-unlink path))))
+         (_rm2 (sys-exec (list "/bin/rm" "-rf" ddir) "")))
+    (list sb-any sj-any ef-any sb-vec sj-vec ef-vec sb-ok sj-ok ef-ok)))

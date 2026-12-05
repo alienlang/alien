@@ -1880,26 +1880,50 @@ static void rt_hstu_dense_bwd_worker(void *arg, int tid, int nthreads) {
     }
 }
 
-/* Pool worker: reduces the wave scratch into d_bias row by row, summing (b, h) in increasing order. */
+/* A stripe owns its output rows across all bias slices. Walk each compact wave in (b, h)
+ * order to preserve the sum for broadcast slices; visit only the rows of each live pair. */
+static void hstu_dense_reduce_stripe(const RtHstuDenseBwdCtx *c, int64_t first_row,
+                                     int64_t row_count, int64_t row_stride) {
+    int64_t ss = c->max_S * c->max_S;
+    int row_mode = c->causal ? 1 : 2;
+    const float *pair_src = c->scratch;
+    for (int64_t bh = c->bh_begin; bh < c->bh_end; ++bh) {
+        int64_t b = c->live_b[bh / c->H];
+        int64_t L_b = c->offs_i64[b + 1] - c->offs_i64[b];
+        if (first_row < L_b) {
+            int64_t h = bh % c->H;
+            float *slice = c->dbias + hstu_dense_slice_index(b, h, c->Bb, c->Hb) * ss;
+            for (int64_t i0 = first_row; i0 < L_b; i0 += row_stride) {
+                int64_t i1 = i0 + row_count < L_b ? i0 + row_count : L_b;
+                for (int64_t i = i0; i < i1; ++i) {
+                    int64_t jlim = c->causal ? (i + 1) : L_b;
+                    float *dst = slice + i * c->max_S;
+                    const float *src = pair_src + hstu_dense_row_off(row_mode, i, L_b, c->max_S);
+                    for (int64_t j = 0; j < jlim; ++j) dst[j] += src[j];
+                }
+            }
+        }
+        pair_src += hstu_dense_region_len(L_b, c->causal);
+    }
+}
+
+/* Adjacent rows share a tile for locality. Round-robin tiles balance the causal triangle;
+ * two stripes per worker allow the pool to redistribute work from a delayed worker. */
 static void rt_hstu_dense_reduce_worker(void *arg, int tid, int nthreads) {
     (void)tid;
-    (void)nthreads;
     RtHstuDenseBwdCtx *c = (RtHstuDenseBwdCtx *)arg;
-    int64_t ss = c->max_S * c->max_S;
+    if (nthreads == 1) {
+        hstu_dense_reduce_stripe(c, 0, c->max_S, c->max_S);
+        return;
+    }
+    const int64_t rows_per_tile = 4;
+    int64_t stripes = 2 * nthreads;
+    int64_t stride = stripes * rows_per_tile;
     for (;;) {
-        int64_t i = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
-        if (i >= c->max_S) break;
-        for (int64_t bh = c->bh_begin; bh < c->bh_end; ++bh) {
-            int64_t b = c->live_b[bh / c->H];
-            int64_t h = bh % c->H;
-            int64_t L_b = c->offs_i64[b + 1] - c->offs_i64[b];
-            if (i >= L_b) continue;
-            int64_t jlim = c->causal ? (i + 1) : L_b;
-            float *dst = c->dbias + hstu_dense_slice_index(b, h, c->Bb, c->Hb) * ss + i * c->max_S;
-            const float *src = c->scratch + (hstu_dense_pair_off(c, bh) - hstu_dense_pair_off(c, c->bh_begin)) +
-                               hstu_dense_row_off(c->causal ? 1 : 2, i, L_b, c->max_S);
-            for (int64_t j = 0; j < jlim; ++j) dst[j] += src[j];
-        }
+        int64_t s = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        int64_t first_row = s * rows_per_tile;
+        if (s >= stripes || first_row >= c->max_S) break;
+        hstu_dense_reduce_stripe(c, first_row, rows_per_tile, stride);
     }
 }
 
@@ -2169,7 +2193,7 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
         int max_t = par ? ((nbh < RT_POOL_MAX_THREADS) ? (int)nbh : RT_POOL_MAX_THREADS) : 1;
         rt_pool_run(&st->pool, max_t, rt_hstu_dense_bwd_worker, &ctx);
         if (need_scratch) {
-            atomic_init(&ctx.next, 0);
+            atomic_store_explicit(&ctx.next, 0, memory_order_relaxed);
             int64_t red_work = hstu_dense_pair_off(&ctx, w1) - hstu_dense_pair_off(&ctx, w0);
             int max_r = (par && red_work >= 65536)
                 ? ((max_S < RT_POOL_MAX_THREADS) ? (int)max_S : RT_POOL_MAX_THREADS)

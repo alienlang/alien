@@ -501,52 +501,125 @@
          (Err "tag: field number out of valid range 1..536870911"))
         (t (Ok (cat (encode-tag-raw num 2) (encode-varint-pos n) data))))))
 
-  ;; Encode a length-delimited UTF-8 string field with field number num.
+  ;; Return t iff b is a UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Validate RFC 3629 UTF-8 bytes in s starting at pos (rejecting overlongs, surrogates, and > U+10FFFF).
+  (def- valid-utf8-loop ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      t
+      (let ((b0 (byte s pos)))
+        (cond
+          ((fx< b0 128) (valid-utf8-loop s (fx+ pos 1) n))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ pos 1) n) (utf8-cont-p (byte s (fx+ pos 1))))
+             (valid-utf8-loop s (fx+ pos 2) n)
+             nil))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (if (fx>= (fx+ pos 2) n)
+             nil
+             (let ((b1 (byte s (fx+ pos 1)))
+                   (b2 (byte s (fx+ pos 2))))
+               (cond
+                 ((not (utf8-cont-p b2)) nil)
+                 ((fx= b0 224)
+                  (if (and (fx>= b1 160) (fx<= b1 191)) (valid-utf8-loop s (fx+ pos 3) n) nil))
+                 ((fx= b0 237)
+                  (if (and (fx>= b1 128) (fx<= b1 159)) (valid-utf8-loop s (fx+ pos 3) n) nil))
+                 ((utf8-cont-p b1) (valid-utf8-loop s (fx+ pos 3) n))
+                 (t nil)))))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (if (fx>= (fx+ pos 3) n)
+             nil
+             (let ((b1 (byte s (fx+ pos 1)))
+                   (b2 (byte s (fx+ pos 2)))
+                   (b3 (byte s (fx+ pos 3))))
+               (cond
+                 ((not (and (utf8-cont-p b2) (utf8-cont-p b3))) nil)
+                 ((fx= b0 240)
+                  (if (and (fx>= b1 144) (fx<= b1 191)) (valid-utf8-loop s (fx+ pos 4) n) nil))
+                 ((fx= b0 244)
+                  (if (and (fx>= b1 128) (fx<= b1 143)) (valid-utf8-loop s (fx+ pos 4) n) nil))
+                 ((utf8-cont-p b1) (valid-utf8-loop s (fx+ pos 4) n))
+                 (t nil)))))
+          (t nil)))))
+
+  ;; Return t iff s is valid RFC 3629 UTF-8.
+  (def- valid-utf8-p ((s str)) -> bool
+    (valid-utf8-loop s 0 (len s)))
+
+  ;; Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8.
   (def proto-field-string ((num i64) (s str)) -> (Result str str)
-    (proto-field-bytes num s))
+    (if (not (valid-utf8-p s))
+      (Err "proto: string field contains invalid UTF-8")
+      (proto-field-bytes num s)))
 
   ;; Encode an embedded length-delimited submessage with field number num.
   (def proto-field-submsg ((num i64) (msg-bytes str)) -> (Result str str)
     (proto-field-bytes num msg-bytes))
 
-  ;; Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat.
+  ;; Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat,
+  ;; verifying each field number and that wire-type matches the ProtoVal variant.
   (def- encode-fields-loop ((fs (list ProtoField)) (acc (list str))) -> (Result str str)
     (if (null fs)
       (Ok (bytes-concat (reverse acc)))
       (let* ((f (car fs))
-             (num (protofield-num f)))
+             (num (protofield-num f))
+             (wt (protofield-wire-type f)))
         (if (or (fx< num 1) (fx> num 536870911))
           (Err "tag: field number out of valid range 1..536870911")
           (match (protofield-val f)
             ((PbVarint u)
-             (encode-fields-loop (cdr fs)
-               (cons (proto-encode-varint-u64 u) (cons (encode-tag-raw num 0) acc))))
+             (if (fx= wt 0)
+               (encode-fields-loop (cdr fs)
+                 (cons (proto-encode-varint-u64 u) (cons (encode-tag-raw num 0) acc)))
+               (Err "proto: ProtoField wire-type does not match PbVarint")))
             ((PbFixed64 u)
-             (encode-fields-loop (cdr fs)
-               (cons (proto-encode-fixed64-u64 u) (cons (encode-tag-raw num 1) acc))))
+             (if (fx= wt 1)
+               (encode-fields-loop (cdr fs)
+                 (cons (proto-encode-fixed64-u64 u) (cons (encode-tag-raw num 1) acc)))
+               (Err "proto: ProtoField wire-type does not match PbFixed64")))
             ((PbBytes bs)
              (let ((blen (len bs)))
-               (if (fx> blen 16777216)
-                 (Err "proto: length-delimited field exceeds 16 MiB bound")
-                 (encode-fields-loop (cdr fs)
-                   (cons bs (cons (encode-varint-pos blen) (cons (encode-tag-raw num 2) acc)))))))
+               (cond
+                 ((not (fx= wt 2)) (Err "proto: ProtoField wire-type does not match PbBytes"))
+                 ((fx> blen 16777216) (Err "proto: length-delimited field exceeds 16 MiB bound"))
+                 (t
+                  (encode-fields-loop (cdr fs)
+                    (cons bs (cons (encode-varint-pos blen) (cons (encode-tag-raw num 2) acc))))))))
             ((PbFixed32 v)
-             (encode-fields-loop (cdr fs)
-               (cons (bytes-u32 (u32 v)) (cons (encode-tag-raw num 5) acc)))))))))
+             (if (fx= wt 5)
+               (encode-fields-loop (cdr fs)
+                 (cons (bytes-u32 (u32 v)) (cons (encode-tag-raw num 5) acc)))
+               (Err "proto: ProtoField wire-type does not match PbFixed32"))))))))
 
   ;; Encode a list of ProtoField records into Protobuf binary wire format, failing on an invalid tag.
   (def proto-encode-fields ((fields (list ProtoField))) -> (Result str str)
     (encode-fields-loop fields nil))
 
-  ;; Encode a list of varints into packed payload bytes.
-  (def- pack-varints ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (pack-varints (cdr xs) (cons (proto-encode-varint (car xs)) acc))))
+  ;; Encode a list of varints into packed payload bytes, failing fast on count or 16 MiB bounds.
+  (def- pack-varints ((xs (list i64)) (cnt i64) (nbytes i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (let* ((chunk (proto-encode-varint (car xs)))
+              (next-bytes (fx+ nbytes (len chunk))))
+         (if (fx> next-bytes 16777216)
+           (Err "proto: length-delimited field exceeds 16 MiB bound")
+           (pack-varints (cdr xs) (fx+ cnt 1) next-bytes (cons chunk acc)))))))
 
-  ;; Encode a packed repeated varint field with field number num.
+  ;; Encode a packed repeated varint field with field number num (always validating num).
   (def proto-encode-packed-varint ((num i64) (xs (list i64))) -> (Result str str)
-    (if (null xs) (Ok "") (proto-field-bytes num (pack-varints xs nil))))
+    (match (proto-encode-tag num 2)
+      ((Err e) (Err e))
+      ((Ok tag)
+       (if (null xs)
+         (Ok "")
+         (match (pack-varints xs 0 0 nil)
+           ((Err e) (Err e))
+           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
 
   ;; Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
   (def- unpack-varints ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
@@ -570,17 +643,32 @@
 
   ;; Decode a packed repeated varint payload into a list of i64 values.
   (def proto-decode-packed-varint ((data str)) -> (Result (list i64) str)
-    (unpack-varints data (len data) 0 0 nil))
+    (if (fx> (len data) 16777216)
+      (Err "proto: length-delimited field exceeds 16 MiB bound")
+      (unpack-varints data (len data) 0 0 nil)))
 
-  ;; Encode a list of sint64 values into packed ZigZag varint bytes.
-  (def- pack-sint64s ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (pack-sint64s (cdr xs) (cons (proto-encode-sint64 (car xs)) acc))))
+  ;; Encode a list of sint64 values into packed ZigZag varint bytes, failing fast on bounds.
+  (def- pack-sint64s ((xs (list i64)) (cnt i64) (nbytes i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t
+       (let* ((chunk (proto-encode-sint64 (car xs)))
+              (next-bytes (fx+ nbytes (len chunk))))
+         (if (fx> next-bytes 16777216)
+           (Err "proto: length-delimited field exceeds 16 MiB bound")
+           (pack-sint64s (cdr xs) (fx+ cnt 1) next-bytes (cons chunk acc)))))))
 
-  ;; Encode a packed repeated sint64 field with field number num.
+  ;; Encode a packed repeated sint64 field with field number num (always validating num).
   (def proto-encode-packed-sint64 ((num i64) (xs (list i64))) -> (Result str str)
-    (if (null xs) (Ok "") (proto-field-bytes num (pack-sint64s xs nil))))
+    (match (proto-encode-tag num 2)
+      ((Err e) (Err e))
+      ((Ok tag)
+       (if (null xs)
+         (Ok "")
+         (match (pack-sint64s xs 0 0 nil)
+           ((Err e) (Err e))
+           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
 
   ;; Decode packed repeated sint64 values from a length-delimited byte slice.
   (def- unpack-sint64s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
@@ -594,17 +682,27 @@
 
   ;; Decode a packed repeated sint64 payload into a list of i64 values.
   (def proto-decode-packed-sint64 ((data str)) -> (Result (list i64) str)
-    (unpack-sint64s data (len data) 0 0 nil))
+    (if (fx> (len data) 16777216)
+      (Err "proto: length-delimited field exceeds 16 MiB bound")
+      (unpack-sint64s data (len data) 0 0 nil)))
 
-  ;; Encode a list of fixed32 values into packed 4-byte LE chunks.
-  (def- pack-fixed32s ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (pack-fixed32s (cdr xs) (cons (proto-encode-fixed32 (car xs)) acc))))
+  ;; Encode a list of fixed32 values into packed 4-byte LE chunks, failing fast on bounds.
+  (def- pack-fixed32s ((xs (list i64)) (cnt i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t (pack-fixed32s (cdr xs) (fx+ cnt 1) (cons (proto-encode-fixed32 (car xs)) acc)))))
 
-  ;; Encode a packed repeated fixed32 field with field number num.
+  ;; Encode a packed repeated fixed32 field with field number num (always validating num).
   (def proto-encode-packed-fixed32 ((num i64) (xs (list i64))) -> (Result str str)
-    (if (null xs) (Ok "") (proto-field-bytes num (pack-fixed32s xs nil))))
+    (match (proto-encode-tag num 2)
+      ((Err e) (Err e))
+      ((Ok tag)
+       (if (null xs)
+         (Ok "")
+         (match (pack-fixed32s xs 0 nil)
+           ((Err e) (Err e))
+           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
 
   ;; Decode packed repeated fixed32 values from a length-delimited byte slice.
   (def- unpack-fixed32s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
@@ -618,19 +716,29 @@
 
   ;; Decode a packed repeated fixed32 payload into a list of unsigned 32-bit i64 values.
   (def proto-decode-packed-fixed32 ((data str)) -> (Result (list i64) str)
-    (if (not (fx= (fxmod (len data) 4) 0))
-      (Err "packed fixed32: byte length is not a multiple of 4")
-      (unpack-fixed32s data (len data) 0 0 nil)))
+    (cond
+      ((fx> (len data) 16777216) (Err "proto: length-delimited field exceeds 16 MiB bound"))
+      ((not (fx= (fxmod (len data) 4) 0))
+       (Err "packed fixed32: byte length is not a multiple of 4"))
+      (t (unpack-fixed32s data (len data) 0 0 nil))))
 
-  ;; Encode a list of fixed64 values into packed 8-byte LE chunks.
-  (def- pack-fixed64s ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (pack-fixed64s (cdr xs) (cons (proto-encode-fixed64 (car xs)) acc))))
+  ;; Encode a list of fixed64 values into packed 8-byte LE chunks, failing fast on bounds.
+  (def- pack-fixed64s ((xs (list i64)) (cnt i64) (acc (list str))) -> (Result str str)
+    (cond
+      ((null xs) (Ok (bytes-concat (reverse acc))))
+      ((fx>= cnt 1048576) (Err "packed: exceeds maximum element count"))
+      (t (pack-fixed64s (cdr xs) (fx+ cnt 1) (cons (proto-encode-fixed64 (car xs)) acc)))))
 
-  ;; Encode a packed repeated fixed64 field with field number num.
+  ;; Encode a packed repeated fixed64 field with field number num (always validating num).
   (def proto-encode-packed-fixed64 ((num i64) (xs (list i64))) -> (Result str str)
-    (if (null xs) (Ok "") (proto-field-bytes num (pack-fixed64s xs nil))))
+    (match (proto-encode-tag num 2)
+      ((Err e) (Err e))
+      ((Ok tag)
+       (if (null xs)
+         (Ok "")
+         (match (pack-fixed64s xs 0 nil)
+           ((Err e) (Err e))
+           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
 
   ;; Decode packed repeated fixed64 values from a length-delimited byte slice.
   (def- unpack-fixed64s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
@@ -644,9 +752,11 @@
 
   ;; Decode a packed repeated fixed64 payload into a list of i64 values.
   (def proto-decode-packed-fixed64 ((data str)) -> (Result (list i64) str)
-    (if (not (fx= (fxmod (len data) 8) 0))
-      (Err "packed fixed64: byte length is not a multiple of 8")
-      (unpack-fixed64s data (len data) 0 0 nil)))
+    (cond
+      ((fx> (len data) 16777216) (Err "proto: length-delimited field exceeds 16 MiB bound"))
+      ((not (fx= (fxmod (len data) 8) 0))
+       (Err "packed fixed64: byte length is not a multiple of 8"))
+      (t (unpack-fixed64s data (len data) 0 0 nil))))
 
   ;; ============================================================================
   ;; 7. Unknown-Field Skipping and Message Decoding

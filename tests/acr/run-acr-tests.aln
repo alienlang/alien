@@ -628,6 +628,7 @@
                                  "t18_acr_proc_readline"
                                  "t51_acr_churn_fastpath"
                                  "t52_acr_timers_mbox_scale"
+                                 "t58_acr_http_crown"
                                  "t54_acr_dio_hol_isolation"
                                  "t56_acr_io_uring_reactor"
                                  "t19_acr_bugs_regress"

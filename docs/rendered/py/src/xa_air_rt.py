@@ -2945,7 +2945,10 @@ def xa_air_rt_step_expr(form, kstk, st):
             else:
                 return xa_air_rt_apply_k_val(cons(tail(fr), "f64"), kstk, st)
         elif al_equal(hd, "arch-id"):
-            aid = (1 if al_equal(xa_air_rt_st_target(st), "aarch64") else 0)
+            tg = xa_air_rt_st_target(st)
+            ch = xa_air_rt_target_chain(tg)
+            aid = (1 if al_equal(tg, "aarch64") else (1 if (al_truthy(xa_air_rt_in_list_p("android", ch)) and
+                al_truthy(xa_air_rt_in_list_p("aarch64", ch))) else 0))
             return xa_air_rt_apply_k_val(cons([sym("imm-i"), aid], "i64"), kstk, st)
         elif al_equal(hd, "alloca"):
             sz = nth(1, form)

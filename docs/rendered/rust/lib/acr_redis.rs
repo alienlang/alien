@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 94 fns, 12 structs | 43 effectful]
+// [Alien pure view (rust) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -416,12 +416,19 @@ pub mod acr_redis {
         }
     }
 
-    /// Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
-    /// Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
+    /// Find the next CRLF starting at pos within limit bytes, rejecting bare CR or LF inside the line.
+    /// Returns >= 0 on found, -1 if incomplete, -2 if line exceeds limit, -3 on bare CR or LF.
     // local
     fn find_crlf(buf: String, n: i64, pos: i64, limit: i64) -> i64 {
         let cr = bytes_find_byte(buf, pos, 13);
-        if (cr < 0) {
+        let lf = bytes_find_byte(buf, pos, 10);
+        if ((lf >= 0) && ((cr < 0) || (lf < cr))) {
+            if (al_wrap((lf - pos)) > limit) {
+                -2
+            } else {
+                -3
+            }
+        } else if (cr < 0) {
             if (al_wrap((n - pos)) > limit) {
                 -2
             } else {
@@ -434,36 +441,33 @@ pub mod acr_redis {
         } else if (al_at(buf, al_wrap((cr + 1))) == 10) {
             cr
         } else {
-            find_crlf(buf, n, al_wrap((cr + 1)), al_wrap((limit - al_wrap((al_wrap((cr + 1)) - pos)))))
+            -3
         }
     }
 
-    /// Strictly parse a decimal signed integer from s[pos..end) checking for digits and 61-bit bounds.
+    /// Strictly parse decimal digits in s[pos..end) by accumulating negative values so -2^60 fits exactly.
     // local
     fn parse_strict_int_loop(s: String, pos: i64, end: i64, neg: bool, acc: i64) -> Result<i64, String> {
         if (pos == end) {
-            ok((if al_truthy(neg) { al_wrap((0 - acc)) } else { acc }))
+            ok((if al_truthy(neg) { acc } else { al_wrap((0 - acc)) }))
         } else {
             let c = al_at(s, pos);
             if ((c < 48) || (c > 57)) {
                 err("protocol: invalid integer digit in RESP frame")
             } else {
                 let d = al_wrap((c - 48));
-                if (acc > 115292150460684697) {
+                let max_last = (if al_truthy(neg) { 6 } else { 5 });
+                if ((acc < -115292150460684697) || ((acc == -115292150460684697) && (d > max_last))) {
                     err("limit: RESP integer overflows 61-bit i64")
                 } else {
-                    let next = al_wrap((al_wrap((acc * 10)) + d));
-                    if (next < 0) {
-                        err("limit: RESP integer overflows 61-bit i64")
-                    } else {
-                        parse_strict_int_loop(s, al_wrap((pos + 1)), end, neg, next)
-                    }
+                    parse_strict_int_loop(s, al_wrap((pos + 1)), end, neg, al_wrap((al_wrap((acc * 10)) - d)))
                 }
             }
         }
     }
 
-    /// Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing.
+    /// Strictly parse an exact signed 61-bit decimal integer from s[start..end) with zero slicing
+    /// (non-empty, optional leading '-' or '+').
     // local
     fn parse_strict_int_range(s: String, start: i64, end: i64) -> Result<i64, String> {
         if (start >= end) {
@@ -474,12 +478,38 @@ pub mod acr_redis {
             } else {
                 parse_strict_int_loop(s, al_wrap((start + 1)), end, true, 0)
             }
+        } else if (al_at(s, start) == 43) {
+            if (al_wrap((start + 1)) == end) {
+                err("protocol: lone plus sign in RESP integer")
+            } else {
+                parse_strict_int_loop(s, al_wrap((start + 1)), end, None, 0)
+            }
         } else {
             parse_strict_int_loop(s, start, end, None, 0)
         }
     }
 
-    /// Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits).
+    /// Parse a non-negative RESP length directly from s[start..end) with zero slicing, rejecting '+'
+    /// signs, '-0', and negative lengths other than literal "-1" when allow-neg1 is true.
+    // local
+    fn parse_resp_len_range(s: String, start: i64, end: i64, allow_neg1: bool) -> Result<i64, String> {
+        if (start >= end) {
+            err("protocol: empty length in RESP frame")
+        } else if (al_truthy(allow_neg1) &&
+            (al_wrap((end - start)) == 2) &&
+            (al_at(s, start) == 45) &&
+            (al_at(s, al_wrap((start + 1))) == 49)) {
+            ok(-1)
+        } else if (al_at(s, start) == 45) {
+            err("protocol: invalid negative RESP length")
+        } else if (al_at(s, start) == 43) {
+            err("protocol: invalid signed RESP length")
+        } else {
+            parse_strict_int_loop(s, start, end, None, 0)
+        }
+    }
+
+    /// Verify that s is a syntactically valid decimal big number (optional '-' or '+', 1+ ASCII digits).
     // local
     fn valid_bignum_loop(s: String, pos: i64, n: i64) -> bool {
         if (pos == n) {
@@ -500,7 +530,7 @@ pub mod acr_redis {
         let n = s.len();
         if (n == 0) {
             None
-        } else if (al_at(s, 0) == 45) {
+        } else if ((al_at(s, 0) == 45) || (al_at(s, 0) == 43)) {
             (if (n > 1) { valid_bignum_loop(s, 1, n) } else { None })
         } else {
             valid_bignum_loop(s, 0, n)
@@ -536,11 +566,11 @@ pub mod acr_redis {
         }
     }
 
-    /// Validate a finite RESP3 double `-?digit+(.digit+)?([eE][+-]?digit+)?` before calling the f64 parser.
+    /// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
     // local
     fn valid_double_p(s: String) -> bool {
         let n = s.len();
-        let p0 = (if ((n > 0) && (al_at(s, 0) == 45)) { 1 } else { 0 });
+        let p0 = (if ((n > 0) && ((al_at(s, 0) == 45) || (al_at(s, 0) == 43))) { 1 } else { 0 });
         let p1 = skip_digits(s, p0, n);
         if (p1 == p0) {
             None
@@ -552,10 +582,10 @@ pub mod acr_redis {
         }
     }
 
-    /// Parse a RESP3 double payload (supporting inf, -inf, nan, and finite decimal/scientific forms).
+    /// Parse a RESP3 double payload (supporting inf, +inf, -inf, nan, and finite decimal/scientific forms).
     // local
     fn parse_resp_double(s: String) -> Result<f64, String> {
-        if (s == "inf") {
+        if ((s == "inf") || (s == "+inf")) {
             ok(f64("inf"))
         } else if (s == "-inf") {
             ok(f64("-inf"))
@@ -641,8 +671,10 @@ pub mod acr_redis {
             err("incomplete: header line awaiting CRLF")
         } else if (cr == -2) {
             err("limit: RESP header line exceeds 64 KiB")
+        } else if (cr == -3) {
+            err("protocol: bare CR or LF in RESP header line")
         } else {
-            let __xar_m = parse_strict_int_range(buf, lstart, cr);
+            let __xar_m = parse_resp_len_range(buf, lstart, cr, true);
             if false {
                 err(e)
             } else if false {
@@ -733,10 +765,12 @@ pub mod acr_redis {
                     err("incomplete: header line awaiting CRLF")
                 } else if (cr == -2) {
                     err("limit: RESP header line exceeds 64 KiB")
+                } else if (cr == -3) {
+                    err("protocol: bare CR or LF in RESP header line")
                 } else {
                     let next = al_wrap((cr + 2));
                     if (prefix == 42) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
+                        let __xar_m = parse_resp_len_range(buf, lstart, cr, true);
                         if false {
                             err(e)
                         } else if false {
@@ -800,7 +834,7 @@ pub mod acr_redis {
                             err("protocol: invalid RESP3 boolean (expected t or f)")
                         }
                     } else if (prefix == 37) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
+                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
                         if false {
                             err(e)
                         } else if false {
@@ -836,7 +870,7 @@ pub mod acr_redis {
                             err("protocol: invalid RESP3 bignum")
                         }
                     } else if (prefix == 33) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
+                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
                         if false {
                             err(e)
                         } else if false {
@@ -852,7 +886,7 @@ pub mod acr_redis {
                             None
                         }
                     } else if (prefix == 61) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
+                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
                         if false {
                             err(e)
                         } else if false {
@@ -885,7 +919,7 @@ pub mod acr_redis {
                             None
                         }
                     } else if (prefix == 126) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
+                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
                         if false {
                             err(e)
                         } else if false {
@@ -905,7 +939,7 @@ pub mod acr_redis {
                             None
                         }
                     } else if (prefix == 62) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
+                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
                         if false {
                             err(e)
                         } else if false {
@@ -925,7 +959,7 @@ pub mod acr_redis {
                             None
                         }
                     } else if (prefix == 124) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
+                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
                         if false {
                             err(e)
                         } else if false {
@@ -1021,32 +1055,32 @@ pub mod acr_redis {
         }
     }
 
-    /// Lower bound on the total bytes buf must reach before its leading frame can decode: exact for a
-    /// top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
+    /// Lower bound (need . exact-p) on the total bytes buf must reach before its leading frame can decode:
+    /// exact for a top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
     // local
-    fn resp_need(buf: String) -> i64 {
+    fn resp_need(buf: String) -> (i64, bool) {
         let n = buf.len();
         if (n == 0) {
-            1
+            cons(1, None)
         } else {
             let prefix = al_at(buf, 0);
             if ((prefix == 36) || (prefix == 33) || (prefix == 61)) {
                 let cr = find_crlf(buf, n, 1, 65536);
                 if (cr < 0) {
-                    al_wrap((n + 1))
+                    cons(al_wrap((n + 1)), None)
                 } else {
-                    let __xar_m = parse_strict_int_range(buf, 1, cr);
+                    let __xar_m = parse_resp_len_range(buf, 1, cr, (prefix == 36));
                     if false {
-                        al_wrap((n + 1))
+                        cons(al_wrap((n + 1)), None)
                     } else if false {
                         if ((blen < 0) || (blen > 16777216)) {
-                            al_wrap((n + 1))
+                            cons(al_wrap((n + 1)), None)
                         } else {
                             let full = al_wrap((al_wrap((cr + 4)) + blen));
                             if (full > n) {
-                                full
+                                cons(full, true)
                             } else {
-                                al_wrap((n + 1))
+                                cons(al_wrap((n + 1)), None)
                             }
                         }
                     } else {
@@ -1054,25 +1088,30 @@ pub mod acr_redis {
                     }
                 }
             } else {
-                al_wrap((n + 1))
+                cons(al_wrap((n + 1)), None)
             }
         }
     }
 
-    /// Decode the joined chunks once enough bytes arrived: when total reaches need and either the socket
-    /// is drained or total doubled since the last attempt (amortized O(N) copying and re-parsing).
-    /// Success returns the frame plus a (buffer . offset) cursor just past it.
+    /// Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
+    /// socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
     // local
     // !caps: !io
-    fn resp_attempt(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, deadline: i64, drained: bool) -> Result<(RespVal, (String, i64)), String> {
-        if ((total >= need) && (al_truthy(drained) || (total >= al_wrap((2 * last))))) {
+    fn resp_attempt(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, exact: bool, deadline: i64, drained: bool) -> Result<(RespVal, (String, i64)), String> {
+        if (((total >= need) && (al_truthy(exact) || al_truthy(drained) || (total >= al_wrap((2 * last))))) ||
+            (total >= 16842768)) {
             let joined = join_chunks(chunks);
             let __xar_m = resp_decode_at(joined, 0);
             if false {
                 ok(cons(head(p), cons(joined, tail(p))))
             } else if false {
                 if al_truthy(err_incomplete_p(e)) {
-                    resp_fill(fd, vec![joined], total, total, resp_need(joined), deadline, true)
+                    if (total >= 16842768) {
+                        err("limit: RESP frame buffer exceeded 16 MiB")
+                    } else {
+                        let np = resp_need(joined);
+                        resp_fill(fd, vec![joined], total, total, head(np), tail(np), deadline, true)
+                    }
                 } else {
                     err(e)
                 }
@@ -1080,25 +1119,29 @@ pub mod acr_redis {
                 None
             }
         } else {
-            resp_fill(fd, chunks, total, last, need, deadline, drained)
+            resp_fill(fd, chunks, total, last, need, exact, deadline, drained)
         }
     }
 
-    /// Read more bytes into the chunk list: a blocking read bounded by deadline, or a zero-timeout probe
-    /// that detects a drained socket so a complete frame is always parsed before the next blocking read.
+    /// Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
+    /// frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
     // local
     // !caps: !io
-    fn resp_fill(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, deadline: i64, blocking: bool) -> Result<(RespVal, (String, i64)), String> {
+    fn resp_fill(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, exact: bool, deadline: i64, blocking: bool) -> Result<(RespVal, (String, i64)), String> {
         let tmo = (if al_truthy(blocking) { remaining_ms(deadline) } else { 0 });
+        let rem_cap = al_wrap((16842768 - total));
+        let rem_exact = (if (al_truthy(exact) && (need > total)) { al_wrap((need - total)) } else { rem_cap });
+        let want0 = (if (rem_exact < rem_cap) { rem_exact } else { rem_cap });
+        let want = (if (want0 > 65536) { 65536 } else { (if (want0 < 1) { 1 } else { want0 }) });
         if (al_truthy(blocking) && (tmo <= 0)) {
             err("io: Redis request deadline exceeded")
         } else {
-            let chunk = net::acr_tcp_read_opt(fd, 65536, tmo);
+            let chunk = net::acr_tcp_read_opt(fd, want, tmo);
             if chunk.is_none() {
                 if al_truthy(blocking) {
                     err("io: TCP read timeout or error")
                 } else {
-                    resp_attempt(fd, chunks, total, last, need, deadline, true)
+                    resp_attempt(fd, chunks, total, last, need, exact, deadline, true)
                 }
             } else if (chunk.len() == 0) {
                 let joined = join_chunks(chunks);
@@ -1116,11 +1159,7 @@ pub mod acr_redis {
                 }
             } else {
                 let nt = al_wrap((total + chunk.len()));
-                if (nt > 16842752) {
-                    err("limit: RESP frame buffer exceeded 16 MiB")
-                } else {
-                    resp_attempt(fd, cons(chunk, chunks), nt, last, need, deadline, None)
-                }
+                resp_attempt(fd, cons(chunk, chunks), nt, last, need, exact, deadline, None)
             }
         }
     }
@@ -1142,7 +1181,8 @@ pub mod acr_redis {
                 } else {
                     (&buf[pos..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 };
-                resp_fill(fd, vec![rest], rest.len(), rest.len(), resp_need(rest), deadline, true)
+                let np = resp_need(rest);
+                resp_fill(fd, vec![rest], rest.len(), rest.len(), head(np), tail(np), deadline, true)
             } else {
                 err(e)
             }
@@ -1209,6 +1249,29 @@ pub mod acr_redis {
         }
     }
 
+    /// Reject an empty Redis command locally (Redis does not reply to *0, which would otherwise stall
+    /// until timeout), without capping argument count or argument size below what Redis accepts.
+    // local
+    fn validate_cmd_args(args: Vec<String>) -> Option<String> {
+        if args.is_none() {
+            "protocol: empty Redis command"
+        } else {
+            None
+        }
+    }
+
+    /// Reject any empty command inside a pipelined batch so reply framing stays aligned with cmds.
+    // local
+    fn validate_pipeline_cmds(cmds: Vec<Vec<String>>) -> Option<String> {
+        if cmds.is_none() {
+            None
+        } else if head(cmds).is_none() {
+            "protocol: empty Redis command"
+        } else {
+            validate_pipeline_cmds(tail(cmds))
+        }
+    }
+
     /// Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass.
     // local
     fn encode_pipeline(cmds: Vec<Vec<String>>, acc: Vec<String>) -> String {
@@ -1228,9 +1291,13 @@ pub mod acr_redis {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
             acr_redis::RedisConnMsg::RConnCmd(reply, ref_, args) => {
+                let verr = validate_cmd_args(args);
                 if al_truthy(closed) {
                     send(reply, acr_redis::RedisConnReply::RConnValReply(ref_, err("io: connection closed")));
                     redis_conn_loop(fd, buf, timeout_ms, true)
+                } else if (!verr.is_none()) {
+                    send(reply, acr_redis::RedisConnReply::RConnValReply(ref_, err(verr)));
+                    redis_conn_loop(fd, buf, timeout_ms, None)
                 } else {
                     let wire = resp_encode_cmd(args);
                     let deadline = deadline_after(timeout_ms);
@@ -1254,11 +1321,15 @@ pub mod acr_redis {
                 }
             }
             acr_redis::RedisConnMsg::RConnPipeline(reply, ref_, cmds) => {
+                let verr = (if cmds.is_none() { None } else { validate_pipeline_cmds(cmds) });
                 if al_truthy(closed) {
                     send(reply, acr_redis::RedisConnReply::RConnPipeReply(ref_, err("io: connection closed")));
                     redis_conn_loop(fd, buf, timeout_ms, true)
                 } else if cmds.is_none() {
                     send(reply, acr_redis::RedisConnReply::RConnPipeReply(ref_, ok(None)));
+                    redis_conn_loop(fd, buf, timeout_ms, None)
+                } else if (!verr.is_none()) {
+                    send(reply, acr_redis::RedisConnReply::RConnPipeReply(ref_, err(verr)));
                     redis_conn_loop(fd, buf, timeout_ms, None)
                 } else {
                     let wire = encode_pipeline(cmds, None);
@@ -2063,40 +2134,44 @@ pub mod acr_redis {
     /// pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
     // !caps: (!io !actors)
     pub fn redis_pool_checkout(pool: RedisPool, timeout_ms: i64) -> Result<RedisConn, String> {
-        drain_pool_replies();
-        let pactor = redispool_actor(pool);
-        let ref_ = fresh_ref();
-        let me = self_();
-        send(pactor, acr_redis::RedisPoolMsg::RPoolCheckout(me, ref_));
-        let __xar_msg = recv_timeout(timeout_ms); // recv-match
-        match __xar_msg {
-            None => {
-                send(pactor, acr_redis::RedisPoolMsg::RPoolCancel(me, ref_));
-                {
-                    let __xar_msg_2 = recv_timeout(5000); // recv-match
-                    match __xar_msg_2 {
-                        None => {
-                            None;
-                        }
-                        Some(__xar_m) => {
-                            match __xar_m {
-                                acr_redis::RedisPoolReply::RPoolCancelAck(r) if (r == ref_) => {
-                                    true;
+        if (timeout_ms < 0) {
+            err("pool: checkout timeout-ms must be >= 0")
+        } else {
+            drain_pool_replies();
+            let pactor = redispool_actor(pool);
+            let ref_ = fresh_ref();
+            let me = self_();
+            send(pactor, acr_redis::RedisPoolMsg::RPoolCheckout(me, ref_));
+            let __xar_msg = recv_timeout(timeout_ms); // recv-match
+            match __xar_msg {
+                None => {
+                    send(pactor, acr_redis::RedisPoolMsg::RPoolCancel(me, ref_));
+                    {
+                        let __xar_msg_2 = recv_timeout(5000); // recv-match
+                        match __xar_msg_2 {
+                            None => {
+                                None;
+                            }
+                            Some(__xar_m) => {
+                                match __xar_m {
+                                    acr_redis::RedisPoolReply::RPoolCancelAck(r) if (r == ref_) => {
+                                        true;
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
+                    drain_pool_replies();
+                    err("pool: checkout timeout")
                 }
-                drain_pool_replies();
-                err("pool: checkout timeout")
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_redis::RedisPoolReply::RPoolConnReply(r, res) if (r == ref_) => {
-                        res
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_redis::RedisPoolReply::RPoolConnReply(r, res) if (r == ref_) => {
+                            res
+                        }
+                        _ => None
                     }
-                    _ => None
                 }
             }
         }

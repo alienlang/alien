@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 16 structs | 16 effectful]
+// [Alien pure view (go) | 91 fns, 16 structs | 16 effectful]
 // effects: spawn=1
 package acr_chaos
 
@@ -330,6 +330,26 @@ func timerInsert(item SimTimer, q []SimTimer, acc []SimTimer) []SimTimer {
 	}
 }
 
+// Add two nonnegative 61-bit fixnums, saturating at i64 max (2^60 - 1) so virtual clocks never overflow.
+// local
+func satAddNonneg(a int64, b int64) int64 {
+	if (b > alWrap((1152921504606846975 - a))) {
+		return 1152921504606846975
+	} else {
+		return alWrap((a + b))
+	}
+}
+
+// Add a nonnegative virtual clock and a signed skew, saturating at i64 max without BigInt promotion.
+// local
+func satAddSigned(a int64, b int64) int64 {
+	if (b >= 0) {
+		return satAddNonneg(a, b)
+	} else {
+		return alWrap((a + b))
+	}
+}
+
 // Start at a nonnegative virtual millisecond timestamp.
 func simClockNew(start int64) SimClock {
 	return makeSimclock(func() any { if (start < 0) { return 0 }; return start }(), 0, nil)
@@ -357,11 +377,11 @@ func simClockScheduleAt(clk SimClock, atMs int64, node string, tag AlSym, payloa
 	)
 }
 
-// Schedule relative to now; negative delays are immediate.
+// Schedule relative to now; negative delays are immediate and huge delays saturate at i64 max.
 func simClockSchedule(clk SimClock, delay int64, node string, tag AlSym, payload string) SimClock {
 	return simClockScheduleAt(
 		clk,
-		(simClockNow(clk) + func() any { if (delay < 0) { return 0 }; return delay }()),
+		satAddNonneg(simClockNow(clk), func() any { if (delay < 0) { return 0 }; return delay }()),
 		node,
 		tag,
 		payload,
@@ -405,10 +425,10 @@ func chaosClockCancel(clk SimClock, seq int64) SimClock {
 	)
 }
 
-// Advance monotonically without discarding overdue timers.
+// Advance monotonically without discarding overdue timers, saturating at i64 max.
 func simClockAdvance(clk SimClock, delta int64) SimClock {
 	return makeSimclock(
-		(simClockNow(clk) + func() any { if (delta < 0) { return 0 }; return delta }()),
+		satAddNonneg(simClockNow(clk), func() any { if (delta < 0) { return 0 }; return delta }()),
 		simclockNextSeq(clk),
 		simclockQueue(clk),
 	)
@@ -616,9 +636,9 @@ func simWorldSetSkew(w SimWorld, node string, skew int64) SimWorld {
 	)
 }
 
-// Local perceived time may be negative; only the global clock is monotonic.
+// Local perceived time may be negative; positive overflow saturates at i64 max.
 func simWorldNodeTime(w SimWorld, node string) int64 {
-	return (simWorldNow(w) + alMapGetOr(simworldClockSkew(w), node, 0))
+	return satAddSigned(simWorldNow(w), alMapGetOr(simworldClockSkew(w), node, 0))
 }
 
 // Block a directed link, without blocking reverse traffic.
@@ -758,15 +778,20 @@ func setQueue(w SimWorld, q []SimEvent, rng ChaosRng, seq int64) SimWorld {
 	)
 }
 
-// Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans.
+// Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
+// clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
 // local
 func sampleDelay(rng ChaosRng, cfg FaultConfig) struct{ Head int64; Tail ChaosRng } {
-	p := chaosRngRange(rng, faultconfigMinDelayMs(cfg), faultconfigMaxDelayMs(cfg))
+	lo := faultconfigMinDelayMs(cfg)
+	hi0 := faultconfigMaxDelayMs(cfg)
+	hi := func() any { if (alWrap((hi0 - lo)) >= 1152921504606846975) { return alWrap((hi0 - 1)) }; return hi0 }()
+	p := chaosRngRange(rng, lo, hi)
 	r := chaosRngProb(alTail(p), faultconfigReorderPct(cfg))
 	if alTruthy(alHead(r)) {
-		span := ((faultconfigMaxDelayMs(cfg) - faultconfigMinDelayMs(cfg)) + 1)
-		extra := chaosRngRange(alTail(r), span, (span * 4))
-		return alCons((alHead(p) + alHead(extra)), alTail(extra))
+		span := alWrap((alWrap((hi - lo)) + 1))
+		extraHi := func() any { if (span > 288230376151711743) { return 1152921504606846975 }; return alWrap((span * 4)) }()
+		extra := chaosRngRange(alTail(r), span, extraHi)
+		return alCons(satAddNonneg(alHead(p), alHead(extra)), alTail(extra))
 	} else {
 		return alCons(alHead(p), alTail(r))
 	}
@@ -779,7 +804,14 @@ func enqueueMsg(w SimWorld, a string, b string, payload string, delay int64, rng
 	return setQueue(
 		w,
 		eventInsert(
-			makeSimevent((simWorldNow(w) + delay), seq, alSym("msg"), a, b, payload),
+			makeSimevent(
+				satAddNonneg(simWorldNow(w), func() any { if (delay < 0) { return 0 }; return delay }()),
+				seq,
+				alSym("msg"),
+				a,
+				b,
+				payload,
+			),
 			simworldQueue(w),
 			nil,
 		),
@@ -829,7 +861,7 @@ func simWorldScheduleTimer(w SimWorld, delay int64, node string, payload string)
 			w,
 			eventInsert(
 				makeSimevent(
-					(simWorldNow(w) + func() any { if (delay < 0) { return 0 }; return delay }()),
+					satAddNonneg(simWorldNow(w), func() any { if (delay < 0) { return 0 }; return delay }()),
 					seq,
 					alSym("timer"),
 					node,
@@ -931,8 +963,9 @@ func seedsLoop[S any](seed int64, n int64, steps int64, cfg FaultConfig, init fu
 	} else {
 		p := init(seed, simWorldNew(seed, cfg))
 		fail := runSeed(seed, steps, alHead(p), alTail(p), stepFn, inv)
+		nextSeed := func() any { if (seed == 1152921504606846975) { return -1152921504606846976 }; return alWrap((seed + 1)) }()
 		if (fail == nil) {
-			return seedsLoop((seed + 1), (n - 1), steps, cfg, init, stepFn, inv)
+			return seedsLoop(nextSeed, (n - 1), steps, cfg, init, stepFn, inv)
 		} else {
 			return fail
 		}
@@ -992,7 +1025,7 @@ func faultQueue(q []SimEvent, op FaultOp, out []SimEvent) []SimEvent {
 				op,
 				eventInsert(
 					makeSimevent(
-						(simeventDeliverMs(ev) + func() any { if (d < 0) { return 0 }; return d }()),
+						satAddNonneg(simeventDeliverMs(ev), func() any { if (d < 0) { return 0 }; return d }()),
 						simeventSeq(ev),
 						simeventKind(ev),
 						simeventSrc(ev),
@@ -1474,6 +1507,8 @@ func proxyLoop(rng ChaosRng, cfg FaultConfig, nodes map[string]ChaosNodePid, dea
 			d := (proxypendingDueMs(alHead(pending)) - now)
 			if (d <= 0) {
 				return 1
+			} else if (d > 5000) {
+				return 5000
 			} else {
 				return d
 			}
@@ -1676,7 +1711,11 @@ func proxyLoop(rng ChaosRng, cfg FaultConfig, nodes map[string]ChaosNodePid, dea
 							liveNodes,
 							deadNodes,
 							parts,
-							pendingInsert(makeProxypending((wallMs() + alHead(delay)), seq, a, b, payload), pending, nil),
+							pendingInsert(
+								makeProxypending(satAddNonneg(wallMs(), alHead(delay)), seq, a, b, payload),
+								pending,
+								nil,
+							),
 							(seq + 1),
 							makeChaosproxystats(
 								chaosproxystatsDelivered(st),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 29 fns, 12 structs | 20 effectful]
+// [Alien pure view (js) | 34 fns, 13 structs | 24 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -88,13 +88,15 @@ function AcrSession__SessionAnswer(from, result) { return { tag: "AcrSession__Se
 /** @template A @typedef {Pid<AcrSession__ReplyFrame<A>>} AcrSession__ReplyChan */
 
 /** Wire protocol for a credited binary conversation (excluding runtime DOWN notices). */
-/** @template A @typedef {{ tag: "AcrSession__SessionData", from: Pid<string>, value: A } | { tag: "AcrSession__Select", from: Pid<string>, right: boolean } | { tag: "AcrSession__SessionAck", from: Pid<string>, count: bigint } | { tag: "AcrSession__SessionPeerDown", from: Pid<string>, reason: string }} AcrSession__SessionWire */
+/** @template A @typedef {{ tag: "AcrSession__SessionData", from: Pid<string>, value: A } | { tag: "AcrSession__Select", from: Pid<string>, right: boolean } | { tag: "AcrSession__SessionAck", from: Pid<string>, count: bigint } | { tag: "AcrSession__SessionPending", from: Pid<string>, count: bigint } | { tag: "AcrSession__SessionPeerDown", from: Pid<string>, reason: string }} AcrSession__SessionWire */
 /** @param {Pid<string>} from @param {A} value @template A @returns {AcrSession__SessionWire<A>} */
 function AcrSession__SessionData(from, value) { return { tag: "AcrSession__SessionData", from, value }; }
 /** @param {Pid<string>} from @param {boolean} right @template A @returns {AcrSession__SessionWire<A>} */
 function AcrSession__Select(from, right) { return { tag: "AcrSession__Select", from, right }; }
 /** @param {Pid<string>} from @param {bigint} count @template A @returns {AcrSession__SessionWire<A>} */
 function AcrSession__SessionAck(from, count) { return { tag: "AcrSession__SessionAck", from, count }; }
+/** @param {Pid<string>} from @param {bigint} count @template A @returns {AcrSession__SessionWire<A>} */
+function AcrSession__SessionPending(from, count) { return { tag: "AcrSession__SessionPending", from, count }; }
 /** @param {Pid<string>} from @param {string} reason @template A @returns {AcrSession__SessionWire<A>} */
 function AcrSession__SessionPeerDown(from, reason) { return { tag: "AcrSession__SessionPeerDown", from, reason }; }
 
@@ -112,9 +114,11 @@ class AcrSession__Offer {
  */
 /** @template Incoming, Outgoing */
 class AcrSession__SessionPeer {
-  constructor(local, remote) {
+  constructor(local, remote, remoteId, capacity) {
     this.local = local;
     this.remote = remote;
+    this.remoteId = remoteId;
+    this.capacity = capacity;
     Object.freeze(this);
   }
 }
@@ -135,7 +139,7 @@ function acr_session__sessionSpawnBounded(capacity, worker) {
         monitor(owner);
         const local = self();
         send(local, AcrSession__SessionAck(ownerId, capacity));
-        return worker(acr_session__makeSessionpeer(local, owner));
+        return worker(acr_session__makeSessionpeer(local, owner, ownerId, capacity));
       }),
       null
     );
@@ -143,7 +147,7 @@ function acr_session__sessionSpawnBounded(capacity, worker) {
     const peer = rawPeer;
     monitor(peer);
     send(owner, AcrSession__SessionAck(peerId, capacity));
-    return acr_session__makeSessionpeer(owner, peer);
+    return acr_session__makeSessionpeer(owner, peer, peerId, capacity);
   }
 }
 
@@ -222,7 +226,7 @@ function acr_session__sessionCall(handler, request) {
   return null;
 }
 
-/** Drain any queued credit acks from peer without blocking. */
+/** Drain any queued credit acks and local pending credit counters from peer without blocking. */
 // local
 /** @template M @param {Pid<M>} peer @caps !actors @returns {boolean} */
 function acr_session__sessionDrainAcks(peer) {
@@ -237,7 +241,55 @@ function acr_session__sessionDrainAcks(peer) {
         return acr_session__sessionDrainAcks(peer);
       }
     }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSession__SessionPending")) {
+      const from = __xar_m.from;
+      if (al_equal(from, peer)) {
+        return acr_session__sessionDrainAcks(peer);
+      }
+    }
     return null;
+  }
+}
+
+/** Pop any local unacknowledged receive count for peer without blocking. */
+// local
+/** @template M @param {Pid<M>} peer @caps !actors @returns {bigint} */
+function acr_session__sessionPopPending(peer) {
+  const __xar_msg = recvTimeout(0n); // recv-match
+  if (__xar_msg === null) {
+    return 0n;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSession__SessionPending")) {
+      const from = __xar_m.from;
+      const count = __xar_m.count;
+      if (al_equal(from, peer)) {
+        return count;
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Batch returned credits by the lane capacity so at most one SessionAck is ever in flight per lane
+ * and endpoint mailbox occupancy never exceeds capacity + 2 (so capacity 2 fits ALIEN_ACR_MAX_MBOX=4).
+ */
+// local
+/** @template A, B @param {Pid<AcrSession__SessionWire<A>>} owner @param {Pid<AcrSession__SessionWire<B>>} peer @param {Pid<string>} peerId @param {bigint} cap @caps !actors @returns {boolean} */
+function acr_session__sessionReturnCredit(owner, peer, peerId, cap) {
+  if ((cap <= 1n)) {
+    send(peer, AcrSession__SessionAck(self(), 1n));
+    return true;
+  } else {
+    const n = al_wrap((acr_session__sessionPopPending(peer) + 1n));
+    if ((n >= cap)) {
+      send(peer, AcrSession__SessionAck(self(), n));
+      return true;
+    } else {
+      send(owner, AcrSession__SessionPending(peerId, n));
+      return true;
+    }
   }
 }
 
@@ -324,13 +376,16 @@ function acr_session__sessionSend(endpoint, value) {
 }
 
 /**
- * Receive the next frame from a monitored peer, returning one credit. A choice
+ * Receive the next frame from a monitored peer, returning batched credit. A choice
  * in a data step is an error, rather than a message to skip past.
  */
 /** @template A, B @param {AcrSession__SessionPeer<A, B>} endpoint @caps !actors @returns {AcrSession__SessionResult<A>} */
 function acr_session__sessionRecv(endpoint) {
+  const owner = acr_session__sessionpeerLocal(endpoint);
   const peer = acr_session__sessionpeerRemote(endpoint);
-  if ((!(al_equal(self(), acr_session__sessionpeerLocal(endpoint))))) {
+  const peerId = acr_session__sessionpeerRemoteId(endpoint);
+  const cap = acr_session__sessionpeerCapacity(endpoint);
+  if ((!(al_equal(self(), owner)))) {
     return acr_session__makeSessionclosed(sym("not-owner"));
   } else {
     const __xar_msg = recv(); // recv-match
@@ -338,14 +393,14 @@ function acr_session__sessionRecv(endpoint) {
       const from = __xar_msg.from;
       const value = __xar_msg.value;
       if (al_equal(from, peer)) {
-        send(peer, AcrSession__SessionAck(self(), 1n));
+        acr_session__sessionReturnCredit(owner, peer, peerId, cap);
         return acr_session__makeSessionreply(value);
       }
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__Select")) {
       const from = __xar_msg.from;
       if (al_equal(from, peer)) {
-        send(peer, AcrSession__SessionAck(self(), 1n));
+        acr_session__sessionReturnCredit(owner, peer, peerId, cap);
         return acr_session__makeSessionclosed(sym("protocol"));
       }
     }
@@ -380,11 +435,14 @@ function acr_session__sessionSelect(endpoint, right) {
   }
 }
 
-/** Accept the peer's choice, returning one credit, or report a wrong step or peer exit. */
+/** Accept the peer's choice, returning batched credit, or report a wrong step or peer exit. */
 /** @template A, B @param {AcrSession__SessionPeer<A, B>} endpoint @caps !actors @returns {(AcrSession__Offer | AcrSession__SessionClosed)} */
 function acr_session__sessionOffer(endpoint) {
+  const owner = acr_session__sessionpeerLocal(endpoint);
   const peer = acr_session__sessionpeerRemote(endpoint);
-  if ((!(al_equal(self(), acr_session__sessionpeerLocal(endpoint))))) {
+  const peerId = acr_session__sessionpeerRemoteId(endpoint);
+  const cap = acr_session__sessionpeerCapacity(endpoint);
+  if ((!(al_equal(self(), owner)))) {
     return acr_session__makeSessionclosed(sym("not-owner"));
   } else {
     const __xar_msg = recv(); // recv-match
@@ -392,14 +450,14 @@ function acr_session__sessionOffer(endpoint) {
       const from = __xar_msg.from;
       const right = __xar_msg.right;
       if (al_equal(from, peer)) {
-        send(peer, AcrSession__SessionAck(self(), 1n));
+        acr_session__sessionReturnCredit(owner, peer, peerId, cap);
         return acr_session__makeOffer(right);
       }
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__SessionData")) {
       const from = __xar_msg.from;
       if (al_equal(from, peer)) {
-        send(peer, AcrSession__SessionAck(self(), 1n));
+        acr_session__sessionReturnCredit(owner, peer, peerId, cap);
         return acr_session__makeSessionclosed(sym("protocol"));
       }
     }
@@ -458,6 +516,12 @@ function acr_session__sessionJoinPeer(peer) {
       return acr_session__sessionJoinPeer(peer);
     }
   }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__SessionPending")) {
+    const from = __xar_msg.from;
+    if (al_equal(from, peer)) {
+      return acr_session__sessionJoinPeer(peer);
+    }
+  }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__SessionData")) {
     const from = __xar_msg.from;
     if (al_equal(from, peer)) {
@@ -487,12 +551,14 @@ function acr_session__sessionClose(endpoint) {
   }
 }
 
-/** The private consumer inbox holds only credited data, EOF, and local batch count. */
-/** @template A @typedef {{ tag: "AcrSession__BoundedItem", value: A } | { tag: "AcrSession__BoundedEnd" } | { tag: "AcrSession__BoundedPending", count: bigint }} AcrSession__BoundedFrame */
+/** The private consumer inbox holds only credited data, EOF, producer abort, and local batch count. */
+/** @template A @typedef {{ tag: "AcrSession__BoundedItem", value: A } | { tag: "AcrSession__BoundedEnd" } | { tag: "AcrSession__BoundedAbort", reason: string } | { tag: "AcrSession__BoundedPending", count: bigint }} AcrSession__BoundedFrame */
 /** @param {A} value @template A @returns {AcrSession__BoundedFrame<A>} */
 function AcrSession__BoundedItem(value) { return { tag: "AcrSession__BoundedItem", value }; }
 /** @template A @returns {AcrSession__BoundedFrame<A>} */
 function AcrSession__BoundedEnd() { return { tag: "AcrSession__BoundedEnd" }; }
+/** @param {string} reason @template A @returns {AcrSession__BoundedFrame<A>} */
+function AcrSession__BoundedAbort(reason) { return { tag: "AcrSession__BoundedAbort", reason }; }
 /** @param {bigint} count @template A @returns {AcrSession__BoundedFrame<A>} */
 function AcrSession__BoundedPending(count) { return { tag: "AcrSession__BoundedPending", count }; }
 
@@ -501,27 +567,31 @@ function AcrSession__BoundedPending(count) { return { tag: "AcrSession__BoundedP
 /** @param {Pid<string>} from @param {(boolean | AcrSession__SessionClosed)} result @returns {AcrSession__ChanReply} */
 function AcrSession__ChanAck(from, result) { return { tag: "AcrSession__ChanAck", from, result }; }
 
-/** Messages delivered to the per-channel credit and lifecycle coordinator. */
-/** @typedef {{ tag: "AcrSession__ChanBind", worker: Pid<string> } | { tag: "AcrSession__ChanSendReq", reply: Pid<AcrSession__ChanReply> } | { tag: "AcrSession__ChanCloseReq", reply: Pid<AcrSession__ChanReply> } | { tag: "AcrSession__ChanJoinReq", reply: Pid<AcrSession__ChanReply> } | { tag: "AcrSession__ChanCredit", from: Pid<string>, count: bigint } | { tag: "AcrSession__ChanDrained", from: Pid<string> }} AcrSession__ChanCtrlMsg */
-/** @param {Pid<string>} worker @returns {AcrSession__ChanCtrlMsg} */
+/** Pending producer payload parked at the coordinator while credits == 0 (supports nil payloads). */
+/** @template A @typedef {{ tag: "AcrSession__NoPendingSend" } | { tag: "AcrSession__HasPendingSend", value: A }} AcrSession__PendingSend */
+/** @template A @returns {AcrSession__PendingSend<A>} */
+function AcrSession__NoPendingSend() { return { tag: "AcrSession__NoPendingSend" }; }
+/** @param {A} value @template A @returns {AcrSession__PendingSend<A>} */
+function AcrSession__HasPendingSend(value) { return { tag: "AcrSession__HasPendingSend", value }; }
+
+/** Messages delivered to the per-channel credit and atomic handoff coordinator. */
+/** @template A @typedef {{ tag: "AcrSession__ChanBind", worker: Pid<AcrSession__BoundedFrame<A>> } | { tag: "AcrSession__ChanSendReq", reply: Pid<AcrSession__ChanReply>, value: A } | { tag: "AcrSession__ChanCloseReq", reply: Pid<AcrSession__ChanReply> } | { tag: "AcrSession__ChanCredit", from: Pid<string>, count: bigint } | { tag: "AcrSession__ChanDrained", from: Pid<string> }} AcrSession__ChanCtrlMsg */
+/** @param {Pid<AcrSession__BoundedFrame<A>>} worker @template A @returns {AcrSession__ChanCtrlMsg<A>} */
 function AcrSession__ChanBind(worker) { return { tag: "AcrSession__ChanBind", worker }; }
-/** @param {Pid<AcrSession__ChanReply>} reply @returns {AcrSession__ChanCtrlMsg} */
-function AcrSession__ChanSendReq(reply) { return { tag: "AcrSession__ChanSendReq", reply }; }
-/** @param {Pid<AcrSession__ChanReply>} reply @returns {AcrSession__ChanCtrlMsg} */
+/** @param {Pid<AcrSession__ChanReply>} reply @param {A} value @template A @returns {AcrSession__ChanCtrlMsg<A>} */
+function AcrSession__ChanSendReq(reply, value) { return { tag: "AcrSession__ChanSendReq", reply, value }; }
+/** @param {Pid<AcrSession__ChanReply>} reply @template A @returns {AcrSession__ChanCtrlMsg<A>} */
 function AcrSession__ChanCloseReq(reply) { return { tag: "AcrSession__ChanCloseReq", reply }; }
-/** @param {Pid<AcrSession__ChanReply>} reply @returns {AcrSession__ChanCtrlMsg} */
-function AcrSession__ChanJoinReq(reply) { return { tag: "AcrSession__ChanJoinReq", reply }; }
-/** @param {Pid<string>} from @param {bigint} count @returns {AcrSession__ChanCtrlMsg} */
+/** @param {Pid<string>} from @param {bigint} count @template A @returns {AcrSession__ChanCtrlMsg<A>} */
 function AcrSession__ChanCredit(from, count) { return { tag: "AcrSession__ChanCredit", from, count }; }
-/** @param {Pid<string>} from @returns {AcrSession__ChanCtrlMsg} */
+/** @param {Pid<string>} from @template A @returns {AcrSession__ChanCtrlMsg<A>} */
 function AcrSession__ChanDrained(from) { return { tag: "AcrSession__ChanDrained", from }; }
 
-/** An actor-local SPSC writer backed by a monitored credit coordinator. */
+/** An actor-local SPSC writer backed by a monitored credit and handoff coordinator. */
 /** @template A */
 class AcrSession__BoundedChan {
-  constructor(owner, peer, ctrl, capacity) {
+  constructor(owner, ctrl, capacity) {
     this.owner = owner;
-    this.peer = peer;
     this.ctrl = ctrl;
     this.capacity = capacity;
     Object.freeze(this);
@@ -537,6 +607,54 @@ class AcrSession__BoundedReceiver {
     this.batch = batch;
     Object.freeze(this);
   }
+}
+
+/** Return t iff the coordinator holds an unacknowledged producer send waiting for credit. */
+// local
+/** @template A @param {AcrSession__PendingSend<A>} ps @returns {boolean} */
+function acr_session__pendingSendP(ps) {
+  const __xar_m = ps;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSession__HasPendingSend")) {
+    return true;
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSession__NoPendingSend")) {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * After the producer exits without completing EOF, wait until a free slot is guaranteed (via credit
+ * return if sent is nil), deliver BoundedAbort once, and exit once the consumer exits.
+ */
+// local
+/** @template A @param {Pid<AcrSession__BoundedFrame<A>>} worker @param {string} reason @param {boolean} sent @caps !actors @returns {boolean} */
+function acr_session__chanCtrlOwnerDead(worker, reason, sent) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCredit")) {
+    const from = __xar_msg.from;
+    if (al_equal(from, worker)) {
+      if (al_truthy(sent)) {
+        return acr_session__chanCtrlOwnerDead(worker, reason, true);
+      } else {
+        send(worker, AcrSession__BoundedAbort(reason));
+        return acr_session__chanCtrlOwnerDead(worker, reason, true);
+      }
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanDrained")) {
+    const from = __xar_msg.from;
+    if (al_equal(from, worker)) {
+      return acr_session__chanCtrlOwnerDead(worker, reason, true);
+    }
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const from = head(tail(__xar_msg));
+    if (al_equal(from, worker)) {
+      return true;
+    }
+  }
+  return null;
 }
 
 /**
@@ -572,114 +690,136 @@ function acr_session__chanCtrlDead(owner, reason) {
   return null;
 }
 
-/** Wait for both consumer EOF acknowledgement and exit before answering close. */
+/**
+ * Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
+ * If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
+ */
 // local
-/** @param {Pid<AcrSession__ChanReply>} owner @param {Pid<string>} worker @param {boolean} drained @param {(string | null)} downReason @param {boolean} joinWaiting @caps !actors @returns {boolean} */
-function acr_session__chanCtrlJoining(owner, worker, drained, downReason, joinWaiting) {
-  if ((al_truthy(joinWaiting) && (!(downReason === null)))) {
-    if ((al_truthy(drained) && al_eq(downReason, sym("normal")))) {
-      send(owner, AcrSession__ChanAck(self(), true));
-    } else {
-      send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(downReason)));
+/** @template A @param {Pid<AcrSession__ChanReply>} owner @param {Pid<AcrSession__BoundedFrame<A>>} worker @param {boolean} drained @caps !actors @returns {boolean} */
+function acr_session__chanCtrlJoining(owner, worker, drained) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCredit")) {
+    const from = __xar_msg.from;
+    if (al_equal(from, worker)) {
+      return acr_session__chanCtrlJoining(owner, worker, drained);
     }
-    return true;
-  } else {
-    const __xar_msg = recv(); // recv-match
-    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanJoinReq")) {
-      return acr_session__chanCtrlJoining(owner, worker, drained, downReason, true);
-    }
-    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCredit")) {
-      const from = __xar_msg.from;
-      if (al_equal(from, worker)) {
-        return acr_session__chanCtrlJoining(owner, worker, drained, downReason, joinWaiting);
-      }
-    }
-    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanDrained")) {
-      const from = __xar_msg.from;
-      if (al_equal(from, worker)) {
-        return acr_session__chanCtrlJoining(owner, worker, true, downReason, joinWaiting);
-      }
-    }
-    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-      const from = head(tail(__xar_msg));
-      const reason = head(tail(tail(__xar_msg)));
-      if (al_equal(from, worker)) {
-        return acr_session__chanCtrlJoining(owner, worker, drained, reason, joinWaiting);
-      }
-    }
-    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-      const from = head(tail(__xar_msg));
-      if (al_equal(from, owner)) {
-        return true;
-      }
-    }
-    return null;
   }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanDrained")) {
+    const from = __xar_msg.from;
+    if (al_equal(from, worker)) {
+      return acr_session__chanCtrlJoining(owner, worker, true);
+    }
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const from = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    if (al_equal(from, worker)) {
+      if ((al_truthy(drained) && al_eq(reason, sym("normal")))) {
+        send(owner, AcrSession__ChanAck(self(), true));
+      } else {
+        send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
+      }
+      return true;
+    }
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const from = head(tail(__xar_msg));
+    if (al_equal(from, owner)) {
+      return true;
+    }
+  }
+  return null;
+}
+
+/** Receive the next control or lifecycle event for the bounded channel coordinator. */
+// local
+/** @template A @param {Pid<AcrSession__ChanReply>} owner @param {Pid<AcrSession__BoundedFrame<A>>} worker @param {bigint} credits @param {AcrSession__PendingSend<A>} pendingSend @param {boolean} waitingClose @caps !actors @returns {boolean} */
+function acr_session__chanCtrlRecv(owner, worker, credits, pendingSend, waitingClose) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanSendReq")) {
+    const reply = __xar_msg.reply;
+    const value = __xar_msg.value;
+    if ((credits > 0n)) {
+      send(worker, AcrSession__BoundedItem(value));
+      send(reply, AcrSession__ChanAck(self(), true));
+      return acr_session__chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), AcrSession__NoPendingSend(), null);
+    } else {
+      return acr_session__chanCtrlLoop(owner, worker, credits, AcrSession__HasPendingSend(value), null);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCloseReq")) {
+    const _reply = __xar_msg.reply;
+    if ((credits > 0n)) {
+      send(worker, AcrSession__BoundedEnd());
+      return acr_session__chanCtrlJoining(owner, worker, null);
+    } else {
+      return acr_session__chanCtrlLoop(owner, worker, credits, AcrSession__NoPendingSend(), true);
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCredit")) {
+    const from = __xar_msg.from;
+    const count = __xar_msg.count;
+    if (al_equal(from, worker)) {
+      return acr_session__chanCtrlLoop(owner, worker, al_wrap((credits + count)), pendingSend, waitingClose);
+    }
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const from = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    if (al_equal(from, worker)) {
+      if (al_truthy(waitingClose)) {
+        send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
+        return true;
+      } else if (al_truthy(acr_session__pendingSendP(pendingSend))) {
+        send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
+        return acr_session__chanCtrlDead(owner, reason);
+      } else {
+        return acr_session__chanCtrlDead(owner, reason);
+      }
+    }
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const from = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    if (al_equal(from, owner)) {
+      if ((credits > 0n)) {
+        send(worker, AcrSession__BoundedAbort(reason));
+        return acr_session__chanCtrlOwnerDead(worker, reason, true);
+      } else {
+        return acr_session__chanCtrlOwnerDead(worker, reason, null);
+      }
+    }
+  }
+  return null;
 }
 
 /**
- * Coordinate bounded channel credits and consumer failure notifications so the
- * producer mailbox never fills with credit messages and never loses DOWN.
+ * Coordinate bounded channel credits and atomic frame/EOF handoff so credits never leak when a
+ * producer raises or dies, consumer mailboxes never exceed capacity, and neither side is orphaned.
  */
 // local
-/** @param {Pid<AcrSession__ChanReply>} owner @param {Pid<string>} worker @param {bigint} credits @param {boolean} waitingSend @param {boolean} waitingClose @caps !actors @returns {boolean} */
-function acr_session__chanCtrlLoop(owner, worker, credits, waitingSend, waitingClose) {
-  if ((al_truthy(waitingSend) && (credits > 0n))) {
-    send(owner, AcrSession__ChanAck(self(), true));
-    return acr_session__chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), null, null);
-  } else if ((al_truthy(waitingClose) && (credits > 0n))) {
-    send(owner, AcrSession__ChanAck(self(), true));
-    return acr_session__chanCtrlJoining(owner, worker, null, null, null);
-  } else {
-    const __xar_msg = recv(); // recv-match
-    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanSendReq")) {
-      const reply = __xar_msg.reply;
-      if ((credits > 0n)) {
-        send(reply, AcrSession__ChanAck(self(), true));
-        return acr_session__chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), null, null);
-      } else {
-        return acr_session__chanCtrlLoop(owner, worker, credits, true, null);
-      }
+/** @template A @param {Pid<AcrSession__ChanReply>} owner @param {Pid<AcrSession__BoundedFrame<A>>} worker @param {bigint} credits @param {AcrSession__PendingSend<A>} pendingSend @param {boolean} waitingClose @caps !actors @returns {boolean} */
+function acr_session__chanCtrlLoop(owner, worker, credits, pendingSend, waitingClose) {
+  const __xar_m = pendingSend;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSession__HasPendingSend")) {
+    const value = __xar_m.value;
+    if ((credits > 0n)) {
+      send(worker, AcrSession__BoundedItem(value));
+      send(owner, AcrSession__ChanAck(self(), true));
+      return acr_session__chanCtrlLoop(owner, worker, al_wrap((credits - 1n)), AcrSession__NoPendingSend(), null);
+    } else {
+      return acr_session__chanCtrlRecv(owner, worker, credits, pendingSend, null);
     }
-    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCloseReq")) {
-      const reply = __xar_msg.reply;
-      if ((credits > 0n)) {
-        send(reply, AcrSession__ChanAck(self(), true));
-        return acr_session__chanCtrlJoining(owner, worker, null, null, null);
-      } else {
-        return acr_session__chanCtrlLoop(owner, worker, credits, null, true);
-      }
-    }
-    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCredit")) {
-      const from = __xar_msg.from;
-      const count = __xar_msg.count;
-      if (al_equal(from, worker)) {
-        return acr_session__chanCtrlLoop(owner, worker, al_wrap((credits + count)), waitingSend, waitingClose);
-      }
-    }
-    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-      const from = head(tail(__xar_msg));
-      const reason = head(tail(tail(__xar_msg)));
-      if (al_equal(from, worker)) {
-        if (al_truthy(waitingClose)) {
-          send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-          return true;
-        } else if (al_truthy(waitingSend)) {
-          send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-          return acr_session__chanCtrlDead(owner, reason);
-        } else {
-          return acr_session__chanCtrlDead(owner, reason);
-        }
-      }
-    }
-    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-      const from = head(tail(__xar_msg));
-      if (al_equal(from, owner)) {
-        return true;
-      }
-    }
-    return null;
   }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSession__NoPendingSend")) {
+    if ((al_truthy(waitingClose) && (credits > 0n))) {
+      send(worker, AcrSession__BoundedEnd());
+      return acr_session__chanCtrlJoining(owner, worker, null);
+    } else {
+      return acr_session__chanCtrlRecv(owner, worker, credits, pendingSend, waitingClose);
+    }
+  }
+  return null;
 }
 
 /**
@@ -701,7 +841,7 @@ function acr_session__boundedChanNew(capacity, consume) {
         if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanBind")) {
           const worker = __xar_msg.worker;
           monitor(worker);
-          return acr_session__chanCtrlLoop(owner, worker, capacity, null, null);
+          return acr_session__chanCtrlLoop(owner, worker, capacity, AcrSession__NoPendingSend(), null);
         }
         if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
           const from = head(tail(__xar_msg));
@@ -722,14 +862,14 @@ function acr_session__boundedChanNew(capacity, consume) {
     );
     const peer = worker;
     monitor(ctrl);
-    send(ctrl, AcrSession__ChanBind(worker));
-    return acr_session__makeBoundedchan(owner, peer, ctrl, capacity);
+    send(ctrl, AcrSession__ChanBind(peer));
+    return acr_session__makeBoundedchan(owner, ctrl, capacity);
   }
 }
 
 /**
- * Enqueue an item, blocking only when no credit is available. Repeated sends
- * after SessionClosed return SessionClosed immediately without blocking.
+ * Atomically enqueue an item through the coordinator, blocking only when no credit is available.
+ * Repeated sends after SessionClosed return SessionClosed immediately without blocking.
  */
 /** @template A @param {AcrSession__BoundedChan<A>} ch @param {A} value @caps !actors @returns {(boolean | AcrSession__SessionClosed)} */
 function acr_session__boundedChanSend(ch, value) {
@@ -738,31 +878,23 @@ function acr_session__boundedChanSend(ch, value) {
   if ((!(al_equal(self(), owner)))) {
     return acr_session__makeSessionclosed(sym("not-owner"));
   } else {
-    send(ctrl, AcrSession__ChanSendReq(owner));
-    const res = (() => {
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanAck")) {
-        const from = __xar_msg.from;
-        const result = __xar_msg.result;
-        if (al_equal(from, ctrl)) {
-          return result;
-        }
+    send(ctrl, AcrSession__ChanSendReq(owner, value));
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanAck")) {
+      const from = __xar_msg.from;
+      const result = __xar_msg.result;
+      if (al_equal(from, ctrl)) {
+        return result;
       }
-      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-        const from = head(tail(__xar_msg));
-        const reason = head(tail(tail(__xar_msg)));
-        if (al_equal(from, ctrl)) {
-          return acr_session__makeSessionclosed(reason);
-        }
-      }
-      return null;
-    })();
-    if (al_truthy(acr_session__sessionclosedP(res))) {
-      return res;
-    } else {
-      send(acr_session__boundedchanPeer(ch), AcrSession__BoundedItem(value));
-      return true;
     }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if (al_equal(from, ctrl)) {
+        return acr_session__makeSessionclosed(reason);
+      }
+    }
+    return null;
   }
 }
 
@@ -785,7 +917,7 @@ function acr_session__boundedPopPending() {
 
 /**
  * Consume the next item in FIFO order, batching credit returns so at most
- * two credit messages can be in flight at once. EOF is final.
+ * two credit messages can be in flight at once. EOF and producer abort are final.
  */
 /** @template A @param {AcrSession__BoundedReceiver<A>} receiver @caps !actors @returns {AcrSession__SessionResult<A>} */
 function acr_session__boundedChanRecv(receiver) {
@@ -815,13 +947,18 @@ function acr_session__boundedChanRecv(receiver) {
       send(ctrl, AcrSession__ChanDrained(self()));
       return acr_session__makeSessionclosed(sym("closed"));
     }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__BoundedAbort")) {
+      const reason = __xar_msg.reason;
+      acr_session__boundedPopPending();
+      return acr_session__makeSessionclosed(reason);
+    }
     return null;
   }
 }
 
 /**
- * Send credited EOF and join the consumer. Closing after SessionClosed
- * returns SessionClosed immediately without blocking and cleans up the coordinator.
+ * Atomically send credited EOF through the coordinator and join the consumer. Closing after
+ * SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
  */
 /** @template A @param {AcrSession__BoundedChan<A>} ch @caps !actors @returns {(boolean | AcrSession__SessionClosed)} */
 function acr_session__boundedChanClose(ch) {
@@ -836,30 +973,8 @@ function acr_session__boundedChanClose(ch) {
       const from = __xar_msg.from;
       const res = __xar_msg.result;
       if (al_equal(from, ctrl)) {
-        if (al_truthy(acr_session__sessionclosedP(res))) {
-          acr_session__awaitDown(ctrl);
-          return res;
-        } else {
-          send(acr_session__boundedchanPeer(ch), AcrSession__BoundedEnd());
-          send(ctrl, AcrSession__ChanJoinReq(owner));
-          const __xar_msg_2 = recv(); // recv-match
-          if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "AcrSession__ChanAck")) {
-            const jfrom = __xar_msg_2.from;
-            const done = __xar_msg_2.result;
-            if (al_equal(jfrom, ctrl)) {
-              acr_session__awaitDown(ctrl);
-              return done;
-            }
-          }
-          if ((isPair(__xar_msg_2) && (head(__xar_msg_2) === sym("down")) && (isPair(tail(__xar_msg_2)) && true && (isPair(tail(tail(__xar_msg_2))) && true && (tail(tail(tail(__xar_msg_2))) === null))))) {
-            const jfrom = head(tail(__xar_msg_2));
-            const reason = head(tail(tail(__xar_msg_2)));
-            if (al_equal(jfrom, ctrl)) {
-              return acr_session__makeSessionclosed(reason);
-            }
-          }
-          return null;
-        }
+        acr_session__awaitDown(ctrl);
+        return res;
       }
     }
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {

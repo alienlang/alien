@@ -3,6 +3,7 @@
 ;;; the runtime's physical capacity during four-credit bursts and tight loops.
 
 (import acr_session :as s)
+(import acr_supervisor :as sup)
 
 ;; Fail with a distinct label rather than letting a bad value propagate.
 (def- check ((ok bool) (label str)) -> bool
@@ -361,14 +362,169 @@
     (check (s/protocol-compatible-p chain40 chain40-dual) "40-node protocol dual compatible")
     (check (equal chain40 (s/protocol-dual chain40-dual)) "40-node dual involution")))
 
+;; Regression (R30): valid half-duplex 2-send -> 2-reply -> exit conversation under default
+;; session-spawn (capacity=2) must never drop DOWN or SessionAck under ALIEN_ACR_MAX_MBOX=4.
+(def- test-session-half-duplex-mbox4 () -> bool (!actors !io)
+  (let ((peer (s/session-spawn
+                (lambda ((p (s/SessionPeer i64 i64))) -> bool
+                  (check (fx= (reply (s/session-recv p)) 1) "mbox4 half-duplex recv 1")
+                  (check (fx= (reply (s/session-recv p)) 2) "mbox4 half-duplex recv 2")
+                  (check (s/session-send p 100) "mbox4 half-duplex reply 1")
+                  (check (s/session-send p 200) "mbox4 half-duplex reply 2")
+                  t))))
+    (check (s/session-send peer 1) "mbox4 half-duplex send 1")
+    (check (s/session-send peer 2) "mbox4 half-duplex send 2")
+    (wait-until (fx+ (sys-time-ns) 100000000))
+    (check (fx= (reply (s/session-recv peer)) 100) "mbox4 owner recv 1")
+    (check (fx= (reply (s/session-recv peer)) 200) "mbox4 owner recv 2")
+    (check (closed (s/session-recv peer) 'normal) "mbox4 half-duplex DOWN preserved")
+    (check (null (recv-timeout 0)) "no stale ack/pending/DOWN after half-duplex mbox4")))
+
+;; Drain n FIFO items and verify the consumer observes SessionClosed with expected reason.
+(def- drain-until-closed ((r (s/BoundedReceiver i64)) (i i64) (n i64) (want sym) (report (pid sym))) -> bool !actors
+  (let ((res (s/bounded-chan-recv r)))
+    (cond
+      ((fx< i n)
+       (if (and (s/sessionreply-p res) (fx= (s/sessionreply-value res) i))
+         (drain-until-closed r (fx+ i 1) n want report)
+         (send report 'bad-item)))
+      ((closed res want) (send report 'abort-ok))
+      (t (send report 'bad-abort)))))
+
+;; Drain non-serializable-type channel items until SessionClosed and report outcome.
+(def- drain-fn-until-closed ((r (s/BoundedReceiver (list (fn () i64)))) (n i64) (report (pid sym))) -> bool !actors
+  (let ((res (s/bounded-chan-recv r)))
+    (if (s/sessionclosed-p res)
+      (send report (if (and (fx= n 1) (eq (s/sessionclosed-reason res) 'error)) 'abort-ok 'bad-abort))
+      (drain-fn-until-closed r (fx+ n 1) report))))
+
+;; Regression (R30): a crashing producer must wake its consumer cleanly (never orphan it),
+;; both on an empty channel and when the consumer mailbox is full (capacity=4 under MAX_MBOX=4).
+(def- test-producer-crash-wakes-consumer () -> bool (!actors !io)
+  (let* (((report (pid sym)) (self))
+         (p1 (spawn (lambda ()
+                      (let ((_ch (s/bounded-chan-new 2
+                                   (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                     (drain-until-closed r 0 0 'error report)
+                                     t))))
+                        (wait-until (fx+ (sys-time-ns) 50000000))
+                        (error "intentional empty producer crash")))
+                    nil)))
+    (monitor p1)
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)) 'abort-ok)
+           "empty producer crash wakes consumer")
+    (recv-match ((list 'down from _) :when (equal from p1) t)))
+  (let* (((report (pid sym)) (self))
+         (release (fx+ (sys-time-ns) 80000000))
+         (p2 (spawn (lambda ()
+                      (let ((ch (s/bounded-chan-new 4
+                                  (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                    (wait-until release)
+                                    (drain-until-closed r 0 4 'error report)
+                                    t))))
+                        (s/bounded-chan-send ch 0)
+                        (s/bounded-chan-send ch 1)
+                        (s/bounded-chan-send ch 2)
+                        (s/bounded-chan-send ch 3)
+                        (error "intentional full-mbox producer crash")))
+                    nil)))
+    (monitor p2)
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)) 'abort-ok)
+           "full-mbox producer crash drains 4 items then wakes consumer")
+    (recv-match ((list 'down from _) :when (equal from p2) t))
+    (check (null (recv-timeout 0)) "no stale mail after producer crash tests")))
+
+;; Regression (MED-1, rev-2 R53): capacity-1 BoundedChan atomic handoff never leaks credits or
+;; orphans the consumer when the producer crashes on an unserializable payload, crashes while the
+;; single slot is full (credits=0), recovers via xa-try, or is killed mid-close.
+(def- test-cap1-atomic-handoff () -> bool (!actors !io !try)
+  ;; 1. rev-2 R53 probe: cap=1 send nil, then unserializable payload raises in producer.
+  (let* (((report (pid sym)) (self))
+         (p1 (spawn (lambda ()
+                      (let ((ch (s/bounded-chan-new 1
+                                  (lambda ((r (s/BoundedReceiver (list (fn () i64))))) -> bool
+                                    (drain-fn-until-closed r 0 report)
+                                    t))))
+                        (s/bounded-chan-send ch nil)
+                        (s/bounded-chan-send ch (list (lambda () 1)))
+                        t))
+                    nil)))
+    (monitor p1)
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned)) 'abort-ok)
+           "cap=1 unserializable send crash wakes consumer cleanly")
+    (recv-match ((list 'down from _) :when (equal from p1) t)))
+  ;; 2. cap=1 full slot (credits=0) producer crash while consumer is stalled.
+  (let* (((report (pid sym)) (self))
+         (release (fx+ (sys-time-ns) 80000000))
+         (p2 (spawn (lambda ()
+                      (let ((ch (s/bounded-chan-new 1
+                                  (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                    (wait-until release)
+                                    (drain-until-closed r 0 1 'error report)
+                                    t))))
+                        (s/bounded-chan-send ch 0)
+                        (error "cap=1 crash with full single slot")))
+                    nil)))
+    (monitor p2)
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned))
+               'abort-ok)
+           "cap=1 full-slot producer crash drains item then wakes consumer")
+    (recv-match ((list 'down from _) :when (equal from p2) t)))
+  ;; 3. cap=1 producer catches unserializable send via xa-try -> zero credit leak, channel stays usable.
+  (let* (((report (pid sym)) (self))
+         (ch (s/bounded-chan-new 1
+               (lambda ((r (s/BoundedReceiver (list (fn () i64))))) -> bool
+                 (let ((r1 (s/bounded-chan-recv r))
+                       (r2 (s/bounded-chan-recv r))
+                       (r3 (s/bounded-chan-recv r)))
+                   (send report (if (and (s/sessionreply-p r1) (s/sessionreply-p r2) (closed r3 'closed))
+                                  'try-ok
+                                  'try-bad))
+                   t)))))
+    (check (eq (s/bounded-chan-send ch nil) t) "cap=1 send before xa-try")
+    (let ((tr (xa-try (lambda () (s/bounded-chan-send ch (list (lambda () 1)))))))
+      (check (eq (at tr 0) 'err) "cap=1 unserializable send raises before spending credit"))
+    (check (eq (s/bounded-chan-send ch nil) t) "cap=1 credit intact after xa-try")
+    (check (eq (s/bounded-chan-close ch) t) "cap=1 clean close after xa-try")
+    (check (eq (recv-match ('try-ok 'try-ok) ('try-bad 'try-bad) ((:after 3000) 'orphaned)) 'try-ok)
+           "cap=1 consumer saw both items and EOF after xa-try"))
+  ;; 4. cap=1 producer killed during bounded-chan-close while consumer is stalled -> no orphan.
+  (let* (((report (pid sym)) (self))
+         (release (fx+ (sys-time-ns) 100000000))
+         (p4 (spawn (lambda ()
+                      (let ((ch (s/bounded-chan-new 1
+                                  (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                    (wait-until release)
+                                    (let ((r1 (s/bounded-chan-recv r))
+                                          (r2 (s/bounded-chan-recv r)))
+                                      (send report
+                                        (if (and (s/sessionreply-p r1) (fx= (s/sessionreply-value r1) 0)
+                                                 (s/sessionclosed-p r2))
+                                          'close-kill-ok
+                                          'close-kill-bad))
+                                      t)))))
+                        (s/bounded-chan-send ch 0)
+                        (s/bounded-chan-close ch)
+                        t))
+                    nil)))
+    (monitor p4)
+    (wait-until (fx+ (sys-time-ns) 25000000))
+    (sup/exit-actor p4 'kill)
+    (recv-match ((list 'down from _) :when (equal from p4) t))
+    (check (eq (recv-match ('close-kill-ok 'close-kill-ok) ('close-kill-bad 'close-kill-bad) ((:after 3000) 'orphaned))
+               'close-kill-ok)
+           "cap=1 producer killed mid-close never orphans consumer")
+    (check (null (recv-timeout 0)) "no stale mail after cap=1 atomic handoff tests")))
+
 ;; Run pure validation and live actor tests from a clean mailbox.
-(def xa-cli-main () -> i64 (!actors !io)
+(def xa-cli-main () -> i64 (!actors !io !try)
   (test-protocols)
   (test-calls)
   (test-choices)
   (test-wrong-step)
   (test-session-close-clean)
   (test-session-credit-backpressure)
+  (test-session-half-duplex-mbox4)
   (test-worker-sees-owner-crash)
   (test-non-owner)
   (test-credit 1)
@@ -376,5 +532,7 @@
   (test-early-exit)
   (test-credit-crash)
   (test-full-mbox-crash)
+  (test-producer-crash-wakes-consumer)
+  (test-cap1-atomic-handoff)
   (print "PASS t42_acr_sessions")
   0)
