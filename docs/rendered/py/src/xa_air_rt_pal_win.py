@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 16 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -11,8 +11,9 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def xa_air_rt_pal_win_data():
     return None
 
-# Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
-def xa_air_rt_pal_win_routines():
+# Normalize Win32 errors and provide virtual memory wrappers.
+# local
+def xa_air_rt_pal_win_core():
     return [
         [
             sym("routine"),
@@ -276,7 +277,13 @@ def xa_air_rt_pal_win_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [sym("ret")]
-        ],
+        ]
+    ]
+
+# Store native handles and sockets behind PAL descriptors.
+# local
+def xa_air_rt_pal_win_fd_table():
+    return [
         [
             sym("routine"),
             "rt_win_fdt",
@@ -476,7 +483,13 @@ def xa_air_rt_pal_win_routines():
                 ],
                 [sym("ret")]
             ]
-        ],
+        ]
+    ]
+
+# Open, close, read, write, and stat Win32 files and console handles.
+# local
+def xa_air_rt_pal_win_fd_io():
+    return [
         [
             sym("routine"),
             "rt_pal_open",
@@ -907,7 +920,13 @@ def xa_air_rt_pal_win_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Wrap Windows path operations and descriptor flags; stub unsupported calls.
+# local
+def xa_air_rt_pal_win_paths_and_flags():
+    return [
         [
             sym("routine"),
             "rt_pal_mkdir",
@@ -1146,7 +1165,13 @@ def xa_air_rt_pal_win_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Provide clocks, RNG, process operations, and thread stack bounds.
+# local
+def xa_air_rt_pal_win_process_and_threads():
+    return [
         [
             sym("routine"),
             "rt_pal_clock_ns",
@@ -1385,7 +1410,13 @@ def xa_air_rt_pal_win_routines():
                     [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "GetCurrentThreadId", 0]]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Provide Win32 futex waits and wakes using SRW locks and condition variables.
+# local
+def xa_air_rt_pal_win_futex():
+    return [
         [
             sym("routine"),
             "rt_pal_futex_table_init",
@@ -1552,7 +1583,13 @@ def xa_air_rt_pal_win_routines():
                     [sym("if"), [sym("<"), sym("w"), sym("count")], [sym("ret"), sym("w")], [sym("ret"), sym("count")]]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Initialize Winsock and translate PAL socket handles, addresses, and flags.
+# local
+def xa_air_rt_pal_win_socket_helpers():
+    return [
         [
             sym("routine"),
             "rt_win_wsa_ensure",
@@ -1734,7 +1771,13 @@ def xa_air_rt_pal_win_routines():
                 ]
             ],
             [sym("ret")]
-        ],
+        ]
+    ]
+
+# Provide Winsock connection setup and datagram I/O.
+# local
+def xa_air_rt_pal_win_socket_io():
+    return [
         [
             sym("routine"),
             "rt_pal_socket",
@@ -2052,7 +2095,13 @@ def xa_air_rt_pal_win_routines():
                     [sym("ret"), sym("rc")]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Translate socket options and provide option access and shutdown.
+# local
+def xa_air_rt_pal_win_socket_options():
+    return [
         [
             sym("routine"),
             "rt_win_sol_opt",
@@ -2346,7 +2395,13 @@ def xa_air_rt_pal_win_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Translate poll event masks and poll Win32 sockets.
+# local
+def xa_air_rt_pal_win_poll():
+    return [
         [
             sym("routine"),
             "rt_win_poll_rev",
@@ -2574,7 +2629,13 @@ def xa_air_rt_pal_win_routines():
                     [sym("ret"), sym("nready")]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Bridge the legacy Linux syscall surface or report unsupported calls.
+# local
+def xa_air_rt_pal_win_compat():
+    return [
         [
             sym("routine"),
             "rt_pal_sys_mmap",
@@ -3100,7 +3161,13 @@ def xa_air_rt_pal_win_routines():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [sym("ret"), -38]
-        ],
+        ]
+    ]
+
+# Initialize library TLS and attach caller threads under the lifecycle lock.
+# local
+def xa_air_rt_pal_win_init_and_attach():
+    return [
         [
             sym("routine"),
             "rt_lib_ensure_init_locked",
@@ -3423,7 +3490,13 @@ def xa_air_rt_pal_win_routines():
                     [sym("ret"), sym("tc")]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Detach threads, tear down library TLS, and report the last error.
+# local
+def xa_air_rt_pal_win_shutdown_and_error():
+    return [
         [
             sym("routine"),
             "rt_lib_thread_detach",
@@ -3652,6 +3725,22 @@ def xa_air_rt_pal_win_routines():
             ]
         ]
     ]
+
+# Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
+def xa_air_rt_pal_win_routines():
+    __th_1 = xa_air_rt_pal_win_shutdown_and_error()
+    __th_2 = xa_append_fast(xa_air_rt_pal_win_init_and_attach(), __th_1)
+    __th_3 = xa_append_fast(xa_air_rt_pal_win_compat(), __th_2)
+    __th_4 = xa_append_fast(xa_air_rt_pal_win_poll(), __th_3)
+    __th_5 = xa_append_fast(xa_air_rt_pal_win_socket_options(), __th_4)
+    __th_6 = xa_append_fast(xa_air_rt_pal_win_socket_io(), __th_5)
+    __th_7 = xa_append_fast(xa_air_rt_pal_win_socket_helpers(), __th_6)
+    __th_8 = xa_append_fast(xa_air_rt_pal_win_futex(), __th_7)
+    __th_9 = xa_append_fast(xa_air_rt_pal_win_process_and_threads(), __th_8)
+    __th_10 = xa_append_fast(xa_air_rt_pal_win_paths_and_flags(), __th_9)
+    __th_11 = xa_append_fast(xa_air_rt_pal_win_fd_io(), __th_10)
+    __th_12 = xa_append_fast(xa_air_rt_pal_win_fd_table(), __th_11)
+    return xa_append_fast(xa_air_rt_pal_win_core(), __th_12)
 
 # Return the deduplicated Win32 symbols the Windows PAL overrides import (every call-ext target): the extra legitimate
 # external references of a Windows relocatable object.
