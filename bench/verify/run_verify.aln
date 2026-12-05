@@ -1525,7 +1525,12 @@
          (nm (if (fx> ed p) (sub code p ed) "")))
     (if (or (fx<= ed p) (rv-lean-kw-p nm))
       (cons 'err "'namespace' without a name")
-      (rv-scan-decls-loop code ed n (rv-push-scopes 'ns (rv-split-dots nm) st) nil ind pub prv aud dcl))))
+      (let* ((st2 (rv-push-scopes 'ns (rv-split-dots nm) st))
+             (hit (rv-id-ns-hit (string-join (rv-ns-components-loop st2 nil) ".") (map-keys (at dcl 4)))))
+        (if (null hit)
+          (rv-scan-decls-loop code ed n st2 nil ind pub prv aud dcl)
+          (cons 'err (cat "forbidden 'namespace " nm "': bare 'id' would resolve to the file's '" hit
+                          ".id' inside it, shadowing Lean core symbol 'id'")))))))
 
 ;; Push the scope opened by `section` or `section <name>` (an unnamed section is closed by a bare `end`).
 (def rv-scan-section (code i n st priv ind pub prv aud dcl)
@@ -1612,12 +1617,33 @@
       (equal base "CoeFun") (equal base "GetElem") (equal base "Membership") (equal base "Append")
       (equal base "HAppend") (equal base "ToString") (equal base "Repr") (equal base "Ord")
       (equal base "Hashable") (equal base "Monad") (equal base "Functor") (equal base "Applicative")
-      (equal base "Pure") (equal base "Bind") (equal base "Seq")))
+      (equal base "Pure") (equal base "Bind") (equal base "Seq")
+      (rv-core-prelude-name-p base)))
 
-;; True when base is a core lowercase Lean 4 value or tactic helper that a declaration must never shadow.
+;; True when base is one of the other capitalized root declarations of Lean 4.36's Init.Prelude, Init.Core, Init.WF
+;; and Init.SizeOf, or the Std/Classical namespaces: `def WellFounded (_r : α → α → Prop) : Prop := True` in a
+;; namespace let `theorem t : WellFounded (fun _ _ : Nat => True)` pass with no axioms. `Inv` stays usable as the ACR
+;; proofs' invariant name; a local `Inv` cannot capture `x⁻¹`, which resolves `Inv.inv` where the notation is defined.
+(def rv-core-prelude-name-p (base)
+  (member base (list "Acc" "WellFounded" "WellFoundedRelation" "InvImage" "Subrelation" "SizeOf" "Quot" "Quotient"
+                     "Setoid" "Squash" "Subsingleton" "Equivalence" "HasEquiv" "Trans" "Max" "Min" "Dvd" "Zero" "One"
+                     "Pow" "NatPow" "HomogeneousPow" "SMul" "HSMul" "HAnd" "HOr" "HXor" "HShiftLeft" "HShiftRight"
+                     "DecidableLE" "DecidableLT" "Union" "Inter" "SDiff" "Insert" "Singleton" "LawfulSingleton"
+                     "EmptyCollection" "HasSubset" "HasSSubset" "Superset" "SSuperset" "Sep" "SeqLeft" "SeqRight"
+                     "AndThen" "HAndThen" "OrElse" "HOrElse" "ReflBEq" "NonemptyType" "PULift" "MProd" "Thunk" "Task"
+                     "ByteArray" "EStateM" "ReaderT" "ForIn" "ForIn'" "ForInStep" "MonadLift" "MonadLiftT"
+                     "MonadFunctor" "MonadFunctorT" "MonadEval" "MonadEvalT" "MonadExcept" "MonadExceptOf"
+                     "MonadReader" "MonadReaderOf" "MonadState" "MonadStateOf" "MonadWithReader" "MonadWithReaderOf"
+                     "NonScalar" "PNonScalar" "DoResultPR" "DoResultBC" "DoResultPRBC" "DoResultSBC" "Std"
+                     "Classical")))
+
+;; True when base is a core lowercase Lean 4 value, function or tactic helper that a declaration must never shadow:
+;; `def max (_a _b : Nat) : Nat := 0` in a namespace let `theorem t : max 3 5 = 0 := rfl` pass with no axioms.
 (def rv-core-value-shadow-p (base)
   (or (equal base "true") (equal base "false") (equal base "decide")
-      (equal base "trivial") (equal base "rfl") (equal base "default")))
+      (equal base "trivial") (equal base "rfl") (equal base "default")
+      (member base (list "max" "min" "not" "and" "or" "xor" "ite" "dite" "cond" "absurd" "cast" "congr" "congrArg"
+                         "congrFun" "funext" "propext" "inferInstance" "inferInstanceAs"))))
 
 ;; Return the first dot-component in parts that matches rv-core-shadow-name-p, or nil when none does.
 (def rv-first-core-part (parts)
@@ -1628,8 +1654,9 @@
 
 ;; Return the rejection message when declaring `kw nm` inside open namespace components comps would shadow a core
 ;; Lean type/logic/typeclass symbol, core namespace (`Nat.succ`, `Bool.true`), or core value (`true`, `false`,
-;; `decide`, `id`), or nil when the name is clean. Keeps root `String.private` (r33 projection control) and
-;; qualified user methods like `GCReloc.id` allowed.
+;; `decide`, `max`, `id`), or nil when the name is clean. Keeps root `String.private` (r33 projection control) and
+;; qualified user methods like `GCReloc.id` allowed; `rv-scan-value-decl` and `rv-scan-namespace` reject code that
+;; would sit inside such a method's namespace, where bare `id` resolves to it.
 (def rv-decl-shadow-reason (nm comps kw)
   (let* ((clean (if (s/starts-with nm "_root_.") (sub nm 7 (len nm)) nm))
          (parts (rv-split-dots clean))
@@ -1644,27 +1671,43 @@
        (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol 'id'"))
       (t nil))))
 
-;; Bundle declaration tracking maps: #(declared-theorems file-classes file-nominal-types value-basenames).
+;; Bundle declaration tracking maps: #(declared-theorems file-classes file-nominal-types value-basenames
+;; id-method-namespaces).
 (def rv-dmaps-empty ()
-  (vec (map) (map) (map) (map)))
+  (vec (map) (map) (map) (map) (map)))
 
 ;; Record a declared theorem's full name in dmaps slot 0.
 (def rv-dmaps-add-dcl (dmaps full)
-  (vec (put (at dmaps 0) full t) (at dmaps 1) (at dmaps 2) (at dmaps 3)))
+  (vec (put (at dmaps 0) full t) (at dmaps 1) (at dmaps 2) (at dmaps 3) (at dmaps 4)))
 
 ;; Record a file-local class's full name in dmaps slot 1.
 (def rv-dmaps-add-cls (dmaps full)
-  (vec (at dmaps 0) (put (at dmaps 1) full t) (at dmaps 2) (at dmaps 3)))
+  (vec (at dmaps 0) (put (at dmaps 1) full t) (at dmaps 2) (at dmaps 3) (at dmaps 4)))
 
 ;; Record a file-local nominal type (`inductive`/`coinductive`/`structure`) in dmaps slot 2.
 (def rv-dmaps-add-ty (dmaps full)
-  (vec (at dmaps 0) (at dmaps 1) (put (at dmaps 2) full t) (at dmaps 3)))
+  (vec (at dmaps 0) (at dmaps 1) (put (at dmaps 2) full t) (at dmaps 3) (at dmaps 4)))
 
 ;; Record a `def`/`abbrev`/`theorem`/`instance` unqualified basename in dmaps slot 3 to detect alias shadowing.
 (def rv-dmaps-add-val (dmaps base)
   (if (fx= (len base) 0)
     dmaps
-    (vec (at dmaps 0) (at dmaps 1) (at dmaps 2) (put (at dmaps 3) base t))))
+    (vec (at dmaps 0) (at dmaps 1) (at dmaps 2) (put (at dmaps 3) base t) (at dmaps 4))))
+
+;; Record in dmaps slot 4 the namespace P of a qualified `P.id` value, which bare `id` resolves to inside P.
+(def rv-dmaps-add-id-ns (dmaps ns)
+  (vec (at dmaps 0) (at dmaps 1) (at dmaps 2) (at dmaps 3) (put (at dmaps 4) ns t)))
+
+;; True when namespace path ns (dotted, possibly empty) is P or lies inside P, where Lean resolves bare names to P.*.
+(def rv-ns-within-p (ns p)
+  (or (equal ns p) (s/starts-with ns (cat p "."))))
+
+;; Return the recorded `P.id` namespace that the namespace path ns lies within, or nil.
+(def rv-id-ns-hit (ns keys)
+  (cond
+    ((null keys) nil)
+    ((rv-ns-within-p ns (car keys)) (car keys))
+    (t (rv-id-ns-hit ns (cdr keys)))))
 
 ;; True when UTF-8 left white curly bracket `⦃` (U+2983) starts at code[p..n).
 (def rv-utf8-brace-open-p (code p n)
@@ -1921,11 +1964,20 @@
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) ""))
          (comps (rv-ns-components-loop st nil))
-         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps kw) nil)))
-    (if (not (null why))
-      (cons 'err why)
-      (rv-scan-decls-loop code (if (fx> ed p) ed i) n st nil ind pub prv aud
-        (if (fx> ed p) (rv-dmaps-add-val dmaps (rv-last-dot-comp nm)) dmaps)))))
+         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps kw) nil))
+         (full (rv-qualify-name comps nm))
+         (id-ns (if (and (fx> ed p) (equal (rv-last-dot-comp nm) "id") (fx> (len full) 3))
+                  (sub full 0 (fx- (len full) 3))
+                  "")))
+    (cond
+      ((not (null why)) (cons 'err why))
+      ((and (fx> (len id-ns) 0) (rv-ns-within-p (string-join comps ".") id-ns))
+       (cons 'err (cat "forbidden declaration '" kw " " nm "': bare 'id' resolves to '" full
+                       "' inside namespace '" id-ns "', shadowing Lean core symbol 'id'")))
+      (t
+       (let ((dm (if (fx> ed p) (rv-dmaps-add-val dmaps (rv-last-dot-comp nm)) dmaps)))
+         (rv-scan-decls-loop code (if (fx> ed p) ed i) n st nil ind pub prv aud
+           (if (fx> (len id-ns) 0) (rv-dmaps-add-id-ns dm id-ns) dm)))))))
 
 ;; Validate a `structure`, `inductive`, or `coinductive` name against core-name shadowing and record it as nominal.
 (def rv-scan-type-decl (code i n st ind pub prv aud dmaps kw)
