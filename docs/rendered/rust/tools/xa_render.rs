@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1477 fns, 0 structs | 105 effectful]
+// [Alien pure view (rust) | 1480 fns, 0 structs | 105 effectful]
 // effects: sys-exec=53, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -11840,7 +11840,7 @@ pub fn xar_render_module(form: Val, stbl: Val, lang: Val, annotate: Val) -> Val 
 
 /// Map an Alien FFI boundary type name to its Rust C-ABI type string.
 pub fn xar_ffi_rust_ty(tname: String) -> String {
-    if (tname == "i64") {
+    if ((tname == "i64") || (tname == "int")) {
         "i64"
     } else if (tname == "u64") {
         "u64"
@@ -11924,22 +11924,97 @@ pub fn xar_ffi_cb_sig_text(ps: Val, rty: Val) -> String {
     concat(string_join(xar_ffi_cfn_member_tys(ps, "alien", None), ","), "->", string_downcase(rty.to_string()))
 }
 
-/// Rewrite one expression so every well-formed `(ffi-callback f ((p t) ...) -> r)` becomes `(ffi-callback f "sig")`,
-/// letting every target-language renderer print it as an ordinary call taking a function reference.
+/// Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
 pub fn xar_ffi_cb_norm_expr(e: Val) -> Val {
     if (!pairp(e)) {
         e
-    } else if (symbolp(head(e)) && (head(e).to_string() == "quote")) {
-        e
-    } else if (symbolp(head(e)) &&
-        (head(e).to_string() == "ffi-callback") &&
-        (xar_proper_list_len(e) == 5) &&
-        symbolp(head(tail(e))) &&
-        symbolp(nth(3, e)) &&
-        ((nth(3, e)).to_string() == "->")) {
-        vec![head(e), head(tail(e)), xar_ffi_cb_sig_text(nth(2, e), nth(4, e))]
     } else {
-        xar_ffi_cb_norm_list(e, None)
+        let hd = head(e);
+        let args = tail(e);
+        let hn = (if symbolp(hd) { string_downcase(hd.to_string()) } else { "" });
+        if ((hn == "quote") || (hn == "__xa_vec_lit") || (hn == "extern-c") || (hn == "export-c")) {
+            e
+        } else if ((hn == "quasiquote") && pairp(args) && tail(args).is_none()) {
+            vec![hd, xar_ffi_cb_norm_qq(head(args), 1)]
+        } else if ((hn == "ffi-callback") &&
+            (xar_proper_list_len(e) == 5) &&
+            symbolp(head(tail(e))) &&
+            symbolp(nth(3, e)) &&
+            ((nth(3, e)).to_string() == "->")) {
+            vec![hd, head(tail(e)), xar_ffi_cb_sig_text(nth(2, e), nth(4, e))]
+        } else if (((hn == "case") || (hn == "match")) && pairp(args)) {
+            cons(hd, cons(xar_ffi_cb_norm_expr(head(args)), xar_ffi_cb_norm_items(tail(args), None)))
+        } else if (hn == "recv-match") {
+            cons(hd, xar_ffi_cb_norm_items(args, None))
+        } else if (hn == "cond") {
+            cons(hd, xar_ffi_cb_norm_clauses(args, None))
+        } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) && pairp(args)) {
+            cons(hd, cons(xar_ffi_cb_norm_items(head(args), None), xar_ffi_cb_norm_list(tail(args), None)))
+        } else if (((hn == "lambda") || (hn == "bind") || (hn == "mv-let")) && pairp(args)) {
+            cons(hd, cons(head(args), xar_ffi_cb_norm_list(tail(args), None)))
+        } else if (((hn == "def") ||
+                (hn == "def-") ||
+                (hn == "defun") ||
+                (hn == "defun-local") ||
+                (hn == "defmacro")) &&
+            pairp(args) &&
+            pairp(tail(args))) {
+            cons(hd, cons(head(args), cons(head(tail(args)), xar_ffi_cb_norm_list(tail(tail(args)), None))))
+        } else {
+            xar_ffi_cb_norm_list(e, None)
+        }
+    }
+}
+
+/// Walk quasiquoted data without rewriting it; only depth-one unquotes return to executable code.
+// local
+fn xar_ffi_cb_norm_qq(e: Val, depth: i64) -> Val {
+    if (!pairp(e)) {
+        e
+    } else {
+        let hd = head(e);
+        let args = tail(e);
+        let hn = if (symbolp(hd) && pairp(args) && tail(args).is_none()) {
+            string_downcase(hd.to_string())
+        } else {
+            ""
+        };
+        if (hn == "quasiquote") {
+            vec![hd, xar_ffi_cb_norm_qq(head(args), al_wrap((depth + 1)))]
+        } else if ((hn == "unquote") || (hn == "unquote-splicing")) {
+            vec![
+                hd,
+                if (depth == 1) {
+                    xar_ffi_cb_norm_expr(head(args))
+                } else {
+                    xar_ffi_cb_norm_qq(head(args), al_wrap((depth - 1)))
+                }
+            ]
+        } else {
+            cons(xar_ffi_cb_norm_qq(hd, depth), xar_ffi_cb_norm_qq(args, depth))
+        }
+    }
+}
+
+/// Keep case keys, match patterns, and let binders opaque while normalizing each executable tail.
+// local
+fn xar_ffi_cb_norm_items(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        xar_ffi_cb_rev_onto(acc, xs)
+    } else {
+        let it = head(xs);
+        let item = (if pairp(it) { cons(head(it), xar_ffi_cb_norm_list(tail(it), None)) } else { it });
+        xar_ffi_cb_norm_items(tail(xs), cons(item, acc))
+    }
+}
+
+/// Normalize each executable test and body in a cond clause, not the clause spine itself.
+// local
+fn xar_ffi_cb_norm_clauses(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        xar_ffi_cb_rev_onto(acc, xs)
+    } else {
+        xar_ffi_cb_norm_clauses(tail(xs), cons(xar_ffi_cb_norm_list(head(xs), None), acc))
     }
 }
 
@@ -11971,7 +12046,7 @@ pub fn xar_ffi_cb_any_p(stk: Val) -> bool {
         let e = head(stk);
         if (!pairp(e)) {
             xar_ffi_cb_any_p(tail(stk))
-        } else if (symbolp(head(e)) && (head(e).to_string() == "ffi-callback")) {
+        } else if (symbolp(head(e)) && (string_downcase(head(e).to_string()) == "ffi-callback")) {
             true
         } else {
             xar_ffi_cb_any_p(cons(head(e), cons(tail(e), tail(stk))))

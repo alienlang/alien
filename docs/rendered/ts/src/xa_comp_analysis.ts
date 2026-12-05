@@ -1574,8 +1574,6 @@ export function xaBuiltinInfoUnder(name: unknown): unknown {
     return [2n, "rt_b_vec_ref", "rt_clo_vec_ref"];
   } else if (al_equal(name, "__xa_future")) {
     return [1n, "rt_b_future", "rt_clo_future"];
-  } else if (al_equal(name, "__xa_ffi_cb")) {
-    return [3n, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"];
   } else {
     return null;
   }
@@ -19899,15 +19897,17 @@ export function xaScanRecordRawI64Fn(fname: unknown, body: unknown, rtype: unkno
   }
 }
 
-/**
- * Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
- * checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
- */
+/** Register a function after validating its name, parameters, contracts, and capabilities. */
 export function xaScanDefun(f: unknown, isloc: unknown, rem: unknown, mod: unknown): unknown {
   const hdr = nth(1n, f);
   const isgenfn = pairp(hdr);
   const hinfo = (al_truthy(isgenfn) ? xaParseFnHdr(hdr, "Function error") : null);
   const fname = (al_truthy(isgenfn) ? String(head(hdr)) : String(hdr));
+  const _fok = (
+    al_equal(stringDowncase(fname), "ffi-callback")
+      ? (() => { throw new Error("Cannot define ffi-callback: it is a reserved form"); })()
+      : true
+  );
   const fntparams = (al_truthy(isgenfn) ? nth(2n, hinfo) : null);
   const fneffparams = (al_truthy(isgenfn) ? nth(3n, hinfo) : null);
   const fntpset = ((fntparams === null) ? null : xaStrListToAvl(fntparams, null));

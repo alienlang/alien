@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -88,6 +88,44 @@ pub fn xa_ffi_c_ident_p(s: Val) -> Val {
     }
 }
 
+/// Return the first internal linker namespace matched by a C symbol spelling, or nil.
+pub fn xa_ffi_internal_sym_prefix(s: Val, prefixes: Val) -> Val {
+    if prefixes.is_none() {
+        None
+    } else {
+        let p = head(prefixes);
+        if ((s.len() >= p.len()) &&
+            ((&s[0..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == p)) {
+            p
+        } else {
+            xa_ffi_internal_sym_prefix(s, tail(prefixes))
+        }
+    }
+}
+
+/// Keep foreign declarations distinct from backend/runtime symbols, including after target mangling.
+pub fn xa_ffi_check_c_symbol_namespace(s: Val) -> Val {
+    let p = xa_ffi_internal_sym_prefix(s, vec![
+        "__alien_",
+        "__xa_",
+        "rt_",
+        "xfn_",
+        "xclo_",
+        "xstr_",
+        "xsym_",
+        "xsymn_",
+        "xbig_",
+        "xbign_",
+        "xen_",
+        "xq_"
+    ]);
+    if al_truthy(p) {
+        panic!("{}", concat("FFI error: C symbol uses reserved internal prefix ", concat(p, concat(": ", s))));
+    } else {
+        true
+    }
+}
+
 /// Return true when `--lib-prefix` is empty or a valid C identifier.
 pub fn xa_ffi_lib_prefix_valid_p(pfx: Val) -> Val {
     if stringp(pfx) {
@@ -124,14 +162,13 @@ pub fn xa_ffi_str_in_p(s: Val, xs: Val) -> Val {
     }
 }
 
-/// Normalize an FFI type token (symbol or string) to a lowercase string, or nil if invalid.
+/// Normalize an FFI type token to its ABI spelling, including `int` as an alias for `i64`.
 pub fn xa_ffi_type_tok(x: Val) -> Val {
-    if symbolp(x) {
-        string_downcase(x.to_string())
-    } else if stringp(x) {
-        string_downcase(x)
+    let ty = (if symbolp(x) { string_downcase(x.to_string()) } else { (if stringp(x) { string_downcase(x) } else { None }) });
+    if (ty == "int") {
+        "i64"
     } else {
-        None
+        ty
     }
 }
 
@@ -343,6 +380,8 @@ pub fn xa_ffi_parse_extern(form: Val) -> Val {
         let raw_ret = nth(5, form);
         if (symbolp(aname_sym).is_none() || aname_sym.is_none() || al_eq(aname_sym, true)) {
             panic!("{}", "FFI error: extern-c alien-name must be a non-reserved symbol");
+        } else if (string_downcase(aname_sym.to_string()) == "ffi-callback") {
+            panic!("{}", "FFI error: extern-c alien-name ffi-callback is a reserved form");
         } else if al_truthy({
             let low = string_downcase(aname_sym.to_string());
             (
@@ -362,6 +401,7 @@ pub fn xa_ffi_parse_extern(form: Val) -> Val {
         } else if al_truthy(xa_ffi_raw_c_fn_form_p(raw_ret)) {
             panic!("{}", concat("FFI error in extern-c ", concat(aname_sym.to_string(), ": c-fn is not allowed as a return type in v2.0")));
         } else {
+            let _ns = xa_ffi_check_c_symbol_namespace(c_sym);
             let ctx = concat("extern-c ", aname_sym.to_string());
             let params = xa_ffi_parse_params_loop_opts(raw_ps, None, None, ctx, true, None);
             let rty = xa_ffi_type_tok(raw_ret);
@@ -399,6 +439,7 @@ pub fn xa_ffi_parse_export(form: Val) -> Val {
         } else if al_truthy(xa_ffi_raw_c_fn_form_p(raw_ret)) {
             panic!("{}", concat("FFI error in export-c ", concat(c_sym, ": c-fn is not allowed as a return type in v2.0")));
         } else {
+            let _ns = xa_ffi_check_c_symbol_namespace(c_sym);
             let ctx = concat("export-c ", c_sym);
             let params = xa_ffi_parse_params_loop_opts(raw_ps, None, None, ctx, None, None);
             let rty = xa_ffi_type_tok(raw_ret);
@@ -544,6 +585,7 @@ pub fn xa_ffi_validate_externs_loop(exts: Val, isa: Val, sym_pfx: Val, tbl: Val)
         let ps = xa_ffi_ext_params(d);
         let rty = xa_ffi_ext_ret(d);
         let nsym = xa_ffi_norm_sym(sym_pfx, csym);
+        let _ns = xa_ffi_check_c_symbol_namespace(nsym);
         let _rok = xa_ffi_check_abi_regs(ps, isa, concat("extern-c ", anm));
         let hit = xa_sb_get_val(nsym, tbl);
         if hit.is_none() {
@@ -576,6 +618,27 @@ pub fn xa_ffi_check_exp_params_loop(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx:
     }
 }
 
+/// Detect optional-arity markers even when parsed as ordinary parameter names.
+pub fn xa_ffi_optional_param_p(ps: Val) -> Val {
+    if pairp(ps) {
+        if (string_downcase(head(ps).to_string()) == "&optional") {
+            true
+        } else {
+            xa_ffi_optional_param_p(tail(ps))
+        }
+    } else {
+        None
+    }
+}
+
+/// Use scanner metadata to detect variadic functions even after &rest was normalized to a list parameter.
+pub fn xa_ffi_fixed_target_p(afn: Val, frec: Val, stypes: Val) -> Val {
+    (
+        (xa_sb_get(concat(" ?rest:", afn), stypes)).is_none() &&
+        (!(al_truthy(xa_ffi_optional_param_p(nth(2, frec)))))
+    )
+}
+
 /// Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness.
 pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val, funs: Val, ftypes: Val, stypes: Val, utbl: Val, tbl: Val) -> Val {
     if exps.is_none() {
@@ -587,6 +650,7 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
         let ps = xa_ffi_exp_params(d);
         let rty = xa_ffi_exp_ret(d);
         let nsym = xa_ffi_norm_sym(sym_pfx, csym);
+        let _ns = xa_ffi_check_c_symbol_namespace(nsym);
         let _rok = xa_ffi_check_abi_regs(ps, isa, concat("export-c ", csym));
         let hit = xa_sb_get_val(nsym, tbl);
         if (!hit.is_none()) {
@@ -595,6 +659,8 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
             let frec = xa_sb_get_val(afn, funs);
             if frec.is_none() {
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": undefined target function ", afn))));
+            } else if (!(al_truthy(xa_ffi_fixed_target_p(afn, frec, stypes)))) {
+                panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": target must have fixed arity (no &rest or &optional): ", afn))));
             } else if ((!(xa_sb_get_val(concat(" ?gfntp:", afn), stypes)).is_none()) ||
                 (!(xa_sb_get_val(concat(" ?gfneff:", afn), stypes)).is_none())) {
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": target function ", concat(afn, " cannot be generic")))));
@@ -1058,6 +1124,8 @@ pub fn xa_ffi_validate_callbacks_loop(cbs: Val, mod_: Val, isa: Val, funs: Val, 
         let frec = xa_sb_get_val(afn, funs);
         if frec.is_none() {
             panic!("{}", concat("FFI error in ffi-callback: target must be a defined top-level def function: ", afn));
+        } else if (!(al_truthy(xa_ffi_fixed_target_p(afn, frec, stypes)))) {
+            panic!("{}", concat("FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): ", afn));
         } else if ((!(xa_sb_get_val(concat(" ?gfntp:", afn), stypes)).is_none()) ||
             (!(xa_sb_get_val(concat(" ?gfneff:", afn), stypes)).is_none())) {
             panic!("{}", concat("FFI error in ffi-callback: target function ", concat(afn, " cannot be generic")));
@@ -1087,13 +1155,27 @@ pub fn xa_ffi_validate_callbacks_loop(cbs: Val, mod_: Val, isa: Val, funs: Val, 
     }
 }
 
-/// Build a lookup map from `extern-c` Alien function name to its parsed parameter list.
+/// Find callback-typed parameters that require static call-site verification.
+pub fn xa_ffi_has_c_fn_param_p(ps: Val) -> Val {
+    if pairp(ps) {
+        al_or(xa_ffi_c_fn_ty_p(tail(head(ps))), || xa_ffi_has_c_fn_param_p(tail(ps)))
+    } else {
+        None
+    }
+}
+
+/// Map extern-c names with c-fn parameters to their complete parameter lists.
 pub fn xa_ffi_extern_params_map_loop(exts: Val, tbl: Val) -> Val {
     if exts.is_none() {
         tbl
     } else {
         let d = head(exts);
-        xa_ffi_extern_params_map_loop(tail(exts), map_put(tbl, xa_ffi_ext_alien_name(d), xa_ffi_ext_params(d)))
+        let ps = xa_ffi_ext_params(d);
+        xa_ffi_extern_params_map_loop(tail(exts), if al_truthy(xa_ffi_has_c_fn_param_p(ps)) {
+            map_put(tbl, xa_ffi_ext_alien_name(d), ps)
+        } else {
+            tbl
+        })
     }
 }
 
@@ -1102,7 +1184,57 @@ pub fn xa_ffi_cb_mismatch_err(ext_name: Val, idx: Val, cb: Val, exp_ps: Val, exp
     panic!("{}", concat("FFI error in call to extern-c ", concat(ext_name, concat(" parameter ", concat(idx.to_string(), concat(": ffi-callback signature mismatch (got ", concat(xa_ffi_sig_type_key(nth(2, cb), nth(3, cb)), concat(", expected ", concat(xa_ffi_sig_type_key(exp_ps, exp_rty), ")")))))))));
 }
 
-/// Check one `extern-c` call's arguments against any `(c-fn ...)` parameter types; `cb-env` maps locals to a callback or `t`.
+/// Collect the possible result expressions of a cond with an unshadowed final `t` clause.
+pub fn xa_ffi_cb_cond_results(cls: Val, env: Val, acc: Val) -> Val {
+    if (cls.is_none() || (!pairp(head(cls)))) {
+        None
+    } else {
+        let cl = head(cls);
+        let res = xa_ffi_last_elem(cl);
+        let out = cons(res, acc);
+        if tail(cls).is_none() {
+            if (al_eq(head(cl), true) && (!env.contains_key("t"))) {
+                out
+            } else {
+                None
+            }
+        } else {
+            xa_ffi_cb_cond_results(tail(cls), env, out)
+        }
+    }
+}
+
+/// Prove every possible result has one known callback ABI; nil means this flow cannot be checked.
+pub fn xa_ffi_cb_prove_loop(stk: Val, env: Val, proven: Val) -> Val {
+    if stk.is_none() {
+        proven
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        let cb = (if al_truthy(xa_ffi_cb_canon_p(e)) { xa_ffi_cb_decode(e) } else { (if (symbolp(e) && (!e.is_none()) && env.contains_key(e.to_string())) { env.get(e.to_string()) } else { None }) });
+        if pairp(cb) {
+            if (proven.is_none() ||
+                al_truthy(xa_ffi_sigs_equal_p(nth(2, cb), nth(3, cb), nth(2, proven), nth(3, proven)))) {
+                xa_ffi_cb_prove_loop(rem, env, cb)
+            } else {
+                None
+            }
+        } else if (pairp(e) && al_eq(head(e), sym("if")) && (xa_ffi_list_len(e) == 4)) {
+            xa_ffi_cb_prove_loop(cons(nth(2, e), cons(nth(3, e), rem)), env, proven)
+        } else if (pairp(e) && al_eq(head(e), sym("cond"))) {
+            let rs = xa_ffi_cb_cond_results(tail(e), env, None);
+            if al_truthy(rs) {
+                xa_ffi_cb_prove_loop(xa_rev_prepend(rs, rem), env, proven)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Require a proven callback ABI at each c-fn parameter, not merely an integer address.
 pub fn xa_ffi_check_ext_call_args(ext_name: Val, args: Val, params: Val, idx: Val, cb_env: Val) -> Val {
     if (args.is_none() || params.is_none()) {
         true
@@ -1112,26 +1244,13 @@ pub fn xa_ffi_check_ext_call_args(ext_name: Val, args: Val, params: Val, idx: Va
         if al_truthy(xa_ffi_c_fn_ty_p(fty)) {
             let exp_ps = xa_ffi_c_fn_params(fty);
             let exp_rty = xa_ffi_c_fn_ret(fty);
-            let local = if (symbolp(arg) && (!arg.is_none()) && cb_env.contains_key(arg.to_string())) {
-                cb_env.get(arg.to_string())
-            } else {
-                None
-            };
+            let cb = xa_ffi_cb_prove_loop(vec![arg], cb_env, None);
             if (al_truthy(xa_ffi_head_is_p(arg, sym("lambda"))) || al_truthy(xa_ffi_head_is_p(arg, sym("fn")))) {
                 panic!("{}", concat("FFI error in call to extern-c ", concat(ext_name, concat(" parameter ", concat(idx.to_string(), ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)")))));
-            } else if al_truthy(xa_ffi_cb_canon_p(arg)) {
-                let cb = xa_ffi_cb_decode(arg);
-                if al_truthy(xa_ffi_sigs_equal_p(nth(2, cb), nth(3, cb), exp_ps, exp_rty)) {
-                    xa_ffi_check_ext_call_args(ext_name, tail(args), tail(params), al_wrap((idx + 1)), cb_env)
-                } else {
-                    xa_ffi_cb_mismatch_err(ext_name, idx, cb, exp_ps, exp_rty)
-                }
-            } else if pairp(local) {
-                if al_truthy(xa_ffi_sigs_equal_p(nth(2, local), nth(3, local), exp_ps, exp_rty)) {
-                    xa_ffi_check_ext_call_args(ext_name, tail(args), tail(params), al_wrap((idx + 1)), cb_env)
-                } else {
-                    xa_ffi_cb_mismatch_err(ext_name, idx, local, exp_ps, exp_rty)
-                }
+            } else if cb.is_none() {
+                panic!("{}", concat("FFI error in call to extern-c ", concat(ext_name, concat(" parameter ", concat(idx.to_string(), ": ffi-callback passed to c-fn parameter must be statically known on every path")))));
+            } else if (!(al_truthy(xa_ffi_sigs_equal_p(nth(2, cb), nth(3, cb), exp_ps, exp_rty)))) {
+                xa_ffi_cb_mismatch_err(ext_name, idx, cb, exp_ps, exp_rty)
             } else {
                 xa_ffi_check_ext_call_args(ext_name, tail(args), tail(params), al_wrap((idx + 1)), cb_env)
             }
@@ -1141,27 +1260,28 @@ pub fn xa_ffi_check_ext_call_args(ext_name: Val, args: Val, params: Val, idx: Va
     }
 }
 
-/// Extend `cb-env` with `let`/`let*` binders: callback-valued RHSs map to their descriptor, other binders map to `t`.
-pub fn xa_ffi_cb_env_bind_loop(bnds: Val, cur_env: Val, orig_env: Val, seq_p: Val) -> Val {
+/// Pair each initializer with its actual lexical scope and record proven, immutable callback aliases.
+pub fn xa_ffi_cb_env_bind_loop(bnds: Val, cur_env: Val, orig_env: Val, seq_p: Val, stk: Val) -> Val {
     if pairp(bnds).is_none() {
-        cur_env
+        cons(cur_env, stk)
     } else {
         let b = head(bnds);
         if (pairp(b) && symbolp(head(b)) && (!head(b).is_none()) && pairp(tail(b))) {
             let vn = head(b).to_string();
             let rhs = xa_ffi_last_elem(b);
             let lookup_env = (if al_truthy(seq_p) { cur_env } else { orig_env });
-            let rloc = if (symbolp(rhs) && (!rhs.is_none()) && lookup_env.contains_key(rhs.to_string())) {
-                lookup_env.get(rhs.to_string())
-            } else {
+            let mutated = cur_env.get(sym("ffi-mutated"));
+            let cb = if al_truthy(xa_avl_get(vn, mutated)) {
                 None
+            } else {
+                xa_ffi_cb_prove_loop(vec![rhs], lookup_env, None)
             };
-            let nenv = (if al_truthy(xa_ffi_cb_canon_p(rhs)) { map_put(cur_env, vn, xa_ffi_cb_decode(rhs)) } else { (if pairp(rloc) { map_put(cur_env, vn, rloc) } else { map_put(cur_env, vn, true) }) });
-            xa_ffi_cb_env_bind_loop(tail(bnds), nenv, orig_env, seq_p)
+            let nenv = map_put(cur_env, vn, (if al_truthy(cb) { cb } else { true }));
+            xa_ffi_cb_env_bind_loop(tail(bnds), nenv, orig_env, seq_p, cons(cons(rhs, lookup_env), stk))
         } else if (symbolp(b) && (!b.is_none())) {
-            xa_ffi_cb_env_bind_loop(tail(bnds), map_put(cur_env, b.to_string(), true), orig_env, seq_p)
+            xa_ffi_cb_env_bind_loop(tail(bnds), map_put(cur_env, b.to_string(), true), orig_env, seq_p, stk)
         } else {
-            xa_ffi_cb_env_bind_loop(tail(bnds), cur_env, orig_env, seq_p)
+            xa_ffi_cb_env_bind_loop(tail(bnds), cur_env, orig_env, seq_p, stk)
         }
     }
 }
@@ -1212,7 +1332,14 @@ pub fn xa_ffi_check_cb_calls_loop(stk: Val, ext_map: Val) -> Val {
         let cb_env = tail(item);
         let rem = tail(stk);
         if pairp(e).is_none() {
-            xa_ffi_check_cb_calls_loop(rem, ext_map)
+            if (symbolp(e) &&
+                (!e.is_none()) &&
+                ext_map.contains_key(e.to_string()) &&
+                (!cb_env.contains_key(e.to_string()))) {
+                panic!("{}", concat("FFI error: extern-c with c-fn parameters requires a direct call: ", e.to_string()));
+            } else {
+                xa_ffi_check_cb_calls_loop(rem, ext_map)
+            }
         } else {
             let hd = head(e);
             let args = tail(e);
@@ -1227,14 +1354,13 @@ pub fn xa_ffi_check_cb_calls_loop(stk: Val, ext_map: Val) -> Val {
                     xa_ffi_check_cb_calls_loop(rem, ext_map)
                 } else if ((hn == "case") && pairp(args)) {
                     xa_ffi_check_cb_calls_loop(cons(cons(head(args), cb_env), xa_ffi_push_case_bodies(tail(args), cb_env, rem)), ext_map)
-                } else if (((hn == "let") || (hn == "let*")) &&
+                } else if (hn == "cond") {
+                    xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_leaf_cond_push(args, None), cb_env, rem), ext_map)
+                } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) &&
                     pairp(args) &&
                     al_truthy(xa_ffi_list_len_ok_p(head(args)))) {
-                    let bnds = head(args);
-                    let body = tail(args);
-                    let nenv = xa_ffi_cb_env_bind_loop(bnds, cb_env, cb_env, (hn == "let*"));
-                    let s1 = xa_ffi_push_env_exprs(body, nenv, rem);
-                    xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_ffi_bnd_rhss(bnds, None), (if (hn == "let*") { nenv } else { cb_env }), s1), ext_map)
+                    let bound = xa_ffi_cb_env_bind_loop(head(args), cb_env, cb_env, (hn == "let*"), rem);
+                    xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(tail(args), head(bound), tail(bound)), ext_map)
                 } else if ((hn == "lambda") && pairp(args)) {
                     xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(tail(args), xa_ffi_cb_env_unbind_params(head(args), cb_env), rem), ext_map)
                 } else if ((hn == "mv-let") && pairp(args) && pairp(tail(args))) {
@@ -1242,27 +1368,13 @@ pub fn xa_ffi_check_cb_calls_loop(stk: Val, ext_map: Val) -> Val {
                         cons(nth(1, args), cb_env),
                         xa_ffi_push_env_exprs(tail(tail(args)), xa_ffi_cb_env_unbind_params(head(args), cb_env), rem)
                     ), ext_map)
-                } else if ext_map.contains_key(hd.to_string()) {
+                } else if (ext_map.contains_key(hd.to_string()) && (!cb_env.contains_key(hd.to_string()))) {
                     let _ok = xa_ffi_check_ext_call_args(hd.to_string(), args, ext_map.get(hd.to_string()), 0, cb_env);
                     xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(args, cb_env, rem), ext_map)
                 } else {
                     xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(args, cb_env, rem), ext_map)
                 }
             }
-        }
-    }
-}
-
-/// Collect the RHS expressions of a `let`/`let*` binding list (skipping malformed binders).
-pub fn xa_ffi_bnd_rhss(bnds: Val, acc: Val) -> Val {
-    if pairp(bnds).is_none() {
-        reverse(acc)
-    } else {
-        let b = head(bnds);
-        if (pairp(b) && pairp(tail(b))) {
-            xa_ffi_bnd_rhss(tail(bnds), cons(xa_ffi_last_elem(b), acc))
-        } else {
-            xa_ffi_bnd_rhss(tail(bnds), acc)
         }
     }
 }
@@ -1292,9 +1404,27 @@ pub fn xa_ffi_cmod_env_items_loop(names: Val, funs: Val, acc: Val) -> Val {
             xa_ffi_cmod_env_items_loop(tail(names), funs, acc)
         } else {
             let frec = tail(hit);
-            let env0 = xa_ffi_cb_env_unbind_params(nth(2, frec), HashMap::new());
-            xa_ffi_cmod_env_items_loop(tail(names), funs, xa_ffi_push_env_exprs(nth(3, frec), env0, acc))
+            let body = nth(3, frec);
+            let env0 = xa_ffi_cb_env_unbind_params(nth(2, frec), xa_ffi_cb_body_env(body));
+            xa_ffi_cmod_env_items_loop(tail(names), funs, xa_ffi_push_env_exprs(body, env0, acc))
         }
+    }
+}
+
+/// Conservatively forget aliases of any names assigned within the same function or top-level body.
+pub fn xa_ffi_cb_body_env(body: Val) -> Val {
+    map_put(HashMap::new(), sym("ffi-mutated"), xa_typ_scan_mset_loop(body, None))
+}
+
+/// Check all functions and top-level expressions when callbacks or typed externs require analysis.
+pub fn xa_ffi_check_callback_call_sites(mod_: Val, exts: Val, cbs: Val) -> Val {
+    let ext_map = xa_ffi_extern_params_map_loop(exts, HashMap::new());
+    if (cbs.is_none() && (ext_map.len() == 0)) {
+        true
+    } else {
+        let tops = xa_cmod_xcmtops(mod_);
+        let fitems = xa_ffi_cmod_env_items_loop(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), None);
+        xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(tops, xa_ffi_cb_body_env(tops), fitems), ext_map)
     }
 }
 
@@ -1307,12 +1437,19 @@ pub fn xa_ffi_last_elem(xs: Val) -> Val {
     }
 }
 
-/// Pre-tree-shaking callback gate: validate every `ffi-callback` target and every `c-fn` call-site signature in all
-/// functions (dead code included), so diagnostics never depend on `--shake`; affine checks run later in `xa-ffi-validate-mod`.
+/// Reject callbacks outside object mode and check targets and call sites before dead code can be removed.
 pub fn xa_ffi_check_callbacks_early(mod_: Val) -> Val {
     let cbs = head(xa_ffi_collect_callbacks_full(mod_));
+    let ffi = xa_cmod_ffi(mod_);
+    let exts = (if pairp(ffi) { head(ffi) } else { None });
     if cbs.is_none() {
-        true
+        if exts.is_none() {
+            true
+        } else {
+            xa_ffi_check_callback_call_sites(mod_, exts, None)
+        }
+    } else if (!al_truthy(xa_cmod_out_obj_p(mod_))) {
+        panic!("{}", "FFI error: ffi-callback requires --out-obj <path.o>");
     } else {
         let td = xa_cmod_target_desc(mod_);
         let isa = (if td.is_none() { None } else { xa_tgt_isa(td) });
@@ -1320,11 +1457,7 @@ pub fn xa_ffi_check_callbacks_early(mod_: Val) -> Val {
         let ftypes = (if tt.is_none() { None } else { head(tt) });
         let stypes = (if tt.is_none() { None } else { head(tail(tt)) });
         let _v = xa_ffi_validate_callbacks_loop(cbs, mod_, isa, xa_cmod_xcmfuns(mod_), ftypes, stypes, None);
-        let ffi = xa_cmod_ffi(mod_);
-        let exts = (if pairp(ffi) { head(ffi) } else { None });
-        let ext_map = xa_ffi_extern_params_map_loop(exts, HashMap::new());
-        let fitems = xa_ffi_cmod_env_items_loop(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), None);
-        xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_cmod_xcmtops(mod_), HashMap::new(), fitems), ext_map)
+        xa_ffi_check_callback_call_sites(mod_, exts, cbs)
     }
 }
 
@@ -1376,11 +1509,7 @@ pub fn xa_ffi_validate_mod(mod_: Val) -> Val {
             let _t5 = if (exts.is_none() && cbs.is_none()) {
                 true
             } else {
-                {
-                    let ext_map = xa_ffi_extern_params_map_loop(exts, HashMap::new());
-                    let fitems = xa_ffi_cmod_env_items_loop(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), None);
-                    xa_ffi_check_cb_calls_loop(xa_ffi_push_env_exprs(xa_cmod_xcmtops(mod_), HashMap::new(), fitems), ext_map)
-                }
+                xa_ffi_check_callback_call_sites(mod_, exts, cbs)
             };
             mod_
         }
@@ -1461,7 +1590,7 @@ pub fn xa_ffi_type_to_c99(ty: Val) -> Val {
     }
 }
 
-/// Test whether `s` is a C99 or C++ keyword that cannot be used bare as a parameter name in a header.
+/// Recognize C/C++ keywords, predefined tokens and names supplied by the header's standard includes.
 pub fn xa_ffi_c_keyword_p(s: Val) -> Val {
     xa_ffi_str_in_p(s, vec![
         "auto",
@@ -1517,8 +1646,107 @@ pub fn xa_ffi_c_keyword_p(s: Val) -> Val {
         "catch",
         "throw",
         "using",
-        "nullptr"
+        "nullptr",
+        "alignas",
+        "alignof",
+        "and",
+        "and_eq",
+        "asm",
+        "bitand",
+        "bitor",
+        "char8_t",
+        "char16_t",
+        "char32_t",
+        "compl",
+        "concept",
+        "consteval",
+        "constexpr",
+        "constinit",
+        "const_cast",
+        "co_await",
+        "co_return",
+        "co_yield",
+        "decltype",
+        "dynamic_cast",
+        "explicit",
+        "export",
+        "friend",
+        "mutable",
+        "noexcept",
+        "not",
+        "not_eq",
+        "or",
+        "or_eq",
+        "reinterpret_cast",
+        "requires",
+        "static_assert",
+        "static_cast",
+        "thread_local",
+        "typeid",
+        "wchar_t",
+        "xor",
+        "xor_eq",
+        "NULL",
+        "offsetof",
+        "max_align_t",
+        "ptrdiff_t",
+        "size_t",
+        "nullptr_t",
+        "intptr_t",
+        "uintptr_t",
+        "intmax_t",
+        "uintmax_t",
+        "rsize_t"
     ])
+}
+
+/// Recognize stdint typedef families without blocking unrelated private identifiers ending in `_t`.
+pub fn xa_ffi_c_stdint_name_p(s: Val) -> Val {
+    let p = xa_ffi_internal_sym_prefix(s, vec!["uint_fast", "int_fast", "uint_least", "int_least", "uint", "int"]);
+    if al_truthy(p) {
+        xa_ffi_str_in_p((&s[p.len()..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), vec!["8_t", "16_t", "32_t", "64_t"])
+    } else {
+        None
+    }
+}
+
+/// Reject implementation-reserved names and standard header macros that could change a declaration.
+pub fn xa_ffi_c_header_reserved_p(s: Val) -> Val {
+    if (al_at(s, 0) == 95) {
+        true
+    } else {
+        al_or(
+            xa_ffi_c_keyword_p(s),
+            || al_or(
+                xa_ffi_c_stdint_name_p(s),
+                || xa_ffi_internal_sym_prefix(s, vec![
+                    "ALIEN_FFI_",
+                    "INT8_",
+                    "INT16_",
+                    "INT32_",
+                    "INT64_",
+                    "UINT8_",
+                    "UINT16_",
+                    "UINT32_",
+                    "UINT64_",
+                    "INT_LEAST",
+                    "UINT_LEAST",
+                    "INT_FAST",
+                    "UINT_FAST",
+                    "INTPTR_",
+                    "UINTPTR_",
+                    "INTMAX_",
+                    "UINTMAX_",
+                    "PTRDIFF_",
+                    "SIG_ATOMIC_",
+                    "SIZE_",
+                    "RSIZE_",
+                    "WCHAR_",
+                    "WINT_"
+                ])
+            )
+        )
+    }
 }
 
 /// Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
@@ -1544,7 +1772,7 @@ pub fn xa_ffi_c_param_name(raw: Val, idx: Val) -> Val {
         concat("arg", idx.to_string())
     };
     let s1 = (if al_truthy(xa_ffi_c_ident_start_p(al_at(s0, 0))) { s0 } else { concat("p_", s0) });
-    if al_truthy(xa_ffi_c_keyword_p(s1)) {
+    if al_truthy(xa_ffi_c_header_reserved_p(s1)) {
         concat("p_", s1)
     } else {
         s1
@@ -1624,8 +1852,18 @@ pub fn xa_ffi_c99_params_loop(ps: Val, idx: Val, seen: Val, acc: Val) -> Val {
     xa_ffi_c99_params_loop_cb(ps, idx, seen, None, acc)
 }
 
+/// Generate a numbered callback typedef identifier, leaving user-exported names available unchanged.
+pub fn xa_ffi_next_cb_typedef(pfx: Val, idx: Val, exports: Val) -> Val {
+    let nm = concat(pfx, concat("cb_", concat(idx.to_string(), "_t")));
+    if exports.contains_key(nm) {
+        xa_ffi_next_cb_typedef(pfx, al_wrap((idx + 1)), exports)
+    } else {
+        cons(nm, al_wrap((idx + 1)))
+    }
+}
+
 /// Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map idx lines-rev)`.
-pub fn xa_ffi_collect_cb_typedefs_params(ps: Val, pfx: Val, cb_map: Val, idx: Val, lines_rev: Val) -> Val {
+pub fn xa_ffi_collect_cb_typedefs_params(ps: Val, pfx: Val, cb_map: Val, idx: Val, lines_rev: Val, exports: Val) -> Val {
     if ps.is_none() {
         vec![cb_map, idx, lines_rev]
     } else {
@@ -1635,30 +1873,31 @@ pub fn xa_ffi_collect_cb_typedefs_params(ps: Val, pfx: Val, cb_map: Val, idx: Va
             let crty = xa_ffi_c_fn_ret(ty);
             let key = xa_ffi_sig_type_key(cps, crty);
             if cb_map.contains_key(key) {
-                xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev)
+                xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev, exports)
             } else {
-                let td_name = concat(pfx, concat("cb_", concat(idx.to_string(), "_t")));
+                let td = xa_ffi_next_cb_typedef(pfx, idx, exports);
+                let td_name = head(td);
                 let ret_c = xa_ffi_type_to_c99(crty);
                 let ps_c = xa_ffi_c99_params_loop(cps, 0, HashMap::new(), "");
                 let sep = (if ((ret_c.len() > 0) && (al_at(ret_c, al_wrap((ret_c.len() - 1))) == 42)) { "" } else { " " });
                 let line = concat("typedef ", concat(ret_c, concat(sep, concat("(*", concat(td_name, concat(")(", concat(ps_c, ");\n")))))));
-                xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, map_put(cb_map, key, td_name), al_wrap((idx + 1)), cons(line, lines_rev))
+                xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, map_put(cb_map, key, td_name), tail(td), cons(line, lines_rev), exports)
             }
         } else {
-            xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev)
+            xa_ffi_collect_cb_typedefs_params(tail(ps), pfx, cb_map, idx, lines_rev, exports)
         }
     }
 }
 
 /// Collect structurally deduplicated C99 callback `typedef`s across a list of `extern-c` or `export-c` declarations.
-pub fn xa_ffi_collect_cb_typedefs_decls(decls: Val, pfx: Val, cb_map: Val, idx: Val, lines_rev: Val) -> Val {
+pub fn xa_ffi_collect_cb_typedefs_decls(decls: Val, pfx: Val, cb_map: Val, idx: Val, lines_rev: Val, exports: Val) -> Val {
     if decls.is_none() {
         vec![cb_map, idx, lines_rev]
     } else {
         let d = head(decls);
         let ps = nth(3, d);
-        let res = xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev);
-        xa_ffi_collect_cb_typedefs_decls(tail(decls), pfx, nth(0, res), nth(1, res), nth(2, res))
+        let res = xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev, exports);
+        xa_ffi_collect_cb_typedefs_decls(tail(decls), pfx, nth(0, res), nth(1, res), nth(2, res), exports)
     }
 }
 
@@ -1692,6 +1931,20 @@ pub fn xa_ffi_join_strs(xs: Val, acc: Val) -> Val {
     }
 }
 
+/// Record public C export names and reject names that cannot be spelled unchanged in a portable header.
+pub fn xa_ffi_header_export_names(exports: Val, seen: Val) -> Val {
+    if exports.is_none() {
+        seen
+    } else {
+        let nm = xa_ffi_exp_c_sym(head(exports));
+        if al_truthy(xa_ffi_c_header_reserved_p(nm)) {
+            panic!("{}", concat("FFI error: cannot emit header for reserved C/C++ export name: ", nm));
+        } else {
+            xa_ffi_header_export_names(tail(exports), map_put(seen, nm, true))
+        }
+    }
+}
+
 /// Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
 pub fn xa_ffi_emit_header_ext(exports: Val, externs: Val, lib_pfx: Val) -> Val {
     let pfx = (if lib_pfx.is_none() { "" } else { lib_pfx });
@@ -1703,8 +1956,9 @@ pub fn xa_ffi_emit_header_ext(exports: Val, externs: Val, lib_pfx: Val) -> Val {
         } else {
             "ALIEN_FFI_EXPORTS_H"
         };
-        let cb_r1 = xa_ffi_collect_cb_typedefs_decls(externs, pfx, HashMap::new(), 0, None);
-        let cb_r2 = xa_ffi_collect_cb_typedefs_decls(exports, pfx, nth(0, cb_r1), nth(1, cb_r1), nth(2, cb_r1));
+        let export_names = xa_ffi_header_export_names(exports, HashMap::new());
+        let cb_r1 = xa_ffi_collect_cb_typedefs_decls(externs, pfx, HashMap::new(), 0, None, export_names);
+        let cb_r2 = xa_ffi_collect_cb_typedefs_decls(exports, pfx, nth(0, cb_r1), nth(1, cb_r1), nth(2, cb_r1), export_names);
         let cb_map = nth(0, cb_r2);
         let cb_lines = reverse(nth(2, cb_r2));
         let cb_sec = if cb_lines.is_none() {
@@ -1891,12 +2145,54 @@ pub fn xa_ffi_classify_args(params: Val, td: Val, nfixed: Val) -> Val {
     }
 }
 
+/// Clang's modulemap lexer retains escapes in header names; reject ambiguous path bytes rather than changing the lookup path.
+pub fn xa_ffi_modulemap_path_safe_p(path: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let c = al_at(path, i);
+        if (c >= 32) {
+            if (!(c == 127)) {
+                if (!(c == 34)) {
+                    (if (!(c == 92)) { xa_ffi_modulemap_path_safe_p(path, al_wrap((i + 1)), n) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
 /// Emit a validated Clang/Swift `module.modulemap` referencing `hdr-file` for module `mod-name`.
 pub fn xa_ffi_emit_modulemap(mod_name: Val, hdr_file: Val) -> Val {
-    if xa_ffi_c_ident_p(mod_name).is_none() {
+    if ((!al_truthy(xa_ffi_c_ident_p(mod_name))) ||
+        al_truthy(xa_ffi_str_in_p(mod_name, vec![
+            "module",
+            "explicit",
+            "framework",
+            "extern",
+            "export",
+            "export_as",
+            "use",
+            "requires",
+            "header",
+            "umbrella",
+            "textual",
+            "private",
+            "exclude",
+            "link",
+            "config_macros",
+            "conflict"
+        ]))) {
         panic!("{}", concat("FFI error: invalid modulemap module name: ", mod_name.to_string()));
     } else if (stringp(hdr_file).is_none() || (hdr_file.len() == 0)) {
         panic!("{}", "FFI error: modulemap header path must be a non-empty string");
+    } else if (!(al_truthy(xa_ffi_modulemap_path_safe_p(hdr_file, 0, hdr_file.len())))) {
+        panic!("{}", "FFI error: modulemap header path cannot contain quotes, backslashes, or control bytes");
     } else {
         concat("module ", concat(mod_name, concat(" {\n  header \"", concat(hdr_file, "\"\n  export *\n}\n"))))
     }

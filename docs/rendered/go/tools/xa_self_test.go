@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 652 fns, 0 structs | 317 effectful]
+// [Alien pure view (go) | 653 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 package alien
 
@@ -21018,6 +21018,18 @@ func xatP19DropJit(names any, acc any) any {
 	}
 }
 
+// Drop `ffi-*` names: those builtins need `!ffi`, which only `--out-obj` builds may hold (static ELF, JIT and sandbox reject it).
+func xatP19DropFfi(names any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		return xatP19DropFfi(
+			alTail(names),
+			func() any { if ((alLen(alHead(names)) >= 4) && alEqual(alSub(alHead(names), 0, 4), "ffi-")) { return acc }; return alCons(alHead(names), acc) }(),
+		)
+	}
+}
+
 // Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox.
 // !caps: (!fs !exec)
 func xatP19BuiltinParity(cfg any, cliBin any, comp any, td any) any {
@@ -21026,7 +21038,7 @@ func xatP19BuiltinParity(cfg any, cliBin any, comp any, td any) any {
 	emb := readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"))
 	a := stringFind(anal, "(def xa-builtin-info-a", 0)
 	z := stringFind(anal, "(def xa-builtin-arity-range", 0)
-	names := append(xatP19CollectNames(anal, a, z, nil), xatP19CollectStd(emb, 0, nil))
+	names := xatP19DropFfi(append(xatP19CollectNames(anal, a, z, nil), xatP19CollectStd(emb, 0, nil)), nil)
 	n := alLen(names)
 	sbnames := xatP19DropJit(names, nil)
 	nsb := alLen(sbnames)

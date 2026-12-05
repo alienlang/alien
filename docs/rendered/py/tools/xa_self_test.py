@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 652 fns, 0 structs | 317 effectful]
+# [Alien pure view (python) | 653 fns, 0 structs | 317 effectful]
 # effects: sys-exec=118, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16052,6 +16052,17 @@ def xat_p19_drop_jit(names, acc):
             else cons(head(names), acc)
         ))
 
+# Drop `ffi-*` names: those builtins need `!ffi`, which only `--out-obj` builds may hold (static ELF, JIT and sandbox reject it).
+def xat_p19_drop_ffi(names, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        return xat_p19_drop_ffi(tail(names), (
+            acc
+            if ((al_len(head(names)) >= 4) and al_equal(al_sub(head(names), 0, 4), "ffi-"))
+            else cons(head(names), acc)
+        ))
+
 # Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox.
 # !caps: (!fs !exec)
 def xat_p19_builtin_parity(cfg, cli_bin, comp, td):
@@ -16060,7 +16071,7 @@ def xat_p19_builtin_parity(cfg, cli_bin, comp, td):
     emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"))
     a = string_find(anal, "(def xa-builtin-info-a", 0)
     z = string_find(anal, "(def xa-builtin-arity-range", 0)
-    names = append(xat_p19_collect_names(anal, a, z, None), xat_p19_collect_std(emb, 0, None))
+    names = xat_p19_drop_ffi(append(xat_p19_collect_names(anal, a, z, None), xat_p19_collect_std(emb, 0, None)), None)
     n = al_len(names)
     sbnames = xat_p19_drop_jit(names, None)
     nsb = al_len(sbnames)
