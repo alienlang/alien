@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Linux C-ABI regression. Set EMBEDDED_PERF_SCRATCH to an empty writable directory.
+;;; Linux C-ABI regression. Uses EMBEDDED_PERF_SCRATCH when set, or a temporary directory.
 (import exp.sh :as sh)
 
 ;; Check for resident or virtual memory growth after warming up the stock 4 MiB library nursery.
@@ -44,24 +44,30 @@
     (print (cat (at r 1) (at r 2)))
     (fx= (at r 0) 0)))
 
+;; Compile and run the host fixture inside scratch directory tmp.
+(def- run-in-dir ((tmp str)) -> i64 (!fs !io !exec)
+  (let* ((src (cat tmp "/arena.aln")) (c (cat tmp "/arena.c"))
+         (obj (cat tmp "/arena.o")) (exe (cat tmp "/arena")))
+    (write-file src (cat (read-file "tests/multi_target/embedded_perf_test.aln")
+                         "\n(export-c \"perf_arena_repeat\" arena-repeat ((n i64)) -> i64)\n"
+                         "(export-c \"perf_arena_fail\" arena-fail ((i i64)) -> i64)\n"))
+    (write-file c (harness))
+    (if (and (run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--file" src "--out-obj" obj))
+             (run (list "/usr/bin/cc" "-Wall" "-Wextra" "-Werror" "-O2" c obj "-pthread" "-lm" "-o" exe))
+             (run (list exe)))
+      (progn (print "[PASS] 1000 arenas; nesting, unwind, RSS and thread detach") 0)
+      1)))
+
 ;; Compile and run the host fixture with both explicit detach and pthread-destructor cleanup.
-(def xa-cli-main () -> i64 (!fs !io !exec)
-  (let ((tmp (sh/getenv "EMBEDDED_PERF_SCRATCH")))
+(def xa-cli-main () -> i64 (!fs !io !exec !try)
+  (let ((env-tmp (sh/getenv "EMBEDDED_PERF_SCRATCH")))
     (cond
-      ((or (null tmp) (not (sh/dir-p tmp)))
-       (print "Set EMBEDDED_PERF_SCRATCH to a writable directory.")
-       1)
       ((not (sh/file-p "/usr/bin/cc")) (print "[SKIP] embedded arena C ABI: /usr/bin/cc not found") 0)
       ((not (sh/file-p "build/alien")) (print "[SKIP] embedded arena C ABI: build/alien not found") 0)
+      ((and (stringp env-tmp) (fx> (len env-tmp) 0))
+       (if (sh/dir-p env-tmp)
+         (run-in-dir env-tmp)
+         (progn (print "Set EMBEDDED_PERF_SCRATCH to a writable directory.") 1)))
       (t
-       (let* ((src (cat tmp "/arena.aln")) (c (cat tmp "/arena.c"))
-              (obj (cat tmp "/arena.o")) (exe (cat tmp "/arena")))
-         (write-file src (cat (read-file "tests/multi_target/embedded_perf_test.aln")
-                              "\n(export-c \"perf_arena_repeat\" arena-repeat ((n i64)) -> i64)\n"
-                              "(export-c \"perf_arena_fail\" arena-fail ((i i64)) -> i64)\n"))
-         (write-file c (harness))
-         (if (and (run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--file" src "--out-obj" obj))
-                  (run (list "/usr/bin/cc" "-Wall" "-Wextra" "-Werror" "-O2" c obj "-pthread" "-lm" "-o" exe))
-                  (run (list exe)))
-           (progn (print "[PASS] 1000 arenas; nesting, unwind, RSS and thread detach") 0)
-           1))))))
+       (sh/with-temp-dir "embedded_perf_lib"
+         (lambda ((tmp str)) (run-in-dir tmp)))))))
