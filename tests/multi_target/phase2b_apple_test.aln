@@ -377,6 +377,23 @@
     "(export-c \"p2b_afs\" p2b-afs ((d c-str)) -> i64)\n"
     "(export-c \"p2b_anode\" p2b-anode ((port i64)) -> i64)\n"))
 
+;; ACR program whose send of a uniquely owned 128 KiB !i64-vec takes the linear-send path (rt_acr_send_move ->
+;; rt_acr_mv_detach), whose Apple copy fallback drops the consumed lanes' pages (R31: it must round inward).
+(def p2b-audit-acr-mv-src () -> str
+  (cat
+    "(def p2b-mv-sink ((parent any)) !actors\n"
+    "  (let ((v (recv)))\n"
+    "    (send parent (len v))))\n"
+    "(def xa-cli-main () (!io !actors !net !fs-ro)\n"
+    "  (let* ((me (self))\n"
+    "         (p (spawn p2b-mv-sink (list me)))\n"
+    "         (srv (unix-listen \"/tmp/p2b_acr_mv_test.sock\"))\n"
+    "         ((v !i64-vec) (i64-vec-make 16384 7)))\n"
+    "    (send p v)\n"
+    "    (if (not (null srv)) (unix-close srv) nil)\n"
+    "    (print (str (recv)))\n"
+    "    0))\n"))
+
 ;; ACR program whose sys-readdir runs on a dirty-IO worker (C4: the Apple arm must use opendir/readdir/closedir).
 (def p2b-audit-acr-rd-src () -> str
   (cat
@@ -542,6 +559,18 @@
     ((p2b-all-p (cdr (car chunks)) needles) (p2b-labels-with-all (cdr chunks) needles (cons (car (car chunks)) acc)))
     (t (p2b-labels-with-all (cdr chunks) needles acc))))
 
+;; Labels (of `labels`) whose chunk body does not contain needle.
+(def p2b-labels-lacking ((chunks (list any)) (labels (list str)) (needle str) (acc (list str))) -> (list str)
+  (cond
+    ((null labels) (reverse acc))
+    ((p2b-has-p (p2b-body-of chunks (car labels)) needle) (p2b-labels-lacking chunks (cdr labels) needle acc))
+    (t (p2b-labels-lacking chunks (cdr labels) needle (cons (car labels) acc)))))
+
+;; Body of the chunk named label, or "" when the disassembly has no such symbol.
+(def p2b-body-of ((chunks (list any)) (label str)) -> str
+  (let ((hit (assoc label chunks)))
+    (if (null hit) "" (cdr hit))))
+
 ;; True when some chunk branches to one of labels and contains needle.
 (def p2b-any-calls-with-p ((chunks (list any)) (labels (list str)) (needle str)) -> bool
   (cond
@@ -697,6 +726,7 @@
     (p2b-skip st "mt2 audit 45871a80 Apple disassembly checks" "llvm-objdump / llvm-nm")
     (let* ((lib-aln (cat tmp "/audit_lib.aln"))
            (rd-aln (cat tmp "/audit_acr_rd.aln"))
+           (mv-aln (cat tmp "/audit_acr_mv.aln"))
            (jit-aln (cat tmp "/audit_jit.aln"))
            (acr-aln (cat tmp "/acr.aln"))
            (ios-aln (cat tmp "/ios_pal.aln"))
@@ -704,10 +734,12 @@
            (ilib (cat tmp "/audit_ios_lib.o"))
            (racr (cat tmp "/audit_darwin_acr.o"))
            (rdacr (cat tmp "/audit_darwin_acr_rd.o"))
+           (mvacr (cat tmp "/audit_darwin_acr_mv.o"))
            (djit (cat tmp "/audit_darwin_jit.o"))
            (gacr (cat tmp "/audit_darwin_acr_gc.o"))
            (_w1 (write-file lib-aln (p2b-audit-lib-src)))
            (_w2 (write-file rd-aln (p2b-audit-acr-rd-src)))
+           (_w4 (write-file mv-aln (p2b-audit-acr-mv-src)))
            (_w3 (write-file jit-aln (p2b-audit-jit-src)))
            (b-dlib (p2b-build (list alien "--target" "aarch64-apple-darwin" "--lib" "--file" lib-aln "--out-obj" dlib) dlib))
            (b-ilib (p2b-build (list alien "--target" "aarch64-apple-ios" "--lib" "--file" ios-aln "--out-obj" ilib) ilib))
@@ -715,11 +747,13 @@
                                 "--file" acr-aln "--out-obj" racr) racr))
            (b-rdacr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin"
                                  "--file" rd-aln "--out-obj" rdacr) rdacr))
+           (b-mvacr (p2b-build (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                                 "--file" mv-aln "--out-obj" mvacr) mvacr))
            (b-djit (p2b-build (list alien "--target" "aarch64-apple-darwin" "--file" jit-aln "--out-obj" djit) djit))
            (b-gacr (p2b-build (list alien "--target" "aarch64-apple-darwin" "--acr" "--gc-size" "70000" "--file" acr-aln
                                 "--out-obj" gacr) gacr))
-           (s0 (p2b-check st "audit: Apple audit objects build (darwin/iOS --lib, darwin ACR, ACR readdir, JIT, ACR --gc-size)"
-                 (and b-dlib b-ilib b-racr b-rdacr b-djit b-gacr)))
+           (s0 (p2b-check st "audit: Apple audit objects build (darwin/iOS --lib, darwin ACR, ACR readdir & linear send, JIT, ACR --gc-size)"
+                 (and b-dlib b-ilib b-racr b-rdacr b-mvacr b-djit b-gacr)))
            (d-dlib (p2b-dis-r od dlib))
            (d-ilib (p2b-dis-r od ilib))
            (d-racr (p2b-dis-r od racr))
@@ -728,6 +762,7 @@
            (c-dlib (p2b-dis-chunks d-dlib))
            (c-ilib (p2b-dis-chunks d-ilib))
            (c-racr (p2b-dis-chunks d-racr))
+           (c-mvacr (if b-mvacr (p2b-dis-chunks (p2b-dis-r od mvacr)) nil))
            (n-dlib (nth 1 (p2b-run (list nm "-u" dlib))))
            (n-ilib (nth 1 (p2b-run (list nm "-u" ilib))))
            (n-rdacr (nth 1 (p2b-run (list nm "-u" rdacr))))
@@ -834,9 +869,34 @@
              ;; Sol-1 R35/R39: Darwin ACR slab/legacy slot pads align to 16 KiB (>= 4 sites), and Darwin futex bridge
              ;; clamps sec > 9223372036 before * 1e9.
              (s19 (p2b-check s18 "audit R35: Darwin ACR slab and legacy slot pads align to 16 KiB"
-                    (and b-racr (fx>= (p2b-count d-racr "; =16384\n" 0 0) 4)))))
-        (p2b-check s19 "audit R35: Darwin futex timespec bridge clamps sec > 9223372036 before * 1e9"
-          (and b-dlib (p2b-has-p d-dlib "#0x7d04") (p2b-has-p d-dlib "#0x25c1, lsl #16")))))))
+                    (and b-racr (fx>= (p2b-count d-racr "; =16384\n" 0 0) 4))))
+             (s20 (p2b-check s19 "audit R35: Darwin futex timespec bridge clamps sec > 9223372036 before * 1e9"
+                    (and b-dlib (p2b-has-p d-dlib "#0x7d04") (p2b-has-p d-dlib "#0x25c1, lsl #16"))))
+
+             ;; R31: XNU rounds a madvise range OUT to whole pages, so on 16 KiB Apple pages every MADV_FREE of a
+             ;; 4 KiB-granular ACR range would discard a neighbour's live memory: an idle slab slot (stack + nursery
+             ;; + 12 KiB, so only 4 KiB-aligned) reaches the adjacent slot's remembered set, nursery tail or stack,
+             ;; and the linear-send copy fallback's consumed lanes ([obj+4111 & ~4095 .. obj+totb & ~4095)) reach the
+             ;; sender's neighbouring heap objects. Every call of the MADV_FREE wrapper must therefore come from the
+             ;; inward whole-page helper (rt_acr_madvise_pages), reached through rt_acr_madvise_inward from the idle
+             ;; slab trim (its slot top page + 2560 = #0xa00) and the linear-send detach (its head round-up #0x100f).
+             (mmadv (p2b-labels-with c-mvacr "BRANCH26\t_madvise\n" nil))
+             (mwrap (if (fx= (len mmadv) 1) (car mmadv) ""))
+             (mcallers (if (fx= (len mwrap) 0) nil (p2b-labels-with c-mvacr (cat "<" mwrap ">\n") nil)))
+             (mhelper (if (fx= (len mcallers) 1) (p2b-body-of c-mvacr (car mcallers)) ""))
+             (minward (if (fx= (len mcallers) 1)
+                        (p2b-labels-lacking c-mvacr (p2b-labels-with c-mvacr (cat "<" (car mcallers) ">\n") nil) "#0x130]" nil)
+                        nil))
+             (mv-ok (and b-mvacr (fx= (len mmadv) 1) (fx= (len mcallers) 1) (p2b-inward-helper-p mhelper mwrap)
+                         (fx= (len minward) 1)
+                         (p2b-has-p (p2b-body-of c-mvacr (car minward)) "x2, #0x4000")
+                         (p2b-calls-with-p c-mvacr (car minward) "#0xa00")
+                         (p2b-calls-with-p c-mvacr (car minward) "#0x400f"))))
+        (if mv-ok nil (print-err (cat "  [R31] madvise wrapper " (str mmadv) " callers " (str mcallers)
+                                      "; inward wrappers " (str minward))))
+        (p2b-check s20 (cat "audit R31: every Apple ACR MADV_FREE goes through the inward whole-page helper "
+                            "(idle slab-slot trim and linear-send lane drop are 4 KiB-granular ranges)")
+          mv-ok)))))
 
 ;; Build the Apple objects and run every structural, layout and live check in tmp.
 (def p2b-suite ((tmp str)) -> i64 (!io !fs !exec)
