@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Exercise symbol-key lookup at sparse, dense, and nested HAMT nodes.
+
+;; Use runtime-created symbols so the trie layout depends on the process hash seed.
+(def- r15-key ((i i64)) -> sym
+  (sym (cat "r15-key-" (str i))))
+
+;; Keep both present-nil and non-nil values in the same map.
+(def- r15-value ((i i64)) -> any
+  (if (= (mod i 7) 0) nil (vec i (+ i 1))))
+
+;; Build a persistent symbol map, then probe it without mutating it.
+(def- r15-map ((n i64) (m (map sym any))) -> (map sym any)
+  (if (= n 0)
+    m
+    (let ((i (- n 1)))
+      (r15-map i (put m (r15-key i) (r15-value i))))))
+
+;; Check misses that may share a prefix with a live key and nil-valued hits.
+(def- r15-probe ((i i64) (n i64) (m (map sym any))) -> bool
+  (if (= i n)
+    t
+    (let* ((hit (r15-key i))
+           (miss (r15-key (+ i 4096))))
+      (and (has m hit)
+           (equal (get m hit) (r15-value i))
+           (null (get m miss))
+           (not (has m miss))
+           (r15-probe (+ i 1) n m)))))
+
+;; Exercise an empty map plus tables on both sides of the dense-root threshold.
+(def main () -> bool
+  (and (null (get (r15-map 0 (map)) (r15-key 0)))
+       (r15-probe 0 17 (r15-map 17 (map)))
+       (r15-probe 0 1024 (r15-map 1024 (map)))))
