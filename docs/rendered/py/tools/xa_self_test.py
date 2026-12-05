@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 772 fns, 0 structs | 331 effectful]
-# effects: sys-exec=117, spawn=13, io=2
+# effects: sys-exec=119, spawn=13, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -872,6 +872,7 @@ def xat_compiler_modules():
         "xa_air_rt_w1_data_bytes",
         "xa_air_rt_w1_data_poly",
         "xa_air_rt_w1_sys",
+        "xa_air_rt_w1_fd",
         "xa_air_rt_w2_sb",
         "xa_air_rt_w2_par",
         "xa_air_rt_x64_tmpl",
@@ -1102,6 +1103,7 @@ def xat_stage0_native_only_names():
         "sys-getcwd",
         "sys-unlink",
         "sys-exec",
+        "sys-random-bytes",
         "proc-spawn",
         "proc-write",
         "proc-read-line",
@@ -19554,7 +19556,7 @@ def xat_mktemp_dir(parent):
         [
             "/bin/sh",
             "-c",
-            ("PATH=/usr/bin:/bin; umask 077; d=$1; " + "if [ -n \"$d\" ]; then mkdir -p -- \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; " + "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d -- \"$d/xa_self_test.XXXXXXXX\""),
+            ("PATH=/usr/bin:/bin; umask 077; d=$1; " + "if [ -n \"$d\" ]; then mkdir -p \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; " + "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d \"$d/xa_self_test.XXXXXXXX\""),
             "sh",
             parent
         ],
@@ -19567,11 +19569,53 @@ def xat_mktemp_dir(parent):
     else:
         return cons(None, ("Could not create private temp dir: " + xat_trim(nth(2, ex))))
 
-# Dispatch phase index 0..23 to its runner, skipping Phase 3 if Phase 1 did not produce parity output.
+# Run the native phase subset and mark Linux-only or otherwise unported coverage separately.
+# !caps: (!io !fs !exec)
+def xat_darwin_phase(n, cfg, td):
+    phase = str(n)
+    label = ("Phase " + phase + ": Linux ELF/kernel or unported fixtures")
+    append_file(xat_path_join(td, "skips.log"), ("Darwin|" + label + "\n"))
+    if (not al_truthy(xat_int_in_list(n, [1, 6, 7, 8, 9, 17, 18, 19, 21]))):
+        return sym("xat-skipped")
+    else:
+        root = xat_sl_root(cfg.get("dir"))
+        cwd = sys_getcwd()
+        r = sys_exec(
+            [
+                "/bin/sh",
+                "-c",
+                "cd \"$1\" || exit; shift; exec \"$@\"",
+                "sh",
+                root,
+                "build/alien-run",
+                "--lib-dir",
+                "lib",
+                "tests/multi_target/darwin_portable_test.aln",
+                "--",
+                phase,
+                td,
+                xat_dm_abs(cfg.get("compiler"), cwd),
+                xat_dm_abs(cfg.get("eval"), cwd),
+                xat_dm_abs(cfg.get("cli"), cwd)
+            ],
+            ""
+        )
+        if al_equal(head(tail(r)), ""):
+            None
+        else:
+            print(xat_rstrip_nl(head(tail(r))))
+        if al_num_eq(head(r), 0):
+            return None
+        else:
+            return ("Darwin Phase " + phase + " failed (rc=" + str(head(r)) + "): " + nth(2, r))
+
+# Dispatch phase index 0..23, using the native Mach-O subset instead of executing Linux ELF fixtures on Darwin.
 # !caps: (!io !fs !net !exec !actors !try)
 def xat_run_phase_n(n, cfg, td, pexp):
     if al_num_eq(n, 0):
         return (xat_run_phase0(cfg), pexp)
+    elif al_truthy(cfg.get("darwin")):
+        return (xat_darwin_phase(n, cfg, td), pexp)
     elif al_num_eq(n, 1):
         return xat_run_phase1(cfg, td)
     elif al_num_eq(n, 2):
@@ -19666,7 +19710,9 @@ def xat_print_skips_loop(s, idx, n):
         if (bar < 0):
             None
         else:
-            print(("  [SKIP] " + al_sub(line, al_wrap((bar + 1)), al_len(line)) + ": " + al_sub(line, 0, bar) + " not found"))
+            tool = al_sub(line, 0, bar)
+            label = al_sub(line, al_wrap((bar + 1)), al_len(line))
+            print(("  [SKIP] " + label + (" on Darwin" if al_equal(tool, "Darwin") else (": " + tool + " not found"))))
         return xat_print_skips_loop(s, al_wrap((end + 1)), n)
 
 # Runs selected phases sequentially, threading Phase 1 parity output into Phase 3.
@@ -19692,31 +19738,11 @@ def xat_run_phase_list(phases, cfg, td, pexp, npass, fails, nws, nps):
         if (e is None):
             return xat_run_phase_list(tail(phases), cfg, td, pexp2, al_wrap((npass + 1)), fails, (al_wrap((nws + 1)) if (xat_skip_count(td) > sk0) else nws), nps)
         elif al_eq(e, sym("xat-skipped")):
-            print(("  [SKIP] Phase " + str(n) + " executed nothing (prerequisite phase did not pass)"))
+            print(("  [SKIP] Phase " + str(n) + " executed nothing"))
             return xat_run_phase_list(tail(phases), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1)))
         else:
             print(("  [FAIL] " + e))
             return xat_run_phase_list(tail(phases), cfg, td, pexp2, npass, cons(e, fails), nws, nps)
-
-# Sequential 0..23 phase runner honoring `--only` and tracking passed, passed-with-skips, skipped, and failed phases.
-# !caps: (!io !fs !net !exec !actors !try)
-def xat_run_all(n, cfg, td, pexp, npass, fails, nws, nps):
-    if (n >= xat_total_phases()):
-        return [npass, reverse(fails), nws, nps]
-    elif ((cfg.get("only") >= 0) and (not al_num_eq(n, cfg.get("only")))):
-        return xat_run_all(al_wrap((n + 1)), cfg, td, pexp, npass, fails, nws, nps)
-    else:
-        sk0 = xat_skip_count(td)
-        e, pe2 = xat_run_phase_n(n, cfg, td, pexp)
-        pexp2 = (pe2 if al_num_eq(n, 1) else pexp)
-        if (e is None):
-            return xat_run_all(al_wrap((n + 1)), cfg, td, pexp2, al_wrap((npass + 1)), fails, (al_wrap((nws + 1)) if (xat_skip_count(td) > sk0) else nws), nps)
-        elif al_eq(e, sym("xat-skipped")):
-            print(("  [SKIP] Phase " + str(n) + " executed nothing (prerequisite phase did not pass)"))
-            return xat_run_all(al_wrap((n + 1)), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1)))
-        else:
-            print(("  [FAIL] " + e))
-            return xat_run_all(al_wrap((n + 1)), cfg, td, pexp2, npass, cons(e, fails), nws, nps)
 
 # Print each accumulated failure message under the final `Failed phases:` summary.
 # !caps: !io
@@ -19795,7 +19821,7 @@ def xat_cleanup_and_finish_cfg(cfg, td, t0, res):
     if (not al_truthy(worker_p)):
         print(("=== SUMMARY: PASS=" + str(al_wrap((npass - nws))) + " PASS-WITH-SKIPS=" + str(nws) + " SKIPPED-PHASES=" + str(nps) + " FAIL=" + str(nfail) + " SKIP=" + str(nskip) + " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="))
         if (nskip > 0):
-            print("Skipped checks (optional tool missing; NOT counted as PASS):")
+            print("Skipped checks (NOT counted as PASS):")
             xat_print_skips_loop(skips, 0, al_len(skips))
         if (nfail > 0):
             print("Failed phases:")
@@ -19815,7 +19841,7 @@ def xat_cleanup_and_finish_cfg(cfg, td, t0, res):
     elif al_num_eq(nfail, 0):
         if (not al_truthy(worker_p)):
             if ((nskip > 0) or (nps > 0)):
-                print(("PASSED WITH " + str(nskip) + " SKIPPED CHECKS: " + str(al_wrap((npass - nws))) + " phases fully passed, " + str(nws) + " passed with skipped sub-checks, " + str(nps) + " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) (" + str(tot_ms) + " ms total)"))
+                print(("PASSED WITH " + str(nskip) + " SKIPPED CHECKS: " + str(al_wrap((npass - nws))) + " phases fully passed, " + str(nws) + " passed with skipped sub-checks, " + str(nps) + " phases skipped entirely (see [SKIP] lines; skipped checks are NOT verified) (" + str(tot_ms) + " ms total)"))
             else:
                 print(("ALL " + str(npass) + " PURE-LISP ZERO-PYTHON VERIFICATION PHASES PASSED (" + str(tot_ms) + " ms total, 0 optional-tool checks SKIPPED)!"))
         return 0
@@ -20233,6 +20259,7 @@ def xat_main_run(t0, cfg):
             if ((cfg.get("only") < 0) and
                 (cfg.get("phases") is None) and
                 (not al_truthy(worker_p)) and
+                (not al_truthy(cfg.get("darwin"))) and
                 (cfg.get("jobs") > 1)):
                 return xat_cleanup_and_finish_cfg(cfg, td, t0, xat_run_parallel_phases(cfg, td))
             else:
@@ -20255,13 +20282,22 @@ def xat_run_phases_step(td, t0, *steps):
 def xat_run_phases(td, t0, *steps):
     return [sym("let"), [[sym("td#"), td], [sym("t0#"), t0]], [sym("xat-run-phases-step"), sym("td#"), sym("t0#"), *steps]]
 
-# Directory of the running binary from the kernel (/proc/<our pid>/exe via the helper shell's PPID), "" if unknown.
-# !caps: !exec
+# Find the executable directory via Linux procfs, else argv/PATH and bounded BSD readlink resolution.
+# !caps: (!io !exec)
 def xat_self_dir():
-    ex = sys_exec(["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "")
-    out = xat_trim(nth(1, ex))
-    if (al_num_eq(nth(0, ex), 0) and (al_len(out) > 1) and al_num_eq(al_at(out, 0), 47)):
-        return xat_dirname(out)
+    ex = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            ("xat_path=$PATH; PATH=/usr/bin:/bin; p=$(readlink \"/proc/$PPID/exe\" 2>/dev/null); xat_proc=$p; " + "if [ -z \"$p\" ]; then p=$1; case $p in */*) ;; *) p=$(PATH=$xat_path command -v \"$p\") || exit 1 ;; esac; fi; case $p in /*) ;; *) p=$PWD/$p ;; esac; " + "i=0; while [ -L \"$p\" ]; do [ \"$i\" -lt 40 ] || exit 1; q=$(readlink \"$p\") || exit 1; case $q in /*) p=$q ;; *) p=${p%/*}/$q ;; esac; i=$((i+1)); done; " + "[ -n \"$xat_proc\" ] || { [ -f \"$p\" ] && [ -x \"$p\" ] || exit 1; }; CDPATH= cd -P \"${p%/*}/.\" && pwd -P"),
+            "_",
+            head(sys_argv())
+        ],
+        ""
+    )
+    out = xat_rstrip_nl(nth(1, ex))
+    if (al_num_eq(nth(0, ex), 0) and (al_len(out) > 0) and al_num_eq(al_at(out, 0), 47)):
+        return out
     else:
         return ""
 
@@ -20282,7 +20318,7 @@ def xat_resolve_default(cfg, key, dflt, cand):
         return cfg
 
 # Resolve default tool and repo paths relative to the running executable when located inside an Alien checkout.
-# !caps: (!fs-ro !exec)
+# !caps: (!io !fs-ro !exec)
 def xat_resolve_defaults(cfg):
     sd = xat_self_dir()
     root0 = ("" if al_equal(sd, "") else xat_dirname(sd))
@@ -20315,7 +20351,11 @@ def xat_selected_has_6(cfg):
 def xa_cli_main():
     t0 = sys_time_ns()
     cfg0 = xat_parse_args(tail(sys_argv()))
-    cfg = (xat_resolve_defaults(cfg0) if (cfg0.get("bad-arg") is None) else cfg0)
+    cfg = (
+        map_put(xat_resolve_defaults(cfg0), "darwin", al_equal(head(tail(sys_exec(["uname", "-sm"], ""))), "Darwin arm64\n"))
+        if (cfg0.get("bad-arg") is None)
+        else cfg0
+    )
     if (not (cfg.get("bad-arg") is None)):
         print(("usage error: " + cfg.get("bad-arg")))
         print(xat_usage_line())
@@ -20323,7 +20363,8 @@ def xa_cli_main():
     elif (not (cfg.get("help") is None)):
         print(xat_usage_line())
         return 0
-    elif ((cfg.get("worker") is None) and
+    elif ((not al_truthy(cfg.get("darwin"))) and
+        (cfg.get("worker") is None) and
         al_truthy(xat_selected_has_6(cfg)) and
         (not al_truthy(xat_cookie_ok()))):
         print("[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.")

@@ -7268,6 +7268,18 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-f64-dot-ptr") or
                 al_equal(nm, "ffi-f64-dot-norm-ptr")):
                 return "ffi"
+            elif (al_equal(nm, "fd-pread") or al_equal(nm, "fd-pread-u8") or al_equal(nm, "fd-size")):
+                return "fs-ro"
+            elif (al_equal(nm, "fd-open") or
+                al_equal(nm, "fd-close") or
+                al_equal(nm, "fd-pwrite") or
+                al_equal(nm, "fd-write-append") or
+                al_equal(nm, "fd-pwrite-u8") or
+                al_equal(nm, "fd-fdatasync") or
+                al_equal(nm, "fd-ftruncate") or
+                al_equal(nm, "fd-fsync-dir") or
+                al_equal(nm, "fd-flock")):
+                return "fs-rw"
             else:
                 return None
         elif al_equal(__xar_case_k, 109):
@@ -7320,7 +7332,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "sys-readdir") or
                 al_equal(nm, "sys-lstat") or
                 al_equal(nm, "sys-readlink") or
-                al_equal(nm, "sys-getcwd")):
+                al_equal(nm, "sys-getcwd") or
+                al_equal(nm, "sys-random-bytes")):
                 return "fs-ro"
             elif (al_equal(nm, "sys-mkdir") or al_equal(nm, "sys-rename") or al_equal(nm, "sys-unlink")):
                 return "fs-rw"

@@ -3211,6 +3211,30 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {
 		return []any{2, 2, "rt_b_append_file", "fs-rw"}
+	} else if alEqual(hn, "fd-open") {
+		return []any{3, 3, "rt_b_fd_open", "fs-rw"}
+	} else if alEqual(hn, "fd-close") {
+		return []any{1, 1, "rt_b_fd_close", "fs-rw"}
+	} else if alEqual(hn, "fd-size") {
+		return []any{1, 1, "rt_b_fd_size", "fs-ro"}
+	} else if alEqual(hn, "fd-pread") {
+		return []any{3, 3, "rt_b_fd_pread", "fs-ro"}
+	} else if alEqual(hn, "fd-pwrite") {
+		return []any{3, 3, "rt_b_fd_pwrite", "fs-rw"}
+	} else if alEqual(hn, "fd-write-append") {
+		return []any{2, 2, "rt_b_fd_write_append", "fs-rw"}
+	} else if alEqual(hn, "fd-pread-u8") {
+		return []any{3, 3, "rt_b_fd_pread_u8", "fs-ro"}
+	} else if alEqual(hn, "fd-pwrite-u8") {
+		return []any{5, 5, "rt_b_fd_pwrite_u8", "fs-rw"}
+	} else if alEqual(hn, "fd-fdatasync") {
+		return []any{1, 1, "rt_b_fd_fdatasync", "fs-rw"}
+	} else if alEqual(hn, "fd-ftruncate") {
+		return []any{2, 2, "rt_b_fd_ftruncate", "fs-rw"}
+	} else if alEqual(hn, "fd-fsync-dir") {
+		return []any{1, 1, "rt_b_fd_fsync_dir", "fs-rw"}
+	} else if alEqual(hn, "fd-flock") {
+		return []any{2, 2, "rt_b_fd_flock", "fs-rw"}
 	} else if alEqual(hn, "__xa_b_f64") {
 		return []any{1, 1, "rt_b_f64", nil}
 	} else if alEqual(hn, "__xa_slice_chk") {
@@ -3309,6 +3333,8 @@ func xaAirLRtBuiltinHi(hn any) any {
 		return []any{0, 0, "rt_b_sys_argv", "io"}
 	} else if alEqual(hn, "sys-time-ns") {
 		return []any{0, 0, "rt_b_sys_time_ns", "io"}
+	} else if alEqual(hn, "sys-random-bytes") {
+		return []any{1, 1, "rt_b_sys_random_bytes", "fs-ro"}
 	} else if alEqual(hn, "sys-fd-read-ptr") {
 		return []any{3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"}
 	} else if alEqual(hn, "sys-fd-read-exact-ptr") {
