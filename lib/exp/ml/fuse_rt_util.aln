@@ -1,0 +1,414 @@
+;;; lib/exp/ml/fuse_rt_util.aln -- Pure wire formatting, shape, and graph helpers for exp.ml.fuse_rt
+;;; Internal macro-free helper sub-module imported by exp.ml.fuse_rt and its other sub-modules.
+
+(module exp.ml.fuse_rt_util
+  (import exp.str :as s)
+  (import exp.ml.num :as num)
+  (import exp.ml.bin_codec :as bc)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.graph :as gr)
+  (import exp.ml.fuse :as fu)
+  (export to-f64 format-wire-scalar format-zero-scalar format-one-scalar fmt-i64-scalar-args-acc join-ints
+         list-take-i64 list-drop-i64 list-nth-i64 norm-dims3 unwrap-sh-res rt-unary-op-p rt-binary-op-p
+         rt-view-op-p view-op-layout matmul-op-needs-bcast-p matmul-bcast-layout fmt-copy-strided
+         fmt-cuda-launch format-launch-prefix unwrap-scalar-arg ref-reg-index validate-inputs-loop
+         collect-donate-handles is-view-op-node-p collect-fast-input-hs caught-msg uniform-const-val-loop
+         plan-const-fill-line build-node-map-loop collect-io-nodes-loop build-direct-steps-loop
+         wrap-output-tensors)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scalar wire formatting and i64 list helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the lowercase hexadecimal digit string for a 4-bit nibble in [0, 15].
+  (def- hex-nibble ((v i64)) -> str
+    (string-ref "0123456789abcdef" (fxand v 15)))
+
+  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string.
+  (def- u16-to-hex4 ((v i64)) -> str
+    (let ((u (fxand v 65535)))
+      (cat (hex-nibble (fxshr u 12))
+           (hex-nibble (fxshr u 8))
+           (hex-nibble (fxshr u 4))
+           (hex-nibble u))))
+
+  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
+  (def- u32-to-hex8 ((v i64)) -> str
+    (let ((u (num/u32-mask v)))
+      (cat (hex-nibble (fxshr u 28))
+           (hex-nibble (fxshr u 24))
+           (hex-nibble (fxshr u 20))
+           (hex-nibble (fxshr u 16))
+           (hex-nibble (fxshr u 12))
+           (hex-nibble (fxshr u 8))
+           (hex-nibble (fxshr u 4))
+           (hex-nibble u))))
+
+  ;; Converts an Alien numeric or boolean value to f64.
+  (def to-f64 ((v any)) -> f64
+    (cond
+      ((f64p v) v)
+      ((numberp v) (f64 v))
+      ((eq v t) 1.0)
+      ((null v) 0.0)
+      (t (error "fuse_rt: cannot convert value to f64"))))
+
+  ;; Formats a scalar value for the V1 FILL or KERNEL_LAUNCH wire protocol.
+  (def format-wire-scalar ((dt sym) (val any)) -> (pair sym str)
+    (cond
+      ((eq dt 'f16)
+       (cons 'ok (cat "0x" (u16-to-hex4 (bc/f16-to-bits (to-f64 val))))))
+      ((eq dt 'bf16)
+       (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits (to-f64 val))))))
+      ((eq dt 'f32)
+       (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits (to-f64 val))))))
+      ((eq dt 'f64)
+       (let ((bits (bc/f64-to-bits (to-f64 val))))
+         (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits))))))
+      ((eq dt 'bool)
+       (cons 'ok (if (or (null val) (and (numberp val) (fx= val 0))) "0" "1")))
+      (t (cons 'ok (str val)))))
+
+  ;; Formats the zero scalar literal for allocating a kernel output buffer via FILL.
+  (def format-zero-scalar ((dt sym)) -> (pair sym str)
+    (cond
+      ((or (eq dt 'f16) (eq dt 'bf16)) (cons 'ok "0x0000"))
+      ((eq dt 'f32) (cons 'ok "0x00000000"))
+      ((eq dt 'f64) (cons 'ok "0x0000000000000000"))
+      ((eq dt 'bool) (cons 'ok "0"))
+      ((or (eq dt 'i32) (eq dt 'u32) (eq dt 'i64) (eq dt 'u64) (eq dt 'u8))
+       (cons 'ok "0"))
+      (t (cons 'err (cat "format-zero-scalar: unsupported dtype: " (str dt))))))
+
+  ;; Formats the unit (1) scalar literal for CUDA arange step arguments.
+  (def format-one-scalar ((dt sym)) -> (pair sym str)
+    (cond
+      ((eq dt 'f16) (cons 'ok "0x3c00"))
+      ((eq dt 'bf16) (cons 'ok "0x3f80"))
+      ((eq dt 'f32) (cons 'ok "0x3f800000"))
+      ((eq dt 'f64) (cons 'ok "0x3ff0000000000000"))
+      ((eq dt 'bool) (cons 'ok "1"))
+      ((or (eq dt 'i32) (eq dt 'u32) (eq dt 'i64) (eq dt 'u64) (eq dt 'u8))
+       (cons 'ok "1"))
+      (t (cons 'err (cat "format-one-scalar: unsupported dtype: " (str dt))))))
+
+  ;; Appends batch KERNEL_LAUNCH scalar tokens ("s:i64:<v>") onto reversed acc.
+  (def fmt-i64-scalar-args-acc ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (fmt-i64-scalar-args-acc (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
+
+  ;; Joins a list of i64 integers with separator sep.
+  (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (join-ints-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Formats a list of i64 values separated by sep.
+  (def join-ints ((xs (list i64)) (sep str)) -> str
+    (string-join (join-ints-loop xs nil) sep))
+
+  ;; Tail-recursively collects the first k elements of a list of i64 into reversed acc.
+  (def- list-take-i64-loop ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= k 0) (null xs))
+      (reverse acc)
+      (list-take-i64-loop (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Returns the first k elements of a list of i64.
+  (def list-take-i64 ((xs (list i64)) (k i64)) -> (list i64)
+    (list-take-i64-loop xs k nil))
+
+  ;; Drops the first k elements of a list of i64.
+  (def list-drop-i64 ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null xs))
+      xs
+      (list-drop-i64 (cdr xs) (fx- k 1))))
+
+  ;; Returns the element at index idx in a list of i64.
+  (def list-nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (list-nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Normalizes a 1-to-3 element dimension list into (dx dy dz) without nth scans.
+  (def norm-dims3 ((dims (list i64))) -> (list i64)
+    (if (null dims)
+      (list 1 1 1)
+      (let ((d0 (car dims))
+            (r1 (cdr dims)))
+        (if (null r1)
+          (list d0 1 1)
+          (let ((d1 (car r1))
+                (r2 (cdr r1)))
+            (if (null r2)
+              (list d0 d1 1)
+              (list d0 d1 (car r2))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shape, view, and op-classification helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Widens a typed shape result pair for gradual-mode lowering dispatch.
+  (def unwrap-sh-res ((r any)) -> (pair sym any)
+    r)
+
+  ;; Returns t iff op is a same-shape unary elementwise rt-op (EW_UNARY on CPU, the unary kernel on CUDA).
+  (def rt-unary-op-p ((op sym)) -> bool
+    (or (eq op 'neg) (eq op 'abs) (eq op 'exp) (eq op 'log)
+        (eq op 'sqrt) (eq op 'rsqrt) (eq op 'tanh) (eq op 'sigmoid)
+        (eq op 'relu) (eq op 'silu) (eq op 'gelu) (eq op 'sin) (eq op 'cos)))
+
+  ;; Returns t iff op is a binary elementwise arithmetic or comparison rt-op.
+  (def rt-binary-op-p ((op sym)) -> bool
+    (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
+        (eq op 'pow) (eq op 'max) (eq op 'min)
+        (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
+
+  ;; Returns t iff op is a strided view rt-op lowered as a copy-strided materialization.
+  (def rt-view-op-p ((op sym)) -> bool
+    (or (eq op 'transpose) (eq op 'permute) (eq op 'slice) (eq op 'expand)))
+
+  ;; Computes (ok shape strides offset) for a view op over contiguous src-sh, or (err . message).
+  (def view-op-layout ((op sym) (src-sh (list i64)) (attrs any)) -> (pair sym any)
+    (let* ((src-st (sh/shape-contiguous-strides src-sh))
+           (vr (unwrap-sh-res
+                 (cond
+                   ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
+                   ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
+                   ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
+                   (t (sh/shape-expand src-sh src-st (car attrs)))))))
+      (if (not (eq (car vr) 'ok))
+        (cons 'err (cat "ml-exec-compiled!: view op failed: " (cdr vr)))
+        (let ((info (cdr vr)))
+          (cons 'ok (list (car info) (car (cdr info)) (if (eq op 'slice) (car (cdr (cdr info))) 0)))))))
+
+  ;; Returns true if a matmul operand requires batch-dimension broadcasting.
+  (def matmul-op-needs-bcast-p ((src-shape (list i64)) (batch-shape (list i64))) -> bool
+    (let* ((rank (sh/shape-rank src-shape))
+           (src-bshape (list-take-i64 src-shape (fx- rank 2))))
+      (not (equal src-bshape batch-shape))))
+
+  ;; Returns nil when contiguous src-shape already carries batch-shape, else the matmul operand broadcast layout
+  ;; (ok shape strides ...) for target batch-shape x (rows cols), or (err . message).
+  (def matmul-bcast-layout ((src-shape (list i64)) (batch-shape (list i64)) (rows i64) (cols i64)) -> any
+    (if (not (matmul-op-needs-bcast-p src-shape batch-shape))
+      nil
+      (let ((er (unwrap-sh-res (sh/shape-expand src-shape (sh/shape-contiguous-strides src-shape)
+                                                (append batch-shape (list rows cols))))))
+        (if (eq (car er) 'ok)
+          er
+          (cons 'err (cat "ml-exec-compiled!: matmul broadcast failed: " (cdr er)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Batch op-line formatting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats a COPY_STRIDED batch op line (handling rank-0 scalars as shape (1)).
+  (def fmt-copy-strided ((in-ref str)
+                          (in-off i64)
+                          (shape (list i64))
+                          (in-strides (list i64))
+                          (out-numel i64)
+                          (out-off i64)
+                          (out-strides (list i64))) -> str
+    (let* ((is-scalar (null shape))
+           (sh-u (if is-scalar (list 1) shape))
+           (ist-u (if is-scalar (list 1) in-strides))
+           (ost-u (if is-scalar (list 1) out-strides)))
+      (string-join (list "COPY_STRIDED"
+                         in-ref
+                         (str (length sh-u))
+                         (str in-off)
+                         (join-ints sh-u ",")
+                         (join-ints ist-u ",")
+                         (str out-numel)
+                         (str out-off)
+                         (join-ints ost-u ","))
+                   " ")))
+
+  ;; Formats an async unchecked batch KERNEL_LAUNCH line for kid with grid/block dims and arg tokens.
+  (def fmt-cuda-launch ((kid i64)
+                         (gd (list i64))
+                         (bd (list i64))
+                         (arg-toks (list str))) -> str
+    (let ((g1 (cdr gd))
+          (b1 (cdr bd)))
+      (string-join (append (list "KERNEL_LAUNCH" (str kid)
+                                 (str (car gd)) (str (car g1)) (str (car (cdr g1)))
+                                 (str (car bd)) (str (car b1)) (str (car (cdr b1)))
+                                 "0" (str (len arg-toks)))
+                           arg-toks)
+                   " ")))
+
+  ;; Formats a static KERNEL_LAUNCH prefix string once at compile time.
+  (def format-launch-prefix ((kid i64)
+                              (gd (list i64))
+                              (bd (list i64))
+                              (chk-s str)
+                              (nargs i64)) -> str
+    (let* ((g1 (cdr gd))
+           (b1 (cdr bd)))
+      (string-join (list "KERNEL_LAUNCH"
+                         (str kid)
+                         (str (car gd))
+                         (str (car g1))
+                         (str (car (cdr g1)))
+                         (str (car bd))
+                         (str (car b1))
+                         (str (car (cdr b1)))
+                         chk-s
+                         (str nargs))
+                   " ")))
+
+  ;; Unwraps a scalar arg that may be a raw value or a (dtype val) / (dtype . val) pair.
+  (def unwrap-scalar-arg ((v any)) -> any
+    (cond
+      ((and (pairp v) (symbolp (car v)))
+       (if (pairp (cdr v)) (car (cdr v)) (cdr v)))
+      (t v)))
+
+  ;; Parses register index from "r:<idx>" or returns -1 if ref is not a batch register.
+  (def ref-reg-index ((ref str)) -> i64
+    (if (s/starts-with ref "r:")
+      (let ((v (s/parse-int-strict (sub ref 2 (len ref)))))
+        (if (null v) -1 v))
+      -1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Input validation and constant classification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates that input-tensors match input-specs in count, dtype, and shape.
+  (def validate-inputs-loop ((specs (list any)) (ts (list ten/Tensor)) (idx i64)) -> (pair sym any)
+    (cond
+      ((and (null specs) (null ts)) (cons 'ok t))
+      ((or (null specs) (null ts))
+       (cons 'err "ml-exec-compiled!: input tensor count mismatch"))
+      (t
+       (let* ((sp (car specs))
+              (tn (car ts))
+              (exp-dt (car (cdr sp)))
+              (exp-sh (car (cdr (cdr sp)))))
+         (cond
+           ((not (eq (ten/tensor-dtype tn) exp-dt))
+            (cons 'err (cat "ml-exec-compiled!: input " (str idx) " dtype mismatch: expected "
+                            (str exp-dt) " got " (str (ten/tensor-dtype tn)))))
+           ((not (equal (ten/tensor-shape tn) exp-sh))
+            (cons 'err (cat "ml-exec-compiled!: input " (str idx) " shape mismatch: expected "
+                            (str exp-sh) " got " (str (ten/tensor-shape tn)))))
+           (t (validate-inputs-loop (cdr specs) (cdr ts) (fx+ idx 1))))))))
+
+  ;; Extracts rt-handle integers from donate-tensors list.
+  (def collect-donate-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)
+    (if (null ts)
+      (cons 'ok (reverse acc))
+      (let ((t (car ts)))
+        (if (ten/tensor-is-rt-p t)
+          (collect-donate-handles (cdr ts) (cons (ten/tensor-rt-handle t) acc))
+          (cons 'err "ml-exec-compiled!: donate tensor is not backed by rt-handle")))))
+
+  ;; Returns true if tensor node is a view op (transpose/permute/slice/expand/reshape).
+  (def is-view-op-node-p ((node any)) -> bool
+    (if (and (pairp node) (eq (car node) 'op))
+      (let ((op (car (cdr node))))
+        (or (eq op 'transpose)
+            (eq op 'permute)
+            (eq op 'slice)
+            (eq op 'expand)
+            (eq op 'reshape)))
+      nil))
+
+  ;; Collects contiguous offset-0 non-view rt-handles for fast PLAN_RUN dispatch, or returns nil if fallback needed.
+  (def collect-fast-input-hs ((ts (list ten/Tensor)) (acc (list i64))) -> (? (list i64))
+    (if (null ts)
+      (reverse acc)
+      (let ((t (car ts)))
+        (if (and (ten/tensor-is-rt-p t)
+                 (ten/tensor-contiguous-p t)
+                 (fx= (ten/tensor-offset t) 0)
+                 (not (is-view-op-node-p (ten/tensor-node t))))
+          (collect-fast-input-hs (cdr ts) (cons (ten/tensor-rt-handle t) acc))
+          nil))))
+
+  ;; Returns the message of a value caught by xa-try.
+  (def caught-msg ((e any)) -> str
+    (if (stringp e) e (format-sexp e)))
+
+  ;; Returns t iff x and v0 fill to the same bits: equal values with the same zero sign (equal alone
+  ;; treats -0.0 and 0.0 as one value, which would fold [0.0, -0.0] into a single +0.0 FILL).
+  (def- same-const-p ((x any) (v0 any)) -> bool
+    (and (equal x v0)
+         (or (not (f64p x)) (not (f64p v0)) (not (f64= x 0.0))
+             (f64= (f64/ 1.0 x) (f64/ 1.0 v0)))))
+
+  ;; Returns t iff every element of xs is the same FILL constant as v0.
+  (def uniform-const-val-loop ((xs (list any)) (v0 any)) -> bool
+    (cond
+      ((null xs) t)
+      ((same-const-p (car xs) v0) (uniform-const-val-loop (cdr xs) v0))
+      (t nil)))
+
+  ;; Returns (ok . "FILL <dtype> <n> <wire>") when const tensor ct holds one repeated value (up to 4096
+  ;; elements), else (err . reason).
+  (def plan-const-fill-line ((ct ten/Tensor)) -> (pair sym any)
+    (let* ((dt (ten/tensor-dtype ct))
+           (n (ten/tensor-numel ct))
+           (vals (if (and (ten/tensor-is-pure-p ct) (fx> n 0) (fx<= n 4096))
+                   (ten/tensor-to-list ct)
+                   nil))
+           (rf (if (and (pairp vals) (uniform-const-val-loop (cdr vals) (car vals)))
+                 (format-wire-scalar dt (car vals))
+                 (cons 'err "non-uniform"))))
+      (if (eq (car rf) 'ok)
+        (cons 'ok (cat "FILL " (str dt) " " (str n) " " (cdr rf)))
+        rf)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Graph node indexing and output wrapping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds an idx -> MlNode map for fast node metadata lookup.
+  (def build-node-map-loop ((nodes (list gr/MlNode)) (m any)) -> any
+    (if (null nodes)
+      m
+      (let ((nd (car nodes)))
+        (build-node-map-loop (cdr nodes) (put m (gr/mlnode-idx nd) nd)))))
+
+  ;; Collects input and const nodes once at compile time to avoid full-graph scans per execution.
+  (def collect-io-nodes-loop ((nodes (list gr/MlNode))
+                               (ins-acc (list gr/MlNode))
+                               (consts-acc (list gr/MlNode))) -> (pair (list gr/MlNode) (list gr/MlNode))
+    (if (null nodes)
+      (cons (reverse ins-acc) (reverse consts-acc))
+      (let* ((nd (car nodes))
+             (kind (gr/mlnode-kind nd)))
+        (cond
+          ((eq kind 'input)
+           (collect-io-nodes-loop (cdr nodes) (cons nd ins-acc) consts-acc))
+          ((eq kind 'const)
+           (collect-io-nodes-loop (cdr nodes) ins-acc (cons nd consts-acc)))
+          (t
+           (collect-io-nodes-loop (cdr nodes) ins-acc consts-acc))))))
+
+  ;; Builds a direct rt-op FusedPlan (skipping small-cluster C11 software-SIMT kernels on CPU).
+  (def build-direct-steps-loop ((nodes (list gr/MlNode)) (sidx i64) (acc (list fu/FusedStep))) -> (list fu/FusedStep)
+    (if (null nodes)
+      (reverse acc)
+      (let ((nd (car nodes)))
+        (if (eq (gr/mlnode-kind nd) 'op)
+          (build-direct-steps-loop (cdr nodes) (fx+ sidx 1)
+                                   (cons (fu/make-fusedstep sidx 'rt-op nil nil nil nil nil nil nil nil nd) acc))
+          (build-direct-steps-loop (cdr nodes) sidx acc)))))
+
+  ;; Wraps returned runtime handles into realized Tensors matching each output node.
+  (def wrap-output-tensors ((out-idxs (list i64))
+                             (node-map any)
+                             (hs (list i64))
+                             (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null out-idxs)
+      (reverse acc)
+      (let* ((nd (get node-map (car out-idxs)))
+             (h (car hs))
+             (rt-t (ten/tensor-from-rt-handle h (gr/mlnode-dtype nd) (gr/mlnode-shape nd))))
+        (wrap-output-tensors (cdr out-idxs) node-map (cdr hs) (cons rt-t acc))))))
