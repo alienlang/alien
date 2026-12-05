@@ -505,7 +505,7 @@
       b-avx2)
     (build-rt-variant! "clang.par ASan+UBSan -march=native"
       (list clang-par "-std=c11" "-O1" "-march=native" "-g" "-fsanitize=address,undefined"
-            "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"
+            "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"
             "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
             "ext/ml/alien_ml_rt.c" "-o" b-asan "-pthread" "-ldl" "-lm")
       b-asan)
@@ -1985,14 +1985,59 @@
     (print "  [OK] M9-6: Masked and NaN scores match expectations in SIMT and PTX; sm_80/sm_90 zero spills")
     t))
 
+;; Checks all f32 lanes, including the sign of zero, against a uniform reference.
+(def- sdpa-uniform-bits-p ((v f32-vec) (bits i64) (i i64)) -> bool
+  (cond
+    ((fx= i (f32-vec-len v)) t)
+    ((fx= (bc/f32-to-bits (f32-vec-ref v i)) bits)
+     (sdpa-uniform-bits-p v bits (fx+ i 1)))
+    (t nil)))
+
+;; Checks every lane of one heap-scratch SDPA result against its exact reference.
+(def- check-sdpa-uniform! ((sess rt/RtSession) (label str) (h i64) (n i64) (value f64)) -> bool (!io !fs-ro !net !try)
+  (let ((v (assert-ok label (rt/rt-download-f32 sess h))))
+    (assert-eq (cat label " size") n (f32-vec-len v))
+    (assert-true (cat label " exact f32 bits") (sdpa-uniform-bits-p v (bc/f32-to-bits value) 0))))
+
+;; Exercises heap scratch below the parallel cutoff, with equal worker counts, and with fewer query rows.
+;; Equal logits give P=1/Sk, so power-of-two Sk gives exact forward and gradient references.
+(def- test-sdpa-heap-scratch! ((sess rt/RtSession) (sq i64) (sk i64) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nq (fx* sq d))
+         (nk (fx* sk d))
+         (q (assert-ok "SDPA q" (rt/rt-fill sess 'f32 nq 1.0)))
+         (k (assert-ok "SDPA k" (rt/rt-fill sess 'f32 nk 2.0)))
+         (v (assert-ok "SDPA v" (rt/rt-fill sess 'f32 nk 3.0)))
+         (dy (assert-ok "SDPA dout" (rt/rt-fill sess 'f32 nq 4.0)))
+         (dims (cat " 1 " (str sq) " " (str sk) " " (str d) " 0 0.125"))
+         (qkv (cat "h:" (str q) " h:" (str k) " h:" (str v)))
+         (bwd (cat "h:" (str dy) " " qkv " r:0" dims))
+         (hs (assert-ok "large SDPA batch"
+               (rt/rt-batch-run sess nil '(0 1 2 3)
+                 (list (cat "CPU_SDPA_FWD " qkv dims)
+                       (cat "CPU_SDPA_BWD_Q " bwd)
+                       (cat "CPU_SDPA_BWD_KV " bwd " 0")
+                       (cat "CPU_SDPA_BWD_KV " bwd " 1"))))))
+    (check-sdpa-uniform! sess "SDPA out" (nth 0 hs) nq 3.0)
+    (check-sdpa-uniform! sess "SDPA dQ" (nth 1 hs) nq 0.0)
+    (check-sdpa-uniform! sess "SDPA dK" (nth 2 hs) nk 0.0)
+    (check-sdpa-uniform! sess "SDPA dV" (nth 3 hs) nk (f64/ (f64 (fx* 4 sq)) (f64 sk)))
+    (free-hs-loop! sess (append (list q k v dy) hs))))
+
 ;; Runs each added CPU numerical check in a clean runtime session.
 (def- test-runtime-boundaries! ((tmpdir str) (bin str) (impl str) (tag str) (threads i64)) -> bool (!io !fs !fs-ro !net !exec !try)
-  ;; One worker keeps all nine columns together for the 4x4, 4x2, and 1x4 tiles,
-  ;; and schedules 8/2 GQA by KV head rather than by Q head.
+  ;; Single-worker runs keep all nine columns together for the 4x4, 4x2, and 1x4 tiles.
+  ;; The four-worker sanitizer runs also exercise SDPA sharding and paged-attention GQA.
   (let* ((log (sh/path-join tmpdir (cat tag "-boundary.log")))
          (wrapper (make-env-wrapper! (sh/path-join tmpdir (cat tag "-boundary.sh")) bin impl threads log))
          (sess (assert-ok "boundary rt start" (rt/rt-start wrapper "cpu")))
          (res (xa-try (lambda ()
+                        (if (or (equal tag "asan-ubsan") (equal tag "tsan"))
+                          (progn
+                            (test-sdpa-heap-scratch! sess 1 1024 64)  ; Serial below the work cutoff.
+                            (test-sdpa-heap-scratch! sess 8 1024 64)  ; Both passes can use all four workers.
+                            (test-sdpa-heap-scratch! sess 3 2048 128) ; Three query workers, four KV workers.
+                            (print (cat "  [OK] M9-5: SDPA heap scratch, bit-exact fwd/dQ/dK/dV, including Sq=3 Sk=2048 D=128 (" tag ")")))
+                          nil)
                         (test-subnormal-quant! sess)
                         (test-wide-quant! sess 'q8_0 33 nil)
                         (test-wide-quant! sess 'q4_g32 32 nil)
@@ -2124,7 +2169,10 @@
 
 ;; Runs the complete M9-A quantization, PagedAttention, hardening, and certifying PTX suite.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((tmpdir (sh/mktemp-dir "m9-quant-paged"))
+  (let* ((ptxas-bin (ta/resolve-cuda-tool "ptxas"))
+         (_ptxas (assert-true "ALIEN_ML_PTXAS must name a trusted absolute executable"
+                   (or (not (null ptxas-bin)) (equal (sh/getenv-or "ALIEN_ML_PTXAS" "") ""))))
+         (tmpdir (sh/mktemp-dir "m9-quant-paged"))
          (_td (assert-true "mktemp-dir succeeded" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
          (run-res
           (xa-try
@@ -2133,8 +2181,7 @@
               (let* ((bins (test-rt-builds! tmpdir))
                      (b-native (nth 0 bins))
                      (b-asan (nth 3 bins))
-                     (b-tsan (nth 4 bins))
-                     (ptxas-bin (ta/resolve-cuda-tool "ptxas")))
+                     (b-tsan (nth 4 bins)))
                 (print "M9-2: Cross-SIMD parity (scalar | avx2 | avx512) for q8_0, q8_vnni, q4_g32/g64/g128...")
                 (test-cross-simd-qgemm! tmpdir b-native)
                 (if (strx/contains (sh/read-file-or "/proc/cpuinfo" "") " avx512f ")
@@ -2159,13 +2206,15 @@
                 (test-paged-attn-parity! b-native)
                 (print "M9-5: Hostile ASan+UBSan fuzzing (50 cases) + TSan multi-threaded RtPool...")
                 (test-hostile-asan-fuzz! tmpdir b-asan)
-                (test-runtime-boundaries! tmpdir b-asan "auto" "asan-ubsan" 1)
+                (test-runtime-boundaries! tmpdir b-asan "auto" "asan-ubsan" 4)
                 (test-tsan-concurrency! tmpdir b-tsan)
                 (test-runtime-boundaries! tmpdir b-tsan "auto" "tsan" 4)
-                (print "M9-6: Certifying Triton PTX (tile-q8-gemv, tile-q4-gemv, tile-paged-attn-decode)...")
-                (assert-true "trusted ptxas is required" (stringp ptxas-bin))
-                (test-certifying-triton-ptx! tmpdir b-native ptxas-bin)
-                (test-paged-ptx-boundaries! tmpdir ptxas-bin)
+                (if (null ptxas-bin)
+                  (print "[SKIP] M9-6: ptxas not found")
+                  (progn
+                    (print "M9-6: Certifying Triton PTX (tile-q8-gemv, tile-q4-gemv, tile-paged-attn-decode)...")
+                    (test-certifying-triton-ptx! tmpdir b-native ptxas-bin)
+                    (test-paged-ptx-boundaries! tmpdir ptxas-bin)))
                 (test-tile-geometry-and-score-edges)
                 0)))))
     (sh/rm-rf tmpdir)
