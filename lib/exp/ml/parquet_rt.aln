@@ -1,15 +1,20 @@
 ;;; CPU daemon client for projected Parquet row groups and Arrow IPC RecordBatches.
 ;;; Open a file, build a pq/columnar-plan from columnarfile-columns, and read at
 ;;; absolute row offsets. Advance by columnarbatch-rows, which can be smaller
-;;; than requested at a physical boundary. Free each batch (or use a daemon
-;;; epoch), then close the file. Do not modify/truncate files while open.
+;;; than requested at a physical boundary or a 65,536-row Parquet decode
+;;; window. Free each batch (or use a daemon epoch), then close the file.
+;;; Keep the input immutable while open; a size change or short read is an error.
 ;;;
 ;;; Reads Parquet PLAIN/dictionary with UNCOMPRESSED/SNAPPY pages, and
 ;;; uncompressed Arrow IPC V4/V5 without dictionaries. Null lists are emitted
 ;;; as empty (Arrow requires an empty stored span). Selected null scalars or
-;;; items, and nested structs, are not supported.
-;;; Limits: 8 open files, 64 columns/projections, 1,048,576 requested rows,
-;;; and 256 MiB of Parquet decode cache or output buffers per request.
+;;; items, unsigned leaves, and nested structs are not supported.
+;;; Limits: 8 open files, 64 columns/projections, 65,536 physical groups per
+;;; file, and 1,048,576 requested rows. Parquet does not cap rows per group;
+;;; pages are limited to 64 MiB compressed/uncompressed and 8,388,608 cells.
+;;; Arrow reads one body per RecordBatch (at most 8,388,608 rows, also the
+;;; per-FieldNode limit). Each reader has a 256 MiB input/decode budget
+;;; including metadata; output buffers have a separate 256 MiB batch budget.
 (module exp.ml.parquet_rt
   (import exp.str :as s)
   (import exp.ml.parquet :as pq)
@@ -69,7 +74,7 @@
                     (cons 'ok (make-columnarfile sess verb h rows (cdr cols)))
                     (cons 'err "invalid columnar schema"))))))))))
 
-  ;; Maps a regular immutable input file and discovers its schema; the path is daemon-local.
+  ;; Opens a regular immutable input file and discovers its schema; the path is daemon-local.
   (def columnar-open! ((sess rt/RtSession) (format sym) (path str)) -> (pair sym any) (!io !net !try)
     (if (or (not (pq/columnar-format-valid-p format)) (fx= (len path) 0) (fx> (len path) 4095)
             (fx>= (string-find path (bytes-byte 0) 0) 0))
@@ -82,7 +87,7 @@
               (progn (rt/rt-rpc sess (cat verb "_CLOSE " (str (cdr r)))) file)
               file))))))
 
-  ;; Releases mmap and row-group scratch without invalidating previously returned tensors.
+  ;; Releases the reader and its decode buffers without invalidating previously returned tensors.
   (def columnar-close! ((file ColumnarFile)) -> (pair sym any) (!io !net !try)
     (rt/rt-rpc (columnarfile-session file)
                (cat (columnarfile-verb file) "_CLOSE " (str (columnarfile-handle file)))))
@@ -124,7 +129,7 @@
                           (if (fx= d 0) nil (ten/tensor-from-rt-handle h 'f32 (list rows d)))
                           (map) (map) (if (fx= h 0) nil (list h)))))))))
 
-  ;; Reads at an absolute row cursor, returning at most want rows from one physical group.
+  ;; Reads at an absolute row cursor, returning at most want rows from one group/window.
   ;; Reuse a plan built against this file's schema; advance by the returned row count.
   (def columnar-read-batch! ((file ColumnarFile) (plan pq/ColumnarPlan) (row i64) (want i64)) -> (pair sym any) (!io !net !try)
     (cond
