@@ -148,11 +148,27 @@
                             (and (equal name "t16_guard_headroom") (fx= workers 1))))
          (env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
          (env1 (if small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0) env0))
-         (env (if budget1-p (cons (cons "ALIEN_ACR_BUDGET" "1") env1) env1))
+         (t56-p (equal name "t56_acr_io_uring_reactor"))
+         (migration-p (equal tier "O2 migrate"))
+         (base-env (if budget1-p (cons (cons "ALIEN_ACR_BUDGET" "1") env1) env1))
+         (probe (if t56-p (run-fixture-bin bin nil (list (cons "T56_PROBE_ONLY" "1")) 10) nil))
+         (ring-p (and t56-p (fx= (at probe 0) 0) (equal (s/trim (at probe 1)) "1")))
+         (env (if t56-p
+                (append (list (cons "ALIEN_ACR_IO_URING" "1")
+                              (cons "T56_PROBE_ONLY" "0")
+                              (cons "T56_REQUIRE_URING" "0")
+                              (cons "T56_MIGRATE" (if migration-p "1" "0"))
+                              (cons "ALIEN_ACR_TEST_URING_GEN" "2147483645")
+                              (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if migration-p "3" "0")))
+                        (if migration-p (cons (cons "ALIEN_ACR_REACTORS" "1") base-env) base-env))
+                base-env))
          (args (if budget1-p (list "--gc-size" "65536") nil))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1 GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
-         (res (run-fixture-bin bin args env 60))
+         (probe-failed (and t56-p (not (fx= (at probe 0) 0))))
+         (res (cond (probe-failed probe)
+                    ((and migration-p (not ring-p)) (vec 0 "[SKIP] io_uring_setup unavailable" "" 0))
+                    (t (run-fixture-bin bin args env 60))))
          (rc (at res 0))
          (out (at res 1))
          (err (at res 2))
@@ -161,7 +177,9 @@
       ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-         (cons (record-pass tly (cat tag " (" (str ms) " ms)")) (put outputs key out))))
+         (let ((fallback-p (and t56-p (s/contains out "backend=epoll-fallback"))))
+           (cons (record-pass tly (cat tag (if fallback-p " [fallback]" "") " (" (str ms) " ms)"))
+                 (put outputs key out)))))
       ((and (fx= rc 0) (s/contains out "[SKIP] "))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
@@ -596,6 +614,7 @@
                                  "t18_acr_proc_readline"
                                  "t51_acr_churn_fastpath"
                                  "t54_acr_dio_hol_isolation"
+                                 "t56_acr_io_uring_reactor"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"
