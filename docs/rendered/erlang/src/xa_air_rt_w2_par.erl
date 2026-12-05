@@ -9105,6 +9105,10 @@ xa_air_rt_w2p_pool_routines() ->
                         [
                             linux,
                             ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0], [break]]
+                        ],
+                        [
+                            android,
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0], [break]]
                         ]
                     ],
                     [
@@ -9341,6 +9345,14 @@ xa_air_rt_w2p_pool_routines() ->
                                                         [static, ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]],
                                                         [
                                                             linux,
+                                                            [
+                                                                'if',
+                                                                ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0],
+                                                                ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            android,
                                                             [
                                                                 'if',
                                                                 ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0],
@@ -9628,17 +9640,17 @@ xa_air_rt_w2p_pool_routines() ->
                                             [dp, ptr, ['i64->ptr', ['+', descs, ['*', i, 40]]]],
                                             [blk, i64, [load, i64, dp, 0]],
                                             [tc, i64, ['+', blk, 2097152]],
+                                            [hout, i64, ['ptr->i64', [alloca, 8]]],
+                                            [tid, i64, [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_pool_worker_entry"], 0, tc, hout]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['>=', tid, 0],
                                             [
-                                                tid,
-                                                i64,
-                                                [
-                                                    call,
-                                                    "rt_pal_thread_spawn_tc",
-                                                    ['sym-addr', "rt_pool_worker_entry"],
-                                                    0,
-                                                    tc,
-                                                    ['ptr->i64', [alloca, 8]]
-                                                ]
+                                                'let',
+                                                [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, i, 4]]]]],
+                                                [store, i64, ep, 0, [load, i64, ['i64->ptr', hout], 0]],
+                                                [store, i64, ep, 8, tc]
                                             ]
                                         ],
                                         [

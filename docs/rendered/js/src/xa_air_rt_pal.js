@@ -2315,6 +2315,11 @@ function xaAirRtPalSyncNetRoutines() {
           [sym("if"), [sym("!="), sym("h"), 0n], [sym("call-ext-raw-void"), "pthread_join", 0n, sym("h"), 0n]],
           [sym("ret")]
         ],
+        [
+          sym("android"),
+          [sym("if"), [sym("!="), sym("h"), 0n], [sym("call-ext-raw-void"), "pthread_join", 0n, sym("h"), 0n]],
+          [sym("ret")]
+        ],
         [sym("portable"), [sym("ret")]]
       ]
     ],
@@ -2625,7 +2630,11 @@ function xaAirRtPalSyncNetRoutines() {
                   [sym("ret"), [sym("-"), 0n, [sym("call"), "rt_pal_map_os_errno", sym("rc1")]]]
                 ]
               ],
-              [sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0n, sym("attr_i"), 1n],
+              [
+                sym("if"),
+                [sym("!="), sym("entry_fn"), [sym("sym-addr"), "rt_pool_worker_entry"]],
+                [sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0n, sym("attr_i"), 1n]
+              ],
               [
                 sym("let"),
                 [
@@ -9394,6 +9403,83 @@ function xaAirRtPalLibRoutines() {
           ],
           [sym("ret")]
         ],
+        [
+          sym("android"),
+          [
+            sym("if"),
+            [
+              sym("!="),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]], 0n],
+              0n
+            ],
+            [
+              sym("let"),
+              [
+                [
+                  sym("nw"),
+                  sym("i64"),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]], 0n]
+                ],
+                [sym("tab"), sym("i64"), [sym("sym-addr"), "rt_lib_pool_thr"]],
+                [sym("i"), sym("i64"), 0n]
+              ],
+              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0n, 1n],
+              [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_wake_seq"]], 0n, 1n],
+              [
+                sym("sys-void"),
+                sym("futex"),
+                [sym("sym-addr"), "rt_pool_wake_seq"],
+                129n,
+                2147483647n,
+                0n,
+                0n,
+                0n
+              ],
+              [sym("if"), [sym(">"), sym("nw"), 8n], [sym("set!"), sym("nw"), 8n]],
+              [
+                sym("while"),
+                [sym("<"), sym("i"), sym("nw")],
+                [
+                  sym("let*"),
+                  [
+                    [sym("ep"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4n]]]],
+                    [sym("h"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 0n]],
+                    [sym("tc"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 8n]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("h"), 0n],
+                    [
+                      sym("progn"),
+                      [sym("call-void"), "rt_pal_thread_join", sym("h")],
+                      [sym("call-void"), "rt_lib_tc_free", sym("tc")],
+                      [sym("call-void"), "rt_pal_munmap_raw", [sym("-"), sym("tc"), 2097152n], 2097152n]
+                    ]
+                  ],
+                  [sym("store"), sym("i64"), sym("ep"), 0n, 0n],
+                  [sym("store"), sym("i64"), sym("ep"), 8n, 0n]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+              ],
+              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]], 0n, 0n],
+              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]], 0n, 0n],
+              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_stop"]], 0n, 0n]
+            ]
+          ],
+          [
+            sym("let"),
+            [
+              [
+                sym("sc"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_scratch"]], 0n]
+              ]
+            ],
+            [sym("call-void"), "rt_lib_free_scratch", sym("sc")],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_scratch"]], 0n, 0n]
+          ],
+          [sym("ret")]
+        ],
         [sym("portable"), [sym("ret")]]
       ]
     ],
@@ -9477,6 +9563,13 @@ function xaAirRtPalLibRoutines() {
               ]
             ]
           ],
+          [sym("call-void"), "rt_lib_stop_pool"],
+          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0n, 0n],
+          [sym("ret"), 0n]
+        ],
+        [
+          sym("android"),
+          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0n, 1n],
           [sym("call-void"), "rt_lib_stop_pool"],
           [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0n, 0n],
           [sym("ret"), 0n]
@@ -9725,9 +9818,9 @@ function xaAirRtPalLibRoutines() {
  * Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
  * packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
  * x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
- * ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
- * free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple and Android objects
- * only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
+ * ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+ * (store-release, last: a reaper or shutdown that sees it may free the TC and delete rt_lib_tc_key) and returns NULL.
+ * Appended to Apple and Android objects only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
  */
 function xaAirRtPalA64PthreadTrampIr() {
   return [
@@ -9756,12 +9849,12 @@ function xaAirRtPalA64PthreadTrampIr() {
     [sym("str-x"), 31n, 29n, 0n],
     [sym("stur-x"), 31n, 29n, -8n],
     [sym("blr"), 9n],
+    [sym("ldr-x"), 0n, 31n, 24n],
+    [sym("bl"), "rt_pal_pthread_trampoline_fini"],
     [sym("ldr-x"), 16n, 31n, 16n],
     [sym("add-i"), 16n, 16n, 192n],
     [sym("movz"), 17n, 1n, 0n],
     [sym("stlr-x"), 17n, 16n],
-    [sym("ldr-x"), 0n, 31n, 24n],
-    [sym("bl"), "rt_pal_pthread_trampoline_fini"],
     [sym("add-i"), 31n, 31n, 48n],
     [sym("ldp-post"), 27n, 28n, 31n, 2n],
     [sym("ldp-post"), 25n, 26n, 31n, 2n],
@@ -9778,9 +9871,9 @@ function xaAirRtPalA64PthreadTrampIr() {
  * Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
  * start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
  * sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
- * ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (a plain x86-64 store is a release
- * store; the reaper may free the TC only after this), clears the --lib TLS binding, restores the callee-saved
- * registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+ * ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+ * (a plain x86-64 store is a release store; last, since a reaper or shutdown that sees it may free the TC and delete
+ * rt_lib_tc_key), restores the callee-saved registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
  */
 function xaAirRtPalX64PthreadTrampIr() {
   return [
@@ -9807,11 +9900,11 @@ function xaAirRtPalX64PthreadTrampIr() {
     [20n, 0n],
     [59n, 0n],
     [11n, 4n, 16n],
+    [2n, 7n, 4n, 24n],
+    [9n, "rt_pal_pthread_trampoline_fini"],
     [2n, 10n, 4n, 16n],
     [4n, 11n, 1n],
     [3n, 10n, 192n, 11n],
-    [2n, 7n, 4n, 24n],
-    [9n, "rt_pal_pthread_trampoline_fini"],
     [11n, 4n, 40n],
     [19n, 15n],
     [19n, 14n],
