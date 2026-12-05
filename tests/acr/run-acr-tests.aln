@@ -223,6 +223,69 @@
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
 
+;; Run one compiled rt-qos fixture binary under an explicit worker count and environment override list.
+(def- run-rt-qos-cell ((tly Tally) (tag str) (bin str) (workers i64) (extra-env (list any)) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (let* ((env (cons (cons "ALIEN_ACR_WORKERS" (str workers)) extra-env))
+         (res (run-fixture-bin bin nil env 90))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2))
+         (ms (at res 3)))
+    (if (and (fx= rc 0) (s/contains out "PASS t46_acr_rt_qos"))
+      (progn
+        (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+        (record-pass tly (cat tag " W=" (str workers) " (" (str ms) " ms)")))
+      (record-fail tly (cat tag " W=" (str workers)) (cat "rc=" (str rc) " " (short-diag out err))))))
+
+;; Verify t46_acr_rt_qos in both opt-in modes (compile-time --acr-rt-qos flag and ALIEN_ACR_RT_QOS=1 env)
+;; across O1/O2 and W=1/W=4 under --strict-types.
+(def- run-stage-rt-qos ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
+    (record-skip tly "t46_acr_rt_qos: build/alien CLI not found")
+    (let* ((src "tests/acr/t46_acr_rt_qos.aln")
+           (bin-f1 (sh/path-join work-dir "t46_rt_qos_flag_o1"))
+           (bin-f2 (sh/path-join work-dir "t46_rt_qos_flag_o2"))
+           (bin-e1 (sh/path-join work-dir "t46_rt_qos_env_o1"))
+           (bin-e2 (sh/path-join work-dir "t46_rt_qos_env_o2"))
+           (env-flag (list (cons "T46_EXPECT" "flag") (cons "ALIEN_ACR_RT_QOS" "")))
+           (env-rt (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1")))
+           (cf1 (sh/exec-timeout 120 nil
+                  (list alien-cli "--acr" "--acr-rt-qos" "--strict-types" "--compiler" acr-comp
+                        "--lib-dir" "lib" "-O1" "--file" src "--bin" bin-f1) ""))
+           (t1 (if (fx= (at cf1 0) 0)
+                 (run-rt-qos-cell
+                   (run-rt-qos-cell tly "t46_acr_rt_qos [O1 strict --acr-rt-qos]" bin-f1 1 env-flag verbose)
+                   "t46_acr_rt_qos [O1 strict --acr-rt-qos]" bin-f1 4 env-flag verbose)
+                 (record-fail tly "compile t46_acr_rt_qos [O1 strict --acr-rt-qos]"
+                   (cat "rc=" (str (at cf1 0)) " " (short-diag (at cf1 1) (at cf1 2))))))
+           (cf2 (sh/exec-timeout 120 nil
+                  (list alien-cli "--acr" "--acr-rt-qos" "--strict-types" "--compiler" acr-comp
+                        "--lib-dir" "lib" "-O2" "--file" src "--bin" bin-f2) ""))
+           (t2 (if (fx= (at cf2 0) 0)
+                 (run-rt-qos-cell
+                   (run-rt-qos-cell t1 "t46_acr_rt_qos [O2 strict --acr-rt-qos]" bin-f2 1 env-flag verbose)
+                   "t46_acr_rt_qos [O2 strict --acr-rt-qos]" bin-f2 4 env-flag verbose)
+                 (record-fail t1 "compile t46_acr_rt_qos [O2 strict --acr-rt-qos]"
+                   (cat "rc=" (str (at cf2 0)) " " (short-diag (at cf2 1) (at cf2 2))))))
+           (ce1 (sh/exec-timeout 120 nil
+                  (list alien-cli "--acr" "--strict-types" "--compiler" acr-comp
+                        "--lib-dir" "lib" "-O1" "--file" src "--bin" bin-e1) ""))
+           (t3 (if (fx= (at ce1 0) 0)
+                 (run-rt-qos-cell
+                   (run-rt-qos-cell t2 "t46_acr_rt_qos [O1 strict env]" bin-e1 1 env-rt verbose)
+                   "t46_acr_rt_qos [O1 strict env]" bin-e1 4 env-rt verbose)
+                 (record-fail t2 "compile t46_acr_rt_qos [O1 strict env]"
+                   (cat "rc=" (str (at ce1 0)) " " (short-diag (at ce1 1) (at ce1 2))))))
+           (ce2 (sh/exec-timeout 120 nil
+                  (list alien-cli "--acr" "--strict-types" "--compiler" acr-comp
+                        "--lib-dir" "lib" "-O2" "--file" src "--bin" bin-e2) "")))
+      (if (fx= (at ce2 0) 0)
+        (run-rt-qos-cell
+          (run-rt-qos-cell t3 "t46_acr_rt_qos [O2 strict env]" bin-e2 1 env-rt verbose)
+          "t46_acr_rt_qos [O2 strict env]" bin-e2 4 env-rt verbose)
+        (record-fail t3 "compile t46_acr_rt_qos [O2 strict env]"
+          (cat "rc=" (str (at ce2 0)) " " (short-diag (at ce2 1) (at ce2 2))))))))
+
 ;; Run a list of module-importing ACR fixtures (t12, t13, ...) across O1/O2 and W=1/W=4, compiling each with
 ;; --strict-types when strict-p.
 (def- run-stage-lib-loop ((tly Tally) (acr-comp str) (alien-cli str)
@@ -573,6 +636,7 @@
                                     "t40_acr_crdt_swim"
                                     "t41_acr_wire_drivers"
                                     "t42_acr_sessions"
+                                    "t45_acr_hot_reload"
                                     "t_hunt_acr_cluster"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
@@ -582,7 +646,8 @@
              (t3a (car st3))
              (outputs (cdr st3))
              (t3b (run-stage-lib-loop t3a acr-comp stock-cli work-dir lib-fixtures verbose nil))
-             (t3 (run-stage-lib-loop t3b acr-comp stock-cli work-dir strict-fixtures verbose t))
+             (t3c (run-stage-lib-loop t3b acr-comp stock-cli work-dir strict-fixtures verbose t))
+             (t3 (run-stage-rt-qos t3c acr-comp stock-cli work-dir verbose))
              (t4 (run-stage-fairness-ablation t3 acr-comp work-dir))
              (t5 (cond
                    ((get opts "skip-parity")

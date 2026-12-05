@@ -181,13 +181,14 @@
 (def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
   (run-a64-lib-case-flags tly acr-comp alien-cli name workers tsecs verbose nil))
 
-;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien.
-(def- run-a64-lib-case-flags ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)
-                              (flags StrList)) -> Tally (!io !fs-ro !exec)
+;; Like run-a64-lib-case-flags, also passing environment overrides to the AArch64 child invocation.
+;; Check PASS before [SKIP] so an informational sub-skip (e.g. optional taskset) never masks a full PASS.
+(def- run-a64-lib-case-flags-env ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64)
+                                  (verbose bool) (flags StrList) (env (list any)) (tag-extra str)) -> Tally (!io !fs-ro !exec)
   (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-         (label (cat name " [aarch64 O1 via alien --acr" (if (null flags) "" " --strict-types") " --lib-dir lib]"))
+         (label (cat name " [aarch64 O1 via alien --acr" (if (null flags) "" " --strict-types") tag-extra " --lib-dir lib]"))
          (t0 (sys-time-ns))
-         (rr (sh/exec-timeout tsecs nil
+         (rr (sh/exec-timeout tsecs env
                (append (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp)
                        (append flags (list "--lib-dir" "lib" "--acr-workers" workers "--file" src)))
                ""))
@@ -197,16 +198,21 @@
          (out (at rr 1))
          (err (at rr 2)))
     (cond
-      ((and (fx= rc 0) (s/contains out "[SKIP] "))
-       (progn
-         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-         (record-skip tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
       ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
          (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
+      ((and (fx= rc 0) (s/contains out "[SKIP] "))
+       (progn
+         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+         (record-skip tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
       (t
        (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err)))))))
+
+;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien.
+(def- run-a64-lib-case-flags ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)
+                              (flags StrList)) -> Tally (!io !fs-ro !exec)
+  (run-a64-lib-case-flags-env tly acr-comp alien-cli name workers tsecs verbose flags nil ""))
 
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
@@ -444,10 +450,26 @@
               (t72 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t71 acr-comp alien-cli "t38_acr_quic_h3" "4" 180 verbose
                        (list "--strict-types"))
-                     t71)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t72 0))
-                     " FAIL=" (str (at t72 1)) " SKIP=" (str (at t72 2)) " ==="))
-         (if (fx= (at t72 1) 0) 0 1))))))
+                     t71))
+              (t73 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t72 acr-comp alien-cli "t45_acr_hot_reload" "4" 180 verbose
+                       (list "--strict-types"))
+                     t72))
+              (t74 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags-env t73 acr-comp alien-cli "t46_acr_rt_qos" "4" 180 verbose
+                       (list "--acr-rt-qos" "--strict-types")
+                       (list (cons "T46_EXPECT" "flag") (cons "ALIEN_ACR_RT_QOS" ""))
+                       " --acr-rt-qos")
+                     t73))
+              (t75 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags-env t74 acr-comp alien-cli "t46_acr_rt_qos" "4" 180 verbose
+                       (list "--strict-types")
+                       (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1"))
+                       " env")
+                     t74)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t75 0))
+                     " FAIL=" (str (at t75 1)) " SKIP=" (str (at t75 2)) " ==="))
+         (if (fx= (at t75 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

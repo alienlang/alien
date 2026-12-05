@@ -1127,6 +1127,7 @@
     (print "  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)")
     (print "  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
     (print "  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
+    (print "  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
     (print "  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     (print "  --target <triple>         Target OS/arch (default: x86-64-linux)")
@@ -1583,6 +1584,8 @@
          (xac-set-runtime (sub a 10 (len a)) rest opts))
         ((equal a "--acr-coop")
          (xac-parse-args-loop rest (put opts "acr-coop" t)))
+        ((equal a "--acr-rt-qos")
+         (xac-parse-args-loop rest (put opts "acr-rt-qos" t)))
         ((equal a "--acr-workers")
          (xac-take-acr-workers rest opts))
         ((xac-starts-with-p a "--acr-workers=")
@@ -3082,13 +3085,14 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   ((and (get opts "acr") (null (get opts "acr-fastpath")))
                    (let* ((coop (get opts "acr-coop"))
                           (o2 (get opts "o2"))
-                          (entry (cond
+                          (base (cond
                                    ((and is-a64 coop) "xa-acr-compile-a64-elf-coop-packed")
                                    ((and is-a64 o2) "xa-acr-compile-a64-elf-o2-packed")
                                    (is-a64 "xa-acr-compile-a64-elf-packed")
                                    (coop "xa-acr-compile-elf-coop-packed")
                                    (o2 "xa-acr-compile-elf-o2-packed")
-                                   (t "xa-acr-compile-elf-packed"))))
+                                   (t "xa-acr-compile-elf-packed")))
+                          (entry (if (get opts "acr-rt-qos") (xac-acr-rt-qos-entry base) base)))
                      (append (list compiler "--call" entry)
                              in-flags
                              tail)))
@@ -3780,6 +3784,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
   (let* ((acr-fp (and (get opts "acr")
                       (null (get opts "acr-coop"))
+                      (null (get opts "acr-rt-qos"))
                       (null (get opts "acr-workers"))
                       (null (get opts "no-actor-fastpath"))
                       (not (xac-a64-target-p opts))
@@ -7462,6 +7467,18 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
      (cons "assemble" "--assemble cannot be combined with --strict-types"))
     (t nil)))
 
+;; Map a stock ACR compile entry onto its `--acr-rt-qos` variant (mirrors xa-acr-rt-qos-entry in
+;; src/xa_acr_driver.aln), so the flag swaps exactly the compiler `--call` target and nothing else.
+(def xac-acr-rt-qos-entry ((base str)) -> str
+  (cond
+    ((equal base "xa-acr-compile-elf-packed") "xa-acr-compile-elf-rt-qos-packed")
+    ((equal base "xa-acr-compile-elf-o2-packed") "xa-acr-compile-elf-o2-rt-qos-packed")
+    ((equal base "xa-acr-compile-elf-coop-packed") "xa-acr-compile-elf-coop-rt-qos-packed")
+    ((equal base "xa-acr-compile-a64-elf-packed") "xa-acr-compile-a64-elf-rt-qos-packed")
+    ((equal base "xa-acr-compile-a64-elf-o2-packed") "xa-acr-compile-a64-elf-o2-rt-qos-packed")
+    ((equal base "xa-acr-compile-a64-elf-coop-packed") "xa-acr-compile-a64-elf-coop-rt-qos-packed")
+    (t (error (cat "--acr-rt-qos: no rt-qos variant of " base)))))
+
 ;; Reject invalid --acr option combinations and ACR-only flags used without --acr.
 (def xac-acr-conflict-err ((opts xac-Opts)) -> any
   (cond
@@ -7469,6 +7486,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
      (cond
        ((get opts "acr-coop")
         (cons "cli" "--acr-coop requires --acr (or --runtime acr)"))
+       ((get opts "acr-rt-qos")
+        (cons "cli" "--acr-rt-qos requires --acr (or --runtime acr)"))
        ((not (null (get opts "acr-workers")))
         (cons "cli" "--acr-workers requires --acr (or --runtime acr)"))
        ((get opts "no-actor-fastpath")

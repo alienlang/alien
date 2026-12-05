@@ -926,3 +926,149 @@
              (equal (at res 1) "acr-adapter: ASM call signature mismatch: rt_acr_probe_stub"))
       "acr-asm-signature-selftest ok (wrong arity rejected)"
       (error (cat "acr-asm-signature-selftest: unexpected result " (format-sexp res))))))
+
+;;; ============================================================================
+;;; 7. Opt-In Soft-Real-Time QoS (`--acr-rt-qos`, lib/acr_qos.aln)
+;;; ============================================================================
+
+;; True iff an argv-style token list requests the opt-in soft-real-time QoS build (`--acr-rt-qos`).
+(def xa-acr-rt-qos-flag-p (args)
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--acr-rt-qos") t)
+    (t (xa-acr-rt-qos-flag-p (cdr args)))))
+
+;; Remove every `--acr-rt-qos` token so the remaining argv reaches the stock ACR entry unchanged.
+(def xa-acr-rt-qos-strip-flag (args acc)
+  (cond
+    ((null args) (reverse acc))
+    ((equal (car args) "--acr-rt-qos") (xa-acr-rt-qos-strip-flag (cdr args) acc))
+    (t (xa-acr-rt-qos-strip-flag (cdr args) (cons (car args) acc)))))
+
+;; Map a stock ACR compile entry onto its `--acr-rt-qos` variant, or nil for any other entry,
+;; so a driver that sees the flag swaps exactly one `--call` target and nothing else.
+(def xa-acr-rt-qos-entry (base)
+  (cond
+    ((equal base "xa-acr-compile-elf-packed") "xa-acr-compile-elf-rt-qos-packed")
+    ((equal base "xa-acr-compile-elf-o2-packed") "xa-acr-compile-elf-o2-rt-qos-packed")
+    ((equal base "xa-acr-compile-elf-coop-packed") "xa-acr-compile-elf-coop-rt-qos-packed")
+    ((equal base "xa-acr-compile-a64-elf-packed") "xa-acr-compile-a64-elf-rt-qos-packed")
+    ((equal base "xa-acr-compile-a64-elf-o2-packed") "xa-acr-compile-a64-elf-o2-rt-qos-packed")
+    ((equal base "xa-acr-compile-a64-elf-coop-packed") "xa-acr-compile-a64-elf-coop-rt-qos-packed")
+    (t nil)))
+
+;; Runtime environment knobs read by lib/acr_qos.aln (ignored unless rt-qos is enabled).
+(def xa-acr-rt-qos-env-knobs ()
+  (list "ALIEN_ACR_RT_QOS" "ALIEN_ACR_PIN_WORKERS" "ALIEN_ACR_HEAP_QUOTA_KB" "ALIEN_ACR_MBOX_WATERMARK"))
+
+;; Linux affinity syscall numbers per target (x86-64 arch/x86/entry/syscalls/syscall_64.tbl,
+;; AArch64 include/uapi/asm-generic/unistd.h); -1 for unknown names or targets.
+(def xa-acr-rt-qos-syscall-nr (target name)
+  (cond
+    ((equal target "x86-64")
+     (cond
+       ((equal name "sched_setaffinity") 203)
+       ((equal name "sched_getaffinity") 204)
+       ((equal name "getcpu") 309)
+       (t -1)))
+    ((equal target "aarch64")
+     (cond
+       ((equal name "sched_setaffinity") 122)
+       ((equal name "sched_getaffinity") 123)
+       ((equal name "getcpu") 168)
+       (t -1)))
+    (t -1)))
+
+;; True iff f is exactly lib/acr_qos.aln's compile-time stamp `(def- qos-build-flag-p () -> bool nil)`;
+;; a same-named definition with any other shape (another body, params, or return type) is left alone.
+(def- xa-acr-rt-qos-flag-def-p (f)
+  (equal f '(def- qos-build-flag-p () -> bool nil)))
+
+;; Replace the stamp definition inside one module body; returns (cons hit-count new-body).
+(def- xa-acr-rt-qos-stamp-body (body acc hits)
+  (cond
+    ((null body) (cons hits (reverse acc)))
+    ((xa-acr-rt-qos-flag-def-p (car body))
+     (xa-acr-rt-qos-stamp-body (cdr body) (cons '(def- qos-build-flag-p () -> bool t) acc) (+ hits 1)))
+    (t (xa-acr-rt-qos-stamp-body (cdr body) (cons (car body) acc) hits))))
+
+;; True iff f is the `(module acr_qos ...)` form.
+(def- xa-acr-rt-qos-module-p (f)
+  (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (eq (nth 1 f) 'acr_qos)))
+
+;; Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+(def- xa-acr-rt-qos-stamp-loop (forms acc hits)
+  (if (null forms)
+    (cons hits (reverse acc))
+    (let ((f (car forms)))
+      (if (xa-acr-rt-qos-module-p f)
+        (let ((r (xa-acr-rt-qos-stamp-body (cdr (cdr f)) nil 0)))
+          (xa-acr-rt-qos-stamp-loop (cdr forms)
+            (cons (cons 'module (cons 'acr_qos (cdr r))) acc) (+ hits (car r))))
+        (xa-acr-rt-qos-stamp-loop (cdr forms) (cons f acc) hits)))))
+
+;; Stamp `--acr-rt-qos` into user forms: lib/acr_qos.aln's `qos-build-flag-p` becomes t. Programs
+;; that do not import acr_qos compile byte-identically to the stock ACR entry.
+(def xa-acr-rt-qos-stamp-forms (forms)
+  (cdr (xa-acr-rt-qos-stamp-loop forms nil 0)))
+
+;; `--acr-rt-qos` variant of xa-acr-compile-elf-packed (x86-64, -O1, preemptive).
+(def xa-acr-compile-elf-rt-qos-packed (forms) (!jit !io !try)
+  (xa-acr-compile-elf-packed (xa-acr-rt-qos-stamp-forms forms)))
+
+;; `--acr-rt-qos` variant of xa-acr-compile-elf-o2-packed (x86-64, -O2, preemptive).
+(def xa-acr-compile-elf-o2-rt-qos-packed (forms) (!jit !io !try)
+  (xa-acr-compile-elf-o2-packed (xa-acr-rt-qos-stamp-forms forms)))
+
+;; `--acr-rt-qos` variant of xa-acr-compile-elf-coop-packed (x86-64, -O1, cooperative).
+(def xa-acr-compile-elf-coop-rt-qos-packed (forms) (!jit !io !try)
+  (xa-acr-compile-elf-coop-packed (xa-acr-rt-qos-stamp-forms forms)))
+
+;; `--acr-rt-qos` variant of xa-acr-compile-a64-elf-packed (AArch64, -O1, preemptive).
+(def xa-acr-compile-a64-elf-rt-qos-packed (forms) (!jit !io !try)
+  (xa-acr-compile-a64-elf-packed (xa-acr-rt-qos-stamp-forms forms)))
+
+;; `--acr-rt-qos` variant of xa-acr-compile-a64-elf-o2-packed (AArch64, -O2, preemptive).
+(def xa-acr-compile-a64-elf-o2-rt-qos-packed (forms) (!jit !io !try)
+  (xa-acr-compile-a64-elf-o2-packed (xa-acr-rt-qos-stamp-forms forms)))
+
+;; `--acr-rt-qos` variant of xa-acr-compile-a64-elf-coop-packed (AArch64, -O1, cooperative).
+(def xa-acr-compile-a64-elf-coop-rt-qos-packed (forms) (!jit !io !try)
+  (xa-acr-compile-a64-elf-coop-packed (xa-acr-rt-qos-stamp-forms forms)))
+
+;; Self-test the rt-qos flag parser, entry mapping, verified syscall table, and source stamping.
+(def xa-acr-selftest-rt-qos ()
+  (let* ((argv (list "--call" "x" "--acr-rt-qos" "--strict-types"))
+         (stripped (xa-acr-rt-qos-strip-flag argv nil))
+         (forms '((def keep () 1)
+                  (module acr_qos (export qos-build-flag-p)
+                    (def- qos-build-flag-p () -> bool nil)
+                    (def other () 2))
+                  (module other_mod (def- qos-build-flag-p () -> bool nil))
+                  (module acr_qos (def- qos-build-flag-p () -> bool (user-hook)))))
+         (res (xa-acr-rt-qos-stamp-loop forms nil 0))
+         (out (cdr res))
+         (qmod (nth 1 out)))
+    (cond
+      ((not (xa-acr-rt-qos-flag-p argv)) (error "acr-rt-qos-selftest: flag not detected"))
+      ((xa-acr-rt-qos-flag-p stripped) (error "acr-rt-qos-selftest: flag not stripped"))
+      ((not (equal stripped (list "--call" "x" "--strict-types"))) (error "acr-rt-qos-selftest: strip reordered argv"))
+      ((not (equal (xa-acr-rt-qos-entry "xa-acr-compile-a64-elf-o2-packed") "xa-acr-compile-a64-elf-o2-rt-qos-packed"))
+       (error "acr-rt-qos-selftest: entry mapping"))
+      ((not (null (xa-acr-rt-qos-entry "xa-compile-air-m4b-elf-packed"))) (error "acr-rt-qos-selftest: stock entry mapped"))
+      ((not (and (= (xa-acr-rt-qos-syscall-nr "x86-64" "sched_setaffinity") 203)
+                 (= (xa-acr-rt-qos-syscall-nr "x86-64" "sched_getaffinity") 204)
+                 (= (xa-acr-rt-qos-syscall-nr "x86-64" "getcpu") 309)
+                 (= (xa-acr-rt-qos-syscall-nr "aarch64" "sched_setaffinity") 122)
+                 (= (xa-acr-rt-qos-syscall-nr "aarch64" "sched_getaffinity") 123)
+                 (= (xa-acr-rt-qos-syscall-nr "aarch64" "getcpu") 168)
+                 (= (xa-acr-rt-qos-syscall-nr "riscv64" "getcpu") -1)))
+       (error "acr-rt-qos-selftest: syscall table"))
+      ((not (= (car res) 1)) (error "acr-rt-qos-selftest: stamp count"))
+      ((not (equal (nth 0 out) '(def keep () 1))) (error "acr-rt-qos-selftest: unrelated form changed"))
+      ((not (equal (nth 3 qmod) '(def- qos-build-flag-p () -> bool t))) (error "acr-rt-qos-selftest: flag not stamped"))
+      ((not (equal (nth 2 out) '(module other_mod (def- qos-build-flag-p () -> bool nil))))
+       (error "acr-rt-qos-selftest: foreign module stamped"))
+      ((not (equal (nth 3 out) '(module acr_qos (def- qos-build-flag-p () -> bool (user-hook)))))
+       (error "acr-rt-qos-selftest: non-canonical stamp definition rewritten"))
+      (t "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"))))
