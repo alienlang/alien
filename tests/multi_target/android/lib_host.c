@@ -1,6 +1,9 @@
 /* tests/multi_target/android/lib_host.c -- multi-threaded C host for the Android --lib fixture (lib.aln):
  * initializes the library, calls every export from the main thread, then from 4 pthread_create threads at once
- * (each attaches its own Alien thread context), checks /proc for the runtime's worker threads and shuts down. */
+ * (each attaches its own Alien thread context), checks /proc for the runtime's worker threads, detaches the main
+ * thread and shuts down: alien_lib_shutdown must return 0 after joining every Bionic pool worker, so the process is
+ * back to its thread count before alien_lib_init (1 natively; qemu-user adds its own helper thread) with zero leaked
+ * workers still executing library code. */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -45,6 +48,7 @@ static int status_threads(void) {
 }
 
 int main(void) {
+  int base = status_threads();
   if (alien_lib_init() != 0) { printf("LIBHOST:FAIL init\n"); return 2; }
   int bad = check_all();
   pthread_t t[4];
@@ -53,8 +57,13 @@ int main(void) {
   for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
   int nthr = status_threads();
   printf("LIBHOST:bad=%d threaded_bad=%d threads=%d\n", bad, g_bad, nthr);
-  alien_lib_shutdown();
-  int ok = bad == 0 && g_bad == 0 && nthr >= 3;
+  int drc = alien_lib_thread_detach();
+  int before = status_threads();
+  int src = alien_lib_shutdown();
+  int after = status_threads();
+  printf("LIBHOST:threads_base=%d detach_rc=%d threads_before=%d shutdown_rc=%d threads_after=%d\n", base, drc, before,
+         src, after);
+  int ok = bad == 0 && g_bad == 0 && nthr >= 3 && drc == 0 && src == 0 && after == base;
   printf(ok ? "LIBHOST:PASS\n" : "LIBHOST:FAIL\n");
   return ok ? 0 : 1;
 }
