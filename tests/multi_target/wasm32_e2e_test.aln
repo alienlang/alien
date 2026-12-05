@@ -238,6 +238,7 @@
          (pfx-hdr (cat dir "/wasm-lib-prefix.h"))
          (dup (cat dir "/wasm-duplicate.aln"))
          (unsupported-fs (cat dir "/wasm-unsupported-fs.aln"))
+         (unsupported-write (cat dir "/wasm-unsupported-write.aln"))
          (unsupported-try (cat dir "/wasm-unsupported-try.aln"))
          (rejected (cat dir "/rejected.wasm"))
          (js (cat dir "/wasm-host.mjs"))
@@ -251,6 +252,7 @@
     (write-file pfx-src "(def add1 ((x i64)) -> i64 (+ x 1)) (export-c \"add1\" add1 ((x i64)) -> i64)")
     (write-file dup "(def value () -> i64 42) (export-c \"memory\" value () -> i64)")
     (write-file unsupported-fs "(def xa-cli-main () (!io !fs-ro) (print (read-file \"example.txt\")) 0)")
+    (write-file unsupported-write "(def xa-cli-main () !fs-rw (write-file \"example.txt\" \"foo\") 0)")
     (write-file unsupported-try "(def xa-cli-main () !try (xa-try (lambda () (error \"no wasm try\"))) 0)")
     (write-file js (w3-js))
     (w3-ok "encoder build" (sys-exec (list "./build/alien-compiler" "--call" "xa-obj-wasm-selftest-cli" "--" (cat dir "/encoder.wasm")) ""))
@@ -284,12 +286,16 @@
                                 (w3-compile dup rejected web "-O1" t)))
              (cap-ok (w3-reject "web file capability rejected" "capability not supported on target: fs-ro"
                                 (w3-compile unsupported-fs rejected web "-O1" nil)))
-             (fs-ok (w3-reject "unsupported WASI file syscall rejected" "unsupported on wasm32-wasi: filesystem access ("
+             (fs-ok (w3-reject "WASI read capability rejected" "capability not supported on target: fs-ro"
                                (w3-compile unsupported-fs rejected wasi "-O1" nil)))
-             (try-ok (w3-reject "native xa-try rejected" "unsupported on wasm32: xa-try"
-                                (w3-compile unsupported-try rejected web "-O1" nil)))
-             (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok try-ok
+             (write-ok (w3-reject "WASI write capability rejected" "capability not supported on target: fs-rw"
+                                  (w3-compile unsupported-write rejected wasi "-O1" nil)))
+             (try-web-ok (w3-reject "web try capability rejected" "capability not supported on target: try"
+                                    (w3-compile unsupported-try rejected web "-O1" nil)))
+             (try-wasi-ok (w3-reject "WASI try capability rejected" "capability not supported on target: try"
+                                     (w3-compile unsupported-try rejected wasi "-O1" nil)))
+             (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok write-ok try-web-ok try-wasi-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
         (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)
-        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 30 checks)))))
+        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 32 checks)))))
       0)))
