@@ -353,9 +353,9 @@ function acr_ws__sha1Pad(msg) {
   return (msg + bytesByte(128n) + acr_ws__zeroBytes(zerosNeeded) + acr_ws__bytesU32Be(hiBits) + acr_ws__bytesU32Be(loBits));
 }
 
-/** Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec. */
+/** Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec. */
 // local
-/** @param {string} msg @param {bigint} off @param {bigint} tIdx @param {bigint[]} w @unique w: !i64-vec @returns {bigint[]} */
+/** @param {string} msg @param {bigint} off @param {bigint} tIdx @param {bigint[]} w @returns {bigint[]} */
 function acr_ws__sha1Schedule(msg, off, tIdx, w) {
   if ((tIdx >= 80n)) {
     return w;
@@ -365,7 +365,7 @@ function acr_ws__sha1Schedule(msg, off, tIdx, w) {
         ? acr_ws__u32BeAt(msg, al_wrap((off + al_wrap((tIdx * 4n)))))
         : acr_ws__u32Rotl(((al_vec_ref(w, al_wrap((tIdx - 3n))) ^ al_vec_ref(w, al_wrap((tIdx - 8n)))) ^ (al_vec_ref(w, al_wrap((tIdx - 14n))) ^ al_vec_ref(w, al_wrap((tIdx - 16n))))), 1n)
     );
-    const w1 = i64VecSet(w, tIdx, word); // !unique
+    const w1 = i64VecSet(w, tIdx, word);
     return acr_ws__sha1Schedule(msg, off, al_wrap((tIdx + 1n)), w1);
   }
 }
