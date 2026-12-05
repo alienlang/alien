@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1092 fns, 0 structs | 122 effectful]
+// [Alien pure view (go) | 1094 fns, 0 structs | 124 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -21002,13 +21002,20 @@ func xaObjCbFnNames(cbs any, acc any) any {
 // `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 // !caps: (!jit !try)
 func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any) any {
+	return xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, nil)
+}
+
+// `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
+// `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
+// !caps: (!jit !try)
+func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any, allowStash any) any {
 	cspec := xaParseCapsSpec(capsStr)
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil))) { return []any{contracts, cspec, nil, nil} }; return nil }()
 	strictTc := alEq(tcMode, alSym("strict"))
 	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
 	cflags1 := xaCflagsWithTc(cflags0, noTc, strictTc)
 	cflags := xaCflagsWithMt(cflags1, mtOpts)
-	uforms := xaExpandUserMacrosOpts(forms, nil)
+	uforms := xaExpandUserMacrosOpts(forms, allowStash)
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, true, hasUserStd)
 	needsPlp := xaAirRestApplyPlpP(uforms)
@@ -21018,7 +21025,7 @@ func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcM
 			return alOr(needsPlp, func() any { return (!((hmask & 96) == 0)) })
 		},
 	)
-	pforms := xaPrepFormsOpts(uforms, needEmbed, nil)
+	pforms := xaPrepFormsOpts(uforms, needEmbed, allowStash)
 	stdRoots0a := xaAirStdRoots(true, func() any { if alTruthy(shk) { return 0 }; return hmask }(), nil)
 	stdRoots0 := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0a) }; return stdRoots0a }()
 	mod0a := xaCmodNew()
@@ -22099,6 +22106,30 @@ func xaObjModmapName(libPfx any, hdrPath any) any {
 // End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
 func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any) any {
+	return xaCompileAirObjOptsStash(
+		forms,
+		tgtDesc,
+		outObjPath,
+		libP,
+		libPfx,
+		hdrPath,
+		modmapPath,
+		minos,
+		sdk,
+		capsStr,
+		shk,
+		o2,
+		contracts,
+		tcMode,
+		nurseryBytes,
+		nil,
+	)
+}
+
+// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+// !caps: (!io !fs !try !jit)
+func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
 	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
@@ -22107,7 +22138,7 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
-	cmod0 := xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts)
+	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -22289,6 +22320,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "shake", nil))
 		} else if alEqual(a, "--check-contracts") {
 			return xaObjCliParse(rest, alPut(opts, "contracts", true))
+		} else if alEqual(a, "--eval-host") {
+			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
 		} else if alEqual(a, "--file") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
@@ -22369,7 +22402,7 @@ func xaCompileAirObjCli() any {
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
 	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), td)
-	xaCompileAirObjOpts(
+	xaCompileAirObjOptsStash(
 		forms,
 		td,
 		outObj,
@@ -22385,6 +22418,7 @@ func xaCompileAirObjCli() any {
 		contracts,
 		tcMode,
 		nurseryBytes,
+		(!(alGet(opts, "eval-host") == nil)),
 	)
 	return 0
 }
