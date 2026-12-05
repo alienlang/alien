@@ -3592,9 +3592,33 @@ static bool rt_op_reduce_axis(RtState *st, const char *op, const RtSlot *in,
             }
         }
     } else if (in->dtype == DT_F64) {
-        if (is_sum && inner == 1 && out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
-        const double *ip = (const double *)in->host_ptr;
-        double *op_p = (double *)out->host_ptr;
+        const double * __restrict__ ip = (const double *)in->host_ptr;
+        double * __restrict__ op_p = (double *)out->host_ptr;
+        if (is_sum && inner == 1) {
+            /* Interleave independent row sums for long rows or in-cache data.
+             * Large batches of short rows use a single sequential stream. */
+            int64_t o = 0;
+            int64_t interleave_end = (axis_len >= 512 || oai <= 65536) ? outer & ~INT64_C(3) : 0;
+            for (; o < interleave_end; o += 4) {
+                const double *a0 = ip + o * axis_len;
+                const double *a1 = a0 + axis_len;
+                const double *a2 = a1 + axis_len;
+                const double *a3 = a2 + axis_len;
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                for (int64_t a = 0; a < axis_len; ++a) {
+                    s0 += a0[a]; s1 += a1[a]; s2 += a2[a]; s3 += a3[a];
+                }
+                op_p[o] = s0; op_p[o + 1] = s1;
+                op_p[o + 2] = s2; op_p[o + 3] = s3;
+            }
+            for (; o < outer; ++o) {
+                const double *row = ip + o * axis_len;
+                double acc = 0.0;
+                for (int64_t a = 0; a < axis_len; ++a) acc += row[a];
+                op_p[o] = acc;
+            }
+            return true;
+        }
         for (int64_t o = 0; o < outer; ++o) {
             double *dst = op_p + o * inner;
             const double *base = ip + o * axis_len * inner;

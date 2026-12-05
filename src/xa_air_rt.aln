@@ -6346,15 +6346,26 @@
   (let* ((m0 (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs (xa-air-rt-core-mod "x86-64")) (map))))
     (xa-sb-put "rt_gc_entry" (list "rt_gc_entry" nil 0) m0)))
 
+;; Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
+;; prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
+(def xa-air-rt-full-data-forms ()
+  (xa-air-rt-full-data-forms-pal (xa-air-rt-pal-data)))
+
+;; `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
+(def xa-air-rt-full-data-forms-pal (pal)
+  (xa-air-rt-flatten-data
+    (list (xa-air-rt-core-data)
+          (xa-air-rt-w1n-data)
+          (xa-air-rt-w1d-data)
+          (xa-air-rt-w1s-data)
+          (xa-air-rt-w2s-data)
+          (xa-air-rt-w2p-data)
+          pal)
+    nil))
+
 ;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 (def xa-air-rt-full-merged-forms ()
-  (let* ((data-list (list (xa-air-rt-core-data)
-                          (xa-air-rt-w1n-data)
-                          (xa-air-rt-w1d-data)
-                          (xa-air-rt-w1s-data)
-                          (xa-air-rt-w2s-data)
-                          (xa-air-rt-w2p-data)
-                          (xa-air-rt-pal-data)))
+  (let* ((dlist (xa-air-rt-full-data-forms))
          (routine-lists (list (xa-air-rt-core-routines)
                               (xa-air-rt-w1n-routines)
                               (xa-air-rt-w1d-routines)
@@ -6362,7 +6373,6 @@
                               (xa-air-rt-w2s-routines)
                               (xa-air-rt-w2p-routines)
                               (xa-air-rt-pal-routines)))
-         (dlist (xa-air-rt-flatten-data data-list nil))
          (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
     (xa-append-fast dlist routines)))
 
@@ -6985,6 +6995,18 @@
           acc
           (cons f acc))))))
 
+;; Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program.
+(def xa-air-rt-shake-core-roots ()
+  (list "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
+        "rt_gc_run" "rt_gc_copy" "rt_gc_scan_obj"
+        "rt_gc_scan_range" "rt_gc_sweep_syms" "rt_gc_grow_for"
+        "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
+        "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
+        "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+        "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
+        "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
+        "rt_alloc_clo"))
+
 ;; Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
 ;; data on static targets), keeping complete signatures and function label map for lowering and lookup.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots trim-data index)
@@ -6995,16 +7017,8 @@
          (sigs (nth 2 maps))
          (err-roots (nth 3 maps))
          (lbl-map (xa-air-rt-add-tramp-lbls (nth 4 maps)))
-         (core-roots (list "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
-                           "rt_gc_run" "rt_gc_copy" "rt_gc_scan_obj"
-                           "rt_gc_scan_range" "rt_gc_sweep_syms" "rt_gc_grow_for"
-                           "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
-                           "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
-                           "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                           "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
-                           "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
-                           "rt_alloc_clo"))
-         (wl0 (xa-rev-prepend err-roots (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs))))
+         (wl0 (xa-rev-prepend err-roots
+                (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend extra-roots u-refs))))
          (bclo-tbl (xa-air-rt-bclo-table))
          (visited (if trim-data
                     (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
@@ -7847,3 +7861,74 @@
     (reverse acc)
     (let ((item (car data)))
       (xa-air-rt-raw-live-data (cdr data) visited (if (xa-sb-has-p (car item) visited) (cons item acc) acc)))))
+
+;; Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+;; (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+(def xa-air-rt-live-data-forms (forms pal-m visited acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+      (if (and (stringp lbl) (or (xa-sb-has-p lbl pal-m) (not (xa-sb-has-p lbl visited))))
+        (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc)
+        (let ((dr (xa-air-parse-data f)))
+          (cond
+            ((xa-air-err-p dr) (error (cdr dr)))
+            ((xa-sb-has-p (car (cdr dr)) visited)
+             (xa-air-rt-live-data-forms (cdr forms) pal-m visited (cons (cdr dr) acc)))
+            (t (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc))))))))
+
+;; The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+;; data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+;; finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+(def xa-air-rt-static-data-items (forms pal-m tbl acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+      (if (and (stringp lbl) (xa-sb-has-p lbl pal-m))
+        (xa-air-rt-static-data-items (cdr forms) pal-m tbl acc)
+        (let ((dr (xa-air-parse-data f)))
+          (if (xa-air-err-p dr)
+            (error (cdr dr))
+            (xa-air-rt-static-data-items (cdr forms) pal-m tbl
+              (cons (cons (cdr dr) (reverse (cdr (xa-air-rt-scan-sexp-bclos (list (cdr dr)) tbl (map) nil)))) acc))))))))
+
+;; Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded, in order. Returns
+;; (records . per-record-closure-lists).
+(def xa-air-rt-live-data-items (items visited acc bacc)
+  (if (null items)
+    (cons (reverse acc) (reverse bacc))
+    (let ((it (car items)))
+      (if (xa-sb-has-p (car (car it)) visited)
+        (xa-air-rt-live-data-items (cdr items) visited (cons (car it) acc) (cons (cdr it) bacc))
+        (xa-air-rt-live-data-items (cdr items) visited acc bacc)))))
+
+;; `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+;; (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+(def xa-air-rt-bclo-refs-from-lists (fn-lists data-lists)
+  (let* ((r0 (xa-air-rt-merge-fn-bclo-lists fn-lists (map) nil))
+         (r1 (xa-air-rt-merge-fn-bclo-lists data-lists (car r0) (cdr r0))))
+    (reverse (cdr r1))))
+
+;; Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+(def xa-air-rt-named-forms (rforms)
+  (if (or (null rforms) (not (stringp (car rforms))))
+    rforms
+    (xa-air-rt-names-to-forms rforms (xa-air-rt-index-forms-by-name (xa-air-rt-full-merged-forms) (map)) nil)))
+
+;; Index the merged raw routine forms by routine name.
+(def xa-air-rt-index-forms-by-name (forms m)
+  (if (null forms)
+    m
+    (let ((nm (xa-air-rt-routine-name (car forms))))
+      (xa-air-rt-index-forms-by-name (cdr forms) (if (stringp nm) (xa-sb-put nm (car forms) m) m)))))
+
+;; Look every name up in the form index, raising on a name that is not a runtime routine.
+(def xa-air-rt-names-to-forms (names m acc)
+  (if (null names)
+    (reverse acc)
+    (let ((f (xa-sb-get-val (car names) m)))
+      (if (null f)
+        (error (cat "xa-air-rt: unknown runtime routine " (car names)))
+        (xa-air-rt-names-to-forms (cdr names) m (cons f acc))))))

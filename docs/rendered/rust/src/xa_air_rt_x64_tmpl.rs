@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 54 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -217,22 +217,34 @@ pub fn xa_air_m4b_tmpl_max_shards() -> Val {
     16
 }
 
-/// Parse one shard table into its #(text labels pieces) sub-index and add its records to the shared name maps.
-/// Returns (sub o1 o2); an empty shard (a stubbed or routine-free table) contributes no records.
+/// Return the offset of the optional link line at line offset i (its first byte is =), or -1 when records start there.
+pub fn xa_air_m4b_tmpl_link_at(s: Val, i: Val, n: Val) -> Val {
+    if ((i < n) && (al_at(s, i) == 61)) {
+        i
+    } else {
+        -1
+    }
+}
+
+/// Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
+/// and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
+/// contributes no records.
 pub fn xa_air_m4b_tmpl_shard(lut: Val, text: Val, shard: Val, o1: Val, o2: Val) -> Val {
     let n = text.len();
     if (n == 0) {
-        vec![vec![text, vec![], vec![]], o1, o2]
+        vec![vec![text, vec![], vec![], -1], o1, o2]
     } else {
         let e1 = string_find(text, "\n", 0);
         let e2 = (if (e1 < 0) { -1 } else { string_find(text, "\n", al_wrap((e1 + 1))) });
         if ((e2 < 0) || (!(al_at(text, al_wrap((n - 1))) == 10))) {
             xa_air_m4b_tmpl_corrupt()
         } else {
+            let lk = xa_air_m4b_tmpl_link_at(text, al_wrap((e2 + 1)), n);
+            let r0 = (if (lk < 0) { al_wrap((e2 + 1)) } else { al_wrap((string_find(text, "\n", lk) + 1)) });
             let dict_2 = xa_air_list_to_vec(xa_air_m4b_tmpl_words(text, 0, e1, None));
-            let recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, shard, o1, o2);
+            let recs = xa_air_m4b_tmpl_records(lut, text, r0, n, dict_2, shard, o1, o2);
             vec![
-                vec![text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None)],
+                vec![text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), lk],
                 head(recs),
                 tail(recs)
             ]
@@ -434,6 +446,17 @@ pub fn xa_air_m4b_tmpl_skip_deps(s: Val, i: Val, end: Val) -> Val {
     }
 }
 
+/// Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
+/// scanning the rest of a long record line.
+pub fn xa_air_m4b_tmpl_tok_end_nl(s: Val, i: Val) -> Val {
+    let c = al_at(s, i);
+    if ((c == 32) || (c == 10)) {
+        i
+    } else {
+        xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((i + 1)))
+    }
+}
+
 /// Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
 pub fn xa_air_m4b_tmpl_push_deps(lut: Val, dict_2: Val, s: Val, i: Val, end: Val, wl: Val) -> Val {
     if (i == end) {
@@ -452,19 +475,117 @@ pub fn xa_air_m4b_tmpl_deps(index: Val, name: Val, wl: Val) -> Val {
     if start.is_none() {
         None
     } else {
-        let sub = al_at(al_at(index, 0), (start & 15));
-        let s = al_at(sub, 0);
-        let off = (start >> 4);
-        let end = string_find(s, "\n", off);
-        let i = al_wrap((xa_air_m4b_tmpl_tok_end(s, al_wrap((off + 3)), end) + 1));
-        if ((i < end) && (al_at(s, i) == 94)) {
-            cons(
-                true,
-                xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((i + 1)), xa_air_m4b_tmpl_tok_end(s, i, end), wl)
-            )
+        xa_air_m4b_tmpl_start_deps(index, start, wl)
+    }
+}
+
+/// Prepend the dependency prefix of the record packed in `start` to wl, returning (t . wl1), or nil without a prefix.
+pub fn xa_air_m4b_tmpl_start_deps(index: Val, start: Val, wl: Val) -> Val {
+    let sub = al_at(al_at(index, 0), (start & 15));
+    let s = al_at(sub, 0);
+    let h = xa_air_m4b_tmpl_tok_end_nl(s, al_wrap(((start >> 4) + 3)));
+    if ((al_at(s, h) == 32) && (al_at(s, al_wrap((h + 1))) == 94)) {
+        cons(
+            true,
+            xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((h + 2)), xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((h + 1))), wl)
+        )
+    } else {
+        None
+    }
+}
+
+/// Add the ~CANON ALIAS tokens of a link line, from the delimiter at i (a space, or the line's newline) on, to the
+/// alias -> routine map acc.
+pub fn xa_air_m4b_tmpl_link_aliases(lut: Val, dict_2: Val, s: Val, i: Val, acc: Val) -> Val {
+    if (al_at(s, i) == 10) {
+        acc
+    } else {
+        let j = xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((i + 1)));
+        if ((al_wrap((j - i)) == 6) && (al_at(s, al_wrap((i + 1))) == 126)) {
+            xa_air_m4b_tmpl_link_aliases(lut, dict_2, s, j, xa_sb_put(
+                al_at(dict_2, xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 4)))),
+                al_at(dict_2, xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 2)))),
+                acc
+            ))
         } else {
-            None
+            xa_air_m4b_tmpl_corrupt()
         }
+    }
+}
+
+/// Collect every shard's link line from shard k on: (merged-order routine names, reversed . alias map), or nil when a
+/// shard has none (a stubbed live-path or older table), so the caller falls back to the raw routine forms.
+pub fn xa_air_m4b_tmpl_link_info(index: Val, k: Val, names: Val, als: Val) -> Val {
+    let subs = al_at(index, 0);
+    if (k >= subs.len()) {
+        cons(names, als)
+    } else {
+        let sub = al_at(subs, k);
+        let lk = (if (sub.len() > 3) { al_at(sub, 3) } else { -1 });
+        if (lk < 0) {
+            None
+        } else {
+            let s = al_at(sub, 0);
+            let e = xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((lk + 1)));
+            xa_air_m4b_tmpl_link_info(index, al_wrap((k + 1)), xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((lk + 1)), e, names), xa_air_m4b_tmpl_link_aliases(al_at(index, 4), al_at(sub, 1), s, e, als))
+        }
+    }
+}
+
+/// Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
+pub fn xa_air_m4b_tmpl_err_roots(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        xa_air_m4b_tmpl_err_roots(tail(names), (if al_truthy(string_eq_at(head(names), 0, "rt_err_")) { cons(head(names), acc) } else { acc }))
+    }
+}
+
+/// Raw runtime reachability from template dependency prefixes alone, reaching the same set as
+/// xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
+/// its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
+/// other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
+pub fn xa_air_m4b_tmpl_reach(wl: Val, visited: Val, recs: Val, als: Val, bclo_tbl: Val, index: Val) -> Val {
+    if wl.is_none() {
+        visited
+    } else {
+        let sym_2 = head(wl);
+        let rest = tail(wl);
+        if ((!stringp(sym_2)) || al_truthy(xa_sb_has_p(sym_2, visited))) {
+            xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index)
+        } else {
+            let start0 = xa_sb_get_val(sym_2, recs);
+            let canon = (if start0.is_none() { xa_sb_get_val(sym_2, als) } else { None });
+            let key = (if canon.is_none() { sym_2 } else { canon });
+            let start = (if canon.is_none() { start0 } else { xa_sb_get_val(canon, recs) });
+            if ((!canon.is_none()) && al_truthy(xa_sb_has_p(key, visited))) {
+                xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index)
+            } else if start.is_none() {
+                let clo = (if al_truthy(string_eq_at(key, 0, "rt_clo_")) { xa_sb_get_val(key, bclo_tbl) } else { None });
+                xa_air_m4b_tmpl_reach((if clo.is_none() { rest } else { cons(head(clo), rest) }), xa_sb_put(key, true, visited), recs, als, bclo_tbl, index)
+            } else {
+                let deps = xa_air_m4b_tmpl_start_deps(index, start, rest);
+                if deps.is_none() {
+                    None
+                } else {
+                    xa_air_m4b_tmpl_reach(tail(deps), xa_sb_put(key, true, visited), recs, als, bclo_tbl, index)
+                }
+            }
+        }
+    }
+}
+
+/// Keep the reached routines of the reversed merged-order name list in forward merged order. Returns nil when a reached
+/// routine has no -O1 record, so it would have to be lowered live from its raw form.
+pub fn xa_air_m4b_tmpl_kept(rnames: Val, visited: Val, recs: Val, acc: Val) -> Val {
+    if rnames.is_none() {
+        acc
+    } else if (!(al_truthy(xa_sb_has_p(head(rnames), visited)))) {
+        xa_air_m4b_tmpl_kept(tail(rnames), visited, recs, acc)
+    } else if al_truthy(xa_sb_has_p(head(rnames), recs)) {
+        xa_air_m4b_tmpl_kept(tail(rnames), visited, recs, cons(head(rnames), acc))
+    } else {
+        None
     }
 }
 

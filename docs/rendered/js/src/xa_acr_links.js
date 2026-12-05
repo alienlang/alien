@@ -297,6 +297,7 @@ function xaAcrLinksRoutines() {
                             [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 16n], 4n],
                             [
                               sym("progn"),
+                              [sym("call-void"), "rt_acr_timer_remove_locked", sym("w"), sym("target")],
                               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 16n, 0n],
                               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 128n, 0n],
                               [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
