@@ -79,24 +79,99 @@ static inline bool rt_is_int_dtype(RtDtype dt) {
            dt == DT_BOOL || dt == DT_U8;
 }
 
+/* IEEE bit patterns and trap-free integer ordering/classification helpers: for non-negative
+ * floats the integer order is the numeric order, and every NaN or infinity sorts above every
+ * finite value, so range, sign, max/min, relu and NaN tests on them never touch the FPU (a
+ * compiler may turn a quiet FP compare into a signaling one or vmaxps/vmaxpd, raising FE_INVALID). */
+static inline uint32_t rt_f32_bits(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof u);
+    return u;
+}
+
+static inline uint32_t rt_f32_abs_bits(float x) {
+    return rt_f32_bits(x) & 0x7fffffffu;
+}
+
+static inline uint64_t rt_f64_bits(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof u);
+    return u;
+}
+
+static inline uint64_t rt_f64_abs_bits(double x) {
+    return rt_f64_bits(x) & UINT64_C(0x7fffffffffffffff);
+}
+
+static inline int32_t rt_f32_ord_key(uint32_t u) {
+    return (u >> 31) ? (int32_t)~(u & 0x7fffffffu) : (int32_t)u;
+}
+
+static inline int64_t rt_f64_ord_key(uint64_t u) {
+    return (u >> 63) ? (int64_t)~(u & UINT64_C(0x7fffffffffffffff)) : (int64_t)u;
+}
+
+/* Trap-free ReLU and <= 0.0f predicate in pure integer bit arithmetic:
+ * negative non-NaNs occupy [0x80000000, 0xff800000] (f32) / [0x8000..., 0xfff0...] (f64). */
+static inline float rt_relu_f32(float x) {
+    uint32_t u = rt_f32_bits(x);
+    return (u - 0x80000000u) <= 0x7f800000u ? 0.0f : x;
+}
+
+static inline double rt_relu_f64(double x) {
+    uint64_t u = rt_f64_bits(x);
+    return (u - UINT64_C(0x8000000000000000)) <= UINT64_C(0x7ff0000000000000) ? 0.0 : x;
+}
+
+static inline bool rt_f32_le_zero(float x) {
+    uint32_t u = rt_f32_bits(x);
+    return u == 0u || (u - 0x80000000u) <= 0x7f800000u;
+}
+
+#if defined(__AVX512F__)
+static inline __m512 rt_avx512_relu_ps(__m512 vx) {
+    __m512i vxi = _mm512_castps_si512(vx);
+    __mmask16 keep = _mm512_cmpgt_epi32_mask(vxi, _mm512_set1_epi32(-0x00800000));
+    return _mm512_castsi512_ps(_mm512_maskz_mov_epi32(keep, vxi));
+}
+
+static inline __m512d rt_avx512_relu_pd(__m512d vx) {
+    __m512i vxi = _mm512_castpd_si512(vx);
+    __mmask8 keep = _mm512_cmpgt_epi64_mask(vxi, _mm512_set1_epi64(-INT64_C(0x0010000000000000)));
+    return _mm512_castsi512_pd(_mm512_maskz_mov_epi64(keep, vxi));
+}
+
+static inline __mmask16 rt_avx512_le_zero_mask_ps(__m512 vz) {
+    __m512i vzi = _mm512_castps_si512(vz);
+    return _mm512_cmple_epi32_mask(vzi, _mm512_set1_epi32(-0x00800000)) |
+           _mm512_cmpeq_epi32_mask(vzi, _mm512_setzero_si512());
+}
+#endif
+
 static inline float rt_max_f32(float a, float b) {
-    return (isnan(a) || isnan(b)) ? (float)NAN :
-        (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a)));
+    uint32_t ua = rt_f32_bits(a), ub = rt_f32_bits(b);
+    if ((ua & 0x7fffffffu) > 0x7f800000u || (ub & 0x7fffffffu) > 0x7f800000u) return (float)NAN;
+    return rt_f32_ord_key(ua) >= rt_f32_ord_key(ub) ? a : b;
 }
 
 static inline float rt_min_f32(float a, float b) {
-    return (isnan(a) || isnan(b)) ? (float)NAN :
-        (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b)));
+    uint32_t ua = rt_f32_bits(a), ub = rt_f32_bits(b);
+    if ((ua & 0x7fffffffu) > 0x7f800000u || (ub & 0x7fffffffu) > 0x7f800000u) return (float)NAN;
+    return rt_f32_ord_key(ua) <= rt_f32_ord_key(ub) ? a : b;
 }
 
 static inline double rt_max_f64(double a, double b) {
-    return (isnan(a) || isnan(b)) ? (double)NAN :
-        (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a)));
+    uint64_t ua = rt_f64_bits(a), ub = rt_f64_bits(b);
+    if ((ua & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000) ||
+        (ub & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) return (double)NAN;
+    return rt_f64_ord_key(ua) >= rt_f64_ord_key(ub) ? a : b;
 }
 
 static inline double rt_min_f64(double a, double b) {
-    return (isnan(a) || isnan(b)) ? (double)NAN :
-        (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b)));
+    uint64_t ua = rt_f64_bits(a), ub = rt_f64_bits(b);
+    if ((ua & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000) ||
+        (ub & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) return (double)NAN;
+    return rt_f64_ord_key(ua) <= rt_f64_ord_key(ub) ? a : b;
 }
 
 static inline double rt_get_f64(const RtSlot *s, int64_t i) {
@@ -305,24 +380,61 @@ typedef enum {
     UOP_SIGMOID, UOP_RELU, UOP_SILU, UOP_GELU, UOP_SIN, UOP_COS
 } RtUnaryOp;
 
-static inline double rt_eval_unary_f64(RtUnaryOp uop, double x) {
+/* Trap-safe f64 exp/tanh/sigmoid/SiLU/GELU (mirrors the f32 libm helpers: integer bit tests only,
+ * NaN returned unchanged, no intermediate overflow, so +-Inf, +-DBL_MAX and NaN raise no traps). */
+static inline double rt_exp_f64(double x) {
+    uint64_t u = rt_f64_bits(x);
+    if ((u & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) return x;
+    /* exp overflows above 0x1.62e42fefa39efp+9 (709.7827): return +Inf without FE_OVERFLOW. */
+    if (u > UINT64_C(0x40862e42fefa39ef) && u <= UINT64_C(0x7ff0000000000000)) return INFINITY;
+    return exp(x);
+}
+
+static inline double rt_tanh_f64(double x) {
+    if (rt_f64_abs_bits(x) > UINT64_C(0x7ff0000000000000)) return x;
+    return tanh(x);
+}
+
+static inline double rt_sigmoid_f64(double x) {
+    uint64_t u = rt_f64_bits(x);
+    if ((u & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) return x;
+    if (u >> 63) {
+        double e = exp(x);
+        return e / (1.0 + e);
+    }
+    return 1.0 / (1.0 + exp(-x));
+}
+
+static inline double rt_silu_f64(double x) {
+    uint64_t u = rt_f64_bits(x), ax = u & UINT64_C(0x7fffffffffffffff);
+    if (ax > UINT64_C(0x7ff0000000000000)) return x;
+    if (ax == UINT64_C(0x7ff0000000000000)) return (u >> 63) ? 0.0 : x;
+    return x * rt_sigmoid_f64(x);
+}
+
+static inline double rt_gelu_f64(double x) {
     static const double INV_SQRT2 = 0.70710678118654752440;
+    uint64_t u = rt_f64_bits(x), ax = u & UINT64_C(0x7fffffffffffffff);
+    if (ax > UINT64_C(0x7ff0000000000000)) return x;
+    if (ax == UINT64_C(0x7ff0000000000000)) return (u >> 63) ? 0.0 : x;
+    return ((u >> 63) && ax > UINT64_C(0x4000000000000000)) ? (0.5 * x * erfc(-x * INV_SQRT2))
+                                                            : (0.5 * x * (1.0 + erf(x * INV_SQRT2)));
+}
+
+static inline double rt_eval_unary_f64(RtUnaryOp uop, double x) {
     switch (uop) {
         case UOP_NEG:     return -x;
         case UOP_ABS:     return fabs(x);
-        case UOP_EXP:     return exp(x);
+        case UOP_EXP:     return rt_exp_f64(x);
         case UOP_LOG:     return log(x);
         case UOP_SQRT:    return sqrt(x);
         case UOP_RSQRT:   return 1.0 / sqrt(x);
-        case UOP_TANH:    return tanh(x);
-        case UOP_SIGMOID: return x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
-        case UOP_RELU:    return isnan(x) ? x : (x > 0.0 ? x : 0.0);
+        case UOP_TANH:    return rt_tanh_f64(x);
+        case UOP_SIGMOID: return rt_sigmoid_f64(x);
+        case UOP_RELU:    return rt_relu_f64(x);
         /* silu(-inf) and gelu(-inf) are the limit 0.0 (-inf * 0 would be NaN). */
-        case UOP_SILU:    if (isinf(x)) return x > 0.0 ? x : 0.0;
-                          return x * (x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x))));
-        case UOP_GELU:    if (isinf(x)) return x > 0.0 ? x : 0.0;
-                          return (x < -2.0) ? (0.5 * x * erfc(-x * INV_SQRT2))
-                                            : (0.5 * x * (1.0 + erf(x * INV_SQRT2)));
+        case UOP_SILU:    return rt_silu_f64(x);
+        case UOP_GELU:    return rt_gelu_f64(x);
         case UOP_SIN:     return sin(x);
         case UOP_COS:     return cos(x);
     }
@@ -379,20 +491,6 @@ static void rt_int_unary(RtUnaryOp uop, const RtSlot *in, RtSlot *out, int64_t n
             break;
         }
     }
-}
-
-/* x's IEEE bit pattern, and |x|'s: for non-negative floats the integer order is the numeric order, and
- * every NaN or infinity sorts above every finite value, so range, sign and NaN tests on them never touch
- * the FPU (a compiler may turn a quiet FP compare into a signaling one, or if-convert a branch so the
- * compare also runs on a NaN it was meant to skip, raising FE_INVALID). */
-static inline uint32_t rt_f32_bits(float x) {
-    uint32_t u;
-    memcpy(&u, &x, sizeof u);
-    return u;
-}
-
-static inline uint32_t rt_f32_abs_bits(float x) {
-    return rt_f32_bits(x) & 0x7fffffffu;
 }
 
 /* libm f32 exp/tanh/sigmoid/SiLU/GELU: the whole function on builds without AVX-512 and, with
@@ -646,21 +744,13 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
         float * __restrict__ op_p = (float *)out->host_ptr;
         int64_t i = 0;
         switch (uop) {
-            case UOP_RELU: {
+            case UOP_RELU:
 #if defined(__AVX512F__)
-                __m512 vzero = _mm512_setzero_ps();
-                for (; i + 16 <= n; i += 16) {
-                    __m512 vx = _mm512_loadu_ps(ip + i);
-                    __mmask16 m = _mm512_cmp_ps_mask(vx, vzero, _CMP_NLE_UQ);
-                    _mm512_storeu_ps(op_p + i, _mm512_mask_mov_ps(vzero, m, vx));
-                }
+                rt_avx512_map_ps(op_p, ip, n, rt_avx512_relu_ps);
+#else
+                for (i = 0; i < n; ++i) op_p[i] = rt_relu_f32(ip[i]);
 #endif
-                for (; i < n; ++i) {
-                    float x = ip[i];
-                    op_p[i] = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
-                }
                 break;
-            }
             case UOP_NEG: {
 #if defined(__AVX512F__)
                 __m512i vsign = _mm512_set1_epi32((int)0x80000000u);
@@ -755,11 +845,8 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
         int64_t i = 0;
 #if defined(__AVX512F__)
         if (uop == UOP_RELU) {
-            __m512d vzero = _mm512_setzero_pd();
             for (; i + 8 <= n; i += 8) {
-                __m512d vx = _mm512_loadu_pd(ip + i);
-                __mmask8 m = _mm512_cmp_pd_mask(vx, vzero, _CMP_NLE_UQ);
-                _mm512_storeu_pd(op_p + i, _mm512_mask_mov_pd(vzero, m, vx));
+                _mm512_storeu_pd(op_p + i, rt_avx512_relu_pd(_mm512_loadu_pd(ip + i)));
             }
         } else if (uop == UOP_SQRT) {
             for (; i + 8 <= n; i += 8) {
@@ -777,12 +864,15 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
         const uint16_t *ip = (const uint16_t *)in->host_ptr;
         uint16_t *op_p = (uint16_t *)out->host_ptr;
         for (int64_t i = 0; i < n; ++i)
-            op_p[i] = rt_f32_to_f16((float)rt_eval_unary_f64(uop, (double)rt_f16_to_f32(ip[i])));
+            op_p[i] = rt_f64_to_f16(rt_eval_unary_f64(uop, (double)rt_f16_to_f32(ip[i])));
     } else if (in->dtype == DT_BF16) {
         const uint16_t *ip = (const uint16_t *)in->host_ptr;
         uint16_t *op_p = (uint16_t *)out->host_ptr;
-        for (int64_t i = 0; i < n; ++i)
-            op_p[i] = rt_f32_to_bf16((float)rt_eval_unary_f64(uop, (double)rt_bf16_to_f32(ip[i])));
+        for (int64_t i = 0; i < n; ++i) {
+            uint16_t b = ip[i];
+            if ((b & 0x7fffu) > 0x7f80u) b |= 0x0040u;
+            op_p[i] = rt_f64_to_bf16(rt_eval_unary_f64(uop, (double)rt_bf16_to_f32(b)));
+        }
     } else if (uop == UOP_NEG || uop == UOP_ABS || uop == UOP_RELU) {
         rt_int_unary(uop, in, out, n);
     } else {
@@ -797,25 +887,140 @@ typedef enum {
     BOP_EQ, BOP_NE, BOP_LT, BOP_LE, BOP_GT, BOP_GE
 } RtBinaryOp;
 
-/* Quiet IEEE-754 f32 comparison in the integer domain: zero FP compare instructions,
- * so quiet (and signaling) NaNs never raise FE_INVALID under GCC or Clang. */
-static inline bool rt_cmp_f32_quiet(float x, float y, RtBinaryOp bop) {
-    uint32_t ux = 0, uy = 0;
-    memcpy(&ux, &x, sizeof(ux));
-    memcpy(&uy, &y, sizeof(uy));
-    uint32_t mag_x = ux & 0x7FFFFFFFu;
-    uint32_t mag_y = uy & 0x7FFFFFFFu;
-    if (mag_x > 0x7F800000u || mag_y > 0x7F800000u) return (bop == BOP_NE);
-    int32_t kx = (ux & 0x80000000u) ? -(int32_t)mag_x : (int32_t)mag_x;
-    int32_t ky = (uy & 0x80000000u) ? -(int32_t)mag_y : (int32_t)mag_y;
+/* Quiet IEEE-754 float comparisons via integer bits (-0.0 == +0.0, NaN != anything,
+ * all ordered compares false on NaN) so GCC and Clang never emit trapping comiss/comisd. */
+static inline bool rt_cmp_f32(RtBinaryOp bop, float x, float y) {
+    uint32_t ux = rt_f32_bits(x), uy = rt_f32_bits(y);
+    uint32_t ax = ux & 0x7fffffffu, ay = uy & 0x7fffffffu;
+    bool nan = (ax > 0x7f800000u) | (ay > 0x7f800000u);
+    uint32_t mx = 0u - (ux >> 31), my = 0u - (uy >> 31);
+    int32_t kx = (int32_t)((ax ^ mx) - mx), ky = (int32_t)((ay ^ my) - my);
+    bool r = (bop == BOP_EQ) ? (kx == ky) : (bop == BOP_NE) ? (kx != ky) :
+             (bop == BOP_LT) ? (kx < ky)  : (bop == BOP_LE) ? (kx <= ky) :
+             (bop == BOP_GT) ? (kx > ky)  : (kx >= ky);
+    return (bop == BOP_NE) ? (r | nan) : (r & !nan);
+}
+
+static inline bool rt_cmp_f64(RtBinaryOp bop, double x, double y) {
+    uint64_t ux = rt_f64_bits(x), uy = rt_f64_bits(y);
+    uint64_t ax = ux & UINT64_C(0x7fffffffffffffff), ay = uy & UINT64_C(0x7fffffffffffffff);
+    bool nan = (ax > UINT64_C(0x7ff0000000000000)) | (ay > UINT64_C(0x7ff0000000000000));
+    uint64_t mx = UINT64_C(0) - (ux >> 63), my = UINT64_C(0) - (uy >> 63);
+    int64_t kx = (int64_t)((ax ^ mx) - mx), ky = (int64_t)((ay ^ my) - my);
+    bool r = (bop == BOP_EQ) ? (kx == ky) : (bop == BOP_NE) ? (kx != ky) :
+             (bop == BOP_LT) ? (kx < ky)  : (bop == BOP_LE) ? (kx <= ky) :
+             (bop == BOP_GT) ? (kx > ky)  : (kx >= ky);
+    return (bop == BOP_NE) ? (r | nan) : (r & !nan);
+}
+
+/* Vectorized quiet float comparison loops with hoisted opcode and broadcast stride. */
+static void rt_ew_cmp_f32(RtBinaryOp bop, const float * __restrict__ ap,
+                          const float * __restrict__ bp, int64_t sa, int64_t sb,
+                          uint8_t * __restrict__ op_p, int64_t n) {
+    int64_t i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i vabs = _mm512_set1_epi32(0x7fffffff);
+    const __m512i vinf = _mm512_set1_epi32(0x7f800000);
+    const __m512i vzero = _mm512_setzero_si512();
+    const __m128i vones8 = _mm_set1_epi8(1);
+#define RT_CMP32_VEC_LOOP(LOAD_X, LOAD_Y, CMP_EXPR)                                            \
+    for (; i + 16 <= n; i += 16) {                                                             \
+        __m512i ux = (LOAD_X);                                                                 \
+        __m512i uy = (LOAD_Y);                                                                 \
+        __m512i ax = _mm512_and_si512(ux, vabs);                                               \
+        __m512i ay = _mm512_and_si512(uy, vabs);                                               \
+        __mmask16 nan_m = _mm512_cmpgt_epi32_mask(ax, vinf) |                                  \
+                          _mm512_cmpgt_epi32_mask(ay, vinf);                                   \
+        __m512i kx = _mm512_mask_sub_epi32(ax, _mm512_cmplt_epi32_mask(ux, vzero), vzero, ax); \
+        __m512i ky = _mm512_mask_sub_epi32(ay, _mm512_cmplt_epi32_mask(uy, vzero), vzero, ay); \
+        __mmask16 res_m = (CMP_EXPR);                                                          \
+        _mm_storeu_si128((__m128i *)(op_p + i), _mm_maskz_mov_epi8(res_m, vones8));            \
+    }
+#define RT_CMP32_DISPATCH(LOAD_X, LOAD_Y)                                                      \
+    switch (bop) {                                                                             \
+        case BOP_EQ: RT_CMP32_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmpeq_epi32_mask((__mmask16)~nan_m, kx, ky)); break; \
+        case BOP_NE: RT_CMP32_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_cmpneq_epi32_mask(kx, ky) | nan_m); break;                \
+        case BOP_LT: RT_CMP32_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmplt_epi32_mask((__mmask16)~nan_m, kx, ky)); break; \
+        case BOP_LE: RT_CMP32_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmple_epi32_mask((__mmask16)~nan_m, kx, ky)); break; \
+        case BOP_GT: RT_CMP32_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmpgt_epi32_mask((__mmask16)~nan_m, kx, ky)); break; \
+        case BOP_GE: RT_CMP32_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmpge_epi32_mask((__mmask16)~nan_m, kx, ky)); break; \
+        default: break;                                                                        \
+    }
+    if (sa == 1 && sb == 1) {
+        RT_CMP32_DISPATCH(_mm512_loadu_si512((const void *)(ap + i)), _mm512_loadu_si512((const void *)(bp + i)));
+    } else if (sa == 1 && sb == 0) {
+        __m512i vb = _mm512_set1_epi32((int)rt_f32_bits(bp[0]));
+        RT_CMP32_DISPATCH(_mm512_loadu_si512((const void *)(ap + i)), vb);
+    } else if (sa == 0 && sb == 1) {
+        __m512i va = _mm512_set1_epi32((int)rt_f32_bits(ap[0]));
+        RT_CMP32_DISPATCH(va, _mm512_loadu_si512((const void *)(bp + i)));
+    }
+#undef RT_CMP32_DISPATCH
+#undef RT_CMP32_VEC_LOOP
+#endif
     switch (bop) {
-        case BOP_EQ: return kx == ky;
-        case BOP_NE: return kx != ky;
-        case BOP_LT: return kx < ky;
-        case BOP_LE: return kx <= ky;
-        case BOP_GT: return kx > ky;
-        case BOP_GE: return kx >= ky;
-        default: return false;
+        case BOP_EQ: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f32(BOP_EQ, ap[i * sa], bp[i * sb]); break;
+        case BOP_NE: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f32(BOP_NE, ap[i * sa], bp[i * sb]); break;
+        case BOP_LT: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f32(BOP_LT, ap[i * sa], bp[i * sb]); break;
+        case BOP_LE: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f32(BOP_LE, ap[i * sa], bp[i * sb]); break;
+        case BOP_GT: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f32(BOP_GT, ap[i * sa], bp[i * sb]); break;
+        case BOP_GE: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f32(BOP_GE, ap[i * sa], bp[i * sb]); break;
+        default: break;
+    }
+}
+
+static void rt_ew_cmp_f64(RtBinaryOp bop, const double * __restrict__ ap,
+                          const double * __restrict__ bp, int64_t sa, int64_t sb,
+                          uint8_t * __restrict__ op_p, int64_t n) {
+    int64_t i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i vabs = _mm512_set1_epi64(INT64_C(0x7fffffffffffffff));
+    const __m512i vinf = _mm512_set1_epi64(INT64_C(0x7ff0000000000000));
+    const __m512i vzero = _mm512_setzero_si512();
+    const __m128i vones8 = _mm_set1_epi8(1);
+#define RT_CMP64_VEC_LOOP(LOAD_X, LOAD_Y, CMP_EXPR)                                            \
+    for (; i + 8 <= n; i += 8) {                                                               \
+        __m512i ux = (LOAD_X);                                                                 \
+        __m512i uy = (LOAD_Y);                                                                 \
+        __m512i ax = _mm512_and_si512(ux, vabs);                                               \
+        __m512i ay = _mm512_and_si512(uy, vabs);                                               \
+        __mmask8 nan_m = _mm512_cmpgt_epi64_mask(ax, vinf) |                                   \
+                         _mm512_cmpgt_epi64_mask(ay, vinf);                                    \
+        __m512i kx = _mm512_mask_sub_epi64(ax, _mm512_cmplt_epi64_mask(ux, vzero), vzero, ax); \
+        __m512i ky = _mm512_mask_sub_epi64(ay, _mm512_cmplt_epi64_mask(uy, vzero), vzero, ay); \
+        __mmask8 res_m = (CMP_EXPR);                                                           \
+        _mm_storel_epi64((__m128i *)(op_p + i), _mm_maskz_mov_epi8((__mmask16)res_m, vones8));  \
+    }
+#define RT_CMP64_DISPATCH(LOAD_X, LOAD_Y)                                                      \
+    switch (bop) {                                                                             \
+        case BOP_EQ: RT_CMP64_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmpeq_epi64_mask((__mmask8)~nan_m, kx, ky)); break; \
+        case BOP_NE: RT_CMP64_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_cmpneq_epi64_mask(kx, ky) | nan_m); break;               \
+        case BOP_LT: RT_CMP64_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmplt_epi64_mask((__mmask8)~nan_m, kx, ky)); break; \
+        case BOP_LE: RT_CMP64_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmple_epi64_mask((__mmask8)~nan_m, kx, ky)); break; \
+        case BOP_GT: RT_CMP64_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmpgt_epi64_mask((__mmask8)~nan_m, kx, ky)); break; \
+        case BOP_GE: RT_CMP64_VEC_LOOP(LOAD_X, LOAD_Y, _mm512_mask_cmpge_epi64_mask((__mmask8)~nan_m, kx, ky)); break; \
+        default: break;                                                                        \
+    }
+    if (sa == 1 && sb == 1) {
+        RT_CMP64_DISPATCH(_mm512_loadu_si512((const void *)(ap + i)), _mm512_loadu_si512((const void *)(bp + i)));
+    } else if (sa == 1 && sb == 0) {
+        __m512i vb = _mm512_set1_epi64((long long)rt_f64_bits(bp[0]));
+        RT_CMP64_DISPATCH(_mm512_loadu_si512((const void *)(ap + i)), vb);
+    } else if (sa == 0 && sb == 1) {
+        __m512i va = _mm512_set1_epi64((long long)rt_f64_bits(ap[0]));
+        RT_CMP64_DISPATCH(va, _mm512_loadu_si512((const void *)(bp + i)));
+    }
+#undef RT_CMP64_DISPATCH
+#undef RT_CMP64_VEC_LOOP
+#endif
+    switch (bop) {
+        case BOP_EQ: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f64(BOP_EQ, ap[i * sa], bp[i * sb]); break;
+        case BOP_NE: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f64(BOP_NE, ap[i * sa], bp[i * sb]); break;
+        case BOP_LT: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f64(BOP_LT, ap[i * sa], bp[i * sb]); break;
+        case BOP_LE: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f64(BOP_LE, ap[i * sa], bp[i * sb]); break;
+        case BOP_GT: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f64(BOP_GT, ap[i * sa], bp[i * sb]); break;
+        case BOP_GE: for (; i < n; ++i) op_p[i] = (uint8_t)rt_cmp_f64(BOP_GE, ap[i * sa], bp[i * sb]); break;
+        default: break;
     }
 }
 
@@ -860,52 +1065,7 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
         const float *ap = (const float *)a->host_ptr;
         const float *bp = (const float *)b->host_ptr;
         if (is_cmp) {
-            uint8_t *op_p = (uint8_t *)out->host_ptr;
-            int64_t i = 0;
-#if defined(__AVX512F__)
-            /* Pure integer-domain IEEE-754 order keys: avoids signaling vcmpps on Clang/GCC
-             * when FE_INVALID trapping is enabled and handles -0.0 == +0.0 and NaN exactly. */
-            if (n >= 16 && ((sa == 1 && (sb == 1 || sb == 0)) || (sa == 0 && sb == 1))) {
-                uint32_t ux0 = 0, uy0 = 0;
-                if (sa == 0) memcpy(&ux0, ap, sizeof(ux0));
-                if (sb == 0) memcpy(&uy0, bp, sizeof(uy0));
-                const __m512i vx_bcast = _mm512_set1_epi32((int32_t)ux0);
-                const __m512i vy_bcast = _mm512_set1_epi32((int32_t)uy0);
-                const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
-                const __m512i inf_bits = _mm512_set1_epi32(0x7F800000);
-                for (; i + 16 <= n; i += 16) {
-                    __m512i ux = (sa == 1) ? _mm512_loadu_si512((const void *)(ap + i)) : vx_bcast;
-                    __m512i uy = (sb == 1) ? _mm512_loadu_si512((const void *)(bp + i)) : vy_bcast;
-                    __m512i mag_x = _mm512_and_si512(ux, abs_mask);
-                    __m512i mag_y = _mm512_and_si512(uy, abs_mask);
-                    __mmask16 ord = _mm512_cmple_epi32_mask(mag_x, inf_bits) &
-                                    _mm512_cmple_epi32_mask(mag_y, inf_bits);
-                    __m512i sx = _mm512_srai_epi32(ux, 31);
-                    __m512i sy = _mm512_srai_epi32(uy, 31);
-                    __m512i kx = _mm512_sub_epi32(_mm512_xor_si512(mag_x, sx), sx);
-                    __m512i ky = _mm512_sub_epi32(_mm512_xor_si512(mag_y, sy), sy);
-                    __mmask16 m = 0;
-                    switch (bop) {
-                        case BOP_EQ: m = _mm512_mask_cmpeq_epi32_mask(ord, kx, ky); break;
-                        case BOP_NE: m = (__mmask16)((~ord) | _mm512_cmpneq_epi32_mask(kx, ky)); break;
-                        case BOP_LT: m = _mm512_mask_cmplt_epi32_mask(ord, kx, ky); break;
-                        case BOP_LE: m = _mm512_mask_cmple_epi32_mask(ord, kx, ky); break;
-                        case BOP_GT: m = _mm512_mask_cmpgt_epi32_mask(ord, kx, ky); break;
-                        case BOP_GE: m = _mm512_mask_cmpge_epi32_mask(ord, kx, ky); break;
-                        default: break;
-                    }
-#if defined(__AVX512BW__) && defined(__AVX512VL__)
-                    _mm_storeu_si128((__m128i *)(void *)(op_p + i), _mm_maskz_set1_epi8(m, 1));
-#else
-                    _mm_storeu_si128((__m128i *)(void *)(op_p + i),
-                                     _mm512_cvtepi32_epi8(_mm512_maskz_set1_epi32(m, 1)));
-#endif
-                }
-            }
-#endif
-            for (; i < n; ++i) {
-                op_p[i] = (uint8_t)(rt_cmp_f32_quiet(ap[i * sa], bp[i * sb], bop) ? 1 : 0);
-            }
+            rt_ew_cmp_f32(bop, ap, bp, sa, sb, (uint8_t *)out->host_ptr, n);
         } else if (sa == 1 && sb == 1) {
             const float * __restrict__ rap = ap;
             const float * __restrict__ rbp = bp;
@@ -1088,14 +1248,7 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
         const double *ap = (const double *)a->host_ptr;
         const double *bp = (const double *)b->host_ptr;
         if (is_cmp) {
-            uint8_t *op_p = (uint8_t *)out->host_ptr;
-            for (int64_t i = 0; i < n; ++i) {
-                double x = ap[i * sa], y = bp[i * sb];
-                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
-                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
-                         (bop == BOP_GT) ? (x > y)  : (x >= y);
-                op_p[i] = (uint8_t)(r ? 1 : 0);
-            }
+            rt_ew_cmp_f64(bop, ap, bp, sa, sb, (uint8_t *)out->host_ptr, n);
         } else if (sa == 1 && sb == 1) {
             const double * __restrict__ rap = ap;
             const double * __restrict__ rbp = bp;
@@ -1176,10 +1329,7 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
             for (int64_t i = 0; i < n; ++i) {
                 float x = is_f16 ? rt_f16_to_f32(ap[i * sa]) : rt_bf16_to_f32(ap[i * sa]);
                 float y = is_f16 ? rt_f16_to_f32(bp[i * sb]) : rt_bf16_to_f32(bp[i * sb]);
-                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
-                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
-                         (bop == BOP_GT) ? (x > y)  : (x >= y);
-                op_p[i] = (uint8_t)(r ? 1 : 0);
+                op_p[i] = (uint8_t)(rt_cmp_f32(bop, x, y) ? 1 : 0);
             }
         } else {
             uint16_t *op_p = (uint16_t *)out->host_ptr;
@@ -4015,12 +4165,34 @@ static bool rt_op_reduce_axis(RtState *st, const char *op, const RtSlot *in,
                     /* Reduce finite/non-NaN lanes in parallel. If zero wins,
                      * let the scalar path choose +0 over -0 independent of order. */
                     if (axis_len >= 32) {
-                        __m512 vmax = _mm512_set1_ps(-INFINITY);
+                        const __m512 ninf = _mm512_set1_ps(-INFINITY);
+                        const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+                        const __m512i vinf_i = _mm512_set1_epi32(0x7f800000);
+                        __m512 vm0 = ninf, vm1 = ninf;
                         __mmask16 nan_lanes = 0;
                         int64_t a = 0;
+                        for (; a + 64 <= axis_len; a += 64) {
+                            __m512 v0 = _mm512_loadu_ps(base + a);
+                            __m512 v1 = _mm512_loadu_ps(base + a + 16);
+                            __m512 v2 = _mm512_loadu_ps(base + a + 32);
+                            __m512 v3 = _mm512_loadu_ps(base + a + 48);
+                            __m512i a0 = _mm512_and_si512(_mm512_castps_si512(v0), vabs_mask);
+                            __m512i a1 = _mm512_and_si512(_mm512_castps_si512(v1), vabs_mask);
+                            __m512i a2 = _mm512_and_si512(_mm512_castps_si512(v2), vabs_mask);
+                            __m512i a3 = _mm512_and_si512(_mm512_castps_si512(v3), vabs_mask);
+                            __m512i am = _mm512_max_epi32(_mm512_max_epi32(a0, a1), _mm512_max_epi32(a2, a3));
+                            nan_lanes = _mm512_cmpgt_epi32_mask(am, vinf_i);
+                            if (__builtin_expect(nan_lanes != 0, 0)) break;
+                            vm0 = _mm512_max_ps(vm0, _mm512_max_ps(v0, v1));
+                            vm1 = _mm512_max_ps(vm1, _mm512_max_ps(v2, v3));
+                        }
+                        if (nan_lanes) { op_p[o] = (float)NAN; continue; }
+                        __m512 vmax = _mm512_max_ps(vm0, vm1);
                         for (; a + 16 <= axis_len; a += 16) {
                             __m512 v = _mm512_loadu_ps(base + a);
-                            nan_lanes |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+                            __m512i abits = _mm512_and_si512(_mm512_castps_si512(v), vabs_mask);
+                            nan_lanes = _mm512_cmpgt_epi32_mask(abits, vinf_i);
+                            if (__builtin_expect(nan_lanes != 0, 0)) break;
                             vmax = _mm512_max_ps(vmax, v);
                         }
                         if (nan_lanes) { op_p[o] = (float)NAN; continue; }
