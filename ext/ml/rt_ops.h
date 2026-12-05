@@ -2146,6 +2146,17 @@ static void rt_gemm_f32_tile(const float *A, const float *B, float *C,
                              int64_t m_start, int64_t m_end,
                              int64_t n_start, int64_t n_end) {
     if (m_start >= m_end || n_start >= n_end || K <= 0) return;
+    /* For a small contiguous tile, read B directly instead of turning an L1-sized
+     * product into a packing pass. A single output column has the same layout
+     * with either transpose flag. Use the same ascending-K FMA kernel as the tail. */
+    if (!trans_a && (!trans_b || N == 1) && M <= 16 && N <= 64 && K <= 128) {
+        int64_t nc = n_end - n_start;
+        for (int64_t r = m_start; r < m_end; ++r)
+            memset(C + r * N + n_start, 0, (size_t)nc * sizeof(float));
+        rt_gemm_f32_kernel_avx512(A + m_start * K, K, B + n_start, N,
+                                  C + m_start * N + n_start, N, m_end - m_start, nc, K);
+        return;
+    }
     enum { MC = 64, KC = 128, NR = 32 };
     _Alignas(64) float packA[MC * KC];
     _Alignas(64) float packB[KC * 64];
@@ -3389,6 +3400,17 @@ static void rt_gemv_f32_pool_task(void *ctx, int tid, int nthreads) {
     rt_gemv_f32_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
 }
 
+/* GEMV is bandwidth-bound. Require at least this many MACs per requested
+ * worker, and keep small matrices on the dispatch thread. */
+static inline int rt_f32_gemv_workers(int64_t N, int64_t K) {
+    if (N < 64) return 1;
+    double work = (double)N * (double)K;
+    if (work < 262144.0) return 1;
+    int64_t strips = (N + 15) / 16;
+    int cap = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
+    return work >= 131072.0 * cap ? cap : (int)(work / 131072.0);
+}
+
 /* Runs one GEMM into C: f32 M == 1 products take the dedicated column-sharded GEMV
  * (every column on one worker, so thread-count invariant); everything else goes
  * through rt_gemm_run. Shared by GEMM and single-batch BMM so both agree bit for bit. */
@@ -3397,12 +3419,11 @@ static bool rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void 
                              int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
 /* CR1-W1 end */
     if (dt == DT_F32 && M == 1) {
-        if (N >= 64 && (double)N * (double)K >= 131072.0) {
+        int max_t = rt_f32_gemv_workers(N, K);
+        if (max_t > 1) {
             RtGemvF32PoolCtx vctx = {
                 (const float *)A, (const float *)B, (float *)C, N, K, trans_b
             };
-            int64_t strips = (N + 15) / 16;
-            int max_t = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
             rt_pool_run(&st->pool, max_t, rt_gemv_f32_pool_task, &vctx);
         } else {
             rt_gemv_f32_nrange((const float *)A, (const float *)B, (float *)C, N, K, trans_b, 0, N);
