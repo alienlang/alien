@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1007 fns, 0 structs | 112 effectful]
+// [Alien pure view (ts) | 1029 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1975,24 +1975,23 @@ export function xaCompileAirX64ToJitSandbox(forms0: unknown, symalist: unknown, 
 
 /**
  * Find the JIT host's runtime architecture marker in its `rt_jit_symtab` alist: `air-a64` (AArch64 takes precedence
- * if both markers are present), `air-x64`, or nil when the table carries neither marker.
+ * if both markers are present), `air-x64`, or nil when the table carries neither marker. `xa-jit-sym-skip` with the
+ * marker lengths 13 and 17 (mask 139264) jumps between the only entries a marker name could match.
  */
 export function xaJitHostKind(symalist: unknown, airX64P: unknown): unknown {
-  if ((symalist === null)) {
+  const c = xaJitSymSkip(symalist, 139264n);
+  if ((c === null)) {
     if (al_truthy(airX64P)) {
       return sym("air-x64");
     } else {
       return null;
     }
+  } else if (al_equal(head(head(c)), "__xa_arch_a64")) {
+    return sym("air-a64");
+  } else if (al_equal(head(head(c)), "__xa_arch_x64_air")) {
+    return xaJitHostKind(tail(c), true);
   } else {
-    const nm = head(head(symalist));
-    if (al_equal(nm, "__xa_arch_a64")) {
-      return sym("air-a64");
-    } else if (al_equal(nm, "__xa_arch_x64_air")) {
-      return xaJitHostKind(tail(symalist), true);
-    } else {
-      return xaJitHostKind(tail(symalist), airX64P);
-    }
+    return xaJitHostKind(tail(c), airX64P);
   }
 }
 
@@ -2224,36 +2223,43 @@ export function xaJitAlnWholeP(hmod: unknown, symalist: unknown): unknown {
   } else if ((al_len(need) === 0n)) {
     return null;
   } else {
-    return al_bool((!(al_len(xaBeX64JitExtNeed(symalist, need, new Map())) === al_len(need))));
+    return al_bool((!(al_len(xaJitExtTable(symalist, need)) === al_len(need))));
   }
 }
 
 /**
- * Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
- * the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
- * every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
- * lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
- * the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
- * codegen, optimized, register-allocated and JIT-compiled.
+ * Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit: every front-end, lowering,
+ * codegen, link and init diagnostic of the whole program fires as in the whole-program compile (`xa-jit-aln-canon`).
+ * After user macro expansion the overlapped pipeline (`xa-jit-aln-overlap`) runs; if it raises anything, the
+ * backend's whole-program JIT front end and the canonical demand compile run instead, outside the trap, so every
+ * error (and which error wins) is exactly the canonical one. User macros are pure (sandboxed expanders), so the
+ * fallback may expand them again.
  */
 /** @caps (!jit !io !try) */
 export function xaJitAlnCompileX64(forms: unknown, symalist: unknown, jitvbase: unknown, entry: unknown): unknown {
-  const fr = xaBeX64JitFrontend(forms);
-  const full = head(fr);
-  const kept = xaJitAlnDemandShake(full, tail(fr), entry);
-  if ((xaListLen(xaCmodXcmfunord(kept)) === xaListLen(xaCmodXcmfunord(full)))) {
-    return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase);
-  } else if (al_truthy(xaJitAlnFfiP(full))) {
-    return xaBeX64CompileJitFromCmod(full, symalist, jitvbase);
+  const uforms = xaExpandUserMacros(forms);
+  const embed = al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms));
+  const r = xaTry(
+    (() => {
+      return xaJitAlnOverlap(uforms, embed, symalist, jitvbase, entry);
+    })
+  );
+  if (al_equal(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
   } else {
-    const lr = xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0n), ["jit", true, null]);
-    const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-    if (al_truthy(xaJitAlnWholeP(hmod, symalist))) {
-      return xaBeX64CompileJitFromCmod(full, symalist, jitvbase);
-    } else {
-      return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase);
-    }
+    const fr = xaBeX64JitFrontend(forms);
+    return xaJitAlnCanon(head(fr), tail(fr), symalist, jitvbase, entry);
   }
+}
+
+/**
+ * Function count from which `xa-jit-x64-from-cmod` fans its optimizer and codegen out over the worker pool
+ * (`xa-air-opt-hl-fns`, `xa-be-x64-jit-compile-irs`). A parallel map nested in a pool task runs inline, so a module
+ * this large compiles on the calling thread after the overlapped checks rather than inside one of their tasks (the
+ * checks themselves, and the diagnostics lowering, are single-threaded).
+ */
+export function xaJitAlnParMin(): unknown {
+  return 24n;
 }
 
 /**
@@ -2269,7 +2275,7 @@ export function xaJitCompile(forms: unknown, symalist: unknown, jitvbase: unknow
     }
     case sym("air-x64"):
     {
-      return xaBeX64CompileJit(forms, symalist, jitvbase);
+      return xaJitX64Compile(forms, symalist, jitvbase);
     }
     default:
     {
@@ -2296,7 +2302,7 @@ export function xaJitCompileDemand(forms: unknown, symalist: unknown, jitvbase: 
       if ((stringp(entry) && (al_len(entry) > 0n))) {
         return xaJitAlnCompileX64(forms, symalist, jitvbase, entry);
       } else {
-        return xaBeX64CompileJit(forms, symalist, jitvbase);
+        return xaJitX64Compile(forms, symalist, jitvbase);
       }
     }
     default:
@@ -20797,5 +20803,441 @@ export function xaCompileAirObjCli(): unknown {
   const nurseryBytes = xaObjMainNurseryBytes(opts.get("gc-size"));
   xaCompileAirObjOpts(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes);
   return 0n;
+}
+
+/**
+ * The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60
+ * and more always pass), see `xa-jit-sym-len-mask`. A call-free loop (one tag and one length test per entry, no string
+ * comparison or hashing) that walks the ~1,170-entry runtime alist in registers; it takes `(car (car cell))` of every
+ * cell it passes, so a malformed alist raises exactly where a name-comparing walk would.
+ */
+// local
+function xaJitSymSkip(symalist: unknown, lmask: unknown): unknown {
+  if ((symalist === null)) {
+    return null;
+  } else {
+    const nm = head(head(symalist));
+    if ((stringp(nm) &&
+      al_truthy((() => {
+        const n = al_len(nm);
+        return (al_bool((n >= 60n)) || al_bool((!((lmask & al_wrap((1n << (n & 63n)))) === 0n))));
+      })()))) {
+      return symalist;
+    } else {
+      return xaJitSymSkip(tail(symalist), lmask);
+    }
+  }
+}
+
+/**
+ * Bit `n` of the result is set for every name length `n` < 60 in `names`; -1 (every bit) once a name is 60 bytes or
+ * longer, so `xa-jit-sym-skip` can rule out an alist entry by its length alone without missing a needed name.
+ */
+// local
+function xaJitSymLenMask(names: unknown, mask: unknown): unknown {
+  if ((names === null)) {
+    return mask;
+  } else if ((mask < 0n)) {
+    return mask;
+  } else {
+    const n = al_len(head(names));
+    return xaJitSymLenMask(tail(names), ((n < 60n) ? (mask | al_wrap((1n << (n & 63n)))) : -1n));
+  }
+}
+
+/**
+ * Bind the host symbols in `need` to their `rt_jit_symtab` addresses in one walk over `symalist`, inserting exactly
+ * what `xa-be-x64-jit-ext-need` inserts in the same order (only names in `need`; a later duplicate wins), so the
+ * external table and the linked bytes are identical. `xa-jit-sym-skip` passes over every entry whose name length bit
+ * is clear in `lmask` (`xa-jit-sym-len-mask` of the needed names) without hashing its name: a unit typically needs a
+ * handful of the ~1,170 host symbols, so only the few same-length names reach the string-keyed `need` probe.
+ */
+// local
+function xaJitExtBind(symalist: unknown, need: unknown, lmask: unknown, tbl: unknown): unknown {
+  const c = xaJitSymSkip(symalist, lmask);
+  if ((c === null)) {
+    return tbl;
+  } else {
+    const ent = head(c);
+    const nm = head(ent);
+    return xaJitExtBind(tail(c), need, lmask, (need.has(nm) ? mapPut(tbl, nm, tail(ent)) : tbl));
+  }
+}
+
+/** The external table of a unit needing the host symbols in `need` (empty when it needs none). */
+export function xaJitExtTable(symalist: unknown, need: unknown): unknown {
+  if ((al_len(need) === 0n)) {
+    return new Map();
+  } else {
+    return xaJitExtBind(symalist, need, xaJitSymLenMask(mapKeys(need), 0n), new Map());
+  }
+}
+
+/**
+ * `xa-be-x64-emit-jit` (keep the two in step) with the host-symbol table bound by `xa-jit-ext-table`: links user, init
+ * and top-level IR plus data into a W^X JIT package at `jitvbase` (user functions precede `xa_init_program`, top-level
+ * code and far veneers follow it). The table holds only the externals the unit references (per call, nothing shared
+ * or stale across threads or units) and doubles as the assembler seed, so the package is byte-identical to the
+ * backend entry's (`xa-compile-air-x64-to-jit`).
+ */
+export function xaJitX64Emit(uIrs: unknown, initIr: unknown, topIrs: unknown, udata: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  const uN = xaBeX64JitNormIrs(uIrs, null);
+  const initN = xaNormInsts(initIr);
+  const topN = xaBeX64JitNormIrs(topIrs, null);
+  const udataN = xaNormInsts(udata);
+  const localLbls = (() => {
+    const __th_1 = new Map();
+    const __th_2 = xaBeX64JitCollectIrsLbls(uN, __th_1);
+    const __th_3 = xaBeX64JitCollectLbls(initN, __th_2);
+    const __th_4 = xaBeX64JitCollectIrsLbls(topN, __th_3);
+    return xaBeX64JitCollectLbls(udataN, __th_4);
+  })();
+  const need = (() => {
+    const __th_1 = new Map();
+    const __th_2 = xaBeX64JitNeedIrs(uN, localLbls, __th_1);
+    const __th_3 = xaBeX64JitNeedLbls(initN, localLbls, __th_2);
+    const __th_4 = xaBeX64JitNeedIrs(topN, localLbls, __th_3);
+    return xaBeX64JitNeedLbls(udataN, localLbls, __th_4);
+  })();
+  const extTbl = xaJitExtTable(symalist, need);
+  const jc = [localLbls, extTbl, jitvbase];
+  const sst0 = xaStreamNew(0n, extTbl);
+  const r1 = xaBeX64JitStreamIrs(uN, jc, 0n, new Map(), null, sst0);
+  const r2 = xaBeX64JitStreamIrs([initN], jc, nth(1n, r1), nth(2n, r1), nth(3n, r1), nth(0n, r1));
+  const r3 = xaBeX64JitStreamIrs(topN, jc, nth(1n, r2), nth(2n, r2), nth(3n, r2), nth(0n, r2));
+  const venRev = nth(3n, r3);
+  const sst4 = ((venRev === null) ? nth(0n, r3) : xaStreamAddIr(reverse(venRev), jitvbase, nth(0n, r3)));
+  return xaStreamFinishJit(sst4, xaBeX64JitRewriteData(udataN, localLbls, extTbl, null), jitvbase);
+}
+
+/**
+ * `xa-be-x64-compile-jit-from-cmod` (keep the two in step) linked by `xa-jit-x64-emit`: lowers a prepared cmod through
+ * AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for sandboxes) to x86-64 and links a W^X
+ * JIT package; the top-level function and its lifted lambdas are split past `xa_init_program` like the AOT layout.
+ */
+export function xaJitX64FromCmod(cmod0: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["jit", true, null]);
+  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hfuncs0 = xaAirModFuncs(hmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
+  const dataMap = xaAirBuildDataMapLoop(xaAirModData(hmod), new Map());
+  const sb = al_bool((!(xaCmodSandboxP(cmod0b) === null)));
+  const lmod = (al_truthy(sb) ? xaAirOptVerifyHmod(true, hmod) : xaAirOptCompileHmod(null, hmod));
+  const target = xaAirRaTargetX64();
+  const fSp = xaAirSplitTopFn(xaAirModFuncs(lmod), topFn, xaCmodXcmfuns(cmod0b), null, null);
+  const upr = xaBeX64JitCompileIrs(
+    head(fSp),
+    fnLblMap,
+    dataMap,
+    cmod0b,
+    sb,
+    sb,
+    al_bool((!al_truthy(sb))),
+    target,
+    null
+  );
+  const tpr = xaBeX64JitCompileIrs(tail(fSp), fnLblMap, dataMap, tail(upr), sb, sb, null, target, null);
+  const ipr = xaBeX64JitInitProgramIr(tail(tpr), topFn, fnLblMap);
+  return xaJitX64Emit(head(upr), tail(ipr), head(tpr), xaBuildUserData(head(ipr)), symalist, jitvbase);
+}
+
+/** x86-64 W^X JIT compile of raw forms (the backend's whole-program JIT front end, then `xa-jit-x64-from-cmod`). */
+/** @caps (!jit !io !try) */
+export function xaJitX64Compile(forms: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  return xaJitX64FromCmod(head(xaBeX64JitFrontend(forms)), symalist, jitvbase);
+}
+
+/**
+ * Front end of the overlapped demand compile from the prepared forms `mforms` through the function-caps check: scan,
+ * `&rest` lowering, export uniqueness and function caps, the steps `xa-be-x64-jit-frontend` runs between its stdlib
+ * prelude and its uniqueness check (keep the two in step; the canonical fallback calls that front end itself).
+ */
+/** @caps (!jit !io !try) */
+export function xaJitAlnFeMod(mforms: unknown): unknown {
+  const noTc = xaCliNoTypecheckP();
+  const strictTc = xaCliStrictTypesP();
+  const mod0a = xaCmodNew();
+  const mod0 = (
+    (al_truthy(noTc) || al_truthy(strictTc))
+      ? xaCmodSetO2(mod0a, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
+      : mod0a
+  );
+  const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(mforms, mod0));
+  return xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null);
+}
+
+/**
+ * `xa-prep-forms-with` of the user-macro-expanded forms for the overlapped compile, returning `(forms . rchk)`. With
+ * the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
+ * in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
+ * hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
+ */
+export function xaJitAlnPrepFast(uforms: unknown, embed: unknown): unknown {
+  if (al_truthy(embed)) {
+    return cons(xaPrepFormsWith(uforms, true), null);
+  } else {
+    const flags = xaFeScanFormsOpts(uforms, null);
+    const forms = ((!(al_equal((flags & 1n), 0n))) ? xaNvlForms(uforms) : uforms);
+    const hasmod = al_bool((!(al_equal((flags & 2n), 0n))));
+    const modded = (al_truthy(hasmod) ? xaExpandModules(forms) : forms);
+    const expanded = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded)));
+    return cons(expanded, cons(uforms, expanded));
+  }
+}
+
+/**
+ * Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
+ * check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
+ * raises and sends the compile down the canonical order; returns t.
+ */
+export function xaJitAlnChkPrep(rchk: unknown): unknown {
+  if ((rchk === null)) {
+    return true;
+  } else if (al_equal(xaPrepFormsWith(head(rchk), null), tail(rchk))) {
+    return true;
+  } else {
+    throw new Error("xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with");
+  }
+}
+
+/**
+ * Canonical demand compile of a checked module: the whole program `full` goes through the same AIR lowering call the
+ * whole-program compile makes when the shake drops anything, so every lowering diagnostic fires in code that never
+ * runs. A unit with FFI declarations, or whose lowered module `xa-jit-aln-whole-p` flags (codegen, link or init
+ * failures the shaken compile would skip), takes the whole-program compile; otherwise only the functions that `entry`
+ * and the top-level forms reach are lowered for codegen, optimized, register-allocated and JIT-compiled.
+ */
+export function xaJitAlnCanon(full: unknown, uforms: unknown, symalist: unknown, jitvbase: unknown, entry: unknown): unknown {
+  const kept = xaJitAlnDemandShake(full, uforms, entry);
+  if ((xaListLen(xaCmodXcmfunord(kept)) === xaListLen(xaCmodXcmfunord(full)))) {
+    return xaJitX64FromCmod(kept, symalist, jitvbase);
+  } else if (al_truthy(xaJitAlnFfiP(full))) {
+    return xaJitX64FromCmod(full, symalist, jitvbase);
+  } else if (al_eq(xaJitAlnDiag(full, symalist), sym("whole"))) {
+    return xaJitX64FromCmod(full, symalist, jitvbase);
+  } else {
+    return xaJitX64FromCmod(kept, symalist, jitvbase);
+  }
+}
+
+/**
+ * Diagnostics half of a demand compile: lower the whole checked module with the whole-program compile's AIR lowering
+ * call (raising the same lowering diagnostics) and report `whole` when `xa-jit-aln-whole-p` finds a codegen, link or
+ * init failure the shaken compile would skip, else `kept`.
+ */
+export function xaJitAlnDiag(full: unknown, symalist: unknown): unknown {
+  const lr = xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0n), ["jit", true, null]);
+  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  if (al_truthy(xaJitAlnWholeP(hmod, symalist))) {
+    return sym("whole");
+  } else {
+    return sym("kept");
+  }
+}
+
+/**
+ * `xa-jit-aln-whole-p` evidence of one slice of a module's scanned definitions, lowered exactly as
+ * `xa-air-l-lower-mod-cmod-opts` lowers them (the module's resolved signatures `fn-sigs`, FFI callback table `cbt`
+ * and options, fresh lowering state) and raising its first lowering error: the slice's `call.rt` target set (nil on
+ * an FFI call) consed with whether every data item it produced builds at JIT init.
+ */
+export function xaJitAlnDiagChunk(defs: unknown, fnSigs: unknown, cbt: unknown, pureClo: unknown, topFn: unknown): unknown {
+  if ((defs === null)) {
+    return cons(new Map(), true);
+  } else {
+    const st0 = xaAirLMkSt(fnSigs, cbt, null, 0n);
+    const st0a = xaAirLStSetOpts(st0, pureClo, null, null, topFn);
+    const lr = xaAirLLowerDefsLoop(defs, st0a, null);
+    if (al_truthy(xaAirErrP(lr))) {
+      throw new Error(tail(lr));
+    } else {
+      return cons(xaJitAlnScanFns(head(tail(lr)), new Map()), xaJitAlnDataOkP(tail(tail(lr))));
+    }
+  }
+}
+
+/** Add every key of the `call.rt` target set `m` to `acc`. */
+export function xaJitAlnNeedUnion(ks: unknown, m: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaJitAlnNeedUnion(tail(ks), m, mapPut(acc, head(ks), true));
+  }
+}
+
+/**
+ * `xa-jit-aln-whole-p` over the per-slice evidence `rs` of `xa-jit-aln-diag-chunk`: t on an FFI call, on data the init
+ * could reject, or when the slices' `call.rt` targets are not all bound in `symalist`.
+ */
+export function xaJitAlnDiagWholeP(rs: unknown, symalist: unknown, need: unknown): unknown {
+  if ((rs === null)) {
+    if ((al_len(need) === 0n)) {
+      return null;
+    } else {
+      return al_bool((!(al_len(xaJitExtTable(symalist, need)) === al_len(need))));
+    }
+  } else if ((head(head(rs)) === null)) {
+    return true;
+  } else if ((!al_truthy(tail(head(rs))))) {
+    return true;
+  } else {
+    return xaJitAlnDiagWholeP(tail(rs), symalist, xaJitAlnNeedUnion(mapKeys(head(head(rs))), head(head(rs)), need));
+  }
+}
+
+/**
+ * Parallel `xa-jit-aln-diag` of the overlapped demand compile: the whole-program AIR scan of `full` (closed-world
+ * analysis and resolved signatures, raising its diagnostics), then its definitions lowered as four LPT-balanced slices
+ * in one nested `par-let`, each returning only the small `xa-jit-aln-whole-p` evidence (no lowered CFG crosses
+ * threads). Lowering a definition depends only on the scan result, so a slice raises exactly the errors the
+ * sequential lowering raises for its definitions (the AOT build lowers whole programs the same way); the effect
+ * fixpoint that follows lowering only rewrites effect masks, which no part of the verdict reads.
+ */
+export function xaJitAlnDiagPar(full: unknown, symalist: unknown): unknown {
+  const op = xaAirLCmodParseOpts(["jit", true, null]);
+  const pureClo = xaAirLCmodPureCloP(full, nth(1n, op));
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(full), 0n);
+  const sr = xaAirLScanCmod(full, topFn, nth(2n, op));
+  if (al_truthy(xaAirErrP(sr))) {
+    throw new Error(tail(sr));
+  } else {
+    const fnSigs = nth(0n, tail(sr));
+    const cbt = xaAirLCbDataTbl(xaFfiCollectCallbackMap(full));
+    const ch = xaAirLptPartition(xaAirWeightDefsLoop(nth(1n, tail(sr)), null), 4n);
+    const rs = (() => {
+      // par-let
+      const r0 = xaJitAlnDiagChunk(nth(0n, ch), fnSigs, cbt, pureClo, topFn);
+      const r1 = xaJitAlnDiagChunk(nth(1n, ch), fnSigs, cbt, pureClo, topFn);
+      const r2 = xaJitAlnDiagChunk(nth(2n, ch), fnSigs, cbt, pureClo, topFn);
+      const r3 = xaJitAlnDiagChunk(nth(3n, ch), fnSigs, cbt, pureClo, topFn);
+      return [r0, r1, r2, r3];
+    })();
+    if (al_truthy(xaJitAlnDiagWholeP(rs, symalist, new Map()))) {
+      return sym("whole");
+    } else {
+      return sym("kept");
+    }
+  }
+}
+
+/**
+ * Deferred uniqueness check of the overlapped demand compile: `xa-check-unique-mod` validates and hands back its
+ * module unchanged, which this re-verifies (a check that rewrote its module raises here, so the compile falls back
+ * to the canonical order); returns t.
+ */
+export function xaJitAlnChkUnique(mod: unknown): unknown {
+  if (al_eq(xaCheckUniqueMod(mod), mod)) {
+    return true;
+  } else {
+    throw new Error("xa-jit-aln: the uniqueness check changed its module");
+  }
+}
+
+/**
+ * `xa-jit-x64-from-cmod` of `mod` overlapped with the deferred prelude, uniqueness and generic type checks:
+ * inside one `par-let` when `mod` compiles sequentially anyway, else after them on the calling thread (see
+ * `xa-jit-aln-par-min`).
+ */
+export function xaJitAlnCheckedCompile(rchk: unknown, mod1c: unknown, gchk: unknown, mod: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  if ((xaListLen(xaCmodXcmfunord(mod)) >= xaJitAlnParMin())) {
+    const _c = (() => {
+      // par-let
+      const cr = xaJitAlnChkPrep(rchk);
+      const cu = xaJitAlnChkUnique(mod1c);
+      const cg = xaAirRunDeferredChk(gchk);
+      return (al_truthy(cr) ? (al_truthy(cu) ? cg : null) : null);
+    })();
+    return xaJitX64FromCmod(mod, symalist, jitvbase);
+  } else {
+    // par-let
+    const cr = xaJitAlnChkPrep(rchk);
+    const cu = xaJitAlnChkUnique(mod1c);
+    const cg = xaAirRunDeferredChk(gchk);
+    const p = xaJitX64FromCmod(mod, symalist, jitvbase);
+    return p;
+  }
+}
+
+/**
+ * Unquoted AST weight of the functions `names` of a module (`funs` records, see `xa-air-expr-weight-loop`), added to
+ * `acc` and capped near `lim`.
+ */
+export function xaJitAlnModWeight(names: unknown, funs: unknown, acc: unknown, lim: unknown): unknown {
+  if (((names === null) || (acc >= lim))) {
+    return acc;
+  } else {
+    const hit = xaSbGet(head(names), funs);
+    return xaJitAlnModWeight(tail(names), funs, ((hit === null) ? acc : xaAirExprWeightLoop([nth(3n, tail(hit))], acc, lim)), lim);
+  }
+}
+
+/**
+ * True when a checked demand module is large enough for the overlapped wave to pay for entering the worker pool
+ * (thread start-up, the shared-heap publication GC): 8192 weight units of whole-program diagnostics lowering, or 2048
+ * when the generic type checker (`gchk`, typically the embedded stdlib's typed helpers) rides along. Smaller units
+ * stay single-threaded.
+ */
+export function xaJitAlnOverlapWorthP(full: unknown, gchk: unknown): unknown {
+  const w = xaJitAlnModWeight(xaCmodXcmfunord(full), xaCmodXcmfuns(full), 0n, 8192n);
+  return (al_bool((w >= 8192n)) || (al_bool((!(gchk === null))) && al_bool((w >= 2048n))));
+}
+
+/**
+ * Overlapped demand compile from the user-macro-expanded forms: the same front end and decisions as the canonical
+ * order (`xa-be-x64-jit-frontend`, `xa-jit-aln-canon`) on the same module, with the validation-only checks (the
+ * prelude's reserved-name check, uniqueness, and the generic type checker handed back by
+ * `xa-infer-types-mod-core`) deferred into one `par-let` wave together with the parallel whole-program diagnostics
+ * lowering and the speculative compile of the kept functions; a compile that turns out to need the whole program
+ * recompiles it afterwards. Every check runs before a package is returned and deferring changes no module, so the
+ * package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
+ */
+/** @caps (!jit !io !try) */
+export function xaJitAlnOverlap(uforms: unknown, embed: unknown, symalist: unknown, jitvbase: unknown, entry: unknown): unknown {
+  const pr = xaJitAlnPrepFast(uforms, embed);
+  const rchk = tail(pr);
+  const mod1c = xaJitAlnFeMod(head(pr));
+  const tr = xaInferTypesModCore(xaInferFixparams(xaShakeMod(mod1c, null)), true, true, true);
+  const full = head(tr);
+  const gchk = tail(tr);
+  const kept = xaJitAlnDemandShake(full, uforms, entry);
+  const nk = xaListLen(xaCmodXcmfunord(kept));
+  if ((!(al_truthy(xaJitAlnOverlapWorthP(full, gchk))))) {
+    const _r = xaJitAlnChkPrep(rchk);
+    const _u = xaJitAlnChkUnique(mod1c);
+    const _g = xaAirRunDeferredChk(gchk);
+    return xaJitAlnCanon(full, uforms, symalist, jitvbase, entry);
+  } else if ((nk === xaListLen(xaCmodXcmfunord(full)))) {
+    return xaJitAlnCheckedCompile(rchk, mod1c, gchk, kept, symalist, jitvbase);
+  } else if (al_truthy(xaJitAlnFfiP(full))) {
+    return xaJitAlnCheckedCompile(rchk, mod1c, gchk, full, symalist, jitvbase);
+  } else if ((nk >= xaJitAlnParMin())) {
+    const d = (() => {
+      // par-let
+      const cr = xaJitAlnChkPrep(rchk);
+      const cu = xaJitAlnChkUnique(mod1c);
+      const cg = xaAirRunDeferredChk(gchk);
+      const w = xaJitAlnDiagPar(full, symalist);
+      return w;
+    })();
+    return xaJitX64FromCmod((al_eq(d, sym("whole")) ? full : kept), symalist, jitvbase);
+  } else {
+    const r = (() => {
+      // par-let
+      const cr = xaJitAlnChkPrep(rchk);
+      const cu = xaJitAlnChkUnique(mod1c);
+      const cg = xaAirRunDeferredChk(gchk);
+      const w = xaJitAlnDiagPar(full, symalist);
+      const p = xaJitX64FromCmod(kept, symalist, jitvbase);
+      return cons(w, p);
+    })();
+    if (al_eq(head(r), sym("whole"))) {
+      return xaJitX64FromCmod(full, symalist, jitvbase);
+    } else {
+      return tail(r);
+    }
+  }
 }
 
