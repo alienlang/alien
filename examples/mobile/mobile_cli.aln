@@ -351,6 +351,13 @@
                   (watch-loop watch source seq edit))
                  (t (watch-loop watch source (+ seq 1) nil)))))))))))
 
+;; Start a reload host with its stdout on this CLI's stderr. Nothing reads the stdout pipe proc-spawn gives a child,
+;; so a host that logged more than a pipe buffer blocked before it could connect. A relative path runs the file
+;; require-tool checked (proc-spawn searches system directories for a bare name); "./" keeps "-x" from being an option.
+(def- spawn-host ((exe str) (args (list str))) -> i64 !exec
+  (proc-spawn (append (list "/bin/sh" "-c" "exec \"$0\" \"$@\" >&2" (if (s/starts-with exe "/") exe (cat "./" exe)))
+                      args)))
+
 ;; A caller-supplied host uses PORT INITIAL_AMBC KEY_FILE; default uses the same binary's mock host.
 (def- dev-session ((tool str) (path str) (opts MobileOpts) (dir str) (proc i64)) -> i64 (!io !fs !fs-ro !try !exec)
   (let* ((port (proc-read-line proc))
@@ -369,8 +376,9 @@
               (key-path (cat dir "/reload.key"))
               (peer (if (equal file "")
                       (progn (write-file key-path key)
-                             (proc-spawn (append (if (equal host "") (list tool "host") (list host))
-                                                 (list port initial key-path)))) nil))
+                             (spawn-host (if (equal host "") tool host)
+                                         (append (if (equal host "") (list "host") nil) (list port initial key-path))))
+                      nil))
               (managed (numberp peer))
               (watch (make-MobileWatch proc path key managed (has opts "--once")))
               (result (xa-try (lambda ()

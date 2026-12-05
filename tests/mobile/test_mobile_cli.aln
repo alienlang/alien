@@ -126,6 +126,43 @@
         (result "unavailable managed host fails startup instead of watching forever" r
                 (and (= (at r 0) 1) (s/contains (at r 2) "managed host did not mount and connect")))))))
 
+;; A development host that writes about 100 KB to stdout before it starts the reference peer.
+(def- chatty-script () -> str
+  (cat "#!/bin/sh\n# Log well past one pipe buffer before connecting, as a verbose device bridge does.\n"
+       "i=0\nwhile [ \"$i\" -lt 1500 ]; do\n"
+       "  echo \"chatty host log $i: mounting views before connecting\"\n  i=$((i+1))\ndone\n"
+       "exec \"$MOBILE_TEST_PEER\" host \"$@\"\n"))
+
+;; Before the fix nothing read a --host-bin host's stdout pipe, so this host blocked before connecting, and a bare
+;; relative name passed the CLI's own check but proc-spawn looked for it only in system directories. The CLI runs in
+;; a scratch root linking ext/ and examples/ so the host can be named "chatty-host"; its log must reach stderr.
+(def- chatty-host ((cli str) (app str) (dir str) (tool str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (sh/abs-path (cat dir "/chatty-root")))
+         (errlog (cat root "/cli.err"))
+         (_m (sh/mkdir-p root))
+         (_e (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "ext") (cat root "/ext")) ""))
+         (_x (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "examples") (cat root "/examples")) ""))
+         (_s (write-file (cat root "/chatty-host") (chatty-script)))
+         (_c (sh/chmod "755" (cat root "/chatty-host")))
+         (src (read-file app))
+         (_w (write-file (cat root "/watch.aln") src))
+         (p (proc-spawn (list "/bin/sh" "-c" "cd \"$0\" || exit 97; log=$1; shift; exec \"$@\" 2>\"$log\""
+                              root errlog "env" (cat "MOBILE_TEST_PEER=" (sh/abs-path tool)) timeout "-k" "2" "30"
+                              (sh/abs-path cli) "dev" "watch.aln" "--host-bin" "chatty-host" "--once")))
+         (ready (proc-read-line p)))
+    (if (and (stringp ready) (s/starts-with ready "watching "))
+      (progn
+        (write-file (cat root "/editor.tmp") (s/replace-all src "Increment" "Chatty label"))
+        (if (sys-rename (cat root "/editor.tmp") (cat root "/watch.aln")) nil (print-err "CLI fixture rename failed"))
+        (let* ((ack (proc-read-line p)) (rc (proc-wait p)) (err (if (sh/file-p errlog) (read-file errlog) "")))
+          (check (and (= rc 0) (stringp ack) (s/starts-with ack "patched seq=1 ")
+                      (s/contains err "chatty host log 1499: mounting views before connecting"))
+                 "verbose host named by a bare path mounts, applies a patch and logs to stderr")))
+      (let* ((rc (proc-wait p)) (err (if (sh/file-p errlog) (read-file errlog) "")))
+        (print-err (cat "CLI rc=" (str rc) " stderr tail: "
+                        (sub err (if (> (len err) 400) (- (len err) 400) 0) (len err))))
+        (check nil "verbose host named by a bare path mounts, applies a patch and logs to stderr")))))
+
 ;; Run the native reference peer separately to simulate a device coming online after the edit.
 (def- late-peer ((cli str) (app str) (dir str) (ambc str) (tool str) (timeout str)) -> i64 (!io !fs !exec)
   (let* ((src (read-file app)) (watch (cat dir "/remote.aln")) (key (cat dir "/fixture.key"))
@@ -146,7 +183,8 @@
               (check (and (= rc 0) (= prc 0) (stringp ack) (s/starts-with ack "patched seq=1 "))
                      "offline edit applies on external peer connection without a second save"))))))))
 
-;; Build the peer using the same warning settings, independent of the CLI's managed-host launch.
+;; Build the peer using the same warning settings, independent of the CLI's managed-host launch, then run the
+;; late external peer and the verbose --host-bin host against it.
 (def- external-reload ((cli str) (app str) (dir str) (ambc str) (cc str) (timeout str)) -> i64 (!io !fs !exec)
   (let* ((tool (cat dir "/reference-peer"))
          (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/mobile/core" "-Iext/mobile/ios"
@@ -154,7 +192,7 @@
                     "ext/mobile/core/am_runtime.c" "ext/mobile/core/am_vm.c" "ext/mobile/core/am_reload.c"
                     "ext/mobile/ios/am_ios_reconciler.c" "ext/mobile/ios/AMUIKitMockRuntime.c"
                     "examples/mobile/mobile_dev_posix.c" "-o" tool) "")))
-    (if (= (at r 0) 0) (late-peer cli app dir ambc tool timeout)
+    (if (= (at r 0) 0) (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout))
       (result "external reference peer compilation" r nil))))
 
 ;; Verify the quick subcommand executes the actual smoke and differential replay.
