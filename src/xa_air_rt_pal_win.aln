@@ -386,8 +386,8 @@
     ;; Monotonic clock in nanoseconds via QueryPerformanceCounter / QueryPerformanceFrequency (overflow-safe).
     (routine "rt_pal_clock_ns" () -> (i64)
       (attrs noguard)
-      (let ((fp ptr (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1032)))
-            (freq i64 (load i64 fp 0)))
+      (let* ((fp ptr (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1032)))
+             (freq i64 (load i64 fp 0)))
         (if (== freq 0)
           (let ((fbuf ptr (alloca 8)))
             (call-ext-raw-void "QueryPerformanceFrequency" 0 (ptr->i64 fbuf))
@@ -892,9 +892,9 @@
             (if (or (== clk 2) (== clk 3))
               (let* ((hp i64 (if (== clk 2) -1 -2))  ;; GetCurrentProcess() / GetCurrentThread() pseudo-handles
                      (b i64 (ptr->i64 fb))
-                     (ok i64 (zext i64 (trunc i32 (if (== clk 2)
-                                                    (call-ext-raw "GetProcessTimes" 0 hp b (+ b 8) (+ b 16) (+ b 24))
-                                                    (call-ext-raw "GetThreadTimes" 0 hp b (+ b 8) (+ b 16) (+ b 24)))))))
+                     (ok i64 (if (== clk 2)
+                               (zext i64 (trunc i32 (call-ext-raw "GetProcessTimes" 0 hp b (+ b 8) (+ b 16) (+ b 24))))
+                               (zext i64 (trunc i32 (call-ext-raw "GetThreadTimes" 0 hp b (+ b 8) (+ b 16) (+ b 24)))))))
                 (if (== ok 0) (ret (call "rt_pal_neg_errno")))
                 (set! ns (call "rt_win_ft_sum_ns" (+ b 16) (+ b 24))))
               (ret -22))))
