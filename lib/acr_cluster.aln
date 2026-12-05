@@ -16,7 +16,7 @@
     demonitor
     cluster-start cluster-reg-pid cluster-connect cluster-register cluster-whereis
     cluster-unregister cluster-nodes cluster-stop
-    cluster-tls-listen cluster-tls-port cluster-tls-stop
+    cluster-tls-listen cluster-tls-listen-timeouts cluster-tls-port cluster-tls-stop
     cluster-tls-connect-pinned cluster-tls-send cluster-tls-close)
   (import acr_net :as net)
   (import acr_tls :as tls)
@@ -189,13 +189,46 @@
               (vec names1 (put rmon-names1 r name) (put name-rmons1 name r) local-watchers))
             (vec names1 rmon-names1 name-rmons1 (put local-watchers key t)))))))
 
-  ;; Merge the peer's snapshot through the same monitor bookkeeping as a local bind.
+  ;; Read the decimal digits s[i..end) of one field of a printed pid, stopping at the first non-digit.
+  (def- pid-field ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (or (fx>= i end) (fx>= acc 4294967296))
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (pid-field s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
+          acc))))
+
+  ;; Rank a registry target by the (node, local) identity of its runtime "#<pid:NODE.LOCAL>" rendering.
+  ;; Pre-listen local PIDs carry node 0 locally while rt_w2p_enc_val rewrites 0 to my-nid on TCP wire frames,
+  ;; so node 0 normalizes to my-nid (matching local-watch-key). Unroutable node ids rank as 0.
+  (def- pid-rank ((p ServicePid) (my-nid i64)) -> (pair i64 i64)
+    (let* ((s (format-sexp p))
+           (dot (bytes-find-byte s 0 46))
+           (raw-nid (if (fx<= dot 6) -1 (pid-field s 6 dot 0)))
+           (lid (if (fx<= dot 6) 0 (pid-field s (fx+ dot 1) (len s) 0)))
+           (eff-nid (if (and (fx= raw-nid 0) (fx> my-nid 0) (fx< my-nid 4294967295)) my-nid raw-nid)))
+      (cons (if (or (fx<= eff-nid 0) (fx>= eff-nid 4294967295)) 0 eff-nid) lid)))
+
+  ;; Settle a snapshot conflict identically on every node: the incoming target replaces the bound one only when
+  ;; it ranks higher. The order ignores which peer sent the snapshot, so every mesh converges on one owner.
+  (def- snapshot-wins ((incoming ServicePid) (bound ServicePid) (my-nid i64)) -> bool
+    (let ((a (pid-rank incoming my-nid))
+          (b (pid-rank bound my-nid)))
+      (or (fx> (car a) (car b)) (and (fx= (car a) (car b)) (fx> (cdr a) (cdr b))))))
+
+  ;; Merge the peer's snapshot through the same monitor bookkeeping as a local bind. A name already bound to
+  ;; another target keeps whichever target snapshot-wins picks; a re-sent binding rearms its monitor.
   (def- reg-merge-alist ((entries NameSnapshot) (nid i64) (state RegistryNames)) -> RegistryNames (!actors !dyn)
     (if (not (pairp entries))
       state
       (let ((ent (car entries)))
         (if (and (pairp ent) (stringp (car ent)) (pairp (cdr ent)) (pidp (car (cdr ent))) (null (cdr (cdr ent))))
-          (reg-merge-alist (cdr entries) nid (reg-bind-name (car ent) (car (cdr ent)) nid state))
+          (let* ((nm (car ent))
+                 (tp (car (cdr ent)))
+                 (cur (get-or (at state 0) nm nil)))
+            (if (or (not (pidp cur)) (equal cur tp) (snapshot-wins tp cur nid))
+              (reg-merge-alist (cdr entries) nid (reg-bind-name nm tp nid state))
+              (reg-merge-alist (cdr entries) nid state)))
           (reg-merge-alist (cdr entries) nid state)))))
 
   ;; Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
@@ -325,9 +358,11 @@
 
             ;; Peer gossip unregister: (peer-unreg name target-pid)
             ((list 'peer-unreg nm tp) :when (and (stringp nm) (pidp tp))
-             (reg-loop my-nid my-port
-               (if (equal (get-or names nm nil) tp) (reg-unbind-name nm state) state)
-               peers peer-rmons node-rmons pending))
+             (let ((cur (get-or names nm nil)))
+               (reg-loop my-nid my-port
+                 (if (and (pidp cur) (equal (local-watch-key cur my-nid) (local-watch-key tp my-nid)))
+                   (reg-unbind-name nm state) state)
+                 peers peer-rmons node-rmons pending)))
 
             ;; Local actor exit notice: (down dead-pid reason)
             ((list 'down dead-pid _reason) :when (pidp dead-pid)
@@ -544,10 +579,24 @@
           nil)
         (tls/acr-tls-write conn (cat (bytes-u32 (tls-swap-u32 plen)) payload)))))
 
-  ;; Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
+  ;; Read the next request frame on a server tunnel. With nothing buffered it first waits up to idle-ms for the
+  ;; request's first record and only then starts the frame's own frame-ms budget, so idle time never cuts off a
+  ;; request that begins near the idle limit. Buffered pipelined bytes are framed directly. nil is terminal.
+  (def- tls-next-request ((conn tls/TLSConnection) (cursor TlsCursor) (idle-ms i64) (frame-ms i64)) -> (? TlsReadChunk) !io
+    (if (fx< (cdr cursor) (len (car cursor)))
+      (tls-read-frame conn frame-ms cursor)
+      (let ((rd (tls/acr-tls-read conn idle-ms)))
+        (if (or (null rd) (eq (cdr rd) 'eof))
+          nil
+          (let (((rec str) (cdr rd)))
+            (tls-read-frame (car rd) frame-ms (cons rec 0)))))))
+
+  ;; Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection: a tunnel may idle
+  ;; up to idle-ms between requests, and each request then has frame-ms to arrive in full.
   ;; Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
-  (def- tls-conn-loop ((conn tls/TLSConnection) (handler (fn (str) str)) (cursor TlsCursor)) -> bool (!io !try !dyn)
-    (let ((fr (tls-read-frame conn 30000 cursor)))
+  (def- tls-conn-loop ((conn tls/TLSConnection) (handler (fn (str) str)) (cursor TlsCursor)
+                       (idle-ms i64) (frame-ms i64)) -> bool (!io !try !dyn)
+    (let ((fr (tls-next-request conn cursor idle-ms frame-ms)))
       (if (null fr)
         (tls/acr-tls-close conn)
         (let* ((conn1 (car fr))
@@ -562,7 +611,7 @@
                    (conn2 (tls-write-frame conn1 resp)))
               (if (null conn2)
                 nil
-                (tls-conn-loop conn2 handler rest))))))))
+                (tls-conn-loop conn2 handler rest idle-ms frame-ms))))))))
 
   ;; Bound on one accepted tunnel's TLS 1.3 server handshake, run in its own actor.
   (def- tls-handshake-ms () -> i64 10000)
@@ -593,14 +642,15 @@
 
   ;; Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
   ;; accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
-  (def- tls-handshake-conn ((fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (acceptor (pid TlsAccMsg))) -> bool (!io !fs-ro !actors !try !dyn)
+  (def- tls-handshake-conn ((fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str))
+                            (acceptor (pid TlsAccMsg)) (idle-ms i64) (frame-ms i64)) -> bool (!io !fs-ro !actors !try !dyn)
     (xa-try (lambda ()
               (let ((conn (tls/acr-tls-accept-fd fd cert-der priv-seed (tls-handshake-ms))))
                 (if (null conn)
                   nil
                   (progn
                     (send acceptor fd)
-                    (tls-conn-loop conn handler '("" . 0)))))))
+                    (tls-conn-loop conn handler '("" . 0) idle-ms frame-ms))))))
     (net/acr-tcp-close fd))
 
   ;; Forget a worker after its socket was closed, including any occupied handshake slot.
@@ -666,14 +716,15 @@
 
   ;; Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
   ;; worker fails, otherwise start a gated, monitored handshake actor and record it.
-  (def- tls-admit ((st TlsAccState) (fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> TlsAccState (!io !fs-ro !actors !try !dyn)
+  (def- tls-admit ((st TlsAccState) (fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str))
+                   (idle-ms i64) (frame-ms i64)) -> TlsAccState (!io !fs-ro !actors !try !dyn)
     (if (fx>= (len (tlsaccstate-hs st)) (tls-max-handshakes))
       (progn (net/acr-tcp-close fd) st)
       (let* (((me (pid TlsAccMsg)) (self))
              (sr (xa-try (lambda ()
                            (spawn (lambda ()
                                     (recv)
-                                    (tls-handshake-conn fd cert-der priv-seed handler me))
+                                    (tls-handshake-conn fd cert-der priv-seed handler me idle-ms frame-ms))
                                   nil)))))
         (if (not (and (vecp sr) (eq (at sr 0) 'ok)))
           (progn (net/acr-tcp-close fd) st)
@@ -699,7 +750,7 @@
   ;; 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
   ;; after 8 fast errors, and a 'stop arriving during that backoff is never lost.
   (def- tls-accept-loop ((lfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (fast-errs i64)
-                         (st0 TlsAccState)) -> bool (!io !fs-ro !actors !try !dyn)
+                         (st0 TlsAccState) (idle-ms i64) (frame-ms i64)) -> bool (!io !fs-ro !actors !try !dyn)
     (let ((st (tls-acc-drain st0 0)))
       (if (tlsaccstate-stop st)
         (tls-stop-acceptor lfd st)
@@ -716,31 +767,49 @@
              (if (not (null fd)) (net/acr-tcp-close fd) nil)
              (tls-stop-acceptor lfd st2))
             ((not (null fd))
-             (tls-accept-loop lfd cert-der priv-seed handler 0 (tls-admit st2 fd cert-der priv-seed handler)))
+             (tls-accept-loop lfd cert-der priv-seed handler 0
+               (tls-admit st2 fd cert-der priv-seed handler idle-ms frame-ms) idle-ms frame-ms))
             ((and (fx< elapsed 5000000) (fx>= fast-errs 8))
-             (tls-accept-loop lfd cert-der priv-seed handler 0 (tls-acc-drain st2 20)))
+             (tls-accept-loop lfd cert-der priv-seed handler 0 (tls-acc-drain st2 20) idle-ms frame-ms))
             (t (tls-accept-loop lfd cert-der priv-seed handler
-                 (if (fx< elapsed 5000000) (fx+ fast-errs 1) 0) st2)))))))
+                 (if (fx< elapsed 5000000) (fx+ fast-errs 1) 0) st2 idle-ms frame-ms)))))))
 
-  ;; Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
+  ;; Require a 32-byte Ed25519 seed that signs for the certificate's public key, so a mismatched key pair fails at
+  ;; listen time instead of failing every client handshake.
+  (def- tls-seed-matches ((pub str) (priv-seed str)) -> bool
+    (and (fx= (len pub) 32) (fx= (len priv-seed) 32)
+         (tls/ed25519-verify pub "acr_cluster key check" (tls/ed25519-sign priv-seed "acr_cluster key check"))))
+
+  ;; Start a TLS 1.3 encrypted inter-node RPC listener with explicit idle and per-frame read timeouts (ms).
+  (def cluster-tls-listen-timeouts ((port i64) (cert-der str) (priv-seed str) (handler (fn (str) str))
+                                    (idle-ms i64) (frame-ms i64)) -> ClusterTlsListener (!io !fs-ro !actors !try !dyn)
+    (let ((pub (tls/acr-tls-cert-pubkey cert-der)))
+      (cond
+        ((or (fx< idle-ms -1) (fx< frame-ms -1))
+         (error "cluster-tls-listen: invalid timeout"))
+        ((or (null pub) (not (tls-seed-matches pub priv-seed)))
+         (error "cluster-tls-listen: invalid Ed25519 certificate or private seed"))
+        (t
+         (let ((lr (net/acr-tcp-listen-opt port)))
+           (if (null lr)
+             (error "cluster-tls-listen: cannot listen")
+             (let* ((lfd (car lr))
+                    (actual-port (cdr lr))
+                    (sr (xa-try (lambda ()
+                                  (spawn (lambda ()
+                                           (tls-accept-loop lfd cert-der priv-seed handler 0
+                                             (make-tlsaccstate nil (map) (map) (map) 0) idle-ms frame-ms))
+                                    nil)))))
+               (if (eq (at sr 0) 'ok)
+                 (make-clustertlslistener lfd actual-port cert-der pub (at sr 1))
+                 (progn
+                   (net/acr-tcp-close lfd)
+                   (error "cluster-tls-listen: could not spawn acceptor"))))))))))
+
+  ;; Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port) with 30 s idle and frame budgets.
   ;; handler maps each decrypted request payload string to its response payload string.
   (def cluster-tls-listen ((port i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> ClusterTlsListener (!io !fs-ro !actors !try !dyn)
-    (let ((pub (tls/acr-tls-cert-pubkey cert-der)))
-      (if (or (null pub) (not (fx= (len pub) 32)))
-        (error "cluster-tls-listen: invalid Ed25519 certificate")
-        (let* ((lr (net/acr-tcp-listen port))
-               (lfd (car lr))
-               (actual-port (cdr lr))
-               (sr (xa-try (lambda ()
-                             (spawn (lambda ()
-                                      (tls-accept-loop lfd cert-der priv-seed handler 0
-                                        (make-tlsaccstate nil (map) (map) (map) 0)))
-                               nil)))))
-          (if (eq (at sr 0) 'ok)
-            (make-clustertlslistener lfd actual-port cert-der pub (at sr 1))
-            (progn
-              (net/acr-tcp-close lfd)
-              (error "cluster-tls-listen: could not spawn acceptor")))))))
+    (cluster-tls-listen-timeouts port cert-der priv-seed handler 30000 30000))
 
   ;; Return the bound TCP port of a running ClusterTlsListener.
   (def cluster-tls-port ((listener ClusterTlsListener)) -> i64

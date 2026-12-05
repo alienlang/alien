@@ -477,10 +477,17 @@
               (t78 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t77 acr-comp alien-cli "t47_acr_grpc_h2_tls" "4" 180 verbose
                        (list "--strict-types"))
-                     (record-skip t77 "t47_acr_grpc_h2_tls [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t78 0))
-                     " FAIL=" (str (at t78 1)) " SKIP=" (str (at t78 2)) " ==="))
-         (if (fx= (at t78 1) 0) 0 1))))))
+                     (record-skip t77 "t47_acr_grpc_h2_tls [aarch64]: build/alien CLI not found")))
+              (t79 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t78 acr-comp alien-cli "t_hunt_r29_tls_ws_hardening" "4" 180 verbose
+                       (list "--strict-types"))
+                     t78))
+              (t80 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t79 acr-comp alien-cli "t_hunt_r29_cluster_hardening" "4" 180 verbose)
+                     t79)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t80 0))
+                     " FAIL=" (str (at t80 1)) " SKIP=" (str (at t80 2)) " ==="))
+         (if (fx= (at t80 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

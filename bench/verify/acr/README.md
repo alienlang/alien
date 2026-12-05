@@ -73,7 +73,7 @@ Models two workers and unboundedly many actors. Roles rotate along any handoff c
 | --- | --- |
 | `startHandoff` | `rt_acr_try_recv_handoff`, `src/xa_acr_runtime.aln:702-739` (cap at `:707`, increment at `:735`) |
 | `switchDone` | `rt_acr_ctx_switch` call, `src/xa_acr_runtime.aln:737` |
-| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:688`; called at `:738` (`tryRecvHandoff`), `:1000-1004` (`schedulerReturn`), `:1111` (`parkIOReturn`), `:1423` (`actorEntry`), `:1518` (`yieldReturn`, in `rt_acr_poll_slow`), `:1592` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2200` (`nodeBackoffReturn`) |
+| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:688`; called at `:738` (`tryRecvHandoff`), `:1000-1004` (`schedulerReturn`), `:1111` (`parkIOReturn`), `:1423` (`actorEntry`), `:1518` (`yieldReturn`, in `rt_acr_poll_slow`), `:1592` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2311` (`nodeBackoffReturn`) |
 | `otherWorkerResume`, `enterScheduler`, `resetStreak` | `rt_acr_worker_entry`, `src/xa_acr_runtime.aln:857` (streak reset at `:906-907`) |
 
 - `Handoff.reachable_inv`: no actor is claimed by two workers at once. A claimed actor is not runnable, `prev` differs from `next`, and every streak is at most 64.
