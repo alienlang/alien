@@ -6951,6 +6951,7 @@ def xa_air_rt_w1d_map_routines():
                             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5]], 0]
                         ],
                         [sym("ns"), sym("i64"), [sym("shr"), [sym("-"), [sym("shr"), sym("hdr"), 8], 16], 3]],
+                        [sym("und"), sym("i64"), 0],
                         [sym("i"), sym("i64"), 0]
                     ],
                     [
@@ -6971,7 +6972,8 @@ def xa_air_rt_w1d_map_routines():
                                         16
                                     ]
                                 ],
-                                [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]]
+                                [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]],
+                                [sym("r"), sym("i64"), 1]
                             ],
                             [
                                 sym("if"),
@@ -6985,41 +6987,44 @@ def xa_air_rt_w1d_map_routines():
                                         [
                                             sym("f"),
                                             sym("val"),
-                                            [sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), sym("rem"), sym("slim")]
+                                            [sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), 1025, sym("slim")]
                                         ],
                                         [sym("fw"), sym("i64"), [sym("val->i64"), sym("f")]]
                                     ],
                                     [sym("if"), [sym("=="), sym("fw"), 0], [sym("ret"), 0]],
-                                    [sym("if"), [sym("=="), sym("fw"), 2], [sym("ret"), 2]],
                                     [
-                                        sym("let*"),
+                                        sym("if"),
+                                        [sym("=="), sym("fw"), 2],
+                                        [sym("set!"), sym("r"), 2],
                                         [
-                                            [sym("v2"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("fw"), 1]], 16]],
+                                            sym("set!"),
+                                            sym("r"),
                                             [
-                                                sym("r"),
-                                                sym("i64"),
-                                                [sym("call"), "rt_w1d_eq_rec", sym("v1"), sym("v2"), sym("rem"), sym("slim")]
+                                                sym("call"),
+                                                "rt_w1d_eq_rec",
+                                                sym("v1"),
+                                                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("fw"), 1]], 16],
+                                                [sym("or"), sym("rem"), 1],
+                                                sym("slim")
                                             ]
-                                        ],
-                                        [sym("if"), [sym("!="), sym("r"), 1], [sym("ret"), sym("r")]]
+                                        ]
                                     ]
                                 ],
                                 [
-                                    sym("let"),
-                                    [
-                                        [
-                                            sym("r"),
-                                            sym("i64"),
-                                            [sym("call"), "rt_w1d_hnode_subset", sym("el"), sym("m2"), sym("rem"), sym("slim")]
-                                        ]
-                                    ],
-                                    [sym("if"), [sym("!="), sym("r"), 1], [sym("ret"), sym("r")]]
+                                    sym("set!"),
+                                    sym("r"),
+                                    [sym("call"), "rt_w1d_hnode_subset", sym("el"), sym("m2"), [sym("or"), sym("rem"), 1], sym("slim")]
                                 ]
-                            ]
+                            ],
+                            [sym("if"), [sym("=="), sym("r"), 0], [sym("ret"), 0]],
+                            [sym("if"), [sym("=="), sym("r"), 2], [sym("set!"), sym("und"), 1]]
                         ],
                         [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                     ],
-                    [sym("ret"), 1]
+                    [sym("if"), [sym("=="), sym("und"), 0], [sym("ret"), 1]],
+                    [sym("if"), [sym("!="), [sym("and"), sym("rem"), 1], 0], [sym("ret"), 2]],
+                    [sym("call-void"), "rt_err_depth"],
+                    [sym("ret"), 0]
                 ]
             ],
             [
@@ -7043,6 +7048,7 @@ def xa_air_rt_w1d_map_routines():
                             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5]], 0]
                         ],
                         [sym("ns"), sym("i64"), [sym("shr"), [sym("-"), [sym("shr"), sym("hdr"), 8], 16], 3]],
+                        [sym("und"), sym("i64"), 0],
                         [sym("i"), sym("i64"), 0]
                     ],
                     [
@@ -7064,7 +7070,8 @@ def xa_air_rt_w1d_map_routines():
                                         16
                                     ]
                                 ],
-                                [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]]
+                                [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]],
+                                [sym("r"), sym("i64"), 1]
                             ],
                             [
                                 sym("if"),
@@ -7078,41 +7085,51 @@ def xa_air_rt_w1d_map_routines():
                                         [
                                             sym("f"),
                                             sym("val"),
-                                            [sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), sym("rem"), sym("slim")]
+                                            [sym("call"), "rt_w1d_map_find_pair_eq", sym("m2"), sym("k"), 1025, sym("slim")]
                                         ],
                                         [sym("fw"), sym("i64"), [sym("val->i64"), sym("f")]]
                                     ],
                                     [sym("if"), [sym("=="), sym("fw"), 0], [sym("ret"), 0]],
-                                    [sym("if"), [sym("=="), sym("fw"), 2], [sym("ret"), 2]],
                                     [
-                                        sym("let*"),
+                                        sym("if"),
+                                        [sym("=="), sym("fw"), 2],
+                                        [sym("set!"), sym("r"), 2],
                                         [
-                                            [sym("v2"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("fw"), 1]], 16]],
+                                            sym("set!"),
+                                            sym("r"),
                                             [
-                                                sym("r"),
-                                                sym("i64"),
-                                                [sym("call"), "rt_w1d_eq_rec", sym("v1"), sym("v2"), sym("rem"), sym("slim")]
+                                                sym("call"),
+                                                "rt_w1d_eq_rec",
+                                                sym("v1"),
+                                                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("fw"), 1]], 16],
+                                                [sym("or"), sym("rem"), 1],
+                                                sym("slim")
                                             ]
-                                        ],
-                                        [sym("if"), [sym("!="), sym("r"), 1], [sym("ret"), sym("r")]]
+                                        ]
                                     ]
                                 ],
                                 [
-                                    sym("let"),
+                                    sym("set!"),
+                                    sym("r"),
                                     [
-                                        [
-                                            sym("r"),
-                                            sym("i64"),
-                                            [sym("call"), "rt_w1d_hnode_subset_sb", sym("el"), sym("m2"), sym("rem"), sym("slim")]
-                                        ]
-                                    ],
-                                    [sym("if"), [sym("!="), sym("r"), 1], [sym("ret"), sym("r")]]
+                                        sym("call"),
+                                        "rt_w1d_hnode_subset_sb",
+                                        sym("el"),
+                                        sym("m2"),
+                                        [sym("or"), sym("rem"), 1],
+                                        sym("slim")
+                                    ]
                                 ]
-                            ]
+                            ],
+                            [sym("if"), [sym("=="), sym("r"), 0], [sym("ret"), 0]],
+                            [sym("if"), [sym("=="), sym("r"), 2], [sym("set!"), sym("und"), 1]]
                         ],
                         [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                     ],
-                    [sym("ret"), 1]
+                    [sym("if"), [sym("=="), sym("und"), 0], [sym("ret"), 1]],
+                    [sym("if"), [sym("!="), [sym("and"), sym("rem"), 1], 0], [sym("ret"), 2]],
+                    [sym("call-void"), "rt_err_depth"],
+                    [sym("ret"), 0]
                 ]
             ],
             [
@@ -28561,6 +28578,20 @@ def xa_air_rt_w1d_poly_routines():
                 [sym("if"), [sym("<="), sym("n"), 0], [sym("ret"), 1]],
                 [
                     sym("if"),
+                    [
+                        sym("or"),
+                        [sym("<"), sym("nrem"), 0],
+                        [sym("and"), [sym("!="), sym("slim"), 0], [sym("u<="), [sym("fp-get")], sym("slim")]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("nrem"), 1], 0],
+                        [sym("ret"), 2],
+                        [sym("progn"), [sym("call-void"), "rt_err_depth"], [sym("ret"), 0]]
+                    ]
+                ],
+                [
+                    sym("if"),
                     [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
                     [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("n"), 1]]
                 ],
@@ -30023,20 +30054,6 @@ def xa_air_rt_w1d_poly_routines():
                     [sym("ret"), 0]
                 ],
                 [
-                    sym("if"),
-                    [
-                        sym("or"),
-                        [sym("<"), sym("rem"), 2],
-                        [sym("and"), [sym("!="), sym("slim"), 0], [sym("u<="), [sym("fp-get")], sym("slim")]]
-                    ],
-                    [
-                        sym("if"),
-                        [sym("!="), [sym("and"), sym("rem"), 1], 0],
-                        [sym("ret"), 2],
-                        [sym("progn"), [sym("call-void"), "rt_err_depth"], [sym("ret"), 0]]
-                    ]
-                ],
-                [
                     sym("let"),
                     [
                         [sym("ca"), sym("val"), sym("a")],
@@ -30053,6 +30070,24 @@ def xa_air_rt_w1d_poly_routines():
                             sym("if"),
                             [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
                             [sym("call-void"), "rt_w1d_sb_charge", 1]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), sym("ta"), 1],
+                                [
+                                    sym("or"),
+                                    [sym("<"), sym("rem"), 2],
+                                    [sym("and"), [sym("!="), sym("slim"), 0], [sym("u<="), [sym("fp-get")], sym("slim")]]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("and"), sym("rem"), 1], 0],
+                                [sym("ret"), 2],
+                                [sym("progn"), [sym("call-void"), "rt_err_depth"], [sym("ret"), 0]]
+                            ]
                         ],
                         [
                             sym("if"),
@@ -30271,6 +30306,20 @@ def xa_air_rt_w1d_poly_routines():
                                         [sym("if"), [sym("=="), sym("ca_cnt"), 0], [sym("ret"), 1]],
                                         [
                                             sym("if"),
+                                            [
+                                                sym("or"),
+                                                [sym("<"), sym("rem"), 2],
+                                                [sym("and"), [sym("!="), sym("slim"), 0], [sym("u<="), [sym("fp-get")], sym("slim")]]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("!="), [sym("and"), sym("rem"), 1], 0],
+                                                [sym("ret"), 2],
+                                                [sym("progn"), [sym("call-void"), "rt_err_depth"], [sym("ret"), 0]]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
                                             [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
                                             [
                                                 sym("tailcall"),
@@ -30301,6 +30350,21 @@ def xa_air_rt_w1d_poly_routines():
                                             [sym("lb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]]
                                         ],
                                         [sym("if"), [sym("!="), sym("la"), sym("lb")], [sym("ret"), 0]],
+                                        [sym("if"), [sym("=="), sym("la"), 0], [sym("ret"), 1]],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("or"),
+                                                [sym("<"), sym("rem"), 2],
+                                                [sym("and"), [sym("!="), sym("slim"), 0], [sym("u<="), [sym("fp-get")], sym("slim")]]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("!="), [sym("and"), sym("rem"), 1], 0],
+                                                [sym("ret"), 2],
+                                                [sym("progn"), [sym("call-void"), "rt_err_depth"], [sym("ret"), 0]]
+                                            ]
+                                        ],
                                         [
                                             sym("if"),
                                             [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
@@ -30529,6 +30593,24 @@ def xa_air_rt_w1d_poly_routines():
                                     [
                                         sym("progn"),
                                         [sym("if"), [sym("!="), sym("hdra"), sym("hdrb")], [sym("ret"), 0]],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("and"),
+                                                [sym("!="), sym("wa"), sym("wb")],
+                                                [
+                                                    sym("or"),
+                                                    [sym("<"), sym("rem"), 2],
+                                                    [sym("and"), [sym("!="), sym("slim"), 0], [sym("u<="), [sym("fp-get")], sym("slim")]]
+                                                ]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("!="), [sym("and"), sym("rem"), 1], 0],
+                                                [sym("ret"), 2],
+                                                [sym("progn"), [sym("call-void"), "rt_err_depth"], [sym("ret"), 0]]
+                                            ]
+                                        ],
                                         [
                                             sym("let"),
                                             [[sym("n"), sym("i64"), [sym("shr"), [sym("-"), [sym("shr"), sym("hdra"), 8], 16], 3]]],

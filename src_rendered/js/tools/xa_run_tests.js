@@ -2689,9 +2689,9 @@ function xrtRunExamplesWork(st, cfg, work, jobs) {
   const scriptPath = cfg.get("script-path");
   const envS = [cons("PATH", scriptPath)];
   const exJobs = [
-    xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null),
+    xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null),
     xrtCmdJob("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], envS, wd, null),
-    xrtCmdJob("example: multicore_actors.aln", "", ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], envS, wd, null),
+    xrtCmdJob("example: multicore_actors.aln", "", ["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], envS, wd, null),
     xrtMkJob(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, needCd, scriptPath, work]),
     xrtMkJob(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, needCd, scriptPath, work])
   ];

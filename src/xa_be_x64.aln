@@ -2258,14 +2258,17 @@
                          (xa-air-ra-bridge-hcase-refs-insts insts 0 ni bmap bpvids vmap nil nil)))
            (trefs (xa-air-ra-bridge-blk-refs-loop tm-args bmap bpvids vmap nil nil))
            (abn-succs (get abn-edges-m i))
-           (succs (xa-air-ra-iset-from-list (xa-append-fast abn-succs (xa-append-fast (car hcase-refs) (car trefs)))))
+           (norm-succs (xa-air-ra-iset-from-list (xa-append-fast (car hcase-refs) (car trefs))))
+           (succs (if (null abn-succs) norm-succs (xa-air-ra-iset-union abn-succs norm-succs)))
            (ecs (xa-append-fast (cdr hcase-refs) (cdr trefs)))
            (ce-targets (if (not (fx= (fxand body-fmask 64) 0))
                          (xa-air-ra-bridge-catch-enters-insts insts 0 ni bmap nil)
                          nil))
            (blk-catch (or handler-p (not (fx= (fxand all-fmask 192) 0)) cret-p))
            (blk-sp (or blk-catch (not (fx= (fxand all-fmask 1) 0))))
-           (mblk (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)))
+           (mblk (if (null abn-succs)
+                   (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)
+                   (xa-air-ra-mk-mblk-hca i bname cold-p handler-p params minsts succs ecs ce-targets norm-succs))))
       (xa-be-x64-mir-blocks-loop
         blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids
         (cons mblk blk-acc)
@@ -12491,15 +12494,15 @@
                  (if (and (not (null dst)) (xa-be-x64-peep-local-lbl-p dst) (not (equal l dst)))
                    (put tramps l dst)
                    tramps)))
-             (xa-be-x64-ddb-index rest after-term all-m addr-m dead tramps))))
+             (xa-be-x64-ddb-index rest nil all-m addr-m dead tramps))))
         ((5 6)
          (let ((l (nth 2 ins)))
            (xa-be-x64-ddb-index rest nil (if (has all-m l) all-m (put all-m l t)) addr-m dead tramps)))
         ((7 8)
          (let ((l (nth 1 ins)))
            (xa-be-x64-ddb-index rest t (if (has all-m l) all-m (put all-m l t)) addr-m dead tramps)))
-        ((15 16)
-         (let ((l (nth 2 ins)))
+        ((15 16 17 47)
+         (let ((l (if (fx<= op 16) (nth 2 ins) (nth 1 ins))))
            (xa-be-x64-ddb-index rest nil
              (if (has all-m l) all-m (put all-m l t))
              (if (has addr-m l) addr-m (put addr-m l t)) dead tramps)))
@@ -12559,7 +12562,8 @@
         (xa-be-x64-ddb-bfs blks nb l2b (cons ft-id w1) (put rc1 ft-id t))
         (xa-be-x64-ddb-bfs blks nb l2b w1 rc1)))))
 
-;; Emit only blocks present in `reach` back into a flat x86-64 IR list.
+;; Emit reachable blocks back into a flat x86-64 IR list, keeping any bare `(51)` alignment directive
+;; that `lv-split` separated immediately before a reachable block header.
 (def xa-be-x64-ddb-emit (blks i nb reach acc)
   (cond
     ((fx>= i nb) (reverse acc))
@@ -12569,6 +12573,10 @@
          (xa-rev-prepend (at b 1))
          (xa-rev-prepend (reverse (at b 2)))
          (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach))))
+    ((and (fx< (fx+ i 1) nb) (has reach (fx+ i 1))
+          (let ((b (vec-ref blks i)))
+            (and (null (at b 1)) (equal (at b 2) '((51))))))
+     (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach (cons (list 51) acc)))
     (t (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach acc))))
 
 ;; Exclude address-taken trampoline labels and caller-supplied roots from threading.
@@ -12615,9 +12623,8 @@
            (tm0 (nth 3 idx))
            (tm (if (fx= (map-len tm0) 0) tm0 (xa-be-x64-ddb-prune-tramps (map-keys tm0) (nth 1 idx) tm0)))
            (tr (if (fx= (map-len tm) 0) (cons ir nil) (xa-be-x64-ddb-apply-tramps ir tm nil nil)))
-           (ir1 (car tr))
-           (rr (if (cdr tr) (xa-be-x64-ddb-index ir1 nil r0 r0 nil (map)) idx)))
-      (if (not (xa-be-x64-ddb-unreferenced-p (nth 2 rr) (nth 0 rr)))
+           (ir1 (car tr)))
+      (if (not (or (cdr tr) (xa-be-x64-ddb-unreferenced-p (nth 2 idx) (nth 0 idx))))
         ir1
         (let* ((sp (xa-be-x64-lv-split ir1 nil nil 0 nil nil nil nil nil (map)))
                (blks-raw (nth 0 sp))
@@ -12626,7 +12633,7 @@
             ir1
             (let* ((blks (xa-air-list-to-vec blks-raw))
                    (nb (vec-len blks))
-                   (sd (xa-be-x64-ddb-seed blks 0 nb (nth 1 rr) nil (map)))
+                   (sd (xa-be-x64-ddb-seed blks 0 nb (nth 1 idx) nil (map)))
                    (reach (xa-be-x64-ddb-bfs blks nb l2b (car sd) (cdr sd))))
               (if (fx= (map-len reach) nb)
                 ir1
@@ -17605,8 +17612,20 @@
                    (list 0 99)
                    (list 7 "xfn_98"))
              nil))
-         ;; A later RIP-relative address must keep 99 as an independent trampoline root.
+         ;; A later RIP-relative address (15/16/17/47) must keep 99 as an independent trampoline root,
+         ;; and odd trampoline cycles must drop unreachable self-loop orphans after threading.
          (p2-ddb-addr '((0 "xfn_ddb_addr") (5 "e" 99) (21) (0 99) (7 100) (0 100) (15 0 99) (21)))
+         (p2-ddb-rip17 '((0 "xfn_ddb_r17") (5 "e" 99) (21) (0 99) (7 100) (0 100) (17 99 0) (21)))
+         (p2-ddb-quad47 '((0 "xfn_ddb_q47") (5 "e" 99) (21) (0 99) (7 100) (0 100) (47 99) (21)))
+         (p2-ddb-cyc3
+           (xa-be-x64-drop-dead-blks
+             '((0 "xfn_ddb_c3") (5 "e" 10) (21) (0 10) (7 20) (0 20) (7 30) (0 30) (7 10))
+             nil))
+         ;; Dead-block BFS must keep a bare (51) loop-alignment directive immediately before a live block.
+         (p2-ddb-align
+           (xa-be-x64-drop-dead-blks
+             '((0 "xfn_ddb_al") (7 10) (0 99) (4 0 1) (21) (51) (0 10) (4 0 2) (21))
+             nil))
          (p2-jtbl-nostatic
            (xa-be-x64-peep-run-ex
              (list (list 0 "xfn_jtbl_ns")
@@ -17644,6 +17663,15 @@
              (xa-be-x64-sw-fc-callee-ok-p "rt_b_vec_ref" p2-sv-only-m nil)
              (not (xa-be-x64-ir-has-exact-op-p p2-ddb-res (list 0 99)))
              (equal (xa-be-x64-drop-dead-blks p2-ddb-addr nil) p2-ddb-addr)
+             (equal (xa-be-x64-drop-dead-blks p2-ddb-rip17 nil) p2-ddb-rip17)
+             (equal (xa-be-x64-drop-dead-blks p2-ddb-quad47 nil) p2-ddb-quad47)
+             (not (xa-be-x64-ir-has-exact-op-p p2-ddb-cyc3 (list 0 10)))
+             (not (xa-be-x64-ir-has-exact-op-p p2-ddb-cyc3 (list 0 20)))
+             (xa-be-x64-ir-has-exact-op-p p2-ddb-cyc3 (list 0 30))
+             (xa-be-x64-ir-has-exact-op-p p2-ddb-cyc3 (list 7 30))
+             (not (xa-be-x64-ir-has-exact-op-p p2-ddb-align (list 0 99)))
+             (xa-be-x64-ir-has-exact-op-p p2-ddb-align (list 51))
+             (xa-be-x64-ir-has-exact-op-p p2-ddb-align (list 0 10))
              (xa-be-x64-ir-has-exact-op-p p2-jtbl-nostatic (list 5 "e" 10))
              (not (null p2-ccw-rax))
              (not (fx= (fxand (nth 0 p2-ccw-rax) 1) 0))
