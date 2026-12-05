@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T10 (M2): wrong trait method arity must be rejected statically even in dead functions.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+;; Unused function calling 2-arg trait method cmp with 1 argument.
+(def dead () -> i64
+  (cmp 1))
+
+;; Entry point that never calls dead.
+(def main () -> i64 42)

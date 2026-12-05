@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -98,7 +99,7 @@ function xaTraceFreshParams(params, idx, acc) {
   if ((params === null)) {
     return reverse(acc);
   } else {
-    return xaTraceFreshParams(tail(params), (idx + 1n), cons(stringToSymbol(("__xa_tr_p" + String(idx))), acc));
+    return xaTraceFreshParams(tail(params), (idx + 1n), cons(stringToSymbol(("__xa_tr_p" + al_str(idx))), acc));
   }
 }
 
@@ -456,7 +457,7 @@ function xaTraceResultNames(n, idx, acc) {
   if ((idx >= n)) {
     return reverse(acc);
   } else {
-    return xaTraceResultNames(n, al_wrap((idx + 1n)), cons(stringToSymbol(("__xa_tr_r" + String(idx))), acc));
+    return xaTraceResultNames(n, al_wrap((idx + 1n)), cons(stringToSymbol(("__xa_tr_r" + al_str(idx))), acc));
   }
 }
 
@@ -520,9 +521,9 @@ function xaMaybeTraceFn(fname, params, body, mod) {
 function xaObjSym(pfx, id, mod) {
   const op = xaCmodXcmobjpfx(mod);
   if (al_equal(al_len(op), 0n)) {
-    return (pfx + String(id));
+    return (pfx + al_str(id));
   } else {
-    return xaCat3(op, pfx, String(id));
+    return xaCat3(op, pfx, al_str(id));
   }
 }
 
@@ -540,7 +541,7 @@ function xaIsLocalFnP(fname, mod) {
 function xaFnLblOf(fid, fname, mod) {
   const op = xaCmodXcmobjpfx(mod);
   if (al_equal(al_len(op), 0n)) {
-    return ("xfn_" + String(fid));
+    return ("xfn_" + al_str(fid));
   } else if (al_truthy(xaIsLocalFnP(fname, mod))) {
     return xaCat3(op, "xfn:", fname);
   } else {
@@ -552,7 +553,7 @@ function xaFnLblOf(fid, fname, mod) {
 function xaCloLblOf(fid, fname, mod) {
   const op = xaCmodXcmobjpfx(mod);
   if (al_equal(al_len(op), 0n)) {
-    return ("xclo_" + String(fid));
+    return ("xclo_" + al_str(fid));
   } else if (al_truthy(xaIsLocalFnP(fname, mod))) {
     return xaCat3(op, "xclo:", fname);
   } else {
@@ -588,7 +589,7 @@ function xaCgIntInto(n, reg, mod) {
   if (al_truthy(xaFixnumFits(n))) {
     return xaCgIntFixInto(n, reg, mod);
   } else {
-    const pair = xaCmodInternBig(String(n), mod);
+    const pair = xaCmodInternBig(al_str(n), mod);
     const bid = head(pair);
     const mod2 = tail(pair);
     const lbl = xaObjSym("xbig_", bid, mod2);
@@ -653,7 +654,7 @@ function xaInitSymsBuf(symord, objpfx, buf) {
     const ent = head(symord);
     const sid = head(ent);
     const nm = tail(ent);
-    const idstr = String(sid);
+    const idstr = al_str(sid);
     const slbl = ((al_len(objpfx) === 0n) ? ("xsym_" + idstr) : xaCat3(objpfx, "xsym_", idstr));
     const nlbl = ((al_len(objpfx) === 0n) ? ("xsymn_" + idstr) : xaCat3(objpfx, "xsymn_", idstr));
     const b1 = xaAsm(buf, leaRip(7n, nlbl), movRi(6n, al_len(nm)), call("rt_intern_buf"), movRipr(slbl, 0n));
@@ -669,7 +670,7 @@ function xaInitBigsBuf(bigord, objpfx, buf) {
     const ent = head(bigord);
     const bid = head(ent);
     const dec = tail(ent);
-    const idstr = String(bid);
+    const idstr = al_str(bid);
     const blbl = ((al_len(objpfx) === 0n) ? ("xbig_" + idstr) : xaCat3(objpfx, "xbig_", idstr));
     const nlbl = ((al_len(objpfx) === 0n) ? ("xbign_" + idstr) : xaCat3(objpfx, "xbign_", idstr));
     const b1 = xaAsm(buf, leaRip(7n, nlbl), movRi(6n, al_len(dec)), call("rt_cstr_to_num"), movRipr(blbl, 0n));
@@ -680,9 +681,9 @@ function xaInitBigsBuf(bigord, objpfx, buf) {
 /** Format a quote/literal data label from prefix, numeric id, and optional XAO object prefix. */
 function xaInitQenvLbl(pfx, id, objpfx) {
   if ((al_len(objpfx) === 0n)) {
-    return (pfx + String(id));
+    return (pfx + al_str(id));
   } else {
-    return xaCat3(objpfx, pfx, String(id));
+    return xaCat3(objpfx, pfx, al_str(id));
   }
 }
 
@@ -736,21 +737,21 @@ function xaInitPreinternQval(qv, slot, maxs, w, mod) {
     return [
       maxs,
       al_wrap((w + 1n)),
-      (al_truthy(xaFixnumFits(qv)) ? mod : tail(xaCmodInternBig(String(qv), mod)))
+      (al_truthy(xaFixnumFits(qv)) ? mod : tail(xaCmodInternBig(al_str(qv), mod)))
     ];
   } else if (stringp(qv)) {
     return [maxs, al_wrap((w + 1n)), ((al_len(qv) === 0n) ? mod : tail(xaCmodInternStr(qv, mod)))];
   } else if (symbolp(qv)) {
-    const low = stringDowncase(String(qv));
+    const low = stringDowncase(al_str(qv));
     return [maxs, al_wrap((w + 1n)), (al_equal(low, "t") ? mod : tail(xaCmodInternSym(low, mod)))];
   } else if (f64p(qv)) {
     const fs = f64ToStr(qv);
     return [maxs, al_wrap((w + 2n)), ((al_len(fs) === 0n) ? mod : tail(xaCmodInternStr(fs, mod)))];
   } else if ((pairp(qv) === null)) {
     throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+  } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
     return xaInitPreinternQvec(tail(qv), slot, maxs, w, mod);
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_map_lit"))) {
+  } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_map_lit"))) {
     return xaInitPreinternQmap(tail(qv), slot, maxs, w, mod);
   } else {
     return xaInitPreinternQlist(qv, slot, maxs, w, mod);
@@ -875,13 +876,13 @@ function xaInitEmitQvalDst(qv, dst, slot, qenv, acc) {
     if (al_truthy(xaFixnumFits(qv))) {
       return cons([4n, dst, (qv * 8n)], acc);
     } else {
-      const lbl = xaInitQenvLbl("xbig_", (al_at(qenv, 2n)).get(String(qv)), al_at(qenv, 3n));
+      const lbl = xaInitQenvLbl("xbig_", (al_at(qenv, 2n)).get(al_str(qv)), al_at(qenv, 3n));
       return cons([16n, dst, lbl], acc);
     }
   } else if (stringp(qv)) {
     return xaInitEmitStrBuf(qv, dst, qenv, acc);
   } else if (symbolp(qv)) {
-    const low = stringDowncase(String(qv));
+    const low = stringDowncase(al_str(qv));
     if (al_equal(low, "t")) {
       return cons([16n, dst, "rt_val_t"], acc);
     } else {
@@ -897,14 +898,14 @@ function xaInitEmitQvalDst(qv, dst, slot, qenv, acc) {
     }
   } else if ((pairp(qv) === null)) {
     throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+  } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
     const a1 = xaInitEmitQvecBuf(tail(qv), slot, qenv, acc);
     if ((dst === 0n)) {
       return a1;
     } else {
       return cons([1n, dst, 0n], a1);
     }
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_map_lit"))) {
+  } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_map_lit"))) {
     const a1 = xaInitEmitQmapBuf(tail(qv), slot, qenv, acc);
     if ((dst === 0n)) {
       return a1;
@@ -1047,14 +1048,14 @@ function xaInitBuildQval(qv, ctx, mod) {
   } else if (stringp(qv)) {
     return cons(ctx, xaCgStr(qv, mod));
   } else if (symbolp(qv)) {
-    return cons(ctx, xaCgSymLit(String(qv), mod));
+    return cons(ctx, xaCgSymLit(al_str(qv), mod));
   } else if (f64p(qv)) {
     return cons(ctx, xaEmit(xaCgStrInto(f64ToStr(qv), 7n, mod), call("rt_b_f64")));
   } else if ((pairp(qv) === null)) {
     throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+  } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
     return xaInitBuildQvec(tail(qv), ctx, mod);
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_map_lit"))) {
+  } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_map_lit"))) {
     return xaInitBuildQmap(tail(qv), ctx, mod);
   } else {
     return xaInitBuildQlistSpine(qv, ctx, mod);
@@ -1117,7 +1118,7 @@ function xaQpairSplit(xs, acc) {
   if ((pairp(xs) === null)) {
     return cons(acc, xs);
   } else if ((symbolp(head(xs)) &&
-    (al_equal(String(head(xs)), "__xa_vec_lit") || al_equal(String(head(xs)), "__xa_map_lit")))) {
+    (al_equal(al_str(head(xs)), "__xa_vec_lit") || al_equal(al_str(head(xs)), "__xa_map_lit")))) {
     return cons(acc, xs);
   } else {
     return xaQpairSplit(tail(xs), cons(head(xs), acc));
@@ -1478,8 +1479,8 @@ function xaEmitDataProfLoop(names, mod, acc) {
     const frec = tail(xaSbGet(fname, xaCmodXcmfuns(mod)));
     const fid = head(frec);
     const elbl = xaObjSym("xen_", fid, mod);
-    const clbl = xaCat3("xpc_", String(fid), "_c");
-    const tlbl = xaCat3("xpc_", String(fid), "_t");
+    const clbl = xaCat3("xpc_", al_str(fid), "_c");
+    const tlbl = xaCat3("xpc_", al_str(fid), "_t");
     return xaAsm(
       acc,
       quadLabel(elbl),
@@ -1715,10 +1716,10 @@ function xaParPreinternCaseKey(k, mod) {
     if (al_truthy(xaFixnumFits(k))) {
       return mod;
     } else {
-      return tail(xaCmodInternBig(String(k), mod));
+      return tail(xaCmodInternBig(al_str(k), mod));
     }
   } else if (symbolp(k)) {
-    const low = stringDowncase(String(k));
+    const low = stringDowncase(al_str(k));
     if ((al_eq(k, true) ||
       al_equal(low, "else") ||
       al_equal(low, "otherwise") ||
@@ -1779,7 +1780,7 @@ function xaParPreinternNode(cur, rem, mod) {
     if (al_truthy(xaFixnumFits(cur))) {
       return xaParPreinternLoop(rem, mod);
     } else {
-      return xaParPreinternLoop(rem, tail(xaCmodInternBig(String(cur), mod)));
+      return xaParPreinternLoop(rem, tail(xaCmodInternBig(al_str(cur), mod)));
     }
   } else if (pairp(cur)) {
     const hd = head(cur);
@@ -1796,10 +1797,10 @@ function xaParPreinternNode(cur, rem, mod) {
               if (al_truthy(xaFixnumFits(qv))) {
                 return mod;
               } else {
-                return tail(xaCmodInternBig(String(qv), mod));
+                return tail(xaCmodInternBig(al_str(qv), mod));
               }
             } else if ((symbolp(qv) && (!(qv === null)) && (!(al_eq(qv, true))))) {
-              return tail(xaCmodInternSym(String(qv), mod));
+              return tail(xaCmodInternSym(al_str(qv), mod));
             } else {
               return mod;
             }
@@ -2084,7 +2085,7 @@ function xaJitAlnScanFns(fns, need) {
  */
 function xaJitAlnQtag(qv) {
   if ((pairp(qv) && symbolp(head(qv)))) {
-    const s = String(head(qv));
+    const s = al_str(head(qv));
     if (al_equal(s, "__xa_vec_lit")) {
       return sym("vec");
     } else if (al_equal(s, "__xa_map_lit")) {
@@ -2339,7 +2340,7 @@ function xaSbxHeadIs(form, nm) {
   if (pairp(form)) {
     const hd = head(form);
     if (symbolp(hd)) {
-      return al_equal(String(hd), nm);
+      return al_equal(al_str(hd), nm);
     } else {
       return null;
     }
@@ -2643,7 +2644,7 @@ function xaXaoFmtDefs(tag, defs, acc) {
     return acc;
   } else {
     const d = head(defs);
-    const ln = xaCat5(tag, " ", xaXaoEsc(head(d)), " ", (String(tail(d)) + "\n"));
+    const ln = xaCat5(tag, " ", xaXaoEsc(head(d)), " ", (al_str(tail(d)) + "\n"));
     return xaXaoFmtDefs(tag, tail(defs), cons(ln, acc));
   }
 }
@@ -2654,7 +2655,7 @@ function xaXaoFmtRels(tag, rels, acc) {
     return acc;
   } else {
     const r = head(rels);
-    const ln = xaCat5(tag, " ", String(head(r)), " ", (xaXaoEsc(tail(r)) + "\n"));
+    const ln = xaCat5(tag, " ", al_str(head(r)), " ", (xaXaoEsc(tail(r)) + "\n"));
     return xaXaoFmtRels(tag, tail(rels), cons(ln, acc));
   }
 }
@@ -2671,7 +2672,7 @@ function xaXaoFmtExports(names, mod, acc) {
     const clbl = xaCloLblOf(fid, fname, mod);
     const elbl = xaObjSym("xen_", fid, mod);
     const p1 = xaCat4("EXPORT ", xaXaoEsc(fname), " ", xaXaoEsc(clbl));
-    const p2 = xaCat5(" ", xaXaoEsc(elbl), " ", String(arity), "\n");
+    const p2 = xaCat5(" ", xaXaoEsc(elbl), " ", al_str(arity), "\n");
     return xaXaoFmtExports(tail(names), mod, cons((p1 + p2), acc));
   }
 }
@@ -2732,7 +2733,7 @@ function xaXaoFmtUserTextEnd(ute, acc) {
   if ((ute === null)) {
     return acc;
   } else {
-    return cons(xaCat3("USER_TEXT_END ", String(ute), "\n"), acc);
+    return cons(xaCat3("USER_TEXT_END ", al_str(ute), "\n"), acc);
   }
 }
 
@@ -2769,7 +2770,7 @@ function xaXaoFmtUniqExports(names, utbl, acc) {
     } else {
       const umask = xaXaoPuMask(head(tail(uhit)), 0n, 0n);
       if ((umask > 0n)) {
-        const ln = xaCat5("UNIQ_EXPORT ", xaXaoEsc(stringDowncase(fname)), " ", String(umask), "\n");
+        const ln = xaCat5("UNIQ_EXPORT ", xaXaoEsc(stringDowncase(fname)), " ", al_str(umask), "\n");
         return xaXaoFmtUniqExports(tail(names), utbl, cons(ln, acc));
       } else {
         return xaXaoFmtUniqExports(tail(names), utbl, acc);
@@ -2824,7 +2825,7 @@ function xaXaoEmitUniqChecked(pairs, acc) {
     return acc;
   } else {
     const p = head(pairs);
-    const ln = xaCat5("UNIQ_CHECKED ", xaXaoEsc(head(p)), " ", String(tail(p)), "\n");
+    const ln = xaCat5("UNIQ_CHECKED ", xaXaoEsc(head(p)), " ", al_str(tail(p)), "\n");
     return xaXaoEmitUniqChecked(tail(pairs), cons(ln, acc));
   }
 }
@@ -2858,7 +2859,7 @@ function xaXaoFmtCapExports(names, mod, acc) {
     const dcaps = (((fchit === null) || (tail(fchit) === null)) ? null : head(tail(fchit)));
     const cmask = (xmask | xaCapsToMask(dcaps));
     if ((cmask > 0n)) {
-      const ln = xaCat5("CAP_EXPORT ", xaXaoEsc(low), " ", String(cmask), "\n");
+      const ln = xaCat5("CAP_EXPORT ", xaXaoEsc(low), " ", al_str(cmask), "\n");
       return xaXaoFmtCapExports(tail(names), mod, cons(ln, acc));
     } else {
       return xaXaoFmtCapExports(tail(names), mod, acc);
@@ -2922,7 +2923,7 @@ function xaXaoEmitCapChecked(pairs, acc) {
     return acc;
   } else {
     const p = head(pairs);
-    const ln = xaCat5("CAP_CHECKED ", xaXaoEsc(head(p)), " ", String(tail(p)), "\n");
+    const ln = xaCat5("CAP_CHECKED ", xaXaoEsc(head(p)), " ", al_str(tail(p)), "\n");
     return xaXaoEmitCapChecked(tail(pairs), cons(ln, acc));
   }
 }
@@ -2957,17 +2958,17 @@ function xaXaoFmtGlobFlag(mod, key, line, acc) {
 function xaXaoFormat(objid, initsym, tres, gres, mres, cres, expnames, mod, userTextEnd) {
   const a0 = cons(xaCat3("XAO1 ", objid, "\n"), null);
   const a1 = cons(xaCat3("INIT ", initsym, "\n"), a0);
-  const a2 = cons(xaCat3("TEXT_LEN ", String(head(tres)), "\n"), a1);
+  const a2 = cons(xaCat3("TEXT_LEN ", al_str(head(tres)), "\n"), a1);
   const a3 = cons(xaCat3("TEXT_HEX ", nth(1n, tres), "\n"), a2);
   const a4 = xaXaoFmtDefs("TEXT_DEF", nth(2n, tres), a3);
   const a5 = xaXaoFmtRels("TEXT_REL32", nth(3n, tres), a4);
-  const a6 = cons(xaCat3("GDATA_LEN ", String(head(gres)), "\n"), a5);
+  const a6 = cons(xaCat3("GDATA_LEN ", al_str(head(gres)), "\n"), a5);
   const a7 = cons(xaCat3("GDATA_HEX ", nth(1n, gres), "\n"), a6);
   const a8 = xaXaoFmtDefs("GDATA_DEF", nth(2n, gres), a7);
-  const a8b = cons(xaCat3("MDATA_LEN ", String(head(mres)), "\n"), a8);
+  const a8b = cons(xaCat3("MDATA_LEN ", al_str(head(mres)), "\n"), a8);
   const a8c = cons(xaCat3("MDATA_HEX ", nth(1n, mres), "\n"), a8b);
   const a8d = xaXaoFmtDefs("MDATA_DEF", nth(2n, mres), a8c);
-  const a9 = cons(xaCat3("CDATA_LEN ", String(head(cres)), "\n"), a8d);
+  const a9 = cons(xaCat3("CDATA_LEN ", al_str(head(cres)), "\n"), a8d);
   const a10 = cons(xaCat3("CDATA_HEX ", nth(1n, cres), "\n"), a9);
   const a11 = xaXaoFmtDefs("CDATA_DEF", nth(2n, cres), a10);
   const a12 = xaXaoFmtRels("CDATA_REL64", nth(3n, cres), a11);
@@ -3021,7 +3022,7 @@ function xaXaoSeedExterns(extlist, mod) {
 /** Normalize an external symbol or string name to lowercase for XAO extern table lookup. */
 function xaXaoExtName(sym_2) {
   if (symbolp(sym_2)) {
-    return stringDowncase(String(sym_2));
+    return stringDowncase(al_str(sym_2));
   } else {
     return stringDowncase(sym_2);
   }
@@ -3280,7 +3281,7 @@ function xaXao6SplitDefsLoop(defs, objId, hasPfx, sec, secLen, locMap, gacc) {
       (off > secLen) ||
       (off >= 536870912n) ||
       (((sec === 1n) || (sec === 2n)) && (secLen === 0n)))) {
-      throw new Error(("Object " + (objId + (": def " + (sym_2 + (" offset " + (String(off) + " out of range")))))));
+      throw new Error(("Object " + (objId + (": def " + (sym_2 + (" offset " + (al_str(off) + " out of range")))))));
     } else if (al_truthy(xaXao6IsPrivateSym(sym_2, objId, hasPfx, al_bool((sec === 0n))))) {
       const code = (2147483648n | (al_wrap((sec << 29n)) | off));
       return xaXao6SplitDefsLoop(tail(defs), objId, hasPfx, sec, secLen, mapPut(locMap, sym_2, code), gacc);
@@ -3304,7 +3305,7 @@ function xaXao6SplitCdataDefsLoop(defs, objId, hasPfx, clen, locMap, xcloMap, ga
     const sym_2 = head(d);
     const off = tail(d);
     if (((off < 0n) || (off > clen) || (off >= 536870912n) || (clen === 0n))) {
-      throw new Error(("Object " + (objId + (": CDATA_DEF " + (sym_2 + (" offset " + (String(off) + " out of range")))))));
+      throw new Error(("Object " + (objId + (": CDATA_DEF " + (sym_2 + (" offset " + (al_str(off) + " out of range")))))));
     } else if (al_truthy(xaXao6IsPrivateSym(sym_2, objId, hasPfx, null))) {
       const code = (2147483648n | (1610612736n | off));
       return xaXao6SplitCdataDefsLoop(tail(defs), objId, hasPfx, clen, mapPut(locMap, sym_2, code), xcloMap, gacc, xacc);
@@ -3343,7 +3344,7 @@ function xaXao6PackA64Trels(rels, acc) {
     if (((off >= 0n) && (off < 536870912n) && ((kind === 3n) || ((off & 3n) === 0n)))) {
       return xaXao6PackA64Trels(tail(rels), cons(cons((al_wrap((kind << 29n)) | off), sym_2), acc));
     } else {
-      throw new Error(("Malformed AArch64 XAO7 text reloc offset: " + String(off)));
+      throw new Error(("Malformed AArch64 XAO7 text reloc offset: " + al_str(off)));
     }
   }
 }
@@ -3757,7 +3758,7 @@ function xaXaoMkEtaParams(idx, n, acc) {
   if ((idx >= n)) {
     return reverse(acc);
   } else {
-    return xaXaoMkEtaParams((idx + 1n), n, cons(stringToSymbol(("__xa_ep" + String(idx))), acc));
+    return xaXaoMkEtaParams((idx + 1n), n, cons(stringToSymbol(("__xa_ep" + al_str(idx))), acc));
   }
 }
 
@@ -3800,7 +3801,7 @@ function xaXaoEffFnArity(arg, shad, funs, globs) {
   if (((symbolp(arg) === null) || (arg === null) || al_eq(arg, true))) {
     return -1n;
   } else {
-    const nm = String(arg);
+    const nm = al_str(arg);
     const low = stringDowncase(nm);
     if ((al_truthy(xaSbHasP(nm, shad)) || al_truthy(xaSbHasP(low, shad)))) {
       return -1n;
@@ -3889,7 +3890,7 @@ function xaXaoEtaEval(expr, shad, funs, globs, stypes, kstk) {
     if ((symbolp(hd) === null)) {
       return xaXaoEtaEval(hd, shad, funs, globs, stypes, cons([0n, shad, null, args, null], kstk));
     } else {
-      const hn = String(hd);
+      const hn = al_str(hd);
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaXaoEtaCont(expr, funs, globs, stypes, kstk);
       } else if ((al_equal(hn, "let") || al_equal(hn, "par-let"))) {
@@ -3971,7 +3972,7 @@ function xaXaoEtaEval(expr, shad, funs, globs, stypes, kstk) {
           (!(head(args) === null))) ? (() => {
           const callee = head(args);
           const cargs = tail(args);
-          const epmask = xaXaoCalleeEffMask(String(callee), xaListLen(cargs), null, shad, stypes);
+          const epmask = xaXaoCalleeEffMask(al_str(callee), xaListLen(cargs), null, shad, stypes);
           const wcallee = xaXaoEtaWrapFn(callee, shad, funs, globs);
           const wcargs = ((epmask === null) ? cargs : xaXaoEtaWrapCallArgs(cargs, epmask, shad, funs, globs, null));
           return cons(wcallee, wcargs);
@@ -3985,7 +3986,7 @@ function xaXaoEtaEval(expr, shad, funs, globs, stypes, kstk) {
           const callee = head(args);
           const cargs = tail(args);
           const npos = (xaListLen(cargs) - 1n);
-          const epmask = ((npos > 0n) ? xaXaoCalleeEffMask(String(callee), npos, true, shad, stypes) : null);
+          const epmask = ((npos > 0n) ? xaXaoCalleeEffMask(al_str(callee), npos, true, shad, stypes) : null);
           const wcallee = xaXaoEtaWrapFn(callee, shad, funs, globs);
           const wcargs = (
             (epmask === null)
@@ -4181,7 +4182,7 @@ function xaXaoStdConflict(std, defs) {
   } else {
     const f = head(std);
     if ((pairp(f) && pairp(tail(f)) && symbolp(nth(1n, f)))) {
-      const nm = stringDowncase(String(nth(1n, f)));
+      const nm = stringDowncase(al_str(nth(1n, f)));
       if ((al_truthy(xaPrepStdNameP(nm)) && al_truthy(xaSbHasP(nm, defs)))) {
         return nm;
       } else {
@@ -4225,11 +4226,11 @@ function xaXaoHasXaDefP(forms) {
       (pairp(f) &&
         symbolp(head(f)) &&
         pairp(tail(f)) &&
-        al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))))
+        al_truthy(xaPrepDefHeadP(stringDowncase(al_str(head(f))))))
         ? xaDefHdrName(nth(1n, f))
         : null
     );
-    const ns = ((nm === null) ? "" : stringDowncase(String(nm)));
+    const ns = ((nm === null) ? "" : stringDowncase(al_str(nm)));
     if (((al_len(ns) >= 3n) && al_equal(al_sub(ns, 0n, 3n), "xa-"))) {
       return true;
     } else {
@@ -4322,7 +4323,7 @@ function xaXaoChkIfitems(xs) {
               ? (
                 symbolp(head(m))
                   ? (() => {
-                    const mh = stringDowncase(String(head(m)));
+                    const mh = stringDowncase(al_str(head(m)));
                     return (
                       al_equal(mh, "__xa_struct_meta")
                         ? true
@@ -4366,7 +4367,7 @@ function xaXaoChkIfitems(xs) {
                 symbolp(head(st))
                   ? (
                     al_truthy((() => {
-                      const sh = stringDowncase(String(head(st)));
+                      const sh = stringDowncase(al_str(head(st)));
                       return (al_equal(sh, "def") || al_equal(sh, "defun"));
                     })())
                       ? (
@@ -4375,7 +4376,7 @@ function xaXaoChkIfitems(xs) {
                             pairp(tail(tail(st)))
                               ? (() => {
                                 const hdn = xaDefHdrName(nth(1n, st));
-                                return (symbolp(hdn) && al_equal(stringDowncase(String(hdn)), stringDowncase(nth(1n, it))));
+                                return (symbolp(hdn) && al_equal(stringDowncase(al_str(hdn)), stringDowncase(nth(1n, it))));
                               })()
                               : null
                           )
@@ -4431,7 +4432,7 @@ function xaXaoFmtRelsA64(rels, acc) {
     return acc;
   } else {
     const r = head(rels);
-    const ln = xaCat5(nth(0n, r), " ", String(nth(1n, r)), " ", (xaXaoEsc(nth(2n, r)) + "\n"));
+    const ln = xaCat5(nth(0n, r), " ", al_str(nth(1n, r)), " ", (xaXaoEsc(nth(2n, r)) + "\n"));
     return xaXaoFmtRelsA64(tail(rels), cons(ln, acc));
   }
 }
@@ -4441,17 +4442,17 @@ function xaXaoFormatA64(objid, initsym, tres, gres, mres, cres, expnames, mod, u
   const a0 = cons(xaCat3("XAO1 ", objid, "\n"), null);
   const a0a = cons("ARCH aarch64\n", a0);
   const a1 = cons(xaCat3("INIT ", initsym, "\n"), a0a);
-  const a2 = cons(xaCat3("TEXT_LEN ", String(head(tres)), "\n"), a1);
+  const a2 = cons(xaCat3("TEXT_LEN ", al_str(head(tres)), "\n"), a1);
   const a3 = cons(xaCat3("TEXT_HEX ", nth(1n, tres), "\n"), a2);
   const a4 = xaXaoFmtDefs("TEXT_DEF", nth(2n, tres), a3);
   const a5 = xaXaoFmtRelsA64(nth(3n, tres), a4);
-  const a6 = cons(xaCat3("GDATA_LEN ", String(head(gres)), "\n"), a5);
+  const a6 = cons(xaCat3("GDATA_LEN ", al_str(head(gres)), "\n"), a5);
   const a7 = cons(xaCat3("GDATA_HEX ", nth(1n, gres), "\n"), a6);
   const a8 = xaXaoFmtDefs("GDATA_DEF", nth(2n, gres), a7);
-  const a8b = cons(xaCat3("MDATA_LEN ", String(head(mres)), "\n"), a8);
+  const a8b = cons(xaCat3("MDATA_LEN ", al_str(head(mres)), "\n"), a8);
   const a8c = cons(xaCat3("MDATA_HEX ", nth(1n, mres), "\n"), a8b);
   const a8d = xaXaoFmtDefs("MDATA_DEF", nth(2n, mres), a8c);
-  const a9 = cons(xaCat3("CDATA_LEN ", String(head(cres)), "\n"), a8d);
+  const a9 = cons(xaCat3("CDATA_LEN ", al_str(head(cres)), "\n"), a8d);
   const a10 = cons(xaCat3("CDATA_HEX ", nth(1n, cres), "\n"), a9);
   const a11 = xaXaoFmtDefs("CDATA_DEF", nth(2n, cres), a10);
   const a12 = xaXaoFmtRels("CDATA_REL64", nth(3n, cres), a11);
@@ -4498,7 +4499,7 @@ function xaXaoA64MvRetMap(items, aliasMetas, acc) {
       const sig = xaSplitDefunSig(tail(tail(tail(stub))));
       const rawret = (al_truthy(head(sig)) ? nth(1n, sig) : null);
       const rc = (al_truthy(head(sig)) ? xaAirLRetCountFromType(rawret) : 1n);
-      const sname = ((pairp(tail(stub)) && symbolp(nth(1n, stub))) ? stringDowncase(String(nth(1n, stub))) : nm);
+      const sname = ((pairp(tail(stub)) && symbolp(nth(1n, stub))) ? stringDowncase(al_str(nth(1n, stub))) : nm);
       const acc1 = (al_truthy(head(sig)) ? xaSbPut(nm, rc, acc) : acc);
       const acc2 = ((al_truthy(head(sig)) && (!(al_equal(sname, nm)))) ? xaSbPut(sname, rc, acc1) : acc1);
       return xaXaoA64MvRetMap(tail(items), aliasMetas, acc2);
@@ -5227,12 +5228,12 @@ function xaTrmDefHeadP(hn) {
 
 /** Test whether a top-level form is a `(trait ...)` declaration. */
 function xaTrmTraitFormP(f) {
-  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "trait")));
+  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "trait")));
 }
 
 /** Test whether a top-level form is an `(impl ...)` block. */
 function xaTrmImplFormP(f) {
-  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "impl")));
+  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "impl")));
 }
 
 /** Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`. */
@@ -5279,7 +5280,7 @@ function xaTrmImplHead(f) {
     const ty0 = nth(1n, h);
     const ty = (pairp(ty0) ? head(ty0) : ty0);
     if ((symbolp(tr) && (!(tr === null)) && symbolp(ty) && (!(ty === null)))) {
-      return cons(stringDowncase(String(tr)), stringDowncase(String(ty)));
+      return cons(stringDowncase(al_str(tr)), stringDowncase(al_str(ty)));
     } else {
       return null;
     }
@@ -5299,13 +5300,13 @@ function xaTrmLowerMethod(m, trait, type) {
     al_truthy(xaProperListP(m)) &&
     pairp(tail(m)) &&
     pairp(tail(tail(m))) &&
-    al_truthy(xaTrmDefHeadP(stringDowncase(String(head(m))))))) {
+    al_truthy(xaTrmDefHeadP(stringDowncase(al_str(head(m))))))) {
     const hdr = nth(1n, m);
     const nm = xaDefHdrName(hdr);
     if ((nm === null)) {
       return null;
     } else {
-      const lname = stringToSymbol(xaTrmImplFnName(trait, type, stringDowncase(String(nm))));
+      const lname = stringToSymbol(xaTrmImplFnName(trait, type, stringDowncase(al_str(nm))));
       const nhdr = (pairp(hdr) ? cons(lname, tail(hdr)) : lname);
       return cons(head(m), cons(nhdr, tail(tail(m))));
     }
@@ -5353,7 +5354,7 @@ function xaTrmTraitMethodNames(ms, acc) {
     const m = head(ms);
     const mh = (pairp(m) ? head(m) : null);
     const nm = ((symbolp(mh) && (!(mh === null))) ? mh : ((pairp(mh) && symbolp(head(mh)) && (!(head(mh) === null))) ? head(mh) : null));
-    return xaTrmTraitMethodNames(tail(ms), ((nm === null) ? acc : cons(stringDowncase(String(nm)), acc)));
+    return xaTrmTraitMethodNames(tail(ms), ((nm === null) ? acc : cons(stringDowncase(al_str(nm)), acc)));
   }
 }
 
@@ -5370,7 +5371,7 @@ function xaTrmFormTriggers(forms, acc) {
     if (al_truthy(xaTrmTraitFormP(f))) {
       const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
       const tn = ((symbolp(hdr) && (!(hdr === null))) ? hdr : ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null))) ? head(hdr) : null));
-      const acc1 = ((tn === null) ? acc : cons(stringDowncase(String(tn)), acc));
+      const acc1 = ((tn === null) ? acc : cons(stringDowncase(al_str(tn)), acc));
       return xaTrmFormTriggers(tail(forms), xaTrmTraitMethodNames(tail(tail(f)), acc1));
     } else if (al_truthy(xaTrmImplFormP(f))) {
       const hd = xaTrmImplHead(f);
@@ -5423,7 +5424,7 @@ function xaTrmPubImplRoots(mod) {
 /** Check whether a form's head symbol (case-insensitively) matches one of the names in `names`. */
 function xaXifHeadInP(f, names) {
   if ((pairp(f) && symbolp(head(f)))) {
-    const hn = stringDowncase(String(head(f)));
+    const hn = stringDowncase(al_str(head(f)));
     return xaXifNameInP(hn, names);
   } else {
     return null;
@@ -5465,7 +5466,7 @@ function xaXifStripParams(ps, acc) {
  * it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
  */
 function xaXifRestMarkerP(p) {
-  return (symbolp(p) && (al_bool((!(p === null))) && al_equal(stringDowncase(String(p)), "&rest")));
+  return (symbolp(p) && (al_bool((!(p === null))) && al_equal(stringDowncase(al_str(p)), "&rest")));
 }
 
 /**
@@ -5553,13 +5554,13 @@ function xaXifStripRetRef(rawret, fntpset) {
     const resIsTp = (al_bool((!(fntpset === null))) && al_bool((!(xaSbHasP("result", fntpset) === null))));
     const mentRes = ((resIsTp === null) ? xaRetMentionsResultP(p0) : null);
     if ((symbolp(t0) &&
-      (al_equal(stringDowncase(String(t0)), "values") ||
-        al_equal(stringDowncase(String(t0)), "fn") ||
-        al_equal(stringDowncase(String(t0)), "struct") ||
-        al_equal(stringDowncase(String(t0)), "?") ||
-        al_equal(stringDowncase(String(t0)), "or") ||
-        al_equal(stringDowncase(String(t0)), "tuple") ||
-        al_equal(stringDowncase(String(t0)), "future")))) {
+      (al_equal(stringDowncase(al_str(t0)), "values") ||
+        al_equal(stringDowncase(al_str(t0)), "fn") ||
+        al_equal(stringDowncase(al_str(t0)), "struct") ||
+        al_equal(stringDowncase(al_str(t0)), "?") ||
+        al_equal(stringDowncase(al_str(t0)), "or") ||
+        al_equal(stringDowncase(al_str(t0)), "tuple") ||
+        al_equal(stringDowncase(al_str(t0)), "future")))) {
       return rawret;
     } else if (al_truthy(xaXifUnionTypeArgP(p0, mentRes))) {
       return rawret;
@@ -5580,7 +5581,7 @@ function xaXifStripRetRef(rawret, fntpset) {
 function xaXifUnionTypeArgP(p0, mentRes) {
   return (
     al_bool((mentRes === null)) &&
-    (pairp(p0) && (symbolp(head(p0)) && al_equal(stringDowncase(String(head(p0))), "or")))
+    (pairp(p0) && (symbolp(head(p0)) && al_equal(stringDowncase(al_str(head(p0))), "or")))
   );
 }
 
@@ -5594,7 +5595,7 @@ function xaXifHdrTpset(ps, acc) {
   } else {
     const p = xaTrmHdrTp(head(ps));
     if ((symbolp(p) && (xaSymBangP(p) === null))) {
-      return xaXifHdrTpset(tail(ps), xaAvlPut(stringDowncase(String(p)), true, acc));
+      return xaXifHdrTpset(tail(ps), xaAvlPut(stringDowncase(al_str(p)), true, acc));
     } else {
       return xaXifHdrTpset(tail(ps), acc);
     }
@@ -5624,7 +5625,7 @@ function xaXifRawHasFnEffP(stk) {
     const rem = tail(stk);
     if ((pairp(x) &&
       symbolp(head(x)) &&
-      al_equal(stringDowncase(String(head(x))), "fn") &&
+      al_equal(stringDowncase(al_str(head(x))), "fn") &&
       pairp(tail(x)) &&
       pairp(tail(tail(x))) &&
       pairp(tail(tail(tail(x)))) &&
@@ -5701,7 +5702,7 @@ function xaXifBodyMvCountStk(stk) {
     const e = head(stk);
     const rem = tail(stk);
     if ((pairp(e) && symbolp(head(e)))) {
-      const hn = stringDowncase(String(head(e)));
+      const hn = stringDowncase(al_str(head(e)));
       const args = tail(e);
       if (al_equal(hn, "values")) {
         const n = xaListLen(args);
@@ -5756,7 +5757,7 @@ function xaXifSigLine(f, stypes, isgen) {
   const isgenfn = pairp(hdr);
   const hdn = xaDefHdrName(hdr);
   const sthdr = xaTrmHdrBare(hdr);
-  const fname = (symbolp(hdn) ? stringDowncase(String(hdn)) : stringDowncase(String(hdr)));
+  const fname = (symbolp(hdn) ? stringDowncase(al_str(hdn)) : stringDowncase(al_str(hdr)));
   const fntpset = (al_truthy(isgenfn) ? xaXifHdrTpset(tail(hdr), null) : null);
   const params = nth(2n, f);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
@@ -5786,7 +5787,7 @@ function xaXifSigLine(f, stypes, isgen) {
       "S ",
       xaXaoEsc(fname),
       " ",
-      String(xaXifParamCount(params, 0n)),
+      al_str(xaXifParamCount(params, 0n)),
       (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
     );
   } else if ((mvCnt > 1n)) {
@@ -5796,7 +5797,7 @@ function xaXifSigLine(f, stypes, isgen) {
       "S ",
       xaXaoEsc(fname),
       " ",
-      String(xaXifParamCount(params, 0n)),
+      al_str(xaXifParamCount(params, 0n)),
       (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
     );
   } else {
@@ -5816,7 +5817,7 @@ function xaXifSigLines(defs, stypes, isgen, seen, acc) {
     return xaXifSigLines(tail(defs), stypes, isgen, seen, acc);
   } else {
     const f = head(defs);
-    const nm = stringDowncase(String(xaDefHdrName(nth(1n, f))));
+    const nm = stringDowncase(al_str(xaDefHdrName(nth(1n, f))));
     if (al_truthy(xaSbGet(nm, seen))) {
       return xaXifSigLines(tail(defs), stypes, isgen, seen, acc);
     } else {
@@ -5848,7 +5849,7 @@ function xaXifVariantNames(vmeta, acc) {
   if ((vmeta === null)) {
     return acc;
   } else {
-    return xaXifVariantNames(tail(vmeta), cons(stringDowncase(String(head(head(vmeta)))), acc));
+    return xaXifVariantNames(tail(vmeta), cons(stringDowncase(al_str(head(head(vmeta)))), acc));
   }
 }
 
@@ -5861,9 +5862,9 @@ function xaXifMetaTriggers(metas, acc) {
     if ((al_equal(head(m), sym("__xa_mod_meta")) || al_equal(head(m), sym("__xa_data_base")))) {
       return xaXifMetaTriggers(tail(metas), acc);
     } else if (al_equal(head(m), sym("__xa_data_meta"))) {
-      return xaXifMetaTriggers(tail(metas), xaXifVariantNames(nth(3n, m), cons(stringDowncase(String(nth(1n, m))), acc)));
+      return xaXifMetaTriggers(tail(metas), xaXifVariantNames(nth(3n, m), cons(stringDowncase(al_str(nth(1n, m))), acc)));
     } else {
-      return xaXifMetaTriggers(tail(metas), cons(stringDowncase(String(nth(1n, m))), acc));
+      return xaXifMetaTriggers(tail(metas), cons(stringDowncase(al_str(nth(1n, m))), acc));
     }
   }
 }
@@ -5873,7 +5874,7 @@ function xaXifDefTriggers(defs, acc) {
   if ((defs === null)) {
     return acc;
   } else {
-    return xaXifDefTriggers(tail(defs), cons(stringDowncase(String(xaDefHdrName(nth(1n, head(defs))))), acc));
+    return xaXifDefTriggers(tail(defs), cons(stringDowncase(al_str(xaDefHdrName(nth(1n, head(defs))))), acc));
   }
 }
 
@@ -5885,9 +5886,9 @@ function xaXifModTriggers(forms, seen, acc) {
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "module") &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
       pairp(tail(f)))) {
-      const mp = stringDowncase(String(nth(1n, f)));
+      const mp = stringDowncase(al_str(nth(1n, f)));
       if ((xaAvlGet(mp, seen) === null)) {
         return xaXifModTriggers(tail(forms), xaAvlPut(mp, true, seen), cons(("mod:" + mp), acc));
       } else {
@@ -5951,7 +5952,7 @@ function xaXifStripForms(forms, acc) {
 /** Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction. */
 function xaXifStripDef(f) {
   if ((pairp(f) && symbolp(head(f)))) {
-    const hn = stringDowncase(String(head(f)));
+    const hn = stringDowncase(al_str(head(f)));
     if ((al_equal(hn, "def") || al_equal(hn, "defun"))) {
       if ((pairp(tail(f)) && pairp(tail(tail(f))) && pairp(tail(tail(tail(f)))))) {
         const tail_2 = tail(tail(tail(f)));
@@ -6022,7 +6023,7 @@ function xaXifCollectTypeSyms(stk, acc) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      return xaXifCollectTypeSyms(rem, ((x === null) ? acc : xaAvlPut(stringDowncase(String(x)), true, acc)));
+      return xaXifCollectTypeSyms(rem, ((x === null) ? acc : xaAvlPut(stringDowncase(al_str(x)), true, acc)));
     } else if (pairp(x)) {
       return xaXifCollectTypeSyms(cons(head(x), cons(tail(x), rem)), acc);
     } else {
@@ -6098,7 +6099,7 @@ function xaXaoIfaceCore(forms0, ifm, pins, partial) {
  * Check whether a parsed XIF interface item tuple has head tag `kind` (`xif-meta` or `xif-sig`).
  */
 function xaXifItemKindP(it, kind) {
-  return (pairp(it) && (symbolp(head(it)) && al_equal(stringDowncase(String(head(it))), kind)));
+  return (pairp(it) && (symbolp(head(it)) && al_equal(stringDowncase(al_str(head(it))), kind)));
 }
 
 /**
@@ -6121,7 +6122,7 @@ function xaXifPickItemMetas(items, acc) {
 /** Check whether an interface item is a linker `(xif-meta (__xa_data_base ...))` ADT tag-base pin. */
 function xaXifDbasePinItemP(it) {
   const m = nth(1n, it);
-  return (pairp(m) && (symbolp(head(m)) && al_equal(stringDowncase(String(head(m))), "__xa_data_base")));
+  return (pairp(m) && (symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "__xa_data_base")));
 }
 
 /**
@@ -6166,7 +6167,7 @@ function xaXifRawHasParamP(stk, stypes) {
     const x = head(stk);
     const rem = tail(stk);
     if ((pairp(x) && symbolp(head(x)) && pairp(tail(x)))) {
-      const hs = stringDowncase(String(head(x)));
+      const hs = stringDowncase(al_str(head(x)));
       if ((al_equal(hs, "vec") ||
         al_equal(hs, "!vec") ||
         al_equal(hs, "list") ||
@@ -6307,7 +6308,7 @@ function xaXifApplySigIf(name, stub0, ifm, mod) {
       ? xaTypeUniqueBase(rawret0)
       : null
   );
-  const sname = (al_truthy(isgenfn) ? String(head(hdr)) : (symbolp(hdr) ? String(hdr) : name));
+  const sname = (al_truthy(isgenfn) ? al_str(head(hdr)) : (symbolp(hdr) ? al_str(hdr) : name));
   const rawptypes = nth(4n, pr);
   const _effok = xaValidateFnTypeEffs((al_truthy(retOk) ? cons(rawret, rawptypes) : rawptypes), effset);
   const cres = (al_truthy(nth(2n, sig)) ? xaParseFnCapSpecIn(nth(3n, sig), effset) : null);
@@ -6690,7 +6691,7 @@ function xaUxdHandleCompileAir(forms, req) {
   const cmod = xaAirPrepCmodTc(forms, ((caps === null) ? "all" : caps), nth(4n, req), nth(10n, req), nth(5n, req), nth(6n, req), nth(7n, req), tfn, true, tcMode, true);
   const packed = xaCompileAirM4bCmodElf(cmod, nth(10n, req));
   const _ = xaWriteElfRaw(nth(2n, req), packed);
-  return ("OK " + (String(head(packed)) + "\n"));
+  return ("OK " + (al_str(head(packed)) + "\n"));
 }
 
 /** Error payload of a failed `xa-try` (or an error message) as text. */
@@ -6979,7 +6980,7 @@ function xaUnixDaemonServeAir(sockPath) {
 /** Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed). */
 function xaLeanNat(n) {
   if ((numberp(n) && (n >= 0n))) {
-    return String(n);
+    return al_str(n);
   } else {
     return "999";
   }
@@ -6990,9 +6991,9 @@ function xaLeanInt(n) {
   if ((numberp(n) === null)) {
     return "18446744073709551616";
   } else if ((n < 0n)) {
-    return xaCat3("(", String(n), ")");
+    return xaCat3("(", al_str(n), ")");
   } else {
-    return String(n);
+    return al_str(n);
   }
 }
 
@@ -7487,7 +7488,7 @@ function xaIrSexpEsc(s) {
 /** Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text. */
 function xaIrSexpArg(v) {
   if (numberp(v)) {
-    return String(v);
+    return al_str(v);
   } else if (stringp(v)) {
     return xaIrSexpEsc(v);
   } else if ((v === null)) {
@@ -7495,9 +7496,9 @@ function xaIrSexpArg(v) {
   } else if (al_eq(v, true)) {
     return "t";
   } else if (symbolp(v)) {
-    return String(v);
+    return al_str(v);
   } else {
-    return xaIrSexpEsc(String(v));
+    return xaIrSexpEsc(al_str(v));
   }
 }
 
@@ -7516,28 +7517,28 @@ function xaIrSexpInst(ins) {
   if ((op === 48n)) {
     const arg = nth(1n, ins);
     const n = (stringp(arg) ? al_len(arg) : (numberp(arg) ? arg : 0n));
-    return xaCat3("(48 ", String(n), ")\n");
+    return xaCat3("(48 ", al_str(n), ")\n");
   } else {
     const args = tail(ins);
     if ((args === null)) {
-      return xaCat3("(", String(op), ")\n");
+      return xaCat3("(", al_str(op), ")\n");
     } else {
       const a0 = xaIrSexpArg(head(args));
       const r1 = tail(args);
       if ((r1 === null)) {
-        return xaCat5("(", String(op), " ", a0, ")\n");
+        return xaCat5("(", al_str(op), " ", a0, ")\n");
       } else {
         const a1 = xaIrSexpArg(head(r1));
         const r2 = tail(r1);
         if ((r2 === null)) {
-          return xaCat4(xaCat4("(", String(op), " ", a0), " ", a1, ")\n");
+          return xaCat4(xaCat4("(", al_str(op), " ", a0), " ", a1, ")\n");
         } else {
           const a2 = xaIrSexpArg(head(r2));
           const r3 = tail(r2);
           if ((r3 === null)) {
-            return xaCat4(xaCat4("(", String(op), " ", a0), xaCat3(" ", a1, " "), a2, ")\n");
+            return xaCat4(xaCat4("(", al_str(op), " ", a0), xaCat3(" ", a1, " "), a2, ")\n");
           } else {
-            return xaIrSexpArgsLoop(args, cons(String(op), cons("(", null)));
+            return xaIrSexpArgsLoop(args, cons(al_str(op), cons("(", null)));
           }
         }
       }
@@ -7600,9 +7601,9 @@ function xaEncChunksLen(chs, acc) {
 function xaCheckEncSizesLoop(insts, pos, codeend, tbl, idx) {
   if ((insts === null)) {
     if ((!(al_equal(pos, codeend)))) {
-      throw new Error(xaCat4("enc-size total mismatch: pos=", String(pos), " codeend=", String(codeend)));
+      throw new Error(xaCat4("enc-size total mismatch: pos=", al_str(pos), " codeend=", al_str(codeend)));
     } else {
-      return ("OK:" + String(idx));
+      return ("OK:" + al_str(idx));
     }
   } else {
     const ins = head(insts);
@@ -7612,11 +7613,11 @@ function xaCheckEncSizesLoop(insts, pos, codeend, tbl, idx) {
     const actual = xaEncChunksLen(chs, 0n);
     if ((!(al_equal(actual, sz)))) {
       throw new Error(xaCat5(
-  xaCat4("enc-size mismatch at idx=", String(idx), " op=", String(head(ins))),
+  xaCat4("enc-size mismatch at idx=", al_str(idx), " op=", al_str(head(ins))),
   " expected=",
-  String(sz),
+  al_str(sz),
   " actual=",
-  String(actual)
+  al_str(actual)
 ));
     } else {
       return xaCheckEncSizesLoop(tail(insts), (pos + sz), codeend, tbl, (idx + 1n));
@@ -7636,7 +7637,7 @@ function xaCheckEncSizes(codeinsts) {
 
 /** Check whether an S-expression form is a `(defmacro ...)` definition. */
 function xaUmacFormIsDefmacroP(f) {
-  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "defmacro")));
+  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "defmacro")));
 }
 
 /** Iteratively scan top-level forms and nested `(module ...)` blocks to detect any `defmacro` definition. */
@@ -7650,7 +7651,7 @@ function xaUmacHasDefmacroLoop(stk) {
       return true;
     } else if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "module") &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
       pairp(tail(f)) &&
       pairp(tail(tail(f))))) {
       return xaUmacHasDefmacroLoop(xaModPushAny(tail(tail(f)), rem));
@@ -7729,8 +7730,8 @@ function xaUmacChkNoXamIn(stk, allowPre) {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      if (al_truthy(xaUmacXamBadP(String(e), allowPre))) {
-        throw new Error(("Forbidden internal macro symbol in user code: " + String(e)));
+      if (al_truthy(xaUmacXamBadP(al_str(e), allowPre))) {
+        throw new Error(("Forbidden internal macro symbol in user code: " + al_str(e)));
       } else {
         return xaUmacChkNoXamIn(rem, allowPre);
       }
@@ -7752,8 +7753,8 @@ function xaUmacChkNoXamPreOnly(stk) {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      if (al_truthy(xaUmacXamPreP(String(e)))) {
-        throw new Error(("Forbidden internal macro symbol in user code: " + String(e)));
+      if (al_truthy(xaUmacXamPreP(al_str(e)))) {
+        throw new Error(("Forbidden internal macro symbol in user code: " + al_str(e)));
       } else {
         return xaUmacChkNoXamPreOnly(rem);
       }
@@ -7769,7 +7770,7 @@ function xaUmacChkNoXamPreOnly(stk) {
 
 /** Recognize a capability annotation symbol starting with `!` (such as `!fs` or `!net`). */
 function xaUmacCapAtomP(x) {
-  return (symbolp(x) && (al_bool((al_len(String(x)) > 1n)) && al_equal(al_at(String(x), 0n), 33n)));
+  return (symbolp(x) && (al_bool((al_len(al_str(x)) > 1n)) && al_equal(al_at(al_str(x), 0n), 33n)));
 }
 
 /** Recognize a single `!cap` symbol or parenthesized `(!cap ...)` capability list on a function header. */
@@ -7946,7 +7947,7 @@ function xaUmacParseParamsLoop(ps, seen, fixed, mname) {
   if ((ps === null)) {
     return cons(reverse(fixed), null);
   } else if (symbolp(ps)) {
-    const pn = stringDowncase(String(ps));
+    const pn = stringDowncase(al_str(ps));
     if ((al_equal(pn, "nil") ||
       al_equal(pn, "t") ||
       al_equal(pn, "&rest") ||
@@ -7964,7 +7965,7 @@ function xaUmacParseParamsLoop(ps, seen, fixed, mname) {
     if (((symbolp(p) === null) || (p === null) || al_eq(p, true))) {
       throw new Error(("Invalid defmacro parameter in " + mname));
     } else {
-      const pn = stringDowncase(String(p));
+      const pn = stringDowncase(al_str(p));
       if (al_equal(pn, "&rest")) {
         if (((pairp(tl) === null) ||
           (!(tail(tl) === null)) ||
@@ -7973,7 +7974,7 @@ function xaUmacParseParamsLoop(ps, seen, fixed, mname) {
           al_eq(head(tl), true))) {
           throw new Error(("Malformed &rest parameter in defmacro " + mname));
         } else {
-          const rn = stringDowncase(String(head(tl)));
+          const rn = stringDowncase(al_str(head(tl)));
           if ((al_equal(rn, "&rest") || al_truthy(xaUmacXamPfxP(rn)) || al_truthy(xaChkBadBindP(rn, null)))) {
             throw new Error(("Invalid &rest parameter name in defmacro " + mname));
           } else if ((!(xaAvlGet(rn, seen) === null))) {
@@ -8000,7 +8001,7 @@ function xaUmacGsPrefix(s) {
   if ((symbolp(s) === null)) {
     return null;
   } else {
-    const st = String(s);
+    const st = al_str(s);
     const n = al_len(st);
     if (((n >= 2n) && al_equal(al_at(st, (n - 1n)), 35n))) {
       return al_sub(st, 0n, (n - 1n));
@@ -8035,20 +8036,20 @@ function xaUmacRwGsEval(expr, qqmode, depth, kstk) {
   } else if (al_truthy(qqmode)) {
     const hd = head(expr);
     const tl = tail(expr);
-    if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+    if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
       return xaUmacRwGsVec(tl, depth, cons([1n, hd], kstk));
     } else if ((symbolp(hd) &&
-      (al_equal(stringDowncase(String(hd)), "unquote") ||
-        al_equal(stringDowncase(String(hd)), "unquote-splicing")) &&
+      (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+        al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
       pairp(tl) &&
       (tail(tl) === null))) {
       if (al_equal(depth, 0n)) {
-        return xaUmacRwGsEval(head(tl), null, 0n, cons([(al_equal(stringDowncase(String(hd)), "unquote-splicing") ? 3n : 2n), hd], kstk));
+        return xaUmacRwGsEval(head(tl), null, 0n, cons([(al_equal(stringDowncase(al_str(hd)), "unquote-splicing") ? 3n : 2n), hd], kstk));
       } else {
         return xaUmacRwGsEval(head(tl), true, (depth - 1n), cons([2n, hd], kstk));
       }
     } else if ((symbolp(hd) &&
-      al_equal(stringDowncase(String(hd)), "quasiquote") &&
+      al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
       pairp(tl) &&
       (tail(tl) === null))) {
       return xaUmacRwGsEval(head(tl), true, (depth + 1n), cons([2n, hd], kstk));
@@ -8059,11 +8060,11 @@ function xaUmacRwGsEval(expr, qqmode, depth, kstk) {
     const hd = head(expr);
     const tl = tail(expr);
     if ((symbolp(hd) &&
-      (al_equal(stringDowncase(String(hd)), "quote") ||
-        al_equal(stringDowncase(String(hd)), "__xa_vec_lit")))) {
+      (al_equal(stringDowncase(al_str(hd)), "quote") ||
+        al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit")))) {
       return xaUmacRwGsCont(expr, kstk);
     } else if ((symbolp(hd) &&
-      al_equal(stringDowncase(String(hd)), "quasiquote") &&
+      al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
       pairp(tl) &&
       (tail(tl) === null))) {
       return xaUmacRwGsEval(head(tl), true, 0n, cons([2n, hd], kstk));
@@ -8123,7 +8124,7 @@ function xaUmacMaxMgLoop(stk, best) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const raw = String(x);
+      const raw = al_str(x);
       const n = al_len(raw);
       if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
         const s = stringDowncase(raw);
@@ -8154,7 +8155,7 @@ function xaUmacMgUniqLoop(stk, seen, acc) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const raw = String(x);
+      const raw = al_str(x);
       const n = al_len(raw);
       if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
         const s = stringDowncase(raw);
@@ -8194,7 +8195,7 @@ function xaUmacMgIdsLoop(stk, acc) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const raw = String(x);
+      const raw = al_str(x);
       const n = al_len(raw);
       if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
         const s = stringDowncase(raw);
@@ -8222,7 +8223,7 @@ function xaUmacAddStructOps(sname, fields, f, hmap) {
     return hmap;
   } else {
     const fl = head(fields);
-    const fn = stringDowncase(String((pairp(fl) ? head(fl) : fl)));
+    const fn = stringDowncase(al_str((pairp(fl) ? head(fl) : fl)));
     const __th_1 = hmap;
     const __th_2 = xaAvlPut((sname + ("-" + fn)), f, __th_1);
     const __th_3 = xaAvlPut((sname + ("-with-" + fn)), f, __th_2);
@@ -8236,7 +8237,7 @@ function xaUmacAddDataOps(vars, f, hmap) {
     return hmap;
   } else {
     const v = head(vars);
-    const vn = stringDowncase(String((pairp(v) ? head(v) : v)));
+    const vn = stringDowncase(al_str((pairp(v) ? head(v) : v)));
     const h1 = xaAvlPut(vn, f, hmap);
     return xaUmacAddDataOps(tail(vars), f, h1);
   }
@@ -8249,7 +8250,7 @@ function xaUmacIndexHelpersIn(forms, vmap, tmap, allowPre) {
   } else {
     const f = head(forms);
     if ((pairp(f) && al_truthy(xaProperListP(f)) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
@@ -8257,7 +8258,7 @@ function xaUmacIndexHelpersIn(forms, vmap, tmap, allowPre) {
         (xaListLen(f) >= 4n) &&
         (!(xaDefHdrName(nth(1n, f)) === null)))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
-        const nm = stringDowncase(String(xaDefHdrName(nth(1n, f))));
+        const nm = stringDowncase(al_str(xaDefHdrName(nth(1n, f))));
         if ((al_truthy(nth(2n, sig)) || al_truthy(xaUmacXamBadP(nm, allowPre)))) {
           return xaUmacIndexHelpersIn(tail(forms), vmap, tmap, allowPre);
         } else {
@@ -8313,7 +8314,7 @@ function xaUmacIndexHelpersIn(forms, vmap, tmap, allowPre) {
 function xaUmacBindOneAvl(p, lex) {
   const s = (pairp(p) ? head(p) : p);
   if ((symbolp(s) && (!(s === null)))) {
-    const sn = stringDowncase(String(s));
+    const sn = stringDowncase(al_str(s));
     if (al_equal(sn, "&rest")) {
       return lex;
     } else {
@@ -8348,7 +8349,7 @@ function xaUmacPatLexAvl(stk, lex) {
     if (((p === null) || al_eq(p, true) || numberp(p) || stringp(p))) {
       return xaUmacPatLexAvl(rem, lex);
     } else if (symbolp(p)) {
-      const sn = stringDowncase(String(p));
+      const sn = stringDowncase(al_str(p));
       if (al_equal(sn, "_")) {
         return xaUmacPatLexAvl(rem, lex);
       } else {
@@ -8356,8 +8357,8 @@ function xaUmacPatLexAvl(stk, lex) {
       }
     } else if (pairp(p)) {
       if ((symbolp(head(p)) &&
-        (al_equal(stringDowncase(String(head(p))), "quote") ||
-          al_equal(stringDowncase(String(head(p))), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(head(p))), "quote") ||
+          al_equal(stringDowncase(al_str(head(p))), "__xa_vec_lit")))) {
         return xaUmacPatLexAvl(rem, lex);
       } else {
         return xaUmacPatLexAvl(xaModPushAny(tail(p), rem), lex);
@@ -8373,7 +8374,7 @@ function xaUmacPatLexAvl(stk, lex) {
  * `xa-mac-norm-top-else`); any other pattern contributes every variable it binds, nested `else` included.
  */
 function xaUmacClausePatLexAvl(pat, lex) {
-  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(String(pat)), "else"))) {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(al_str(pat)), "else"))) {
     return lex;
   } else {
     return xaUmacPatLexAvl([pat], lex);
@@ -8405,11 +8406,11 @@ function xaUmacPushQqUnq(stk, lex, out) {
     } else {
       const hd = head(e);
       const tl = tail(e);
-      if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+      if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
         return xaUmacPushQqUnq(xaChkPushQqList(tl, d, rem), lex, out);
       } else if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "unquote") ||
-          al_equal(stringDowncase(String(hd)), "unquote-splicing")) &&
+        (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+          al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
         pairp(tl) &&
         (tail(tl) === null))) {
         if (al_equal(d, 0n)) {
@@ -8418,7 +8419,7 @@ function xaUmacPushQqUnq(stk, lex, out) {
           return xaUmacPushQqUnq(cons(cons(head(tl), (d - 1n)), rem), lex, out);
         }
       } else if ((symbolp(hd) &&
-        al_equal(stringDowncase(String(hd)), "quasiquote") &&
+        al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
         pairp(tl) &&
         (tail(tl) === null))) {
         return xaUmacPushQqUnq(cons(cons(head(tl), (d + 1n)), rem), lex, out);
@@ -8474,7 +8475,7 @@ function xaUmacPushPatCtors(pstk, lex, stk) {
       if ((symbolp(hd) === null)) {
         return xaUmacPushPatCtors(rem, lex, stk);
       } else {
-        const hn = stringDowncase(String(hd));
+        const hn = stringDowncase(al_str(hd));
         if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
           return xaUmacPushPatCtors(rem, lex, stk);
         } else if ((al_equal(hn, "or") ||
@@ -8506,7 +8507,7 @@ function xaUmacScanMatchCls(cls, isrecv, lex, stk) {
       if ((al_truthy(isrecv) &&
         pairp(pat) &&
         symbolp(head(pat)) &&
-        al_equal(stringDowncase(String(head(pat))), ":after") &&
+        al_equal(stringDowncase(al_str(head(pat))), ":after") &&
         pairp(tail(pat)))) {
         return xaUmacScanMatchCls(tail(cls), isrecv, lex, cons(cons(nth(1n, pat), lex), xaUmacPushLexList(crem, lex, stk)));
       } else {
@@ -8528,7 +8529,7 @@ function xaUmacScanEvalSyms(stk, out) {
     const e = head(it);
     const lex = tail(it);
     if (symbolp(e)) {
-      const sn = stringDowncase(String(e));
+      const sn = stringDowncase(al_str(e));
       if ((!(xaAvlGet(sn, lex) === null))) {
         return xaUmacScanEvalSyms(rem, out);
       } else {
@@ -8541,7 +8542,7 @@ function xaUmacScanEvalSyms(stk, out) {
     } else {
       const hd = head(e);
       const args = tail(e);
-      const hn = stringDowncase(String(head(e)));
+      const hn = stringDowncase(al_str(head(e)));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaUmacScanEvalSyms(rem, out);
       } else if ((al_equal(hn, "quasiquote") && pairp(args) && (tail(args) === null))) {
@@ -8576,7 +8577,7 @@ function xaUmacAllSymsLoop(stk, out) {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      return xaUmacAllSymsLoop(rem, cons(stringDowncase(String(e)), out));
+      return xaUmacAllSymsLoop(rem, cons(stringDowncase(al_str(e)), out));
     } else if (pairp(e)) {
       return xaUmacAllSymsLoop(cons(head(e), cons(tail(e), rem)), out);
     } else if (vecp(e)) {
@@ -8690,7 +8691,7 @@ function xaUmacFilterDataSyms(syms, vmap, acc) {
     if (((!(hit === null)) &&
       pairp(tail(hit)) &&
       symbolp(head(tail(hit))) &&
-      al_equal(stringDowncase(String(head(tail(hit)))), "data"))) {
+      al_equal(stringDowncase(al_str(head(tail(hit)))), "data"))) {
       return xaUmacFilterDataSyms(tail(syms), vmap, cons(cons(null, nm), acc));
     } else {
       return xaUmacFilterDataSyms(tail(syms), vmap, acc);
@@ -8700,7 +8701,7 @@ function xaUmacFilterDataSyms(syms, vmap, acc) {
 
 /** Gather type-annotation, refinement-predicate, and ADT-constructor dependencies of a reachable macro helper form. */
 function xaUmacHelperExtraSyms(hf, vmap) {
-  const hhd = stringDowncase(String(head(hf)));
+  const hhd = stringDowncase(al_str(head(hf)));
   if ((al_equal(hhd, "struct") || al_equal(hhd, "defstruct"))) {
     return xaUmacStructFieldTypeSyms(tail(tail(hf)), null);
   } else if (al_equal(hhd, "data")) {
@@ -8743,7 +8744,7 @@ function xaUmacReachLoop(todo, vmap, tmap, allMset, vseen, tseen, formsAcc) {
           return xaUmacReachLoop(rem, vmap, tmap, allMset, vseen, xaAvlPut(nm, true, tseen), formsAcc);
         } else {
           const hf = tail(hit);
-          const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
+          const hnm0 = stringDowncase(al_str((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
           const already = al_bool((!(xaAvlGet(hnm0, tseen) === null)));
           const tseen1 = xaAvlPut(nm, true, xaAvlPut(hnm0, true, tseen));
           const facc1 = (al_truthy(already) ? formsAcc : cons(hf, formsAcc));
@@ -8761,12 +8762,12 @@ function xaUmacReachLoop(todo, vmap, tmap, allMset, vseen, tseen, formsAcc) {
         return xaUmacReachLoop(rem, vmap, tmap, allMset, xaAvlPut(nm, true, vseen), tseen, formsAcc);
       } else {
         const hf = tail(hit);
-        const hhd = stringDowncase(String(head(hf)));
+        const hhd = stringDowncase(al_str(head(hf)));
         const isType = (
           al_equal(hhd, "struct") ||
           (al_equal(hhd, "defstruct") || (al_equal(hhd, "data") || al_equal(hhd, "type")))
         );
-        const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
+        const hnm0 = stringDowncase(al_str((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
         const vseen1 = (
           al_truthy(isType)
             ? xaAvlPut(nm, true, vseen)
@@ -8812,12 +8813,12 @@ function xaUmacMergeHelpers(hfs, hseen, acc) {
     return cons(hseen, acc);
   } else {
     const hf = head(hfs);
-    const hhd = stringDowncase(String(head(hf)));
+    const hhd = stringDowncase(al_str(head(hf)));
     const isType = (
       al_equal(hhd, "struct") ||
       (al_equal(hhd, "defstruct") || (al_equal(hhd, "data") || al_equal(hhd, "type")))
     );
-    const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
+    const hnm0 = stringDowncase(al_str((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
     const vs = head(hseen);
     const ts = tail(hseen);
     if (al_truthy(isType)) {
@@ -8844,7 +8845,7 @@ function xaUmacCollectMacros(forms, mset, macs) {
       if (((xaProperListP(f) === null) || (xaListLen(f) < 4n) || (symbolp(nth(1n, f)) === null))) {
         throw new Error("Malformed defmacro: expected (defmacro name (params...) body...)");
       } else {
-        const mnm = stringDowncase(String(nth(1n, f)));
+        const mnm = stringDowncase(al_str(nth(1n, f)));
         const body = tail(tail(tail(f)));
         if (al_truthy(xaUmacReservedP(mnm))) {
           throw new Error(("Cannot define defmacro with reserved name: " + mnm));
@@ -8910,7 +8911,7 @@ function xaUmacBuildBnds(fixed, restSym, idx, acc) {
 
 /** Lower one `defmacro` form into a sandbox-runnable `(def __xam_m<idx> (__xam_args __xam_mid) ...)` with arity check and gensym rewrite. */
 function xaUmacCompileOne(idx, mf) {
-  const mname = stringDowncase(String(nth(1n, mf)));
+  const mname = stringDowncase(al_str(nth(1n, mf)));
   const ps = xaUmacParseParamsLoop(nth(2n, mf), null, null, mname);
   const fixed = head(ps);
   const restSym = tail(ps);
@@ -8925,17 +8926,17 @@ function xaUmacCompileOne(idx, mf) {
       ? [
         sym("if"),
         [sym("not"), [sym("fx="), [sym("__xam_len"), sym("__xam_args"), 0n], nfix]],
-        [sym("error"), ("Macro " + (mname + (" expects " + (String(nfix) + " arg(s)"))))],
+        [sym("error"), ("Macro " + (mname + (" expects " + (al_str(nfix) + " arg(s)"))))],
         inner
       ]
       : [
         sym("if"),
         [sym("fx<"), [sym("__xam_len"), sym("__xam_args"), 0n], nfix],
-        [sym("error"), ("Macro " + (mname + (" expects at least " + (String(nfix) + " arg(s)"))))],
+        [sym("error"), ("Macro " + (mname + (" expects at least " + (al_str(nfix) + " arg(s)"))))],
         inner
       ]
   );
-  const fnSym = stringToSymbol(("__xam_m" + String(idx)));
+  const fnSym = stringToSymbol(("__xam_m" + al_str(idx)));
   return [sym("def"), fnSym, [sym("__xam_args"), sym("__xam_mid")], chk];
 }
 
@@ -8995,8 +8996,8 @@ function xaUmacCompileReady(ready, idx, fnsAcc, dispAcc, isAcc, idsAcc, privmap,
     return xaAppendFast(reverse(fnsAcc), [isFn, dispFn, idsFn, pmodFn, mmodFn]);
   } else {
     const mf = head(ready);
-    const mname = stringDowncase(String(nth(1n, mf)));
-    const fnSym = stringToSymbol(("__xam_m" + String(idx)));
+    const mname = stringDowncase(al_str(nth(1n, mf)));
+    const fnSym = stringToSymbol(("__xam_m" + al_str(idx)));
     const fdef = xaUmacCompileOne(idx, mf);
     const dcl = [[sym("equal"), sym("h"), mname], [fnSym, sym("a"), sym("m")]];
     const icl = [sym("equal"), sym("h"), mname];
@@ -9206,7 +9207,7 @@ function xaUmacReadySet(ready, acc) {
   if ((ready === null)) {
     return acc;
   } else {
-    const mn = stringDowncase(String(nth(1n, head(ready))));
+    const mn = stringDowncase(al_str(nth(1n, head(ready))));
     return xaUmacReadySet(tail(ready), xaAvlPut(mn, true, acc));
   }
 }
@@ -9217,12 +9218,12 @@ function xaUmacMentionsSpine(x, rem, rset) {
     const hd = head(x);
     if (pairp(hd)) {
       return xaUmacMentionsSpine(hd, cons(tail(x), rem), rset);
-    } else if ((symbolp(hd) && al_truthy(xaSbHasP(stringDowncase(String(hd)), rset)))) {
+    } else if ((symbolp(hd) && al_truthy(xaSbHasP(stringDowncase(al_str(hd)), rset)))) {
       return true;
     } else {
       return xaUmacMentionsSpine(tail(x), rem, rset);
     }
-  } else if ((symbolp(x) && al_truthy(xaSbHasP(stringDowncase(String(x)), rset)))) {
+  } else if ((symbolp(x) && al_truthy(xaSbHasP(stringDowncase(al_str(x)), rset)))) {
     return true;
   } else {
     return xaUmacMentionsAny(rem, rset);
@@ -9246,10 +9247,10 @@ function xaUmacPartition(forms, rset, idx, skel, work) {
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "defmacro") &&
+      al_equal(stringDowncase(al_str(head(f))), "defmacro") &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)) &&
-      (!(xaAvlGet(stringDowncase(String(nth(1n, f))), rset) === null)))) {
+      (!(xaAvlGet(stringDowncase(al_str(nth(1n, f))), rset) === null)))) {
       return xaUmacPartition(tail(forms), rset, idx, skel, work);
     } else if (al_truthy(xaUmacMentionsAny([f], rset))) {
       return xaUmacPartition(tail(forms), rset, (idx + 1n), cons(cons(sym("slot"), idx), skel), cons(cons(idx, f), work));
@@ -9274,7 +9275,7 @@ function xaUmacPutBatch(pairs, amap) {
     return amap;
   } else {
     const p = head(pairs);
-    return xaUmacPutBatch(tail(pairs), xaAvlPut(String(head(p)), tail(p), amap));
+    return xaUmacPutBatch(tail(pairs), xaAvlPut(al_str(head(p)), tail(p), amap));
   }
 }
 
@@ -9287,7 +9288,7 @@ function xaUmacSpliceSkel(skel, amap, acc) {
     if (al_eq(head(it), sym("keep"))) {
       return xaUmacSpliceSkel(tail(skel), amap, cons(tail(it), acc));
     } else {
-      const hit = xaAvlGet(String(tail(it)), amap);
+      const hit = xaAvlGet(al_str(tail(it)), amap);
       return xaUmacSpliceSkel(tail(skel), amap, xaRevPrepend(((hit === null) ? null : tail(hit)), acc));
     }
   }
@@ -9359,16 +9360,16 @@ function xaUmacCountSites(stk, rset, n, p) {
     } else {
       const hd = head(x);
       if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "quote") ||
-          al_equal(stringDowncase(String(hd)), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(hd)), "quote") ||
+          al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit")))) {
         return xaUmacCountSites(rem, rset, n, (p + 1n));
       } else if ((symbolp(hd) &&
-        al_equal(stringDowncase(String(hd)), "quasiquote") &&
+        al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
         pairp(tail(x)) &&
         (tail(tail(x)) === null))) {
         return xaUmacCountSites(xaUmacUnqForms(xaUmacPushQqUnq([cons(nth(1n, x), 0n)], null, null), rem), rset, n, (p + 1n));
       } else {
-        return xaUmacCountSites(xaModPushAny(x, rem), rset, ((symbolp(hd) && (!(xaAvlGet(stringDowncase(String(hd)), rset) === null))) ? (n + 1n) : n), (p + 1n));
+        return xaUmacCountSites(xaModPushAny(x, rem), rset, ((symbolp(hd) && (!(xaAvlGet(stringDowncase(al_str(hd)), rset) === null))) ? (n + 1n) : n), (p + 1n));
       }
     }
   }
@@ -9537,14 +9538,14 @@ function xaUmacChkNoXamDefsLoop(stk) {
     const f = head(stk);
     const rem = tail(stk);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "def") ||
         al_equal(hn, "defun") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun-local"))) {
         const fn = xaDefHdrName(nth(1n, f));
-        if (((!(fn === null)) && al_truthy(xaUmacXamPfxP(String(fn))))) {
-          throw new Error(("Forbidden internal macro symbol in user code: " + String(fn)));
+        if (((!(fn === null)) && al_truthy(xaUmacXamPfxP(al_str(fn))))) {
+          throw new Error(("Forbidden internal macro symbol in user code: " + al_str(fn)));
         } else {
           return xaUmacChkNoXamDefsLoop(rem);
         }
@@ -9595,7 +9596,7 @@ function xaUmacChkPrognDefmacroLoop(stk) {
     const f = tail(it);
     const rem = tail(stk);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_truthy(head(it)) && al_equal(hn, "defmacro"))) {
         throw new Error(("defmacro must be a top-level form, not inside (progn ...): " + formatSexp(nth(1n, f))));
       } else if ((al_equal(hn, "module") && pairp(tail(tail(f))))) {
@@ -9640,7 +9641,7 @@ function xaUmacTopMacroNames(forms, acc) {
   } else {
     const f = head(forms);
     if ((al_truthy(xaUmacFormIsDefmacroP(f)) && pairp(tail(f)) && symbolp(nth(1n, f)))) {
-      return xaUmacTopMacroNames(tail(forms), xaAvlPut(stringDowncase(String(nth(1n, f))), true, acc));
+      return xaUmacTopMacroNames(tail(forms), xaAvlPut(stringDowncase(al_str(nth(1n, f))), true, acc));
     } else {
       return xaUmacTopMacroNames(tail(forms), acc);
     }
@@ -9655,8 +9656,8 @@ function xaUmacChkFnMacroClash(forms, mset) {
     const f = head(forms);
     const fn = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
     if ((!(fn === null))) {
-      const hn = stringDowncase(String(head(f)));
-      const nm = stringDowncase(String(fn));
+      const hn = stringDowncase(al_str(head(f)));
+      const nm = stringDowncase(al_str(fn));
       if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
@@ -9682,10 +9683,10 @@ function xaUmacPrivDefName(f) {
     pairp(tail(f)) &&
     pairp(tail(tail(f))) &&
     pairp(tail(tail(tail(f)))))) {
-    const hd = stringDowncase(String(head(f)));
+    const hd = stringDowncase(al_str(head(f)));
     const fn = xaDefHdrName(nth(1n, f));
     if (((!(fn === null)) && (al_equal(hd, "def-") || al_equal(hd, "defun-local")))) {
-      return stringDowncase(String(fn));
+      return stringDowncase(al_str(fn));
     } else {
       return null;
     }
@@ -9697,14 +9698,14 @@ function xaUmacPrivDefName(f) {
 /** Extract the lowercase defined name from any top-level `def`/`defun`/`def-`/`defun-local` form. */
 function xaUmacAnyDefName(f) {
   if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-    const hd = stringDowncase(String(head(f)));
+    const hd = stringDowncase(al_str(head(f)));
     const fn = xaDefHdrName(nth(1n, f));
     if (((!(fn === null)) &&
       (al_equal(hd, "def") ||
         al_equal(hd, "defun") ||
         al_equal(hd, "def-") ||
         al_equal(hd, "defun-local")))) {
-      return stringDowncase(String(fn));
+      return stringDowncase(al_str(fn));
     } else {
       return null;
     }
@@ -9818,7 +9819,7 @@ function xaUmacAllSymsInLoop(stk, cmap, out) {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      const s = stringDowncase(String(e));
+      const s = stringDowncase(al_str(e));
       if (al_truthy(xaSbHasP(s, cmap))) {
         return xaUmacAllSymsInLoop(rem, cmap, cons(s, out));
       } else {
@@ -10039,13 +10040,13 @@ function xaMhCopyFormP(f) {
     (!(fn === null))
       ? (
         al_truthy((() => {
-          const hn = stringDowncase(String(head(f)));
+          const hn = stringDowncase(al_str(head(f)));
           return (
             al_equal(hn, "def") ||
             (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
           );
         })())
-          ? al_bool((stringFind(stringDowncase(String(fn)), "/__xa_mh_", 0n) >= 0n))
+          ? al_bool((stringFind(stringDowncase(al_str(fn)), "/__xa_mh_", 0n) >= 0n))
           : null
       )
       : null
@@ -10244,7 +10245,7 @@ function xaFmtSrcIsVeclitP(v) {
     return null;
   } else {
     const hd = head(v);
-    return (symbolp(hd) ? (al_equal(String(hd), "__xa_vec_lit") ? xaStdProperListP(tail(v)) : null) : null);
+    return (symbolp(hd) ? (al_equal(al_str(hd), "__xa_vec_lit") ? xaStdProperListP(tail(v)) : null) : null);
   }
 }
 
@@ -10343,11 +10344,11 @@ function xaFmtSrcLoop(stk, out, lp, rp) {
       if ((item === null)) {
         return xaFmtSrcLoop(rem, cons("nil", out), lp, rp);
       } else if (symbolp(item)) {
-        return xaFmtSrcLoop(rem, cons(xaStdSymRepr(String(item)), out), lp, rp);
+        return xaFmtSrcLoop(rem, cons(xaStdSymRepr(al_str(item)), out), lp, rp);
       } else if (f64p(item)) {
         return xaFmtSrcLoop(rem, cons(xaFmtSrcF64(item), out), lp, rp);
       } else if (numberp(item)) {
-        return xaFmtSrcLoop(rem, cons(String(item), out), lp, rp);
+        return xaFmtSrcLoop(rem, cons(al_str(item), out), lp, rp);
       } else if (stringp(item)) {
         return xaFmtSrcLoop(rem, cons(xaStdEscapeStr(item), out), lp, rp);
       } else if (vecp(item)) {
@@ -10404,7 +10405,7 @@ function xaXaoAddModExps(mname, syms, acc) {
   } else {
     const s = head(syms);
     if (symbolp(s)) {
-      return xaXaoAddModExps(mname, tail(syms), xaAvlPut((mname + ("/" + stringDowncase(String(s)))), true, acc));
+      return xaXaoAddModExps(mname, tail(syms), xaAvlPut((mname + ("/" + stringDowncase(al_str(s)))), true, acc));
     } else {
       return xaXaoAddModExps(mname, tail(syms), acc);
     }
@@ -10417,7 +10418,7 @@ function xaXaoScanModExps(mname, body, acc) {
     return acc;
   } else {
     const f = head(body);
-    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "export"))) {
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "export"))) {
       return xaXaoScanModExps(mname, tail(body), xaXaoAddModExps(mname, tail(f), acc));
     } else {
       return xaXaoScanModExps(mname, tail(body), acc);
@@ -10433,10 +10434,10 @@ function xaXaoUnitModExports(forms, acc) {
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "module") &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)))) {
-      return xaXaoUnitModExports(tail(forms), xaXaoScanModExps(stringDowncase(String(nth(1n, f))), tail(tail(f)), acc));
+      return xaXaoUnitModExports(tail(forms), xaXaoScanModExps(stringDowncase(al_str(nth(1n, f))), tail(tail(f)), acc));
     } else {
       return xaXaoUnitModExports(tail(forms), acc);
     }
@@ -10455,14 +10456,14 @@ function xaXaoCollectPrivRmap(forms, uid, rmap) {
         : null
     );
     if ((!(fn === null))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "def-") || al_equal(hn, "defun-local"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
-        const nm = stringDowncase(String(fn));
+        const nm = stringDowncase(al_str(fn));
         if (al_truthy(nth(2n, sig))) {
           return xaXaoCollectPrivRmap(tail(forms), uid, rmap);
         } else {
-          const mangled = stringToSymbol(("__xam_p" + (String(uid) + ("_" + nm))));
+          const mangled = stringToSymbol(("__xam_p" + (al_str(uid) + ("_" + nm))));
           return xaXaoCollectPrivRmap(tail(forms), uid, xaAvlPut(nm, mangled, rmap));
         }
       } else {
@@ -10501,11 +10502,11 @@ function xaXaoArwQq(form, depth, rmap, lex, kstk) {
   } else {
     const hd = head(form);
     const tl = tail(form);
-    if ((symbolp(hd) && al_equal(stringDowncase(String(hd)), "__xa_vec_lit"))) {
+    if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
       return xaXaoArwQqVec(tl, depth, rmap, lex, cons([4n, hd], kstk));
     } else if ((symbolp(hd) &&
-      (al_equal(stringDowncase(String(hd)), "unquote") ||
-        al_equal(stringDowncase(String(hd)), "unquote-splicing")) &&
+      (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+        al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
       pairp(tl) &&
       (tail(tl) === null))) {
       if (al_equal(depth, 0n)) {
@@ -10514,7 +10515,7 @@ function xaXaoArwQq(form, depth, rmap, lex, kstk) {
         return xaXaoArwQq(head(tl), (depth - 1n), rmap, lex, cons([5n, hd], kstk));
       }
     } else if ((symbolp(hd) &&
-      al_equal(stringDowncase(String(hd)), "quasiquote") &&
+      al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
       pairp(tl) &&
       (tail(tl) === null))) {
       return xaXaoArwQq(head(tl), (depth + 1n), rmap, lex, cons([5n, hd], kstk));
@@ -10570,7 +10571,7 @@ function xaXaoArwMatchCl(cl, done, rest, isrecv, rmap, lex, kstk) {
     if ((al_truthy(isrecv) &&
       pairp(pat) &&
       symbolp(head(pat)) &&
-      al_equal(stringDowncase(String(head(pat))), ":after") &&
+      al_equal(stringDowncase(al_str(head(pat))), ":after") &&
       pairp(tail(pat)))) {
       return xaXaoArwEv(nth(1n, pat), rmap, lex, cons([9n, done, rest, head(pat), crem, isrecv, rmap, lex], kstk));
     } else {
@@ -10583,7 +10584,7 @@ function xaXaoArwMatchCl(cl, done, rest, isrecv, rmap, lex, kstk) {
 /** CPS-style AST alpha-renamer substituting unit-mangled `__xam_p<uid>_<name>` helper names across macro/helper bodies. */
 function xaXaoArwEv(expr, rmap, lex, kstk) {
   if (symbolp(expr)) {
-    const sn = stringDowncase(String(expr));
+    const sn = stringDowncase(al_str(expr));
     if ((xaAvlGet(sn, lex) === null)) {
       const hit = xaAvlGet(sn, rmap);
       return xaXaoArwCo(((hit === null) ? expr : tail(hit)), kstk);
@@ -10597,7 +10598,7 @@ function xaXaoArwEv(expr, rmap, lex, kstk) {
   } else {
     const hd = head(expr);
     const args = tail(expr);
-    const hn = stringDowncase(String(head(expr)));
+    const hn = stringDowncase(al_str(head(expr)));
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return xaXaoArwCo(expr, kstk);
     } else if ((al_equal(hn, "quasiquote") && pairp(args) && (tail(args) === null))) {
@@ -10768,7 +10769,7 @@ function xaXaoArwDefForm(f, rmap) {
   } else {
     const hdr = nth(1n, f);
     const fn = xaDefHdrName(hdr);
-    const nm = stringDowncase(String(fn));
+    const nm = stringDowncase(al_str(fn));
     const hit = xaAvlGet(nm, rmap);
     const outHd = ((hit === null) ? head(f) : sym("def"));
     const outHdr = ((hit === null) ? hdr : (pairp(hdr) ? cons(tail(hit), tail(hdr)) : tail(hit)));
@@ -10798,7 +10799,7 @@ function xaXaoArwMacForm(mf, rmap) {
 
 /** Check whether a `defmacro` is globally visible (top-level or explicitly exported from its `module`). */
 function xaXaoMacExportedP(mf, modExps) {
-  const mnm = stringDowncase(String(nth(1n, mf)));
+  const mnm = stringDowncase(al_str(nth(1n, mf)));
   const sl = stringFind(mnm, "/", 0n);
   if ((sl < 0n)) {
     return true;
@@ -10819,14 +10820,14 @@ function xaXaoCollectPubRmap(forms, uid, rmap) {
         : null
     );
     if ((!(fn === null))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "def") || al_equal(hn, "defun"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
-        const nm = stringDowncase(String(fn));
+        const nm = stringDowncase(al_str(fn));
         if (al_truthy(nth(2n, sig))) {
           return xaXaoCollectPubRmap(tail(forms), uid, rmap);
         } else {
-          const mangled = stringToSymbol(("__xam_p" + (String(uid) + ("_" + nm))));
+          const mangled = stringToSymbol(("__xam_p" + (al_str(uid) + ("_" + nm))));
           return xaXaoCollectPubRmap(tail(forms), uid, xaAvlPut(nm, mangled, rmap));
         }
       } else {
@@ -10888,7 +10889,7 @@ function xaXaoPickMsetMacs(forms, mset, acc) {
     if ((al_truthy(xaUmacFormIsDefmacroP(f)) &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)) &&
-      (!(xaAvlGet(stringDowncase(String(nth(1n, f))), mset) === null)))) {
+      (!(xaAvlGet(stringDowncase(al_str(nth(1n, f))), mset) === null)))) {
       return xaXaoPickMsetMacs(tail(forms), mset, cons(f, acc));
     } else {
       return xaXaoPickMsetMacs(tail(forms), mset, acc);
@@ -10976,7 +10977,7 @@ function xaXaoIndexUnitHelpers(forms, uid, rmap, hmap, tmap, privRaw, pubRaw) {
   } else {
     const f = head(forms);
     if ((pairp(f) && al_truthy(xaProperListP(f)) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
@@ -10987,17 +10988,17 @@ function xaXaoIndexUnitHelpers(forms, uid, rmap, hmap, tmap, privRaw, pubRaw) {
         if (al_truthy(nth(2n, sig))) {
           return xaXaoIndexUnitHelpers(tail(forms), uid, rmap, hmap, tmap, privRaw, pubRaw);
         } else {
-          const origNm = stringDowncase(String(xaDefHdrName(nth(1n, f))));
+          const origNm = stringDowncase(al_str(xaDefHdrName(nth(1n, f))));
           const isPub = (al_equal(hn, "def") || al_equal(hn, "defun"));
           const isModPriv = (al_bool((isPub === null)) && al_bool((stringFind(origNm, "/", 0n) >= 0n)));
           const nf = xaXaoArwDefForm(f, rmap);
           const nfn = xaDefHdrName(nth(1n, nf));
-          const nm = stringDowncase(String(nfn));
+          const nm = stringDowncase(al_str(nfn));
           const entry = [uid, origNm, nth(2n, f), nfn];
           const pr1 = (
             (al_truthy(isPub) || al_truthy(isModPriv))
               ? privRaw
-              : xaAvlPut((String(uid) + (":" + origNm)), entry, privRaw)
+              : xaAvlPut((al_str(uid) + (":" + origNm)), entry, privRaw)
           );
           const pu1 = (al_truthy(isPub) ? xaAvlPut(origNm, entry, pubRaw) : pubRaw);
           return xaXaoIndexUnitHelpers(tail(forms), uid, rmap, xaAvlPut(nm, cons(uid, nf), hmap), tmap, pr1, pu1);
@@ -11050,7 +11051,7 @@ function xaXaoCollectUnitMacs(forms, uid, modExps, rmap, mset, macsAcc) {
       if (((xaProperListP(f) === null) || (xaListLen(f) < 4n) || (symbolp(nth(1n, f)) === null))) {
         throw new Error("Malformed defmacro: expected (defmacro name (params...) body...)");
       } else {
-        const mnm = stringDowncase(String(nth(1n, f)));
+        const mnm = stringDowncase(al_str(nth(1n, f)));
         const body = tail(tail(tail(f)));
         if (al_truthy(xaUmacReservedP(mnm))) {
           throw new Error(("Cannot define defmacro with reserved name: " + mnm));
@@ -11147,10 +11148,10 @@ function xaXaoUnitDefinesModP(forms, mnm) {
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "module") &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
       pairp(tail(f)) &&
       symbolp(nth(1n, f)) &&
-      al_equal(stringDowncase(String(nth(1n, f))), mnm))) {
+      al_equal(stringDowncase(al_str(nth(1n, f))), mnm))) {
       return true;
     } else {
       return xaXaoUnitDefinesModP(tail(forms), mnm);
@@ -11200,7 +11201,7 @@ function xaXaoPass2Units(uinfos, pubRmap, mset, macsAcc, hmap, tmap, rawPair, rm
     const rmap = xaXaoMergeAvl(privRmap, pubRmap);
     const hr = xaXaoIndexUnitHelpers(um, uid, rmap, hmap, tmap, head(rawPair), tail(rawPair));
     const mr = xaXaoCollectUnitMacs(um, uid, modExps, rmap, mset, macsAcc);
-    return xaXaoPass2Units(tail(uinfos), pubRmap, head(mr), tail(mr), nth(0n, hr), nth(1n, hr), nth(2n, hr), xaAvlPut(String(uid), rmap, rmapsAcc));
+    return xaXaoPass2Units(tail(uinfos), pubRmap, head(mr), tail(mr), nth(0n, hr), nth(1n, hr), nth(2n, hr), xaAvlPut(al_str(uid), rmap, rmapsAcc));
   }
 }
 
@@ -11210,7 +11211,7 @@ function xaXaoIndexMacMap(tmacs, acc) {
     return acc;
   } else {
     const mf = tail(head(tmacs));
-    const mnm = stringDowncase(String(nth(1n, mf)));
+    const mnm = stringDowncase(al_str(nth(1n, mf)));
     return xaXaoIndexMacMap(tail(tmacs), xaAvlPut(mnm, mf, acc));
   }
 }
@@ -11238,7 +11239,7 @@ function xaXaoFilterTaggedDataSyms(syms, hmap, acc) {
       pairp(tail(hit)) &&
       pairp(tail(tail(hit))) &&
       symbolp(head(tail(tail(hit)))) &&
-      al_equal(stringDowncase(String(head(tail(tail(hit))))), "data"))) {
+      al_equal(stringDowncase(al_str(head(tail(tail(hit))))), "data"))) {
       return xaXaoFilterTaggedDataSyms(tail(syms), hmap, cons(cons(null, nm), acc));
     } else {
       return xaXaoFilterTaggedDataSyms(tail(syms), hmap, acc);
@@ -11266,7 +11267,7 @@ function xaXaoSeedMacSyms(tmacs, hmap, tmap, acc) {
 
 /** Collect type, refinement, and ADT-constructor dependencies for a unit-tagged helper form. */
 function xaXaoTaggedExtraSyms(hf, hmap) {
-  const hhd = stringDowncase(String(head(hf)));
+  const hhd = stringDowncase(al_str(head(hf)));
   if ((al_equal(hhd, "struct") || al_equal(hhd, "defstruct"))) {
     return xaUmacStructFieldTypeSyms(tail(tail(hf)), null);
   } else if (al_equal(hhd, "data")) {
@@ -11313,8 +11314,8 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
           const tagf = tail(hit);
           const uid = head(tagf);
           const hf = tail(tagf);
-          const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
-          const tkey = (String(uid) + (":" + hnm0));
+          const hnm0 = stringDowncase(al_str((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
+          const tkey = (al_str(uid) + (":" + hnm0));
           const already = al_bool((!(xaAvlGet(tkey, temit) === null)));
           const tseen1 = cons(xaAvlPut(nm, true, tvis), xaAvlPut(tkey, true, temit));
           const facc1 = (al_truthy(already) ? facc : cons(tagf, facc));
@@ -11341,13 +11342,13 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
             const tagf = tail(hit);
             const uid = head(tagf);
             const hf = tail(tagf);
-            const hhd = stringDowncase(String(head(hf)));
+            const hhd = stringDowncase(al_str(head(hf)));
             const isType = (
               al_equal(hhd, "struct") ||
               (al_equal(hhd, "defstruct") || (al_equal(hhd, "data") || al_equal(hhd, "type")))
             );
-            const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
-            const fkey = (String(uid) + (":" + hnm0));
+            const hnm0 = stringDowncase(al_str((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
+            const fkey = (al_str(uid) + (":" + hnm0));
             if (al_truthy(isType)) {
               const tvis = head(tseen);
               const temit = tail(tseen);
@@ -11392,7 +11393,7 @@ function xaXaoMacgenSet(tmacs, acc) {
     return acc;
   } else {
     const mf = tail(head(tmacs));
-    const mnm = stringDowncase(String(nth(1n, mf)));
+    const mnm = stringDowncase(al_str(nth(1n, mf)));
     const allS = xaUmacAllSymsLoop([tail(tail(tail(mf)))], null);
     if (al_truthy(xaXaoSymInListP("defmacro", allS))) {
       return xaXaoMacgenSet(tail(tmacs), xaAvlPut(mnm, true, acc));
@@ -11408,7 +11409,7 @@ function xaXaoPickTopCalls(forms, mgset, acc) {
     return reverse(acc);
   } else {
     const f = head(forms);
-    if ((pairp(f) && symbolp(head(f)) && (!(xaAvlGet(stringDowncase(String(head(f))), mgset) === null)))) {
+    if ((pairp(f) && symbolp(head(f)) && (!(xaAvlGet(stringDowncase(al_str(head(f))), mgset) === null)))) {
       return xaXaoPickTopCalls(tail(forms), mgset, cons(f, acc));
     } else {
       return xaXaoPickTopCalls(tail(forms), mgset, acc);
@@ -11435,7 +11436,7 @@ function xaXaoPickGenMacs(forms, uid, modExps, rmap, mset, acc) {
       if (((xaProperListP(f) === null) || (xaListLen(f) < 4n) || (symbolp(nth(1n, f)) === null))) {
         throw new Error("Malformed defmacro: expected (defmacro name (params...) body...)");
       } else {
-        const mnm = stringDowncase(String(nth(1n, f)));
+        const mnm = stringDowncase(al_str(nth(1n, f)));
         const body = tail(tail(tail(f)));
         if (al_truthy(xaUmacReservedP(mnm))) {
           throw new Error(("Cannot define defmacro with reserved name: " + mnm));
@@ -11480,7 +11481,7 @@ function xaXaoHarvestMacgenUnits(uinfos, mgset, baseForms, baseMset, rmaps, mset
         throw new Error(("Macro expansion error: " + tail(res)));
       } else {
         const out = xaXaoAfterSep(tail(res));
-        const rhit = xaAvlGet(String(uid), rmaps);
+        const rhit = xaAvlGet(al_str(uid), rmaps);
         const urmap = ((rhit === null) ? null : tail(rhit));
         const pk = xaXaoPickGenMacs(out, uid, modExps, urmap, mset, acc);
         return xaXaoHarvestMacgenUnits(tail(uinfos), mgset, baseForms, baseMset, rmaps, head(pk), tail(pk));
@@ -11549,7 +11550,7 @@ function xaXaoCollectMgPubSyms(syms, pubRaw, seen, extraTodo, aliases) {
         const msym = nth(3n, info);
         const fdef = [sym("def"), stringToSymbol(onm), ps, xaXaoAliasCall(msym, ps, pargs)];
         const aitem = [sym("xao-pre-alias"), huid, onm, fdef];
-        return xaXaoCollectMgPubSyms(tail(syms), pubRaw, xaAvlPut(nm, true, seen), cons(cons(null, stringDowncase(String(msym))), extraTodo), cons(aitem, aliases));
+        return xaXaoCollectMgPubSyms(tail(syms), pubRaw, xaAvlPut(nm, true, seen), cons(cons(null, stringDowncase(al_str(msym))), extraTodo), cons(aitem, aliases));
       }
     }
   }
@@ -11562,7 +11563,7 @@ function xaXaoCollectMgPub(tmacs, mgset, pubRaw, seen, extraTodo, aliases) {
   } else {
     const tm = head(tmacs);
     const mf = tail(tm);
-    const mnm = stringDowncase(String(nth(1n, mf)));
+    const mnm = stringDowncase(al_str(nth(1n, mf)));
     if ((xaAvlGet(mnm, mgset) === null)) {
       return xaXaoCollectMgPub(tail(tmacs), mgset, pubRaw, seen, extraTodo, aliases);
     } else {
@@ -11579,7 +11580,7 @@ function xaXaoCollectMgPrivSyms(syms, muid, privRaw, pubRaw, seen, privOwners, e
     return [seen, privOwners, extraTodo, aliases];
   } else {
     const nm = head(syms);
-    const phit = xaAvlGet((String(muid) + (":" + nm)), privRaw);
+    const phit = xaAvlGet((al_str(muid) + (":" + nm)), privRaw);
     if (((phit === null) || (!(xaAvlGet(nm, pubRaw) === null)))) {
       return xaXaoCollectMgPrivSyms(tail(syms), muid, privRaw, pubRaw, seen, privOwners, extraTodo, aliases);
     } else {
@@ -11597,7 +11598,7 @@ function xaXaoCollectMgPrivSyms(syms, muid, privRaw, pubRaw, seen, privOwners, e
         const msym = nth(3n, info);
         const fdef = [sym("def"), stringToSymbol(onm), ps, xaXaoAliasCall(msym, ps, pargs)];
         const aitem = [sym("xao-pre-alias"), huid, onm, fdef];
-        return xaXaoCollectMgPrivSyms(tail(syms), muid, privRaw, pubRaw, xaAvlPut(nm, true, seen), xaAvlPut(nm, huid, privOwners), cons(cons(null, stringDowncase(String(msym))), extraTodo), cons(aitem, aliases));
+        return xaXaoCollectMgPrivSyms(tail(syms), muid, privRaw, pubRaw, xaAvlPut(nm, true, seen), xaAvlPut(nm, huid, privOwners), cons(cons(null, stringDowncase(al_str(msym))), extraTodo), cons(aitem, aliases));
       }
     }
   }
@@ -11611,7 +11612,7 @@ function xaXaoCollectMgPriv(tmacs, mgset, privRaw, pubRaw, seen, privOwners, ext
     const tm = head(tmacs);
     const muid = head(tm);
     const mf = tail(tm);
-    const mnm = stringDowncase(String(nth(1n, mf)));
+    const mnm = stringDowncase(al_str(nth(1n, mf)));
     if ((xaAvlGet(mnm, mgset) === null)) {
       return xaXaoCollectMgPriv(tail(tmacs), mgset, privRaw, pubRaw, seen, privOwners, extraTodo, aliases);
     } else {
@@ -11643,7 +11644,7 @@ function xaXaoMacNamesSet(tmacs, acc) {
   if ((tmacs === null)) {
     return acc;
   } else {
-    const mnm = stringDowncase(String(nth(1n, tail(head(tmacs)))));
+    const mnm = stringDowncase(al_str(nth(1n, tail(head(tmacs)))));
     return xaXaoMacNamesSet(tail(tmacs), xaAvlPut(mnm, true, acc));
   }
 }
@@ -11672,7 +11673,7 @@ function xaXaoCollectPubAliases(helpers, pubRaw, seen, acc) {
     const it = head(helpers);
     const hf = tail(it);
     if (al_truthy(xaXaoIsMangledHelperP(hf))) {
-      const onm = xaXaoMangledOrigName(String(xaDefHdrName(nth(1n, hf))));
+      const onm = xaXaoMangledOrigName(al_str(xaDefHdrName(nth(1n, hf))));
       if (((onm === null) || (!(xaAvlGet(onm, seen) === null)))) {
         return xaXaoCollectPubAliases(tail(helpers), pubRaw, seen, acc);
       } else {
@@ -11860,7 +11861,7 @@ function xaXaoAfterSep(forms) {
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(String(head(f))), "__xa_xao_unit_sep__"))) {
+      al_equal(stringDowncase(al_str(head(f))), "__xa_xao_unit_sep__"))) {
       return tail(forms);
     } else {
       return xaXaoAfterSep(tail(forms));
@@ -11875,13 +11876,13 @@ function xaXaoUnitFnNames(forms, acc) {
   } else {
     const f = head(forms);
     if ((pairp(f) && al_truthy(xaProperListP(f)) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(String(head(f)));
+      const hn = stringDowncase(al_str(head(f)));
       if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun-local")) &&
         (!(xaDefHdrName(nth(1n, f)) === null)))) {
-        return xaXaoUnitFnNames(tail(forms), xaAvlPut(stringDowncase(String(xaDefHdrName(nth(1n, f)))), true, acc));
+        return xaXaoUnitFnNames(tail(forms), xaAvlPut(stringDowncase(al_str(xaDefHdrName(nth(1n, f)))), true, acc));
       } else if (((al_equal(hn, "struct") || al_equal(hn, "defstruct")) &&
         (symbolp(nth(1n, f)) || (pairp(nth(1n, f)) && symbolp(head(nth(1n, f))))))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
@@ -11915,11 +11916,11 @@ function xaXaoIsMangledHelperP(f) {
     (pairp(f) &&
       symbolp(head(f)) &&
       pairp(tail(f)) &&
-      al_equal(stringDowncase(String(head(f))), "def"))
+      al_equal(stringDowncase(al_str(head(f))), "def"))
       ? xaDefHdrName(nth(1n, f))
       : null
   );
-  return ((!(fn === null)) ? xaUmacXamPreP(String(fn)) : null);
+  return ((!(fn === null)) ? xaUmacXamPreP(al_str(fn)) : null);
 }
 
 /** Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases. */
@@ -11929,17 +11930,17 @@ function xaXaoExtractOtherPrelude(pitems, uidStr, ufnNames, acc) {
   } else {
     const it = head(pitems);
     if ((pairp(it) && al_truthy(xaProperListP(it)) && symbolp(head(it)))) {
-      const tag = stringDowncase(String(head(it)));
+      const tag = stringDowncase(al_str(head(it)));
       if ((al_equal(tag, "xao-pre-item") && al_equal(xaListLen(it), 3n))) {
         const form = nth(2n, it);
-        if ((al_equal(String(nth(1n, it)), uidStr) && (xaXaoIsMangledHelperP(form) === null))) {
+        if ((al_equal(al_str(nth(1n, it)), uidStr) && (xaXaoIsMangledHelperP(form) === null))) {
           return xaXaoExtractOtherPrelude(tail(pitems), uidStr, ufnNames, acc);
         } else {
           return xaXaoExtractOtherPrelude(tail(pitems), uidStr, ufnNames, cons(form, acc));
         }
       } else if ((al_equal(tag, "xao-pre-alias") && al_equal(xaListLen(it), 4n))) {
-        if ((al_equal(String(nth(1n, it)), uidStr) ||
-          (!(xaAvlGet(stringDowncase(String(nth(2n, it))), ufnNames) === null)))) {
+        if ((al_equal(al_str(nth(1n, it)), uidStr) ||
+          (!(xaAvlGet(stringDowncase(al_str(nth(2n, it))), ufnNames) === null)))) {
           return xaXaoExtractOtherPrelude(tail(pitems), uidStr, ufnNames, acc);
         } else {
           return xaXaoExtractOtherPrelude(tail(pitems), uidStr, ufnNames, cons(nth(3n, it), acc));
@@ -12060,11 +12061,11 @@ function xaAirDrvJoinErrs(errs, acc) {
     return acc;
   } else if (pairp(errs)) {
     const hd = head(errs);
-    const s = (stringp(hd) ? hd : String(hd));
+    const s = (stringp(hd) ? hd : al_str(hd));
     const nxt = (al_equal(acc, "") ? s : xaCat3(acc, "; ", s));
     return xaAirDrvJoinErrs(tail(errs), nxt);
   } else {
-    const s = (stringp(errs) ? errs : String(errs));
+    const s = (stringp(errs) ? errs : al_str(errs));
     if (al_equal(acc, "")) {
       return s;
     } else {
@@ -12075,7 +12076,7 @@ function xaAirDrvJoinErrs(errs, acc) {
 
 /** Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`. */
 function xaAirPickTopFn(funs, idx) {
-  const cand = ((idx === 0n) ? "__air_top_init" : ("__air_top_init_" + String(idx)));
+  const cand = ((idx === 0n) ? "__air_top_init" : ("__air_top_init_" + al_str(idx)));
   if ((xaSbGet(cand, funs) === null)) {
     return cand;
   } else {
@@ -12088,7 +12089,7 @@ function xaAirPickTopFn(funs, idx) {
  * and the external-label map, so a user def or import named like the synthetic `xa_top_<obj>` never aliases it.
  */
 function xaAirPickTopFnPfx(funs, extMap, pfx, idx) {
-  const cand = ((idx === 0n) ? pfx : (pfx + ("_" + String(idx))));
+  const cand = ((idx === 0n) ? pfx : (pfx + ("_" + al_str(idx))));
   if (((xaSbGet(cand, funs) === null) && ((extMap === null) || (xaSbGet(cand, extMap) === null)))) {
     return cand;
   } else {
@@ -12219,7 +12220,7 @@ function xaAirHookMaskWalk(x, stk, mask, want, memo) {
     return xaAirHookMaskWalk(head(x), cons(tail(x), stk), mask, want, memo);
   } else {
     const hit = ((symbolp(x) && (!(x === null))) ? memo.get(x) : 0n);
-    const bits = ((hit === null) ? xaAirHookMaskSym(String(x), 0n) : hit);
+    const bits = ((hit === null) ? xaAirHookMaskSym(al_str(x), 0n) : hit);
     if ((stk === null)) {
       return (mask | bits);
     } else {
@@ -12699,11 +12700,11 @@ function xaAirRegLiftedLamsPfxLoop(funcs, fnLblMap, objpfx, idx) {
       const owner = xaAirLamOwner(fname);
       const ohit = ((owner === null) ? null : xaSbGet(owner, fnLblMap));
       const ofid = (((!(ohit === null)) && pairp(tail(tail(tail(tail(ohit)))))) ? nth(3n, tail(ohit)) : null);
-      const flbl = xaCat3(objpfx, "xfn_lam_", String(idx));
+      const flbl = xaCat3(objpfx, "xfn_lam_", al_str(idx));
       const clbl = (
         (ofid === null)
-          ? xaCat3(objpfx, "xclo_lam_t_", String(idx))
-          : xaCat4(objpfx, "xclo_lam_f", String(ofid), ("_" + String(idx)))
+          ? xaCat3(objpfx, "xclo_lam_t_", al_str(idx))
+          : xaCat4(objpfx, "xclo_lam_f", al_str(ofid), ("_" + al_str(idx)))
       );
       const arity = xaListLen(xaAirFnParams(afn));
       return xaAirRegLiftedLamsPfxLoop(tail(funcs), xaSbPut(fname, [flbl, clbl, arity], fnLblMap), objpfx, (idx + 1n));
@@ -12794,7 +12795,7 @@ function xaAirPreinternDataLoop(items, mod) {
         return xaAirPreinternDataLoop(tail(items), mod);
       }
     } else if (al_equal(kind, "symbol")) {
-      const low = stringDowncase(String(payload));
+      const low = stringDowncase(al_str(payload));
       if (al_equal(low, "t")) {
         return xaAirPreinternDataLoop(tail(items), mod);
       } else {
@@ -12976,8 +12977,8 @@ function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, acc) {
       const flbl = xaBeX64FnLbl(xaAirFnName(afn), fnLblMap);
       const jtbls = xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map(), null);
       const entry = xaCat5(
-        xaCat5("(", xaIrSexpEsc(flbl), " ", String(nGcSlots), " "),
-        String(totBytes),
+        xaCat5("(", xaIrSexpEsc(flbl), " ", al_str(nGcSlots), " "),
+        al_str(totBytes),
         (al_truthy(noguardP) ? " t\n" : " nil\n"),
         xaIrSexpList(ninsts),
         xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n")
@@ -13693,7 +13694,7 @@ function xaCompRtRegEntryKeyNames(names, acc) {
   if ((names === null)) {
     return acc;
   } else {
-    return xaCompRtRegEntryKeyNames(tail(names), xaSbPut(String(head(names)), true, acc));
+    return xaCompRtRegEntryKeyNames(tail(names), xaSbPut(al_str(head(names)), true, acc));
   }
 }
 
@@ -13703,7 +13704,7 @@ function xaCompRtRegAliasKeys(attrs, acc) {
     return acc;
   } else {
     const it = head(attrs);
-    if ((pairp(it) && al_equal(String(head(it)), "entry"))) {
+    if ((pairp(it) && al_equal(al_str(head(it)), "entry"))) {
       return xaCompRtRegAliasKeys(tail(attrs), xaCompRtRegEntryKeyNames(tail(it), acc));
     } else {
       return xaCompRtRegAliasKeys(tail(attrs), acc);
@@ -14292,7 +14293,7 @@ function xaAirM4bRtJsymStrs(syms, idx, acc) {
   if ((syms === null)) {
     return acc;
   } else {
-    return xaAirM4bRtJsymStrs(tail(syms), (idx + 1n), xaRtDataCstr(("rt_js_" + String(idx)), head(syms), acc));
+    return xaAirM4bRtJsymStrs(tail(syms), (idx + 1n), xaRtDataCstr(("rt_js_" + al_str(idx)), head(syms), acc));
   }
 }
 
@@ -14301,7 +14302,7 @@ function xaAirM4bRtJsymEnts(syms, idx, acc) {
   if ((syms === null)) {
     return xaAsm(acc, quadData(0n), quadData(0n));
   } else {
-    const lbl = ("rt_js_" + String(idx));
+    const lbl = ("rt_js_" + al_str(idx));
     return xaAsm(acc, quadLabel(lbl), quadLabel(head(syms)), xaAirM4bRtJsymEnts(tail(syms), (idx + 1n)));
   }
 }
@@ -16577,7 +16578,7 @@ function xaQsMarkerP(hd) {
       ? (
         (!(hd === null))
           ? (() => {
-            const s = String(hd);
+            const s = al_str(hd);
             return (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_map_lit"));
           })()
           : null
@@ -16727,7 +16728,7 @@ function xaQsEnc(x, nidx, back, st) {
     if (al_truthy(xaFixnumFits(x))) {
       return [(x * 8n), nidx, back, st];
     } else {
-      const pr = xaCmodInternBig(String(x), al_at(st, 0n));
+      const pr = xaCmodInternBig(al_str(x), al_at(st, 0n));
       return xaQsSrcWord(xaObjSym("xbig_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
     }
   } else if (stringp(x)) {
@@ -16738,7 +16739,7 @@ function xaQsEnc(x, nidx, back, st) {
       return xaQsSrcWord(xaObjSym("xstr_", head(pr), tail(pr)), 4n, nidx, back, mapPut(st, 0n, tail(pr)));
     }
   } else {
-    const low = stringDowncase(String(x));
+    const low = stringDowncase(al_str(x));
     if (al_equal(low, "t")) {
       return xaQsSrcWord("rt_val_t", 2n, nidx, back, st);
     } else {
@@ -17286,7 +17287,7 @@ function xaAirM4bJitErrI64Stubs(i, acc) {
   if ((i > 15n)) {
     return acc;
   } else {
-    return xaAirM4bJitErrI64Stubs((i + 1n), xaAsm(acc, label(("rt_err_i64_r" + String(i))), jmp("rt_err_not_num")));
+    return xaAirM4bJitErrI64Stubs((i + 1n), xaAsm(acc, label(("rt_err_i64_r" + al_str(i))), jmp("rt_err_not_num")));
   }
 }
 
@@ -18103,7 +18104,7 @@ function xaAirM4bParFusedChunk(task) {
     const dataMap = xaAirBuildDataMapLoop(chunkData, new Map());
     const dataKinds = xaAirH2lBuildDataKinds(chunkData, new Map());
     const hfuncs1 = (al_truthy(inlineP) ? xaAirOptHKnownCloLocal(hfuncs) : hfuncs);
-    const objpfx = xaCat3("_c", String(k), "_");
+    const objpfx = xaCat3("_c", al_str(k), "_");
     const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs1, fnLblMap0, objpfx, 0n);
     const m0a = xaCmodUpd(
       cmodp,
@@ -18546,7 +18547,7 @@ function xaAirM4bSexpHasJitBiP(stk) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      if (al_truthy(xaAirM4bJitBiNameP(String(x)))) {
+      if (al_truthy(xaAirM4bJitBiNameP(al_str(x)))) {
         return true;
       } else {
         return xaAirM4bSexpHasJitBiP(rem);
@@ -18663,7 +18664,7 @@ function xaAirM4bExprJitScan(stk, found) {
       } else if ((al_eq(hd, sym("case")) && pairp(tl))) {
         return xaAirM4bExprJitScan(xaAirM4bPushCaseCls(tail(tl), cons(head(tl), rem)), found);
       } else {
-        const hn = String(hd);
+        const hn = al_str(hd);
         if (al_equal(hn, "__xa_vec_lit")) {
           return xaAirM4bExprJitScan(rem, found);
         } else if (((!(al_equal(hn, "xa-jit-call"))) && al_truthy(xaAirM4bJitBiNameP(hn)))) {
@@ -18720,7 +18721,7 @@ function xaAirM4bOpsJitP(ops) {
     const o = head(ops);
     if ((pairp(o) &&
       al_eq(head(o), sym("imm-sym")) &&
-      al_truthy(xaAirM4bFullRuntimeRefP(String(nth(1n, o)))))) {
+      al_truthy(xaAirM4bFullRuntimeRefP(al_str(nth(1n, o)))))) {
       return true;
     } else {
       return xaAirM4bOpsJitP(tail(ops));
@@ -19623,7 +19624,7 @@ function xaObjExportFnNames(exps, acc) {
   if ((exps === null)) {
     return reverse(acc);
   } else {
-    const afn = stringDowncase(String(xaFfiExpAlienFn(head(exps))));
+    const afn = stringDowncase(al_str(xaFfiExpAlienFn(head(exps))));
     return xaObjExportFnNames(tail(exps), cons(afn, acc));
   }
 }
@@ -19642,7 +19643,7 @@ function xaObjCbFnNames(cbs, acc) {
   if ((cbs === null)) {
     return reverse(acc);
   } else {
-    const afn = stringDowncase(String(nth(1n, head(cbs))));
+    const afn = stringDowncase(al_str(nth(1n, head(cbs))));
     return xaObjCbFnNames(tail(cbs), cons(afn, acc));
   }
 }
@@ -19823,7 +19824,7 @@ function xaObjCheckExts(extSyms, allowed) {
   } else if (allowed.has(head(extSyms))) {
     return xaObjCheckExts(tail(extSyms), allowed);
   } else {
-    throw new Error(("xa-compile-air-obj: unresolved internal symbol " + (String(head(extSyms)) + " (not a runtime libc import or extern-c symbol)")));
+    throw new Error(("xa-compile-air-obj: unresolved internal symbol " + (al_str(head(extSyms)) + " (not a runtime libc import or extern-c symbol)")));
   }
 }
 
@@ -19854,7 +19855,7 @@ function xaObjX64CheckDupLabels(insts, watch, seen) {
     if ((pairp(ins) && (head(ins) === 0n) && watch.has(nth(1n, ins)))) {
       const lbl = nth(1n, ins);
       if (seen.has(lbl)) {
-        throw new Error(("FFI error: exported symbol " + (String(lbl) + " collides with an internal symbol")));
+        throw new Error(("FFI error: exported symbol " + (al_str(lbl) + " collides with an internal symbol")));
       } else {
         return xaObjX64CheckDupLabels(tail(insts), watch, mapPut(seen, lbl, true));
       }
@@ -19873,7 +19874,7 @@ function xaObjA64CheckDupLabels(forms, watch, seen) {
     if ((pairp(f) && al_eq(head(f), sym("lbl")) && watch.has(nth(1n, f)))) {
       const lbl = nth(1n, f);
       if (seen.has(lbl)) {
-        throw new Error(("FFI error: exported symbol " + (String(lbl) + " collides with an internal symbol")));
+        throw new Error(("FFI error: exported symbol " + (al_str(lbl) + " collides with an internal symbol")));
       } else {
         return xaObjA64CheckDupLabels(tail(forms), watch, mapPut(seen, lbl, true));
       }
@@ -19916,7 +19917,7 @@ function xaObjInitRtRoots(cmod) {
 
 /** Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map. */
 function xaObjResolveFnLbl(fname, fnLblMap) {
-  const k = stringDowncase(String(fname));
+  const k = stringDowncase(al_str(fname));
   const hit = xaSbGet(k, fnLblMap);
   if ((hit === null)) {
     throw new Error(("xa-compile-air-obj: export-c function label not found: " + k));
@@ -20558,7 +20559,7 @@ function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, 
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
     (td === null)
-      ? (() => { throw new Error(("Target error: unknown target: " + String(tgtDesc))); })()
+      ? (() => { throw new Error(("Target error: unknown target: " + al_str(tgtDesc))); })()
       : true
   );
   const _ichk = (
@@ -20604,7 +20605,7 @@ function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, 
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
   const isa = xaTgtIsa(td);
-  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + String(isa))); })())));
+  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + al_str(isa))); })())));
   xaObjWriteFile(outObjPath, objBytes);
   return outObjPath;
 }
@@ -20696,7 +20697,7 @@ function xaObjCliParse(av, opts) {
     } else if (al_equal(a, "--aln-manifest")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "manifest", head(rest)));
     } else {
-      throw new Error(("xa-compile-air-obj-cli: unknown option: " + String(a)));
+      throw new Error(("xa-compile-air-obj-cli: unknown option: " + al_str(a)));
     }
   }
 }

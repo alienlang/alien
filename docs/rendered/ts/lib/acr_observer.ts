@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -402,7 +403,7 @@ export namespace acr_observer {
     } else if (al_eq(r, sym("shutdown"))) {
       return "shutdown";
     } else {
-      return String(r);
+      return al_str(r);
     }
   }
 
@@ -526,7 +527,7 @@ export namespace acr_observer {
     } else if (((httpPort <= 0n) || (httpPort > 65535n))) {
       return null;
     } else {
-      const pstr = String(httpPort);
+      const pstr = al_str(httpPort);
       return (
         al_equal(origin, ("http://127.0.0.1:" + pstr)) ||
         (
@@ -549,7 +550,7 @@ export namespace acr_observer {
   /** Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format. */
   // local
   function parsePidParts(p: ObsTargetPid): [bigint, bigint] {
-    const s = String(p);
+    const s = al_str(p);
     const n = al_len(s);
     if (((n < 10n) ||
       (!(al_equal(al_sub(s, 0n, 6n), "#<pid:"))) ||
@@ -906,29 +907,29 @@ export namespace acr_observer {
         "{\"node\":",
         jsonStr(nodeName),
         ",\"live\":",
-        String(obssummaryLive(s)),
+        al_str(obssummaryLive(s)),
         ",\"dead\":",
-        String(obssummaryDead(s)),
+        al_str(obssummaryDead(s)),
         ",\"crashes\":",
-        String(obssummaryCrashes(s)),
+        al_str(obssummaryCrashes(s)),
         ",\"total_registered\":",
-        String(obssummaryTotalRegistered(s)),
+        al_str(obssummaryTotalRegistered(s)),
         ",\"total_messages\":",
-        String(obssummaryTotalMessages(s)),
+        al_str(obssummaryTotalMessages(s)),
         ",\"total_events\":",
-        String(obssummaryTotalEvents(s)),
+        al_str(obssummaryTotalEvents(s)),
         ",\"event_count\":",
-        String(obssummaryEventCount(s)),
+        al_str(obssummaryEventCount(s)),
         ",\"event_cap\":",
-        String(obssummaryEventCap(s)),
+        al_str(obssummaryEventCap(s)),
         ",\"uptime_ms\":",
-        String(obssummaryUptimeMs(s)),
+        al_str(obssummaryUptimeMs(s)),
         ",\"throughput_per_sec\":",
-        String(obssummaryThroughputPerSec(s)),
+        al_str(obssummaryThroughputPerSec(s)),
         ",\"supervisors\":",
-        String(obssummarySupervisors(s)),
+        al_str(obssummarySupervisors(s)),
         ",\"ws_clients\":",
-        String(obssummaryWsClients(s)),
+        al_str(obssummaryWsClients(s)),
         ",\"allow_kill\":",
         (al_truthy(allowKill) ? "true" : "false"),
         "}"
@@ -946,9 +947,9 @@ export namespace acr_observer {
     return bytesConcat(
       [
         "{\"id\":",
-        String(obsprocessId(p)),
+        al_str(obsprocessId(p)),
         ",\"pid\":",
-        jsonStr(("pid#" + String(obsprocessId(p)))),
+        jsonStr(("pid#" + al_str(obsprocessId(p)))),
         ",\"name\":",
         jsonStr(obsprocessName(p)),
         ",\"status\":",
@@ -958,15 +959,15 @@ export namespace acr_observer {
         ",\"tags\":",
         jsonStrListLoop(obsprocessTags(p), null),
         ",\"msg_count\":",
-        String(obsprocessMsgCount(p)),
+        al_str(obsprocessMsgCount(p)),
         ",\"latency_us\":",
-        String(obsprocessLatencyUs(p)),
+        al_str(obsprocessLatencyUs(p)),
         ",\"uptime_ms\":",
-        String(upMs),
+        al_str(upMs),
         ",\"registered_ms\":",
-        String(obsprocessRegisteredMs(p)),
+        al_str(obsprocessRegisteredMs(p)),
         ",\"exited_ms\":",
-        String(obsprocessExitedMs(p)),
+        al_str(obsprocessExitedMs(p)),
         ",\"exit_reason\":",
         jsonStr(obsprocessExitReason(p)),
         "}"
@@ -990,19 +991,19 @@ export namespace acr_observer {
     return bytesConcat(
       [
         "{\"seq\":",
-        String(obseventSeq(ev)),
+        al_str(obseventSeq(ev)),
         ",\"ts_ms\":",
-        String(obseventTsMs(ev)),
+        al_str(obseventTsMs(ev)),
         ",\"kind\":",
         jsonStr(obseventKind(ev)),
         ",\"pid_id\":",
-        String(obseventPidId(ev)),
+        al_str(obseventPidId(ev)),
         ",\"name\":",
         jsonStr(obseventName(ev)),
         ",\"detail\":",
         jsonStr(obseventDetail(ev)),
         ",\"latency_us\":",
-        String(obseventLatencyUs(ev)),
+        al_str(obseventLatencyUs(ev)),
         "}"
       ]
     );
@@ -1032,7 +1033,7 @@ export namespace acr_observer {
             return bytesConcat(
               [
                 "{\"id\":",
-                String(cid),
+                al_str(cid),
                 ",\"name\":",
                 jsonStr(obsprocessName(p)),
                 ",\"status\":",
@@ -1046,9 +1047,9 @@ export namespace acr_observer {
           : bytesConcat(
             [
               "{\"id\":",
-              String(cid),
+              al_str(cid),
               ",\"name\":",
-              jsonStr(("actor#" + String(cid))),
+              jsonStr(("actor#" + al_str(cid))),
               ",\"status\":\"unknown\",\"role\":\"actor\"}"
             ]
           )
@@ -1080,17 +1081,17 @@ export namespace acr_observer {
     return bytesConcat(
       [
         "{\"id\":",
-        String(obssupnodeId(node)),
+        al_str(obssupnodeId(node)),
         ",\"pid\":",
-        jsonStr(("sup#" + String(obssupnodeId(node)))),
+        jsonStr(("sup#" + al_str(obssupnodeId(node)))),
         ",\"name\":",
         jsonStr(obssupnodeName(node)),
         ",\"strategy\":",
         jsonStr(obssupnodeStrategy(node)),
         ",\"parent_id\":",
-        String(obssupnodeParentId(node)),
+        al_str(obssupnodeParentId(node)),
         ",\"restarts\":",
-        String(obssupnodeRestarts(node)),
+        al_str(obssupnodeRestarts(node)),
         ",\"health\":",
         jsonStr(obssupnodeHealth(node)),
         ",\"children\":",
@@ -1817,7 +1818,7 @@ export namespace acr_observer {
         trySendReply(replyTo, ObsKillReply(
           ref,
           200n,
-          ("{\"ok\":true,\"killed_id\":" + String(id) + ",\"name\":" + jsonStr(obsprocessName(p)) + "}")
+          ("{\"ok\":true,\"killed_id\":" + al_str(id) + ",\"name\":" + jsonStr(obsprocessName(p)) + "}")
         ));
         return nextSt;
       }
@@ -2296,7 +2297,7 @@ export namespace acr_observer {
         "<tbody id=\"events\"></tbody></table>",
         "<script>",
         "const WS_PORT=",
-        String(wsPort),
+        al_str(wsPort),
         ";const ALLOW_KILL=",
         killFlag,
         ";const KILL_TOKEN=",
