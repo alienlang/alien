@@ -4851,20 +4851,70 @@
 
 ;; Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
 ;; rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
-;; Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
-(def xa-obj-x64-unw-fp-close (ops pro nk)
-  (let* ((pad (if (fx= (fxand nk 1) 1) 8 0))
-         (f (fxshr (fx+ (fx* nk 8) pad) 4))
-         (ops1 (if (fx= pad 8) (cons (list 'alloc pro 8) ops) ops)))
-    (if (fx> f 15) nil (cons (list 'set-fpreg pro 5 f) ops1))))
+;; With more than 30 pushes F would overflow the 4-bit FrameOffset (240 bytes), so SET_FPREG(rbp, 15) goes right after
+;; the 30th push and the later pushes (8-byte allocations such as counted-frame nil slots) are left undescribed: the
+;; unwinder resets rsp from rbp before undoing the first 30, and the prolog then ends at that SET_FPREG. Returns the
+;; reversed op list; a nonvolatile register pushed past the 30th push cannot be described and fails compilation.
+(def xa-obj-x64-unw-fp-close (fn ops pro nk)
+  (if (fx<= nk 30)
+    (let* ((pad (if (fx= (fxand nk 1) 1) 8 0))
+           (f (fxshr (fx+ (fx* nk 8) pad) 4))
+           (ops1 (if (fx= pad 8) (cons (list 'alloc pro 8) ops) ops)))
+      (cons (list 'set-fpreg pro 5 f) ops1))
+    (let ((kept (xa-obj-x64-unw-drop-allocs fn ops (fx- nk 30))))
+      (cons (list 'set-fpreg (nth 1 (car kept)) 5 15) kept))))
+
+;; Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
+;; (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
+(def xa-obj-x64-unw-drop-allocs (fn ops k)
+  (cond
+    ((fx<= k 0) ops)
+    ((eq (car (car ops)) 'alloc) (xa-obj-x64-unw-drop-allocs fn (cdr ops) (fx- k 1)))
+    (t (error (cat "xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in "
+                (str fn))))))
+
+;; Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
+;; left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
+;; prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
+(def xa-obj-x64-unw-chk-cutoff (fn mode insts)
+  (cond
+    ((eq mode 'fppush) (xa-obj-x64-unw-chk-tail-pushes fn insts))
+    ((and (eq mode 'nofp) (pairp insts) (xa-obj-x64-unw-prolog-op-p (car insts)))
+     (error (cat "xa-emit-x64-obj-bundle-opts: Win64 unwind: prologue longer than 255 bytes in " (str fn))))
+    (t t)))
+
+;; Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
+(def xa-obj-x64-unw-chk-tail-pushes (fn insts)
+  (cond
+    ((null insts) t)
+    ((fx= (car (car insts)) 20) (xa-obj-x64-unw-chk-tail-pushes fn (cdr insts)))
+    ((and (fx= (car (car insts)) 18) (not (xa-obj-x64-win64-nonvol-p (nth 1 (car insts)))))
+     (xa-obj-x64-unw-chk-tail-pushes fn (cdr insts)))
+    ((fx= (car (car insts)) 18)
+     (error (cat "xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in "
+              (str fn))))
+    (t t)))
+
+;; True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
+;; mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+(def xa-obj-x64-unw-prolog-op-p (ins)
+  (let ((op (car ins)))
+    (or (fx= op 18) (fx= op 20)
+        (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+        (and (fx= op 12) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
+        (and (fx= op 14) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+        (and (or (fx= op 151) (fx= op 98)) (fx= (nth 1 ins) 4) (fx>= (nth 3 ins) 6)))))
 
 ;; Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
-(def xa-obj-x64-unw-final (mode ops pro nk)
-  (if (eq mode 'fppush) (xa-obj-x64-unw-fp-close ops pro nk) ops))
+(def xa-obj-x64-unw-final (fn mode ops pro nk)
+  (if (eq mode 'fppush) (xa-obj-x64-unw-fp-close fn ops pro nk) ops))
 
-;; Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+;; Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op. The
+;; prolog ends at the newest described op, which is pro except for a SET_FPREG capped by xa-obj-x64-unw-fp-close.
 (def xa-obj-x64-unw-emit (fn start pos pro ops acc)
-  (if (and (not (null fn)) (pairp ops)) (cons (list fn start pos pro (reverse ops)) acc) acc))
+  (if (and (not (null fn)) (pairp ops))
+    (cons (list fn start pos (if (fx< (nth 1 (car ops)) pro) (nth 1 (car ops)) pro) (reverse ops)) acc)
+    acc))
 
 ;; Rewrite a reversed op list so every op applies from offset 0 (a continuation label entered with the frame of the
 ;; preceding function already established, e.g. rt_try_catch inside rt_b_xa_try's frame after rt_sb_longjmp).
@@ -4886,7 +4936,7 @@
 ;; Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
 (def xa-obj-x64-collect-unwind (insts pos tc-r15-p fn start mode pro ops nk acc)
   (if (null insts)
-    (reverse (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc))
+    (reverse (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final fn mode ops pro nk) acc))
     (let* ((ins (car insts))
            (op (car ins)))
       (if (fx= op 0)
@@ -4895,25 +4945,26 @@
             ((equal lbl "rt_tail_guard_ret")
              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'done 0
                (list (list 'set-fpreg 0 5 1) (list 'alloc 0 16) (list 'push-nonvol 0 5)) 0
-               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final fn mode ops pro nk) acc)))
             ((equal lbl "rt_try_catch")
              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'done 0
-               (xa-obj-x64-unw-zero-offs (xa-obj-x64-unw-final mode ops pro nk) nil) 0
-               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+               (xa-obj-x64-unw-zero-offs (xa-obj-x64-unw-final fn mode ops pro nk) nil) 0
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final fn mode ops pro nk) acc)))
             ((and (stringp lbl) (not (xa-obj-dot-lbl-p lbl)))
              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'pre 0 nil 0
-               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final fn mode ops pro nk) acc)))
             ((eq mode 'pre)
              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p fn start mode pro ops nk acc))
             (t
              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p fn start 'done pro
-               (xa-obj-x64-unw-final mode ops pro nk) 0 acc))))
+               (xa-obj-x64-unw-final fn mode ops pro nk) 0 acc))))
         (let* ((npos (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)))
                (rel (fx- npos start)))
           (cond
             ((or (eq mode 'done) (and (not (eq mode 'pre)) (fx> rel 255)))
-             (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro
-               (xa-obj-x64-unw-final mode ops pro nk) 0 acc))
+             (let ((_cut (xa-obj-x64-unw-chk-cutoff fn mode insts)))
+               (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro
+                 (xa-obj-x64-unw-final fn mode ops pro nk) 0 acc)))
             ;; Frameless code before the prologue needs no record (Win64 treats it as leaf code), so the record
             ;; (RUNTIME_FUNCTION BeginAddress) starts at the first prologue instruction (shrink-wrapped frames).
             ((eq mode 'pre)
@@ -4940,7 +4991,7 @@
                   (cons (list 'alloc rel 8) ops) (fx+ nk 1) acc))
                (t
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro
-                  (xa-obj-x64-unw-fp-close ops pro nk) 0 acc))))
+                  (xa-obj-x64-unw-fp-close fn ops pro nk) 0 acc))))
             (t
              (cond
                ((fx= op 18)

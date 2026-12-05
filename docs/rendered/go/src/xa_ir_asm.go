@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 397 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 401 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8811,31 +8811,94 @@ func xaObjX64UnwPreOkP(ins any) any {
 
 // Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
 // rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
-// Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
-func xaObjX64UnwFpClose(ops any, pro any, nk any) any {
-	pad := func() any { if ((nk & 1) == 1) { return 8 }; return 0 }()
-	f := alShr(alWrap((alWrap((nk * 8)) + pad)), 4)
-	ops1 := func() any { if (pad == 8) { return alCons([]any{alSym("alloc"), pro, 8}, ops) }; return ops }()
-	if (f > 15) {
-		return nil
-	} else {
+// With more than 30 pushes F would overflow the 4-bit FrameOffset (240 bytes), so SET_FPREG(rbp, 15) goes right after
+// the 30th push and the later pushes (8-byte allocations such as counted-frame nil slots) are left undescribed: the
+// unwinder resets rsp from rbp before undoing the first 30, and the prolog then ends at that SET_FPREG. Returns the
+// reversed op list; a nonvolatile register pushed past the 30th push cannot be described and fails compilation.
+func xaObjX64UnwFpClose(fn any, ops any, pro any, nk any) any {
+	if (nk <= 30) {
+		pad := func() any { if ((nk & 1) == 1) { return 8 }; return 0 }()
+		f := alShr(alWrap((alWrap((nk * 8)) + pad)), 4)
+		ops1 := func() any { if (pad == 8) { return alCons([]any{alSym("alloc"), pro, 8}, ops) }; return ops }()
 		return alCons([]any{alSym("set-fpreg"), pro, 5, f}, ops1)
+	} else {
+		kept := xaObjX64UnwDropAllocs(fn, ops, alWrap((nk - 30)))
+		return alCons([]any{alSym("set-fpreg"), nth(1, alHead(kept)), 5, 15}, kept)
 	}
 }
 
-// Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
-func xaObjX64UnwFinal(mode any, ops any, pro any, nk any) any {
+// Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
+// (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
+func xaObjX64UnwDropAllocs(fn any, ops any, k any) any {
+	if (k <= 0) {
+		return ops
+	} else if alEq(alHead(alHead(ops)), alSym("alloc")) {
+		return xaObjX64UnwDropAllocs(fn, alTail(ops), alWrap((k - 1)))
+	} else {
+		panic(alCat("xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in ", alStr(fn)))
+	}
+}
+
+// Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
+// left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
+// prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
+func xaObjX64UnwChkCutoff(fn any, mode any, insts any) any {
 	if alEq(mode, alSym("fppush")) {
-		return xaObjX64UnwFpClose(ops, pro, nk)
+		return xaObjX64UnwChkTailPushes(fn, insts)
+	} else if (alEq(mode, alSym("nofp")) && pairp(insts) && alTruthy(xaObjX64UnwPrologOpP(alHead(insts)))) {
+		panic(alCat("xa-emit-x64-obj-bundle-opts: Win64 unwind: prologue longer than 255 bytes in ", alStr(fn)))
+	} else {
+		return true
+	}
+}
+
+// Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
+func xaObjX64UnwChkTailPushes(fn any, insts any) any {
+	if (insts == nil) {
+		return true
+	} else if (alHead(alHead(insts)) == 20) {
+		return xaObjX64UnwChkTailPushes(fn, alTail(insts))
+	} else if ((alHead(alHead(insts)) == 18) && (!(alTruthy(xaObjX64Win64NonvolP(nth(1, alHead(insts))))))) {
+		return xaObjX64UnwChkTailPushes(fn, alTail(insts))
+	} else if (alHead(alHead(insts)) == 18) {
+		panic(alCat("xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in ", alStr(fn)))
+	} else {
+		return true
+	}
+}
+
+// True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
+// mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+func xaObjX64UnwPrologOpP(ins any) any {
+	op := alHead(ins)
+	return ((op == 18) ||
+		(op == 20) ||
+		((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) ||
+		((op == 12) && (nth(1, ins) == 4) && (nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)) ||
+		((op == 14) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) ||
+		(((op == 151) || (op == 98)) && (nth(1, ins) == 4) && (nth(3, ins) >= 6)))
+}
+
+// Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+func xaObjX64UnwFinal(fn any, mode any, ops any, pro any, nk any) any {
+	if alEq(mode, alSym("fppush")) {
+		return xaObjX64UnwFpClose(fn, ops, pro, nk)
 	} else {
 		return ops
 	}
 }
 
-// Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+// Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op. The
+// prolog ends at the newest described op, which is pro except for a SET_FPREG capped by xa-obj-x64-unw-fp-close.
 func xaObjX64UnwEmit(fn any, start any, pos any, pro any, ops any, acc any) any {
 	if ((!(fn == nil)) && pairp(ops)) {
-		return alCons([]any{fn, start, pos, pro, reverse(ops)}, acc)
+		return alCons([]any{
+			fn,
+			start,
+			pos,
+			func() any { if (nth(1, alHead(ops)) < pro) { return nth(1, alHead(ops)) }; return pro }(),
+			reverse(ops),
+		}, acc)
 	} else {
 		return acc
 	}
@@ -8869,7 +8932,7 @@ func xaObjX64UnwPushOp(r any, rel any) any {
 // Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
 func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mode any, pro any, ops any, nk any, acc any) any {
 	if (insts == nil) {
-		return reverse(xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc))
+		return reverse(xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc))
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
@@ -8890,7 +8953,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 						[]any{alSym("push-nonvol"), 0, 5},
 					},
 					0,
-					xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc),
+					xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc),
 				)
 			} else if alEqual(lbl, "rt_try_catch") {
 				return xaObjX64CollectUnwind(
@@ -8901,9 +8964,9 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 					pos,
 					alSym("done"),
 					0,
-					xaObjX64UnwZeroOffs(xaObjX64UnwFinal(mode, ops, pro, nk), nil),
+					xaObjX64UnwZeroOffs(xaObjX64UnwFinal(fn, mode, ops, pro, nk), nil),
 					0,
-					xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc),
+					xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc),
 				)
 			} else if (stringp(lbl) && (!alTruthy(xaObjDotLblP(lbl)))) {
 				return xaObjX64CollectUnwind(
@@ -8916,7 +8979,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 					0,
 					nil,
 					0,
-					xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(mode, ops, pro, nk), acc),
+					xaObjX64UnwEmit(fn, start, pos, pro, xaObjX64UnwFinal(fn, mode, ops, pro, nk), acc),
 				)
 			} else if alEq(mode, alSym("pre")) {
 				return xaObjX64CollectUnwind(alTail(insts), pos, tcR15P, fn, start, mode, pro, ops, nk, acc)
@@ -8929,7 +8992,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 					start,
 					alSym("done"),
 					pro,
-					xaObjX64UnwFinal(mode, ops, pro, nk),
+					xaObjX64UnwFinal(fn, mode, ops, pro, nk),
 					0,
 					acc,
 				)
@@ -8938,6 +9001,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 			npos := alWrap((pos + xaInstSizeOpts(ins, pos, tcR15P)))
 			rel := alWrap((npos - start))
 			if (alEq(mode, alSym("done")) || ((!(alEq(mode, alSym("pre")))) && (rel > 255))) {
+				_cut := xaObjX64UnwChkCutoff(fn, mode, insts)
 				return xaObjX64CollectUnwind(
 					alTail(insts),
 					npos,
@@ -8946,7 +9010,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 					start,
 					alSym("done"),
 					pro,
-					xaObjX64UnwFinal(mode, ops, pro, nk),
+					xaObjX64UnwFinal(fn, mode, ops, pro, nk),
 					0,
 					acc,
 				)
@@ -9013,7 +9077,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 						start,
 						alSym("done"),
 						pro,
-						xaObjX64UnwFpClose(ops, pro, nk),
+						xaObjX64UnwFpClose(fn, ops, pro, nk),
 						0,
 						acc,
 					)
