@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1094 fns, 0 structs | 124 effectful]
+// [Alien pure view (ts) | 1101 fns, 0 structs | 125 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -10170,16 +10170,25 @@ export function xaUmacRunPassH(forms: unknown, startId: unknown, passNum: unknow
 
 /**
  * Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
- * imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+ * imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds. When
+ * `mpm-allowed` is non-nil (Tier-1 private-module expansion), any Wave >= 1 macro input introducing a new
+ * unqualified non-gensym symbol absent from the original source fails closed so dynamic multi-wave synthesis cannot
+ * bypass caller ambient-shadow checks.
  */
 /** @caps (!try !jit) */
-export function xaUmacRunPassTryCore(forms: unknown, startId: unknown, passNum: unknown, hset: unknown, left: unknown, seenAll: unknown, impUnqual: unknown): unknown {
+export function xaUmacRunPassTryMpm(forms: unknown, startId: unknown, passNum: unknown, hset: unknown, left: unknown, seenAll: unknown, impUnqual: unknown, mpmAllowed: unknown): unknown {
   const htry = xaTry(
     (() => {
       const seen2 = xaTrMacroNames(forms, seenAll);
       const _tmc = xaTrChkMacroSet(forms, null, seen2);
       const _tic = xaTrChkUnqualImports(forms, null, impUnqual);
-      return cons(xaUmacHasDefmacroP(forms), seen2);
+      const hasm = xaUmacHasDefmacroP(forms);
+      const _symc = (
+        (al_truthy(hasm) && (passNum > 0n) && (!(mpmAllowed === null)))
+          ? xaMpmChkWaveSymsLoop([forms], mpmAllowed)
+          : true
+      );
+      return cons(hasm, seen2);
     })
   );
   if ((!(al_equal(al_at(htry, 0n), sym("ok"))))) {
@@ -10224,12 +10233,21 @@ export function xaUmacRunPassTryCore(forms: unknown, startId: unknown, passNum: 
           } else {
             const nforms = al_at(stry, 1n);
             const nid = nth(1n, bo);
-            return xaUmacRunPassTryCore(nforms, nid, (passNum + 1n), hset2, nth(3n, bo), seen2, impUnqual);
+            return xaUmacRunPassTryMpm(nforms, nid, (passNum + 1n), hset2, nth(3n, bo), seen2, impUnqual, mpmAllowed);
           }
         }
       }
     }
   }
+}
+
+/**
+ * Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+ * imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+ */
+/** @caps (!try !jit) */
+export function xaUmacRunPassTryCore(forms: unknown, startId: unknown, passNum: unknown, hset: unknown, left: unknown, seenAll: unknown, impUnqual: unknown): unknown {
+  return xaUmacRunPassTryMpm(forms, startId, passNum, hset, left, seenAll, impUnqual, null);
 }
 
 /** Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server. */
@@ -10431,10 +10449,13 @@ export function xaFmtF64HasDotExpP(s: unknown, i: unknown, n: unknown): unknown 
   }
 }
 
-/** Format an `f64` value as valid readable Alien source (`(f64 "nan")`, `1e999`, `-1e999`, or decimal with `.0`). */
+/**
+ * Format an `f64` value as valid readable Alien source (`1e999`, `-1e999`, or decimal with `.0`), failing closed on
+ * `NaN` because Alien's reader has no `NaN` literal (emitting `(f64 "nan")` corrupts quoted data and invites capture).
+ */
 export function xaFmtSrcF64(x: unknown): unknown {
   if ((!(x === x))) {
-    return "(f64 \"nan\")";
+    throw new Error("Cannot serialize f64 NaN as Alien source (no NaN reader literal)");
   } else {
     const s = f64ToStr(x);
     if (al_equal(s, "inf")) {
@@ -10459,6 +10480,43 @@ export function xaFmtSrcIsVeclitP(v: unknown): unknown {
   }
 }
 
+/** Recognize a proper 2-element `(unquote x)`, `(unquote-splicing x)`, or `(quasiquote x)` form for quasiquote depth tracking. */
+export function xaFmtSrcIsQqFormP(v: unknown): unknown {
+  if ((pairp(v) && symbolp(head(v)) && pairp(tail(v)) && (tail(tail(v)) === null))) {
+    const hn = stringDowncase(al_str(head(v)));
+    return (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || al_equal(hn, "quasiquote")));
+  } else {
+    return null;
+  }
+}
+
+/** Return the element printer mode for vectors (`mode` inside `case` keys or quasiquote templates, else `4`). */
+export function xaFmtSrcVecMode(mode: unknown): unknown {
+  if ((al_equal(mode, 6n) || (mode >= 10n))) {
+    return mode;
+  } else {
+    return 4n;
+  }
+}
+
+/** Push reversed list elements onto the worklist using `(m0 m1 m2)` for indices `0`, `1`, and `>= 2`. */
+export function xaFmtSrcPushRevModes(relems: unknown, idx: unknown, m0: unknown, m1: unknown, m2: unknown, stk: unknown): unknown {
+  if ((relems === null)) {
+    return stk;
+  } else {
+    const itm = head(relems);
+    const nxt = tail(relems);
+    const em = (al_equal(idx, 0n) ? m0 : (al_equal(idx, 1n) ? m1 : m2));
+    const s1 = cons(cons(1n, cons(em, itm)), stk);
+    if ((nxt === null)) {
+      return s1;
+    } else {
+      const s2 = cons(cons(0n, " "), s1);
+      return xaFmtSrcPushRevModes(nxt, (idx - 1n), m0, m1, m2, s2);
+    }
+  }
+}
+
 /** Push reversed list elements separated by spaces onto the iterative S-expression source-printer worklist. */
 export function xaFmtSrcPushRevElems(relems: unknown, mode: unknown, stk: unknown): unknown {
   if ((relems === null)) {
@@ -10476,14 +10534,14 @@ export function xaFmtSrcPushRevElems(relems: unknown, mode: unknown, stk: unknow
   }
 }
 
-/** Push vector elements separated by spaces onto the iterative source-printer worklist in quoted-datum mode. */
-export function xaFmtSrcPushVecElems(v: unknown, i: unknown, stk: unknown): unknown {
+/** Push vector elements separated by spaces onto the iterative source-printer worklist using `vmode`. */
+export function xaFmtSrcPushVecElems(v: unknown, i: unknown, vmode: unknown, stk: unknown): unknown {
   if ((i < 0n)) {
     return stk;
   } else {
-    const s1 = cons(cons(1n, cons(4n, al_vec_ref(v, i))), stk);
+    const s1 = cons(cons(1n, cons(vmode, al_vec_ref(v, i))), stk);
     const s2 = ((i > 0n) ? cons(cons(0n, " "), s1) : s1);
-    return xaFmtSrcPushVecElems(v, (i - 1n), s2);
+    return xaFmtSrcPushVecElems(v, (i - 1n), vmode, s2);
   }
 }
 
@@ -10497,18 +10555,59 @@ export function xaFmtSrcPairTail(tail_2: unknown, mode: unknown, stk: unknown): 
   }
 }
 
-/** Collect a list spine in reverse order paired with its terminating tail, stopping before embedded `__xa_vec_lit` forms. */
-export function xaFmtSrcCollectList(cur: unknown, acc: unknown): unknown {
+/**
+ * Collect a list spine in reverse order with element count and terminating tail, stopping before embedded
+ * `__xa_vec_lit` forms (and before dotted `unquote`/`unquote-splicing`/`quasiquote` tails inside quasiquote).
+ */
+export function xaFmtSrcCollectList(cur: unknown, mode: unknown, acc: unknown, cnt: unknown): unknown {
   if ((pairp(cur) === null)) {
-    return cons(acc, cur);
+    return [acc, cur, cnt];
   } else if (al_truthy(xaFmtSrcIsVeclitP(cur))) {
-    return cons(acc, cur);
+    return [acc, cur, cnt];
+  } else if (((mode >= 10n) && (cnt > 0n) && al_truthy(xaFmtSrcIsQqFormP(cur)))) {
+    return [acc, cur, cnt];
   } else {
-    return xaFmtSrcCollectList(tail(cur), cons(head(cur), acc));
+    return xaFmtSrcCollectList(tail(cur), mode, cons(head(cur), acc), (cnt + 1n));
   }
 }
 
-/** Render a pair form as `#(...)`, `'datum` (or unquoted f64 in code mode), or a proper/dotted parenthesized list. */
+/**
+ * Compute `(m0 m1 m2)` child modes for a list pair, mirroring `xa-nvl-modes` / `xa-nvl-visit-qq-pair` so
+ * code-position `(quote <f64>)` unquotes only in true code mode (never inside quotes, quasiquotes, or `case` keys).
+ */
+export function xaFmtSrcListModes(mode: unknown, item: unknown): unknown {
+  const hd = head(item);
+  const tl = tail(item);
+  const hn = (symbolp(hd) ? stringDowncase(al_str(hd)) : "");
+  if ((mode >= 10n)) {
+    if (((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")) &&
+      pairp(tl) &&
+      (tail(tl) === null))) {
+      const nk = (al_equal(mode, 10n) ? 1n : (mode - 1n));
+      return [1n, nk, nk];
+    } else if ((al_equal(hn, "quasiquote") && pairp(tl) && (tail(tl) === null))) {
+      return [1n, (mode + 1n), (mode + 1n)];
+    } else {
+      return [mode, mode, mode];
+    }
+  } else if (al_equal(mode, 4n)) {
+    return [4n, 4n, 4n];
+  } else if (al_equal(mode, 6n)) {
+    return [6n, 6n, 6n];
+  } else if (al_equal(mode, 5n)) {
+    return [6n, 1n, 1n];
+  } else if (al_equal(hn, "quote")) {
+    return [1n, 4n, 4n];
+  } else if (al_equal(hn, "quasiquote")) {
+    return [1n, 10n, 10n];
+  } else if (al_equal(hn, "case")) {
+    return [1n, 1n, 5n];
+  } else {
+    return [1n, 1n, 1n];
+  }
+}
+
+/** Render a pair form as `#(...)`, `'datum` (unquoting f64 only in true code mode), or a proper/dotted list. */
 export function xaFmtSrcPair(item: unknown, mode: unknown, stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
   if (al_truthy(xaFmtSrcIsVeclitP(item))) {
     const elems = tail(item);
@@ -10516,7 +10615,7 @@ export function xaFmtSrcPair(item: unknown, mode: unknown, stk: unknown, out: un
       return xaFmtSrcLoop(stk, cons("#()", out), lp, rp);
     } else {
       const s1 = cons(cons(0n, rp), stk);
-      const s2 = xaFmtSrcPushRevElems(reverse(elems), 4n, s1);
+      const s2 = xaFmtSrcPushRevElems(reverse(elems), xaFmtSrcVecMode(mode), s1);
       return xaFmtSrcLoop(s2, cons(("#" + lp), out), lp, rp);
     }
   } else if (al_truthy(xaStdIsQuoteForm(item))) {
@@ -10527,12 +10626,17 @@ export function xaFmtSrcPair(item: unknown, mode: unknown, stk: unknown, out: un
       return xaFmtSrcLoop(cons(cons(1n, cons(4n, qval)), stk), cons("'", out), lp, rp);
     }
   } else {
-    const col = xaFmtSrcCollectList(item, null);
-    const relems = head(col);
-    const tail_2 = tail(col);
+    const col = xaFmtSrcCollectList(item, mode, null, 0n);
+    const relems = nth(0n, col);
+    const tail_2 = nth(1n, col);
+    const cnt = nth(2n, col);
+    const ms = xaFmtSrcListModes(mode, item);
+    const m0 = nth(0n, ms);
+    const m1 = nth(1n, ms);
+    const m2 = nth(2n, ms);
     const s1 = cons(cons(0n, rp), stk);
-    const s2 = xaFmtSrcPairTail(tail_2, mode, s1);
-    const s3 = xaFmtSrcPushRevElems(relems, mode, s2);
+    const s2 = xaFmtSrcPairTail(tail_2, m2, s1);
+    const s3 = xaFmtSrcPushRevModes(relems, (cnt - 1n), m0, m1, m2, s2);
     return xaFmtSrcLoop(s3, cons(lp, out), lp, rp);
   }
 }
@@ -10567,7 +10671,7 @@ export function xaFmtSrcLoop(stk: unknown, out: unknown, lp: unknown, rp: unknow
           return xaFmtSrcLoop(rem, cons("#()", out), lp, rp);
         } else {
           const s1 = cons(cons(0n, rp), rem);
-          const s2 = xaFmtSrcPushVecElems(item, (n - 1n), s1);
+          const s2 = xaFmtSrcPushVecElems(item, (n - 1n), xaFmtSrcVecMode(mode), s1);
           return xaFmtSrcLoop(s2, cons(("#" + lp), out), lp, rp);
         }
       } else if (pairp(item)) {
@@ -12290,7 +12394,12 @@ export function xaXaoExpandUnit(unitForms: unknown, preludeItems: unknown, unitI
 export function xaXaoExpandUnitXme(unitForms: unknown, preludeItems: unknown, unitIdxStr: unknown): unknown {
   const res = xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr);
   const hdr = (";; xao-xme-meta: " + (xaStdFormatSexp([nth(1n, res), nth(2n, res)]) + "\n"));
-  return (hdr + xaStdFormatProgram(nth(0n, res)));
+  const body = (
+    (nth(0n, res) === null)
+      ? ""
+      : xaFmtSrcProgLoop(nth(0n, res), null, xaStdLparen(), xaStdRparen())
+  );
+  return (hdr + body);
 }
 
 /** Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string. */
@@ -22031,13 +22140,70 @@ export function xaMpmFlatPost(out0: unknown, hset: unknown): unknown {
   return xaUmacPruneDeadHelpers(out1, hset);
 }
 
+/** Collect every lowercased symbol name appearing anywhere in `stk` into an AVL set. */
+export function xaMpmSymSetLoop(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      return xaMpmSymSetLoop(rem, xaAvlPut(stringDowncase(al_str(x)), true, acc));
+    } else if (pairp(x)) {
+      return xaMpmSymSetLoop(cons(head(x), cons(tail(x), rem)), acc);
+    } else if (vecp(x)) {
+      return xaMpmSymSetLoop(xaUmacPushVec(x, 0n, al_len(x), rem), acc);
+    } else {
+      return xaMpmSymSetLoop(rem, acc);
+    }
+  }
+}
+
+/**
+ * Verify every symbol in a Wave >= 1 form list already appeared in `allowed`, is a gensym, is module-qualified, or
+ * names an unshadowable syntax keyword; reject dynamically synthesized unqualified symbols before Wave >= 1 runs.
+ */
+export function xaMpmChkWaveSymsLoop(stk: unknown, allowed: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      const low = stringDowncase(al_str(x));
+      if (((!(xaAvlGet(low, allowed) === null)) ||
+        (!(xaMpmMgSpan(low) === null)) ||
+        (stringFind(low, "/", 0n) >= 0n) ||
+        al_equal(low, "__xa_vec_lit") ||
+        al_equal(low, "__xa_mod_top") ||
+        al_equal(low, "progn") ||
+        al_equal(low, "quote") ||
+        al_equal(low, "quasiquote") ||
+        al_equal(low, "unquote") ||
+        al_equal(low, "unquote-splicing"))) {
+        return xaMpmChkWaveSymsLoop(rem, allowed);
+      } else {
+        throw new Error(("multi-wave macro synthesized new symbol " + low));
+      }
+    } else if (pairp(x)) {
+      return xaMpmChkWaveSymsLoop(cons(head(x), cons(tail(x), rem)), allowed);
+    } else if (vecp(x)) {
+      return xaMpmChkWaveSymsLoop(xaUmacPushVec(x, 0n, al_len(x), rem), allowed);
+    } else {
+      return xaMpmChkWaveSymsLoop(rem, allowed);
+    }
+  }
+}
+
 /**
  * Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
- * `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+ * `xa-umac-run-pass-try-mpm` guards only the host-side steps and rejects multi-wave dynamic symbol synthesis);
+ * returns `(forms . hset)` or rejects.
  */
 /** @caps (!try !jit) */
 export function xaMpmRunWaves(what: unknown, forms: unknown, startId: unknown): unknown {
-  const res = xaUmacRunPassTryH(forms, startId, 0n, null, xaUmacTotalFuel());
+  const allowed = xaMpmSymSetLoop([forms], null);
+  const res = xaUmacRunPassTryMpm(forms, startId, 0n, null, xaUmacTotalFuel(), null, null, allowed);
   if (al_truthy(head(res))) {
     return tail(res);
   } else {
@@ -22249,7 +22415,11 @@ export function xaExpandModulePrivateMacrosSource(forms0: unknown): unknown {
       const exps = xaMpmExportSet(hdrs, null);
       const _k = xaMpmChkExportsKept(xaAvlKeysStk([exps], null), xaMpmDefNames(body, null), xaMpmDefNames(ebody, null));
       const out = cons(sym("module"), cons(mname, xaAppendFast(hdrs, ebody)));
-      const txt = xaFmtSrcProgLoop([out], null, xaStdLparen(), xaStdRparen());
+      const txt = xaMpmUnwrap("format", xaTry(
+        (() => {
+          return xaFmtSrcProgLoop([out], null, xaStdLparen(), xaStdRparen());
+        })
+      ));
       const back = xaMpmUnwrap("re-read", xaTry(
         (() => {
           return xaNormVecLits(xaStdParseLisp(txt));

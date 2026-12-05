@@ -212679,13 +212679,20 @@ UE U2 ^ !UE0 xA8w
   (xa-umac-run-pass-if forms start-id pass-num allow-pre hset left nil))
 
 ;; Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
-;; imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
-(def xa-umac-run-pass-try-core (forms start-id pass-num hset left seen-all imp-unqual) (!try !jit)
+;; imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds. When
+;; `mpm-allowed` is non-nil (Tier-1 private-module expansion), any Wave >= 1 macro input introducing a new
+;; unqualified non-gensym symbol absent from the original source fails closed so dynamic multi-wave synthesis cannot
+;; bypass caller ambient-shadow checks.
+(def xa-umac-run-pass-try-mpm (forms start-id pass-num hset left seen-all imp-unqual mpm-allowed) (!try !jit)
   (let ((htry (xa-try (lambda ()
                         (let* ((seen2 (xa-tr-macro-names forms seen-all))
                                (_tmc (xa-tr-chk-macro-set forms nil seen2))
-                               (_tic (xa-tr-chk-unqual-imports forms nil imp-unqual)))
-                          (cons (xa-umac-has-defmacro-p forms) seen2))))))
+                               (_tic (xa-tr-chk-unqual-imports forms nil imp-unqual))
+                               (hasm (xa-umac-has-defmacro-p forms))
+                               (_symc (if (and hasm (> pass-num 0) (not (null mpm-allowed)))
+                                        (xa-mpm-chk-wave-syms-loop (list forms) mpm-allowed)
+                                        t)))
+                          (cons hasm seen2))))))
     (cond
       ((not (equal (at htry 0) 'ok))
        (cons nil (if (stringp (at htry 1)) (at htry 1) (format-sexp (at htry 1)))))
@@ -212716,7 +212723,12 @@ UE U2 ^ !UE0 xA8w
                        (cons nil (if (stringp (at stry 1)) (at stry 1) (format-sexp (at stry 1))))
                        (let ((nforms (at stry 1))
                              (nid (nth 1 bo)))
-                         (xa-umac-run-pass-try-core nforms nid (+ pass-num 1) hset2 (nth 3 bo) seen2 imp-unqual))))))))))))))
+                         (xa-umac-run-pass-try-mpm nforms nid (+ pass-num 1) hset2 (nth 3 bo) seen2 imp-unqual mpm-allowed))))))))))))))
+
+;; Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+;; imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+(def xa-umac-run-pass-try-core (forms start-id pass-num hset left seen-all imp-unqual) (!try !jit)
+  (xa-umac-run-pass-try-mpm forms start-id pass-num hset left seen-all imp-unqual nil))
 
 ;; Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
 (def xa-umac-run-pass-try-h (forms start-id pass-num hset left) (!try !jit)
@@ -212842,10 +212854,11 @@ UE U2 ^ !UE0 xA8w
         t
         (xa-fmt-f64-has-dot-exp-p s (+ i 1) n)))))
 
-;; Format an `f64` value as valid readable Alien source (`(f64 "nan")`, `1e999`, `-1e999`, or decimal with `.0`).
+;; Format an `f64` value as valid readable Alien source (`1e999`, `-1e999`, or decimal with `.0`), failing closed on
+;; `NaN` because Alien's reader has no `NaN` literal (emitting `(f64 "nan")` corrupts quoted data and invites capture).
 (def xa-fmt-src-f64 (x)
   (if (not (f64= x x))
-    "(f64 \"nan\")"
+    (error "Cannot serialize f64 NaN as Alien source (no NaN reader literal)")
     (let ((s (f64->str x)))
       (cond
         ((equal s "inf") "1e999")
@@ -212862,6 +212875,30 @@ UE U2 ^ !UE0 xA8w
            (equal (str hd) "__xa_vec_lit")
            (xa-std-proper-list-p (cdr v))))))
 
+;; Recognize a proper 2-element `(unquote x)`, `(unquote-splicing x)`, or `(quasiquote x)` form for quasiquote depth tracking.
+(def xa-fmt-src-is-qq-form-p (v)
+  (if (and (pairp v) (symbolp (car v)) (pairp (cdr v)) (null (cdr (cdr v))))
+    (let ((hn (string-downcase (str (car v)))))
+      (or (equal hn "unquote") (equal hn "unquote-splicing") (equal hn "quasiquote")))
+    nil))
+
+;; Return the element printer mode for vectors (`mode` inside `case` keys or quasiquote templates, else `4`).
+(def xa-fmt-src-vec-mode (mode)
+  (if (or (equal mode 6) (>= mode 10)) mode 4))
+
+;; Push reversed list elements onto the worklist using `(m0 m1 m2)` for indices `0`, `1`, and `>= 2`.
+(def xa-fmt-src-push-rev-modes (relems idx m0 m1 m2 stk)
+  (if (null relems)
+    stk
+    (let* ((itm (car relems))
+           (nxt (cdr relems))
+           (em (cond ((equal idx 0) m0) ((equal idx 1) m1) (t m2)))
+           (s1 (cons (cons 1 (cons em itm)) stk)))
+      (if (null nxt)
+        s1
+        (let ((s2 (cons (cons 0 " ") s1)))
+          (xa-fmt-src-push-rev-modes nxt (- idx 1) m0 m1 m2 s2))))))
+
 ;; Push reversed list elements separated by spaces onto the iterative S-expression source-printer worklist.
 (def xa-fmt-src-push-rev-elems (relems mode stk)
   (if (null relems)
@@ -212874,13 +212911,13 @@ UE U2 ^ !UE0 xA8w
         (let ((s2 (cons (cons 0 " ") s1)))
           (xa-fmt-src-push-rev-elems nxt mode s2))))))
 
-;; Push vector elements separated by spaces onto the iterative source-printer worklist in quoted-datum mode.
-(def xa-fmt-src-push-vec-elems (v i stk)
+;; Push vector elements separated by spaces onto the iterative source-printer worklist using `vmode`.
+(def xa-fmt-src-push-vec-elems (v i vmode stk)
   (if (< i 0)
     stk
-    (let* ((s1 (cons (cons 1 (cons 4 (vec-ref v i))) stk))
+    (let* ((s1 (cons (cons 1 (cons vmode (vec-ref v i))) stk))
            (s2 (if (> i 0) (cons (cons 0 " ") s1) s1)))
-      (xa-fmt-src-push-vec-elems v (- i 1) s2))))
+      (xa-fmt-src-push-vec-elems v (- i 1) vmode s2))))
 
 ;; Push an improper dotted-pair tail (` . <tail>`) onto the iterative source-printer worklist.
 (def xa-fmt-src-pair-tail (tail mode stk)
@@ -212889,14 +212926,39 @@ UE U2 ^ !UE0 xA8w
     (let ((s1 (cons (cons 1 (cons mode tail)) stk)))
       (cons (cons 0 " . ") s1))))
 
-;; Collect a list spine in reverse order paired with its terminating tail, stopping before embedded `__xa_vec_lit` forms.
-(def xa-fmt-src-collect-list (cur acc)
+;; Collect a list spine in reverse order with element count and terminating tail, stopping before embedded
+;; `__xa_vec_lit` forms (and before dotted `unquote`/`unquote-splicing`/`quasiquote` tails inside quasiquote).
+(def xa-fmt-src-collect-list (cur mode acc cnt)
   (cond
-    ((null (pairp cur)) (cons acc cur))
-    ((xa-fmt-src-is-veclit-p cur) (cons acc cur))
-    (t (xa-fmt-src-collect-list (cdr cur) (cons (car cur) acc)))))
+    ((null (pairp cur)) (list acc cur cnt))
+    ((xa-fmt-src-is-veclit-p cur) (list acc cur cnt))
+    ((and (>= mode 10) (> cnt 0) (xa-fmt-src-is-qq-form-p cur)) (list acc cur cnt))
+    (t (xa-fmt-src-collect-list (cdr cur) mode (cons (car cur) acc) (+ cnt 1)))))
 
-;; Render a pair form as `#(...)`, `'datum` (or unquoted f64 in code mode), or a proper/dotted parenthesized list.
+;; Compute `(m0 m1 m2)` child modes for a list pair, mirroring `xa-nvl-modes` / `xa-nvl-visit-qq-pair` so
+;; code-position `(quote <f64>)` unquotes only in true code mode (never inside quotes, quasiquotes, or `case` keys).
+(def xa-fmt-src-list-modes (mode item)
+  (let* ((hd (car item))
+         (tl (cdr item))
+         (hn (if (symbolp hd) (string-downcase (str hd)) "")))
+    (cond
+      ((>= mode 10)
+       (cond
+         ((and (or (equal hn "unquote") (equal hn "unquote-splicing")) (pairp tl) (null (cdr tl)))
+          (let ((nk (if (equal mode 10) 1 (- mode 1))))
+            (list 1 nk nk)))
+         ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
+          (list 1 (+ mode 1) (+ mode 1)))
+         (t (list mode mode mode))))
+      ((equal mode 4) (list 4 4 4))
+      ((equal mode 6) (list 6 6 6))
+      ((equal mode 5) (list 6 1 1))
+      ((equal hn "quote") (list 1 4 4))
+      ((equal hn "quasiquote") (list 1 10 10))
+      ((equal hn "case") (list 1 1 5))
+      (t (list 1 1 1)))))
+
+;; Render a pair form as `#(...)`, `'datum` (unquoting f64 only in true code mode), or a proper/dotted list.
 (def xa-fmt-src-pair (item mode stk out lp rp)
   (cond
     ((xa-fmt-src-is-veclit-p item)
@@ -212904,7 +212966,7 @@ UE U2 ^ !UE0 xA8w
        (if (null elems)
          (xa-fmt-src-loop stk (cons "#()" out) lp rp)
          (let* ((s1 (cons (cons 0 rp) stk))
-                (s2 (xa-fmt-src-push-rev-elems (reverse elems) 4 s1)))
+                (s2 (xa-fmt-src-push-rev-elems (reverse elems) (xa-fmt-src-vec-mode mode) s1)))
            (xa-fmt-src-loop s2 (cons (cat "#" lp) out) lp rp)))))
     ((xa-std-is-quote-form item)
      (let ((qval (nth 1 item)))
@@ -212912,12 +212974,17 @@ UE U2 ^ !UE0 xA8w
          (xa-fmt-src-loop stk (cons (xa-fmt-src-f64 qval) out) lp rp)
          (xa-fmt-src-loop (cons (cons 1 (cons 4 qval)) stk) (cons "'" out) lp rp))))
     (t
-     (let* ((col (xa-fmt-src-collect-list item nil))
-            (relems (car col))
-            (tail (cdr col))
+     (let* ((col (xa-fmt-src-collect-list item mode nil 0))
+            (relems (nth 0 col))
+            (tail (nth 1 col))
+            (cnt (nth 2 col))
+            (ms (xa-fmt-src-list-modes mode item))
+            (m0 (nth 0 ms))
+            (m1 (nth 1 ms))
+            (m2 (nth 2 ms))
             (s1 (cons (cons 0 rp) stk))
-            (s2 (xa-fmt-src-pair-tail tail mode s1))
-            (s3 (xa-fmt-src-push-rev-elems relems mode s2)))
+            (s2 (xa-fmt-src-pair-tail tail m2 s1))
+            (s3 (xa-fmt-src-push-rev-modes relems (- cnt 1) m0 m1 m2 s2)))
        (xa-fmt-src-loop s3 (cons lp out) lp rp)))))
 
 ;; Iterative stack-based S-expression printer turning expanded AST values back into valid Alien source text.
@@ -212946,7 +213013,7 @@ UE U2 ^ !UE0 xA8w
                (if (equal n 0)
                  (xa-fmt-src-loop rem (cons "#()" out) lp rp)
                  (let* ((s1 (cons (cons 0 rp) rem))
-                        (s2 (xa-fmt-src-push-vec-elems item (- n 1) s1)))
+                        (s2 (xa-fmt-src-push-vec-elems item (- n 1) (xa-fmt-src-vec-mode mode) s1)))
                    (xa-fmt-src-loop s2 (cons (cat "#" lp) out) lp rp)))))
             ((pairp item) (xa-fmt-src-pair item mode rem out lp rp))
             (t (xa-fmt-src-loop rem (cons (format-sexp item) out) lp rp))))))))
@@ -214196,8 +214263,9 @@ UE U2 ^ !UE0 xA8w
 ;; wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
 (def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
   (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
-         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n"))))
-    (cat hdr (xa-std-format-program (nth 0 res)))))
+         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
+         (body (if (null (nth 0 res)) "" (xa-fmt-src-prog-loop (nth 0 res) nil (xa-std-lparen) (xa-std-rparen)))))
+    (cat hdr body)))
 
 ;; ============================================================================
 ;; Milestone 2 AIR Compiler Driver (Stage-0 Pure)
@@ -221674,10 +221742,51 @@ UE U2 ^ !UE0 xA8w
          (_ichk (xa-check-no-internal-ops-opts out1 nil)))
     (xa-umac-prune-dead-helpers out1 hset)))
 
+;; Collect every lowercased symbol name appearing anywhere in `stk` into an AVL set.
+(def xa-mpm-sym-set-loop (stk acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (xa-mpm-sym-set-loop rem (xa-avl-put (string-downcase (str x)) t acc)))
+        ((pairp x) (xa-mpm-sym-set-loop (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xa-mpm-sym-set-loop (xa-umac-push-vec x 0 (len x) rem) acc))
+        (t (xa-mpm-sym-set-loop rem acc))))))
+
+;; Verify every symbol in a Wave >= 1 form list already appeared in `allowed`, is a gensym, is module-qualified, or
+;; names an unshadowable syntax keyword; reject dynamically synthesized unqualified symbols before Wave >= 1 runs.
+(def xa-mpm-chk-wave-syms-loop (stk allowed)
+  (if (null stk)
+    t
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x)
+         (let ((low (string-downcase (str x))))
+           (if (or (not (null (xa-avl-get low allowed)))
+                   (not (null (xa-mpm-mg-span low)))
+                   (>= (string-find low "/" 0) 0)
+                   (equal low "__xa_vec_lit")
+                   (equal low "__xa_mod_top")
+                   (equal low "progn")
+                   (equal low "quote")
+                   (equal low "quasiquote")
+                   (equal low "unquote")
+                   (equal low "unquote-splicing"))
+             (xa-mpm-chk-wave-syms-loop rem allowed)
+             (error (cat "multi-wave macro synthesized new symbol " low)))))
+        ((pairp x) (xa-mpm-chk-wave-syms-loop (cons (car x) (cons (cdr x) rem)) allowed))
+        ((vecp x) (xa-mpm-chk-wave-syms-loop (xa-umac-push-vec x 0 (len x) rem) allowed))
+        (t (xa-mpm-chk-wave-syms-loop rem allowed))))))
+
 ;; Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
-;; `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+;; `xa-umac-run-pass-try-mpm` guards only the host-side steps and rejects multi-wave dynamic symbol synthesis);
+;; returns `(forms . hset)` or rejects.
 (def xa-mpm-run-waves (what forms start-id) (!try !jit)
-  (let ((res (xa-umac-run-pass-try-h forms start-id 0 nil (xa-umac-total-fuel))))
+  (let* ((allowed (xa-mpm-sym-set-loop (list forms) nil))
+         (res (xa-umac-run-pass-try-mpm forms start-id 0 nil (xa-umac-total-fuel) nil nil allowed)))
     (if (car res)
       (cdr res)
       (xa-mpm-reject (cat what (cat ": " (if (stringp (cdr res)) (cdr res) (format-sexp (cdr res)))))))))
@@ -221818,7 +221927,8 @@ UE U2 ^ !UE0 xA8w
                 (_k (xa-mpm-chk-exports-kept (xa-avl-keys-stk (list exps) nil)
                       (xa-mpm-def-names body nil) (xa-mpm-def-names ebody nil)))
                 (out (cons 'module (cons mname (xa-append-fast hdrs ebody))))
-                (txt (xa-fmt-src-prog-loop (list out) nil (xa-std-lparen) (xa-std-rparen)))
+                (txt (xa-mpm-unwrap "format"
+                       (xa-try (lambda () (xa-fmt-src-prog-loop (list out) nil (xa-std-lparen) (xa-std-rparen))))))
                 (back (xa-mpm-unwrap "re-read" (xa-try (lambda () (xa-norm-vec-lits (xa-std-parse-lisp txt))))))
                 (_one (if (and (pairp back) (null (cdr back))) t (xa-mpm-reject "re-read yielded more than one form")))
                 (chk (xa-mpm-unwrap "re-flatten" (xa-try (lambda () (xa-mpm-flatten (xa-append-fast deps back)))))))
