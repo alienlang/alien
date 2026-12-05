@@ -20260,14 +20260,6 @@
              (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
         (cons lbl st1)))))
 
-;; Allocate a fresh deterministic module data label without string-key deduplication (for huge literal tables).
-(def xa-air-l-alloc-data (pfx kind payload st)
-  (let* ((did (xa-air-l-st-dataid st))
-         (lbl (cat pfx (number-to-string did)))
-         (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
-         (st1 (xa-air-l-st-set-data st (xa-air-l-st-datatbl st) ndata (fx+ did 1))))
-    (cons lbl st1)))
-
 ;; Push vector elements `i..n-1` onto the bounded-size traversal stack `stk` tail-recursively.
 (def xa-air-l-small-vec-push (v i n stk)
   (if (fx>= i n)
@@ -20470,25 +20462,62 @@
     (xa-air-l-ml-loop (list (list 'v x)) nil)
     x))
 
-;; Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
-;; formatting on giant literal tables) and emit an `h.const` referencing its label. No `(kind pair)` fact is
-;; attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven
-;; dead would then be bounds-checked against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
-(def xa-air-l-emit-pair-data (p0 st)
+;; Find the data label recorded for the identical source datum object `src` in bucket `ents`, scanning at most `lim`
+;; recent entries to stay linear on pathological identical-content tables, or nil.
+(def xa-air-l-ident-find (ents src lim)
+  (cond
+    ((or (null ents) (fx<= lim 0)) nil)
+    ((eq (car (car ents)) src) (cdr (car ents)))
+    (t (xa-air-l-ident-find (cdr ents) src (fx- lim 1)))))
+
+;; Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
+;; O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
+(def xa-air-l-ident-bkey (kind payload)
+  (cond
+    ((equal kind "vec")
+     (if (xa-air-l-small-sexp-p payload nil 128)
+       (cat "QV:" (xa-std-format-sexp payload))
+       (cat "QVL:" (number-to-string (vec-len payload)))))
+    ((xa-air-l-small-sexp-p payload nil 128)
+     (cat "QP:" (xa-std-format-sexp payload)))
+    ((symbolp (car payload)) (cat "QPL:S:" (symbol-to-string (car payload))))
+    (t "QPL:")))
+
+;; Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
+;; content or coarse shape, checking the newest 256 entries), or allocate a fresh label preserving per-occurrence identity.
+(def xa-air-l-ident-data (pfx kind src payload st)
+  (let* ((tbl (xa-air-l-st-datatbl st))
+         (bkey (xa-air-l-ident-bkey kind payload))
+         (ents (get tbl bkey))
+         (hit (xa-air-l-ident-find ents src 256)))
+    (if (not (null hit))
+      (cons hit st)
+      (let* ((did (xa-air-l-st-dataid st))
+             (lbl (cat pfx (number-to-string did)))
+             (ntbl (put tbl bkey (cons (cons src lbl) ents)))
+             (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
+             (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
+        (cons lbl st1)))))
+
+;; Emit a quoted cons-list constant keyed by source datum identity `src` (distinct source literals never alias under
+;; `eq`, while copies sharing one source datum share its label). No `(kind pair)` fact is attached: speculative tag-5
+;; header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven dead would then be bounds-checked
+;; against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
+(def xa-air-l-emit-pair-data-src (src p0 st)
   (let* ((p (xa-air-l-materialize-vec-lits p0))
-         (dr (if (xa-air-l-small-sexp-p p nil 128)
-               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-std-format-sexp p)) p st)
-               (xa-air-l-alloc-data "pair_" "pair" p st))))
+         (dr (xa-air-l-ident-data "pair_" "pair" src p st)))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
-;; Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
-;; referencing its label with `(kind vec)` fact.
-(def xa-air-l-emit-vec-data (v0 st)
+;; Emit a constant vector literal keyed by source datum identity `src` (distinct source literals never alias under
+;; `eq`, while copies sharing one source datum share its label) with `(kind vec)` fact.
+(def xa-air-l-emit-vec-data-src (src v0 st)
   (let* ((v (xa-air-l-materialize-vec-lits v0))
-         (dr (if (xa-air-l-small-sexp-p v nil 128)
-               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-std-format-sexp v)) v st)
-               (xa-air-l-alloc-data "vec_" "vec" v st))))
+         (dr (xa-air-l-ident-data "vec_" "vec" src v st)))
     (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "vec")) (cdr dr))))
+
+;; Emit a constant vector literal keyed by `v0`'s own object identity.
+(def xa-air-l-emit-vec-data (v0 st)
+  (xa-air-l-emit-vec-data-src v0 v0 st))
 
 ;; Emit an `h.const` producing an immediate symbol value.
 (def xa-air-l-emit-sym (s st)
@@ -21549,12 +21578,12 @@
     ((f64p qval) (xa-air-l-emit-f64 qval st))
     ((stringp qval) (xa-air-l-emit-str-const qval st))
     ((symbolp qval) (xa-air-l-emit-sym (symbol-to-string qval) st))
-    ((vecp qval) (xa-air-l-emit-vec-data qval st))
+    ((vecp qval) (xa-air-l-emit-vec-data-src qval qval st))
     ((pairp qval)
      (if (and (xa-air-proper-list-p qval) (symbolp (car qval))
               (xa-air-l-sym-eq (car qval) "__xa_vec_lit"))
-       (xa-air-l-emit-vec-data (xa-air-list-to-vec (cdr qval)) st)
-       (xa-air-l-emit-pair-data qval st)))
+       (xa-air-l-emit-vec-data-src qval (xa-air-list-to-vec (cdr qval)) st)
+       (xa-air-l-emit-pair-data-src qval qval st)))
     (t (xa-air-l-emit-nil st))))
 
 ;;; ============================================================================
@@ -25091,7 +25120,7 @@
                (let ((qr (xa-air-l-quote-eval (car args) st)))
                  (xa-air-l-return (list 'ok (car qr)) in-tail want-mv kstk (cdr qr)))))
             ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
-             (let ((r (xa-air-l-emit-vec-data (xa-air-list-to-vec args) st)))
+             (let ((r (xa-air-l-emit-vec-data-src expr (xa-air-list-to-vec args) st)))
                (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
             ((and (fx= c0 95) (equal hn "__xa_ffi_cb"))
              (xa-air-l-lower-ffi-cb expr in-tail want-mv kstk st))
@@ -180737,19 +180766,8 @@ WE U2 ^ !WE0 xA8w
 (def xa-nvl-pk3 (rev i ma mb mc stk)
   (if (null rev)
     stk
-    (xa-nvl-pk3 (cdr rev)
-      (- i 1)
-      ma
-      mb
-      mc
-      (cons
-        (cons
-          (cond
-            ((equal i 0) ma)
-            ((equal i 1) mb)
-            (t mc))
-          (car rev))
-        stk))))
+    (let ((m (cond ((equal i 0) ma) ((equal i 1) mb) (t mc))))
+      (xa-nvl-pk3 (cdr rev) (- i 1) ma mb mc (cons (cons m (car rev)) stk)))))
 
 ;; Counts the proper prefix length of a possibly dotted list during literal normalization.
 (def xa-nvl-list-len (x n)
@@ -180761,9 +180779,14 @@ WE U2 ^ !WE0 xA8w
 
 ;; Pops `n` normalized values off the value stack and conses them onto `acc` to rebuild a list or vector literal.
 (def xa-nvl-pop-n (n vals acc)
-  (if (equal n 0)
-    (cons acc vals)
-    (xa-nvl-pop-n (- n 1) (cdr vals) (cons (car vals) acc))))
+  (if (equal n 0) (cons acc vals) (xa-nvl-pop-n (- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+(def xa-nvl-same-p (a b)
+  (cond
+    ((eq a b) t)
+    ((and (pairp a) (pairp b) (eq (car a) (car b))) (xa-nvl-same-p (cdr a) (cdr b)))
+    (t nil)))
 
 ;; Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 ;; and wraps in `(quote <f64>)` in code.
@@ -180805,8 +180828,8 @@ WE U2 ^ !WE0 xA8w
        (let* ((n (xa-nvl-list-len x 0))
               (dtl (xa-nvl-list-tail x))
               (stk1 (if (not (null dtl))
-                      (cons (cons kind dtl) (cons (cons 7 n) stk))
-                      (cons (cons 2 (cons n nil)) stk))))
+                      (cons (cons kind dtl) (cons (cons 7 (cons n x)) stk))
+                      (cons (cons 2 (list n nil x)) stk))))
          (xa-nvl-loop
            (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) kind kind kind stk1)
            vals)))
@@ -180814,15 +180837,15 @@ WE U2 ^ !WE0 xA8w
             (pairp tl) (null (cdr tl)))
        (let ((nk (if (equal kind 10) 1 (- kind 1))))
          (xa-nvl-loop
-           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
            vals)))
       ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
        (xa-nvl-loop
-         (cons (cons 1 hd) (cons (cons (+ kind 1) (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+         (cons (cons 1 hd) (cons (cons (+ kind 1) (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
          vals))
       (t
        (xa-nvl-loop
-         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 nil) stk)))
+         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 x) stk)))
          vals)))))
 
 ;; Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
@@ -180836,8 +180859,8 @@ WE U2 ^ !WE0 xA8w
            (stk1 (if (and (not (null tl))
                           (or (equal kind 4)
                               (and (equal kind 6) (f64p tl))))
-                   (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
-                   (cons (cons 2 (cons n tl)) stk))))
+                   (cons (cons (nth 2 md) tl) (cons (cons 7 (cons n x)) stk))
+                   (cons (cons 2 (list n tl x)) stk))))
       (xa-nvl-loop
         (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
         vals))))
@@ -180853,7 +180876,7 @@ WE U2 ^ !WE0 xA8w
     (t (xa-nvl-loop stk (cons x vals)))))
 
 ;; Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
-;; data-reader paths.
+;; data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
 (def xa-nvl-loop (stk vals)
   (if (null stk)
     (car vals)
@@ -180862,16 +180885,18 @@ WE U2 ^ !WE0 xA8w
            (x (cdr fr)))
       (cond
         ((equal kind 2)
-         (let ((pr (xa-nvl-pop-n (car x) vals (cdr x))))
-           (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xa-nvl-pop-n (car x) vals (nth 1 x))))
+           (xa-nvl-loop (cdr stk) (cons (if (xa-nvl-same-p (car pr) (nth 2 x)) (nth 2 x) (car pr)) (cdr pr)))))
         ((equal kind 3)
          (let ((pr (xa-nvl-pop-n x vals nil)))
            (xa-nvl-loop (cdr stk) (cons (cons '__xa_vec_lit (car pr)) (cdr pr)))))
         ((equal kind 7)
-         (let ((pr (xa-nvl-pop-n x (cdr vals) (car vals))))
-           (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xa-nvl-pop-n (car x) (cdr vals) (car vals))))
+           (xa-nvl-loop (cdr stk) (cons (if (xa-nvl-same-p (car pr) (cdr x)) (cdr x) (car pr)) (cdr pr)))))
         ((equal kind 8)
-         (xa-nvl-loop (cdr stk) (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
+         (let ((a (car (cdr vals)))
+               (d (car vals)))
+           (xa-nvl-loop (cdr stk) (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))))))
         (t (xa-nvl-visit kind x (cdr stk) vals))))))
 
 ;; Entry point normalizing raw vector and f64 literals per top-level form only when `xa-nvl-has-vec` detects them.
@@ -210084,6 +210109,58 @@ WE U2 ^ !WE0 xA8w
           ((null st0) cmod)
           (t (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_none" t st0)))))))))
 
+;;; ============================================================================
+;;; Macro-Cache Shared-Vector-Datum Guard
+;;; ============================================================================
+
+;; Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+(def xa-esq-find (ents d lim)
+  (cond
+    ((null ents) 'miss)
+    ((fx<= lim 0) 'full)
+    ((eq (car ents) d) 'hit)
+    (t (xa-esq-find (cdr ents) d (fx- lim 1)))))
+
+;; Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+(def xa-esq-plen (x n)
+  (if (pairp x) (xa-esq-plen (cdr x) (fx+ n 1)) n))
+
+;; Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+(def xa-esq-key (d)
+  (cond
+    ((xa-air-l-small-sexp-p d nil 128) (cat "C:" (xa-std-format-sexp d)))
+    ((vecp d) (cat "V:" (number-to-string (vec-len d))))
+    (t (cat "L:" (number-to-string (xa-esq-plen d 0))))))
+
+;; Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+(def xa-esq-vec-p (d)
+  (or (vecp d) (and (pairp d) (symbolp (car d)) (equal (symbol-to-string (car d)) "__xa_vec_lit"))))
+
+;; Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+(def xa-esq-note (d seen)
+  (let* ((k (xa-esq-key d))
+         (ents (get seen k)))
+    (if (eq (xa-esq-find ents d 256) 'miss) (put seen k (cons d ents)) nil)))
+
+;; Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+(def xa-esq-loop (stk seen)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((vecp x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        ((not (pairp x)) (xa-esq-loop rest seen))
+        ((and (symbolp (car x)) (equal (symbol-to-string (car x)) "quote") (pairp (cdr x)))
+         (let ((d (car (cdr x))))
+           (if (xa-esq-vec-p d)
+             (let ((s1 (xa-esq-note d seen))) (if (null s1) t (xa-esq-loop rest s1)))
+             (xa-esq-loop rest seen))))
+        ((xa-esq-vec-p x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        (t (xa-esq-loop (cons (car x) (cons (cdr x) rest)) seen))))))
+
 
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -217273,6 +217350,16 @@ WE U2 ^ !WE0 xA8w
       (let* ((lp (xa-std-lparen))
              (rp (xa-std-rparen)))
         (xa-fmt-src-prog-loop forms nil lp rp)))))
+
+;; Expand like `xa-expand-program-source` for the CLI macro cache, raising `NOT_CACHEABLE_SHARED_VEC:` when printing
+;; would split one identity-shared vector literal into several (the CLI caches a skip marker and compiles directly).
+(def xa-expand-program-source-cacheable (forms0) !jit
+  (let ((forms (xa-expand-program forms0)))
+    (cond
+      ((null forms) "")
+      ((xa-esq-loop forms (map))
+       (error "NOT_CACHEABLE_SHARED_VEC: macro expansion shares a vector literal"))
+      (t (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen))))))
 
 ;;; ============================================================================
 ;;; Cross-File .xao / Manifest Macro Prelude & Per-Unit Expansion
@@ -226166,6 +226253,9 @@ WE U2 ^ !WE0 xA8w
                 (exps (xa-mpm-export-set hdrs nil))
                 (_k (xa-mpm-chk-exports-kept (xa-avl-keys-stk (list exps) nil)
                       (xa-mpm-def-names body nil) (xa-mpm-def-names ebody nil)))
+                (_sv (if (or (xa-esq-loop ebody (map)) (xa-esq-loop ref (map)))
+                       (xa-mpm-reject "macro expansion shares a vector literal")
+                       t))
                 (out (cons 'module (cons mname (xa-append-fast hdrs ebody))))
                 (txt (xa-mpm-unwrap "format"
                        (xa-try (lambda () (xa-fmt-src-prog-loop (list out) nil (xa-std-lparen) (xa-std-rparen))))))

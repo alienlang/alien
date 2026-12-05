@@ -7187,6 +7187,16 @@
              (rp (xa-std-rparen)))
         (xa-fmt-src-prog-loop forms nil lp rp)))))
 
+;; Expand like `xa-expand-program-source` for the CLI macro cache, raising `NOT_CACHEABLE_SHARED_VEC:` when printing
+;; would split one identity-shared vector literal into several (the CLI caches a skip marker and compiles directly).
+(def xa-expand-program-source-cacheable (forms0) !jit
+  (let ((forms (xa-expand-program forms0)))
+    (cond
+      ((null forms) "")
+      ((xa-esq-loop forms (map))
+       (error "NOT_CACHEABLE_SHARED_VEC: macro expansion shares a vector literal"))
+      (t (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen))))))
+
 ;;; ============================================================================
 ;;; Cross-File .xao / Manifest Macro Prelude & Per-Unit Expansion
 ;;; ============================================================================
@@ -16079,6 +16089,9 @@
                 (exps (xa-mpm-export-set hdrs nil))
                 (_k (xa-mpm-chk-exports-kept (xa-avl-keys-stk (list exps) nil)
                       (xa-mpm-def-names body nil) (xa-mpm-def-names ebody nil)))
+                (_sv (if (or (xa-esq-loop ebody (map)) (xa-esq-loop ref (map)))
+                       (xa-mpm-reject "macro expansion shares a vector literal")
+                       t))
                 (out (cons 'module (cons mname (xa-append-fast hdrs ebody))))
                 (txt (xa-mpm-unwrap "format"
                        (xa-try (lambda () (xa-fmt-src-prog-loop (list out) nil (xa-std-lparen) (xa-std-rparen))))))
