@@ -291,6 +291,7 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     cg->id = 0;
     cg->failed_capture = false;
     cg->in_use = false;
+    rt_cublaslt_reap_retired(st); /* rt_cublaslt.h: buffers of freed streams wait for the last graph. */
     return true;
 }
 
