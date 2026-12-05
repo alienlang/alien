@@ -1211,7 +1211,7 @@
                      (map "status" ph-layer-status
                           "hygiene_status" ph-status
                           "suite" "m10_ptx_hygiene_test"
-                          "scope" "Zero !dyn/em-dash across lib/exp/ml, Wave-T9A --strict-types --caps none on 12 pure ML modules, and ptxas sm_80/sm_90 0-spill on all built-in RT_CUDA_*_PTX"))
+                          "scope" "Zero !dyn/em-dash across lib/exp/ml, Wave-T9A --strict-types --caps none on 13 pure ML modules, and ptxas sm_80/sm_90 0-spill on all built-in RT_CUDA_*_PTX"))
                 "suites" (vec fp-rec dv-rec rt-rec fi-rec qp-rec ss-rec se-rec rl-rec fg-rec ph-rec)
                 "summary"
                 (map "passed" p-cnt

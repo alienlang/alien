@@ -1326,6 +1326,8 @@ func xaAirLGuardKindSym(s any) any {
 		return "pid"
 	} else if alEqual(low, "slice") {
 		return "slice"
+	} else if alEqual(low, "strbuf") {
+		return "strbuf"
 	} else if (alEqual(low, "closure") || alEqual(low, "fn") || alEqual(low, "function")) {
 		return "closure"
 	} else if (alEqual(low, "f64-vec") ||
@@ -2973,6 +2975,8 @@ func xaAirLPredKind(hn any) any {
 		return "pid"
 	} else if alEqual(hn, "slicep") {
 		return "slice"
+	} else if alEqual(hn, "strbufp") {
+		return "strbuf"
 	} else if alEqual(hn, "functionp") {
 		return "closure"
 	} else if alEqual(hn, "i64-vecp") {
@@ -3169,6 +3173,28 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_ffi_read_f64", "ffi"}
 	} else if alEqual(hn, "ffi-write-f64") {
 		return []any{3, 3, "rt_ffi_write_f64", "ffi"}
+	} else if alEqual(hn, "ffi-alloc-buf") {
+		return []any{1, 1, "rt_ffi_alloc_buf", "ffi"}
+	} else if alEqual(hn, "ffi-free-buf") {
+		return []any{2, 2, "rt_ffi_free_buf", "ffi"}
+	} else if alEqual(hn, "ffi-read-u8") {
+		return []any{2, 2, "rt_ffi_read_u8", "ffi"}
+	} else if alEqual(hn, "ffi-write-u8") {
+		return []any{3, 3, "rt_ffi_write_u8", "ffi"}
+	} else if alEqual(hn, "ffi-memcpy") {
+		return []any{3, 3, "rt_ffi_memcpy", "ffi"}
+	} else if alEqual(hn, "ffi-memset") {
+		return []any{3, 3, "rt_ffi_memset", "ffi"}
+	} else if alEqual(hn, "ffi-read-f64-vec") {
+		return []any{2, 2, "rt_ffi_read_f64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-read-f64-vec-into!") {
+		return []any{3, 3, "rt_ffi_read_f64_vec_into", "ffi"}
+	} else if alEqual(hn, "ffi-write-f64-vec") {
+		return []any{3, 3, "rt_ffi_write_f64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-read-i64-vec") {
+		return []any{2, 2, "rt_ffi_read_i64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-write-i64-vec") {
+		return []any{3, 3, "rt_ffi_write_i64_vec", "ffi"}
 	} else if alEqual(hn, "cli-args") {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {
@@ -3271,6 +3297,16 @@ func xaAirLRtBuiltinHi(hn any) any {
 		return []any{0, 0, "rt_b_sys_argv", "io"}
 	} else if alEqual(hn, "sys-time-ns") {
 		return []any{0, 0, "rt_b_sys_time_ns", "io"}
+	} else if alEqual(hn, "sys-fd-read-ptr") {
+		return []any{3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"}
+	} else if alEqual(hn, "sys-fd-read-exact-ptr") {
+		return []any{3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"}
+	} else if alEqual(hn, "sys-fd-write-ptr") {
+		return []any{3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"}
+	} else if alEqual(hn, "sys-fd-read-bytes") {
+		return []any{2, 2, "rt_b_sys_fd_read_bytes", "io"}
+	} else if alEqual(hn, "sys-fd-write-bytes") {
+		return []any{4, 4, "rt_b_sys_fd_write_bytes", "io"}
 	} else if alEqual(hn, "write-file") {
 		return []any{2, 2, "rt_b_write_file", "fs-rw"}
 	} else if alEqual(hn, "write-stdout") {
@@ -4446,6 +4482,8 @@ func xaAirLTailRetguardKind(st any) any {
 			g0 := alHead(rguards)
 			if (g0 == nil) {
 				return "any"
+			} else if alEqual(g0, "strbuf") {
+				return alSym("unsupported")
 			} else if stringp(g0) {
 				return g0
 			} else {
@@ -9516,7 +9554,7 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 				)
 				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 			} else if ((alEq(tag, alSym("prim-h")) || alEq(tag, alSym("prim-call-rt"))) &&
-				(argc == 3) &&
+				((argc == 3) || alTruthy(stringEqAt(xaBiName(hn), 0, "strbuf-"))) &&
 				(!(xaAirLFbipUpdLbl(hn, args, env, st) == nil))) {
 				return xaAirLEvalArgs(
 					args,
@@ -9670,7 +9708,9 @@ func xaAirLUniqSymBase(e any, env any, st any) any {
 
 // Builtins always allocating a fresh container, mapped to its kind, else nil.
 func xaAirLUniqFreshBase(bn any, argc any) any {
-	if alEqual(bn, "vec") {
+	if ((argc == 1) && alEqual(bn, "strbuf-new")) {
+		return "strbuf"
+	} else if alEqual(bn, "vec") {
 		return "vec"
 	} else if ((alEqual(bn, "make-map") || alEqual(bn, "map")) && (argc == 0)) {
 		return "map"
@@ -9698,7 +9738,9 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 
 // Argument index of the container an ownership-preserving update builtin returns, else -1.
 func xaAirLUniqUpdIdx(bn any, argc any) any {
-	if ((argc == 3) && alEqual(bn, "f64-vec-axpy")) {
+	if (alTruthy(xaStrbufUpdateP(bn, argc)) || ((argc == 1) && alEqual(bn, "strbuf-clear!"))) {
+		return 0
+	} else if ((argc == 3) && alEqual(bn, "f64-vec-axpy")) {
 		return 2
 	} else if ((argc == 3) &&
 		(alEqual(bn, "put") ||
@@ -9750,10 +9792,18 @@ func xaAirLUniqExprBase(e any, env any, st any) any {
 	}
 }
 
-// In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
+// In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
 func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 	bn := xaBiName(hn)
-	if alEqual(bn, "put") {
+	if (alTruthy(stringEqAt(bn, 0, "strbuf-")) &&
+		(alTruthy(xaStrbufUpdateP(bn, xaListLen(args))) ||
+			(alEqual(bn, "strbuf-clear!") && (xaListLen(args) == 1)))) {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "strbuf") {
+			return alCat("rt_fbip", alSub(nth(1, xaBuiltinInfo(bn)), 4, alLen(nth(1, xaBuiltinInfo(bn)))))
+		} else {
+			return nil
+		}
+	} else if alEqual(bn, "put") {
 		ub := xaAirLUniqExprBase(alHead(args), env, st)
 		if alEqual(ub, "map") {
 			return "rt_fbip_map_put"
@@ -12907,6 +12957,8 @@ func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 		return []any{alSym("__xa_b_mapp"), varSym}
 	} else if alEqual(pt, "slice") {
 		return []any{alSym("__xa_b_slicep"), varSym}
+	} else if alEqual(pt, "strbuf") {
+		return []any{alSym("__xa_b_strbufp"), varSym}
 	} else if alEqual(pt, "pid") {
 		return []any{alSym("__xa_b_pidp"), varSym}
 	} else if alEqual(pt, "future") {
@@ -12927,8 +12979,8 @@ func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 }
 
 // Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-// the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
-// scalar `h.check`).
+// the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
+// scalar `h.check`, preserving the entry binding's ownership facts.
 func xaAirLCmodStructGuardNonopt(varSym any, pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
@@ -13297,6 +13349,7 @@ func xaAirLCmodGuardReservedNames() XaAirLStrList {
 		"__xa_b_functionp",
 		"__xa_b_mapp",
 		"__xa_b_slicep",
+		"__xa_b_strbufp",
 		"__xa_b_pidp",
 		"__xa_b_futurep",
 		"__xa_b_i64-vecp",
@@ -17625,7 +17678,8 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_symbol_to_string") ||
 			alEqual(rtn, "rt_b_mmap_file") ||
 			alEqual(rtn, "rt_b_read_file") ||
-			alEqual(rtn, "rt_b_bytes_concat")) {
+			alEqual(rtn, "rt_b_bytes_concat") ||
+			alEqual(rtn, "rt_b_strbuf_to_str")) {
 			return "string"
 		} else if (alEqual(rtn, "rt_b_vec") || alEqual(rtn, "rt_b_vec_set") || alEqual(rtn, "rt_fbip_vec_set")) {
 			return "vec"
@@ -17645,7 +17699,11 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_bytes_skip_ws") ||
 			alEqual(rtn, "rt_b_bytes_scan_atom") ||
 			alEqual(rtn, "rt_b_bytes_find_byte") ||
-			alEqual(rtn, "rt_b_bytes_u32_at")) {
+			alEqual(rtn, "rt_b_bytes_u32_at") ||
+			alEqual(rtn, "rt_b_bytes_find_byte_in") ||
+			alEqual(rtn, "rt_b_bytes_find_json_special") ||
+			alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
+			alEqual(rtn, "rt_b_strbuf_len")) {
 			return "fix"
 		} else {
 			return nil
@@ -18388,6 +18446,8 @@ func xaAirH2lKindSpec(k any) any {
 		return alCons(alSym("subtags"), []any{184})
 	} else if alEqual(k, "slice") {
 		return alCons(alSym("subtags"), []any{200})
+	} else if alEqual(k, "strbuf") {
+		return alCons(alSym("subtags"), []any{208})
 	} else if alEqual(k, "f64") {
 		return alCons(alSym("subtags"), []any{216})
 	} else if alEqual(k, "hnode") {

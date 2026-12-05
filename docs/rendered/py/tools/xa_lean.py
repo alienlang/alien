@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1141 fns, 0 structs | 77 effectful]
+# [Alien pure view (python) | 1144 fns, 0 structs | 79 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -673,7 +673,58 @@ def xal_impure_op_p(sym_2):
                                                                                                                                                                                                                                                                                                                                             al_equal(s, "ffi-read-cstr") or
                                                                                                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                                                                                                 al_equal(s, "ffi-read-i64") or
-                                                                                                                                                                                                                                                                                                                                                (al_equal(s, "ffi-write-i64") or (al_equal(s, "ffi-read-f64") or al_equal(s, "ffi-write-f64")))
+                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                    al_equal(s, "ffi-write-i64") or
+                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                        al_equal(s, "ffi-read-f64") or
+                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                            al_equal(s, "ffi-write-f64") or
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                al_equal(s, "ffi-read-u8") or
+                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                    al_equal(s, "ffi-write-u8") or
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        al_equal(s, "ffi-memcpy") or
+                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                            al_equal(s, "ffi-memset") or
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                al_equal(s, "ffi-read-f64-vec") or
+                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                    al_equal(s, "ffi-read-f64-vec-into!") or
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        al_equal(s, "ffi-write-f64-vec") or
+                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                            al_equal(s, "ffi-read-i64-vec") or
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                al_equal(s, "ffi-write-i64-vec") or
+                                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                                    al_equal(s, "ffi-alloc-buf") or
+                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                        al_equal(s, "ffi-free-buf") or
+                                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                                            al_equal(s, "sys-fd-read-ptr") or
+                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                al_equal(s, "sys-fd-read-exact-ptr") or
+                                                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                                                    al_equal(s, "sys-fd-write-ptr") or
+                                                                                                                                                                                                                                                                                                                                                                                                                    (al_equal(s, "sys-fd-read-bytes") or al_equal(s, "sys-fd-write-bytes"))
+                                                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                )
                                                                                                                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                     )
@@ -14191,6 +14242,17 @@ def xal_collect_typed_callees_loop(work, cg, nf, tsigs, visited, acc):
             acc1 = (cons((xal_lean_ident(cur) + "_typed"), acc) if ((cur in tsigs) and (not (cur in nf))) else acc)
             return xal_collect_typed_callees_loop(work1, cg, nf, tsigs, visited1, acc1)
 
+# Builds a chain of guarded per-callee `(try unfold <c> at *);` tactic fragments.
+# `unfold` in Lean 4 is strict and aborts when any listed identifier is absent from
+# the goal, so we must guard each callee individually (a helper called only inside
+# `(requires ...)` lives in `_h_req*` hypotheses, not the goal; `at *` reaches them).
+# local
+def xal_fmt_try_unfolds(callees: XalStrList, acc: str) -> str:
+    if (callees is None):
+        return acc
+    else:
+        return xal_fmt_try_unfolds(tail(callees), (acc + "(try unfold " + head(callees) + " at *); "))
+
 # Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
 def xal_try_emit_spec_theorem(lname, nm, params, pkinds, vfacts, reqs, ens, ret_k, vt0, tsigs, tenv, cg, nf, is_rec, has_reqs):
     if (ens is None):
@@ -14230,9 +14292,9 @@ def xal_try_emit_spec_theorem(lname, nm, params, pkinds, vfacts, reqs, ens, ret_
                     )(xal_collect_calls_loop(xal_append_fast(reqs, ens), tsigs, None))
                 )
                 proof_tac = (
-                    ("  fun_induction " + call_rhs + " <;> (try simp_all +zetaDelta) <;>\n" + "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+                    ("  fun_induction " + call_rhs + " <;> (try simp_all +zetaDelta) <;>\n" + "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
                     if al_truthy(is_rec)
-                    else ("  dsimp only [" + xal_join(unfold_callees, ", ") + "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+                    else ("  " + xal_fmt_try_unfolds(unfold_callees, "") + "\n" + "    first\n" + "    | rfl\n" + "    | omega\n" + "    | grind (splits := 32)\n" + "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
                 )
                 return ("set_option linter.unusedSimpArgs false in\n" + "theorem " + lname + "_spec" + sig_binders + " :\n" + "    let " + let_binder + " := " + call_rhs + "\n" + "    " + ens_prop + " := by\n" + proof_tac + "#print axioms " + lname + "_spec\n\n")
 
@@ -14461,10 +14523,11 @@ def xal_try_emit_typed_defun(d, tsigs, tenv, cg, nf, is_rec, in_mutual):
                             all_pstr = (tpstr if (rrstrs is None) else (xal_join(rrstrs, " ") if al_num_eq(al_len(tpstr), 0) else (tpstr + " " + xal_join(rrstrs, " "))))
                             rstr = xal_kind_lean_type(ret_k)
                             emit_body = tail(bres)
+                            tsimp_attr = ("@[simp] " if ((not al_truthy(is_rec)) and (al_len(emit_body) < 512)) else "")
                             tdef = (
-                                ("def " + lname + "_typed : " + rstr + " :=\n  " + emit_body + term_str + "\n\n")
+                                (tsimp_attr + "def " + lname + "_typed : " + rstr + " :=\n  " + emit_body + term_str + "\n\n")
                                 if al_num_eq(al_len(all_pstr), 0)
-                                else ("def " + lname + "_typed " + all_pstr + " : " + rstr + " :=\n  " + emit_body + term_str + "\n\n")
+                                else (tsimp_attr + "def " + lname + "_typed " + all_pstr + " : " + rstr + " :=\n  " + emit_body + term_str + "\n\n")
                             )
                             vlen_thm = (
                                 xal_try_emit_vlen_theorem(lname, nm, params, pkinds, vfacts, reqs, ret_vlen, vt0, tsigs_body, tenv1, cg, nf, has_reqs)
@@ -23139,6 +23202,86 @@ def xal_st_finish_thread(lean_bin, tmp_dir, prep, res_map, use_pre):
             else ("rc=" + str(rc) + " err=" + err + " out=" + out)
         ))
 
+# Prepares the W5 regression self-test covering (1) nested dependent-`if` auto-discharge
+# (`agent-check`, mirroring `tests/regress/w5_lean_dependent_if_spec.aln`) and (2) a
+# `requires`-only helper (`caller`/`helper`) that lives solely in `_h_req*` hypotheses.
+# Guards the W5 `unfold` -> per-callee guarded `(try unfold <c> at *);` fix so a helper
+# absent from the main goal never aborts the Lean 4 `_spec` tactic again.
+# !caps: !fs
+def xal_st_prep_dep_if_req(lean_bin, tmp_dir, use_pre):
+    if (lean_bin is None):
+        return [sym("skip")]
+    else:
+        src = (";; (1) Nested dependent-if (agent-check) auto-discharge.\n" + "(def strict-eq ((x i64)) -> i64\n" + "  (requires (and (>= x -2) (<= x 1)))\n" + "  (ensures (and (>= result 0) (<= result 1)))\n" + "  (if (= x 1) 1 0))\n" + "(def strict-neq ((x i64)) -> i64\n" + "  (requires (and (>= x -2) (<= x 1)))\n" + "  (ensures (and (>= result 0) (<= result 1)))\n" + "  (if (= x 0) 1 0))\n" + "(def agent-check ((fw i64) (mode i64)) -> i64\n" + "  (requires (and (and (>= fw -2) (<= fw 1)) (and (>= mode -2) (<= mode 1))))\n" + "  (ensures (and (>= result 0) (<= result 1)))\n" + "  (if (= (strict-eq fw) 1) (strict-neq mode) 0))\n" + ";; (2) Helper called ONLY inside (requires ...), never in the body/ensures.\n" + ";; With bare `unfold caller_typed helper_typed`, Lean 4 aborts because\n" + ";; `helper_typed` does not occur in the main goal; guarded per-callee\n" + ";; `(try unfold <c> at *);` emission must keep this `_spec` sorry-free.\n" + "(def helper ((x i64)) -> i64 (+ x 1))\n" + "(def caller ((x i64)) -> i64\n" + "  (requires (> (helper x) 0))\n" + "  (ensures (>= result 0))\n" + "  (if (>= x 0) x 0))\n")
+        pres = xal_parse_lisp(src)
+        if (head(pres) is None):
+            return [sym("done"), None, tail(pres)]
+        else:
+            ok, lean_code, dcnt, lcnt = xal_translate_program_opts(tail(pres), "W5DepIfReq", use_pre)
+            if (ok is None):
+                return [sym("done"), None, lean_code]
+            else:
+                lpath = (tmp_dir + "/w5_dep_if_req.lean")
+                has_agent = xal_str_contains_p(lean_code, "theorem agent_check_spec")
+                has_caller = xal_str_contains_p(lean_code, "theorem caller_spec")
+                has_try_unfold = xal_str_contains_p(lean_code, "try unfold")
+                extra_checks = ("\n-- W5 dependent-if + requires-only helper axiom verification\n" + "#print axioms W5DepIfReq.strict_eq_spec\n" + "#print axioms W5DepIfReq.strict_neq_spec\n" + "#print axioms W5DepIfReq.agent_check_spec\n" + "#print axioms W5DepIfReq.caller_spec\n")
+                full_lean = (lean_code + xal_st_lean_model_scope("W5DepIfReq") + extra_checks)
+                no_sorry_src = al_bool((not al_truthy(xal_str_contains_p(full_lean, "sorry"))))
+                write_file(lpath, full_lean)
+                return [
+                    sym("run"),
+                    [["w5_dep_if_req", lpath]],
+                    [lpath, dcnt, lcnt, has_agent, has_caller, has_try_unfold, no_sorry_src]
+                ]
+
+# Verifies the W5 nested-dependent-if and requires-only-helper `_spec` theorems pass Lean
+# with zero `sorryAx` and that the extractor emitted guarded `(try unfold ...);` tactics.
+# !caps: (!io !exec)
+def xal_st_finish_dep_if_req(lean_bin, tmp_dir, prep, res_map, use_pre):
+    tag = al_at(prep, 0)
+    if al_eq(tag, sym("skip")):
+        return xal_st_skip("w5-dep-if-req-lean4")
+    elif al_eq(tag, sym("done")):
+        return xal_st_report("w5-dep-if-req-lean4", al_at(prep, 1), al_at(prep, 2))
+    else:
+        st = al_at(prep, 2)
+        lpath = al_at(st, 0)
+        dcnt = al_at(st, 1)
+        lcnt = al_at(st, 2)
+        has_agent = al_at(st, 3)
+        has_caller = al_at(st, 4)
+        has_try_unfold = al_at(st, 5)
+        no_sorry_src = al_at(st, 6)
+        ex = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "w5_dep_if_req", lpath, use_pre)
+        rc = nth(0, ex)
+        out = nth(1, ex)
+        err = nth(2, ex)
+        no_sorry_ax = xal_st_no_sorry_ax_p(out, err)
+        no_warn = xal_st_no_warn_p(out, err)
+        pass_ = (
+            (
+                (
+                    (
+                        ((no_warn if al_truthy(no_sorry_ax) else None) if al_truthy(no_sorry_src) else None)
+                        if al_truthy(has_try_unfold)
+                        else None
+                    )
+                    if al_truthy(has_caller)
+                    else None
+                )
+                if al_truthy(has_agent)
+                else None
+            )
+            if al_num_eq(rc, 0)
+            else None
+        )
+        return xal_st_report("w5-dep-if-req-lean4", pass_, (
+            ("exit=0 sorry=0 theorems=4 defuns=" + str(dcnt) + " lean_lines=" + str(lcnt))
+            if al_truthy(pass_)
+            else ("rc=" + str(rc) + " agent=" + ("t" if al_truthy(has_agent) else "nil") + " caller=" + ("t" if al_truthy(has_caller) else "nil") + " try_unfold=" + ("t" if al_truthy(has_try_unfold) else "nil") + " no_sorry=" + ("t" if al_truthy(no_sorry_src) else "nil") + " no_warn=" + ("t" if al_truthy(no_warn) else "nil") + " err=" + err + " out=" + out)
+        ))
+
 # Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders.
 # !caps: !io
 def xal_st_callgraph_cycles():
@@ -25255,6 +25398,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, xal_st_prep_t9b_types(lean_bin, tmp_dir, use_pre), None, use_pre)
         k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, xal_st_prep_t9c_traits(lean_bin, tmp_dir, use_pre), None, use_pre)
         k23 = xal_st_kernel_trust_reject()
+        k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, xal_st_prep_dep_if_req(lean_bin, tmp_dir, use_pre), None, use_pre)
         return (
             (
                 (
@@ -25275,7 +25419,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                                             (
                                                                                 (
                                                                                     (
-                                                                                        (((k23 if al_truthy(k22) else None) if al_truthy(k21) else None) if al_truthy(k20) else None)
+                                                                                        (
+                                                                                            (((k24 if al_truthy(k23) else None) if al_truthy(k22) else None) if al_truthy(k21) else None)
+                                                                                            if al_truthy(k20)
+                                                                                            else None
+                                                                                        )
                                                                                         if al_truthy(k19)
                                                                                         else None
                                                                                     )
@@ -25379,7 +25527,8 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         p20 = xal_st_prep_t9a_types(lean_bin, tmp_dir, True)
         p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, True)
         p22 = xal_st_prep_t9c_traits(lean_bin, tmp_dir, True)
-        jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18], None)
+        p24 = xal_st_prep_dep_if_req(lean_bin, tmp_dir, True)
+        jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24], None)
         all_jobs = xal_st_prioritize_jobs(jobs, None, None)
         res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, True)
         k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, True)
@@ -25404,6 +25553,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, p21, res_map, True)
         k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, p22, res_map, True)
         k23 = xal_st_kernel_trust_reject()
+        k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, p24, res_map, True)
         return (
             (
                 (
@@ -25424,7 +25574,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                             (
                                                                                 (
                                                                                     (
-                                                                                        (((k23 if al_truthy(k22) else None) if al_truthy(k21) else None) if al_truthy(k20) else None)
+                                                                                        (
+                                                                                            (((k24 if al_truthy(k23) else None) if al_truthy(k22) else None) if al_truthy(k21) else None)
+                                                                                            if al_truthy(k20)
+                                                                                            else None
+                                                                                        )
                                                                                         if al_truthy(k19)
                                                                                         else None
                                                                                     )
@@ -25529,11 +25683,11 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     ms = xal_format_ms((sys_time_ns() - t0))
     print(
         ("SELF-TEST " + (
-            ("PASSED WITH 18 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
+            ("PASSED WITH 19 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
             if al_truthy(all_ok)
             else "FAILED"
         ) + " in " + ms + " ms" + (
-            " (18 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
             if (lean_bin is None)
             else ""
         ))

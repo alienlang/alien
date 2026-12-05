@@ -29727,6 +29727,8 @@ pub fn xa_be_a64_rt_data_pal(apple_p: Val) -> Val {
             vec![sym("u64"), 0],
             vec![sym("lbl"), "rt_lib_init_state"],
             vec![sym("u64"), 0],
+            vec![sym("lbl"), "rt_lib_err_active"],
+            vec![sym("u64"), 0],
             vec![sym("lbl"), "rt_lib_init_owner"],
             vec![sym("u64"), 0],
             vec![sym("lbl"), "rt_lib_tc_count"],

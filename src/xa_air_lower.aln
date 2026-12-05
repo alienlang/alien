@@ -652,6 +652,7 @@
       ((or (equal low "f64") (equal low "float")) "f64")
       ((equal low "pid") "pid")
       ((equal low "slice") "slice")
+      ((equal low "strbuf") "strbuf")
       ((or (equal low "closure") (equal low "fn") (equal low "function")) "closure")
       ((or (equal low "f64-vec") (equal low "i64-vec") (equal low "f32-vec")
            (equal low "i32-vec") (equal low "u8-vec") (equal low "bigint")
@@ -1673,6 +1674,7 @@
     ((equal hn "mapp") "map")
     ((equal hn "pidp") "pid")
     ((equal hn "slicep") "slice")
+    ((equal hn "strbufp") "strbuf")
     ((equal hn "functionp") "closure")
     ((equal hn "i64-vecp") "i64-vec")
     ((equal hn "f64-vecp") "f64-vec")
@@ -1780,6 +1782,17 @@
     ((equal hn "ffi-write-i64")    (list 3 3  "rt_ffi_write_i64" "ffi"))
     ((equal hn "ffi-read-f64")     (list 2 2  "rt_ffi_read_f64" "ffi"))
     ((equal hn "ffi-write-f64")    (list 3 3  "rt_ffi_write_f64" "ffi"))
+    ((equal hn "ffi-alloc-buf")    (list 1 1  "rt_ffi_alloc_buf" "ffi"))
+    ((equal hn "ffi-free-buf")     (list 2 2  "rt_ffi_free_buf" "ffi"))
+    ((equal hn "ffi-read-u8")      (list 2 2  "rt_ffi_read_u8" "ffi"))
+    ((equal hn "ffi-write-u8")     (list 3 3  "rt_ffi_write_u8" "ffi"))
+    ((equal hn "ffi-memcpy")       (list 3 3  "rt_ffi_memcpy" "ffi"))
+    ((equal hn "ffi-memset")       (list 3 3  "rt_ffi_memset" "ffi"))
+    ((equal hn "ffi-read-f64-vec")       (list 2 2  "rt_ffi_read_f64_vec" "ffi"))
+    ((equal hn "ffi-read-f64-vec-into!") (list 3 3  "rt_ffi_read_f64_vec_into" "ffi"))
+    ((equal hn "ffi-write-f64-vec")      (list 3 3  "rt_ffi_write_f64_vec" "ffi"))
+    ((equal hn "ffi-read-i64-vec")       (list 2 2  "rt_ffi_read_i64_vec" "ffi"))
+    ((equal hn "ffi-write-i64-vec")      (list 3 3  "rt_ffi_write_i64_vec" "ffi"))
     ((equal hn "cli-args")         (list 0 0  "rt_b_cli_args" "io"))
     ((equal hn "append-file")      (list 2 2  "rt_b_append_file" "fs-rw"))
     ((equal hn "__xa_b_f64")       (list 1 1  "rt_b_f64" nil))
@@ -1834,6 +1847,11 @@
     ((equal hn "sha256")           (list 1 1  "rt_b_sha256" nil))
     ((equal hn "sys-argv")         (list 0 0  "rt_b_sys_argv" "io"))
     ((equal hn "sys-time-ns")      (list 0 0  "rt_b_sys_time_ns" "io"))
+    ((equal hn "sys-fd-read-ptr")  (list 3 3  "rt_b_sys_fd_read_ptr" "io+ffi"))
+    ((equal hn "sys-fd-read-exact-ptr") (list 3 3 "rt_b_sys_fd_read_exact_ptr" "io+ffi"))
+    ((equal hn "sys-fd-write-ptr") (list 3 3  "rt_b_sys_fd_write_ptr" "io+ffi"))
+    ((equal hn "sys-fd-read-bytes") (list 2 2 "rt_b_sys_fd_read_bytes" "io"))
+    ((equal hn "sys-fd-write-bytes") (list 4 4 "rt_b_sys_fd_write_bytes" "io"))
     ((equal hn "write-file")       (list 2 2  "rt_b_write_file" "fs-rw"))
     ((equal hn "write-stdout")     (list 1 1  "rt_b_write_stdout" "io"))
     ((equal hn "xa-try")           (list 1 1  "rt_b_xa_try" "try"))
@@ -2456,6 +2474,8 @@
           (let ((g0 (car rguards)))
             (cond
               ((null g0) "any")
+              ;; strbuf has an inline AIR kind check but no compact trampoline code.
+              ((equal g0 "strbuf") 'unsupported)
               ((stringp g0) g0)
               (t 'unsupported))))
          (t 'unsupported)))
@@ -5316,7 +5336,7 @@
              (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
           ;; `!T` uniqueness: an update of a uniquely owned container writes in place
           ((and (or (eq tag 'prim-h) (eq tag 'prim-call-rt))
-                (fx= argc 3)
+                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-"))
                 (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
            (xa-air-l-eval-args args env 'prim-call-rt
              (list (xa-air-l-fbip-upd-lbl hn args env st) nil in-tail want-mv) kstk st))
@@ -5404,6 +5424,7 @@
 ;; Builtins always allocating a fresh container, mapped to its kind, else nil.
 (def xa-air-l-uniq-fresh-base (bn argc)
   (cond
+    ((and (fx= argc 1) (equal bn "strbuf-new")) "strbuf")
     ((equal bn "vec") "vec")
     ((and (or (equal bn "make-map") (equal bn "map")) (fx= argc 0)) "map")
     ((or (and (fx= argc 2) (equal bn "i64-vec-make")) (and (fx= argc 1) (equal bn "i64-vec-from-list"))) "i64-vec")
@@ -5422,6 +5443,7 @@
 ;; Argument index of the container an ownership-preserving update builtin returns, else -1.
 (def xa-air-l-uniq-upd-idx (bn argc)
   (cond
+    ((or (xa-strbuf-update-p bn argc) (and (fx= argc 1) (equal bn "strbuf-clear!"))) 0)
     ((and (fx= argc 3) (equal bn "f64-vec-axpy")) 2)
     ((and (fx= argc 3)
           (or (equal bn "put") (equal bn "vec-set") (equal bn "i64-vec-set") (equal bn "f64-vec-set")
@@ -5451,10 +5473,16 @@
               ((fx>= ui 0) (xa-air-l-uniq-expr-base (nth ui args) env st))
               (t nil)))))))))
 
-;; In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
+;; In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
 (def xa-air-l-fbip-upd-lbl (hn args env st)
   (let ((bn (xa-bi-name hn)))
     (cond
+      ((and (string-eq-at bn 0 "strbuf-")
+            (or (xa-strbuf-update-p bn (xa-list-len args))
+                (and (equal bn "strbuf-clear!") (fx= (xa-list-len args) 1))))
+       (if (equal (xa-air-l-uniq-expr-base (car args) env st) "strbuf")
+         (cat "rt_fbip" (sub (nth 1 (xa-builtin-info bn)) 4 (len (nth 1 (xa-builtin-info bn)))))
+         nil))
       ((equal bn "put")
        (let ((ub (xa-air-l-uniq-expr-base (car args) env st)))
          (cond
@@ -7501,6 +7529,7 @@
     ((equal pt "vec") (list '__xa_b_vecp var-sym))
     ((equal pt "map") (list '__xa_b_mapp var-sym))
     ((equal pt "slice") (list '__xa_b_slicep var-sym))
+    ((equal pt "strbuf") (list '__xa_b_strbufp var-sym))
     ((equal pt "pid") (list '__xa_b_pidp var-sym))
     ((equal pt "future") (list '__xa_b_futurep var-sym))
     ((equal pt "i64-vec") (list '__xa_b_i64-vecp var-sym))
@@ -7511,8 +7540,8 @@
     (t nil)))
 
 ;; Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-;; the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
-;; scalar `h.check`).
+;; the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
+;; scalar `h.check`, preserving the entry binding's ownership facts.
 (def xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
   (cond
     ((not (stringp pt)) nil)
@@ -7725,7 +7754,7 @@
   (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
     "__xa_b_fx<" "__xa_fixp" "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_<=" "__xa_b_fxand"
     "__xa_b_fxshr" "__xa_b_null" "__xa_b_f64p" "__xa_b_stringp" "__xa_b_symbolp" "__xa_b_pairp"
-    "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_pidp" "__xa_b_futurep"
+    "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_strbufp" "__xa_b_pidp" "__xa_b_futurep"
     "__xa_b_i64-vecp" "__xa_b_f64-vecp" "__xa_b_f32-vecp" "__xa_b_i32-vecp" "__xa_b_u8-vecp"
     "__xa_b_len"
     "__xa_b_error" "and" "or" "if" "let" "quote"
@@ -10221,7 +10250,8 @@
            ((or (equal rtn "rt_b_f64_to_str") (equal rtn "rt_b_str")
                 (equal rtn "rt_str_append2") (equal rtn "rt_b_string_append")
                 (equal rtn "rt_b_number_to_string") (equal rtn "rt_b_symbol_to_string")
-                (equal rtn "rt_b_mmap_file") (equal rtn "rt_b_read_file") (equal rtn "rt_b_bytes_concat"))
+                (equal rtn "rt_b_mmap_file") (equal rtn "rt_b_read_file") (equal rtn "rt_b_bytes_concat")
+                (equal rtn "rt_b_strbuf_to_str"))
             "string")
            ((or (equal rtn "rt_b_vec") (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set"))
             "vec")
@@ -10233,7 +10263,9 @@
                 (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_f64_vec_len")
                 (equal rtn "rt_b_vec_len") (equal rtn "rt_b_string_length")
                 (equal rtn "rt_b_bytes_skip_ws") (equal rtn "rt_b_bytes_scan_atom")
-                (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_u32_at"))
+                (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_u32_at")
+                (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_json_special")
+                (equal rtn "rt_b_bytes_skip_json_ws") (equal rtn "rt_b_strbuf_len"))
             "fix")
            (t nil))))
       (t nil))))
@@ -10632,6 +10664,7 @@
     ((equal k "future")         (cons 'subtags (list 176)))
     ((equal k "i32-vec")        (cons 'subtags (list 184)))
     ((equal k "slice")          (cons 'subtags (list 200)))
+    ((equal k "strbuf")         (cons 'subtags (list 208)))
     ((equal k "f64")            (cons 'subtags (list 216)))
     ((equal k "hnode")          (cons 'subtags (list 232)))
     ((equal k "u8-vec")         (cons 'subtags (list 248)))

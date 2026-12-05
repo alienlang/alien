@@ -8471,7 +8471,7 @@ func xaAirRtW1nRoutines() any {
 						[]any{
 							alSym("progn"),
 							[]any{alSym("call-void"), "rt_err_not_num"},
-							[]any{alSym("ret"), []any{alSym("f"), 0.0}},
+							[]any{alSym("ret"), []any{alSym("bits->f64"), 0}},
 						},
 					},
 					[]any{
@@ -10641,7 +10641,7 @@ func xaAirRtW1nRoutines() any {
 						[]any{alSym("x"), alSym("f64"), alSym("x_in")},
 						[]any{alSym("k"), alSym("i64"), alSym("k_in")},
 						[]any{alSym("two64"), alSym("f64"), []any{alSym("bits->f64"), 4895412794951729152}},
-						[]any{alSym("two"), alSym("f64"), []any{alSym("f"), 2.0}},
+						[]any{alSym("two"), alSym("f64"), []any{alSym("bits->f64"), 4611686018427387904}},
 					},
 					[]any{
 						alSym("while"),
