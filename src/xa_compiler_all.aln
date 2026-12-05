@@ -202451,9 +202451,10 @@ ED U2 ^ !ED0 xA8w
 ;;; Pure Stage-0 compliant compiler module (xa-acr-dio-* prefix, zero non-tail
 ;;; direct self-recursion, no stock edits). Provides:
 ;;;   - Bounded dirty I/O worker pool (ALIEN_ACR_DIRTY_WORKERS base, default 2, 1..16) that grows
-;;;     by one worker (up to 64) while workers sit blocked on idle subprocess pipes, stdin or a slow SHM
-;;;     ring server; at most 56 workers run blocking-class jobs (read-line, proc-read-line, proc-wait,
-;;;     shm-ring-call waits), so unblocking jobs (proc-write) always find capacity even at the cap
+;;;     by one worker (up to 64) while workers sit blocked on idle subprocess pipes, child waits, stdin or
+;;;     a slow SHM ring server; at most 56 workers run blocking-class jobs (read-line, sys-exec,
+;;;     proc-read-line, proc-wait, shm-ring-call waits), so unblocking jobs (write-file, proc-write) always
+;;;     find capacity even at the cap
 ;;;   - Linux epoll_create1 / epoll_ctl / epoll_wait / eventfd2 ASM syscall stubs
 ;;;   - Nonblocking rt_acr_epoll_wait_fd(fd, events, timeout_ms) -> i64
 ;;;   - GC-safe off-heap dirty-pool wrappers for blocking filesystem builtins:
@@ -203271,6 +203272,8 @@ ED U2 ^ !ED0 xA8w
                 (err_used i64 0)
                 (err_cap i64 65536)
                 (grow_rc i64 0)
+                (scnt i64 (sym-addr "acr_dio_slow"))
+                (blocked i64 0)
                 (pfd i64 (ptr->i64 (alloca 24)))
                 (ts i64 (ptr->i64 (alloca 16)))
                 (wst i64 (ptr->i64 (alloca 8))))
@@ -203298,6 +203301,15 @@ ED U2 ^ !ED0 xA8w
                 (let ((prc i64 (sys ppoll pfd 3 ts 0 8)))
                   (if (== prc -4) (continue))
                   (if (< prc 0) (break))
+                  ;; Count an idle subprocess as slow and grow the pool so an unblocking dirty job never deadlocks.
+                  (if (== prc 0)
+                    (progn
+                      (if (== blocked 0)
+                        (progn
+                          (set! blocked 1)
+                          (xadd i64 (i64->ptr scnt) 0 1)))
+                      (call-void "rt_acr_dio_maybe_grow")
+                      (continue)))
                   (if (and (!= in_open 0) (!= (and (zext i64 (load i16 (i64->ptr pfd) 22)) 65535) 0))
                     (let ((rem_in i64 (- sin_len sin_off)))
                       (if (<= rem_in 0)
@@ -203336,6 +203348,7 @@ ED U2 ^ !ED0 xA8w
                           (if (<= rrc 0)
                             (progn (sys-void close err_rd) (set! err_open 0))
                             (set! err_used (+ err_used rrc))))))))))
+            (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
             (if (!= in_open 0) (sys-void close in_wr))
             (if (!= out_open 0) (sys-void close out_rd))
             (if (!= err_open 0) (sys-void close err_rd))
@@ -203396,19 +203409,53 @@ ED U2 ^ !ED0 xA8w
     ;; Wait until child pid exits (WNOWAIT keeps pid pinned as a non-reusable zombie), unpublish own job+120,
     ;; wait for any concurrent proc-read-line/proc-write jobs on slot (if slot >= 0) to unpublish and drop
     ;; their slot reference, then reap pid via wait4 with zero PID-reuse kill hazard.
+    ;; A running child is polled with nonblocking waitid in 1 ms slices for its first 20 ms, then in 10 ms
+    ;; slices. As in rt_acr_dio_wait_fd, the worker counts as slow (acr_dio_slow) and grows the pool on each
+    ;; poll only after a full idle 20 ms: a child that closed stdout can never deadlock the dirty pool, while
+    ;; one that is merely exiting adds no worker and is reaped within about 1 ms.
     (routine "rt_acr_dio_reap_child" ((job i64) (pid i64) (wst i64) (slot i64)) -> (i64)
       (attrs noguard)
       (let ((si i64 (ptr->i64 (alloca 128)))
+            (ts i64 (ptr->i64 (alloca 16)))
+            (scnt i64 (sym-addr "acr_dio_slow"))
+            (blocked i64 0)
+            (idle i64 0)
             (wrc i64 0))
-        (while (== (sys waitid 1 pid si 16777220 0) -4) (set! pid pid))
+        (store i64 (i64->ptr ts) 0 0)
+        (while (== 1 1)
+          (store i32 (i64->ptr si) 0 (trunc i32 0))
+          (store i32 (i64->ptr si) 16 (trunc i32 0))
+          ;; WEXITED (4) | WNOWAIT (16777216) | WNOHANG (1) = 16777221, same on x86-64 and AArch64.
+          (let ((rc i64 (sys waitid 1 pid si 16777221 0)))
+            (if (== rc -4) (continue))
+            (if (< rc 0) (break))
+            (if (!= (sext i64 (load i32 (i64->ptr si) 0)) 0) (break)))
+          (if (>= idle 20000000)
+            (progn
+              (if (== blocked 0)
+                (progn
+                  (set! blocked 1)
+                  (xadd i64 (i64->ptr scnt) 0 1)))
+              (call-void "rt_acr_dio_maybe_grow")))
+          (let ((slice i64 (if (< idle 20000000) 1000000 10000000)))
+            (store i64 (i64->ptr ts) 8 slice)
+            (sys-void nanosleep ts 0)
+            (set! idle (+ idle slice))))
         (call-void "rt_acr_dio_unpublish_child" job)
         (if (>= slot 0)
-          (let ((ref_addr i64 (+ (sym-addr "acr_dio_proc_refs") (shl slot 3)))
-                (ts i64 (ptr->i64 (alloca 16))))
-            (store i64 (i64->ptr ts) 0 0)
+          (let ((ref_addr i64 (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))))
             (store i64 (i64->ptr ts) 8 1000000)
             (while (> (load-acq i64 (i64->ptr ref_addr) 0) 0)
-              (sys-void nanosleep ts 0))))
+              (if (>= idle 20000000)
+                (progn
+                  (if (== blocked 0)
+                    (progn
+                      (set! blocked 1)
+                      (xadd i64 (i64->ptr scnt) 0 1)))
+                  (call-void "rt_acr_dio_maybe_grow")))
+              (sys-void nanosleep ts 0)
+              (set! idle (+ idle 1000000)))))
+        (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
         (while (== 1 1)
           (set! wrc (sys wait4 pid wst 0 0))
           (if (!= wrc -4) (break)))
@@ -204073,13 +204120,13 @@ ED U2 ^ !ED0 xA8w
               (store-rel i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0 (+ nw 1))))
           (call-void "rt_spin_unlock" lk))))
 
-    ;; Return 1 for job ops that may wait indefinitely on external readiness: OP 14 read-line, OP 18
-    ;; proc-read-line and OP 19 proc-wait (the jobs that proc-write / close typically unblock), and OP 20
-    ;; shm-ring-call waits on another process's ring server (up to the call's timeout).
+    ;; Return 1 for job ops that may wait indefinitely on external readiness: OP 14 read-line, OP 15
+    ;; sys-exec, OP 18 proc-read-line and OP 19 proc-wait (jobs that write-file / proc-write / close
+    ;; unblock), and OP 20 shm-ring-call waits on another process's ring server (up to the call's timeout).
     (routine "rt_acr_dio_job_blocking" ((job i64)) -> (i64)
       (attrs noguard)
       (let ((op i64 (load i64 (i64->ptr job) 16)))
-        (ret (if (or (== op 14) (or (== op 18) (or (== op 19) (== op 20)))) 1 0))))
+        (ret (if (or (== op 14) (or (== op 15) (or (== op 18) (or (== op 19) (== op 20))))) 1 0))))
 
     ;; Dirty I/O worker OS thread loop: takes the oldest runnable job from the FIFO futex queue, executes it
     ;; and wakes the actor. Blocking-class jobs are skipped (left queued in order) while 56 already run, so at
