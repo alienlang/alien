@@ -9,19 +9,17 @@
 
 ;; Find a function by name in an AIR module's function list.
 (def ws2-find-fn (fns nm)
-  (if (null fns)
-    nil
-    (if (equal (xa-air-fn-name (car fns)) nm)
-      (car fns)
-      (ws2-find-fn (cdr fns) nm))))
+  (cond
+    ((null fns) nil)
+    ((equal (xa-air-fn-name (car fns)) nm) (car fns))
+    (t (ws2-find-fn (cdr fns) nm))))
 
 ;; Scan instructions in a single block vector for a predicate (fn (inst) -> bool).
 (def ws2-insts-any-p (insts i n pred)
-  (if (fx>= i n)
-    nil
-    (if (funcall pred (at insts i))
-      t
-      (ws2-insts-any-p insts (fx+ i 1) n pred))))
+  (cond
+    ((fx>= i n) nil)
+    ((funcall pred (at insts i)) t)
+    (t (ws2-insts-any-p insts (fx+ i 1) n pred))))
 
 ;; Scan all blocks in a function for any instruction matching pred.
 (def ws2-fn-inst-any-p (fn pred)
@@ -41,11 +39,10 @@
 
 ;; Scan all functions in a module for any instruction matching pred; returns matching fn name or nil.
 (def ws2-mod-find-inst (fns pred)
-  (if (null fns)
-    nil
-    (if (ws2-fn-inst-any-p (car fns) pred)
-      (xa-air-fn-name (car fns))
-      (ws2-mod-find-inst (cdr fns) pred))))
+  (cond
+    ((null fns) nil)
+    ((ws2-fn-inst-any-p (car fns) pred) (xa-air-fn-name (car fns)))
+    (t (ws2-mod-find-inst (cdr fns) pred))))
 
 ;; Check whether an instruction is a raw Linux l.sys op.
 (def ws2-inst-is-sys-p (ins)
@@ -190,9 +187,10 @@
                     "rt_ffi_cleanup_unwind" "rt_ffi_set_last_err" "rt_ffi_ptr_add"
                     "rt_ffi_read_bytes" "rt_ffi_write_bytes" "rt_ffi_read_str" "rt_ffi_read_cstr"
                     "rt_ffi_read_i64" "rt_ffi_write_i64" "rt_ffi_read_f64" "rt_ffi_write_f64"))
-         (req-lib '("rt_lib_abi_version" "rt_lib_ensure_init_locked" "rt_lib_init"
+         (req-lib '("rt_lib_abi_version" "rt_lib_ensure_init" "rt_lib_do_init" "rt_lib_init"
                     "rt_lib_attach_tc" "rt_lib_tc_free" "rt_lib_tc_destroy"
-                    "rt_lib_thread_detach" "rt_lib_shutdown" "rt_lib_last_error")))
+                    "rt_lib_thread_detach" "rt_lib_shutdown" "rt_lib_last_error"
+                    "rt_pal_spawn_thread" "rt_lib_stop_threads" "rt_lib_stop_pool" "rt_lib_reap_all")))
     ;; Verify core AIR module too.
     (ws2-assert (not (null (nth 0 (xa-air-verify-mod-opts m-core t)))) "core mod AIR verify")
     ;; Verify all required routines exist on all 4 targets.

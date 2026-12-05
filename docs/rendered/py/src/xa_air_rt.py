@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 303 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 306 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13785,8 +13785,38 @@ def xa_air_rt_raw_filter_forms(forms, visited, acc):
         else:
             return xa_air_rt_raw_filter_forms(tail(forms), visited, cons(f, acc))
 
+# Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
+def xa_air_rt_static_target_p(target):
+    return al_bool((not (xa_air_rt_in_list_p("static", xa_air_rt_target_chain(target)) is None)))
+
+# Maps every label declared by a PAL data form list to t.
+def xa_air_rt_pal_data_label_set(ds, m):
+    if (ds is None):
+        return m
+    else:
+        return xa_air_rt_pal_data_label_set(tail(ds), xa_sb_put(nth(1, head(ds)), True, m))
+
+# Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+# strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+# references them, so they never enter a static binary.
+def xa_air_rt_drop_pal_data(forms, pal_m, acc):
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        return xa_air_rt_drop_pal_data(tail(forms), pal_m, (
+            acc
+            if (pairp(f) and
+                al_equal(xa_air_rt_kw_str(head(f)), "data") and
+                pairp(tail(f)) and
+                stringp(nth(1, f)) and
+                al_truthy(xa_sb_has_p(nth(1, f), pal_m)))
+            else cons(f, acc)
+        ))
+
 # Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
-# so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+# so callers can lower the kept routines lazily (e.g. inside parallel codegen workers). Static targets also drop
+# the PAL-only data forms.
 def xa_air_rt_shaken_raw_from_refs(target, u_refs, extra_roots):
     forms = xa_air_rt_full_merged_forms()
     maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
@@ -13828,7 +13858,12 @@ def xa_air_rt_shaken_raw_from_refs(target, u_refs, extra_roots):
     wl0 = xa_rev_prepend(err_roots, xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs)))
     bclo_tbl = xa_air_rt_bclo_table()
     visited = xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl)
-    kept_forms = xa_air_rt_raw_filter_forms(forms, visited, None)
+    kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
+    kept_forms = (
+        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), None)
+        if al_truthy(xa_air_rt_static_target_p(target))
+        else kept_forms0
+    )
     dr = xa_air_rt_split_mod_items(kept_forms, None, None)
     return [head(dr), tail(dr), sigs, lbl_map]
 

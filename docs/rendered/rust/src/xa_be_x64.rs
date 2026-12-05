@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 831 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 832 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -28951,6 +28951,9 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, alien_f
     let l_dn_ok = concat(".Ltramp_dnok_", c_sym);
     let l_pr_er = concat(".Ltramp_prer_", c_sym);
     let l_dn_er = concat(".Ltramp_dner_", c_sym);
+    let l_cb_zero = concat(".Ltramp_cbz_", c_sym);
+    let l_cb_chk = concat(".Ltramp_cbc_", c_sym);
+    let l_cb_push = concat(".Ltramp_cbp_", c_sym);
     let a0 = vec![
         vec![9, "rt_lib_enter"],
         vec![96, 4, 104, 7],
@@ -29004,16 +29007,42 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, alien_f
     let a3 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a2);
     let a4 = {
         let __th_1 = a3;
-        let __th_2 = cons(vec![150, 208, 0], __th_1);
-        let __th_3 = cons(vec![150, 63392, 0], __th_2);
-        let __th_4 = cons(vec![150, 320, 3], __th_3);
-        let __th_5 = cons(vec![150, 200, 0], __th_4);
-        let __th_6 = cons(vec![150, 224, 0], __th_5);
-        let __th_7 = cons(vec![150, 70048, 0], __th_6);
-        let __th_8 = cons(vec![71, 344, 5], __th_7);
-        let __th_9 = cons(vec![71, 352, 4], __th_8);
-        let __th_10 = cons(vec![15, 11, l_catch], __th_9);
-        cons(vec![71, 360, 11], __th_10)
+        let __th_2 = cons(vec![150, 63392, 0], __th_1);
+        let __th_3 = cons(vec![150, 320, 3], __th_2);
+        let __th_4 = cons(vec![150, 200, 0], __th_3);
+        let __th_5 = cons(vec![150, 224, 0], __th_4);
+        let __th_6 = cons(vec![150, 70048, 0], __th_5);
+        let __th_7 = cons(vec![71, 344, 5], __th_6);
+        let __th_8 = cons(vec![71, 352, 4], __th_7);
+        let __th_9 = cons(vec![15, 11, l_catch], __th_8);
+        let __th_10 = cons(vec![71, 360, 11], __th_9);
+        let __th_11 = cons(vec![70, 1, 208], __th_10);
+        let __th_12 = cons(vec![10, 1, 0], __th_11);
+        let __th_13 = cons(vec![5, "e", l_cb_zero], __th_12);
+        let __th_14 = cons(vec![14, 2, 1, 32], __th_13);
+        let __th_15 = cons(vec![70, 0, 0], __th_14);
+        let __th_16 = cons(vec![11, 0, 63392], __th_15);
+        let __th_17 = cons(vec![22, 2, 0], __th_16);
+        let __th_18 = cons(vec![5, "ne", l_cb_chk], __th_17);
+        let __th_19 = cons(vec![70, 2, 0], __th_18);
+        let __th_20 = cons(vec![11, 2, 66624], __th_19);
+        let __th_21 = cons(vec![7, l_cb_push], __th_20);
+        let __th_22 = cons(vec![0, l_cb_chk], __th_21);
+        let __th_23 = cons(vec![70, 0, 0], __th_22);
+        let __th_24 = cons(vec![11, 0, 69632], __th_23);
+        let __th_25 = cons(vec![22, 2, 0], __th_24);
+        let __th_26 = cons(vec![5, "ae", "rt_err_catch_depth"], __th_25);
+        let __th_27 = cons(vec![7, l_cb_push], __th_26);
+        let __th_28 = cons(vec![0, l_cb_zero], __th_27);
+        let __th_29 = cons(vec![70, 2, 0], __th_28);
+        let __th_30 = cons(vec![11, 2, 8704], __th_29);
+        let __th_31 = cons(vec![0, l_cb_push], __th_30);
+        let __th_32 = cons(vec![3, 2, 0, 1], __th_31);
+        let __th_33 = cons(vec![3, 2, 8, 5], __th_32);
+        let __th_34 = cons(vec![3, 2, 16, 4], __th_33);
+        let __th_35 = cons(vec![15, 0, "rt_bad_ret"], __th_34);
+        let __th_36 = cons(vec![3, 2, 24, 0], __th_35);
+        cons(vec![71, 208, 2], __th_36)
     };
     let a5 = xa_be_x64_tramp_marshal_args(params, 0, 0, 0, outer_off, a4);
     let a6 = xa_be_x64_tramp_load_alien_args(0, nparams, a5);
@@ -29157,7 +29186,7 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
         vec![21],
         vec![0, ".Lrt_lib_enter_prctl"],
         vec![4, 0, 158],
-        vec![4, 7, 4099],
+        vec![4, 7, 4100],
         vec![1, 6, 4],
         vec![11, 6, 8],
         vec![53],
@@ -29194,7 +29223,7 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
         vec![7, ".Lrt_init_gs_done"],
         vec![0, ".Lrt_init_gs_prctl"],
         vec![4, 0, 158],
-        vec![4, 7, 4099],
+        vec![4, 7, 4100],
         vec![1, 6, 4],
         vec![53],
         vec![4, 0, 158],
@@ -29202,6 +29231,8 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
         vec![2, 6, 4, 8],
         vec![53],
         vec![0, ".Lrt_init_gs_done"],
+        vec![2, 2, 4, 0],
+        vec![71, 70032, 2],
         vec![70, 12, 70016],
         vec![70, 13, 70024],
         vec![4, 3, 7],
@@ -29262,6 +29293,80 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
     ]
 }
 
+/// Emit the C-ABI `rt_thr_pthread_start(desc)` start routine that Linux --lib/.o runtime threads (pool workers,
+/// actors, node readers) enter from pthread_create. desc is the {entry, arg, tc, host_gs} block rt_pal_spawn_thread
+/// wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
+/// host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
+/// restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
+/// scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
+/// through glibc (TLS destructors, stack accounting) and stays joinable.
+pub fn xa_be_x64_emit_pthread_start_tramp() -> Val {
+    vec![
+        vec![0, "rt_thr_pthread_start"],
+        vec![18, 3],
+        vec![18, 5],
+        vec![18, 12],
+        vec![18, 13],
+        vec![18, 14],
+        vec![18, 15],
+        vec![12, 4, 24],
+        vec![3, 4, 8, 7],
+        vec![2, 3, 7, 16],
+        vec![3, 3, 0, 3],
+        vec![2, 0, 7, 24],
+        vec![3, 3, 70032, 0],
+        vec![16, 11, "rt_has_fsgsbase"],
+        vec![10, 11, 0],
+        vec![5, "e", ".Lrt_thr_start_prctl"],
+        vec![178, 3],
+        vec![7, ".Lrt_thr_start_gs"],
+        vec![0, ".Lrt_thr_start_prctl"],
+        vec![4, 0, 158],
+        vec![4, 7, 4097],
+        vec![1, 6, 3],
+        vec![53],
+        vec![0, ".Lrt_thr_start_gs"],
+        vec![70, 12, 16],
+        vec![70, 13, 24],
+        vec![70, 0, 504],
+        vec![10, 0, 0],
+        vec![5, "ne", ".Lrt_thr_start_slok"],
+        vec![1, 0, 4],
+        vec![12, 0, 262144],
+        vec![71, 504, 0],
+        vec![0, ".Lrt_thr_start_slok"],
+        vec![2, 10, 4, 8],
+        vec![2, 0, 10, 0],
+        vec![2, 7, 10, 8],
+        vec![4, 5, 0],
+        vec![4, 3, 7],
+        vec![4, 14, 7],
+        vec![4, 15, 7],
+        vec![59, 0],
+        vec![70, 3, 0],
+        vec![2, 6, 3, 70032],
+        vec![16, 11, "rt_has_fsgsbase"],
+        vec![10, 11, 0],
+        vec![5, "e", ".Lrt_thr_end_prctl"],
+        vec![178, 6],
+        vec![7, ".Lrt_thr_end_gs"],
+        vec![0, ".Lrt_thr_end_prctl"],
+        vec![4, 0, 158],
+        vec![4, 7, 4097],
+        vec![53],
+        vec![0, ".Lrt_thr_end_gs"],
+        vec![11, 4, 24],
+        vec![19, 15],
+        vec![19, 14],
+        vec![19, 13],
+        vec![19, 12],
+        vec![19, 5],
+        vec![19, 3],
+        vec![163, 0, 0],
+        vec![21]
+    ]
+}
+
 /// Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
 pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val) -> Val {
     let a0 = vec![
@@ -29291,7 +29396,7 @@ pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val) -> Val {
         vec![7, ".Lx64_cmain_gs_ok"],
         vec![0, ".Lx64_cmain_prctl"],
         vec![4, 0, 158],
-        vec![4, 7, 4099],
+        vec![4, 7, 4100],
         vec![1, 6, 4],
         vec![11, 6, 16],
         vec![53],

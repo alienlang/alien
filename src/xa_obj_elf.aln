@@ -83,16 +83,63 @@
 ;; Return the symbol kind (func or obj) of a symbol definition record.
 (def xa-obj-sym-kind (s) (nth 4 s))
 
+;; Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
+;; jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
+(def xa-obj-lbl-name (lbl)
+  (if (stringp lbl) lbl (cat ".Lxa_blk_" (str lbl))))
+
+;; Return the section offset recorded for lbl in a label map whose values are offsets or (offset . extra) pairs.
+(def xa-obj-lbl-off (m lbl)
+  (let ((info (get m lbl)))
+    (if (pairp info) (car info) info)))
+
+;; Add one local def for numeric block label nm (text if text-m holds it, else data) unless seen already.
+(def xa-obj-num-lbl-def (nm text-m data-m seen defs)
+  (cond
+    ((has seen nm) defs)
+    ((has text-m nm) (cons (xa-obj-mk-sym (xa-obj-lbl-name nm) 'text (xa-obj-lbl-off text-m nm) 0 'func) defs))
+    ((has data-m nm) (cons (xa-obj-mk-sym (xa-obj-lbl-name nm) 'data (xa-obj-lbl-off data-m nm) 0 'obj) defs))
+    (t (error (cat "xa-obj: relocation against undefined block label " (str nm))))))
+
+;; Rename numeric block-label targets of text relocations to `.Lxa_blk_<n>`, collecting one local def per label.
+;; Returns (renamed-relocs new-defs seen).
+(def xa-obj-map-num-trelocs (rels text-m data-m seen defs acc)
+  (if (null rels)
+    (list (reverse acc) defs seen)
+    (let* ((r (car rels))
+           (nm (xa-obj-tr-sname r)))
+      (if (stringp nm)
+        (xa-obj-map-num-trelocs (cdr rels) text-m data-m seen defs (cons r acc))
+        (xa-obj-map-num-trelocs (cdr rels) text-m data-m (put seen nm t)
+          (xa-obj-num-lbl-def nm text-m data-m seen defs)
+          (cons (xa-obj-mk-treloc (xa-obj-tr-off r) (xa-obj-tr-kind r) (xa-obj-tr-skind r)
+                  (xa-obj-lbl-name nm) (xa-obj-tr-addend r) (xa-obj-tr-nextoff r))
+                acc))))))
+
+;; Data-relocation twin of xa-obj-map-num-trelocs. Returns (renamed-relocs new-defs seen).
+(def xa-obj-map-num-drelocs (rels text-m data-m seen defs acc)
+  (if (null rels)
+    (list (reverse acc) defs seen)
+    (let* ((r (car rels))
+           (nm (xa-obj-dr-sname r)))
+      (if (stringp nm)
+        (xa-obj-map-num-drelocs (cdr rels) text-m data-m seen defs (cons r acc))
+        (xa-obj-map-num-drelocs (cdr rels) text-m data-m (put seen nm t)
+          (xa-obj-num-lbl-def nm text-m data-m seen defs)
+          (cons (xa-obj-mk-dreloc (xa-obj-dr-off r) (xa-obj-dr-skind r) (xa-obj-lbl-name nm) (xa-obj-dr-addend r))
+                acc))))))
+
 ;; Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator.
 (def xa-obj-elf-push-u16 (v acc)
   (cons (fxand (fxshr v 8) 255) (cons (fxand v 255) acc)))
 
 ;; Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
 (def xa-obj-elf-push-u32 (v acc)
-  (let* ((a0 (cons (fxand v 255) acc))
-         (a1 (cons (fxand (fxshr v 8) 255) a0))
-         (a2 (cons (fxand (fxshr v 16) 255) a1)))
-    (cons (fxand (fxshr v 24) 255) a2)))
+  (->> acc
+    (cons (fxand v 255))
+    (cons (fxand (fxshr v 8) 255))
+    (cons (fxand (fxshr v 16) 255))
+    (cons (fxand (fxshr v 24) 255))))
 
 ;; Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
 (def xa-obj-elf-push-u64 (v acc)
@@ -225,11 +272,11 @@
 
 ;; Verify no external symbol collides with a defined global symbol.
 (def xa-obj-elf-check-exts (exts gseen)
-  (if (null exts)
-    t
-    (if (has gseen (car exts))
-      (error (cat "xa-obj-elf-emit: external symbol collides with global definition: " (car exts)))
-      (xa-obj-elf-check-exts (cdr exts) gseen))))
+  (cond
+    ((null exts) t)
+    ((has gseen (car exts))
+     (error (cat "xa-obj-elf-emit: external symbol collides with global definition: " (car exts))))
+    (t (xa-obj-elf-check-exts (cdr exts) gseen))))
 
 ;; Intern a symbol name into the .strtab builder state (off-map . (next-off . rev-bytes)).
 (def xa-obj-elf-strtab-add (s st)
@@ -318,30 +365,30 @@
          (addend (xa-obj-tr-addend r))
          (nextoff (xa-obj-tr-nextoff r))
          (delta (if (fx> nextoff off) (fx- nextoff off) 4)))
-    (if (or (< off 0) (> (+ off 4) text-sz))
-      (error (cat "xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " (str off)))
-      (cond
-        ((or (eq kind 'x64-plt32) (equal kind "x64-plt32"))
-         (if (or (eq skind 'ext) (equal skind "ext"))
-           (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
-                  (ra (fx- addend delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off sidx 4 ra acc))
-           (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
-                  (ra (fx- (+ (cdr lr) addend) delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off (car lr) 4 ra acc))))
-        ((or (eq kind 'x64-pc32) (equal kind "x64-pc32"))
-         (if (or (eq skind 'ext) (equal skind "ext"))
-           (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
-                  (ra (fx- addend delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off sidx 2 ra acc))
-           (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
-                  (ra (fx- (+ (cdr lr) addend) delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off (car lr) 2 ra acc))))
-        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind))))))))
+    (cond
+      ((or (< off 0) (> (+ off 4) text-sz))
+       (error (cat "xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " (str off))))
+      ((or (eq kind 'x64-plt32) (equal kind "x64-plt32"))
+       (if (or (eq skind 'ext) (equal skind "ext"))
+         (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
+                (ra (fx- addend delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off sidx 4 ra acc))
+         (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+                (ra (fx- (+ (cdr lr) addend) delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off (car lr) 4 ra acc))))
+      ((or (eq kind 'x64-pc32) (equal kind "x64-pc32"))
+       (if (or (eq skind 'ext) (equal skind "ext"))
+         (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
+                (ra (fx- addend delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off sidx 2 ra acc))
+         (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+                (ra (fx- (+ (cdr lr) addend) delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off (car lr) 2 ra acc))))
+      (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))))
 
 ;; Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
 (def xa-obj-elf-emit-a64-treloc (r text-sz local-m ext-idx-m acc)
@@ -437,7 +484,7 @@
     (xa-obj-elf-push-u16 0)                  ;; e_phnum
     (xa-obj-elf-push-u16 64)                 ;; e_shentsize
     (xa-obj-elf-push-u16 shnum)              ;; e_shnum = 10
-    (xa-obj-elf-push-u16 shstrndx)))         ;; e_shstrndx = 8
+    (xa-obj-elf-push-u16 shstrndx))) ;; e_shstrndx = 8
 
 ;; Encode one 64-byte Elf64_Shdr entry onto reversed byte accumulator.
 (def xa-obj-elf-push-shdr (sh-name sh-type sh-flags sh-addr sh-off sh-size sh-link sh-info sh-align sh-entsz acc)

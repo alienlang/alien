@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 303 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 306 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -18960,8 +18960,49 @@ func xaAirRtRawFilterForms(forms any, visited any, acc any) any {
 	}
 }
 
+// Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
+func xaAirRtStaticTargetP(target any) any {
+	return (!(xaAirRtInListP("static", xaAirRtTargetChain(target)) == nil))
+}
+
+// Maps every label declared by a PAL data form list to t.
+func xaAirRtPalDataLabelSet(ds any, m any) any {
+	if (ds == nil) {
+		return m
+	} else {
+		return xaAirRtPalDataLabelSet(alTail(ds), xaSbPut(nth(1, alHead(ds)), true, m))
+	}
+}
+
+// Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+// strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+// references them, so they never enter a static binary.
+func xaAirRtDropPalData(forms any, palM any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		return xaAirRtDropPalData(
+			alTail(forms),
+			palM,
+			func() any {
+				if (pairp(f) &&
+					alEqual(xaAirRtKwStr(alHead(f)), "data") &&
+					pairp(alTail(f)) &&
+					stringp(nth(1, f)) &&
+					alTruthy(xaSbHasP(nth(1, f), palM))) {
+					return acc
+				} else {
+					return alCons(f, acc)
+				}
+			}(),
+		)
+	}
+}
+
 // Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
-// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers). Static targets also drop
+// the PAL-only data forms.
 func xaAirRtShakenRawFromRefs(target any, uRefs any, extraRoots any) any {
 	forms := xaAirRtFullMergedForms()
 	maps := xaAirRtRawBuildMapsAndLbls(
@@ -19010,7 +19051,8 @@ func xaAirRtShakenRawFromRefs(target any, uRefs any, extraRoots any) any {
 	wl0 := xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
 	bcloTbl := xaAirRtBcloTable()
 	visited := xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
-	keptForms := xaAirRtRawFilterForms(forms, visited, nil)
+	keptForms0 := xaAirRtRawFilterForms(forms, visited, nil)
+	keptForms := func() any { if alTruthy(xaAirRtStaticTargetP(target)) { return xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), map[any]any{}), nil) }; return keptForms0 }()
 	dr := xaAirRtSplitModItems(keptForms, nil, nil)
 	return []any{alHead(dr), alTail(dr), sigs, lblMap}
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2282 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2283 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -21490,15 +21490,31 @@ export function xaCapsFromDenyMask(denyMask: unknown): unknown {
   return xaMaskToCaps((1023n & (1023n ^ denyMask)));
 }
 
-/** Module-level static `--caps`, target-denied capability, and FFI validation gate. */
+/**
+ * Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+ * not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+ * (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+ */
+export function xaCapsEffDenyMask(mod: unknown): unknown {
+  const denyMask = xaTgtCapsDeny(xaCmodTargetDesc(mod));
+  if (al_truthy(xaCmodOutObjP(mod))) {
+    return denyMask;
+  } else {
+    return (denyMask | 512n);
+  }
+}
+
+/**
+ * Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
+ * body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
+ * since a denied builtin passed as a value to a callee that never invokes it (an effect-polymorphic `!e` or typed
+ * `!ffi` callback parameter) adds no capability to the caller yet still links its runtime closure.
+ */
 export function xaCheckCapsMod(mod: unknown): unknown {
   const _fok = xaFfiValidateMod(mod);
-  const td = xaCmodTargetDesc(mod);
-  const denyMask = xaTgtCapsDeny(td);
-  const outObjP = xaCmodOutObjP(mod);
+  const effDeny = xaCapsEffDenyMask(mod);
   const tt0 = xaCmodTyptbl(mod);
   const exts = ((tt0 === null) ? null : head(tail(tt0)));
-  const effDeny = (al_truthy(outObjP) ? denyMask : (denyMask | 512n));
   const _tok = (
     (effDeny === 0n)
       ? true

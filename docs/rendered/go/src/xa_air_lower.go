@@ -12535,12 +12535,19 @@ func xaAirLExtUnmarshalRet(rty any, rawV any, st any) any {
 			alTail(r1),
 		)
 	} else if alEqual(rty, "bool") {
+		r1 := xaAirLEmit1(
+			"b8",
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), rawV}, []any{alSym("imm-i"), 255}},
+			st,
+		)
 		return xaAirLEmit1(
 			"rv",
 			"val",
 			"call.rt",
-			[]any{[]any{alSym("imm-sym"), "rt_ffi_bool_to_val"}, []any{alSym("var"), rawV}},
-			st,
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_bool_to_val"}, []any{alSym("var"), alHead(r1)}},
+			alTail(r1),
 		)
 	} else {
 		return xaAirLEmitNil(st)

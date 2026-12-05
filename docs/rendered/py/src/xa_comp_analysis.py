@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2282 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2283 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -18055,15 +18055,25 @@ def xa_cap_check_funs(names, funs, allowed, exts):
 def xa_caps_from_deny_mask(deny_mask):
     return xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
 
-# Module-level static `--caps`, target-denied capability, and FFI validation gate.
+# Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+# not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+# (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+def xa_caps_eff_deny_mask(mod):
+    deny_mask = xa_tgt_caps_deny(xa_cmod_target_desc(mod))
+    if al_truthy(xa_cmod_out_obj_p(mod)):
+        return deny_mask
+    else:
+        return (deny_mask | 512)
+
+# Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
+# body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
+# since a denied builtin passed as a value to a callee that never invokes it (an effect-polymorphic `!e` or typed
+# `!ffi` callback parameter) adds no capability to the caller yet still links its runtime closure.
 def xa_check_caps_mod(mod):
     _fok = xa_ffi_validate_mod(mod)
-    td = xa_cmod_target_desc(mod)
-    deny_mask = xa_tgt_caps_deny(td)
-    out_obj_p = xa_cmod_out_obj_p(mod)
+    eff_deny = xa_caps_eff_deny_mask(mod)
     tt0 = xa_cmod_typtbl(mod)
     exts = (None if (tt0 is None) else head(tail(tt0)))
-    eff_deny = (deny_mask if al_truthy(out_obj_p) else (deny_mask | 512))
     _tok = (
         True
         if al_num_eq(eff_deny, 0)

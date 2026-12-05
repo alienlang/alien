@@ -4,15 +4,15 @@
 ;; the builtin it shadows instead, which both let `!ffi` escape (a pure function could `funcall` / `apply` an
 ;; `extern-c fx+`, pass it where a typed-effect callback is expected, or hand it to `pmap`/`pmap-vec`/`xa-try` as a
 ;; worker) and rejected valid programs (an `extern-c print` charged `!io`, and `--caps ffi` refused a module calling
-;; it with "print requires capability io"). `extern-c` needs `--out-obj`, which the regress harness cannot pass to a
-;; case, so each source is built here by `./build/alien --out-obj`, plain and at -O2: every escape is refused with
-;; the `!ffi` or worker-purity diagnostic, the `--caps` runs behave, and the same programs without the `extern-c`
-;; line keep their old builtin behaviour.
+;; it with "print requires capability io"). `extern-c` needs `--out-obj` and `export-c` needs `--lib`, which the
+;; regress harness cannot pass to a case, so each source is built here by `./build/alien --out-obj --lib`, plain and
+;; at -O2: every escape is refused with the `!ffi` or worker-purity diagnostic, the `--caps` runs behave, and the same
+;; programs without the `extern-c` line keep their old builtin behaviour.
 
 ;; `(rc . stdout+stderr)` of building source `s` (written to `path`) with the `extra` flags.
 (def- build ((path str) (obj str) (s str) (extra (list str))) -> list (!fs !exec)
   (let* ((_w (write-file path s))
-         (r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj))) ""))
+         (r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj "--lib"))) ""))
          (_u (sys-unlink path)))
     (cons (car r) (cat (cadr r) (nth 2 r)))))
 
