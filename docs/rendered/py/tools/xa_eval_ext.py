@@ -6674,7 +6674,8 @@ def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt):
         _rv = xae_chk_reserved_name(vsym)
         _rp = xae_chk_reserved_name(vpredsym)
         g1 = xae_genv_with_structs(genv, map_put(xae_genv_structs(genv), string_to_symbol(("__dvar:" + vlow)), cons(vtag, nf)))
-        g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, [cons(sym("__xae_b_vec"), cons(vtag, fields))], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1)
+        ctor_body = ([vtag] if al_num_eq(nf, 0) else cons(sym("__xae_b_vec"), cons(vtag, fields)))
+        g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, [ctor_body], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1)
         g3 = xae_env_define_global(vpredsym, xae_make_clo([sym("v")], [
             [
                 sym("and"),

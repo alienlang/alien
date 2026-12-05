@@ -8148,20 +8148,10 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 			genv,
 			alPut(xaeGenvStructs(genv), alSym(alCat("__dvar:", vlow)), alCons(vtag, nf)),
 		)
+		ctorBody := func() any { if (nf == 0) { return []any{vtag} }; return alCons(alSym("__xae_b_vec"), alCons(vtag, fields)) }()
 		g2 := xaeEnvDefineGlobal(
 			vsym,
-			xaeMakeCloT(
-				fields,
-				[]any{alCons(alSym("__xae_b_vec"), alCons(vtag, fields))},
-				nil,
-				g1,
-				vlow,
-				nil,
-				nil,
-				nil,
-				xaeOptPts(fpts),
-				nil,
-			),
+			xaeMakeCloT(fields, []any{ctorBody}, nil, g1, vlow, nil, nil, nil, xaeOptPts(fpts), nil),
 			g1,
 		)
 		g3 := xaeEnvDefineGlobal(

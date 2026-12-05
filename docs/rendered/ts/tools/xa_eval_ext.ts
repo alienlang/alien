@@ -7994,7 +7994,8 @@ export function xaeDataCommitLoop(vspecs: unknown, baseTag: unknown, k: unknown,
     const _rv = xaeChkReservedName(vsym);
     const _rp = xaeChkReservedName(vpredsym);
     const g1 = xaeGenvWithStructs(genv, mapPut(xaeGenvStructs(genv), stringToSymbol(("__dvar:" + vlow)), cons(vtag, nf)));
-    const g2 = xaeEnvDefineGlobal(vsym, xaeMakeCloT(fields, [cons(sym("__xae_b_vec"), cons(vtag, fields))], null, g1, vlow, null, null, null, xaeOptPts(fpts), null), g1);
+    const ctorBody = ((nf === 0n) ? [vtag] : cons(sym("__xae_b_vec"), cons(vtag, fields)));
+    const g2 = xaeEnvDefineGlobal(vsym, xaeMakeCloT(fields, [ctorBody], null, g1, vlow, null, null, null, xaeOptPts(fpts), null), g1);
     const g3 = xaeEnvDefineGlobal(vpredsym, xaeMakeClo([sym("v")], [
       [
         sym("and"),
