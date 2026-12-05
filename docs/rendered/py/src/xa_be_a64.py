@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1158 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1159 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1981,9 +1981,17 @@ def xa_be_a64_push_phdr(flags, off, vaddr, filesz, memsz, align, acc):
     __th_8 = xa_push_u64_raw(memsz, __th_7)
     return xa_push_u64_raw(align, __th_8)
 
+# File offset and virtual address of the RW data segment behind `code-end` code bytes, as (offset . vaddr). The
+# offset is only 16-byte aligned, so no zero padding fills the file up to a 64 KiB boundary; the address keeps
+# it congruent modulo the 64 KiB maximum page size and starts past the code segment's last 64 KiB page, so
+# 4/16/64 KiB page kernels and qemu-aarch64 map the two segments without overlap.
+def xa_be_a64_data_seg_layout(code_end: int, vbase: int):
+    off = xa_be_a64_align_up(code_end, 16)
+    return cons(off, ((vbase + xa_be_a64_align_up(code_end, 65536)) + (off & 65535)))
+
 # Two-segment static Linux AArch64 ELF64 writer:
 # Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
-# Segment 1 (RW): 64KiB-aligned data-forms + bss
+# Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 def xa_be_a64_emit_elf(code_forms, data_forms, bss_size):
     vbase = 4194304
     code_off = 176
@@ -1991,8 +1999,9 @@ def xa_be_a64_emit_elf(code_forms, data_forms, bss_size):
     code_end = nth(0, cinfo)
     tbl1 = nth(1, cinfo)
     wcode = nth(2, cinfo)
-    data_off = xa_be_a64_align_up(code_end, 65536)
-    data_vaddr = (vbase + data_off)
+    dseg = xa_be_a64_data_seg_layout(code_end, vbase)
+    data_off = head(dseg)
+    data_vaddr = tail(dseg)
     dlay = xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1)
     data_sz = head(dlay)
     tbl2 = tail(dlay)
@@ -9511,8 +9520,9 @@ def xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p
     code_end = nth(0, sh)
     tbl1 = nth(1, sh)
     placed = nth(2, sh)
-    data_off = xa_be_a64_align_up(code_end, 65536)
-    data_vaddr = (vbase + data_off)
+    dseg = xa_be_a64_data_seg_layout(code_end, vbase)
+    data_off = head(dseg)
+    data_vaddr = tail(dseg)
     dlay = xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1)
     data_sz = head(dlay)
     tbl2 = tail(dlay)
@@ -36399,7 +36409,11 @@ def xa_be_a64_selftest():
     ], [[sym("lbl"), "msg"], [sym("bytes"), "ok"], [sym("zeros"), 6]], 0)
     _e2 = (
         None
-        if ((head(raw_elf) > 120) and (head(seg2_elf) > 65536))
+        if ((head(raw_elf) > 120) and
+            (head(seg2_elf) > 176) and
+            (head(seg2_elf) < 65536) and
+            al_equal(xa_be_a64_data_seg_layout(290001, 4194304), cons(290016, 4549856)) and
+            al_equal(xa_be_a64_data_seg_layout(65536, 4194304), cons(65536, 4259840)))
         else raise_err("elf size check failed")
     )
     pr = xa_air_parse_str(xa_be_a64_selftest_src())
@@ -36804,7 +36818,7 @@ def xa_be_a64_selftest():
                                                                                                     if al_truthy(nth(3, xa_be_a64_rt_abi("rt_b_i64_vec_ref")))
                                                                                                     else None
                                                                                                 )
-                                                                                                if (head(tr_elf) > 65536)
+                                                                                                if (head(tr_elf) > 176)
                                                                                                 else None
                                                                                             )
                                                                                             if al_truthy(xa_be_a64_ir_has_lbl_def_p(tr_ir, "rt_unwind_return"))
@@ -37696,7 +37710,7 @@ def xa_be_a64_selftest():
                                                                                                                                                                                         (
                                                                                                                                                                                             (
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (r1_ok if (head(pk_elf) > 65536) else None)
+                                                                                                                                                                                                    ((r1_ok if (head(pk_elf) < 65536) else None) if (head(pk_elf) > 176) else None)
                                                                                                                                                                                                     if al_equal(nth(2, btbl_a64), [sym("u64"), 1112817986])
                                                                                                                                                                                                     else None
                                                                                                                                                                                                 )
