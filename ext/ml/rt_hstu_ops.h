@@ -932,7 +932,7 @@ static bool hstu_dense_bias_check(const RtSlot *Q, const RtSlot *rel_bias, int64
                                   int64_t max_S, int64_t bias_H, int64_t *out_numel,
                                   char *errcode, char *errbuf, size_t errsz) {
     int64_t Bb = 0, Hb = 0, ss = 0, bh = 0, n = 0;
-    if (!hstu_dense_bias_decode(bias_H, B, H, &Bb, &Hb) || max_S <= 0 || Bb <= 0) {
+    if (!hstu_dense_bias_decode(bias_H, B, H, &Bb, &Hb) || max_S <= 0 || B <= 0) {
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG",
                          "HSTU_ATTN dense bias requires bias code in [-4, -1], B >= 1 and max_S >= 1");
     }
@@ -1813,7 +1813,9 @@ typedef struct {
     float *dV;
     float *dbias;
     float *scratch;
-    const int64_t *region_off; /* compact scratch offset per (b, h) pair, relative to the wave start */
+    const int64_t *seq_off; /* compact scratch prefix per live sequence (H regions of rl(L_b) each) */
+    const int64_t *live_b;  /* increasing indices of the sequences with L_b > 0 */
+    int64_t n_live;
     const int64_t *offs_i64;
     int64_t H;
     int64_t D;
@@ -1828,7 +1830,17 @@ typedef struct {
     _Atomic int64_t next;
 } RtHstuDenseBwdCtx;
 
-/* Pool worker: drains (b, h) pairs of the current wave into private scratch (or direct) d_bias slices. */
+/* Absolute compact scratch offset of live pair p in [0, n_live * H] (p = n_live * H is the end). */
+static inline int64_t hstu_dense_pair_off(const RtHstuDenseBwdCtx *c, int64_t p) {
+    int64_t li = p / c->H;
+    if (li >= c->n_live) return c->seq_off[c->n_live];
+    int64_t b = c->live_b[li];
+    int64_t rl = hstu_dense_region_len(c->offs_i64[b + 1] - c->offs_i64[b], c->causal);
+    return c->seq_off[li] + (p % c->H) * rl;
+}
+
+/* Pool worker: drains live (b, h) pairs of the current wave into private scratch (or direct) d_bias
+ * slices. Pair index p maps to b = live_b[p / H], h = p % H, so p order is (b, h) order. */
 static void rt_hstu_dense_bwd_worker(void *arg, int tid, int nthreads) {
     (void)tid;
     (void)nthreads;
@@ -1837,14 +1849,14 @@ static void rt_hstu_dense_bwd_worker(void *arg, int tid, int nthreads) {
     for (;;) {
         int64_t bh = c->bh_begin + atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
         if (bh >= c->bh_end) break;
-        int64_t b = bh / c->H;
+        int64_t b = c->live_b[bh / c->H];
         int64_t h = bh % c->H;
         int64_t s0 = c->offs_i64[b];
         int64_t L_b = c->offs_i64[b + 1] - s0;
         if (L_b <= 0) continue;
         float nscale = hstu_norm_scale(L_b, c->max_S, c->norm_mode);
         int64_t si = hstu_dense_slice_index(b, h, c->Bb, c->Hb);
-        float *db = c->scratch ? (c->scratch + (c->region_off[bh] - c->region_off[c->bh_begin]))
+        float *db = c->scratch ? (c->scratch + (hstu_dense_pair_off(c, bh) - hstu_dense_pair_off(c, c->bh_begin)))
                                : (c->dbias + si * ss);
         int row_mode = c->scratch ? (c->causal ? 1 : 2) : 0;
         hstu_bwd_bh_dense(c->dO, c->Q, c->K, c->V, c->bias + si * ss,
@@ -1863,13 +1875,13 @@ static void rt_hstu_dense_reduce_worker(void *arg, int tid, int nthreads) {
         int64_t i = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
         if (i >= c->max_S) break;
         for (int64_t bh = c->bh_begin; bh < c->bh_end; ++bh) {
-            int64_t b = bh / c->H;
+            int64_t b = c->live_b[bh / c->H];
             int64_t h = bh % c->H;
             int64_t L_b = c->offs_i64[b + 1] - c->offs_i64[b];
             if (i >= L_b) continue;
             int64_t jlim = c->causal ? (i + 1) : L_b;
             float *dst = c->dbias + hstu_dense_slice_index(b, h, c->Bb, c->Hb) * ss + i * c->max_S;
-            const float *src = c->scratch + (c->region_off[bh] - c->region_off[c->bh_begin]) +
+            const float *src = c->scratch + (hstu_dense_pair_off(c, bh) - hstu_dense_pair_off(c, c->bh_begin)) +
                                hstu_dense_row_off(c->causal ? 1 : 2, i, L_b, c->max_S);
             for (int64_t j = 0; j < jlim; ++j) dst[j] += src[j];
         }
@@ -1928,13 +1940,18 @@ static bool rt_op_hstu_attn_fwd_dense(RtState *st,
         RtHstuFwdTask *tasks = stack_tasks;
         RtHstuFwdTask *tasks_heap = NULL;
         if (n_tasks > 256) {
-            tasks_heap = (RtHstuFwdTask *)malloc((size_t)n_tasks * sizeof(RtHstuFwdTask));
-            tasks = tasks_heap;
+            size_t tbytes = 0;
+            tasks = NULL;
+            if (!__builtin_mul_overflow((size_t)n_tasks, sizeof(RtHstuFwdTask), &tbytes)) {
+                tasks_heap = (RtHstuFwdTask *)malloc(tbytes);
+                tasks = tasks_heap;
+            }
         }
         if (tasks) {
             int64_t ti = 0;
             for (int64_t b = 0; b < B; ++b) {
                 int64_t L_b = off_arr[b + 1] - off_arr[b];
+                if (L_b <= 0) continue;
                 for (int64_t h = 0; h < H; ++h) {
                     for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
                         tasks[ti].b = b;
@@ -2002,69 +2019,103 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
     }
     int64_t Bb = 1, Hb = 1;
     (void)hstu_dense_bias_decode(bias_H, B, H, &Bb, &Hb);
-    int64_t three_qkv = 0, total_out = 0, total_bh = 0;
+    int64_t three_qkv = 0, total_out = 0;
     if (__builtin_mul_overflow(n_qkv, (int64_t)3, &three_qkv) ||
-        __builtin_add_overflow(three_qkv, bias_numel, &total_out) ||
-        __builtin_mul_overflow(B, H, &total_bh)) {
+        __builtin_add_overflow(three_qkv, bias_numel, &total_out)) {
         free(offs_heap);
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "HSTU_ATTN_BWD output size overflow");
     }
     const int64_t *off_arr = offs_heap ? offs_heap : offs_stack;
-    /* Scratch is needed only when several (b, h) pairs share one bias slice. region_off[bh] is the
-     * prefix sum of compact region sizes; each region is at most max_S^2 (L_b <= max_S was validated
-     * and max_S^2 did not overflow), and the running sum is overflow-checked. */
-    bool need_scratch = (Bb * Hb != total_bh) && total_L > 0;
-    float *scratch = NULL;
-    int64_t *region_off = NULL;
-    int64_t max_wave = 0;
-    const int64_t budget = hstu_dense_scratch_budget();
-    if (need_scratch) {
-        region_off = (int64_t *)malloc((size_t)(total_bh + 1) * sizeof(int64_t));
-        if (!region_off) {
-            free(offs_heap);
-            return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating HSTU dense d_bias offsets");
-        }
-        region_off[0] = 0;
-        int64_t wave_acc = 0;
-        for (int64_t bh = 0; bh < total_bh; ++bh) {
-            int64_t b = bh / H;
-            int64_t rl = hstu_dense_region_len(off_arr[b + 1] - off_arr[b], causal != 0);
-            int64_t nxt = 0;
-            if (__builtin_add_overflow(region_off[bh], rl, &nxt)) {
-                free(region_off);
-                free(offs_heap);
-                return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "HSTU_ATTN_BWD dense scratch overflow");
-            }
-            region_off[bh + 1] = nxt;
-            if (wave_acc > 0 && wave_acc + rl > budget) wave_acc = 0;
-            wave_acc += rl;
-            if (wave_acc > max_wave) max_wave = wave_acc;
-        }
-        if (max_wave > 0) {
-            scratch = (float *)malloc((size_t)max_wave * sizeof(float));
-            if (!scratch) {
-                free(region_off);
-                free(offs_heap);
-                return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating HSTU dense d_bias scratch");
-            }
-        } else {
-            need_scratch = false;
-        }
+    /* Only sequences with L_b > 0 do any work, so the pair loop runs over live pairs p = (live_b[p / H],
+     * p % H): n_live <= total_L, hence n_pairs = n_live * H <= total_L * H <= n_qkv, a validated slot
+     * size. B * H itself may be astronomically large (e.g. B = 2^28, H = 2^33 with one row) and is never
+     * formed, iterated or used to size an allocation; all allocation sizes below are overflow-checked
+     * and the (bounded) output slot is allocated before any O(n_pairs) work. */
+    int64_t n_live = 0, n_pairs = 0;
+    for (int64_t b = 0; b < B; ++b) {
+        if (off_arr[b + 1] > off_arr[b]) n_live++;
+    }
+    if (__builtin_mul_overflow(n_live, H, &n_pairs) || n_pairs > n_qkv) {
+        free(offs_heap);
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "HSTU_ATTN_BWD dense pair count overflow");
     }
     int oslot = rt_alloc_slot_ex(st, DT_F32, total_out, false, out_h, errbuf, errsz);
     if (oslot < 0) {
-        free(scratch);
-        free(region_off);
         free(offs_heap);
         return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     }
     float *outp = (float *)st->slots[oslot].host_ptr;
     if (total_out > 0) memset(outp, 0, (size_t)total_out * sizeof(float));
-    if (B == 0 || total_L == 0) {
-        free(scratch);
-        free(region_off);
+    if (n_pairs == 0) {
         free(offs_heap);
         return true;
+    }
+    /* Scratch is needed only when several (b, h) pairs share one bias slice (Bb < B or Hb < H). All
+     * heads of one sequence have the same compact region length rl(L_b) (at most max_S^2, since
+     * L_b <= max_S was validated and max_S^2 did not overflow), so the scratch layout is stored per live
+     * sequence: seq_off[li] = sum over earlier live sequences of H * rl, overflow-checked (O(total_L)
+     * memory, never O(B * H)). */
+    bool need_scratch = (Bb != B || Hb != H);
+    int64_t *live_b = NULL;
+    int64_t *seq_off = NULL;
+    float *scratch = NULL;
+    const int64_t budget = hstu_dense_scratch_budget();
+    const char *fail_code = NULL;
+    const char *fail_msg = NULL;
+    size_t lbytes = 0, obytes = 0;
+    if (__builtin_mul_overflow((size_t)n_live, sizeof(int64_t), &lbytes) ||
+        __builtin_mul_overflow((size_t)n_live + 1u, sizeof(int64_t), &obytes)) {
+        fail_code = "BAD_ARG";
+        fail_msg = "HSTU_ATTN_BWD dense scratch overflow";
+    } else if (!(live_b = (int64_t *)malloc(lbytes)) ||
+               (need_scratch && !(seq_off = (int64_t *)malloc(obytes)))) {
+        fail_code = "ERR_OOM";
+        fail_msg = "OOM allocating HSTU dense d_bias bookkeeping";
+    }
+    if (!fail_code) {
+        int64_t li = 0;
+        for (int64_t b = 0; b < B; ++b) {
+            if (off_arr[b + 1] > off_arr[b]) live_b[li++] = b;
+        }
+    }
+    if (!fail_code && need_scratch) {
+        int64_t max_rl = 0;
+        seq_off[0] = 0;
+        for (int64_t li = 0; li < n_live; ++li) {
+            int64_t b = live_b[li];
+            int64_t rl = hstu_dense_region_len(off_arr[b + 1] - off_arr[b], causal != 0);
+            int64_t hrl = 0;
+            if (__builtin_mul_overflow(rl, H, &hrl) || __builtin_add_overflow(seq_off[li], hrl, &seq_off[li + 1])) {
+                fail_code = "BAD_ARG";
+                fail_msg = "HSTU_ATTN_BWD dense scratch overflow";
+                break;
+            }
+            if (rl > max_rl) max_rl = rl;
+        }
+        /* Every wave below totals <= budget floats unless it is a single region larger than budget, and
+         * never exceeds the grand total, so this bounds every wave (scratch is malloc'ed, not touched). */
+        int64_t max_wave = (budget > max_rl) ? budget : max_rl;
+        if (!fail_code && seq_off[n_live] < max_wave) max_wave = seq_off[n_live];
+        size_t sbytes = 0;
+        if (!fail_code && max_wave > 0) {
+            if (__builtin_mul_overflow((size_t)max_wave, sizeof(float), &sbytes)) {
+                fail_code = "BAD_ARG";
+                fail_msg = "HSTU_ATTN_BWD dense scratch overflow";
+            } else if (!(scratch = (float *)malloc(sbytes))) {
+                fail_code = "ERR_OOM";
+                fail_msg = "OOM allocating HSTU dense d_bias scratch";
+            }
+        }
+        if (!fail_code && max_wave == 0) need_scratch = false;
+    }
+    if (fail_code) {
+        free(scratch);
+        free(seq_off);
+        free(live_b);
+        free(offs_heap);
+        rt_free_slot_idx(st, oslot);
+        *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, fail_code, fail_msg);
     }
 
     RtHstuDenseBwdCtx ctx;
@@ -2078,21 +2129,23 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
     ctx.dV = outp + 2 * n_qkv;
     ctx.dbias = outp + 3 * n_qkv;
     ctx.scratch = need_scratch ? scratch : NULL;
-    ctx.region_off = region_off;
+    ctx.seq_off = seq_off;
+    ctx.live_b = live_b;
+    ctx.n_live = n_live;
     ctx.offs_i64 = off_arr;
     ctx.H = H; ctx.D = D; ctx.max_S = max_S; ctx.Bb = Bb; ctx.Hb = Hb;
     ctx.scale = (float)scale; ctx.norm_mode = (int)norm_mode; ctx.causal = (causal != 0);
 
     double est_flops = 10.0 * total_pairs * (double)H * (double)D;
-    bool par = (est_flops >= 131072.0 && total_bh > 1);
+    bool par = (est_flops >= 131072.0 && n_pairs > 1);
     int64_t w0 = 0;
-    while (w0 < total_bh) {
-        /* Same greedy wave split as the sizing loop above (depends only on shape and offsets). */
-        int64_t w1 = total_bh;
+    while (w0 < n_pairs) {
+        /* Same greedy wave split as the sizing above (depends only on shape and offsets). */
+        int64_t w1 = n_pairs;
         if (need_scratch) {
+            int64_t base = hstu_dense_pair_off(&ctx, w0);
             w1 = w0 + 1;
-            while (w1 < total_bh &&
-                   region_off[w1 + 1] - region_off[w0] <= budget) ++w1;
+            while (w1 < n_pairs && hstu_dense_pair_off(&ctx, w1 + 1) - base <= budget) ++w1;
         }
         ctx.bh_begin = w0;
         ctx.bh_end = w1;
@@ -2102,7 +2155,7 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
         rt_pool_run(&st->pool, max_t, rt_hstu_dense_bwd_worker, &ctx);
         if (need_scratch) {
             atomic_init(&ctx.next, 0);
-            int64_t red_work = region_off[w1] - region_off[w0];
+            int64_t red_work = hstu_dense_pair_off(&ctx, w1) - hstu_dense_pair_off(&ctx, w0);
             int max_r = (par && red_work >= 65536)
                 ? ((max_S < RT_POOL_MAX_THREADS) ? (int)max_S : RT_POOL_MAX_THREADS)
                 : 1;
@@ -2110,8 +2163,9 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
         }
         w0 = w1;
     }
-    free(region_off);
+    free(seq_off);
     free(scratch);
+    free(live_b);
     free(offs_heap);
     return true;
 }
