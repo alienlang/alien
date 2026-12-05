@@ -432,16 +432,24 @@ func xaAcrLinksRoutines() any {
 															4,
 														},
 														[]any{
-															alSym("progn"),
-															[]any{alSym("call-void"), "rt_acr_timer_remove_locked", alSym("w"), alSym("target")},
-															[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 16, 0},
-															[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 128, 0},
-															[]any{alSym("call-void"), "rt_acr_runq_push_locked", alSym("w"), alSym("target")},
-															[]any{alSym("set!"), alSym("pushed"), 1},
+															alSym("let-mv"),
+															[]any{[]any{alSym("_old_fe"), alSym("i64")}, []any{alSym("fe_ok"), alSym("b1")}},
+															[]any{alSym("cas"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 16, 4, 0},
 															[]any{
-																alSym("set!"),
-																alSym("need_wake"),
-																[]any{alSym("call"), "rt_acr_claim_worker_wake", alSym("w")},
+																alSym("if"),
+																alSym("fe_ok"),
+																[]any{
+																	alSym("progn"),
+																	[]any{alSym("call-void"), "rt_acr_timer_remove_locked", alSym("w"), alSym("target")},
+																	[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 128, 0},
+																	[]any{alSym("call-void"), "rt_acr_runq_push_locked", alSym("w"), alSym("target")},
+																	[]any{alSym("set!"), alSym("pushed"), 1},
+																	[]any{
+																		alSym("set!"),
+																		alSym("need_wake"),
+																		[]any{alSym("call"), "rt_acr_claim_worker_wake_ex", alSym("w")},
+																	},
+																},
 															},
 														},
 													},
@@ -464,7 +472,7 @@ func xaAcrLinksRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("!="), alSym("need_wake"), 0},
-							[]any{alSym("sys-void"), alSym("futex"), []any{alSym("+"), alSym("w"), 32}, 129, 1, 0, 0, 0},
+							[]any{alSym("call-void"), "rt_acr_signal_worker", alSym("w"), alSym("need_wake")},
 							[]any{
 								alSym("if"),
 								[]any{alSym("!="), alSym("pushed"), 0},
