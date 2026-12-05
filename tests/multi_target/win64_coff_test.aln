@@ -649,11 +649,16 @@
          (r (w4-compiler-call "xa-compile-air-obj"
               (cat "(" (cat (w4-trygc-src)
                             (cat " \"x86-64-pc-windows-msvc\" \"" (cat src-obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")"))))))
-         (st2 (w4-check st1 "win64 SEH: compile standalone xa-try/GC .obj" (fx= (nth 0 r) 0)))
+         (par-obj (cat dir "/win_par.obj"))
+         (r2 (w4-compiler-call "xa-compile-air-obj"
+               (cat "(((def sq (x) (* x x)) (def main () (!io) (print (at (pmap-vec sq (vec 1 2 3 4 5 6 7 8)) 7)) 0)) "
+                    "\"x86-64-pc-windows-msvc\" \"" par-obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (st2 (w4-check st1 "win64 SEH: compile standalone xa-try/GC and pmap-vec .obj files"
+                (and (fx= (nth 0 r) 0) (fx= (nth 0 r2) 0))))
          (has-tools (and (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj") (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))))
     (if (not has-tools)
       (w4-skip st2 "win64 SEH: every call site covered by a verified unwind record" "/opt/llvm/bin/llvm-readobj+objdump")
-      (w4-seh-objs st2 (list src-obj lib-obj)))))
+      (w4-seh-objs st2 (list src-obj lib-obj par-obj)))))
 
 ;; Run the SEH checker over each object, one PASS/FAIL line per object with call-site and record counts.
 (def w4-seh-objs ((st (list i64)) (objs (list str))) -> (list i64) (!io !exec)
