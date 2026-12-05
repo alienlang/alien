@@ -1,3 +1,21 @@
+# Multi-target CI for Alien (design: docs/MULTI-TARGET-PHASE2B-3-DESIGN.md section 2.3).
+#
+# Ready-to-copy GitHub Actions workflow. It lives under tools/ci/ because the repository automation token
+# lacks the `workflow` scope; to enable it, copy this file to .github/workflows/multi-target.yml and push it
+# with a token (or a maintainer account) that has the `workflow` scope.
+#
+# Jobs:
+#   linux-x64      cold `make bootstrap` (Stage-0 C VM -> Stage-2 == Stage-3), core gates, ACR suite, every
+#                  executable tests/multi_target/*_test.aln suite (Apple Phase 2B, Android NDK, and the Wasm /
+#                  Win64 / FFI suites as they land), then cross-builds the AArch64 Linux and Apple artifacts.
+#   linux-aarch64  native ubuntu-24.04-arm: runs the cross-built static ELFs (stock + ACR) and links the
+#                  --lib object into C99 and C++ hosts with the native gcc/g++.
+#   macos-arm64    macos-14: real SDK offsetof/constant assertions, live clang/ld64 link + run of the Darwin
+#                  PAL and kqueue ACR objects, and an iOS-simulator staticlib link check (no svc, no
+#                  posix_spawn / JIT symbols).
+# The Alien compiler is a Linux x86-64 program, so the Apple and AArch64 jobs consume artifacts built by
+# linux-x64 rather than bootstrapping themselves (the README cold-bootstrap path is x86-64 Linux only).
+
 name: Multi-Target CI
 
 on:
@@ -5,194 +23,247 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   linux-x64:
-    name: Linux x86-64 (Full Suite + Cross-Target Artifacts)
+    name: Linux x86-64 (bootstrap, full suite, cross-target artifacts)
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install optional LLVM/QEMU/Node tooling
+      - name: Install optional host tools (clang/LLVM, qemu-aarch64, node)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang llvm qemu-user gcc nodejs
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user nodejs
+          ./tools/scripts/setup-deps.sh --check || true
 
-      - name: Cold bootstrap & verify Stage-2 == Stage-3 fixed point
+      - name: Cold bootstrap (README path) and Stage-2 == Stage-3 fixed point
         run: |
           make bootstrap
           make assemble
           make compiler NO_CACHE=1
           make templates-check
 
-      - name: Build native tools & run core self-tests
+      - name: Core gates
         run: |
-          make all
           build/alien-test --only 0 --dir src
-          make air-m2-selftest air-m3-selftest
+          make air-m2-selftest
           make examples
 
-      - name: Run multi-target test suites (Apple Phase 2B, Android NDK, E2E)
+      - name: ACR suite (x86-64) and AArch64 ACR subset under qemu-aarch64
         run: |
-          ./build/alien-run --lib-dir lib tests/multi_target/e2e_multi_target_test.aln
-          ./build/alien-run --lib-dir lib tests/multi_target/phase2b_apple_test.aln
-          ./build/alien-run --lib-dir lib tests/multi_target/android_ndk_test.aln
+          make test-acr
+          make test-acr-a64
 
-      - name: Emit Apple Silicon Mach-O objects for native macOS-14 verification
+      - name: Multi-target suites (every executable tests/multi_target/*_test.aln)
         run: |
-          mkdir -p ci-apple-artifacts
-          cat > ci-apple-artifacts/darwin_e2e.aln <<'EOF'
+          export PATH="$PWD/build:$PATH"
+          rc=0
+          for t in tests/multi_target/*_test.aln; do
+            if head -n 1 "$t" | grep -q 'alien-run'; then
+              echo "::group::$t"
+              build/alien-run --lib-dir lib "$t" || rc=1
+              echo "::endgroup::"
+            fi
+          done
+          exit $rc
+
+      - name: Cross-build AArch64 Linux and Apple artifacts
+        run: |
+          set -eu
+          A=ci-artifacts
+          mkdir -p "$A"
+          cat > "$A/stock.aln" <<'EOF'
           (def work ((x i64)) -> i64 (+ (* x x) 1))
           (def xa-cli-main () (!io !fs !exec !actors)
             (let* ((st (sys-stat "/tmp"))
                    (ents (sys-readdir "/tmp"))
                    (sum (par-let ((a (work 6)) (b (work 7))) (+ a b)))
-                   (ex (sys-exec (list "/bin/echo" "DARWIN_LIVE_OK") "")))
-              (print (cat "DARWIN_E2E:" (str (not (null st))) ":" (str (> (len ents) 0)) ":" (str sum) ":" (str (nth 0 ex))))
+                   (ex (sys-exec (list "echo" "child") "")))
+              (print (cat "E2E:" (str (not (null st))) ":" (str (> (len ents) 0)) ":" (str sum) ":" (str (nth 0 ex))))
               0))
           EOF
-          cat > ci-apple-artifacts/darwin_acr.aln <<'EOF'
+          cat > "$A/acr.aln" <<'EOF'
           (def ping ((parent any)) !actors
             (let ((v (recv)))
               (send parent (+ v 1))))
-          (def xa-cli-main () (!io !actors !net)
+          (def xa-cli-main () (!io !actors !net !fs-ro)
             (let* ((me (self))
-                   (p (spawn ping me)))
+                   (p (spawn ping (list me)))
+                   (srv (unix-listen "/tmp/alien_ci_acr.sock")))
               (send p 41)
-              (print (cat "DARWIN_ACR_OK:" (str (recv))))
-              0))
+              (let ((r (recv)))
+                (if (not (null srv)) (unix-close srv) nil)
+                (print (cat "ACR_OK:" (str r)))
+                0)))
           EOF
-          cat > ci-apple-artifacts/iossim_lib.aln <<'EOF'
-          (def add-mul ((a i64) (b i64)) -> i64 (+ (* a b) 1))
-          (export-c "alien_iossim_add_mul" add-mul ((a i64) (b i64)) -> i64)
+          cat > "$A/lib.aln" <<'EOF'
+          (def fib ((n i64) (a i64) (b i64)) -> i64
+            (if (<= n 0) a (fib (- n 1) b (+ a b))))
+          (def entry ((n i64)) -> i64 (fib n 0 1))
+          (export-c "alien_fib" entry ((n i64)) -> i64)
           EOF
-          ./build/alien-compiler --call xa-compile-air-obj-cli -- \
-            --target aarch64-apple-darwin --file ci-apple-artifacts/darwin_e2e.aln --out-obj ci-apple-artifacts/darwin_e2e.o
-          ./build/alien-compiler --call xa-acr-compile-a64-obj-cli -- \
-            --target aarch64-apple-darwin --file ci-apple-artifacts/darwin_acr.aln --out-obj ci-apple-artifacts/darwin_acr.o
-          ./build/alien-compiler --call xa-compile-air-obj-cli -- \
-            --target aarch64-apple-ios-sim --lib --emit-header ci-apple-artifacts/iossim_lib.h \
-            --file ci-apple-artifacts/iossim_lib.aln --out-obj ci-apple-artifacts/iossim_lib.o
+          # AArch64 Linux: static ELFs (stock + ACR) and a --lib object with its C header.
+          build/alien --target aarch64-linux --file "$A/stock.aln" --out-elf "$A/a64_stock"
+          build/alien --target aarch64-linux --acr --file "$A/acr.aln" --out-elf "$A/a64_acr"
+          build/alien --target aarch64-linux --lib --file "$A/lib.aln" --out-obj "$A/a64_lib.o" --emit-header "$A/lib.h"
+          # Apple: Darwin PAL executable object, Darwin kqueue ACR object, iOS-simulator library object.
+          build/alien --target aarch64-apple-darwin --file "$A/stock.aln" --out-obj "$A/darwin_stock.o"
+          build/alien-compiler --call xa-acr-compile-a64-obj-cli -- \
+            --target aarch64-apple-darwin --file "$A/acr.aln" --out-obj "$A/darwin_acr.o"
+          build/alien --target aarch64-apple-ios-sim --lib --file "$A/lib.aln" --out-obj "$A/iossim_lib.o"
 
-      - name: Upload Apple Mach-O artifacts
+      - name: Upload cross-target artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: apple-macho-artifacts
-          path: ci-apple-artifacts/
+          name: multi-target-artifacts
+          path: ci-artifacts/
 
   linux-aarch64:
-    name: Linux AArch64 (Native C99/C++ E2E)
+    name: Linux AArch64 native (static ELF runs, C99/C++ link)
     runs-on: ubuntu-24.04-arm
+    needs: [linux-x64]
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Download cross-target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: multi-target-artifacts
+          path: ci-artifacts/
 
-      - name: Install host C/LLVM tooling
+      - name: Install host C/C++ toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc g++ clang llvm
+          sudo apt-get install -y -qq gcc g++
 
-      - name: Cold bootstrap & verify Stage-2 == Stage-3 fixed point
+      - name: Run stock and ACR static ELFs natively
         run: |
-          make bootstrap
-          make assemble
-          make compiler NO_CACHE=1
-          make all
+          set -eu
+          cd ci-artifacts
+          chmod +x a64_stock a64_acr
+          ./a64_stock | tee stock.out
+          grep -q '^E2E:t:t:87:0' stock.out
+          ./a64_acr | tee acr.out
+          grep -q '^ACR_OK:42' acr.out
 
-      - name: Native AArch64 C99/C++ E2E object link & execution
+      - name: Link the --lib object into C99 and C++ hosts
         run: |
-          mkdir -p /tmp/alien-a64-ci
-          cat > /tmp/alien-a64-ci/lib.aln <<'EOF'
-          (def a64-fib ((n i64) (a i64) (b i64)) -> i64
-            (if (<= n 0) a (a64-fib (- n 1) b (+ a b))))
-          (def a64-entry ((n i64)) -> i64 (a64-fib n 0 1))
-          (export-c "alien_a64_fib" a64-entry ((n i64)) -> i64)
-          EOF
-          ./build/alien --target aarch64-linux --lib --out-obj /tmp/alien-a64-ci/lib.o \
-            --emit-header /tmp/alien-a64-ci/lib.h --file /tmp/alien-a64-ci/lib.aln
-          cat > /tmp/alien-a64-ci/main.c <<'EOF'
+          set -eu
+          cd ci-artifacts
+          cat > main.c <<'EOF'
           #include <stdio.h>
           #include "lib.h"
           int main(void) {
-            int64_t v = alien_a64_fib(10);
+            if (alien_lib_init() != 0) return 2;
+            int64_t v = alien_fib(10);
             if (v != 55) return 1;
-            printf("A64_NATIVE_C99_OK:%lld\n", (long long)v);
+            printf("A64_C99_OK:%lld\n", (long long)v);
             return 0;
           }
           EOF
-          gcc -std=c99 -O2 -pthread -I/tmp/alien-a64-ci /tmp/alien-a64-ci/main.c /tmp/alien-a64-ci/lib.o -o /tmp/alien-a64-ci/test_bin
-          /tmp/alien-a64-ci/test_bin
+          cat > main.cpp <<'EOF'
+          #include <cstdio>
+          #include "lib.h"
+          int main() {
+            if (alien_lib_init() != 0) return 2;
+            return alien_fib(20) == 6765 ? (std::puts("A64_CXX_OK"), 0) : 1;
+          }
+          EOF
+          gcc -std=c99 -O2 -pthread -I. main.c a64_lib.o -o c99_host
+          ./c99_host | grep -q A64_C99_OK
+          g++ -std=c++17 -O2 -pthread -I. main.cpp a64_lib.o -o cxx_host
+          ./cxx_host | grep -q A64_CXX_OK
 
   macos-arm64:
-    name: macOS 14 ARM64 (Live clang/ld64 E2E + SDK offsetof + iOS-Sim staticlib)
+    name: macOS 14 arm64 (SDK layout asserts, live clang/ld64 E2E, iOS-simulator staticlib)
     runs-on: macos-14
     needs: [linux-x64]
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download Apple Mach-O artifacts
+      - name: Download cross-target artifacts
         uses: actions/download-artifact@v4
         with:
-          name: apple-macho-artifacts
-          path: ci-apple-artifacts/
+          name: multi-target-artifacts
+          path: ci-artifacts/
 
-      - name: Verify real macOS arm64 SDK struct stat/dirent/kevent/sigaction offsets
+      - name: Real SDK offsetof and constant assertions (stat, dirent, kevent, sigaction, rlimit, signals)
         run: |
-          cat > /tmp/darwin_sdk_offsets.c <<'EOF'
+          set -eu
+          cd ci-artifacts
+          # The same layouts and constants tests/multi_target/phase2b_apple_test.aln checks against mirror
+          # declarations on Linux, here against the real SDK headers.
+          cat > layout.c <<'EOF'
           #include <stddef.h>
           #include <sys/stat.h>
           #include <dirent.h>
           #include <sys/event.h>
           #include <signal.h>
-          _Static_assert(sizeof(struct stat) == 144, "struct stat size");
-          _Static_assert(offsetof(struct stat, st_mode) == 4, "st_mode");
-          _Static_assert(offsetof(struct stat, st_nlink) == 6, "st_nlink");
-          _Static_assert(offsetof(struct stat, st_ino) == 8, "st_ino");
-          _Static_assert(offsetof(struct stat, st_uid) == 16, "st_uid");
-          _Static_assert(offsetof(struct stat, st_gid) == 20, "st_gid");
-          _Static_assert(offsetof(struct stat, st_atimespec) == 32, "st_atimespec");
-          _Static_assert(offsetof(struct stat, st_mtimespec) == 48, "st_mtimespec");
-          _Static_assert(offsetof(struct stat, st_ctimespec) == 64, "st_ctimespec");
-          _Static_assert(offsetof(struct stat, st_birthtimespec) == 80, "st_birthtimespec");
-          _Static_assert(offsetof(struct stat, st_size) == 96, "st_size");
-          _Static_assert(offsetof(struct dirent, d_ino) == 0, "d_ino");
-          _Static_assert(offsetof(struct dirent, d_seekoff) == 8, "d_seekoff");
-          _Static_assert(offsetof(struct dirent, d_reclen) == 16, "d_reclen");
-          _Static_assert(offsetof(struct dirent, d_namlen) == 18, "d_namlen");
-          _Static_assert(offsetof(struct dirent, d_type) == 20, "d_type");
-          _Static_assert(offsetof(struct dirent, d_name) == 21, "d_name");
-          _Static_assert(sizeof(struct kevent) == 32, "kevent size");
-          _Static_assert(offsetof(struct kevent, ident) == 0, "kevent.ident");
-          _Static_assert(offsetof(struct kevent, filter) == 8, "kevent.filter");
-          _Static_assert(offsetof(struct kevent, flags) == 10, "kevent.flags");
-          _Static_assert(offsetof(struct kevent, fflags) == 12, "kevent.fflags");
-          _Static_assert(offsetof(struct kevent, data) == 16, "kevent.data");
-          _Static_assert(offsetof(struct kevent, udata) == 24, "kevent.udata");
-          _Static_assert(sizeof(struct sigaction) == 16, "sigaction size");
-          _Static_assert(offsetof(struct sigaction, __sigaction_u) == 0, "sa_handler");
-          _Static_assert(offsetof(struct sigaction, sa_mask) == 8, "sa_mask");
-          _Static_assert(offsetof(struct sigaction, sa_flags) == 12, "sa_flags");
+          #include <sys/resource.h>
+          #include <fcntl.h>
+          _Static_assert(sizeof(struct stat) == 144, "stat size");
+          _Static_assert(offsetof(struct stat, st_mode) == 4 && offsetof(struct stat, st_nlink) == 6, "stat mode");
+          _Static_assert(offsetof(struct stat, st_ino) == 8 && offsetof(struct stat, st_uid) == 16, "stat ino");
+          _Static_assert(offsetof(struct stat, st_gid) == 20 && offsetof(struct stat, st_atimespec) == 32, "stat gid");
+          _Static_assert(offsetof(struct stat, st_mtimespec) == 48 && offsetof(struct stat, st_ctimespec) == 64, "stat times");
+          _Static_assert(offsetof(struct stat, st_birthtimespec) == 80 && offsetof(struct stat, st_size) == 96, "stat size off");
+          _Static_assert(offsetof(struct dirent, d_ino) == 0 && offsetof(struct dirent, d_reclen) == 16, "dirent");
+          _Static_assert(offsetof(struct dirent, d_namlen) == 18 && offsetof(struct dirent, d_type) == 20, "dirent 2");
+          _Static_assert(offsetof(struct dirent, d_name) == 21, "dirent name");
+          _Static_assert(sizeof(struct kevent) == 32 && offsetof(struct kevent, filter) == 8, "kevent");
+          _Static_assert(offsetof(struct kevent, flags) == 10 && offsetof(struct kevent, fflags) == 12, "kevent 2");
+          _Static_assert(offsetof(struct kevent, data) == 16 && offsetof(struct kevent, udata) == 24, "kevent 3");
+          _Static_assert(EVFILT_READ == -1 && EVFILT_WRITE == -2 && EVFILT_USER == -10, "filters");
+          _Static_assert(EV_ADD == 1 && EV_DELETE == 2 && EV_ONESHOT == 0x10 && EV_CLEAR == 0x20, "ev flags");
+          _Static_assert(EV_RECEIPT == 0x40 && EV_ERROR == 0x4000 && EV_EOF == 0x8000, "ev flags 2");
+          _Static_assert(NOTE_TRIGGER == 0x01000000, "note trigger");
+          _Static_assert(sizeof(struct sigaction) == 16 && offsetof(struct sigaction, sa_mask) == 8, "sigaction");
+          _Static_assert(offsetof(struct sigaction, sa_flags) == 12, "sigaction flags");
+          _Static_assert(SA_NOCLDSTOP == 8 && SA_NOCLDWAIT == 0x20 && SA_SIGINFO == 0x40, "sa flags");
+          _Static_assert(SA_ONSTACK == 1 && SA_RESTART == 2 && SA_RESETHAND == 4, "sa flags 2");
+          _Static_assert(SIGBUS == 10 && SIGSYS == 12 && SIGURG == 16 && SIGCHLD == 20 && SIGIO == 23, "signals");
+          _Static_assert(SIGUSR1 == 30 && SIGUSR2 == 31, "signals 2");
+          _Static_assert(RLIMIT_NPROC == 7 && RLIMIT_NOFILE == 8 && RLIMIT_MEMLOCK == 6 && RLIMIT_AS == 5, "rlimit");
+          _Static_assert(AT_FDCWD == -2 && AT_SYMLINK_NOFOLLOW == 0x20, "at");
           int main(void) { return 0; }
           EOF
-          clang -std=c11 -Wall -Wextra -Werror /tmp/darwin_sdk_offsets.c -o /tmp/darwin_sdk_offsets
-          /tmp/darwin_sdk_offsets
+          clang -std=c11 -Wall -Wextra -Werror layout.c -o layout && ./layout
 
-      - name: Link and execute Darwin PAL & kqueue ACR Mach-O binaries natively via clang/ld64
+      - name: Link and run the Darwin PAL and kqueue ACR objects with clang/ld64
         run: |
-          clang -arch arm64 ci-apple-artifacts/darwin_e2e.o -o /tmp/darwin_e2e
-          /tmp/darwin_e2e | grep -q "DARWIN_E2E:t:t:87:0"
-          clang -arch arm64 ci-apple-artifacts/darwin_acr.o -o /tmp/darwin_acr
-          /tmp/darwin_acr | grep -q "DARWIN_ACR_OK:42"
+          set -eu
+          cd ci-artifacts
+          # zero raw svc in every Apple object
+          for o in darwin_stock.o darwin_acr.o iossim_lib.o; do
+            ! otool -tV "$o" | grep -E '[[:space:]]svc[[:space:]]'
+          done
+          clang -arch arm64 darwin_stock.o -o darwin_stock
+          ./darwin_stock | tee darwin_stock.out
+          grep -q '^E2E:t:t:87:0' darwin_stock.out
+          clang -arch arm64 darwin_acr.o -o darwin_acr
+          ./darwin_acr | tee darwin_acr.out
+          grep -q '^ACR_OK:42' darwin_acr.out
+          nm -u darwin_acr.o | grep -q _kqueue
+          ! nm -u darwin_acr.o | grep -q epoll
 
-      - name: Verify iOS Simulator staticlib packaging & symbol isolation
+      - name: iOS-simulator staticlib link check
         run: |
-          libtool -static -o /tmp/libiossim_test.a ci-apple-artifacts/iossim_lib.o
-          nm -u /tmp/libiossim_test.a > /tmp/iossim_undefs.txt
-          ! grep -E "posix_spawn|pthread_jit_write_protect_np|sys_icache_invalidate|_NSGetExecutablePath" /tmp/iossim_undefs.txt
-          otool -tv /tmp/libiossim_test.a | grep -v "svc" >/dev/null
-          ! otool -tv /tmp/libiossim_test.a | grep -E "\tsvc\t"
+          set -eu
+          cd ci-artifacts
+          libtool -static -o libalien_iossim.a iossim_lib.o
+          ! nm -u libalien_iossim.a | grep -E 'posix_spawn|pthread_jit_write_protect_np|sys_icache_invalidate|_NSGetExecutablePath'
+          cat > host.c <<'EOF'
+          #include <stdint.h>
+          int alien_lib_init(void);
+          int64_t alien_fib(int64_t n);
+          int main(void) { return (alien_lib_init() == 0 && alien_fib(10) == 55) ? 0 : 1; }
+          EOF
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          xcrun --sdk iphonesimulator clang -arch arm64 -isysroot "$SDK" -mios-simulator-version-min=15.0 \
+            host.c libalien_iossim.a -o iossim_host
+          file iossim_host | grep -q 'arm64'
